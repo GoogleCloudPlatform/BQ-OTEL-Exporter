@@ -1633,16 +1633,21 @@ func resolveLiveRESTUniverseDomain(cfgUniverse, jsonUniverse string) (effective,
 
 const maxLiveRESTCredentialFileBytes = 1 << 20 // 1 MiB upper bound for credentials JSON and CA bundle files
 
+var (
+	errLiveRESTNotRegularFile = errors.New("not a regular file")
+	errLiveRESTFileTooLarge   = errors.New("file exceeds maximum size")
+)
+
 func readBoundedLiveRESTRegularFile(path string, maxBytes int64) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return nil, errLiveRESTNotRegularFile
 	}
 	if info.Size() > maxBytes {
-		return nil, errors.New("file exceeds maximum size")
+		return nil, errLiveRESTFileTooLarge
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -1654,17 +1659,17 @@ func readBoundedLiveRESTRegularFile(path string, maxBytes int64) ([]byte, error)
 		return nil, err
 	}
 	if !fInfo.Mode().IsRegular() {
-		return nil, errors.New("not a regular file")
+		return nil, errLiveRESTNotRegularFile
 	}
 	if fInfo.Size() > maxBytes {
-		return nil, errors.New("file exceeds maximum size")
+		return nil, errLiveRESTFileTooLarge
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, errors.New("file exceeds maximum size")
+		return nil, errLiveRESTFileTooLarge
 	}
 	return data, nil
 }
@@ -1752,8 +1757,7 @@ func loadLiveRESTGDCHCredentials(
 		closeAuth()
 		return nil, nil, "", fmt.Errorf("loading %s: invalid or rejected credentials", source)
 	}
-	if (effectiveUniverse != "" && !strings.EqualFold(credUD, effectiveUniverse)) ||
-		(envUniverse != "" && !strings.EqualFold(credUD, envUniverse)) {
+	if liveRESTUniverseConflict(credUD, effectiveUniverse, envUniverse) {
 		closeAuth()
 		return nil, nil, "", fmt.Errorf("loading %s: universe_domain conflict", source)
 	}
@@ -1761,6 +1765,73 @@ func loadLiveRESTGDCHCredentials(
 		effectiveUniverse = credUD
 	}
 	return creds, closeAuth, effectiveUniverse, nil
+}
+
+// liveRESTUniverseConflict reports whether a gdch_service_account universe
+// domain differs from any non-empty target, compared independently so a
+// matching YAML value cannot mask a conflicting GOOGLE_CLOUD_UNIVERSE_DOMAIN.
+func liveRESTUniverseConflict(credUD, configured, env string) bool {
+	return (configured != "" && !strings.EqualFold(credUD, configured)) ||
+		(env != "" && !strings.EqualFold(credUD, env))
+}
+
+// liveRESTClientUniverse resolves a client's universe domain the way the auth
+// transport does: the client option, then GOOGLE_CLOUD_UNIVERSE_DOMAIN, then
+// googleapis.com.
+func liveRESTClientUniverse(fromOption, env string) string {
+	if fromOption != "" {
+		return fromOption
+	}
+	if env != "" {
+		return env
+	}
+	return "googleapis.com"
+}
+
+// liveRESTGDCHCredentialsPolicy applies the explicit-key gdch_service_account
+// checks to keys read only when a client first loads credentials: ambient
+// application default credentials, the source of
+// credentials.impersonate_service_account, and sources nested in an
+// impersonated_service_account credential. These keys cannot change client
+// options that are already rendered, so their universe domain must also equal
+// the client universe domain exactly, which the auth library otherwise checks
+// only after the token exchange. Errors never echo key material, file paths, or
+// token endpoints.
+func liveRESTGDCHCredentialsPolicy(
+	source, configuredUniverse, envUniverse, clientUniverse, stsAudience string,
+) googlehttp.CredentialsPolicy {
+	return func(credType credentials.CredType, data []byte) error {
+		if credType != credentials.GDCHServiceAccount {
+			return nil
+		}
+		if stsAudience == "" {
+			return &sanitizedAdminError{msg: fmt.Sprintf(
+				"loading %s: credentials.sts_audience must be set when using gdch_service_account credentials", source,
+			)}
+		}
+		rejected := &sanitizedAdminError{msg: fmt.Sprintf("loading %s: invalid or rejected credentials", source)}
+		if err := validateLiveRESTGDCHPayload(data); err != nil {
+			return rejected
+		}
+		var header struct {
+			UniverseDomain string `json:"universe_domain"`
+		}
+		if err := json.Unmarshal(data, &header); err != nil {
+			return rejected
+		}
+		embedded, err := validateLiveRESTUniverseDomain("embedded universe_domain", header.UniverseDomain)
+		if err != nil {
+			return rejected
+		}
+		credUD := embedded
+		if credUD == "" {
+			credUD = "googleapis.com"
+		}
+		if liveRESTUniverseConflict(credUD, configuredUniverse, envUniverse) || credUD != clientUniverse {
+			return &sanitizedAdminError{msg: fmt.Sprintf("loading %s: universe_domain conflict", source)}
+		}
+		return nil
+	}
 }
 
 func sanitizePathErrorReason(err error) error {
@@ -1842,11 +1913,18 @@ func buildLiveRESTClientOptionsWithAuth(
 		if err := validateLiveRESTSTSAudience(credsCfg.STSAudience); err != nil {
 			return nil, func() {}, err
 		}
-		resolvedBaseUniverse, _, err := resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, "")
+		resolvedBaseUniverse, baseEnvUniverse, err := resolveLiveRESTUniverseDomain(credsCfg.UniverseDomain, "")
 		if err != nil {
 			return nil, func() {}, err
 		}
 		effectiveUniverse = resolvedBaseUniverse
+		// Keys read lazily by the auth library get the explicit-key checks too.
+		gdchPolicy := func(source, envUniverse string) googlehttp.CredentialsPolicy {
+			return liveRESTGDCHCredentialsPolicy(
+				source, credsCfg.UniverseDomain, envUniverse,
+				liveRESTClientUniverse(effectiveUniverse, envUniverse), credsCfg.STSAudience,
+			)
+		}
 
 		switch {
 		case credsCfg.JSON != "":
@@ -1895,12 +1973,12 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: invalid or rejected credentials")
 			}
-			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
 				STSAudience:      credsCfg.STSAudience,
-			}, rawJSON)
+			}, rawJSON, gdchPolicy("credentials.json", envUniverse))
 			if err != nil {
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.json: invalid or rejected credentials")
@@ -1909,19 +1987,12 @@ func buildLiveRESTClientOptionsWithAuth(
 			opts = append(opts, option.WithAuthCredentials(creds), option.WithScopes(scopes...))
 
 		case credsCfg.File != "":
-			if info, statErr := os.Stat(credsCfg.File); statErr == nil && !info.IsDir() {
-				if !info.Mode().IsRegular() {
-					cleanupFn()
-					return nil, func() {}, errors.New("reading credentials.file: not a regular file")
-				}
-				if info.Size() > maxLiveRESTCredentialFileBytes {
-					cleanupFn()
-					return nil, func() {}, errors.New("reading credentials.file: file exceeds maximum size")
-				}
-			}
-			data, err := os.ReadFile(credsCfg.File)
+			data, err := readBoundedLiveRESTRegularFile(credsCfg.File, maxLiveRESTCredentialFileBytes)
 			if err != nil {
 				cleanupFn()
+				if errors.Is(err, errLiveRESTNotRegularFile) || errors.Is(err, errLiveRESTFileTooLarge) {
+					return nil, func() {}, fmt.Errorf("reading credentials.file: %w", err)
+				}
 				if safeReason := sanitizePathErrorReason(err); safeReason != nil {
 					return nil, func() {}, fmt.Errorf("reading credentials.file: %w", safeReason)
 				}
@@ -1967,12 +2038,12 @@ func buildLiveRESTClientOptionsWithAuth(
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: invalid or rejected credentials")
 			}
-			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 				Scopes:           scopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
 				STSAudience:      credsCfg.STSAudience,
-			}, data)
+			}, data, gdchPolicy("credentials.file", envUniverse))
 			if err != nil {
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.file: invalid or rejected credentials")
@@ -1982,12 +2053,12 @@ func buildLiveRESTClientOptionsWithAuth(
 
 		case credsCfg.ImpersonateServiceAccount != "":
 			srcScopes := []string{bigqueryapi.CloudPlatformScope}
-			srcCreds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+			srcCreds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 				Scopes:           srcScopes,
 				UseSelfSignedJWT: true,
 				UniverseDomain:   effectiveUniverse,
 				STSAudience:      credsCfg.STSAudience,
-			}, nil)
+			}, nil, gdchPolicy("credentials.impersonate_service_account", baseEnvUniverse))
 			if err != nil {
 				cleanupFn()
 				return nil, func() {}, errors.New("loading credentials.impersonate_service_account: failed to detect source credentials")
@@ -2000,6 +2071,12 @@ func buildLiveRESTClientOptionsWithAuth(
 			srcClient, _, closeSrcClient, err := googlehttp.NewClient(ctx, srcScopes, srcOpts...)
 			if err != nil {
 				cleanupFn()
+				// Creating the client loads the source key; keep the sanitized
+				// policy reason instead of the generic failure.
+				var policyErr *sanitizedAdminError
+				if errors.As(err, &policyErr) {
+					return nil, func() {}, policyErr
+				}
 				return nil, func() {}, errors.New("loading credentials.impersonate_service_account: failed to create source HTTP client")
 			}
 			cleanups = append(cleanups, closeSrcClient)
@@ -2017,12 +2094,12 @@ func buildLiveRESTClientOptionsWithAuth(
 
 		default:
 			if credsCfg.STSAudience != "" {
-				creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+				creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 					Scopes:           scopes,
 					UseSelfSignedJWT: true,
 					UniverseDomain:   effectiveUniverse,
 					STSAudience:      credsCfg.STSAudience,
-				}, nil)
+				}, nil, gdchPolicy("ambient credentials", baseEnvUniverse))
 				if err != nil {
 					cleanupFn()
 					return nil, func() {}, errors.New("loading ambient credentials: invalid or rejected credentials")

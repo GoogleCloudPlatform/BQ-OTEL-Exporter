@@ -1713,6 +1713,11 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 	return resp, nil
 }
 
+// fakeCollectorADCTokenURI is the token endpoint in the application default
+// credentials file of TestCollectorLauncherRedactsADCFileSecretsWhateverItsName,
+// which the exit1_echo_adc_token_uri helper prints on stderr.
+const fakeCollectorADCTokenURI = "https://sts.launcher-adc-secret-4242.internal/v1/token"
+
 func runFakeCollectorHelperMain(mode string) {
 	switch mode {
 	case "exit_immediately_code3":
@@ -1729,6 +1734,9 @@ func runFakeCollectorHelperMain(mode string) {
 	case "exit1_split_benign_stderr_token":
 		_, _ = os.Stdout.WriteString("collector startup stdout ok\n")
 		_, _ = os.Stderr.WriteString("retryable_startup_status_token\nError: benign failure\n")
+		os.Exit(1)
+	case "exit1_echo_adc_token_uri":
+		_, _ = os.Stderr.WriteString(`token exchange failed: Post "` + fakeCollectorADCTokenURI + `": tls: failed to verify certificate` + "\nError: adc token failure\n")
 		os.Exit(1)
 	}
 	var cfgPath string
@@ -3071,6 +3079,9 @@ service:
 		if len(meta.rawCredentialSecrets) != 0 {
 			t.Fatalf("loopback discovered ambient/exporter credentials: %v", meta.rawCredentialSecrets)
 		}
+		if len(meta.adcCredentialPaths) != 0 {
+			t.Fatalf("loopback recorded application default credentials files: %v", meta.adcCredentialPaths)
+		}
 		var doc map[string]any
 		if err := yaml.Unmarshal(rewritten, &doc); err != nil {
 			t.Fatalf("yaml.Unmarshal: %v", err)
@@ -3085,6 +3096,56 @@ service:
 		}
 		if _, hasBatch := procs["batch"]; !hasBatch {
 			t.Fatalf("expected active batch processor preserved, got processors=%v", procs)
+		}
+	})
+
+	t.Run("LiveRewriteRecordsADCCredentialFilesForRedaction", func(t *testing.T) {
+		rawYAML := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+		liveEP := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:43179",
+			metricsHost: "127.0.0.1",
+			metricsPort: 18890,
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", home)
+
+		adcPath := filepath.Join(t.TempDir(), "credentials")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+		_, meta, err := rewriteCollectorLoopbackConfig(rawYAML, baseCfg, "logs", liveEP)
+		if err != nil {
+			t.Fatalf("live rewrite error: %v", err)
+		}
+		if !slices.Equal(meta.adcCredentialPaths, []string{adcPath}) {
+			t.Fatalf("adcCredentialPaths = %q, want only GOOGLE_APPLICATION_CREDENTIALS %q", meta.adcCredentialPaths, adcPath)
+		}
+
+		// Without GOOGLE_APPLICATION_CREDENTIALS the collector falls back to the
+		// gcloud well-known file.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		wellKnown := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+		if runtime.GOOS == "windows" {
+			wellKnown = filepath.Join(home, "gcloud", "application_default_credentials.json")
+		}
+		_, meta, err = rewriteCollectorLoopbackConfig(rawYAML, baseCfg, "logs", liveEP)
+		if err != nil {
+			t.Fatalf("live rewrite without GOOGLE_APPLICATION_CREDENTIALS error: %v", err)
+		}
+		if !slices.Equal(meta.adcCredentialPaths, []string{wellKnown}) {
+			t.Fatalf("adcCredentialPaths = %q, want only the gcloud well-known file %q", meta.adcCredentialPaths, wellKnown)
 		}
 	})
 }
@@ -13302,12 +13363,22 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 	})
 
 	t.Run("GDCHServiceAccountIdentityAndKeyFieldsRedacted", func(t *testing.T) {
+		const (
+			longName = "gdch-secret-sa-identity-998"
+			longAud  = "https://bigquery.gdch-secret-aud-998.internal"
+		)
 		for _, nameCase := range []struct {
 			label  string
 			saName string
+			stsAud string
 		}{
-			{label: "long_name", saName: "gdch-secret-sa-identity-998"},
-			{label: "short_name", saName: "sa1"},
+			{label: "long_name", saName: longName, stsAud: longAud},
+			{label: "short_name", saName: "sa1", stsAud: longAud},
+			{label: "two_byte_name", saName: "sa", stsAud: longAud},
+			{label: "one_byte_name", saName: "a", stsAud: longAud},
+			{label: "short_audience", saName: longName, stsAud: "bq1"},
+			{label: "two_byte_audience", saName: longName, stsAud: "bq"},
+			{label: "one_byte_audience", saName: longName, stsAud: "q"},
 		} {
 			t.Run(nameCase.label, func(t *testing.T) {
 				const (
@@ -13316,8 +13387,8 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 					privKeyBody = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGDCHSECRETKEY998\n-----END PRIVATE KEY-----\n"
 					caPath      = "/etc/gdch/secret-ca-bundle-998.pem"
 					tokenURI    = "https://sts.gdch-secret-998.internal/v1/token"
-					stsAud      = "https://bigquery.gdch-secret-aud-998.internal"
 				)
+				stsAud := nameCase.stsAud
 				synthIdentity := fmt.Sprintf("system:serviceaccount:%s:%s", proj, nameCase.saName)
 				rawMap := map[string]string{
 					"type":           "gdch_service_account",
@@ -13343,11 +13414,15 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 					`exporter startup failed for type=gdch_service_account:`,
 					`identity=` + synthIdentity + ` sa_name=` + nameCase.saName,
 					`key_id=` + privKeyID + ` ca=` + caPath,
-					`sts_endpoint=` + tokenURI + ` sts_aud=` + stsAud,
+					`sts_endpoint=` + tokenURI + ` sts_audience=` + stsAud,
+					`request={"name":"` + nameCase.saName + `","sts_audience":"` + stsAud + `"}`,
+					`escaped="{\"name\":\"` + nameCase.saName + `\",\"sts_audience\":\"` + stsAud + `\"}"`,
+					`context_words=visa1 abq1`,
 					`pem=` + privKeyBody,
 					`after_diagnostic_marker_ok`,
 				}, "\n")
 
+				// Every value must disappear wherever a diagnostic names it.
 				forbidden := []string{
 					synthIdentity,
 					privKeyID,
@@ -13356,11 +13431,42 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 					"secret-ca-bundle-998",
 					tokenURI,
 					"gdch-secret-998.internal",
-					stsAud,
 					"gdch-secret-aud-998",
+					"sa_name=" + nameCase.saName,
+					`"name":"` + nameCase.saName + `"`,
+					`\"name\":\"` + nameCase.saName + `\"`,
+					"sts_audience=" + stsAud,
+					`"sts_audience":"` + stsAud + `"`,
+					`\"sts_audience\":\"` + stsAud + `\"`,
 				}
-				if len(nameCase.saName) >= 4 {
-					forbidden = append(forbidden, nameCase.saName)
+				// Values of three or more bytes must not survive anywhere, except
+				// inside unrelated words that merely contain them.
+				var bare []string
+				for _, v := range []string{nameCase.saName, stsAud} {
+					if len(v) >= 3 {
+						bare = append(bare, v)
+					}
+				}
+				preserved := []string{"gdch_service_account", "after_diagnostic_marker_ok", "visa1", "abq1"}
+				check := func(t *testing.T, mode, out string) {
+					t.Helper()
+					for _, sec := range forbidden {
+						if strings.Contains(out, sec) {
+							t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+						}
+					}
+					rest := out
+					for _, word := range preserved {
+						if !strings.Contains(out, word) {
+							t.Fatalf("%s over-redacted non-secret context %q:\n%s", mode, word, out)
+						}
+						rest = strings.ReplaceAll(rest, word, "")
+					}
+					for _, sec := range bare {
+						if strings.Contains(rest, sec) {
+							t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+						}
+					}
 				}
 
 				for _, src := range []struct {
@@ -13384,15 +13490,7 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 				} {
 					t.Run(src.name, func(t *testing.T) {
 						prepared := collectCollectorCredentialSecrets(src.creds)
-						direct := sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil)
-						for _, sec := range forbidden {
-							if strings.Contains(direct, sec) {
-								t.Fatalf("direct sanitize leaked %q:\n%s", sec, direct)
-							}
-						}
-						if !strings.Contains(direct, "gdch_service_account") || !strings.Contains(direct, "after_diagnostic_marker_ok") {
-							t.Fatalf("direct sanitize over-redacted non-secret context:\n%s", direct)
-						}
+						check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
 
 						var buf boundedDiagBuffer
 						buf.SetCredentialRedactions(src.creds)
@@ -13400,19 +13498,132 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 							end := min(len(diagInput), i+13)
 							_, _ = buf.Write([]byte(diagInput[i:end]))
 						}
-						streamed := buf.String()
-						for _, sec := range forbidden {
-							if strings.Contains(streamed, sec) {
-								t.Fatalf("streamed boundedDiagBuffer leaked %q:\n%s", sec, streamed)
-							}
-						}
-						if !strings.Contains(streamed, "gdch_service_account") || !strings.Contains(streamed, "after_diagnostic_marker_ok") {
-							t.Fatalf("streamed boundedDiagBuffer over-redacted non-secret context:\n%s", streamed)
-						}
+						check(t, "streamed boundedDiagBuffer", buf.String())
 					})
 				}
 			})
 		}
+	})
+
+	t.Run("ADCCredentialFilesInspectedWhateverTheirNameUpToOneMiB", func(t *testing.T) {
+		const (
+			tokenURI = "https://sts.adc-secret-777.internal/v1/token"
+			caPath   = "/etc/gdch/adc-secret-ca-777.pem"
+			keyID    = "adc-secret-key-id-777"
+			saName   = "adc-secret-sa-777"
+		)
+		keyJSON, err := json.Marshal(map[string]string{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "adc-proj-777",
+			"name":           saName,
+			"private_key_id": keyID,
+			"private_key":    "-----BEGIN PRIVATE KEY-----\nADCSECRETKEY777\n-----END PRIVATE KEY-----\n",
+			"ca_cert_path":   caPath,
+			"token_uri":      tokenURI,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		dir := t.TempDir()
+		// writeKey stores the key, padded with trailing whitespace to size bytes.
+		writeKey := func(t *testing.T, name string, size int) string {
+			t.Helper()
+			data := string(keyJSON)
+			if pad := size - len(data); pad > 0 {
+				data += strings.Repeat(" ", pad)
+			}
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatalf("os.WriteFile: %v", err)
+			}
+			return path
+		}
+		diagInput := strings.Join([]string{
+			`token exchange failed: Post "` + tokenURI + `": tls: failed to verify certificate`,
+			`ca_cert_path=` + caPath + ` private_key_id=` + keyID + ` name=` + saName,
+			`after_diagnostic_marker_ok`,
+		}, "\n")
+		forbidden := []string{tokenURI, "adc-secret-777", caPath, keyID, saName}
+		check := func(t *testing.T, mode, out string) {
+			t.Helper()
+			for _, sec := range forbidden {
+				if strings.Contains(out, sec) {
+					t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+				}
+			}
+			if !strings.Contains(out, "after_diagnostic_marker_ok") {
+				t.Fatalf("%s over-redacted non-secret context:\n%s", mode, out)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			file string
+			size int
+		}{
+			{name: "secret_mounted_under_key_name", file: "credentials"},
+			{name: "json_suffix", file: "adc.json"},
+			{name: "half_MiB", file: "half-mib-adc", size: 512 * 1024},
+			{name: "exactly_one_MiB", file: "one-mib-adc", size: 1 << 20},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				files := []string{writeKey(t, tc.file, tc.size)}
+				prepared := collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, files)
+				check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
+
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactionsWithFiles(bigqueryexporter.CredentialsConfig{}, files)
+				for i := 0; i < len(diagInput); i += 13 {
+					end := min(len(diagInput), i+13)
+					_, _ = buf.Write([]byte(diagInput[i:end]))
+				}
+				check(t, "streamed boundedDiagBuffer", buf.String())
+			})
+		}
+
+		t.Run("credentials_file_up_to_one_MiB", func(t *testing.T) {
+			path := writeKey(t, "creds-file.json", 512*1024)
+			prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{File: path})
+			check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
+		})
+
+		t.Run("over_one_MiB_is_not_read", func(t *testing.T) {
+			path := writeKey(t, "oversized-adc", 1<<20+1)
+			prepared := collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, []string{path})
+			if !slices.Contains(prepared, path) {
+				t.Fatalf("prepared secrets omit the oversized file path %q", path)
+			}
+			if slices.Contains(prepared, tokenURI) {
+				t.Fatal("prepared secrets include token_uri from a file over 1 MiB")
+			}
+		})
+
+		t.Run("fifo_does_not_block", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX FIFOs are unsupported on Windows")
+			}
+			mkfifoBin, lookErr := exec.LookPath("mkfifo")
+			if lookErr != nil {
+				t.Skipf("mkfifo unavailable: %v", lookErr)
+			}
+			fifoPath := filepath.Join(t.TempDir(), "credentials")
+			if err := exec.Command(mkfifoBin, fifoPath).Run(); err != nil {
+				t.Fatalf("mkfifo(%s): %v", fifoPath, err)
+			}
+			done := make(chan []string, 1)
+			go func() {
+				done <- collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, []string{fifoPath})
+			}()
+			select {
+			case prepared := <-done:
+				if !slices.Contains(prepared, fifoPath) {
+					t.Fatalf("prepared secrets omit the FIFO path %q", fifoPath)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("collectCollectorCredentialSecretsWithFiles blocked on a named pipe")
+			}
+		})
 	})
 }
 
@@ -82565,6 +82776,86 @@ service:
 				}
 			}
 		})
+	}
+}
+
+// TestCollectorLauncherRedactsADCFileSecretsWhateverItsName starts a collector
+// that inherits GOOGLE_APPLICATION_CREDENTIALS naming a file without a .json
+// suffix and fails with the file's token endpoint on stderr. The launcher must
+// read that file and redact the endpoint from the startup error.
+func TestCollectorLauncherRedactsADCFileSecretsWhateverItsName(t *testing.T) {
+	baseYAML := `
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /readyz
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  bigquery:
+    project: orig-proj
+    dataset: orig_ds
+    location: US
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	cfg := RunnerConfig{
+		Mode:      ModeCollector,
+		ProjectID: "bench-project",
+		DatasetID: "otel_bench",
+		Location:  "US",
+		Signals:   []string{"logs"},
+		Workers:   1,
+		BatchSize: 4,
+		Duration:  5 * time.Second,
+	}
+	keyJSON, err := json.Marshal(map[string]string{
+		"type":           "gdch_service_account",
+		"format_version": "1",
+		"project":        "launcher-adc-proj",
+		"name":           "launcher-adc-sa",
+		"private_key_id": "launcher-adc-key-id",
+		"private_key":    "-----BEGIN PRIVATE KEY-----\nLAUNCHERADCKEY\n-----END PRIVATE KEY-----\n",
+		"ca_cert_path":   "/etc/gdch/launcher-adc-ca.pem",
+		"token_uri":      fakeCollectorADCTokenURI,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	adcPath := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(adcPath, keyJSON, 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	bin := configureCollectorHelperEnv(t, "exit1_echo_adc_token_uri")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err = startCollectorWithLoopbackRetryWithMaxAttempts(ctx, collectorLaunchSpec{
+		collectorBin:    bin,
+		collectorBinArg: bin,
+		rawYAML:         []byte(baseYAML),
+		cfg:             cfg,
+		signal:          "logs",
+	}, 1)
+	if err == nil {
+		t.Fatal("startCollectorWithLoopbackRetryWithMaxAttempts() err = nil, want non-nil")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "launcher-adc-secret-4242") {
+		t.Fatalf("launcher error leaked the ADC token_uri: %v", err)
+	}
+	for _, want := range []string{"[REDACTED]", "Error: adc token failure"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("launcher error missing %q: %v", want, err)
+		}
 	}
 }
 

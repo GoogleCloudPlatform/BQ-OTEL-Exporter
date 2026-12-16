@@ -646,25 +646,9 @@ func validateAndLoadCredentialsJSON(
 		if udErr != nil {
 			return validatedCredentials{}, udErr
 		}
-		for _, target := range []struct {
-			label string
-			value string
-		}{
-			{"credentials.universe_domain", effectiveUniverse},
-			{"GOOGLE_CLOUD_UNIVERSE_DOMAIN", envUniverse},
-		} {
-			if target.value != "" && !strings.EqualFold(credUD, target.value) {
-				if strings.TrimSpace(header.UniverseDomain) == "" {
-					return validatedCredentials{}, fmt.Errorf(
-						"gdch_service_account credential omits universe_domain (defaulting to %q) and conflicts with configured universe_domain %q (%s)",
-						credUD, target.value, target.label,
-					)
-				}
-				return validatedCredentials{}, fmt.Errorf(
-					"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q (%s)",
-					credUD, target.value, target.label,
-				)
-			}
+		omitted := strings.TrimSpace(header.UniverseDomain) == ""
+		if err := checkGDCHUniverseTargets(credUD, omitted, effectiveUniverse, envUniverse); err != nil {
+			return validatedCredentials{}, err
 		}
 		if effectiveUniverse != "" || (envUniverse != "" && envUniverse != credUD) {
 			effectiveUniverse = credUD
@@ -687,6 +671,102 @@ func validateAndLoadCredentialsJSON(
 	}, nil
 }
 
+// checkGDCHUniverseTargets compares a gdch_service_account credential's
+// universe domain (its embedded universe_domain, or googleapis.com when
+// omitted) with every non-empty target independently, so a matching YAML value
+// cannot mask a conflicting GOOGLE_CLOUD_UNIVERSE_DOMAIN.
+func checkGDCHUniverseTargets(credUD string, omitted bool, configured, env string) error {
+	for _, target := range []struct {
+		label string
+		value string
+	}{
+		{"credentials.universe_domain", configured},
+		{"GOOGLE_CLOUD_UNIVERSE_DOMAIN", env},
+	} {
+		if target.value == "" || strings.EqualFold(credUD, target.value) {
+			continue
+		}
+		if omitted {
+			return fmt.Errorf(
+				"gdch_service_account credential omits universe_domain (defaulting to %q) and conflicts with configured universe_domain %q (%s)",
+				credUD, target.value, target.label,
+			)
+		}
+		return fmt.Errorf(
+			"gdch_service_account credential universe_domain %q conflicts with configured universe_domain %q (%s)",
+			credUD, target.value, target.label,
+		)
+	}
+	return nil
+}
+
+// clientUniverseDomain resolves the universe domain a client uses the way the
+// auth transport does: the client option, then GOOGLE_CLOUD_UNIVERSE_DOMAIN,
+// then googleapis.com.
+func clientUniverseDomain(fromOption, env string) string {
+	if fromOption != "" {
+		return fromOption
+	}
+	if env != "" {
+		return env
+	}
+	return defaultGoogleUniverseDomain
+}
+
+// gdchCredentialsPolicy applies the startup gdch_service_account checks to a
+// key that is only read when a client first loads credentials: application
+// default credentials, the source of credentials.impersonate_service_account,
+// or a source nested in an impersonated_service_account credential. Such a key
+// cannot change client options that are already rendered, so its universe
+// domain must also equal the client universe domain exactly; the auth library
+// checks that only after exchanging the key for a token.
+func gdchCredentialsPolicy(
+	source, configuredUniverse, envUniverse, clientUniverse, stsAudience string,
+) googlehttp.CredentialsPolicy {
+	return func(credType credentials.CredType, data []byte) error {
+		if credType != credentials.GDCHServiceAccount {
+			return nil
+		}
+		if err := checkGDCHKey(data, configuredUniverse, envUniverse, clientUniverse, stsAudience); err != nil {
+			return fmt.Errorf("loading %s: %w", source, err)
+		}
+		return nil
+	}
+}
+
+func checkGDCHKey(data []byte, configuredUniverse, envUniverse, clientUniverse, stsAudience string) error {
+	if stsAudience == "" {
+		return errors.New("credentials.sts_audience must be set when using gdch_service_account credentials")
+	}
+	if err := validateGDCHPayload(data); err != nil {
+		return err
+	}
+	var header struct {
+		UniverseDomain string `json:"universe_domain"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return errors.New("parsing gdch_service_account credentials")
+	}
+	embedded, err := validateUniverseDomain("embedded universe_domain", header.UniverseDomain)
+	if err != nil {
+		return err
+	}
+	credUD := embedded
+	if credUD == "" {
+		credUD = defaultGoogleUniverseDomain
+	}
+	if err := checkGDCHUniverseTargets(credUD, embedded == "", configuredUniverse, envUniverse); err != nil {
+		return err
+	}
+	if credUD != clientUniverse {
+		return fmt.Errorf(
+			"gdch_service_account credential universe_domain %q must exactly match the client universe_domain %q; set credentials.universe_domain to %q",
+			credUD, clientUniverse, credUD,
+		)
+	}
+	return nil
+}
+
 // authenticationOptions renders the configured identity for either BigQuery
 // client.
 func (e *signalExporter) authenticationOptions(
@@ -694,9 +774,17 @@ func (e *signalExporter) authenticationOptions(
 ) ([]option.ClientOption, error) {
 	var opts []option.ClientOption
 	var rawJSON []byte
-	effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+	effectiveUniverse, envUniverse, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
 	if err != nil {
 		return nil, err
+	}
+	// Keys read lazily by the auth library get the explicit-key checks too.
+	policySource := "application default credentials"
+	policy := func() googlehttp.CredentialsPolicy {
+		return gdchCredentialsPolicy(
+			policySource, e.cfg.Credentials.UniverseDomain, envUniverse,
+			clientUniverseDomain(effectiveUniverse, envUniverse), e.cfg.Credentials.STSAudience,
+		)
 	}
 	if err := validateSTSAudience("credentials.sts_audience", e.cfg.Credentials.STSAudience); err != nil {
 		return nil, err
@@ -713,6 +801,7 @@ func (e *signalExporter) authenticationOptions(
 			return nil, fmt.Errorf("loading credentials.json: %w", err)
 		}
 		effectiveUniverse = loaded.universeDomain
+		policySource = "credentials.json"
 		opts = append(opts,
 			loaded.clientOption(rawJSON),
 			option.WithScopes(scopes...),
@@ -728,6 +817,7 @@ func (e *signalExporter) authenticationOptions(
 		}
 		rawJSON = data
 		effectiveUniverse = resolvedUniverse
+		policySource = "credentials.file"
 		// The scopes are repeated as a client option so the client library
 		// sees the same explicit scope list on every authentication path.
 		opts = append(opts,
@@ -737,11 +827,11 @@ func (e *signalExporter) authenticationOptions(
 
 	case e.cfg.Credentials.ImpersonateServiceAccount != "":
 		if e.lifetimeCancel != nil {
-			creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
 				UniverseDomain: effectiveUniverse,
 				STSAudience:    e.cfg.Credentials.STSAudience,
-			}, nil)
+			}, nil, policy())
 			if err != nil {
 				return nil, err
 			}
@@ -783,11 +873,11 @@ func (e *signalExporter) authenticationOptions(
 	// A running exporter owns the token pools too. Keep option inspection
 	// outside Start free of credential discovery and transport allocation.
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
-		creds, closeAuth, err := googlehttp.Credentials(credentials.DetectOptions{
+		creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
 			UniverseDomain: effectiveUniverse,
 			STSAudience:    e.cfg.Credentials.STSAudience,
-		}, rawJSON)
+		}, rawJSON, policy())
 		if err != nil {
 			return nil, err
 		}

@@ -2433,3 +2433,275 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 		})
 	})
 }
+
+// TestCredentialsGDCHAmbientKeysUseStartupPolicy covers gdch_service_account
+// keys that the running exporter only discovers when it first loads
+// credentials: application default credentials (whatever the file name), the
+// source of credentials.impersonate_service_account, and the source nested in
+// an impersonated_service_account file. The checks applied to an explicit key
+// must run before any token exchange, and a matching configuration must still
+// authenticate.
+func TestCredentialsGDCHAmbientKeysUseStartupPolicy(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	const (
+		sovereign    = "apis-tpclp.goog"
+		stsAudience  = "https://bigquery.apis-tpclp.goog"
+		issuedToken  = "gdch-ambient-policy-token"
+		targetSA     = "target-sa@my-gcp-project.iam.gserviceaccount.com"
+		tokenPayload = `{"access_token":"` + issuedToken + `","token_type":"Bearer","expires_in":3600}`
+	)
+
+	var stsCalls atomic.Int32
+	stsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stsCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(tokenPayload))
+	}))
+	t.Cleanup(stsSrv.Close)
+	caCertPath := filepath.Join(t.TempDir(), "gdch-ambient-ca.pem")
+	if err := os.WriteFile(caCertPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stsSrv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A plain-HTTP token endpoint must never receive the signed assertion.
+	var plainCalls atomic.Int32
+	plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		plainCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(tokenPayload))
+	}))
+	t.Cleanup(plainSrv.Close)
+
+	var (
+		adminCalls atomic.Int32
+		adminAuth  atomic.Value
+	)
+	adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adminCalls.Add(1)
+		adminAuth.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-gcp-project","datasetId":"otel_telemetry"},"location":"US"}`))
+	}))
+	t.Cleanup(adminSrv.Close)
+
+	// Keep the test hermetic: impersonation requests to IAM fail immediately
+	// instead of leaving the machine.
+	origDefaultTransport := http.DefaultTransport
+	loopbackOnly := origDefaultTransport.(*http.Transport).Clone()
+	loopbackOnly.Proxy = nil
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	loopbackOnly.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return nil, fmt.Errorf("test blocks non-loopback dial to %s", addr)
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	http.DefaultTransport = loopbackOnly
+	t.Cleanup(func() {
+		loopbackOnly.CloseIdleConnections()
+		http.DefaultTransport = origDefaultTransport
+	})
+
+	// writeKey stores a credential under a name without a .json suffix.
+	writeKey := func(t *testing.T, contents string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "application_default_credentials")
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	impersonatedWithSource := func(source string) string {
+		return `{"type":"impersonated_service_account",` +
+			`"service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/` + targetSA + `:generateAccessToken",` +
+			`"source_credentials":` + source + `}`
+	}
+	// fetchDataset starts the exporter's credential lifecycle and issues one
+	// authenticated BigQuery metadata request.
+	fetchDataset := func(t *testing.T, cfg *Config) error {
+		t.Helper()
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		e.lifetimeCtx, e.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			e.lifetimeCancel()
+			for i := len(e.authCleanup) - 1; i >= 0; i-- {
+				e.authCleanup[i]()
+			}
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		metaOpts, err := e.metadataClientOptions(ctx)
+		if err != nil {
+			return err
+		}
+		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset, metaOpts...)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = admin.Close() }()
+		_, err = admin.DatasetMetadata(ctx)
+		return err
+	}
+	resetCounters := func() {
+		stsCalls.Store(0)
+		plainCalls.Store(0)
+		adminCalls.Store(0)
+		adminAuth.Store("")
+	}
+
+	httpsOmitted, httpsOmittedKey := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, "")
+	httpsSovereign, httpsSovereignKey := makeTestGDCHCredentials(t, stsSrv.URL+"/token", caCertPath, sovereign)
+	plainOmitted, plainOmittedKey := makeTestGDCHCredentials(t, plainSrv.URL+"/token", caCertPath, "")
+
+	for _, tc := range []struct {
+		name        string
+		key         string
+		keyPEM      string
+		explicit    bool // load the key through credentials.file instead of ADC
+		yamlUD      string
+		envUD       string
+		stsAudience string
+		impersonate bool
+		wantErr     []string
+	}{
+		{
+			name: "env_conflict_masked_by_matching_yaml", key: httpsOmitted, keyPEM: httpsOmittedKey,
+			yamlUD: "googleapis.com", envUD: sovereign, stsAudience: stsAudience,
+			wantErr: []string{"loading application default credentials", "omits universe_domain", "GOOGLE_CLOUD_UNIVERSE_DOMAIN"},
+		},
+		{
+			name: "impersonation_source_env_conflict_masked_by_matching_yaml", key: httpsOmitted, keyPEM: httpsOmittedKey,
+			yamlUD: "googleapis.com", envUD: sovereign, stsAudience: stsAudience, impersonate: true,
+			wantErr: []string{"loading application default credentials", "omits universe_domain", "GOOGLE_CLOUD_UNIVERSE_DOMAIN"},
+		},
+		{
+			name: "embedded_universe_conflicts_with_env", key: httpsSovereign, keyPEM: httpsSovereignKey,
+			envUD: "other-universe.goog", stsAudience: stsAudience,
+			wantErr: []string{"universe_domain \"apis-tpclp.goog\" conflicts with configured universe_domain", "GOOGLE_CLOUD_UNIVERSE_DOMAIN"},
+		},
+		{
+			name: "embedded_universe_conflicts_with_yaml", key: httpsSovereign, keyPEM: httpsSovereignKey,
+			yamlUD: "googleapis.com", stsAudience: stsAudience,
+			wantErr: []string{"universe_domain \"apis-tpclp.goog\" conflicts with configured universe_domain", "credentials.universe_domain"},
+		},
+		{
+			name: "embedded_universe_without_configured_universe", key: httpsSovereign, keyPEM: httpsSovereignKey,
+			stsAudience: stsAudience,
+			wantErr:     []string{"must exactly match the client universe_domain \"googleapis.com\"", "set credentials.universe_domain"},
+		},
+		{
+			name: "embedded_universe_case_mismatch", key: httpsSovereign, keyPEM: httpsSovereignKey,
+			yamlUD: strings.ToUpper(sovereign), stsAudience: stsAudience,
+			wantErr: []string{"must exactly match the client universe_domain"},
+		},
+		{
+			name: "plain_http_token_uri", key: plainOmitted, keyPEM: plainOmittedKey,
+			stsAudience: stsAudience,
+			wantErr:     []string{"loading application default credentials", "token_uri must be an absolute https:// URL"},
+		},
+		{
+			name: "impersonation_source_plain_http_token_uri", key: plainOmitted, keyPEM: plainOmittedKey,
+			stsAudience: stsAudience, impersonate: true,
+			wantErr: []string{"token_uri must be an absolute https:// URL"},
+		},
+		{
+			name: "missing_sts_audience", key: httpsOmitted, keyPEM: httpsOmittedKey,
+			wantErr: []string{"credentials.sts_audience must be set when using gdch_service_account credentials"},
+		},
+		{
+			name: "nested_impersonation_source_in_adc", key: impersonatedWithSource(plainOmitted), keyPEM: plainOmittedKey,
+			stsAudience: stsAudience,
+			wantErr:     []string{"loading application default credentials", "token_uri must be an absolute https:// URL"},
+		},
+		{
+			name: "nested_impersonation_source_in_credentials_file", key: impersonatedWithSource(plainOmitted), keyPEM: plainOmittedKey,
+			explicit: true, stsAudience: stsAudience,
+			wantErr: []string{"loading credentials.file", "token_uri must be an absolute https:// URL"},
+		},
+		{
+			name: "nested_impersonation_source_universe_conflict", key: impersonatedWithSource(httpsOmitted), keyPEM: httpsOmittedKey,
+			yamlUD: "googleapis.com", envUD: sovereign, stsAudience: stsAudience,
+			wantErr: []string{"omits universe_domain", "GOOGLE_CLOUD_UNIVERSE_DOMAIN"},
+		},
+	} {
+		t.Run("rejects_before_token_exchange/"+tc.name, func(t *testing.T) {
+			resetCounters()
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+			cfg := validConfig()
+			cfg.Credentials.UniverseDomain = tc.yamlUD
+			cfg.Credentials.STSAudience = tc.stsAudience
+			cfg.Endpoint.AdminURL = adminSrv.URL
+			keyPath := writeKey(t, tc.key)
+			if tc.explicit {
+				cfg.Credentials.File = keyPath
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+			} else {
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", keyPath)
+			}
+			if tc.impersonate {
+				cfg.Credentials.ImpersonateServiceAccount = targetSA
+			}
+
+			err := fetchDataset(t, cfg)
+			if err == nil {
+				t.Fatal("authenticated request succeeded, want the gdch_service_account policy to reject the key")
+			}
+			for _, want := range tc.wantErr {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to contain %q", err, want)
+				}
+			}
+			for _, secret := range []string{tc.keyPEM, "BEGIN PRIVATE KEY", plainSrv.URL, stsSrv.URL} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error leaked credential material %q: %q", secret, err)
+				}
+			}
+			if got := stsCalls.Load() + plainCalls.Load(); got != 0 {
+				t.Errorf("token endpoints received %d requests, want 0 before the policy check", got)
+			}
+			if got := adminCalls.Load(); got != 0 {
+				t.Errorf("BigQuery received %d requests, want 0", got)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		key    string
+		yamlUD string
+		envUD  string
+	}{
+		{name: "matching_yaml_env_and_embedded_universe", key: httpsSovereign, yamlUD: sovereign, envUD: sovereign},
+		{name: "matching_env_and_embedded_universe", key: httpsSovereign, envUD: sovereign},
+		{name: "matching_yaml_and_embedded_universe", key: httpsSovereign, yamlUD: sovereign},
+		{name: "omitted_universe_defaults_to_googleapis", key: httpsOmitted},
+		{name: "omitted_universe_matching_default_yaml_and_env", key: httpsOmitted, yamlUD: "googleapis.com", envUD: "googleapis.com"},
+	} {
+		t.Run("authenticates/"+tc.name, func(t *testing.T) {
+			resetCounters()
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUD)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeKey(t, tc.key))
+			cfg := validConfig()
+			cfg.Credentials.UniverseDomain = tc.yamlUD
+			cfg.Credentials.STSAudience = stsAudience
+			cfg.Endpoint.AdminURL = adminSrv.URL
+
+			if err := fetchDataset(t, cfg); err != nil {
+				t.Fatalf("DatasetMetadata() error = %v", err)
+			}
+			if got := stsCalls.Load(); got == 0 {
+				t.Error("GDCH STS exchange did not run")
+			}
+			if got, _ := adminAuth.Load().(string); got != "Bearer "+issuedToken {
+				t.Errorf("BigQuery Authorization = %q, want %q", got, "Bearer "+issuedToken)
+			}
+		})
+	}
+}
