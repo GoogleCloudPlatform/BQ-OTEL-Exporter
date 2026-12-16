@@ -3498,3 +3498,136 @@ func TestLogRedactionEventNameAndSeverityTextReachInsertIDAndQuarantine(t *testi
 		t.Fatalf("quarantine raw_payload missing masked event_name/severity_text: %s", payload)
 	}
 }
+
+func TestRedactionFallbackCollisionsAndResolutionSemantics(t *testing.T) {
+	if got := RedactionFallbackCollisions(nil, "", ""); got != nil {
+		t.Fatalf("RedactionFallbackCollisions(nil) = %+v, want nil", got)
+	}
+
+	rd, err := redact.New(redact.Config{
+		BlockedKeys: []string{"gcp.insert.id", "log.iostream"},
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	t.Run("message wording reflects non-empty string requirement and earlier fallbacks", func(t *testing.T) {
+		unset := RedactionFallbackCollisions(rd, "", "")
+		if len(unset) != 2 {
+			t.Fatalf("unset collisions = %d, want 2 (%+v)", len(unset), unset)
+		}
+		for _, c := range unset {
+			msg := c.Message()
+			if !strings.Contains(msg, fmt.Sprintf("while %s is unset", c.ConfigField)) ||
+				!strings.Contains(msg, fmt.Sprintf("may use a masked fallback for %s", c.Column)) ||
+				!strings.Contains(msg, fmt.Sprintf("explicit %s with a non-empty string on every record", c.ConfigField)) {
+				t.Errorf("unset %s message = %q, missing expected phrasing", c.Column, msg)
+			}
+		}
+
+		explicit := RedactionFallbackCollisions(rd, "custom.insert_id", "custom.log_name")
+		if len(explicit) != 2 {
+			t.Fatalf("explicit collisions = %d, want 2 (%+v)", len(explicit), explicit)
+		}
+		for _, c := range explicit {
+			msg := c.Message()
+			if !strings.Contains(msg, fmt.Sprintf("records without a non-empty string in %s (%q) may use a masked fallback for %s", c.ConfigField, c.ExplicitAttribute, c.Column)) ||
+				!strings.Contains(msg, fmt.Sprintf("ensure every record sets %s to a non-empty string", c.ConfigField)) ||
+				strings.Contains(msg, "is unset") {
+				t.Errorf("explicit %s message = %q, missing expected phrasing", c.Column, msg)
+			}
+		}
+	})
+
+	t.Run("empty or non-string explicit attributes fall back to masked key while earlier unblocked fallbacks win", func(t *testing.T) {
+		makeRecord := func(setAttrs func(pcommon.Map)) plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "checkout")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr("entry")
+			setAttrs(lr.Attributes())
+			return ld
+		}
+
+		cases := []struct {
+			name         string
+			insertIDAttr string
+			logNameAttr  string
+			setAttrs     func(pcommon.Map)
+			wantInsertID string
+			wantLogName  string
+		}{
+			{
+				name:         "empty explicit attributes fall back to masked fallback keys",
+				insertIDAttr: "custom.insert_id",
+				logNameAttr:  "custom.log_name",
+				setAttrs: func(m pcommon.Map) {
+					m.PutStr("custom.insert_id", "")
+					m.PutStr("gcp.insert.id", "raw-id")
+					m.PutStr("custom.log_name", "")
+					m.PutStr("log.iostream", "stdout")
+				},
+				wantInsertID: redact.DefaultMaskReplacement,
+				wantLogName:  redact.DefaultMaskReplacement,
+			},
+			{
+				name:         "non-string explicit attributes fall back to masked fallback keys",
+				insertIDAttr: "custom.insert_id",
+				logNameAttr:  "custom.log_name",
+				setAttrs: func(m pcommon.Map) {
+					m.PutInt("custom.insert_id", 12345)
+					m.PutStr("gcp.insert.id", "raw-id")
+					m.PutBool("custom.log_name", true)
+					m.PutStr("log.iostream", "stdout")
+				},
+				wantInsertID: redact.DefaultMaskReplacement,
+				wantLogName:  redact.DefaultMaskReplacement,
+			},
+			{
+				name:         "non-empty string explicit attributes avoid masked fallback keys",
+				insertIDAttr: "custom.insert_id",
+				logNameAttr:  "custom.log_name",
+				setAttrs: func(m pcommon.Map) {
+					m.PutStr("custom.insert_id", "req-99")
+					m.PutStr("gcp.insert.id", "raw-id")
+					m.PutStr("custom.log_name", "audit-log")
+					m.PutStr("log.iostream", "stdout")
+				},
+				wantInsertID: "req-99",
+				wantLogName:  "audit-log",
+			},
+			{
+				name: "earlier unblocked fallback wins before blocked fallback key",
+				setAttrs: func(m pcommon.Map) {
+					m.PutStr("logging.googleapis.com/insertId", "upstream-id")
+					m.PutStr("gcp.insert.id", "raw-id")
+					m.PutStr("gcp.log_name", "upstream-log")
+					m.PutStr("log.iostream", "stdout")
+				},
+				wantInsertID: "upstream-id",
+				wantLogName:  "upstream-log",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				opts := testOpts()
+				opts.Redactor = rd
+				opts.InsertIDAttribute = tc.insertIDAttr
+				opts.LogNameAttribute = tc.logNameAttr
+				rows, rejects := LogRows(makeRecord(tc.setAttrs), opts)
+				if len(rejects) != 0 || len(rows) != 1 {
+					t.Fatalf("LogRows rows=%d rejects=%+v, want 1 row and 0 rejects", len(rows), rejects)
+				}
+				if got := rows[0]["insert_id"]; got != tc.wantInsertID {
+					t.Errorf("insert_id = %v, want %q", got, tc.wantInsertID)
+				}
+				if got := rows[0]["log_name"]; got != tc.wantLogName {
+					t.Errorf("log_name = %v, want %q", got, tc.wantLogName)
+				}
+			})
+		}
+	})
+}

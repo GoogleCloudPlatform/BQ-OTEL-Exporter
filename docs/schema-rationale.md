@@ -327,8 +327,14 @@ and rejects queries over those three views. By default, both the exporter
 
 For deployments that enforce `require_partition_filter = true`, three
 Table-Valued Functions (TVFs) — provisioned via `deploy/terraform`
-(`google_bigquery_routine`) or operator DDL (`schema.CompanionTVFDDLs`; runtime
-`auto_create.companion_views` creates `VIEW` resources only, not routines) —
+(`google_bigquery_routine`), operator DDL (`schema.CompanionTVFDDLs`), or
+runtime `auto_create.companion_tvfs: true` (separate from
+`auto_create.companion_views`, which creates `VIEW` resources only; requires
+`auto_create.tables`, `bigquery.jobs.create`, `bigquery.routines.create`, and
+`bigquery.routines.update`, plus `bigquery.routines.get` to skip no-op DDL when
+a routine already matches; `tvf_gen_ai_agent_trajectory` and
+`tvf_gen_ai_metric_exemplars` also require `v_gen_ai_spans` and
+`v_gen_ai_metrics` via `auto_create.companion_views` or pre-created views) —
 provide identical output schemas with static partition bounds pushed directly
 into the base deduplication views:
 
