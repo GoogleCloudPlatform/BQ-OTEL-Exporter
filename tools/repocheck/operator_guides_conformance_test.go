@@ -53,19 +53,37 @@ const (
 	quarantineGuideEvenRedactionOffPattern = "(?i:\\beven\\s+(?:when|with|if))\\s+`redaction\\.enabled: false`"
 	quarantineGuideMaskedPattern           = "\\b(?:are|is)\\s+masked\\s+with\\s+`\\[REDACTED\\]`"
 	quarantineGuideDepthKeyPattern         = "`limits\\.max_nesting_depth`"
+	// quarantineGuideSameClauseSpan matches prose and inline code spans inside
+	// a single clause (allowing dots inside backticked identifiers without
+	// crossing a prose semicolon or period).
+	quarantineGuideSameClauseSpan = "(?:[^;.`]|`[^`\n]*`)*"
 )
 
 var (
 	quarantineGuideBacktickRe            = regexp.MustCompile("`([^`\n]+)`")
 	quarantineGuideEnableKeyRe           = regexp.MustCompile(`(?i)\benable\s+` + "`" + `([a-z_]+(?:\.[a-z_]+)+)(?::[^` + "`" + `\n]+)?` + "`")
-	quarantineGuideFetchingDepthClauseRe = regexp.MustCompile(quarantineGuideEvenRedactionOffPattern +
-		"[^;.]*\\bdeeper\\s+than\\s+" + quarantineGuideDepthKeyPattern + "[^;.]*" + quarantineGuideMaskedPattern)
+	quarantineGuideFetchingDepthClauseRe = regexp.MustCompile("(?:" +
+		quarantineGuideEvenRedactionOffPattern + quarantineGuideSameClauseSpan +
+		"\\bdeeper\\s+than\\s+" + quarantineGuideDepthKeyPattern + quarantineGuideSameClauseSpan +
+		quarantineGuideMaskedPattern +
+		"|" +
+		"\\bdeeper\\s+than\\s+" + quarantineGuideDepthKeyPattern + quarantineGuideSameClauseSpan +
+		quarantineGuideMaskedPattern + quarantineGuideSameClauseSpan +
+		quarantineGuideEvenRedactionOffPattern +
+		"|" +
+		"\\bdeeper\\s+than\\s+" + quarantineGuideDepthKeyPattern + quarantineGuideSameClauseSpan +
+		quarantineGuideEvenRedactionOffPattern + quarantineGuideSameClauseSpan +
+		quarantineGuideMaskedPattern +
+		")")
 	quarantineGuideFetchingRaiseClauseRe = regexp.MustCompile("(?i:\\braising)\\s+" + quarantineGuideDepthKeyPattern +
 		"\\s+later\\s+cannot\\s+restore\\b")
 	quarantineGuideNestingMeaningClauseRe = regexp.MustCompile("\\bexceeded\\s+" + quarantineGuideDepthKeyPattern)
 	quarantineGuideNestingRaiseClauseRe   = regexp.MustCompile("(?i:\\brais(?:e|ing))\\s+" + quarantineGuideDepthKeyPattern)
-	quarantineGuideNestingMaskClauseRe    = regexp.MustCompile(quarantineGuideEvenRedactionOffPattern +
-		"[^;.]*" + quarantineGuideMaskedPattern)
+	quarantineGuideNestingMaskClauseRe    = regexp.MustCompile("(?:" +
+		quarantineGuideEvenRedactionOffPattern + quarantineGuideSameClauseSpan + quarantineGuideMaskedPattern +
+		"|" +
+		quarantineGuideMaskedPattern + quarantineGuideSameClauseSpan + quarantineGuideEvenRedactionOffPattern +
+		")")
 
 	// guideConfigKeyTokenRe matches one configuration key token such as
 	// `timeout`, `offload.cache_size`, or `limits.*`.
@@ -73,9 +91,28 @@ var (
 
 	guideHTTPStatusRe = regexp.MustCompile("`([1-5][0-9]{2})`")
 	// guideRetryableStatusListRe captures the statuses a triage row lists as
-	// retried, for example "excluding retryable `401`/`408`/`429`".
-	guideRetryableStatusListRe    = regexp.MustCompile("(?i)\\bexcluding\\s+retryable\\s+((?:`[1-5][0-9]{2}`(?:\\s*[/,]\\s*|\\s+(?:and|or)\\s+)?)+)")
-	guideEncryptionServiceAgentRe = regexp.MustCompile(`(?i)\bBigQuery\s+encryption\s+service\s+agent\b`)
+	// retried, including slash-separated and Oxford-comma lists such as
+	// "excluding retryable `401`/`408`/`429`" or "excluding retryable `401`, `408`, and `429`".
+	guideRetryableStatusListRe = regexp.MustCompile(
+		"(?i)\\bexcluding\\s+retryable\\s+(`[1-5][0-9]{2}`(?:(?:\\s*/\\s*|\\s*,\\s*(?:(?:and|or)\\s+)?|\\s+(?:and|or)\\s+)`[1-5][0-9]{2}`)*)",
+	)
+	// guideNegatedEncryptionServiceAgentRe rejects prose that excludes the
+	// BigQuery encryption service agent (for example after swapping identities
+	// into "(not the BigQuery encryption service agent)").
+	guideNegatedEncryptionServiceAgentRe = regexp.MustCompile(
+		`(?i)\b(?:not|rather\s+than|instead\s+of|except)\s+(?:the\s+)?BigQuery\s+encryption\s+service\s+agent\b`,
+	)
+	// guideEncryptionServiceAgentKMSClauseRe requires an affirmative clause
+	// attributing the Cloud KMS role/permissions to the BigQuery encryption
+	// service agent, allowing an optional balanced parenthetical like
+	// "(not the Collector identity)" before the verb.
+	guideEncryptionServiceAgentKMSClauseRe = regexp.MustCompile(
+		`(?i)\bBigQuery\s+encryption\s+service\s+agent\b` +
+			`(?:\s*\([^()]*\))?` +
+			`\s+(?:holds|has|needs|requires|is\s+granted)\b` +
+			quarantineGuideSameClauseSpan +
+			"(?:`roles/cloudkms\\.cryptoKeyEncrypterDecrypter`|\\bCloud\\s+KMS\\b)",
+	)
 )
 
 const validateCommandName = "bq-otel-validate"
@@ -561,18 +598,55 @@ func parseGuideConfigToken(tokenText string, nativeSectionPrefixes map[string]bo
 
 // validateCommand is one `bq-otel-validate ...` invocation found in a guide.
 type validateCommand struct {
-	text  string
-	flags map[string]string
+	text       string
+	flags      map[string]string
+	unexpected []string
 }
 
 // validateFlagArgRe matches one flag argument: -name, --name, or -name=value.
-var validateFlagArgRe = regexp.MustCompile(`^--?([A-Za-z][A-Za-z0-9-]*)(?:=(.*))?$`)
+// Go's flag package allows underscores and dots in flag names (for example
+// -probe_timeout or -offload.bucket), so capture them rather than dropping them.
+var validateFlagArgRe = regexp.MustCompile(`^--?([A-Za-z][A-Za-z0-9_.-]*)(?:=(.*))?$`)
 
-// parseValidateCommand parses text as a bq-otel-validate invocation with
-// flags. It returns false for prose that only names the tool.
+func isShellFenceLang(info string) bool {
+	fields := strings.Fields(strings.ToLower(info))
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "bash", "sh", "shell", "zsh", "console":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseValidateCommand parses an inline backticked bq-otel-validate invocation
+// that begins with a flag-like token. It returns false for prose that only
+// names the tool.
 func parseValidateCommand(text string) (validateCommand, bool) {
+	return parseValidateCommandLine(text, false, false)
+}
+
+func isDiagramArrow(tok string) bool {
+	return tok == "->" || tok == "-->" || tok == "→"
+}
+
+// parseValidateCommandLine parses text as a bq-otel-validate invocation.
+// When allowBare is true, a bare executable name alone on a line (such as a
+// broken backslash continuation in a code fence) is recognized as an
+// invocation. When allowPositionalStart is true (shell fences), any line whose
+// first token is bq-otel-validate is recognized regardless of its second token.
+func parseValidateCommandLine(text string, allowBare, allowPositionalStart bool) (validateCommand, bool) {
 	fields := strings.Fields(text)
-	if len(fields) < 2 || fields[0] != validateCommandName || !validateFlagArgRe.MatchString(fields[1]) {
+	if len(fields) == 0 || fields[0] != validateCommandName {
+		return validateCommand{}, false
+	}
+	if len(fields) == 1 {
+		if !allowBare {
+			return validateCommand{}, false
+		}
+	} else if !allowPositionalStart && (!strings.HasPrefix(fields[1], "-") || isDiagramArrow(fields[1])) {
 		return validateCommand{}, false
 	}
 	cmd := validateCommand{text: strings.Join(fields, " "), flags: map[string]string{}}
@@ -580,10 +654,11 @@ func parseValidateCommand(text string) (validateCommand, bool) {
 	for i := 0; i < len(args); i++ {
 		m := validateFlagArgRe.FindStringSubmatch(args[i])
 		if m == nil {
+			cmd.unexpected = append(cmd.unexpected, args[i])
 			continue
 		}
 		name, val := m[1], m[2]
-		if !strings.Contains(args[i], "=") && i+1 < len(args) && !validateFlagArgRe.MatchString(args[i+1]) {
+		if !strings.Contains(args[i], "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 			i++
 			val = args[i]
 		}
@@ -597,16 +672,35 @@ func parseValidateCommand(text string) (validateCommand, bool) {
 // backslash line continuations joined.
 func extractValidateCommands(doc string) []validateCommand {
 	var (
-		out      []validateCommand
-		inFence  bool
-		pending  string
-		proseBuf []string
+		out       []validateCommand
+		inFence   bool
+		fenceLang string
+		pending   string
+		proseBuf  []string
 	)
+	flushPending := func(tail string) {
+		combined := pending + tail
+		pending = ""
+		if strings.TrimSpace(combined) == "" {
+			return
+		}
+		allowBare := fenceLang == "" || isShellFenceLang(fenceLang)
+		allowPositionalStart := isShellFenceLang(fenceLang)
+		if cmd, ok := parseValidateCommandLine(combined, allowBare, allowPositionalStart); ok {
+			out = append(out, cmd)
+		}
+	}
 	for _, rawLine := range strings.Split(doc, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if strings.HasPrefix(line, "```") {
-			inFence = !inFence
-			pending = ""
+			if inFence {
+				flushPending("")
+				inFence = false
+				fenceLang = ""
+			} else {
+				inFence = true
+				fenceLang = strings.TrimSpace(strings.TrimPrefix(line, "```"))
+			}
 			continue
 		}
 		if !inFence {
@@ -617,10 +711,10 @@ func extractValidateCommands(doc string) []validateCommand {
 			pending += cont + " "
 			continue
 		}
-		if cmd, ok := parseValidateCommand(pending + line); ok {
-			out = append(out, cmd)
-		}
-		pending = ""
+		flushPending(line)
+	}
+	if inFence {
+		flushPending("")
 	}
 	for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(strings.Join(proseBuf, "\n"), -1) {
 		if cmd, ok := parseValidateCommand(m[1]); ok {
@@ -631,11 +725,15 @@ func extractValidateCommands(doc string) []validateCommand {
 }
 
 // validateGuideValidateCommands checks every bq-otel-validate invocation in
-// doc against the CLI: each flag must exist, each required flag must be
-// passed, and -checks must name categories validate.ParseCategories accepts.
+// doc against the CLI: no unexpected arguments, each flag must exist, each
+// required flag must be passed with a non-empty value, and -checks must name
+// categories validate.ParseCategories accepts.
 func validateGuideValidateCommands(doc string, knownFlags, requiredFlags map[string]bool) []string {
 	var problems []string
 	for _, cmd := range extractValidateCommands(doc) {
+		for _, arg := range cmd.unexpected {
+			problems = append(problems, fmt.Sprintf("`%s` passes unexpected %s argument %q", cmd.text, validateCommandName, arg))
+		}
 		names := make([]string, 0, len(cmd.flags))
 		for name := range cmd.flags {
 			names = append(names, name)
@@ -646,15 +744,26 @@ func validateGuideValidateCommands(doc string, knownFlags, requiredFlags map[str
 				problems = append(problems, fmt.Sprintf("`%s` passes unknown %s flag -%s", cmd.text, validateCommandName, name))
 			}
 		}
-		var missing []string
+		var (
+			missing []string
+			empty   []string
+		)
 		for name := range requiredFlags {
-			if _, ok := cmd.flags[name]; !ok {
+			val, ok := cmd.flags[name]
+			switch {
+			case !ok:
 				missing = append(missing, "-"+name)
+			case strings.TrimSpace(val) == "":
+				empty = append(empty, "-"+name)
 			}
 		}
 		sort.Strings(missing)
 		if len(missing) > 0 {
 			problems = append(problems, fmt.Sprintf("`%s` omits required %s flags: %s", cmd.text, validateCommandName, strings.Join(missing, ", ")))
+		}
+		sort.Strings(empty)
+		if len(empty) > 0 {
+			problems = append(problems, fmt.Sprintf("`%s` passes empty value for required %s flags: %s", cmd.text, validateCommandName, strings.Join(empty, ", ")))
 		}
 		if checks, ok := cmd.flags["checks"]; ok {
 			if _, err := validate.ParseCategories(checks); err != nil {
@@ -665,29 +774,162 @@ func validateGuideValidateCommands(doc string, knownFlags, requiredFlags map[str
 	return problems
 }
 
+type flagCallSpec struct {
+	argCount int
+	nameIdx  int
+	usageIdx int
+}
+
+var stdFlagCallSpecs = map[string]flagCallSpec{
+	"Bool":        {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Duration":    {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Float64":     {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Int":         {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Int64":       {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"String":      {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Uint":        {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"Uint64":      {argCount: 3, nameIdx: 0, usageIdx: 2},
+	"BoolVar":     {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"DurationVar": {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"Float64Var":  {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"IntVar":      {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"Int64Var":    {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"StringVar":   {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"TextVar":     {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"UintVar":     {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"Uint64Var":   {argCount: 4, nameIdx: 1, usageIdx: 3},
+	"Var":         {argCount: 3, nameIdx: 1, usageIdx: 2},
+	"Func":        {argCount: 3, nameIdx: 0, usageIdx: 1},
+	"BoolFunc":    {argCount: 3, nameIdx: 0, usageIdx: 1},
+}
+
+func isFlagNewFlagSetCall(expr ast.Expr, flagPkg string) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "NewFlagSet" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == flagPkg
+}
+
+func isFlagSetType(expr ast.Expr, flagPkg string) bool {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "FlagSet" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == flagPkg
+}
+
+func isFlagReceiver(expr ast.Expr, flagPkg string, flagReceivers map[string]bool) bool {
+	if id, ok := expr.(*ast.Ident); ok {
+		return flagReceivers[id.Name]
+	}
+	if sel, ok := expr.(*ast.SelectorExpr); ok && sel.Sel.Name == "CommandLine" {
+		id, ok := sel.X.(*ast.Ident)
+		return ok && id.Name == flagPkg
+	}
+	return false
+}
+
 // extractValidateRequiredFlags returns the bq-otel-validate flags whose usage
 // text in cmd/bq-otel-validate/main.go says "(required)".
 func extractValidateRequiredFlags(t *testing.T) map[string]bool {
 	t.Helper()
 	src := filepath.Join(testsupport.RepoRoot(t), "cmd", validateCommandName, "main.go")
-	f, err := parser.ParseFile(token.NewFileSet(), src, nil, 0)
+	raw, err := os.ReadFile(src)
 	if err != nil {
-		t.Fatalf("parsing %s: %v", src, err)
+		t.Fatalf("reading %s: %v", src, err)
 	}
+	required := extractValidateRequiredFlagsFromSource(t, src, raw)
+	if len(required) == 0 {
+		t.Fatalf("found no flags marked (required) in %s", src)
+	}
+	return required
+}
+
+func extractValidateRequiredFlagsFromSource(t *testing.T, srcPath string, src []byte) map[string]bool {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), srcPath, src, 0)
+	if err != nil {
+		t.Fatalf("parsing %s: %v", srcPath, err)
+	}
+	flagPkg := ""
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, `"`) == "flag" {
+			if imp.Name != nil {
+				flagPkg = imp.Name.Name
+			} else {
+				flagPkg = "flag"
+			}
+			break
+		}
+	}
+	if flagPkg == "" || flagPkg == "_" {
+		return map[string]bool{}
+	}
+	flagReceivers := map[string]bool{flagPkg: true}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range node.Rhs {
+				if isFlagNewFlagSetCall(rhs, flagPkg) && i < len(node.Lhs) {
+					if id, ok := node.Lhs[i].(*ast.Ident); ok {
+						flagReceivers[id.Name] = true
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			if isFlagSetType(node.Type, flagPkg) {
+				for _, name := range node.Names {
+					flagReceivers[name.Name] = true
+				}
+			}
+			for i, val := range node.Values {
+				if isFlagNewFlagSetCall(val, flagPkg) && i < len(node.Names) {
+					flagReceivers[node.Names[i].Name] = true
+				}
+			}
+		case *ast.FuncType:
+			if node.Params != nil {
+				for _, field := range node.Params.List {
+					if isFlagSetType(field.Type, flagPkg) {
+						for _, name := range field.Names {
+							flagReceivers[name.Name] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+
 	required := map[string]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) < 3 {
+		if !ok {
 			return true
 		}
-		if _, ok := call.Fun.(*ast.SelectorExpr); !ok {
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || !isFlagReceiver(sel.X, flagPkg, flagReceivers) {
 			return true
 		}
-		nameLit, ok := call.Args[0].(*ast.BasicLit)
+		spec, ok := stdFlagCallSpecs[sel.Sel.Name]
+		if !ok || len(call.Args) != spec.argCount {
+			return true
+		}
+		nameLit, ok := call.Args[spec.nameIdx].(*ast.BasicLit)
 		if !ok || nameLit.Kind != token.STRING {
 			return true
 		}
-		usageLit, ok := call.Args[len(call.Args)-1].(*ast.BasicLit)
+		usageLit, ok := call.Args[spec.usageIdx].(*ast.BasicLit)
 		if !ok || usageLit.Kind != token.STRING {
 			return true
 		}
@@ -704,9 +946,6 @@ func extractValidateRequiredFlags(t *testing.T) map[string]bool {
 		}
 		return true
 	})
-	if len(required) == 0 {
-		t.Fatalf("found no flags marked (required) in %s", src)
-	}
 	return required
 }
 
@@ -719,33 +958,63 @@ func offloadHTTPStatusIsPermanent(status int) bool {
 
 // validateOffloadPermanentStatuses checks the HTTP statuses the
 // OFFLOAD_PERMANENT row names against offload.ClassifyOffloadError: statuses
-// after "excluding retryable" must be retried, and every other status in the
-// cell must be permanent.
+// after "excluding retryable" must be retried, every other status in the cell
+// must be permanent, and no status may appear in both lists.
 func validateOffloadPermanentStatuses(meaningCell string) []string {
 	var problems []string
 	retryable := map[string]bool{}
-	if m := guideRetryableStatusListRe.FindStringSubmatch(meaningCell); m != nil {
-		for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(m[1], -1) {
+	for _, loc := range guideRetryableStatusListRe.FindAllStringSubmatchIndex(meaningCell, -1) {
+		for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(meaningCell[loc[2]:loc[3]], -1) {
 			retryable[sm[1]] = true
 		}
 	}
-	permanentCount := 0
-	for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(meaningCell, -1) {
-		status, err := strconv.Atoi(sm[1])
+	permanentCell := guideRetryableStatusListRe.ReplaceAllString(meaningCell, " ")
+	permanentListed := map[string]bool{}
+	for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(permanentCell, -1) {
+		permanentListed[sm[1]] = true
+	}
+
+	var both []string
+	for code := range retryable {
+		if permanentListed[code] {
+			both = append(both, code)
+		}
+	}
+	sort.Strings(both)
+	for _, code := range both {
+		problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %s as both permanent and retryable", code))
+	}
+
+	retryableCodes := make([]string, 0, len(retryable))
+	for code := range retryable {
+		retryableCodes = append(retryableCodes, code)
+	}
+	sort.Strings(retryableCodes)
+	for _, code := range retryableCodes {
+		status, err := strconv.Atoi(code)
 		if err != nil {
 			continue
 		}
-		permanent := offloadHTTPStatusIsPermanent(status)
-		switch {
-		case retryable[sm[1]] && permanent:
+		if offloadHTTPStatusIsPermanent(status) {
 			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as retryable, but the exporter quarantines it as permanent", status))
-		case !retryable[sm[1]] && !permanent:
-			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as a permanent failure, but the exporter retries it (name retried statuses after \"excluding retryable\")", status))
-		case !retryable[sm[1]]:
-			permanentCount++
 		}
 	}
-	if permanentCount == 0 {
+
+	permanentCodes := make([]string, 0, len(permanentListed))
+	for code := range permanentListed {
+		permanentCodes = append(permanentCodes, code)
+	}
+	sort.Strings(permanentCodes)
+	for _, code := range permanentCodes {
+		status, err := strconv.Atoi(code)
+		if err != nil {
+			continue
+		}
+		if !offloadHTTPStatusIsPermanent(status) {
+			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as a permanent failure, but the exporter retries it (name retried statuses after \"excluding retryable\")", status))
+		}
+	}
+	if len(permanentListed) == 0 {
 		problems = append(problems, "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status (for example `403`)")
 	}
 	return problems
@@ -753,8 +1022,8 @@ func validateOffloadPermanentStatuses(meaningCell string) []string {
 
 // validateRequestPermanentAction checks the REQUEST_PERMANENT remediation: it
 // must give a bq-otel-validate command that runs the iam and storage-write
-// checks, and say that the Cloud KMS permissions belong to the BigQuery
-// encryption service agent.
+// checks, and affirmatively attribute the Cloud KMS permissions to the
+// BigQuery encryption service agent.
 func validateRequestPermanentAction(actionCell string) []string {
 	var problems []string
 	runsAccessChecks := false
@@ -777,7 +1046,7 @@ func validateRequestPermanentAction(actionCell string) []string {
 	if !runsAccessChecks {
 		problems = append(problems, "REQUEST_PERMANENT row must give a `bq-otel-validate ... -checks=iam,storage-write` command")
 	}
-	if !guideEncryptionServiceAgentRe.MatchString(actionCell) {
+	if guideNegatedEncryptionServiceAgentRe.MatchString(actionCell) || !guideEncryptionServiceAgentKMSClauseRe.MatchString(actionCell) {
 		problems = append(problems, "REQUEST_PERMANENT row must say the Cloud KMS permissions belong to the BigQuery encryption service agent")
 	}
 	return problems
@@ -1132,26 +1401,35 @@ func TestExtractValidateCommands(t *testing.T) {
 	doc := strings.Join([]string{
 		"Run `bq-otel-validate -project=p -dataset d --checks='iam,storage-write'` first.",
 		"The `bq-otel-validate` CLI and `bq-otel-validate then deploy` are prose.",
+		"```",
+		"bq-otel-validate  →  (schema passes?)  →  deploy collector",
+		"bq-otel-validate  ->  deploy",
+		"```",
 		"```bash",
 		"# comment",
 		"bq-otel-validate \\",
 		"  -project=\"$PROJECT\" \\",
 		"  -dataset=otel \\",
 		"  -quarantine=false",
-		"bq-otel-validate  ->  deploy",
+		"bq-otel-validate",
+		"bq-otel-validate \\",
+		"  -project=trailing \\",
+		"  -dataset=otel \\",
 		"```",
 	}, "\n")
 	got := extractValidateCommands(doc)
 	want := []map[string]string{
 		{"project": "$PROJECT", "dataset": "otel", "quarantine": "false"},
+		{},
+		{"project": "trailing", "dataset": "otel"},
 		{"project": "p", "dataset": "d", "checks": "iam,storage-write"},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("extractValidateCommands found %d commands (%+v), want %d", len(got), got, len(want))
 	}
 	for i := range want {
-		if len(got[i].flags) != len(want[i]) {
-			t.Errorf("command %d flags = %v, want %v", i, got[i].flags, want[i])
+		if len(got[i].flags) != len(want[i]) || len(got[i].unexpected) != 0 {
+			t.Errorf("command %d = %+v, want flags %v", i, got[i], want[i])
 			continue
 		}
 		for name, val := range want[i] {
@@ -1160,6 +1438,192 @@ func TestExtractValidateCommands(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+func TestExtractValidateRequiredFlagsFromSource(t *testing.T) {
+	const src = `package main
+
+import (
+	"flag"
+	"fmt"
+)
+
+type fake struct{}
+func (fake) String(a, b, c string) string { return "" }
+
+func register(fset *flag.FlagSet) {
+	var ds string
+	fset.StringVar(&ds, "dataset", "", "BigQuery dataset (required)")
+	var custom flag.Value
+	fset.Var(custom, "custom", "Custom required flag (required)")
+}
+
+func run() {
+	fs := flag.NewFlagSet("bq-otel-validate", flag.ContinueOnError)
+	_ = fs.String("project", "", "BigQuery project (required)")
+	_ = fs.Duration("timeout", 0, "Optional timeout")
+	var loc string
+	flag.CommandLine.StringVar(&loc, "location", "", "Location (required)")
+	var other fake
+	_ = other.String("not-a-flag", "", "Fake (required)")
+	_ = fmt.Sprintf("also-not-a-flag", "x", "(required)")
+}
+`
+	got := extractValidateRequiredFlagsFromSource(t, "main.go", []byte(src))
+	want := map[string]bool{
+		"project":  true,
+		"dataset":  true,
+		"custom":   true,
+		"location": true,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got required flags %v, want %v", got, want)
+	}
+	for k := range want {
+		if !got[k] {
+			t.Errorf("missing required flag %q in %v", k, got)
+		}
+	}
+}
+
+func TestValidateOffloadPermanentStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cell string
+		want string
+	}{
+		{
+			name: "slash_list_valid",
+			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+		},
+		{
+			name: "oxford_comma_and_list_valid",
+			cell: "GCS HTTP `4xx` (`400`, `403`, and `404`, excluding retryable `401`, `408`, and `429`).",
+		},
+		{
+			name: "oxford_comma_or_list_valid",
+			cell: "GCS HTTP `4xx` (`400`, `403`, or `404`, excluding retryable `401`, `408`, or `429`).",
+		},
+		{
+			name: "oxford_comma_trailing_permanent_status_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`404`, excluding retryable `401`, `408`, and `403`).",
+			want: "OFFLOAD_PERMANENT row lists HTTP 403 as retryable",
+		},
+		{
+			name: "retryable_status_in_both_lists_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`401`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+			want: "OFFLOAD_PERMANENT row lists HTTP 401 as both permanent and retryable",
+		},
+		{
+			name: "permanent_status_in_both_lists_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`403`/`408`/`429`).",
+			want: "OFFLOAD_PERMANENT row lists HTTP 403 as both permanent and retryable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probs := validateOffloadPermanentStatuses(tc.cell)
+			if tc.want == "" {
+				if len(probs) != 0 {
+					t.Fatalf("expected zero problems, got %v", probs)
+				}
+				return
+			}
+			for _, p := range probs {
+				if strings.Contains(p, tc.want) {
+					return
+				}
+			}
+			t.Fatalf("expected problem containing %q, got %v", tc.want, probs)
+		})
+	}
+}
+
+func TestValidateGuideValidateCommandsNegativeCases(t *testing.T) {
+	knownFlags := map[string]bool{}
+	for _, name := range extractFlags(t, "cmd/"+validateCommandName) {
+		knownFlags[name] = true
+	}
+	requiredFlags := extractValidateRequiredFlags(t)
+	schemaGuide := testsupport.ReadRepoText(t, "docs/operator-guides/schema-validation-and-backfill.md")
+
+	for _, tc := range []struct {
+		name  string
+		doc   string
+		wants []string
+	}{
+		{
+			name:  "unknown_flag_with_underscore_in_schema_guide",
+			doc:   strings.Replace(schemaGuide, "-dataset=otel\n```", "-dataset=otel \\\n  -probe_timeout=30s\n```", 1),
+			wants: []string{"passes unknown bq-otel-validate flag -probe_timeout"},
+		},
+		{
+			name: "leading_unknown_flag_with_underscore_reports_unknown_and_missing",
+			doc:  "Run `bq-otel-validate -project_id=my-project -dataset=otel`.",
+			wants: []string{
+				"passes unknown bq-otel-validate flag -project_id",
+				"omits required bq-otel-validate flags: -project",
+			},
+		},
+		{
+			name:  "trailing_unknown_flag_with_dot_rejected",
+			doc:   "Run `bq-otel-validate -project=my-project -dataset=otel -offload.bucket=my-bucket`.",
+			wants: []string{"passes unknown bq-otel-validate flag -offload.bucket"},
+		},
+		{
+			name:  "empty_required_dataset_in_schema_guide",
+			doc:   strings.Replace(schemaGuide, "-dataset=otel\n```", "-dataset=\n```", 1),
+			wants: []string{"passes empty value for required bq-otel-validate flags: -dataset"},
+		},
+		{
+			name:  "empty_required_project_before_next_flag",
+			doc:   "Run `bq-otel-validate -project -dataset=otel`.",
+			wants: []string{"passes empty value for required bq-otel-validate flags: -project"},
+		},
+		{
+			name:  "empty_quoted_required_project",
+			doc:   "Run `bq-otel-validate -project=\"\" -dataset=otel`.",
+			wants: []string{"passes empty value for required bq-otel-validate flags: -project"},
+		},
+		{
+			name:  "lost_trailing_backslash_leaves_bare_executable",
+			doc:   strings.Replace(schemaGuide, "bq-otel-validate \\\n", "bq-otel-validate\n", 1),
+			wants: []string{"omits required bq-otel-validate flags: -dataset, -project"},
+		},
+		{
+			name:  "trailing_backslash_before_closing_fence_flushed",
+			doc:   "```bash\nbq-otel-validate \\\n  -project=my-project \\\n  -dataset=otel \\\n  -probe_timeout=30s \\\n```\n",
+			wants: []string{"passes unknown bq-otel-validate flag -probe_timeout"},
+		},
+		{
+			name:  "malformed_triple_dash_flag_reported",
+			doc:   "Run `bq-otel-validate ---bad=1 -project=my-project -dataset=otel`.",
+			wants: []string{`passes unexpected bq-otel-validate argument "---bad=1"`},
+		},
+		{
+			name:  "unexpected_positional_argument_in_shell_fence",
+			doc:   "```bash\nbq-otel-validate -project=my-project -dataset=otel extra-arg\n```\n",
+			wants: []string{`passes unexpected bq-otel-validate argument "extra-arg"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.doc == schemaGuide {
+				t.Fatalf("mutation %q did not change schema guide", tc.name)
+			}
+			probs := validateGuideValidateCommands(tc.doc, knownFlags, requiredFlags)
+			for _, want := range tc.wants {
+				matched := false
+				for _, p := range probs {
+					if strings.Contains(p, want) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Errorf("expected problem containing %q, got %v", want, probs)
+				}
+			}
+		})
 	}
 }
 
@@ -1214,18 +1678,31 @@ func guidePhraseRe(phrase string) *regexp.Regexp {
 const guideFetchingHeading = "### Fetching Offloaded Payloads\n"
 
 // mutateFetchingSection applies fn to the Fetching Offloaded Payloads section
-// (up to the next ### heading) and leaves the rest of the guide alone.
+// (up to the next ### or ## heading, or EOF) and leaves the rest of the guide alone.
 func mutateFetchingSection(s string, fn func(string) string) string {
 	start := strings.Index(s, guideFetchingHeading)
 	if start < 0 {
 		return s
 	}
 	start += len(guideFetchingHeading)
-	rel := strings.Index(s[start:], "\n### ")
-	if rel < 0 {
-		return s
+	end := len(s)
+	for _, sep := range []string{"\n### ", "\n## "} {
+		if rel := strings.Index(s[start:], sep); rel >= 0 && start+rel < end {
+			end = start + rel
+		}
 	}
-	return s[:start] + fn(s[start:start+rel]) + s[start+rel:]
+	return s[:start] + fn(s[start:end]) + s[end:]
+}
+
+func TestMutateFetchingSectionBoundaries(t *testing.T) {
+	eofDoc := "# Guide\n\n### Fetching Offloaded Payloads\nbody at eof"
+	if got := mutateFetchingSection(eofDoc, strings.ToUpper); got != "# Guide\n\n### Fetching Offloaded Payloads\nBODY AT EOF" {
+		t.Errorf("mutateFetchingSection at EOF = %q", got)
+	}
+	h2Doc := "### Fetching Offloaded Payloads\nbody\n## Next\nkeep"
+	if got := mutateFetchingSection(h2Doc, strings.ToUpper); got != "### Fetching Offloaded Payloads\nBODY\n## Next\nkeep" {
+		t.Errorf("mutateFetchingSection before H2 = %q", got)
+	}
 }
 
 // mutateTriageRow applies fn to the Error Triage row of code.
@@ -1387,6 +1864,22 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				}
 			})
 		}
+		t.Run("nesting_depth_outcome_before_condition_with_dotted_key_allowed", func(t *testing.T) {
+			mutated := mutateTriageRow(guideText, "NESTING_DEPTH", func(string) string {
+				return "| `NESTING_DEPTH` | Nested depth exceeded `limits.max_nesting_depth` (default `16`). | Flatten upstream or raise `limits.max_nesting_depth` (over-depth values are masked with `[REDACTED]` beyond `limits.max_nesting_depth` even when `redaction.enabled: false`). |"
+			})
+			if probs := check(mutated); len(probs) > 0 {
+				t.Fatalf("expected zero problems, got %v", probs)
+			}
+		})
+		t.Run("offload_permanent_oxford_comma_status_list_allowed", func(t *testing.T) {
+			mutated := mutateTriageRow(guideText, "OFFLOAD_PERMANENT", func(row string) string {
+				return guideRetryableStatusListRe.ReplaceAllString(row, "excluding retryable `401`, `408`, and `429`")
+			})
+			if probs := check(mutated); len(probs) > 0 {
+				t.Fatalf("expected zero problems, got %v", probs)
+			}
+		})
 	})
 
 	t.Run("negative_probes", func(t *testing.T) {
@@ -1717,8 +2210,9 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 			{
 				name: "request_permanent_validate_command_without_project_and_dataset_rejected",
 				mutate: func(s string) string {
+					flagRe := regexp.MustCompile(`\s+--?(?:project|dataset)(?:=[^` + "`" + `\s]+|\s+[^` + "`" + `\s]+)`)
 					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
-						return strings.Replace(row, " -project=my-project -dataset=otel", "", 1)
+						return flagRe.ReplaceAllString(row, "")
 					})
 				},
 				want: "omits required bq-otel-validate flags: -dataset, -project",
@@ -1726,8 +2220,9 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 			{
 				name: "request_permanent_validate_command_unknown_check_rejected",
 				mutate: func(s string) string {
+					checksRe := regexp.MustCompile(`(--?checks(?:=|\s+))[^` + "`" + `\s]+`)
 					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
-						return strings.Replace(row, "-checks=iam,storage-write`", "-checks=iam,storage`", 1)
+						return replaceFirstRegexp(row, checksRe, "${1}iam,storage")
 					})
 				},
 				want: "has invalid -checks value",
@@ -1735,8 +2230,9 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 			{
 				name: "request_permanent_validate_command_without_access_checks_rejected",
 				mutate: func(s string) string {
+					checksRe := regexp.MustCompile(`(--?checks(?:=|\s+))[^` + "`" + `\s]+`)
 					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
-						return strings.Replace(row, "-checks=iam,storage-write`", "-checks=schema,iam`", 1)
+						return replaceFirstRegexp(row, checksRe, "${1}schema,iam")
 					})
 				},
 				want: "REQUEST_PERMANENT row must give a `bq-otel-validate",
@@ -1751,6 +2247,19 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				want: "REQUEST_PERMANENT row must say the Cloud KMS permissions belong to the BigQuery encryption service agent",
 			},
 			{
+				name: "request_permanent_kms_identities_swapped_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "REQUEST_PERMANENT", func(row string) string {
+						r := strings.NewReplacer(
+							"BigQuery encryption service agent", "Collector identity",
+							"Collector identity", "BigQuery encryption service agent",
+						)
+						return r.Replace(row)
+					})
+				},
+				want: "REQUEST_PERMANENT row must say the Cloud KMS permissions belong to the BigQuery encryption service agent",
+			},
+			{
 				name: "validate_command_unknown_flag_rejected",
 				mutate: func(s string) string {
 					return s + "\nRun `bq-otel-validate -project=my-project -dataset=otel -check=iam`.\n"
@@ -1758,11 +2267,32 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				want: "passes unknown bq-otel-validate flag -check",
 			},
 			{
+				name: "validate_command_unknown_flag_with_underscore_leading_rejected",
+				mutate: func(s string) string {
+					return s + "\nRun `bq-otel-validate -project_id=my-project -dataset=otel`.\n"
+				},
+				want: "passes unknown bq-otel-validate flag -project_id",
+			},
+			{
+				name: "validate_command_unknown_flag_with_dot_trailing_rejected",
+				mutate: func(s string) string {
+					return s + "\nRun `bq-otel-validate -project=my-project -dataset=otel -offload.bucket=my-bucket`.\n"
+				},
+				want: "passes unknown bq-otel-validate flag -offload.bucket",
+			},
+			{
+				name: "validate_command_empty_required_flag_rejected",
+				mutate: func(s string) string {
+					return s + "\nRun `bq-otel-validate -project=my-project -dataset=`.\n"
+				},
+				want: "passes empty value for required bq-otel-validate flags: -dataset",
+			},
+			{
 				name: "offload_permanent_row_lists_retried_401_as_permanent_rejected",
 				mutate: func(s string) string {
 					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
-						row = strings.Replace(row, "`400`/`403`", "`400`/`401`/`403`", 1)
-						return strings.Replace(row, "retryable `401`/`408`", "retryable `408`", 1)
+						row = guideRetryableStatusListRe.ReplaceAllString(row, "excluding retryable `408`/`429`")
+						return replaceFirstRegexp(row, guideHTTPStatusRe, "`401`/`${1}`")
 					})
 				},
 				want: "OFFLOAD_PERMANENT row lists HTTP 401 as a permanent failure",
@@ -1771,17 +2301,32 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				name: "offload_permanent_row_lists_permanent_403_as_retryable_rejected",
 				mutate: func(s string) string {
 					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
-						row = strings.Replace(row, "`400`/`403`/`404`", "`400`/`404`", 1)
-						return strings.Replace(row, "retryable `401`/`408`", "retryable `401`/`403`/`408`", 1)
+						row = strings.Replace(row, "`403`", "`400`", 1)
+						return guideRetryableStatusListRe.ReplaceAllString(row, "excluding retryable `401`/`403`/`408`/`429`")
 					})
 				},
 				want: "OFFLOAD_PERMANENT row lists HTTP 403 as retryable",
 			},
 			{
+				name: "offload_permanent_row_lists_status_in_both_lists_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						return replaceFirstRegexp(row, guideHTTPStatusRe, "`401`/`${1}`")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 401 as both permanent and retryable",
+			},
+			{
 				name: "offload_permanent_row_without_permanent_status_rejected",
 				mutate: func(s string) string {
 					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
-						return strings.Replace(row, "`400`/`403`/`404`, excluding", "excluding", 1)
+						loc := guideRetryableStatusListRe.FindStringIndex(row)
+						if loc == nil {
+							return row
+						}
+						return guideHTTPStatusRe.ReplaceAllString(row[:loc[0]], "") +
+							row[loc[0]:loc[1]] +
+							guideHTTPStatusRe.ReplaceAllString(row[loc[1]:], "")
 					})
 				},
 				want: "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status",

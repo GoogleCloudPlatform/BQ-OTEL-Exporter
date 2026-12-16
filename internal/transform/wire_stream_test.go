@@ -1653,8 +1653,11 @@ func decodeFlatStringObjectJSON(raw string) ([][2]string, error) {
 	if _, err := dec.Token(); err != nil {
 		return nil, fmt.Errorf("reading closing token: %w", err)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("trailing data after the JSON object (err=%w)", err)
+	if extraTok, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, fmt.Errorf("trailing data after the JSON object (unexpected token %v)", extraTok)
+		}
+		return nil, fmt.Errorf("trailing data after the JSON object: %w", err)
 	}
 	return pairs, nil
 }
@@ -1769,7 +1772,12 @@ func TestCheckOffloadedMapJSONChecksExactKeyValuePairs(t *testing.T) {
 		{
 			name:    "trailing_data",
 			gotJSON: obj("body_dup", placeholder, "password", mask) + `{"x":"y"}`,
-			wantErr: "trailing data",
+			wantErr: "trailing data after the JSON object (unexpected token {)",
+		},
+		{
+			name:    "trailing_syntax_error",
+			gotJSON: obj("body_dup", placeholder, "password", mask) + `garbage`,
+			wantErr: "trailing data after the JSON object:",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1782,6 +1790,15 @@ func TestCheckOffloadedMapJSONChecksExactKeyValuePairs(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("checkOffloadedMapJSON(%s) = %v, want error containing %q", tc.gotJSON, err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), "%!") {
+				t.Fatalf("checkOffloadedMapJSON(%s) formatted invalid verb: %v", tc.gotJSON, err)
+			}
+			if tc.name == "trailing_syntax_error" {
+				var syntaxErr *json.SyntaxError
+				if !errors.As(err, &syntaxErr) {
+					t.Fatalf("checkOffloadedMapJSON(%s) = %v, want wrapped *json.SyntaxError", tc.gotJSON, err)
+				}
 			}
 		})
 	}
