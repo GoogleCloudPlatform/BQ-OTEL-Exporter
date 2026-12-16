@@ -21,6 +21,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -32,8 +35,9 @@ import (
 // TestSemConvConformanceBaseline enforces two invariants on this map:
 //  1. Every allowlisted key must still appear in at least one scanned source
 //     file (no stale entries).
-//  2. No allowlisted key may duplicate a key already published in the pinned
-//     OpenTelemetry semconv packages (upgrade hygiene).
+//  2. No allowlisted key may duplicate a key already accepted by the selected
+//     pinned OpenTelemetry semconv baseline (latest release plus scoped
+//     supplemental namespaces; upgrade hygiene).
 var semconvAllowlist = map[string]string{
 	// GCP / Cloud Logging vendor attributes.
 	"gcp.insert.id":                   "Cloud Logging vendor insert-ID attribute fallback in log transform",
@@ -360,46 +364,21 @@ func parseSemconvDirKeys(dir string) (map[string]struct{}, error) {
 	return keys, nil
 }
 
-const (
-	// sqlAttrBagPattern matches the name of an attribute bag: attributes itself
-	// or any identifier ending in _attributes, such as resource_attributes,
-	// scope_attributes, filtered_attributes (exemplars), and the
-	// exemplar_filtered_attributes view column. A qualified name such as
-	// s.resource.attributes matches on its last component.
-	sqlAttrBagPattern = `\b(?:[A-Za-z0-9_]*_)?attributes`
+// sqlAttrBagPattern matches the name of an attribute bag case-insensitively,
+// optionally backtick-quoted: attributes itself or any identifier ending in
+// _attributes, such as resource_attributes, scope_attributes,
+// filtered_attributes (exemplars), and the exemplar_filtered_attributes view
+// column. A qualified name such as s.resource.attributes or
+// ex.`FILTERED_ATTRIBUTES` matches on its last component. Key case outside
+// this group remains case-sensitive.
+const sqlAttrBagPattern = `(?:` + "`" + `(?i:(?:[A-Za-z0-9_.]*\.)?(?:[A-Za-z0-9_]*_)?attributes)` + "`" + `|\b(?i:(?:[A-Za-z0-9_]*_)?attributes)\b)`
 
-	// sqlQuotedKeyPattern matches a single- or double-quoted key and captures
-	// it in one of two groups. A key never spans lines. The optional
-	// backslashes cover quotes escaped inside an enclosing string literal, such
-	// as a double-quoted SQL string or a quoted Terraform string.
-	sqlQuotedKeyPattern = `(?:\\?'([^'\\\n]+)\\?'|\\?"([^"\\\n]+)\\?")`
-)
-
-// sqlAttrRefRes are applied to whole SQL texts, so \s also matches the line
-// breaks of a lookup written across several lines. Each expression captures
-// the attribute key in exactly one group.
-var sqlAttrRefRes = []*regexp.Regexp{
-	// Quoted BigQuery JSONPath members such as
-	// JSON_VALUE(attributes, '$."gen_ai.usage.input_tokens"'),
-	// JSON_VALUE(attributes, '$."gen_ai.response.finish_reasons"[0]'), and the
-	// escaped form JSON_VALUE(attributes, "$.\"gen_ai.usage.input_tokens\"").
-	regexp.MustCompile(`\$\.\\?"([^"\\\n]+)\\?"`),
-
-	// Bracket JSONPath members such as
-	// JSON_EXTRACT_SCALAR(attributes, "$['gen_ai.usage.input_tokens']") and
-	// JSON_EXTRACT_SCALAR(attributes, '$["gen_ai.usage.input_tokens"]').
-	regexp.MustCompile(`\$\[\s*` + sqlQuotedKeyPattern + `\s*\]`),
-
-	// BigQuery JSON subscripts on an attribute bag such as
-	// LAX_INT64(attributes['gen_ai.usage.input_tokens']) and
-	// ex.filtered_attributes["gen_ai.usage.input_tokens"].
-	regexp.MustCompile(sqlAttrBagPattern + `\s*\[\s*` + sqlQuotedKeyPattern + `\s*\]`),
-
-	// Accidental unquoted BigQuery JSONPath lookups on an attribute bag such
-	// as JSON_VALUE(attributes, '$.gen_ai.usage.input_tokens'), in a single-,
-	// double-, or triple-quoted SQL string with an optional raw-string prefix.
-	regexp.MustCompile(sqlAttrBagPattern + `\s*,\s*[rR]?\\?['"]{1,3}\$\.([A-Za-z_][A-Za-z0-9_.]*)\\?['"]`),
-}
+// sqlAttrBagFollowRe matches an attribute bag followed either by '[' (BigQuery
+// JSON subscript) or by ',' (first argument of a JSONPath function such as
+// JSON_VALUE or JSON_EXTRACT_SCALAR). Because \s matches newlines and
+// maskSQLCommentLines blanks comment-only lines, multi-line calls and
+// subscripts match directly.
+var sqlAttrBagFollowRe = regexp.MustCompile(sqlAttrBagPattern + `\s*(\[|,)\s*`)
 
 // maskSQLCommentLines blanks every line that holds only a comment (--, #, or
 // //) and keeps all byte offsets and line breaks, so matches in the result
@@ -417,26 +396,380 @@ func maskSQLCommentLines(src string) string {
 	return strings.Join(lines, "")
 }
 
+func isOctalDigit(b byte) bool {
+	return b >= '0' && b <= '7'
+}
+
+func isIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func hexDigitValue(b byte) (rune, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return rune(b - '0'), true
+	case b >= 'a' && b <= 'f':
+		return rune(b-'a') + 10, true
+	case b >= 'A' && b <= 'F':
+		return rune(b-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHexRune(s string, start, digits int) (rune, bool) {
+	if start+digits > len(s) {
+		return 0, false
+	}
+	var val rune
+	for j := range digits {
+		d, ok := hexDigitValue(s[start+j])
+		if !ok {
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	if !utf8.ValidRune(val) {
+		return 0, false
+	}
+	return val, true
+}
+
+// decodeGoogleSQLString decodes GoogleSQL backslash escape sequences in a
+// non-raw string literal body. Unknown or malformed escapes are kept verbatim
+// so an undecodable attribute lookup is still reported rather than silently
+// dropped.
+func decodeGoogleSQLString(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		switch s[i+1] {
+		case 'a':
+			b.WriteByte('\a')
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'v':
+			b.WriteByte('\v')
+			i += 2
+		case '\\', '?', '"', '\'', '`':
+			b.WriteByte(s[i+1])
+			i += 2
+		case 'x', 'X':
+			if r, ok := parseHexRune(s, i+2, 2); ok {
+				b.WriteRune(r)
+				i += 4
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+		case 'u':
+			if r, ok := parseHexRune(s, i+2, 4); ok {
+				b.WriteRune(r)
+				i += 6
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+		case 'U':
+			if r, ok := parseHexRune(s, i+2, 8); ok {
+				b.WriteRune(r)
+				i += 10
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+		case '0', '1', '2', '3':
+			if i+4 <= len(s) && isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
+				val := (rune(s[i+1]-'0') << 6) | (rune(s[i+2]-'0') << 3) | rune(s[i+3]-'0')
+				b.WriteRune(val)
+				i += 4
+				continue
+			}
+			b.WriteByte(s[i])
+			i++
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+// parseGoogleSQLStringLiteral parses a GoogleSQL string literal at the start
+// of s (optional r/R raw prefix, single/double/triple quotes). Single-line
+// quotes reject unescaped line breaks; non-raw literals decode GoogleSQL
+// escapes while raw literals preserve backslashes verbatim.
+func parseGoogleSQLStringLiteral(s string) (decoded string, consumed int, ok bool) {
+	if s == "" {
+		return "", 0, false
+	}
+	pos := 0
+	raw := false
+	if (s[0] == 'r' || s[0] == 'R') && len(s) > 1 && (s[1] == '\'' || s[1] == '"') {
+		raw = true
+		pos = 1
+	}
+
+	var delim string
+	triple := false
+	switch {
+	case strings.HasPrefix(s[pos:], "'''"):
+		delim = "'''"
+		triple = true
+	case strings.HasPrefix(s[pos:], `"""`):
+		delim = `"""`
+		triple = true
+	case s[pos] == '\'':
+		delim = "'"
+	case s[pos] == '"':
+		delim = `"`
+	default:
+		return "", 0, false
+	}
+
+	bodyStart := pos + len(delim)
+	for i := bodyStart; i < len(s); {
+		if !triple && (s[i] == '\n' || s[i] == '\r') {
+			return "", 0, false
+		}
+		if !raw && s[i] == '\\' {
+			if i+1 >= len(s) {
+				return "", 0, false
+			}
+			if !triple && (s[i+1] == '\n' || s[i+1] == '\r') {
+				return "", 0, false
+			}
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(s[i:], delim) {
+			rawBody := s[bodyStart:i]
+			consumed = i + len(delim)
+			if raw {
+				return rawBody, consumed, true
+			}
+			return decodeGoogleSQLString(rawBody), consumed, true
+		}
+		i++
+	}
+	return "", 0, false
+}
+
+// decodeJSONMemberString decodes JSONPath member string escapes (\" \' \\ \/
+// \b \f \n \r \t \uXXXX including surrogate pairs). Unknown or malformed
+// escapes are preserved verbatim so an undecodable lookup is still reported.
+func decodeJSONMemberString(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		switch s[i+1] {
+		case '"', '\'', '\\', '/':
+			b.WriteByte(s[i+1])
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'u':
+			if i+6 <= len(s) {
+				if r1, ok := parseHexRuneRaw(s, i+2, 4); ok {
+					if utf16.IsSurrogate(r1) {
+						if i+12 <= len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
+							if r2, ok2 := parseHexRuneRaw(s, i+8, 4); ok2 {
+								if combined := utf16.DecodeRune(r1, r2); combined != unicode.ReplacementChar {
+									b.WriteRune(combined)
+									i += 12
+									continue
+								}
+							}
+						}
+					} else if utf8.ValidRune(r1) {
+						b.WriteRune(r1)
+						i += 6
+						continue
+					}
+				}
+			}
+			b.WriteByte(s[i])
+			i++
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return b.String()
+}
+
+func parseHexRuneRaw(s string, start, digits int) (rune, bool) {
+	if start+digits > len(s) {
+		return 0, false
+	}
+	var val rune
+	for j := range digits {
+		d, ok := hexDigitValue(s[start+j])
+		if !ok {
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	return val, true
+}
+
+// parseJSONPathQuotedMemberRest parses a single-line quoted member name at the
+// start of s (delimited by quote) and returns the decoded member key plus the
+// unparsed tail.
+func parseJSONPathQuotedMemberRest(s string, quote byte) (key, rest string, ok bool) {
+	if len(s) < 2 || s[0] != quote {
+		return "", "", false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if c == '\n' || c == '\r' {
+			return "", "", false
+		}
+		if c == '\\' {
+			if i+1 >= len(s) || s[i+1] == '\n' || s[i+1] == '\r' {
+				return "", "", false
+			}
+			i++
+			continue
+		}
+		if c == quote {
+			if i == 1 {
+				return "", "", false
+			}
+			decoded := decodeJSONMemberString(s[1:i])
+			if decoded == "" {
+				return "", "", false
+			}
+			return decoded, s[i+1:], true
+		}
+	}
+	return "", "", false
+}
+
+// parseJSONPathAttributeKey extracts the top-level member key from a BigQuery
+// JSONPath string such as `$."service.name"`, `$['service.name']`, or
+// `$.service.name`. Non-member paths such as `$` or `$[0]` return false.
+func parseJSONPathAttributeKey(path string) (string, bool) {
+	if !strings.HasPrefix(path, "$") || len(path) < 2 {
+		return "", false
+	}
+	switch path[1] {
+	case '.':
+		rest := path[2:]
+		if rest == "" {
+			return "", false
+		}
+		if rest[0] == '"' {
+			key, _, ok := parseJSONPathQuotedMemberRest(rest, '"')
+			return key, ok
+		}
+		if !isIdentStart(rest[0]) {
+			return "", false
+		}
+		end := 1
+		for end < len(rest) && (isIdentStart(rest[end]) || (rest[end] >= '0' && rest[end] <= '9') || rest[end] == '.') {
+			end++
+		}
+		return rest[:end], true
+	case '[':
+		rest := strings.TrimLeft(path[2:], " \t\n\r")
+		if rest == "" || (rest[0] != '\'' && rest[0] != '"') {
+			return "", false
+		}
+		key, after, ok := parseJSONPathQuotedMemberRest(rest, rest[0])
+		if !ok {
+			return "", false
+		}
+		after = strings.TrimLeft(after, " \t\n\r")
+		if !strings.HasPrefix(after, "]") {
+			return "", false
+		}
+		return key, true
+	default:
+		return "", false
+	}
+}
+
 // extractSQLAttributeRefs returns the attribute keys that the SQL text src
-// looks up. baseLine is the line number of the first line of src; each
-// reference is reported at the line that holds its key.
+// looks up on an attribute bag (subscripts and JSONPath calls). baseLine is
+// the line number of the first line of src; each reference is reported at the
+// line that holds its key.
 func extractSQLAttributeRefs(file, src string, baseLine int) []semconvAttrRef {
 	masked := maskSQLCommentLines(src)
 	var refs []semconvAttrRef
-	for _, re := range sqlAttrRefRes {
-		line, scanned := baseLine, 0
-		for _, m := range re.FindAllStringSubmatchIndex(masked, -1) {
-			for group := 2; group < len(m); group += 2 {
-				start, end := m[group], m[group+1]
-				if start < 0 {
-					continue
-				}
-				line += strings.Count(masked[scanned:start], "\n")
-				scanned = start
-				refs = append(refs, semconvAttrRef{Key: masked[start:end], File: file, Line: line})
-				break
-			}
+	line, scanned := baseLine, 0
+	for _, m := range sqlAttrBagFollowRe.FindAllStringSubmatchIndex(masked, -1) {
+		op := masked[m[2]:m[3]]
+		litStart := m[1]
+		decoded, consumed, ok := parseGoogleSQLStringLiteral(masked[litStart:])
+		if !ok {
+			continue
 		}
+
+		var key string
+		switch op {
+		case "[":
+			rest := strings.TrimLeft(masked[litStart+consumed:], " \t\r\n")
+			if !strings.HasPrefix(rest, "]") || decoded == "" {
+				continue
+			}
+			key = decoded
+		case ",":
+			var keyOK bool
+			key, keyOK = parseJSONPathAttributeKey(decoded)
+			if !keyOK {
+				continue
+			}
+		default:
+			continue
+		}
+
+		line += strings.Count(masked[scanned:litStart], "\n")
+		scanned = litStart
+		refs = append(refs, semconvAttrRef{Key: key, File: file, Line: line})
 	}
 	return refs
 }
@@ -519,40 +852,66 @@ func isAttributesCallExpr(expr ast.Expr) bool {
 	return sel.Sel.Name == "Attributes" || sel.Sel.Name == "FilteredAttributes"
 }
 
-// attributeMapNames returns the names that are bound, anywhere inside root, to
-// the result of an attribute-map accessor, such as m in
-// "m := lr.Attributes()" or "var m = ex.FilteredAttributes()".
-func attributeMapNames(root ast.Node) map[string]struct{} {
-	names := make(map[string]struct{})
-	ast.Inspect(root, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.AssignStmt:
-			if len(node.Lhs) != len(node.Rhs) {
-				return true
-			}
-			for i, rhs := range node.Rhs {
-				if ident, ok := node.Lhs[i].(*ast.Ident); ok && isAttributesCallExpr(rhs) {
-					names[ident.Name] = struct{}{}
-				}
-			}
-		case *ast.ValueSpec:
-			if len(node.Names) != len(node.Values) {
-				return true
-			}
-			for i, value := range node.Values {
-				if isAttributesCallExpr(value) {
-					names[node.Names[i].Name] = struct{}{}
-				}
-			}
-		}
-		return true
-	})
-	return names
+// transformAttrWalker walks a top-level Go declaration with lexical scope
+// tracking so shadowed local variables, closure parameters, sibling blocks,
+// and earlier Get calls do not inherit attribute-map status, while outer
+// bindings read in nested blocks remain covered.
+type transformAttrWalker struct {
+	fset   *token.FileSet
+	file   string
+	scopes []map[string]bool
+	refs   []semconvAttrRef
 }
 
-// isAttributeMapExpr reports whether expr is an attribute-map accessor call or
-// one of the names bound to such a call.
-func isAttributeMapExpr(expr ast.Expr, names map[string]struct{}) bool {
+func (w *transformAttrWalker) addLiterals(expr ast.Expr) {
+	w.refs = append(w.refs, extractStringLiteralsFromExpr(w.fset, w.file, expr)...)
+}
+
+func (w *transformAttrWalker) pushScope() {
+	w.scopes = append(w.scopes, make(map[string]bool))
+}
+
+func (w *transformAttrWalker) popScope() {
+	w.scopes = w.scopes[:len(w.scopes)-1]
+}
+
+func (w *transformAttrWalker) define(name string, isAttrMap bool) {
+	if name == "" || name == "_" || len(w.scopes) == 0 {
+		return
+	}
+	w.scopes[len(w.scopes)-1][name] = isAttrMap
+}
+
+func (w *transformAttrWalker) assign(name string, isAttrMap bool) {
+	if name == "" || name == "_" || len(w.scopes) == 0 {
+		return
+	}
+	for i := len(w.scopes) - 1; i >= 0; i-- {
+		if _, ok := w.scopes[i][name]; ok {
+			w.scopes[i][name] = isAttrMap
+			return
+		}
+	}
+	w.scopes[len(w.scopes)-1][name] = isAttrMap
+}
+
+func (w *transformAttrWalker) isBoundAttrMap(name string) bool {
+	for i := len(w.scopes) - 1; i >= 0; i-- {
+		if bound, ok := w.scopes[i][name]; ok {
+			return bound
+		}
+	}
+	return false
+}
+
+func (w *transformAttrWalker) isAttributeMapExpr(expr ast.Expr) bool {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
 	if isAttributesCallExpr(expr) {
 		return true
 	}
@@ -560,8 +919,396 @@ func isAttributeMapExpr(expr ast.Expr, names map[string]struct{}) bool {
 	if !ok {
 		return false
 	}
-	_, bound := names[ident.Name]
-	return bound
+	return w.isBoundAttrMap(ident.Name)
+}
+
+func cloneScopeStack(src []map[string]bool) []map[string]bool {
+	out := make([]map[string]bool, len(src))
+	for i, frame := range src {
+		out[i] = maps.Clone(frame)
+	}
+	return out
+}
+
+func mergeScopeBranches(branches [][]map[string]bool) []map[string]bool {
+	if len(branches) == 0 {
+		return nil
+	}
+	depth := len(branches[0])
+	merged := make([]map[string]bool, depth)
+	for i := range depth {
+		frame := make(map[string]bool)
+		for _, branch := range branches {
+			for k, v := range branch[i] {
+				if v {
+					frame[k] = true
+				} else if _, exists := frame[k]; !exists {
+					frame[k] = false
+				}
+			}
+		}
+		merged[i] = frame
+	}
+	return merged
+}
+
+func (w *transformAttrWalker) defineFieldList(fields *ast.FieldList) {
+	if fields == nil {
+		return
+	}
+	for _, field := range fields.List {
+		for _, ident := range field.Names {
+			w.define(ident.Name, false)
+		}
+	}
+}
+
+func (w *transformAttrWalker) walk(node ast.Node) {
+	if node == nil {
+		return
+	}
+	ast.Inspect(node, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.FuncDecl:
+			w.walkFuncDecl(x)
+			return false
+		case *ast.FuncLit:
+			w.walkFuncLit(x)
+			return false
+		case *ast.BlockStmt:
+			w.walkBlockStmt(x)
+			return false
+		case *ast.IfStmt:
+			w.walkIfStmt(x)
+			return false
+		case *ast.ForStmt:
+			w.walkForStmt(x)
+			return false
+		case *ast.RangeStmt:
+			w.walkRangeStmt(x)
+			return false
+		case *ast.SwitchStmt:
+			w.walkSwitchStmt(x)
+			return false
+		case *ast.TypeSwitchStmt:
+			w.walkTypeSwitchStmt(x)
+			return false
+		case *ast.SelectStmt:
+			w.walkSelectStmt(x)
+			return false
+		case *ast.ValueSpec:
+			w.walkValueSpec(x)
+			return false
+		case *ast.AssignStmt:
+			w.walkAssignStmt(x)
+			return false
+		case *ast.CallExpr:
+			w.walkCallExpr(x)
+			return false
+		}
+		return true
+	})
+}
+
+func (w *transformAttrWalker) walkFuncDecl(fn *ast.FuncDecl) {
+	if fn.Body == nil {
+		return
+	}
+	w.pushScope()
+	defer w.popScope()
+	w.defineFieldList(fn.Recv)
+	if fn.Type != nil {
+		w.defineFieldList(fn.Type.Params)
+		w.defineFieldList(fn.Type.Results)
+	}
+	for _, stmt := range fn.Body.List {
+		w.walk(stmt)
+	}
+}
+
+func (w *transformAttrWalker) walkFuncLit(fn *ast.FuncLit) {
+	if fn.Body == nil {
+		return
+	}
+	saved := cloneScopeStack(w.scopes)
+	w.pushScope()
+	if fn.Type != nil {
+		w.defineFieldList(fn.Type.Params)
+		w.defineFieldList(fn.Type.Results)
+	}
+	for _, stmt := range fn.Body.List {
+		w.walk(stmt)
+	}
+	w.popScope()
+	w.scopes = mergeScopeBranches([][]map[string]bool{saved, w.scopes})
+}
+
+func (w *transformAttrWalker) walkBlockStmt(block *ast.BlockStmt) {
+	if block == nil {
+		return
+	}
+	w.pushScope()
+	defer w.popScope()
+	for _, stmt := range block.List {
+		w.walk(stmt)
+	}
+}
+
+func (w *transformAttrWalker) walkIfStmt(stmt *ast.IfStmt) {
+	w.pushScope()
+	defer w.popScope()
+	w.walk(stmt.Init)
+	w.walk(stmt.Cond)
+
+	pre := cloneScopeStack(w.scopes)
+	w.walkBlockStmt(stmt.Body)
+	thenBranch := w.scopes
+
+	w.scopes = cloneScopeStack(pre)
+	if stmt.Else != nil {
+		w.walk(stmt.Else)
+	}
+	elseBranch := w.scopes
+
+	w.scopes = mergeScopeBranches([][]map[string]bool{thenBranch, elseBranch})
+}
+
+func (w *transformAttrWalker) walkForStmt(stmt *ast.ForStmt) {
+	w.pushScope()
+	defer w.popScope()
+	w.walk(stmt.Init)
+	w.walk(stmt.Cond)
+
+	pre := cloneScopeStack(w.scopes)
+	w.walkBlockStmt(stmt.Body)
+	w.walk(stmt.Post)
+	w.scopes = mergeScopeBranches([][]map[string]bool{pre, w.scopes})
+}
+
+func (w *transformAttrWalker) walkRangeStmt(stmt *ast.RangeStmt) {
+	// The range expression is evaluated in the enclosing scope before any
+	// loop variables are declared.
+	w.walk(stmt.X)
+
+	w.pushScope()
+	defer w.popScope()
+	for _, target := range []ast.Expr{stmt.Key, stmt.Value} {
+		if target == nil {
+			continue
+		}
+		if ident, ok := target.(*ast.Ident); ok {
+			switch stmt.Tok {
+			case token.DEFINE:
+				w.define(ident.Name, false)
+			case token.ASSIGN:
+				w.assign(ident.Name, false)
+			}
+		} else {
+			w.walk(target)
+		}
+	}
+
+	pre := cloneScopeStack(w.scopes)
+	w.walkBlockStmt(stmt.Body)
+	w.scopes = mergeScopeBranches([][]map[string]bool{pre, w.scopes})
+}
+
+func (w *transformAttrWalker) walkSwitchStmt(stmt *ast.SwitchStmt) {
+	w.pushScope()
+	defer w.popScope()
+	w.walk(stmt.Init)
+	w.walk(stmt.Tag)
+	if stmt.Body == nil {
+		return
+	}
+
+	pre := cloneScopeStack(w.scopes)
+	branches := make([][]map[string]bool, 0, len(stmt.Body.List)+1)
+	hasDefault := false
+	for _, item := range stmt.Body.List {
+		clause, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		w.scopes = cloneScopeStack(pre)
+		if len(clause.List) == 0 {
+			hasDefault = true
+		} else {
+			for _, expr := range clause.List {
+				w.walk(expr)
+			}
+		}
+		w.pushScope()
+		for _, bodyStmt := range clause.Body {
+			w.walk(bodyStmt)
+		}
+		w.popScope()
+		branches = append(branches, w.scopes)
+	}
+	if !hasDefault {
+		branches = append(branches, pre)
+	}
+	w.scopes = mergeScopeBranches(branches)
+}
+
+func (w *transformAttrWalker) walkTypeSwitchStmt(stmt *ast.TypeSwitchStmt) {
+	w.pushScope()
+	defer w.popScope()
+	w.walk(stmt.Init)
+
+	var boundName string
+	switch assign := stmt.Assign.(type) {
+	case *ast.AssignStmt:
+		for _, rhs := range assign.Rhs {
+			w.walk(rhs)
+		}
+		if len(assign.Lhs) == 1 {
+			if ident, ok := assign.Lhs[0].(*ast.Ident); ok {
+				boundName = ident.Name
+			}
+		}
+	case *ast.ExprStmt:
+		w.walk(assign.X)
+	}
+	if stmt.Body == nil {
+		return
+	}
+
+	pre := cloneScopeStack(w.scopes)
+	branches := make([][]map[string]bool, 0, len(stmt.Body.List)+1)
+	hasDefault := false
+	for _, item := range stmt.Body.List {
+		clause, ok := item.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if len(clause.List) == 0 {
+			hasDefault = true
+		}
+		w.scopes = cloneScopeStack(pre)
+		w.pushScope()
+		if boundName != "" {
+			w.define(boundName, false)
+		}
+		for _, bodyStmt := range clause.Body {
+			w.walk(bodyStmt)
+		}
+		w.popScope()
+		branches = append(branches, w.scopes)
+	}
+	if !hasDefault {
+		branches = append(branches, pre)
+	}
+	w.scopes = mergeScopeBranches(branches)
+}
+
+func (w *transformAttrWalker) walkSelectStmt(stmt *ast.SelectStmt) {
+	if stmt.Body == nil {
+		return
+	}
+	pre := cloneScopeStack(w.scopes)
+	branches := make([][]map[string]bool, 0, len(stmt.Body.List))
+	for _, item := range stmt.Body.List {
+		clause, ok := item.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		w.scopes = cloneScopeStack(pre)
+		w.pushScope()
+		w.walk(clause.Comm)
+		for _, bodyStmt := range clause.Body {
+			w.walk(bodyStmt)
+		}
+		w.popScope()
+		branches = append(branches, w.scopes)
+	}
+	if len(branches) > 0 {
+		w.scopes = mergeScopeBranches(branches)
+	}
+}
+
+func (w *transformAttrWalker) walkValueSpec(spec *ast.ValueSpec) {
+	for _, val := range spec.Values {
+		w.walk(val)
+	}
+	paired := len(spec.Names) == len(spec.Values)
+	isMaps := make([]bool, len(spec.Names))
+	if paired {
+		for i, val := range spec.Values {
+			isMaps[i] = w.isAttributeMapExpr(val)
+		}
+	}
+	for i, ident := range spec.Names {
+		if isAttrIdentifierName(ident.Name) && i < len(spec.Values) {
+			w.addLiterals(spec.Values[i])
+		}
+		w.define(ident.Name, isMaps[i])
+	}
+}
+
+func (w *transformAttrWalker) walkAssignStmt(stmt *ast.AssignStmt) {
+	for _, lhs := range stmt.Lhs {
+		w.walk(lhs)
+	}
+	for _, rhs := range stmt.Rhs {
+		w.walk(rhs)
+	}
+	// Only := and = give the target a new value; a compound assignment such as
+	// += holds a fragment, not a key or an attribute-map binding.
+	if stmt.Tok != token.DEFINE && stmt.Tok != token.ASSIGN {
+		return
+	}
+	paired := len(stmt.Lhs) == len(stmt.Rhs)
+	isMaps := make([]bool, len(stmt.Lhs))
+	if paired {
+		for i, rhs := range stmt.Rhs {
+			isMaps[i] = w.isAttributeMapExpr(rhs)
+		}
+	}
+	for i, lhs := range stmt.Lhs {
+		ident, ok := lhs.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if paired && isAttrIdentifierName(ident.Name) {
+			w.addLiterals(stmt.Rhs[i])
+		}
+		if stmt.Tok == token.DEFINE {
+			w.define(ident.Name, isMaps[i])
+		} else {
+			w.assign(ident.Name, isMaps[i])
+		}
+	}
+}
+
+func (w *transformAttrWalker) walkCallExpr(call *ast.CallExpr) {
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		switch fn.Name {
+		case "stringAttr":
+			if len(call.Args) >= 2 {
+				w.addLiterals(call.Args[1])
+			}
+		case "firstStringAttr":
+			if len(call.Args) >= 2 {
+				w.addLiterals(call.Args[1])
+			}
+			if len(call.Args) >= 3 {
+				w.addLiterals(call.Args[2])
+			}
+		}
+	case *ast.SelectorExpr:
+		if fn.Sel.Name == "Get" && len(call.Args) == 1 && w.isAttributeMapExpr(fn.X) {
+			w.addLiterals(call.Args[0])
+		}
+	}
+	w.walk(call.Fun)
+	for _, arg := range call.Args {
+		w.walk(arg)
+	}
 }
 
 // extractTransformAttributeRefs extracts OTel attribute literals from
@@ -570,76 +1317,32 @@ func isAttributeMapExpr(expr ast.Expr, names map[string]struct{}) bool {
 //     whose target is named *Attr or *Attrs
 //   - string literals passed directly to stringAttr, firstStringAttr,
 //     <expr>.Attributes().Get(...), or <expr>.FilteredAttributes().Get(...)
-//   - string literals passed to <name>.Get(...) where <name> is bound to the
-//     result of such an accessor in the same top-level declaration
+//   - string literals passed to <name>.Get(...) where <name> is lexically
+//     bound in scope to the result of such an accessor
 func extractTransformAttributeRefs(file, src string) ([]semconvAttrRef, error) {
 	fset := token.NewFileSet()
 	parsed, err := parser.ParseFile(fset, file, src, 0)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", file, err)
 	}
-	var refs []semconvAttrRef
-	addLiterals := func(expr ast.Expr) {
-		refs = append(refs, extractStringLiteralsFromExpr(fset, file, expr)...)
-	}
+	walker := transformAttrWalker{fset: fset, file: file}
 	for _, decl := range parsed.Decls {
-		// Without type information, bound names are tracked per top-level
-		// declaration, so a name bound in one function does not turn an
-		// unrelated Get call in another function into an attribute lookup.
-		attrMaps := attributeMapNames(decl)
-		ast.Inspect(decl, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.ValueSpec:
-				for i, ident := range node.Names {
-					if !isAttrIdentifierName(ident.Name) || i >= len(node.Values) {
-						continue
-					}
-					addLiterals(node.Values[i])
-				}
-			case *ast.AssignStmt:
-				// Only := and = give the target a new value; a compound
-				// assignment such as += holds a fragment, not a key.
-				if (node.Tok != token.DEFINE && node.Tok != token.ASSIGN) || len(node.Lhs) != len(node.Rhs) {
-					return true
-				}
-				for i, lhs := range node.Lhs {
-					if ident, ok := lhs.(*ast.Ident); ok && isAttrIdentifierName(ident.Name) {
-						addLiterals(node.Rhs[i])
-					}
-				}
-			case *ast.CallExpr:
-				switch fn := node.Fun.(type) {
-				case *ast.Ident:
-					switch fn.Name {
-					case "stringAttr":
-						if len(node.Args) >= 2 {
-							addLiterals(node.Args[1])
-						}
-					case "firstStringAttr":
-						if len(node.Args) >= 2 {
-							addLiterals(node.Args[1])
-						}
-						if len(node.Args) >= 3 {
-							addLiterals(node.Args[2])
-						}
-					}
-				case *ast.SelectorExpr:
-					if fn.Sel.Name == "Get" && len(node.Args) == 1 && isAttributeMapExpr(fn.X, attrMaps) {
-						addLiterals(node.Args[0])
-					}
-				}
-			}
-			return true
-		})
+		// Keep top-level declarations isolated so a binding in one function
+		// cannot leak into an unrelated Get call in another declaration.
+		walker.scopes = []map[string]bool{make(map[string]bool)}
+		walker.walk(decl)
 	}
-	return refs, nil
+	return walker.refs, nil
 }
 
-func checkSemConvConformance(refs []semconvAttrRef, standardKeys, allowlist map[string]string) []string {
+func checkSemConvConformance(refs []semconvAttrRef, baseline semconvBaseline, allowlist map[string]string) []string {
 	var violations []string
 	if len(refs) == 0 {
 		return []string{"extracted zero attribute references; extractor or target paths are misconfigured"}
 	}
+
+	standardKeys := baseline.keys
+	baselineDesc := baseline.describe()
 
 	referenced := make(map[string]struct{}, len(refs))
 	unknownLocations := make(map[string][]string)
@@ -661,8 +1364,30 @@ func checkSemConvConformance(refs []semconvAttrRef, standardKeys, allowlist map[
 		locs := unknownLocations[key]
 		slices.Sort(locs)
 		locs = slices.Compact(locs)
+		if outVer, outOfScope := baseline.outOfScope[key]; outOfScope {
+			var detail string
+			if baselineDesc != "" {
+				detail = fmt.Sprintf("%s; only published in %s outside %s*",
+					baselineDesc, outVer, strings.Join(semconvSupplementalKeyPrefixes, "*, "))
+			} else {
+				detail = fmt.Sprintf("only published in %s outside %s*",
+					outVer, strings.Join(semconvSupplementalKeyPrefixes, "*, "))
+			}
+			violations = append(violations, fmt.Sprintf(
+				"unrecognized OpenTelemetry attribute %q (referenced at %s): not in selected pinned go.opentelemetry.io/otel/semconv baseline (%s) and not in semconvAllowlist",
+				key, strings.Join(locs, ", "), detail,
+			))
+			continue
+		}
+		if baselineDesc != "" {
+			violations = append(violations, fmt.Sprintf(
+				"unrecognized OpenTelemetry attribute %q (referenced at %s): not in selected pinned go.opentelemetry.io/otel/semconv baseline (%s) and not in semconvAllowlist",
+				key, strings.Join(locs, ", "), baselineDesc,
+			))
+			continue
+		}
 		violations = append(violations, fmt.Sprintf(
-			"unrecognized OpenTelemetry attribute %q (referenced at %s): not found in pinned go.opentelemetry.io/otel/semconv and not in semconvAllowlist",
+			"unrecognized OpenTelemetry attribute %q (referenced at %s): not in selected pinned go.opentelemetry.io/otel/semconv baseline and not in semconvAllowlist",
 			key, strings.Join(locs, ", "),
 		))
 	}
@@ -767,7 +1492,7 @@ func TestSemConvConformanceBaseline(t *testing.T) {
 	}
 	allRefs = append(allRefs, tfRefs...)
 
-	violations := checkSemConvConformance(allRefs, standardKeys, semconvAllowlist)
+	violations := checkSemConvConformance(allRefs, baseline, semconvAllowlist)
 	if len(violations) > 0 {
 		t.Fatalf("OpenTelemetry Semantic Conventions conformance check failed (%d violation(s)):\n- %s",
 			len(violations), strings.Join(violations, "\n- "))
@@ -795,7 +1520,7 @@ func TestSemConvConformanceBaseline(t *testing.T) {
 
 func TestSemConvConformanceRejectsTypo(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
-	standardKeys := loadPinnedSemConvBaseline(t, repoRoot).keys
+	baseline := loadPinnedSemConvBaseline(t, repoRoot)
 
 	tests := []struct {
 		name     string
@@ -847,6 +1572,33 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 			},
 			wantKey:  "gen_ai.usge.input_tokens",
 			wantFile: "deploy/terraform/main.tf:99",
+		},
+		{
+			name: "sql_subscript_escaped_key_typo",
+			extract: func(*testing.T) []semconvAttrRef {
+				sql := `SELECT attributes['messaging\u002esystem'] FROM t`
+				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 55)
+			},
+			wantKey:  "messaging.system",
+			wantFile: "deploy/terraform/main.tf:55",
+		},
+		{
+			name: "sql_json_value_escaped_key_typo",
+			extract: func(*testing.T) []semconvAttrRef {
+				sql := `SELECT JSON_VALUE(attributes, '$."messaging\u002esystem"') FROM t`
+				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 56)
+			},
+			wantKey:  "messaging.system",
+			wantFile: "deploy/terraform/main.tf:56",
+		},
+		{
+			name: "sql_json_extract_scalar_escaped_key_typo",
+			extract: func(*testing.T) []semconvAttrRef {
+				sql := `SELECT JSON_EXTRACT_SCALAR(attributes, "$['messaging\u002esystem']") FROM t`
+				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 57)
+			},
+			wantKey:  "messaging.system",
+			wantFile: "deploy/terraform/main.tf:57",
 		},
 		{
 			name: "go_schema_string_literal_typo",
@@ -909,7 +1661,7 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			refs := tc.extract(t)
-			violations := checkSemConvConformance(refs, standardKeys, map[string]string{})
+			violations := checkSemConvConformance(refs, baseline, map[string]string{})
 			if len(violations) == 0 {
 				t.Fatalf("expected conformance failure for mistyped key %q, got none", tc.wantKey)
 			}
@@ -917,13 +1669,16 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 			if !strings.Contains(joined, tc.wantKey) || !strings.Contains(joined, tc.wantFile) {
 				t.Fatalf("violations = %q, want both %q and %q", joined, tc.wantKey, tc.wantFile)
 			}
+			if desc := baseline.describe(); desc != "" && !strings.Contains(joined, desc) {
+				t.Fatalf("violations = %q, want selected baseline %q", joined, desc)
+			}
 		})
 	}
 }
 
 func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
-	standardKeys := loadPinnedSemConvBaseline(t, repoRoot).keys
+	baseline := loadPinnedSemConvBaseline(t, repoRoot)
 
 	baseRefs := []semconvAttrRef{
 		{Key: "service.name", File: "internal/transform/rows.go", Line: 388},
@@ -935,7 +1690,7 @@ func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 			"gcp.log_name":          "active vendor attribute",
 			"gcp.stale.unused_attr": "leftover entry no longer referenced anywhere",
 		}
-		violations := checkSemConvConformance(baseRefs, standardKeys, allow)
+		violations := checkSemConvConformance(baseRefs, baseline, allow)
 		joined := strings.Join(violations, "\n")
 		if !strings.Contains(joined, "stale semconvAllowlist entry") || !strings.Contains(joined, "gcp.stale.unused_attr") {
 			t.Fatalf("expected stale allowlist violation for gcp.stale.unused_attr, got: %q", joined)
@@ -947,7 +1702,7 @@ func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 			"gcp.log_name": "active vendor attribute",
 			"service.name": "redundant entry already in pinned semconv",
 		}
-		violations := checkSemConvConformance(baseRefs, standardKeys, allow)
+		violations := checkSemConvConformance(baseRefs, baseline, allow)
 		joined := strings.Join(violations, "\n")
 		if !strings.Contains(joined, "redundant semconvAllowlist entry") || !strings.Contains(joined, "service.name") {
 			t.Fatalf("expected redundant allowlist violation for service.name, got: %q", joined)
@@ -958,7 +1713,7 @@ func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 		allow := map[string]string{
 			"gcp.log_name": "   ",
 		}
-		violations := checkSemConvConformance(baseRefs, standardKeys, allow)
+		violations := checkSemConvConformance(baseRefs, baseline, allow)
 		joined := strings.Join(violations, "\n")
 		if !strings.Contains(joined, "empty rationale") || !strings.Contains(joined, "gcp.log_name") {
 			t.Fatalf("expected empty rationale violation for gcp.log_name, got: %q", joined)
@@ -1104,16 +1859,22 @@ func TestSemConvConformanceRejectsRemovedCoreKey(t *testing.T) {
 			sql := `SELECT JSON_VALUE(attributes, '$."` + key + `"') FROM t`
 			refs := extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 7)
 
-			violations := checkSemConvConformance(refs, baseline.keys, map[string]string{})
+			violations := checkSemConvConformance(refs, baseline, map[string]string{})
 			joined := strings.Join(violations, "\n")
 			if len(violations) != 1 ||
 				!strings.Contains(joined, "unrecognized OpenTelemetry attribute "+strconv.Quote(key)) ||
 				!strings.Contains(joined, "deploy/terraform/main.tf:7)") {
 				t.Fatalf("violations = %q, want exactly one unrecognized-attribute violation for %q at deploy/terraform/main.tf:7", violations, key)
 			}
+			if desc := baseline.describe(); desc != "" && !strings.Contains(joined, desc) {
+				t.Fatalf("violations = %q, want selected baseline %q", joined, desc)
+			}
+			if len(baseline.versions) > 1 && !strings.Contains(joined, baseline.versions[1]) {
+				t.Fatalf("violations = %q, want out-of-scope release %q", joined, baseline.versions[1])
+			}
 
 			allow := map[string]string{key: "kept for instrumentations that still emit the older key"}
-			if violations := checkSemConvConformance(refs, baseline.keys, allow); len(violations) != 0 {
+			if violations := checkSemConvConformance(refs, baseline, allow); len(violations) != 0 {
 				t.Fatalf("allowlisting %q must be accepted, got: %q", key, violations)
 			}
 		})
@@ -1158,8 +1919,11 @@ func requireSemconvRefs(t *testing.T, got, want []semconvAttrRef) {
 		return
 	}
 
-	standardKeys := map[string]string{"service.name": "v1.45.0"}
-	joined := strings.Join(checkSemConvConformance(got, standardKeys, map[string]string{}), "\n")
+	baseline := semconvBaseline{
+		keys:     map[string]string{"service.name": "v1.45.0"},
+		versions: []string{"v1.45.0"},
+	}
+	joined := strings.Join(checkSemConvConformance(got, baseline, map[string]string{}), "\n")
 	for _, ref := range want {
 		wantKey := "unrecognized OpenTelemetry attribute " + strconv.Quote(ref.Key)
 		wantLoc := fmt.Sprintf("%s:%d", ref.File, ref.Line)
@@ -1289,15 +2053,88 @@ func TestSemConvSQLExtractorLookupForms(t *testing.T) {
 		},
 		{
 			name: "key_does_not_span_lines",
-			sql:  "SELECT '$.\"gen_ai.usge\n.input_tokens\"', \"$['gen_ai.usge\n.input_tokens']\", attributes['gen_ai.usge\n.input_tokens']",
+			sql: "SELECT " +
+				"JSON_VALUE(attributes, '$.\"gen_ai.usge\n.input_tokens\"'), " +
+				"JSON_EXTRACT_SCALAR(attributes, \"$['gen_ai.usge\n.input_tokens']\"), " +
+				"JSON_VALUE(attributes, \"\"\"$.\"gen_ai.usge\n.input_tokens\"\"\"\"\"), " +
+				"JSON_EXTRACT_SCALAR(attributes, \"\"\"$['gen_ai.usge\n.input_tokens']\"\"\"), " +
+				"attributes['gen_ai.usge\n.input_tokens']",
 		},
 		{
 			name: "subscript_on_other_identifiers",
-			sql:  `SELECT labels['gen_ai.usge.input_tokens'], xattributes['gen_ai.usge.input_tokens'], attributes_count['gen_ai.usge.input_tokens'] FROM t`,
+			sql:  `SELECT labels['gen_ai.usge.input_tokens'], xattributes['gen_ai.usge.input_tokens'], attributes_count['gen_ai.usge.input_tokens'], ` + "`xattributes`" + `['gen_ai.usge.input_tokens'], ` + "`attributes_count`" + `['gen_ai.usge.input_tokens'] FROM t`,
 		},
 		{
 			name: "jsonpath_array_index_is_not_a_key",
-			sql:  `SELECT JSON_QUERY(body, '$[0]'), JSON_VALUE(attributes, '$') FROM t`,
+			sql:  `SELECT JSON_QUERY(attributes, '$[0]'), JSON_QUERY(body, '$[0]'), JSON_VALUE(attributes, '$') FROM t`,
+		},
+		{
+			name: "escaped_sql_keys_are_decoded",
+			sql: "SELECT\n" +
+				`  attributes['messaging\u002esystem'],` + "\n" +
+				`  attributes['messaging\x2esystem'],` + "\n" +
+				`  attributes['messaging\056system'],` + "\n" +
+				`  JSON_VALUE(attributes, '$."messaging\u002esystem"'),` + "\n" +
+				`  JSON_VALUE(attributes, r'$."messaging\u002esystem"'),` + "\n" +
+				`  JSON_VALUE(attributes, '$."messaging\\u002esystem"'),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(attributes, "$['messaging\u002esystem']"),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(attributes, r"$['messaging\u002esystem']")` + "\n" +
+				"FROM t",
+			want: []semconvAttrRef{
+				at(41, "messaging.system"),
+				at(42, "messaging.system"),
+				at(43, "messaging.system"),
+				at(44, "messaging.system"),
+				at(45, "messaging.system"),
+				at(46, "messaging.system"),
+				at(47, "messaging.system"),
+				at(48, "messaging.system"),
+			},
+		},
+		{
+			name: "raw_subscript_and_unknown_escapes_are_not_dropped",
+			sql: "SELECT\n" +
+				`  attributes[r'messaging\u002esystem'],` + "\n" +
+				`  attributes['messaging\qsystem'],` + "\n" +
+				`  JSON_VALUE(attributes, '$."messaging\qsystem"'),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(attributes, "$['messaging\qsystem']")` + "\n" +
+				"FROM t",
+			want: []semconvAttrRef{
+				at(41, `messaging\u002esystem`),
+				at(42, `messaging\qsystem`),
+				at(43, `messaging\qsystem`),
+				at(44, `messaging\qsystem`),
+			},
+		},
+		{
+			name: "body_and_non_attribute_jsonpaths_are_ignored",
+			sql: "SELECT\n" +
+				`  JSON_EXTRACT_SCALAR(body, "$['order.id']"),` + "\n" +
+				`  JSON_VALUE(body, '$."order.id"'),` + "\n" +
+				`  JSON_VALUE(body, '$.order.id'),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(payload, "$['order.id']"),` + "\n" +
+				`  JSON_VALUE(attributes, '$."gen_ai.usge.input_tokens"')` + "\n" +
+				"FROM t",
+			want: []semconvAttrRef{at(45, typo)},
+		},
+		{
+			name: "case_insensitive_and_backtick_quoted_bag_names_preserve_key_case",
+			sql: "SELECT\n" +
+				`  ex.FILTERED_ATTRIBUTES['messaging.System'],` + "\n" +
+				"  `attributes`['gen_ai.usge.input_tokens'],\n" +
+				"  `ex`.`FILTERED_ATTRIBUTES`['gen_ai.usge.output_tokens'],\n" +
+				"  `s.resource.attributes`['servce.name'],\n" +
+				"  JSON_VALUE(`ATTRIBUTES`, '$.\"Service.Name\"'),\n" +
+				"  JSON_EXTRACT_SCALAR(`SCOPE_ATTRIBUTES`, \"$['Scope.Key']\")\n" +
+				"FROM t",
+			want: []semconvAttrRef{
+				at(41, "messaging.System"),
+				at(42, typo),
+				at(43, "gen_ai.usge.output_tokens"),
+				at(44, "servce.name"),
+				at(45, "Service.Name"),
+				at(46, "Scope.Key"),
+			},
 		},
 	}
 
@@ -1346,6 +2183,12 @@ func TestSemConvGoSQLExtractorReportsSourceLines(t *testing.T) {
 			src: "package schema\n\n" +
 				"const q = `SELECT JSON_VALUE(\n  attributes,\n  \"$.gen_ai.usge.input_tokens\"\n)`\n",
 			want: []semconvAttrRef{{Key: typo, File: file, Line: 5}},
+		},
+		{
+			name: "raw_literal_with_sql_escape",
+			src: "package schema\n\n" +
+				"const q = `SELECT attributes['messaging\\u002esystem']`\n",
+			want: []semconvAttrRef{{Key: "messaging.system", File: file, Line: 3}},
 		},
 	}
 
@@ -1496,6 +2339,86 @@ func TestSemConvTransformExtractorForms(t *testing.T) {
 				"\tprefixAttr += \".unknwn.suffix\"\n" +
 				"\treturn prefixAttr\n" +
 				"}\n",
+		},
+		{
+			name: "shadowed_variable_in_nested_block_does_not_inherit_attr_map",
+			src: "package transform\n\n" +
+				"func f(lr record, cond bool) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\tif cond {\n" +
+				"\t\tm := lr.Body().Map()\n" +
+				"\t\t_ = m.Get(\"not.an.attribute\")\n" +
+				"\t}\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(9, "gcp.unknwn.key")},
+		},
+		{
+			name: "outer_attr_map_used_inside_nested_block_remains_covered",
+			src: "package transform\n\n" +
+				"func f(lr record, cond bool) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\tif cond {\n" +
+				"\t\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"\t}\n" +
+				"}\n",
+			want: []semconvAttrRef{at(6, "gcp.unknwn.key")},
+		},
+		{
+			name: "sibling_blocks_do_not_leak_attr_map_status",
+			src: "package transform\n\n" +
+				"func f(lr record, c1, c2 bool) {\n" +
+				"\tif c1 {\n" +
+				"\t\tm := lr.Attributes()\n" +
+				"\t\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"\t}\n" +
+				"\tif c2 {\n" +
+				"\t\tm := lr.Body().Map()\n" +
+				"\t\t_ = m.Get(\"not.an.attribute\")\n" +
+				"\t}\n" +
+				"}\n",
+			want: []semconvAttrRef{at(6, "gcp.unknwn.key")},
+		},
+		{
+			name: "closure_parameter_shadows_outer_attr_map",
+			src: "package transform\n\n" +
+				"func f(lr record) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\t_ = m\n" +
+				"\tfn := func(m bodyMap) {\n" +
+				"\t\t_ = m.Get(\"not.an.attribute\")\n" +
+				"\t}\n" +
+				"\t_ = fn\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(10, "gcp.unknwn.key")},
+		},
+		{
+			name: "get_before_attr_map_assignment_and_after_non_attr_reassignment",
+			src: "package transform\n\n" +
+				"func f(lr record, m bodyMap) {\n" +
+				"\t_ = m.Get(\"before.bind\")\n" +
+				"\tm = lr.Attributes()\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"\tm = lr.Body().Map()\n" +
+				"\t_ = m.Get(\"after.rebind\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(6, "gcp.unknwn.key")},
+		},
+		{
+			name: "if_init_and_range_shadowing_do_not_inherit_attr_map",
+			src: "package transform\n\n" +
+				"func f(lr record, bodies []bodyMap) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\tif m := lr.Body().Map(); m != nil {\n" +
+				"\t\t_ = m.Get(\"if.init.shadow\")\n" +
+				"\t}\n" +
+				"\tfor _, m := range bodies {\n" +
+				"\t\t_ = m.Get(\"range.shadow\")\n" +
+				"\t}\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(11, "gcp.unknwn.key")},
 		},
 	}
 
