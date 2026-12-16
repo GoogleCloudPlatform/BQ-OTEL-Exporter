@@ -191,13 +191,13 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.blocked_value_patterns` | —                  | RE2 regular expressions; every match inside a string value is replaced by `redaction.mask_replacement`. A pattern that does not compile fails startup. |
 | `redaction.mask_replacement`    | `[REDACTED]`          | Replacement text, inserted literally (no `$1` expansion). |
 | `redaction.redact_log_body`     | `false`               | Also scan string, map, and slice log record bodies. |
-| `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. |
+| `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
 | `credentials.impersonate_service_account` | —           | Target principal for service-account impersonation, using ambient ADC as the source. |
 | `credentials.impersonate_delegates` | —                 | Ordered delegation chain of service account emails for `credentials.impersonate_service_account`. |
 | `credentials.quota_project`     | —                     | Billing/quota project passed via `option.WithQuotaProject`. |
 | `credentials.universe_domain`   | —                     | Sovereign/trusted partner cloud universe domain passed via `option.WithUniverseDomain`. When unset, any `universe_domain` embedded in `credentials.file` or `credentials.json` is propagated automatically; conflicts with `credentials.universe_domain` or `GOOGLE_CLOUD_UNIVERSE_DOMAIN` fail startup. |
-| `credentials.sts_audience`      | —                     | Target STS audience sent during token exchange for `gdch_service_account` credentials. Required when using `gdch_service_account`; ignored for other credential types. |
+| `credentials.sts_audience`      | —                     | Target STS audience sent during token exchange for `gdch_service_account` credentials. Required when using `gdch_service_account`; unused by other credential types, though any non-empty value is still validated. A `gdch_service_account` key must hold an ECDSA P-256 `private_key`, an absolute `https://` `token_uri`, and a `ca_cert_path` naming a regular PEM file of at most 1 MiB. A key found through ADC (`GOOGLE_APPLICATION_CREDENTIALS`, whatever the file name, or the gcloud well-known file) or used as an impersonation source is checked the same way before any token exchange, and its `universe_domain` (`googleapis.com` when omitted) must also equal the client universe domain exactly, so such a key outside `googleapis.com` needs a matching `credentials.universe_domain` or `GOOGLE_CLOUD_UNIVERSE_DOMAIN`. |
 | `endpoint.url`                  | —                     | Alternate Storage Write API gRPC endpoint (`host:port` or `http(s)://host:port`; leading `http://` / `https://` and trailing `/` are stripped automatically before dialing). Emulator and development only. |
 | `endpoint.admin_url`            | —                     | Alternate BigQuery REST Admin API endpoint (`https://host:port/...`) for Private Service Connect, or for emulators that serve REST metadata and gRPC Storage Write on separate ports. Metadata calls always carry credentials, so `http://` is refused unless the host is loopback. |
 | `endpoint.insecure`             | `false`               | Disables TLS. Refused unless `endpoint.url` is loopback. |
@@ -237,7 +237,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 
 Applied before serialization, these stop pathological payloads from becoming
 unqueryable rows or consuming unbounded memory. A breach rejects only the
-offending record, counted under `rejected_rows{reason}` and optionally written
+offending record, counted under `rejected_rows{reason, signal}` and optionally written
 to `otel_quarantine` when `quarantine.enabled` is `true`.
 
 | Option                      | Default  |
@@ -1234,14 +1234,14 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 | `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested). |
 | `otelcol_exporter_bigquery_inflight_requests` | `UpDownCounter (int)` | `{request}` | `{signal, stream_role}` | Dispatched `AppendRows` results not yet terminal. |
 | `otelcol_exporter_bigquery_offload_dedup_hits` | `Counter (int)` | `{hit}` | `{signal}` | Offload attempts satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache (`offload.cache_size`) instead of uploading. |
-| `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by failure class. |
+| `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by signal and failure class. |
 | `otelcol_exporter_bigquery_offloaded_bytes` | `Counter (int)` | `By` | `{signal}` | Bytes offloaded to object storage. |
 | `otelcol_exporter_bigquery_offloaded_payloads` | `Counter (int)` | `{payload}` | `{signal}` | Payloads offloaded to object storage. |
 | `otelcol_exporter_bigquery_quarantine_failed_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Quarantine rows that could not be written to the quarantine table. |
-| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`). |
+| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`), grouped by signal and reason. |
 | `otelcol_exporter_bigquery_redacted_values` | `Counter (int)` | `{value}` | `{match_type, signal}` | Attribute keys and string values masked by [redaction](#redaction); never records key names or values. |
-| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by rejection reason. |
-| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by retry classification. |
+| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by signal and rejection reason. |
+| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by signal and retry classification. |
 | `otelcol_exporter_bigquery_stream_retirements` | `Counter (int)` | `{retirement}` | `{signal, stream_role}` | Unsafe stream generations retired for recovery. |
 | `otelcol_exporter_bigquery_timeouts_after_dispatch` | `Counter (int)` | `{timeout}` | `{signal, stream_role}` | Export attempts whose context ended after dispatch began. |
 | `otelcol_exporter_bigquery_uncertain_ack_replays` | `Counter (int)` | `{replay}` | `{signal}` | Write chunks returned for caller replay after uncertain stream teardown. |

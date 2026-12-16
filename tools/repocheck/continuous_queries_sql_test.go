@@ -38,6 +38,38 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 		"${max_turn_output_tokens}", "8192",
 		"${max_turn_duration_ms}", "30000",
 	)
+	assertInsertSQL := func(t *testing.T, name, insertSQL string) {
+		t.Helper()
+		wantPrefix := "INSERT INTO `test-project.otel.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\n"
+		if !strings.HasPrefix(insertSQL, wantPrefix) {
+			t.Fatalf("%s insertSQL missing expected INSERT INTO prefix:\n%s", name, insertSQL)
+		}
+		selectSQL := strings.TrimPrefix(insertSQL, wantPrefix)
+		q, err := dashParseSQL(selectSQL)
+		if err != nil {
+			t.Fatalf("%s generated INSERT SELECT failed to parse: %v\nSQL:\n%s", name, err, selectSQL)
+		}
+		if len(q.branches) != 1 {
+			t.Fatalf("%s generated INSERT SELECT has %d branches, want 1", name, len(q.branches))
+		}
+		items := q.branches[0].items
+		if len(items) != len(cqAlertTargetColumns) {
+			t.Fatalf("%s generated INSERT SELECT has %d columns, want %d:\n%s", name, len(items), len(cqAlertTargetColumns), insertSQL)
+		}
+		var gotCols []string
+		for _, it := range items {
+			gotCols = append(gotCols, it.name)
+		}
+		if !slices.Equal(gotCols, cqAlertTargetColumns) {
+			t.Fatalf("%s generated INSERT SELECT columns = %v, want %v", name, gotCols, cqAlertTargetColumns)
+		}
+		payloadBody := items[len(items)-1].body
+		structOpen, _ := dashStructOpenParen(payloadBody, 2)
+		if len(payloadBody) < 5 || payloadBody[0].up != "TO_JSON" || !payloadBody[1].is("(") || dashClosing(payloadBody, 1) != len(payloadBody)-1 ||
+			structOpen < 3 || dashClosing(payloadBody, structOpen) != len(payloadBody)-2 {
+			t.Fatalf("%s generated payload expression is not TO_JSON(STRUCT(...)):\n%s", name, insertSQL)
+		}
+	}
 	for _, name := range []string{
 		"tool_error_rate_alert.sql",
 		"token_budget_burn.sql",
@@ -52,34 +84,7 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 			if !strings.Contains(innerSelect, "TO_JSON_STRING(") {
 				t.Errorf("%s innerSelect missing TO_JSON_STRING(", name)
 			}
-			wantPrefix := "INSERT INTO `test-project.otel.otel_alerts` (\n  alert_id, alert_kind, event_time, service_name, trace_id, span_id, payload\n)\n"
-			if !strings.HasPrefix(insertSQL, wantPrefix) {
-				t.Fatalf("%s insertSQL missing expected INSERT INTO prefix:\n%s", name, insertSQL)
-			}
-			selectSQL := strings.TrimPrefix(insertSQL, wantPrefix)
-			q, err := dashParseSQL(selectSQL)
-			if err != nil {
-				t.Fatalf("%s generated INSERT SELECT failed to parse: %v\nSQL:\n%s", name, err, selectSQL)
-			}
-			if len(q.branches) != 1 {
-				t.Fatalf("%s generated INSERT SELECT has %d branches, want 1", name, len(q.branches))
-			}
-			items := q.branches[0].items
-			if len(items) != len(cqAlertTargetColumns) {
-				t.Fatalf("%s generated INSERT SELECT has %d columns, want %d:\n%s", name, len(items), len(cqAlertTargetColumns), insertSQL)
-			}
-			var gotCols []string
-			for _, it := range items {
-				gotCols = append(gotCols, it.name)
-			}
-			if !slices.Equal(gotCols, cqAlertTargetColumns) {
-				t.Fatalf("%s generated INSERT SELECT columns = %v, want %v", name, gotCols, cqAlertTargetColumns)
-			}
-			payloadBody := items[len(items)-1].body
-			if len(payloadBody) < 5 || payloadBody[0].up != "TO_JSON" || !payloadBody[1].is("(") || dashClosing(payloadBody, 1) != len(payloadBody)-1 ||
-				payloadBody[2].up != "STRUCT" || !payloadBody[3].is("(") || dashClosing(payloadBody, 3) != len(payloadBody)-2 {
-				t.Fatalf("%s generated payload expression is not TO_JSON(STRUCT(...)):\n%s", name, insertSQL)
-			}
+			assertInsertSQL(t, name, insertSQL)
 		})
 	}
 
@@ -328,9 +333,11 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 		if mutated == baseSQL {
 			t.Fatal("mutation did not change tool_error_rate_alert.sql")
 		}
-		if _, _, err := parseContinuousQuerySQLVariants("typed_struct.sql", mutated, "test-project", "otel"); err != nil {
+		_, insertSQL, err := parseContinuousQuerySQLVariants("typed_struct.sql", mutated, "test-project", "otel")
+		if err != nil {
 			t.Fatalf("parseContinuousQuerySQLVariants(%q) = %v, want nil", "typed_struct.sql", err)
 		}
+		assertInsertSQL(t, "typed_struct.sql", insertSQL)
 	})
 
 	t.Run("accepts_typed_outer_struct_with_nested_gt_gt", func(t *testing.T) {
@@ -344,8 +351,96 @@ func TestExtractContinuousQuerySQLVariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseContinuousQuerySQLVariants(%q) = %v, want nil", "typed_outer_struct.sql", err)
 		}
-		if !strings.Contains(insertSQL, "TO_JSON(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b')))") {
-			t.Fatalf("parseContinuousQuerySQLVariants(%q) insertSQL = %q, want TO_JSON(STRUCT<...>)", "typed_outer_struct.sql", insertSQL)
+		assertInsertSQL(t, "typed_outer_struct.sql", insertSQL)
+		if !strings.Contains(insertSQL, "TO_JSON(STRUCT<span_name STRING, meta STRUCT<id STRING, title STRING>>(name, STRUCT('a', 'b'))) AS payload") {
+			t.Fatalf("parseContinuousQuerySQLVariants(%q) insertSQL = %q, want TO_JSON(STRUCT<...>) AS payload", "typed_outer_struct.sql", insertSQL)
+		}
+	})
+
+	t.Run("rejects_typed_outer_struct_arity_and_bracket_errors", func(t *testing.T) {
+		origOuter := "      STRUCT(\n        CONCAT('TOOL_ERROR:', trace_id, ':', span_id) AS alert_id,\n        'TOOL_ERROR' AS alert_kind,\n        start_time AS event_time,\n        service_name,\n        trace_id,\n        span_id,\n        TO_JSON_STRING(\n          STRUCT(\n            name AS span_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.operation.name\"') AS operation_name,\n            COALESCE(\n              JSON_VALUE(attributes, '$.\"gen_ai.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gcp.vertex.agent.name\"'),\n              JSON_VALUE(attributes, '$.\"gen_ai.main_agent.name\"')\n            ) AS agent_name,\n            JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"') AS tool_name,\n            JSON_VALUE(attributes, '$.\"mcp.method.name\"') AS mcp_method_name,\n            JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n            status.code AS status_code\n          )\n        ) AS payload\n      )"
+		cases := []struct {
+			name    string
+			repl    string
+			wantSub string
+		}{
+			{
+				name: "extra_eighth_declaration",
+				repl: "      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING, extra STRING>(\n" +
+					"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n" +
+					"        'TOOL_ERROR',\n" +
+					"        start_time,\n" +
+					"        service_name,\n" +
+					"        trace_id,\n" +
+					"        span_id,\n" +
+					"        TO_JSON_STRING(STRUCT<span_name STRING>(name))\n" +
+					"      )",
+				wantSub: "7 argument(s), want 8",
+			},
+			{
+				name: "outer_extra_closing_bracket",
+				repl: "      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>>(\n" +
+					"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n" +
+					"        'TOOL_ERROR',\n" +
+					"        start_time,\n" +
+					"        service_name,\n" +
+					"        trace_id,\n" +
+					"        span_id,\n" +
+					"        TO_JSON_STRING(STRUCT<span_name STRING>(name))\n" +
+					"      )",
+				wantSub: "TO_JSON_STRING(STRUCT(...)) AS message",
+			},
+			{
+				name: "outer_trailing_type_token",
+				repl: "      STRUCT<alert_id STRING INT64, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>(\n" +
+					"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n" +
+					"        'TOOL_ERROR',\n" +
+					"        start_time,\n" +
+					"        service_name,\n" +
+					"        trace_id,\n" +
+					"        span_id,\n" +
+					"        TO_JSON_STRING(STRUCT<span_name STRING>(name))\n" +
+					"      )",
+				wantSub: "unexpected trailing token",
+			},
+			{
+				name: "inner_extra_closing_bracket",
+				repl: "      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>(\n" +
+					"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n" +
+					"        'TOOL_ERROR',\n" +
+					"        start_time,\n" +
+					"        service_name,\n" +
+					"        trace_id,\n" +
+					"        span_id,\n" +
+					"        TO_JSON_STRING(STRUCT<span_name STRING>>(name))\n" +
+					"      )",
+				wantSub: "outer STRUCT field 6 parse error",
+			},
+			{
+				name: "inner_trailing_type_token",
+				repl: "      STRUCT<alert_id STRING, alert_kind STRING, event_time TIMESTAMP, service_name STRING, trace_id STRING, span_id STRING, payload STRING>(\n" +
+					"        CONCAT('TOOL_ERROR:', trace_id, ':', span_id),\n" +
+					"        'TOOL_ERROR',\n" +
+					"        start_time,\n" +
+					"        service_name,\n" +
+					"        trace_id,\n" +
+					"        span_id,\n" +
+					"        TO_JSON_STRING(STRUCT<span_name STRING INT64>(name))\n" +
+					"      )",
+				wantSub: "unexpected trailing token",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := strings.Replace(baseSQL, origOuter, tc.repl, 1)
+				if mutated == baseSQL {
+					t.Fatal("mutation did not change tool_error_rate_alert.sql")
+				}
+				_, _, err := parseContinuousQuerySQLVariants(tc.name+".sql", mutated, "test-project", "otel")
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("parseContinuousQuerySQLVariants(%q) err = %v, want substring %q", tc.name, err, tc.wantSub)
+				}
+			})
 		}
 	})
 }
@@ -501,6 +596,9 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 		start = k + 1
 	}
 
+	if isTypedOuter && len(fields) != len(outerSpecNames) {
+		return "", "", fmt.Errorf("%s outer STRUCT has %d argument(s), want %d for type specification", name, len(fields), len(outerSpecNames))
+	}
 	if !slices.Equal(fieldNames, cqAlertTargetColumns) {
 		return "", "", fmt.Errorf("%s outer STRUCT fields %v do not match otel_alerts columns %v", name, fieldNames, cqAlertTargetColumns)
 	}
@@ -514,12 +612,20 @@ func parseContinuousQuerySQLVariants(name, rendered, project, dataset string) (i
 
 	selectExprs := make([]string, len(fields))
 	for i := 0; i < len(fields)-1; i++ {
-		selectExprs[i] = fields[i].raw
+		expr := fields[i].raw
+		if isTypedOuter && fields[i].item.name != cqAlertTargetColumns[i] {
+			expr += " AS " + cqAlertTargetColumns[i]
+		}
+		selectExprs[i] = expr
 	}
 	// Replace only the outer payload TO_JSON_STRING( wrapper with TO_JSON( for
 	// the BigQuery JSON column in otel_alerts.
 	payloadOpenPos := payloadField.item.body[1].pos
-	selectExprs[len(fields)-1] = strings.TrimSpace("TO_JSON(" + innerSelect[payloadOpenPos+1:payloadField.endPos])
+	payloadExpr := strings.TrimSpace("TO_JSON(" + innerSelect[payloadOpenPos+1:payloadField.endPos])
+	if isTypedOuter {
+		payloadExpr += " AS " + cqAlertTargetColumns[len(fields)-1]
+	}
+	selectExprs[len(fields)-1] = payloadExpr
 
 	fromTail := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(innerSelect[innerToks[fromIdx].pos:]), ";"))
 	insertSQL = fmt.Sprintf(
