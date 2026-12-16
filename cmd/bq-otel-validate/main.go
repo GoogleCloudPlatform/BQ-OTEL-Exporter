@@ -90,9 +90,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *project == "" || *dataset == "" {
 		return usage("-project and -dataset are required")
 	}
-	if err := authFlags.Validate(); err != nil {
-		return usage("%v", err)
-	}
 	sigs, err := validate.ParseSignals(*signals)
 	if err != nil {
 		return usage("invalid -signals: %v", err)
@@ -129,6 +126,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		Location:        *location,
 	}
 	if err := cfg.Validate(); err != nil {
+		return usage("%v", err)
+	}
+	if err := authFlags.Validate(); err != nil {
 		return usage("%v", err)
 	}
 

@@ -6,6 +6,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -5345,6 +5346,110 @@ func TestHelmWorkloadReplicasFollowAutoscaling(t *testing.T) {
 	}
 }
 
+// TestHelmStatefulSetDefaultsAndConfigChecksum pins the StatefulSet template
+// behavior behind the cutover caveats in deploy/README.md: podManagementPolicy
+// and updateStrategy stay at Kubernetes defaults (OrderedReady and
+// RollingUpdate), and checksum/config hashes configmap.yaml so changing only
+// persistentQueue.serviceName leaves the pod template unchanged while any
+// ConfigMap change rolls the adopted pods.
+func TestHelmStatefulSetDefaultsAndConfigChecksum(t *testing.T) {
+	renderWithChecksum := func(t *testing.T, overrides map[string]any) map[string]any {
+		t.Helper()
+		values := helmValues(t, overrides)
+		funcMap := template.FuncMap{}
+		for k, v := range helmFuncs {
+			funcMap[k] = v
+		}
+		funcMap["default"] = func(def, val any) any {
+			if val == nil || val == "" || val == false || val == 0 || val == int64(0) || val == float64(0) {
+				return def
+			}
+			if m, ok := val.(map[string]any); ok && len(m) == 0 {
+				return def
+			}
+			return val
+		}
+		funcMap["lookup"] = func(string, string, string, string) map[string]any { return map[string]any{} }
+		var tmpl *template.Template
+		funcMap["include"] = func(name string, data any) (string, error) {
+			if name == "bigquery-otel-collector.serviceAccountName" {
+				return "bq-otel-sa", nil
+			}
+			if tmpl != nil && tmpl.Lookup(name) != nil {
+				var buf bytes.Buffer
+				if err := tmpl.ExecuteTemplate(&buf, name, data); err != nil {
+					return "", err
+				}
+				return buf.String(), nil
+			}
+			return "", fmt.Errorf("unexpected include %q", name)
+		}
+		funcMap["sha256sum"] = func(s string) string {
+			sum := sha256.Sum256([]byte(s))
+			return fmt.Sprintf("%x", sum)
+		}
+		tmpl = template.New("_root").Option("missingkey=zero").Funcs(funcMap)
+		for name, path := range map[string]string{
+			"_helpers.tpl": helmChartDir + "/templates/_helpers.tpl",
+			helmChartDir + "/templates/configmap.yaml": helmChartDir + "/templates/configmap.yaml",
+			"deployment.yaml":                          helmChartDir + "/templates/deployment.yaml",
+		} {
+			if _, err := tmpl.New(name).Parse(testsupport.ReadRepoText(t, path)); err != nil {
+				t.Fatalf("parsing %s: %v", path, err)
+			}
+		}
+		var out bytes.Buffer
+		data := map[string]any{
+			"Release":  map[string]any{"Name": "bq-otel", "Namespace": "observability"},
+			"Chart":    map[string]any{"AppVersion": "0.2.0"},
+			"Template": map[string]any{"BasePath": helmChartDir + "/templates"},
+			"Values":   values,
+		}
+		if err := tmpl.ExecuteTemplate(&out, "deployment.yaml", data); err != nil {
+			t.Fatalf("rendering deployment.yaml: %v", err)
+		}
+		return testsupport.ParseYAMLMap(t, "deployment.yaml", out.String())
+	}
+
+	legacySvc := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel"},
+		"replicaCount":    int64(3),
+	})
+	headlessSvc := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel-headless"},
+		"replicaCount":    int64(3),
+	})
+	changedConfig := renderWithChecksum(t, map[string]any{
+		"persistentQueue": map[string]any{"enabled": true, "serviceName": "bq-otel-headless"},
+		"replicaCount":    int64(3),
+		"telemetry":       map[string]any{"metrics": map[string]any{"enabled": false}},
+	})
+
+	spec, _ := headlessSvc["spec"].(map[string]any)
+	if spec == nil {
+		t.Fatal("rendered StatefulSet has no spec")
+	}
+	if got, ok := spec["podManagementPolicy"]; ok {
+		t.Errorf("StatefulSet spec.podManagementPolicy = %#v, want omitted (Kubernetes default OrderedReady)", got)
+	}
+	if got, ok := spec["updateStrategy"]; ok {
+		t.Errorf("StatefulSet spec.updateStrategy = %#v, want omitted (Kubernetes default RollingUpdate)", got)
+	}
+
+	sumLegacy, _ := testsupport.YAMLPath(legacySvc, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	sumHeadless, _ := testsupport.YAMLPath(headlessSvc, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	sumChanged, _ := testsupport.YAMLPath(changedConfig, "spec", "template", "metadata", "annotations", "checksum/config").(string)
+	if len(sumLegacy) != 64 || len(sumHeadless) != 64 || len(sumChanged) != 64 {
+		t.Fatalf("checksum/config digests = (%q, %q, %q), want 64-hex-char SHA-256 sums", sumLegacy, sumHeadless, sumChanged)
+	}
+	if !reflect.DeepEqual(testsupport.YAMLPath(legacySvc, "spec", "template"), testsupport.YAMLPath(headlessSvc, "spec", "template")) {
+		t.Error("changing only persistentQueue.serviceName unexpectedly altered StatefulSet spec.template")
+	}
+	if sumHeadless == sumChanged {
+		t.Errorf("changing configmap.yaml left checksum/config unchanged (%q), expected a different digest triggering RollingUpdate", sumHeadless)
+	}
+}
+
 // statefulSetCutoverBlock returns the fenced shell block of deploy/README.md
 // that orphans the StatefulSet, without the indentation it has inside its
 // list item, so that it reads as an operator pastes it.
@@ -5376,17 +5481,23 @@ func statefulSetCutoverBlock(readme string) (string, error) {
 	return strings.Join(lines, "\n") + "\n", nil
 }
 
+const (
+	cutoverStepOrphan  = `kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"`
+	cutoverStepUpgrade = `helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`
+)
+
 // cutoverBlockSteps are the commands of the cutover block in the order that
-// keeps the orphan delete behind every check: the export of the last deployed
-// revision, the refusal of an empty export, and the offline pre-render with
-// the arguments the upgrade then reuses.
+// keeps the orphan delete behind every check: the pending-operation check, the
+// export of the last deployed revision, the refusal of an empty export, and
+// the offline pre-render with the arguments the upgrade then reuses.
 var cutoverBlockSteps = []string{
 	`helm history "$release" -n "$namespace" -o json`,
+	`pending-*)`,
 	`helm get values "$release" -n "$namespace" --revision "$revision" -o yaml > current-values.yaml`,
 	`[ -s current-values.yaml ]`,
 	`helm template "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
-	`kubectl delete statefulset "$release" --cascade=orphan -n "$namespace"`,
-	`helm upgrade "$release" deploy/helm/bigquery-otel-collector -n "$namespace" "${cutover_args[@]}"`,
+	cutoverStepOrphan,
+	cutoverStepUpgrade,
 }
 
 // cutoverBlockProblems reports, from the text of the cutover block alone,
@@ -5663,7 +5774,6 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 		for _, p := range cutoverBlockProblems(documented) {
 			t.Error(p)
 		}
-		orphan := cutoverBlockSteps[4]
 		for _, tc := range []struct {
 			name    string
 			block   string
@@ -5672,11 +5782,13 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			{name: "errexit dropped", block: mutate(t, documented, "set -euo pipefail", "set -uo pipefail"), wantSub: "set -euo pipefail"},
 			{name: "strict mode after the first command", block: mutate(t, documented, "set -euo pipefail\n", "release=x\n  set -euo pipefail\n"), wantSub: "before any other command"},
 			{name: "a group instead of a subshell", block: mutate(t, documented, "(\n", "{\n"), wantSub: "subshell"},
+			{name: "pending operation check dropped", block: dropLine(t, documented, "pending-*)"), wantSub: "pending-*)"},
+			{name: "pending check after the orphan delete", block: mutate(t, dropLine(t, documented, "pending-*)"), cutoverStepOrphan, cutoverStepOrphan+"\n  pending-*) exit 1 ;;"), wantSub: "out of order"},
 			{name: "export of the latest revision", block: mutate(t, documented, ` --revision "$revision"`, ""), wantSub: "helm get values"},
 			{name: "empty export not refused", block: dropLine(t, documented, "[ -s current-values.yaml ]"), wantSub: "[ -s current-values.yaml ]"},
-			{name: "delete before the pre-render", block: mutate(t, dropLine(t, documented, orphan), "  helm template ", "  "+orphan+"\n  helm template "), wantSub: "out of order"},
+			{name: "delete before the pre-render", block: mutate(t, dropLine(t, documented, cutoverStepOrphan), "  helm template ", "  "+cutoverStepOrphan+"\n  helm template "), wantSub: "out of order"},
 			{name: "pre-render with different arguments", block: mutate(t, documented, `-n "$namespace" "${cutover_args[@]}" > /dev/null`, `-n "$namespace" -f current-values.yaml > /dev/null`), wantSub: "helm template"},
-			{name: "server dry run", block: mutate(t, documented, cutoverBlockSteps[5], cutoverBlockSteps[5]+" --dry-run=server"), wantSub: "--dry-run"},
+			{name: "server dry run", block: mutate(t, documented, cutoverStepUpgrade, cutoverStepUpgrade+" --dry-run=server"), wantSub: "--dry-run"},
 		} {
 			t.Run("rejects "+tc.name, func(t *testing.T) {
 				problems := cutoverBlockProblems(tc.block)
@@ -5694,25 +5806,43 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			"it needs `jq`",
 			"`set -euo pipefail` subshell",
 			"reads the latest revision, even a failed one",
+			"`pending-*` status",
 			"the last `deployed` revision",
+			"Adopted pods stay running without restarting only when `spec.template` and `configmap.yaml` (`checksum/config`) are unchanged",
+			"`RollingUpdate`",
 			"the chart omits `spec.replicas`",
 			"--set autoscaling.minReplicas=<current-replicas>",
+			"`OrderedReady`",
+			"takes longer than one HPA sync period",
+			"still triggers a rolling restart",
+			"kubectl get statefulset <release> -n <namespace>",
+			"may have recreated the StatefulSet",
 			"without its `kubectl delete` line",
 		} {
 			if !strings.Contains(readme, want) {
 				t.Errorf("deploy/README.md is missing the cutover guidance %q", want)
 			}
 		}
-		// The recreated StatefulSet keeps every pod only when it renders
-		// enough replicas, which it does not while an HPA owns the count.
-		if stale := "are adopted intact by the recreated StatefulSet."; strings.Contains(readme, stale) {
-			t.Errorf("deploy/README.md still promises without conditions that pods %q", stale)
+		// Reject stale unconditional promises about pod adoption, single-sync
+		// recovery, zero-restart in-place upgrades, and always-orphaned failures.
+		for _, stale := range []string{
+			"are adopted intact by the recreated StatefulSet.",
+			"every pod is adopted intact as long as",
+			"To limit this to one HPA sync period",
+			"If the highest ordinals must not restart at all, skip this optional cutover and keep the in-place upgrade.",
+			"If `helm upgrade` fails after the delete, the pods keep running without a controller",
+		} {
+			if strings.Contains(readme, stale) {
+				t.Errorf("deploy/README.md still contains overstated cutover claim %q", stale)
+			}
 		}
 	})
 
 	exported := "bigquery:\n  project: my-project\nreplicaCount: 4\n"
 	deployed := helmHistoryJSON("superseded", "deployed")
 	failedAttempt := helmHistoryJSON("superseded", "deployed", "failed")
+	pendingUpgrade := helmHistoryJSON("deployed", "pending-upgrade")
+	unsortedPending := `[{"revision":2,"updated":"2026-12-01T10:01:00.000000000Z","status":"pending-upgrade","chart":"bigquery-otel-collector-0.2.0","app_version":"0.2.0","description":"revision 2"},{"revision":1,"updated":"2026-12-01T10:00:00.000000000Z","status":"deployed","chart":"bigquery-otel-collector-0.2.0","app_version":"0.2.0","description":"revision 1"}]`
 	block := strings.NewReplacer("<release>", cutoverRelease, "<namespace>", cutoverNamespace).Replace(documented)
 	if block == documented {
 		t.Fatal("the cutover block has no <release> or <namespace> placeholder to fill in")
@@ -5730,8 +5860,13 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 			{name: "every step succeeds", sc: cutoverScenario{history: deployed, exported: exported}, wantCalls: 5},
 			{name: "a later failed attempt is not the revision exported", sc: cutoverScenario{history: failedAttempt, exported: exported}, wantCalls: 5},
 			{name: "the newest of several deployed revisions is exported", sc: cutoverScenario{history: helmHistoryJSON("deployed", "deployed", "failed"), exported: exported}, wantCalls: 5},
+			{name: "an older pending revision superseded by a deployed revision proceeds", sc: cutoverScenario{history: helmHistoryJSON("pending-upgrade", "deployed"), exported: exported}, wantCalls: 5},
 			{name: "helm history fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "history"}, wantCalls: 1},
-			{name: "no revision is deployed", sc: cutoverScenario{history: helmHistoryJSON("failed", "pending-upgrade"), exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-upgrade after a deployed revision", sc: cutoverScenario{history: pendingUpgrade, exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-rollback after a deployed revision", sc: cutoverScenario{history: helmHistoryJSON("deployed", "pending-rollback"), exported: exported}, wantCalls: 1},
+			{name: "latest revision is pending-install after a deployed revision", sc: cutoverScenario{history: helmHistoryJSON("deployed", "pending-install"), exported: exported}, wantCalls: 1},
+			{name: "unsorted history with pending-upgrade as highest revision", sc: cutoverScenario{history: unsortedPending, exported: exported}, wantCalls: 1},
+			{name: "no revision is deployed", sc: cutoverScenario{history: helmHistoryJSON("superseded", "failed"), exported: exported}, wantCalls: 1},
 			{name: "the history is empty", sc: cutoverScenario{history: "[]", exported: exported}, wantCalls: 1},
 			{name: "helm get values fails", sc: cutoverScenario{history: deployed, exported: exported, failStep: "export"}, wantCalls: 2},
 			{name: "helm get values prints nothing", sc: cutoverScenario{history: deployed}, wantCalls: 2},
@@ -5795,6 +5930,18 @@ func TestHelmStatefulSetCutoverRunbookStopsAtFirstFailure(t *testing.T) {
 				block:     mutate(t, block, "set -euo pipefail", "set -uo pipefail"),
 				sc:        cutoverScenario{history: deployed, exported: exported, failStep: "render"},
 				wantCalls: 3,
+			},
+			{
+				name:      "without the pending check a pending-upgrade latest revision reaches the delete",
+				block:     dropLine(t, block, "pending-*)"),
+				sc:        cutoverScenario{history: pendingUpgrade, exported: exported},
+				wantCalls: 1,
+			},
+			{
+				name:      "checking the last JSON element instead of max revision misses unsorted pending-upgrade",
+				block:     mutate(t, block, "max_by(.revision)", ".[-1]"),
+				sc:        cutoverScenario{history: unsortedPending, exported: exported},
+				wantCalls: 1,
 			},
 			{
 				name:      "without the empty export check an empty export reaches the delete",
