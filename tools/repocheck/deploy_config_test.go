@@ -3418,8 +3418,6 @@ func TestTerraformRetentionMatchesExporter(t *testing.T) {
 	}
 }
 
-var terraformViewHeredocRE = regexp.MustCompile(`(?s)query\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
-
 const (
 	tfTestProject      = "tf_test_project"
 	tfTestDataset      = "tf_test_dataset"
@@ -3478,14 +3476,7 @@ var terraformCompanionViewSpecs = []terraformViewSpec{
 }
 
 func normalizeCompanionViewSQL(sql string) string {
-	var lines []string
-	for _, line := range strings.Split(sql, "\n") {
-		line, _, _ = strings.Cut(line, "--")
-		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			lines = append(lines, trimmed)
-		}
-	}
-	collapsed := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
+	collapsed := strings.Join(strings.Fields(testsupport.StripSQLComments(sql)), " ")
 	collapsed = strings.ReplaceAll(collapsed, "( ", "(")
 	collapsed = strings.ReplaceAll(collapsed, " )", ")")
 	return collapsed
@@ -3512,7 +3503,7 @@ func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (str
 		}
 		pairs = append(pairs, "${google_bigquery_table."+ref+".table_id}", sub)
 	}
-	substituted := strings.NewReplacer(pairs...).Replace(rawQuery)
+	substituted := strings.NewReplacer(pairs...).Replace(activeSQL)
 	if i := strings.Index(substituted, "${"); i >= 0 {
 		return "", fmt.Sprintf("%s contains an unexpected Terraform interpolation near %q",
 			resource, substituted[i:min(len(substituted), i+60)])
@@ -3525,11 +3516,11 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	if block == "" {
 		return fmt.Sprintf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
 	}
-	m := terraformViewHeredocRE.FindStringSubmatch(block)
-	if m == nil {
-		return fmt.Sprintf("google_bigquery_table.%s has no <<EOT or <<-EOT view query heredoc", tc.resource)
+	rawQuery, ok := testsupport.TerraformHeredocAttribute(block, "query")
+	if !ok {
+		return fmt.Sprintf("google_bigquery_table.%s has no view query heredoc", tc.resource)
 	}
-	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, m[1], tc.refs)
+	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, rawQuery, tc.refs)
 	if problem != "" {
 		return problem
 	}
@@ -3546,7 +3537,140 @@ func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
 	return testsupport.ReplaceTerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`, old, repl)
 }
 
-var terraformDedupOrderByRE = regexp.MustCompile(`(?s)(ORDER BY\s+)(.*?)(\s*\)\s*=\s*1)`)
+var (
+	dedupCloseEqOneRE = regexp.MustCompile(`\)\s*=\s*1\b`)
+	orderByKeywordRE  = regexp.MustCompile(`(?i)\bORDER\s+BY\b`)
+)
+
+func skipSQLQuotedLiteral(s string, i int) int {
+	n := len(s)
+	ch := s[i]
+	if (ch == '\'' || ch == '"') && i+2 < n && s[i+1] == ch && s[i+2] == ch {
+		i += 3
+		for i < n {
+			if s[i] == '\\' && i+1 < n {
+				i += 2
+				continue
+			}
+			if i+2 < n && s[i] == ch && s[i+1] == ch && s[i+2] == ch {
+				return i + 3
+			}
+			i++
+		}
+		return n
+	}
+	i++
+	for i < n && s[i] != '\n' {
+		if s[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		if s[i] == ch {
+			return i + 1
+		}
+		i++
+	}
+	return i
+}
+
+// matchingSQLOpenParen returns the byte index of the '(' matching the ')' at
+// closeIdx in comment-masked SQL, skipping quoted string and identifier literals.
+func matchingSQLOpenParen(masked string, closeIdx int) int {
+	var stack []int
+	for i := 0; i < closeIdx; {
+		switch masked[i] {
+		case '\'', '"', '`':
+			i = skipSQLQuotedLiteral(masked, i)
+		case '(':
+			stack = append(stack, i)
+			i++
+		case ')':
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	if len(stack) == 0 {
+		return -1
+	}
+	return stack[len(stack)-1]
+}
+
+// findTopLevelOrderBy returns the [start, end) byte span of the first
+// `ORDER\s+BY` clause at parenthesis depth 0 in comment-masked SQL.
+func findTopLevelOrderBy(masked string) []int {
+	// Mask nested parenthesized groups and quoted literals to spaces so the
+	// regex only inspects depth-0 SQL keywords while preserving byte offsets.
+	flat := []byte(masked)
+	depth := 0
+	for i := 0; i < len(masked); {
+		switch masked[i] {
+		case '\'', '"', '`':
+			end := skipSQLQuotedLiteral(masked, i)
+			for j := i; j < end; j++ {
+				if flat[j] != '\n' && flat[j] != '\r' {
+					flat[j] = ' '
+				}
+			}
+			i = end
+		case '(':
+			flat[i] = ' '
+			depth++
+			i++
+		case ')':
+			flat[i] = ' '
+			if depth > 0 {
+				depth--
+			}
+			i++
+		default:
+			if depth > 0 && flat[i] != '\n' && flat[i] != '\r' {
+				flat[i] = ' '
+			}
+			i++
+		}
+	}
+	return orderByKeywordRE.FindIndex(flat)
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// dedupOrderByKeysSpan locates the byte span [start, end) of only the ordering
+// keys inside a dedup view's `OVER (... ORDER BY <keys>) = 1` window clause,
+// ignoring SQL comments (masked to spaces while preserving byte offsets).
+func dedupOrderByKeysSpan(rawQuery string) (start, end int, ok bool) {
+	masked := testsupport.MaskSQLComments(rawQuery)
+	for _, closeLoc := range dedupCloseEqOneRE.FindAllStringIndex(masked, -1) {
+		closeParen := closeLoc[0]
+		openParen := matchingSQLOpenParen(masked, closeParen)
+		if openParen < 0 {
+			continue
+		}
+		inner := masked[openParen+1 : closeParen]
+		orderLoc := findTopLevelOrderBy(inner)
+		if orderLoc == nil {
+			continue
+		}
+		keysStart := openParen + 1 + orderLoc[1]
+		keysEnd := closeParen
+		for keysStart < keysEnd && isASCIIWhitespace(masked[keysStart]) {
+			keysStart++
+		}
+		for keysEnd > keysStart && isASCIIWhitespace(masked[keysEnd-1]) {
+			keysEnd--
+		}
+		if keysStart >= keysEnd {
+			continue
+		}
+		return keysStart, keysEnd, true
+	}
+	return 0, 0, false
+}
 
 type terraformDedupOrderByMutationCase struct {
 	name     string
@@ -3573,20 +3697,17 @@ var terraformDedupOrderByMutations = []terraformDedupOrderByMutationCase{
 }
 
 func mutateTerraformDedupOrderBy(mainTF, resource, newOrder string) string {
-	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`)
-	if block == "" {
+	start, end, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "`+resource+`"`, "query")
+	if !ok {
 		return mainTF
 	}
-	m := terraformViewHeredocRE.FindStringSubmatch(block)
-	if m == nil {
+	rawQuery := mainTF[start:end]
+	keysStart, keysEnd, ok := dedupOrderByKeysSpan(rawQuery)
+	if !ok {
 		return mainTF
 	}
-	loc := terraformDedupOrderByRE.FindStringSubmatchIndex(m[1])
-	if loc == nil {
-		return mainTF
-	}
-	mutatedQuery := m[1][:loc[4]] + newOrder + m[1][loc[5]:]
-	return replaceTerraformViewBlock(mainTF, resource, m[1], mutatedQuery)
+	mutatedQuery := rawQuery[:keysStart] + newOrder + rawQuery[keysEnd:]
+	return mainTF[:start] + mutatedQuery + mainTF[end:]
 }
 
 // Each dedup and companion view in deploy/terraform/main.tf must match the SQL
@@ -3685,6 +3806,12 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 		if withBraceComment == mainTF {
 			t.Fatal("failed to inject column-0 brace comment into otel_metrics_dedup")
 		}
+		// The injected block comment must be ignored by the parity check so the
+		// mismatch after mutateTerraformDedupOrderBy is strictly attributed to
+		// the ORDER BY change.
+		if problem := terraformViewSQLProblem(withBraceComment, specByResource["otel_metrics_dedup"]); problem != "" {
+			t.Fatalf("terraformViewSQLProblem(withBraceComment) unexpectedly failed before ORDER BY mutation: %s", problem)
+		}
 		// Replacing ORDER BY after the column-0 brace inside the heredoc must still
 		// succeed across both check and mutation helpers.
 		mutated := mutateTerraformDedupOrderBy(withBraceComment, "otel_metrics_dedup", "receive_time ASC")
@@ -3695,6 +3822,104 @@ func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) 
 		if !strings.Contains(got, "Terraform view otel_metrics_dedup SQL does not match exporter view SQL") {
 			t.Fatalf("got %q, want SQL mismatch after column-0 brace", got)
 		}
+	})
+
+	t.Run("commented_out_query_does_not_shadow_active_view_query", func(t *testing.T) {
+		origStart, origEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "otel_metrics_dedup"`, "query")
+		if !ok {
+			t.Fatal("missing active query heredoc in otel_metrics_dedup")
+		}
+		origQuery := mainTF[origStart:origEnd]
+
+		for _, tc := range []struct {
+			name        string
+			commented   string
+			breakActive bool
+			wantSub     string
+		}{
+			{
+				name: "hash_commented_valid_query_does_not_mask_broken_active_query",
+				commented: "#   query = <<-EOT\n# " +
+					strings.ReplaceAll(origQuery, "\n", "\n# ") + "\n#   EOT\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name: "slash_commented_valid_query_does_not_mask_broken_active_query",
+				commented: "//   query = <<-EOT\n// " +
+					strings.ReplaceAll(origQuery, "\n", "\n// ") + "\n//   EOT\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name:        "block_commented_valid_query_does_not_mask_broken_active_query",
+				commented:   "/*\n    query = <<-EOT\n" + origQuery + "\n    EOT\n    */\n    use_legacy_sql = false",
+				breakActive: true,
+				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
+			},
+			{
+				name:        "block_commented_broken_query_does_not_fail_valid_active_query",
+				commented:   "/*\n    query = <<-EOT\n      SELECT 1\n    EOT\n    */\n    use_legacy_sql = false",
+				breakActive: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tf := mainTF
+				if tc.breakActive {
+					tf = mutateTerraformDedupOrderBy(tf, "otel_metrics_dedup", "receive_time ASC")
+				}
+				tf = replaceTerraformViewBlock(tf, "otel_metrics_dedup", "use_legacy_sql = false", tc.commented)
+				if tf == mainTF {
+					t.Fatalf("%s did not modify otel_metrics_dedup", tc.name)
+				}
+				got := terraformViewSQLProblem(tf, specByResource["otel_metrics_dedup"])
+				if tc.wantSub == "" {
+					if got != "" {
+						t.Fatalf("terraformViewSQLProblem(%s) = %q, want empty", tc.name, got)
+					}
+				} else if !strings.Contains(got, tc.wantSub) {
+					t.Fatalf("terraformViewSQLProblem(%s) = %q, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
+		}
+
+		t.Run("header_line_block_comment_valid_query_does_not_mask_drifted_otel_spans_dedup", func(t *testing.T) {
+			spansHeader := `resource "google_bigquery_table" "otel_spans_dedup"`
+			spansStart, spansEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, spansHeader, "query")
+			if !ok {
+				t.Fatal("missing active query heredoc in otel_spans_dedup")
+			}
+			origSpansQuery := mainTF[spansStart:spansEnd]
+			headerComment := spansHeader + " { /*\n  view {\n    query = <<-EOT\n" + origSpansQuery + "\n    EOT\n  }\n  */\n"
+
+			// Drift the active query first so the commented copy in the header stays valid.
+			driftedActive := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if driftedActive == mainTF {
+				t.Fatal("failed to drift active otel_spans_dedup query")
+			}
+			tfDrifted := strings.Replace(driftedActive, spansHeader+" {\n", headerComment, 1)
+			if tfDrifted == driftedActive {
+				t.Fatal("failed to inject header-line block comment into drifted otel_spans_dedup")
+			}
+			wantSub := "Terraform view otel_spans_dedup SQL does not match exporter view SQL"
+			if got := terraformViewSQLProblem(tfDrifted, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + drifted active) = %q, want substring %q", got, wantSub)
+			}
+
+			// When active query is valid, header-line block comment passes and
+			// mutateTerraformDedupOrderBy splices only the active query (leaving the comment intact).
+			tfValid := strings.Replace(mainTF, spansHeader+" {\n", headerComment, 1)
+			if got := terraformViewSQLProblem(tfValid, specByResource["otel_spans_dedup"]); got != "" {
+				t.Fatalf("terraformViewSQLProblem(header comment + valid active) = %q, want empty", got)
+			}
+			spliced := mutateTerraformDedupOrderBy(tfValid, "otel_spans_dedup", "receive_time_unix_nano ASC")
+			if !strings.Contains(spliced, headerComment) {
+				t.Fatal("mutateTerraformDedupOrderBy mutated the commented copy inside the header-line block comment")
+			}
+			if got := terraformViewSQLProblem(spliced, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
+				t.Fatalf("terraformViewSQLProblem(header comment + spliced active) = %q, want substring %q", got, wantSub)
+			}
+		})
 	})
 }
 
@@ -3726,6 +3951,64 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
 		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
 			t.Fatalf("got %q, want SQL mismatch", got)
+		}
+	})
+
+	t.Run("order_by_spacing_and_leading_comments_splice_only_active_ordering_keys", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			old  string
+			repl string
+		}{
+			{
+				name: "double_space_between_order_and_by",
+				old:  "ORDER BY",
+				repl: "ORDER  BY",
+			},
+			{
+				name: "inline_comment_between_order_and_by",
+				old:  "ORDER BY",
+				repl: "ORDER /* tie-break */ BY",
+			},
+			{
+				name: "leading_line_comment_mentioning_order_by",
+				old:  "SELECT *",
+				repl: "-- ORDER BY fake_col DESC\n      SELECT *",
+			},
+			{
+				name: "leading_block_comment_mentioning_order_by_and_close",
+				old:  "SELECT *",
+				repl: "/* ORDER BY fake_col ) = 1 */\n      SELECT *",
+			},
+			{
+				name: "trailing_comment_after_ordering_keys_preserved",
+				old:  "receive_time_unix_nano DESC",
+				repl: "receive_time_unix_nano DESC -- tie-break",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prepared := replaceTerraformViewBlock(mainTF, "otel_spans_dedup", tc.old, tc.repl)
+				if prepared == mainTF {
+					t.Fatalf("setup %s did not modify otel_spans_dedup", tc.name)
+				}
+				if problem := terraformViewSQLProblem(prepared, terraformDedupViewSpecs[0]); problem != "" {
+					t.Fatalf("prepared %s unexpectedly failed parity: %s", tc.name, problem)
+				}
+				// Splicing equivalent keys must preserve surrounding SQL/comments and remain green.
+				sameKeys := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+				if problem := terraformViewSQLProblem(sameKeys, terraformDedupViewSpecs[0]); problem != "" {
+					t.Fatalf("splicing equivalent keys on %s corrupted SQL: %s", tc.name, problem)
+				}
+				// Splicing drifted keys must fail parity.
+				drifted := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "receive_time_unix_nano ASC")
+				if drifted == prepared {
+					t.Fatalf("mutateTerraformDedupOrderBy(%s) did not modify SQL", tc.name)
+				}
+				got := terraformViewSQLProblem(drifted, terraformDedupViewSpecs[0])
+				if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
+					t.Fatalf("got %q, want SQL mismatch for %s", got, tc.name)
+				}
+			})
 		}
 	})
 }
