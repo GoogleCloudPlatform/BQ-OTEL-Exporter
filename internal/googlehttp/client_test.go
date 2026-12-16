@@ -28,6 +28,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 )
 
 func resetAmbientAuthEnv(t *testing.T) {
@@ -934,4 +935,167 @@ func slicesEqualPolicyCalls(got, want []policyCall) bool {
 		}
 	}
 	return true
+}
+
+func TestExtractUniverseDomain(t *testing.T) {
+	if got := extractUniverseDomain(nil); got != "" {
+		t.Fatalf("extractUniverseDomain(nil) = %q, want empty", got)
+	}
+	got := extractUniverseDomain([]option.ClientOption{
+		nil,
+		option.WithEndpoint("https://example.com"),
+		option.WithUniverseDomain("first.universe.example"),
+		nil,
+		option.WithUniverseDomain("second.universe.example"),
+	})
+	if got != "second.universe.example" {
+		t.Fatalf("extractUniverseDomain() = %q, want %q", got, "second.universe.example")
+	}
+}
+
+func TestNewClientADCForwardsUniverseDomain(t *testing.T) {
+	const customUniverse = "custom.universe.example"
+	scopes := []string{"https://www.googleapis.com/auth/devstorage.read_write"}
+
+	isolateADC := func(t *testing.T) {
+		t.Helper()
+		resetAmbientAuthEnv(t)
+		home := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", home)
+		t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+	}
+
+	t.Run("forwards_option_universe_domain_to_detect_default", func(t *testing.T) {
+		isolateADC(t)
+
+		var (
+			detectCalls  atomic.Int32
+			gotDetectUD  atomic.Value
+			sawAuthToken atomic.Bool
+		)
+		orig := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = orig })
+		detectDefaultCredentials = func(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+			detectCalls.Add(1)
+			gotDetectUD.Store(opts.UniverseDomain)
+			ud := opts.UniverseDomain
+			if ud == "" {
+				ud = "googleapis.com"
+			}
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{Value: "adc-universe-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+				}),
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return ud, nil
+				}),
+			}), nil
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") == "Bearer adc-universe-token" {
+				sawAuthToken.Store(true)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		// Verify default endpoint template resolves against the custom universe domain.
+		_, templatedEndpoint, templatedCleanup, err := NewClient(
+			context.Background(),
+			scopes,
+			internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN"),
+			option.WithUniverseDomain(customUniverse),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() with template failed: %v", err)
+		}
+		defer templatedCleanup()
+		if want := "https://storage." + customUniverse; templatedEndpoint != want {
+			t.Fatalf("NewClient() endpoint = %q, want %q", templatedEndpoint, want)
+		}
+		if got, _ := gotDetectUD.Load().(string); got != customUniverse {
+			t.Fatalf("templated NewClient DetectOptions.UniverseDomain = %q, want %q", got, customUniverse)
+		}
+
+		// Verify ADC detection receives DetectOptions.UniverseDomain on an API request.
+		detectCalls.Store(0)
+		gotDetectUD.Store("")
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			scopes,
+			option.WithEndpoint(srv.URL),
+			option.WithUniverseDomain(customUniverse),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() failed: %v", err)
+		}
+		defer cleanup()
+
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("client.Get() failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+
+		if got := detectCalls.Load(); got != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", got)
+		}
+		if got, _ := gotDetectUD.Load().(string); got != customUniverse {
+			t.Fatalf("DetectOptions.UniverseDomain = %q, want %q", got, customUniverse)
+		}
+		if !sawAuthToken.Load() {
+			t.Fatal("expected request to carry Bearer token from detected ADC credentials")
+		}
+	})
+
+	t.Run("last_withUniverseDomain_wins", func(t *testing.T) {
+		isolateADC(t)
+
+		var gotDetectUD string
+		orig := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = orig })
+		detectDefaultCredentials = func(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+			gotDetectUD = opts.UniverseDomain
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{Value: "tok", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+				}),
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return opts.UniverseDomain, nil
+				}),
+			}), nil
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			scopes,
+			option.WithUniverseDomain("first.universe.example"),
+			option.WithUniverseDomain("second.universe.example"),
+			option.WithEndpoint(srv.URL),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() failed: %v", err)
+		}
+		defer cleanup()
+
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("client.Get() failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+
+		if gotDetectUD != "second.universe.example" {
+			t.Fatalf("DetectOptions.UniverseDomain = %q, want %q", gotDetectUD, "second.universe.example")
+		}
+	})
 }

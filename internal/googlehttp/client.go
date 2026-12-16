@@ -320,6 +320,16 @@ func hasAuthOption(opts []option.ClientOption) bool {
 	return false
 }
 
+func extractUniverseDomain(opts []option.ClientOption) string {
+	var domain string
+	for _, opt := range opts {
+		if typ := reflect.TypeOf(opt); typ != nil && typ.Name() == "withUniverseDomain" {
+			domain = reflect.ValueOf(opt).String()
+		}
+	}
+	return domain
+}
+
 // NewClient creates an API client and returns its endpoint and pool cleanup.
 // It also owns ADC token transport when options only configure the API.
 // Explicit credentials and HTTP clients retain their caller-owned lifetime.
@@ -333,7 +343,11 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	}
 	closeAuth := func() {}
 	if !hasAuthOption(opts) {
-		creds, cleanup, err := Credentials(credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true}, nil)
+		creds, cleanup, err := Credentials(credentials.DetectOptions{
+			Scopes:           scopes,
+			UseSelfSignedJWT: true,
+			UniverseDomain:   extractUniverseDomain(opts),
+		}, nil)
 		if err != nil {
 			return nil, "", nil, err
 		}

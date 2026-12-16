@@ -757,6 +757,96 @@ func TestEndpointAdminURLRequiresTLSUnlessLoopback(t *testing.T) {
 	}
 }
 
+func TestConfigEndpointStorageURLRequiresTLSUnlessLoopback(t *testing.T) {
+	for _, storageURL := range []string{
+		"https://storage.example.com",
+		"https://storage.apis-tpclp.goog/storage/v1/",
+		"http://127.0.0.1:4443",
+		"http://localhost:4443",
+		"http://[::1]:4443",
+		"http://127.0.0.1:4443/upload/storage/v1/",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("storage_url %q should be allowed: %v", storageURL, err)
+		}
+	}
+
+	for storageURL, want := range map[string]string{
+		"http://storage.example.com":       "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://10.0.0.5:4443":             "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://localhost:80@attacker.com": "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://attacker.com#localhost":    "endpoint.storage_url must use https:// unless it is a loopback address",
+		"ftp://storage.example.com":        "endpoint.storage_url must be an absolute http(s):// URL",
+		"not-a-url":                        "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://":                         "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://:4443":                    "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://storage.example.com:":     "endpoint.storage_url must be an absolute http(s):// URL",
+		"http://[::1]:":                    "endpoint.storage_url must be an absolute http(s):// URL",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("storage_url %q: Validate() = %v, want an error containing %q", storageURL, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), storageURL) {
+			t.Errorf("storage_url %q: Validate() leaked raw URL in error %q", storageURL, err.Error())
+		}
+	}
+
+	t.Run("non-loopback http storage_url rejected even with without_authentication", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "127.0.0.1:9050"
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Endpoint.StorageURL = "http://storage.example.com"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "endpoint.storage_url must use https:// unless it is a loopback address") {
+			t.Fatalf("Validate() = %v, want loopback guard error for storage_url", err)
+		}
+	})
+
+	t.Run("storage_url errors redact embedded URL credentials", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			raw     string
+			wantErr string
+			secrets []string
+		}{
+			{
+				name:    "non-http scheme",
+				raw:     "ftp://alice:s3cr3t_storage_ftp@storage.example.com/v1?token=tok_ftp",
+				wantErr: "endpoint.storage_url must be an absolute http(s):// URL",
+				secrets: []string{"alice", "s3cr3t_storage_ftp", "tok_ftp"},
+			},
+			{
+				name:    "non-loopback http",
+				raw:     "http://bob:s3cr3t_storage_http@10.0.0.5:4443/v1?key=tok_http",
+				wantErr: "endpoint.storage_url must use https:// unless it is a loopback address",
+				secrets: []string{"bob", "s3cr3t_storage_http", "tok_http"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Endpoint.StorageURL = tc.raw
+				err := cfg.Validate()
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), tc.raw) {
+					t.Fatalf("Validate() leaked raw URL: %v", err)
+				}
+				for _, secret := range tc.secrets {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("Validate() leaked %q: %v", secret, err)
+					}
+				}
+			})
+		}
+	})
+}
+
 func TestValidateEndpointRedactsURLCredentials(t *testing.T) {
 	t.Run("non-http admin_url strips URL and secrets", func(t *testing.T) {
 		cfg := validConfig()

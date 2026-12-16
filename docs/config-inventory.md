@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **107 keys**: 94 stable and **13 experimental**. Keys
+The exporter declares **108 keys**: 95 stable and **13 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -98,6 +98,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `credentials.sts_audience` | `string` | `""` | v0.3.0 | stable | Target STS audience sent during token exchange for `gdch_service_account` credentials. Required when using `gdch_service_account` credentials; unused by other credential types, though any non-empty value is still validated. A `gdch_service_account` key needs an ECDSA P-256 `private_key`, an absolute `https://` `token_uri`, and a `ca_cert_path` naming a regular PEM file of at most 1 MiB. A key from application default credentials (any file name, or the gcloud well-known file) or an impersonation source gets the same checks before any token exchange, and its `universe_domain` (`googleapis.com` when omitted) must equal the client universe domain exactly. |
 | `endpoint.url` | `string` | `""` | v0.0.1 | stable | Alternate Storage Write API gRPC endpoint (emulator, Private Service Connect, Sovereign Cloud). |
 | `endpoint.admin_url` | `string` | `""` | v0.0.1 | stable | Alternate BigQuery REST v2 endpoint for startup metadata checks and DDL. |
+| `endpoint.storage_url` | `string` | `""` | v0.3.0 | stable | Alternate Cloud Storage REST API endpoint for oversized payload offloading; accepts either a base host URL (`https://storage.<universe>`) or a `/storage/v1` or `/upload/storage/v1` API root (normalized automatically). Plain `http://` is accepted only for a loopback address. |
 | `endpoint.insecure` | `bool` | `false` | v0.0.1 | stable | Disables TLS; accepted only for a loopback `endpoint.url`. |
 | `endpoint.without_authentication` | `bool` | `false` | v0.0.1 | stable | Sends no credentials; accepted only for a loopback `endpoint.url`. |
 | `auto_create.dataset` | `bool` | `false` | v0.0.1 | stable | Creates the dataset at startup if absent. |
