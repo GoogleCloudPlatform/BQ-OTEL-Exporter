@@ -199,8 +199,11 @@ persistentQueue:
   # spec.serviceName already equals "<release>", pin equal to "<release>"
   # (creates no new headless Service and accepts any valid DNS-1123 release
   # name, such as "1-prod"); for fresh installs, use a lowercase-letter-
-  # starting DNS-1035 release name of at most 53 characters (and set an
+  # starting DNS-1035 release name of at most 52 characters (and set an
   # explicit DNS-1035 label here if overriding the headless Service name).
+  # The bound is one below Helm's limit because the StatefulSet controller
+  # labels each pod controller-revision-hash "<release>-<hash>" with a hash
+  # of up to 10 characters, and a label value holds at most 63 characters.
   serviceName: ""
   storageClass: ""
   size: 1Gi

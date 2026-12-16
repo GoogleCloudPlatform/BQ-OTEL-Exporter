@@ -5,6 +5,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,7 +29,27 @@ import (
 const (
 	contribVerifyWorkflowPath = ".github/workflows/contrib-verify.yml"
 	contribVerifyScriptPath   = "scripts/verify_contrib_gates.sh"
+
+	// contribVerifyBashTimeout bounds each bash run of a contrib-verify step or
+	// of scripts/verify_contrib_gates.sh, and contribStageCLITimeout each go run
+	// of the stage CLI, which compiles it first. A run that hits its bound
+	// fails the test rather than passing for a rejection the test expects.
+	contribVerifyBashTimeout = 2 * time.Minute
+	contribStageCLITimeout   = 5 * time.Minute
 )
+
+// runContribVerifyBash runs bash with args and env (nil inherits the test's
+// environment) under contribVerifyBashTimeout, and returns its combined output.
+func runContribVerifyBash(tb testing.TB, label string, env []string, args ...string) ([]byte, error) {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(tb.Context(), contribVerifyBashTimeout)
+	defer cancel()
+	cmd := newBoundedBashCommand(ctx, args...)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	failIfBoundedCommandTimedOut(ctx, tb, label, err, out)
+	return out, err
+}
 
 type contribVerifyInput struct {
 	Type     string `yaml:"type"`
@@ -172,7 +194,10 @@ func workflowExpressions(s string) []string {
 	return out
 }
 
-func validateContribVerifyWorkflow(raw []byte) error {
+// validateContribVerifyWorkflow checks the contrib-verify workflow text raw.
+// goRelease is the patched Go release every setup-go step must pin, which
+// tests take from example/Dockerfile.
+func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 	var wf contribVerifyWorkflow
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return fmt.Errorf("unmarshal workflow YAML: %w", err)
@@ -404,8 +429,8 @@ func validateContribVerifyWorkflow(raw []byte) error {
 						return fmt.Errorf("job %q setup-go step sets conditional if %q", jobID, step.If)
 					}
 					setupGoIdx = i
-					if got := fmt.Sprint(step.With["go-version"]); got != "1.27.5" {
-						return fmt.Errorf("job %q setup-go go-version = %q, want 1.27.5", jobID, got)
+					if got := fmt.Sprint(step.With["go-version"]); got != goRelease {
+						return fmt.Errorf("job %q setup-go go-version = %q, want %q", jobID, got, goRelease)
 					}
 				case strings.HasPrefix(step.Uses, "actions/upload-artifact@"):
 					ifCond := strings.TrimSpace(step.If)
@@ -534,7 +559,13 @@ func validateContribVerifyWorkflow(raw []byte) error {
 
 func TestContribVerifyWorkflowContract(t *testing.T) {
 	raw := []byte(testsupport.ReadRepoText(t, contribVerifyWorkflowPath))
-	require.NoError(t, validateContribVerifyWorkflow(raw))
+	goRelease := pinnedGoRelease(t)
+	require.NoError(t, validateContribVerifyWorkflow(raw, goRelease))
+	// The setup-go pins are compared with the release passed in, not with a
+	// literal: once example/Dockerfile moves to another release (here the
+	// pinned one with a 0 appended), the unchanged workflow lags it and fails.
+	bumped := goRelease + "0"
+	require.ErrorContains(t, validateContribVerifyWorkflow(raw, bumped), fmt.Sprintf("setup-go go-version = %q, want %q", goRelease, bumped))
 }
 
 // contribVerifyStepRun returns the run script of the step with the given id in
@@ -550,7 +581,7 @@ func contribVerifyStepRun(t *testing.T, jobID, stepID string) string {
 		require.NotEmpty(t, strings.TrimSpace(step.Run), "job %q step %q must have a run script", jobID, stepID)
 		p := filepath.Join(t.TempDir(), stepID+".sh")
 		require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+step.Run+"\n"), 0o600))
-		require.NoError(t, checkBashSyntax(p))
+		require.NoError(t, checkBashSyntax(t, p))
 		return step.Run
 	}
 	require.FailNowf(t, "step not found", "job %q has no step with id %q", jobID, stepID)
@@ -643,15 +674,13 @@ func TestContribVerifyWorkflowResolveMainScript(t *testing.T) {
 			outFile := filepath.Join(t.TempDir(), "github_output.txt")
 			require.NoError(t, os.WriteFile(outFile, nil, 0o600))
 
-			cmd := exec.Command("bash", "--noprofile", "--norc", "-c", resolveRun)
-			cmd.Env = append(os.Environ(),
+			out, err := runContribVerifyBash(t, "resolve-main step", append(os.Environ(),
 				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
 				"GITHUB_OUTPUT="+outFile,
 				"FAKE_GIT_LOG="+gitLog,
 				"FAKE_LS_REMOTE_OUT="+tc.lsOut,
 				fmt.Sprintf("FAKE_GIT_EXIT=%d", tc.gitExit),
-			)
-			out, err := cmd.CombinedOutput()
+			), "--noprofile", "--norc", "-c", resolveRun)
 
 			logBytes, readErr := os.ReadFile(gitLog)
 			require.NoErrorf(t, readErr, "git shim was never called; output: %s", out)
@@ -723,11 +752,14 @@ func TestContribVerifyWorkflowDriftReportScript(t *testing.T) {
 				env = append(env, name+"="+p)
 			}
 
-			cmd := exec.Command("bash", "--noprofile", "--norc", "-c", reportRun)
+			ctx, cancel := context.WithTimeout(t.Context(), contribVerifyBashTimeout)
+			defer cancel()
+			cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", reportRun)
 			cmd.Env = env
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			stdout, err := cmd.Output()
+			failIfBoundedCommandTimedOut(ctx, t, "report-drift step", err, slices.Concat(stdout, stderr.Bytes()))
 			require.NoErrorf(t, err, "report-drift failed: %s", stderr.String())
 			assert.Empty(t, stderr.String())
 
@@ -774,6 +806,7 @@ func TestContribVerifyWorkflowWeeklyCronRE(t *testing.T) {
 
 func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 	base := testsupport.ReadRepoText(t, contribVerifyWorkflowPath)
+	goRelease := pinnedGoRelease(t)
 
 	cases := []struct {
 		name    string
@@ -1286,10 +1319,17 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			name: "checkout step ordered after setup-go",
 			mutate: func(s string) string {
 				checkoutBlock := "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          persist-credentials: false\n\n"
-				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '1.27.5'\n          cache: true\n\n"
+				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '" + goRelease + "'\n          cache: true\n\n"
 				return strings.Replace(s, checkoutBlock+setupGoBlock, setupGoBlock+checkoutBlock, 1)
 			},
 			wantErr: "step order",
+		},
+		{
+			name: "setup-go pins the go.mod minimum instead of the example/Dockerfile release",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go-version: '"+goRelease+"'", "go-version: '1.26.0'", 1)
+			},
+			wantErr: "setup-go go-version = \"1.26.0\"",
 		},
 	}
 
@@ -1297,16 +1337,17 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := tc.mutate(base)
 			require.NotEqual(t, base, mutated, "test mutation had no effect")
-			err := validateContribVerifyWorkflow([]byte(mutated))
+			err := validateContribVerifyWorkflow([]byte(mutated), goRelease)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
 }
 
-func checkBashSyntax(path string) error {
-	cmd := exec.Command("bash", "-n", path)
-	out, err := cmd.CombinedOutput()
+// checkBashSyntax runs bash -n on path.
+func checkBashSyntax(tb testing.TB, path string) error {
+	tb.Helper()
+	out, err := runContribVerifyBash(tb, "bash -n "+path, nil, "-n", path)
 	if err != nil {
 		return fmt.Errorf("bash -n %s: %w: %s", path, err, strings.TrimSpace(string(out)))
 	}
@@ -1338,11 +1379,11 @@ func TestVerifyContribGatesScript(t *testing.T) {
 	assert.NotContains(t, script, "go mod tidy -compat=1.26.0")
 
 	if _, lookErr := exec.LookPath("bash"); lookErr == nil {
-		require.NoError(t, checkBashSyntax(scriptAbsPath))
+		require.NoError(t, checkBashSyntax(t, scriptAbsPath))
 
 		badPath := filepath.Join(t.TempDir(), "broken.sh")
 		require.NoError(t, os.WriteFile(badPath, []byte("#!/usr/bin/env bash\nif [ -z x; then\n"), 0o600))
-		require.Error(t, checkBashSyntax(badPath))
+		require.Error(t, checkBashSyntax(t, badPath))
 	}
 }
 
@@ -1385,7 +1426,7 @@ WORK_DIR=%s
 %s
 stage_testbed
 `, posixSingleQuote(repoDir), posixSingleQuote(contribDir), posixSingleQuote(workDir), helpers)
-		return exec.Command("bash", "-c", runScript).CombinedOutput()
+		return runContribVerifyBash(tb, "stage_testbed", nil, "-c", runScript)
 	}
 
 	runWireTestbed := func(tb *testing.T, contribDir, workDir, localRepoDir string) ([]byte, error) {
@@ -1399,7 +1440,7 @@ LOCAL_REPO_DIR=%s
 %s
 wire_testbed_files
 `, posixSingleQuote(contribDir), posixSingleQuote(workDir), posixSingleQuote(localRepoDir), helpers)
-		return exec.Command("bash", "-c", runScript).CombinedOutput()
+		return runContribVerifyBash(tb, "wire_testbed_files", nil, "-c", runScript)
 	}
 
 	t.Run("stage_testbed succeeds on real staging doc", func(t *testing.T) {
@@ -1729,9 +1770,7 @@ esac
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			gitLog, env := newShimEnv(t, tc.envKey+"="+tc.envVal)
-			cmd := exec.Command("bash", scriptAbsPath)
-			cmd.Env = env
-			out, err := cmd.CombinedOutput()
+			out, err := runContribVerifyBash(t, contribVerifyScriptPath, env, scriptAbsPath)
 			require.Error(t, err)
 			var exitErr *exec.ExitError
 			require.ErrorAs(t, err, &exitErr)
@@ -1767,9 +1806,7 @@ esac
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gitLog, env := newShimEnv(t, tc.envs...)
-			cmd := exec.Command("bash", scriptAbsPath)
-			cmd.Env = env
-			out, err := cmd.CombinedOutput()
+			out, err := runContribVerifyBash(t, contribVerifyScriptPath, env, scriptAbsPath)
 			require.Error(t, err, "expected shim git fetch exit 99, output: %s", string(out))
 			logBytes, readErr := os.ReadFile(gitLog)
 			require.NoError(t, readErr)
@@ -1781,19 +1818,27 @@ esac
 func TestContribStageCLI(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
 	stagePkg := filepath.Join(repoRoot, "tools", "internal", "contribcheck", "stage")
+	runStage := func(t *testing.T, args ...string) ([]byte, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), contribStageCLITimeout)
+		defer cancel()
+		cmd := newBoundedCommand(ctx, "go", append([]string{"run", "-p", "2", stagePkg}, args...)...)
+		cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
+		out, err := cmd.CombinedOutput()
+		failIfBoundedCommandTimedOut(ctx, t, "stage CLI", err, out)
+		return out, err
+	}
 	for _, pr := range []int{1, 2, 3} {
 		t.Run(fmt.Sprintf("pr-%d", pr), func(t *testing.T) {
 			outDir := t.TempDir()
 			chlogFile := filepath.Join(outDir, ".chloggen", fmt.Sprintf("pr-%d.yaml", pr))
-			cmd := exec.Command("go", "run", "-p", "2", stagePkg,
+			out, err := runStage(t,
 				"--repo", repoRoot,
 				"--pr", fmt.Sprintf("%d", pr),
 				"--out", outDir,
 				"--chlog-out", chlogFile,
 				"--issue", "12345",
 			)
-			cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
-			out, err := cmd.CombinedOutput()
 			require.NoErrorf(t, err, "stage CLI failed: %s", string(out))
 
 			_, statErr := os.Stat(filepath.Join(outDir, filepath.FromSlash(contribcheck.ComponentDir), "factory.go"))
@@ -1805,9 +1850,7 @@ func TestContribStageCLI(t *testing.T) {
 	}
 
 	t.Run("negative invalid PR rejected", func(t *testing.T) {
-		cmd := exec.Command("go", "run", "-p", "2", stagePkg, "--pr", "9", "--out", t.TempDir())
-		cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
-		out, err := cmd.CombinedOutput()
+		out, err := runStage(t, "--pr", "9", "--out", t.TempDir())
 		require.Error(t, err)
 		assert.Contains(t, string(out), "pr must be 1, 2, or 3")
 	})
@@ -1830,9 +1873,7 @@ func TestContribStageCLI(t *testing.T) {
 				wantErr: "issue number",
 			},
 		} {
-			cmd := exec.Command("go", append([]string{"run", "-p", "2", stagePkg}, tc.args...)...)
-			cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
-			out, err := cmd.CombinedOutput()
+			out, err := runStage(t, tc.args...)
 			require.Error(t, err)
 			assert.Contains(t, string(out), tc.wantErr)
 		}

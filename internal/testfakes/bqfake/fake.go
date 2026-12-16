@@ -2547,7 +2547,8 @@ func (s *Server) UniqueAckedBytes() int64 {
 	return s.uniqueAckedBytes
 }
 
-// Rows returns a deep copy of all decoded rows appended to table.
+// Rows returns a deep copy of all decoded rows appended to table. Values have
+// the Go types that DecodeProtoRow documents.
 func (s *Server) Rows(table string) []map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -5097,6 +5098,11 @@ func DecodeRowWithSchema(ts *storagepb.TableSchema, raw []byte) (map[string]any,
 
 // DecodeProtoRow unmarshals a serialized protobuf message against md into a
 // nested map[string]any keyed by field name.
+//
+// Integer fields decode as int64, including uint32 and fixed32 protobuf map
+// keys and values. The exception is a uint64 or fixed64 map key or value,
+// which is uint64 at every magnitude, so a lookup with int64(7) misses a
+// uint64(7) key.
 func DecodeProtoRow(md protoreflect.MessageDescriptor, raw []byte) (map[string]any, error) {
 	msg, err := unmarshalRow(md, raw)
 	if err != nil {
@@ -5174,7 +5180,8 @@ func mapValueToGo(valFD protoreflect.FieldDescriptor, v protoreflect.Value) any 
 
 // mapScalarToGo preserves unsigned 64-bit protobuf map keys and values as
 // uint64 so entries above math.MaxInt64 do not wrap negative, while keeping
-// non-map BigQuery INT64 column decoding on int64 via scalarToGo.
+// non-map BigQuery INT64 column decoding on int64 via scalarToGo. Small
+// entries are uint64 too, so a lookup with int64(7) misses a uint64(7) key.
 func mapScalarToGo(fd protoreflect.FieldDescriptor, v protoreflect.Value) any {
 	switch fd.Kind() {
 	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
