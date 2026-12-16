@@ -237,7 +237,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 
 Applied before serialization, these stop pathological payloads from becoming
 unqueryable rows or consuming unbounded memory. A breach rejects only the
-offending record, counted under `rejected_rows{reason}` and optionally written
+offending record, counted under `rejected_rows{reason, signal}` and optionally written
 to `otel_quarantine` when `quarantine.enabled` is `true`.
 
 | Option                      | Default  |
@@ -1234,14 +1234,14 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 | `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested). |
 | `otelcol_exporter_bigquery_inflight_requests` | `UpDownCounter (int)` | `{request}` | `{signal, stream_role}` | Dispatched `AppendRows` results not yet terminal. |
 | `otelcol_exporter_bigquery_offload_dedup_hits` | `Counter (int)` | `{hit}` | `{signal}` | Offload attempts satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache (`offload.cache_size`) instead of uploading. |
-| `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by failure class. |
+| `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by signal and failure class. |
 | `otelcol_exporter_bigquery_offloaded_bytes` | `Counter (int)` | `By` | `{signal}` | Bytes offloaded to object storage. |
 | `otelcol_exporter_bigquery_offloaded_payloads` | `Counter (int)` | `{payload}` | `{signal}` | Payloads offloaded to object storage. |
 | `otelcol_exporter_bigquery_quarantine_failed_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Quarantine rows that could not be written to the quarantine table. |
-| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`). |
+| `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`), grouped by signal and reason. |
 | `otelcol_exporter_bigquery_redacted_values` | `Counter (int)` | `{value}` | `{match_type, signal}` | Attribute keys and string values masked by [redaction](#redaction); never records key names or values. |
-| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by rejection reason. |
-| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by retry classification. |
+| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by signal and rejection reason. |
+| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by signal and retry classification. |
 | `otelcol_exporter_bigquery_stream_retirements` | `Counter (int)` | `{retirement}` | `{signal, stream_role}` | Unsafe stream generations retired for recovery. |
 | `otelcol_exporter_bigquery_timeouts_after_dispatch` | `Counter (int)` | `{timeout}` | `{signal, stream_role}` | Export attempts whose context ended after dispatch began. |
 | `otelcol_exporter_bigquery_uncertain_ack_replays` | `Counter (int)` | `{replay}` | `{signal}` | Write chunks returned for caller replay after uncertain stream teardown. |
