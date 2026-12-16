@@ -807,6 +807,9 @@ func TestFallbackIdentityWarningOnStderr(t *testing.T) {
 			if code != 0 {
 				t.Fatalf("run %d: exit %d, stderr %q, stdout:\n%s", runNum, code, stderr, stdout)
 			}
+			if want := "objects  2 archives, 0 other objects skipped, 0 with failures\n"; !strings.Contains(stdout, want) {
+				t.Errorf("run %d: stdout does not contain %q:\n%s", runNum, want, stdout)
+			}
 			trimmed := strings.TrimSpace(stderr)
 			if trimmed == "" {
 				t.Fatalf("run %d: expected warnings on stderr, got empty", runNum)
