@@ -63,12 +63,13 @@ type promAlertHelperSpec struct {
 }
 
 type promAlertSelectorScope struct {
-	start         int
-	end           int
-	baseName      string
-	kind          string
-	allowedLabels map[string]bool
-	absentLabels  map[string]bool
+	start          int
+	end            int
+	baseName       string
+	kind           string
+	allowedLabels  map[string]bool
+	nonEmptyLabels map[string]bool
+	absentLabels   map[string]bool
 }
 
 type promAlertByScope struct {
@@ -96,7 +97,7 @@ var (
 	promAlertDisallowedUnqRE       = regexp.MustCompile(`(?i)\b(?:on|ignoring)\s*\(|\b(?:group_left|group_right|or|and|vector|scalar)\b|[+\-*/%^]`)
 	promAlertUnqRejectedShapeRE    = regexp.MustCompile(`^\s*(?i:sum\s+by)\s*\(\s*job\s*,\s*instance\s*,\s*reason\s*\)\s*\(\s*rate\s*\(\s*\{__name__=~"otelcol_exporter_bigquery_rejected_rows\(_total\)\?"\}\s*\[\s*5m\s*\]\s*\)\s*\)\s*>\s*0(?:\.0+)?\s*$`)
 	promAlertUnqQuarantinedShapeRE = regexp.MustCompile(`^\s*(?i:sum\s+by)\s*\(\s*job\s*,\s*instance\s*,\s*reason\s*\)\s*\(\s*rate\s*\(\s*\{__name__=~"otelcol_exporter_bigquery_quarantined_rows\(_total\)\?"\}\s*\[\s*5m\s*\]\s*\)\s*\)\s*>\s*0(?:\.0+)?\s*$`)
-	promAlertTmplLabelRE           = regexp.MustCompile(`\{\{ *\$labels\.([a-z_]+) *\}\}`)
+	promAlertTmplLabelRE           = regexp.MustCompile(`\{\{-?\s*\$labels\.([a-zA-Z_][a-zA-Z0-9_]*)\s*-?\}\}`)
 	promAlertTmplBlockRE           = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 	promAlertOtelWordRE            = regexp.MustCompile(`\botelcol_[A-Za-z0-9_]+\b`)
 	promConfigKeyRowRE             = regexp.MustCompile("^\\| `([a-z0-9_.]+)` \\|")
@@ -574,7 +575,12 @@ func promAlertValidateExpr(
 			m, ok := md.Telemetry.Metrics[baseName]
 			if !ok {
 				problems = append(problems, fmt.Sprintf("%s: references undeclared BigQuery exporter metric %q (absent from metadata.yaml)", prefix, baseName))
-				selectorScopes = append(selectorScopes, promAlertSelectorScope{start: loc[0], end: loc[1], allowedLabels: selAllowed})
+				selectorScopes = append(selectorScopes, promAlertSelectorScope{
+					start:          loc[0],
+					end:            loc[1],
+					allowedLabels:  selAllowed,
+					nonEmptyLabels: copyLabelSet(selAllowed),
+				})
 				continue
 			}
 			kind = m.kind()
@@ -587,7 +593,12 @@ func promAlertValidateExpr(
 			spec, ok := promAlertAllowedHelperMetrics[baseName]
 			if !ok {
 				problems = append(problems, fmt.Sprintf("%s: references unallowlisted metric %q", prefix, baseName))
-				selectorScopes = append(selectorScopes, promAlertSelectorScope{start: loc[0], end: loc[1], allowedLabels: selAllowed})
+				selectorScopes = append(selectorScopes, promAlertSelectorScope{
+					start:          loc[0],
+					end:            loc[1],
+					allowedLabels:  selAllowed,
+					nonEmptyLabels: copyLabelSet(selAllowed),
+				})
 				continue
 			}
 			isHelperMetric = true
@@ -604,16 +615,20 @@ func promAlertValidateExpr(
 			selAllowed[a] = true
 		}
 		selectorScopes = append(selectorScopes, promAlertSelectorScope{
-			start:         loc[0],
-			end:           loc[1],
-			baseName:      baseName,
-			kind:          kind,
-			allowedLabels: selAllowed,
+			start:          loc[0],
+			end:            loc[1],
+			baseName:       baseName,
+			kind:           kind,
+			allowedLabels:  selAllowed,
+			nonEmptyLabels: copyLabelSet(selAllowed),
 		})
 		selIdx := len(selectorScopes) - 1
 
 		absentLabels := map[string]bool{}
 		seenAbsentEq := map[string]bool{}
+		forcesEmpty := map[string]bool{}
+		matchesEmpty := map[string]bool{}
+		forbidsEmpty := map[string]bool{}
 		hasExporterScope := false
 		for _, mm := range promAlertMatcherRE.FindAllStringSubmatch(matchers, -1) {
 			lbl, op, val := mm[1], mm[2], mm[3]
@@ -627,6 +642,38 @@ func promAlertValidateExpr(
 					}
 				} else {
 					delete(absentLabels, lbl)
+				}
+				switch op {
+				case "=":
+					if val == "" {
+						forcesEmpty[lbl] = true
+					} else {
+						forbidsEmpty[lbl] = true
+					}
+				case "!=":
+					if val == "" {
+						forbidsEmpty[lbl] = true
+					}
+				case "=~", "!~":
+					re, rawSyn, err := promCompileAnchoredRegex(val)
+					switch {
+					case err != nil:
+						problems = append(problems, fmt.Sprintf("%s: metric %s invalid regex %q in matcher %s %s: %v", prefix, baseName, val, lbl, op, err))
+						matchesEmpty[lbl] = true
+					case op == "=~":
+						if re.MatchString("") {
+							matchesEmpty[lbl] = true
+							if _, mx, ok := promSyntaxRuneBounds(rawSyn); !ok || mx == 0 {
+								forcesEmpty[lbl] = true
+							}
+						} else {
+							forbidsEmpty[lbl] = true
+						}
+					default:
+						if re.MatchString("") {
+							forbidsEmpty[lbl] = true
+						}
+					}
 				}
 			}
 			if lbl == "exporter" {
@@ -667,6 +714,13 @@ func promAlertValidateExpr(
 		if isHelperMetric && !hasExporterScope {
 			problems = append(problems, fmt.Sprintf("%s: shared exporterhelper metric %s must filter exporter=~%q", prefix, baseName, promExporterFilter))
 		}
+		nonEmptyLabels := copyLabelSet(selAllowed)
+		for lbl := range selAllowed {
+			if forcesEmpty[lbl] || (matchesEmpty[lbl] && !forbidsEmpty[lbl]) {
+				delete(nonEmptyLabels, lbl)
+			}
+		}
+		selectorScopes[selIdx].nonEmptyLabels = nonEmptyLabels
 		selectorScopes[selIdx].absentLabels = absentLabels
 
 		before := strings.TrimRight(masked[:loc[0]], " \t\n\r")
@@ -1167,20 +1221,35 @@ func promValidateFuncArgs(p *promAlertJoinParser, fn string, sig promAlertFuncSi
 	return valid
 }
 
+// promCompileAnchoredRegex validates pattern on its own before anchoring it
+// with ^(?s:...)$, matching Prometheus's matcher parser so unbalanced
+// parentheses such as "prod)(west" cannot become valid once wrapped.
+func promCompileAnchoredRegex(pattern string) (*regexp.Regexp, *syntax.Regexp, error) {
+	rawSyn, err := syntax.Parse(pattern, syntax.Perl|syntax.DotNL)
+	if err != nil {
+		return nil, nil, err
+	}
+	re, err := regexp.Compile("^(?s:" + pattern + ")$")
+	if err != nil {
+		return nil, nil, err
+	}
+	return re, rawSyn, nil
+}
+
 // promTemplateRefs expands rep with the standard library to find whether it
-// has literal text and which capture groups it references, so the template
-// grammar always matches the Go release in use.
+// has literal text and which capture groups unconditionally contribute when
+// non-empty, so the template grammar always matches the Go release in use.
+// Other groups are marked participated-empty (0, 0) rather than unset (-1) so
+// an earlier group with a duplicate name shadows named references (such as
+// ${h}) while explicit numeric references (such as $2) still resolve directly.
 func promTemplateRefs(re *regexp.Regexp, rep string) (hasLiteral bool, refs []int) {
 	n := re.NumSubexp() + 1
-	unset := make([]int, 2*n)
-	for i := range unset {
-		unset[i] = -1
-	}
-	if len(re.ExpandString(nil, rep, "", unset)) > 0 {
+	allEmpty := make([]int, 2*n)
+	if len(re.ExpandString(nil, rep, "", allEmpty)) > 0 {
 		return true, nil
 	}
 	for g := 0; g < n; g++ {
-		m := slices.Clone(unset)
+		m := slices.Clone(allEmpty)
 		m[2*g], m[2*g+1] = 0, 1
 		if len(re.ExpandString(nil, rep, "x", m)) > 0 {
 			refs = append(refs, g)
@@ -1423,26 +1492,12 @@ func promReplacementCanBeEmpty(rep string, re *regexp.Regexp, rawSyn *syntax.Reg
 	if hasLiteral {
 		return false
 	}
-	names := re.SubexpNames()
 	for _, g := range refs {
 		if g == 0 {
 			if srcSurviving || !re.MatchString("") {
 				return false
 			}
 			continue
-		}
-		// A name shared by several groups expands to whichever took part in
-		// the match, so one obligatory group does not make the output non-empty.
-		if names[g] != "" {
-			shared := 0
-			for _, nm := range names {
-				if nm == names[g] {
-					shared++
-				}
-			}
-			if shared > 1 {
-				continue
-			}
 		}
 		if promCaptureMustBeNonEmpty(rawSyn, g, srcSurviving) {
 			return false
@@ -1641,10 +1696,9 @@ func evalPromAlertFunc(p *promAlertJoinParser, fn string, args []promAlertExprVa
 				labelValid = false
 			}
 			if labelValid {
-				if re, err := regexp.Compile("^(?s:" + reSrc + ")$"); err != nil {
+				if re, rawSyn, err := promCompileAnchoredRegex(reSrc); err != nil {
 					p.problems = append(p.problems, fmt.Sprintf("%s: label_replace() invalid regex %q: %v", p.prefix, reSrc, err))
 				} else {
-					rawSyn, _ := syntax.Parse(reSrc, syntax.Perl|syntax.DotNL)
 					if rep != "" {
 						outDeclared[dst] = true
 					}
@@ -1730,11 +1784,12 @@ func evalPromAlertFunc(p *promAlertJoinParser, fn string, args []promAlertExprVa
 			outSurviving = unionLabelSets(outSurviving, args[1].survivingLabels)
 		}
 		return promAlertExprVal{
-			modifiersInvalid: anyModInvalid,
-			hasRatedResult:   a.hasRatedResult,
-			rawSelectors:     slices.Clone(a.rawSelectors),
-			declaredLabels:   outDeclared,
-			survivingLabels:  outSurviving,
+			modifiersInvalid:  anyModInvalid,
+			hasRatedResult:    a.hasRatedResult,
+			rawSelectors:      slices.Clone(a.rawSelectors),
+			rateableSelectors: slices.Clone(a.rateableSelectors),
+			declaredLabels:    outDeclared,
+			survivingLabels:   outSurviving,
 		}
 	case "sort", "sort_desc", "sort_by_label", "sort_by_label_desc":
 		if len(args) < 1 || args[0].isScalar || args[0].isString || args[0].isLabelSelector {
@@ -2381,7 +2436,12 @@ func (p *promAlertJoinParser) parseExpr(minPrec int) promAlertExprVal {
 		}
 		p.pos = opEnd
 
-		hasBool := isPromComparisonOp(op) && p.consumeKeyword("bool")
+		hasBool := p.consumeKeyword("bool")
+		if hasBool && !isPromComparisonOp(op) {
+			p.problems = append(p.problems, fmt.Sprintf("%s: bool modifier is only allowed on comparison operators, not %q", p.prefix, op))
+			p.failed = true
+			return lhs
+		}
 		hasOn := false
 		hasIgnoring := false
 		hasGroupLeft := false
@@ -2584,7 +2644,7 @@ func (p *promAlertJoinParser) parseInfoLabelSelector() (promAlertExprVal, bool) 
 		case "!=":
 			nonEmptyMatcher = val == ""
 		case "=~", "!~":
-			re, err := regexp.Compile("^(?s:" + val + ")$")
+			re, _, err := promCompileAnchoredRegex(val)
 			switch {
 			case err != nil:
 				p.problems = append(p.problems, fmt.Sprintf("%s: info() label selector invalid regex %q: %v", p.prefix, val, err))
@@ -2854,7 +2914,7 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 					rateableSelectors:    []int{selIdx},
 					directSelectorLabels: copyLabelSet(sel.absentLabels),
 					declaredLabels:       copyLabelSet(sel.allowedLabels),
-					survivingLabels:      copyLabelSet(sel.allowedLabels),
+					survivingLabels:      copyLabelSet(sel.nonEmptyLabels),
 				}
 			}
 		}
@@ -2955,6 +3015,10 @@ func (p *promAlertJoinParser) parsePrimary() promAlertExprVal {
 			val.modifiersInvalid = true
 		}
 		return val
+	}
+	if lower == "bool" {
+		p.failed = true
+		return promAlertExprVal{}
 	}
 	hasRange, isSubquery, modOK := p.parsePostfixModifiers(true)
 	if !modOK && p.failed {
@@ -4396,12 +4460,13 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 	}
 
 	cases := []struct {
-		name        string
-		expr        string
-		annotations map[string]string
-		wantSub     string
-		wantAllSubs []string
-		forbidSub   string
+		name          string
+		expr          string
+		annotations   map[string]string
+		wantSub       string
+		wantAllSubs   []string
+		forbidSub     string
+		forbidAllSubs []string
 	}{
 		{
 			name: "valid cross-metric join where each aggregation uses only its own attributes",
@@ -7354,7 +7419,7 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 		},
 		{
 			name:        "rejects_label_replace_finite_repeat_optional_capture",
-			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "$1", "signal", "([a-z]?){2}") >= 0.80`,
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "$1", "signal", "([a-z]*){2}") >= 0.80`,
 			annotations: annotations,
 			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
 			forbidSub:   `could not parse PromQL expression`,
@@ -7603,11 +7668,11 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			forbidSub:   `could not parse PromQL expression`,
 		},
 		{
-			name:        "rejects_annotation_missing_label_without_by_clause_message",
-			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "instance", ".*") >= 0.80`,
-			annotations: annotations,
-			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
-			forbidSub:   `in by (...)`,
+			name:          "rejects_annotation_missing_label_without_by_clause_message",
+			expr:          `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "", "instance", ".*") >= 0.80`,
+			annotations:   annotations,
+			wantSub:       `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidAllSubs: []string{`in by (...)`, `could not parse PromQL expression`},
 		},
 		{
 			name: "rejects_annotation_label_dropped_after_by_clause_message",
@@ -7615,9 +7680,9 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 				max by (job, instance) ({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}),
 				"instance", "", "instance", ".*"
 			) >= 0.80`,
-			annotations: annotations,
-			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
-			forbidSub:   `in by (...)`,
+			annotations:   annotations,
+			wantSub:       `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidAllSubs: []string{`in by (...)`, `could not parse PromQL expression`},
 		},
 		{
 			name:        "rejects_label_replace_invalid_src_label",
@@ -7644,6 +7709,216 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			wantSub:     `sort_by_label_desc() invalid label name ""`,
 			forbidSub:   `could not parse PromQL expression`,
 		},
+		{
+			name: "valid_rate_subquery_over_single_arg_info_counter",
+			expr: `sum by (job, instance, class) (
+				rate(info({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"})[5m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_rate_subquery_over_two_arg_info_counter",
+			expr: `sum by (job, instance, class, service_name) (
+				rate(info({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}, {service_name=~".+"})[5m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.service_name }} {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_increase_subquery_over_two_arg_info_counter",
+			expr: `sum by (job, instance, class, service_name) (
+				increase(info({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"}, {service_name=~".+"})[5m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.service_name }} {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_irate_subquery_over_single_arg_info_counter",
+			expr: `sum by (job, instance, class) (
+				irate(info({__name__=~"otelcol_exporter_bigquery_retries(_total)?", class="quota_exhausted"})[5m:1m])
+			) > 0`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.class }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "rejects_rate_subquery_over_info_gauge",
+			expr: `max by (job, instance) (
+				rate(info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"})[5m:1m])
+			) > 0`,
+			annotations: annotations,
+			wantSub:     `otelcol_exporter_bigquery_backpressure_level is a gauge and must not be wrapped in rate() or increase()`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_label_replace_empty_eq_source_label_deletes_instance",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=""}, "instance", "$1", "table", "(.*)") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_label_replace_empty_regex_source_label_deletes_instance",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=~""}, "instance", "$1", "table", "(.*)") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_label_replace_star_regex_source_label_deletes_instance",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=~".*"}, "instance", "$1", "table", "(.*)") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_label_join_empty_eq_source_label_deletes_instance",
+			expr:        `label_join({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=""}, "instance", "", "table") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_annotation_referencing_empty_matched_selector_label",
+			expr: `{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=""} >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.table }}",
+				"description": "Collector {{ $labels.instance }} (job {{ $labels.job }})",
+			},
+			wantSub:   `annotation summary references {{ $labels.table }}, which is not preserved by the expression`,
+			forbidSub: `could not parse PromQL expression`,
+		},
+		{
+			name: "valid_selector_empty_matcher_preserves_other_labels",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=""}
+			) >= 0.80`,
+			annotations: annotations,
+		},
+		{
+			name: "valid_label_replace_nonempty_matched_source_label_preserves_instance",
+			expr: `max by (job, instance) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=~".*", table!=""}, "instance", "$1", "table", "(.*)")
+			) >= 0.80`,
+			annotations: annotations,
+		},
+		{
+			name:        "rejects_label_replace_contradictory_empty_and_nonempty_source_label",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table="", table!=""}, "instance", "$1", "table", "(.*)") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `annotation summary references {{ $labels.instance }}, which is not preserved by the expression`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_info_second_arg_unbalanced_paren_regex",
+			expr:        `info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {cluster=~"prod)(west"}) >= 0.80`,
+			annotations: annotations,
+			wantSub:     `info() label selector invalid regex`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_info_second_arg_nre_unbalanced_paren_regex",
+			expr:        `info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {cluster!~"prod)(west"}) >= 0.80`,
+			annotations: annotations,
+			wantSub:     `info() label selector invalid regex`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_label_replace_unbalanced_paren_regex",
+			expr:        `label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "mytag", "$1", "instance", "prod)(west") >= 0.80`,
+			annotations: annotations,
+			wantSub:     `label_replace() invalid regex`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name:        "rejects_metric_selector_unbalanced_paren_regex",
+			expr:        `{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?", table=~"prod)(west"} >= 0.80`,
+			annotations: annotations,
+			wantSub:     `invalid regex`,
+			forbidSub:   `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_dangling_bool_after_and",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+			) >= 0.80 and bool`,
+			annotations: annotations,
+			wantAllSubs: []string{
+				`bool modifier is only allowed on comparison operators, not "and"`,
+				`could not parse PromQL expression`,
+			},
+		},
+		{
+			name: "rejects_dangling_bool_after_plus",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"} + bool
+			) >= 0.80`,
+			annotations: annotations,
+			wantAllSubs: []string{
+				`bool modifier is only allowed on comparison operators, not "+"`,
+				`could not parse PromQL expression`,
+			},
+		},
+		{
+			name: "rejects_dangling_bool_after_and_on",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+			) >= 0.80 and on(job) bool`,
+			annotations: annotations,
+			wantSub:     `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_bool_after_comparison_bool",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+			) > bool bool`,
+			annotations: annotations,
+			wantSub:     `could not parse PromQL expression`,
+		},
+		{
+			name: "rejects_annotation_missing_label_with_digits",
+			expr: `max by (job, instance) (
+				{__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.k8s_cluster_name }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+			wantSub:   `annotation summary references {{ $labels.k8s_cluster_name }}, which is not preserved in by (...)`,
+			forbidSub: `could not parse PromQL expression`,
+		},
+		{
+			name: "valid_annotation_preserved_label_with_digits",
+			expr: `max by (job, instance, k8s_cluster_name) (
+				info({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, {k8s_cluster_name=~".+"})
+			) >= 0.80`,
+			annotations: map[string]string{
+				"summary":     "Test alert on {{ $labels.k8s_cluster_name }} ({{ $labels.instance }})",
+				"description": "Collector job {{ $labels.job }}",
+			},
+		},
+		{
+			name: "valid_label_replace_duplicate_named_group_explicit_numeric_ref",
+			expr: `max by (job, instance) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "$2", "instance", "(?P<h>a?)(?P<h>b+)")
+			) >= 0.80`,
+			annotations: annotations,
+		},
+		{
+			name: "valid_label_replace_duplicate_named_group_required_first",
+			expr: `max by (job, instance) (
+				label_replace({__name__=~"otelcol_exporter_bigquery_backpressure_level(_ratio)?"}, "instance", "${h}", "instance", "(?P<h>a+)(?P<h>b?)")
+			) >= 0.80`,
+			annotations: annotations,
+		},
 	}
 
 	for _, tc := range cases {
@@ -7658,6 +7933,11 @@ func TestPrometheusAlertsPerAggregationGroupLabels(t *testing.T) {
 			}
 			if tc.forbidSub != "" && slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.forbidSub) }) {
 				t.Fatalf("unexpected problem containing %q in %v", tc.forbidSub, problems)
+			}
+			for _, sub := range tc.forbidAllSubs {
+				if slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, sub) }) {
+					t.Fatalf("unexpected problem containing %q in %v", sub, problems)
+				}
 			}
 			if tc.wantSub != "" && !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
 				t.Fatalf("expected problem containing %q, got %v", tc.wantSub, problems)
