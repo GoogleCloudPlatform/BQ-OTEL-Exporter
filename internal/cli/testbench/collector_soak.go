@@ -36,6 +36,7 @@ import (
 	"cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
@@ -120,6 +121,7 @@ type collectorRewriteMeta struct {
 	canSimulateNonIdentityAttrs      bool
 	nonIdentityAttrOps               []collectorAttrOp
 	rawCredentialSecrets             []string
+	adcCredentialPaths               []string
 	destinationTables                []ephemeralTableSpec
 	ephemeralTables                  []ephemeralTableSpec
 }
@@ -7189,7 +7191,14 @@ func buildStringKMPTable(pat string) []int {
 }
 
 func (b *boundedDiagBuffer) SetCredentialRedactions(creds bigqueryexporter.CredentialsConfig, extraSecrets ...string) {
-	prepared := collectCollectorCredentialSecrets(creds, extraSecrets...)
+	b.SetCredentialRedactionsWithFiles(creds, nil, extraSecrets...)
+}
+
+// SetCredentialRedactionsWithFiles is SetCredentialRedactions that also reads
+// each credential file, such as an application default credentials file the
+// collector inherits, whatever its name.
+func (b *boundedDiagBuffer) SetCredentialRedactionsWithFiles(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets ...string) {
+	prepared := collectCollectorCredentialSecretsWithFiles(creds, credentialFiles, extraSecrets...)
 	singlePrepared := extractSingleLinePreparedSecrets(prepared)
 	b.mu.Lock()
 	expForms := slices.Clone(b.redactedExporterForms)
@@ -21147,6 +21156,13 @@ func isDiagJSONCredentialKey(rawKey string) bool {
 }
 
 func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig, extraSecrets ...string) []string {
+	return collectCollectorCredentialSecretsWithFiles(creds, nil, extraSecrets...)
+}
+
+// collectCollectorCredentialSecretsWithFiles is collectCollectorCredentialSecrets
+// that also reads each credential file whatever its name. Extra secrets are
+// read from disk only when they name a .json file.
+func collectCollectorCredentialSecretsWithFiles(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets ...string) []string {
 	seen := make(map[string]struct{})
 	addQuoted := func(v string) {
 		if len(v) < 4 {
@@ -21197,6 +21213,27 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			addVariants(trimmed)
 		}
 	}
+	// addShortValue covers a value too short to redact on its own, such as a
+	// GDCH service-account name or an STS audience under four bytes. It redacts
+	// the value, together with its key, where a diagnostic writes it after one
+	// of the keys, and the quoted value. A bare short value is left alone
+	// because it also occurs inside unrelated words.
+	addShortValue := func(v string, keys ...string) {
+		if v == "" || len(v) >= 4 || strings.ContainsAny(v, "\r\n") {
+			return
+		}
+		for _, k := range keys {
+			addLiteral(k + "=" + v)
+			addLiteral(k + ":" + v)
+			addLiteral(k + ": " + v)
+			addLiteral(k + `="` + v + `"`)
+			addLiteral(`"` + k + `":"` + v + `"`)
+			addLiteral(`"` + k + `": "` + v + `"`)
+		}
+		addLiteral(`"` + v + `"`)
+		addLiteral(`'` + v + `'`)
+	}
+	audienceKeys := []string{"sts_audience", "audience", "aud"}
 
 	var inspectJSONValue func(key string, val any, forceSecret bool, depth int)
 	inspectJSONValue = func(key string, val any, forceSecret bool, depth int) {
@@ -21205,6 +21242,14 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 		}
 		switch v := val.(type) {
 		case map[string]any:
+			if typ, _ := v["type"].(string); typ == "gdch_service_account" {
+				proj, _ := v["project"].(string)
+				saName, _ := v["name"].(string)
+				if proj != "" && saName != "" {
+					addLiteral(fmt.Sprintf("system:serviceaccount:%s:%s", proj, saName))
+				}
+				addShortValue(saName, "name")
+			}
 			nestedForce := forceSecret || key == "credential_source" || key == "headers" || key == "format"
 			for k, child := range v {
 				inspectJSONValue(strings.ToLower(strings.TrimSpace(k)), child, nestedForce, depth+1)
@@ -21215,11 +21260,14 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			}
 		case string:
 			if len(v) < 4 {
+				if key == "audience" {
+					addShortValue(v, audienceKeys...)
+				}
 				return
 			}
 			switch key {
 			case "type":
-				if v != "service_account" && v != "authorized_user" && v != "external_account" {
+				if v != "service_account" && v != "authorized_user" && v != "external_account" && v != "gdch_service_account" {
 					addLiteral(v)
 				}
 			case "token_uri":
@@ -21229,7 +21277,7 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			case "private_key", "private_key_id", "client_email", "client_id",
 				"client_secret", "refresh_token", "access_token", "id_token",
 				"audience", "subject_token_type", "service_account_impersonation_url",
-				"token":
+				"ca_cert_path", "name", "service_identity_name", "token":
 				addLiteral(v)
 			default:
 				if forceSecret {
@@ -21252,12 +21300,11 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 			return
 		}
 		if allowDiskRead && !strings.ContainsAny(trimmed, "\"\n\r") {
-			if info, err := os.Stat(trimmed); err == nil && !info.IsDir() && info.Size() > 0 && info.Size() <= 256*1024 {
-				if data, readErr := os.ReadFile(trimmed); readErr == nil {
-					var doc map[string]any
-					if err := json.Unmarshal(data, &doc); err == nil {
-						inspectJSONValue("", doc, false, 0)
-					}
+			// Read regular files up to the size credential loading accepts.
+			if data, err := readBoundedLiveRESTRegularFile(trimmed, maxLiveRESTCredentialFileBytes); err == nil {
+				var doc map[string]any
+				if err := json.Unmarshal(data, &doc); err == nil {
+					inspectJSONValue("", doc, false, 0)
 				}
 			}
 		}
@@ -21278,10 +21325,21 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 	if creds.QuotaProject != "" {
 		addLiteral(creds.QuotaProject)
 	}
+	if creds.STSAudience != "" {
+		addLiteral(creds.STSAudience)
+		addShortValue(creds.STSAudience, audienceKeys...)
+	}
 	for _, del := range creds.ImpersonateDelegates {
 		if del != "" {
 			addLiteral(del)
 		}
+	}
+	for _, path := range credentialFiles {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		addLiteral(path)
+		inspectMaybeJSON(path, true)
 	}
 	for _, extra := range extraSecrets {
 		if extra == "" {
@@ -43866,7 +43924,7 @@ func startCollectorWithLoopbackRetryWithMaxAttempts(ctx context.Context, spec co
 			if spec.cfg.CollectorAllowLive {
 				diagSecrets = append(diagSecrets, collectEndpointURLSecrets(meta.effectiveEndpoint)...)
 			}
-			d.SetCredentialRedactions(meta.effectiveCredentials, diagSecrets...)
+			d.SetCredentialRedactionsWithFiles(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets...)
 		}
 		stdoutDiag, stderrDiag := newCollectorDiagBuffers()
 		configureDiagRedactions(stdoutDiag)
@@ -45499,6 +45557,7 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".credentials.impersonate_service_account",
 		".credentials.quota_project",
 		".credentials.universe_domain",
+		".credentials.sts_audience",
 		".endpoint.url",
 		".endpoint.admin_url",
 		".write.compression",
@@ -45673,7 +45732,7 @@ func decodeCollectorCredentialsMap(
 			continue
 		}
 		switch k {
-		case "file", "json", "impersonate_service_account", "quota_project", "universe_domain":
+		case "file", "json", "impersonate_service_account", "quota_project", "universe_domain", "sts_audience":
 			if _, ok := val.(string); !ok {
 				return fmt.Errorf("decoding collector exporter %q credentials config: %s.credentials.%s must be a string, got %T", exporterID, exporterPath, k, val)
 			}
@@ -46550,11 +46609,26 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 				}
 			}
 		}
-		if adcPath, ok := lookupEnv("GOOGLE_APPLICATION_CREDENTIALS"); ok && strings.TrimSpace(adcPath) != "" {
-			meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, adcPath)
+		// The collector inherits this environment, so it loads application
+		// default credentials from GOOGLE_APPLICATION_CREDENTIALS or, when that
+		// is unset, from the gcloud well-known file. Diagnostics redaction reads
+		// those files whatever their name.
+		adcPath, _ := lookupEnv("GOOGLE_APPLICATION_CREDENTIALS")
+		hasADCPath := false
+		for _, p := range []string{adcPath, os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")} {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			hasADCPath = true
+			meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, p)
+			if !slices.Contains(meta.adcCredentialPaths, p) {
+				meta.adcCredentialPaths = append(meta.adcCredentialPaths, p)
+			}
 		}
-		if adcEnv := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); strings.TrimSpace(adcEnv) != "" {
-			meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, adcEnv)
+		if !hasADCPath {
+			if wellKnown := googlehttp.WellKnownCredentialsFile(); wellKnown != "" {
+				meta.adcCredentialPaths = append(meta.adcCredentialPaths, wellKnown)
+			}
 		}
 	}
 	return nil

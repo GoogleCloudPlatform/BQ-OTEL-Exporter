@@ -4229,7 +4229,7 @@ func TestRedactionFallbackCollisionsAndResolutionSemantics(t *testing.T) {
 		for _, c := range unset {
 			msg := c.Message()
 			if !strings.Contains(msg, fmt.Sprintf("while %s is unset", c.ConfigField)) ||
-				!strings.Contains(msg, fmt.Sprintf("may use a masked fallback for %s", c.Column)) ||
+				!strings.Contains(msg, fmt.Sprintf("records without a non-empty string in an earlier unblocked fallback may use a masked fallback for %s", c.Column)) ||
 				!strings.Contains(msg, fmt.Sprintf("explicit %s with a non-empty string on every record", c.ConfigField)) {
 				t.Errorf("unset %s message = %q, missing expected phrasing", c.Column, msg)
 			}

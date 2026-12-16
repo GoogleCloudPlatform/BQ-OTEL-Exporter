@@ -5,6 +5,7 @@ package offload
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -19,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1120,6 +1122,8 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", errObjectContentTypeMismatch), "content_type_mismatch", true, OpMetadataGet},
 		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}, "md5_mismatch", true, OpUpload},
 		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222"}), "md5_mismatch", true, OpUpload},
+		{&ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222", Operation: OpMetadataGet}, "md5_mismatch", true, OpMetadataGet},
+		{fmt.Errorf("wrapped: %w", &ObjectMD5MismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreMD5: "1111", LocalMD5: "2222", Operation: OpMetadataGet}), "md5_mismatch", true, OpMetadataGet},
 		{(*ObjectMD5MismatchError)(nil), "unknown", false, OpUnknown},
 		{errObjectMD5Mismatch, "md5_mismatch", true, OpUpload},
 		{&ObjectSizeMismatchError{Object: "otel-offload/spans/2026-10-11/abc", StoreSize: 128, LocalSize: 64}, "size_mismatch", true, OpMetadataGet},
@@ -1949,8 +1953,8 @@ func TestExistingObjectMD5MismatchIsPermanent(t *testing.T) {
 		if !errors.Is(err, errObjectMD5Mismatch) {
 			t.Errorf("errors.Is(err, errObjectMD5Mismatch) = false, want true")
 		}
-		if md5Err.Object == "" || md5Err.StoreMD5 != wantStoreMD5Hex || md5Err.LocalMD5 != wantLocalMD5Hex {
-			t.Errorf("ObjectMD5MismatchError = %+v, want non-empty Object and StoreMD5=%s LocalMD5=%s", md5Err, wantStoreMD5Hex, wantLocalMD5Hex)
+		if md5Err.Object == "" || md5Err.StoreMD5 != wantStoreMD5Hex || md5Err.LocalMD5 != wantLocalMD5Hex || md5Err.Operation != OpMetadataGet {
+			t.Errorf("ObjectMD5MismatchError = %+v, want non-empty Object, StoreMD5=%s, LocalMD5=%s, Operation=%q", md5Err, wantStoreMD5Hex, wantLocalMD5Hex, OpMetadataGet)
 		}
 		payloadSum := sha256.Sum256([]byte(payload))
 		payloadSHA := hex.EncodeToString(payloadSum[:])
@@ -1962,9 +1966,9 @@ func TestExistingObjectMD5MismatchIsPermanent(t *testing.T) {
 				t.Errorf("ObjectMD5MismatchError.Error() = %q leaked %q", err.Error(), forbidden)
 			}
 		}
-		if code, perm := ClassifyOffloadError(err); code != "md5_mismatch" || !perm || !IsPermanentOffloadError(err) {
-			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), IsPermanent=%v; want (\"md5_mismatch\", true, true)",
-				err, code, perm, IsPermanentOffloadError(err))
+		if code, perm, op := ClassifyOffloadFailure(err); code != "md5_mismatch" || !perm || op != OpMetadataGet || !IsPermanentOffloadError(err) {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), IsPermanent=%v; want (\"md5_mismatch\", true, %q, true)",
+				err, code, perm, op, IsPermanentOffloadError(err), OpMetadataGet)
 		}
 		if uploadCalls.Load() != 1 || metaCalls.Load() != 1 {
 			t.Errorf("HTTP calls = (upload=%d, meta=%d), want (1, 1) without .txt fallback", uploadCalls.Load(), metaCalls.Load())
@@ -1979,8 +1983,8 @@ func TestExistingObjectMD5MismatchIsPermanent(t *testing.T) {
 		// Direct GCSBlobStore.WriteObject on 412 also surfaces the typed MD5 mismatch error.
 		if _, werr := store.WriteObject(context.Background(), bucket, "direct-key", "text/plain; charset=utf-8", []byte(payload)); werr == nil {
 			t.Fatal("WriteObject() on 412 MD5 mismatch succeeded, want *ObjectMD5MismatchError")
-		} else if code, perm := ClassifyOffloadError(werr); code != "md5_mismatch" || !perm {
-			t.Errorf("ClassifyOffloadError(WriteObject err %v) = (%q, %v), want (\"md5_mismatch\", true)", werr, code, perm)
+		} else if code, perm, op := ClassifyOffloadFailure(werr); code != "md5_mismatch" || !perm || op != OpMetadataGet {
+			t.Errorf("ClassifyOffloadFailure(WriteObject err %v) = (%q, %v, %q), want (\"md5_mismatch\", true, %q)", werr, code, perm, op, OpMetadataGet)
 		}
 	})
 
@@ -2035,9 +2039,12 @@ func TestExistingObjectMD5MismatchIsPermanent(t *testing.T) {
 		if !errors.As(err, &md5Err) {
 			t.Fatalf("OffloadLog() error = %T (%v), want *ObjectMD5MismatchError", err, err)
 		}
-		if code, perm := ClassifyOffloadError(err); code != "md5_mismatch" || !perm || !IsPermanentOffloadError(err) {
-			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), IsPermanent=%v; want (\"md5_mismatch\", true, true)",
-				err, code, perm, IsPermanentOffloadError(err))
+		if md5Err.Operation != OpUpload {
+			t.Errorf("ObjectMD5MismatchError.Operation = %q, want %q", md5Err.Operation, OpUpload)
+		}
+		if code, perm, op := ClassifyOffloadFailure(err); code != "md5_mismatch" || !perm || op != OpUpload || !IsPermanentOffloadError(err) {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), IsPermanent=%v; want (\"md5_mismatch\", true, %q, true)",
+				err, code, perm, op, IsPermanentOffloadError(err), OpUpload)
 		}
 		if len(errorClasses) != 1 || errorClasses[0] != "md5_mismatch" {
 			t.Errorf("recorded errorClasses = %v, want [md5_mismatch]", errorClasses)
@@ -4580,6 +4587,7 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 		forbiddenSubstrings := []string{
 			userMarker, passMarker, "xxxxx", hostMarker, pathMarker,
 			qKeyMarker, qValMarker, bucketMarker, objectMarker,
+			url.PathEscape(objectMarker),
 			nestedUser, nestedPass, nestedHost, nestedPath, nestedQKey, nestedQVal,
 			"http://", "https://",
 		}
@@ -4602,12 +4610,13 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 
 		sentinelErr := errors.New("joined-sentinel-cause")
 		opErrSample := &net.OpError{
-			Op:  "dial",
-			Net: "tcp",
-			Err: errors.New("connection refused"),
+			Op:   "dial",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.ParseIP("198.51.100.7"), Port: 8443},
+			Err:  errors.New("connection refused to " + hostMarker + ":8443"),
 		}
 		netErrSample := &fakeOffloadNetError{
-			msg:       "transient transport timeout",
+			msg:       "transient transport timeout to " + hostMarker + ":8443",
 			timeout:   true,
 			temporary: true,
 		}
@@ -4660,6 +4669,14 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					if !errors.Is(err, netErrSample) {
 						t.Errorf("errors.Is(err, netErrSample) = false for %v", err)
 					}
+					if !strings.Contains(err.Error(), "HTTP transport timeout") {
+						t.Errorf("err = %q, want safe timeout description", err.Error())
+					}
+					for _, leak := range []string{"transient transport timeout", "8443"} {
+						if strings.Contains(err.Error(), leak) {
+							t.Errorf("err %q leaked net.Error detail %q", err.Error(), leak)
+						}
+					}
 				},
 			},
 			{
@@ -4676,6 +4693,17 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					var netErr net.Error
 					if !errors.As(err, &netErr) {
 						t.Fatalf("errors.As(err, &netErr) = false for %v", err)
+					}
+					if netErr.Timeout() {
+						t.Errorf("netErr.Timeout() = true, want false")
+					}
+					if !strings.Contains(err.Error(), "HTTP transport error") {
+						t.Errorf("err = %q, want safe transport error description", err.Error())
+					}
+					for _, leak := range []string{"198.51.100.7", "8443", "connection refused", "dial tcp"} {
+						if strings.Contains(err.Error(), leak) {
+							t.Errorf("err %q leaked net.OpError detail %q", err.Error(), leak)
+						}
 					}
 				},
 			},
@@ -5085,13 +5113,17 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 			})
 
 			t.Run("raw_tcp_real_transport_wire_protocol_and_header_errors", func(t *testing.T) {
-				startRawTCPServer := func(t *testing.T, respond func(reqLine string, conn net.Conn)) string {
+				startRawTCPServer := func(t *testing.T, respond func(reqLine string, conn net.Conn)) (string, func() []string) {
 					t.Helper()
 					ln, err := net.Listen("tcp", "127.0.0.1:0")
 					if err != nil {
 						t.Fatalf("net.Listen: %v", err)
 					}
-					var wg sync.WaitGroup
+					var (
+						wg      sync.WaitGroup
+						mu      sync.Mutex
+						methods []string
+					)
 					t.Cleanup(func() {
 						_ = ln.Close()
 						wg.Wait()
@@ -5127,16 +5159,37 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 								if contentLen > 0 {
 									_, _ = io.CopyN(io.Discard, br, int64(contentLen))
 								}
-								respond(strings.TrimSpace(reqLine), c)
+								trimmed := strings.TrimSpace(reqLine)
+								if fields := strings.Fields(trimmed); len(fields) > 0 {
+									mu.Lock()
+									methods = append(methods, fields[0])
+									mu.Unlock()
+								}
+								respond(trimmed, c)
 							}(conn)
 						}
 					}()
-					return fmt.Sprintf("http://%s/%s?%s=%s", ln.Addr().String(), pathMarker, qKeyMarker, qValMarker)
+					getMethods := func() []string {
+						mu.Lock()
+						defer mu.Unlock()
+						return append([]string(nil), methods...)
+					}
+					return fmt.Sprintf("http://%s/%s?%s=%s", ln.Addr().String(), pathMarker, qKeyMarker, qValMarker), getMethods
+				}
+
+				reqTarget := func(reqLine string) string {
+					fields := strings.Fields(reqLine)
+					if len(fields) < 2 {
+						return "/" + pathMarker + "?" + qKeyMarker + "=" + qValMarker
+					}
+					return fields[1]
 				}
 
 				rawCases := []struct {
-					name    string
-					respond func(reqLine string, conn net.Conn)
+					name        string
+					respond     func(reqLine string, conn net.Conn)
+					wantMethods []string
+					wantSubstr  string
 				}{
 					{
 						name: "post_307_location_with_0x7f",
@@ -5144,6 +5197,8 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x7f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
 						},
+						wantMethods: []string{http.MethodPost},
+						wantSubstr:  "uploading object to GCS: HTTP protocol error",
 					},
 					{
 						name: "post_307_location_with_0x01",
@@ -5151,6 +5206,8 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
 						},
+						wantMethods: []string{http.MethodPost},
+						wantSubstr:  "uploading object to GCS: HTTP protocol error",
 					},
 					{
 						name: "post_404_control_char_in_other_header",
@@ -5158,12 +5215,16 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "HTTP/1.1 404 Not Found\r\nX-Reflected: %s/%s?%s=%s\x01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 								reqLine, pathMarker, qKeyMarker, qValMarker)
 						},
+						wantMethods: []string{http.MethodPost},
+						wantSubstr:  "uploading object to GCS: HTTP protocol error",
 					},
 					{
 						name: "post_malformed_status_line",
 						respond: func(reqLine string, conn net.Conn) {
-							_, _ = fmt.Fprintf(conn, "NOT_HTTP_RESPONSE %s %s=%s\r\n\r\n", reqLine, qKeyMarker, qValMarker)
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 %s\r\n\r\n", reqTarget(reqLine))
 						},
+						wantMethods: []string{http.MethodPost},
+						wantSubstr:  "uploading object to GCS: HTTP protocol error",
 					},
 					{
 						name: "metadata_get_after_412_307_location_with_0x7f",
@@ -5176,6 +5237,8 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://%s/%s?%s=%s&req=%s\x7f\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
 								hostMarker, pathMarker, qKeyMarker, qValMarker, reqLine)
 						},
+						wantMethods: []string{http.MethodPost, http.MethodGet},
+						wantSubstr:  "fetching existing GCS object metadata: HTTP protocol error",
 					},
 					{
 						name: "metadata_get_after_412_malformed_status_line",
@@ -5185,8 +5248,10 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 								_, _ = fmt.Fprintf(conn, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 								return
 							}
-							_, _ = fmt.Fprintf(conn, "GARBAGE_STATUS %s %s=%s\r\n\r\n", reqLine, qKeyMarker, qValMarker)
+							_, _ = fmt.Fprintf(conn, "HTTP/1.1 %s\r\n\r\n", reqTarget(reqLine))
 						},
+						wantMethods: []string{http.MethodPost, http.MethodGet},
+						wantSubstr:  "fetching existing GCS object metadata: HTTP protocol error",
 					},
 					{
 						name: "post_unsupported_transfer_encoding_echoing_uri",
@@ -5194,12 +5259,14 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: bogus-%s-%s=%s-%s\r\nConnection: close\r\n\r\n",
 								pathMarker, qKeyMarker, qValMarker, reqLine)
 						},
+						wantMethods: []string{http.MethodPost},
+						wantSubstr:  "uploading object to GCS: HTTP request failed",
 					},
 				}
 
 				for _, tc := range rawCases {
 					t.Run(tc.name, func(t *testing.T) {
-						ep := startRawTCPServer(t, tc.respond)
+						ep, getMethods := startRawTCPServer(t, tc.respond)
 						tr := &http.Transport{DisableKeepAlives: true}
 						t.Cleanup(tr.CloseIdleConnections)
 						client := &http.Client{Transport: tr}
@@ -5211,13 +5278,351 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 
 						_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
 						assertNoURLMarkers(t, err)
-						for _, wireLeak := range []string{"Location:", "X-Reflected:", "NOT_HTTP_RESPONSE", "GARBAGE_STATUS", "bogus-"} {
+						if !strings.Contains(err.Error(), tc.wantSubstr) {
+							t.Errorf("err = %q, want substring %q", err.Error(), tc.wantSubstr)
+						}
+						if gotMethods := getMethods(); !slices.Equal(gotMethods, tc.wantMethods) {
+							t.Errorf("server saw methods %v, want %v", gotMethods, tc.wantMethods)
+						}
+						for _, wireLeak := range []string{"Location:", "X-Reflected:", "malformed HTTP status code", "bogus-"} {
 							if strings.Contains(err.Error(), wireLeak) {
 								t.Errorf("err %q leaked wire fragment %q", err.Error(), wireLeak)
 							}
 						}
 					})
 				}
+			})
+
+			t.Run("redacts_net_error_messages_on_post_metadata_get_and_body_read", func(t *testing.T) {
+				assertRedactedNetErr := func(t *testing.T, err error, wantMsg string, wantTimeout bool, forbidden []string) {
+					t.Helper()
+					assertNoURLMarkers(t, err)
+					if err.Error() != wantMsg {
+						t.Errorf("err.Error() = %q, want %q", err.Error(), wantMsg)
+					}
+					for _, leak := range forbidden {
+						if leak != "" && strings.Contains(err.Error(), leak) {
+							t.Errorf("err %q leaked net.Error detail %q", err.Error(), leak)
+						}
+					}
+					var netErr net.Error
+					if !errors.As(err, &netErr) {
+						t.Fatalf("errors.As(err, &netErr) = false for %v", err)
+					}
+					if netErr.Timeout() != wantTimeout {
+						t.Errorf("netErr.Timeout() = %v, want %v", netErr.Timeout(), wantTimeout)
+					}
+					var opErr *net.OpError
+					if !errors.As(err, &opErr) {
+						t.Fatalf("errors.As(err, &opErr) = false for %v", err)
+					}
+				}
+
+				t.Run("closed_listener_post", func(t *testing.T) {
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					if err != nil {
+						t.Fatalf("net.Listen: %v", err)
+					}
+					addr := ln.Addr().String()
+					host, port, err := net.SplitHostPort(addr)
+					if err != nil {
+						t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
+					}
+					_ = ln.Close()
+
+					tr := &http.Transport{DisableKeepAlives: true}
+					t.Cleanup(tr.CloseIdleConnections)
+					ep := fmt.Sprintf("http://%s/%s?%s=%s", addr, pathMarker, qKeyMarker, qValMarker)
+					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(&http.Client{Transport: tr}))
+					if err != nil {
+						t.Fatalf("NewGCSBlobStore() error = %v", err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+
+					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+					assertRedactedNetErr(t, err, "uploading object to GCS: HTTP transport error", false,
+						[]string{addr, host, port, "dial tcp", "connection refused"})
+				})
+
+				t.Run("closed_listener_metadata_get_after_412", func(t *testing.T) {
+					ln, err := net.Listen("tcp", "127.0.0.1:0")
+					if err != nil {
+						t.Fatalf("net.Listen: %v", err)
+					}
+					addr := ln.Addr().String()
+					host, port, err := net.SplitHostPort(addr)
+					if err != nil {
+						t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
+					}
+					var (
+						wg      sync.WaitGroup
+						sawPost atomic.Bool
+					)
+					t.Cleanup(func() {
+						_ = ln.Close()
+						wg.Wait()
+					})
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						conn, aerr := ln.Accept()
+						if aerr != nil {
+							return
+						}
+						defer func() { _ = conn.Close() }()
+						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						br := bufio.NewReader(conn)
+						reqLine, rerr := br.ReadString('\n')
+						if rerr != nil {
+							return
+						}
+						var contentLen int
+						for {
+							line, lerr := br.ReadString('\n')
+							if lerr != nil || line == "\r\n" || line == "\n" {
+								break
+							}
+							if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+								_, _ = fmt.Sscanf(strings.TrimSpace(line[len("content-length:"):]), "%d", &contentLen)
+							}
+						}
+						if contentLen > 0 {
+							_, _ = io.CopyN(io.Discard, br, int64(contentLen))
+						}
+						if strings.HasPrefix(strings.TrimSpace(reqLine), http.MethodPost+" ") {
+							sawPost.Store(true)
+						}
+						// Close the listener before responding so the subsequent
+						// metadata GET reliably hits a closed port.
+						_ = ln.Close()
+						body := `{"error":{"code":412}}`
+						_, _ = fmt.Fprintf(conn, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+					}()
+
+					tr := &http.Transport{DisableKeepAlives: true}
+					t.Cleanup(tr.CloseIdleConnections)
+					ep := fmt.Sprintf("http://%s/%s?%s=%s", addr, pathMarker, qKeyMarker, qValMarker)
+					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(&http.Client{Transport: tr}))
+					if err != nil {
+						t.Fatalf("NewGCSBlobStore() error = %v", err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+
+					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+					if !sawPost.Load() {
+						t.Fatal("server never observed initial POST request")
+					}
+					assertRedactedNetErr(t, err, "fetching existing GCS object metadata: HTTP transport error", false,
+						[]string{addr, host, port, "dial tcp", "connection refused"})
+				})
+
+				bodyTimeoutCases := []struct {
+					name        string
+					armOnDial   int32
+					wantMethods []string
+					wantMsg     string
+				}{
+					{
+						name:        "real_tcp_post_body_read_timeout",
+						armOnDial:   1,
+						wantMethods: []string{http.MethodPost},
+						wantMsg:     "reading GCS upload response: HTTP transport timeout",
+					},
+					{
+						name:        "real_tcp_metadata_get_body_read_timeout",
+						armOnDial:   2,
+						wantMethods: []string{http.MethodPost, http.MethodGet},
+						wantMsg:     "reading existing GCS object metadata: HTTP transport timeout",
+					},
+				}
+
+				for _, tc := range bodyTimeoutCases {
+					t.Run(tc.name, func(t *testing.T) {
+						ln, err := net.Listen("tcp", "127.0.0.1:0")
+						if err != nil {
+							t.Fatalf("net.Listen: %v", err)
+						}
+						addr := ln.Addr().String()
+						host, port, err := net.SplitHostPort(addr)
+						if err != nil {
+							t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
+						}
+						release := make(chan struct{})
+						var (
+							wg      sync.WaitGroup
+							mu      sync.Mutex
+							methods []string
+						)
+						t.Cleanup(func() {
+							close(release)
+							_ = ln.Close()
+							wg.Wait()
+						})
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							for {
+								conn, aerr := ln.Accept()
+								if aerr != nil {
+									return
+								}
+								wg.Add(1)
+								go func(c net.Conn) {
+									defer wg.Done()
+									defer func() { _ = c.Close() }()
+									_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+									br := bufio.NewReader(c)
+									reqLine, rerr := br.ReadString('\n')
+									if rerr != nil {
+										return
+									}
+									var contentLen int
+									for {
+										line, lerr := br.ReadString('\n')
+										if lerr != nil || line == "\r\n" || line == "\n" {
+											break
+										}
+										if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+											_, _ = fmt.Sscanf(strings.TrimSpace(line[len("content-length:"):]), "%d", &contentLen)
+										}
+									}
+									if contentLen > 0 {
+										_, _ = io.CopyN(io.Discard, br, int64(contentLen))
+									}
+									trimmed := strings.TrimSpace(reqLine)
+									fields := strings.Fields(trimmed)
+									if len(fields) == 0 {
+										return
+									}
+									mu.Lock()
+									methods = append(methods, fields[0])
+									mu.Unlock()
+									if tc.armOnDial == 2 && fields[0] == http.MethodPost {
+										body := `{"error":{"code":412}}`
+										_, _ = fmt.Fprintf(c, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+										return
+									}
+									// Write only the 200 OK headers with a non-zero Content-Length
+									// and hold the socket open so the client body read hits the
+									// read deadline armed right after headers complete.
+									_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
+									<-release
+								}(conn)
+							}
+						}()
+
+						var dialCount atomic.Int32
+						dialer := &net.Dialer{Timeout: 5 * time.Second}
+						tr := &http.Transport{
+							DisableKeepAlives: true,
+							DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+								conn, derr := dialer.DialContext(ctx, network, address)
+								if derr != nil {
+									return nil, derr
+								}
+								if dialCount.Add(1) == tc.armOnDial {
+									return &deadlineAfterHeadersConn{Conn: conn}, nil
+								}
+								return conn, nil
+							},
+						}
+						t.Cleanup(tr.CloseIdleConnections)
+						ep := fmt.Sprintf("http://%s/%s?%s=%s", addr, pathMarker, qKeyMarker, qValMarker)
+						store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(&http.Client{Transport: tr}))
+						if err != nil {
+							t.Fatalf("NewGCSBlobStore() error = %v", err)
+						}
+						t.Cleanup(func() { _ = store.Close() })
+
+						_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+						mu.Lock()
+						gotMethods := append([]string(nil), methods...)
+						mu.Unlock()
+						if !slices.Equal(gotMethods, tc.wantMethods) {
+							t.Errorf("server saw methods %v, want %v", gotMethods, tc.wantMethods)
+						}
+						assertRedactedNetErr(t, err, tc.wantMsg, true,
+							[]string{addr, host, port, "read tcp", "i/o timeout"})
+					})
+				}
+
+				t.Run("post_body_read_non_timeout_net_op_error", func(t *testing.T) {
+					readOpErr := &net.OpError{
+						Op:   "read",
+						Net:  "tcp",
+						Addr: &net.TCPAddr{IP: net.ParseIP("198.51.100.8"), Port: 9443},
+						Err:  errors.New("connection reset by " + hostMarker),
+					}
+					client := &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							if req.Method != http.MethodPost {
+								t.Fatalf("unexpected method %s", req.Method)
+							}
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Status:     "200 OK",
+								Header:     http.Header{"Content-Type": []string{"application/json"}},
+								Body:       &errReadCloser{readErr: readOpErr},
+							}, nil
+						}),
+					}
+					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+					if err != nil {
+						t.Fatalf("NewGCSBlobStore() error = %v", err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+
+					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+					assertRedactedNetErr(t, err, "reading GCS upload response: HTTP transport error", false,
+						[]string{"198.51.100.8", "9443", "connection reset", "read tcp"})
+				})
+
+				t.Run("metadata_get_body_read_non_timeout_net_op_error", func(t *testing.T) {
+					readOpErr := &net.OpError{
+						Op:   "read",
+						Net:  "tcp",
+						Addr: &net.TCPAddr{IP: net.ParseIP("198.51.100.8"), Port: 9443},
+						Err:  errors.New("connection reset by " + hostMarker),
+					}
+					var sawPost, sawGet bool
+					client := &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							switch req.Method {
+							case http.MethodPost:
+								sawPost = true
+								return &http.Response{
+									StatusCode: http.StatusPreconditionFailed,
+									Status:     "412 Precondition Failed",
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       io.NopCloser(strings.NewReader(`{"error":{"code":412}}`)),
+								}, nil
+							case http.MethodGet:
+								sawGet = true
+								return &http.Response{
+									StatusCode: http.StatusOK,
+									Status:     "200 OK",
+									Header:     http.Header{"Content-Type": []string{"application/json"}},
+									Body:       &errReadCloser{readErr: readOpErr},
+								}, nil
+							default:
+								t.Fatalf("unexpected method %s", req.Method)
+								return nil, nil
+							}
+						}),
+					}
+					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(endpoint), option.WithHTTPClient(client))
+					if err != nil {
+						t.Fatalf("NewGCSBlobStore() error = %v", err)
+					}
+					t.Cleanup(func() { _ = store.Close() })
+
+					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+					if !sawPost || !sawGet {
+						t.Fatalf("sawPost=%v sawGet=%v, want true/true", sawPost, sawGet)
+					}
+					assertRedactedNetErr(t, err, "reading existing GCS object metadata: HTTP transport error", false,
+						[]string{"198.51.100.8", "9443", "connection reset", "read tcp"})
+				})
 			})
 		})
 	})
@@ -5431,3 +5836,25 @@ type fakeOffloadNetError struct {
 func (e *fakeOffloadNetError) Error() string   { return e.msg }
 func (e *fakeOffloadNetError) Timeout() bool   { return e.timeout }
 func (e *fakeOffloadNetError) Temporary() bool { return e.temporary }
+
+// deadlineAfterHeadersConn arms an immediate read deadline on the underlying
+// connection once the HTTP response header terminator has been read, so the
+// subsequent response-body read produces a real net.OpError timeout.
+type deadlineAfterHeadersConn struct {
+	net.Conn
+	buf   []byte
+	armed bool
+}
+
+func (c *deadlineAfterHeadersConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && !c.armed {
+		c.buf = append(c.buf, p[:n]...)
+		if bytes.Contains(c.buf, []byte("\r\n\r\n")) {
+			c.armed = true
+			c.buf = nil
+			_ = c.SetReadDeadline(time.Now().Add(-time.Second))
+		}
+	}
+	return n, err
+}
