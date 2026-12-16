@@ -24,7 +24,6 @@ var terraformTVFRefs = map[string][]string{
 func terraformBoundedWindowTVFProblems(tf string) []string {
 	wantQueries := schema.CompanionTVFQueries(tfTestProject, tfTestDataset, tfTestSpans, tfTestLogs)
 	argRe := regexp.MustCompile(`(?s)arguments\s*\{\s*name\s*=\s*"([^"]+)"\s*data_type\s*=\s*jsonencode\(\{\s*typeKind\s*=\s*"([^"]+)"\s*\}\)\s*\}`)
-	bodyRe := regexp.MustCompile(`(?s)definition_body\s*=\s*<<-?EOT\n(.*?)\n\s*EOT`)
 
 	var problems []string
 	for tvfName, wantQuery := range wantQueries {
@@ -57,17 +56,17 @@ func terraformBoundedWindowTVFProblems(tf string) []string {
 			problems = append(problems, fmt.Sprintf("Terraform routine %s arguments = %v, want [(start_ts TIMESTAMP), (end_ts TIMESTAMP)]", tvfName, args))
 		}
 
-		m := bodyRe.FindStringSubmatch(block)
-		if m == nil {
+		rawBody, ok := testsupport.TerraformHeredocAttribute(block, "definition_body")
+		if !ok {
 			problems = append(problems, fmt.Sprintf("deploy/terraform/main.tf routine %q missing definition_body heredoc", tvfName))
 			continue
 		}
-		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, m[1], terraformTVFRefs[tvfName])
+		tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_routine."+tvfName, rawBody, terraformTVFRefs[tvfName])
 		if problem != "" {
 			problems = append(problems, problem)
 			continue
 		}
-		gotTokens := strings.Fields(testsupport.StripSQLComments(tfQuery))
+		gotTokens := strings.Fields(tfQuery)
 		wantTokens := strings.Fields(testsupport.StripSQLComments(terraformExporterViewSubstitutions.Replace(wantQuery)))
 		if !slices.Equal(gotTokens, wantTokens) {
 			problems = append(problems, fmt.Sprintf("Terraform routine %s definition_body drifted from schema.CompanionTVFQueries:\ngot:\n%s\nwant:\n%s",
@@ -126,6 +125,111 @@ func TestTerraformBoundedWindowTVFsRejectRefBypasses(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("commented_definition_body_does_not_shadow_active_tvf", func(t *testing.T) {
+		header := `resource "google_bigquery_routine" "` + schema.GenAILogsTVFName + `"`
+		origStart, origEnd, ok := testsupport.TerraformBlockHeredocSpan(base, header, "definition_body")
+		if !ok {
+			t.Fatalf("missing active definition_body heredoc in %s", schema.GenAILogsTVFName)
+		}
+		origBody := base[origStart:origEnd]
+		wantRefSub := "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`"
+
+		for _, tc := range []struct {
+			name        string
+			commented   string
+			breakActive bool
+			wantSub     string
+		}{
+			{
+				name: "hash_commented_valid_body_does_not_mask_broken_active_body",
+				commented: "#   definition_body = <<-EOT\n# " +
+					strings.ReplaceAll(origBody, "\n", "\n# ") + "\n#   EOT\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name: "slash_commented_valid_body_does_not_mask_broken_active_body",
+				commented: "//   definition_body = <<-EOT\n// " +
+					strings.ReplaceAll(origBody, "\n", "\n// ") + "\n//   EOT\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name:        "block_commented_valid_body_does_not_mask_broken_active_body",
+				commented:   "/*\n  definition_body = <<-EOT\n" + origBody + "\n  EOT\n  */\n  definition_body = <<-EOT",
+				breakActive: true,
+				wantSub:     wantRefSub,
+			},
+			{
+				name:        "block_commented_broken_body_does_not_fail_valid_active_body",
+				commented:   "/*\n  definition_body = <<-EOT\n    SELECT 1\n  EOT\n  */\n  definition_body = <<-EOT",
+				breakActive: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tf := base
+				if tc.breakActive {
+					tf = testsupport.ReplaceTerraformBlock(tf, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+				}
+				tf = testsupport.ReplaceTerraformBlock(tf, header, "  definition_body = <<-EOT", tc.commented)
+				if tf == base {
+					t.Fatalf("%s did not modify %s", tc.name, schema.GenAILogsTVFName)
+				}
+				got := terraformBoundedWindowTVFProblems(tf)
+				if tc.wantSub == "" {
+					if len(got) != 0 {
+						t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want empty", tc.name, got)
+					}
+				} else if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, tc.wantSub) }) {
+					t.Fatalf("terraformBoundedWindowTVFProblems(%s) = %v, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
+		}
+
+		t.Run("header_line_block_comment_valid_body_does_not_mask_drifted_tvf_gen_ai_logs", func(t *testing.T) {
+			drifted := testsupport.ReplaceTerraformBlock(base, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+			if drifted == base {
+				t.Fatalf("failed to drift active %s body", schema.GenAILogsTVFName)
+			}
+			headerComment := header + " { /*\n  definition_body = <<-EOT\n" + origBody + "\n  EOT\n  */\n"
+			tf := strings.Replace(drifted, header+" {\n", headerComment, 1)
+			if tf == drifted {
+				t.Fatalf("failed to inject header-line block comment into %s", schema.GenAILogsTVFName)
+			}
+			got := terraformBoundedWindowTVFProblems(tf)
+			if !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantRefSub) }) {
+				t.Fatalf("terraformBoundedWindowTVFProblems(header comment + drifted) = %v, want substring %q", got, wantRefSub)
+			}
+		})
+	})
+
+	t.Run("tvf_block_header_comments_close_comments_and_hyphenated_heredoc", func(t *testing.T) {
+		header := `resource "google_bigquery_routine" "` + schema.GenAILogsTVFName + `"`
+		block := testsupport.TerraformBlock(base, header)
+		if block == "" {
+			t.Fatalf("missing %s block", header)
+		}
+		reformattedBlock := strings.Replace(block, "definition_body = <<-EOT", "definition_body = <<-SQL-BODY", 1)
+		reformattedBlock = strings.Replace(reformattedBlock, "    SELECT\n", "/*\n}\n*/\n    SELECT\n", 1)
+		reformattedBlock = strings.Replace(reformattedBlock, "\n  EOT", "\n  SQL-BODY", 1)
+		tf := strings.Replace(base, header+" {\n"+block+"\n}", header+"  { // routine header comment\n"+reformattedBlock+"\n}// end routine", 1)
+		if tf == base {
+			t.Fatal("failed to rewrite TVF block formatting")
+		}
+		if got := terraformBoundedWindowTVFProblems(tf); len(got) != 0 {
+			t.Fatalf("terraformBoundedWindowTVFProblems(reformatted) = %v, want empty", got)
+		}
+		// Ensure ref bypass is still caught under the reformatted header/heredoc/close.
+		drifted := testsupport.ReplaceTerraformBlock(tf, header, "${google_bigquery_table.otel_logs_dedup.table_id}", "otel_logs_dedup")
+		if drifted == tf {
+			t.Fatal("failed to mutate reformatted TVF block")
+		}
+		wantSub := "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`"
+		if got := terraformBoundedWindowTVFProblems(drifted); !slices.ContainsFunc(got, func(p string) bool { return strings.Contains(p, wantSub) }) {
+			t.Fatalf("terraformBoundedWindowTVFProblems(reformatted+drifted) = %v, want substring %q", got, wantSub)
+		}
+	})
 }
 
 func TestTerraformOtelAlertsSchemaMatchesDDL(t *testing.T) {
@@ -490,21 +594,31 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 	out := make([]string, 0, len(rawWords))
 	prevEnd := -1
 	prevPlaceholder := false
+	appendWord := func(text string, start int, joinPrev bool) {
+		if joinPrev && len(out) > 0 && prevEnd == start {
+			out[len(out)-1] += text
+		} else {
+			out = append(out, text)
+		}
+	}
 	for i := 0; i < len(rawWords); i++ {
 		raw := rawWords[i].text
-		isAdjacentPlaceholder := strings.HasPrefix(raw, "<") &&
-			i+1 < len(rawWords) && rawWords[i+1].text == ">" &&
-			rawWords[i].start+len(raw) == rawWords[i+1].start
-		if isAdjacentPlaceholder {
-			merged := raw + ">"
-			if isCQDocPlaceholder(merged) {
-				if len(out) > 0 && prevEnd == rawWords[i].start {
-					out[len(out)-1] += merged
+		start := rawWords[i].start
+		if strings.HasPrefix(raw, "<") {
+			afterPrefix := prevEnd == start && start > 0 && strings.ContainsRune("=:/@,[", rune(stmt[start-1]))
+			if endIdx, ok := tsPlaceholderEnd(stmt, start, afterPrefix, false); ok &&
+				i+1 < len(rawWords) && rawWords[i+1].start == endIdx && matchBashRedirOp(rawWords[i+1].text) == ">" {
+				appendWord(stmt[start:endIdx+1], start, prevEnd == start)
+				rest := rawWords[i+1].text[1:]
+				if rest == "" {
+					prevEnd = endIdx + 1
+					prevPlaceholder = true
 				} else {
-					out = append(out, merged)
+					w := decodeBashWord(rest)
+					out[len(out)-1] += w.text
+					prevEnd = rawWords[i+1].start + len(rawWords[i+1].text)
+					prevPlaceholder = false
 				}
-				prevEnd = rawWords[i+1].start + 1
-				prevPlaceholder = true
 				i++
 				continue
 			}
@@ -518,12 +632,8 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 			prevPlaceholder = false
 			continue
 		}
-		if prevPlaceholder && len(out) > 0 && prevEnd == rawWords[i].start {
-			out[len(out)-1] += w.text
-		} else {
-			out = append(out, w.text)
-		}
-		prevEnd = rawWords[i].start + len(raw)
+		appendWord(w.text, start, prevPlaceholder)
+		prevEnd = start + len(raw)
 		prevPlaceholder = false
 	}
 	return out
@@ -1672,6 +1782,26 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			old:         "bq show --format=prettyjson -j <job_id>",
 			replacement: "bq --mtls --sync show --format=prettyjson -j <job_id>",
 		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_attached",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id=<team>-prod show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_spaced",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id <team>-prod show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_multi_placeholder_project_flag",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id=<team>-<env> show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_after_show",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --project_id=<team>-prod --format=prettyjson -j <job_id>",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1685,6 +1815,38 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("shell_words_preserve_suffixed_placeholders_and_drop_redirects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			stmt string
+			want []string
+		}{
+			{
+				name: "suffixed_and_multi_placeholder_flags",
+				stmt: "bq --project_id=<team>-prod --dataset=<proj>:<ds> show --impersonate=<sa>@<proj>.iam.gserviceaccount.com -j <job_id>",
+				want: []string{"bq", "--project_id=<team>-prod", "--dataset=<proj>:<ds>", "show", "--impersonate=<sa>@<proj>.iam.gserviceaccount.com", "-j", "<job_id>"},
+			},
+			{
+				name: "adjacent_path_redirects_still_dropped",
+				stmt: "bq show --format=prettyjson -j <job_id> </tmp/in.jsonl>/tmp/out.json <rows.jsonl>/dev/null",
+				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
+			},
+			{
+				name: "adjacent_fd_and_noclobber_redirects_dropped",
+				stmt: "bq show --format=prettyjson -j <job_id> <in>&2 <in>|out.txt",
+				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := cqShellWordsWithoutRedirs(tc.stmt)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("cqShellWordsWithoutRedirs(%q) = %v, want %v", tc.stmt, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestHasPayloadToJSONStringStruct(t *testing.T) {

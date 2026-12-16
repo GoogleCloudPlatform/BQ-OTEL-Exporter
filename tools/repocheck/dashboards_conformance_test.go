@@ -991,8 +991,196 @@ func dashIsDateLikeType(typ string) bool {
 	return typ == "DATE" || typ == "DATETIME" || typ == "TIMESTAMP"
 }
 
-func dashIsTimeLikeType(typ string) bool {
-	return typ == "TIME" || typ == "DATETIME" || typ == "TIMESTAMP"
+func dashStripOuterParens(toks []dashTok) []dashTok {
+	for len(toks) >= 2 && toks[0].is("(") && toks[len(toks)-1].is(")") && dashClosing(toks, 0) == len(toks)-1 {
+		toks = toks[1 : len(toks)-1]
+	}
+	return toks
+}
+
+func dashIsStringLiteral(toks []dashTok) bool {
+	toks = dashStripOuterParens(toks)
+	if len(toks) != 1 || toks[0].kind != dashString {
+		return false
+	}
+	// Exclude BYTES literals (b'...', B"...", rb'...', br'...'); only
+	// unprefixed or raw STRING literals coerce to temporal types in GoogleSQL.
+	return toks[0].text[0] == '\'' || toks[0].text[0] == '"' ||
+		(len(toks[0].up) >= 2 && toks[0].up[0] == 'R' && (toks[0].up[1] == '\'' || toks[0].up[1] == '"'))
+}
+
+// dashInferTemporalType returns the inferred type of arg in a temporal
+// expression context, returning ("", true) for bare STRING literals so literal
+// coercion is permitted where GoogleSQL allows it while explicit STRING(...)
+// calls and STRING columns still return ("STRING", false).
+func dashInferTemporalType(arg []dashTok, colTypes map[string]string) (typ string, isLit bool) {
+	if dashIsStringLiteral(arg) {
+		return "", true
+	}
+	return dashInferExprType(arg, colTypes), false
+}
+
+func dashValidPartTokens(partToks []dashTok, parts map[string]bool, allowWeekday bool) bool {
+	if len(partToks) == 1 {
+		return partToks[0].kind == dashWord && parts[partToks[0].up]
+	}
+	if allowWeekday && len(partToks) == 4 &&
+		partToks[0].kind == dashWord && partToks[0].up == "WEEK" &&
+		partToks[1].is("(") &&
+		partToks[2].kind == dashWord && dashSQLWeekdays[partToks[2].up] &&
+		partToks[3].is(")") {
+		return parts["WEEK"]
+	}
+	return false
+}
+
+// dashResolveTruncOrLastDay resolves the return type and allowed date parts for
+// *_TRUNC and LAST_DAY calls against GoogleSQL overload and literal-coercion
+// rules. A string literal only matches the function's primary overload
+// (extended DATETIME/TIMESTAMP aliases reject string literals).
+func dashResolveTruncOrLastDay(fn string, arg0 []dashTok, nArgs int, colTypes map[string]string) (retType string, parts map[string]bool, allowWeekday bool, ok bool) {
+	t0, lit0 := dashInferTemporalType(arg0, colTypes)
+	if t0 != "" && !dashIsDateLikeType(t0) && t0 != "TIME" {
+		return "", nil, false, false
+	}
+	switch fn {
+	case "DATE_TRUNC":
+		if nArgs < 2 || nArgs > 3 {
+			return "", nil, false, false
+		}
+		if lit0 || t0 == "DATE" {
+			if nArgs != 2 {
+				return "", nil, false, false
+			}
+			return "DATE", dashDateTruncDiffParts, true, true
+		}
+		switch t0 {
+		case "DATETIME":
+			if nArgs != 2 {
+				return "", nil, false, false
+			}
+			return "DATETIME", dashDatetimeTruncDiffParts, true, true
+		case "TIMESTAMP":
+			return "TIMESTAMP", dashTimestampTruncParts, true, true
+		case "":
+			if nArgs == 3 {
+				return "TIMESTAMP", dashTimestampTruncParts, true, true
+			}
+			return "", dashDatetimeTruncDiffParts, true, true
+		default:
+			return "", nil, false, false
+		}
+	case "DATETIME_TRUNC":
+		if nArgs < 2 || nArgs > 3 {
+			return "", nil, false, false
+		}
+		if lit0 || t0 == "DATE" || t0 == "DATETIME" {
+			if nArgs != 2 {
+				return "", nil, false, false
+			}
+			return "DATETIME", dashDatetimeTruncDiffParts, true, true
+		}
+		switch t0 {
+		case "TIMESTAMP":
+			return "TIMESTAMP", dashTimestampTruncParts, true, true
+		case "":
+			if nArgs == 3 {
+				return "TIMESTAMP", dashTimestampTruncParts, true, true
+			}
+			return "DATETIME", dashDatetimeTruncDiffParts, true, true
+		default:
+			return "", nil, false, false
+		}
+	case "TIMESTAMP_TRUNC":
+		if nArgs < 2 || nArgs > 3 {
+			return "", nil, false, false
+		}
+		if t0 == "DATE" || t0 == "DATETIME" {
+			if nArgs != 2 {
+				return "", nil, false, false
+			}
+			return "DATETIME", dashDatetimeTruncDiffParts, true, true
+		}
+		if lit0 || t0 == "TIMESTAMP" || t0 == "" {
+			return "TIMESTAMP", dashTimestampTruncParts, true, true
+		}
+		return "", nil, false, false
+	case "TIME_TRUNC":
+		if nArgs != 2 {
+			return "", nil, false, false
+		}
+		if lit0 || t0 == "TIME" || t0 == "" {
+			return "TIME", dashTimeTruncDiffParts, false, true
+		}
+		return "", nil, false, false
+	case "LAST_DAY":
+		if nArgs < 1 || nArgs > 2 {
+			return "", nil, false, false
+		}
+		if lit0 || t0 == "DATE" || t0 == "DATETIME" || t0 == "" {
+			return "DATE", dashLastDayParts, true, true
+		}
+		return "", nil, false, false
+	}
+	return "", nil, false, false
+}
+
+// dashResolveDiffSignature resolves the compatible GoogleSQL overload for a
+// three-argument *_DIFF call from both operand types, rejecting incompatible
+// pairs (such as DATE with TIMESTAMP) and enforcing primary-signature-only
+// string literal coercion.
+func dashResolveDiffSignature(fn string, arg0, arg1 []dashTok, colTypes map[string]string) (parts map[string]bool, allowWeekday bool, ok bool) {
+	t0, lit0 := dashInferTemporalType(arg0, colTypes)
+	t1, lit1 := dashInferTemporalType(arg1, colTypes)
+	if fn == "TIME_DIFF" {
+		if (t0 != "" && t0 != "TIME") || (t1 != "" && t1 != "TIME") {
+			return nil, false, false
+		}
+		return dashTimeTruncDiffParts, false, true
+	}
+	if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+		return nil, false, false
+	}
+	switch fn {
+	case "DATE_DIFF":
+		if (t0 == "TIMESTAMP" && (t1 == "DATE" || t1 == "DATETIME" || lit1)) ||
+			(t1 == "TIMESTAMP" && (t0 == "DATE" || t0 == "DATETIME" || lit0)) {
+			return nil, false, false
+		}
+		if (lit0 && t1 == "DATETIME") || (lit1 && t0 == "DATETIME") {
+			return nil, false, false
+		}
+		if t0 == "TIMESTAMP" || t1 == "TIMESTAMP" {
+			return dashTimestampDiffParts, false, true
+		}
+		if lit0 || lit1 || t0 == "DATE" || (t0 == "" && t1 == "DATE") {
+			return dashDateTruncDiffParts, true, true
+		}
+		return dashDatetimeTruncDiffParts, true, true
+	case "DATETIME_DIFF":
+		if (t0 == "TIMESTAMP" && (t1 == "DATE" || t1 == "DATETIME" || lit1)) ||
+			(t1 == "TIMESTAMP" && (t0 == "DATE" || t0 == "DATETIME" || lit0)) {
+			return nil, false, false
+		}
+		if t0 == "TIMESTAMP" || t1 == "TIMESTAMP" {
+			return dashTimestampDiffParts, false, true
+		}
+		return dashDatetimeTruncDiffParts, true, true
+	case "TIMESTAMP_DIFF":
+		if (t0 == "TIMESTAMP" && (t1 == "DATE" || t1 == "DATETIME")) ||
+			(t1 == "TIMESTAMP" && (t0 == "DATE" || t0 == "DATETIME")) {
+			return nil, false, false
+		}
+		if (lit0 && (t1 == "DATE" || t1 == "DATETIME")) ||
+			(lit1 && (t0 == "DATE" || t0 == "DATETIME")) {
+			return nil, false, false
+		}
+		if t0 == "DATE" || t0 == "DATETIME" || t1 == "DATE" || t1 == "DATETIME" {
+			return dashDatetimeTruncDiffParts, true, true
+		}
+		return dashTimestampDiffParts, false, true
+	}
+	return nil, false, false
 }
 
 // dashIsDatePartAt reports whether toks[i] sits in a GoogleSQL date-part
@@ -1041,7 +1229,8 @@ func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool, colTypes map[
 	}
 	fn := toks[openIdx-1].up
 	allowWeekday := fn == "EXTRACT" || fn == "DATE_TRUNC" || fn == "DATETIME_TRUNC" ||
-		fn == "TIMESTAMP_TRUNC" || fn == "LAST_DAY" || fn == "DATE_DIFF" || fn == "DATETIME_DIFF"
+		fn == "TIMESTAMP_TRUNC" || fn == "LAST_DAY" || fn == "DATE_DIFF" ||
+		fn == "DATETIME_DIFF" || fn == "TIMESTAMP_DIFF"
 	afterPartIdx := i + 1
 	hasWeekday := allowWeekday && toks[i].up == "WEEK" && i+3 < len(toks) && toks[i+1].is("(") &&
 		toks[i+2].kind == dashWord && dashSQLWeekdays[toks[i+2].up] && toks[i+3].is(")")
@@ -1058,6 +1247,16 @@ func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool, colTypes map[
 	if !endsArg {
 		return false
 	}
+	trailingCommas := 0
+	for k := afterPartIdx; k < len(toks); k++ {
+		if toks[k].depth < d {
+			break
+		}
+		if toks[k].depth == d && toks[k].is(",") {
+			trailingCommas++
+		}
+	}
+	totalArgs := 1 + commas + trailingCommas
 	firstComma := func() int {
 		for k := openIdx + 1; k < i-1; k++ {
 			if toks[k].depth == d && toks[k].is(",") {
@@ -1067,112 +1266,28 @@ func dashIsDatePartAt(toks []dashTok, i int, intervalParts []bool, colTypes map[
 		return -1
 	}
 	switch fn {
-	case "DATE_TRUNC":
+	case "DATE_TRUNC", "DATETIME_TRUNC", "TIMESTAMP_TRUNC", "TIME_TRUNC", "LAST_DAY":
 		if commas != 1 {
 			return false
 		}
-		argType := dashInferExprType(toks[openIdx+1:i-1], colTypes)
-		if argType != "" && !dashIsDateLikeType(argType) {
+		_, parts, sigAllowWeekday, ok := dashResolveTruncOrLastDay(fn, toks[openIdx+1:i-1], totalArgs, colTypes)
+		if !ok || (hasWeekday && !sigAllowWeekday) {
 			return false
 		}
-		if argType == "DATE" {
-			return dashDateTruncDiffParts[toks[i].up]
-		}
-		return dashDatetimeTruncDiffParts[toks[i].up]
-	case "DATETIME_TRUNC":
-		if commas != 1 {
-			return false
-		}
-		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
-			return false
-		}
-		return dashDatetimeTruncDiffParts[toks[i].up]
-	case "TIMESTAMP_TRUNC":
-		if commas != 1 {
-			return false
-		}
-		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
-			return false
-		}
-		return dashTimestampTruncParts[toks[i].up]
-	case "TIME_TRUNC":
-		if commas != 1 {
-			return false
-		}
-		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsTimeLikeType(argType) {
-			return false
-		}
-		return dashTimeTruncDiffParts[toks[i].up]
-	case "LAST_DAY":
-		if commas != 1 {
-			return false
-		}
-		if argType := dashInferExprType(toks[openIdx+1:i-1], colTypes); argType != "" && !dashIsDateLikeType(argType) {
-			return false
-		}
-		return dashLastDayParts[toks[i].up]
-	case "DATE_DIFF":
-		if commas != 2 {
+		return parts[toks[i].up]
+	case "DATE_DIFF", "DATETIME_DIFF", "TIMESTAMP_DIFF", "TIME_DIFF":
+		if commas != 2 || totalArgs != 3 {
 			return false
 		}
 		comma1 := firstComma()
 		if comma1 <= openIdx+1 {
 			return false
 		}
-		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
-		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
-		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
+		parts, sigAllowWeekday, ok := dashResolveDiffSignature(fn, toks[openIdx+1:comma1], toks[comma1+1:i-1], colTypes)
+		if !ok || (hasWeekday && !sigAllowWeekday) {
 			return false
 		}
-		if t0 == "DATE" || t1 == "DATE" {
-			return dashDateTruncDiffParts[toks[i].up]
-		}
-		return dashDatetimeTruncDiffParts[toks[i].up]
-	case "DATETIME_DIFF":
-		if commas != 2 {
-			return false
-		}
-		comma1 := firstComma()
-		if comma1 <= openIdx+1 {
-			return false
-		}
-		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
-		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
-		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
-			return false
-		}
-		return dashDatetimeTruncDiffParts[toks[i].up]
-	case "TIMESTAMP_DIFF":
-		if commas != 2 {
-			return false
-		}
-		comma1 := firstComma()
-		if comma1 <= openIdx+1 {
-			return false
-		}
-		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
-		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
-		if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
-			return false
-		}
-		if (t0 == "DATE" || t0 == "DATETIME") && (t1 == "DATE" || t1 == "DATETIME") {
-			return dashDatetimeTruncDiffParts[toks[i].up]
-		}
-		return dashTimestampDiffParts[toks[i].up]
-	case "TIME_DIFF":
-		if commas != 2 {
-			return false
-		}
-		comma1 := firstComma()
-		if comma1 <= openIdx+1 {
-			return false
-		}
-		t0 := dashInferExprType(toks[openIdx+1:comma1], colTypes)
-		t1 := dashInferExprType(toks[comma1+1:i-1], colTypes)
-		if (t0 != "" && !dashIsTimeLikeType(t0)) || (t1 != "" && !dashIsTimeLikeType(t1)) {
-			return false
-		}
-		return dashTimeTruncDiffParts[toks[i].up]
+		return parts[toks[i].up]
 	}
 	return false
 }
@@ -1820,9 +1935,7 @@ func dashCallArgs(toks []dashTok) [][]dashTok {
 
 // dashInferExprType infers the GoogleSQL scalar type of a SELECT item body.
 func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
-	for len(toks) >= 2 && toks[0].is("(") && toks[len(toks)-1].is(")") && dashClosing(toks, 0) == len(toks)-1 {
-		toks = toks[1 : len(toks)-1]
-	}
+	toks = dashStripOuterParens(toks)
 	if len(toks) == 0 {
 		return ""
 	}
@@ -1830,7 +1943,10 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 		t := toks[0]
 		switch {
 		case t.kind == dashString:
-			return "STRING"
+			if dashIsStringLiteral(toks) {
+				return "STRING"
+			}
+			return "BYTES"
 		case t.kind == dashNumber:
 			if !strings.HasPrefix(strings.ToLower(t.text), "0x") && strings.ContainsAny(t.text, ".eE") {
 				return "FLOAT64"
@@ -1930,71 +2046,75 @@ func dashInferExprType(toks []dashTok, colTypes map[string]string) string {
 	}
 	if len(toks) >= 4 && toks[1].is("(") && dashClosing(toks, 1) == len(toks)-1 {
 		switch toks[0].up {
-		case "DATE_TRUNC":
-			args := dashCallArgs(toks)
-			if len(args) < 2 || len(args) > 3 {
-				return ""
-			}
-			inType := dashInferExprType(args[0], colTypes)
-			if dashIsDateLikeType(inType) {
-				return inType
-			}
-			return ""
-		case "DATETIME_TRUNC", "DATETIME_ADD", "DATETIME_SUB":
-			args := dashCallArgs(toks)
-			if len(args) < 2 {
-				return ""
-			}
-			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
-				return ""
-			}
-			return "DATETIME"
-		case "TIMESTAMP_TRUNC", "TIMESTAMP_ADD", "TIMESTAMP_SUB":
-			args := dashCallArgs(toks)
-			if len(args) < 2 {
-				return ""
-			}
-			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
-				return ""
-			}
-			return "TIMESTAMP"
-		case "TIME_TRUNC", "TIME_ADD", "TIME_SUB":
-			args := dashCallArgs(toks)
-			if len(args) < 2 {
-				return ""
-			}
-			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsTimeLikeType(inType) {
-				return ""
-			}
-			return "TIME"
-		case "DATE_ADD", "DATE_SUB", "LAST_DAY":
+		case "DATE_TRUNC", "DATETIME_TRUNC", "TIMESTAMP_TRUNC", "TIME_TRUNC", "LAST_DAY":
 			args := dashCallArgs(toks)
 			if len(args) < 1 {
 				return ""
 			}
-			if inType := dashInferExprType(args[0], colTypes); inType != "" && !dashIsDateLikeType(inType) {
+			retType, parts, allowWeekday, ok := dashResolveTruncOrLastDay(toks[0].up, args[0], len(args), colTypes)
+			if !ok {
 				return ""
 			}
-			return "DATE"
-		case "DATE_DIFF", "DATETIME_DIFF", "TIMESTAMP_DIFF":
+			if len(args) >= 2 && !dashValidPartTokens(args[1], parts, allowWeekday) {
+				return ""
+			}
+			return retType
+		case "DATETIME_ADD", "DATETIME_SUB":
+			args := dashCallArgs(toks)
+			if len(args) != 2 {
+				return ""
+			}
+			t0, lit0 := dashInferTemporalType(args[0], colTypes)
+			if lit0 || t0 == "" || t0 == "DATE" || t0 == "DATETIME" {
+				return "DATETIME"
+			}
+			if t0 == "TIMESTAMP" {
+				return "TIMESTAMP"
+			}
+			return ""
+		case "TIMESTAMP_ADD", "TIMESTAMP_SUB":
+			args := dashCallArgs(toks)
+			if len(args) != 2 {
+				return ""
+			}
+			t0, lit0 := dashInferTemporalType(args[0], colTypes)
+			if lit0 || t0 == "" || t0 == "TIMESTAMP" {
+				return "TIMESTAMP"
+			}
+			if t0 == "DATE" || t0 == "DATETIME" {
+				return "DATETIME"
+			}
+			return ""
+		case "TIME_ADD", "TIME_SUB":
+			args := dashCallArgs(toks)
+			if len(args) != 2 {
+				return ""
+			}
+			t0, lit0 := dashInferTemporalType(args[0], colTypes)
+			if lit0 || t0 == "" || t0 == "TIME" {
+				return "TIME"
+			}
+			return ""
+		case "DATE_ADD", "DATE_SUB":
+			args := dashCallArgs(toks)
+			if len(args) != 2 {
+				return ""
+			}
+			t0, lit0 := dashInferTemporalType(args[0], colTypes)
+			if lit0 || t0 == "" || t0 == "DATE" {
+				return "DATE"
+			}
+			if t0 == "DATETIME" || t0 == "TIMESTAMP" {
+				return t0
+			}
+			return ""
+		case "DATE_DIFF", "DATETIME_DIFF", "TIMESTAMP_DIFF", "TIME_DIFF":
 			args := dashCallArgs(toks)
 			if len(args) != 3 {
 				return ""
 			}
-			t0 := dashInferExprType(args[0], colTypes)
-			t1 := dashInferExprType(args[1], colTypes)
-			if (t0 != "" && !dashIsDateLikeType(t0)) || (t1 != "" && !dashIsDateLikeType(t1)) {
-				return ""
-			}
-			return "INT64"
-		case "TIME_DIFF":
-			args := dashCallArgs(toks)
-			if len(args) != 3 {
-				return ""
-			}
-			t0 := dashInferExprType(args[0], colTypes)
-			t1 := dashInferExprType(args[1], colTypes)
-			if (t0 != "" && !dashIsTimeLikeType(t0)) || (t1 != "" && !dashIsTimeLikeType(t1)) {
+			parts, allowWeekday, ok := dashResolveDiffSignature(toks[0].up, args[0], args[1], colTypes)
+			if !ok || !dashValidPartTokens(args[2], parts, allowWeekday) {
 				return ""
 			}
 			return "INT64"
@@ -3984,14 +4104,15 @@ func (m dashMetric) promPattern(name string) string {
 }
 
 var (
-	dashPromSelector    = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	dashPromMatcher     = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	dashPromGroup       = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	dashPromBy          = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
-	dashPromLegend      = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape       = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
-	dashPromWord        = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	dashPromLabelValues = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
+	dashPromSelector     = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	dashPromMatcher      = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	dashPromGroup        = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	dashPromBy           = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
+	dashPromLegend       = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
+	dashPromShape        = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromNonHistShape = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
+	dashPromWord         = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	dashPromLabelValues  = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
 
 	// dashPromRequired are the metrics the acceptance criteria name.
 	dashPromRequired = []string{
@@ -4029,16 +4150,8 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		return nil, []string{`reads no metric: the query is not built from selectors like {__name__=~"...", instance=~"$instance"}`}
 	}
 	shape := dashPromSelector.ReplaceAllString(expr, "SEL")
-	var by []string
-	if m := dashPromBy.FindStringSubmatch(shape); m != nil {
-		for _, l := range strings.Split(m[1], ",") {
-			if l = strings.TrimSpace(l); l != "" {
-				by = append(by, l)
-			}
-		}
-	}
 	allowed := map[string]bool{"instance": true}
-	var reads []dashPromRead
+	var readNames []string
 	histogram := false
 	for _, loc := range locs {
 		pattern, matchers := expr[loc[2]:loc[3]], expr[loc[4]:loc[5]]
@@ -4049,7 +4162,7 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		if _, declared := md.Telemetry.Metrics[name]; !declared {
 			continue
 		}
-		reads = append(reads, dashPromRead{metric: name, by: by})
+		readNames = append(readNames, name)
 		for _, a := range metric.Attributes {
 			allowed[a] = true
 		}
@@ -4086,22 +4199,42 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		}
 		histogram = histogram || metric.Histogram != nil
 	}
-	switch m := dashPromShape.FindStringSubmatch(shape); {
-	case histogram && m == nil:
-		p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
-	case histogram:
-		q, _ := strconv.ParseFloat(m[1], 64)
-		want := fmt.Sprintf("p%d", int(math.Round(q*100)))
-		for _, lbl := range by {
-			if lbl != "le" {
-				want += fmt.Sprintf(" {{%s}}", lbl)
+	var by []string
+	parseBy := func(raw string) []string {
+		var out []string
+		for _, l := range strings.Split(raw, ",") {
+			if l = strings.TrimSpace(l); l != "" {
+				out = append(out, l)
 			}
 		}
-		if legend != want {
-			p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
+		return out
+	}
+	if histogram {
+		if m := dashPromShape.FindStringSubmatch(shape); m == nil {
+			p.addf("a histogram is read as histogram_quantile(<q>, sum by (le, ...) (rate(<buckets>[$__rate_interval]))), not as %q", shape)
+		} else {
+			by = parseBy(m[2])
+			q, _ := strconv.ParseFloat(m[1], 64)
+			want := fmt.Sprintf("p%d", int(math.Round(q*100)))
+			for _, lbl := range by {
+				if lbl != "le" {
+					want += fmt.Sprintf(" {{%s}}", lbl)
+				}
+			}
+			if legend != want {
+				p.addf("the legend of the quantile %s is %q, want %q", m[1], legend, want)
+			}
 		}
-	case strings.Contains(shape, "histogram_quantile"):
+	} else if strings.Contains(shape, "histogram_quantile") {
 		p.addf("histogram_quantile is applied to something that is not a histogram")
+	} else if m := dashPromNonHistShape.FindStringSubmatch(shape); m == nil {
+		p.addf("a non-histogram query is read as sum|max [by (...)] (rate(<metric>[$__rate_interval])) or sum|max [by (...)] (<metric>), not as %q", shape)
+	} else if m[1] != "" {
+		by = parseBy(m[1])
+	}
+	reads := make([]dashPromRead, 0, len(readNames))
+	for _, name := range readNames {
+		reads = append(reads, dashPromRead{metric: name, by: by})
 	}
 	allowed["le"] = histogram
 	for _, l := range by {
@@ -5297,6 +5430,29 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "append_bytes drops instance grouping", dashGrafanaProm,
 		dashEditTarget("Append bytes per second", "expr", "sum by (instance, signal)", "sum by (signal)"),
 		"every append_bytes query must split by instance and signal"},
+	{"grafana_prometheus", "append_bytes outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("Append bytes per second", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum(" + expr + ")"
+			target["legendFormat"] = "total"
+			return nil
+		}),
+		"every append_bytes query must split by instance and signal"},
+	{"grafana_prometheus", "append_bytes nested aggregation rejects unsupported shape", dashGrafanaProm,
+		dashEditPanel("Append bytes per second", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum by (instance, signal) (" + expr + ")"
+			return nil
+		}),
+		"a non-histogram query is read as sum|max [by (...)]"},
 	{"grafana_prometheus", "quarantine_failed_rows drops signal and reason grouping", dashGrafanaProm,
 		dashEditPanel("Quarantined rows per second by reason", func(panel map[string]any) error {
 			targets, _ := panel["targets"].([]any)
@@ -5312,8 +5468,35 @@ var dashMutations = []dashMutation{
 			return errors.New("Quarantined rows panel has no quarantine_failed_rows target")
 		}),
 		"every quarantine_failed_rows query must split by signal and reason"},
+	{"grafana_prometheus", "quarantine_failed_rows outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("Quarantined rows per second by reason", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_quarantine_failed_rows") {
+					target["expr"] = "sum(" + expr + ")"
+					target["legendFormat"] = "quarantine write failed"
+					return nil
+				}
+			}
+			return errors.New("Quarantined rows panel has no quarantine_failed_rows target")
+		}),
+		"every quarantine_failed_rows query must split by signal and reason"},
 	{"grafana_prometheus", "inflight_requests drops instance grouping", dashGrafanaProm,
 		dashEditTarget("In-flight requests", "expr", `sum by (instance, signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`, `sum by (signal, stream_role) ({__name__=~"otelcol_exporter_bigquery_inflight_requests"`),
+		"every inflight_requests query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "inflight_requests outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			target, err := dashFirstTarget(panel)
+			if err != nil {
+				return err
+			}
+			expr, _ := target["expr"].(string)
+			target["expr"] = "sum(" + expr + ")"
+			target["legendFormat"] = "in flight"
+			return nil
+		}),
 		"every inflight_requests query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "second inflight_requests query drops instance grouping", dashGrafanaProm,
 		dashEditPanel("In-flight requests", func(panel map[string]any) error {
@@ -5342,6 +5525,21 @@ var dashMutations = []dashMutation{
 				expr, _ := target["expr"].(string)
 				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
 					target["expr"] = strings.Replace(expr, "sum by (instance, signal, stream_role)", "sum by (signal, stream_role)", 1)
+					return nil
+				}
+			}
+			return errors.New("In-flight requests panel has no unresolved_results target")
+		}),
+		"every unresolved_results query must split by instance, signal, and stream_role"},
+	{"grafana_prometheus", "unresolved_results outer ungrouped sum erases grouping", dashGrafanaProm,
+		dashEditPanel("In-flight requests", func(panel map[string]any) error {
+			targets, _ := panel["targets"].([]any)
+			for _, tg := range targets {
+				target, _ := tg.(map[string]any)
+				expr, _ := target["expr"].(string)
+				if strings.Contains(expr, "otelcol_exporter_bigquery_unresolved_results") {
+					target["expr"] = "sum(" + expr + ")"
+					target["legendFormat"] = "unresolved"
 					return nil
 				}
 			}
@@ -5724,6 +5922,20 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT DATE_DIFF(ts, DATE_TRUNC(ts, DAY), HOUR) AS h FROM t", []string{"ts"}, ""},
 			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH) AS m FROM t", []string{"a"}, ""},
 			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_DIFF(DATE '2026-01-01', d, MONTH) AS m FROM t", []string{"d"}, ""},
+			{"SELECT DATE_TRUNC('2015-06-15', ISOYEAR) AS y FROM t", []string{"a"}, ""},
+			{"SELECT DATE_DIFF('2017-12-30', '2014-12-30', YEAR) AS y FROM t", []string{"a"}, ""},
+			{"SELECT DATETIME_TRUNC('2008-12-25 15:30:00', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT LAST_DAY('2008-11-25', MONTH) AS m FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_TRUNC('2015-06-15 00:00:00', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT TIMESTAMP_DIFF('2017-12-30 00:00:00', '2014-12-30 00:00:00', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT TIME_TRUNC('12:30:00', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT TIME_DIFF('12:30:00', '10:30:00', HOUR) AS h FROM t", []string{"a"}, ""},
+			{"SELECT DATE_TRUNC('2015-06-15', HOUR) AS h FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT DATE_DIFF('2017-12-30', '2014-12-30', HOUR) AS h FROM t", []string{"a"}, "unknown identifier HOUR"},
+			{"SELECT DATE_TRUNC(DATE '2026-01-01', DAY, 'UTC') AS d FROM t", []string{"a"}, "unknown identifier DAY"},
+			{"SELECT DATE_TRUNC(b'2015-06-15', DAY) AS d FROM t", []string{"a"}, "unknown identifier DAY"},
+			{"SELECT LAST_DAY(TIMESTAMP '2026-01-01 00:00:00+00', MONTH) AS d FROM t", []string{"a"}, "unknown identifier MONTH"},
 		} {
 			problems := check(tc.sql, nil, tc.cols...)
 			switch {
@@ -5763,6 +5975,22 @@ func TestDashSQLParser(t *testing.T) {
 			{"SELECT TIMESTAMP_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
 			{"SELECT DATE_TRUNC(STRING(usage_hour), DAY) AS d FROM t", "unknown identifier DAY"},
 			{"SELECT DATE_DIFF(STRING(usage_hour), STRING(usage_hour), DAY) AS d FROM t", "unknown identifier DAY"},
+			{"SELECT DATE_DIFF(usage_date, usage_hour, DAY) AS d FROM t", "unknown identifier DAY"},
+			{"SELECT TIMESTAMP_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
+			{"SELECT TIMESTAMP_DIFF(usage_hour, usage_date, MILLISECOND) AS ms FROM t", "unknown identifier MILLISECOND"},
+			{"SELECT DATETIME_DIFF(usage_date, usage_hour, HOUR) AS h FROM t", "unknown identifier HOUR"},
+			{"SELECT DATE_DIFF(DATE(usage_hour), DATETIME(usage_hour), HOUR) AS h FROM t", "unknown identifier HOUR"},
+			{"SELECT DATE_DIFF(DATETIME(usage_hour), DATE(usage_hour), HOUR) AS h FROM t", ""},
+			{"SELECT DATETIME_DIFF(DATE(usage_hour), DATETIME(usage_hour), HOUR) AS h FROM t", ""},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, WEEK) AS w FROM t", "unknown identifier WEEK"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, WEEK(MONDAY)) AS w FROM t", "unknown function WEEK"},
+			{"SELECT DATE_DIFF(usage_hour, usage_hour, YEAR) AS y FROM t", "unknown identifier YEAR"},
+			{"SELECT DATETIME_DIFF(usage_hour, usage_hour, MONTH) AS m FROM t", "unknown identifier MONTH"},
+			{"SELECT DATETIME_DIFF(usage_hour, usage_hour, WEEK(MONDAY)) AS w FROM t", "unknown function WEEK"},
+			{"SELECT LAST_DAY(usage_hour, MONTH) AS d FROM t", "unknown identifier MONTH"},
+			{"SELECT DATE_TRUNC(usage_date, DAY, 'UTC') AS d FROM t", "unknown identifier DAY"},
+			{"SELECT DATE_TRUNC(DATETIME(usage_hour), DAY, 'UTC') AS d FROM t", "unknown identifier DAY"},
 		} {
 			problems := checkTyped(tc.sql)
 			switch {
@@ -5787,6 +6015,34 @@ func TestDashSQLParser(t *testing.T) {
 		}
 		if probs := dashValidateLooker(lookerFiles); len(probs) == 0 {
 			t.Errorf("dashValidateLooker accepted DATE_TRUNC(STRING(usage_hour), DAY) AS usage_date")
+		}
+		// End-to-end Looker check: broken session_duration_ms mixing TIMESTAMP
+		// and DATE (or using an invalid TIMESTAMP_DIFF part like MONTH) must
+		// fail both date-part checks and typed output inference.
+		const agentSessions = "dashboards/looker_studio/queries/agent_sessions.sql"
+		for _, tc := range []struct {
+			name string
+			expr string
+			part string
+		}{
+			{"mixed_timestamp_and_date", "TIMESTAMP_DIFF(session_end_time, session_start_date, MILLISECOND)", "MILLISECOND"},
+			{"invalid_timestamp_diff_part", "TIMESTAMP_DIFF(session_end_time, session_start_time, MONTH)", "MONTH"},
+			{"invalid_date_diff_timestamp_month", "DATE_DIFF(session_end_time, session_start_time, MONTH)", "MONTH"},
+		} {
+			brokenDurFiles := baseFiles.clone()
+			brokenDurFiles[agentSessions] = strings.Replace(
+				brokenDurFiles[agentSessions],
+				"  session_duration_ms,",
+				"  "+tc.expr+" AS session_duration_ms,", 1,
+			)
+			if brokenDurFiles[agentSessions] == baseFiles[agentSessions] {
+				t.Fatalf("%s: mutation did not change %s", tc.name, agentSessions)
+			}
+			durProbs := dashValidateLooker(brokenDurFiles)
+			if !containsText(durProbs, "select item session_duration_ms: unknown identifier "+tc.part) ||
+				!containsText(durProbs, "cannot infer type of select item session_duration_ms") {
+				t.Errorf("%s: dashValidateLooker(%s) = %v, want unknown identifier %s and type inference error", tc.name, tc.expr, durProbs, tc.part)
+			}
 		}
 		// End-to-end Looker column-type wiring check (both view and mart branches):
 		// DATE(DATE_TRUNC(model, DAY)) infers DATE so only dashCheckBranch with real
@@ -5940,6 +6196,37 @@ func TestDashSQLParser(t *testing.T) {
 			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', DATE_TRUNC(TIMESTAMP '2026-01-01 00:00:00+00', DAY), HOUR)", "INT64"},
 			{"DATE_DIFF(STRING(total_input_tokens), STRING(total_output_tokens), DAY)", ""},
 			{"DATE_ADD(STRING(total_input_tokens), INTERVAL 1 DAY)", ""},
+			{"DATE_TRUNC('2015-06-15', ISOYEAR)", "DATE"},
+			{"DATE_TRUNC('2015-06-15', HOUR)", ""},
+			{"DATE_TRUNC(DATE '2026-01-01', HOUR)", ""},
+			{"DATE_TRUNC(DATE '2026-01-01', DAY, 'UTC')", ""},
+			{"DATE_TRUNC(TIMESTAMP '2026-01-01 00:00:00+00', DAY, 'UTC')", "TIMESTAMP"},
+			{"DATE_TRUNC(b'2015-06-15', DAY)", ""},
+			{"DATE_DIFF('2017-12-30', '2014-12-30', YEAR)", "INT64"},
+			{"DATE_DIFF('2017-12-30', '2014-12-30', HOUR)", ""},
+			{"DATETIME_TRUNC('2008-12-25 15:30:00', HOUR)", "DATETIME"},
+			{"DATETIME_TRUNC(model, HOUR)", ""},
+			{"LAST_DAY('2008-11-25', MONTH)", "DATE"},
+			{"LAST_DAY('2008-11-25')", "DATE"},
+			{"LAST_DAY(DATE '2026-01-01', HOUR)", ""},
+			{"LAST_DAY(TIMESTAMP '2026-01-01 00:00:00+00', MONTH)", ""},
+			{"LAST_DAY(model, MONTH)", ""},
+			{"TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', DATE '2026-01-02', MILLISECOND)", ""},
+			{"TIMESTAMP_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', MONTH)", ""},
+			{"DATE_DIFF(DATE '2026-01-01', DATE '2026-01-02', HOUR)", ""},
+			{"DATE_DIFF(DATE '2026-01-01', DATETIME '2026-01-02 00:00:00', HOUR)", ""},
+			{"DATE_DIFF(DATETIME '2026-01-01 00:00:00', DATE '2026-01-02', HOUR)", "INT64"},
+			{"DATETIME_DIFF(DATE '2026-01-01', DATETIME '2026-01-02 00:00:00', HOUR)", "INT64"},
+			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', MONTH)", ""},
+			{"DATE_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', WEEK(MONDAY))", ""},
+			{"DATETIME_DIFF(TIMESTAMP '2026-01-01 00:00:00+00', TIMESTAMP '2026-01-02 00:00:00+00', WEEK(MONDAY))", ""},
+			{"TIMESTAMP_DIFF(DATE '2026-01-01', DATE '2026-02-01', MONTH)", "INT64"},
+			{"TIMESTAMP_DIFF(DATE '2026-01-01', unknown_col, MONTH)", "INT64"},
+			{"DATE_TRUNC(DATE_SUB(DATE '2026-01-15', INTERVAL 1 DAY), MONTH)", "DATE"},
+			{"TIMESTAMP_DIFF('2026-01-01 00:00:00', '2026-01-02 00:00:00', MILLISECOND)", "INT64"},
+			{"TIMESTAMP_DIFF('2026-01-01', '2026-02-01', MONTH)", ""},
+			{"TIME_DIFF('12:00:00', '10:00:00', HOUR)", "INT64"},
+			{"TIME_DIFF(DATE '2026-01-01', DATE '2026-01-02', HOUR)", ""},
 			{"ANY_VALUE(total_input_tokens HAVING MAX avg_duration_ms)", "INT64"},
 			{"CAST(total_input_tokens AS STRING FORMAT '999')", "STRING"},
 		} {
@@ -6773,6 +7060,31 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 				)
 			},
 			wantSubs: `is not filtered on instance=~"$instance"`,
+		},
+		{
+			name: "outer ungrouped sum on append_bytes fails shape check",
+			mutateGrafana: func(s string) string {
+				return readmeEditGrafana(s, func(root map[string]any) bool {
+					panels, _ := root["panels"].([]any)
+					for _, p := range panels {
+						panel, _ := p.(map[string]any)
+						if panel == nil || panel["title"] != "Append bytes per second" {
+							continue
+						}
+						targets, _ := panel["targets"].([]any)
+						if len(targets) == 0 {
+							return false
+						}
+						target, _ := targets[0].(map[string]any)
+						expr, _ := target["expr"].(string)
+						target["expr"] = "sum(" + expr + ")"
+						target["legendFormat"] = "total"
+						return true
+					}
+					return false
+				})
+			},
+			wantSubs: "a non-histogram query is read as sum|max [by (...)]",
 		},
 		{
 			name: "broken PromQL in a panel nested under a collapsed row fails",
