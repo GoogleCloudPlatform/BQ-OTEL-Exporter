@@ -21,8 +21,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
@@ -554,7 +552,7 @@ func parseGoogleSQLStringLiteral(s string) (decoded string, consumed int, ok boo
 		if !triple && (s[i] == '\n' || s[i] == '\r') {
 			return "", 0, false
 		}
-		if !raw && s[i] == '\\' {
+		if s[i] == '\\' {
 			if i+1 >= len(s) {
 				return "", 0, false
 			}
@@ -577,83 +575,25 @@ func parseGoogleSQLStringLiteral(s string) (decoded string, consumed int, ok boo
 	return "", 0, false
 }
 
-// decodeJSONMemberString decodes JSONPath member string escapes (\" \' \\ \/
-// \b \f \n \r \t \uXXXX including surrogate pairs). Unknown or malformed
-// escapes are preserved verbatim so an undecodable lookup is still reported.
-func decodeJSONMemberString(s string) string {
+// decodeJSONMemberString unescapes only backslash-escaped active quotes in a
+// GoogleSQL JSONPath quoted member name and preserves all other backslashes
+// and escape sequences verbatim.
+func decodeJSONMemberString(s string, quote byte) string {
 	if !strings.ContainsRune(s, '\\') {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		if s[i] != '\\' || i+1 >= len(s) {
-			b.WriteByte(s[i])
-			i++
+		if s[i] == '\\' && i+1 < len(s) && s[i+1] == quote {
+			b.WriteByte(quote)
+			i += 2
 			continue
 		}
-		switch s[i+1] {
-		case '"', '\'', '\\', '/':
-			b.WriteByte(s[i+1])
-			i += 2
-		case 'b':
-			b.WriteByte('\b')
-			i += 2
-		case 'f':
-			b.WriteByte('\f')
-			i += 2
-		case 'n':
-			b.WriteByte('\n')
-			i += 2
-		case 'r':
-			b.WriteByte('\r')
-			i += 2
-		case 't':
-			b.WriteByte('\t')
-			i += 2
-		case 'u':
-			if i+6 <= len(s) {
-				if r1, ok := parseHexRuneRaw(s, i+2, 4); ok {
-					if utf16.IsSurrogate(r1) {
-						if i+12 <= len(s) && s[i+6] == '\\' && s[i+7] == 'u' {
-							if r2, ok2 := parseHexRuneRaw(s, i+8, 4); ok2 {
-								if combined := utf16.DecodeRune(r1, r2); combined != unicode.ReplacementChar {
-									b.WriteRune(combined)
-									i += 12
-									continue
-								}
-							}
-						}
-					} else if utf8.ValidRune(r1) {
-						b.WriteRune(r1)
-						i += 6
-						continue
-					}
-				}
-			}
-			b.WriteByte(s[i])
-			i++
-		default:
-			b.WriteByte(s[i])
-			i++
-		}
+		b.WriteByte(s[i])
+		i++
 	}
 	return b.String()
-}
-
-func parseHexRuneRaw(s string, start, digits int) (rune, bool) {
-	if start+digits > len(s) {
-		return 0, false
-	}
-	var val rune
-	for j := range digits {
-		d, ok := hexDigitValue(s[start+j])
-		if !ok {
-			return 0, false
-		}
-		val = (val << 4) | d
-	}
-	return val, true
 }
 
 // parseJSONPathQuotedMemberRest parses a single-line quoted member name at the
@@ -679,7 +619,7 @@ func parseJSONPathQuotedMemberRest(s string, quote byte) (key, rest string, ok b
 			if i == 1 {
 				return "", "", false
 			}
-			decoded := decodeJSONMemberString(s[1:i])
+			decoded := decodeJSONMemberString(s[1:i], quote)
 			if decoded == "" {
 				return "", "", false
 			}
@@ -892,7 +832,7 @@ func (w *transformAttrWalker) assign(name string, isAttrMap bool) {
 			return
 		}
 	}
-	w.scopes[len(w.scopes)-1][name] = isAttrMap
+	w.scopes[0][name] = isAttrMap
 }
 
 func (w *transformAttrWalker) isBoundAttrMap(name string) bool {
@@ -1095,6 +1035,9 @@ func (w *transformAttrWalker) walkRangeStmt(stmt *ast.RangeStmt) {
 
 	w.pushScope()
 	defer w.popScope()
+	// Snapshot before assigning loop targets so a zero-iteration `=` loop
+	// preserves an outer binding while the loop body sees the overwritten one.
+	pre := cloneScopeStack(w.scopes)
 	for _, target := range []ast.Expr{stmt.Key, stmt.Value} {
 		if target == nil {
 			continue
@@ -1111,7 +1054,6 @@ func (w *transformAttrWalker) walkRangeStmt(stmt *ast.RangeStmt) {
 		}
 	}
 
-	pre := cloneScopeStack(w.scopes)
 	w.walkBlockStmt(stmt.Body)
 	w.scopes = mergeScopeBranches([][]map[string]bool{pre, w.scopes})
 }
@@ -1523,10 +1465,11 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 	baseline := loadPinnedSemConvBaseline(t, repoRoot)
 
 	tests := []struct {
-		name     string
-		extract  func(t *testing.T) []semconvAttrRef
-		wantKey  string
-		wantFile string
+		name           string
+		extract        func(t *testing.T) []semconvAttrRef
+		wantKey        string
+		wantFile       string
+		wantOutOfScope bool
 	}{
 		{
 			name: "sql_json_value_genai_typo",
@@ -1574,13 +1517,23 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 			wantFile: "deploy/terraform/main.tf:99",
 		},
 		{
+			name: "sql_raw_jsonpath_literal_backslash_not_standard",
+			extract: func(*testing.T) []semconvAttrRef {
+				sql := `SELECT JSON_VALUE(attributes, r'$."service\u002ename"') FROM t`
+				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 58)
+			},
+			wantKey:  `service\u002ename`,
+			wantFile: "deploy/terraform/main.tf:58",
+		},
+		{
 			name: "sql_subscript_escaped_key_typo",
 			extract: func(*testing.T) []semconvAttrRef {
 				sql := `SELECT attributes['messaging\u002esystem'] FROM t`
 				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 55)
 			},
-			wantKey:  "messaging.system",
-			wantFile: "deploy/terraform/main.tf:55",
+			wantKey:        "messaging.system",
+			wantFile:       "deploy/terraform/main.tf:55",
+			wantOutOfScope: true,
 		},
 		{
 			name: "sql_json_value_escaped_key_typo",
@@ -1588,8 +1541,9 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 				sql := `SELECT JSON_VALUE(attributes, '$."messaging\u002esystem"') FROM t`
 				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 56)
 			},
-			wantKey:  "messaging.system",
-			wantFile: "deploy/terraform/main.tf:56",
+			wantKey:        "messaging.system",
+			wantFile:       "deploy/terraform/main.tf:56",
+			wantOutOfScope: true,
 		},
 		{
 			name: "sql_json_extract_scalar_escaped_key_typo",
@@ -1597,8 +1551,9 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 				sql := `SELECT JSON_EXTRACT_SCALAR(attributes, "$['messaging\u002esystem']") FROM t`
 				return extractSQLAttributeRefs("deploy/terraform/main.tf", sql, 57)
 			},
-			wantKey:  "messaging.system",
-			wantFile: "deploy/terraform/main.tf:57",
+			wantKey:        "messaging.system",
+			wantFile:       "deploy/terraform/main.tf:57",
+			wantOutOfScope: true,
 		},
 		{
 			name: "go_schema_string_literal_typo",
@@ -1666,11 +1621,20 @@ func TestSemConvConformanceRejectsTypo(t *testing.T) {
 				t.Fatalf("expected conformance failure for mistyped key %q, got none", tc.wantKey)
 			}
 			joined := strings.Join(violations, "\n")
-			if !strings.Contains(joined, tc.wantKey) || !strings.Contains(joined, tc.wantFile) {
+			if !strings.Contains(joined, strconv.Quote(tc.wantKey)) || !strings.Contains(joined, tc.wantFile) {
 				t.Fatalf("violations = %q, want both %q and %q", joined, tc.wantKey, tc.wantFile)
 			}
 			if desc := baseline.describe(); desc != "" && !strings.Contains(joined, desc) {
 				t.Fatalf("violations = %q, want selected baseline %q", joined, desc)
+			}
+			if !tc.wantOutOfScope && strings.Contains(joined, "only published in ") {
+				t.Fatalf("violations = %q, plain typo must not include out-of-scope wording", joined)
+			}
+			if tc.wantOutOfScope && len(baseline.versions) > 1 {
+				wantOutOfScope := "only published in " + baseline.versions[1] + " outside "
+				if !strings.Contains(joined, wantOutOfScope) {
+					t.Fatalf("violations = %q, want out-of-scope detail %q", joined, wantOutOfScope)
+				}
 			}
 		})
 	}
@@ -1869,8 +1833,11 @@ func TestSemConvConformanceRejectsRemovedCoreKey(t *testing.T) {
 			if desc := baseline.describe(); desc != "" && !strings.Contains(joined, desc) {
 				t.Fatalf("violations = %q, want selected baseline %q", joined, desc)
 			}
-			if len(baseline.versions) > 1 && !strings.Contains(joined, baseline.versions[1]) {
-				t.Fatalf("violations = %q, want out-of-scope release %q", joined, baseline.versions[1])
+			if len(baseline.versions) > 1 {
+				wantOutOfScope := "only published in " + baseline.versions[1] + " outside "
+				if !strings.Contains(joined, wantOutOfScope) {
+					t.Fatalf("violations = %q, want out-of-scope detail %q", joined, wantOutOfScope)
+				}
 			}
 
 			allow := map[string]string{key: "kept for instrumentations that still emit the older key"}
@@ -2056,7 +2023,7 @@ func TestSemConvSQLExtractorLookupForms(t *testing.T) {
 			sql: "SELECT " +
 				"JSON_VALUE(attributes, '$.\"gen_ai.usge\n.input_tokens\"'), " +
 				"JSON_EXTRACT_SCALAR(attributes, \"$['gen_ai.usge\n.input_tokens']\"), " +
-				"JSON_VALUE(attributes, \"\"\"$.\"gen_ai.usge\n.input_tokens\"\"\"\"\"), " +
+				"JSON_VALUE(attributes, '''$.\"gen_ai.usge\n.input_tokens\"'''), " +
 				"JSON_EXTRACT_SCALAR(attributes, \"\"\"$['gen_ai.usge\n.input_tokens']\"\"\"), " +
 				"attributes['gen_ai.usge\n.input_tokens']",
 		},
@@ -2085,10 +2052,29 @@ func TestSemConvSQLExtractorLookupForms(t *testing.T) {
 				at(42, "messaging.system"),
 				at(43, "messaging.system"),
 				at(44, "messaging.system"),
-				at(45, "messaging.system"),
-				at(46, "messaging.system"),
+				at(45, `messaging\u002esystem`),
+				at(46, `messaging\u002esystem`),
 				at(47, "messaging.system"),
-				at(48, "messaging.system"),
+				at(48, `messaging\u002esystem`),
+			},
+		},
+		{
+			name: "raw_sql_string_escaped_quotes_and_jsonpath_active_quote",
+			sql: "SELECT\n" +
+				`  JSON_VALUE(attributes, r'$."foo\'bar"'),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(attributes, r"$['foo\"bar']"),` + "\n" +
+				`  attributes[r'foo\'bar'],` + "\n" +
+				`  JSON_VALUE(attributes, r'$."foo\"bar"'),` + "\n" +
+				`  JSON_EXTRACT_SCALAR(attributes, r"$['foo\'bar']"),` + "\n" +
+				`  JSON_VALUE(attributes, r'$."service\u002ename"')` + "\n" +
+				"FROM t",
+			want: []semconvAttrRef{
+				at(41, `foo\'bar`),
+				at(42, `foo\"bar`),
+				at(43, `foo\'bar`),
+				at(44, `foo"bar`),
+				at(45, `foo'bar`),
+				at(46, `service\u002ename`),
 			},
 		},
 		{
@@ -2419,6 +2405,30 @@ func TestSemConvTransformExtractorForms(t *testing.T) {
 				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
 				"}\n",
 			want: []semconvAttrRef{at(11, "gcp.unknwn.key")},
+		},
+		{
+			name: "for_range_reassignment_preserves_outer_attr_map",
+			src: "package transform\n\n" +
+				"func f(lr record, bodies []bodyMap) {\n" +
+				"\tm := lr.Attributes()\n" +
+				"\tfor _, m = range bodies {\n" +
+				"\t\t_ = m.Get(\"range.reassigned\")\n" +
+				"\t}\n" +
+				"\t_, _ = m.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(8, "gcp.unknwn.key")},
+		},
+		{
+			name: "conditional_package_var_assignment_remains_covered",
+			src: "package transform\n\n" +
+				"var pkgVar any\n\n" +
+				"func f(lr record, cond bool) {\n" +
+				"\tif cond {\n" +
+				"\t\tpkgVar = lr.Attributes()\n" +
+				"\t}\n" +
+				"\t_, _ = pkgVar.Get(\"gcp.unknwn.key\")\n" +
+				"}\n",
+			want: []semconvAttrRef{at(9, "gcp.unknwn.key")},
 		},
 	}
 
