@@ -16,7 +16,7 @@ variable "github_repository" {
 }
 
 variable "github_repository_id" {
-  description = "Immutable numeric GitHub repository_id claim required when enable_github_wif is true."
+  description = "Immutable numeric GitHub repository_id claim required when enable_github_wif or enable_github_soak_wif is true."
   type        = string
   default     = ""
 
@@ -27,7 +27,7 @@ variable "github_repository_id" {
 }
 
 variable "github_repository_owner_id" {
-  description = "Immutable numeric GitHub repository_owner_id claim required when enable_github_wif is true."
+  description = "Immutable numeric GitHub repository_owner_id claim required when enable_github_wif or enable_github_soak_wif is true."
   type        = string
   default     = ""
 
@@ -191,4 +191,153 @@ output "ci_workload_identity_provider" {
 output "ci_service_account_email" {
   description = "Email of the GitHub Actions CI service account for GCP_SERVICE_ACCOUNT repository variable."
   value       = var.enable_github_wif ? google_service_account.github_ci[0].email : null
+}
+
+variable "enable_github_soak_wif" {
+  description = "Provision a dedicated Workload Identity Federation pool, OIDC provider, and service account for GitHub Actions scheduled Collector soak tests."
+  type        = bool
+  default     = false
+}
+
+variable "github_soak_workflow_ref" {
+  description = "Relative soak workflow path within github_repository permitted to exchange OIDC tokens on refs/heads/main."
+  type        = string
+  default     = ".github/workflows/collector-soak.yml"
+
+  validation {
+    condition     = can(regex("^\\.github/workflows/[A-Za-z0-9_.-]+\\.ya?ml$", var.github_soak_workflow_ref))
+    error_message = "github_soak_workflow_ref must be a .github/workflows/<name>.yml path."
+  }
+}
+
+variable "github_soak_allowed_events" {
+  description = "GitHub Actions event_name values permitted to exchange OIDC tokens for scheduled Collector soak runs."
+  type        = list(string)
+  default     = ["schedule", "workflow_dispatch"]
+
+  validation {
+    condition     = length(var.github_soak_allowed_events) > 0 && alltrue([for e in var.github_soak_allowed_events : can(regex("^[a-z_]+$", e))])
+    error_message = "github_soak_allowed_events must be a non-empty list of GitHub event names."
+  }
+}
+
+variable "ci_soak_workload_identity_pool_id" {
+  description = "Workload Identity Pool ID for GitHub Actions Collector soak CI."
+  type        = string
+  default     = "bq-otel-exporter-soak"
+}
+
+variable "ci_soak_workload_identity_provider_id" {
+  description = "Workload Identity Pool Provider ID for GitHub Actions Collector soak OIDC."
+  type        = string
+  default     = "github-actions"
+}
+
+variable "ci_soak_service_account_id" {
+  description = "Service account ID for the GitHub Actions Collector soak CI runner."
+  type        = string
+  default     = "bq-otel-exporter-soak"
+}
+
+resource "google_iam_workload_identity_pool" "github_soak" {
+  count                     = var.enable_github_soak_wif ? 1 : 0
+  project                   = var.project_id
+  workload_identity_pool_id = var.ci_soak_workload_identity_pool_id
+  display_name              = "BQ OTel Exporter GitHub Soak"
+  description               = "Workload Identity Pool for GitHub Actions scheduled Collector soak tests"
+
+  lifecycle {
+    precondition {
+      condition     = !(var.enable_github_wif && var.ci_soak_workload_identity_pool_id == var.ci_workload_identity_pool_id)
+      error_message = "ci_soak_workload_identity_pool_id must differ from ci_workload_identity_pool_id when both enable_github_wif and enable_github_soak_wif are true."
+    }
+  }
+}
+
+resource "google_iam_workload_identity_pool_provider" "github_soak" {
+  count                              = var.enable_github_soak_wif ? 1 : 0
+  project                            = var.project_id
+  workload_identity_pool_id          = google_iam_workload_identity_pool.github_soak[0].workload_identity_pool_id
+  workload_identity_pool_provider_id = var.ci_soak_workload_identity_provider_id
+  display_name                       = "GitHub Actions Soak OIDC"
+  description                        = "OIDC provider restricted to ${var.github_repository} (${var.github_soak_workflow_ref}) on refs/heads/main"
+
+  attribute_mapping = {
+    "google.subject"                = "assertion.sub"
+    "attribute.actor"               = "assertion.actor"
+    "attribute.repository"          = "assertion.repository"
+    "attribute.repository_id"       = "assertion.repository_id"
+    "attribute.repository_owner_id" = "assertion.repository_owner_id"
+    "attribute.ref"                 = "assertion.ref"
+    # GitHub Actions OIDC tokens for top-level schedule and workflow_dispatch
+    # runs emit the workflow reference claim as assertion.workflow_ref
+    # ("<owner>/<repo>/<workflow_path>@<ref>"); assertion.job_workflow_ref is
+    # only populated for reusable workflow_call invocations.
+    "attribute.workflow_ref" = "assertion.workflow_ref"
+    "attribute.event_name"   = "assertion.event_name"
+  }
+
+  # Restrict token exchange to immutable numeric owner/repo IDs, the configured
+  # soak workflow file on refs/heads/main, and the allowed trigger events.
+  attribute_condition = join(" && ", [
+    "attribute.repository_owner_id == \"${var.github_repository_owner_id}\"",
+    "attribute.repository_id == \"${var.github_repository_id}\"",
+    "attribute.repository == \"${var.github_repository}\"",
+    "attribute.ref == \"refs/heads/main\"",
+    "attribute.workflow_ref == \"${var.github_repository}/${var.github_soak_workflow_ref}@refs/heads/main\"",
+    "attribute.event_name in [${join(", ", formatlist("%q", var.github_soak_allowed_events))}]",
+  ])
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[1-9][0-9]*$", var.github_repository_id)) && can(regex("^[1-9][0-9]*$", var.github_repository_owner_id))
+      error_message = "github_repository_id and github_repository_owner_id must be set to positive numeric GitHub IDs when enable_github_soak_wif is true."
+    }
+  }
+}
+
+resource "google_service_account" "github_soak" {
+  count        = var.enable_github_soak_wif ? 1 : 0
+  project      = var.project_id
+  account_id   = var.ci_soak_service_account_id
+  display_name = "BQ OTel Exporter GitHub Soak Runner"
+  description  = "Service account assumed by GitHub Actions collector-soak workflow via Workload Identity Federation"
+
+  lifecycle {
+    precondition {
+      condition     = !(var.enable_github_wif && var.ci_soak_service_account_id == var.ci_service_account_id)
+      error_message = "ci_soak_service_account_id must differ from ci_service_account_id when both enable_github_wif and enable_github_soak_wif are true."
+    }
+  }
+}
+
+resource "google_service_account_iam_member" "github_soak_wif_user" {
+  count              = var.enable_github_soak_wif ? 1 : 0
+  service_account_id = google_service_account.github_soak[0].name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github_soak[0].name}/attribute.repository_id/${var.github_repository_id}"
+}
+
+# roles/bigquery.user permits creating ephemeral soak datasets (with creator
+# owner rights for streaming writes, queries, and teardown) without granting
+# write access to pre-existing datasets or GCS offload buckets.
+resource "google_project_iam_member" "github_soak_bigquery_user" {
+  count   = var.enable_github_soak_wif ? 1 : 0
+  project = var.project_id
+  role    = "roles/bigquery.user"
+  member  = "serviceAccount:${google_service_account.github_soak[0].email}"
+}
+
+output "ci_soak_workload_identity_provider" {
+  description = "Full Workload Identity Provider resource name for GitHub Actions GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER repository variable."
+  value       = var.enable_github_soak_wif ? google_iam_workload_identity_pool_provider.github_soak[0].name : null
+}
+
+output "ci_soak_service_account_email" {
+  description = "Email of the GitHub Actions Collector soak service account for GCP_SOAK_SERVICE_ACCOUNT repository variable."
+  value       = var.enable_github_soak_wif ? google_service_account.github_soak[0].email : null
 }
