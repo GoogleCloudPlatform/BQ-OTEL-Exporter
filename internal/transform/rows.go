@@ -6,6 +6,7 @@ package transform // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/int
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"hash"
 	"math"
@@ -89,6 +90,12 @@ type Options struct {
 	// of a quarantined record to object storage and returns an ObjectRef for
 	// the payload_ref column. When nil or when it returns a zero ObjectRef,
 	// raw_payload is written inline and payload_ref stays NULL.
+	//
+	// ReasonOffloadPermanent entries skip this offloader by default (for
+	// example, after a denied primary create), except for object-specific
+	// conflicts (md5_mismatch, size_mismatch, content_type_mismatch) or
+	// post-412 metadata-read failures (OffloadErrorOp == "metadata_get") when
+	// inline storage would truncate the record.
 	QuarantinePayloadOffloader func(ctx context.Context, signal string, payload []byte) ObjectRef
 	// Now supplies the exporter receive time stamped on every row.
 	// Injectable so tests are deterministic.
@@ -205,15 +212,23 @@ type batchUploadCacheKey struct{}
 // within a single batch (or single multi-candidate OffloadSpan/OffloadLog call)
 // so repeated identical payloads in the same push only upload once.
 //
-// When created via WithBatchUploadCache(ctx), the cache records the creator
-// context's deadline (if any) so detached leader uploads remain bounded by both
-// the enclosing batch deadline and batchUploadTimeout, while staying decoupled
-// from individual waiter cancellations or tighter per-waiter sub-deadlines.
+// When created via WithBatchUploadCache(ctx) or WithScopedBatchUploadCache(ctx),
+// the cache records the creator context's deadline (if any) and hooks creator
+// cancellation via context.AfterFunc so detached leader uploads remain bounded
+// by the enclosing batch lifetime and batchUploadTimeout, while staying
+// decoupled from individual waiter cancellations or tighter per-waiter
+// sub-deadlines.
 type BatchUploadCache struct {
-	mu          sync.Mutex
-	entries     map[string]*batchUploadEntry
-	deadline    time.Time
-	hasDeadline bool
+	mu              sync.Mutex
+	entries         map[string]*batchUploadEntry
+	deadline        time.Time
+	hasDeadline     bool
+	creatorCanceled bool
+	creatorErr      error
+	nextLeaderID    uint64
+	leaderCancels   map[uint64]context.CancelCauseFunc
+	released        bool
+	stopAfterFunc   func() bool
 }
 
 // BatchUploadResult holds the object generation and optional verified update
@@ -230,22 +245,90 @@ type batchUploadEntry struct {
 }
 
 // WithBatchUploadCache returns a context carrying a BatchUploadCache if ctx
-// does not already carry one. If ctx carries a deadline, the new cache records
-// that deadline so leader uploads started in Do/DoMeta never outlive the
-// enclosing batch context.
+// does not already carry one. If ctx carries a deadline or cancellation signal,
+// leader uploads started in Do/DoMeta never outlive the enclosing batch
+// context.
 func WithBatchUploadCache(ctx context.Context) context.Context {
+	out, _ := WithScopedBatchUploadCache(ctx)
+	return out
+}
+
+// WithScopedBatchUploadCache is like WithBatchUploadCache and also returns a
+// release function that unregisters the creator-cancellation hook once no
+// leader uploads remain in flight. If ctx already carries a BatchUploadCache,
+// release is a no-op so nested callers do not detach the enclosing cache's
+// hook.
+func WithScopedBatchUploadCache(ctx context.Context) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if BatchUploadCacheFromContext(ctx) != nil {
-		return ctx
+		return ctx, func() {}
 	}
 	dl, ok := ctx.Deadline()
-	return context.WithValue(ctx, batchUploadCacheKey{}, &BatchUploadCache{
+	c := &BatchUploadCache{
 		entries:     make(map[string]*batchUploadEntry),
 		deadline:    dl,
 		hasDeadline: ok,
-	})
+	}
+	if ctx.Done() != nil {
+		if err := ctx.Err(); err != nil {
+			c.creatorCanceled = true
+			c.creatorErr = err
+		} else {
+			stop := context.AfterFunc(ctx, func() {
+				c.cancelLeaders(ctx.Err())
+			})
+			c.mu.Lock()
+			if !c.creatorCanceled && !c.released {
+				c.stopAfterFunc = stop
+				stop = nil
+			}
+			c.mu.Unlock()
+			if stop != nil {
+				stop()
+			}
+		}
+	}
+	return context.WithValue(ctx, batchUploadCacheKey{}, c), c.release
+}
+
+func (c *BatchUploadCache) cancelLeaders(err error) {
+	c.mu.Lock()
+	if c.creatorCanceled {
+		c.mu.Unlock()
+		return
+	}
+	c.creatorCanceled = true
+	c.creatorErr = err
+	c.stopAfterFunc = nil
+	if errors.Is(err, context.DeadlineExceeded) && c.hasDeadline && time.Until(c.deadline) <= 0 {
+		// Active leaders carry context.WithDeadline(..., c.deadline) and will
+		// report context.DeadlineExceeded directly without turning leaderCtx.Err()
+		// into context.Canceled.
+		c.mu.Unlock()
+		return
+	}
+	cancels := c.leaderCancels
+	c.leaderCancels = nil
+	c.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(err)
+	}
+}
+
+func (c *BatchUploadCache) release() {
+	c.mu.Lock()
+	c.released = true
+	var stop func() bool
+	if len(c.leaderCancels) == 0 {
+		stop = c.stopAfterFunc
+		c.stopAfterFunc = nil
+	}
+	c.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
 
 // BatchUploadCacheFromContext extracts the BatchUploadCache from ctx, or nil.
@@ -265,11 +348,12 @@ var batchUploadTimeout = 2 * time.Minute
 // Do executes fn at most once per key for successful uploads within this
 // BatchUploadCache, coalescing concurrent callers for the same key. The leader
 // executes fn with a context detached from individual waiter cancellations
-// (via context.WithoutCancel(ctx)) and bounded by both batchUploadTimeout and
-// the deadline recorded when the cache was created via WithBatchUploadCache, so
-// a single waiter's cancel or tighter sub-deadline cannot fail shared followers
-// while per-batch caches still stop at the batch deadline; every caller still
-// selects on its own ctx.Done().
+// (via context.WithoutCancel(ctx)) and bounded by batchUploadTimeout, the
+// deadline recorded when the cache was created via WithBatchUploadCache, and
+// explicit cancellation of that creator context, so a single waiter's cancel
+// or tighter sub-deadline cannot fail shared followers while per-batch caches
+// still stop promptly when the batch is canceled or expires; every caller
+// still selects on its own ctx.Done().
 // shared is true when the caller joined an existing or completed entry rather
 // than starting the upload itself.
 func (c *BatchUploadCache) Do(ctx context.Context, key string, fn func(context.Context) (string, error)) (version string, shared bool, err error) {
@@ -297,15 +381,44 @@ func (c *BatchUploadCache) DoMeta(ctx context.Context, key string, fn func(conte
 			c.mu.Unlock()
 			return BatchUploadResult{}, false, err
 		}
+		if c.creatorCanceled {
+			cerr := c.creatorErr
+			if cerr == nil {
+				cerr = context.Canceled
+			}
+			c.mu.Unlock()
+			return BatchUploadResult{}, false, cerr
+		}
 		e = &batchUploadEntry{done: make(chan struct{})}
 		c.entries[key] = e
 		leaderDeadline := time.Now().Add(batchUploadTimeout)
 		if c.hasDeadline && c.deadline.Before(leaderDeadline) {
 			leaderDeadline = c.deadline
 		}
-		leaderCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), leaderDeadline)
+		baseCtx, cancelCause := context.WithCancelCause(context.WithoutCancel(ctx))
+		leaderCtx, cancelDeadline := context.WithDeadline(baseCtx, leaderDeadline)
+		c.nextLeaderID++
+		leaderID := c.nextLeaderID
+		if c.leaderCancels == nil {
+			c.leaderCancels = make(map[uint64]context.CancelCauseFunc)
+		}
+		c.leaderCancels[leaderID] = cancelCause
 		go func() {
-			defer cancel()
+			defer func() {
+				c.mu.Lock()
+				delete(c.leaderCancels, leaderID)
+				var stop func() bool
+				if c.released && len(c.leaderCancels) == 0 {
+					stop = c.stopAfterFunc
+					c.stopAfterFunc = nil
+				}
+				c.mu.Unlock()
+				cancelDeadline()
+				cancelCause(nil)
+				if stop != nil {
+					stop()
+				}
+			}()
 			res, ferr := fn(leaderCtx)
 			c.mu.Lock()
 			e.result = res
@@ -513,7 +626,8 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 	// Step 0: redact before anything reads an attribute. Every later stage
 	// (offload, limits, fingerprint, row) sees only td as returned here.
 	td = opts.Redactor.Traces(td)
-	ctx := WithBatchUploadCache(opts.context())
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
 	received := opts.now()
 	spanCount := td.SpanCount()
 	rows := make([]Row, 0, spanCount)
@@ -1051,7 +1165,8 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 	// fingerprint and insert_id below are therefore taken from the redacted
 	// record, never from the cleartext one.
 	ld = opts.Redactor.Logs(ld)
-	ctx := WithBatchUploadCache(opts.context())
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
 	received := opts.now()
 	logCount := ld.LogRecordCount()
 	rows := make([]Row, 0, logCount)
@@ -1581,6 +1696,11 @@ func stringAttr(m pcommon.Map, key string) string {
 type QuarantineEntry struct {
 	Rejection
 	Detail string
+	// OffloadErrorClass and OffloadErrorOp optionally carry structured primary
+	// offload failure metadata for ReasonOffloadPermanent entries, separate
+	// from diagnostic Detail text.
+	OffloadErrorClass string
+	OffloadErrorOp    string
 }
 
 // Size bounds on a quarantine row. Every column except raw_payload and
@@ -1761,7 +1881,10 @@ func inlineQuarantinePayloadLimit(opts Options) int {
 
 // QuarantineOffloadBoundsProvider is an optional interface implemented by
 // PayloadOffloader implementations that expose the inclusive byte-size range
-// [minBytes, maxBytes] eligible for quarantine payload offloading.
+// [minBytes, maxBytes] eligible for quarantine payload offloading. Returning
+// minBytes <= 0 or inverted bounds (0 < maxBytes < minBytes) falls back to
+// deferring only payloads larger than the inline payload limit; returning
+// maxBytes <= 0 means no upper size bound.
 type QuarantineOffloadBoundsProvider interface {
 	QuarantineOffloadBounds() (minBytes, maxBytes int)
 }
@@ -1769,7 +1892,7 @@ type QuarantineOffloadBoundsProvider interface {
 func quarantineOffloadBounds(p PayloadOffloader) (minBytes, maxBytes int, ok bool) {
 	if bp, ok := p.(QuarantineOffloadBoundsProvider); ok {
 		minB, maxB := bp.QuarantineOffloadBounds()
-		if minB > 0 {
+		if minB > 0 && (maxB <= 0 || maxB >= minB) {
 			return minB, maxB, true
 		}
 	}
@@ -1791,15 +1914,23 @@ type quarantineRowBuilder struct {
 	hasOffloadBounds bool
 	minOffloadBytes  int
 	maxOffloadBytes  int
+	releaseCache     func()
 	slots            []quarantineSlot
 	deferredIdxs     []int
 }
 
 func newQuarantineRowBuilder(opts Options, numEntries int) *quarantineRowBuilder {
 	conc := quarantineOffloadConcurrency(opts, numEntries)
-	minB, maxB, hasBounds := quarantineOffloadBounds(opts.PayloadOffloader)
+	var (
+		minB, maxB int
+		hasBounds  bool
+	)
+	if conc > 1 {
+		minB, maxB, hasBounds = quarantineOffloadBounds(opts.PayloadOffloader)
+	}
+	var releaseCache func()
 	if opts.QuarantinePayloadOffloader != nil && !opts.QuarantineMetadataOnly && numEntries > 1 && (conc <= 1 || !hasBounds) {
-		opts.Context = WithBatchUploadCache(opts.context())
+		opts.Context, releaseCache = WithScopedBatchUploadCache(opts.context())
 	}
 	return &quarantineRowBuilder{
 		opts:             opts,
@@ -1809,35 +1940,59 @@ func newQuarantineRowBuilder(opts Options, numEntries int) *quarantineRowBuilder
 		hasOffloadBounds: hasBounds,
 		minOffloadBytes:  minB,
 		maxOffloadBytes:  maxB,
+		releaseCache:     releaseCache,
 		slots:            make([]quarantineSlot, 0, numEntries),
 	}
 }
 
-func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int) bool {
+func (b *quarantineRowBuilder) shouldDeferOffload(payloadLen int, exceedsInlineBudget bool) bool {
 	if b.conc <= 1 || payloadLen == 0 {
 		return false
 	}
 	if b.hasOffloadBounds {
 		return payloadLen >= b.minOffloadBytes && (b.maxOffloadBytes <= 0 || payloadLen <= b.maxOffloadBytes)
 	}
-	return payloadLen > b.inlineLimit
+	return exceedsInlineBudget || payloadLen > b.inlineLimit
 }
 
-func groupHasPermanentOffloadFailure(group []QuarantineEntry) bool {
+func isObjectSpecificOrMetadataReadOffloadFailure(e QuarantineEntry) bool {
+	if e.OffloadErrorOp == "metadata_get" {
+		return true
+	}
+	switch e.OffloadErrorClass {
+	case "md5_mismatch", "size_mismatch", "content_type_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
+func groupCanDeferOffload(rec *quarantinedRecord, group []QuarantineEntry, opts Options) (canDefer, permTruncates bool) {
+	hasPermOffload := false
 	for _, e := range group {
-		if e.Reason == ReasonOffloadPermanent {
-			return true
+		if e.Reason != ReasonOffloadPermanent {
+			continue
+		}
+		hasPermOffload = true
+		if !isObjectSpecificOrMetadataReadOffloadFailure(e) {
+			return false, false
+		}
+		if rec.payloadExceedsInlineBudget(e, opts) {
+			permTruncates = true
 		}
 	}
-	return false
+	if hasPermOffload {
+		return permTruncates, permTruncates
+	}
+	return true, false
 }
 
 func (b *quarantineRowBuilder) add(rec quarantinedRecord, group []QuarantineEntry) bool {
 	if contextExpired(b.opts.context()) {
 		return false
 	}
-	rec.skipOffload = groupHasPermanentOffloadFailure(group)
-	if !rec.skipOffload && b.shouldDeferOffload(len(rec.payload)) {
+	canDefer, permTruncates := groupCanDeferOffload(&rec, group, b.opts)
+	if canDefer && b.shouldDeferOffload(len(rec.payload), permTruncates) {
 		slotIdx := len(b.slots)
 		b.slots = append(b.slots, quarantineSlot{
 			rec:      rec,
@@ -1862,6 +2017,9 @@ func (b *quarantineRowBuilder) add(rec quarantinedRecord, group []QuarantineEntr
 }
 
 func (b *quarantineRowBuilder) rows() []Row {
+	if b.releaseCache != nil {
+		defer b.releaseCache()
+	}
 	if len(b.deferredIdxs) > 0 && !contextExpired(b.opts.context()) {
 		if len(b.deferredIdxs) == 1 {
 			si := b.deferredIdxs[0]
@@ -1869,7 +2027,8 @@ func (b *quarantineRowBuilder) rows() []Row {
 			rec.offloaded = b.opts.QuarantinePayloadOffloader(b.opts.context(), rec.signal, rec.payload).ToRow()
 			rec.hasPreOffload = true
 		} else {
-			offloadCtx := WithBatchUploadCache(b.opts.context())
+			offloadCtx, releasePoolCache := WithScopedBatchUploadCache(b.opts.context())
+			defer releasePoolCache()
 			workers := min(b.conc, len(b.deferredIdxs))
 			jobs := make(chan int, len(b.deferredIdxs))
 			for _, si := range b.deferredIdxs {
@@ -1904,11 +2063,14 @@ func (b *quarantineRowBuilder) rows() []Row {
 			continue
 		}
 		if !slot.rec.hasPreOffload {
-			return out
+			continue
+		}
+		if slot.rec.offloaded == nil && contextExpired(b.opts.context()) {
+			continue
 		}
 		for _, e := range slot.group {
-			if contextExpired(b.opts.context()) {
-				return out
+			if slot.rec.offloaded == nil && contextExpired(b.opts.context()) {
+				break
 			}
 			out = append(out, slot.rec.row(e, b.ingest, b.opts))
 		}
@@ -1927,7 +2089,39 @@ type quarantinedRecord struct {
 	attrs         pcommon.Map
 	offloaded     Row
 	hasPreOffload bool
-	skipOffload   bool
+}
+
+func (q *quarantinedRecord) inlinePayloadBudget(e QuarantineEntry, opts Options) (rowBudget, payloadBudget int, message string) {
+	message = quarantineMessage(e)
+	rowBudget = math.MaxInt
+	if opts.MaxRowBytes > 0 {
+		rowBudget = opts.MaxRowBytes - quarantineRowOverhead - len(message) -
+			len(q.signal) -
+			len(quarantineErrorCode(e.Rejection)) -
+			len(truncateUTF8(sanitize(q.service), quarantineLabelBytes)) -
+			len(q.traceID) -
+			len(q.spanID) -
+			len(truncateUTF8(sanitize(opts.ExporterInstance), quarantineLabelBytes))
+	}
+	payloadBudget = rowBudget
+	if opts.MaxQuarantinePayloadBytes > 0 && opts.MaxQuarantinePayloadBytes < payloadBudget {
+		payloadBudget = opts.MaxQuarantinePayloadBytes
+	}
+	return rowBudget, payloadBudget, message
+}
+
+func (q *quarantinedRecord) payloadExceedsInlineBudget(e QuarantineEntry, opts Options) bool {
+	if q.payload == nil {
+		return false
+	}
+	_, payloadBudget, _ := q.inlinePayloadBudget(e, opts)
+	if len(q.payload) > payloadBudget {
+		return true
+	}
+	if !utf8.Valid(q.payload) {
+		return len(sanitize(string(q.payload))) > payloadBudget
+	}
+	return false
 }
 
 func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) Row {
@@ -1948,27 +2142,21 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 		return r
 	}
 
-	message := quarantineMessage(e)
-
 	// raw_payload is the record itself, so it gets the row size budget
 	// first. raw_attributes repeats part of it in queryable form and is
 	// written only when the complete payload fits beside it.
-	budget := math.MaxInt
-	if opts.MaxRowBytes > 0 {
-		budget = opts.MaxRowBytes - quarantineRowOverhead - len(message)
-		for _, v := range r {
-			if s, ok := v.(string); ok {
-				budget -= len(s)
-			}
-		}
-	}
+	budget, payloadBudget, message := q.inlinePayloadBudget(e, opts)
 	r["error_message"] = message
 	if q.payload != nil {
-		skipOffload := q.skipOffload || e.Reason == ReasonOffloadPermanent
-		if !skipOffload && !q.hasPreOffload && opts.QuarantinePayloadOffloader != nil {
-			if contextExpired(opts.context()) {
-				return r
+		skipOffload := false
+		if e.Reason == ReasonOffloadPermanent {
+			if !isObjectSpecificOrMetadataReadOffloadFailure(e) {
+				skipOffload = true
+			} else {
+				skipOffload = !q.payloadExceedsInlineBudget(e, opts)
 			}
+		}
+		if !skipOffload && !q.hasPreOffload && opts.QuarantinePayloadOffloader != nil && !contextExpired(opts.context()) {
 			q.offloaded = opts.QuarantinePayloadOffloader(opts.context(), q.signal, q.payload).ToRow()
 			q.hasPreOffload = true
 		}
@@ -1976,10 +2164,6 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 			r["payload_ref"] = q.offloaded
 		} else {
 			payload := sanitize(string(q.payload))
-			payloadBudget := budget
-			if opts.MaxQuarantinePayloadBytes > 0 && opts.MaxQuarantinePayloadBytes < payloadBudget {
-				payloadBudget = opts.MaxQuarantinePayloadBytes
-			}
 			if len(payload) > payloadBudget {
 				kept := truncateUTF8(payload, max(payloadBudget, 0))
 				message += fmt.Sprintf(" (raw_payload truncated to %d of %d bytes)", len(kept), len(payload))
@@ -1993,7 +2177,7 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	}
 	// Attributes that breach a structural limit are left to raw_payload: the
 	// limits exist because such values make unqueryable JSON.
-	if opts.Limits.checkMap(q.attrs, "attributes") == nil {
+	if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
 		if attrs := otlpjson.EncodePlainMap(q.attrs); len(attrs) <= budget {
 			r["raw_attributes"] = attrs
 		}
