@@ -2856,12 +2856,13 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 		numRecords  = 6
 	)
 
-	makeConcurrentOffloadFn := func(t *testing.T, requireParallel bool) (func(context.Context, string, []byte) ObjectRef, *atomic.Int32, *atomic.Int32) {
+	makeConcurrentOffloadFn := func(t *testing.T, requireParallel bool) (func(context.Context, string, []byte) ObjectRef, *atomic.Int32, *atomic.Int32, *atomic.Pointer[string]) {
 		t.Helper()
 		var (
 			inFlight      atomic.Int32
 			maxInFlight   atomic.Int32
 			totalCalls    atomic.Int32
+			serialErr     atomic.Pointer[string]
 			secondEntered = make(chan struct{})
 			barrierOnce   sync.Once
 		)
@@ -2883,7 +2884,8 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 					select {
 					case <-secondEntered:
 					case <-time.After(2 * time.Second):
-						t.Errorf("signal=%s quarantine offload ran serially (len=%d)", signal, len(payload))
+						msg := fmt.Sprintf("signal=%s quarantine offload ran serially (len=%d)", signal, len(payload))
+						serialErr.CompareAndSwap(nil, &msg)
 					}
 				}
 			}
@@ -2895,7 +2897,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 				Version: "1",
 			}
 		}
-		return fn, &maxInFlight, &totalCalls
+		return fn, &maxInFlight, &totalCalls, &serialErr
 	}
 
 	t.Run("spans_512KiB_payloads_offload_concurrently_within_pool_bound", func(t *testing.T) {
@@ -2909,13 +2911,16 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			entries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
 		}
 
-		fn, maxInFlight, totalCalls := makeConcurrentOffloadFn(t, true)
+		fn, maxInFlight, totalCalls, serialErr := makeConcurrentOffloadFn(t, true)
 		opts := testOpts()
 		opts.MaxQuarantinePayloadBytes = inlineLimit
 		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
 		opts.QuarantinePayloadOffloader = fn
 
 		rows := SpanQuarantineRows(td, entries, opts)
+		if msg := serialErr.Load(); msg != nil {
+			t.Fatal(*msg)
+		}
 		if len(rows) != numRecords {
 			t.Fatalf("SpanQuarantineRows len = %d, want %d", len(rows), numRecords)
 		}
@@ -2943,11 +2948,34 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			entries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
 		}
 
-		fn, maxInFlight, totalCalls := makeConcurrentOffloadFn(t, false)
+		var inFlight, maxInFlight, totalCalls atomic.Int32
+		overlapSeen := make(chan struct{})
+		var overlapOnce sync.Once
 		opts := testOpts()
 		opts.MaxQuarantinePayloadBytes = inlineLimit
 		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
-		opts.QuarantinePayloadOffloader = fn
+		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, _ []byte) ObjectRef {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			totalCalls.Add(1)
+			if cur >= 2 {
+				overlapOnce.Do(func() { close(overlapSeen) })
+			} else {
+				// Briefly hold the first call so a buggy deferred pool would
+				// reliably overlap a second worker and trip maxInFlight >= 2.
+				select {
+				case <-overlapSeen:
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			return ObjectRef{}
+		}
 
 		rows := SpanQuarantineRows(td, entries, opts)
 		if len(rows) != 4 {
@@ -2976,17 +3004,28 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			logEntries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
 		}
 
-		logFn, logMax, _ := makeConcurrentOffloadFn(t, true)
+		logFn, logMax, logCalls, logSerialErr := makeConcurrentOffloadFn(t, true)
 		logOpts := testOpts()
 		logOpts.MaxQuarantinePayloadBytes = inlineLimit
 		logOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
 		logOpts.QuarantinePayloadOffloader = logFn
 		logRows := LogQuarantineRows(ld, logEntries, logOpts)
+		if msg := logSerialErr.Load(); msg != nil {
+			t.Fatal(*msg)
+		}
 		if len(logRows) != 4 {
 			t.Fatalf("LogQuarantineRows len = %d, want 4", len(logRows))
 		}
+		if got := logCalls.Load(); got != 4 {
+			t.Fatalf("logs offload calls = %d, want 4", got)
+		}
 		if got := logMax.Load(); got < 2 || got > poolLimit {
 			t.Fatalf("logs maxInFlight = %d, want in [2, %d]", got, poolLimit)
+		}
+		for i, r := range logRows {
+			if _, ok := r["payload_ref"].(Row); !ok {
+				t.Fatalf("logRows[%d] missing payload_ref: %#v", i, r)
+			}
 		}
 
 		md := pmetric.NewMetrics()
@@ -3002,17 +3041,28 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			metEntries[i] = QuarantineEntry{Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp}}
 		}
 
-		metFn, metMax, _ := makeConcurrentOffloadFn(t, true)
+		metFn, metMax, metCalls, metSerialErr := makeConcurrentOffloadFn(t, true)
 		metOpts := testOpts()
 		metOpts.MaxQuarantinePayloadBytes = inlineLimit
 		metOpts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
 		metOpts.QuarantinePayloadOffloader = metFn
 		metRows := MetricQuarantineRows(md, metEntries, metOpts)
+		if msg := metSerialErr.Load(); msg != nil {
+			t.Fatal(*msg)
+		}
 		if len(metRows) != 4 {
 			t.Fatalf("MetricQuarantineRows len = %d, want 4", len(metRows))
 		}
+		if got := metCalls.Load(); got != 4 {
+			t.Fatalf("metrics offload calls = %d, want 4", got)
+		}
 		if got := metMax.Load(); got < 2 || got > poolLimit {
 			t.Fatalf("metrics maxInFlight = %d, want in [2, %d]", got, poolLimit)
+		}
+		for i, r := range metRows {
+			if _, ok := r["payload_ref"].(Row); !ok {
+				t.Fatalf("metRows[%d] missing payload_ref: %#v", i, r)
+			}
 		}
 	})
 
@@ -3076,6 +3126,277 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			t.Fatalf("multi deferred uploads with BatchUploadCache = %d, want 2", got)
 		}
 	})
+
+	t.Run("mixed_batch_conc1_vs_conc3_parity_failure_fallback_and_max_bound", func(t *testing.T) {
+		const (
+			subMin    = 2048
+			subMax    = 8192
+			subInline = 6144
+		)
+		buildBatch := func() (ptrace.Traces, []QuarantineEntry) {
+			td := ptrace.NewTraces()
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("service.name", "mixed-svc")
+			ss := rs.ScopeSpans().AppendEmpty()
+			specs := []struct {
+				name string
+				val  string
+			}{
+				{name: "0-below-min", val: "tiny"},
+				{name: "1-mid-ok", val: "ok-1-" + strings.Repeat("A", 3000)},
+				{name: "2-mid-fail", val: "fail-2-" + strings.Repeat("B", 3000)},
+				{name: "3-above-max", val: "overmax-3-" + strings.Repeat("C", subMax+1024)},
+				{name: "4-above-inline-within-max", val: "bigok-4-" + strings.Repeat("D", 7000)},
+			}
+			entries := make([]QuarantineEntry, len(specs))
+			for i, s := range specs {
+				sp := ss.Spans().AppendEmpty()
+				sp.SetName(s.name)
+				sp.Attributes().PutStr("marker", s.val)
+				entries[i] = QuarantineEntry{
+					Rejection: Rejection{Index: i, Reason: ReasonMissingTimestamp, FieldPath: "end_time"},
+					Detail:    "entry-" + s.name,
+				}
+			}
+			return td, entries
+		}
+
+		runWithConc := func(conc int) ([]Row, int32) {
+			td, entries := buildBatch()
+			var maxAboveMaxInFlight atomic.Int32
+			var inFlight atomic.Int32
+			opts := testOpts()
+			opts.MaxQuarantinePayloadBytes = subInline
+			opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: conc, minBytes: subMin, maxBytes: subMax}
+			opts.QuarantinePayloadOffloader = func(_ context.Context, signal string, payload []byte) ObjectRef {
+				cur := inFlight.Add(1)
+				defer inFlight.Add(-1)
+				s := string(payload)
+				if len(payload) > subMax {
+					for {
+						prev := maxAboveMaxInFlight.Load()
+						if cur <= prev || maxAboveMaxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					return ObjectRef{}
+				}
+				if len(payload) < subMin || strings.Contains(s, "fail-2-") {
+					return ObjectRef{}
+				}
+				switch {
+				case strings.Contains(s, "ok-1-"):
+					return ObjectRef{URI: "gs://bucket/q/" + signal + "/ok-1.json", Version: "1"}
+				case strings.Contains(s, "bigok-4-"):
+					return ObjectRef{URI: "gs://bucket/q/" + signal + "/bigok-4.json", Version: "4"}
+				default:
+					return ObjectRef{}
+				}
+			}
+			return SpanQuarantineRows(td, entries, opts), maxAboveMaxInFlight.Load()
+		}
+
+		rows1, _ := runWithConc(1)
+		rows3, aboveMaxConc := runWithConc(3)
+		if len(rows1) != 5 || len(rows3) != 5 {
+			t.Fatalf("row counts = (%d, %d), want (5, 5)", len(rows1), len(rows3))
+		}
+		if aboveMaxConc != 1 {
+			t.Errorf("above-maxBytes maxInFlight = %d, want 1 (must stay inline without deferral)", aboveMaxConc)
+		}
+		if !reflect.DeepEqual(rows1, rows3) {
+			t.Fatalf("conc=1 and conc=3 quarantine rows diverged:\nconc=1: %#v\nconc=3: %#v", rows1, rows3)
+		}
+		// Verify per-slot outcomes and ordering.
+		if _, ok := rows3[0]["raw_payload"].(string); !ok || rows3[0]["payload_ref"] != nil {
+			t.Errorf("row[0] (below min) expected inline raw_payload without payload_ref: %#v", rows3[0])
+		}
+		if ref, ok := rows3[1]["payload_ref"].(Row); !ok || ref["uri"] != "gs://bucket/q/spans/ok-1.json" {
+			t.Errorf("row[1] (mid ok) payload_ref = %#v, want ok-1.json", rows3[1]["payload_ref"])
+		}
+		if raw, ok := rows3[2]["raw_payload"].(string); !ok || !strings.Contains(raw, "fail-2-") || rows3[2]["payload_ref"] != nil {
+			t.Errorf("row[2] (mid upload failure) expected inline raw_payload fallback: %#v", rows3[2])
+		}
+		if rows3[2]["error_message"] != rows1[2]["error_message"] {
+			t.Errorf("row[2] error_message = %v, want %v", rows3[2]["error_message"], rows1[2]["error_message"])
+		}
+		if raw, ok := rows3[3]["raw_payload"].(string); !ok || rows3[3]["payload_ref"] != nil || !strings.Contains(rows3[3]["error_message"].(string), "raw_payload truncated") {
+			t.Errorf("row[3] (above maxBytes) expected truncated inline raw_payload without payload_ref: raw=%d err=%v", len(raw), rows3[3]["error_message"])
+		}
+		if ref, ok := rows3[4]["payload_ref"].(Row); !ok || ref["uri"] != "gs://bucket/q/spans/bigok-4.json" {
+			t.Errorf("row[4] (above inline within max) payload_ref = %#v, want bigok-4.json", rows3[4]["payload_ref"])
+		}
+	})
+
+	t.Run("skips_bounds_lookup_when_conc_le_1", func(t *testing.T) {
+		var boundsCalls atomic.Int32
+		spy := &spyBoundsTestOffloader{
+			boundedConcurrentTestOffloader: boundedConcurrentTestOffloader{conc: 3, minBytes: 1024, maxBytes: 8192},
+			onBounds:                       func() { boundsCalls.Add(1) },
+		}
+
+		td := ptrace.NewTraces()
+		ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		for i := range 2 {
+			sp := ss.Spans().AppendEmpty()
+			sp.SetName(fmt.Sprintf("sp-%d", i))
+			sp.Attributes().PutStr("k", strings.Repeat("x", 2048))
+		}
+
+		// Metadata-only skips QuarantineOffloadBounds.
+		metaOpts := testOpts()
+		metaOpts.QuarantineMetadataOnly = true
+		metaOpts.PayloadOffloader = spy
+		metaOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef { return ObjectRef{} }
+		_ = SpanQuarantineRows(td, []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}},
+			{Rejection: Rejection{Index: 1, Reason: ReasonMissingTimestamp}},
+		}, metaOpts)
+		if got := boundsCalls.Load(); got != 0 {
+			t.Fatalf("metadata-only QuarantineOffloadBounds calls = %d, want 0", got)
+		}
+
+		// Single-entry batch skips QuarantineOffloadBounds.
+		singleOpts := testOpts()
+		singleOpts.PayloadOffloader = spy
+		singleOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef { return ObjectRef{} }
+		_ = SpanQuarantineRows(td, []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}},
+		}, singleOpts)
+		if got := boundsCalls.Load(); got != 0 {
+			t.Fatalf("single-entry QuarantineOffloadBounds calls = %d, want 0", got)
+		}
+
+		// conc == 1 offloader skips QuarantineOffloadBounds.
+		serialSpy := &spyBoundsTestOffloader{
+			boundedConcurrentTestOffloader: boundedConcurrentTestOffloader{conc: 1, minBytes: 1024, maxBytes: 8192},
+			onBounds:                       func() { boundsCalls.Add(1) },
+		}
+		serialOpts := testOpts()
+		serialOpts.PayloadOffloader = serialSpy
+		serialOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef { return ObjectRef{} }
+		_ = SpanQuarantineRows(td, []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}},
+			{Rejection: Rejection{Index: 1, Reason: ReasonMissingTimestamp}},
+		}, serialOpts)
+		if got := boundsCalls.Load(); got != 0 {
+			t.Fatalf("conc=1 QuarantineOffloadBounds calls = %d, want 0", got)
+		}
+
+		// Multi-entry conc > 1 queries QuarantineOffloadBounds once.
+		multiOpts := testOpts()
+		multiOpts.PayloadOffloader = spy
+		multiOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef { return ObjectRef{} }
+		_ = SpanQuarantineRows(td, []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}},
+			{Rejection: Rejection{Index: 1, Reason: ReasonMissingTimestamp}},
+		}, multiOpts)
+		if got := boundsCalls.Load(); got != 1 {
+			t.Fatalf("multi-entry conc>1 QuarantineOffloadBounds calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("inverted_bounds_falls_back_to_inline_limit", func(t *testing.T) {
+		inverted := &boundedConcurrentTestOffloader{conc: 3, minBytes: 4096, maxBytes: 1024}
+		if minB, maxB, ok := quarantineOffloadBounds(inverted); ok || minB != 0 || maxB != 0 {
+			t.Fatalf("quarantineOffloadBounds(inverted) = (%d, %d, %v), want (0, 0, false)", minB, maxB, ok)
+		}
+		unbounded := &boundedConcurrentTestOffloader{conc: 3, minBytes: 4096, maxBytes: 0}
+		if minB, maxB, ok := quarantineOffloadBounds(unbounded); !ok || minB != 4096 || maxB != 0 {
+			t.Fatalf("quarantineOffloadBounds(unbounded) = (%d, %d, %v), want (4096, 0, true)", minB, maxB, ok)
+		}
+	})
+
+	t.Run("budget_cancel_preserves_already_uploaded_and_inline_slots_after_unstarted_slot", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		td := ptrace.NewTraces()
+		ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+		// With conc=2 and 3 deferred slots (0, 1, 2) followed by inline slot 3:
+		// workers pick slots 0 and 1, slot 1 finishes and cancels ctx while
+		// slot 0 is blocked, leaving slot 2 never started (!hasPreOffload).
+		// Both slot 1 (uploaded) and slot 3 (inline, after unstarted slot 2)
+		// must be preserved.
+		sp0 := ss.Spans().AppendEmpty()
+		sp0.SetName("slot-0-stuck")
+		sp0.Attributes().PutStr("blob", "slot-0-"+strings.Repeat("0", 2048))
+
+		sp1 := ss.Spans().AppendEmpty()
+		sp1.SetName("slot-1-uploaded")
+		sp1.Attributes().PutStr("blob", "slot-1-"+strings.Repeat("1", 2048))
+
+		sp2 := ss.Spans().AppendEmpty()
+		sp2.SetName("slot-2-unstarted")
+		sp2.Attributes().PutStr("blob", "slot-2-"+strings.Repeat("2", 2048))
+
+		sp3 := ss.Spans().AppendEmpty()
+		sp3.SetName("slot-3-inline")
+		sp3.Attributes().PutStr("k", "tiny")
+
+		slot0Started := make(chan struct{})
+		var slot0Once sync.Once
+		var slot2Calls atomic.Int32
+		opts := testOpts()
+		opts.Context = ctx
+		opts.MaxQuarantinePayloadBytes = 64 * 1024
+		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: 2, minBytes: 1024, maxBytes: 64 * 1024}
+		opts.QuarantinePayloadOffloader = func(callCtx context.Context, _ string, payload []byte) ObjectRef {
+			s := string(payload)
+			if strings.Contains(s, "slot-0-") {
+				slot0Once.Do(func() { close(slot0Started) })
+				<-callCtx.Done()
+				return ObjectRef{}
+			}
+			if strings.Contains(s, "slot-1-") {
+				select {
+				case <-slot0Started:
+				case <-time.After(2 * time.Second):
+				}
+				cancel()
+				return ObjectRef{URI: "gs://bucket/q/slot-1.json", Version: "v1"}
+			}
+			if strings.Contains(s, "slot-2-") {
+				slot2Calls.Add(1)
+				return ObjectRef{}
+			}
+			return ObjectRef{}
+		}
+
+		entries := []QuarantineEntry{
+			{Rejection: Rejection{Index: 0, Reason: ReasonMissingTimestamp}, Detail: "slot-0"},
+			{Rejection: Rejection{Index: 1, Reason: ReasonMissingTimestamp}, Detail: "slot-1"},
+			{Rejection: Rejection{Index: 2, Reason: ReasonMissingTimestamp}, Detail: "slot-2"},
+			{Rejection: Rejection{Index: 3, Reason: ReasonMissingTimestamp}, Detail: "slot-3"},
+		}
+		rows := SpanQuarantineRows(td, entries, opts)
+		if slot2Calls.Load() != 0 {
+			t.Fatalf("slot-2 offload calls = %d, want 0 (unstarted after cancel)", slot2Calls.Load())
+		}
+		if len(rows) != 2 {
+			t.Fatalf("len(rows) = %d, want 2 (already-uploaded slot 1 and inline slot 3 preserved past unstarted slot 2): %#v", len(rows), rows)
+		}
+		ref1, ok := rows[0]["payload_ref"].(Row)
+		if !ok || ref1["uri"] != "gs://bucket/q/slot-1.json" {
+			t.Errorf("rows[0] = %#v, want preserved slot-1 payload_ref", rows[0])
+		}
+		raw3, ok := rows[1]["raw_payload"].(string)
+		if !ok || !strings.Contains(raw3, "slot-3-inline") {
+			t.Errorf("rows[1] = %#v, want preserved slot-3 inline raw_payload", rows[1])
+		}
+	})
+}
+
+type spyBoundsTestOffloader struct {
+	boundedConcurrentTestOffloader
+	onBounds func()
+}
+
+func (s *spyBoundsTestOffloader) QuarantineOffloadBounds() (int, int) {
+	if s.onBounds != nil {
+		s.onBounds()
+	}
+	return s.boundedConcurrentTestOffloader.QuarantineOffloadBounds()
 }
 
 func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
@@ -3116,8 +3437,11 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 
 		started := make(chan struct{})
 		release := make(chan struct{})
+		var startedOnce, releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
 		fn := func(leaderCtx context.Context) (BatchUploadResult, error) {
-			close(started)
+			startedOnce.Do(func() { close(started) })
 			select {
 			case <-release:
 				return BatchUploadResult{Version: "v-shared"}, nil
@@ -3149,12 +3473,122 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 		if err1 := <-errCh1; !errors.Is(err1, context.DeadlineExceeded) {
 			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
 		}
-		close(release)
+		unblock()
 		if err2 := <-errCh2; err2 != nil {
 			t.Fatalf("waiter2 error = %v, want nil", err2)
 		}
 		if res2 := <-resCh2; res2.Version != "v-shared" {
 			t.Fatalf("waiter2 version = %q, want v-shared", res2.Version)
+		}
+	})
+
+	t.Run("leader_canceled_by_cache_creator_explicit_cancel", func(t *testing.T) {
+		creatorCtx, creatorCancel := context.WithCancel(context.Background())
+		defer creatorCancel()
+		cachedCtx, release := WithScopedBatchUploadCache(creatorCtx)
+		defer release()
+		cache := BatchUploadCacheFromContext(cachedCtx)
+
+		started := make(chan struct{})
+		var startedOnce sync.Once
+		leaderDone := make(chan error, 1)
+		callErr := make(chan error, 1)
+		go func() {
+			_, _, err := cache.DoMeta(cachedCtx, "k-cancel", func(leaderCtx context.Context) (BatchUploadResult, error) {
+				startedOnce.Do(func() { close(started) })
+				<-leaderCtx.Done()
+				leaderDone <- leaderCtx.Err()
+				return BatchUploadResult{}, leaderCtx.Err()
+			})
+			callErr <- err
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("leader upload did not start")
+		}
+		creatorCancel()
+
+		select {
+		case err := <-callErr:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("DoMeta() error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("DoMeta() did not return after creator cancel")
+		}
+		select {
+		case lerr := <-leaderDone:
+			if !errors.Is(lerr, context.Canceled) {
+				t.Fatalf("leader err = %v, want context.Canceled", lerr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader goroutine did not stop on creator explicit cancel")
+		}
+	})
+
+	t.Run("release_while_leader_in_flight_still_honors_creator_cancel", func(t *testing.T) {
+		creatorCtx, creatorCancel := context.WithCancel(context.Background())
+		defer creatorCancel()
+		cachedCtx, release := WithScopedBatchUploadCache(creatorCtx)
+		cache := BatchUploadCacheFromContext(cachedCtx)
+
+		waiterCtx, waiterCancel := context.WithCancel(cachedCtx)
+		defer waiterCancel()
+		started := make(chan struct{})
+		leaderDone := make(chan error, 1)
+		waiterErr := make(chan error, 1)
+		go func() {
+			_, _, err := cache.DoMeta(waiterCtx, "k-release-cancel", func(leaderCtx context.Context) (BatchUploadResult, error) {
+				close(started)
+				<-leaderCtx.Done()
+				leaderDone <- leaderCtx.Err()
+				return BatchUploadResult{}, leaderCtx.Err()
+			})
+			waiterErr <- err
+		}()
+		<-started
+		waiterCancel()
+		if err := <-waiterErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter error = %v, want context.Canceled", err)
+		}
+		// Calling release while a leader is still active must keep creator
+		// cancellation wired until that leader exits.
+		release()
+		creatorCancel()
+		select {
+		case lerr := <-leaderDone:
+			if !errors.Is(lerr, context.Canceled) {
+				t.Fatalf("leader err = %v, want context.Canceled", lerr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("leader did not stop when creator canceled after release")
+		}
+	})
+
+	t.Run("concurrent_creator_cancel_and_cache_creation_race_free", func(t *testing.T) {
+		for range 200 {
+			parentCtx, cancel := context.WithCancel(context.Background())
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cancel()
+			}()
+			cachedCtx, release := WithScopedBatchUploadCache(parentCtx)
+			wg.Wait()
+			cache := BatchUploadCacheFromContext(cachedCtx)
+			if cache == nil {
+				t.Fatal("BatchUploadCacheFromContext returned nil")
+			}
+			_, _, _ = cache.DoMeta(cachedCtx, "k-race", func(leaderCtx context.Context) (BatchUploadResult, error) {
+				if err := leaderCtx.Err(); err != nil {
+					return BatchUploadResult{}, err
+				}
+				return BatchUploadResult{Version: "ok"}, nil
+			})
+			release()
 		}
 	})
 }
@@ -3181,6 +3615,45 @@ func (c *deadlineStepContext) Deadline() (time.Time, bool) {
 }
 
 func (c *deadlineStepContext) Err() error { return nil }
+
+// countingDeadlineContext counts Deadline() checks while remaining live,
+// allowing tests to calibrate the exact check immediately preceding
+// QuarantinePayloadOffloader without hardcoding step numbers.
+type countingDeadlineContext struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *countingDeadlineContext) Deadline() (time.Time, bool) {
+	c.checks.Add(1)
+	return time.Now().Add(time.Hour), true
+}
+
+func (c *countingDeadlineContext) Err() error { return nil }
+
+// calibrateOffloadGateLiveChecks runs build once with a live counting context
+// to determine how many Deadline() checks occur before QuarantinePayloadOffloader
+// is invoked, returning liveChecks = checksAtOffload - 1 so expiring on the
+// next check hits the offload gate deterministically regardless of upstream
+// check additions or removals.
+func calibrateOffloadGateLiveChecks(t *testing.T, build func(opts Options) []Row) int32 {
+	t.Helper()
+	probeCtx := &countingDeadlineContext{Context: context.Background()}
+	var checksAtOffload atomic.Int32
+	var calls atomic.Int32
+	probeOpts := quarantineOpts()
+	probeOpts.Context = probeCtx
+	probeOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+		calls.Add(1)
+		checksAtOffload.CompareAndSwap(0, probeCtx.checks.Load())
+		return ObjectRef{URI: "gs://bucket/probe"}
+	}
+	_ = build(probeOpts)
+	if calls.Load() != 1 || checksAtOffload.Load() < 1 {
+		t.Fatalf("calibration probe: calls=%d checksAtOffload=%d, want 1 and >=1", calls.Load(), checksAtOffload.Load())
+	}
+	return checksAtOffload.Load() - 1
+}
 
 func TestQuarantineRowPopulatesRequiredErrorMessageOnContextExpiry(t *testing.T) {
 	t.Run("direct_row_early_return_on_expired_context", func(t *testing.T) {
@@ -3213,24 +3686,65 @@ func TestQuarantineRowPopulatesRequiredErrorMessageOnContextExpiry(t *testing.T)
 		if want := "invalid_id: trace_id: empty trace_id"; msg != want {
 			t.Fatalf("row[\"error_message\"] = %q, want %q", msg, want)
 		}
+		if _, hasRef := row["payload_ref"]; hasRef {
+			t.Fatalf("row[\"payload_ref\"] = %#v, want omitted after context expiry", row["payload_ref"])
+		}
+		if raw, ok := row["raw_payload"].(string); !ok || raw != `{"resourceSpans":[]}` {
+			t.Fatalf("row[\"raw_payload\"] = %#v, want inline payload fallback", row["raw_payload"])
+		}
+	})
+
+	t.Run("oversize_payload_falling_through_on_expired_context_is_bounded_inline", func(t *testing.T) {
+		var offloadCalls atomic.Int32
+		opts := quarantineOpts()
+		opts.MaxRowBytes = 2048
+		opts.Context = newDeadlineStepContext(0)
+		opts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+			offloadCalls.Add(1)
+			return ObjectRef{URI: "gs://bucket/obj"}
+		}
+		rec := quarantinedRecord{
+			signal:  schema.SignalSpans,
+			service: "checkout",
+			payload: []byte(`{"resourceSpans":[{"blob":"` + strings.Repeat("Z", 4096) + `"}]}`),
+		}
+		row := rec.row(QuarantineEntry{
+			Rejection: Rejection{Index: 0, Reason: ReasonRowError},
+			Detail:    "row error",
+		}, fixedNow.UnixMicro(), opts)
+		if offloadCalls.Load() != 0 {
+			t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0", offloadCalls.Load())
+		}
+		if _, hasRef := row["payload_ref"]; hasRef {
+			t.Fatalf("unexpected payload_ref on expired context: %#v", row["payload_ref"])
+		}
+		raw, _ := row["raw_payload"].(string)
+		if raw == "" || len(raw) > opts.MaxRowBytes {
+			t.Fatalf("len(raw_payload) = %d, want non-empty bounded <= %d", len(raw), opts.MaxRowBytes)
+		}
+		msg, _ := row["error_message"].(string)
+		if !strings.Contains(msg, "raw_payload truncated") {
+			t.Fatalf("error_message = %q, want truncation note on bounded inline fallback", msg)
+		}
 	})
 
 	t.Run("span_and_log_builders_expire_just_before_offload", func(t *testing.T) {
-		// 6 live checks reach quarantinedRecord.row() after passing top-level,
-		// resource, scope, record, builder.add entry, and per-group loop checks
-		// (single-entry batches skip WithBatchUploadCache wrapping).
 		td, span := newTraces()
 		span.SetTraceID(pcommon.NewTraceIDEmpty())
+		spanEntries := []QuarantineEntry{{
+			Rejection: Rejection{Index: 0, Reason: ReasonInvalidID, FieldPath: "trace_id"},
+		}}
+		spanLiveChecks := calibrateOffloadGateLiveChecks(t, func(opts Options) []Row {
+			return SpanQuarantineRows(td, spanEntries, opts)
+		})
 		var spanOffloads atomic.Int32
 		sOpts := quarantineOpts()
-		sOpts.Context = newDeadlineStepContext(6)
+		sOpts.Context = newDeadlineStepContext(spanLiveChecks)
 		sOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
 			spanOffloads.Add(1)
 			return ObjectRef{URI: "gs://bucket/span"}
 		}
-		sRows := SpanQuarantineRows(td, []QuarantineEntry{{
-			Rejection: Rejection{Index: 0, Reason: ReasonInvalidID, FieldPath: "trace_id"},
-		}}, sOpts)
+		sRows := SpanQuarantineRows(td, spanEntries, sOpts)
 		if len(sRows) != 1 {
 			t.Fatalf("len(SpanQuarantineRows) = %d, want 1", len(sRows))
 		}
@@ -3240,22 +3754,29 @@ func TestQuarantineRowPopulatesRequiredErrorMessageOnContextExpiry(t *testing.T)
 		if msg, ok := sRows[0]["error_message"].(string); !ok || msg == "" {
 			t.Fatalf("span quarantine row missing REQUIRED error_message: %#v", sRows[0]["error_message"])
 		}
+		if raw, ok := sRows[0]["raw_payload"].(string); !ok || raw == "" {
+			t.Fatalf("span quarantine row missing inline raw_payload fallback: %#v", sRows[0]["raw_payload"])
+		}
 
 		ld := plog.NewLogs()
 		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 		lr.Body().SetStr("quarantined log")
+		logEntries := []QuarantineEntry{{
+			Rejection: Rejection{Index: 0, Reason: ReasonRowError},
+			Detail:    "schema drift",
+		}}
+		logLiveChecks := calibrateOffloadGateLiveChecks(t, func(opts Options) []Row {
+			return LogQuarantineRows(ld, logEntries, opts)
+		})
 		var logOffloads atomic.Int32
 		lOpts := quarantineOpts()
-		lOpts.Context = newDeadlineStepContext(6)
+		lOpts.Context = newDeadlineStepContext(logLiveChecks)
 		lOpts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
 			logOffloads.Add(1)
 			return ObjectRef{URI: "gs://bucket/log"}
 		}
-		lRows := LogQuarantineRows(ld, []QuarantineEntry{{
-			Rejection: Rejection{Index: 0, Reason: ReasonRowError},
-			Detail:    "schema drift",
-		}}, lOpts)
+		lRows := LogQuarantineRows(ld, logEntries, lOpts)
 		if len(lRows) != 1 {
 			t.Fatalf("len(LogQuarantineRows) = %d, want 1", len(lRows))
 		}
@@ -3264,6 +3785,9 @@ func TestQuarantineRowPopulatesRequiredErrorMessageOnContextExpiry(t *testing.T)
 		}
 		if msg, ok := lRows[0]["error_message"].(string); !ok || msg == "" {
 			t.Fatalf("log quarantine row missing REQUIRED error_message: %#v", lRows[0]["error_message"])
+		}
+		if raw, ok := lRows[0]["raw_payload"].(string); !ok || !strings.Contains(raw, "quarantined log") {
+			t.Fatalf("log quarantine row missing inline raw_payload fallback: %#v", lRows[0]["raw_payload"])
 		}
 	})
 }
@@ -3305,34 +3829,77 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 	})
 
 	t.Run("multi_entry_oversize_batch_and_mixed_reasons", func(t *testing.T) {
-		// 3 records where records 0 and 1 failed with ReasonOffloadPermanent
-		// (payload > inlineLimit so deferred worker pool would normally fire)
-		// while record 2 failed with ReasonInvalidID (eligible for offload).
+		// 4 records where records 0 and 1 failed with ReasonOffloadPermanent
+		// (denied primary create) while records 2 and 3 failed with
+		// ReasonRowError (both oversized > inlineLimit, so the concurrent
+		// worker pool runs with 2 deferred entries).
 		ld := plog.NewLogs()
 		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
-		for i := range 3 {
+		for i := range 4 {
 			lr := sl.LogRecords().AppendEmpty()
 			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
 			lr.Body().SetStr(fmt.Sprintf("rec-%d-%s", i, strings.Repeat("B", 4096)))
 		}
-		var offloadedPayloads []string
+		var (
+			mu                sync.Mutex
+			offloadedPayloads []string
+			inFlight          atomic.Int32
+			maxInFlight       atomic.Int32
+			secondEntered     = make(chan struct{})
+			barrierOnce       sync.Once
+		)
 		opts := quarantineOpts()
-		opts.MaxRowBytes = 2048 // inlineLimit = 1024 < 4096 payload, and numEntries = 3 -> b.conc > 1
+		opts.MaxRowBytes = 2048 // inlineLimit = 1024 < 4096 payload, and numEntries = 4 -> b.conc > 1
 		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
-			offloadedPayloads = append(offloadedPayloads, string(payload))
-			return ObjectRef{URI: "gs://healthy-for-rec2/obj"}
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+			if cur >= 2 {
+				barrierOnce.Do(func() { close(secondEntered) })
+			} else {
+				select {
+				case <-secondEntered:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			s := string(payload)
+			mu.Lock()
+			offloadedPayloads = append(offloadedPayloads, s)
+			mu.Unlock()
+			switch {
+			case strings.Contains(s, "rec-2-"):
+				return ObjectRef{URI: "gs://healthy-for-rec/rec-2"}
+			case strings.Contains(s, "rec-3-"):
+				return ObjectRef{URI: "gs://healthy-for-rec/rec-3"}
+			default:
+				return ObjectRef{URI: "gs://unexpected/obj"}
+			}
 		}
 		entries := []QuarantineEntry{
-			{Rejection: Rejection{Index: 0, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied"},
-			{Rejection: Rejection{Index: 1, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied"},
-			{Rejection: Rejection{Index: 2, Reason: ReasonRowError}, Detail: "row error"},
+			{Rejection: Rejection{Index: 0, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied", OffloadErrorClass: "http_403", OffloadErrorOp: "upload"},
+			{Rejection: Rejection{Index: 1, Reason: ReasonOffloadPermanent}, Detail: "http_403: access denied", OffloadErrorClass: "http_403", OffloadErrorOp: "upload"},
+			{Rejection: Rejection{Index: 2, Reason: ReasonRowError}, Detail: "row error 2"},
+			{Rejection: Rejection{Index: 3, Reason: ReasonRowError}, Detail: "row error 3"},
 		}
 		rows := LogQuarantineRows(ld, entries, opts)
-		if len(rows) != 3 {
-			t.Fatalf("len(rows) = %d, want 3", len(rows))
+		if len(rows) != 4 {
+			t.Fatalf("len(rows) = %d, want 4", len(rows))
 		}
-		if len(offloadedPayloads) != 1 || !strings.Contains(offloadedPayloads[0], "rec-2-") {
-			t.Fatalf("QuarantinePayloadOffloader called %d times, want 1 call strictly for non-offload-permanent rec-2", len(offloadedPayloads))
+		if got := maxInFlight.Load(); got < 2 {
+			t.Fatalf("maxInFlight = %d, want >= 2 (mixed batch must exercise concurrent worker pool)", got)
+		}
+		if len(offloadedPayloads) != 2 {
+			t.Fatalf("QuarantinePayloadOffloader called %d times, want 2 calls strictly for rec-2 and rec-3", len(offloadedPayloads))
+		}
+		for _, p := range offloadedPayloads {
+			if strings.Contains(p, "rec-0-") || strings.Contains(p, "rec-1-") {
+				t.Fatalf("unexpected offload attempt for ReasonOffloadPermanent record: %.64s", p)
+			}
 		}
 		for i := range 2 {
 			if rows[i]["error_code"] != "OFFLOAD_PERMANENT" {
@@ -3345,8 +3912,151 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 				t.Errorf("rows[%d] missing REQUIRED error_message", i)
 			}
 		}
-		if _, hasRef := rows[2]["payload_ref"]; !hasRef {
-			t.Errorf("rows[2] (ReasonRowError) expected offloaded payload_ref")
+		if ref2, ok := rows[2]["payload_ref"].(Row); !ok || ref2["uri"] != "gs://healthy-for-rec/rec-2" {
+			t.Errorf("rows[2] payload_ref = %#v, want gs://healthy-for-rec/rec-2", rows[2]["payload_ref"])
+		}
+		if ref3, ok := rows[3]["payload_ref"].(Row); !ok || ref3["uri"] != "gs://healthy-for-rec/rec-3" {
+			t.Errorf("rows[3] payload_ref = %#v, want gs://healthy-for-rec/rec-3", rows[3]["payload_ref"])
+		}
+	})
+
+	t.Run("oversize_conflict_or_metadata_read_allows_bounded_quarantine_offload", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			class        string
+			op           string
+			payloadBytes int
+			wantOffload  bool
+		}{
+			{name: "oversize_metadata_get_403_offloads", class: "http_403", op: "metadata_get", payloadBytes: 4096, wantOffload: true},
+			{name: "inline_metadata_get_403_stays_inline", class: "http_403", op: "metadata_get", payloadBytes: 128, wantOffload: false},
+			{name: "oversize_md5_mismatch_offloads", class: "md5_mismatch", op: "upload", payloadBytes: 4096, wantOffload: true},
+			{name: "oversize_size_mismatch_offloads", class: "size_mismatch", op: "metadata_get", payloadBytes: 4096, wantOffload: true},
+			{name: "oversize_content_type_mismatch_offloads", class: "content_type_mismatch", op: "metadata_get", payloadBytes: 4096, wantOffload: true},
+			{name: "inline_md5_mismatch_stays_inline", class: "md5_mismatch", op: "upload", payloadBytes: 128, wantOffload: false},
+			{name: "oversize_denied_create_403_skips_offload", class: "http_403", op: "upload", payloadBytes: 4096, wantOffload: false},
+			{name: "oversize_unclassified_permanent_skips_offload", class: "", op: "", payloadBytes: 4096, wantOffload: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				td, span := newTraces()
+				span.Attributes().PutStr("blob", strings.Repeat("M", tc.payloadBytes))
+				var offloadCalls atomic.Int32
+				opts := quarantineOpts()
+				opts.MaxRowBytes = 2048 // inlineLimit = 1024
+				opts.QuarantinePayloadOffloader = func(context.Context, string, []byte) ObjectRef {
+					offloadCalls.Add(1)
+					return ObjectRef{URI: "gs://bucket/quarantine/spans/recovered.json", Version: "1"}
+				}
+				rows := SpanQuarantineRows(td, []QuarantineEntry{{
+					Rejection:         Rejection{Index: 0, Reason: ReasonOffloadPermanent},
+					Detail:            tc.class + ": synthetic",
+					OffloadErrorClass: tc.class,
+					OffloadErrorOp:    tc.op,
+				}}, opts)
+				if len(rows) != 1 {
+					t.Fatalf("len(rows) = %d, want 1", len(rows))
+				}
+				wantCalls := int32(0)
+				if tc.wantOffload {
+					wantCalls = 1
+				}
+				if got := offloadCalls.Load(); got != wantCalls {
+					t.Fatalf("QuarantinePayloadOffloader calls = %d, want %d", got, wantCalls)
+				}
+				_, hasRef := rows[0]["payload_ref"]
+				if hasRef != tc.wantOffload {
+					t.Errorf("has payload_ref = %v, want %v", hasRef, tc.wantOffload)
+				}
+				if !tc.wantOffload {
+					if raw, _ := rows[0]["raw_payload"].(string); raw == "" {
+						t.Errorf("expected inline raw_payload when offload skipped")
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("conflict_in_payloadBudget_to_inlineLimit_window_defers_concurrently", func(t *testing.T) {
+		// Construct two records whose marshaled OTLP JSON size sits strictly in
+		// (payloadBudget, inlineLimit] so inline storage would truncate even
+		// though len(payload) <= inlineLimit. Both records must defer into the
+		// concurrent worker pool rather than uploading serially in add().
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "window-service")
+		sl := rl.ScopeLogs().AppendEmpty()
+		for i := range 2 {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			lr.Body().SetStr(fmt.Sprintf("win-%d-%s", i, strings.Repeat("W", 820)))
+		}
+		// Measure exact marshaled payload length of record 0.
+		one := plog.NewLogs()
+		oneRL := one.ResourceLogs().AppendEmpty()
+		rl.Resource().CopyTo(oneRL.Resource())
+		oneLR := oneRL.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		sl.LogRecords().At(0).CopyTo(oneLR)
+		samplePayload, err := (&plog.JSONMarshaler{}).MarshalLogs(one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pick MaxRowBytes so inlineLimit = MaxRowBytes - 1024 is >= len(samplePayload),
+		// while subtracting error_message (~100B) and string columns puts payloadBudget
+		// strictly below len(samplePayload).
+		maxRowBytes := len(samplePayload) + quarantineRowOverhead + 40
+		detail := "http_403: " + strings.Repeat("d", 120)
+
+		for _, withBounds := range []bool{false, true} {
+			name := "unbounded_offloader"
+			if withBounds {
+				name = "bounded_offloader"
+			}
+			t.Run(name, func(t *testing.T) {
+				var inFlight, maxInFlight atomic.Int32
+				secondEntered := make(chan struct{})
+				var barrierOnce sync.Once
+				opts := quarantineOpts()
+				opts.MaxRowBytes = maxRowBytes
+				if withBounds {
+					opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: 2, minBytes: 256, maxBytes: 64 * 1024}
+				}
+				opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer inFlight.Add(-1)
+					if cur >= 2 {
+						barrierOnce.Do(func() { close(secondEntered) })
+					} else {
+						select {
+						case <-secondEntered:
+						case <-time.After(2 * time.Second):
+						}
+					}
+					return ObjectRef{URI: fmt.Sprintf("gs://bucket/q/window-%d.json", len(payload)), Version: "1"}
+				}
+				entries := []QuarantineEntry{
+					{Rejection: Rejection{Index: 0, Reason: ReasonOffloadPermanent}, Detail: detail, OffloadErrorClass: "http_403", OffloadErrorOp: "metadata_get"},
+					{Rejection: Rejection{Index: 1, Reason: ReasonOffloadPermanent}, Detail: detail, OffloadErrorClass: "http_403", OffloadErrorOp: "metadata_get"},
+				}
+				rows := LogQuarantineRows(ld, entries, opts)
+				if len(rows) != 2 {
+					t.Fatalf("len(rows) = %d, want 2", len(rows))
+				}
+				if got := maxInFlight.Load(); got < 2 {
+					t.Fatalf("maxInFlight = %d, want >= 2 (payload in (payloadBudget, inlineLimit] must defer concurrently)", got)
+				}
+				for i, r := range rows {
+					if _, ok := r["payload_ref"].(Row); !ok {
+						t.Errorf("rows[%d] missing payload_ref: %#v", i, r)
+					}
+				}
+			})
 		}
 	})
 

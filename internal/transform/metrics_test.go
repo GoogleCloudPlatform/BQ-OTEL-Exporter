@@ -745,13 +745,18 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 		t.Fatalf("MetricQuarantineRows called Now() %d times on expired context, want 0 (must short-circuit before newQuarantineRowBuilder)", nowCalls)
 	}
 
-	// 2. Context expiring right inside quarantinedRecord.row() (7 live checks:
-	// top, ResourceMetrics, ScopeMetrics, Metrics, visitMetricPoints,
-	// builder.add, and builder.add loop; single-entry batches skip
-	// WithBatchUploadCache wrapping) still populates REQUIRED error_message.
+	// 2. Context expiring right inside quarantinedRecord.row() still populates
+	// REQUIRED error_message and falls back to inline raw_payload without
+	// calling the offloader.
+	metricEntries := []QuarantineEntry{{
+		Rejection: Rejection{Index: 0, Reason: ReasonAttributeCount, FieldPath: "attributes", Limit: 1, Actual: 2},
+	}}
+	liveChecks := calibrateOffloadGateLiveChecks(t, func(opts Options) []Row {
+		return MetricQuarantineRows(md, metricEntries, opts)
+	})
 	offloadCalls := 0
 	midRowOpts := Options{
-		Context: newDeadlineStepContext(7),
+		Context: newDeadlineStepContext(liveChecks),
 		Limits:  DefaultLimits(),
 		Now:     func() time.Time { return fixedNow },
 		QuarantinePayloadOffloader: func(context.Context, string, []byte) ObjectRef {
@@ -759,9 +764,7 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 			return ObjectRef{URI: "gs://bucket/metric"}
 		},
 	}
-	rows := MetricQuarantineRows(md, []QuarantineEntry{{
-		Rejection: Rejection{Index: 0, Reason: ReasonAttributeCount, FieldPath: "attributes", Limit: 1, Actual: 2},
-	}}, midRowOpts)
+	rows := MetricQuarantineRows(md, metricEntries, midRowOpts)
 	if offloadCalls != 0 {
 		t.Fatalf("QuarantinePayloadOffloader calls = %d, want 0 after deadline passed", offloadCalls)
 	}
@@ -770,5 +773,11 @@ func TestMetricQuarantineRowsHonorsDeadlinePassedBeforeTimerFires(t *testing.T) 
 	}
 	if msg, ok := rows[0]["error_message"].(string); !ok || msg == "" {
 		t.Fatalf("metric quarantine row missing REQUIRED error_message: %#v", rows[0]["error_message"])
+	}
+	if _, hasRef := rows[0]["payload_ref"]; hasRef {
+		t.Fatalf("metric quarantine row unexpectedly set payload_ref after deadline passed: %#v", rows[0]["payload_ref"])
+	}
+	if raw, ok := rows[0]["raw_payload"].(string); !ok || raw == "" {
+		t.Fatalf("metric quarantine row missing inline raw_payload fallback after deadline passed: %#v", rows[0]["raw_payload"])
 	}
 }
