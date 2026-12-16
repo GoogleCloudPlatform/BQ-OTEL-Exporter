@@ -65,12 +65,13 @@ var (
 // and is classified as a permanent offload error.
 //
 // Error() stays content-free so normal logs never emit object keys or payload
-// digests; programmatic callers can inspect Object, StoreMD5, and LocalMD5 via
-// errors.As.
+// digests; programmatic callers can inspect Object, StoreMD5, LocalMD5, and
+// Operation via errors.As.
 type ObjectMD5MismatchError struct {
-	Object   string
-	StoreMD5 string
-	LocalMD5 string
+	Object    string
+	StoreMD5  string
+	LocalMD5  string
+	Operation ErrorOperation
 }
 
 func (e *ObjectMD5MismatchError) Error() string {
@@ -182,7 +183,14 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 		return "content_type_mismatch", true, OpMetadataGet
 	}
 	var md5Err *ObjectMD5MismatchError
-	if (errors.As(err, &md5Err) && md5Err != nil) || errors.Is(err, errObjectMD5Mismatch) {
+	if errors.As(err, &md5Err) && md5Err != nil {
+		op = md5Err.Operation
+		if op == OpUnknown {
+			op = OpUpload
+		}
+		return "md5_mismatch", true, op
+	}
+	if errors.Is(err, errObjectMD5Mismatch) {
 		return "md5_mismatch", true, OpUpload
 	}
 	var sizeErr *ObjectSizeMismatchError
@@ -736,9 +744,10 @@ func (s *GCSBlobStore) fetchExistingMetadata(
 	parsed := parseGCSObjectMetadata(gen, meta.Updated, meta.MD5Hash)
 	if parsed.MD5Hex != "" && wantMD5Hex != "" && parsed.MD5Hex != wantMD5Hex {
 		return ObjectMetadata{}, &ObjectMD5MismatchError{
-			Object:   object,
-			StoreMD5: parsed.MD5Hex,
-			LocalMD5: wantMD5Hex,
+			Object:    object,
+			StoreMD5:  parsed.MD5Hex,
+			LocalMD5:  wantMD5Hex,
+			Operation: OpMetadataGet,
 		}
 	}
 	return parsed, nil
@@ -1433,9 +1442,10 @@ func (o *Offloader) upload(
 			}
 			if meta.MD5Hex != "" && meta.MD5Hex != md5Hex {
 				err := &ObjectMD5MismatchError{
-					Object:   objectKey,
-					StoreMD5: meta.MD5Hex,
-					LocalMD5: md5Hex,
+					Object:    objectKey,
+					StoreMD5:  meta.MD5Hex,
+					LocalMD5:  md5Hex,
+					Operation: OpUpload,
 				}
 				if o.onOffload != nil {
 					errClass, _ := ClassifyOffloadError(err)
