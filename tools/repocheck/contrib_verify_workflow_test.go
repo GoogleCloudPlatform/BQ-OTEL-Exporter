@@ -1318,16 +1318,14 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		{
 			name: "checkout step ordered after setup-go",
 			mutate: func(s string) string {
-				checkoutBlock := "      - name: Check out repository\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n        with:\n          persist-credentials: false\n\n"
-				setupGoBlock := "      - name: Set up Go\n        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7\n        with:\n          go-version: '" + goRelease + "'\n          cache: true\n\n"
-				return strings.Replace(s, checkoutBlock+setupGoBlock, setupGoBlock+checkoutBlock, 1)
+				return swapContribVerifyJobSteps(t, s, "verify-contrib-gates", "actions/checkout@", "actions/setup-go@")
 			},
 			wantErr: "step order",
 		},
 		{
 			name: "setup-go pins the go.mod minimum instead of the example/Dockerfile release",
 			mutate: func(s string) string {
-				return strings.Replace(s, "go-version: '"+goRelease+"'", "go-version: '1.26.0'", 1)
+				return setContribVerifySetupGoVersion(t, s, "verify-contrib-gates", "1.26.0")
 			},
 			wantErr: "setup-go go-version = \"1.26.0\"",
 		},
@@ -1342,6 +1340,108 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+
+	t.Run("setup-go mutations stay effective when step name, quoting, and blank lines change", func(t *testing.T) {
+		reformatted := strings.ReplaceAll(base, "name: Set up Go", "name: Install Go")
+		reformatted = strings.ReplaceAll(reformatted, "'"+goRelease+"'", `"`+goRelease+`"`)
+		reformatted = strings.ReplaceAll(reformatted, "\n\n", "\n")
+		require.NotEqual(t, base, reformatted)
+		require.NoError(t, validateContribVerifyWorkflow([]byte(reformatted), goRelease))
+
+		swapped := swapContribVerifyJobSteps(t, reformatted, "verify-contrib-gates", "actions/checkout@", "actions/setup-go@")
+		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(swapped), goRelease), "step order")
+
+		lagged := setContribVerifySetupGoVersion(t, reformatted, "verify-contrib-gates", "1.26.0")
+		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(lagged), goRelease), `setup-go go-version = "1.26.0"`)
+	})
+}
+
+func contribYAMLMapValue(m *yaml.Node, key string) (*yaml.Node, bool) {
+	if m == nil {
+		return nil, false
+	}
+	if m.Kind == yaml.AliasNode && m.Alias != nil {
+		m = m.Alias
+	}
+	if m.Kind != yaml.MappingNode {
+		return nil, false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			val := m.Content[i+1]
+			if val.Kind == yaml.AliasNode && val.Alias != nil {
+				val = val.Alias
+			}
+			return val, true
+		}
+	}
+	return nil, false
+}
+
+func mutateContribVerifyJobSteps(t *testing.T, raw, jobID string, fn func(t *testing.T, steps *yaml.Node)) string {
+	t.Helper()
+	var doc yaml.Node
+	require.NoError(t, yaml.Unmarshal([]byte(raw), &doc))
+	require.Equal(t, yaml.DocumentNode, doc.Kind)
+	require.Len(t, doc.Content, 1)
+	jobs, ok := contribYAMLMapValue(doc.Content[0], "jobs")
+	require.True(t, ok, "workflow missing jobs mapping")
+	job, ok := contribYAMLMapValue(jobs, jobID)
+	require.True(t, ok, "workflow missing job %q", jobID)
+	steps, ok := contribYAMLMapValue(job, "steps")
+	require.True(t, ok, "job %q missing steps", jobID)
+	require.Equal(t, yaml.SequenceNode, steps.Kind)
+
+	before, err := yaml.Marshal(&doc)
+	require.NoError(t, err)
+	fn(t, steps)
+	after, err := yaml.Marshal(&doc)
+	require.NoError(t, err)
+	require.NotEqual(t, string(before), string(after), "mutating job %q produced a no-op", jobID)
+	return string(after)
+}
+
+func swapContribVerifyJobSteps(t *testing.T, raw, jobID, firstUsesPrefix, secondUsesPrefix string) string {
+	t.Helper()
+	return mutateContribVerifyJobSteps(t, raw, jobID, func(t *testing.T, steps *yaml.Node) {
+		firstIdx, secondIdx := -1, -1
+		for i, step := range steps.Content {
+			uses, ok := contribYAMLMapValue(step, "uses")
+			if !ok {
+				continue
+			}
+			if firstIdx < 0 && strings.HasPrefix(uses.Value, firstUsesPrefix) {
+				firstIdx = i
+			}
+			if secondIdx < 0 && strings.HasPrefix(uses.Value, secondUsesPrefix) {
+				secondIdx = i
+			}
+		}
+		require.GreaterOrEqual(t, firstIdx, 0, "job %q missing step %q", jobID, firstUsesPrefix)
+		require.GreaterOrEqual(t, secondIdx, 0, "job %q missing step %q", jobID, secondUsesPrefix)
+		steps.Content[firstIdx], steps.Content[secondIdx] = steps.Content[secondIdx], steps.Content[firstIdx]
+	})
+}
+
+func setContribVerifySetupGoVersion(t *testing.T, raw, jobID, version string) string {
+	t.Helper()
+	return mutateContribVerifyJobSteps(t, raw, jobID, func(t *testing.T, steps *yaml.Node) {
+		for _, step := range steps.Content {
+			uses, ok := contribYAMLMapValue(step, "uses")
+			if !ok || !strings.HasPrefix(uses.Value, "actions/setup-go@") {
+				continue
+			}
+			withNode, ok := contribYAMLMapValue(step, "with")
+			require.True(t, ok, "job %q setup-go step missing with", jobID)
+			verNode, ok := contribYAMLMapValue(withNode, "go-version")
+			require.True(t, ok, "job %q setup-go step missing with.go-version", jobID)
+			require.NotEqual(t, version, verNode.Value, "job %q setup-go already set to %q", jobID, version)
+			verNode.Tag = "!!str"
+			verNode.Value = version
+			return
+		}
+		t.Fatalf("job %q missing actions/setup-go step", jobID)
+	})
 }
 
 // checkBashSyntax runs bash -n on path.
