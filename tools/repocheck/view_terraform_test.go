@@ -594,21 +594,31 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 	out := make([]string, 0, len(rawWords))
 	prevEnd := -1
 	prevPlaceholder := false
+	appendWord := func(text string, start int, joinPrev bool) {
+		if joinPrev && len(out) > 0 && prevEnd == start {
+			out[len(out)-1] += text
+		} else {
+			out = append(out, text)
+		}
+	}
 	for i := 0; i < len(rawWords); i++ {
 		raw := rawWords[i].text
-		isAdjacentPlaceholder := strings.HasPrefix(raw, "<") &&
-			i+1 < len(rawWords) && rawWords[i+1].text == ">" &&
-			rawWords[i].start+len(raw) == rawWords[i+1].start
-		if isAdjacentPlaceholder {
-			merged := raw + ">"
-			if isCQDocPlaceholder(merged) {
-				if len(out) > 0 && prevEnd == rawWords[i].start {
-					out[len(out)-1] += merged
+		start := rawWords[i].start
+		if strings.HasPrefix(raw, "<") {
+			afterPrefix := prevEnd == start && start > 0 && strings.ContainsRune("=:/@,[", rune(stmt[start-1]))
+			if endIdx, ok := tsPlaceholderEnd(stmt, start, afterPrefix, false); ok &&
+				i+1 < len(rawWords) && rawWords[i+1].start == endIdx && matchBashRedirOp(rawWords[i+1].text) == ">" {
+				appendWord(stmt[start:endIdx+1], start, prevEnd == start)
+				rest := rawWords[i+1].text[1:]
+				if rest == "" {
+					prevEnd = endIdx + 1
+					prevPlaceholder = true
 				} else {
-					out = append(out, merged)
+					w := decodeBashWord(rest)
+					out[len(out)-1] += w.text
+					prevEnd = rawWords[i+1].start + len(rawWords[i+1].text)
+					prevPlaceholder = false
 				}
-				prevEnd = rawWords[i+1].start + 1
-				prevPlaceholder = true
 				i++
 				continue
 			}
@@ -622,12 +632,8 @@ func cqShellWordsWithoutRedirs(stmt string) []string {
 			prevPlaceholder = false
 			continue
 		}
-		if prevPlaceholder && len(out) > 0 && prevEnd == rawWords[i].start {
-			out[len(out)-1] += w.text
-		} else {
-			out = append(out, w.text)
-		}
-		prevEnd = rawWords[i].start + len(raw)
+		appendWord(w.text, start, prevPlaceholder)
+		prevEnd = start + len(raw)
 		prevPlaceholder = false
 	}
 	return out
@@ -1776,6 +1782,26 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			old:         "bq show --format=prettyjson -j <job_id>",
 			replacement: "bq --mtls --sync show --format=prettyjson -j <job_id>",
 		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_attached",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id=<team>-prod show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_spaced",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id <team>-prod show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_multi_placeholder_project_flag",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq --project_id=<team>-<env> show --format=prettyjson -j <job_id>",
+		},
+		{
+			name:        "bq_show_with_suffixed_project_placeholder_after_show",
+			old:         "bq show --format=prettyjson -j <job_id>",
+			replacement: "bq show --project_id=<team>-prod --format=prettyjson -j <job_id>",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1789,6 +1815,38 @@ func TestContinuousQueriesUpgradeReadmeGuardsAcceptValidVariants(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("shell_words_preserve_suffixed_placeholders_and_drop_redirects", func(t *testing.T) {
+		cases := []struct {
+			name string
+			stmt string
+			want []string
+		}{
+			{
+				name: "suffixed_and_multi_placeholder_flags",
+				stmt: "bq --project_id=<team>-prod --dataset=<proj>:<ds> show --impersonate=<sa>@<proj>.iam.gserviceaccount.com -j <job_id>",
+				want: []string{"bq", "--project_id=<team>-prod", "--dataset=<proj>:<ds>", "show", "--impersonate=<sa>@<proj>.iam.gserviceaccount.com", "-j", "<job_id>"},
+			},
+			{
+				name: "adjacent_path_redirects_still_dropped",
+				stmt: "bq show --format=prettyjson -j <job_id> </tmp/in.jsonl>/tmp/out.json <rows.jsonl>/dev/null",
+				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
+			},
+			{
+				name: "adjacent_fd_and_noclobber_redirects_dropped",
+				stmt: "bq show --format=prettyjson -j <job_id> <in>&2 <in>|out.txt",
+				want: []string{"bq", "show", "--format=prettyjson", "-j", "<job_id>"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := cqShellWordsWithoutRedirs(tc.stmt)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("cqShellWordsWithoutRedirs(%q) = %v, want %v", tc.stmt, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestHasPayloadToJSONStringStruct(t *testing.T) {
