@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -662,4 +663,275 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 			t.Fatalf("NewClient() error = %v, want newAPITransport mTLS/universe conflict error", err)
 		}
 	})
+}
+
+type policyCall struct {
+	credType credentials.CredType
+	data     string
+}
+
+// recordingPolicy records every credential it inspects and rejects the
+// credential types in reject with the returned sentinel.
+func recordingPolicy(reject ...credentials.CredType) (CredentialsPolicy, *[]policyCall, error) {
+	sentinel := errors.New("credential rejected by policy")
+	var calls []policyCall
+	policy := func(credType credentials.CredType, data []byte) error {
+		calls = append(calls, policyCall{credType: credType, data: string(data)})
+		for _, rejected := range reject {
+			if credType == rejected {
+				return sentinel
+			}
+		}
+		return nil
+	}
+	return policy, &calls, sentinel
+}
+
+func TestCredentialsWithPolicy(t *testing.T) {
+	const gdchJSON = `{"type":"gdch_service_account","project":"p","name":"n","token_uri":"http://127.0.0.1:1/token"}`
+	const userJSON = `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"tok","quota_project_id":"policy-quota-project"}`
+	scopes := []string{"https://www.googleapis.com/auth/bigquery"}
+
+	// isolateADC points every application default credentials location at
+	// empty temporary directories and returns the directory standing in for
+	// HOME and APPDATA.
+	isolateADC := func(t *testing.T) string {
+		t.Helper()
+		resetAmbientAuthEnv(t)
+		home := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", home)
+		t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+		return home
+	}
+	assertRejected := func(t *testing.T, creds *auth.Credentials, sentinel error) {
+		t.Helper()
+		if _, err := creds.QuotaProjectID(context.Background()); !errors.Is(err, sentinel) {
+			t.Fatalf("QuotaProjectID() error = %v, want policy error %v", err, sentinel)
+		}
+		if _, err := creds.Token(context.Background()); !errors.Is(err, sentinel) {
+			t.Fatalf("Token() error = %v, want policy error %v", err, sentinel)
+		}
+		if _, err := creds.UniverseDomain(context.Background()); !errors.Is(err, sentinel) {
+			t.Fatalf("UniverseDomain() error = %v, want policy error %v", err, sentinel)
+		}
+	}
+
+	t.Run("google_application_credentials_file_without_json_suffix", func(t *testing.T) {
+		isolateADC(t)
+		adcPath := filepath.Join(t.TempDir(), "credentials")
+		if err := os.WriteFile(adcPath, []byte(gdchJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+		policy, calls, sentinel := recordingPolicy(credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes, STSAudience: "aud"}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		assertRejected(t, creds, sentinel)
+		if want := []policyCall{{credentials.GDCHServiceAccount, gdchJSON}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("gcloud_well_known_file", func(t *testing.T) {
+		home := isolateADC(t)
+		for _, dir := range []string{filepath.Join(home, ".config", "gcloud"), filepath.Join(home, "gcloud")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "application_default_credentials.json"), []byte(gdchJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		policy, calls, sentinel := recordingPolicy(credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes, STSAudience: "aud"}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		assertRejected(t, creds, sentinel)
+		if want := []policyCall{{credentials.GDCHServiceAccount, gdchJSON}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("explicit_json", func(t *testing.T) {
+		isolateADC(t)
+		policy, calls, sentinel := recordingPolicy(credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes, STSAudience: "aud"}, []byte(gdchJSON), policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		assertRejected(t, creds, sentinel)
+		if want := []policyCall{{credentials.GDCHServiceAccount, gdchJSON}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("impersonation_chain_sources", func(t *testing.T) {
+		isolateADC(t)
+		wrap := func(source string) string {
+			return `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":` + source + `}`
+		}
+		middle := wrap(gdchJSON)
+		outer := wrap(middle)
+		adcPath := filepath.Join(t.TempDir(), "impersonated")
+		if err := os.WriteFile(adcPath, []byte(outer), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+		policy, calls, sentinel := recordingPolicy(credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes, STSAudience: "aud"}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		assertRejected(t, creds, sentinel)
+		want := []policyCall{
+			{credentials.ImpersonatedServiceAccount, outer},
+			{credentials.ImpersonatedServiceAccount, middle},
+			{credentials.GDCHServiceAccount, gdchJSON},
+		}
+		if !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("malformed_impersonation_source_fails_closed", func(t *testing.T) {
+		isolateADC(t)
+		data := `{"type":"impersonated_service_account","service_account_impersonation_url":"https://example.invalid","source_credentials":"not-an-object"}`
+		policy, calls, _ := recordingPolicy()
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes}, []byte(data), policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		_, err = creds.QuotaProjectID(context.Background())
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) || !strings.Contains(err.Error(), "source_credentials") {
+			t.Fatalf("QuotaProjectID() error = %v, want source_credentials *json.UnmarshalTypeError", err)
+		}
+		if want := []policyCall{{credentials.ImpersonatedServiceAccount, data}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("accepted_credentials_load_once", func(t *testing.T) {
+		isolateADC(t)
+		adcPath := filepath.Join(t.TempDir(), "adc")
+		if err := os.WriteFile(adcPath, []byte(userJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+		policy, calls, _ := recordingPolicy(credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		for range 2 {
+			got, err := creds.QuotaProjectID(context.Background())
+			if err != nil || got != "policy-quota-project" {
+				t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "policy-quota-project")
+			}
+		}
+		if want := []policyCall{{credentials.AuthorizedUser, userJSON}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("credential_file_found_by_default_detection", func(t *testing.T) {
+		isolateADC(t)
+		orig := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = orig })
+		var detectCalls int
+		detectDefaultCredentials = func(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+			detectCalls++
+			return credentials.NewCredentialsFromJSON(credentials.AuthorizedUser, []byte(userJSON), opts)
+		}
+		policy, calls, sentinel := recordingPolicy(credentials.AuthorizedUser)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		assertRejected(t, creds, sentinel)
+		if detectCalls != 1 {
+			t.Fatalf("default detection calls = %d, want 1", detectCalls)
+		}
+		if want := []policyCall{{credentials.AuthorizedUser, userJSON}}; !slicesEqualPolicyCalls(*calls, want) {
+			t.Fatalf("policy calls = %+v, want %+v", *calls, want)
+		}
+	})
+
+	t.Run("metadata_credentials_without_json_are_not_inspected", func(t *testing.T) {
+		isolateADC(t)
+		orig := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = orig })
+		detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{Value: "metadata-token", Type: "Bearer"}, nil
+				}),
+			}), nil
+		}
+		policy, calls, _ := recordingPolicy(credentials.AuthorizedUser, credentials.GDCHServiceAccount)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+		tok, err := creds.Token(context.Background())
+		if err != nil || tok.Value != "metadata-token" {
+			t.Fatalf("Token() = (%v, %v), want metadata-token", tok, err)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("policy calls = %+v, want none for credentials without JSON", *calls)
+		}
+	})
+}
+
+func TestWellKnownCredentialsFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", home)
+	want := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+	if runtime.GOOS == "windows" {
+		want = filepath.Join(home, "gcloud", "application_default_credentials.json")
+	}
+	if got := WellKnownCredentialsFile(); got != want {
+		t.Fatalf("WellKnownCredentialsFile() = %q, want %q", got, want)
+	}
+
+	t.Setenv("HOME", "")
+	t.Setenv("APPDATA", "")
+	got := WellKnownCredentialsFile()
+	if runtime.GOOS == "windows" {
+		if got != "" {
+			t.Fatalf("WellKnownCredentialsFile() without APPDATA = %q, want empty", got)
+		}
+		return
+	}
+	// Without HOME the current user's home directory is used, never the
+	// working directory.
+	if got != "" && !filepath.IsAbs(got) {
+		t.Fatalf("WellKnownCredentialsFile() without HOME = %q, want an absolute path or empty", got)
+	}
+}
+
+func slicesEqualPolicyCalls(got, want []policyCall) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }

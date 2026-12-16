@@ -1713,6 +1713,11 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 	return resp, nil
 }
 
+// fakeCollectorADCTokenURI is the token endpoint in the application default
+// credentials file of TestCollectorLauncherRedactsADCFileSecretsWhateverItsName,
+// which the exit1_echo_adc_token_uri helper prints on stderr.
+const fakeCollectorADCTokenURI = "https://sts.launcher-adc-secret-4242.internal/v1/token"
+
 func runFakeCollectorHelperMain(mode string) {
 	switch mode {
 	case "exit_immediately_code3":
@@ -1729,6 +1734,9 @@ func runFakeCollectorHelperMain(mode string) {
 	case "exit1_split_benign_stderr_token":
 		_, _ = os.Stdout.WriteString("collector startup stdout ok\n")
 		_, _ = os.Stderr.WriteString("retryable_startup_status_token\nError: benign failure\n")
+		os.Exit(1)
+	case "exit1_echo_adc_token_uri":
+		_, _ = os.Stderr.WriteString(`token exchange failed: Post "` + fakeCollectorADCTokenURI + `": tls: failed to verify certificate` + "\nError: adc token failure\n")
 		os.Exit(1)
 	}
 	var cfgPath string
@@ -2278,6 +2286,188 @@ service:
 		if res.AchievedRowsPerSec > 10.0 {
 			t.Fatalf("AchievedRowsPerSec = %v, want ~5 rows/s (<= 10)", res.AchievedRowsPerSec)
 		}
+	})
+
+	t.Run("WarmupMaxBatchesPacedAndUnpaced", func(t *testing.T) {
+		t.Run("unpaced_warmup_and_steady_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        4,
+				TargetRate:       0,
+				WarmupDuration:   5 * time.Second,
+				warmupMaxBatches: 2,
+				Duration:         5 * time.Second,
+				maxBatches:       3,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 12 || res.DeliveredRows != 12 {
+				t.Fatalf("submitted=%d delivered=%d, want 12/12", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			if gotAcked := fakeSrv.AckedRowsForTable("otel_logs"); gotAcked != 20 {
+				t.Fatalf("AckedRowsForTable(otel_logs) = %d, want 20 (8 warmup + 12 steady)", gotAcked)
+			}
+			if gotRows := len(fakeSrv.Rows("otel_logs")); gotRows != 20 {
+				t.Fatalf("len(Rows(otel_logs)) = %d, want 20 (8 warmup + 12 steady)", gotRows)
+			}
+		})
+
+		t.Run("paced_both_phases_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        4,
+				TargetRate:       16,
+				WarmupDuration:   5 * time.Second,
+				warmupMaxBatches: 2,
+				Duration:         5 * time.Second,
+				maxBatches:       3,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if collectorUsesDynamicPacing(cfg) {
+				t.Fatal("collectorUsesDynamicPacing() = true when both warmup and steady are batch-capped, want false")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 12 || res.DeliveredRows != 12 {
+				t.Fatalf("submitted=%d delivered=%d, want 12/12", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			if gotAcked := fakeSrv.AckedRowsForTable("otel_logs"); gotAcked != 20 {
+				t.Fatalf("AckedRowsForTable(otel_logs) = %d, want 20 (8 warmup + 12 steady)", gotAcked)
+			}
+		})
+
+		t.Run("paced_warmup_uncapped_steady_capped", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        100,
+				TargetRate:       8,
+				WarmupDuration:   350 * time.Millisecond,
+				warmupMaxBatches: 0,
+				Duration:         5 * time.Second,
+				maxBatches:       1,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if !collectorUsesDynamicPacing(cfg) {
+				t.Fatal("collectorUsesDynamicPacing() = false for uncapped warmup with TargetRate>0, want true")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 100 || res.DeliveredRows != 100 {
+				t.Fatalf("steady submitted=%d delivered=%d, want 100/100 (steady maxBatches=1 uses BatchSize=100 while uncapped warmup is dynamically paced)", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			totalAcked := fakeSrv.AckedRowsForTable("otel_logs")
+			warmupRows := totalAcked - res.DeliveredRows
+			if warmupRows <= 0 || warmupRows >= 20 {
+				t.Fatalf("warmupRows = %d (totalAcked=%d), want 0 < warmupRows < 20 under dynamic pacing (not 100-row static batch)", warmupRows, totalAcked)
+			}
+		})
+
+		t.Run("paced_warmup_capped_steady_uncapped_dynamic", func(t *testing.T) {
+			fakeSrv, err := bqfake.New()
+			if err != nil {
+				t.Fatalf("bqfake.New: %v", err)
+			}
+			defer func() { _ = fakeSrv.Close() }()
+			fakeSrv.SetDiscardRows(false)
+
+			bin := configureCollectorHelperEnv(t, "default")
+			cfg := RunnerConfig{
+				Mode:             ModeCollector,
+				CollectorBin:     bin,
+				CollectorConfig:  cfgPath,
+				Signals:          []string{"logs"},
+				Workers:          1,
+				BatchSize:        4,
+				TargetRate:       8,
+				WarmupDuration:   5 * time.Second,
+				warmupMaxBatches: 2,
+				Duration:         1 * time.Second,
+				maxBatches:       0,
+			}
+			if err := cfg.Normalize(); err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if !collectorUsesDynamicPacing(cfg) {
+				t.Fatal("collectorUsesDynamicPacing() = false for capped warmup + uncapped paced steady phase, want true")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+			if hardErr != nil || softErr != nil {
+				t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+			}
+			if res.RecordsSubmitted != 8 || res.DeliveredRows != 8 {
+				t.Fatalf("steady submitted=%d delivered=%d, want 8/8", res.RecordsSubmitted, res.DeliveredRows)
+			}
+			if res.BatchesAttempted != 4 || res.BatchesSucceeded != 4 {
+				t.Fatalf("steady batches attempted=%d succeeded=%d, want 4/4 (2 rows/batch dynamic pacing cap)", res.BatchesAttempted, res.BatchesSucceeded)
+			}
+			if gotAcked := fakeSrv.AckedRowsForTable("otel_logs"); gotAcked != 16 {
+				t.Fatalf("AckedRowsForTable(otel_logs) = %d, want 16 (8 capped warmup + 8 dynamically paced steady)", gotAcked)
+			}
+			if gotRows := len(fakeSrv.Rows("otel_logs")); gotRows != 16 {
+				t.Fatalf("len(Rows(otel_logs)) = %d, want 16", gotRows)
+			}
+		})
 	})
 
 	t.Run("MidPhaseCrashCancelsPromptly", func(t *testing.T) {
@@ -3071,6 +3261,9 @@ service:
 		if len(meta.rawCredentialSecrets) != 0 {
 			t.Fatalf("loopback discovered ambient/exporter credentials: %v", meta.rawCredentialSecrets)
 		}
+		if len(meta.adcCredentialPaths) != 0 {
+			t.Fatalf("loopback recorded application default credentials files: %v", meta.adcCredentialPaths)
+		}
 		var doc map[string]any
 		if err := yaml.Unmarshal(rewritten, &doc); err != nil {
 			t.Fatalf("yaml.Unmarshal: %v", err)
@@ -3085,6 +3278,56 @@ service:
 		}
 		if _, hasBatch := procs["batch"]; !hasBatch {
 			t.Fatalf("expected active batch processor preserved, got processors=%v", procs)
+		}
+	})
+
+	t.Run("LiveRewriteRecordsADCCredentialFilesForRedaction", func(t *testing.T) {
+		rawYAML := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+		liveEP := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:43179",
+			metricsHost: "127.0.0.1",
+			metricsPort: 18890,
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", home)
+
+		adcPath := filepath.Join(t.TempDir(), "credentials")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+		_, meta, err := rewriteCollectorLoopbackConfig(rawYAML, baseCfg, "logs", liveEP)
+		if err != nil {
+			t.Fatalf("live rewrite error: %v", err)
+		}
+		if !slices.Equal(meta.adcCredentialPaths, []string{adcPath}) {
+			t.Fatalf("adcCredentialPaths = %q, want only GOOGLE_APPLICATION_CREDENTIALS %q", meta.adcCredentialPaths, adcPath)
+		}
+
+		// Without GOOGLE_APPLICATION_CREDENTIALS the collector falls back to the
+		// gcloud well-known file.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		wellKnown := filepath.Join(home, ".config", "gcloud", "application_default_credentials.json")
+		if runtime.GOOS == "windows" {
+			wellKnown = filepath.Join(home, "gcloud", "application_default_credentials.json")
+		}
+		_, meta, err = rewriteCollectorLoopbackConfig(rawYAML, baseCfg, "logs", liveEP)
+		if err != nil {
+			t.Fatalf("live rewrite without GOOGLE_APPLICATION_CREDENTIALS error: %v", err)
+		}
+		if !slices.Equal(meta.adcCredentialPaths, []string{wellKnown}) {
+			t.Fatalf("adcCredentialPaths = %q, want only the gcloud well-known file %q", meta.adcCredentialPaths, wellKnown)
 		}
 	})
 }
@@ -12499,6 +12742,7 @@ func TestCollectorLiveCredentialsPreservationAndValidation(t *testing.T) {
 		t.Setenv("TEST_LIVE_CREDS_FILE", credsFile)
 		t.Setenv("TEST_LIVE_QUOTA_PROJECT", "quota-proj-expanded")
 		t.Setenv("TEST_LIVE_UNIVERSE_DOMAIN", "apis-tpclp.goog")
+		t.Setenv("TEST_LIVE_STS_AUDIENCE", "https://bigquery.apis-tpclp.goog")
 
 		const rawYAML = `
 receivers:
@@ -12514,6 +12758,7 @@ exporters:
       file: "${env:TEST_LIVE_CREDS_FILE}"
       quota_project: "${env:TEST_LIVE_QUOTA_PROJECT}"
       universe_domain: "${env:TEST_LIVE_UNIVERSE_DOMAIN}"
+      sts_audience: "${env:TEST_LIVE_STS_AUDIENCE}"
 service:
   pipelines:
     logs:
@@ -12533,6 +12778,9 @@ service:
 		}
 		if meta.effectiveCredentials.UniverseDomain != "apis-tpclp.goog" {
 			t.Fatalf("effectiveCredentials.UniverseDomain = %q, want %q", meta.effectiveCredentials.UniverseDomain, "apis-tpclp.goog")
+		}
+		if meta.effectiveCredentials.STSAudience != "https://bigquery.apis-tpclp.goog" {
+			t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "https://bigquery.apis-tpclp.goog")
 		}
 		if pfErr := validateCollectorPreflightConfig(cfg, "logs"); pfErr != nil {
 			t.Fatalf("validateCollectorPreflightConfig unexpected error: %v", pfErr)
@@ -12587,6 +12835,7 @@ service:
 		t.Setenv("TEST_LIVE_BOOL_SA", "false")
 		t.Setenv("TEST_LIVE_NUM_DELEGATE", "7890")
 		t.Setenv("TEST_LIVE_NUM_UNIVERSE", "42")
+		t.Setenv("TEST_LIVE_NUM_STS_AUDIENCE", "998877")
 
 		const rawYAML = `
 receivers:
@@ -12605,6 +12854,7 @@ exporters:
       impersonate_delegates:
         - "${env:TEST_LIVE_NUM_DELEGATE}"
       universe_domain: "${env:TEST_LIVE_NUM_UNIVERSE}"
+      sts_audience: "${env:TEST_LIVE_NUM_STS_AUDIENCE}"
 service:
   pipelines:
     logs:
@@ -12627,6 +12877,9 @@ service:
 		}
 		if meta.effectiveCredentials.UniverseDomain != "42" {
 			t.Fatalf("effectiveCredentials.UniverseDomain = %q, want %q", meta.effectiveCredentials.UniverseDomain, "42")
+		}
+		if meta.effectiveCredentials.STSAudience != "998877" {
+			t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "998877")
 		}
 		if len(meta.effectiveCredentials.ImpersonateDelegates) != 1 || meta.effectiveCredentials.ImpersonateDelegates[0] != "7890" {
 			t.Fatalf("effectiveCredentials.ImpersonateDelegates = %v, want [7890]", meta.effectiveCredentials.ImpersonateDelegates)
@@ -12690,6 +12943,77 @@ service:
 		}
 		if metaLogs.effectiveTable != "20261120" || metaLogs.effectiveLogsLogNameAttr != "9001" {
 			t.Fatalf("meta = (table=%q, log_name_attr=%q), want (20261120, 9001)", metaLogs.effectiveTable, metaLogs.effectiveLogsLogNameAttr)
+		}
+	})
+
+	t.Run("GDCHAndSTSAudiencePreflightAndNonStringRejected", func(t *testing.T) {
+		const gdchSecret = "GDCH_SECRET_KEY_MARKER_DO_NOT_LEAK"
+		const gdchJSON = `{"type":"gdch_service_account","private_key":"` + gdchSecret + `"}`
+		gdchFile := filepath.Join(t.TempDir(), "gdch-secret-file.json")
+		if err := os.WriteFile(gdchFile, []byte(gdchJSON), 0o600); err != nil {
+			t.Fatalf("write gdch file: %v", err)
+		}
+		t.Setenv("TEST_LIVE_GDCH_FILE", gdchFile)
+		t.Setenv("TEST_LIVE_GDCH_JSON", gdchJSON)
+		t.Setenv("TEST_LIVE_GDCH_AUD", "https://bigquery.gdch.example.invalid")
+
+		for _, tc := range []struct {
+			name     string
+			credYAML string
+		}{
+			{
+				name:     "file",
+				credYAML: "      file: \"${env:TEST_LIVE_GDCH_FILE}\"",
+			},
+			{
+				name:     "json",
+				credYAML: "      json: \"${env:TEST_LIVE_GDCH_JSON}\"",
+			},
+		} {
+			t.Run(tc.name+"_with_sts_audience", func(t *testing.T) {
+				rawYAML := "receivers:\n  otlp: {}\nexporters:\n  bigquery:\n    project: live-proj\n    dataset: live_ds\n    location: US\n    credentials:\n" + tc.credYAML + "\n      sts_audience: \"${env:TEST_LIVE_GDCH_AUD}\"\nservice:\n  pipelines:\n    logs:\n      receivers: [otlp]\n      exporters: [bigquery]\n"
+				cfg := makeLiveCfg(t, rawYAML)
+				meta, pfErr := validateCollectorPreflightConfigWithMeta(cfg, "logs")
+				if pfErr != nil {
+					t.Fatalf("validateCollectorPreflightConfigWithMeta unexpected error: %v", pfErr)
+				}
+				if meta.effectiveCredentials.STSAudience != "https://bigquery.gdch.example.invalid" {
+					t.Fatalf("effectiveCredentials.STSAudience = %q, want %q", meta.effectiveCredentials.STSAudience, "https://bigquery.gdch.example.invalid")
+				}
+			})
+
+			t.Run(tc.name+"_missing_sts_audience_fails_preflight", func(t *testing.T) {
+				rawYAML := "receivers:\n  otlp: {}\nexporters:\n  bigquery:\n    project: live-proj\n    dataset: live_ds\n    location: US\n    credentials:\n" + tc.credYAML + "\nservice:\n  pipelines:\n    logs:\n      receivers: [otlp]\n      exporters: [bigquery]\n"
+				cfg := makeLiveCfg(t, rawYAML)
+				pfErr := validateCollectorPreflightConfig(cfg, "logs")
+				if pfErr == nil || !strings.Contains(pfErr.Error(), "credentials.sts_audience") {
+					t.Fatalf("validateCollectorPreflightConfig error = %v, want error mentioning credentials.sts_audience", pfErr)
+				}
+				if strings.Contains(pfErr.Error(), gdchSecret) || strings.Contains(pfErr.Error(), gdchFile) {
+					t.Fatalf("validateCollectorPreflightConfig leaked GDCH secret or file path: %v", pfErr)
+				}
+			})
+		}
+
+		const nonStringYAML = `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: live-proj
+    dataset: live_ds
+    location: US
+    credentials:
+      sts_audience: 12345
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+		badCfg := makeLiveCfg(t, nonStringYAML)
+		if _, _, err := rewriteCollectorLoopbackConfig([]byte(nonStringYAML), badCfg, "logs", ep); err == nil || !strings.Contains(err.Error(), "credentials.sts_audience must be a string") {
+			t.Fatalf("rewriteCollectorLoopbackConfig(non-string sts_audience) error = %v, want string type error", err)
 		}
 	})
 
@@ -13218,6 +13542,270 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 		if _, err := resolveCollectorEnvStringWithLookup("${env:UNSET_A:-${env:UNCLOSED}", lookup); err == nil || !strings.Contains(err.Error(), "unclosed") {
 			t.Fatalf("unclosed nested fallback error = %v, want unclosed error", err)
 		}
+	})
+
+	t.Run("GDCHServiceAccountIdentityAndKeyFieldsRedacted", func(t *testing.T) {
+		const (
+			longName = "gdch-secret-sa-identity-998"
+			longAud  = "https://bigquery.gdch-secret-aud-998.internal"
+		)
+		for _, nameCase := range []struct {
+			label  string
+			saName string
+			stsAud string
+		}{
+			{label: "long_name", saName: longName, stsAud: longAud},
+			{label: "short_name", saName: "sa1", stsAud: longAud},
+			{label: "two_byte_name", saName: "sa", stsAud: longAud},
+			{label: "one_byte_name", saName: "a", stsAud: longAud},
+			{label: "short_audience", saName: longName, stsAud: "bq1"},
+			{label: "two_byte_audience", saName: longName, stsAud: "bq"},
+			{label: "one_byte_audience", saName: longName, stsAud: "q"},
+		} {
+			t.Run(nameCase.label, func(t *testing.T) {
+				const (
+					proj        = "gdch-proj-998"
+					privKeyID   = "gdch-priv-key-id-998"
+					privKeyBody = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGDCHSECRETKEY998\n-----END PRIVATE KEY-----\n"
+					caPath      = "/etc/gdch/secret-ca-bundle-998.pem"
+					tokenURI    = "https://sts.gdch-secret-998.internal/v1/token"
+				)
+				stsAud := nameCase.stsAud
+				synthIdentity := fmt.Sprintf("system:serviceaccount:%s:%s", proj, nameCase.saName)
+				rawMap := map[string]string{
+					"type":           "gdch_service_account",
+					"format_version": "1",
+					"project":        proj,
+					"name":           nameCase.saName,
+					"private_key_id": privKeyID,
+					"private_key":    privKeyBody,
+					"ca_cert_path":   caPath,
+					"token_uri":      tokenURI,
+				}
+				rawBytes, err := json.Marshal(rawMap)
+				if err != nil {
+					t.Fatalf("json.Marshal: %v", err)
+				}
+				gdchJSON := string(rawBytes)
+				gdchFile := filepath.Join(t.TempDir(), "gdch-secret-file-998.json")
+				if err := os.WriteFile(gdchFile, rawBytes, 0o600); err != nil {
+					t.Fatalf("os.WriteFile: %v", err)
+				}
+
+				diagInput := strings.Join([]string{
+					`exporter startup failed for type=gdch_service_account:`,
+					`identity=` + synthIdentity + ` sa_name=` + nameCase.saName,
+					`key_id=` + privKeyID + ` ca=` + caPath,
+					`sts_endpoint=` + tokenURI + ` sts_audience=` + stsAud,
+					`request={"name":"` + nameCase.saName + `","sts_audience":"` + stsAud + `"}`,
+					`escaped="{\"name\":\"` + nameCase.saName + `\",\"sts_audience\":\"` + stsAud + `\"}"`,
+					`context_words=visa1 abq1`,
+					`pem=` + privKeyBody,
+					`after_diagnostic_marker_ok`,
+				}, "\n")
+
+				// Every value must disappear wherever a diagnostic names it.
+				forbidden := []string{
+					synthIdentity,
+					privKeyID,
+					"GDCHSECRETKEY998",
+					caPath,
+					"secret-ca-bundle-998",
+					tokenURI,
+					"gdch-secret-998.internal",
+					"gdch-secret-aud-998",
+					"sa_name=" + nameCase.saName,
+					`"name":"` + nameCase.saName + `"`,
+					`\"name\":\"` + nameCase.saName + `\"`,
+					"sts_audience=" + stsAud,
+					`"sts_audience":"` + stsAud + `"`,
+					`\"sts_audience\":\"` + stsAud + `\"`,
+				}
+				// Values of three or more bytes must not survive anywhere, except
+				// inside unrelated words that merely contain them.
+				var bare []string
+				for _, v := range []string{nameCase.saName, stsAud} {
+					if len(v) >= 3 {
+						bare = append(bare, v)
+					}
+				}
+				preserved := []string{"gdch_service_account", "after_diagnostic_marker_ok", "visa1", "abq1"}
+				check := func(t *testing.T, mode, out string) {
+					t.Helper()
+					for _, sec := range forbidden {
+						if strings.Contains(out, sec) {
+							t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+						}
+					}
+					rest := out
+					for _, word := range preserved {
+						if !strings.Contains(out, word) {
+							t.Fatalf("%s over-redacted non-secret context %q:\n%s", mode, word, out)
+						}
+						rest = strings.ReplaceAll(rest, word, "")
+					}
+					for _, sec := range bare {
+						if strings.Contains(rest, sec) {
+							t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+						}
+					}
+				}
+
+				for _, src := range []struct {
+					name  string
+					creds bigqueryexporter.CredentialsConfig
+				}{
+					{
+						name: "inline_json",
+						creds: bigqueryexporter.CredentialsConfig{
+							JSON:        configopaque.String(gdchJSON),
+							STSAudience: stsAud,
+						},
+					},
+					{
+						name: "credentials_file",
+						creds: bigqueryexporter.CredentialsConfig{
+							File:        gdchFile,
+							STSAudience: stsAud,
+						},
+					},
+				} {
+					t.Run(src.name, func(t *testing.T) {
+						prepared := collectCollectorCredentialSecrets(src.creds)
+						check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
+
+						var buf boundedDiagBuffer
+						buf.SetCredentialRedactions(src.creds)
+						for i := 0; i < len(diagInput); i += 13 {
+							end := min(len(diagInput), i+13)
+							_, _ = buf.Write([]byte(diagInput[i:end]))
+						}
+						check(t, "streamed boundedDiagBuffer", buf.String())
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("ADCCredentialFilesInspectedWhateverTheirNameUpToOneMiB", func(t *testing.T) {
+		const (
+			tokenURI = "https://sts.adc-secret-777.internal/v1/token"
+			caPath   = "/etc/gdch/adc-secret-ca-777.pem"
+			keyID    = "adc-secret-key-id-777"
+			saName   = "adc-secret-sa-777"
+		)
+		keyJSON, err := json.Marshal(map[string]string{
+			"type":           "gdch_service_account",
+			"format_version": "1",
+			"project":        "adc-proj-777",
+			"name":           saName,
+			"private_key_id": keyID,
+			"private_key":    "-----BEGIN PRIVATE KEY-----\nADCSECRETKEY777\n-----END PRIVATE KEY-----\n",
+			"ca_cert_path":   caPath,
+			"token_uri":      tokenURI,
+		})
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		dir := t.TempDir()
+		// writeKey stores the key, padded with trailing whitespace to size bytes.
+		writeKey := func(t *testing.T, name string, size int) string {
+			t.Helper()
+			data := string(keyJSON)
+			if pad := size - len(data); pad > 0 {
+				data += strings.Repeat(" ", pad)
+			}
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatalf("os.WriteFile: %v", err)
+			}
+			return path
+		}
+		diagInput := strings.Join([]string{
+			`token exchange failed: Post "` + tokenURI + `": tls: failed to verify certificate`,
+			`ca_cert_path=` + caPath + ` private_key_id=` + keyID + ` name=` + saName,
+			`after_diagnostic_marker_ok`,
+		}, "\n")
+		forbidden := []string{tokenURI, "adc-secret-777", caPath, keyID, saName}
+		check := func(t *testing.T, mode, out string) {
+			t.Helper()
+			for _, sec := range forbidden {
+				if strings.Contains(out, sec) {
+					t.Fatalf("%s leaked %q:\n%s", mode, sec, out)
+				}
+			}
+			if !strings.Contains(out, "after_diagnostic_marker_ok") {
+				t.Fatalf("%s over-redacted non-secret context:\n%s", mode, out)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			file string
+			size int
+		}{
+			{name: "secret_mounted_under_key_name", file: "credentials"},
+			{name: "json_suffix", file: "adc.json"},
+			{name: "half_MiB", file: "half-mib-adc", size: 512 * 1024},
+			{name: "exactly_one_MiB", file: "one-mib-adc", size: 1 << 20},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				files := []string{writeKey(t, tc.file, tc.size)}
+				prepared := collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, files)
+				check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
+
+				var buf boundedDiagBuffer
+				buf.SetCredentialRedactionsWithFiles(bigqueryexporter.CredentialsConfig{}, files)
+				for i := 0; i < len(diagInput); i += 13 {
+					end := min(len(diagInput), i+13)
+					_, _ = buf.Write([]byte(diagInput[i:end]))
+				}
+				check(t, "streamed boundedDiagBuffer", buf.String())
+			})
+		}
+
+		t.Run("credentials_file_up_to_one_MiB", func(t *testing.T) {
+			path := writeKey(t, "creds-file.json", 512*1024)
+			prepared := collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{File: path})
+			check(t, "direct sanitize", sanitizeCollectorDiagnosticsWithExporterID(diagInput, prepared, nil))
+		})
+
+		t.Run("over_one_MiB_is_not_read", func(t *testing.T) {
+			path := writeKey(t, "oversized-adc", 1<<20+1)
+			prepared := collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, []string{path})
+			if !slices.Contains(prepared, path) {
+				t.Fatalf("prepared secrets omit the oversized file path %q", path)
+			}
+			if slices.Contains(prepared, tokenURI) {
+				t.Fatal("prepared secrets include token_uri from a file over 1 MiB")
+			}
+		})
+
+		t.Run("fifo_does_not_block", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX FIFOs are unsupported on Windows")
+			}
+			mkfifoBin, lookErr := exec.LookPath("mkfifo")
+			if lookErr != nil {
+				t.Skipf("mkfifo unavailable: %v", lookErr)
+			}
+			fifoPath := filepath.Join(t.TempDir(), "credentials")
+			if err := exec.Command(mkfifoBin, fifoPath).Run(); err != nil {
+				t.Fatalf("mkfifo(%s): %v", fifoPath, err)
+			}
+			done := make(chan []string, 1)
+			go func() {
+				done <- collectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, []string{fifoPath})
+			}()
+			select {
+			case prepared := <-done:
+				if !slices.Contains(prepared, fifoPath) {
+					t.Fatalf("prepared secrets omit the FIFO path %q", fifoPath)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("collectCollectorCredentialSecretsWithFiles blocked on a named pipe")
+			}
+		})
 	})
 }
 
@@ -81419,6 +82007,7 @@ func TestTruncateDiagToBudget(t *testing.T) {
 		{name: "four_byte_rune_split_at_cont_3", in: "aaaaa\U0001f600", budget: 8, want: "aaaaa"},
 		{name: "newline_boundary_truncation", in: "first line\nsecond line\n", budget: 15, want: "first line\n"},
 		{name: "newline_boundary_drops_partial_utf8_tail", in: "alpha\nbeta\u20ac\n", budget: 11, want: "alpha\n"},
+		{name: "exact_fit_second_line_at_newline_boundary", in: "first\nsecond\n", budget: 12, want: "first\nsecond"},
 	}
 	for _, tc := range exactCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82373,6 +82962,86 @@ service:
 	}
 }
 
+// TestCollectorLauncherRedactsADCFileSecretsWhateverItsName starts a collector
+// that inherits GOOGLE_APPLICATION_CREDENTIALS naming a file without a .json
+// suffix and fails with the file's token endpoint on stderr. The launcher must
+// read that file and redact the endpoint from the startup error.
+func TestCollectorLauncherRedactsADCFileSecretsWhateverItsName(t *testing.T) {
+	baseYAML := `
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /readyz
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  bigquery:
+    project: orig-proj
+    dataset: orig_ds
+    location: US
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	cfg := RunnerConfig{
+		Mode:      ModeCollector,
+		ProjectID: "bench-project",
+		DatasetID: "otel_bench",
+		Location:  "US",
+		Signals:   []string{"logs"},
+		Workers:   1,
+		BatchSize: 4,
+		Duration:  5 * time.Second,
+	}
+	keyJSON, err := json.Marshal(map[string]string{
+		"type":           "gdch_service_account",
+		"format_version": "1",
+		"project":        "launcher-adc-proj",
+		"name":           "launcher-adc-sa",
+		"private_key_id": "launcher-adc-key-id",
+		"private_key":    "-----BEGIN PRIVATE KEY-----\nLAUNCHERADCKEY\n-----END PRIVATE KEY-----\n",
+		"ca_cert_path":   "/etc/gdch/launcher-adc-ca.pem",
+		"token_uri":      fakeCollectorADCTokenURI,
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	adcPath := filepath.Join(t.TempDir(), "credentials")
+	if err := os.WriteFile(adcPath, keyJSON, 0o600); err != nil {
+		t.Fatalf("os.WriteFile: %v", err)
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcPath)
+
+	bin := configureCollectorHelperEnv(t, "exit1_echo_adc_token_uri")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err = startCollectorWithLoopbackRetryWithMaxAttempts(ctx, collectorLaunchSpec{
+		collectorBin:    bin,
+		collectorBinArg: bin,
+		rawYAML:         []byte(baseYAML),
+		cfg:             cfg,
+		signal:          "logs",
+	}, 1)
+	if err == nil {
+		t.Fatal("startCollectorWithLoopbackRetryWithMaxAttempts() err = nil, want non-nil")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "launcher-adc-secret-4242") {
+		t.Fatalf("launcher error leaked the ADC token_uri: %v", err)
+	}
+	for _, want := range []string{"[REDACTED]", "Error: adc token failure"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("launcher error missing %q: %v", want, err)
+		}
+	}
+}
+
 func TestCollectorPortBindLatch(t *testing.T) {
 	t.Parallel()
 	reserved := []string{"127.0.0.1:4317", "127.0.0.1:40451"}
@@ -82545,13 +83214,11 @@ func TestCollectorPortBindLatch(t *testing.T) {
 		t.Parallel()
 		latch := newCollectorPortBindLatch(reserved)
 		crBurst := strings.Repeat("\r", 1024*1024)
-		start := time.Now()
 		if _, err := latch.Write([]byte(crBurst)); err != nil {
 			t.Fatalf("Write(1MiB CR): %v", err)
 		}
-		elapsed := time.Since(start)
-		if elapsed > 2*time.Second {
-			t.Fatalf("Write(1MiB CR) took %s > 2s, want O(N)", elapsed)
+		if latch.overlongFeedSteps != 1 {
+			t.Fatalf("overlongFeedSteps = %d for 1 MiB CR burst, want 1 (O(N) contiguous CR skip)", latch.overlongFeedSteps)
 		}
 		if _, err := latch.Write([]byte("listen tcp 127.0.0.1:4317: bind: address already in use\n")); err != nil {
 			t.Fatalf("Write(bind): %v", err)
@@ -82745,13 +83412,9 @@ func TestCollectorPortBindLatch(t *testing.T) {
 
 	t.Run("overlong_single_write_cr_search_scales_linearly", func(t *testing.T) {
 		t.Parallel()
-		if testing.CoverMode() != "" {
-			t.Skip("skip timing-sensitive scaling check under coverage instrumentation")
-		}
-		runBytes := func(n int) time.Duration {
+		runBytes := func(n int) (int, int64) {
 			payload := []byte(strings.Repeat("x", n))
 			latch := newCollectorPortBindLatch(reserved)
-			start := time.Now()
 			if _, err := latch.Write(payload); err != nil {
 				t.Fatalf("Write(%d): %v", n, err)
 			}
@@ -82759,14 +83422,24 @@ func TestCollectorPortBindLatch(t *testing.T) {
 			if latch.Matched() {
 				t.Fatalf("Write(%d) unexpectedly matched plain 'x'", n)
 			}
-			return time.Since(start)
+			return latch.overlongFeedSteps, latch.overlongCRScanBytes
 		}
-		_ = runBytes(512 * 1024)
-		dur1M := runBytes(1024 * 1024)
-		dur8M := runBytes(8 * 1024 * 1024)
-		limit := max(400*time.Millisecond, 24*dur1M)
-		if dur8M > limit {
-			t.Fatalf("8 MiB single write took %v > limit %v (1 MiB=%v), want O(N) CR search", dur8M, limit, dur1M)
+		const n1M = 1024 * 1024
+		const n8M = 8 * 1024 * 1024
+		steps1M, bytes1M := runBytes(n1M)
+		steps8M, bytes8M := runBytes(n8M)
+		const stepMax = 512
+		if steps1M <= 0 || steps1M > n1M/stepMax+4 {
+			t.Fatalf("1 MiB single write overlongFeedSteps = %d, want <= %d", steps1M, n1M/stepMax+4)
+		}
+		if steps8M != 8*steps1M {
+			t.Fatalf("8 MiB single write overlongFeedSteps = %d, want 8 * steps1M (%d) for O(N) CR search", steps8M, 8*steps1M)
+		}
+		if bytes1M <= 0 || bytes1M > int64(n1M)+stepMax {
+			t.Fatalf("1 MiB single write overlongCRScanBytes = %d, want in (0, %d] for O(N) CR search", bytes1M, n1M+stepMax)
+		}
+		if bytes8M != 8*bytes1M {
+			t.Fatalf("8 MiB single write overlongCRScanBytes = %d, want 8 * bytes1M (%d) for O(N) CR search", bytes8M, 8*bytes1M)
 		}
 	})
 
@@ -83524,5 +84197,1584 @@ service:
 		if len(attempts) != 1 {
 			t.Fatalf("attempt count = %d, want 1 (must not retry non-bind failure)", len(attempts))
 		}
+	})
+}
+
+func TestIssue540CrossStreamPEMBindLatchAndDiagRegressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("540_1_literal_pem_marker_on_earlier_line_does_not_inflate_later_pem_occ", func(t *testing.T) {
+		t.Parallel()
+		outBuf, errBuf := newCollectorDiagBuffers()
+		outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+		_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
+		_, _ = errBuf.Write([]byte(
+			"earlier_literal=[REDACTED_PRIVATE_KEY]\n" +
+				"MID_KEY_BYTES -----BEGIN PRIVATE KEY-----INNER_KEY_BODY-----END PRIVATE KEY----- after_end_marker_ok\n" +
+				"line3=LATER_LITERAL_SECRET_540_1 status=ready_540_1\n",
+		))
+		// Setting credential redactions after Write forces retained-segment span merging
+		// (applyDiagRedactionMergedSpansWithTypedMetaAndPEMOcc) with a span on line 3.
+		errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "LATER_LITERAL_SECRET_540_1")
+
+		got := formatCombinedCollectorDiag(outBuf, errBuf)
+		if !strings.Contains(got, "after_end_marker_ok") || !strings.Contains(got, "status=ready_540_1") {
+			t.Fatalf("formatCombinedCollectorDiag dropped post-END text after earlier literal marker:\n%s", got)
+		}
+		for _, forbid := range []string{"earlier_literal", "MID_KEY_BYTES", "INNER_KEY_BODY", "LATER_LITERAL_SECRET_540_1"} {
+			if strings.Contains(got, forbid) {
+				t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+			}
+		}
+	})
+
+	t.Run("540_2_later_unterminated_pem_block_does_not_cancel_earlier_end", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("inline_stderr_pem_before_unterminated_second_block", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_KEY_BODY_LINE\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_KEY_TAIL -----BEGIN PRIVATE KEY-----INNER_PEM_1-----END PRIVATE KEY----- safe_between_blocks=visible_540_2\n" +
+					"Error: middle_diagnostic_540_2\n" +
+					"-----BEGIN RSA PRIVATE KEY-----\n" +
+					"SECOND_UNTERMINATED_KEY_BODY\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, want := range []string{"safe_between_blocks=visible_540_2", "Error: middle_diagnostic_540_2"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q when later PEM block is unterminated:\n%s", want, got)
+				}
+			}
+			for _, forbid := range []string{"STDOUT_KEY_BODY_LINE", "STDERR_KEY_TAIL", "INNER_PEM_1", "SECOND_UNTERMINATED_KEY_BODY"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked PEM body %q:\n%s", forbid, got)
+				}
+			}
+		})
+
+		t.Run("overlong_stderr_pem_end_before_unterminated_second_block", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_KEY_BODY_LINE\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("k", collectorMaxPendingDiagLineBytes+64) + " -----END PRIVATE KEY-----\n" +
+					"Error: visible_after_overlong_end_540_2\n" +
+					"-----BEGIN RSA PRIVATE KEY-----\n" +
+					"SECOND_UNTERMINATED_KEY_BODY\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, want := range []string{collectorDiagOverlongPEMOmittedMarker, "Error: visible_after_overlong_end_540_2"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+			for _, forbid := range []string{"STDOUT_KEY_BODY_LINE", "SECOND_UNTERMINATED_KEY_BODY"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked PEM body %q:\n%s", forbid, got)
+				}
+			}
+		})
+
+		t.Run("stdout_open_pem_then_stderr_unterminated_pem_and_overlong_tail", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_OPEN_PEM_BODY_540_2\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_PRE_BEGIN_540_2 -----BEGIN RSA PRIVATE KEY-----\n" +
+					strings.Repeat("z", collectorMaxPendingDiagLineBytes+64),
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if !strings.Contains(got, collectorDiagOverlongPEMOmittedMarker) {
+				t.Fatalf("formatCombinedCollectorDiag missing %q when stderr re-enters PEM before unterminated overlong tail:\n%s", collectorDiagOverlongPEMOmittedMarker, got)
+			}
+			for _, forbid := range []string{"STDOUT_OPEN_PEM_BODY_540_2", "STDERR_PRE_BEGIN_540_2"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+		})
+	})
+
+	t.Run("540_3_bind_latch_and_startup_text_split_cr_overwritten_records", func(t *testing.T) {
+		t.Parallel()
+		reserved := []string{"127.0.0.1:4317"}
+		falsePosLine := "listen tcp 127.0.0.1:4317: ok\rError: unrelated socket 127.0.0.1:9999: bind: address already in use"
+
+		if isCollectorStartupPortBindText(falsePosLine+"\n", reserved) {
+			t.Fatal("isCollectorStartupPortBindText() = true across CR-overwritten non-bind prefix, want false")
+		}
+		posLine := "progress 10%\rlisten tcp 127.0.0.1:4317: bind: address already in use\rtrailing status\n"
+		if !isCollectorStartupPortBindText(posLine, reserved) {
+			t.Fatal("isCollectorStartupPortBindText() = false when valid bind error is in middle CR record, want true")
+		}
+
+		// 1. Single Write with newline (pending.Len() == 0 fast path).
+		latchSingle := newCollectorPortBindLatch(reserved)
+		_, _ = latchSingle.Write([]byte(falsePosLine + "\n"))
+		if latchSingle.Matched() {
+			t.Fatal("latchSingle.Matched() = true across CR-overwritten record in single Write, want false")
+		}
+
+		// 2. Chunked Write across pending buffer + newline.
+		latchChunked := newCollectorPortBindLatch(reserved)
+		_, _ = latchChunked.Write([]byte(falsePosLine[:20]))
+		_, _ = latchChunked.Write([]byte(falsePosLine[20:] + "\n"))
+		if latchChunked.Matched() {
+			t.Fatal("latchChunked.Matched() = true across CR-overwritten record in chunked Write, want false")
+		}
+
+		// 3. Unterminated pending checked via Matched() and Close()/flushLocked().
+		latchPending := newCollectorPortBindLatch(reserved)
+		_, _ = latchPending.Write([]byte(falsePosLine))
+		if latchPending.Matched() {
+			t.Fatal("latchPending.Matched() = true on unterminated CR-overwritten pending buffer, want false")
+		}
+		_ = latchPending.Close()
+		if latchPending.Matched() {
+			t.Fatal("latchPending.Matched() = true after Close() on CR-overwritten pending buffer, want false")
+		}
+
+		// Positive control in short-line latch.
+		latchPos := newCollectorPortBindLatch(reserved)
+		_, _ = latchPos.Write([]byte(posLine))
+		if !latchPos.Matched() {
+			t.Fatal("latchPos.Matched() = false when valid bind record sits between CRs, want true")
+		}
+	})
+
+	t.Run("540_4_attribute_opening_at_first_overlong_tail_byte_keeps_delimiter", func(t *testing.T) {
+		t.Parallel()
+		reserved := []string{"127.0.0.1:4317"}
+		for _, delim := range []string{"=", ":"} {
+			tailCore := `"listen tcp 127.0.0.1:4317: ok" bind: address already in use`
+			if len(tailCore) >= maxBindLatchOverlongTailBytes {
+				t.Fatalf("tailCore too long: %d", len(tailCore))
+			}
+			tailExact := tailCore + strings.Repeat(" ", maxBindLatchOverlongTailBytes-len(tailCore))
+			line := strings.Repeat("x", collectorMaxPendingDiagLineBytes+4096) + " msg" + delim + tailExact + "\n"
+
+			latch := newCollectorPortBindLatch(reserved)
+			if _, err := latch.Write([]byte(line)); err != nil {
+				t.Fatalf("delim=%q Write: %v", delim, err)
+			}
+			if latch.Matched() {
+				t.Fatalf("delim=%q Matched() = true when attribute quote opened at overlongTail[0], want false", delim)
+			}
+		}
+	})
+
+	t.Run("540_5_deferred_bearer_fragments_redacted_across_streams", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("stdout_retained_short_token_resolved_by_stderr_fold", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer abcd\n"))
+			_, _ = errBuf.Write([]byte("  efgh_secret_540_5\nError: after_fold_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"abcd", "efgh_secret_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked deferred Bearer fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: after_fold_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing post-fold diagnostic:\n%s", got)
+			}
+		})
+
+		t.Run("stderr_multi_hop_short_tokens_resolved_across_streams", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer ab12\n"))
+			_, _ = errBuf.Write([]byte("  cd\n  efgh_resolving_both_540_5\nError: done_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"ab12", "cd", "efgh_resolving_both_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked multi-hop deferred fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: done_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+			}
+		})
+
+		t.Run("stdout_pending_short_token_resolved_by_stderr_fold", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer pnd1"))
+			_, _ = errBuf.Write([]byte("  efgh_pending_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"pnd1", "efgh_pending_540_5"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked pending deferred fragment %q:\n%s", forbid, got)
+				}
+			}
+		})
+
+		t.Run("quoted_auth_short_fragments_resolved_on_stderr_close_quote", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n  q1\n"))
+			_, _ = errBuf.Write([]byte("  q2\n  q3\"}\nError: auth_quote_done_540_5\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"q1", "q2", "q3"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked quoted auth fragment %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "Error: auth_quote_done_540_5") {
+				t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+			}
+		})
+	})
+
+	t.Run("540_6_omitted_overlong_stderr_line_does_not_disarm_bearer_redaction", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("nonspace_overlong_stderr_line_preserves_fold_redaction", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("Authorization: Bearer\n"))
+			_, _ = errBuf.Write([]byte(strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n"))
+			_, _ = errBuf.Write([]byte("  folded_secret_after_overlong_540_6\nError: after_overlong_540_6\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "folded_secret_after_overlong_540_6") {
+				t.Fatalf("formatCombinedCollectorDiag leaked folded Bearer continuation after omitted stderr line:\n%s", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_overlong_540_6"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("space_only_overlong_stderr_line_preserves_pending_bearer", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("Authorization: Bearer\n"))
+			_, _ = errBuf.Write([]byte(strings.Repeat(" ", collectorMaxPendingDiagLineBytes+128) + "\n"))
+			_, _ = errBuf.Write([]byte("direct_bearer_token_after_ws_overlong_540_6\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "direct_bearer_token_after_ws_overlong_540_6") {
+				t.Fatalf("formatCombinedCollectorDiag leaked Bearer token after whitespace-only overlong stderr line:\n%s", got)
+			}
+		})
+
+		t.Run("omitted_stderr_lines_preserve_stdout_open_quotes_containers_and_arrays", func(t *testing.T) {
+			t.Parallel()
+			overlongNonSpace := strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n"
+			overlongInlinePEM := strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) +
+				" -----BEGIN PRIVATE KEY-----INLINE_KEY_540_6-----END PRIVATE KEY-----\n"
+
+			cases := []struct {
+				name    string
+				stdout  string
+				stderr  string
+				secrets []string
+				forbid  []string
+				want    []string
+			}{
+				{
+					name:   "open_quoted_secret_no_nl_across_nonspace_overlong",
+					stdout: `{"api_key":"QSTART_A1`,
+					stderr: overlongNonSpace + `QTAIL_A1", "ok":1}` + "\n",
+					forbid: []string{"QSTART_A1", "QTAIL_A1"},
+					want:   []string{`"ok":1}`, collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "open_quoted_secret_with_nl_and_mid_line_across_nonspace_overlong",
+					stdout: "{\"private_key\":\"PK_START_A14\n",
+					stderr: "PK_MID_A10\n" + overlongNonSpace + "PK_TAIL_A14\n\", \"x\":1}\n",
+					forbid: []string{"PK_START_A14", "PK_MID_A10", "PK_TAIL_A14"},
+					want:   []string{`"x":1}`, collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "open_quoted_secret_across_inline_pem_overlong",
+					stdout: `{"api_key":"QS_A12`,
+					stderr: overlongInlinePEM + `QTAIL_A12", "ok":2}` + "\n",
+					forbid: []string{"QS_A12", "INLINE_KEY_540_6", "QTAIL_A12"},
+					want:   []string{`"ok":2}`, collectorDiagOverlongPEMOmittedMarker},
+				},
+				{
+					name:   "open_auth_quote_across_nonspace_overlong_closed",
+					stdout: "{\"Authorization\": \"Bearer \n",
+					stderr: overlongNonSpace + "SECRET_PART2_AUTH\", \"ok\":3}\n",
+					forbid: []string{"SECRET_PART2_AUTH"},
+					want:   []string{`"ok":3}`, collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "open_auth_quote_across_nonspace_overlong_unclosed_eof",
+					stdout: "{\"Authorization\": \"Bearer \n",
+					stderr: overlongNonSpace + "SECRET_UNCLOSED_AUTH_EOF\n",
+					forbid: []string{"SECRET_UNCLOSED_AUTH_EOF"},
+					want:   []string{collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "open_cred_container_across_two_nonspace_overlong_lines",
+					stdout: "{\"credentials\": {\n",
+					stderr: overlongNonSpace + overlongNonSpace + "  \"token\": \"CC_A4_SECRET\",\n  \"refresh\": \"CC_A13_SECRET\"\n}}\nError: post_cred_container_ok\n",
+					forbid: []string{"CC_A4_SECRET", "CC_A13_SECRET"},
+					want:   []string{"Error: post_cred_container_ok", collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "open_secret_array_across_nonspace_overlong",
+					stdout: "{\"client_secret\": [\n",
+					stderr: overlongNonSpace + "  \"ARR_SECRET_540_6\"\n]}\nError: post_secret_array_ok\n",
+					forbid: []string{"ARR_SECRET_540_6"},
+					want:   []string{"Error: post_secret_array_ok", collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:   "top_level_pending_colon_across_nonspace_overlong",
+					stdout: "\"client_secret\":\n",
+					stderr: overlongNonSpace + "  \"COLON_SECRET_540_6\"\nError: post_colon_ok\n",
+					forbid: []string{"COLON_SECRET_540_6"},
+					want:   []string{"Error: post_colon_ok", collectorDiagOverlongOmittedMarker},
+				},
+				{
+					name:    "multiline_secret_containing_omitted_marker_keeps_line_meta_aligned",
+					stdout:  "{\"api_key\":\"OPEN_F5\n",
+					stderr:  "before_f5\nSECH_F5\n" + overlongNonSpace + "SECT_F5\nSECRET_AFTER_F5\", \"ok\":5}\n",
+					secrets: []string{"SECH_F5\n[overlong diagnostic line omitted]\nSECT_F5"},
+					forbid:  []string{"OPEN_F5", "SECH_F5", "SECT_F5", "SECRET_AFTER_F5"},
+					want:    []string{`"ok":5}`},
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					outBuf, errBuf := newCollectorDiagBuffers()
+					outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+					errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, tc.secrets...)
+
+					_, _ = outBuf.Write([]byte(tc.stdout))
+					_, _ = errBuf.Write([]byte(tc.stderr))
+
+					got := formatCombinedCollectorDiag(outBuf, errBuf)
+					for _, forbid := range tc.forbid {
+						if strings.Contains(got, forbid) {
+							t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+						}
+					}
+					for _, want := range tc.want {
+						if !strings.Contains(got, want) {
+							t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+						}
+					}
+				})
+			}
+		})
+
+		t.Run("spoofed_unterminated_omitted_marker_suppressed_under_open_stdout_pem", func(t *testing.T) {
+			t.Parallel()
+			for _, spoof := range []string{
+				collectorDiagOverlongOmittedMarker,
+				collectorDiagOverlongPEMOmittedMarker,
+			} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\n"))
+				_, _ = errBuf.Write([]byte(spoof))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if got != "[REDACTED_PRIVATE_KEY]" {
+					t.Fatalf("formatCombinedCollectorDiag(spoof=%q) = %q, want %q (spoofed unterminated marker must not escape PEM suppression)", spoof, got, "[REDACTED_PRIVATE_KEY]")
+				}
+			}
+		})
+	})
+
+	t.Run("540_7_json_credential_key_waiting_for_colon_and_value_across_streams", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name   string
+			stdout string
+			stderr string
+			forbid string
+		}{
+			{
+				name:   "top_level_secret_key_ending_in_colon_string_value",
+				stdout: "\"client_secret\":\n",
+				stderr: "  \"super_secret_json_val_540_7\"\nError: json_done_540_7\n",
+				forbid: "super_secret_json_val_540_7",
+			},
+			{
+				name:   "top_level_secret_key_ending_in_colon_array_value",
+				stdout: "\"private_key\": \n",
+				stderr: "  [\n    \"arr_secret_val_540_7\"\n  ]\nError: json_done_540_7\n",
+				forbid: "arr_secret_val_540_7",
+			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "  \"Bearer auth_colon_secret_540_7\"\nError: json_done_540_7\n",
+				forbid: "auth_colon_secret_540_7",
+			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_blank_line_then_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "\n  \"Bearer tokC2zz\"\nError: json_done_540_7\n",
+				forbid: "tokC2zz",
+			},
+			{
+				name:   "top_level_auth_key_ending_in_colon_folded_bearer_value",
+				stdout: "\"Authorization\":\n",
+				stderr: "  \"Bearer\n  tokC4zz\"\nError: json_done_540_7\n",
+				forbid: "tokC4zz",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte(tc.stdout))
+				_, _ = errBuf.Write([]byte(tc.stderr))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, tc.forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q across streams:\n%s", tc.forbid, got)
+				}
+				if !strings.Contains(got, "Error: json_done_540_7") {
+					t.Fatalf("formatCombinedCollectorDiag missing trailing error:\n%s", got)
+				}
+			})
+		}
+	})
+
+	t.Run("540_8_exact_fit_second_stdout_line_kept_in_combined_diag", func(t *testing.T) {
+		t.Parallel()
+		outBuf, errBuf := newCollectorDiagBuffers()
+		line1 := strings.Repeat("a", 40) + "\n"
+		line2 := strings.Repeat("b", 40) + "\n"
+		// Choose stderr length (no trailing newline stripped by TrimSpace) so bodyBudget in
+		// formatCombinedCollectorDiag equals len(line1+line2)-1 = 81, landing on line2's '\n'.
+		wantBodyBudget := len(line1) + len(line2) - 1 // 41 + 40 = 81
+		errLen := collectorMaxDiagBytes - 1 - (wantBodyBudget + len(collectorDiagTruncatedMarker) + 1)
+		errPayload := strings.Repeat("e", errLen)
+		line3 := strings.Repeat("c", 200) + "\n"
+
+		_, _ = outBuf.Write([]byte(line1 + line2 + line3))
+		_, _ = errBuf.Write([]byte(errPayload))
+
+		got := formatCombinedCollectorDiag(outBuf, errBuf)
+		wantPrefix := line1 + strings.TrimSuffix(line2, "\n") + "\n" + collectorDiagTruncatedMarker + "\n"
+		if !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("formatCombinedCollectorDiag dropped exact-fit second stdout line:\ngot prefix:  %q\nwant prefix: %q", got[:min(len(got), len(wantPrefix)+20)], wantPrefix)
+		}
+	})
+
+	t.Run("540_9_omitted_saw_pem_line_fails_closed_pending_short_bearer_defers", func(t *testing.T) {
+		t.Parallel()
+		overlongSawPEM := strings.Repeat("x", collectorMaxPendingDiagLineBytes+128) +
+			" -----BEGIN PRIVATE KEY-----INLINE_PEM_540_9-----END PRIVATE KEY-----\n"
+
+		t.Run("stdout_short_bearer_defer_before_omitted_saw_pem", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer ab12\n"))
+			_, _ = errBuf.Write([]byte(overlongSawPEM + "Error: p1_1_stdout_ok\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"ab12", "INLINE_PEM_540_9"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q before omitted sawPEM stderr line:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{"note Bearer [REDACTED]", collectorDiagOverlongPEMOmittedMarker, "Error: p1_1_stdout_ok"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stderr_short_bearer_defer_before_omitted_saw_pem", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer\n"))
+			_, _ = errBuf.Write([]byte("  cd34\n" + overlongSawPEM + "Error: p1_1_stderr_ok\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"cd34", "INLINE_PEM_540_9"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q on stderr before omitted sawPEM line:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{collectorDiagOverlongPEMOmittedMarker, "Error: p1_1_stderr_ok"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+	})
+
+	t.Run("540_10_oversized_first_stderr_line_truncation_keeps_line_meta_aligned", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("pem_marker_near_start_survives_first_line_truncation", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_PEM_P1_2\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_PEM_PRE_P1_2 -----BEGIN PRIVATE KEY-----INNER_P1_2-----END PRIVATE KEY----- safe_after_pem_p1_2 " +
+					strings.Repeat("xyzw ", 7000) + "\n",
+			))
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "xyzw")
+
+			_, meta, marker := errBuf.formatStringWithLineMeta(false, false, false)
+			if marker != collectorDiagTruncatedMarker {
+				t.Fatalf("trailingMarker = %q, want %q", marker, collectorDiagTruncatedMarker)
+			}
+			if len(meta) != 1 || meta[0].pemOcc != 1 || meta[0].exitInPEM {
+				t.Fatalf("lineMeta = %+v, want len=1 with pemOcc=1 and exitInPEM=false", meta)
+			}
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"STDOUT_PEM_P1_2", "STDERR_PEM_PRE_P1_2", "INNER_P1_2"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{"safe_after_pem_p1_2", collectorDiagTruncatedMarker} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("pem_marker_past_truncation_cutoff_clears_pem_occ_and_exit_in_pem", func(t *testing.T) {
+			t.Parallel()
+			_, errBuf := newCollectorDiagBuffers()
+			_, _ = errBuf.Write([]byte(
+				"head_no_pem_p1_2b " + strings.Repeat("xyzw ", 7000) + " -----BEGIN PRIVATE KEY-----\n",
+			))
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "xyzw")
+
+			_, meta, marker := errBuf.formatStringWithLineMeta(false, false, false)
+			if marker != collectorDiagTruncatedMarker {
+				t.Fatalf("trailingMarker = %q, want %q", marker, collectorDiagTruncatedMarker)
+			}
+			if len(meta) != 1 {
+				t.Fatalf("len(lineMeta) = %d, want 1", len(meta))
+			}
+			if meta[0].pemOcc != 0 || meta[0].exitInPEM {
+				t.Fatalf("lineMeta[0] = %+v, want pemOcc=0 and exitInPEM=false after PEM marker truncated away", meta[0])
+			}
+		})
+
+		t.Run("closed_pem_near_start_and_truncated_unterminated_pem_clears_exit_in_pem_only", func(t *testing.T) {
+			t.Parallel()
+			_, errBuf := newCollectorDiagBuffers()
+			_, _ = errBuf.Write([]byte(
+				"-----BEGIN PRIVATE KEY-----K_P1_2C-----END PRIVATE KEY----- " +
+					strings.Repeat("xyzw ", 7000) + " -----BEGIN PRIVATE KEY-----\n",
+			))
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "xyzw")
+
+			_, meta, marker := errBuf.formatStringWithLineMeta(false, false, false)
+			if marker != collectorDiagTruncatedMarker {
+				t.Fatalf("trailingMarker = %q, want %q", marker, collectorDiagTruncatedMarker)
+			}
+			if len(meta) != 1 {
+				t.Fatalf("len(lineMeta) = %d, want 1", len(meta))
+			}
+			if meta[0].pemOcc != 1 || meta[0].exitInPEM {
+				t.Fatalf("lineMeta[0] = %+v, want pemOcc=1 and exitInPEM=false after second unterminated PEM truncated away", meta[0])
+			}
+		})
+
+		t.Run("multibyte_utf8_runes_straddling_single_line_truncation_cutoff", func(t *testing.T) {
+			t.Parallel()
+			// 5957 * len("[REDACTED] ") == 65527, leaving 9 bytes before collectorMaxDiagBytes (65536).
+			basePrefix := strings.Repeat("xyzw ", 5957)
+			const remBeforeCut = collectorMaxDiagBytes - 5957*len("[REDACTED] ")
+			for _, tc := range []struct {
+				name string
+				r    string
+			}{
+				{name: "3byte_euro", r: "€"},
+				{name: "4byte_emoji", r: "😀"},
+			} {
+				for bytesBeforeCut := 0; bytesBeforeCut <= len(tc.r); bytesBeforeCut++ {
+					padLen := remBeforeCut - bytesBeforeCut
+					outBuf, errBuf := newCollectorDiagBuffers()
+					_, _ = errBuf.Write([]byte(basePrefix + strings.Repeat("p", padLen) + tc.r + " tail_after_utf8_cut\n"))
+					outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "xyzw")
+					errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "xyzw")
+
+					raw, meta, marker := errBuf.formatStringWithLineMeta(false, false, false)
+					if marker != collectorDiagTruncatedMarker {
+						t.Fatalf("%s/bytesBeforeCut=%d: trailingMarker = %q, want %q", tc.name, bytesBeforeCut, marker, collectorDiagTruncatedMarker)
+					}
+					if len(meta) != 1 {
+						t.Fatalf("%s/bytesBeforeCut=%d: len(lineMeta) = %d, want 1", tc.name, bytesBeforeCut, len(meta))
+					}
+					if !utf8.ValidString(raw) {
+						t.Fatalf("%s/bytesBeforeCut=%d: formatStringWithLineMeta returned invalid UTF-8", tc.name, bytesBeforeCut)
+					}
+					if strings.Contains(raw, "tail_after_utf8_cut") {
+						t.Fatalf("%s/bytesBeforeCut=%d: expected tail past cutoff to be truncated", tc.name, bytesBeforeCut)
+					}
+					combined := formatCombinedCollectorDiag(outBuf, errBuf)
+					if !utf8.ValidString(combined) {
+						t.Fatalf("%s/bytesBeforeCut=%d: formatCombinedCollectorDiag returned invalid UTF-8", tc.name, bytesBeforeCut)
+					}
+				}
+			}
+		})
+	})
+
+	t.Run("540_11_omitted_secret_spans_overlapping_trailing_marker_preserve_pem_and_omitted_meta", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("merged_open_pem_line_and_trailing_omitted_marker_keeps_exit_in_pem_and_omitted", func(t *testing.T) {
+			t.Parallel()
+			_, errBuf := newCollectorDiagBuffers()
+			secret := "[REDACTED_PRIVATE_KEY]\n" + collectorDiagOverlongOmittedMarker
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secret)
+
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("x", collectorMaxPendingDiagLineBytes+64) + "\n" +
+					"-----BEGIN PRIVATE KEY-----\n" +
+					strings.Repeat("z", collectorMaxPendingDiagLineBytes+64),
+			))
+
+			res, meta, newTrailing := errBuf.formatStringWithLineMeta(false, false, false)
+			if newTrailing != "" {
+				t.Fatalf("newTrailing = %q, want empty after trailing marker redacted", newTrailing)
+			}
+			lines := strings.Split(strings.TrimSuffix(res, "\n"), "\n")
+			if len(meta) != len(lines) || len(meta) != 2 {
+				t.Fatalf("len(meta)=%d len(lines)=%d, want 2/2; res=%q", len(meta), len(lines), res)
+			}
+			if !meta[1].exitInPEM || !meta[1].omitted {
+				t.Fatalf("meta[1] = %+v, want exitInPEM=true and omitted=true", meta[1])
+			}
+		})
+
+		t.Run("direct_trailing_marker_overlap_inherits_open_pem_and_omitted", func(t *testing.T) {
+			t.Parallel()
+			raw := collectorDiagOverlongOmittedMarker + "\n[REDACTED_PRIVATE_KEY]\n" + collectorDiagOverlongOmittedMarker
+			inMeta := []diagStderrLineMeta{
+				{omitted: true},
+				{pemOcc: 1, entryInPEM: false, exitInPEM: true},
+			}
+			markerStart := len(raw) - len(collectorDiagOverlongOmittedMarker)
+			spans := []diagSpan{{start: markerStart, end: len(raw), repl: "[REDACTED]"}}
+
+			res, meta, newTrailing := applyOmittedSecretSpansWithLineMeta(
+				raw, spans, inMeta, collectorDiagOverlongOmittedMarker, true,
+			)
+			if newTrailing != "" {
+				t.Fatalf("newTrailing = %q, want empty", newTrailing)
+			}
+			lines := strings.Split(strings.TrimSuffix(res, "\n"), "\n")
+			if len(meta) != len(lines) || len(meta) != 3 {
+				t.Fatalf("len(meta)=%d len(lines)=%d, want 3/3; res=%q", len(meta), len(lines), res)
+			}
+			if !meta[0].omitted {
+				t.Fatalf("meta[0] = %+v, want omitted=true", meta[0])
+			}
+			if !meta[2].entryInPEM || !meta[2].exitInPEM || !meta[2].omitted {
+				t.Fatalf("meta[2] = %+v, want entryInPEM=true exitInPEM=true omitted=true", meta[2])
+			}
+		})
+
+		t.Run("merged_line_preserving_uncovered_pem_marker_before_omitted_secret", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			secret := "tail_sec_p1_3c\n" + collectorDiagOverlongOmittedMarker
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secret)
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, secret)
+
+			_, _ = outBuf.Write([]byte("-----BEGIN PRIVATE KEY-----\nSTDOUT_PEM_P1_3C\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_PEM_TAIL_P1_3C -----BEGIN PRIVATE KEY-----K_P1_3C-----END PRIVATE KEY----- after_end_visible_p1_3c tail_sec_p1_3c\n" +
+					strings.Repeat("y", collectorMaxPendingDiagLineBytes+64) + "\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"STDOUT_PEM_P1_3C", "STDERR_PEM_TAIL_P1_3C", "K_P1_3C", "tail_sec_p1_3c"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			if !strings.Contains(got, "after_end_visible_p1_3c") {
+				t.Fatalf("formatCombinedCollectorDiag dropped post-END text after merged omitted span:\n%s", got)
+			}
+		})
+	})
+
+	t.Run("540_12_json_credential_key_on_stdout_colon_and_value_on_stderr", func(t *testing.T) {
+		t.Parallel()
+		writeChunked := func(buf *boundedDiagBuffer, s string, mode string) {
+			if strings.Contains(mode, "crlf") {
+				s = strings.ReplaceAll(s, "\n", "\r\n")
+			}
+			switch mode {
+			case "whole", "crlf":
+				_, _ = buf.Write([]byte(s))
+			case "byte_wise", "crlf_byte_wise":
+				for i := 0; i < len(s); i++ {
+					_, _ = buf.Write([]byte{s[i]})
+				}
+			case "chunk_7":
+				for i := 0; i < len(s); i += 7 {
+					end := min(len(s), i+7)
+					_, _ = buf.Write([]byte(s[i:end]))
+				}
+			default:
+				t.Fatalf("unknown mode %q", mode)
+			}
+		}
+
+		modes := []string{"whole", "byte_wise", "chunk_7", "crlf", "crlf_byte_wise"}
+		cases := []struct {
+			name        string
+			stdout      string
+			stderr      string
+			forbid      []string
+			want        []string
+			checkParity bool
+		}{
+			{
+				name:        "plain_secret_key_colon_on_stderr",
+				stdout:      "\"client_secret\"\n",
+				stderr:      "  : \"colon_on_err_zz21\"\nError: x_zz\n",
+				forbid:      []string{"colon_on_err_zz21"},
+				want:        []string{"\"client_secret\"", "[REDACTED]", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:        "escaped_secret_key_colon_on_stderr",
+				stdout:      "\\\"api_key\\\"\n",
+				stderr:      "  : \\\"esc_colon_on_err_zz22\\\"\nError: x_zz\n",
+				forbid:      []string{"esc_colon_on_err_zz22"},
+				want:        []string{"[REDACTED]", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:        "secret_key_colon_and_array_on_stderr",
+				stdout:      "\"private_key\"\n",
+				stderr:      "  : [\n    \"arr_colon_on_err_zz23\"\n  ]\nError: x_zz\n",
+				forbid:      []string{"arr_colon_on_err_zz23"},
+				want:        []string{"[REDACTED]", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:        "auth_key_colon_and_object_on_stderr",
+				stdout:      "\"Authorization\"\n",
+				stderr:      "  : {\"tok\": \"auth_obj_colon_zz24\"}\nError: x_zz\n",
+				forbid:      []string{"auth_obj_colon_zz24"},
+				want:        []string{"[REDACTED]", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:        "secret_key_blank_then_standalone_colon_then_value",
+				stdout:      "\"client_secret\"\n",
+				stderr:      "\n  :\n  \"three_line_colon_zz25\"\nError: x_zz\n",
+				forbid:      []string{"three_line_colon_zz25"},
+				want:        []string{"[REDACTED]", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:        "secret_key_followed_by_non_colon_diagnostic_not_overredacted",
+				stdout:      "\"client_secret\"\n",
+				stderr:      "Error: \"benign_err_zz26\"\n",
+				want:        []string{"Error: \"benign_err_zz26\""},
+				checkParity: true,
+			},
+			{
+				name:        "benign_key_followed_by_colon_value_not_redacted",
+				stdout:      "\"prompt_tokens\"\n",
+				stderr:      "  : \"benign_tokens_zz27\"\nError: x_zz\n",
+				want:        []string{"benign_tokens_zz27", "Error: x_zz"},
+				checkParity: true,
+			},
+			{
+				name:   "secret_key_across_whitespace_overlong_stderr_line",
+				stdout: "\"client_secret\"\n",
+				stderr: strings.Repeat(" ", collectorMaxPendingDiagLineBytes+64) + "\n  : \"ws_overlong_colon_zz28\"\nError: x_zz\n",
+				forbid: []string{"ws_overlong_colon_zz28"},
+				want:   []string{collectorDiagOverlongOmittedMarker, "[REDACTED]", "Error: x_zz"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				modesToRun := modes
+				if !tc.checkParity {
+					modesToRun = []string{"whole"}
+				}
+				for _, mode := range modesToRun {
+					outBuf, errBuf := newCollectorDiagBuffers()
+					outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+					writeChunked(outBuf, tc.stdout, mode)
+					writeChunked(errBuf, tc.stderr, mode)
+					got := formatCombinedCollectorDiag(outBuf, errBuf)
+
+					for _, forbid := range tc.forbid {
+						if strings.Contains(got, forbid) {
+							t.Fatalf("mode=%s formatCombinedCollectorDiag leaked %q:\n%s", mode, forbid, got)
+						}
+					}
+					for _, want := range tc.want {
+						if !strings.Contains(got, want) {
+							t.Fatalf("mode=%s formatCombinedCollectorDiag missing %q:\n%s", mode, want, got)
+						}
+					}
+					if tc.checkParity {
+						var single boundedDiagBuffer
+						single.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+						writeChunked(&single, tc.stdout, mode)
+						writeChunked(&single, tc.stderr, mode)
+						wantSingle := single.String()
+						normGot := strings.ReplaceAll(got, "\r\n", "\n")
+						normSingle := strings.ReplaceAll(wantSingle, "\r\n", "\n")
+						// Trim leading horizontal spaces per line where TrimSpace on errStr differs on line 0 of stderr.
+						if strings.Contains(normSingle, "[REDACTED]") != strings.Contains(normGot, "[REDACTED]") {
+							t.Fatalf("mode=%s cross-stream redaction mismatch vs single buffer:\ngot:    %q\nsingle: %q", mode, got, wantSingle)
+						}
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("540_13_fail_closed_defers_on_omitted_nonspace_stderr_line", func(t *testing.T) {
+		t.Parallel()
+		overlongNonSpace := strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n"
+
+		t.Run("stdout_short_bearer_token_before_omitted_nonspace_stderr", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer shrt1\n"))
+			_, _ = errBuf.Write([]byte(overlongNonSpace + "Error: after_m03_a\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "shrt1") {
+				t.Fatalf("formatCombinedCollectorDiag leaked deferred short Bearer token %q:\n%s", "shrt1", got)
+			}
+			for _, want := range []string{"note Bearer [REDACTED]", collectorDiagOverlongOmittedMarker, "Error: after_m03_a"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stdout_open_auth_quote_short_defer_before_omitted_nonspace_stderr", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n  qf1\n"))
+			_, _ = errBuf.Write([]byte(overlongNonSpace))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "qf1") {
+				t.Fatalf("formatCombinedCollectorDiag leaked deferred quoted auth fragment %q:\n%s", "qf1", got)
+			}
+		})
+
+		t.Run("stderr_short_bearer_defer_before_omitted_nonspace_stderr", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("note Bearer\n"))
+			_, _ = errBuf.Write([]byte("  sf1\n" + overlongNonSpace + "Error: after_m03_c\n"))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "sf1") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stderr deferred short Bearer token %q:\n%s", "sf1", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_m03_c"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stderr_auth_quote_short_defer_before_omitted_nonspace_stderr", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n"))
+			_, _ = errBuf.Write([]byte("  qferr1\n" + overlongNonSpace))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "qferr1") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stderr deferred quoted auth fragment %q:\n%s", "qferr1", got)
+			}
+		})
+	})
+
+	t.Run("576_1_quoted_credential_suffix_after_pem_end_between_pem_blocks_redacted", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("quoted_secret_suffix_between_pem_blocks", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"private_key\":\"-----BEGIN PRIVATE KEY-----\nSTDOUT_PEM_576_A\n"))
+			_, _ = errBuf.Write([]byte(
+				"STDERR_PEM_576_A -----END PRIVATE KEY-----SECRET_SUFFIX_576_A\", \"k2\":\"-----BEGIN PRIVATE KEY-----INNER_576_A-----END PRIVATE KEY-----\"}\n" +
+					"Error: after_576_a\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"STDOUT_PEM_576_A", "STDERR_PEM_576_A", "SECRET_SUFFIX_576_A", "INNER_576_A"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{`"k2":"[REDACTED_PRIVATE_KEY]"}`, "Error: after_576_a"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("quoted_auth_short_fragments_closed_in_kept_prefix_before_second_pem", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n  qa1\nsecret norm out\n-----BEGIN PRIVATE KEY-----\n"))
+			_, _ = errBuf.Write([]byte(
+				"-----END PRIVATE KEY-----  qa2\", \"k2\":\"-----BEGIN PRIVATE KEY-----INNER_576_B-----END PRIVATE KEY-----\"}\n" +
+					"Error: after_576_b\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"qa1", "secret norm out", "qa2", "INNER_576_B"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{`"k2":"[REDACTED_PRIVATE_KEY]"}`, "Error: after_576_b"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+	})
+
+	t.Run("576_2_omitted_stderr_line_closing_stdout_auth_quote_preserves_following_error", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("plain_auth_quote_closed_on_omitted_stderr_line", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\": \"Bearer \n  qa_pre\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\"}\n" +
+					"Error: visible_after_omitted_auth_close_576\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "qa_pre") {
+				t.Fatalf("formatCombinedCollectorDiag leaked pre-omitted auth fragment %q:\n%s", "qa_pre", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_after_omitted_auth_close_576"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("escaped_auth_quote_closed_on_omitted_stderr_line", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\\\"}\" status=ok\n" +
+					"Error: visible_after_escaped_auth_close_576\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_after_escaped_auth_close_576"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("saw_pem_omitted_stderr_line_closing_auth_quote", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\": \"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) +
+					" -----BEGIN PRIVATE KEY-----K_576_C-----END PRIVATE KEY-----\"}\n" +
+					"Error: visible_after_pem_omitted_auth_close_576\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "K_576_C") {
+				t.Fatalf("formatCombinedCollectorDiag leaked inline PEM %q:\n%s", "K_576_C", got)
+			}
+			for _, want := range []string{collectorDiagOverlongPEMOmittedMarker, "Error: visible_after_pem_omitted_auth_close_576"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+	})
+
+	t.Run("576_3_in_pem_omitted_stderr_line_resolves_deferred_auth_lines", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("stdout_deferred_auth_pem_omitted_end_with_trailing_error", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \nsecret foo bar\n-----BEGIN PRIVATE KEY-----\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY-----\"}\n" +
+					"Error: visible_1a\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "secret foo bar") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stdout deferred auth line:\n%s", got)
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker, "Error: visible_1a"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stdout_deferred_auth_pem_omitted_end_at_eof", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \nsecret foo bar eof\n-----BEGIN PRIVATE KEY-----\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY-----\"}\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "secret foo bar eof") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stdout deferred auth line at EOF:\n%s", got)
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stderr_deferred_auth_pem_omitted_end_with_trailing_error", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				"secret baz qux\n-----BEGIN PRIVATE KEY-----\n" +
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY-----\"}\n" +
+					"Error: visible_1b\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "secret baz qux") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stderr deferred auth line:\n%s", got)
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker, "Error: visible_1b"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("stderr_deferred_auth_pem_omitted_end_at_eof", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				"secret baz qux eof\n-----BEGIN PRIVATE KEY-----\n" +
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY-----\"}\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "secret baz qux eof") {
+				t.Fatalf("formatCombinedCollectorDiag leaked stderr deferred auth line at EOF:\n%s", got)
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("unclosed_auth_quote_after_omitted_pem_end_at_eof_resolves_deferred_auth", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\":\"Bearer \nsecret unclosed out\n-----BEGIN PRIVATE KEY-----\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY-----\n" +
+					"secret unclosed err\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"secret unclosed out", "secret unclosed err"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("pb2_pb8_escaped_auth_stdout_pem_omitted_end_supersedes_into_quoted_secret", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name       string
+				stdoutHead string
+				secretLine string
+			}{
+				{
+					name:       "pb2_json_escaped_auth",
+					stdoutHead: "{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \n",
+					secretLine: "secret foo pb2",
+				},
+				{
+					name:       "pb8_logfmt_escaped_auth",
+					stdoutHead: "msg=\"{\\\"Authorization\\\": \\\"Bearer \n",
+					secretLine: "secret foo pb8",
+				},
+			} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte(tc.stdoutHead + tc.secretLine + "\n-----BEGIN PRIVATE KEY-----\n"))
+				_, _ = errBuf.Write([]byte(
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY----- {\"password\": \"\n" +
+						strings.Repeat("b", collectorMaxPendingDiagLineBytes+128) + "\n" +
+						"pw_tail_pb2\"}\n" +
+						"Error: visible_after_supersede\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				for _, forbid := range []string{tc.secretLine, "pw_tail_pb2"} {
+					if strings.Contains(got, forbid) {
+						t.Fatalf("%s: formatCombinedCollectorDiag leaked %q:\n%s", tc.name, forbid, got)
+					}
+				}
+				for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker, collectorDiagOverlongOmittedMarker, "Error: visible_after_supersede"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("%s: formatCombinedCollectorDiag missing %q:\n%s", tc.name, want, got)
+					}
+				}
+			}
+		})
+
+		t.Run("pb9_escaped_auth_stdout_pem_omitted_end_supersedes_into_cred_container", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name      string
+				endSuffix string
+				closeLine string
+				wantErr   bool
+			}{
+				{
+					name:      "json_credentials_object",
+					endSuffix: "-----END PRIVATE KEY----- {\"credentials\": {\n",
+					closeLine: "\"secret\": \"inner_pb9\"}}\n",
+					wantErr:   true,
+				},
+				{
+					name:      "logfmt_credentials_container",
+					endSuffix: "-----END PRIVATE KEY----- credentials={\n",
+					closeLine: "\"secret\": \"inner_pb9\"}\n",
+					wantErr:   false,
+				},
+			} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \nsecret foo pb9\n-----BEGIN PRIVATE KEY-----\n"))
+				_, _ = errBuf.Write([]byte(
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + tc.endSuffix +
+						tc.closeLine +
+						"Error: visible_pb9\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				for _, forbid := range []string{"secret foo pb9", "inner_pb9"} {
+					if strings.Contains(got, forbid) {
+						t.Fatalf("%s: formatCombinedCollectorDiag leaked %q:\n%s", tc.name, forbid, got)
+					}
+				}
+				wants := []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker}
+				if tc.wantErr {
+					wants = append(wants, "Error: visible_pb9")
+				}
+				for _, want := range wants {
+					if !strings.Contains(got, want) {
+						t.Fatalf("%s: formatCombinedCollectorDiag missing %q:\n%s", tc.name, want, got)
+					}
+				}
+			}
+		})
+
+		t.Run("pb10_escaped_auth_stderr_pem_omitted_end_supersedes_into_quoted_secret", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				"secret baz pb10\n-----BEGIN PRIVATE KEY-----\n" +
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY----- {\"password\": \"\n" +
+					strings.Repeat("b", collectorMaxPendingDiagLineBytes+128) + "\n" +
+					"pw_tail_pb10\"}\n" +
+					"Error: visible_pb10\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"secret baz pb10", "pw_tail_pb10"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker, collectorDiagOverlongOmittedMarker, "Error: visible_pb10"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("pb7_escaped_auth_pem_omitted_end_supersede_at_eof", func(t *testing.T) {
+			t.Parallel()
+			t.Run("stdout_pem_eof", func(t *testing.T) {
+				t.Parallel()
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \nsecret foo pb7 out\n-----BEGIN PRIVATE KEY-----\n"))
+				_, _ = errBuf.Write([]byte(
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY----- {\"password\": \"\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, "secret foo pb7 out") {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", "secret foo pb7 out", got)
+				}
+				for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+					}
+				}
+			})
+
+			t.Run("stderr_pem_eof", func(t *testing.T) {
+				t.Parallel()
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \n"))
+				_, _ = errBuf.Write([]byte(
+					"secret baz pb7 err\n-----BEGIN PRIVATE KEY-----\n" +
+						strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "-----END PRIVATE KEY----- {\"password\": \"\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, "secret baz pb7 err") {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", "secret baz pb7 err", got)
+				}
+				for _, want := range []string{"[REDACTED]", collectorDiagOverlongPEMOmittedMarker} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+					}
+				}
+			})
+		})
+	})
+
+	t.Run("576_4_passive_escaped_logfmt_bare_quote_requires_ws_and_accepts_quoted_kv", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("bare_quote_without_space_keeps_escaped_logfmt_auth_open_two_line", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\"x=1\n" +
+					"secret_part_2a\\\"}\" status=ok\n" +
+					"Error: visible_2a\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "secret_part_2a") {
+				t.Fatalf("formatCombinedCollectorDiag leaked %q after bare quote without whitespace:\n%s", "secret_part_2a", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_2a"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("bare_quote_without_space_or_with_cr_keeps_escaped_logfmt_auth_open_single_line", func(t *testing.T) {
+			t.Parallel()
+			for _, tail := range []string{"\"x=1\n", "\"\rx=1\n"} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n"))
+				_, _ = errBuf.Write([]byte(
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + tail +
+						"secret_single_2a\\\"}\"\n" +
+						"Error: after_single_2a\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, "secret_single_2a") {
+					t.Fatalf("tail=%q: formatCombinedCollectorDiag leaked %q:\n%s", tail, "secret_single_2a", got)
+				}
+				for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_single_2a"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("tail=%q: formatCombinedCollectorDiag missing %q:\n%s", tail, want, got)
+					}
+				}
+			}
+		})
+
+		t.Run("bare_quote_with_space_and_quoted_logfmt_kv_closes_escaped_logfmt_auth", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n  qa_pre_2b\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\" status=\"ok\" detail=\"fine\\\"here\"\n" +
+					"Error: visible_2b\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "qa_pre_2b") {
+				t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", "qa_pre_2b", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_2b"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("bare_quote_with_bracketed_logfmt_key_tail_closes_escaped_logfmt_auth", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n  qa_pre_arrkey\n"))
+			_, _ = errBuf.Write([]byte(
+				strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\" tags[0]=v\n" +
+					"Error: visible_arrkey\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			if strings.Contains(got, "qa_pre_arrkey") {
+				t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", "qa_pre_arrkey", got)
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_arrkey"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("bare_quote_followed_by_cr_and_space_at_eol_keeps_escaped_logfmt_auth_open", func(t *testing.T) {
+			t.Parallel()
+			for _, tail := range []string{"\"\r \n", "\"\r\r\n"} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte("msg=\"{\\\"Authorization\\\": \\\"Bearer \n"))
+				_, _ = errBuf.Write([]byte(
+					strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + tail +
+						"secret_crbad\\\"}\"\n" +
+						"Error: visible_crbad\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				if strings.Contains(got, "secret_crbad") {
+					t.Fatalf("tail=%q: formatCombinedCollectorDiag leaked %q:\n%s", tail, "secret_crbad", got)
+				}
+				for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: visible_crbad"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("tail=%q: formatCombinedCollectorDiag missing %q:\n%s", tail, want, got)
+					}
+				}
+			}
+		})
+	})
+
+	t.Run("576_5_fresh_timestamp_overlong_stderr_preserves_unclosed_stdout_auth_quote", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("pa6_plain_auth_quote_kept_open_across_fresh_timestamp_overlong_line", func(t *testing.T) {
+			t.Parallel()
+			outBuf, errBuf := newCollectorDiagBuffers()
+			outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+			errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+			_, _ = outBuf.Write([]byte("{\"Authorization\": \"Bearer \n"))
+			_, _ = errBuf.Write([]byte(
+				"2026-12-16T03:00:00Z " + strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n" +
+					"  tok_one_pa6 tok_two_pa6\"}\n" +
+					"Error: after_pa6\n",
+			))
+
+			got := formatCombinedCollectorDiag(outBuf, errBuf)
+			for _, forbid := range []string{"tok_one_pa6", "tok_two_pa6"} {
+				if strings.Contains(got, forbid) {
+					t.Fatalf("formatCombinedCollectorDiag leaked %q:\n%s", forbid, got)
+				}
+			}
+			for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_pa6"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("formatCombinedCollectorDiag missing %q:\n%s", want, got)
+				}
+			}
+		})
+
+		t.Run("escaped_auth_quotes_kept_open_across_fresh_timestamp_overlong_line", func(t *testing.T) {
+			t.Parallel()
+			for _, tc := range []struct {
+				name       string
+				stdoutText string
+				closeTail  string
+			}{
+				{
+					name:       "json_escaped_auth",
+					stdoutText: "{\"outer\": \"{\\\"Authorization\\\": \\\"Bearer \n",
+					closeTail:  "  tok_esc_one tok_esc_two\\\"}\"}\n",
+				},
+				{
+					name:       "logfmt_escaped_auth",
+					stdoutText: "msg=\"{\\\"Authorization\\\": \\\"Bearer \n",
+					closeTail:  "  tok_esc_one tok_esc_two\\\"}\" status=ok\n",
+				},
+			} {
+				outBuf, errBuf := newCollectorDiagBuffers()
+				outBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+				errBuf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{})
+
+				_, _ = outBuf.Write([]byte(tc.stdoutText))
+				_, _ = errBuf.Write([]byte(
+					"2026-12-16T03:00:00Z " + strings.Repeat("a", collectorMaxPendingDiagLineBytes+128) + "\n" +
+						tc.closeTail +
+						"Error: after_esc_pa6\n",
+				))
+
+				got := formatCombinedCollectorDiag(outBuf, errBuf)
+				for _, forbid := range []string{"tok_esc_one", "tok_esc_two"} {
+					if strings.Contains(got, forbid) {
+						t.Fatalf("%s: formatCombinedCollectorDiag leaked %q:\n%s", tc.name, forbid, got)
+					}
+				}
+				for _, want := range []string{collectorDiagOverlongOmittedMarker, "Error: after_esc_pa6"} {
+					if !strings.Contains(got, want) {
+						t.Fatalf("%s: formatCombinedCollectorDiag missing %q:\n%s", tc.name, want, got)
+					}
+				}
+			}
+		})
 	})
 }

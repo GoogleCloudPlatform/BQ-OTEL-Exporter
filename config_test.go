@@ -4,11 +4,15 @@
 package bigqueryexporter
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"math"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -361,6 +365,9 @@ func TestValidateRejects(t *testing.T) {
 		}, "credentials.impersonate_delegates requires credentials.impersonate_service_account"},
 		"inline gdch json without sts_audience": {func(c *Config) {
 			c.Credentials.JSON = configopaque.String(`{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
+		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
+		"file gdch without sts_audience": {func(c *Config) {
+			c.Credentials.File = writeCredentialsFile(t, `{"type":"gdch_service_account","private_key":"secret-must-not-leak"}`)
 		}, "credentials.sts_audience must be set when using gdch_service_account credentials"},
 		"insecure without endpoint": {func(c *Config) { c.Endpoint.Insecure = true }, "endpoint.insecure requires endpoint.url"},
 		"no-auth without endpoint":  {func(c *Config) { c.Endpoint.WithoutAuthentication = true }, "requires endpoint.url"},
@@ -1698,6 +1705,11 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 	// suffix says which signal table actually collided, so the quarantine
 	// cases assert the full message and that no other signal is blamed.
 	const quarantineFixedText = "must differ from traces.table and logs.table (and metrics.table): "
+	// collisions_rejected pins the verbatim collision errors across every valid
+	// signal/quarantine pair. Because all names here are valid identifiers, it
+	// does not by itself guard against reintroducing TrimSpace on table names;
+	// whitespace_and_malformed_names_report_only_the_character_error below locks
+	// in that contract and must not be trimmed as redundant.
 	t.Run("collisions_rejected", func(t *testing.T) {
 		cases := []struct {
 			name   string
@@ -1926,21 +1938,21 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 	// with whitespace fails the character check, and only names that pass
 	// it are compared for collisions. A whitespace-only name is therefore
 	// reported the same way for the signal tables and for quarantine.table,
-	// whether or not quarantine is enabled.
+	// whether or not quarantine is enabled. Keep this subtest alongside
+	// collisions_rejected: these cases lock in the no-TrimSpace contract, and
+	// the exact full-message comparison catches any unexpected extra error line.
 	t.Run("whitespace_and_malformed_names_report_only_the_character_error", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			mutate  func(*Config)
-			want    []string
-			notWant []string
+			name   string
+			mutate func(*Config)
+			want   []string
 		}{
 			{
 				name: "whitespace_only_traces_table",
 				mutate: func(c *Config) {
 					c.Traces.Table = "   "
 				},
-				want:    []string{`traces.table "   " must contain only letters, numbers and underscores`},
-				notWant: []string{"traces.table must not be empty", "must differ"},
+				want: []string{`traces.table "   " must contain only letters, numbers and underscores`},
 			},
 			{
 				name: "whitespace_only_traces_and_logs_tables",
@@ -1952,15 +1964,13 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					`traces.table "  " must contain only letters, numbers and underscores`,
 					`logs.table "  " must contain only letters, numbers and underscores`,
 				},
-				notWant: []string{"must not be empty", "must differ"},
 			},
 			{
 				name: "padded_logs_table_matching_traces",
 				mutate: func(c *Config) {
 					c.Logs.Table = " otel_spans"
 				},
-				want:    []string{`logs.table " otel_spans" must contain only letters, numbers and underscores`},
-				notWant: []string{"must differ"},
+				want: []string{`logs.table " otel_spans" must contain only letters, numbers and underscores`},
 			},
 			{
 				name: "malformed_tables_differing_only_in_case",
@@ -1972,7 +1982,6 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					`traces.table "otel-spans" must contain only letters, numbers and underscores`,
 					`metrics.table "OTEL-SPANS" must contain only letters, numbers and underscores`,
 				},
-				notWant: []string{"must differ"},
 			},
 			{
 				name: "whitespace_only_quarantine_table_enabled",
@@ -1980,8 +1989,7 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = "   "
 				},
-				want:    []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
-				notWant: []string{"quarantine.table must not be empty when quarantine.enabled is set", "must differ"},
+				want: []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
 			},
 			{
 				name: "whitespace_only_quarantine_table_disabled",
@@ -1989,8 +1997,7 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = false
 					c.Quarantine.Table = "   "
 				},
-				want:    []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
-				notWant: []string{"must not be empty", "must differ"},
+				want: []string{`quarantine.table "   " must contain only letters, numbers and underscores`},
 			},
 			{
 				name: "padded_quarantine_table_matching_logs_enabled",
@@ -1998,8 +2005,7 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 					c.Quarantine.Enabled = true
 					c.Quarantine.Table = " otel_logs"
 				},
-				want:    []string{`quarantine.table " otel_logs" must contain only letters, numbers and underscores`},
-				notWant: []string{"must differ"},
+				want: []string{`quarantine.table " otel_logs" must contain only letters, numbers and underscores`},
 			},
 		}
 		for _, tc := range cases {
@@ -2010,18 +2016,66 @@ func TestValidateCaseInsensitiveTableNameDistinctness(t *testing.T) {
 				if err == nil {
 					t.Fatalf("Validate() = nil, want errors %q", tc.want)
 				}
-				msg := err.Error()
-				for _, w := range tc.want {
-					if !strings.Contains(msg, w) {
-						t.Errorf("Validate() error = %q, missing %q", msg, w)
-					}
-				}
-				for _, nw := range tc.notWant {
-					if strings.Contains(msg, nw) {
-						t.Errorf("Validate() error = %q, must not contain %q", msg, nw)
-					}
+				wantMsg := strings.Join(tc.want, "\n")
+				if msg := err.Error(); msg != wantMsg {
+					t.Errorf("Validate() error = %q, want %q", msg, wantMsg)
 				}
 			})
+		}
+	})
+}
+
+func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
+	t.Run("directory", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "secret-cred-dir")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+
+		cfg := validConfig()
+		cfg.Credentials.File = dirPath
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credentials.file must point to a regular file")
+		assert.NotContains(t, err.Error(), "secret-cred-dir")
+	})
+
+	t.Run("oversized_regular_file", func(t *testing.T) {
+		hugePath := filepath.Join(t.TempDir(), "secret-huge-creds.json")
+		payload := bytes.Repeat([]byte("a"), maxCredentialsFileBytes+1)
+		require.NoError(t, os.WriteFile(hugePath, payload, 0o600))
+
+		cfg := validConfig()
+		cfg.Credentials.File = hugePath
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "credentials.file exceeds maximum size")
+		assert.NotContains(t, err.Error(), "secret-huge-creds")
+	})
+
+	t.Run("named_pipe_fifo_does_not_hang", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFOs are unsupported on Windows")
+		}
+		mkfifoBin, lookErr := exec.LookPath("mkfifo")
+		if lookErr != nil {
+			t.Skipf("mkfifo unavailable: %v", lookErr)
+		}
+		fifoPath := filepath.Join(t.TempDir(), "secret-cred-fifo.json")
+		require.NoError(t, exec.Command(mkfifoBin, fifoPath).Run())
+
+		done := make(chan error, 1)
+		go func() {
+			cfg := validConfig()
+			cfg.Credentials.File = fifoPath
+			done <- cfg.Validate()
+		}()
+
+		select {
+		case err := <-done:
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "credentials.file must point to a regular file")
+			assert.NotContains(t, err.Error(), "secret-cred-fifo")
+		case <-time.After(3 * time.Second):
+			t.Fatal("Config.Validate() blocked on named pipe credentials.file")
 		}
 	})
 }
