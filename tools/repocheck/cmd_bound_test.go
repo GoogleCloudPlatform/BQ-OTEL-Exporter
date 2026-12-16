@@ -540,16 +540,6 @@ func TestPosixSingleQuote(t *testing.T) {
 	}
 }
 
-// deferredSliceBUnboundedRunnerFiles lists the tools/repocheck files that still
-// build raw os/exec commands and are therefore exempt from
-// TestRepocheckRunnersUseBoundedCommand. contrib_verify_workflow_test.go stays
-// exempt while the pending Issue #360 change edits it. The test fails once an
-// exempt file no longer builds any raw command, so an exemption cannot outlive
-// the file's migration to newBoundedCommand.
-var deferredSliceBUnboundedRunnerFiles = map[string]bool{
-	"contrib_verify_workflow_test.go": true,
-}
-
 // rawCommandConstructors are the os/exec functions that create a subprocess.
 // Repocheck runners must reach them only through newBoundedCommand,
 // newBoundedCommandWithWaitDelay or newBoundedBashCommand.
@@ -1103,12 +1093,6 @@ func unshadowedSibling() {
 	}
 
 	var allViolations []string
-	for name := range deferredSliceBUnboundedRunnerFiles {
-		if _, err := os.Stat(filepath.Join(repocheckDir, name)); err != nil {
-			allViolations = append(allViolations, fmt.Sprintf(
-				"%s: listed in deferredSliceBUnboundedRunnerFiles but cannot be read: %v", name, err))
-		}
-	}
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
@@ -1127,13 +1111,6 @@ func unshadowedSibling() {
 		v, err := findUnboundedCommandViolations(name, raw)
 		if err != nil {
 			t.Fatalf("parsing %s: %v", name, err)
-		}
-		if deferredSliceBUnboundedRunnerFiles[name] {
-			if len(v) == 0 {
-				allViolations = append(allViolations, fmt.Sprintf(
-					"%s: builds no raw os/exec commands any more; remove it from deferredSliceBUnboundedRunnerFiles", name))
-			}
-			continue
 		}
 		allViolations = append(allViolations, v...)
 	}
