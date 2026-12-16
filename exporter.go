@@ -1113,6 +1113,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			Project:             e.cfg.Project,
 			Dataset:             e.cfg.Dataset,
 			Table:               e.cfg.Quarantine.Table,
+			Signal:              signal,
 			Descriptor:          qenc.Descriptor(),
 			MaxRequestBytes:     e.cfg.Write.MaxRequestBytes,
 			MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
