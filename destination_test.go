@@ -4779,6 +4779,65 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 				}
 			})
 
+			// A peer signal's *_dedup object that is readable but not a view,
+			// such as a regular table under the otel_spans_dedup name, counts
+			// as preserved whether the companion view step or the TVF step
+			// read it. A peer that is a view stays ready, so a DDL error over
+			// it still fails startup.
+			for _, companionViews := range []bool{false, true} {
+				peerCases := []struct {
+					name    string
+					peer    *bq.TableMetadata
+					wantErr bool
+				}{
+					{name: "non-view peer otel_spans_dedup", peer: &bq.TableMetadata{Type: bq.RegularTable}},
+					{name: "view peer otel_spans_dedup", peer: &bq.TableMetadata{ViewQuery: "SELECT 1"}, wantErr: true},
+				}
+				for _, tc := range peerCases {
+					t.Run(fmt.Sprintf("logs %s/companion_views=%t", tc.name, companionViews), func(t *testing.T) {
+						cfg := validConfig()
+						cfg.AutoCreate.Tables = true
+						cfg.AutoCreate.CompanionViews = companionViews
+						cfg.AutoCreate.CompanionTVFs = true
+
+						core, logs := observer.New(zap.WarnLevel)
+						admin := &fakeDestinationAdmin{
+							datasetMetadata:  &bq.DatasetMetadata{},
+							tableMetadataErr: notFound(),
+							tableMetadataByID: map[string]fakeTableMetadataResponse{
+								defaultLogsTable:             {err: notFound()},
+								defaultSpansTable + "_dedup": {metadata: tc.peer},
+							},
+							routineMetadataErr: notFound(),
+							runDDLErr:          invalidQueryErr,
+						}
+						e := newSignalExporter(
+							component.TelemetrySettings{Logger: zap.New(core)},
+							cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+						)
+						err := e.prepareDestination(context.Background(), admin)
+						wantWarns := 1
+						if tc.wantErr {
+							wantWarns = 0
+							if err == nil || !strings.Contains(err.Error(), schema.GenAILogsTVFName) {
+								t.Fatalf("prepareDestination err = %v, want error naming %s", err, schema.GenAILogsTVFName)
+							}
+						} else if err != nil {
+							t.Fatalf("prepareDestination should tolerate invalidQuery over a non-view otel_spans_dedup, got %v", err)
+						}
+						if want := []string{wantDDLs[schema.GenAILogsTVFName]}; !equalStrings(admin.ranDDLs, want) {
+							t.Fatalf("ranDDLs = %v, want %v", admin.ranDDLs, want)
+						}
+						if got := countReads(admin.tableReadIDs, defaultSpansTable+"_dedup"); got != 1 {
+							t.Errorf("TableMetadata(%q) called %d times, want 1", defaultSpansTable+"_dedup", got)
+						}
+						if got := logs.FilterMessage("skipping companion TVF creation over preserved prerequisite view").Len(); got != wantWarns {
+							t.Fatalf("preserved TVF warn count = %d, want %d (%+v)", got, wantWarns, logs.All())
+						}
+					})
+				}
+			}
+
 			t.Run("context error over preserved prerequisite still fails startup", func(t *testing.T) {
 				cfg := validConfig()
 				cfg.AutoCreate.Tables = true
@@ -4932,7 +4991,14 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			{name: "bq error duplicate", err: &bq.Error{Reason: "duplicate", Message: "Already Exists: Routine"}},
 			{name: "bq error aborted", err: &bq.Error{Reason: "aborted", Message: "Aborted"}},
 			{name: "bq error serialization message", err: bq.Error{Reason: "invalid", Message: "Could not serialize access to my-project:otel.tvf_gen_ai_logs due to concurrent update"}},
-			{name: "grpc aborted", err: status.Error(codes.Aborted, "concurrent update")},
+			// Each case from here on is recognized by exactly one check (the
+			// value-typed bq.Error branch, the Aborted code, one phrase of the
+			// message fallback, or the AlreadyExists code), so removing any of
+			// those checks fails a case.
+			{name: "bq error value duplicate", err: bq.Error{Reason: "duplicate", Message: "Already Exists: Routine my-project:otel.tvf_gen_ai_logs"}},
+			{name: "grpc aborted", err: status.Error(codes.Aborted, "transaction aborted")},
+			{name: "plain serialization message", err: errors.New("Could not serialize access to routine my-project:otel.tvf_gen_ai_logs")},
+			{name: "plain concurrent update message", err: errors.New("Transaction is aborted due to concurrent update against routine my-project:otel.tvf_gen_ai_logs")},
 			{name: "grpc already exists", err: status.Error(codes.AlreadyExists, "routine already exists")},
 		}
 		for _, tc := range conflictCases {
@@ -5149,8 +5215,9 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		cfg.AutoCreate.CompanionTVFs = true
 		cfg.Traces.RequirePartitionFilter = true
 
-		// Matching routines (including whitespace differences, empty Language,
-		// ARGUMENT_KIND_UNSPECIFIED, and MODE_UNSPECIFIED) run zero DDL.
+		// Matching routines (including whitespace differences, a result schema
+		// with no columns, empty Language, ARGUMENT_KIND_UNSPECIFIED, and
+		// MODE_UNSPECIFIED) run zero DDL.
 		trajMD := matchingRoutine(schema.GenAIAgentTrajectoryTVFName)
 		trajMD.Language = ""
 		trajMD.Body = "\n  " + strings.ReplaceAll(trajMD.Body, "\n", "\n   ") + " \n"
@@ -5161,6 +5228,7 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 		logsMD.Arguments[0].Mode = "IN"
 
 		exemplarsMD := matchingRoutine(schema.GenAIMetricExemplarsTVFName)
+		exemplarsMD.ReturnTableType = &bq.StandardSQLTableType{}
 
 		adminMatch := &fakeDestinationAdmin{
 			datasetMetadata:  &bq.DatasetMetadata{},
@@ -5185,12 +5253,27 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			t.Fatalf("ranDDLs = %v, want 0 when all routines already match", adminMatch.ranDDLs)
 		}
 
+		// A declared result schema counts as drift only because the shipped
+		// DDL declares none and lets BigQuery infer it; pin that premise.
+		for name, ddl := range wantDDLs {
+			if strings.Contains(strings.ToUpper(strings.Join(strings.Fields(ddl), " ")), "RETURNS TABLE") {
+				t.Fatalf("companion TVF DDL for %s declares RETURNS TABLE; routineMatches treats a declared result schema as drift", name)
+			}
+		}
+
 		// Each kind of routine drift triggers CREATE OR REPLACE TABLE FUNCTION.
 		driftCases := []struct {
 			name   string
 			mutate func(*bq.RoutineMetadata)
 		}{
 			{name: "stale body", mutate: func(rm *bq.RoutineMetadata) { rm.Body = "SELECT 1" }},
+			{name: "explicit return table type", mutate: func(rm *bq.RoutineMetadata) {
+				// The query yields severity_number as INT64; a hand-customized
+				// routine that declares it FLOAT64 has its result cast to that.
+				rm.ReturnTableType = &bq.StandardSQLTableType{Columns: []*bq.StandardSQLField{
+					{Name: "severity_number", Type: &bq.StandardSQLDataType{TypeKind: "FLOAT64"}},
+				}}
+			}},
 			{name: "wrong type", mutate: func(rm *bq.RoutineMetadata) { rm.Type = bq.ScalarFunctionRoutine }},
 			{name: "wrong language", mutate: func(rm *bq.RoutineMetadata) { rm.Language = "JAVASCRIPT" }},
 			{name: "wrong arg count", mutate: func(rm *bq.RoutineMetadata) { rm.Arguments = rm.Arguments[:1] }},
@@ -5413,6 +5496,83 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			}
 		})
 
+		t.Run("routine metadata first unreadable on a retry warns once before replacing", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			core, logs := observer.New(zap.WarnLevel)
+			attempts := 0
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				// No routine exists at first; after the conflict, the routine a
+				// concurrent startup installed cannot be read.
+				routineSequenceByID: map[string][]fakeRoutineMetadataResponse{
+					schema.GenAILogsTVFName: {{err: notFound()}, {err: forbidden()}},
+				},
+				runDDLFunc: func(context.Context, string) error {
+					attempts++
+					if attempts < 3 {
+						return alreadyExists()
+					}
+					return nil
+				},
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+			)
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			if err := e.prepareDestination(context.Background(), admin); err != nil {
+				t.Fatalf("prepareDestination failed: %v", err)
+			}
+			if attempts != 3 {
+				t.Fatalf("RunDDL attempts = %d, want 3", attempts)
+			}
+			if got := logs.FilterMessage("companion TVF metadata is unreadable; running CREATE OR REPLACE TABLE FUNCTION").Len(); got != 1 {
+				t.Fatalf("unreadable RoutineMetadata warning count = %d, want 1 (%+v)", got, logs.All())
+			}
+		})
+
+		t.Run("routine metadata unreadable only at the final re-check does not warn", func(t *testing.T) {
+			cfg := validConfig()
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.CompanionTVFs = true
+			core, logs := observer.New(zap.WarnLevel)
+			admin := &fakeDestinationAdmin{
+				datasetMetadata:  &bq.DatasetMetadata{},
+				tableMetadataErr: notFound(),
+				tableMetadataByID: map[string]fakeTableMetadataResponse{
+					defaultLogsTable:             {err: notFound()},
+					defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				},
+				routineSequenceByID: map[string][]fakeRoutineMetadataResponse{
+					schema.GenAILogsTVFName: {{err: notFound()}, {err: notFound()}, {err: notFound()}, {err: forbidden()}},
+				},
+				runDDLErr: alreadyExists(),
+			}
+			e := newSignalExporter(
+				component.TelemetrySettings{Logger: zap.New(core)},
+				cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+			)
+			e.tvfRetryDelay = func(int) time.Duration { return 0 }
+			err := e.prepareDestination(context.Background(), admin)
+			if err == nil || !strings.Contains(err.Error(), schema.GenAILogsTVFName) {
+				t.Fatalf("prepareDestination err = %v, want error naming %s", err, schema.GenAILogsTVFName)
+			}
+			if len(admin.ranDDLs) != 3 {
+				t.Fatalf("RunDDL calls = %d, want 3", len(admin.ranDDLs))
+			}
+			// The final re-check runs no DDL, so it has nothing to announce.
+			if got := logs.FilterMessage("companion TVF metadata is unreadable; running CREATE OR REPLACE TABLE FUNCTION").Len(); got != 0 {
+				t.Fatalf("unreadable RoutineMetadata warning count = %d, want 0 (%+v)", got, logs.All())
+			}
+		})
+
 		t.Run("context error reading routine metadata fails startup without running DDL", func(t *testing.T) {
 			cfg := validConfig()
 			cfg.AutoCreate.Tables = true
@@ -5525,6 +5685,53 @@ func TestPrepareDestinationCompanionTVFs(t *testing.T) {
 			t.Fatalf("routineMatches(%+v) = false, want true", md)
 		}
 	})
+}
+
+// TestProbePeerDedupViewRecordsAvailability pins what the companion view step
+// records about a peer signal's *_dedup object for the companion TVF step,
+// with an exporter that has no logger.
+func TestProbePeerDedupViewRecordsAvailability(t *testing.T) {
+	peerID := defaultSpansTable + "_dedup"
+	cases := []struct {
+		name       string
+		response   fakeTableMetadataResponse
+		wantOK     bool
+		wantStatus viewAvailability
+	}{
+		{name: "missing", response: fakeTableMetadataResponse{err: notFound()}, wantStatus: viewMissing},
+		{name: "unreadable", response: fakeTableMetadataResponse{err: forbidden()}, wantStatus: viewUnreadable},
+		{
+			name:       "regular table",
+			response:   fakeTableMetadataResponse{metadata: &bq.TableMetadata{Type: bq.RegularTable}},
+			wantOK:     true,
+			wantStatus: viewPreserved,
+		},
+		{
+			name:       "view",
+			response:   fakeTableMetadataResponse{metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			wantOK:     true,
+			wantStatus: viewReady,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			admin := &fakeDestinationAdmin{
+				tableMetadataByID: map[string]fakeTableMetadataResponse{peerID: tc.response},
+			}
+			e := &signalExporter{cfg: validConfig()}
+			known := map[string]viewProbe{}
+			ok, err := e.probePeerDedupView(context.Background(), admin, "span", defaultSpansTable, schema.GenAILogsViewName, known)
+			if err != nil {
+				t.Fatalf("probePeerDedupView() error = %v", err)
+			}
+			if ok != tc.wantOK {
+				t.Errorf("probePeerDedupView() = %t, want %t", ok, tc.wantOK)
+			}
+			if got := known[peerID].status; got != tc.wantStatus {
+				t.Errorf("known[%q].status = %d, want %d", peerID, got, tc.wantStatus)
+			}
+		})
+	}
 }
 
 func mixedCaseSpansBigQuerySchema(t *testing.T) bq.Schema {

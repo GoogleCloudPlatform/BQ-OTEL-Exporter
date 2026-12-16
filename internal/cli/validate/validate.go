@@ -113,8 +113,9 @@ var (
 	projectIDPattern = regexp.MustCompile(`^([a-z0-9.-]+:)?[a-z0-9][a-z0-9-]*$`)
 	datasetIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	// tableIDPattern is BigQuery's table name character set: letters,
-	// marks, numbers, connectors (including "_"), dashes, and spaces.
-	tableIDPattern = regexp.MustCompile(`^[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]+$`)
+	// marks, numbers, connectors (including "_"), dashes, and spaces,
+	// requiring at least one non-space character.
+	tableIDPattern = regexp.MustCompile(`^[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*[\p{L}\p{M}\p{N}\p{Pc}\p{Pd}][\p{L}\p{M}\p{N}\p{Pc}\p{Pd}\p{Zs}]*$`)
 )
 
 // Config selects what Run checks and how it reaches BigQuery.

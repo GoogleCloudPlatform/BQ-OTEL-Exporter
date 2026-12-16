@@ -4961,8 +4961,8 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 		schema.SignalSpans:   true,
 	}
 	validRoles := map[string]bool{
-		metadata.StreamRolePrimary:    true,
-		metadata.StreamRoleQuarantine: true,
+		"primary":    true,
+		"quarantine": true,
 	}
 
 	type sigRole struct {
@@ -5049,7 +5049,7 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 		"otelcol_exporter_bigquery_inflight_requests",
 	} {
 		for _, sig := range []string{schema.SignalLogs, schema.SignalMetrics, schema.SignalSpans} {
-			for _, role := range []string{metadata.StreamRolePrimary, metadata.StreamRoleQuarantine} {
+			for _, role := range []string{"primary", "quarantine"} {
 				if !seenSigRoles[lifecycleMetric][sigRole{signal: sig, role: role}] {
 					t.Errorf("%s missing {%s=%q, %s=%q} data point (seen: %v)",
 						lifecycleMetric, metadata.AttrSignal, sig, metadata.AttrStreamRole, role, seenSigRoles[lifecycleMetric])
@@ -5059,12 +5059,12 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	}
 
 	wantWaitCounts := map[sigRole]uint64{
-		{signal: schema.SignalSpans, role: metadata.StreamRolePrimary}:      2,
-		{signal: schema.SignalSpans, role: metadata.StreamRoleQuarantine}:   1,
-		{signal: schema.SignalLogs, role: metadata.StreamRolePrimary}:       1,
-		{signal: schema.SignalLogs, role: metadata.StreamRoleQuarantine}:    1,
-		{signal: schema.SignalMetrics, role: metadata.StreamRolePrimary}:    1,
-		{signal: schema.SignalMetrics, role: metadata.StreamRoleQuarantine}: 1,
+		{signal: schema.SignalSpans, role: "primary"}:      2,
+		{signal: schema.SignalSpans, role: "quarantine"}:   1,
+		{signal: schema.SignalLogs, role: "primary"}:       1,
+		{signal: schema.SignalLogs, role: "quarantine"}:    1,
+		{signal: schema.SignalMetrics, role: "primary"}:    1,
+		{signal: schema.SignalMetrics, role: "quarantine"}: 1,
 	}
 	for sr, want := range wantWaitCounts {
 		if got := waitCounts[sr]; got != want {

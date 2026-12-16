@@ -818,14 +818,17 @@ func (e *signalExporter) createCompanionViews(
 // Each TVF is executed only once its prerequisite views exist (reusing views
 // ensured or probed during createDedupView and createCompanionViews, or
 // probing via TableMetadata otherwise). Unreadable prerequisites skip that TVF
-// with a warning without re-probing; when any prerequisite view was preserved
-// (stale or non-view), creation is still attempted so compatible preserved
-// views work, while non-context DDL errors warn and skip instead of blocking
-// startup. Before running DDL, startup checks RoutineMetadata so a routine
-// that already matches is skipped without issuing a DDL job, avoiding
-// redundant replacements across multi-signal or rolling restarts. Transient
-// 409 / serialization conflicts from concurrent startups are retried with a
-// short bounded backoff.
+// with a warning without re-probing. A prerequisite is preserved when it is a
+// view that startup could not update to this release's definition, or an
+// object that is not a view at all, such as a regular table under the active
+// or a peer signal's *_dedup name. When any prerequisite was preserved,
+// creation is still attempted so compatible preserved objects work, while
+// non-context DDL errors warn and skip instead of blocking startup. Before
+// running DDL, startup checks RoutineMetadata so a routine that already
+// matches is skipped without issuing a DDL job, avoiding redundant
+// replacements across multi-signal or rolling restarts. Transient 409 /
+// serialization conflicts from concurrent startups are retried with a short
+// bounded backoff.
 func (e *signalExporter) createCompanionTVFs(
 	ctx context.Context, admin destinationAdmin, knownViews map[string]viewProbe,
 ) error {
@@ -914,11 +917,15 @@ func (e *signalExporter) createCompanionTVFs(
 				}
 				continue
 			}
-			ok, err := e.probeCompanionTVFPrereq(ctx, admin, reqView, spec.name)
+			status, err := e.probeCompanionTVFPrereq(ctx, admin, reqView, spec.name)
 			if err != nil {
 				return err
 			}
-			if !ok {
+			if status == viewPreserved {
+				hasPreservedPrereq = true
+				continue
+			}
+			if status != viewReady {
 				ready = false
 				break
 			}
@@ -946,8 +953,12 @@ func (e *signalExporter) ensureCompanionTVF(
 ) error {
 	tvfName := e.cfg.Project + "." + e.cfg.Dataset + "." + tvfID
 	var lastErr error
+	// Any attempt may be the first to find the routine's metadata unreadable
+	// (for example after a concurrent startup installed it), so the warning is
+	// tracked across attempts and logged at most once per routine.
+	warnedUnreadable := false
 	for attempt := range companionTVFMaxAttempts {
-		matched, readErr := e.companionTVFMatches(ctx, admin, tvfID, wantArgs, wantBody, attempt == 0)
+		matched, readErr := e.companionTVFMatches(ctx, admin, tvfID, wantArgs, wantBody, &warnedUnreadable)
 		if readErr != nil {
 			return readErr
 		}
@@ -974,8 +985,9 @@ func (e *signalExporter) ensureCompanionTVF(
 		}
 	}
 	// One final metadata check in case a concurrent replica finished installing
-	// the matching routine during our last attempt.
-	matched, readErr := e.companionTVFMatches(ctx, admin, tvfID, wantArgs, wantBody, false)
+	// the matching routine during our last attempt. It runs no DDL, so it does
+	// not warn about unreadable metadata.
+	matched, readErr := e.companionTVFMatches(ctx, admin, tvfID, wantArgs, wantBody, nil)
 	if readErr != nil {
 		return readErr
 	}
@@ -985,8 +997,13 @@ func (e *signalExporter) ensureCompanionTVF(
 	return fmt.Errorf("creating companion TVF %s: %w", tvfName, lastErr)
 }
 
+// companionTVFMatches reports whether the routine tvfID already matches the
+// wanted definition, and returns an error only for a context error. A missing
+// routine does not match, and neither does one whose metadata cannot be read;
+// the latter logs a warning that the DDL will run unless warnedUnreadable is
+// nil or already true, and then sets it.
 func (e *signalExporter) companionTVFMatches(
-	ctx context.Context, admin destinationAdmin, tvfID string, wantArgs []string, wantBody string, logUnreadable bool,
+	ctx context.Context, admin destinationAdmin, tvfID string, wantArgs []string, wantBody string, warnedUnreadable *bool,
 ) (bool, error) {
 	tvfName := e.cfg.Project + "." + e.cfg.Dataset + "." + tvfID
 	existing, err := admin.RoutineMetadata(ctx, tvfID)
@@ -998,9 +1015,12 @@ func (e *signalExporter) companionTVFMatches(
 	case isNotFound(err):
 		return false, nil
 	default:
-		if logUnreadable && e.logger != nil {
-			e.logger.Warn("companion TVF metadata is unreadable; running CREATE OR REPLACE TABLE FUNCTION",
-				zap.String("tvf", tvfName), zap.Error(err))
+		if warnedUnreadable != nil && !*warnedUnreadable {
+			*warnedUnreadable = true
+			if e.logger != nil {
+				e.logger.Warn("companion TVF metadata is unreadable; running CREATE OR REPLACE TABLE FUNCTION",
+					zap.String("tvf", tvfName), zap.Error(err))
+			}
 		}
 		return false, nil
 	}
@@ -1027,11 +1047,20 @@ func waitWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// routineMatches reports whether md already is the companion TVF that the DDL
+// would install: a SQL table-valued function with the wanted TIMESTAMP
+// arguments and body, and no declared result schema.
 func routineMatches(md *bq.RoutineMetadata, wantArgs []string, wantBody string) bool {
 	if md == nil || md.RemoteFunctionOptions != nil || md.DataGovernanceType != "" {
 		return false
 	}
 	if !strings.EqualFold(md.Type, bq.TableValuedFunctionRoutine) {
+		return false
+	}
+	// The DDL declares no RETURNS TABLE<...>, so BigQuery infers the result
+	// schema from the body at query time. A routine that declares one has its
+	// result cast to that schema, so it differs even when its body matches.
+	if md.ReturnTableType != nil && len(md.ReturnTableType.Columns) > 0 {
 		return false
 	}
 	if md.Language != "" && !strings.EqualFold(md.Language, "SQL") {
@@ -1080,23 +1109,38 @@ func (e *signalExporter) logUnreadableCompanionTVFPrereq(viewID, tvfID string, e
 		zap.Error(err))
 }
 
+// probeCompanionTVFPrereq reads a prerequisite of the companion TVF tvfID that
+// no earlier startup step read, and reports its availability. A missing or
+// unreadable prerequisite is logged here.
 func (e *signalExporter) probeCompanionTVFPrereq(
 	ctx context.Context, admin destinationAdmin, viewID, tvfID string,
-) (bool, error) {
+) (viewAvailability, error) {
 	viewName := e.cfg.Project + "." + e.cfg.Dataset + "." + viewID
 	tvfName := e.cfg.Project + "." + e.cfg.Dataset + "." + tvfID
-	if _, err := admin.TableMetadata(ctx, viewID); err != nil {
+	md, err := admin.TableMetadata(ctx, viewID)
+	if err != nil {
 		switch {
 		case isContextError(err):
-			return false, fmt.Errorf("reading prerequisite view metadata %s for companion TVF %s: %w", viewName, tvfName, err)
+			return viewUnknown, fmt.Errorf("reading prerequisite view metadata %s for companion TVF %s: %w", viewName, tvfName, err)
 		case isNotFound(err):
 			e.logMissingCompanionTVFPrereq(viewID, tvfID)
+			return viewMissing, nil
 		default:
 			e.logUnreadableCompanionTVFPrereq(viewID, tvfID, err)
+			return viewUnreadable, nil
 		}
-		return false, nil
 	}
-	return true, nil
+	return readableViewAvailability(md), nil
+}
+
+// readableViewAvailability classifies an existing object that a companion view
+// or TVF reads, as ensureView does: an object that is not a view, such as a
+// regular table under a *_dedup name, is preserved rather than ready.
+func readableViewAvailability(md *bq.TableMetadata) viewAvailability {
+	if md == nil || md.ViewQuery == "" {
+		return viewPreserved
+	}
+	return viewReady
 }
 
 // tableRequiresPartitionFilter reports whether a table's metadata, in either of
@@ -1215,13 +1259,20 @@ func isRollupView(id string) bool {
 	}
 }
 
+// probePeerDedupView reads the peer signal's deduplication view that the
+// cross-signal companion view dependentView joins, records its availability in
+// known for the companion TVF step, and reports whether to create the
+// companion view. A missing or unreadable peer skips the companion view with a
+// notice or a warning. A readable peer that is not a view, such as a regular
+// table under the *_dedup name, is still used, but recorded as preserved.
 func (e *signalExporter) probePeerDedupView(
 	ctx context.Context, admin destinationAdmin, peerSignal, peerTable, dependentView string, known map[string]viewProbe,
 ) (bool, error) {
 	peerID := peerTable + "_dedup"
 	peerView := e.cfg.Project + "." + e.cfg.Dataset + "." + peerID
 	viewName := e.cfg.Project + "." + e.cfg.Dataset + "." + dependentView
-	if _, err := admin.TableMetadata(ctx, peerID); err != nil {
+	md, err := admin.TableMetadata(ctx, peerID)
+	if err != nil {
 		switch {
 		case isContextError(err):
 			return false, fmt.Errorf("reading %s deduplication view metadata for %s: %w", peerSignal, peerView, err)
@@ -1229,19 +1280,23 @@ func (e *signalExporter) probePeerDedupView(
 			if known != nil {
 				known[peerID] = viewProbe{status: viewMissing, err: err}
 			}
-			e.logger.Info(peerSignal+" deduplication view does not exist; skipping companion view until a later start",
-				zap.String("view", viewName), zap.String("requires", peerView))
+			if e.logger != nil {
+				e.logger.Info(peerSignal+" deduplication view does not exist; skipping companion view until a later start",
+					zap.String("view", viewName), zap.String("requires", peerView))
+			}
 		default:
 			if known != nil {
 				known[peerID] = viewProbe{status: viewUnreadable, err: err}
 			}
-			e.logger.Warn(peerSignal+" deduplication view metadata is unreadable; skipping companion view",
-				zap.String("view", viewName), zap.String("requires", peerView), zap.Error(err))
+			if e.logger != nil {
+				e.logger.Warn(peerSignal+" deduplication view metadata is unreadable; skipping companion view",
+					zap.String("view", viewName), zap.String("requires", peerView), zap.Error(err))
+			}
 		}
 		return false, nil
 	}
 	if known != nil {
-		known[peerID] = viewProbe{status: viewReady}
+		known[peerID] = viewProbe{status: readableViewAvailability(md)}
 	}
 	return true, nil
 }
