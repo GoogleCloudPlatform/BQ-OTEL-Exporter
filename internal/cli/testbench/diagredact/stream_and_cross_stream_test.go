@@ -2672,7 +2672,7 @@ func TestIssue540CrossStreamPEMAndDiagRegressions(t *testing.T) {
 
 }
 
-func TestBoundedDiagBufferInternalCachingAndTruncationShortCircuit(t *testing.T) {
+func TestCollectorBoundedDiagBufferInternalCachingAndTruncationShortCircuit(t *testing.T) {
 	t.Parallel()
 	credPath := filepath.Join(t.TempDir(), "cached-sa.json")
 	const (

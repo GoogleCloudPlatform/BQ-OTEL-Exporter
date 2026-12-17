@@ -16,11 +16,9 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue174And177DiagRedactionPart1(t *testing.T) {
+func TestCollectorIssue174And177DiagRedactionPart1(t *testing.T) {
 	paritySteps := []int{0, 1, 7, 4096}
 	writeChunks := writeDiagBoundaryChunks
-	_ = paritySteps
-	_ = writeChunks
 
 	t.Run("i174_4_overlong_bearer_escaped_whitespace_parity", func(t *testing.T) {
 		t.Parallel()

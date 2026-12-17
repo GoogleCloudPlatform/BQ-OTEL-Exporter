@@ -2418,6 +2418,7 @@ service:
 	})
 
 	t.Run("s5_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item6_linear_invalid_key_bridging_correctness", func(t *testing.T) {
 			buildBridged := func(n int) ([]string, []interpolatedInvalidKeyGroup) {
 				lines := make([]string, 0, n+2)
@@ -2505,6 +2506,7 @@ service:
 	})
 
 	t.Run("s6_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item3_multiple_non_bridging_invalid_key_headers_and_scoping", func(t *testing.T) {
 			rawNode := map[string]any{
 				"traces": map[string]any{
@@ -2561,6 +2563,7 @@ service:
 	})
 
 	t.Run("s7_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item3_repeated_multiline_invalid_keys_and_chained_redactors_parity", func(t *testing.T) {
 			rawNode := map[string]any{
 				"traces": map[string]any{
@@ -2993,6 +2996,7 @@ service:
 	})
 
 	t.Run("s14_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item2_matchesAt_upper_bound_guard", func(t *testing.T) {
 			var groups []interpolatedInvalidKeyGroup
 			appendInvalidKeyGroup([]string{"traces", "labels"}, []string{"k1\nk2", "k3\nk4"}, &groups)

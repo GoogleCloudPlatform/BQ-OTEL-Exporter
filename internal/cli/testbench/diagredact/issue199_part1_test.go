@@ -13,7 +13,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
+func TestCollectorIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 	paritySteps := []int{0, 1, 3, 7, 64}
 	assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
 		t.Helper()
@@ -42,9 +42,6 @@ func TestIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 		}
 		return direct
 	}
-
-	_ = paritySteps
-	_ = assertParity
 
 	t.Run("1_incomplete_json_credential_object_snapshot_and_resume", func(t *testing.T) {
 		t.Parallel()

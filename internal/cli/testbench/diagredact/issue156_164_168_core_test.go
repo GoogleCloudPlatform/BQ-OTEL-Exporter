@@ -20,7 +20,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue156DiagRedactionHardening(t *testing.T) {
+func TestCollectorIssue156DiagRedactionHardening(t *testing.T) {
 	t.Run("credential_masking_precedes_exporter_id_redaction", func(t *testing.T) {
 		forms := buildExporterIDRedactionForms("bigquery")
 		secrets := []string{"bigquery@example.iam.gserviceaccount.com"}
@@ -241,7 +241,7 @@ func TestIssue156DiagRedactionHardening(t *testing.T) {
 
 }
 
-func TestIssue164DiagRedactionHardening(t *testing.T) {
+func TestCollectorIssue164DiagRedactionHardening(t *testing.T) {
 	t.Run("item1_bounded_diag_buffer_wrapped_bearer_overlapping_exporter_id", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
@@ -479,7 +479,7 @@ func TestIssue164DiagRedactionHardening(t *testing.T) {
 
 }
 
-func TestIssue168DiagRedactionHardening(t *testing.T) {
+func TestCollectorIssue168DiagRedactionHardening(t *testing.T) {
 	t.Run("item1_escaped_json_quotes_and_path_errors", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
@@ -1665,6 +1665,7 @@ func TestIssue168DiagRedactionHardening(t *testing.T) {
 	})
 
 	t.Run("s5_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_bare_credential_filenames_and_prose_preserved", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string
@@ -1982,6 +1983,7 @@ func TestIssue168DiagRedactionHardening(t *testing.T) {
 	})
 
 	t.Run("s6_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_outermost_open_quote_parity", func(t *testing.T) {
 			in := "{\"credentials_json\": \"{\\\"type\\\": \\\"service_account\\\", \\\"client_secret\\\": \\\"part1\npart2\\\", \\\"extra_field\\\": \\\"secret_inside_creds\\\"}\"}\n{\"status\":\"ok\"}\n"
 			forbidden := []string{"service_account", "part1", "part2", "extra_field", "secret_inside_creds"}
@@ -2244,6 +2246,7 @@ func TestIssue168DiagRedactionHardening(t *testing.T) {
 	})
 
 	t.Run("s7_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_pending_bearer_panic_boundary_and_auth_prefix_consistency", func(t *testing.T) {
 			for _, tc := range []struct {
 				name    string
@@ -3914,6 +3917,7 @@ func TestIssue168DiagRedactionHardening(t *testing.T) {
 	})
 
 	t.Run("s14_review_followups", func(t *testing.T) {
+		t.Parallel()
 		t.Run("item1_go_unmarshal_smuggling_and_backslash_guard", func(t *testing.T) {
 			for _, tc := range []struct {
 				in   string

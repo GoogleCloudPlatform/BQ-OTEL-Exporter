@@ -16,7 +16,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue191DiagRedactionFollowUps(t *testing.T) {
+func TestCollectorIssue191DiagRedactionFollowUps(t *testing.T) {
 	assertParity := func(t *testing.T, label, input string, creds bigqueryexporter.CredentialsConfig, extraSecrets []string, forbidden, required []string) string {
 		t.Helper()
 		prepared := collectCollectorCredentialSecrets(creds, extraSecrets...)
@@ -984,7 +984,7 @@ func TestIssue191DiagRedactionFollowUps(t *testing.T) {
 
 }
 
-func TestIssue195DiagRedactionFollowUps(t *testing.T) {
+func TestCollectorIssue195DiagRedactionFollowUps(t *testing.T) {
 	paritySteps := []int{0, 1, 3, 7, 64}
 	assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
 		t.Helper()
@@ -1971,7 +1971,7 @@ func TestIssue195DiagRedactionFollowUps(t *testing.T) {
 
 }
 
-func TestIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
+func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 	paritySteps := []int{0, 1, 3, 7, 64}
 	assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
 		t.Helper()
@@ -2000,9 +2000,6 @@ func TestIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		}
 		return direct
 	}
-
-	_ = paritySteps
-	_ = assertParity
 
 	t.Run("1_http_header_iap_jwt_assertion_and_leaf_suffixes", func(t *testing.T) {
 		t.Parallel()

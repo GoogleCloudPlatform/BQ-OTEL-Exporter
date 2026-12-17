@@ -13,7 +13,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue197DiagRedactionFollowUpsPart2(t *testing.T) {
+func TestCollectorIssue197DiagRedactionFollowUpsPart2(t *testing.T) {
 	paritySteps := []int{0, 1, 3, 7, 64}
 	assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
 		t.Helper()
@@ -42,9 +42,6 @@ func TestIssue197DiagRedactionFollowUpsPart2(t *testing.T) {
 		}
 		return direct
 	}
-
-	_ = paritySteps
-	_ = assertParity
 
 	t.Run("22_s14_review_regressions", func(t *testing.T) {
 		assertRedactedStreamAndDirect := func(t *testing.T, name, input string, forbidden, preserved []string) {

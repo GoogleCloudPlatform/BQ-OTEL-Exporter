@@ -12,11 +12,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue174And177DiagRedactionPart3(t *testing.T) {
-	paritySteps := []int{0, 1, 7, 4096}
-	writeChunks := writeDiagBoundaryChunks
-	_ = paritySteps
-	_ = writeChunks
+func TestCollectorIssue174And177DiagRedactionPart3(t *testing.T) {
 
 	t.Run("i177_s23_review_followups", func(t *testing.T) {
 		t.Parallel()

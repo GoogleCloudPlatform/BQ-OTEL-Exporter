@@ -12,8 +12,8 @@ import (
 
 func formatCollectorExitErr(prefix string, waitErr error, diag DiagSource) error {
 	diagStr := ReadCollectorDiag(diag)
-	if diagStr == "" {
-		return fmt.Errorf("%s: %w", prefix, waitErr)
+	if waitErr == nil {
+		return fmt.Errorf("%s (exit status 0): %s", prefix, diagStr)
 	}
 	return fmt.Errorf("%s (%w): %s", prefix, waitErr, diagStr)
 }

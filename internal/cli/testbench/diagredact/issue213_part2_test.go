@@ -34,8 +34,6 @@ func TestCollectorIssue213FollowUpsPart2(t *testing.T) {
 		})
 	}
 
-	_ = assertExactParity
-
 	t.Run("round14_review_regressions", func(t *testing.T) {
 		t.Parallel()
 		t.Run("blocking1_sensitive_route_base64_padded_tokens", func(t *testing.T) {

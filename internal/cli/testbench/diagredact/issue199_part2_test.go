@@ -13,39 +13,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
-func TestIssue199DiagRedactionFollowUpsPart2(t *testing.T) {
-	paritySteps := []int{0, 1, 3, 7, 64}
-	assertParity := func(t *testing.T, name, line string, extraSecrets []string, forbidden, required []string, wantExact string) string {
-		t.Helper()
-		direct := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(line, extraSecrets, nil))
-		if wantExact != "" && direct != wantExact {
-			t.Fatalf("%s whole output = %q, want %q", name, direct, wantExact)
-		}
-		for _, bad := range forbidden {
-			if strings.Contains(direct, bad) {
-				t.Fatalf("%s whole output leaked %q:\n%s", name, bad, direct)
-			}
-		}
-		for _, req := range required {
-			if !strings.Contains(direct, req) {
-				t.Fatalf("%s whole output missing %q:\n%s", name, req, direct)
-			}
-		}
-		for _, step := range diagParityChunkSteps(len(line), paritySteps) {
-			var buf BoundedDiagBuffer
-			buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, extraSecrets...)
-			writeDiagBoundaryChunks(t, &buf, line, step)
-			got := buf.String()
-			if got != direct {
-				t.Fatalf("%s chunk parity mismatch (step=%d):\ngot:\n%s\nwant:\n%s", name, step, got, direct)
-			}
-		}
-		return direct
-	}
-
-	_ = paritySteps
-	_ = assertParity
-
+func TestCollectorIssue199DiagRedactionFollowUpsPart2(t *testing.T) {
 	t.Run("18_s9_review_regressions", func(t *testing.T) {
 		steps := []int{0, 1, 7, 11, 64}
 		assertAllModes := func(t *testing.T, name, input string, mlSecrets []string, exporterID string, forbidden, requiredDirect, requiredStream []string) {

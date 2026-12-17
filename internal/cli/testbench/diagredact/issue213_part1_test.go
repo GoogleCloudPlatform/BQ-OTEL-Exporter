@@ -37,8 +37,6 @@ func TestCollectorIssue213FollowUpsPart1(t *testing.T) {
 		})
 	}
 
-	_ = assertExactParity
-
 	t.Run("item1_empty_iap_assertion_framing", func(t *testing.T) {
 		t.Parallel()
 		assertExactParity(
