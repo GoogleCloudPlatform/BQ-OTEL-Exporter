@@ -48,12 +48,15 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	// A partial retry below always widens ordinal peers by the redacted
 	// content that the transform fingerprints (unlike logs, which gate this on
 	// SynthesizeInsertID), so Remembering is called unconditionally here. When
-	// any point in the batch matches redaction, the per-attempt remembering
-	// Redactor retains the full step-0 redacted copy across the Storage Write
-	// Append RPC and any retry/backoff (scaling with
-	// sending_queue.num_consumers in-flight pushes and counting against
-	// memory_limiter); unmatched batches hold no extra copy (in == out), and
-	// references become GC-eligible as soon as pushMetricsData returns.
+	// any value in the batch (including resource/scope attributes or values
+	// exceeding MaxNestingDepth) triggers redaction, the per-attempt
+	// remembering Redactor retains the full step-0 redacted copy across the
+	// single in-flight Storage Write Append call (including any in-call
+	// transport/stream wait), scaling with sending_queue.num_consumers
+	// concurrent pushes and counting against memory_limiter; unmatched batches
+	// hold no extra copy (in == out). References become GC-eligible as soon as
+	// pushMetricsData returns, before any exporterhelper retry_on_failure
+	// backoff begins (which retains only the unredacted retry subset).
 	opts := e.opts
 	opts.Redactor = opts.Redactor.Remembering()
 

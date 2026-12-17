@@ -434,9 +434,11 @@ func benchmarkPartialRetryUnderRedaction(b *testing.B, secretEvery int) {
 	})
 }
 
-// BenchmarkCommonSuccessPathUnderRedaction_NoMatch measures a fully
-// acknowledged push while redaction is enabled and no record matches any rule.
-// Remembering holds in == out, so no extra batch copy is retained across Append.
+// BenchmarkCommonSuccessPathUnderRedaction_NoMatch measures per-op latency and
+// allocations for a fully acknowledged push while redaction is enabled and no
+// record matches any rule (Remembering returns in == out with no redacted copy;
+// see TestRedactionRememberingInFlightHeapReleasedAfterPush for live-heap
+// retention across Append).
 func BenchmarkCommonSuccessPathUnderRedaction_NoMatch(b *testing.B) {
 	benchmarkCommonSuccessPathUnderRedaction(b, 0)
 }

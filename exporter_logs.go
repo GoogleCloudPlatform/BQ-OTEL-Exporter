@@ -57,13 +57,16 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		// A partial retry below widens ordinal peers by the redacted content
 		// that the transform fingerprints, so this is gated on
 		// SynthesizeInsertID (unlike metrics, where partial retries always
-		// widen ordinal peers). When any record in the batch matches redaction,
-		// the per-attempt remembering Redactor retains the full step-0 redacted
-		// copy across the Storage Write Append RPC and any retry/backoff
-		// (scaling with sending_queue.num_consumers in-flight pushes and
-		// counting against memory_limiter); unmatched batches hold no extra
-		// copy (in == out), and references become GC-eligible as soon as
-		// pushLogData returns.
+		// widen ordinal peers). When any value in the batch (including
+		// resource/scope attributes or values exceeding MaxNestingDepth)
+		// triggers redaction, the per-attempt remembering Redactor retains the
+		// full step-0 redacted copy across the single in-flight Storage Write
+		// Append call (including any in-call transport/stream wait), scaling
+		// with sending_queue.num_consumers concurrent pushes and counting
+		// against memory_limiter; unmatched batches hold no extra copy
+		// (in == out). References become GC-eligible as soon as pushLogData
+		// returns, before any exporterhelper retry_on_failure backoff begins
+		// (which retains only the unredacted retry subset).
 		opts.Redactor = opts.Redactor.Remembering()
 	}
 

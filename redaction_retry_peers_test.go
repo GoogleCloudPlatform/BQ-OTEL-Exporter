@@ -1020,101 +1020,146 @@ func TestRedactionRememberingInFlightHeapReleasedAfterPush(t *testing.T) {
 		{name: "100pct-match", secretEvery: 1, hasMatch: true},
 	}
 
+	type heapSample struct {
+		inFlightDelta  int64
+		afterPushDelta int64
+		released       int64
+	}
+
 	measureSignal := func(
 		t *testing.T,
 		signal string,
-		setup func(t *testing.T, secretEvery int) (app *fakeAppender, push func() error, keepAlive func()),
+		setup func(t *testing.T, secretEvery int) (app *fakeAppender, push func() error, pushTiny func() error, keepAlive func()),
 	) {
 		t.Helper()
-		var noMatchInFlightDelta int64
+		var (
+			noMatchMeasured      bool
+			noMatchInFlightDelta int64
+		)
+
+		runCase := func(t *testing.T, caseName string, secretEvery int) heapSample {
+			t.Helper()
+			app, push, pushTiny, keepAlive := setup(t, secretEvery)
+			defer keepAlive()
+
+			// Warm up one-time encoder/regex/pool state before sampling.
+			app.outcome = bqi.AppendOutcome{AcknowledgedRows: batchSize}
+			if err := push(); err != nil {
+				t.Fatalf("warm-up push = %v, want nil", err)
+			}
+			// Push a tiny no-match batch right before sampling baseline so any
+			// leak that retains the last push's redacted copy holds only this
+			// 1-record batch at baseline time, preventing the measured push's
+			// retained copy from canceling out in afterPushDelta.
+			app.outcome = bqi.AppendOutcome{AcknowledgedRows: 1}
+			if err := pushTiny(); err != nil {
+				t.Fatalf("tiny warm-up push = %v, want nil", err)
+			}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			app.appendFn = func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+				close(entered)
+				<-release
+				return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+			}
+
+			baseline := sampleLiveHeapBytes()
+
+			errCh := make(chan error, 1)
+			go func() {
+				errCh <- push()
+			}()
+
+			select {
+			case <-entered:
+			case err := <-errCh:
+				t.Fatalf("push returned before Append: %v", err)
+			}
+			inFlight := sampleLiveHeapBytes()
+			close(release)
+
+			if err := <-errCh; err != nil {
+				t.Fatalf("push = %v, want nil", err)
+			}
+			afterPush := sampleLiveHeapBytes()
+			keepAlive()
+
+			inFlightDelta := int64(inFlight) - int64(baseline)
+			afterPushDelta := int64(afterPush) - int64(baseline)
+			released := int64(inFlight) - int64(afterPush)
+
+			t.Logf("%s %s (n=%d): baseline=%d B, in_flight=%d B (delta=%+d B), after_push=%d B (delta=%+d B, released=%d B)",
+				signal, caseName, batchSize, baseline, inFlight, inFlightDelta, afterPush, afterPushDelta, released)
+
+			return heapSample{
+				inFlightDelta:  inFlightDelta,
+				afterPushDelta: afterPushDelta,
+				released:       released,
+			}
+		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				app, push, keepAlive := setup(t, tc.secretEvery)
-				defer keepAlive()
-
-				// Warm up one-time encoder/regex/pool state before sampling.
-				app.outcome = bqi.AppendOutcome{AcknowledgedRows: batchSize}
-				if err := push(); err != nil {
-					t.Fatalf("warm-up push = %v, want nil", err)
-				}
-
-				entered := make(chan struct{})
-				release := make(chan struct{})
-				app.appendFn = func(_ context.Context, rows [][]byte) bqi.AppendOutcome {
-					close(entered)
-					<-release
-					return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
-				}
-
-				baseline := sampleLiveHeapBytes()
-
-				errCh := make(chan error, 1)
-				go func() {
-					errCh <- push()
-				}()
-
-				<-entered
-				inFlight := sampleLiveHeapBytes()
-				close(release)
-
-				if err := <-errCh; err != nil {
-					t.Fatalf("push = %v, want nil", err)
-				}
-				afterPush := sampleLiveHeapBytes()
-				keepAlive()
-
-				inFlightDelta := int64(inFlight) - int64(baseline)
-				afterPushDelta := int64(afterPush) - int64(baseline)
-				released := int64(inFlight) - int64(afterPush)
-
-				t.Logf("%s %s (n=%d): baseline=%d B, in_flight=%d B (delta=%+d B), after_push=%d B (delta=%+d B, released=%d B)",
-					signal, tc.name, batchSize, baseline, inFlight, inFlightDelta, afterPush, afterPushDelta, released)
-
 				if !tc.hasMatch {
-					noMatchInFlightDelta = inFlightDelta
+					noMatchInFlightDelta = runCase(t, tc.name, tc.secretEvery).inFlightDelta
+					noMatchMeasured = true
 					return
 				}
 
-				extraOverNoMatch := inFlightDelta - noMatchInFlightDelta
+				if !noMatchMeasured {
+					noMatchInFlightDelta = runCase(t, "no-match", 0).inFlightDelta
+					noMatchMeasured = true
+				}
+				sample := runCase(t, tc.name, tc.secretEvery)
+
+				extraOverNoMatch := sample.inFlightDelta - noMatchInFlightDelta
 				t.Logf("%s %s extra in-flight live heap over no-match: %+d B", signal, tc.name, extraOverNoMatch)
 				if extraOverNoMatch <= 0 {
-					t.Fatalf("%s %s: expected in-flight live heap delta (%d B) to exceed no-match (%d B) while remembering redacted copy",
-						signal, tc.name, inFlightDelta, noMatchInFlightDelta)
+					t.Fatalf("%s %s: expected in-flight live heap delta (%d B) to exceed no-match (%d B) while remembering redacted copy (update this test and the Remembering docs if the retention was removed on purpose)",
+						signal, tc.name, sample.inFlightDelta, noMatchInFlightDelta)
 				}
-				if maxResidual := extraOverNoMatch / 4; afterPushDelta > maxResidual {
+				if maxResidual := extraOverNoMatch / 4; sample.afterPushDelta > maxResidual {
 					t.Fatalf("%s %s: post-push live heap delta = %d B exceeds 25%% of retained redacted copy (%d B); redacted batch may still be retained after push return",
-						signal, tc.name, afterPushDelta, maxResidual)
+						signal, tc.name, sample.afterPushDelta, maxResidual)
 				}
-				if minReleased := extraOverNoMatch * 3 / 4; released < minReleased {
+				if minReleased := extraOverNoMatch * 3 / 4; sample.released < minReleased {
 					t.Fatalf("%s %s: released live heap after push = %d B, want at least %d B (75%% of %d B extra in-flight heap)",
-						signal, tc.name, released, minReleased, extraOverNoMatch)
+						signal, tc.name, sample.released, minReleased, extraOverNoMatch)
 				}
 			})
 		}
 	}
 
 	t.Run("logs", func(t *testing.T) {
-		measureSignal(t, "logs", func(t *testing.T, secretEvery int) (*fakeAppender, func() error, func()) {
+		measureSignal(t, "logs", func(t *testing.T, secretEvery int) (*fakeAppender, func() error, func() error, func()) {
 			t.Helper()
 			le, app := newRetryPeersLogsExporter(t, noop.NewMeterProvider(), true)
 			ld := retryPeersBulkLogs(batchSize, secretEvery)
-			return app, func() error { return le.pushLogData(ctx, ld) }, func() {
-				runtime.KeepAlive(le)
-				runtime.KeepAlive(ld)
-			}
+			tiny := retryPeersBulkLogs(1, 0)
+			return app,
+				func() error { return le.pushLogData(ctx, ld) },
+				func() error { return le.pushLogData(ctx, tiny) },
+				func() {
+					runtime.KeepAlive(le)
+					runtime.KeepAlive(ld)
+				}
 		})
 	})
 
 	t.Run("metrics", func(t *testing.T) {
-		measureSignal(t, "metrics", func(t *testing.T, secretEvery int) (*fakeAppender, func() error, func()) {
+		measureSignal(t, "metrics", func(t *testing.T, secretEvery int) (*fakeAppender, func() error, func() error, func()) {
 			t.Helper()
 			me, app := newRetryPeersMetricsExporter(t, noop.NewMeterProvider(), true)
 			md := retryPeersBulkMetrics(batchSize, secretEvery)
-			return app, func() error { return me.pushMetricsData(ctx, md) }, func() {
-				runtime.KeepAlive(me)
-				runtime.KeepAlive(md)
-			}
+			tiny := retryPeersBulkMetrics(1, 0)
+			return app,
+				func() error { return me.pushMetricsData(ctx, md) },
+				func() error { return me.pushMetricsData(ctx, tiny) },
+				func() {
+					runtime.KeepAlive(me)
+					runtime.KeepAlive(md)
+				}
 		})
 	})
 }

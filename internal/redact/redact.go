@@ -465,15 +465,18 @@ func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
 //
 //   - Live-heap retention: when at least one value matches redaction (or
 //     exceeds MaxNestingDepth), the memo retains the full step-0 redacted copy
-//     of the batch until the push returns (across the Storage Write Append RPC
-//     and any retry/backoff), scaling with sending_queue.num_consumers
-//     concurrent in-flight pushes and counting against memory_limiter. When
+//     of the batch until the push returns, so for the duration of the single
+//     in-flight Storage Write Append call (including any in-call
+//     transport/stream wait). That scales with sending_queue.num_consumers
+//     concurrent in-flight pushes and counts against memory_limiter. When
 //     nothing in the batch matches redaction, Logs and Metrics return the
 //     input untouched (in == out), so no extra copy is held. Once the push
 //     returns and the remembering Redactor goes out of scope, all references
-//     become GC-eligible immediately. New therefore returns a Redactor that
-//     does not remember: shared by every push, it would hold on to a batch
-//     long after the push had returned.
+//     become GC-eligible immediately, before exporterhelper's retry_on_failure
+//     backoff begins (which holds only the unredacted retry subset; the next
+//     attempt redacts that subset with a new remembering Redactor). New
+//     therefore returns a Redactor that does not remember: shared by every
+//     push, it would hold on to a batch long after the push had returned.
 //   - The batch shows the input as Logs or Metrics saw it. The input must
 //     not change between that call and CloneLogs or CloneMetrics.
 //
