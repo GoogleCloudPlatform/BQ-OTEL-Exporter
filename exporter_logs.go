@@ -54,9 +54,16 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		offloadFailures = append(offloadFailures, offloadFailure{index: index, err: err})
 	}
 	if opts.SynthesizeInsertID {
-		// A partial retry below picks ordinal peers by the redacted content
-		// that the transform fingerprints. The Redactor for this attempt keeps
-		// the batch the transform redacts, so that step can read it.
+		// A partial retry below widens ordinal peers by the redacted content
+		// that the transform fingerprints, so this is gated on
+		// SynthesizeInsertID (unlike metrics, where partial retries always
+		// widen ordinal peers). When any record in the batch matches redaction,
+		// the per-attempt remembering Redactor retains the full step-0 redacted
+		// copy across the Storage Write Append RPC and any retry/backoff
+		// (scaling with sending_queue.num_consumers in-flight pushes and
+		// counting against memory_limiter); unmatched batches hold no extra
+		// copy (in == out), and references become GC-eligible as soon as
+		// pushLogData returns.
 		opts.Redactor = opts.Redactor.Remembering()
 	}
 
@@ -134,7 +141,7 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 			candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
 		}
 		ldForPeers := ld
-		if opts.Redactor != nil && len(decision.retryableIndices) > 0 {
+		if opts.Redactor != nil {
 			// Peer fingerprints must see the post-redaction content that LogRows
 			// hashed. opts.Redactor hands back the batch it redacted for the
 			// transform above: ld is not redacted again, OnRedact does not fire

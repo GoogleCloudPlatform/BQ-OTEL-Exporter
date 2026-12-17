@@ -22,11 +22,9 @@
 // InstrumentationScope attributes are shared by every record in their group,
 // so they are scanned and masked once per group, not once per record.
 //
-// A batch is redacted once per export attempt. The Redactor that Remembering
-// returns keeps the batch that Logs or Metrics returned, so a later step of
-// the same attempt that needs the redacted content again reads that batch
-// through CloneLogs or CloneMetrics instead of redacting the input a second
-// time.
+// The Redactor that Remembering returns keeps the batch that Logs or Metrics
+// returned, so the retry-peer step of the same attempt reuses that batch
+// through CloneLogs or CloneMetrics instead of redacting the input again.
 package redact // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 
 import (
@@ -460,21 +458,26 @@ func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
 // Remembering returns a Redactor that works like r and also keeps the batch
 // that its latest Logs call and its latest Metrics call returned. CloneLogs
 // and CloneMetrics return that batch when they are given the same input, so
-// the input is not scanned and copied a second time.
+// the retry-peer step reuses that batch instead of redacting the input again.
 //
-// Make one for each export attempt and drop it when the attempt ends. The
-// transform redacts the batch once, and whatever needs the redacted content
-// afterwards reads the batch the transform built. Two things follow from
-// keeping it:
+// Make one for each export attempt and drop it when the attempt ends. Two
+// things follow from keeping the batch:
 //
-//   - The batch stays in memory until the Redactor is dropped or redacts the
-//     next batch of that signal. New therefore returns a Redactor that does
-//     not remember: shared by every push, it would hold on to a batch long
-//     after the push had returned.
+//   - Live-heap retention: when at least one value matches redaction (or
+//     exceeds MaxNestingDepth), the memo retains the full step-0 redacted copy
+//     of the batch until the push returns (across the Storage Write Append RPC
+//     and any retry/backoff), scaling with sending_queue.num_consumers
+//     concurrent in-flight pushes and counting against memory_limiter. When
+//     nothing in the batch matches redaction, Logs and Metrics return the
+//     input untouched (in == out), so no extra copy is held. Once the push
+//     returns and the remembering Redactor goes out of scope, all references
+//     become GC-eligible immediately. New therefore returns a Redactor that
+//     does not remember: shared by every push, it would hold on to a batch
+//     long after the push had returned.
 //   - The batch shows the input as Logs or Metrics saw it. The input must
 //     not change between that call and CloneLogs or CloneMetrics.
 //
-// A nil r, or one without rules, is returned as it is.
+// A nil or zero-value Redactor is returned as it is.
 func (r *Redactor) Remembering() *Redactor {
 	if r.isNoOp() {
 		return r

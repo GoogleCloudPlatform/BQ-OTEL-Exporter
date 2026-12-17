@@ -45,9 +45,15 @@ func (e *metricsExporter) shutdown(ctx context.Context) error {
 func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metrics) error {
 	opID := diag.OperationID()
 
-	// A partial retry below picks ordinal peers by the redacted content that
-	// the transform fingerprints. The Redactor for this attempt keeps the batch
-	// the transform redacts, so that step can read it.
+	// A partial retry below always widens ordinal peers by the redacted
+	// content that the transform fingerprints (unlike logs, which gate this on
+	// SynthesizeInsertID), so Remembering is called unconditionally here. When
+	// any point in the batch matches redaction, the per-attempt remembering
+	// Redactor retains the full step-0 redacted copy across the Storage Write
+	// Append RPC and any retry/backoff (scaling with
+	// sending_queue.num_consumers in-flight pushes and counting against
+	// memory_limiter); unmatched batches hold no extra copy (in == out), and
+	// references become GC-eligible as soon as pushMetricsData returns.
 	opts := e.opts
 	opts.Redactor = opts.Redactor.Remembering()
 
@@ -105,7 +111,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 	candidates := validRecordIndices(candidateCells, decision.rowErrors)
 	mdForPeers := md
-	if opts.Redactor != nil && len(decision.retryableIndices) > 0 {
+	if opts.Redactor != nil {
 		// Peer fingerprints must see the post-redaction content that MetricRows
 		// hashed. opts.Redactor hands back the batch it redacted for the
 		// transform above: md is not redacted again, OnRedact does not fire

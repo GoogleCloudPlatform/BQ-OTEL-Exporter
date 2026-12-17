@@ -34,6 +34,8 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 )
 
 const benchBatchSize = 100
@@ -427,6 +429,64 @@ func benchmarkPartialRetryUnderRedaction(b *testing.B, secretEvery int) {
 		for range b.N {
 			if err := me.pushMetricsData(ctx, md); err == nil {
 				b.Fatal("pushMetricsData = nil, want a retryable error")
+			}
+		}
+	})
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_NoMatch measures a fully
+// acknowledged push while redaction is enabled and no record matches any rule.
+// Remembering holds in == out, so no extra batch copy is retained across Append.
+func BenchmarkCommonSuccessPathUnderRedaction_NoMatch(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 0)
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_1Pct measures a fully acknowledged
+// push while redaction is enabled and one record in a hundred holds a secret.
+func BenchmarkCommonSuccessPathUnderRedaction_1Pct(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 100)
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_100Pct measures a fully acknowledged
+// push while redaction is enabled and every record holds a secret.
+func BenchmarkCommonSuccessPathUnderRedaction_100Pct(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 1)
+}
+
+func benchmarkCommonSuccessPathUnderRedaction(b *testing.B, secretEvery int) {
+	ctx := context.Background()
+	outcome := bqi.AppendOutcome{AcknowledgedRows: benchRetryBatchSize}
+
+	b.Run("logs", func(b *testing.B) {
+		le, app := newRetryPeersLogsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		ld := retryPeersBulkLogs(benchRetryBatchSize, secretEvery)
+		if err := le.pushLogData(ctx, ld); err != nil {
+			b.Fatalf("warm-up pushLogData = %v, want nil", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := le.pushLogData(ctx, ld); err != nil {
+				b.Fatalf("pushLogData = %v, want nil", err)
+			}
+		}
+	})
+
+	b.Run("metrics", func(b *testing.B) {
+		me, app := newRetryPeersMetricsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		md := retryPeersBulkMetrics(benchRetryBatchSize, secretEvery)
+		if err := me.pushMetricsData(ctx, md); err != nil {
+			b.Fatalf("warm-up pushMetricsData = %v, want nil", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := me.pushMetricsData(ctx, md); err != nil {
+				b.Fatalf("pushMetricsData = %v, want nil", err)
 			}
 		}
 	})
