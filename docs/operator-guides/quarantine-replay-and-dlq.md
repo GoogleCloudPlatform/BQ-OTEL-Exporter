@@ -29,7 +29,7 @@ OTLP/HTTP receiver.
 | `-otlp-compression` | string | `""` | Compression of `-otlp-endpoint` request bodies: `gzip`, or `none` or empty for no compression. |
 | `-rate-limit` | float64 | `0` | Maximum records replayed per second (0 means no limit). |
 | `-checkpoint-file` | string | `""` | File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record. |
-| `-format` | string | `text` | Summary format: `text` (a line on stderr) or `json` (one JSON object on stdout with the counters of the text summary and, when the run fails, an `error` field; needs `-output` set to a file, `-otlp-endpoint`, or `-dry-run`). |
+| `-format` | string | `text` | Summary format: `text` (a line on stderr) or `json` (one JSON object on stdout with the counters of the text summary and, when a started replay or output finish fails, an `error` field; pre-replay setup errors such as input/output open or client auth failures write to stderr and exit 1 without JSON on stdout; needs `-output` set to a file, `-otlp-endpoint`, or `-dry-run`). |
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |

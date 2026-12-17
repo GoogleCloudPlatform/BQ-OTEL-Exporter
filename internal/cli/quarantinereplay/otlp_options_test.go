@@ -13,11 +13,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -377,7 +379,8 @@ func TestOTLPHeaderFormattingRedactsValue(t *testing.T) {
 	if got := h.String(); got != want {
 		t.Errorf("String() = %q, want %q", got, want)
 	}
-	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x", "%X", "%T%v"} {
+	hexSecret := hex.EncodeToString([]byte(testSecret))
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x", "%X", "%T %[1]v"} {
 		for name, arg := range map[string]any{
 			"value":   h,
 			"pointer": &h,
@@ -385,7 +388,8 @@ func TestOTLPHeaderFormattingRedactsValue(t *testing.T) {
 			"struct":  struct{ H OTLPHeader }{h},
 			"options": OTLPHTTPSinkOptions{Headers: []OTLPHeader{h}},
 		} {
-			if got := fmt.Sprintf(verb, arg); strings.Contains(got, testSecret) {
+			got := fmt.Sprintf(verb, arg)
+			if strings.Contains(got, testSecret) || strings.Contains(strings.ToLower(got), hexSecret) {
 				t.Errorf("Sprintf(%q, %s) = %q, want the value redacted", verb, name, got)
 			}
 		}
@@ -402,8 +406,33 @@ func TestOTLPHeaderFormattingRedactsValue(t *testing.T) {
 	}
 }
 
+func TestOTLPHTTPSinkFormattingRedactsHeaders(t *testing.T) {
+	sink, err := NewOTLPHTTPSink("https://collector.example.com:4318", OTLPHTTPSinkOptions{
+		Headers: []OTLPHeader{{Name: "Authorization", Value: "Bearer " + testSecret}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	hexSecret := hex.EncodeToString([]byte(testSecret))
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%T %[1]v"} {
+		got := fmt.Sprintf(verb, sink)
+		if strings.Contains(got, testSecret) || strings.Contains(strings.ToLower(got), hexSecret) {
+			t.Errorf("Sprintf(%q, sink) = %q, want header value redacted", verb, got)
+		}
+	}
+	if got := sink.String(); !strings.Contains(got, "Authorization=[REDACTED]") || strings.Contains(got, testSecret) {
+		t.Errorf("sink.String() = %q, want redacted header summary", got)
+	}
+	if got := (*OTLPHTTPSink)(nil).String(); got != "<nil>" {
+		t.Errorf("(*OTLPHTTPSink)(nil).String() = %q, want <nil>", got)
+	}
+}
+
 func TestOTLPTLSConfigPinsTLS12Floor(t *testing.T) {
 	pool := x509.NewCertPool()
+	otherPool := x509.NewCertPool()
 	for _, tc := range []struct {
 		name string
 		base *tls.Config
@@ -415,6 +444,7 @@ func TestOTLPTLSConfigPinsTLS12Floor(t *testing.T) {
 		{"base with a TLS 1.1 floor", &tls.Config{MinVersion: tls.VersionTLS11}, tls.VersionTLS12},
 		{"base with the same floor", &tls.Config{MinVersion: tls.VersionTLS12}, tls.VersionTLS12},
 		{"base with a higher floor", &tls.Config{MinVersion: tls.VersionTLS13}, tls.VersionTLS13},
+		{"base with insecure and RootCAs overridden by opts", &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, RootCAs: otherPool}, tls.VersionTLS12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var baseFloor uint16
@@ -555,10 +585,11 @@ func TestLoopbackOnlyControl(t *testing.T) {
 
 func TestOTLPHTTPSinkTLS(t *testing.T) {
 	rc := &captureReceiver{}
-	srv := httptest.NewTLSServer(rc)
-	defer srv.Close()
+	srv := httptest.NewUnstartedServer(rc)
 	// The server discards the handshake errors the failing subtests cause.
-	srv.Config.ErrorLog = nil
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+	srv.StartTLS()
+	defer srv.Close()
 	caPool, err := LoadOTLPCAFile(writeTestFile(t, "ca.pem", serverCertPEM(srv)))
 	if err != nil {
 		t.Fatalf("LoadOTLPCAFile: %v", err)
@@ -654,6 +685,10 @@ func TestNewOTLPHTTPSinkRejectsUserInfo(t *testing.T) {
 		"https://@collector.example.com",
 		"ftp://operator:" + testSecret + "@collector.example.com",
 		"https://operator:" + testSecret + "@collector.example.com/?query=1",
+		"alice:" + testSecret + "@otel.example.com:4318",
+		"https:alice:" + testSecret + "@otel.example.com:4318",
+		"alice@" + testSecret + ".otel.example.com",
+		"https://otel.example.com:4318/alice:" + testSecret + "@path",
 	} {
 		sink, err := NewOTLPHTTPSink(endpoint, OTLPHTTPSinkOptions{})
 		if err == nil {
@@ -664,8 +699,26 @@ func TestNewOTLPHTTPSinkRejectsUserInfo(t *testing.T) {
 		if !strings.Contains(err.Error(), "user information is not permitted") {
 			t.Errorf("NewOTLPHTTPSink(%q) error = %q, want the user-information error", endpoint, err)
 		}
-		if strings.Contains(err.Error(), testSecret) || strings.Contains(err.Error(), "operator") {
+		if strings.Contains(err.Error(), testSecret) || strings.Contains(err.Error(), "operator") || strings.Contains(err.Error(), "alice") {
 			t.Errorf("error %q quotes the URL's user information", err)
+		}
+	}
+
+	for _, endpoint := range []string{
+		"https://otel.example.com:4318/v1/logs?token=" + testSecret + "#frag",
+		"https://otel.example.com:4318/v1/logs?" + testSecret,
+		"https://otel.example.com:4318/v1/logs#" + testSecret,
+		"ftp://" + testSecret + ".example.com:4318",
+		"https:///v1/" + testSecret,
+	} {
+		sink, err := NewOTLPHTTPSink(endpoint, OTLPHTTPSinkOptions{})
+		if err == nil {
+			sink.Close()
+			t.Errorf("NewOTLPHTTPSink(%q) succeeded, want an error", endpoint)
+			continue
+		}
+		if strings.Contains(err.Error(), testSecret) {
+			t.Errorf("error %q quotes part of the untrusted URL", err)
 		}
 	}
 
@@ -676,6 +729,7 @@ func TestNewOTLPHTTPSinkRejectsUserInfo(t *testing.T) {
 		"https://operator:" + testSecret + "@[::1",
 		"https://operator:" + testSecret + "@collector example.com",
 		"http://operator:" + testSecret + "%zz@127.0.0.1:4318",
+		"alice@" + testSecret + ".otel.example.com:4318",
 	} {
 		sink, err := NewOTLPHTTPSink(endpoint, OTLPHTTPSinkOptions{})
 		if err == nil {
@@ -930,6 +984,32 @@ func TestLoadOTLPCAFile(t *testing.T) {
 		pool, err := LoadOTLPCAFile(filepath.Join(t.TempDir(), "absent.pem"))
 		if !errors.Is(err, os.ErrNotExist) || pool != nil {
 			t.Fatalf("LoadOTLPCAFile = %v, %v, want no pool and a not-exist error", pool, err)
+		}
+	})
+
+	t.Run("directory rejected", func(t *testing.T) {
+		pool, err := LoadOTLPCAFile(t.TempDir())
+		if err == nil || pool != nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("LoadOTLPCAFile(dir) = %v, %v, want directory error", pool, err)
+		}
+	})
+
+	t.Run("non-regular file rejected", func(t *testing.T) {
+		info, err := os.Stat(os.DevNull)
+		if err != nil || info.Mode().IsRegular() {
+			t.Skip("os.DevNull unavailable as non-regular device")
+		}
+		pool, err := LoadOTLPCAFile(os.DevNull)
+		if err == nil || pool != nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("LoadOTLPCAFile(%s) = %v, %v, want non-regular file error", os.DevNull, pool, err)
+		}
+	})
+
+	t.Run("oversized CA file rejected", func(t *testing.T) {
+		huge := slices.Concat(bytes.Repeat([]byte("# comment\n"), (1<<20)/10+10), certA)
+		pool, err := LoadOTLPCAFile(writeTestFile(t, "huge.pem", huge))
+		if err == nil || pool != nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("LoadOTLPCAFile(huge) = %v, %v, want exceeds maximum size error", pool, err)
 		}
 	})
 }

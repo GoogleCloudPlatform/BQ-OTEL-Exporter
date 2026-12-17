@@ -108,7 +108,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 2
 	}
 	if fs.NArg() > 0 {
-		return usage("unexpected arguments %q", fs.Args())
+		return usage("unexpected positional arguments (got %d)", fs.NArg())
 	}
 	if err := authFlags.Validate(); err != nil {
 		return usage("%v", err)

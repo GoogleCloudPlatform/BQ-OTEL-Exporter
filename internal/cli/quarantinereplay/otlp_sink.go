@@ -117,16 +117,16 @@ func NewOTLPHTTPSink(endpoint string, opts OTLPHTTPSinkOptions) (*OTLPHTTPSink, 
 		return nil, errors.New("invalid OTLP endpoint: malformed URL")
 	}
 	switch {
-	case u.User != nil || strings.Contains(u.Host, "@"):
+	case u.User != nil || strings.Contains(u.Host, "@") || strings.Contains(u.Opaque, "@") || strings.Contains(u.Path, "@"):
 		// Checked first, and without quoting the URL, so that no later
 		// message can show a user name or password.
 		return nil, errors.New("invalid OTLP endpoint: user information is not permitted in the URL; send credentials in a header")
 	case u.Scheme != "http" && u.Scheme != "https":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: the scheme must be http or https", u.Redacted())
+		return nil, errors.New("invalid OTLP endpoint: the scheme must be http or https")
 	case u.Host == "":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: it names no host", u.Redacted())
-	case u.RawQuery != "" || u.Fragment != "":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: it must not carry a query or fragment", u.Redacted())
+		return nil, errors.New("invalid OTLP endpoint: it names no host")
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "":
+		return nil, errors.New("invalid OTLP endpoint: it must not carry a query or fragment")
 	case opts.Timeout < 0:
 		return nil, fmt.Errorf("OTLP timeout must not be negative, got %v", opts.Timeout)
 	case opts.MaxAttempts < 0:
@@ -190,6 +190,20 @@ func otlpLoopbackOnly(scheme string, opts OTLPHTTPSinkOptions) bool {
 	return opts.InsecureSkipVerify || (scheme == "http" && len(opts.Headers) > 0)
 }
 
+// String returns a summary of the sink with header values redacted.
+func (s *OTLPHTTPSink) String() string {
+	if s == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("OTLPHTTPSink{endpoint:%q, headers:%v, gzip:%t}", s.display, s.headers, s.gzip)
+}
+
+// Format implements fmt.Formatter so that every verb, %#v and %+v included,
+// prints the redacted summary without exposing header values.
+func (s *OTLPHTTPSink) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, s.String())
+}
+
 // otlpTLSConfig returns the sink's TLS settings: a copy of base, the
 // settings of the transport the sink's own was cloned from, with opts
 // applied. The TLS 1.2 floor is set explicitly rather than left to the
@@ -200,12 +214,8 @@ func otlpTLSConfig(base *tls.Config, opts OTLPHTTPSinkOptions) *tls.Config {
 		cfg = base.Clone()
 		cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
 	}
-	if opts.RootCAs != nil {
-		cfg.RootCAs = opts.RootCAs
-	}
-	if opts.InsecureSkipVerify {
-		cfg.InsecureSkipVerify = true
-	}
+	cfg.RootCAs = opts.RootCAs
+	cfg.InsecureSkipVerify = opts.InsecureSkipVerify
 	return cfg
 }
 

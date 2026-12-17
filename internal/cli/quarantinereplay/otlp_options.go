@@ -13,7 +13,6 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"syscall"
 )
@@ -26,7 +25,8 @@ const (
 	// with Content-Encoding: gzip.
 	OTLPCompressionGzip = "gzip"
 
-	otlpRedacted = "[REDACTED]"
+	maxOTLPCAFileBytes = 1 << 20
+	otlpRedacted       = "[REDACTED]"
 )
 
 // pemBeginMarker and pemEndMarker start the boundary lines of a PEM block.
@@ -195,13 +195,41 @@ func validEnvName(name string) bool {
 	return true
 }
 
+func readOTLPCAFile(path string) ([]byte, error) {
+	f, err := openOTLPCAFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("opening CA file %q: %w", path, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat CA file %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("CA file %q is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA file %q is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxOTLPCAFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading CA file %q: %w", path, err)
+	}
+	if len(data) > maxOTLPCAFileBytes {
+		return nil, fmt.Errorf("CA file %q exceeds maximum size of %d bytes", path, maxOTLPCAFileBytes)
+	}
+	return data, nil
+}
+
 // LoadOTLPCAFile reads a PEM bundle of CA certificates for
 // OTLPHTTPSinkOptions.RootCAs. A file that holds no certificate, a block
 // that is not a certificate, a certificate that does not parse, or a
 // damaged block anywhere in the file is an error, so a damaged bundle is
 // never trusted in part. Text between blocks, such as comments, is allowed.
 func LoadOTLPCAFile(path string) (*x509.CertPool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readOTLPCAFile(path)
 	if err != nil {
 		return nil, err
 	}
