@@ -10,11 +10,13 @@ Storage.
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `-project` | string | `""` | BigQuery project that holds `-dataset`; the view dry runs run as query jobs in it (required). |
-| `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required). |
+| `-project` | string | `""` | BigQuery project that holds `-dataset`; the view dry runs run as query jobs in it (required) unless `-config` supplies the exporter's `project`. |
+| `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required) unless `-config` supplies the exporter's `dataset`. |
 | `-location` | string | `""` | BigQuery dataset and dry-run query job location (auto-detected from dataset metadata when empty). |
+| `-config` | string | `""` | Collector configuration YAML file; the `project`, `dataset`, table names, `quarantine.enabled`, credentials, and endpoints of its `bigquery` exporter become the defaults of the matching flags, and a flag set on the command line wins. See [Reading the Collector Configuration](#reading-the-collector-configuration). |
+| `-exporter` | string | `""` | Component ID of the exporter that `-config` reads, `bigquery` or `bigquery/<name>`; needed when the file defines more than one `bigquery` exporter. |
 | `-signals` | string | `traces,logs,metrics` | Comma-separated signals whose tables and companion views are checked: traces, logs, metrics. |
-| `-quarantine` | bool | `true` | Check the quarantine table (`-quarantine=false` when the deployment does not enable quarantine). |
+| `-quarantine` | bool | `true` | Check the quarantine table (`-quarantine=false` when the deployment does not enable quarantine; with `-config`, defaults to the exporter's `quarantine.enabled`). |
 | `-traces-table` | string | `otel_spans` | Span table (the exporter's `traces.table`). |
 | `-logs-table` | string | `otel_logs` | Log table (the exporter's `logs.table`). |
 | `-metrics-table` | string | `otel_metrics` | Metric table (the exporter's `metrics.table`). |
@@ -56,6 +58,82 @@ bq-otel-validate \
   -dataset=otel \
   -quarantine=false
 ```
+
+### Reading the Collector Configuration
+
+`-config` reads one `bigquery` exporter block of a Collector configuration
+file, so the destination and the credentials are not typed a second time. Each
+setting below becomes the default of its flag. A flag set on the command line
+wins, and the setting it replaces is not read at all.
+
+| Exporter setting | Flag |
+|------------------|------|
+| `project` | `-project` |
+| `dataset` | `-dataset` |
+| `traces.table`, `logs.table`, `metrics.table` | `-traces-table`, `-logs-table`, `-metrics-table` |
+| `quarantine.enabled` | `-quarantine` (off unless the exporter enables quarantine) |
+| `quarantine.table` | `-quarantine-table` (checked only while quarantine is enabled; pass `-quarantine` too if the exporter leaves `quarantine.enabled` off) |
+| `credentials.file` | `-credentials-file` |
+| `credentials.impersonate_service_account` | `-impersonate-service-account` |
+| `credentials.quota_project` | `-quota-project` |
+| `credentials.universe_domain` | `-universe-domain` |
+| `endpoint.admin_url` | `-bigquery-endpoint` for the `schema`, `views`, and `iam` checks (requires an explicit trailing-slash path such as `/bigquery/v2/`) |
+| `endpoint.url` and `endpoint.insecure` | `-bigquery-endpoint` for the `storage-write` check |
+
+When the exporter block sets `project` and `dataset`, `-config` is the only
+flag the run needs. The flags still override single settings. This run checks
+a staging dataset with the table names, quarantine switch, credentials, and
+endpoints of the `bigquery/prod` exporter:
+
+```bash
+bq-otel-validate \
+  -config=/etc/otelcol/config.yaml \
+  -exporter=bigquery/prod \
+  -project=my-staging-project \
+  -dataset=otel_staging
+```
+
+- **One exporter**: `-exporter` names the exporter by its component ID. Without
+  it the file must define exactly one `bigquery` exporter; with several, the
+  run stops and lists them.
+- **Only the exporter block is read**: `-signals`, `-checks`, and `-location`
+  do not come from the file. Pass `-signals` when the exporter is not in a
+  pipeline of every signal; the dataset location is detected from the dataset.
+  When the Collector merges several configuration sources, pass the file that
+  holds the exporter block and set what the other sources add with flags.
+- **Environment variables**: `${env:NAME}`, `${env:NAME:-default}`, and
+  `${NAME}` expand from the environment of the command, so export the
+  variables the Collector runs with. A variable that is unset and has no
+  default stops the run instead of reading as empty, and other providers such
+  as `${file:...}` are not resolved; pass the flag for that setting instead.
+- **Credentials**: `-credentials-file` or `-impersonate-service-account`
+  replaces the exporter's whole credential source, and an empty
+  `-credentials-file=` selects Application Default Credentials. Relative
+  `credentials.file` paths resolve against `bq-otel-validate`'s working
+  directory. `credentials.json`, `credentials.impersonate_delegates`, and
+  `credentials.sts_audience` have no flag, so the run stops unless one of the
+  two credential flags is set; `credentials.json` is refused fail-closed
+  without expanding `${env:...}` references, even if the referenced variable is
+  empty or unset.
+- **Endpoints**: the exporter's REST and Storage Write endpoints are used for
+  their own checks, so one run covers both. `endpoint.admin_url` must include
+  an explicit trailing-slash path (such as `/bigquery/v2/`) so
+  `bq-otel-validate` checks the exact URL the exporter calls instead of
+  rewriting an empty or `/` path. `-bigquery-endpoint` replaces the whole
+  `endpoint` block. Unless it is set, `endpoint.without_authentication` stops
+  the run, and so does a gRPC resolver scheme in `endpoint.url` (such as
+  `dns:///`) when the `storage-write` check runs.
+- **Trusted input**: use `-config` only with a configuration you trust, as you
+  would to start a Collector. Its `credentials` and `endpoint` settings choose
+  the credentials the command loads and the hosts that receive its access
+  token.
+
+A file that cannot be used exits with status `2`, like an invalid flag.
+Messages about the file name the setting, such as
+`exporters::bigquery/prod::traces::table`, and do not print its values;
+`credentials.json` is never read. A value that fails the validation of its
+flag, such as an invalid dataset ID, is reported as it is for the flag,
+followed by the list of flags that took the exporter's value.
 
 ### Custom Partitioning and Clustering (`auto_create.tables: false`)
 
