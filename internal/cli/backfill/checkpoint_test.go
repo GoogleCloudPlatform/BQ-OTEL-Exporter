@@ -577,6 +577,7 @@ func TestCheckpointAtomicWriteOrderAppendAndRollback(t *testing.T) {
 			record("openAppend")
 			return origFS.openAppend(name)
 		},
+		openWrite:    origFS.openWrite,
 		writeFile:    origFS.writeFile,
 		truncateFile: origFS.truncateFile,
 		chmod: func(f *os.File, mode os.FileMode) error {
@@ -1321,6 +1322,373 @@ func TestCheckpointNearCapCompactionPreservesHeaderUpdatedAt(t *testing.T) {
 	}
 	if !slices.Equal(entries, []string{"exports/a.jsonl"}) {
 		t.Errorf("compacted entries = %q, want [exports/a.jsonl]", entries)
+	}
+}
+
+func TestCheckpointZeroEntryHeaderRebindAndCompletedMismatch(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 1, "a", spanStart)))
+
+	cpPath := filepath.Join(t.TempDir(), "rebind.jsonl")
+	// Seed a clean 0-entry header-only ledger from a prior run with a typo dataset.
+	typoScope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      "typo_dataset",
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	if _, err := openCheckpoint(cpPath, typoScope, false, func() time.Time { return receiveTime }); err != nil {
+		t.Fatalf("openCheckpoint(typo): %v", err)
+	}
+	beforeDry, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run against corrected scope accepts the 0-entry ledger without modifying disk.
+	cfgDry := e.config()
+	cfgDry.DryRun = true
+	cfgDry.CheckpointFile = cpPath
+	repDry := mustRun(t, cfgDry)
+	if repDry.Objects != 1 || repDry.SkippedCheckpointed != 0 {
+		t.Fatalf("dry-run rebind objects=%d skipped=%d, want 1 and 0", repDry.Objects, repDry.SkippedCheckpointed)
+	}
+	afterDry, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeDry, afterDry) {
+		t.Fatalf("dry-run modified 0-entry checkpoint file on disk")
+	}
+
+	// Normal run against corrected scope rebinds the 0-entry header atomically and completes.
+	cfgRun := e.config()
+	cfgRun.CheckpointFile = cpPath
+	repRun := mustRun(t, cfgRun)
+	if repRun.Objects != 1 || e.bq.RowCount("otel_spans") != 1 {
+		t.Fatalf("normal rebind objects=%d rows=%d, want 1 and 1", repRun.Objects, e.bq.RowCount("otel_spans"))
+	}
+	hdr, entries := readCheckpointLedger(t, cpPath)
+	if hdr.Dataset != testDataset {
+		t.Errorf("rebound header dataset = %q, want %q", hdr.Dataset, testDataset)
+	}
+	if !slices.Equal(entries, []string{"exports/a.jsonl"}) {
+		t.Errorf("rebound entries = %q, want [exports/a.jsonl]", entries)
+	}
+
+	// Once >=1 entry has completed, a scope mismatch MUST fail closed with ErrCheckpointMismatch.
+	cfgMismatch := e.config()
+	cfgMismatch.Dataset = "different_dataset"
+	cfgMismatch.CheckpointFile = cpPath
+	if _, err := Run(context.Background(), cfgMismatch); !errors.Is(err, ErrCheckpointMismatch) {
+		t.Fatalf("completed ledger mismatch err = %v, want ErrCheckpointMismatch", err)
+	}
+
+	// A 0-entry ledger with a torn partial entry line must also fail closed on scope mismatch.
+	tornPath := filepath.Join(t.TempDir(), "torn-rebind.jsonl")
+	tornData := string(beforeDry) + `{"object":"exports/in-flight`
+	if err := os.WriteFile(tornPath, []byte(tornData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgTorn := e.config()
+	cfgTorn.CheckpointFile = tornPath
+	if _, err := Run(context.Background(), cfgTorn); !errors.Is(err, ErrCheckpointMismatch) {
+		t.Fatalf("torn 0-entry ledger mismatch err = %v, want ErrCheckpointMismatch", err)
+	}
+}
+
+type blockingOpenStore struct {
+	inner  ObjectStore
+	mu     sync.Mutex
+	opened []string
+	onOpen func(ctx context.Context, name string)
+}
+
+func (s *blockingOpenStore) List(ctx context.Context, bucket, prefix string, fn func(Object) error) error {
+	return s.inner.List(ctx, bucket, prefix, fn)
+}
+
+func (s *blockingOpenStore) Open(ctx context.Context, bucket string, obj Object) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.opened = append(s.opened, obj.Name)
+	s.mu.Unlock()
+	if s.onOpen != nil {
+		s.onOpen(ctx, obj.Name)
+	}
+	return s.inner.Open(ctx, bucket, obj)
+}
+
+func (s *blockingOpenStore) openedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.opened)
+}
+
+func TestCheckpointConcurrentReservationContention(t *testing.T) {
+	origLimit := checkpointMaxBytes
+	t.Cleanup(func() { checkpointMaxBytes = origLimit })
+
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+
+	// Part 1: Deterministic 2-worker contention on cap = header + 1 entry:
+	// strictly 1 worker reserves & commits while the sibling fails reservation.
+	cpPath := filepath.Join(t.TempDir(), "contention.jsonl")
+	hdr := validScopeHeaderLine(t) + "\n"
+	if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entryA, err := checkpointEntryLine("exports/a.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointMaxBytes = int64(len(hdr)) + int64(len(entryA))
+
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint: %v", err)
+	}
+
+	reservedFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var commitErr, contendErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		n, rerr := cp.reserveCapacity("exports/a.jsonl")
+		if rerr != nil {
+			commitErr = rerr
+			close(reservedFirst)
+			return
+		}
+		close(reservedFirst)
+		<-releaseFirst
+		commitErr = cp.completeReserved("exports/a.jsonl", n)
+	}()
+	go func() {
+		defer wg.Done()
+		<-reservedFirst
+		_, contendErr = cp.reserveCapacity("exports/b.jsonl")
+		close(releaseFirst)
+	}()
+	wg.Wait()
+
+	if commitErr != nil {
+		t.Fatalf("winning worker commit failed: %v", commitErr)
+	}
+	if contendErr == nil || !strings.Contains(contendErr.Error(), "exceed maximum size") {
+		t.Fatalf("contending worker err = %v, want exceed maximum size", contendErr)
+	}
+	_, entries := readCheckpointLedger(t, cpPath)
+	if !slices.Equal(entries, []string{"exports/a.jsonl"}) {
+		t.Errorf("committed entries = %q, want strictly [exports/a.jsonl]", entries)
+	}
+
+	// Part 2: End-to-end Run with MaxWorkers=2 and cap = header + 1 entry,
+	// blocking inside readObject/Open so both workers contend concurrently:
+	// strictly 1 object opens and the contending worker aborts with 0 rows
+	// appended from the aborted object.
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 2, "a", spanStart)))
+	e.gcs.put("exports/b.jsonl", jsonl(spansLine(t, 2, "b", spanStart.Add(time.Minute))))
+
+	runCP := filepath.Join(t.TempDir(), "run-contention.jsonl")
+	if err := os.WriteFile(runCP, []byte(hdr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseStore := newCountingStore(t, e, nil)
+	store := &blockingOpenStore{
+		inner: baseStore.inner,
+		onOpen: func(ctx context.Context, _ string) {
+			// Hold worker 1 inside readObject until worker 2 hits reserveCapacity
+			// and cancels ctx via r.abort.
+			<-ctx.Done()
+		},
+	}
+	cfg := e.config()
+	cfg.MaxWorkers = 2
+	cfg.Store = store
+	cfg.CheckpointFile = runCP
+	_, runErr := Run(context.Background(), cfg)
+	if runErr == nil || !strings.Contains(runErr.Error(), "exceed maximum size") {
+		t.Fatalf("Run contention err = %v, want exceed maximum size", runErr)
+	}
+	if got := store.openedCount(); got != 1 {
+		t.Errorf("opened objects = %d, want strictly 1 (second worker must abort before Open)", got)
+	}
+	if got := e.bq.RowCount("otel_spans"); got != 0 {
+		t.Errorf("otel_spans rows = %d, want 0 after contention abort", got)
+	}
+}
+
+func TestCheckpointSequentialTwoObjectsExactCap(t *testing.T) {
+	origLimit := checkpointMaxBytes
+	t.Cleanup(func() { checkpointMaxBytes = origLimit })
+
+	e := newTestEnv(t)
+	e.gcs.put("exports/01.jsonl", jsonl(spansLine(t, 1, "a", spanStart)))
+	e.gcs.put("exports/02.jsonl", jsonl(spansLine(t, 1, "b", spanStart.Add(time.Minute))))
+
+	cpPath := filepath.Join(t.TempDir(), "seq-exact.jsonl")
+	hdr := validScopeHeaderLine(t) + "\n"
+	if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	line1, err := checkpointEntryLine("exports/01.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line2, err := checkpointEntryLine("exports/02.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointMaxBytes = int64(len(hdr)) + int64(len(line1)) + int64(len(line2))
+
+	cfg := e.config()
+	cfg.MaxWorkers = 1
+	cfg.CheckpointFile = cpPath
+	rep := mustRun(t, cfg)
+	if rep.Objects != 2 || e.bq.RowCount("otel_spans") != 2 {
+		t.Fatalf("objects=%d rows=%d, want 2 and 2", rep.Objects, e.bq.RowCount("otel_spans"))
+	}
+	_, entries := readCheckpointLedger(t, cpPath)
+	if !slices.Equal(entries, []string{"exports/01.jsonl", "exports/02.jsonl"}) {
+		t.Errorf("entries = %q, want [exports/01.jsonl exports/02.jsonl]", entries)
+	}
+}
+
+func TestCheckpointMultiCommitExactFitReservation(t *testing.T) {
+	origLimit := checkpointMaxBytes
+	t.Cleanup(func() { checkpointMaxBytes = origLimit })
+
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	cpPath := filepath.Join(t.TempDir(), "multi-exact.jsonl")
+	hdr := validScopeHeaderLine(t) + "\n"
+	if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	names := []string{
+		"exports/obj-01.jsonl",
+		"exports/obj-02.jsonl",
+		"exports/obj-03.jsonl",
+		"exports/obj-04.jsonl",
+		"exports/obj-final.jsonl",
+	}
+	totalCap := int64(len(hdr))
+	for _, name := range names {
+		line, err := checkpointEntryLine(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		totalCap += int64(len(line))
+	}
+	checkpointMaxBytes = totalCap
+
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint: %v", err)
+	}
+
+	// Commit the first 4 objects concurrently via reserveCapacity + completeReserved.
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			n, rerr := cp.reserveCapacity(names[idx])
+			if rerr != nil {
+				errs[idx] = rerr
+				return
+			}
+			errs[idx] = cp.completeReserved(names[idx], n)
+		}(i)
+	}
+	wg.Wait()
+	for i, cerr := range errs {
+		if cerr != nil {
+			t.Fatalf("worker %d failed: %v", i, cerr)
+		}
+	}
+
+	// Final object must fit the exact remaining cap (proving reservations were
+	// neither leaked nor double-released).
+	nFinal, err := cp.reserveCapacity(names[4])
+	if err != nil {
+		t.Fatalf("reserveCapacity(final) failed at exact remaining cap: %v", err)
+	}
+	if err := cp.completeReserved(names[4], nFinal); err != nil {
+		t.Fatalf("completeReserved(final) failed: %v", err)
+	}
+	cp.mu.Lock()
+	remReserved := cp.reservedBytes
+	gotBytes := cp.fileBytes
+	cp.mu.Unlock()
+	if remReserved != 0 {
+		t.Errorf("reservedBytes = %d after all commits, want 0", remReserved)
+	}
+	if gotBytes != totalCap {
+		t.Errorf("fileBytes = %d, want exact cap %d", gotBytes, totalCap)
+	}
+	// One more object beyond exact cap must now fail reservation.
+	if _, err := cp.reserveCapacity("exports/obj-over.jsonl"); err == nil || !strings.Contains(err.Error(), "exceed maximum size") {
+		t.Errorf("reserveCapacity past exact cap err = %v, want exceed maximum size", err)
+	}
+}
+
+func TestCheckpointStickyErrorShortCircuitsReserveCapacity(t *testing.T) {
+	origFS := defaultCheckpointFS
+	t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	cpPath := filepath.Join(t.TempDir(), "sticky-reserve.jsonl")
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint: %v", err)
+	}
+
+	defaultCheckpointFS.writeFile = func(*os.File, []byte) (int, error) {
+		return 0, syscall.EIO
+	}
+	if err := cp.markCompleted("exports/a.jsonl"); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("markCompleted err = %v, want syscall.EIO", err)
+	}
+
+	// reserveCapacity must immediately return the sticky error without reserving bytes.
+	n, err := cp.reserveCapacity("exports/next.jsonl")
+	if err == nil || !strings.Contains(err.Error(), "previously failed") || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("reserveCapacity after sticky writeErr = (%d, %v), want sticky syscall.EIO", n, err)
+	}
+	if n != 0 {
+		t.Errorf("reserved bytes = %d on sticky failure, want 0", n)
 	}
 }
 

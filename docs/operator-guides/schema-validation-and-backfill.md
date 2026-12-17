@@ -300,8 +300,10 @@ write — exceeding the 32 MiB cap aborts the run (if a prefix has enough object
 to approach 32 MiB of ledger entries, split the backfill across narrower GCS
 prefixes with separate checkpoint files). Each checkpoint file is scoped to its
 `-source-gcs-prefix`, `-signal`, `-start-time`/`-end-time` window, and
-destination dataset/tables (mismatches fail fast with exit code 2); use a
-separate checkpoint file per time window, signal, or destination. Combine with
+destination dataset/tables (mismatches once any object has completed fail fast
+with exit code 2; a clean 0-entry header-only file from an earlier run that
+failed before completing any object rebinds automatically to the corrected
+scope); use a separate checkpoint file per time window, signal, or destination. Combine with
 `-start-time` (inclusive) and `-end-time` (exclusive) to replay a bounded
 historical window:
 

@@ -98,6 +98,7 @@ func (s checkpointScope) diff(other checkpointScope) []string {
 type checkpointFS struct {
 	createTemp   func(dir, pattern string) (*os.File, error)
 	openAppend   func(name string) (*os.File, error)
+	openWrite    func(name string) (*os.File, error)
 	writeFile    func(f *os.File, p []byte) (int, error)
 	truncateFile func(f *os.File, size int64) error
 	chmod        func(f *os.File, mode os.FileMode) error
@@ -111,6 +112,9 @@ var defaultCheckpointFS = checkpointFS{
 	createTemp: os.CreateTemp,
 	openAppend: func(name string) (*os.File, error) {
 		return os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
+	},
+	openWrite: func(name string) (*os.File, error) {
+		return os.OpenFile(name, os.O_WRONLY, 0o600)
 	},
 	writeFile:    func(f *os.File, p []byte) (int, error) { return f.Write(p) },
 	truncateFile: func(f *os.File, size int64) error { return f.Truncate(size) },
@@ -314,10 +318,6 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 		LogsTable:    header.LogsTable,
 		MetricsTable: header.MetricsTable,
 	}
-	if diffs := scope.diff(fileScope); len(diffs) > 0 {
-		return nil, fmt.Errorf("%w: checkpoint file %q does not match current run (%s); use a separate -checkpoint-file for each source, signal, time window, and destination",
-			ErrCheckpointMismatch, path, strings.Join(diffs, ", "))
-	}
 
 	hasDuplicates := false
 	hasTornTail := false
@@ -353,19 +353,35 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 		cp.completed[entry.Object] = struct{}{}
 	}
 
-	cp.headerUpdatedAt = header.UpdatedAt.UTC()
+	needsRebind := false
+	if diffs := scope.diff(fileScope); len(diffs) > 0 {
+		// A clean 0-entry header-only ledger (e.g., left by a run that failed
+		// before completing any object) can safely rebind to the corrected
+		// scope. Any ledger with completed entries or a torn entry tail must
+		// fail closed with ErrCheckpointMismatch.
+		if len(cp.completed) > 0 || hasTornTail {
+			return nil, fmt.Errorf("%w: checkpoint file %q does not match current run (%s); use a separate -checkpoint-file for each source, signal, time window, and destination",
+				ErrCheckpointMismatch, path, strings.Join(diffs, ", "))
+		}
+		needsRebind = true
+	}
+
+	if !needsRebind {
+		cp.headerUpdatedAt = header.UpdatedAt.UTC()
+	}
 	cp.fileExists = true
 	cp.fileBytes = int64(len(data))
 
 	// For non-dry runs, verify write access immediately before any object is
-	// read or appended, and compact atomically if duplicate entries exist, a
-	// torn tail record was discarded, or the ledger lacks a terminating newline
-	// before future O_APPEND writes. Dry-run never opens for write or mutates.
+	// read or appended, and compact/rebind atomically if duplicate entries
+	// exist, a torn tail record was discarded, a 0-entry header is rebinding to
+	// a new scope, or the ledger lacks a terminating newline before future
+	// O_APPEND writes. Dry-run never opens for write or mutates.
 	if !dryRun {
 		if err := verifyCheckpointWritable(path, info); err != nil {
 			return nil, err
 		}
-		if hasDuplicates || hasTornTail || !hasTrailingNewline {
+		if needsRebind || hasDuplicates || hasTornTail || !hasTrailingNewline {
 			if err := cp.writeFullLocked(); err != nil {
 				return nil, fmt.Errorf("compacting checkpoint file %q: %w", path, err)
 			}
@@ -634,14 +650,14 @@ func (c *checkpoint) appendEntryLocked(name string) error {
 	}
 	if werr != nil {
 		errs := []error{fmt.Errorf("appending checkpoint file %q: %w", c.path, werr)}
+		// Close the O_APPEND handle first: on Windows, os.O_WRONLY|os.O_APPEND
+		// omits FILE_WRITE_DATA so f.Truncate fails with ERROR_ACCESS_DENIED.
+		_ = f.Close()
 		if n > 0 {
-			if terr := fs.truncateFile(f, origSize); terr != nil {
-				errs = append(errs, fmt.Errorf("rolling back partial append to checkpoint file %q: %w", c.path, terr))
-			} else if rserr := fs.syncFile(f); rserr != nil {
-				errs = append(errs, fmt.Errorf("syncing rolled-back checkpoint file %q: %w", c.path, rserr))
+			if rerr := c.rollbackPartialAppendLocked(fs, fInfo, origSize); rerr != nil {
+				errs = append(errs, rerr)
 			}
 		}
-		_ = f.Close()
 		joined := errors.Join(errs...)
 		c.writeErr = joined
 		return joined
@@ -656,5 +672,33 @@ func (c *checkpoint) appendEntryLocked(name string) error {
 		return c.writeErr
 	}
 	c.fileBytes = origSize + int64(len(line))
+	return nil
+}
+
+func (c *checkpoint) rollbackPartialAppendLocked(fs checkpointFS, origInfo os.FileInfo, origSize int64) error {
+	rf, err := fs.openWrite(c.path)
+	if err != nil {
+		return fmt.Errorf("opening checkpoint file %q to roll back partial append: %w", c.path, err)
+	}
+	rfInfo, serr := rf.Stat()
+	if serr != nil {
+		_ = rf.Close()
+		return fmt.Errorf("stat checkpoint file %q during rollback: %w", c.path, serr)
+	}
+	if !rfInfo.Mode().IsRegular() || !os.SameFile(origInfo, rfInfo) {
+		_ = rf.Close()
+		return fmt.Errorf("checkpoint file %q changed before partial-append rollback", c.path)
+	}
+	if terr := fs.truncateFile(rf, origSize); terr != nil {
+		_ = rf.Close()
+		return fmt.Errorf("rolling back partial append to checkpoint file %q: %w", c.path, terr)
+	}
+	if rserr := fs.syncFile(rf); rserr != nil {
+		_ = rf.Close()
+		return fmt.Errorf("syncing rolled-back checkpoint file %q: %w", c.path, rserr)
+	}
+	if cerr := rf.Close(); cerr != nil {
+		return fmt.Errorf("closing rolled-back checkpoint file %q: %w", c.path, cerr)
+	}
 	return nil
 }

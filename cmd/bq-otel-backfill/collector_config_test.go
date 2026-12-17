@@ -936,3 +936,49 @@ func TestLoadCollectorConfigRealDecodeErrorsNeverLeakSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadCollectorConfigYAMLAliasEnvRedactsSecret(t *testing.T) {
+	const aliasSecret = "s3cr3t"
+	t.Setenv("TEST_YAML_ALIAS_SECRET", "*"+aliasSecret)
+
+	cases := []struct {
+		name    string
+		cfgYAML string
+	}{
+		{
+			name: "list field redaction.blocked_keys",
+			cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      enabled: true
+      blocked_keys: "${env:TEST_YAML_ALIAS_SECRET}"
+`,
+		},
+		{
+			name: "bool field endpoint.insecure",
+			cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      insecure: "${env:TEST_YAML_ALIAS_SECRET}"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadCollectorConfigReader(strings.NewReader(tc.cfgYAML), "alias-secret.yaml", "")
+			if err == nil {
+				t.Fatalf("expected error for unresolved YAML alias %q", "*"+aliasSecret)
+			}
+			if strings.Contains(err.Error(), aliasSecret) {
+				t.Errorf("YAML alias error leaked secret anchor name %q: %q", aliasSecret, err)
+			}
+		})
+	}
+}
