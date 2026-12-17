@@ -6,11 +6,20 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,8 +28,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	_ "google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/quarantinereplay"
 )
@@ -679,9 +695,252 @@ func TestCLIHelpListsOTLPAndFormatFlags(t *testing.T) {
 	if code := run([]string{"-h"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("code=%d, want exit 0", code)
 	}
-	for _, name := range []string{"-otlp-header", "-otlp-ca-file", "-otlp-insecure", "-otlp-compression", "-format"} {
+	for _, name := range []string{"-otlp-protocol", "-otlp-header", "-otlp-ca-file", "-otlp-insecure", "-otlp-compression", "-batch-size", "-format"} {
 		if !strings.Contains(stderr.String(), "  "+name+" ") && !strings.Contains(stderr.String(), "  "+name+"\n") {
 			t.Errorf("usage text does not list %s", name)
 		}
 	}
+}
+
+func TestCLIOTLPProtocolAndBatchSizeFlags(t *testing.T) {
+	t.Run("rejects invalid protocol and batch-size values with exit 2 and no secret leak", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			args     []string
+			wantText string
+		}{
+			{"invalid protocol", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=ws", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
+			{"uppercase protocol", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=GRPC", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
+			{"protocol without endpoint", []string{"-dry-run", "-otlp-protocol=grpc"}, "-otlp-protocol needs -otlp-endpoint"},
+			{"batch-size zero", []string{"-dry-run", "-batch-size=0"}, "invalid -batch-size"},
+			{"batch-size negative", []string{"-dry-run", "-batch-size=-3"}, "invalid -batch-size"},
+			{"batch-size above max", []string{"-dry-run", "-batch-size=10001"}, "invalid -batch-size"},
+			{"batch-size invalid with secret header", []string{"-otlp-endpoint=http://127.0.0.1:4318", "-otlp-header=Authorization=Bearer " + cliSecret, "-batch-size=0"}, "invalid -batch-size"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, stdout, stderr := runReplay(t, "never-sent", tc.args...)
+				if code != 2 {
+					t.Fatalf("code=%d stderr=%q, want exit 2", code, stderr)
+				}
+				if !strings.Contains(stderr, tc.wantText) {
+					t.Errorf("stderr=%q, want substring %q", stderr, tc.wantText)
+				}
+				assertNoSecret(t, stdout, stderr)
+			})
+		}
+	})
+
+	t.Run("batch-size coalesces over OTLP HTTP with poison-pill bisection and JSON summary", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			batchLens []int
+			delivered []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			req := ptraceotlp.NewExportRequest()
+			if err := req.UnmarshalProto(body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var spanNames []string
+			rss := req.Traces().ResourceSpans()
+			for i := range rss.Len() {
+				sss := rss.At(i).ScopeSpans()
+				for j := range sss.Len() {
+					spans := sss.At(j).Spans()
+					for k := range spans.Len() {
+						spanNames = append(spanNames, spans.At(k).Name())
+					}
+				}
+			}
+			mu.Lock()
+			batchLens = append(batchLens, len(spanNames))
+			mu.Unlock()
+			if slices.Contains(spanNames, "poison") {
+				http.Error(w, "poison span", http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			delivered = append(delivered, spanNames...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		var input strings.Builder
+		for _, name := range []string{"ok-1", "poison", "ok-2", "ok-3"} {
+			input.WriteString(quarantineLine(t, name))
+		}
+		var stdout, stderr bytes.Buffer
+		ckpt := filepath.Join(t.TempDir(), "cli.ckpt")
+		code := run([]string{
+			"-otlp-endpoint", srv.URL,
+			"-otlp-protocol", "http",
+			"-batch-size", "4",
+			"-format", "json",
+			"-checkpoint-file", ckpt,
+		}, strings.NewReader(input.String()), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 1 for 1 permanent poison pill", code, stdout.String(), stderr.String())
+		}
+		got := decodeSummary(t, stdout.String())
+		want := summaryCounters(map[string]string{
+			"total_read":     "4",
+			"matched":        "4",
+			"replayed_spans": "3",
+			"failed_export":  "1",
+		})
+		want["error"] = got["error"]
+		assertSummary(t, got, want)
+		mu.Lock()
+		firstLen := 0
+		if len(batchLens) > 0 {
+			firstLen = batchLens[0]
+		}
+		gotDelivered := slices.Clone(delivered)
+		mu.Unlock()
+		if firstLen != 4 {
+			t.Errorf("first batch length = %d, want 4 coalesced spans", firstLen)
+		}
+		if !slices.Equal(gotDelivered, []string{"ok-1", "ok-2", "ok-3"}) {
+			t.Errorf("delivered = %v, want [ok-1 ok-2 ok-3]", gotDelivered)
+		}
+	})
+
+	t.Run("otlp-protocol=grpc with TLS CA header gzip and poison-pill bisection", func(t *testing.T) {
+		t.Setenv("REPLAY_TEST_GRPC_TOKEN", cliSecret+"-grpc-token")
+
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(99),
+			Subject:               pkix.Name{CommonName: "127.0.0.1"},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		privDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsCert, err := tls.X509KeyPair(certPEM, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privDER}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		caPath := writeCAFile(t, "grpc-ca.pem", certPEM)
+
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := &cliGRPCTraceCapture{wantAuth: "Bearer " + cliSecret + "-grpc-token"}
+		gs := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{tlsCert},
+		})))
+		ptraceotlp.RegisterGRPCServer(gs, svc)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = gs.Serve(lis)
+		}()
+		t.Cleanup(func() {
+			gs.Stop()
+			_ = lis.Close()
+			<-done
+		})
+
+		var input strings.Builder
+		for _, name := range []string{"g-1", "g-2", "poison", "g-3"} {
+			input.WriteString(quarantineLine(t, name))
+		}
+		var stdout, stderr bytes.Buffer
+		ckpt := filepath.Join(t.TempDir(), "grpc-cli.ckpt")
+		code := run([]string{
+			"-otlp-endpoint", lis.Addr().String(),
+			"-otlp-protocol", "grpc",
+			"-otlp-ca-file", caPath,
+			"-otlp-header", "Authorization=Bearer ${env:REPLAY_TEST_GRPC_TOKEN}",
+			"-otlp-compression", "gzip",
+			"-batch-size", "4",
+			"-format", "json",
+			"-checkpoint-file", ckpt,
+		}, strings.NewReader(input.String()), &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 1 for isolated poison pill", code, stdout.String(), stderr.String())
+		}
+		assertNoSecret(t, stdout.String(), stderr.String())
+		got := decodeSummary(t, stdout.String())
+		want := summaryCounters(map[string]string{
+			"total_read":     "4",
+			"matched":        "4",
+			"replayed_spans": "3",
+			"failed_export":  "1",
+		})
+		want["error"] = got["error"]
+		assertSummary(t, got, want)
+
+		svc.mu.Lock()
+		gotDelivered := slices.Clone(svc.delivered)
+		firstLen := 0
+		if len(svc.batchLens) > 0 {
+			firstLen = svc.batchLens[0]
+		}
+		svc.mu.Unlock()
+		if firstLen != 4 {
+			t.Errorf("first gRPC batch length = %d, want 4", firstLen)
+		}
+		if !slices.Equal(gotDelivered, []string{"g-1", "g-2", "g-3"}) {
+			t.Errorf("gRPC delivered = %v, want [g-1 g-2 g-3]", gotDelivered)
+		}
+	})
+}
+
+type cliGRPCTraceCapture struct {
+	ptraceotlp.UnimplementedGRPCServer
+	wantAuth string
+
+	mu        sync.Mutex
+	batchLens []int
+	delivered []string
+}
+
+func (c *cliGRPCTraceCapture) Export(ctx context.Context, req ptraceotlp.ExportRequest) (ptraceotlp.ExportResponse, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	if c.wantAuth != "" && !slices.Equal(md.Get("authorization"), []string{c.wantAuth}) {
+		return ptraceotlp.NewExportResponse(), status.Error(codes.Unauthenticated, "unauthenticated")
+	}
+	var names []string
+	rss := req.Traces().ResourceSpans()
+	for i := range rss.Len() {
+		sss := rss.At(i).ScopeSpans()
+		for j := range sss.Len() {
+			spans := sss.At(j).Spans()
+			for k := range spans.Len() {
+				names = append(names, spans.At(k).Name())
+			}
+		}
+	}
+	c.mu.Lock()
+	c.batchLens = append(c.batchLens, len(names))
+	c.mu.Unlock()
+	if slices.Contains(names, "poison") {
+		return ptraceotlp.NewExportResponse(), status.Error(codes.InvalidArgument, "poison span")
+	}
+	c.mu.Lock()
+	c.delivered = append(c.delivered, names...)
+	c.mu.Unlock()
+	return ptraceotlp.NewExportResponse(), nil
 }

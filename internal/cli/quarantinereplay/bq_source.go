@@ -282,9 +282,17 @@ func ReplayBigQuery(ctx context.Context, src BigQuerySource, sink Sink, opts Opt
 		}
 		row, err := rows.next(ctx)
 		if errors.Is(err, io.EOF) {
+			if ferr := rp.flush(); ferr != nil {
+				return rp.sum, rp.stop(ferr)
+			}
 			return rp.sum, errors.Join(rp.errs...)
 		}
 		if err != nil {
+			if ctx.Err() == nil {
+				if ferr := rp.flush(); ferr != nil {
+					return rp.sum, rp.stop(ferr)
+				}
+			}
 			return rp.sum, rp.stop(err)
 		}
 		if !reconciledBoundary && row.pos.ingestMicros == cursor.IngestTimeMicros {

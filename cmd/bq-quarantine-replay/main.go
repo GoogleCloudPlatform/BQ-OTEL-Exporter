@@ -6,10 +6,11 @@
 // -input) or straight from the table (-bq-project and -bq-dataset), filters
 // them by signal, error_code, and time window, reconstructs OTLP traces,
 // logs, and metrics, and writes replayed OTLP JSON envelopes to an output
-// stream or file, or sends them to an OTLP/HTTP receiver (-otlp-endpoint).
+// stream or file, or sends them to an OTLP/HTTP or OTLP/gRPC receiver
+// (-otlp-endpoint, -otlp-protocol, -batch-size).
 // -otlp-header, -otlp-ca-file, -otlp-insecure, and -otlp-compression add
-// request headers, a CA bundle, loopback-only unverified TLS, and gzip to
-// that receiver's requests. -format=json prints the summary as one JSON
+// request headers/metadata, a CA bundle, loopback-only unverified TLS, and gzip
+// to that receiver's requests. -format=json prints the summary as one JSON
 // object on stdout instead of the text line on stderr.
 // -rate-limit paces the replay, and -checkpoint-file records its progress
 // so that a crashed run can be rerun from where it stopped (or, for legacy,
@@ -81,7 +82,9 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		bqDataset      = fs.String("bq-dataset", "", "BigQuery dataset that holds the quarantine table (with -bq-project)")
 		bqTable        = fs.String("bq-table", quarantinereplay.DefaultQuarantineTable, "BigQuery quarantine table (with -bq-project and -bq-dataset)")
 		bqLocation     = fs.String("bq-location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
-		otlpEndpoint   = fs.String("otlp-endpoint", "", "Send replayed batches to this OTLP/HTTP receiver instead of -output, for example 'http://localhost:4318'")
+		otlpEndpoint   = fs.String("otlp-endpoint", "", "Send replayed batches to this OTLP receiver instead of -output (e.g. 'http://localhost:4318' for -otlp-protocol=http or 'https://collector.example.com:4317' for -otlp-protocol=grpc)")
+		otlpProtocol   = fs.String("otlp-protocol", quarantinereplay.OTLPProtocolHTTP, "OTLP transport protocol for -otlp-endpoint: 'http' (binary protobuf over HTTP) or 'grpc' (OTLP/gRPC)")
+		batchSize      = fs.Int("batch-size", quarantinereplay.DefaultBatchSize, "Maximum contiguous same-signal records coalesced per export batch (1..10000)")
 		rateLimit      = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
 		checkpointPath = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
 	)
@@ -163,6 +166,8 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return usage("-dry-run cannot be combined with -otlp-endpoint")
 	case *checkpointPath != "" && *dryRun:
 		return usage("-dry-run cannot be combined with -checkpoint-file: it would record records as handled without replaying them")
+	case *batchSize < 1 || *batchSize > quarantinereplay.MaxBatchSize:
+		return usage("invalid -batch-size %d: want an integer between 1 and %d", *batchSize, quarantinereplay.MaxBatchSize)
 	case *rateLimit < 0 || math.IsNaN(*rateLimit) || math.IsInf(*rateLimit, 0):
 		return usage("invalid -rate-limit %v: want a non-negative, finite number of records per second", *rateLimit)
 	case *format != "text" && *format != "json":
@@ -172,6 +177,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 	sinkOpts, err := otlpFlagValues{
 		endpoint:    *otlpEndpoint,
+		protocol:    *otlpProtocol,
 		headers:     otlpHeaders.specs,
 		caFile:      *otlpCAFile,
 		insecure:    *otlpInsecure,
@@ -187,7 +193,10 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		}
 	}
 
-	opts := quarantinereplay.Options{Filter: filter}
+	opts := quarantinereplay.Options{
+		Filter:    filter,
+		BatchSize: *batchSize,
+	}
 	if *rateLimit > 0 {
 		limiter, err := quarantinereplay.NewRateLimiter(*rateLimit)
 		if err != nil {
@@ -196,14 +205,29 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		opts.RateLimiter = limiter
 	}
 
-	var otlpSink *quarantinereplay.OTLPHTTPSink
+	var otlpSink quarantinereplay.Sink
 	if *otlpEndpoint != "" {
-		s, err := quarantinereplay.NewOTLPHTTPSink(*otlpEndpoint, sinkOpts)
-		if err != nil {
-			return usage("invalid -otlp-endpoint: %v", err)
+		switch *otlpProtocol {
+		case quarantinereplay.OTLPProtocolGRPC:
+			s, err := quarantinereplay.NewOTLPGRPCSink(*otlpEndpoint, quarantinereplay.OTLPGRPCSinkOptions{
+				Headers:            sinkOpts.Headers,
+				RootCAs:            sinkOpts.RootCAs,
+				InsecureSkipVerify: sinkOpts.InsecureSkipVerify,
+				Compression:        sinkOpts.Compression,
+			})
+			if err != nil {
+				return usage("invalid -otlp-endpoint: %v", err)
+			}
+			defer s.Close()
+			otlpSink = s
+		default:
+			s, err := quarantinereplay.NewOTLPHTTPSink(*otlpEndpoint, sinkOpts)
+			if err != nil {
+				return usage("invalid -otlp-endpoint: %v", err)
+			}
+			defer s.Close()
+			otlpSink = s
 		}
-		defer s.Close()
-		otlpSink = s
 	}
 
 	in := stdin
