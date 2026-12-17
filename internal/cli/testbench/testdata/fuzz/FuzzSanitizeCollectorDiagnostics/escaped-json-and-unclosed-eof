@@ -1,0 +1,6 @@
+go test fuzz v1
+string("\\\"api_key\\\"\n")
+string("  : \\\"esc_secret_55\\\"\n{\"client_secret\":\"UNCLOSED_EOF_55")
+string("")
+string("")
+byte('\x04')

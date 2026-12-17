@@ -212,6 +212,67 @@ func TestOperatorGuidesExistAndNonEmpty(t *testing.T) {
 	}
 }
 
+// cliGuideSection returns the Markdown section belonging to cliName. In a
+// multi-CLI guide (such as schema-validation-and-backfill.md) each CLI lives
+// under its own `## <cliName>` heading; in a single-CLI guide with no `## bq-`
+// headings the entire document belongs to that CLI.
+func cliGuideSection(doc, cliName string) string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(doc, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	targetHeading := "## " + cliName
+
+	inFence := false
+	hasMultiCLISections := false
+	startIdx := -1
+	endIdx := len(lines)
+
+	for i, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		if strings.HasPrefix(line, "## bq-") {
+			hasMultiCLISections = true
+		}
+		if startIdx < 0 {
+			if line == targetHeading {
+				startIdx = i
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			endIdx = i
+			break
+		}
+	}
+
+	if startIdx >= 0 {
+		return strings.Join(lines[startIdx:endIdx], "\n")
+	}
+	if hasMultiCLISections {
+		return ""
+	}
+	return normalized
+}
+
+// missingDocumentedCLIFlags returns sorted flag names that are not documented
+// as backticked `-$flag` tokens inside cliName's own section of doc.
+func missingDocumentedCLIFlags(doc, cliName string, flags []string) []string {
+	section := cliGuideSection(doc, cliName)
+	var missing []string
+	for _, flag := range flags {
+		if !strings.Contains(section, "`-"+flag+"`") {
+			missing = append(missing, flag)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
 func TestOperatorGuidesDocumentEveryCLIFlag(t *testing.T) {
 	for dir, guide := range cliFlagDoc {
 		flags := extractFlags(t, dir)
@@ -219,23 +280,34 @@ func TestOperatorGuidesDocumentEveryCLIFlag(t *testing.T) {
 			t.Fatalf("no flags found in %s/main.go", dir)
 		}
 		doc := testsupport.ReadRepoText(t, guide)
-		// Each flag should appear in the guide, either as `-flag` or
-		// as `| `-flag` ` in a table or in a code block.
-		missing := []string{}
-		for _, flag := range flags {
-			// Check for the flag name in the guide. We look for the bare
-			// name (without the leading dash) since the guide might use
-			// `-flag` or `--flag` in different contexts.
-			needle := flag
-			if !strings.Contains(doc, needle) {
-				missing = append(missing, flag)
-			}
-		}
-		if len(missing) > 0 {
-			sort.Strings(missing)
-			t.Errorf("%s/main.go defines flags not documented in %s: %v", dir, guide, missing)
+		cliName := filepath.Base(dir)
+		if missing := missingDocumentedCLIFlags(doc, cliName, flags); len(missing) > 0 {
+			t.Errorf("%s/main.go defines flags not documented in %s section %q: %v", dir, guide, cliName, missing)
 		}
 	}
+}
+
+func TestMissingDocumentedCLIFlags(t *testing.T) {
+	backfillFlags := extractFlags(t, "cmd/bq-otel-backfill")
+	schemaGuide := testsupport.ReadRepoText(t, "docs/operator-guides/schema-validation-and-backfill.md")
+
+	t.Run("omitted_dry_run_in_backfill_fails_despite_validate_prose", func(t *testing.T) {
+		doc := strings.ReplaceAll(schemaGuide, "`-dry-run`", "`-dry-run-removed`")
+		doc = strings.Replace(doc, "## bq-otel-validate\n", "## bq-otel-validate\n\nDry-run (`-dry-run` and dry-run) notes belong only to validate here.\n", 1)
+		doc = strings.Replace(doc, "## bq-otel-backfill\n", "## bq-otel-backfill\n\nProse mentioning dry-run without a backticked flag token.\n", 1)
+		missing := missingDocumentedCLIFlags(doc, "bq-otel-backfill", backfillFlags)
+		if !strings.Contains(strings.Join(missing, ","), "dry-run") {
+			t.Fatalf("expected missing dry-run in bq-otel-backfill section, got %v", missing)
+		}
+	})
+
+	t.Run("missing_section_heading_in_multi_cli_guide_fails", func(t *testing.T) {
+		doc := strings.Replace(schemaGuide, "## bq-otel-backfill", "## Historical Backfill", 1)
+		missing := missingDocumentedCLIFlags(doc, "bq-otel-backfill", backfillFlags)
+		if len(missing) != len(backfillFlags) {
+			t.Fatalf("expected all %d flags missing when section heading is absent, got %v", len(backfillFlags), missing)
+		}
+	})
 }
 
 func TestOperatorGuidesHaveNoBannedStrings(t *testing.T) {

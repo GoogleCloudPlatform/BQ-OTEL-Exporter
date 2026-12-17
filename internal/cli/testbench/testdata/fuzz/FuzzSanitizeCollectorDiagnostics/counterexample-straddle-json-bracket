@@ -1,0 +1,6 @@
+go test fuzz v1
+string("\"client_secret\"\n  : \"colon_secret_44\"\n")
+string("")
+string("")
+string(": \"[")
+byte('\x00')

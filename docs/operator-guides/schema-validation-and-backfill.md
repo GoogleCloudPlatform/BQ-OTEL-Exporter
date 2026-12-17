@@ -213,6 +213,7 @@ When `auto_create.tables` is `false`:
 | `-max-line-bytes` | int | (default) | Longest line read; a longer line is reported and skipped. |
 | `-format` | string | `text` | Report format: text or json. |
 | `-progress` | bool | `true` | Print a line to stderr as each object finishes. |
+| `-dry-run` | bool | `false` | Preview the run without appending: read, redact, transform, and encode every record and report per signal the rows that would be appended (with encoded protobuf row payload bytes, excluding Storage Write API framing/descriptors; not a BigQuery billing estimate) and the records that would be rejected. Creates no Storage Write API client and requires no BigQuery write credentials, while still requiring Cloud Storage read access and not validating BigQuery table existence, schema, IAM permissions, or service-side row errors. |
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
@@ -235,6 +236,25 @@ bq-otel-backfill \
   -batch-size=500 \
   -max-workers=8 \
   -stream-pool-size=4
+```
+
+### Dry-Run Preview
+
+Pass `-dry-run` to read and encode the archive locally without creating a
+Storage Write API client or requiring BigQuery write credentials. It reports per
+signal the rows that would be appended, their encoded protobuf row payload bytes
+(excluding Storage Write API framing and descriptors; not a BigQuery billing
+estimate), and the records that would be rejected. It still requires Cloud
+Storage read access (`storage.objects.list` and `storage.objects.get`) and
+validates all CLI flags (including write-side flags), and does not validate
+BigQuery table existence, schema, IAM permissions, or service-side row errors:
+
+```bash
+bq-otel-backfill \
+  -source-gcs-prefix=gs://my-bucket/historical-otlp/ \
+  -project=my-project \
+  -dataset=otel \
+  -dry-run
 ```
 
 ### Backfill with Redaction
