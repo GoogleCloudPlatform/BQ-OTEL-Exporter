@@ -355,10 +355,10 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			wantErr: testbenchParity + ` job "testbench-parity" only pins go-version in a conditional actions/setup-go step`,
 		},
 		{
-			name:    "ci.yml build makes setup-go conditional",
+			name:    "ci.yml build-core makes setup-go conditional",
 			path:    ciWorkflow,
-			mutate:  makeSetupGoConditional("build", "github.event_name == 'push'"),
-			wantErr: ciWorkflow + ` job "build" only pins go-version in a conditional actions/setup-go step`,
+			mutate:  makeSetupGoConditional(ciBuildCoreJob, "github.event_name == 'push'"),
+			wantErr: ciWorkflow + ` job "build-core" only pins go-version in a conditional actions/setup-go step`,
 		},
 		{
 			name:    "bench-fuzz.yml bench makes setup-go conditional while go test is unconditional",
@@ -679,9 +679,10 @@ func TestRuntimeImagesDeclareExecFormHealthcheck(t *testing.T) {
 }
 
 // TestCIWorkflowRequiresGawkInDesignatedBuildRun verifies that ci.yml sets
-// REPOCHECK_REQUIRE_GAWK=1 on at least one unconditional, default-shell Linux
-// build test step executing an unmasked go test over ./... or ./tools/repocheck
-// so GNU-only AWK parity cases cannot quietly skip in CI.
+// REPOCHECK_REQUIRE_GAWK=1 on at least one unconditional, default-shell test
+// step of the Linux build-repocheck job executing an unmasked go test over
+// ./... or ./tools/repocheck so GNU-only AWK parity cases cannot quietly skip
+// in CI.
 func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 	if err := checkCIWorkflowRequiresGawk(ci); err != nil {
@@ -724,7 +725,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 		t.Helper()
 		doc := cloneYAMLNode(srcDoc)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 		steps := yamlMustMapValue(t, buildJob, "steps")
 		removed := 0
 		for _, step := range steps.Content {
@@ -737,7 +738,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 			}
 		}
 		if removed == 0 {
-			t.Fatal("test setup error: build job had no qualifying step with REPOCHECK_REQUIRE_GAWK=1")
+			t.Fatal("test setup error: build-repocheck job had no qualifying step with REPOCHECK_REQUIRE_GAWK=1")
 		}
 		return marshalDoc(t, doc)
 	}
@@ -750,7 +751,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 		t.Helper()
 		doc := cloneYAMLNode(srcDoc)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 		steps := yamlMustMapValue(t, buildJob, "steps")
 		matched := 0
 		for _, step := range steps.Content {
@@ -761,7 +762,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 			matched++
 		}
 		if matched == 0 {
-			t.Fatal("test setup error: build job had no qualifying Test step")
+			t.Fatal("test setup error: build-repocheck job had no qualifying Test step")
 		}
 		return marshalDoc(t, doc)
 	}
@@ -797,7 +798,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "missing Verify GNU Awk step",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					steps, _, idx := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					steps.Content = append(steps.Content[:idx], steps.Content[idx+1:]...)
 					return marshalDoc(t, doc)
@@ -807,7 +808,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk placed after Test",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					steps, gawkStep, idx := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					steps.Content = append(steps.Content[:idx], steps.Content[idx+1:]...)
 					steps.Content = append(steps.Content, gawkStep)
@@ -818,7 +819,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk if false",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					_, step, _ := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					yamlSetMapScalar(step, "if", "!!bool", "false")
 					return marshalDoc(t, doc)
@@ -828,7 +829,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk continue-on-error true",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					_, step, _ := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					yamlSetMapScalar(step, "continue-on-error", "!!bool", "true")
 					return marshalDoc(t, doc)
@@ -838,7 +839,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk shell pwsh",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					_, step, _ := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					yamlSetMapScalar(step, "shell", "!!str", "pwsh")
 					return marshalDoc(t, doc)
@@ -848,7 +849,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk env overrides PATH",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					_, step, _ := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					envNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(envNode, "PATH", "!!str", "/tmp")
@@ -860,28 +861,28 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				name: "Verify GNU Awk masks failure with || true",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					_, step, _ := yamlFindStep(t, buildJob, verifyGawkStepPred)
 					yamlSetMapScalar(step, "run", "!!str", "gawk --version || true")
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name: "jobs.build.if false",
+				name: "jobs.build-repocheck.if false",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "if", "!!bool", "false")
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name: "jobs.build.continue-on-error true",
+				name: "jobs.build-repocheck.continue-on-error true",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "continue-on-error", "!!bool", "true")
 					return marshalDoc(t, doc)
 				},
@@ -911,11 +912,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.defaults shell pwsh",
+				name: "jobs.build-repocheck.defaults shell pwsh",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					runDef := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(runDef, "shell", "!!str", "pwsh")
 					defaults := &yaml.Node{Kind: yaml.MappingNode}
@@ -1141,11 +1142,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.env sets GOFLAGS=-skip=.",
+				name: "jobs.build-repocheck.env sets GOFLAGS=-skip=.",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					envNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(envNode, "GOFLAGS", "!!str", "-skip=.")
 					yamlSetMapValue(buildJob, "env", envNode)
@@ -1153,13 +1154,13 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name:          "jobs.build.container.env sets GOFLAGS=-run=^$",
+				name:          "jobs.build-repocheck.container.env sets GOFLAGS=-run=^$",
 				wantValidYAML: true,
-				wantErrSubstr: `ci.yml build job container.env "GOFLAGS"`,
+				wantErrSubstr: `ci.yml build-repocheck job container.env "GOFLAGS"`,
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					cEnvNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(cEnvNode, "GOFLAGS", "!!str", "-run=^$")
 					containerNode := &yaml.Node{Kind: yaml.MappingNode}
@@ -1170,53 +1171,53 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name:          "jobs.build.container uses whole-value expression",
+				name:          "jobs.build-repocheck.container uses whole-value expression",
 				wantValidYAML: true,
-				wantErrSubstr: "jobs.build.container must not use whole-value expression",
+				wantErrSubstr: "jobs.build-repocheck.container must not use whole-value expression",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "container", "!!str", `${{ fromJSON('{"image":"golang:1.27.4","env":{"GOFLAGS":"-run=^$"}}') }}`)
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name:          "jobs.build.container uses whole-value expression with whitespace",
+				name:          "jobs.build-repocheck.container uses whole-value expression with whitespace",
 				wantValidYAML: true,
-				wantErrSubstr: "jobs.build.container must not use whole-value expression",
+				wantErrSubstr: "jobs.build-repocheck.container must not use whole-value expression",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "container", "!!str", "  ${{ vars.BUILD_CONTAINER }}  ")
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name:          "jobs.build.container uses whole-value expression with quoted braces",
+				name:          "jobs.build-repocheck.container uses whole-value expression with quoted braces",
 				wantValidYAML: true,
-				wantErrSubstr: "jobs.build.container must not use whole-value expression",
+				wantErrSubstr: "jobs.build-repocheck.container must not use whole-value expression",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "container", "!!str", "${{ '}}' }}")
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name:          "jobs.build.container uses unclosed expression",
+				name:          "jobs.build-repocheck.container uses unclosed expression",
 				wantValidYAML: true,
-				wantErrSubstr: "jobs.build.container must not use whole-value expression",
+				wantErrSubstr: "jobs.build-repocheck.container must not use whole-value expression",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					yamlSetMapScalar(buildJob, "container", "!!str", "${{ vars.BUILD_CONTAINER")
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name:          "jobs.build.container uses whole-value expression via YAML alias",
+				name:          "jobs.build-repocheck.container uses whole-value expression via YAML alias",
 				wantValidYAML: true,
-				wantErrSubstr: "jobs.build.container must not use whole-value expression",
+				wantErrSubstr: "jobs.build-repocheck.container must not use whole-value expression",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					root := doc.Content[0]
@@ -1226,18 +1227,18 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "x-container-expr"},
 						exprNode,
 					}, root.Content...)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, root, "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, root, "jobs"), ciBuildRepocheckJob)
 					yamlSetMapValue(buildJob, "container", &yaml.Node{Kind: yaml.AliasNode, Value: "container_expr", Alias: exprNode})
 					return marshalDoc(t, doc)
 				},
 			},
 			{
-				name:          "jobs.build.container.env uses whole-value expression",
+				name:          "jobs.build-repocheck.container.env uses whole-value expression",
 				wantValidYAML: true,
 				wantErrSubstr: "cannot unmarshal !!str",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
-					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build")
+					buildJob := yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob)
 					containerNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(containerNode, "image", "!!str", "golang:1.27.4")
 					yamlSetMapScalar(containerNode, "env", "!!str", `${{ fromJSON('{"GOFLAGS":"-run=^$"}') }}`)
@@ -1334,11 +1335,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.needs gates job behind another job",
+				name: "jobs.build-repocheck.needs gates job behind another job",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					yamlSetMapValue(buildJob, "needs", &yaml.Node{
 						Kind: yaml.SequenceNode,
 						Content: []*yaml.Node{
@@ -1349,11 +1350,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.strategy could skip via empty matrix",
+				name: "jobs.build-repocheck.strategy could skip via empty matrix",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					stratNode := &yaml.Node{Kind: yaml.MappingNode}
 					matrixNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapValue(matrixNode, "go", &yaml.Node{Kind: yaml.SequenceNode})
@@ -1375,11 +1376,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.env sets SHELLOPTS=errexit:noexec",
+				name: "jobs.build-repocheck.env sets SHELLOPTS=errexit:noexec",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					envNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(envNode, "SHELLOPTS", "!!str", "errexit:noexec")
 					yamlSetMapValue(buildJob, "env", envNode)
@@ -1425,11 +1426,11 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 				},
 			},
 			{
-				name: "jobs.build.env sets GOOS=windows",
+				name: "jobs.build-repocheck.env sets GOOS=windows",
 				mutate: func(t *testing.T) string {
 					doc := cloneYAMLNode(srcDoc)
 					jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-					buildJob := yamlMustMapValue(t, jobs, "build")
+					buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 					envNode := &yaml.Node{Kind: yaml.MappingNode}
 					yamlSetMapScalar(envNode, "GOOS", "!!str", "windows")
 					yamlSetMapValue(buildJob, "env", envNode)
@@ -1512,7 +1513,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 	for _, maxProcs := range []string{"1", "2"} {
 		docDQ := cloneYAMLNode(baseDoc)
 		jobs := yamlMustMapValue(t, docDQ.Content[0], "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildRepocheckJob)
 		_, step, _ := yamlFindStep(t, buildJob, qualifyingBuildTestStep)
 		envNode := yamlMustMapValue(t, step, "env")
 		yamlSetMapValue(envNode, requireGawkEnv, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: yaml.DoubleQuotedStyle, Value: "1"})
@@ -1529,7 +1530,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 	// A second qualifying repocheck step must keep the policy green while still
 	// rejecting every workflow-level and step-level negative mutation.
 	twoStepDoc := cloneYAMLNode(baseDoc)
-	twoStepBuild := yamlMustMapValue(t, yamlMustMapValue(t, twoStepDoc.Content[0], "jobs"), "build")
+	twoStepBuild := yamlMustMapValue(t, yamlMustMapValue(t, twoStepDoc.Content[0], "jobs"), ciBuildRepocheckJob)
 	twoSteps := yamlMustMapValue(t, twoStepBuild, "steps")
 	extraEnv := &yaml.Node{Kind: yaml.MappingNode}
 	yamlSetMapScalar(extraEnv, requireGawkEnv, "!!str", "1")
@@ -1565,7 +1566,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 
 	// Scalar container image string, allowlisted container.env, and benign metadata env on Verify GNU Awk remain valid.
 	benignVerifyGawkDoc := cloneYAMLNode(baseDoc)
-	benignVerifyBuild := yamlMustMapValue(t, yamlMustMapValue(t, benignVerifyGawkDoc.Content[0], "jobs"), "build")
+	benignVerifyBuild := yamlMustMapValue(t, yamlMustMapValue(t, benignVerifyGawkDoc.Content[0], "jobs"), ciBuildRepocheckJob)
 	_, benignGawkStep, _ := yamlFindStep(t, benignVerifyBuild, verifyGawkStepPred)
 	benignGawkEnv := &yaml.Node{Kind: yaml.MappingNode}
 	yamlSetMapScalar(benignGawkEnv, "CI_DISPLAY_LABEL", "!!str", "gawk-preflight")
@@ -1574,7 +1575,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 		t.Fatalf("checkCIWorkflowRequiresGawk rejected benign Verify GNU Awk env: %v", err)
 	}
 	scalarContainerDoc := cloneYAMLNode(baseDoc)
-	yamlSetMapScalar(yamlMustMapValue(t, yamlMustMapValue(t, scalarContainerDoc.Content[0], "jobs"), "build"), "container", "!!str", "golang:1.27.4")
+	yamlSetMapScalar(yamlMustMapValue(t, yamlMustMapValue(t, scalarContainerDoc.Content[0], "jobs"), ciBuildRepocheckJob), "container", "!!str", "golang:1.27.4")
 	if err := checkCIWorkflowRequiresGawk(marshalDoc(t, scalarContainerDoc)); err != nil {
 		t.Fatalf("checkCIWorkflowRequiresGawk rejected scalar container config: %v", err)
 	}
@@ -1589,7 +1590,7 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 	} {
 		t.Run("accepts_"+benignImage.name, func(t *testing.T) {
 			doc := cloneYAMLNode(baseDoc)
-			yamlSetMapScalar(yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), "build"), "container", benignImage.tag, benignImage.val)
+			yamlSetMapScalar(yamlMustMapValue(t, yamlMustMapValue(t, doc.Content[0], "jobs"), ciBuildRepocheckJob), "container", benignImage.tag, benignImage.val)
 			if err := checkCIWorkflowRequiresGawk(marshalDoc(t, doc)); err != nil {
 				t.Fatalf("checkCIWorkflowRequiresGawk rejected benign container %q: %v", benignImage.name, err)
 			}
@@ -1610,13 +1611,13 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 	yamlSetMapScalar(benignContainerEnv, "CI_DISPLAY_LABEL", "!!str", "ci-container")
 	yamlSetMapScalar(benignContainer, "image", "!!str", "golang:1.27.4")
 	yamlSetMapValue(benignContainer, "env", benignContainerEnv)
-	yamlSetMapValue(yamlMustMapValue(t, yamlMustMapValue(t, benignContainerDoc.Content[0], "jobs"), "build"), "container", benignContainer)
+	yamlSetMapValue(yamlMustMapValue(t, yamlMustMapValue(t, benignContainerDoc.Content[0], "jobs"), ciBuildRepocheckJob), "container", benignContainer)
 	if err := checkCIWorkflowRequiresGawk(marshalDoc(t, benignContainerDoc)); err != nil {
 		t.Fatalf("checkCIWorkflowRequiresGawk rejected benign container.env: %v", err)
 	}
 
 	// Non-build sibling jobs (such as lint) must not have build-specific
-	// container restrictions applied before jobs["build"] is selected.
+	// container restrictions applied before jobs["build-repocheck"] is selected.
 	t.Run("non_build_sibling_job_container_allowed_while_build_enforced", func(t *testing.T) {
 		siblingExprDoc := cloneYAMLNode(baseDoc)
 		siblingJobs := yamlMustMapValue(t, siblingExprDoc.Content[0], "jobs")
@@ -1640,10 +1641,10 @@ func TestCIWorkflowRequiresGawkInDesignatedBuildRun(t *testing.T) {
 		}
 
 		bothFailDoc := cloneYAMLNode(siblingExprDoc)
-		bothBuild := yamlMustMapValue(t, yamlMustMapValue(t, bothFailDoc.Content[0], "jobs"), "build")
+		bothBuild := yamlMustMapValue(t, yamlMustMapValue(t, bothFailDoc.Content[0], "jobs"), ciBuildRepocheckJob)
 		yamlSetMapScalar(bothBuild, "container", "!!str", "${{ vars.CI_IMAGE }}")
-		if err := checkCIWorkflowRequiresGawk(marshalDoc(t, bothFailDoc)); err == nil || !strings.Contains(err.Error(), "jobs.build.container must not use whole-value expression") {
-			t.Fatalf("checkCIWorkflowRequiresGawk(both lint & build container expr) err = %v, want jobs.build.container expression rejection", err)
+		if err := checkCIWorkflowRequiresGawk(marshalDoc(t, bothFailDoc)); err == nil || !strings.Contains(err.Error(), "jobs.build-repocheck.container must not use whole-value expression") {
+			t.Fatalf("checkCIWorkflowRequiresGawk(both lint & build container expr) err = %v, want jobs.build-repocheck.container expression rejection", err)
 		}
 	})
 }
@@ -1808,17 +1809,17 @@ type buildContainerConfig struct {
 func (c *buildContainerConfig) UnmarshalYAML(value *yaml.Node) error {
 	resolved := resolveYAMLAliasReadOnly(value)
 	if resolved == nil {
-		return errors.New("jobs.build.container contains cyclic YAML alias")
+		return fmt.Errorf("jobs.%s.container contains cyclic YAML alias", ciBuildRepocheckJob)
 	}
 	if resolved.Kind == yaml.ScalarNode {
 		if resolved.Tag == "!!null" {
 			return nil
 		}
 		if resolved.Tag != "!!str" && resolved.Tag != "" {
-			return fmt.Errorf("jobs.build.container scalar has unsupported YAML tag %q", resolved.Tag)
+			return fmt.Errorf("jobs.%s.container scalar has unsupported YAML tag %q", ciBuildRepocheckJob, resolved.Tag)
 		}
 		if isWholeValueGHAExpr(resolved.Value) {
-			return fmt.Errorf("jobs.build.container must not use whole-value expression %q", resolved.Value)
+			return fmt.Errorf("jobs.%s.container must not use whole-value expression %q", ciBuildRepocheckJob, resolved.Value)
 		}
 		return nil
 	}
@@ -1897,39 +1898,39 @@ func checkCIWorkflowRequiresGawk(ciYAML string) error {
 	if !prepareReleaseGateShellAllowed(workflow.Defaults.Run.Shell) || workflow.Defaults.Run.WorkingDirectory != "" {
 		return errors.New("workflow-level defaults cannot override build execution shell or working-directory")
 	}
-	buildJob, ok := workflow.Jobs["build"]
+	buildJob, ok := workflow.Jobs[ciBuildRepocheckJob]
 	if !ok {
-		return errors.New("ci.yml does not define a build job")
+		return fmt.Errorf("ci.yml does not define the %s job", ciBuildRepocheckJob)
 	}
 	if strings.TrimSpace(buildJob.RunsOn) != "ubuntu-latest" {
-		return fmt.Errorf("ci.yml build job runs-on = %q, want ubuntu-latest", buildJob.RunsOn)
+		return fmt.Errorf("ci.yml %s job runs-on = %q, want ubuntu-latest", ciBuildRepocheckJob, buildJob.RunsOn)
 	}
 	if !unconditionalReleaseStep(buildJob.If) {
-		return fmt.Errorf("ci.yml build job has conditional gate: %v", buildJob.If)
+		return fmt.Errorf("ci.yml %s job has conditional gate: %v", ciBuildRepocheckJob, buildJob.If)
 	}
 	if buildJob.Needs != nil {
-		return fmt.Errorf("ci.yml build job cannot declare conditional needs: %v", buildJob.Needs)
+		return fmt.Errorf("ci.yml %s job cannot declare conditional needs: %v", ciBuildRepocheckJob, buildJob.Needs)
 	}
 	if buildJob.Strategy != nil {
-		return fmt.Errorf("ci.yml build job cannot declare strategy matrix: %v", buildJob.Strategy)
+		return fmt.Errorf("ci.yml %s job cannot declare strategy matrix: %v", ciBuildRepocheckJob, buildJob.Strategy)
 	}
 	if continueOnErrorSet(buildJob.ContinueOnError) {
-		return fmt.Errorf("ci.yml build job sets continue-on-error: %v", buildJob.ContinueOnError)
+		return fmt.Errorf("ci.yml %s job sets continue-on-error: %v", ciBuildRepocheckJob, buildJob.ContinueOnError)
 	}
 	if badKey, bad := restrictedCrossOSEnvKey(buildJob.Env); bad {
-		return fmt.Errorf("ci.yml build job env %q is not allowlisted for build test step", badKey)
+		return fmt.Errorf("ci.yml %s job env %q is not allowlisted for build test step", ciBuildRepocheckJob, badKey)
 	}
 	var buildContainer buildContainerConfig
 	if !buildJob.Container.IsZero() {
 		if err := buildJob.Container.Decode(&buildContainer); err != nil {
-			return fmt.Errorf("unmarshaling ci.yml jobs.build.container: %w", err)
+			return fmt.Errorf("unmarshaling ci.yml jobs.%s.container: %w", ciBuildRepocheckJob, err)
 		}
 	}
 	if badKey, bad := restrictedCrossOSEnvKey(buildContainer.Env); bad {
-		return fmt.Errorf("ci.yml build job container.env %q is not allowlisted for build test step", badKey)
+		return fmt.Errorf("ci.yml %s job container.env %q is not allowlisted for build test step", ciBuildRepocheckJob, badKey)
 	}
 	if !prepareReleaseGateShellAllowed(buildJob.Defaults.Run.Shell) || buildJob.Defaults.Run.WorkingDirectory != "" {
-		return errors.New("ci.yml build job defaults cannot override step shell or working-directory")
+		return fmt.Errorf("ci.yml %s job defaults cannot override step shell or working-directory", ciBuildRepocheckJob)
 	}
 	verifyGawkIdx := -1
 	for i, step := range buildJob.Steps {
@@ -1951,12 +1952,12 @@ func checkCIWorkflowRequiresGawk(ciYAML string) error {
 		}
 		if err := checkCIBuildStepRunsGawkTests(step.Run); err == nil {
 			if verifyGawkIdx < 0 || i <= verifyGawkIdx {
-				return errors.New("ci.yml build job missing valid unconditional Verify GNU Awk (gawk --version) step before Test")
+				return fmt.Errorf("ci.yml %s job missing valid unconditional Verify GNU Awk (gawk --version) step before Test", ciBuildRepocheckJob)
 			}
 			return nil
 		}
 	}
-	return fmt.Errorf("ci.yml build job has no valid unconditional default-shell go test step setting %s=1 preceded by Verify GNU Awk", requireGawkEnv)
+	return fmt.Errorf("ci.yml %s job has no valid unconditional default-shell go test step setting %s=1 preceded by Verify GNU Awk", ciBuildRepocheckJob, requireGawkEnv)
 }
 
 // TestCrossOSMatrixInCIWorkflow verifies that ci.yml defines a cross-os job
@@ -3634,7 +3635,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		t.Helper()
 		doc := parseWorkflowYAMLNode(t, workflowYAML)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildChecksJob)
 		unrelatedJob := yamlMustMapValue(t, jobs, "unrelated-matrix")
 		crossOS := yamlMustMapValue(t, jobs, "cross-os")
 		crossSteps := yamlMustMapValue(t, crossOS, "steps")
@@ -3680,7 +3681,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		usedAnchors := collectYAMLAnchors(doc)
 		root := doc.Content[0]
 		jobs := yamlMustMapValue(t, root, "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildChecksJob)
 		crossOS := yamlMustMapValue(t, jobs, "cross-os")
 		crossSteps := yamlMustMapValue(t, crossOS, "steps")
 
@@ -3814,7 +3815,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			if mutated == aliasedStepYAML {
 				t.Fatalf("test setup error: mutation %q produced no change", tc.name)
 			}
-			assertSiblingJobsUnchanged(t, aliasedStepYAML, mutated, "build", "unrelated-matrix")
+			assertSiblingJobsUnchanged(t, aliasedStepYAML, mutated, ciBuildChecksJob, "unrelated-matrix")
 			err := checkCrossOSMatrixCIWorkflow(mutated, df)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("checkCrossOSMatrixCIWorkflow(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
@@ -3835,7 +3836,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 	if mutatedWith == aliasedWithYAML {
 		t.Fatal("test setup error: with alias mutation produced no change")
 	}
-	assertSiblingJobsUnchanged(t, aliasedWithYAML, mutatedWith, "build", "unrelated-matrix")
+	assertSiblingJobsUnchanged(t, aliasedWithYAML, mutatedWith, ciBuildChecksJob, "unrelated-matrix")
 	if err := checkCrossOSMatrixCIWorkflow(mutatedWith, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
 		t.Fatalf("checkCrossOSMatrixCIWorkflow(with alias mutant) err = %v, want go-version mismatch", err)
 	}
@@ -3846,7 +3847,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		usedAnchors := collectYAMLAnchors(doc)
 		root := doc.Content[0]
 		jobs := yamlMustMapValue(t, root, "jobs")
-		buildJob := yamlMustMapValue(t, jobs, "build")
+		buildJob := yamlMustMapValue(t, jobs, ciBuildChecksJob)
 		crossOS := yamlMustMapValue(t, jobs, "cross-os")
 		crossSteps := yamlMustMapValue(t, crossOS, "steps")
 
@@ -3918,7 +3919,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		threeJobDoc := parseWorkflowYAMLNode(t, srcYAML)
 		usedAnchors := collectYAMLAnchors(threeJobDoc)
 		threeJobs := yamlMustMapValue(t, threeJobDoc.Content[0], "jobs")
-		threeBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, threeJobs, "build"))
+		threeBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, threeJobs, ciBuildChecksJob))
 		if threeBuildCheckout == nil {
 			t.Fatal("test setup error: missing build checkout step")
 		}
@@ -3952,7 +3953,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		aliasedThreeJob := buildAliasedWorkflowFrom(t, threeJobYAML, false)
 		aliasedThreeDoc := parseWorkflowYAMLNode(t, aliasedThreeJob)
 		aliasedThreeJobs := yamlMustMapValue(t, aliasedThreeDoc.Content[0], "jobs")
-		resBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, aliasedThreeJobs, "build"))
+		resBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, aliasedThreeJobs, ciBuildChecksJob))
 		resCrossCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, aliasedThreeJobs, "cross-os"))
 		resLintCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, aliasedThreeJobs, "lint"))
 		if resCrossCheckout.Kind != yaml.AliasNode || resCrossCheckout.Value != expectedAnchor ||
@@ -3969,7 +3970,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			steps := yamlMustMapValue(t, crossOS, "steps")
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
-		assertSiblingJobsUnchanged(t, aliasedThreeJob, mutatedThreeJob, "build", "lint")
+		assertSiblingJobsUnchanged(t, aliasedThreeJob, mutatedThreeJob, ciBuildChecksJob, "lint")
 		if err := checkCrossOSMatrixCIWorkflow(mutatedThreeJob, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("3-job checkout mutant err = %v, want SHA-pin failure", err)
 		}
@@ -4003,7 +4004,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 				}
 				yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 			})
-			assertSiblingJobsUnchanged(t, mergedYAML, mutCheckout, "build")
+			assertSiblingJobsUnchanged(t, mergedYAML, mutCheckout, ciBuildChecksJob)
 			if err := checkCrossOSMatrixCIWorkflow(mutCheckout, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 				t.Fatalf("mutated merge-key checkout err = %v, want SHA-pin failure", err)
 			}
@@ -4017,7 +4018,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 				}
 				yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
 			})
-			assertSiblingJobsUnchanged(t, mergedYAML, mutSetupGo, "build")
+			assertSiblingJobsUnchanged(t, mergedYAML, mutSetupGo, ciBuildChecksJob)
 			if err := checkCrossOSMatrixCIWorkflow(mutSetupGo, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
 				t.Fatalf("mutated merge-key setup-go err = %v, want go-version mismatch", err)
 			}
@@ -4111,7 +4112,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			preDoc := parseWorkflowYAMLNode(t, ci)
 			usedAnchors := collectYAMLAnchors(preDoc)
 			preJobs := yamlMustMapValue(t, preDoc.Content[0], "jobs")
-			preBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, "build"))
+			preBuildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, ciBuildChecksJob))
 			preBuildCheckoutTarget := resolveYAMLAliasReadOnly(preBuildCheckout)
 			anchorName := ensureYAMLAnchor(usedAnchors, preBuildCheckoutTarget, preAnchor)
 			preCrossSteps := yamlMustMapValue(t, yamlMustMapValue(t, preJobs, "cross-os"), "steps")
@@ -4131,7 +4132,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		doc := parseWorkflowYAMLNode(t, srcYAML)
 		usedAnchors := collectYAMLAnchors(doc)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, "build"))
+		buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, ciBuildChecksJob))
 		checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 		setupGoTarget := resolveYAMLAliasReadOnly(buildSetupGo)
 		crossSteps := yamlMustMapValue(t, yamlMustMapValue(t, jobs, "cross-os"), "steps")
@@ -4159,7 +4160,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			steps := yamlMustMapValue(t, crossOS, "steps")
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
-		assertSiblingJobsUnchanged(t, rebuiltStepAlias, mutCheckout, "build", "unrelated-matrix")
+		assertSiblingJobsUnchanged(t, rebuiltStepAlias, mutCheckout, ciBuildChecksJob, "unrelated-matrix")
 		if err := checkCrossOSMatrixCIWorkflow(mutCheckout, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("pre-shared checkout mutant err = %v, want SHA-pin failure", err)
 		}
@@ -4174,7 +4175,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			withNode := yamlMustMapValue(t, steps.Content[1], "with")
 			yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
 		})
-		assertSiblingJobsUnchanged(t, rebuiltWithAlias, mutWith, "build", "unrelated-matrix")
+		assertSiblingJobsUnchanged(t, rebuiltWithAlias, mutWith, ciBuildChecksJob, "unrelated-matrix")
 		if err := checkCrossOSMatrixCIWorkflow(mutWith, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
 			t.Fatalf("pre-shared with mutant err = %v, want go-version mismatch", err)
 		}
@@ -4188,7 +4189,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		doc := parseWorkflowYAMLNode(t, ci)
 		usedAnchors := collectYAMLAnchors(doc)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, "build"))
+		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, ciBuildChecksJob))
 		checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 		crossSteps := yamlMustMapValue(t, yamlMustMapValue(t, jobs, "cross-os"), "steps")
 		checkoutAnchor := ensureYAMLAnchor(usedAnchors, checkoutTarget, "pinned_checkout")
@@ -4227,7 +4228,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			steps := yamlMustMapValue(t, crossOS, "steps")
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
-		assertSiblingJobsUnchanged(t, aliased, mut, "build", "lint", "unrelated-matrix")
+		assertSiblingJobsUnchanged(t, aliased, mut, ciBuildChecksJob, "lint", "unrelated-matrix")
 		if err := checkCrossOSMatrixCIWorkflow(mut, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("pre-shared pinned_checkout mutant err = %v, want SHA-pin failure", err)
 		}
@@ -4264,7 +4265,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		t.Helper()
 		doc := parseWorkflowYAMLNode(t, workflowYAML)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, "build"))
+		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, ciBuildChecksJob))
 		return resolveYAMLAliasReadOnly(buildCheckout).Anchor
 	}
 
@@ -4280,7 +4281,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		doc := parseWorkflowYAMLNode(t, srcYAML)
 		usedAnchors := collectYAMLAnchors(doc)
 		jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, "build"))
+		buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, ciBuildChecksJob))
 		checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 		resolvedAnchor := ensureYAMLAnchor(usedAnchors, checkoutTarget, fallbackAnchor)
 		aliasLintCheckoutStep(t, jobs, resolvedAnchor, checkoutTarget)
@@ -4305,7 +4306,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			doc := parseWorkflowYAMLNode(t, preSharedLintYAML)
 			usedAnchors := collectYAMLAnchors(doc)
 			jobs := yamlMustMapValue(t, doc.Content[0], "jobs")
-			buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, "build"))
+			buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, jobs, ciBuildChecksJob))
 			checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 			expectedAnchor := checkoutTarget.Anchor
 			if expectedAnchor == "" {
@@ -4562,7 +4563,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					mutated := mutateCrossOSDoc(t, parseWorkflowYAMLNode(t, baseSharedYAML), tc.mutate)
-					assertResolvedSiblingJobsEqual(t, baseSharedYAML, mutated, "build", "later-reuse", "later-with-only")
+					assertResolvedSiblingJobsEqual(t, baseSharedYAML, mutated, ciBuildChecksJob, "later-reuse", "later-with-only")
 					if tc.wantLocalAnchor != "" && (!strings.Contains(mutated, "&"+tc.wantLocalAnchor) || !strings.Contains(mutated, "*"+tc.wantLocalAnchor)) {
 						t.Fatalf("expected %s internal anchor/alias rename in mutated YAML:\n%s", tc.wantLocalAnchor, mutated)
 					}
@@ -4580,7 +4581,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			preAliasedDoc := parseWorkflowYAMLNode(t, ci)
 			usedAnchors := collectYAMLAnchors(preAliasedDoc)
 			preJobs := yamlMustMapValue(t, preAliasedDoc.Content[0], "jobs")
-			buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, "build"))
+			buildCheckout, _ := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, ciBuildChecksJob))
 			checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 			checkoutAnchor := ensureYAMLAnchor(usedAnchors, checkoutTarget, "checkout")
 			crossSteps := yamlMustMapValue(t, yamlMustMapValue(t, preJobs, "cross-os"), "steps")
@@ -4595,7 +4596,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			preAliasedDoc := parseWorkflowYAMLNode(t, ci)
 			usedAnchors := collectYAMLAnchors(preAliasedDoc)
 			preJobs := yamlMustMapValue(t, preAliasedDoc.Content[0], "jobs")
-			buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, "build"))
+			buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, ciBuildChecksJob))
 			checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 			setupGoTarget := resolveYAMLAliasReadOnly(buildSetupGo)
 			checkoutAnchor := ensureYAMLAnchor(usedAnchors, checkoutTarget, "pinned_checkout")
@@ -4613,7 +4614,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			preAliasedDoc := parseWorkflowYAMLNode(t, ci)
 			usedAnchors := collectYAMLAnchors(preAliasedDoc)
 			preJobs := yamlMustMapValue(t, preAliasedDoc.Content[0], "jobs")
-			buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, "build"))
+			buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, preJobs, ciBuildChecksJob))
 			checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 			buildWith, ok := yamlMapLookup(buildSetupGo, "with")
 			if !ok || buildWith == nil {
@@ -4640,7 +4641,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 				sharedDoc := parseWorkflowYAMLNode(t, srcYAML)
 				usedAnchors := collectYAMLAnchors(sharedDoc)
 				sharedJobs := yamlMustMapValue(t, sharedDoc.Content[0], "jobs")
-				buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, sharedJobs, "build"))
+				buildCheckout, buildSetupGo := findNamedStepsInJob(t, yamlMustMapValue(t, sharedJobs, ciBuildChecksJob))
 				checkoutTarget := resolveYAMLAliasReadOnly(buildCheckout)
 				checkoutAnchor := ensureYAMLAnchor(usedAnchors, checkoutTarget, fallbackAnchor)
 				if wantAnchor != "" && checkoutAnchor != wantAnchor {
@@ -6799,7 +6800,7 @@ var goPinnedWorkflowJobs = []struct {
 	path string
 	jobs []string
 }{
-	{".github/workflows/ci.yml", []string{"build", "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
+	{".github/workflows/ci.yml", []string{ciBuildChecksJob, ciBuildCoreJob, ciBuildTestbenchJob, ciBuildRepocheckJob, ciBuildClientCertJob, "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
 	{".github/workflows/contrib-verify.yml", []string{"verify-contrib-gates", "verify-contrib-gates-pr", "verify-contrib-floating-main"}},
 	{".github/workflows/prepare-release.yml", []string{"prepare"}},
 	{".github/workflows/release.yml", []string{"release", "publish-go-package"}},
@@ -26491,6 +26492,12 @@ type goTestInvocation struct {
 	disallowedFlag string
 	tags           []string
 	packages       []string
+	// coverProfile is the last -coverprofile value. hasCoverPkg and
+	// hasOutputDir record -coverpkg and -outputdir, which change what the
+	// profile measures and where it is written.
+	coverProfile string
+	hasCoverPkg  bool
+	hasOutputDir bool
 }
 
 var goTestValueFlags = map[string]bool{
@@ -26649,6 +26656,22 @@ func parseGoTestInvocation(cmd string, allowMakeGoTest bool) (goTestInvocation, 
 			inv.tags = strings.FieldsFunc(val, func(r rune) bool {
 				return r == ',' || unicode.IsSpace(r)
 			})
+		case "-coverprofile":
+			if !hasEq && i+1 < len(args) {
+				i++
+				val = args[i]
+			}
+			inv.coverProfile = val
+		case "-coverpkg":
+			inv.hasCoverPkg = true
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		case "-outputdir":
+			inv.hasOutputDir = true
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
 		default:
 			if !hasEq && goTestValueFlags[name] && i+1 < len(args) {
 				i++
@@ -32622,13 +32645,6 @@ func isBuildPlainRaceGoTest(inv goTestInvocation) bool {
 		slices.Contains(inv.packages, "./...")
 }
 
-func isBuildCertRaceGoTest(inv goTestInvocation) bool {
-	return inv.race && inv.hasCount && inv.countValid && inv.countVal == 1 &&
-		!inv.hasRun && !inv.hasSkip &&
-		inv.hasTimeout && inv.timeout >= 25*time.Minute &&
-		slices.Contains(inv.packages, "./...")
-}
-
 func isReleaseStampingCollectorRaceGoTest(inv goTestInvocation) bool {
 	return inv.race && inv.hasCount && inv.countValid && inv.countVal == 1 &&
 		!inv.hasSkip &&
@@ -32729,62 +32745,8 @@ func checkCIBuildAndRaceTimeouts(ciYAML, makefileText string) error {
 		return fmt.Errorf("ci.yml workflow defaults.run.working-directory sets non-root path %q", wf.Defaults.Run.WorkingDirectory)
 	}
 
-	buildJob, ok := wf.Jobs["build"]
-	if !ok {
-		return errors.New("ci.yml is missing the build job")
-	}
-	if !unconditionalReleaseStep(buildJob.If) {
-		return fmt.Errorf("ci.yml build job has conditional gate: %v", buildJob.If)
-	}
-	if continueOnErrorSet(buildJob.ContinueOnError) {
-		return fmt.Errorf("ci.yml build job sets continue-on-error: %v", buildJob.ContinueOnError)
-	}
-	if _, hasGOFLAGS := buildJob.Env["GOFLAGS"]; hasGOFLAGS {
-		return errors.New("ci.yml build job env must not set GOFLAGS")
-	}
-	if !prepareReleaseGateShellAllowed(buildJob.Defaults.Run.Shell) {
-		return fmt.Errorf("ci.yml build job defaults.run.shell uses disallowed shell %q", buildJob.Defaults.Run.Shell)
-	}
-	if !isRootWorkingDirectory(buildJob.Defaults.Run.WorkingDirectory) {
-		return fmt.Errorf("ci.yml build job defaults.run.working-directory sets non-root path %q", buildJob.Defaults.Run.WorkingDirectory)
-	}
-	if buildJob.TimeoutMin < 65 {
-		return fmt.Errorf("ci.yml build job timeout-minutes = %d, want >= 65 for two sequential -timeout=25m -race passes plus setup and Helm checks", buildJob.TimeoutMin)
-	}
-	var foundPlainRace, foundClientCertRace bool
-	var plainRaceGateErr, clientCertGateErr error
-	for _, step := range buildJob.Steps {
-		eligible, gateErr, parseErr := matchCIRaceStep(step, "REPOCHECK_REQUIRE_GAWK", "1", "ci.yml build plain race step", isBuildPlainRaceGoTest)
-		if parseErr != nil {
-			return parseErr
-		}
-		if eligible {
-			foundPlainRace = true
-		} else if gateErr != nil {
-			plainRaceGateErr = gateErr
-		}
-
-		eligible, gateErr, parseErr = matchCIRaceStep(step, "GOOGLE_API_USE_CLIENT_CERTIFICATE", "true", "ci.yml build client-certificate race step", isBuildCertRaceGoTest)
-		if parseErr != nil {
-			return parseErr
-		}
-		if eligible {
-			foundClientCertRace = true
-		} else if gateErr != nil {
-			clientCertGateErr = gateErr
-		}
-	}
-	if !foundPlainRace {
-		if plainRaceGateErr != nil {
-			return fmt.Errorf("ci.yml build job missing plain race test step: %w", plainRaceGateErr)
-		}
-		return errors.New("ci.yml build job missing plain race test step running active go test -race -cover -count=1 -timeout>=25m ./... with REPOCHECK_REQUIRE_GAWK=1")
-	}
-	if !foundClientCertRace {
-		if clientCertGateErr != nil {
-			return fmt.Errorf("ci.yml build job missing client-certificate race test step: %w", clientCertGateErr)
-		}
-		return errors.New("ci.yml build job missing client-certificate race test step running active go test -race -count=1 -timeout>=25m ./... with GOOGLE_API_USE_CLIENT_CERTIFICATE=true")
+	if err := checkCIBuildShardJobs(ciYAML); err != nil {
+		return err
 	}
 
 	stampingJob, ok := wf.Jobs["release-stamping"]
@@ -32957,14 +32919,6 @@ func isEligibleCIRaceStepNode(s *yaml.Node, envKey, envVal, stepLabel string, pr
 	}
 	eligible, _, parseErr := matchCIRaceStep(step, envKey, envVal, stepLabel, pred)
 	return parseErr == nil && eligible
-}
-
-func isBuildPlainRaceStepNode(s *yaml.Node) bool {
-	return isEligibleCIRaceStepNode(s, "REPOCHECK_REQUIRE_GAWK", "1", "ci.yml build plain race step", isBuildPlainRaceGoTest)
-}
-
-func isBuildCertRaceStepNode(s *yaml.Node) bool {
-	return isEligibleCIRaceStepNode(s, "GOOGLE_API_USE_CLIENT_CERTIFICATE", "true", "ci.yml build client-certificate race step", isBuildCertRaceGoTest)
 }
 
 func isReleaseStampingCollectorRaceStepNode(s *yaml.Node) bool {
@@ -34277,881 +34231,881 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 		wantErrSubstr string
 	}{
 		{
-			name: "build_job_sets_if_condition",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+			name: "build_repocheck_job_sets_if_condition",
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
 				yamlSetMapScalarChecked(t, job, "if", "!!str", "github.event_name == 'push'")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job has conditional gate",
+			wantErrSubstr: "build-repocheck job has conditional gate",
 		},
 		{
-			name: "build_job_sets_continue_on_error",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+			name: "build_repocheck_job_sets_continue_on_error",
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
 				yamlSetMapScalarChecked(t, job, "continue-on-error", "!!bool", "true")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job sets continue-on-error",
+			wantErrSubstr: "build-repocheck job sets continue-on-error",
 		},
 		{
-			name: "build_job_sets_goflags_env",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+			name: "build_repocheck_job_sets_goflags_env",
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
 				yamlSetEnvVarChecked(t, job, "GOFLAGS", "-run=^$")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job env must not set GOFLAGS",
+			wantErrSubstr: "build-repocheck job env must not set GOFLAGS",
 		},
 		{
-			name: "build_job_defaults_disallowed_shell",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+			name: "build_repocheck_job_defaults_disallowed_shell",
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
 				yamlSetJobDefaultRunScalarChecked(t, job, "shell", "!!str", "true {0}")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job defaults.run.shell uses disallowed shell",
+			wantErrSubstr: "build-repocheck job defaults.run.shell uses disallowed shell",
 		},
 		{
-			name: "build_timeout_below_65",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				yamlSetMapScalarChecked(t, job, "timeout-minutes", "!!int", "60")
+			name: "build_repocheck_timeout_below_35",
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				yamlSetMapScalarChecked(t, job, "timeout-minutes", "!!int", "30")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job timeout-minutes = 60, want >= 65",
+			wantErrSubstr: "build-repocheck job timeout-minutes = 30, want >= 35",
 		},
 		{
 			name: "build_plain_race_drops_timeout_25m",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=15m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_wrapped_in_shell_if",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if [ \"${GITHUB_EVENT_NAME:-pull_request}\" = \"push\" ]; then\n  go test -race -cover -count=1 -timeout=25m ./...\nfi\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_wrapped_in_shell_loop",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "for _ in ; do\n  go test -race -cover -count=1 -timeout=25m ./...\ndone\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_wrapped_in_subshell",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "( go test -race -cover -count=1 -timeout=25m ./... )")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_wrapped_in_function",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "run_tests() {\n  go test -race -cover -count=1 -timeout=25m ./...\n}\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_and_chain_before_later_line",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... && echo ok\necho done\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_prev_and_condition",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] && go test -race -cover -count=1 -timeout=25m ./...\necho done\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_multiline_or_carry",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "true ||\n  go test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_multiline_and_carry",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] &&\n  go test -race -cover -count=1 -timeout=25m ./...\necho done\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_multiline_case_early_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "case \"${GITHUB_EVENT_NAME:-pull_request}\" in\n  pull_request) exit 0 ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_single_line_case_early_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "case \"${GITHUB_EVENT_NAME:-pull_request}\" in pull_request) exit 0 ;; esac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_case_arm_cd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "case x in\n  a|x) cd tools/repocheck ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_case_arm_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "case x in\n  (x) export GOFLAGS=-run=^$ ;;\nesac\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_case_arm_nested_if_inside_if_false",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if false; then\n  case x in\n    x) if true; then echo hi; fi ;;\n  esac\n  go test -race -cover -count=1 -timeout=25m ./...\nfi\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_brace_func_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "skip() { echo \"::notice::$*\"; exit 0; }\n[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] || skip \"push only\"\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_brace_func_cd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "enter() { cd tools/repocheck; }; enter\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_brace_func_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "setup() { export GOFLAGS=-run=^$; }; setup\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_proc_subst_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "exit 0 > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_proc_subst_cd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "cd tools/repocheck > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_proc_subst_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "export GOFLAGS=-run=^$ > >(cat)\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_declare_array_and_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "declare X=(1) GOFLAGS=-run=^$\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_semicolon_then_false",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "echo hi; false\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_false_then_semicolon",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "false; echo skipped\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_builtin_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "builtin export GOFLAGS=-run=^$\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_preceded_by_conditional_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if [ \"${GITHUB_EVENT_NAME:-pull_request}\" != push ]; then\n  echo skip\n  exit 0\nfi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_preceded_by_brace_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] || { echo skip; exit 0; }\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_preceded_by_standalone_false",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "false\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_nested_single_line_if",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if false; then if true; then echo x; fi; go test -race -cover -count=1 -timeout=25m ./...; fi")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_glued_if_subshell",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if([ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ]); then\n  go test -race -cover -count=1 -timeout=25m ./...\nfi\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_glued_for_arith",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "for((i=0;i<0;i++)); do\n  go test -race -cover -count=1 -timeout=25m ./...\ndone\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_cd_before_tests",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if true; then cd tools/repocheck; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_builtin_cd_before_tests",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if true; then builtin cd tools/repocheck; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if true; then export GOFLAGS=-run=^$; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_echo_closing_brace_does_not_close_group",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "{\n  echo }\n  go test -race -cover -count=1 -timeout=25m ./...\n}\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_sets_disallowed_shell",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "shell", "!!str", "true {0}")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step sets disallowed shell",
+			wantErrSubstr: "build-repocheck plain race step sets disallowed shell",
 		},
 		{
 			name: "build_plain_race_inline_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "GOFLAGS=-run=^$ go test -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_step_env_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetEnvVarChecked(t, step, "GOFLAGS", "-run=^$")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step sets GOFLAGS",
+			wantErrSubstr: "build-repocheck plain race step sets GOFLAGS",
 		},
 		{
 			name: "build_plain_race_cd_before_tests",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "cd tools/repocheck\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_before_tests",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools/repocheck\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_sets_if_condition",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'push'")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step has conditional gate",
+			wantErrSubstr: "build-repocheck plain race step has conditional gate",
 		},
 		{
 			name: "build_plain_race_sets_continue_on_error",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step sets continue-on-error",
+			wantErrSubstr: "build-repocheck plain race step sets continue-on-error",
 		},
 		{
 			name: "build_plain_race_sets_working_directory",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "tools/repocheck")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step sets working-directory",
+			wantErrSubstr: "build-repocheck plain race step sets working-directory",
 		},
 		{
 			name: "build_plain_race_sets_uses",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "uses", "!!str", "actions/checkout@v4")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build plain race step sets uses",
+			wantErrSubstr: "build-repocheck plain race step sets uses",
 		},
 		{
 			name: "build_plain_race_or_true",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... || true")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_true_or",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "true || go test -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_backgrounded",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... &")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_piped",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... | tee out.log")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_false_and",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "false && go test -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_dry_run_n",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -n -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_compile_only_c",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -c -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_run_empty",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -run '^$' ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_skip_all",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -skip . ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_list_only",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -list . ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_exec_true",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -exec true ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_chdir_C",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -C tools/repocheck -race -cover -count=1 -timeout=25m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_args_test_run",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m ./... -args -test.run=^$")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_double_dash_before_pkg",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -- ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_bare_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "test -f missing || exit\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_var_exit",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "rc=0\ntest -f missing || exit \"$rc\"\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_exit_256",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "test -f missing || exit 256\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_popd_without_pushd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "popd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_rotate_plus_one",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd +1 >/dev/null\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_minus_n_and_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd -n tools >/dev/null\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_conditional_pushd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if [ -d tools ]; then pushd tools >/dev/null; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_and_chain_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd internal/schema >/dev/null && test -f go.mod && popd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_and_chain_without_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null && pwd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_and_exec_before_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null && exec true\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_unguarded_brace_group_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "{ echo aborting; exit 1; }\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_multiline_unguarded_brace_group_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "{\n  echo aborting\n  exit 1\n}\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_nested_unguarded_brace_group_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "{ { echo aborting; exit 1; }; }\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_unconditional_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "exit 1\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_and_or_true_bypass",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null && false && popd >/dev/null || true\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_multiline_or_bypass",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null &&\n  echo ok &&\n  popd >/dev/null &&\n  echo done || true\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_backtick_arg",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd `echo +1` >/dev/null\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_negated_and_chain",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null && ! true && popd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_pushd_multiline_negated_and_chain",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null &&\n  ! true &&\n  popd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_condition_pushd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if pushd tools >/dev/null; then echo ok; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_condition_exit_0",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if exit 0; then echo never; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_condition_cd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if cd tools; then echo ok; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_if_condition_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "if export GOFLAGS=-run=^$; then echo ok; fi\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_while_condition_pushd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "while pushd tools >/dev/null; do break; done\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_leading_redir_exit_0",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, ">/dev/null exit 0\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_leading_redir_pushd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, ">/dev/null pushd tools\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_leading_redir_export_goflags",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, ">/dev/null export GOFLAGS=-run=^$\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_plain_race_test_timeout_override",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -cover -count=1 -timeout=25m -test.timeout=1m ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing plain race test step",
+			wantErrSubstr: "build-repocheck job missing plain race test step",
 		},
 		{
 			name: "build_client_cert_race_drops_timeout_25m",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -count=1 ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_double_dash_before_pkg",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "go test -race -count=1 -timeout=25m -- ./...")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_pushd_and_chain_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "pushd internal/schema >/dev/null && test -f go.mod && popd >/dev/null\ngo test -race -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_unconditional_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "exit 1\ngo test -race -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_sets_working_directory",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "tools/repocheck")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build client-certificate race step sets working-directory",
+			wantErrSubstr: "build-client-cert race step sets working-directory",
 		},
 		{
 			name: "build_client_cert_race_wrapped_in_shell_if",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "if [ \"${GITHUB_EVENT_NAME:-pull_request}\" = \"push\" ]; then\n  go test -race -count=1 -timeout=25m ./...\nfi\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_prev_and_condition",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" = push ] && go test -race -count=1 -timeout=25m ./...\necho done\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "build_client_cert_race_multiline_or_carry",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildCertRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildClientCertJob, isBuildClientCertRaceStepNode)
 				yamlSetStepRun(t, step, "[ \"${GITHUB_EVENT_NAME:-pull_request}\" != push ] ||\n  go test -race -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
-			wantErrSubstr: "build job missing client-certificate race test step",
+			wantErrSubstr: "build-client-cert job missing client-certificate race test step",
 		},
 		{
 			name: "release_stamping_job_sets_if_condition",
@@ -35663,8 +35617,8 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 		},
 		{
 			name: "build_plain_race_pushd_and_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "pushd tools >/dev/null && exit 1\npopd >/dev/null\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
@@ -35672,8 +35626,8 @@ func verifyCIBuildAndRaceTimeoutsMutants(t *testing.T, ci, makefile string) {
 		},
 		{
 			name: "build_plain_race_called_exec_helper",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRun(t, step, "helper() { exec true; }\nhelper\ngo test -race -cover -count=1 -timeout=25m ./...\n")
 			}),
 			makefile:      makefile,
@@ -35804,8 +35758,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "balanced_pushd_popd_semicolon",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35817,8 +35771,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "balanced_pushd_and_chain_then_standalone_popd",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35830,8 +35784,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "guarded_or_brace_group_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35843,8 +35797,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "multiline_function_brace_next_line_exit_1",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35856,8 +35810,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "trailing_empty_double_dash_after_pkg",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35869,8 +35823,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "build_timeout_30m_and_space_flag_with_helper_func",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -35883,8 +35837,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		{
 			name: "root_working_directory_dot_and_dot_slash",
 			ci: mutateCIJobYAML(t,
-				mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-					_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+				mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 					yamlSetMapScalarToggle(t, step, "working-directory", "!!str", ".", "./")
 				}),
 				"release-stamping", func(t *testing.T, job *yaml.Node) {
@@ -35895,8 +35849,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 			makefile: makefile,
 		},
 		{
-			name: "scoped_client_cert_race_step_before_full_repo",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
+			name: "subdirectory_client_cert_race_step_before_real_one",
+			ci: mutateCIJobYAML(t, ci, ciBuildClientCertJob, func(t *testing.T, job *yaml.Node) {
 				steps := yamlMustMapValue(t, job, "steps")
 				scopedStep := &yaml.Node{
 					Kind: yaml.MappingNode,
@@ -35917,9 +35871,9 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "go test -race -count=1 -timeout=25m ./..."},
 					},
 				}
-				// Prepend BEFORE the full-repo client-cert step so both
-				// validation and mutation step selection must skip this scoped
-				// step and target the full-repo client-cert step instead.
+				// Prepend BEFORE the real client-certificate step so both
+				// validation and mutation step selection must skip this step,
+				// which runs from internal/schema, and target the real one.
 				steps.Content = append([]*yaml.Node{scopedStep}, steps.Content...)
 			}),
 			makefile: makefile,
@@ -36044,8 +35998,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 		},
 		{
 			name: "makefile_test_conditional_header_before_shared_recipe_and_unused_define",
-			ci: mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			ci: mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetStepRunToggle(
 					t,
 					step,
@@ -36088,7 +36042,7 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 					}
 					steps.Content = append(steps.Content, extraStep)
 				}),
-				"build", func(t *testing.T, job *yaml.Node) {
+				ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
 					steps := yamlMustMapValue(t, job, "steps")
 					diagStep := &yaml.Node{
 						Kind: yaml.MappingNode,
@@ -36127,8 +36081,8 @@ func buildCIBuildAndRaceTimeoutsValidVariants(t *testing.T, ci, makefile string)
 }
 
 // TestCIBuildAndRaceTimeouts mirrors TestPrepareReleaseWorkflow by pinning the
-// job-level and per-package -race timeouts across ci.yml (build and
-// release-stamping) and Makefile (test and integration-test) and proving
+// job-level and per-package -race timeouts across ci.yml (the build race jobs
+// and release-stamping) and Makefile (test and integration-test) and proving
 // positive variants pass both the checker and the full mutant suite while
 // negative mutations are rejected for the exact invariant they violate.
 func TestCIBuildAndRaceTimeouts(t *testing.T) {
@@ -36161,8 +36115,8 @@ func TestCIBuildAndRaceTimeouts(t *testing.T) {
 			),
 		)
 		adoptedCI := mutateCIJobYAML(t,
-			mutateCIJobYAML(t, ci, "build", func(t *testing.T, job *yaml.Node) {
-				_, step, _ := yamlFindJobStep(t, job, "build", isBuildPlainRaceStepNode)
+			mutateCIJobYAML(t, ci, ciBuildRepocheckJob, func(t *testing.T, job *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, job, ciBuildRepocheckJob, isBuildRepocheckRaceStepNode)
 				yamlSetMapScalarToggle(t, step, "working-directory", "!!str", ".", "./")
 			}),
 			"release-stamping", func(t *testing.T, job *yaml.Node) {
