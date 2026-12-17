@@ -689,7 +689,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 
 	var cp *checkpoint
 	if cfg.CheckpointFile != "" {
-		cp, err = openCheckpoint(cfg.CheckpointFile, cfg.Source, cfg.DryRun, cfg.Now)
+		cp, err = openCheckpoint(cfg.CheckpointFile, scopeFromConfig(cfg), cfg.DryRun, cfg.Now)
 		if err != nil {
 			return nil, err
 		}

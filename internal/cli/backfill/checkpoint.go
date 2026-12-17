@@ -22,6 +22,66 @@ const (
 	maxCheckpointBytes = 32 << 20 // 32 MiB bounded read for checkpoint JSON files
 )
 
+// ErrCheckpointMismatch reports that an existing checkpoint file was created
+// for a different source prefix, signal, time window, or destination dataset /
+// table set than the current run.
+var ErrCheckpointMismatch = errors.New("checkpoint scope mismatch")
+
+// checkpointScope captures every run parameter that affects which records are
+// read or where they are written. Reusing a checkpoint across a different scope
+// would silently skip objects that were only partially or differently processed.
+type checkpointScope struct {
+	Source       string
+	Signal       string
+	StartTime    string
+	EndTime      string
+	Project      string
+	Dataset      string
+	TracesTable  string
+	LogsTable    string
+	MetricsTable string
+}
+
+func scopeFromConfig(cfg Config) checkpointScope {
+	var startStr, endStr string
+	if cfg.StartTime != nil {
+		startStr = cfg.StartTime.UTC().Format(time.RFC3339Nano)
+	}
+	if cfg.EndTime != nil {
+		endStr = cfg.EndTime.UTC().Format(time.RFC3339Nano)
+	}
+	return checkpointScope{
+		Source:       cfg.Source,
+		Signal:       cfg.Signal,
+		StartTime:    startStr,
+		EndTime:      endStr,
+		Project:      cfg.Project,
+		Dataset:      cfg.Dataset,
+		TracesTable:  cfg.TracesTable,
+		LogsTable:    cfg.LogsTable,
+		MetricsTable: cfg.MetricsTable,
+	}
+}
+
+func (s checkpointScope) diff(other checkpointScope) []string {
+	var diffs []string
+	check := func(field, got, want string) {
+		if got != want {
+			diffs = append(diffs, fmt.Sprintf("%s=%q (current %q)", field, got, want))
+		}
+	}
+	check("source", other.Source, s.Source)
+	check("signal", other.Signal, s.Signal)
+	check("start_time", other.StartTime, s.StartTime)
+	check("end_time", other.EndTime, s.EndTime)
+	check("project", other.Project, s.Project)
+	check("dataset", other.Dataset, s.Dataset)
+	check("traces_table", other.TracesTable, s.TracesTable)
+	check("logs_table", other.LogsTable, s.LogsTable)
+	check("metrics_table", other.MetricsTable, s.MetricsTable)
+	return diffs
+}
+
 // checkpointFS holds the filesystem operations used to atomically persist a
 // checkpoint file. Tests swap fields to verify durability ordering and error
 // handling.
@@ -66,17 +126,25 @@ func isIgnorableDirSyncError(err error) bool {
 }
 
 type checkpointState struct {
-	Version   int       `json:"version"`
-	Source    string    `json:"source"`
-	Completed []string  `json:"completed"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Version      int       `json:"version"`
+	Source       string    `json:"source"`
+	Signal       string    `json:"signal"`
+	StartTime    string    `json:"start_time,omitempty"`
+	EndTime      string    `json:"end_time,omitempty"`
+	Project      string    `json:"project"`
+	Dataset      string    `json:"dataset"`
+	TracesTable  string    `json:"traces_table"`
+	LogsTable    string    `json:"logs_table"`
+	MetricsTable string    `json:"metrics_table"`
+	Completed    []string  `json:"completed"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // checkpoint tracks GCS object names that have completed cleanly so an
 // interrupted backfill can resume without re-reading them.
 type checkpoint struct {
 	path   string
-	source string
+	scope  checkpointScope
 	dryRun bool
 	now    func() time.Time
 
@@ -94,7 +162,7 @@ func validateCheckpointPath(path string) error {
 	return nil
 }
 
-func openCheckpoint(path, source string, dryRun bool, now func() time.Time) (*checkpoint, error) {
+func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() time.Time) (*checkpoint, error) {
 	if err := validateCheckpointPath(path); err != nil {
 		return nil, err
 	}
@@ -103,13 +171,15 @@ func openCheckpoint(path, source string, dryRun bool, now func() time.Time) (*ch
 	}
 	cp := &checkpoint{
 		path:      path,
-		source:    source,
+		scope:     scope,
 		dryRun:    dryRun,
 		now:       now,
 		completed: map[string]struct{}{},
 	}
 
-	info, err := os.Stat(path)
+	// Lstat before Open so non-regular paths such as directories, symlinks, or
+	// FIFOs (named pipes) fail immediately instead of blocking on os.Open.
+	info, err := os.Lstat(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("stat checkpoint file %q: %w", path, err)
@@ -129,6 +199,9 @@ func openCheckpoint(path, source string, dryRun bool, now func() time.Time) (*ch
 	if info.IsDir() {
 		return nil, fmt.Errorf("checkpoint file %q is a directory", path)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("checkpoint file %q is not a regular file", path)
+	}
 	if info.Size() > maxCheckpointBytes {
 		return nil, fmt.Errorf("checkpoint file %q size %d exceeds maximum of %d bytes", path, info.Size(), maxCheckpointBytes)
 	}
@@ -136,6 +209,15 @@ func openCheckpoint(path, source string, dryRun bool, now func() time.Time) (*ch
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening checkpoint file %q: %w", path, err)
+	}
+	fInfo, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat checkpoint file %q: %w", path, serr)
+	}
+	if !fInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("checkpoint file %q is not a regular file", path)
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxCheckpointBytes+1))
 	_ = f.Close()
@@ -159,8 +241,20 @@ func openCheckpoint(path, source string, dryRun bool, now func() time.Time) (*ch
 	if state.Version != checkpointVersion {
 		return nil, fmt.Errorf("checkpoint file %q has unsupported version %d (want %d)", path, state.Version, checkpointVersion)
 	}
-	if state.Source != source {
-		return nil, fmt.Errorf("checkpoint file %q belongs to source %q, not %q", path, state.Source, source)
+	fileScope := checkpointScope{
+		Source:       state.Source,
+		Signal:       state.Signal,
+		StartTime:    state.StartTime,
+		EndTime:      state.EndTime,
+		Project:      state.Project,
+		Dataset:      state.Dataset,
+		TracesTable:  state.TracesTable,
+		LogsTable:    state.LogsTable,
+		MetricsTable: state.MetricsTable,
+	}
+	if diffs := scope.diff(fileScope); len(diffs) > 0 {
+		return nil, fmt.Errorf("%w: checkpoint file %q does not match current run (%s); use a separate -checkpoint-file for each source, signal, time window, and destination",
+			ErrCheckpointMismatch, path, strings.Join(diffs, ", "))
 	}
 	for i, name := range state.Completed {
 		if strings.TrimSpace(name) == "" {
@@ -203,10 +297,18 @@ func (c *checkpoint) saveLocked() error {
 	slices.Sort(completed)
 
 	payload, err := json.MarshalIndent(checkpointState{
-		Version:   checkpointVersion,
-		Source:    c.source,
-		Completed: completed,
-		UpdatedAt: c.now().UTC(),
+		Version:      checkpointVersion,
+		Source:       c.scope.Source,
+		Signal:       c.scope.Signal,
+		StartTime:    c.scope.StartTime,
+		EndTime:      c.scope.EndTime,
+		Project:      c.scope.Project,
+		Dataset:      c.scope.Dataset,
+		TracesTable:  c.scope.TracesTable,
+		LogsTable:    c.scope.LogsTable,
+		MetricsTable: c.scope.MetricsTable,
+		Completed:    completed,
+		UpdatedAt:    c.now().UTC(),
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding checkpoint state: %w", err)

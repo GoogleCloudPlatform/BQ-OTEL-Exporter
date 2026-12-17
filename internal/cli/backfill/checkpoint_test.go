@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -202,11 +203,140 @@ func TestCheckpointSourcePrefixMismatchRejected(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error on checkpoint source mismatch, got nil (report=%+v)", rep)
 	}
+	if !errors.Is(err, ErrCheckpointMismatch) {
+		t.Errorf("error = %v, want errors.Is(err, ErrCheckpointMismatch)", err)
+	}
 	if !strings.Contains(err.Error(), testSource) || !strings.Contains(err.Error(), cfg2.Source) {
 		t.Errorf("error %q should name both checkpoint source and current source", err)
 	}
 	if len(store2.openedSorted()) != 0 {
 		t.Errorf("opened objects on source mismatch: %q", store2.openedSorted())
+	}
+}
+
+func TestCheckpointScopeMismatchRejected(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 1, "a", spanStart.Add(time.Second))))
+
+	t0 := spanStart
+	t2 := spanStart.Add(2 * time.Second)
+	t10 := spanStart.Add(10 * time.Second)
+
+	cpPath := filepath.Join(t.TempDir(), "scoped-cp.json")
+	cfg1 := e.config()
+	cfg1.Signal = SignalTraces
+	cfg1.StartTime = &t0
+	cfg1.EndTime = &t2
+	cfg1.CheckpointFile = cpPath
+	mustRun(t, cfg1)
+
+	cases := []struct {
+		name     string
+		mutate   func(*Config)
+		wantPart string
+	}{
+		{
+			name: "time window shifted",
+			mutate: func(c *Config) {
+				c.StartTime = &t2
+				c.EndTime = &t10
+			},
+			wantPart: "start_time",
+		},
+		{
+			name: "time window cleared",
+			mutate: func(c *Config) {
+				c.StartTime = nil
+				c.EndTime = nil
+			},
+			wantPart: "start_time",
+		},
+		{
+			name: "signal changed traces to logs",
+			mutate: func(c *Config) {
+				c.Signal = SignalLogs
+			},
+			wantPart: "signal",
+		},
+		{
+			name: "project changed",
+			mutate: func(c *Config) {
+				c.Project = "other-project"
+			},
+			wantPart: "project",
+		},
+		{
+			name: "dataset changed",
+			mutate: func(c *Config) {
+				c.Dataset = "other_dataset"
+			},
+			wantPart: "dataset",
+		},
+		{
+			name: "traces table changed",
+			mutate: func(c *Config) {
+				c.TracesTable = "other_spans"
+			},
+			wantPart: "traces_table",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newCountingStore(t, e, nil)
+			cfg := e.config()
+			cfg.Signal = SignalTraces
+			cfg.StartTime = &t0
+			cfg.EndTime = &t2
+			cfg.Store = store
+			cfg.CheckpointFile = cpPath
+			tc.mutate(&cfg)
+
+			rep, err := Run(context.Background(), cfg)
+			if err == nil {
+				t.Fatalf("expected checkpoint scope mismatch error, got nil (report=%+v)", rep)
+			}
+			if !errors.Is(err, ErrCheckpointMismatch) {
+				t.Errorf("error = %v, want ErrCheckpointMismatch", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantPart) {
+				t.Errorf("error %q missing mismatched field %q", err, tc.wantPart)
+			}
+			if len(store.openedSorted()) != 0 {
+				t.Errorf("opened objects on scope mismatch: %q", store.openedSorted())
+			}
+		})
+	}
+}
+
+func TestCheckpointNonRegularPathsRejectedWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+
+	// FIFO (named pipe): os.Open would block forever without a writer; Lstat
+	// must reject it immediately.
+	fifoPath := filepath.Join(dir, "cp.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	e := newTestEnv(t)
+	cfg := e.config()
+	cfg.CheckpointFile = fifoPath
+	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("FIFO checkpoint err = %v, want 'not a regular file'", err)
+	}
+
+	// Symlink to a regular file: Lstat rejects non-regular symlink paths.
+	realFile := filepath.Join(dir, "real.json")
+	if err := os.WriteFile(realFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.json")
+	if err := os.Symlink(realFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	cfg.CheckpointFile = linkPath
+	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Errorf("symlink checkpoint err = %v, want 'not a regular file'", err)
 	}
 }
 
@@ -300,7 +430,10 @@ func TestCheckpointDryRunReadsButNeverWrites(t *testing.T) {
 
 	// Case 2: Checkpoint exists with a.jsonl completed -> dry run skips a.jsonl and never modifies the file.
 	existingCP := filepath.Join(t.TempDir(), "existing.json")
-	initialContent := fmt.Sprintf(`{"version":1,"source":%q,"completed":["exports/a.jsonl"],"updated_at":"2026-01-01T00:00:00Z"}`+"\n", testSource)
+	initialContent := fmt.Sprintf(
+		`{"version":1,"source":%q,"signal":%q,"project":%q,"dataset":%q,"traces_table":%q,"logs_table":%q,"metrics_table":%q,"completed":["exports/a.jsonl"],"updated_at":"2026-01-01T00:00:00Z"}`+"\n",
+		testSource, SignalAuto, testProject, testDataset, DefaultTracesTable, DefaultLogsTable, DefaultMetricsTable,
+	)
 	if err := os.WriteFile(existingCP, []byte(initialContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +520,16 @@ func TestCheckpointAtomicWriteOrderAndRollback(t *testing.T) {
 		},
 	}
 
-	cp, err := openCheckpoint(cpPath, testSource, false, func() time.Time { return receiveTime })
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
 	if err != nil {
 		t.Fatalf("openCheckpoint: %v", err)
 	}

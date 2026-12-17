@@ -49,6 +49,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -67,6 +68,9 @@ import (
 var (
 	storageClientOptions = func() []option.ClientOption { return nil }
 	writeClientOptions   = func() []option.ClientOption { return nil }
+
+	bqProjectPattern    = regexp.MustCompile(`^(?:[a-z0-9.-]+\.[a-z]{2,}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	bqIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 )
 
 func main() {
@@ -173,6 +177,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	effLogsTable := *logsTable
 	effMetricsTable := *metricsTable
 	effStreamPoolSize := *streamPoolSize
+	streamPoolSource := "-stream-pool-size"
+	tracesTableSource := "-traces-table"
+	logsTableSource := "-logs-table"
+	metricsTableSource := "-metrics-table"
 	effLogNameAttribute := *logNameAttribute
 	effInsertIDAttribute := *insertIDAttribute
 	var (
@@ -186,17 +194,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !visited["dataset"] {
 			effDataset = yamlExp.Dataset
 		}
-		if !visited["traces-table"] && yamlExp.Traces.Table != "" {
+		if !visited["traces-table"] {
 			effTracesTable = yamlExp.Traces.Table
+			tracesTableSource = "traces.table"
 		}
-		if !visited["logs-table"] && yamlExp.Logs.Table != "" {
+		if !visited["logs-table"] {
 			effLogsTable = yamlExp.Logs.Table
+			logsTableSource = "logs.table"
 		}
-		if !visited["metrics-table"] && yamlExp.Metrics.Table != "" {
+		if !visited["metrics-table"] {
 			effMetricsTable = yamlExp.Metrics.Table
+			metricsTableSource = "metrics.table"
 		}
-		if !visited["stream-pool-size"] && yamlExp.Write.StreamPoolSize > 0 {
+		if !visited["stream-pool-size"] {
 			effStreamPoolSize = yamlExp.Write.StreamPoolSize
+			streamPoolSource = "write.stream_pool_size"
 		}
 		if !visited["log-name-attribute"] {
 			effLogNameAttribute = yamlExp.Logs.LogNameAttribute
@@ -236,7 +248,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if effStreamPoolSize < 1 || effStreamPoolSize > backfill.MaxStreamPoolSize {
-		return usage("invalid -stream-pool-size %d: want between 1 and %d", effStreamPoolSize, backfill.MaxStreamPoolSize)
+		return usage("invalid %s %d: want between 1 and %d", streamPoolSource, effStreamPoolSize, backfill.MaxStreamPoolSize)
+	}
+	for _, tbl := range []struct {
+		source string
+		value  string
+	}{
+		{tracesTableSource, effTracesTable},
+		{logsTableSource, effLogsTable},
+		{metricsTableSource, effMetricsTable},
+	} {
+		if tbl.value == "" {
+			return usage("invalid %s: must not be empty", tbl.source)
+		}
 	}
 	var startTime, endTime *time.Time
 	if *startTimeRaw != "" {
@@ -336,6 +360,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := cfg.Validate(); err != nil {
 		return usage("%v", err)
 	}
+	if err := validateBigQueryIdentifiers(effProject, effDataset, effTracesTable, effLogsTable, effMetricsTable, tracesTableSource, logsTableSource, metricsTableSource); err != nil {
+		return usage("%v", err)
+	}
 
 	storageOpts, closeStorageAuth, err := resolveStorageClientOptions(ctx, authFlags, yamlExtras, storageClientOptions()...)
 	if err != nil {
@@ -381,6 +408,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	report, err := backfill.Run(ctx, cfg)
 	if report == nil {
 		// The run could not start, so there is nothing to report.
+		if errors.Is(err, backfill.ErrCheckpointMismatch) {
+			return usage("%v", err)
+		}
 		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
 		return 1
 	}
@@ -400,6 +430,43 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// validateBigQueryIdentifiers checks that project, dataset, and signal table
+// names are valid BigQuery identifiers and that the three signal tables do not
+// collide case-insensitively.
+func validateBigQueryIdentifiers(
+	project, dataset, tracesTable, logsTable, metricsTable string,
+	tracesSrc, logsSrc, metricsSrc string,
+) error {
+	if !bqProjectPattern.MatchString(project) {
+		return fmt.Errorf("invalid project %q: must be a valid GCP project ID", project)
+	}
+	if !bqIdentifierPattern.MatchString(dataset) {
+		return fmt.Errorf("invalid dataset %q: must match %s", dataset, bqIdentifierPattern.String())
+	}
+	tables := []struct {
+		src   string
+		value string
+	}{
+		{tracesSrc, tracesTable},
+		{logsSrc, logsTable},
+		{metricsSrc, metricsTable},
+	}
+	for _, t := range tables {
+		if !bqIdentifierPattern.MatchString(t.value) {
+			return fmt.Errorf("invalid %s %q: must match %s", t.src, t.value, bqIdentifierPattern.String())
+		}
+	}
+	seen := make(map[string]string, len(tables))
+	for _, t := range tables {
+		lower := strings.ToLower(t.value)
+		if prev, dup := seen[lower]; dup {
+			return fmt.Errorf("%s %q collides with %s (BigQuery table names are compared case-insensitively)", t.src, t.value, prev)
+		}
+		seen[lower] = t.src
+	}
+	return nil
 }
 
 // count formats n with noun, made plural unless n is 1.

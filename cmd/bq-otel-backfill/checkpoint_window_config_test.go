@@ -4,14 +4,27 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 func TestCLICheckpointResumeAndDryRun(t *testing.T) {
@@ -362,5 +375,695 @@ exporters:
 	}
 	if !slices.Contains(gcs2.authHeaders, "Bearer yaml-cred-token") || !slices.Contains(gcs2.quotaProjects, "cli-quota-proj") {
 		t.Errorf("GCS headers = (auth=%q, quota=%q), want Bearer yaml-cred-token & cli-quota-proj", gcs2.authHeaders, gcs2.quotaProjects)
+	}
+}
+
+func startLoopbackWriteGRPC(t *testing.T) (*bqfake.Server, string, func() ([]string, []string)) {
+	t.Helper()
+	bq := bqfake.NewServer(t)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var auths, quotas []string
+	recordMD := func(ctx context.Context) {
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			mu.Lock()
+			auths = append(auths, md.Get("authorization")...)
+			quotas = append(quotas, md.Get("x-goog-user-project")...)
+			mu.Unlock()
+		}
+	}
+	srv := grpc.NewServer(
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, h grpc.UnaryHandler) (any, error) {
+			recordMD(ctx)
+			return h(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			recordMD(ss.Context())
+			return h(srv, ss)
+		}),
+	)
+	storagepb.RegisterBigQueryWriteServer(srv, bq)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		<-done
+	})
+	return bq, lis.Addr().String(), func() ([]string, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(auths), slices.Clone(quotas)
+	}
+}
+
+func TestCLICheckpointScopeMismatchExitsTwo(t *testing.T) {
+	e := startEnv(t)
+	e.gcs.put("exports/01.jsonl", jsonl(spansLine, logsLine))
+	cpPath := filepath.Join(t.TempDir(), "cp.json")
+
+	code, stdout, stderr := runCommand(t, withRequired(
+		"-checkpoint-file="+cpPath,
+		"-signal=traces",
+		"-start-time=2025-03-14T09:00:00Z",
+		"-end-time=2025-03-14T10:00:00Z",
+	)...)
+	if code != 0 {
+		t.Fatalf("initial run exit %d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+	}
+
+	// Reusing checkpoint with a shifted time window, different signal, or
+	// different table must exit 2 instead of silently skipping objects.
+	for _, extra := range [][]string{
+		{"-checkpoint-file=" + cpPath, "-signal=traces", "-start-time=2025-03-14T10:00:00Z", "-end-time=2025-03-14T11:00:00Z"},
+		{"-checkpoint-file=" + cpPath, "-signal=logs", "-start-time=2025-03-14T09:00:00Z", "-end-time=2025-03-14T10:00:00Z"},
+		{"-checkpoint-file=" + cpPath, "-signal=traces", "-traces-table=other_spans", "-start-time=2025-03-14T09:00:00Z", "-end-time=2025-03-14T10:00:00Z"},
+	} {
+		code, _, stderr = runCommand(t, withRequired(extra...)...)
+		if code != 2 {
+			t.Errorf("args %q: exit=%d, want 2 (stderr=%q)", extra, code, stderr)
+		}
+		if !strings.Contains(stderr, "checkpoint scope mismatch") {
+			t.Errorf("args %q: stderr=%q, want checkpoint scope mismatch", extra, stderr)
+		}
+	}
+}
+
+func TestCLICustomAuthEndpointOverridesAndInsecureLoopbackCredentials(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"custom-auth-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+	credFile := writeBackfillExtCreds(t, tokenSrv.URL, "")
+	credBytes, err := os.ReadFile(credFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("credentials.json with explicit CLI -bigquery-endpoint", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("TEST_JSON_EP_CREDS", string(credBytes))
+		cfgPath := filepath.Join(dir, "inline.yaml")
+		if err := os.WriteFile(cfgPath, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      json: ${env:TEST_JSON_EP_CREDS}
+      quota_project: inline-quota
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gcs := &fakeGCS{objects: map[string][]byte{}}
+		gcs.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv := httptest.NewServer(gcs)
+		defer gcsSrv.Close()
+
+		bq, addr, snapGRPC := startLoopbackWriteGRPC(t)
+
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+cfgPath,
+			"-storage-endpoint="+gcsSrv.URL,
+			"-bigquery-endpoint=http://"+addr,
+			"-progress=false",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if bq.RowCount("otel_spans") != 2 {
+			t.Fatalf("otel_spans = %d, want 2", bq.RowCount("otel_spans"))
+		}
+		auths, quotas := snapGRPC()
+		if !slices.Contains(auths, "Bearer custom-auth-token") || !slices.Contains(quotas, "inline-quota") {
+			t.Errorf("gRPC metadata = (auth=%q, quota=%q), want Bearer custom-auth-token and inline-quota", auths, quotas)
+		}
+	})
+
+	t.Run("bare host:port -storage-endpoint normalized on custom auth path", func(t *testing.T) {
+		ep, err := parseBackfillEndpoint("-storage-endpoint", "storage.private.example:8443")
+		if err != nil {
+			t.Fatalf("parseBackfillEndpoint: %v", err)
+		}
+		if ep.storageURL != "https://storage.private.example:8443" {
+			t.Fatalf("storageURL = %q, want https://storage.private.example:8443", ep.storageURL)
+		}
+
+		authFlags := &cliauth.Config{
+			StorageEndpoint: "127.0.0.1:18443",
+		}
+		extras := &yamlAuthExtras{
+			inlineCredsJSON:       credBytes,
+			useCustomAuthForStore: true,
+		}
+		opts, cleanup, err := resolveStorageClientOptions(context.Background(), authFlags, extras)
+		if err != nil {
+			t.Fatalf("resolveStorageClientOptions: %v", err)
+		}
+		defer cleanup()
+
+		// Confirm the emitted option carries the normalized https:// endpoint.
+		found := false
+		for _, o := range opts {
+			if strings.Contains(optionString(o), "https://127.0.0.1:18443") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("normalized https://127.0.0.1:18443 endpoint option not found in %v", opts)
+		}
+	})
+
+	t.Run("loopback endpoint.insecure preserves credentials.file and CLI -credentials-file", func(t *testing.T) {
+		for _, mode := range []string{"yaml_file", "cli_file"} {
+			t.Run(mode, func(t *testing.T) {
+				bq, addr, snapGRPC := startLoopbackWriteGRPC(t)
+				gcs := &fakeGCS{objects: map[string][]byte{}}
+				gcs.put("exports/a.jsonl", jsonl(spansLine))
+				gcsSrv := httptest.NewServer(gcs)
+				defer gcsSrv.Close()
+
+				dir := t.TempDir()
+				cfgPath := filepath.Join(dir, "insecure.yaml")
+				credsBlock := ""
+				if mode == "yaml_file" {
+					credsBlock = "    credentials:\n      file: " + credFile + "\n"
+				}
+				if err := os.WriteFile(cfgPath, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+`+credsBlock+`    endpoint:
+      url: `+addr+`
+      insecure: true
+`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				args := []string{
+					"-source-gcs-prefix=" + testSource,
+					"-config=" + cfgPath,
+					"-storage-endpoint=" + gcsSrv.URL,
+					"-progress=false",
+				}
+				if mode == "cli_file" {
+					args = append(args, "-credentials-file="+credFile)
+				}
+				code, stdout, stderr := runCommand(t, args...)
+				if code != 0 {
+					t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+				}
+				if bq.RowCount("otel_spans") != 2 {
+					t.Fatalf("otel_spans = %d, want 2", bq.RowCount("otel_spans"))
+				}
+				auths, _ := snapGRPC()
+				if !slices.Contains(auths, "Bearer custom-auth-token") {
+					t.Errorf("loopback insecure write dropped credentials: auth=%q", auths)
+				}
+			})
+		}
+	})
+
+	t.Run("loopback endpoint.insecure preserves -impersonate-service-account", func(t *testing.T) {
+		var mu sync.Mutex
+		var iamPaths []string
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			iamPaths = append(iamPaths, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accessToken":"imp-loopback-token","expireTime":"2099-01-01T00:00:00Z"}`)
+		}))
+		defer iamSrv.Close()
+		iamURL, err := url.Parse(iamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", credFile)
+		restore := cliauth.SetImpersonationHTTPTransport(func(http.RoundTripper) http.RoundTripper {
+			return rewriteBackfillTransport{base: iamSrv.Client().Transport, target: iamURL}
+		})
+		defer restore()
+
+		bq, addr, snapGRPC := startLoopbackWriteGRPC(t)
+		gcs := &fakeGCS{objects: map[string][]byte{}}
+		gcs.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv := httptest.NewServer(gcs)
+		defer gcsSrv.Close()
+
+		cfgPath := filepath.Join(t.TempDir(), "insecure-imp.yaml")
+		if err := os.WriteFile(cfgPath, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    endpoint:
+      url: `+addr+`
+      insecure: true
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+cfgPath,
+			"-impersonate-service-account=writer@test-project.iam.gserviceaccount.com",
+			"-storage-endpoint="+gcsSrv.URL,
+			"-progress=false",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if bq.RowCount("otel_spans") != 2 {
+			t.Fatalf("otel_spans = %d, want 2", bq.RowCount("otel_spans"))
+		}
+		auths, _ := snapGRPC()
+		if !slices.Contains(auths, "Bearer imp-loopback-token") {
+			t.Errorf("loopback insecure write dropped impersonated credentials: auth=%q", auths)
+		}
+		mu.Lock()
+		gotIAM := slices.Clone(iamPaths)
+		mu.Unlock()
+		if len(gotIAM) == 0 {
+			t.Errorf("expected IAM generateAccessToken call, got none")
+		}
+	})
+}
+
+func optionString(o option.ClientOption) string {
+	type stringer interface{ String() string }
+	if s, ok := o.(stringer); ok {
+		return s.String()
+	}
+	b, _ := json.Marshal(o)
+	return string(b)
+}
+
+func TestCLISovereignUniverseAndCredentialsParity(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"sov-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+
+	defaultCredFile := writeBackfillExtCreds(t, tokenSrv.URL, "")
+	defaultCredBytes, err := os.ReadFile(defaultCredFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sovCredFile := writeBackfillExtCreds(t, tokenSrv.URL, "partner.example")
+	sovCredBytes, err := os.ReadFile(sovCredFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gdchJSON := `{"type":"gdch_service_account","project":"test-project","private_key_id":"kid","private_key":"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n-----END PRIVATE KEY-----\n","name":"sa","token_uri":"https://sts.gdch.example/token","ca_cert_path":""}`
+	gdchFile := filepath.Join(t.TempDir(), "gdch.json")
+	if err := os.WriteFile(gdchFile, []byte(gdchJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversizedCredFile := filepath.Join(t.TempDir(), "oversized-cred.json")
+	if err := os.WriteFile(oversizedCredFile, []byte(strings.Repeat(" ", (1<<20)+16)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		envUniv  string
+		envCreds string
+		yamlBody string
+		wantErr  string
+	}{
+		{
+			name:     "credentials.json lacking universe_domain fails closed against non-default YAML universe",
+			envCreds: string(defaultCredBytes),
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      json: ${env:TEST_PARITY_CREDS}
+      universe_domain: partner.example
+`,
+			wantErr: "conflicts with universe_domain",
+		},
+		{
+			name:     "YAML credentials.universe_domain conflicts with GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+			envUniv:  "other.example",
+			envCreds: string(sovCredBytes),
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      json: ${env:TEST_PARITY_CREDS}
+      universe_domain: partner.example
+`,
+			wantErr: "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+		},
+		{
+			name: "invalid impersonate_delegates email rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      impersonate_service_account: writer@test-project.iam.gserviceaccount.com
+      impersonate_delegates:
+        - not-an-email
+`,
+			wantErr: "impersonate_delegates",
+		},
+		{
+			name:     "gdch_service_account inline JSON without sts_audience rejected",
+			envCreds: gdchJSON,
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      json: ${env:TEST_PARITY_CREDS}
+`,
+			wantErr: "sts_audience",
+		},
+		{
+			name: "gdch_service_account credentials.file without sts_audience rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      file: ` + gdchFile + `
+`,
+			wantErr: "sts_audience",
+		},
+		{
+			name: "oversized >1 MiB credentials.file rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      file: ` + oversizedCredFile + `
+`,
+			wantErr: "exceeds maximum size",
+		},
+		{
+			name:     "mutually exclusive credentials.file and credentials.json rejected",
+			envCreds: string(defaultCredBytes),
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      file: ` + defaultCredFile + `
+      json: ${env:TEST_PARITY_CREDS}
+`,
+			wantErr: "mutually exclusive",
+		},
+		{
+			name:     "mutually exclusive credentials.json and impersonate_service_account rejected",
+			envCreds: string(defaultCredBytes),
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      json: ${env:TEST_PARITY_CREDS}
+      impersonate_service_account: writer@test-project.iam.gserviceaccount.com
+`,
+			wantErr: "mutually exclusive",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envUniv)
+			if tc.envCreds != "" {
+				t.Setenv("TEST_PARITY_CREDS", tc.envCreds)
+			}
+			p := filepath.Join(t.TempDir(), "parity.yaml")
+			if err := os.WriteFile(p, []byte(tc.yamlBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := runCommand(t, "-source-gcs-prefix="+testSource, "-config="+p, "-dry-run")
+			if code != 2 {
+				t.Fatalf("exit=%d, want 2 (stderr=%q)", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("stderr=%q, want substring %q", stderr, tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("embedded universe_domain in credentials.json selects sovereign default endpoints", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		extras := &yamlAuthExtras{
+			inlineCredsJSON:       sovCredBytes,
+			inlineCredsUniverse:   "partner.example",
+			useCustomAuthForStore: true,
+			useCustomAuthForWrite: true,
+		}
+		writeOpts, closeWrite, err := resolveWriteClientOptions(context.Background(), &cliauth.Config{}, extras)
+		if err != nil {
+			t.Fatalf("resolveWriteClientOptions: %v", err)
+		}
+		defer closeWrite()
+		hasBQEndpoint := false
+		for _, o := range writeOpts {
+			if strings.Contains(optionString(o), "bigquerystorage.partner.example:443") {
+				hasBQEndpoint = true
+			}
+		}
+		if !hasBQEndpoint {
+			t.Errorf("sovereign write options missing bigquerystorage.partner.example:443: %v", writeOpts)
+		}
+
+		storeOpts, closeStore, err := resolveStorageClientOptions(context.Background(), &cliauth.Config{}, extras)
+		if err != nil {
+			t.Fatalf("resolveStorageClientOptions: %v", err)
+		}
+		defer closeStore()
+		hasGCSEndpoint := false
+		for _, o := range storeOpts {
+			if strings.Contains(optionString(o), "https://storage.partner.example") {
+				hasGCSEndpoint = true
+			}
+		}
+		if !hasGCSEndpoint {
+			t.Errorf("sovereign storage options missing https://storage.partner.example: %v", storeOpts)
+		}
+	})
+
+	t.Run("sts_audience wired for ambient ADC and single-hop impersonation", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", defaultCredFile)
+
+		// Ambient ADC with credentials.sts_audience uses custom auth path and loads cleanly.
+		cfgADC := filepath.Join(t.TempDir(), "sts-adc.yaml")
+		if err := os.WriteFile(cfgADC, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      sts_audience: https://bigquerystorage.partner.example
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gcs := &fakeGCS{objects: map[string][]byte{}}
+		gcs.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv := httptest.NewServer(gcs)
+		defer gcsSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+cfgADC,
+			"-storage-endpoint="+gcsSrv.URL,
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("sts_audience ADC dry-run exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !slices.Contains(gcs.authHeaders, "Bearer sov-token") {
+			t.Errorf("sts_audience ADC auth headers = %q, want Bearer sov-token", gcs.authHeaders)
+		}
+
+		// Single-hop impersonation with credentials.sts_audience also resolves through custom auth path.
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accessToken":"sts-imp-token","expireTime":"2099-01-01T00:00:00Z"}`)
+		}))
+		defer iamSrv.Close()
+		iamURL, err := url.Parse(iamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prevHook := customImpersonationTransport
+		customImpersonationTransport = func() http.RoundTripper {
+			return rewriteBackfillTransport{base: iamSrv.Client().Transport, target: iamURL}
+		}
+		t.Cleanup(func() { customImpersonationTransport = prevHook })
+
+		cfgImp := filepath.Join(t.TempDir(), "sts-imp.yaml")
+		if err := os.WriteFile(cfgImp, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      impersonate_service_account: writer@test-project.iam.gserviceaccount.com
+      sts_audience: https://bigquerystorage.partner.example
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gcs2 := &fakeGCS{objects: map[string][]byte{}}
+		gcs2.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv2 := httptest.NewServer(gcs2)
+		defer gcsSrv2.Close()
+
+		code, stdout, stderr = runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+cfgImp,
+			"-storage-endpoint="+gcsSrv2.URL,
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("sts_audience impersonation dry-run exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !slices.Contains(gcs2.authHeaders, "Bearer sts-imp-token") {
+			t.Errorf("sts_audience impersonation auth headers = %q, want Bearer sts-imp-token", gcs2.authHeaders)
+		}
+	})
+}
+
+func TestCLIStrictYAMLValidationAndBigQueryIdentifiers(t *testing.T) {
+	cases := []struct {
+		name     string
+		yamlBody string
+		extra    []string
+		wantErr  string
+	}{
+		{
+			name: "YAML write.stream_pool_size zero rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    write:
+      stream_pool_size: 0
+`,
+			wantErr: "invalid write.stream_pool_size 0",
+		},
+		{
+			name: "YAML write.stream_pool_size negative rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    write:
+      stream_pool_size: -2
+`,
+			wantErr: "invalid write.stream_pool_size -2",
+		},
+		{
+			name: "YAML empty traces.table rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    traces:
+      table: ""
+`,
+			wantErr: "invalid traces.table: must not be empty",
+		},
+		{
+			name: "invalid project identifier rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: INVALID_PROJ!
+    dataset: telemetry
+`,
+			wantErr: "invalid project",
+		},
+		{
+			name: "invalid dataset identifier rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: bad-dataset-dash
+`,
+			wantErr: "invalid dataset",
+		},
+		{
+			name: "invalid table identifier rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    metrics:
+      table: "bad-table-name"
+`,
+			wantErr: "invalid metrics.table",
+		},
+		{
+			name: "case-insensitive signal table collision rejected",
+			yamlBody: `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    traces:
+      table: shared_events
+    logs:
+      table: SHARED_EVENTS
+`,
+			wantErr: "collides with",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "strict.yaml")
+			if err := os.WriteFile(p, []byte(tc.yamlBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := append([]string{"-source-gcs-prefix=" + testSource, "-config=" + p, "-dry-run"}, tc.extra...)
+			code, _, stderr := runCommand(t, args...)
+			if code != 2 {
+				t.Fatalf("exit=%d, want 2 (stderr=%q)", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("stderr=%q, want substring %q", stderr, tc.wantErr)
+			}
+		})
 	}
 }

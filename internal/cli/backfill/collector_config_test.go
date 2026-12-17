@@ -6,6 +6,7 @@ package backfill
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -211,6 +212,22 @@ exporters:
 		t.Errorf("error %q should name unset env var", err)
 	}
 
+	// ${env:VAR:-default} must also fall back to default when VAR is set to "".
+	t.Setenv("TEST_EMPTY_ENV_VAR", "")
+	emptyDefaultYAML := `
+exporters:
+  bigquery:
+    project: ${env:TEST_EMPTY_ENV_VAR:-empty-fallback-proj}
+    dataset: otel_ds
+`
+	loadedEmpty, err := LoadCollectorConfigReader(strings.NewReader(emptyDefaultYAML), "empty-default.yaml", "")
+	if err != nil {
+		t.Fatalf("empty env default: %v", err)
+	}
+	if loadedEmpty.Exporter.Project != "empty-fallback-proj" {
+		t.Errorf("project = %q, want empty-fallback-proj when env var is set to empty string", loadedEmpty.Exporter.Project)
+	}
+
 	// Non-env provider must error without echoing the opaque secret/path.
 	const secretToken = "super-secret-path-token-9999"
 	providerYAML := "exporters:\n  bigquery:\n    project: my-proj\n    credentials:\n      json: ${secret:" + secretToken + "}\n"
@@ -227,10 +244,17 @@ exporters:
 }
 
 func TestLoadCollectorConfigBoundedReadAndErrorRedaction(t *testing.T) {
-	// Over 4 MiB rejected cleanly.
-	oversized := strings.NewReader(strings.Repeat("a", (4<<20)+10))
-	if _, err := LoadCollectorConfigReader(oversized, "/dev/stdin", ""); err == nil {
-		t.Fatalf("expected error on > 4 MiB input")
+	// Over 4 MiB rejected cleanly via both reader and file path.
+	oversizedBytes := []byte(strings.Repeat("a", (4<<20)+10))
+	if _, err := LoadCollectorConfigReader(strings.NewReader(string(oversizedBytes)), "/dev/stdin", ""); err == nil {
+		t.Fatalf("expected error on > 4 MiB reader input")
+	}
+	oversizedFile := filepath.Join(t.TempDir(), "oversized.yaml")
+	if err := os.WriteFile(oversizedFile, oversizedBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCollectorConfig(oversizedFile, ""); err == nil || !strings.Contains(err.Error(), "maximum size") {
+		t.Fatalf("oversized file err = %v, want maximum size error", err)
 	}
 
 	// Secret value in malformed credentials.json decode error must never be echoed.
@@ -248,6 +272,82 @@ exporters:
 		t.Fatalf("expected decode error for map assigned to credentials.json")
 	} else if strings.Contains(err.Error(), secretKey) {
 		t.Errorf("decode error leaked secret value: %q", err)
+	}
+}
+
+func TestLoadCollectorConfigAliasCycleAndBillionLaughsRejected(t *testing.T) {
+	// Circular self-alias must fail cleanly without stack overflow.
+	cyclicYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      blocked_keys: &x [a, *x]
+`
+	if _, err := LoadCollectorConfigReader(strings.NewReader(cyclicYAML), "cyclic.yaml", ""); err == nil {
+		t.Fatalf("expected error for circular YAML alias")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "circular") {
+		t.Errorf("circular alias error = %q, want mention of circular alias", err)
+	}
+
+	// Exponential billion-laughs alias chain must fail within node budget.
+	billionLaughsYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      blocked_keys:
+        - &a0 ["k", "k", "k", "k", "k", "k", "k", "k", "k", "k"]
+        - &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
+        - &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]
+        - &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]
+        - &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]
+        - &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]
+`
+	if _, err := LoadCollectorConfigReader(strings.NewReader(billionLaughsYAML), "bomb.yaml", ""); err == nil {
+		t.Fatalf("expected error for billion-laughs alias expansion")
+	} else if !strings.Contains(err.Error(), "node limit") {
+		t.Errorf("billion-laughs error = %q, want node limit error", err)
+	}
+}
+
+func TestLoadCollectorConfigDuplicateKeysAndInt64Coercion(t *testing.T) {
+	// Duplicate keys inside the exporter block must be rejected.
+	dupKeyYAML := `
+exporters:
+  bigquery:
+    project: proj-one
+    project: proj-two
+    dataset: my_ds
+`
+	if _, err := LoadCollectorConfigReader(strings.NewReader(dupKeyYAML), "dup.yaml", ""); err == nil {
+		t.Fatalf("expected error on duplicate key in exporter block")
+	} else if !strings.Contains(err.Error(), "duplicate key") {
+		t.Errorf("duplicate key error = %q, want duplicate key", err)
+	}
+
+	nestedDupYAML := `
+exporters:
+  bigquery:
+    project: proj-one
+    dataset: my_ds
+    redaction:
+      enabled: true
+      enabled: false
+`
+	if _, err := LoadCollectorConfigReader(strings.NewReader(nestedDupYAML), "dup-nested.yaml", ""); err == nil {
+		t.Fatalf("expected error on duplicate nested key in exporter block")
+	} else if !strings.Contains(err.Error(), "duplicate key") {
+		t.Errorf("nested duplicate key error = %q, want duplicate key", err)
+	}
+
+	// coerceExpandedForType must preserve full 64-bit int64 without int narrowing.
+	got := coerceExpandedForType(expandedString("9000000000"), reflect.TypeFor[int64]())
+	v, ok := got.(int64)
+	if !ok || v != 9000000000 {
+		t.Errorf("coerceExpandedForType(int64) = %T(%v), want int64(9000000000)", got, got)
 	}
 }
 

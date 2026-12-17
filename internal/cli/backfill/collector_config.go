@@ -28,6 +28,9 @@ const (
 	maxCollectorConfigBytes = 4 << 20
 	maxEnvExpansionBytes    = 4 << 20
 	maxEnvExpansionRounds   = 16
+	// maxExpandedYAMLNodes caps total YAML nodes visited while resolving
+	// anchors and aliases so exponential alias bombs fail cleanly.
+	maxExpandedYAMLNodes = 25_000
 )
 
 var (
@@ -120,10 +123,18 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 
 	rawMap := map[string]any{}
 	if selectedNode != nil && (selectedNode.Kind != yaml.ScalarNode || selectedNode.Tag != "!!null") {
+		if selectedNode.Kind == yaml.AliasNode {
+			unwrapped, uerr := unwrapAlias(selectedNode)
+			if uerr != nil {
+				return nil, fmt.Errorf("in -config %q: %w", sourceName, uerr)
+			}
+			selectedNode = unwrapped
+		}
 		if selectedNode.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
-		expanded, err := decodeAndExpandNode(selectedNode, selectedID)
+		budget := maxExpandedYAMLNodes
+		expanded, err := decodeAndExpandNode(selectedNode, selectedID, map[*yaml.Node]struct{}{}, &budget)
 		if err != nil {
 			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 		}
@@ -237,12 +248,46 @@ func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string
 // targets.
 type expandedString string
 
-func decodeAndExpandNode(node *yaml.Node, fieldPath string) (any, error) {
+func unwrapAlias(node *yaml.Node) (*yaml.Node, error) {
+	seen := map[*yaml.Node]struct{}{}
+	cur := node
+	for cur != nil && cur.Kind == yaml.AliasNode {
+		if _, dup := seen[cur]; dup {
+			return nil, errors.New("circular YAML alias reference")
+		}
+		seen[cur] = struct{}{}
+		cur = cur.Alias
+	}
+	return cur, nil
+}
+
+func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*yaml.Node]struct{}, nodeBudget *int) (any, error) {
 	if node == nil {
 		return nil, nil
 	}
+	if *nodeBudget <= 0 {
+		return nil, fmt.Errorf("%s: YAML alias expansion exceeded maximum node limit (%d)", fieldPath, maxExpandedYAMLNodes)
+	}
+	*nodeBudget--
+
 	if node.Kind == yaml.AliasNode {
-		return decodeAndExpandNode(node.Alias, fieldPath)
+		target := node.Alias
+		if target == nil {
+			return nil, fmt.Errorf("%s: unresolved YAML alias at line %d", fieldPath, node.Line)
+		}
+		if _, cyclic := activeAliases[target]; cyclic {
+			return nil, fmt.Errorf("%s: circular YAML alias at line %d", fieldPath, node.Line)
+		}
+		activeAliases[target] = struct{}{}
+		val, err := decodeAndExpandNode(target, fieldPath, activeAliases, nodeBudget)
+		delete(activeAliases, target)
+		return val, err
+	}
+	if node.Anchor != "" {
+		if _, alreadyActive := activeAliases[node]; !alreadyActive {
+			activeAliases[node] = struct{}{}
+			defer delete(activeAliases, node)
+		}
 	}
 	switch node.Kind {
 	case yaml.MappingNode:
@@ -258,7 +303,7 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string) (any, error) {
 				return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, key, kNode.Line)
 			}
 			seen[key] = struct{}{}
-			val, err := decodeAndExpandNode(vNode, fieldPath+"."+key)
+			val, err := decodeAndExpandNode(vNode, fieldPath+"."+key, activeAliases, nodeBudget)
 			if err != nil {
 				return nil, err
 			}
@@ -269,7 +314,7 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string) (any, error) {
 	case yaml.SequenceNode:
 		out := make([]any, 0, len(node.Content))
 		for i, elem := range node.Content {
-			val, err := decodeAndExpandNode(elem, fmt.Sprintf("%s[%d]", fieldPath, i))
+			val, err := decodeAndExpandNode(elem, fmt.Sprintf("%s[%d]", fieldPath, i), activeAliases, nodeBudget)
 			if err != nil {
 				return nil, err
 			}
@@ -489,7 +534,11 @@ func coerceExpandedForType(val any, target reflect.Type) any {
 			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
 				return b
 			}
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		case reflect.Int64:
+			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+				return n
+			}
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32:
 			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, target.Bits()); err == nil {
 				return int(n)
 			}
