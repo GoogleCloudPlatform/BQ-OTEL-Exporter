@@ -245,7 +245,7 @@ variable "allow_unprunable_views" {
 # --- Table layout, search indexes, and BACKGROUND indexing reservation ---
 
 variable "spans_partition_type" {
-  description = "Creation-time time partitioning granularity for otel_spans (HOUR or DAY). Existing BigQuery tables cannot be repartitioned in place (in-place apply fails in BigQuery); changing an existing table requires terraform apply -replace=google_bigquery_table.otel_spans with table_deletion_protection = false (drops existing data), or migrating data to a new table."
+  description = "Creation-time time partitioning granularity for otel_spans (HOUR or DAY). Existing BigQuery tables cannot be repartitioned in place (in-place terraform apply fails in BigQuery); changing an existing table requires migrating data to a new table or a two-step replace when table_deletion_protection = true (apply table_deletion_protection = false on its own first, unprotecting all four base tables, then terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_spans, which drops existing data, then restore table_deletion_protection = true)."
   type        = string
   default     = "HOUR"
 
@@ -256,7 +256,7 @@ variable "spans_partition_type" {
 }
 
 variable "logs_partition_type" {
-  description = "Creation-time time partitioning granularity for otel_logs (DAY or HOUR). Existing BigQuery tables cannot be repartitioned in place."
+  description = "Creation-time time partitioning granularity for otel_logs (DAY or HOUR). Existing BigQuery tables cannot be repartitioned in place (in-place terraform apply fails in BigQuery); changing an existing table requires migrating data to a new table or a two-step replace when table_deletion_protection = true (apply table_deletion_protection = false on its own first, unprotecting all four base tables, then terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_logs, which drops existing data, then restore table_deletion_protection = true)."
   type        = string
   default     = "DAY"
 

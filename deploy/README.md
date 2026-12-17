@@ -376,14 +376,14 @@ require a partition filter on queries:
 |:---|:---|:---|
 | `storage_billing_model` | `null` | `otel` dataset storage billing (`LOGICAL` or opt-in `PHYSICAL` compressed bytes; `null` leaves existing out-of-band settings untouched and uses BigQuery's `LOGICAL` default on new datasets) |
 | `max_time_travel_hours` | `null` | `otel` dataset time-travel retention window in whole 24-hour increments (`48, 72, 96, 120, 144, 168`; `null` leaves existing out-of-band settings untouched and uses BigQuery's `168`h default on new datasets) |
-| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; pair `DAY` with collector `traces.partition_granularity: DAY`; modifying in place fails at BigQuery `apply` time—changing an existing table requires `terraform apply -replace=google_bigquery_table.otel_spans` with `table_deletion_protection = false`, which drops existing data, or migrating data to a new table) |
+| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; pair `DAY` with collector `traces.partition_granularity: DAY`; modifying in place fails at `terraform apply` (BigQuery rejects the in-place change)—changing an existing table requires migrating data to a new table or a two-step replace when `table_deletion_protection = true`: first apply `table_deletion_protection = false` on its own, which unprotects all four base tables, then apply the partition change with `terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_spans`, which drops existing data, then restore `table_deletion_protection = true`) |
 | `spans_partition_expiration_days` | `0` | `otel_spans` (hourly or daily partitions on `start_time` via `spans_partition_type`, default `HOUR`) |
 | `logs_partition_expiration_days` | `0` | `otel_logs` (daily or hourly partitions on `timestamp` via `logs_partition_type`, default `DAY`) |
 | `metrics_partition_expiration_days` | `0` | `otel_metrics` (daily partitions on `timestamp`) |
 | `quarantine_partition_expiration_days` | `30` | `otel_quarantine` (daily partitions on `ingest_time`) |
 | `require_partition_filter` | `false` | All four tables (and `otel_alerts` when `enable_continuous_queries` is `true`) |
 | `allow_unprunable_views` | `false` | `v_gen_ai_logs`, `v_gen_ai_metric_exemplars`, and `v_gen_ai_agent_trajectory`: create them even with `require_partition_filter=true` |
-| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`; modifying in place fails at BigQuery `apply` time—changing an existing table requires `terraform apply -replace=google_bigquery_table.otel_logs` with `table_deletion_protection = false`, which drops existing data, or migrating data to a new table) |
+| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`; modifying in place fails at `terraform apply` (BigQuery rejects the in-place change)—changing an existing table requires migrating data to a new table or a two-step replace when `table_deletion_protection = true`: first apply `table_deletion_protection = false` on its own, which unprotects all four base tables, then apply the partition change with `terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_logs`, which drops existing data, then restore `table_deletion_protection = true`) |
 | `table_deletion_protection` | `true` | Deletion protection on base tables (`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`); while `table_deletion_protection = true`, Terraform refuses destroy and `-replace` operations |
 | `spans_clustering` | `["service_name", "trace_id", "name"]` | `otel_spans` clustering (1–4 columns from `otel_spans_dedup` window) |
 | `logs_clustering` | `["service_name", "trace_id", "severity_number"]` | `otel_logs` clustering (1–4 columns from `otel_logs_dedup` window) |
@@ -412,12 +412,15 @@ about 416 days of hourly partitions. The module partitions `otel_spans` by hour
 by default (`spans_partition_type = "HOUR"`, or `"DAY"` at creation time—pair
 `spans_partition_type = "DAY"` with collector `traces.partition_granularity: DAY`
 so startup validation does not emit a layout-drift warning; partition
-granularity is creation-time only and modifying it in place fails at BigQuery
-`apply` time, so changing an existing table requires an explicit
-`terraform apply -replace=google_bigquery_table.otel_spans` with
-`table_deletion_protection = false`, which drops existing data, or migrating
-data to a new table—while `table_deletion_protection = true`, Terraform refuses
-the destroy/replace), and
+granularity is creation-time only and modifying it in place fails at
+`terraform apply` (BigQuery rejects the in-place change), so changing an
+existing table requires either migrating data to a new table or a destructive
+replace: because `hashicorp/google` checks `deletion_protection` from prior
+state on delete, when `table_deletion_protection = true` first apply
+`table_deletion_protection = false` on its own (unprotecting all four base
+tables), then apply the partition change with
+`terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_spans`
+(which drops existing data), then restore `table_deletion_protection = true`), and
 `otel_logs` too with `logs_partition_type = "HOUR"`, so with the default `0`
 such a table eventually reaches that limit; `check "hourly_partition_limit"`
 warns on plan/apply whenever an hourly-partitioned table has expiration `0` or
