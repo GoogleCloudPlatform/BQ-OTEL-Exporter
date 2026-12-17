@@ -263,17 +263,22 @@ func extractMetricNames(md pmetric.Metrics) []string {
 	return out
 }
 
+func newHermeticGRPCServer(svc *hermeticOTLPGRPCServer, extraOpts ...grpc.ServerOption) *grpc.Server {
+	opts := append([]grpc.ServerOption{grpc.StatsHandler(svc)}, extraOpts...)
+	gs := grpc.NewServer(opts...)
+	ptraceotlp.RegisterGRPCServer(gs, svc)
+	plogotlp.RegisterGRPCServer(gs, &logsGRPCAdapter{srv: svc})
+	pmetricotlp.RegisterGRPCServer(gs, &metricsGRPCAdapter{srv: svc})
+	return gs
+}
+
 func startHermeticOTLPGRPCServer(t *testing.T, svc *hermeticOTLPGRPCServer, extraOpts ...grpc.ServerOption) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
-	opts := append([]grpc.ServerOption{grpc.StatsHandler(svc)}, extraOpts...)
-	gs := grpc.NewServer(opts...)
-	ptraceotlp.RegisterGRPCServer(gs, svc)
-	plogotlp.RegisterGRPCServer(gs, &logsGRPCAdapter{srv: svc})
-	pmetricotlp.RegisterGRPCServer(gs, &metricsGRPCAdapter{srv: svc})
+	gs := newHermeticGRPCServer(svc, extraOpts...)
 
 	done := make(chan struct{})
 	go func() {
@@ -377,6 +382,9 @@ func TestOTLPGRPCSinkTargetParsingAndValidation(t *testing.T) {
 		"[::1]:4317",
 		"[2001:db8::1]:4317",
 		"[2001:db8::1]",
+		"https://unix:4317",
+		"https://dns:4317",
+		"https://passthrough:4317",
 	} {
 		t.Run("accepts "+endpoint, func(t *testing.T) {
 			sink, err := NewOTLPGRPCSink(endpoint, OTLPGRPCSinkOptions{})
@@ -384,6 +392,33 @@ func TestOTLPGRPCSinkTargetParsingAndValidation(t *testing.T) {
 				t.Fatalf("NewOTLPGRPCSink(%q): %v", endpoint, err)
 			}
 			sink.Close()
+		})
+	}
+
+	for _, tc := range []struct {
+		endpoint   string
+		opts       OTLPGRPCSinkOptions
+		wantTarget string
+	}{
+		{"https://collector.example.com:4317", OTLPGRPCSinkOptions{}, "dns:///collector.example.com:4317"},
+		{"https://127.0.0.1:4317", OTLPGRPCSinkOptions{}, "dns:///127.0.0.1:4317"},
+		{"https://[::1]:4317", OTLPGRPCSinkOptions{}, "dns:///[::1]:4317"},
+		{"https://unix:4317", OTLPGRPCSinkOptions{}, "dns:///unix:4317"},
+		{"https://dns:4317", OTLPGRPCSinkOptions{}, "dns:///dns:4317"},
+		{"https://passthrough:4317", OTLPGRPCSinkOptions{}, "dns:///passthrough:4317"},
+		{"unix:4317", OTLPGRPCSinkOptions{}, "dns:///unix:4317"},
+		{"http://127.0.0.1:4317", OTLPGRPCSinkOptions{}, "passthrough:///127.0.0.1:4317"},
+		{"https://127.0.0.1:4317", OTLPGRPCSinkOptions{InsecureSkipVerify: true}, "passthrough:///127.0.0.1:4317"},
+	} {
+		t.Run("client target "+tc.endpoint+" -> "+tc.wantTarget, func(t *testing.T) {
+			sink, err := NewOTLPGRPCSink(tc.endpoint, tc.opts)
+			if err != nil {
+				t.Fatalf("NewOTLPGRPCSink(%q): %v", tc.endpoint, err)
+			}
+			defer sink.Close()
+			if got := sink.conn.Target(); got != tc.wantTarget {
+				t.Fatalf("conn.Target() = %q, want %q", got, tc.wantTarget)
+			}
 		})
 	}
 
@@ -497,6 +532,42 @@ func TestOTLPGRPCSinkTLSAndLoopbackGuards(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("verified TLS dials IPv4 IPv6 and hostname via dns scheme", func(t *testing.T) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range []string{"https://127.0.0.1:" + port, "https://localhost:" + port} {
+			tag := "dns-tls-" + ep
+			if err := export(t, ep, OTLPGRPCSinkOptions{RootCAs: caPool}, tag); err != nil {
+				t.Fatalf("ExportLogs(%q): %v", ep, err)
+			}
+		}
+
+		v6Lis, v6Err := net.Listen("tcp6", "[::1]:0")
+		if v6Err == nil {
+			v6Svc := newHermeticOTLPGRPCServer(nil)
+			v6GS := newHermeticGRPCServer(v6Svc, grpc.Creds(credentials.NewTLS(&tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{tlsCert},
+			})))
+			v6Done := make(chan struct{})
+			go func() {
+				defer close(v6Done)
+				_ = v6GS.Serve(v6Lis)
+			}()
+			t.Cleanup(func() {
+				v6GS.Stop()
+				_ = v6Lis.Close()
+				<-v6Done
+			})
+			v6Endpoint := "https://" + v6Lis.Addr().String()
+			if err := export(t, v6Endpoint, OTLPGRPCSinkOptions{RootCAs: caPool}, "dns-tls-ipv6"); err != nil {
+				t.Fatalf("ExportLogs(%q): %v", v6Endpoint, err)
+			}
+		}
+	})
 
 	t.Run("loopback dialer refuses non-loopback address", func(t *testing.T) {
 		sink, err := NewOTLPGRPCSink("https://"+addr, OTLPGRPCSinkOptions{InsecureSkipVerify: true})
@@ -695,6 +766,12 @@ func TestOTLPGRPCSinkHeadersAndSecretRedaction(t *testing.T) {
 
 	for _, bad := range [][]OTLPHeader{
 		{{Name: "Content-Type", Value: testSecret}},
+		{{Name: "Connection", Value: testSecret}},
+		{{Name: "Transfer-Encoding", Value: testSecret}},
+		{{Name: "Keep-Alive", Value: testSecret}},
+		{{Name: "keep-alive", Value: testSecret}},
+		{{Name: "Proxy-Connection", Value: testSecret}},
+		{{Name: "Upgrade", Value: testSecret}},
 		{{Name: "TE", Value: testSecret}},
 		{{Name: "grpc-timeout", Value: testSecret}},
 		{{Name: "Grpc-Encoding", Value: testSecret}},
@@ -804,6 +881,19 @@ func TestOTLPGRPCSinkGzipCompression(t *testing.T) {
 func TestOTLPGRPCSinkStatusCodesAndRetries(t *testing.T) {
 	stWithRetryInfo, err := status.New(codes.ResourceExhausted, "rate limited").WithDetails(&errdetails.RetryInfo{
 		RetryDelay: durationpb.New(3 * time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stQuotaMsgSizeWithRetry, err := status.New(codes.ResourceExhausted, "Quota exceeded for quota metric 'Ingested message size per minute'").WithDetails(&errdetails.RetryInfo{
+		RetryDelay: durationpb.New(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stLargerThanMaxWithQuotaFailure, err := status.New(codes.ResourceExhausted, "received message larger than max quota").WithDetails(&errdetails.QuotaFailure{
+		Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:demo", Description: "quota"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -934,6 +1024,41 @@ func TestOTLPGRPCSinkStatusCodesAndRetries(t *testing.T) {
 			wantErr:       []string{"ResourceExhausted", "larger than max"},
 			wantPermanent: false,
 			wantCalls:     1,
+		},
+		{
+			name:          "Unknown with HTTP 413 from L7 proxy fails fast without retry and is splittable non-permanent",
+			signal:        "traces",
+			steps:         []grpcScriptedStep{{err: status.Error(codes.Unknown, "unexpected HTTP status code received from server: 413 (Request Entity Too Large); transport: received unexpected content-type \"text/plain\"")}},
+			wantErr:       []string{"Unknown", "unexpected HTTP status code received from server: 413"},
+			wantPermanent: false,
+			wantCalls:     1,
+		},
+		{
+			name:        "Unknown with HTTP 502 from L7 proxy retries until MaxAttempts",
+			signal:      "traces",
+			steps:       []grpcScriptedStep{{err: status.Error(codes.Unknown, "unexpected HTTP status code received from server: 502 (Bad Gateway)")}},
+			maxAttempts: 3,
+			wantErr:     []string{"Unknown", "502", "gave up after 3 attempts"},
+			wantCalls:   3,
+			wantDelays:  []time.Duration{500 * time.Millisecond, time.Second},
+		},
+		{
+			name:        "ResourceExhausted quota metric mentioning message size with RetryInfo retries transiently",
+			signal:      "traces",
+			steps:       []grpcScriptedStep{{err: stQuotaMsgSizeWithRetry.Err()}},
+			maxAttempts: 3,
+			wantErr:     []string{"ResourceExhausted", "Ingested message size per minute", "gave up after 3 attempts"},
+			wantCalls:   3,
+			wantDelays:  []time.Duration{2 * time.Second, 2 * time.Second},
+		},
+		{
+			name:        "ResourceExhausted carrying QuotaFailure detail retries transiently even if text says larger than max",
+			signal:      "logs",
+			steps:       []grpcScriptedStep{{err: stLargerThanMaxWithQuotaFailure.Err()}},
+			maxAttempts: 3,
+			wantErr:     []string{"ResourceExhausted", "larger than max quota", "gave up after 3 attempts"},
+			wantCalls:   3,
+			wantDelays:  []time.Duration{500 * time.Millisecond, time.Second},
 		},
 		{
 			name:        "ResourceExhausted quota exceeded retries until MaxAttempts",

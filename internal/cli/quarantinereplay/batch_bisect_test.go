@@ -4,6 +4,7 @@
 package quarantinereplay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,9 +26,11 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func buildNamedSpanRecordsJSONL(t *testing.T, names []string) string {
@@ -409,11 +413,7 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 						return
 					}
 					mu.Lock()
-					for _, n := range batchNames {
-						if !slices.Contains(delivered, n) {
-							delivered = append(delivered, n)
-						}
-					}
+					delivered = append(delivered, batchNames...)
 					mu.Unlock()
 					w.WriteHeader(http.StatusOK)
 				}))
@@ -482,10 +482,27 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 		names := []string{"a0", "a1", "a2", "a3"}
 		input := buildNamedSpanRecordsJSONL(t, names)
 
-		for _, code := range []codes.Code{codes.Unauthenticated, codes.PermissionDenied, codes.Unavailable, codes.DeadlineExceeded} {
-			t.Run("gRPC_"+code.String(), func(t *testing.T) {
+		retryThrottleStatus, err := status.New(codes.ResourceExhausted, "rate limit exceeded").WithDetails(&errdetails.RetryInfo{
+			RetryDelay: durationpb.New(10 * time.Millisecond),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"gRPC_Unauthenticated", status.Error(codes.Unauthenticated, "fail")},
+			{"gRPC_PermissionDenied", status.Error(codes.PermissionDenied, "fail")},
+			{"gRPC_Unavailable", status.Error(codes.Unavailable, "fail")},
+			{"gRPC_DeadlineExceeded", status.Error(codes.DeadlineExceeded, "fail")},
+			{"gRPC_ResourceExhausted_Throttle", status.Error(codes.ResourceExhausted, "rate limit exceeded")},
+			{"gRPC_ResourceExhausted_RetryInfo", retryThrottleStatus.Err()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				svc := newHermeticOTLPGRPCServer(map[string][]grpcScriptedStep{
-					"traces": {{err: status.Error(code, "fail")}},
+					"traces": {{err: tc.err}},
 				})
 				addr := startHermeticOTLPGRPCServer(t, svc)
 				sink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{MaxAttempts: 1})
@@ -504,20 +521,12 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 				}
 				svc.mu.Lock()
 				calls := svc.calls["traces"]
-				svc.mu.Unlock()
-				if calls != 1 {
-					t.Fatalf("calls = %d, want 1 (must not bisect on %s)", calls, code)
-				}
-
-				// Now allow requests to succeed and verify all 4 records were left uncheckpointed.
-				okSvc := newHermeticOTLPGRPCServer(nil)
-				okAddr := startHermeticOTLPGRPCServer(t, okSvc)
-				// Re-bind to same port not needed if we clear script on svc!
-				_ = okAddr
-				svc.mu.Lock()
 				svc.scripts = nil
 				svc.items = nil
 				svc.mu.Unlock()
+				if calls != 1 {
+					t.Fatalf("calls = %d, want 1 (must not bisect on %s)", calls, tc.name)
+				}
 
 				sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
 					BatchSize:  4,
@@ -734,33 +743,205 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 				t.Fatalf("delivered %d items, want all 8 in exact order", len(gotItems))
 			}
 
-			// Verify message-size phrasing ("exceeded maximum message size") also bisects cleanly.
-			msgNames := []string{"ms-0", "ms-1", "ms-2", "ms-3"}
-			msgInput := buildNamedSpanRecordsJSONL(t, msgNames)
-			msgSvc := newHermeticOTLPGRPCServer(nil)
-			var msgDelivered []string
-			msgSvc.onTraces = func(_ context.Context, td ptrace.Traces) (ptraceotlp.ExportResponse, error) {
-				got := extractSpanNames(td)
-				if len(got) > 2 {
-					return ptraceotlp.NewExportResponse(), status.Error(codes.ResourceExhausted, "exceeded maximum message size (4194304)")
+			// Verify explicit transport overflow phrasings ("exceeds max message size", "max_message_size") bisect cleanly.
+			for _, overflowMsg := range []string{
+				"exceeds max message size (4194304)",
+				"rpc payload exceeds max_message_size",
+			} {
+				msgNames := []string{"ms-0", "ms-1", "ms-2", "ms-3"}
+				msgInput := buildNamedSpanRecordsJSONL(t, msgNames)
+				msgSvc := newHermeticOTLPGRPCServer(nil)
+				var msgDelivered []string
+				msgSvc.onTraces = func(_ context.Context, td ptrace.Traces) (ptraceotlp.ExportResponse, error) {
+					got := extractSpanNames(td)
+					if len(got) > 2 {
+						return ptraceotlp.NewExportResponse(), status.Error(codes.ResourceExhausted, overflowMsg)
+					}
+					msgSvc.mu.Lock()
+					msgDelivered = append(msgDelivered, got...)
+					msgSvc.mu.Unlock()
+					return ptraceotlp.NewExportResponse(), nil
 				}
-				msgSvc.mu.Lock()
-				msgDelivered = append(msgDelivered, got...)
-				msgSvc.mu.Unlock()
-				return ptraceotlp.NewExportResponse(), nil
+				msgAddr := startHermeticOTLPGRPCServer(t, msgSvc)
+				msgSink, err := NewOTLPGRPCSink("http://"+msgAddr, OTLPGRPCSinkOptions{MaxAttempts: 3})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer msgSink.Close()
+				msgSum, err := Replay(context.Background(), strings.NewReader(msgInput), msgSink, Options{BatchSize: 4})
+				if err != nil || msgSum.ReplayedSpans != 4 {
+					t.Fatalf("Replay(%q) = (%+v, %v), want 4 replayed spans", overflowMsg, msgSum, err)
+				}
+				if !slices.Equal(msgDelivered, msgNames) {
+					t.Fatalf("msgDelivered(%q) = %v, want %v", overflowMsg, msgDelivered, msgNames)
+				}
 			}
-			msgAddr := startHermeticOTLPGRPCServer(t, msgSvc)
-			msgSink, err := NewOTLPGRPCSink("http://"+msgAddr, OTLPGRPCSinkOptions{MaxAttempts: 3})
+		})
+
+		t.Run("single record exceeding gRPC MaxRecvMsgSize fails without advancing checkpoint", func(t *testing.T) {
+			hugeSpan := "huge-" + strings.Repeat("z", 2500)
+			singleInput := buildNamedSpanRecordsJSONL(t, []string{hugeSpan})
+
+			svc := newHermeticOTLPGRPCServer(nil)
+			addr := startHermeticOTLPGRPCServer(t, svc, grpc.MaxRecvMsgSize(1600))
+			sink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{MaxAttempts: 3})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer msgSink.Close()
-			msgSum, err := Replay(context.Background(), strings.NewReader(msgInput), msgSink, Options{BatchSize: 4})
-			if err != nil || msgSum.ReplayedSpans != 4 {
-				t.Fatalf("Replay(message size phrasing) = (%+v, %v), want 4 replayed spans", msgSum, err)
+			defer sink.Close()
+
+			ckptSingle := filepath.Join(t.TempDir(), "single-oversize.ckpt")
+			sumSingle, err := Replay(context.Background(), strings.NewReader(singleInput), sink, Options{
+				BatchSize:  1,
+				Checkpoint: &CheckpointConfig{Path: ckptSingle, Source: "file:single-oversize"},
+			})
+			if err == nil {
+				t.Fatal("Replay succeeded on single oversize record, want non-permanent failure")
 			}
-			if !slices.Equal(msgDelivered, msgNames) {
-				t.Fatalf("msgDelivered = %v, want %v", msgDelivered, msgNames)
+			if sumSingle.ReplayedSpans != 0 || sumSingle.FailedExport != 1 {
+				t.Fatalf("Summary = %+v, want ReplayedSpans=0 FailedExport=1", sumSingle)
+			}
+			if _, statErr := os.Stat(ckptSingle); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("checkpoint file %q was written on single-record oversize failure (statErr=%v), want untouched", ckptSingle, statErr)
+			}
+
+			// Also verify a 2-record batch [small-0, huge] bisects, checkpoints small-0 (Next=1),
+			// and stops on huge (len==1) WITHOUT advancing Next to 2!
+			pairInput := buildNamedSpanRecordsJSONL(t, []string{"small-0", hugeSpan})
+			ckptPair := filepath.Join(t.TempDir(), "pair-oversize.ckpt")
+			sumPair, err := Replay(context.Background(), strings.NewReader(pairInput), sink, Options{
+				BatchSize:  2,
+				Checkpoint: &CheckpointConfig{Path: ckptPair, Source: "file:pair-oversize"},
+			})
+			if err == nil {
+				t.Fatal("Replay succeeded on [small-0, huge], want failure on record 1")
+			}
+			if sumPair.ReplayedSpans != 1 || sumPair.FailedExport != 1 {
+				t.Fatalf("pair Summary = %+v, want ReplayedSpans=1 FailedExport=1", sumPair)
+			}
+			rawCkpt, err := os.ReadFile(ckptPair)
+			if err != nil {
+				t.Fatalf("reading pair checkpoint: %v", err)
+			}
+			var state checkpointState
+			if err := json.Unmarshal(rawCkpt, &state); err != nil {
+				t.Fatalf("unmarshaling pair checkpoint: %v", err)
+			}
+			if state.Next != 1 || state.Handled != 1 {
+				t.Fatalf("checkpoint state = {Next:%d, Handled:%d}, want {Next:1, Handled:1} (oversize record 1 must remain uncheckpointed)", state.Next, state.Handled)
+			}
+		})
+
+		t.Run("L7 TLS HTTP/2 413 byte-limit proxy in front of grpc.Server.ServeHTTP bisects oversize batches and preserves single-record checkpoint", func(t *testing.T) {
+			svc := newHermeticOTLPGRPCServer(nil)
+			gs := newHermeticGRPCServer(svc)
+			defer gs.Stop()
+
+			var (
+				maxBodyBytes  atomic.Int64
+				proxy413Count atomic.Int64
+			)
+			maxBodyBytes.Store(1800)
+
+			proxySrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				limit := maxBodyBytes.Load()
+				body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if int64(len(body)) > limit {
+					proxy413Count.Add(1)
+					http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				gs.ServeHTTP(w, r)
+			}))
+			proxySrv.EnableHTTP2 = true
+			proxySrv.StartTLS()
+			defer proxySrv.Close()
+
+			caPool, err := LoadOTLPCAFile(writeTestFile(t, "h2-proxy-ca.pem", serverCertPEM(proxySrv)))
+			if err != nil {
+				t.Fatalf("LoadOTLPCAFile: %v", err)
+			}
+			sink, err := NewOTLPGRPCSink(proxySrv.URL, OTLPGRPCSinkOptions{
+				RootCAs:     caPool,
+				MaxAttempts: 3,
+			})
+			if err != nil {
+				t.Fatalf("NewOTLPGRPCSink: %v", err)
+			}
+			defer sink.Close()
+			var sleepCalls int
+			sink.sleep = func(context.Context, time.Duration) error {
+				sleepCalls++
+				return nil
+			}
+
+			padding := strings.Repeat("p", 350)
+			names := make([]string, 8)
+			for i := range 8 {
+				names[i] = fmt.Sprintf("h2-413-%d-%s", i, padding)
+			}
+			input := buildNamedSpanRecordsJSONL(t, names)
+			ckpt := filepath.Join(t.TempDir(), "grpc-h2-413.ckpt")
+
+			sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+				BatchSize:  8,
+				Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:grpc-h2-413"},
+			})
+			if err != nil {
+				t.Fatalf("Replay over TLS HTTP/2 413 proxy failed: %v", err)
+			}
+			if proxy413Count.Load() == 0 {
+				t.Fatal("proxy413Count = 0, want >= 1 HTTP 413 rejection before bisection")
+			}
+			if sleepCalls != 0 {
+				t.Fatalf("sleepCalls = %d, want 0 (HTTP 413 oversize must bisect immediately without retry backoff)", sleepCalls)
+			}
+			if sum.ReplayedSpans != 8 || sum.FailedExport != 0 {
+				t.Fatalf("Summary = %+v, want ReplayedSpans=8 FailedExport=0", sum)
+			}
+			svc.mu.Lock()
+			gotItems := slices.Clone(svc.items)
+			svc.items = nil
+			svc.mu.Unlock()
+			if !slices.Equal(gotItems, names) {
+				t.Fatalf("delivered %d items, want all 8 in exact order", len(gotItems))
+			}
+
+			// Resume confirms all 8 records were monotonically checkpointed.
+			sumResume, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+				BatchSize:  8,
+				Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:grpc-h2-413"},
+			})
+			if err != nil || sumResume.SkippedCheckpointed != 8 {
+				t.Fatalf("resumed Replay = (%+v, %v), want 8 skipped_checkpointed", sumResume, err)
+			}
+
+			// Single record exceeding L7 HTTP 413 limit fails without advancing checkpoint,
+			// and succeeds cleanly once the proxy limit is raised.
+			singleHuge := "h2-single-" + strings.Repeat("q", 2500)
+			singleInput := buildNamedSpanRecordsJSONL(t, []string{singleHuge})
+			ckptSingle := filepath.Join(t.TempDir(), "grpc-h2-413-single.ckpt")
+			if _, err := Replay(context.Background(), strings.NewReader(singleInput), sink, Options{
+				BatchSize:  1,
+				Checkpoint: &CheckpointConfig{Path: ckptSingle, Source: "file:grpc-h2-413-single"},
+			}); err == nil {
+				t.Fatal("want error when single record exceeds HTTP 413 proxy limit")
+			}
+			if _, statErr := os.Stat(ckptSingle); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("single-record HTTP 413 wrote checkpoint %q (statErr=%v), want untouched", ckptSingle, statErr)
+			}
+			maxBodyBytes.Store(16384)
+			sumRecovered, err := Replay(context.Background(), strings.NewReader(singleInput), sink, Options{
+				BatchSize:  1,
+				Checkpoint: &CheckpointConfig{Path: ckptSingle, Source: "file:grpc-h2-413-single"},
+			})
+			if err != nil || sumRecovered.ReplayedSpans != 1 || sumRecovered.SkippedCheckpointed != 0 {
+				t.Fatalf("recovered Replay = (%+v, %v), want ReplayedSpans=1 SkippedCheckpointed=0", sumRecovered, err)
 			}
 		})
 
@@ -768,10 +949,32 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 			names := []string{"rl-0", "rl-1", "rl-2", "rl-3"}
 			input := buildNamedSpanRecordsJSONL(t, names)
 
-			for _, quotaMsg := range []string{"quota exceeded for project", "rate limit exceeded"} {
-				t.Run(quotaMsg, func(t *testing.T) {
+			msgSizeQuotaWithRetry, err := status.New(codes.ResourceExhausted, "Quota exceeded for quota metric 'Ingested message size per minute'").WithDetails(&errdetails.RetryInfo{
+				RetryDelay: durationpb.New(5 * time.Millisecond),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			largerThanMaxWithQuotaFailure, err := status.New(codes.ResourceExhausted, "received message larger than max quota").WithDetails(&errdetails.QuotaFailure{
+				Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:demo", Description: "rate"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tc := range []struct {
+				name string
+				err  error
+			}{
+				{"quota exceeded", status.Error(codes.ResourceExhausted, "quota exceeded for project")},
+				{"rate limit exceeded", status.Error(codes.ResourceExhausted, "rate limit exceeded")},
+				{"quota metric mentioning message size without details", status.Error(codes.ResourceExhausted, "Quota exceeded for quota metric 'Ingested message size per minute'")},
+				{"quota metric mentioning message size with RetryInfo", msgSizeQuotaWithRetry.Err()},
+				{"QuotaFailure detail overrides larger than max phrase", largerThanMaxWithQuotaFailure.Err()},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
 					svc := newHermeticOTLPGRPCServer(map[string][]grpcScriptedStep{
-						"traces": {{err: status.Error(codes.ResourceExhausted, quotaMsg)}},
+						"traces": {{err: tc.err}},
 					})
 					addr := startHermeticOTLPGRPCServer(t, svc)
 					sink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{MaxAttempts: 2})

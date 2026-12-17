@@ -74,14 +74,16 @@ type OTLPGRPCSinkOptions struct {
 //
 // Statuses are classified to match OTLPHTTPSink:
 //   - Unavailable, quota/rate-limit ResourceExhausted, DeadlineExceeded,
-//     Internal, Aborted, Unknown, and server-side Canceled (when the caller
-//     context is still active) are retried with exponential backoff starting
-//     at 500ms (or the google.rpc.RetryInfo delay, capped at 1 minute) up to
-//     MaxAttempts, and remain non-permanent so checkpointed runs leave
+//     Internal, Aborted, general Unknown, and server-side Canceled (when the
+//     caller context is still active) are retried with exponential backoff
+//     starting at 500ms (or the google.rpc.RetryInfo delay, capped at 1 minute)
+//     up to MaxAttempts, and remain non-permanent so checkpointed runs leave
 //     unacknowledged records for retry.
-//   - ResourceExhausted errors whose message reports a gRPC message-size
-//     overflow fail without retry and split multi-record batches via binary
-//     bisection, while remaining non-permanent for single-record exports.
+//   - ResourceExhausted errors whose message reports a gRPC transport
+//     message-size overflow (without RetryInfo or QuotaFailure details) and
+//     Unknown errors reporting an L7 proxy HTTP 413 status fail without retry
+//     and split multi-record batches via binary bisection, while remaining
+//     non-permanent for single-record exports.
 //   - InvalidArgument, FailedPrecondition, and OK responses whose
 //     partial_success rejects items (rejected_* > 0) return *PermanentError,
 //     triggering binary-bisect isolation on multi-record batches and advancing
@@ -258,13 +260,14 @@ func ValidateOTLPGRPCHeaders(headers []OTLPHeader) error {
 			return fmt.Errorf("header %d: gRPC metadata key may contain only ASCII letters, digits, '-', '_', and '.'", i+1)
 		}
 		lower := strings.ToLower(h.Name)
-		if lower == "te" || lower == "user-agent" || strings.HasPrefix(lower, "grpc-") {
+		switch {
+		case lower == "te" || lower == "user-agent" || strings.HasPrefix(lower, "grpc-"):
 			return fmt.Errorf("header %d (%s): the gRPC transport reserves this header", i+1, h.Name)
-		}
-		if strings.HasSuffix(lower, "-bin") {
+		case lower == "keep-alive" || lower == "proxy-connection" || lower == "upgrade":
+			return fmt.Errorf("header %d (%s): HTTP/2 forbids connection-specific header in gRPC metadata", i+1, h.Name)
+		case strings.HasSuffix(lower, "-bin"):
 			return fmt.Errorf("header %d (%s): binary gRPC metadata headers (-bin) are not supported", i+1, h.Name)
-		}
-		if hasNonPrintableASCII(h.Value) {
+		case hasNonPrintableASCII(h.Value):
 			return fmt.Errorf("header %d (%s): non-ASCII characters are not permitted in ASCII gRPC metadata", i+1, h.Name)
 		}
 	}
@@ -313,7 +316,7 @@ func NewOTLPGRPCSink(endpoint string, opts OTLPGRPCSinkOptions) (*OTLPGRPCSink, 
 		}
 	}
 
-	dialTarget := target.dialAddr
+	dialTarget := "dns:///" + target.dialAddr
 	dialOpts := []grpc.DialOption{
 		grpc.WithUserAgent(clientinfo.Agent(clientinfo.ReplayToken, "")),
 	}
@@ -496,11 +499,16 @@ func (s *OTLPGRPCSink) callOnce(ctx context.Context, rpcName, unit string, invok
 	formatted := fmt.Errorf("gRPC %s (%s): %s: %s", s.display, rpcName, code.String(), quoteDetail(st.Message()))
 	switch code {
 	case codes.ResourceExhausted:
-		if isGRPCMessageSizeOverflow(st.Message()) {
+		if isGRPCMessageSizeOverflow(st) {
 			return false, 0, &splittableBatchError{err: formatted}
 		}
 		return true, grpcRetryDelay(st), formatted
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted, codes.Canceled, codes.Unknown:
+	case codes.Unknown:
+		if isGRPCHTTP413Overflow(st) {
+			return false, 0, &splittableBatchError{err: formatted}
+		}
+		return true, grpcRetryDelay(st), formatted
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted, codes.Canceled:
 		return true, grpcRetryDelay(st), formatted
 	case codes.InvalidArgument, codes.FailedPrecondition:
 		return false, 0, &PermanentError{Err: formatted}
@@ -510,8 +518,8 @@ func (s *OTLPGRPCSink) callOnce(ctx context.Context, rpcName, unit string, invok
 }
 
 // splittableBatchError wraps an export error caused by aggregate batch size
-// exceeding a gRPC transport message-size limit. Multi-record batches bisect
-// on it without retry backoff, while single-record exports remain
+// exceeding a gRPC or L7 HTTP/2 proxy message-size limit. Multi-record batches
+// bisect on it without retry backoff, while single-record exports remain
 // non-permanent so checkpointed runs do not drop oversized single records.
 type splittableBatchError struct {
 	err error
@@ -526,12 +534,33 @@ func isSplittableBatch(err error) bool {
 	return errors.As(err, &se)
 }
 
-func isGRPCMessageSizeOverflow(msg string) bool {
-	lower := strings.ToLower(msg)
+func hasQuotaOrRetryDetails(st *status.Status) bool {
+	for _, detail := range st.Details() {
+		switch detail.(type) {
+		case *errdetails.RetryInfo, *errdetails.QuotaFailure:
+			return true
+		}
+	}
+	return false
+}
+
+func isGRPCMessageSizeOverflow(st *status.Status) bool {
+	if st == nil || hasQuotaOrRetryDetails(st) {
+		return false
+	}
+	lower := strings.ToLower(st.Message())
 	return strings.Contains(lower, "larger than max") ||
 		strings.Contains(lower, "message too large") ||
-		strings.Contains(lower, "message size") ||
-		strings.Contains(lower, "message exceeds maximum")
+		strings.Contains(lower, "message exceeds maximum") ||
+		strings.Contains(lower, "exceeds max message size") ||
+		strings.Contains(lower, "max_message_size")
+}
+
+func isGRPCHTTP413Overflow(st *status.Status) bool {
+	if st == nil || hasQuotaOrRetryDetails(st) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(st.Message()), "unexpected http status code received from server: 413")
 }
 
 func grpcRetryDelay(st *status.Status) time.Duration {
