@@ -1138,10 +1138,14 @@ func (o *Offloader) OffloadSpanRecordTracked(ctx context.Context, span ptrace.Sp
 	var candidates []offloadCandidate
 	o.collectMap(span.Attributes(), "attributes", &candidates)
 	for i := 0; i < span.Events().Len(); i++ {
-		o.collectMap(span.Events().At(i).Attributes(), fmt.Sprintf("events[%d].attributes", i), &candidates)
+		if attrs := span.Events().At(i).Attributes(); attrs.Len() > 0 {
+			o.collectMap(attrs, fmt.Sprintf("events[%d].attributes", i), &candidates)
+		}
 	}
 	for i := 0; i < span.Links().Len(); i++ {
-		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
+		if attrs := span.Links().At(i).Attributes(); attrs.Len() > 0 {
+			o.collectMap(attrs, fmt.Sprintf("links[%d].attributes", i), &candidates)
+		}
 	}
 	if len(candidates) == 0 {
 		return transform.OffloadReport{}, nil
@@ -1197,10 +1201,7 @@ func (o *Offloader) HasEligibleSpan(span ptrace.Span, resource pcommon.Resource,
 // HasEligibleLog reports whether lr, resource, or scope contains any string or
 // bytes value within [minBytes, maxObjectBytes] that would be offloaded.
 func (o *Offloader) HasEligibleLog(lr plog.LogRecord, resource pcommon.Resource, scope pcommon.InstrumentationScope) bool {
-	return o.hasEligibleValue(lr.Body()) ||
-		o.hasEligibleMap(resource.Attributes()) ||
-		o.hasEligibleMap(scope.Attributes()) ||
-		o.hasEligibleMap(lr.Attributes())
+	return o.HasEligibleResource(resource) || o.HasEligibleScope(scope) || o.HasEligibleLogRecord(lr)
 }
 
 func (o *Offloader) hasEligibleMap(m pcommon.Map) bool {
@@ -1262,10 +1263,14 @@ func (o *Offloader) OffloadSpanTracked(
 	scopeCount := len(candidates) - resCount
 	o.collectMap(span.Attributes(), "attributes", &candidates)
 	for i := 0; i < span.Events().Len(); i++ {
-		o.collectMap(span.Events().At(i).Attributes(), fmt.Sprintf("events[%d].attributes", i), &candidates)
+		if attrs := span.Events().At(i).Attributes(); attrs.Len() > 0 {
+			o.collectMap(attrs, fmt.Sprintf("events[%d].attributes", i), &candidates)
+		}
 	}
 	for i := 0; i < span.Links().Len(); i++ {
-		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
+		if attrs := span.Links().At(i).Attributes(); attrs.Len() > 0 {
+			o.collectMap(attrs, fmt.Sprintf("links[%d].attributes", i), &candidates)
+		}
 	}
 	if len(candidates) > 1 {
 		var releaseCache func()

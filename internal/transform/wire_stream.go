@@ -231,12 +231,13 @@ func StreamSpanRows(
 		for rIdx := 0; rIdx < td.ResourceSpans().Len(); rIdx++ {
 			rs := td.ResourceSpans().At(rIdx)
 			rp := &plan.res[rIdx]
-			svc := sanitize(stringAttr(rs.Resource().Attributes(), serviceNameAttr))
 			resSchemaURL := sanitize(rs.SchemaUrl())
+			var svc string
 			var resWire []byte
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
+					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
 					resWire = sink.EncodeSpanResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -526,12 +527,13 @@ func StreamLogRows(
 			rl := ld.ResourceLogs().At(rIdx)
 			rawRes := rl.Resource()
 			rp := &plan.res[rIdx]
-			svc := sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
 			resSchemaURL := sanitize(rl.SchemaUrl())
+			var svc string
 			var resWire []byte
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
+					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
 					resWire = sink.EncodeLogResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -547,21 +549,22 @@ func StreamLogRows(
 				scopeSchemaURL := sanitize(sl.SchemaUrl())
 				var scopeWire []byte
 				scopeEncoded := false
+				origin := logOrigin{
+					resSchemaURL:   rl.SchemaUrl(),
+					scopeSchemaURL: sl.SchemaUrl(),
+					rawRes:         rawRes,
+					rawScope:       rawScope,
+				}
 				ensureScope := func() {
+					ensureRes()
 					if !scopeEncoded {
 						scopeWire = sink.EncodeLogScope(sanitize(sp.effScope.Name()), sanitize(sp.effScope.Version()), sp.effScope.Attributes(), sp.effScope.DroppedAttributesCount())
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
 						}
+						origin.svc = svc
 						scopeEncoded = true
 					}
-				}
-				origin := logOrigin{
-					resSchemaURL:   rl.SchemaUrl(),
-					scopeSchemaURL: sl.SchemaUrl(),
-					svc:            svc,
-					rawRes:         rawRes,
-					rawScope:       rawScope,
 				}
 
 				for cLocal := 0; cLocal < sl.LogRecords().Len(); cLocal++ {

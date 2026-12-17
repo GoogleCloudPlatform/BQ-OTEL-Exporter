@@ -651,11 +651,11 @@ func combineSpanRefs(resRefs, scopeRefs, recRefs []PayloadRef) []PayloadRef {
 	}
 	switch {
 	case len(resRefs) == total:
-		return resRefs
+		return slices.Clip(resRefs)
 	case len(scopeRefs) == total:
-		return scopeRefs
+		return slices.Clip(scopeRefs)
 	case len(recRefs) == total:
-		return recRefs
+		return slices.Clip(recRefs)
 	}
 	out := make([]PayloadRef, 0, total)
 	out = append(out, resRefs...)
@@ -671,11 +671,11 @@ func combineLogRefs(resRefs, scopeRefs, recRefs []PayloadRef, bodyRefCount int) 
 	}
 	switch {
 	case len(resRefs) == total:
-		return resRefs
+		return slices.Clip(resRefs)
 	case len(scopeRefs) == total:
-		return scopeRefs
+		return slices.Clip(scopeRefs)
 	case len(recRefs) == total:
-		return recRefs
+		return slices.Clip(recRefs)
 	}
 	bodyN := min(max(bodyRefCount, 0), len(recRefs))
 	out := make([]PayloadRef, 0, total)
@@ -721,6 +721,7 @@ type envResPlan struct {
 	postBad       *Violation
 	offloadErr    error
 	effRes        pcommon.Resource
+	workRes       pcommon.Resource
 	refs          []PayloadRef
 	hasValidChild bool
 }
@@ -731,9 +732,94 @@ type envScopePlan struct {
 	postBad       *Violation
 	offloadErr    error
 	effScope      pcommon.InstrumentationScope
+	workScope     pcommon.InstrumentationScope
 	refs          []PayloadRef
 	envRefs       []PayloadRef
 	hasValidChild bool
+}
+
+func offloadAndValidateEnvelopes(
+	ctx context.Context,
+	signal string,
+	res []envResPlan,
+	scopes []envScopePlan,
+	opts Options,
+	envOff EnvelopePayloadOffloader,
+) {
+	conc := offloadConcurrency(envOff)
+
+	var eligibleRes []int
+	for rIdx := range res {
+		rp := &res[rIdx]
+		if rp.preBad != nil || !rp.hasValidChild {
+			continue
+		}
+		if envOff.HasEligibleResource(rp.effRes) {
+			rp.workRes = cloneResourceForOffload(rp.effRes)
+			eligibleRes = append(eligibleRes, rIdx)
+		}
+	}
+	runOffloadIndices(eligibleRes, conc, func(rIdx int) {
+		rp := &res[rIdx]
+		refs, mutated, err := envOff.OffloadResource(ctx, signal, rp.workRes)
+		if err != nil {
+			rp.offloadErr = err
+			return
+		}
+		if mutated {
+			rp.effRes = rp.workRes
+			rp.refs = refs
+		}
+	})
+	for rIdx := range res {
+		rp := &res[rIdx]
+		if rp.preBad != nil || !rp.hasValidChild || rp.offloadErr != nil {
+			continue
+		}
+		rp.postBad = opts.Limits.checkMap(rp.effRes.Attributes(), "resource.attributes")
+	}
+
+	var eligibleScopes []int
+	for sIdx := range scopes {
+		sp := &scopes[sIdx]
+		rp := &res[sp.resIdx]
+		if rp.preBad != nil || rp.offloadErr != nil || rp.postBad != nil {
+			continue
+		}
+		if sp.preBad != nil || !sp.hasValidChild {
+			continue
+		}
+		if envOff.HasEligibleScope(sp.effScope) {
+			sp.workScope = cloneScopeForOffload(sp.effScope)
+			eligibleScopes = append(eligibleScopes, sIdx)
+		}
+	}
+	runOffloadIndices(eligibleScopes, conc, func(sIdx int) {
+		sp := &scopes[sIdx]
+		refs, mutated, err := envOff.OffloadScope(ctx, signal, sp.workScope)
+		if err != nil {
+			sp.offloadErr = err
+			return
+		}
+		if mutated {
+			sp.effScope = sp.workScope
+			sp.refs = refs
+		}
+	})
+	for sIdx := range scopes {
+		sp := &scopes[sIdx]
+		rp := &res[sp.resIdx]
+		if rp.preBad != nil || rp.offloadErr != nil || rp.postBad != nil {
+			continue
+		}
+		if sp.preBad != nil || !sp.hasValidChild || sp.offloadErr != nil {
+			continue
+		}
+		sp.postBad = opts.Limits.checkMap(sp.effScope.Attributes(), "instrumentation_scope.attributes")
+		if sp.postBad == nil {
+			sp.envRefs = combineSpanRefs(rp.refs, sp.refs, nil)
+		}
+	}
 }
 
 type envSpanChildPlan struct {
@@ -798,52 +884,7 @@ func buildEnvelopeSpanPlan(ctx context.Context, td ptrace.Traces, opts Options, 
 		}
 	}
 
-	for rIdx := range plan.res {
-		rp := &plan.res[rIdx]
-		if rp.preBad != nil || !rp.hasValidChild {
-			continue
-		}
-		if envOff.HasEligibleResource(rp.effRes) {
-			workRes := cloneResourceForOffload(rp.effRes)
-			refs, mutated, err := envOff.OffloadResource(ctx, schema.SignalSpans, workRes)
-			if err != nil {
-				rp.offloadErr = err
-				continue
-			}
-			if mutated {
-				rp.effRes = workRes
-				rp.refs = refs
-			}
-		}
-		rp.postBad = opts.Limits.checkMap(rp.effRes.Attributes(), "resource.attributes")
-	}
-
-	for sIdx := range plan.scopes {
-		sp := &plan.scopes[sIdx]
-		rp := &plan.res[sp.resIdx]
-		if rp.preBad != nil || rp.offloadErr != nil || rp.postBad != nil {
-			continue
-		}
-		if sp.preBad != nil || !sp.hasValidChild {
-			continue
-		}
-		if envOff.HasEligibleScope(sp.effScope) {
-			workScope := cloneScopeForOffload(sp.effScope)
-			refs, mutated, err := envOff.OffloadScope(ctx, schema.SignalSpans, workScope)
-			if err != nil {
-				sp.offloadErr = err
-				continue
-			}
-			if mutated {
-				sp.effScope = workScope
-				sp.refs = refs
-			}
-		}
-		sp.postBad = opts.Limits.checkMap(sp.effScope.Attributes(), "instrumentation_scope.attributes")
-		if sp.postBad == nil {
-			sp.envRefs = combineSpanRefs(rp.refs, sp.refs, nil)
-		}
-	}
+	offloadAndValidateEnvelopes(ctx, schema.SignalSpans, plan.res, plan.scopes, opts, envOff)
 
 	var eligibleIdx []int
 	sGlobal = 0
@@ -1014,11 +1055,12 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 		for rIdx := 0; rIdx < td.ResourceSpans().Len(); rIdx++ {
 			rs := td.ResourceSpans().At(rIdx)
 			rp := &plan.res[rIdx]
-			svc := sanitize(stringAttr(rs.Resource().Attributes(), serviceNameAttr))
+			var svc string
 			var res encodedBag
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
+					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
 					res = encodeBagForContract(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -1701,52 +1743,7 @@ func buildEnvelopeLogPlan(ctx context.Context, ld plog.Logs, opts Options, envOf
 		}
 	}
 
-	for rIdx := range plan.res {
-		rp := &plan.res[rIdx]
-		if rp.preBad != nil || !rp.hasValidChild {
-			continue
-		}
-		if envOff.HasEligibleResource(rp.effRes) {
-			workRes := cloneResourceForOffload(rp.effRes)
-			refs, mutated, err := envOff.OffloadResource(ctx, schema.SignalLogs, workRes)
-			if err != nil {
-				rp.offloadErr = err
-				continue
-			}
-			if mutated {
-				rp.effRes = workRes
-				rp.refs = refs
-			}
-		}
-		rp.postBad = opts.Limits.checkMap(rp.effRes.Attributes(), "resource.attributes")
-	}
-
-	for sIdx := range plan.scopes {
-		sp := &plan.scopes[sIdx]
-		rp := &plan.res[sp.resIdx]
-		if rp.preBad != nil || rp.offloadErr != nil || rp.postBad != nil {
-			continue
-		}
-		if sp.preBad != nil || !sp.hasValidChild {
-			continue
-		}
-		if envOff.HasEligibleScope(sp.effScope) {
-			workScope := cloneScopeForOffload(sp.effScope)
-			refs, mutated, err := envOff.OffloadScope(ctx, schema.SignalLogs, workScope)
-			if err != nil {
-				sp.offloadErr = err
-				continue
-			}
-			if mutated {
-				sp.effScope = workScope
-				sp.refs = refs
-			}
-		}
-		sp.postBad = opts.Limits.checkMap(sp.effScope.Attributes(), "instrumentation_scope.attributes")
-		if sp.postBad == nil {
-			sp.envRefs = combineSpanRefs(rp.refs, sp.refs, nil)
-		}
-	}
+	offloadAndValidateEnvelopes(ctx, schema.SignalLogs, plan.res, plan.scopes, opts, envOff)
 
 	var eligibleIdx []int
 	sGlobal = 0
@@ -1898,8 +1895,6 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
 						}
-						origin.res = res
-						origin.scope = sc
 						scopeEncoded = true
 					}
 				}
@@ -1932,11 +1927,12 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 			rl := ld.ResourceLogs().At(rIdx)
 			rawRes := rl.Resource()
 			rp := &plan.res[rIdx]
-			svc := sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
+			var svc string
 			var res encodedBag
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
+					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
 					res = encodeBagForContract(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -1954,7 +1950,6 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				origin := logOrigin{
 					resSchemaURL:   rl.SchemaUrl(),
 					scopeSchemaURL: sl.SchemaUrl(),
-					svc:            svc,
 					rawRes:         rawRes,
 					rawScope:       rawScope,
 				}
@@ -1969,8 +1964,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
 						}
-						origin.res = res
-						origin.scope = sc
+						origin.svc = svc
 						scopeEncoded = true
 					}
 				}
@@ -2051,7 +2045,6 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
-					origin.scope = sc
 					scopeEncoded = true
 				}
 			}
@@ -2078,7 +2071,6 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					}
 				} else {
 					ensureRes()
-					origin.res = res
 					rowRes = res
 				}
 				var rowScope encodedScope
@@ -2298,11 +2290,9 @@ func validateLog(lr plog.LogRecord) *Violation {
 }
 
 // logOrigin is the resource and scope context that every log record under one
-// scope shares, encoded once.
+// scope shares.
 type logOrigin struct {
-	res            encodedBag
 	resSchemaURL   string
-	scope          encodedScope
 	scopeSchemaURL string
 	svc            string
 	// rawRes, rawScope, hasV1Digest, and v1Digest support lazy incremental

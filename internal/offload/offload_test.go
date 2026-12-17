@@ -6007,4 +6007,33 @@ func TestEnvelopePayloadOffloaderSignalRoutingAndBodyRefCount(t *testing.T) {
 	if fullRep.BodyRefCount != 2 {
 		t.Fatalf("OffloadLogTracked BodyRefCount = %d, want 2", fullRep.BodyRefCount)
 	}
+
+	// 4. HasEligibleLog matches HasEligibleResource || HasEligibleScope || HasEligibleLogRecord.
+	if off.HasEligibleLog(lrSmall, resSmall, scopeSmall) {
+		t.Fatal("HasEligibleLog(all small) = true, want false")
+	}
+	if !off.HasEligibleLog(lrSmall, resBig, scopeSmall) {
+		t.Fatal("HasEligibleLog(resBig) = false, want true")
+	}
+	if !off.HasEligibleLog(lrSmall, resSmall, scopeBig) {
+		t.Fatal("HasEligibleLog(scopeBig) = false, want true")
+	}
+	if !off.HasEligibleLog(lrAttrBig, resSmall, scopeSmall) {
+		t.Fatal("HasEligibleLog(lrAttrBig) = false, want true")
+	}
+
+	// 5. OffloadSpanRecordTracked skips empty-attribute events/links and offloads non-empty ones.
+	spMixed := ptrace.NewSpan()
+	spMixed.Events().AppendEmpty().SetName("empty-event")
+	spMixed.Events().AppendEmpty().Attributes().PutStr("ev.big", strings.Repeat("E", 64))
+	spMixed.Links().AppendEmpty()
+	spMixed.Links().AppendEmpty().Attributes().PutStr("lk.big", strings.Repeat("L", 64))
+	spRep, err := envOff.OffloadSpanRecordTracked(context.Background(), spMixed)
+	if err != nil || !spRep.Mutated || len(spRep.Refs) != 2 {
+		t.Fatalf("OffloadSpanRecordTracked(mixed) = (%+v, %v), want Mutated=true len(Refs)=2", spRep, err)
+	}
+	if spRep.Refs[0].AttributePath != "events[1].attributes.ev.big" || spRep.Refs[1].AttributePath != "links[1].attributes.lk.big" {
+		t.Fatalf("OffloadSpanRecordTracked paths = [%s, %s], want events[1].attributes.ev.big and links[1].attributes.lk.big",
+			spRep.Refs[0].AttributePath, spRep.Refs[1].AttributePath)
+	}
 }
