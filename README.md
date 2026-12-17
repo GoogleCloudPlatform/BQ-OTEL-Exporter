@@ -131,12 +131,14 @@ has detailed deployment guidance for Helm, Cloud Run, and Terraform,
 [`docs/deployment-models.md`](docs/deployment-models.md) compares the sidecar,
 gateway, Cloud Run, and Docker Compose models,
 [`dashboards/`](dashboards/README.md) has ready-made Looker Studio and Grafana
-dashboards, and [`docs/operator-guides/`](docs/operator-guides/README.md) has
-production runbooks for the four operator CLIs.
+dashboards, [`docs/operator-guides/`](docs/operator-guides/README.md) has
+production runbooks for the four operator CLIs, and
+[`docs/troubleshooting.md`](docs/troubleshooting.md) provides symptom-to-remediation
+playbooks, validated configuration recipes, and known misuse warnings.
 
 ## Configuration
 
-See the [configuration inventory](docs/config-inventory.md) for the full option inventory and stability classification (`stable` vs. `experimental`), the [migration guide](docs/migration.md) for deprecation rules and schema compatibility across releases, and the [cost estimation guide](docs/cost-estimation.md) for BigQuery and Cloud Storage cost modeling.
+See the [configuration inventory](docs/config-inventory.md) for the full option inventory and stability classification (`stable` vs. `experimental`), the [migration guide](docs/migration.md) for deprecation rules and schema compatibility across releases, the [cost estimation guide](docs/cost-estimation.md) for BigQuery and Cloud Storage cost modeling, and the [troubleshooting and advanced configuration guide](docs/troubleshooting.md#advanced-configuration-recipes) for validated production recipes and error-recovery playbooks.
 
 | Option                          | Default               | Description |
 | ------------------------------- | --------------------- | ----------- |
@@ -458,6 +460,8 @@ above.
 | `destination table my-project.otel.otel_spans does not exist; create it or enable auto_create.tables` | The table is absent and creation is off. Run the DDL in [`internal/schema`](internal/schema/schema.go), or enable creation. |
 | `creating destination table my-project.otel.otel_spans:` followed by the BigQuery error | Creation is on but the identity may not create the table; the dataset and `_dedup` view fail the same way. Grant the [IAM](#iam) create permission, or pre-create and turn `auto_create` off. |
 | `append denied on my-project.otel.otel_spans: the writing identity needs bigquery.tables.updateData on this table (the write-only custom role, or roles/bigquery.dataEditor)` | Logged when an append is refused. The collector keeps running and does not retry that batch. Grant the write permission. |
+
+For full symptom-to-remediation playbooks covering startup `401`/`403`/`404`/IAM/CMEK/VPC-SC errors, `SCHEMA_MISMATCH_EXTRA_FIELDS` and `TABLE_NOT_FOUND` stream recreation pauses, queue saturation, GCS offload tuning, and `bq-quarantine-replay` DLQ recovery, see [`docs/troubleshooting.md`](docs/troubleshooting.md#startup-403-404-iam-cmek-and-vpc-sc-errors).
 
 <a id="schema-contract-v0alpha3"></a>
 <a id="schema-contract-v1"></a>
@@ -1211,6 +1215,8 @@ Operational limits and common misuse:
 - **Loopback guard on `endpoint.insecure` and `endpoint.without_authentication`.** `Config.Validate()` rejects `endpoint.insecure: true` and `endpoint.without_authentication: true` unless `endpoint.url` is set and matches `localhost` or a literal loopback IP (it does not resolve hostnames via DNS), and rejects combining `endpoint.without_authentication: true` with `auto_create.dataset: true`, `auto_create.tables: true`, `auto_create.search_indexes: true`, or `auto_create.companion_tvfs: true`.
 - **Cost drivers.** Primary cost drivers are Storage Write API ingestion volume (beyond the monthly free tier), BigQuery active/long-term storage and search indexes, Cloud Storage class-A writes and object storage when `offload.enabled` is on, and unpruned queries lacking partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See [docs/cost-estimation.md](docs/cost-estimation.md) for pricing formulas, `PHYSICAL` vs. `LOGICAL` storage billing, and rollup views.
 - **Redaction is off by default.** Client-side PII/secret scrubbing (`redaction.enabled`) defaults to `false`. Enable `redaction.enabled: true` (and configure `redaction.redact_log_body`, `redaction.blocked_keys`, `redaction.blocked_value_patterns`, `redaction.disable_default_keys`, and `redaction.mask_replacement` as needed) before shipping unscreened prompts, secrets, or personal data.
+
+See [Known Limitations and Misuse Warnings](docs/troubleshooting.md#known-limitations-and-misuse-warnings) in [`docs/troubleshooting.md`](docs/troubleshooting.md) for operational guardrails, safe HPA autoscaling rules, and recovery procedures.
 
 ## Feature gates
 
