@@ -199,6 +199,8 @@ func TestDryRunMakesNoStorageWriteAPICalls(t *testing.T) {
 	// The command takes the endpoint from its own flag, so nothing but
 	// -dry-run keeps it from calling it.
 	writeOptionCalls := 0
+	orig := writeClientOptions
+	t.Cleanup(func() { writeClientOptions = orig })
 	writeClientOptions = func() []option.ClientOption {
 		writeOptionCalls++
 		return []option.ClientOption{option.WithoutAuthentication()}
@@ -322,8 +324,9 @@ func TestDryRunFalseAppends(t *testing.T) {
 }
 
 // TestDryRunKeepsFlagValidation checks that a dry run rejects the command
-// lines a real run rejects, the write-side flags included, so a dry run
-// that passes is a command line that is ready to run.
+// lines a real run rejects, the write-side flags included, so a passing dry
+// run validates CLI flags, GCS read access, and local row encoding (though
+// not BigQuery credentials, table/schema state, or IAM permissions).
 func TestDryRunKeepsFlagValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name string

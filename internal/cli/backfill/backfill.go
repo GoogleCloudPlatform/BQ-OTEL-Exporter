@@ -483,8 +483,9 @@ type AppendPreview struct {
 	// limits, the row encoder, and the 1 MiB row limit) and reached a
 	// batch a real run would have sent.
 	Rows int64 `json:"rows"`
-	// Bytes is the encoded size of those rows: the row payload the appends
-	// would carry.
+	// Bytes is the encoded protobuf row payload size of those rows
+	// (excluding Storage Write API framing and descriptors; not a BigQuery
+	// billing estimate).
 	Bytes int64 `json:"bytes"`
 }
 
@@ -1334,9 +1335,10 @@ func (b *batcher) flushAll(ctx context.Context, line int64) error {
 }
 
 // preview is a dry run's flush: it counts the batch a real run would append
-// at this point and sends nothing. Like an append, it fails once ctx has
-// ended, so a dry run stops where a real run would and leaves the same rows
-// unwritten.
+// at this point and sends nothing. It sums each row's encoded protobuf row
+// payload bytes (excluding Storage Write API framing and descriptors; not a
+// BigQuery billing estimate). Like an append, it fails once ctx has ended, so
+// a dry run stops where a real run would and leaves the same rows unwritten.
 func (b *batcher) preview(ctx context.Context, signal string, rows [][]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
