@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -289,28 +290,41 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func inspectNestedSourceCredentials(raw json.RawMessage, label string, depth int) (universe string, hasGDCH bool, err error) {
-	if len(raw) == 0 || string(raw) == "null" || depth > maxNestedCredentialDepth {
+func inspectNestedSourceCredentials(raw json.RawMessage, label string, redactDetail bool, depth int) (universe string, hasGDCH bool, err error) {
+	trimmedRaw := bytes.TrimSpace(raw)
+	if len(trimmedRaw) == 0 || bytes.Equal(trimmedRaw, []byte("null")) {
 		return "", false, nil
+	}
+	if depth > maxNestedCredentialDepth {
+		return "", false, fmt.Errorf("invalid %s: source_credentials nesting exceeds maximum depth of %d", label, maxNestedCredentialDepth)
 	}
 	var nested struct {
 		Type              string          `json:"type"`
 		UniverseDomain    string          `json:"universe_domain"`
 		SourceCredentials json.RawMessage `json:"source_credentials"`
 	}
-	if err := json.Unmarshal(raw, &nested); err != nil {
-		return "", false, nil
+	if err := json.Unmarshal(trimmedRaw, &nested); err != nil {
+		if redactDetail {
+			return "", false, fmt.Errorf("invalid %s: source_credentials must be a valid JSON object", label)
+		}
+		return "", false, fmt.Errorf("parsing %s source_credentials: %w", label, err)
+	}
+	if nested.Type == "" {
+		return "", false, fmt.Errorf(`invalid %s: source_credentials missing required "type" field`, label)
+	}
+	credType := credentials.CredType(nested.Type)
+	if !slices.Contains(yamlSupportedCredentialTypes, credType) {
+		return "", false, fmt.Errorf("invalid %s: unsupported source_credentials type %q", label, nested.Type)
 	}
 	trimmed := strings.TrimSpace(nested.UniverseDomain)
 	if nested.UniverseDomain != "" && (trimmed == "" || !yamlUniverseDomainPattern.MatchString(trimmed)) {
 		return "", false, fmt.Errorf("%s contains invalid source_credentials universe_domain %q", label, nested.UniverseDomain)
 	}
-	credType := credentials.CredType(nested.Type)
 	if credType == credentials.GDCHServiceAccount {
 		hasGDCH = true
 	}
 	if credType == credentials.ImpersonatedServiceAccount {
-		deeper, deeperGDCH, err := inspectNestedSourceCredentials(nested.SourceCredentials, label, depth+1)
+		deeper, deeperGDCH, err := inspectNestedSourceCredentials(nested.SourceCredentials, label, redactDetail, depth+1)
 		if err != nil {
 			return "", false, err
 		}
@@ -364,7 +378,7 @@ func inspectAndValidateCredentialsJSON(
 	nestedSourceUniverse := ""
 	hasGDCH := credType == credentials.GDCHServiceAccount
 	if credType == credentials.ImpersonatedServiceAccount {
-		srcUniverse, srcGDCH, err := inspectNestedSourceCredentials(header.SourceCredentials, label, 0)
+		srcUniverse, srcGDCH, err := inspectNestedSourceCredentials(header.SourceCredentials, label, redactDetail, 0)
 		if err != nil {
 			return inspectedCreds{}, err
 		}

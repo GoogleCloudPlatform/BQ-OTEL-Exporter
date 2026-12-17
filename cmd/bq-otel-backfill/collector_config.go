@@ -31,12 +31,13 @@ const (
 	// maxExpandedYAMLNodes caps total YAML nodes visited while resolving
 	// anchors and aliases so exponential alias bombs fail cleanly.
 	maxExpandedYAMLNodes = 25_000
+	maxEchoedSchemeBytes = 32
 )
 
 var (
-	envVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	schemeNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*$`)
-	durationType      = reflect.TypeFor[time.Duration]()
+	envVarNamePattern        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	providerReferencePattern = regexp.MustCompile(`(?s)^([A-Za-z][A-Za-z0-9+.-]+):(.*)$`)
+	durationType             = reflect.TypeFor[time.Duration]()
 )
 
 // LoadedCollectorConfig holds the selected BigQuery exporter configuration
@@ -351,9 +352,9 @@ type textSpan struct {
 }
 
 // expandCollectorString expands Collector ${env:NAME}, ${env:NAME:-default},
-// ${NAME}, ${NAME:-default}, and $$ escapes. Environment values are preserved
-// verbatim (their own $$ sequences are not unescaped). It reports whether any
-// ${...} reference was expanded.
+// ${NAME}, and $$ escapes. Environment values are preserved verbatim (their
+// own $$ sequences and ${...} tokens are neither unescaped nor re-expanded).
+// It reports whether any ${...} reference was expanded.
 func expandCollectorString(input string) (string, bool, error) {
 	if !strings.ContainsRune(input, '$') {
 		return input, false, nil
@@ -400,8 +401,8 @@ func expandCollectorString(input string) (string, bool, error) {
 // parts first.
 func expandOneRound(spans []textSpan) ([]textSpan, bool, error) {
 	// Flatten into a single view with a per-byte mask marking bytes that came
-	// from env values so template $$ escapes can still be distinguished from
-	// env-provided $$ sequences.
+	// from env values so template $$ escapes and braces can be distinguished
+	// from env-provided bytes.
 	var buf strings.Builder
 	var fromEnv []bool
 	for _, sp := range spans {
@@ -418,14 +419,15 @@ func expandOneRound(spans []textSpan) ([]textSpan, bool, error) {
 	}
 
 	expr := s[openIdx+2 : closeIdx]
-	val, err := resolveEnvReference(expr)
+	exprMask := fromEnv[openIdx+2 : closeIdx]
+	val, valMask, err := resolveEnvReference(expr, exprMask)
 	if err != nil {
 		return nil, false, err
 	}
 
 	var out []textSpan
 	out = appendMaskedSpans(out, s[:openIdx], fromEnv[:openIdx])
-	out = append(out, textSpan{text: val, fromEnv: true})
+	out = appendMaskedSpans(out, val, valMask)
 	out = appendMaskedSpans(out, s[closeIdx+1:], fromEnv[closeIdx+1:])
 	return out, true, nil
 }
@@ -444,75 +446,102 @@ func appendMaskedSpans(dst []textSpan, s string, mask []bool) []textSpan {
 	return dst
 }
 
-// findInnermostReference finds the first unescaped ${...} whose opening "${"
-// comes from the YAML template (not from an already-expanded env value) and
-// contains no nested "${" inside its body.
+type openBrace struct {
+	openIdx int
+	escaped bool
+}
+
+// findInnermostReference scans s forward in O(n) time for the first unescaped
+// template "${...}" reference whose opening "${" and closing "}" both come from
+// the YAML template (never from an already-expanded env value). Escaped
+// "$${...}" pairs are matched and popped cleanly so inner escaped references
+// and env-injected "}" bytes never prematurely close an outer "${...}".
 func findInnermostReference(s string, fromEnv []bool) (openIdx, closeIdx int, ok bool) {
-	for i := 0; i < len(s); i++ {
-		if s[i] != '}' {
+	var stack []openBrace
+	for i := 0; i < len(s); {
+		if fromEnv[i] {
+			i++
 			continue
 		}
-		// Walk backward to the nearest "${" before i.
-		j := strings.LastIndex(s[:i], "${")
-		for j >= 0 {
-			if fromEnv[j] {
-				j = strings.LastIndex(s[:j], "${")
+		switch s[i] {
+		case '$':
+			j := i
+			for j < len(s) && s[j] == '$' && !fromEnv[j] {
+				j++
+			}
+			if j < len(s) && s[j] == '{' && !fromEnv[j] {
+				dollars := j - i
+				stack = append(stack, openBrace{
+					openIdx: j - 1,
+					escaped: dollars%2 == 0,
+				})
+				i = j + 1
 				continue
 			}
-			// Count consecutive template '$' immediately preceding j.
-			dollars := 0
-			for k := j - 1; k >= 0 && s[k] == '$' && !fromEnv[k]; k-- {
-				dollars++
+			i = j
+		case '}':
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if !top.escaped {
+					return top.openIdx, i, true
+				}
 			}
-			if dollars%2 == 1 {
-				// Escaped $${...}
-				j = strings.LastIndex(s[:j], "${")
-				continue
-			}
-			return j, i, true
+			i++
+		default:
+			i++
 		}
 	}
 	return 0, 0, false
 }
 
-func resolveEnvReference(expr string) (string, error) {
+func resolveEnvReference(expr string, exprMask []bool) (string, []bool, error) {
 	if expr == "" {
-		return "", errors.New("empty ${} reference")
+		return "", nil, errors.New("empty ${} reference")
 	}
 
-	// Detect an explicit provider scheme ("scheme:opaque") vs default syntax
-	// ("NAME:-default"). A scheme precedes the first ':' unless that ':' is
-	// part of ":-".
-	body := expr
-	if colon := strings.IndexByte(expr, ':'); colon >= 0 {
-		isDefaultSep := colon+1 < len(expr) && expr[colon+1] == '-'
-		if !isDefaultSep {
-			scheme := expr[:colon]
-			if !schemeNamePattern.MatchString(scheme) {
-				return "", errors.New("invalid provider scheme in ${...} reference")
-			}
-			if scheme != "env" {
-				return "", fmt.Errorf("unsupported config provider %q (only ${env:...} is supported)", scheme)
-			}
-			body = expr[colon+1:]
+	// Match Collector confmap URI parsing: prepend "env:" only when the
+	// reference contains no ":" (so ${NAME} works, while scheme-less
+	// ${NAME:-default} is rejected just as in Collector confmap).
+	uri := expr
+	schemePrefixLen := 0
+	if !strings.Contains(uri, ":") {
+		uri = "env:" + uri
+		schemePrefixLen = len("env:")
+	}
+	parts := providerReferencePattern.FindStringSubmatch(uri)
+	if parts == nil {
+		return "", nil, errors.New("malformed ${...} reference")
+	}
+	scheme, opaque := parts[1], parts[2]
+	if scheme != "env" {
+		if len(scheme) > maxEchoedSchemeBytes {
+			return "", nil, errors.New("unsupported config provider (only ${env:...} is supported)")
 		}
+		return "", nil, fmt.Errorf("unsupported config provider %q (only ${env:...} is supported)", scheme)
 	}
 
-	name, defVal, hasDefault := strings.Cut(body, ":-")
+	opaqueOffset := len(scheme) + 1 - schemePrefixLen
+	opaqueMask := exprMask[opaqueOffset:]
+
+	name, defVal, hasDefault := strings.Cut(opaque, ":-")
 	if !envVarNamePattern.MatchString(name) {
-		return "", errors.New("invalid environment variable name in ${...} reference")
+		return "", nil, errors.New("invalid environment variable name in ${...} reference")
 	}
-	val, ok := os.LookupEnv(name)
-	if hasDefault {
-		if !ok || val == "" {
-			return defVal, nil
+	// Match Collector confmap env provider semantics: default applies only when
+	// the environment variable is unset; a set-but-empty value resolves to "".
+	if val, ok := os.LookupEnv(name); ok {
+		mask := make([]bool, len(val))
+		for i := range mask {
+			mask[i] = true
 		}
-		return val, nil
+		return val, mask, nil
 	}
-	if !ok {
-		return "", fmt.Errorf("environment variable %q is not set", name)
+	if hasDefault {
+		defOffset := len(name) + len(":-")
+		return defVal, opaqueMask[defOffset:], nil
 	}
-	return val, nil
+	return "", nil, fmt.Errorf("environment variable %q is not set", name)
 }
 
 // coerceExpandedForType walks decoded YAML values alongside the target Go
@@ -636,15 +665,29 @@ func describeYAMLError(err error) string {
 	return "invalid YAML syntax"
 }
 
-// sanitizeConfmapError strips raw decoded values (", value: ...") from
-// mapstructure/confmap errors so secret values such as credentials.json are
-// never echoed to stderr or logs.
+// sanitizeConfmapError strips raw decoded values (", value: ...") and any
+// multiline continuation lines that belong to those values from
+// mapstructure/confmap errors so secret values such as credentials.json or
+// multiline PEM keys are never echoed to stderr or logs.
 func sanitizeConfmapError(err error) string {
-	lines := strings.Split(err.Error(), "\n")
-	for i, line := range lines {
-		if idx := strings.Index(line, ", value:"); idx >= 0 {
-			lines[i] = line[:idx]
+	rawLines := strings.Split(err.Error(), "\n")
+	out := make([]string, 0, len(rawLines))
+	droppingValue := false
+	for _, line := range rawLines {
+		if droppingValue {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "decoding failed") {
+				droppingValue = false
+			} else {
+				continue
+			}
 		}
+		if idx := strings.Index(line, ", value:"); idx >= 0 {
+			out = append(out, line[:idx])
+			droppingValue = true
+			continue
+		}
+		out = append(out, line)
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(out, "\n")
 }

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -70,15 +71,59 @@ func newCountingStore(t *testing.T, e *testEnv, failOn map[string]error) *counti
 	return &countingStore{inner: gs, failOn: failOn}
 }
 
+func readCheckpointLedger(t *testing.T, path string) (checkpointHeader, []string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read checkpoint %q: %v", path, err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("checkpoint %q is empty", path)
+	}
+	var hdr checkpointHeader
+	if err := json.Unmarshal([]byte(lines[0]), &hdr); err != nil {
+		t.Fatalf("unmarshal checkpoint header: %v", err)
+	}
+	entries := make([]string, 0, len(lines)-1)
+	for i, line := range lines[1:] {
+		var e checkpointEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("unmarshal checkpoint entry line %d: %v", i+2, err)
+		}
+		entries = append(entries, e.Object)
+	}
+	return hdr, entries
+}
+
+func validScopeHeaderLine(t *testing.T) string {
+	t.Helper()
+	b, err := json.Marshal(checkpointHeader{
+		Version:      checkpointVersion,
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+		UpdatedAt:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
 func TestCheckpointAtomicSaveAndResume(t *testing.T) {
 	e := newTestEnv(t)
 	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 2, "a", spanStart)))
 	e.gcs.put("exports/b.jsonl", jsonl(spansLine(t, 1, "b", spanStart.Add(time.Minute))))
 	e.gcs.put("exports/c.jsonl", jsonl(logsLine(t, 3, "c", logTime)))
 
-	cpPath := filepath.Join(t.TempDir(), "backfill-checkpoint.json")
+	cpPath := filepath.Join(t.TempDir(), "backfill-checkpoint.jsonl")
 
-	// First run processes all 3 objects and persists the checkpoint.
+	// First run processes all 3 objects and persists the JSONL checkpoint ledger.
 	store1 := newCountingStore(t, e, nil)
 	cfg1 := e.config()
 	cfg1.Store = store1
@@ -91,7 +136,7 @@ func TestCheckpointAtomicSaveAndResume(t *testing.T) {
 		t.Fatalf("first run opened = %q, want all 3 objects", got)
 	}
 
-	// Verify file permissions (0600) and JSON structure.
+	// Verify file permissions (0600) and JSONL structure (header + 3 entry lines).
 	info, err := os.Stat(cpPath)
 	if err != nil {
 		t.Fatalf("stat checkpoint: %v", err)
@@ -101,26 +146,15 @@ func TestCheckpointAtomicSaveAndResume(t *testing.T) {
 			t.Errorf("checkpoint mode = %#o, want 0600", perm)
 		}
 	}
-	raw, err := os.ReadFile(cpPath)
-	if err != nil {
-		t.Fatalf("read checkpoint: %v", err)
+	hdr, entries := readCheckpointLedger(t, cpPath)
+	if hdr.Version != 1 || hdr.Source != testSource {
+		t.Errorf("checkpoint header = {version:%d source:%q}, want {1 %q}", hdr.Version, hdr.Source, testSource)
 	}
-	var state struct {
-		Version   int       `json:"version"`
-		Source    string    `json:"source"`
-		Completed []string  `json:"completed"`
-		UpdatedAt time.Time `json:"updated_at"`
+	slices.Sort(entries)
+	if !slices.Equal(entries, []string{"exports/a.jsonl", "exports/b.jsonl", "exports/c.jsonl"}) {
+		t.Errorf("checkpoint completed = %q, want 3 objects", entries)
 	}
-	if err := json.Unmarshal(raw, &state); err != nil {
-		t.Fatalf("unmarshal checkpoint: %v", err)
-	}
-	if state.Version != 1 || state.Source != testSource {
-		t.Errorf("checkpoint header = {version:%d source:%q}, want {1 %q}", state.Version, state.Source, testSource)
-	}
-	if !slices.Equal(state.Completed, []string{"exports/a.jsonl", "exports/b.jsonl", "exports/c.jsonl"}) {
-		t.Errorf("checkpoint completed = %q, want sorted 3 objects", state.Completed)
-	}
-	if state.UpdatedAt.IsZero() {
+	if hdr.UpdatedAt.IsZero() {
 		t.Errorf("checkpoint updated_at is zero")
 	}
 
@@ -143,6 +177,11 @@ func TestCheckpointAtomicSaveAndResume(t *testing.T) {
 	if got := e.bq.RowCount("otel_metrics"); got != 2 {
 		t.Errorf("otel_metrics rows = %d, want 2", got)
 	}
+	_, entriesAfter := readCheckpointLedger(t, cpPath)
+	slices.Sort(entriesAfter)
+	if !slices.Equal(entriesAfter, []string{"exports/a.jsonl", "exports/b.jsonl", "exports/c.jsonl", "exports/d.jsonl"}) {
+		t.Errorf("checkpoint completed after resume = %q, want 4 objects", entriesAfter)
+	}
 }
 
 func TestCheckpointDoesNotMarkFailedOrMalformedObjects(t *testing.T) {
@@ -151,7 +190,7 @@ func TestCheckpointDoesNotMarkFailedOrMalformedObjects(t *testing.T) {
 	e.gcs.put("exports/malformed.jsonl", jsonl(spansLine(t, 1, "ok", spanStart), "{broken json"))
 	e.gcs.put("exports/unreadable.jsonl", jsonl(spansLine(t, 1, "unreadable", spanStart)))
 
-	cpPath := filepath.Join(t.TempDir(), "cp.json")
+	cpPath := filepath.Join(t.TempDir(), "cp.jsonl")
 	store1 := newCountingStore(t, e, map[string]error{"exports/unreadable.jsonl": errors.New("transient read failure")})
 	cfg := e.config()
 	cfg.Store = store1
@@ -164,18 +203,9 @@ func TestCheckpointDoesNotMarkFailedOrMalformedObjects(t *testing.T) {
 		t.Fatalf("expected incomplete report with failures")
 	}
 
-	raw, err := os.ReadFile(cpPath)
-	if err != nil {
-		t.Fatalf("read checkpoint: %v", err)
-	}
-	var state struct {
-		Completed []string `json:"completed"`
-	}
-	if err := json.Unmarshal(raw, &state); err != nil {
-		t.Fatalf("unmarshal checkpoint: %v", err)
-	}
-	if !slices.Equal(state.Completed, []string{"exports/good.jsonl"}) {
-		t.Fatalf("completed = %q, want only [exports/good.jsonl]", state.Completed)
+	_, entries := readCheckpointLedger(t, cpPath)
+	if !slices.Equal(entries, []string{"exports/good.jsonl"}) {
+		t.Fatalf("completed = %q, want only [exports/good.jsonl]", entries)
 	}
 
 	// Fix both failed objects and resume; only the two previously failed objects run.
@@ -196,7 +226,7 @@ func TestCheckpointSourcePrefixMismatchRejected(t *testing.T) {
 	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 1, "a", spanStart)))
 	e.gcs.put("other/a.jsonl", jsonl(spansLine(t, 1, "other", spanStart)))
 
-	cpPath := filepath.Join(t.TempDir(), "cp.json")
+	cpPath := filepath.Join(t.TempDir(), "cp.jsonl")
 	cfg1 := e.config()
 	cfg1.CheckpointFile = cpPath
 	mustRun(t, cfg1)
@@ -229,7 +259,7 @@ func TestCheckpointScopeMismatchRejected(t *testing.T) {
 	t2 := spanStart.Add(2 * time.Second)
 	t10 := spanStart.Add(10 * time.Second)
 
-	cpPath := filepath.Join(t.TempDir(), "scoped-cp.json")
+	cpPath := filepath.Join(t.TempDir(), "scoped-cp.jsonl")
 	cfg1 := e.config()
 	cfg1.Signal = SignalTraces
 	cfg1.StartTime = &t0
@@ -249,6 +279,13 @@ func TestCheckpointScopeMismatchRejected(t *testing.T) {
 				c.EndTime = &t10
 			},
 			wantPart: "start_time",
+		},
+		{
+			name: "end_time changed only",
+			mutate: func(c *Config) {
+				c.EndTime = &t10
+			},
+			wantPart: "end_time",
 		},
 		{
 			name: "time window cleared",
@@ -286,6 +323,20 @@ func TestCheckpointScopeMismatchRejected(t *testing.T) {
 			},
 			wantPart: "traces_table",
 		},
+		{
+			name: "logs table changed",
+			mutate: func(c *Config) {
+				c.LogsTable = "other_logs"
+			},
+			wantPart: "logs_table",
+		},
+		{
+			name: "metrics table changed",
+			mutate: func(c *Config) {
+				c.MetricsTable = "other_metrics"
+			},
+			wantPart: "metrics_table",
+		},
 	}
 
 	for _, tc := range cases {
@@ -318,6 +369,9 @@ func TestCheckpointScopeMismatchRejected(t *testing.T) {
 
 func TestCheckpointCorruptAndInvalidFilesRejected(t *testing.T) {
 	dir := t.TempDir()
+	validHdr := validScopeHeaderLine(t)
+	hdrWithUnknown := strings.TrimSuffix(validHdr, "}") + `,"extra":true}`
+
 	cases := []struct {
 		name    string
 		path    string
@@ -326,27 +380,45 @@ func TestCheckpointCorruptAndInvalidFilesRejected(t *testing.T) {
 	}{
 		{
 			name:    "corrupt json",
-			path:    filepath.Join(dir, "corrupt.json"),
-			content: "{not valid json",
-			wantErr: "checkpoint",
+			path:    filepath.Join(dir, "corrupt.jsonl"),
+			content: "{not valid json\n",
+			wantErr: "decoding checkpoint file",
 		},
 		{
-			name:    "unknown field",
-			path:    filepath.Join(dir, "unknown.json"),
-			content: `{"version":1,"source":"` + testSource + `","completed":[],"extra":true}`,
-			wantErr: "checkpoint",
+			name:    "unknown field in header",
+			path:    filepath.Join(dir, "unknown-header.jsonl"),
+			content: hdrWithUnknown + "\n",
+			wantErr: "unknown field",
 		},
 		{
-			name:    "trailing data",
-			path:    filepath.Join(dir, "trailing.json"),
-			content: `{"version":1,"source":"` + testSource + `","completed":[]} trailing`,
-			wantErr: "checkpoint",
+			name:    "trailing data on header",
+			path:    filepath.Join(dir, "trailing-header.jsonl"),
+			content: validHdr + " trailing\n",
+			wantErr: "unexpected trailing data",
+		},
+		{
+			name:    "unknown field in entry",
+			path:    filepath.Join(dir, "unknown-entry.jsonl"),
+			content: validHdr + "\n" + `{"object":"exports/a.jsonl","extra":true}` + "\n",
+			wantErr: "unknown field",
+		},
+		{
+			name:    "trailing data on entry",
+			path:    filepath.Join(dir, "trailing-entry.jsonl"),
+			content: validHdr + "\n" + `{"object":"exports/a.jsonl"} trailing` + "\n",
+			wantErr: "unexpected trailing data",
+		},
+		{
+			name:    "empty object in entry",
+			path:    filepath.Join(dir, "empty-object.jsonl"),
+			content: validHdr + "\n" + `{"object":"   "}` + "\n",
+			wantErr: "empty completed entry",
 		},
 		{
 			name:    "unsupported version",
-			path:    filepath.Join(dir, "v2.json"),
-			content: `{"version":2,"source":"` + testSource + `","completed":[]}`,
-			wantErr: "version",
+			path:    filepath.Join(dir, "v2.jsonl"),
+			content: strings.Replace(validHdr, `"version":1`, `"version":2`, 1) + "\n",
+			wantErr: "unsupported version",
 		},
 		{
 			name:    "directory path",
@@ -360,7 +432,7 @@ func TestCheckpointCorruptAndInvalidFilesRejected(t *testing.T) {
 		},
 		{
 			name:    "nul byte in path",
-			path:    filepath.Join(dir, "bad\x00.json"),
+			path:    filepath.Join(dir, "bad\x00.jsonl"),
 			wantErr: "checkpoint",
 		},
 	}
@@ -392,7 +464,7 @@ func TestCheckpointDryRunReadsButNeverWrites(t *testing.T) {
 	e.gcs.put("exports/b.jsonl", jsonl(spansLine(t, 3, "b", spanStart.Add(time.Minute))))
 
 	// Case 1: Checkpoint does not exist yet -> dry run must NOT create it.
-	missingCP := filepath.Join(t.TempDir(), "does-not-exist", "cp.json")
+	missingCP := filepath.Join(t.TempDir(), "does-not-exist", "cp.jsonl")
 	cfg1 := e.config()
 	cfg1.DryRun = true
 	cfg1.CheckpointFile = missingCP
@@ -404,12 +476,12 @@ func TestCheckpointDryRunReadsButNeverWrites(t *testing.T) {
 		t.Fatalf("dry run must not create checkpoint file, stat err=%v", err)
 	}
 
-	// Case 2: Checkpoint exists with a.jsonl completed -> dry run skips a.jsonl and never modifies the file.
-	existingCP := filepath.Join(t.TempDir(), "existing.json")
-	initialContent := fmt.Sprintf(
-		`{"version":1,"source":%q,"signal":%q,"project":%q,"dataset":%q,"traces_table":%q,"logs_table":%q,"metrics_table":%q,"completed":["exports/a.jsonl"],"updated_at":"2026-01-01T00:00:00Z"}`+"\n",
-		testSource, SignalAuto, testProject, testDataset, DefaultTracesTable, DefaultLogsTable, DefaultMetricsTable,
-	)
+	// Case 2: Existing checkpoint with duplicate entry -> dry run skips a.jsonl
+	// and never modifies or compacts the file.
+	existingCP := filepath.Join(t.TempDir(), "existing.jsonl")
+	initialContent := validScopeHeaderLine(t) + "\n" +
+		`{"object":"exports/a.jsonl"}` + "\n" +
+		`{"object":"exports/a.jsonl"}` + "\n"
 	if err := os.WriteFile(existingCP, []byte(initialContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -437,9 +509,42 @@ func TestCheckpointDryRunReadsButNeverWrites(t *testing.T) {
 	}
 }
 
-func TestCheckpointAtomicWriteOrderAndRollback(t *testing.T) {
+func TestCheckpointOpenCompactsDuplicates(t *testing.T) {
 	dir := t.TempDir()
-	cpPath := filepath.Join(dir, "cp.json")
+	cpPath := filepath.Join(dir, "dup.jsonl")
+	initial := validScopeHeaderLine(t) + "\n" +
+		`{"object":"exports/b.jsonl"}` + "\n" +
+		`{"object":"exports/a.jsonl"}` + "\n" +
+		`{"object":"exports/b.jsonl"}` + "\n"
+	if err := os.WriteFile(cpPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint: %v", err)
+	}
+	if !cp.isCompleted("exports/a.jsonl") || !cp.isCompleted("exports/b.jsonl") {
+		t.Fatalf("expected both a and b completed after compaction")
+	}
+	_, entries := readCheckpointLedger(t, cpPath)
+	if !slices.Equal(entries, []string{"exports/a.jsonl", "exports/b.jsonl"}) {
+		t.Errorf("compacted entries = %q, want deduplicated sorted [a, b]", entries)
+	}
+}
+
+func TestCheckpointAtomicWriteOrderAppendAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	cpPath := filepath.Join(dir, "cp.jsonl")
 
 	var events []string
 	var mu sync.Mutex
@@ -464,6 +569,13 @@ func TestCheckpointAtomicWriteOrderAndRollback(t *testing.T) {
 			}
 			record("createTemp")
 			return f, err
+		},
+		openAppend: func(name string) (*os.File, error) {
+			if name != cpPath {
+				t.Errorf("openAppend(%q), want %q", name, cpPath)
+			}
+			record("openAppend")
+			return origFS.openAppend(name)
 		},
 		chmod: func(f *os.File, mode os.FileMode) error {
 			if mode != 0o600 {
@@ -509,28 +621,167 @@ func TestCheckpointAtomicWriteOrderAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openCheckpoint: %v", err)
 	}
+
+	// First completion creates the ledger atomically (temp + chmod + syncFile + rename + syncDir).
 	if err := cp.markCompleted("exports/a.jsonl"); err != nil {
-		t.Fatalf("markCompleted: %v", err)
+		t.Fatalf("markCompleted(a): %v", err)
 	}
-	wantOrder := []string{"createTemp", "chmod", "syncFile", "rename", "syncDir"}
-	if !slices.Equal(events, wantOrder) {
-		t.Errorf("write order = %v, want %v", events, wantOrder)
+	wantCreate := []string{"createTemp", "chmod", "syncFile", "rename", "syncDir"}
+	if !slices.Equal(events, wantCreate) {
+		t.Errorf("initial create order = %v, want %v", events, wantCreate)
 	}
 
-	// Inject rename failure: temp file must be removed and in-memory state rolled back.
+	// Second completion appends O(1) via openAppend + syncFile (no temp file / rename).
 	events = nil
+	if err := cp.markCompleted("exports/b.jsonl"); err != nil {
+		t.Fatalf("markCompleted(b): %v", err)
+	}
+	wantAppend := []string{"openAppend", "syncFile"}
+	if !slices.Equal(events, wantAppend) {
+		t.Errorf("subsequent append order = %v, want %v", events, wantAppend)
+	}
+
+	// Inject syncFile failure on O(1) append: must return error and roll back in-memory completion.
+	events = nil
+	defaultCheckpointFS.syncFile = func(*os.File) error {
+		record("syncFile-fail")
+		return errors.New("injected append sync error")
+	}
+	if err := cp.markCompleted("exports/c.jsonl"); err == nil {
+		t.Fatalf("expected error on append syncFile failure")
+	}
+	if cp.isCompleted("exports/c.jsonl") {
+		t.Errorf("failed append must roll back in-memory completion for exports/c.jsonl")
+	}
+
+	// Inject rename failure on fresh checkpoint: temp file must be removed and state rolled back.
+	cp2Path := filepath.Join(dir, "cp2.jsonl")
+	events = nil
+	defaultCheckpointFS.syncFile = origFS.syncFile
 	defaultCheckpointFS.rename = func(_, _ string) error {
 		record("rename-fail")
 		return errors.New("injected rename error")
 	}
-	if err := cp.markCompleted("exports/b.jsonl"); err == nil {
+	cp2, err := openCheckpoint(cp2Path, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(cp2): %v", err)
+	}
+	if err := cp2.markCompleted("exports/x.jsonl"); err == nil {
 		t.Fatalf("expected error on rename failure")
 	}
-	if cp.isCompleted("exports/b.jsonl") {
-		t.Errorf("failed save must roll back in-memory completion for exports/b.jsonl")
+	if cp2.isCompleted("exports/x.jsonl") {
+		t.Errorf("failed initial save must roll back in-memory completion for exports/x.jsonl")
 	}
 	if !slices.Contains(events, "remove") {
 		t.Errorf("expected temp file cleanup on rename failure, events=%v", events)
+	}
+
+	// Verify real syncDir error surfaces, while ignorable EINVAL succeeds.
+	defaultCheckpointFS.rename = origFS.rename
+	defaultCheckpointFS.syncDir = func(string) error { return syscall.EIO }
+	cp3Path := filepath.Join(dir, "cp3.jsonl")
+	cp3, err := openCheckpoint(cp3Path, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(cp3): %v", err)
+	}
+	if err := cp3.markCompleted("exports/y.jsonl"); !errors.Is(err, syscall.EIO) {
+		t.Errorf("syncDir(EIO) err = %v, want syscall.EIO", err)
+	}
+
+	defaultCheckpointFS.syncDir = func(string) error { return syscall.EINVAL }
+	cp4Path := filepath.Join(dir, "cp4.jsonl")
+	cp4, err := openCheckpoint(cp4Path, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(cp4): %v", err)
+	}
+	if err := cp4.markCompleted("exports/z.jsonl"); err != nil {
+		t.Errorf("syncDir(EINVAL) should be ignored, got err=%v", err)
+	}
+}
+
+func TestCheckpointMaxBytesEnforcedOnWriteAndAppend(t *testing.T) {
+	origLimit := checkpointMaxBytes
+	t.Cleanup(func() { checkpointMaxBytes = origLimit })
+
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+
+	// Case 1: Initial write exceeding limit fails BEFORE creating the file.
+	checkpointMaxBytes = 64
+	cpTooSmall := filepath.Join(t.TempDir(), "too-small.jsonl")
+	cp1, err := openCheckpoint(cpTooSmall, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(too-small): %v", err)
+	}
+	if err := cp1.markCompleted("exports/a.jsonl"); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+		t.Fatalf("initial write over limit err = %v, want exceeds maximum", err)
+	}
+	if _, err := os.Stat(cpTooSmall); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("oversized initial write must not create checkpoint file, stat err=%v", err)
+	}
+	if cp1.isCompleted("exports/a.jsonl") {
+		t.Errorf("oversized initial write must roll back completed state")
+	}
+
+	// Case 2: Initial write succeeds within limit, subsequent O(1) append exceeding limit fails BEFORE writing.
+	cpAppend := filepath.Join(t.TempDir(), "append-cap.jsonl")
+	checkpointMaxBytes = 4096
+	cp2, err := openCheckpoint(cpAppend, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(append-cap): %v", err)
+	}
+	if err := cp2.markCompleted("exports/a.jsonl"); err != nil {
+		t.Fatalf("markCompleted(a): %v", err)
+	}
+	beforeBytes, err := os.ReadFile(cpAppend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tighten cap so appending exports/b.jsonl exceeds it by a few bytes.
+	checkpointMaxBytes = int64(len(beforeBytes)) + 5
+	if err := cp2.markCompleted("exports/b.jsonl"); err == nil || !strings.Contains(err.Error(), "exceed maximum size") {
+		t.Fatalf("append over limit err = %v, want exceed maximum size", err)
+	}
+	if cp2.isCompleted("exports/b.jsonl") {
+		t.Errorf("oversized append must not mark exports/b.jsonl complete")
+	}
+	afterBytes, err := os.ReadFile(cpAppend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("oversized append modified checkpoint file on disk")
+	}
+}
+
+func TestRunAbortsOnCheckpointSaveFailure(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 1, "a", spanStart)))
+
+	origFS := defaultCheckpointFS
+	t.Cleanup(func() { defaultCheckpointFS = origFS })
+	defaultCheckpointFS.syncFile = func(*os.File) error {
+		return errors.New("disk full on checkpoint sync")
+	}
+
+	cfg := e.config()
+	cfg.CheckpointFile = filepath.Join(t.TempDir(), "fail.jsonl")
+	rep, err := Run(context.Background(), cfg)
+	if err == nil {
+		t.Fatalf("expected Run error on checkpoint save failure, got nil (report=%+v)", rep)
+	}
+	if !strings.Contains(err.Error(), "saving checkpoint") {
+		t.Errorf("Run err = %q, want saving checkpoint", err)
+	}
+	if rep == nil || rep.Complete() || rep.Error == "" {
+		t.Errorf("report = %+v, want non-nil incomplete report with Error set", rep)
 	}
 }
 
@@ -541,7 +792,7 @@ func TestCheckpointConcurrentWorkers(t *testing.T) {
 		name := fmt.Sprintf("exports/obj-%02d.jsonl", i)
 		e.gcs.put(name, jsonl(spansLine(t, 1, fmt.Sprintf("s%02d", i), spanStart.Add(time.Duration(i)*time.Second))))
 	}
-	cpPath := filepath.Join(t.TempDir(), "concurrent.json")
+	cpPath := filepath.Join(t.TempDir(), "concurrent.jsonl")
 	cfg := e.config()
 	cfg.MaxWorkers = 8
 	cfg.CheckpointFile = cpPath

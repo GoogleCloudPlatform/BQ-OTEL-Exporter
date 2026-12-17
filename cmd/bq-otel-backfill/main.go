@@ -107,7 +107,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		exporterID               = fs.String("exporter", "", "BigQuery exporter component ID in -config (\"bigquery\" or \"bigquery/<name>\"); required when -config defines multiple bigquery exporters")
 		project                  = fs.String("project", "", "BigQuery project that holds -dataset (required unless supplied by -config)")
 		dataset                  = fs.String("dataset", "", "BigQuery dataset the exporter writes to (required unless supplied by -config)")
-		checkpointFile           = fs.String("checkpoint-file", "", "Path to an atomic JSON object-completion ledger for resuming interrupted backfills (mode 0600); under -dry-run, an existing checkpoint is read without creating or modifying it")
+		checkpointFile           = fs.String("checkpoint-file", "", "Path to an append-only JSONL object-completion ledger (mode 0600, 32 MiB cap) for resuming interrupted backfills; under -dry-run, an existing checkpoint is read without creating or modifying it")
 		startTimeRaw             = fs.String("start-time", "", "Inclusive lower record timestamp bound in RFC3339 / RFC3339Nano format (ts >= start-time); records with unset zero timestamps are excluded")
 		endTimeRaw               = fs.String("end-time", "", "Exclusive upper record timestamp bound in RFC3339 / RFC3339Nano format (ts < end-time); records with unset zero timestamps are excluded")
 		signalName               = fs.String("signal", backfill.SignalAuto, "Signal to append: traces, logs, metrics, or auto for every signal found")

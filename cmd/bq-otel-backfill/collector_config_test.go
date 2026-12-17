@@ -4,12 +4,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.opentelemetry.io/collector/confmap"
 )
 
 func TestLoadCollectorConfigSingleExporterFullFidelity(t *testing.T) {
@@ -207,7 +211,8 @@ exporters:
 		t.Errorf("error %q should name unset env var", err)
 	}
 
-	// ${env:VAR:-default} must also fall back to default when VAR is set to "".
+	// Match Collector confmap: ${env:VAR:-default} applies default ONLY when
+	// VAR is unset; a set-but-empty value resolves to "".
 	t.Setenv("TEST_EMPTY_ENV_VAR", "")
 	emptyDefaultYAML := `
 exporters:
@@ -219,8 +224,8 @@ exporters:
 	if err != nil {
 		t.Fatalf("empty env default: %v", err)
 	}
-	if loadedEmpty.Exporter.Project != "empty-fallback-proj" {
-		t.Errorf("project = %q, want empty-fallback-proj when env var is set to empty string", loadedEmpty.Exporter.Project)
+	if loadedEmpty.Exporter.Project != "" {
+		t.Errorf("project = %q, want empty string when env var is set to empty string", loadedEmpty.Exporter.Project)
 	}
 
 	// Non-env provider must error without echoing the opaque secret/path.
@@ -343,5 +348,295 @@ exporters:
 	v, ok := got.(int64)
 	if !ok || v != 9000000000 {
 		t.Errorf("coerceExpandedForType(int64) = %T(%v), want int64(9000000000)", got, got)
+	}
+}
+
+type staticConfmapProvider struct {
+	scheme   string
+	retrieve func(opaque string) (*confmap.Retrieved, error)
+}
+
+func (p staticConfmapProvider) Scheme() string { return p.scheme }
+
+func (p staticConfmapProvider) Shutdown(context.Context) error { return nil }
+
+func (p staticConfmapProvider) Retrieve(_ context.Context, uri string, _ confmap.WatcherFunc) (*confmap.Retrieved, error) {
+	_, opaque, _ := strings.Cut(uri, ":")
+	return p.retrieve(opaque)
+}
+
+func resolveWithLiveConfmap(t *testing.T, cfgYAML string, env map[string]string) (string, error) {
+	t.Helper()
+	resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+		URIs:          []string{"yaml:config"},
+		DefaultScheme: "env",
+		ProviderFactories: []confmap.ProviderFactory{
+			confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+				return staticConfmapProvider{
+					scheme: "yaml",
+					retrieve: func(string) (*confmap.Retrieved, error) {
+						return confmap.NewRetrievedFromYAML([]byte(cfgYAML))
+					},
+				}
+			}),
+			confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+				return staticConfmapProvider{
+					scheme: "env",
+					retrieve: func(opaque string) (*confmap.Retrieved, error) {
+						name, fallback, hasFallback := strings.Cut(opaque, ":-")
+						if v, exists := env[name]; exists {
+							return confmap.NewRetrievedFromYAML([]byte(v))
+						}
+						if hasFallback {
+							return confmap.NewRetrievedFromYAML([]byte(fallback))
+						}
+						return confmap.NewRetrieved(nil)
+					},
+				}
+			}),
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	resolved, err := resolver.Resolve(context.Background())
+	if err != nil {
+		return "", err
+	}
+	got, _ := resolved.Get("exporters::bigquery::traces::table").(string)
+	return got, nil
+}
+
+// TestCollectorConfigExpansionMatchesConfmap runs LoadCollectorConfigReader
+// side-by-side against go.opentelemetry.io/collector/confmap.Resolver to pin
+// parity on ${env:NAME}, ${env:NAME:-default}, ${NAME}, set-but-empty defaults,
+// $$ escaping, and scheme-less ${NAME:-default} rejection.
+func TestCollectorConfigExpansionMatchesConfmap(t *testing.T) {
+	env := map[string]string{
+		"TEST_CM_A":         "alpha",
+		"TEST_CM_B":         "beta",
+		"TEST_CM_FOO":       "bar",
+		"TEST_CM_BAR":       "secret",
+		"TEST_CM_FOO_REF":   "{env:TEST_CM_BAR}",
+		"TEST_CM_NAME_OF_A": "TEST_CM_A",
+		"TEST_CM_EMPTY":     "",
+	}
+	for k, v := range env {
+		t.Setenv(k, v)
+	}
+
+	inputs := []string{
+		"plain",
+		"${env:TEST_CM_A}",
+		"${TEST_CM_A}",
+		"cost$$",
+		"$${env:TEST_CM_A}",
+		"$$${env:TEST_CM_A}",
+		"$$$${env:TEST_CM_A}",
+		"$$${env:TEST_CM_FOO_REF}",
+		"${env:${env:TEST_CM_NAME_OF_A}}",
+		"${env:TEST_CM_UNSET:-fallback}",
+		"${env:TEST_CM_UNSET:-}",
+		"${env:TEST_CM_UNSET:-a:-b}",
+		"${env:TEST_CM_A:-fallback}",
+		"${env:TEST_CM_EMPTY:-fallback}",
+		"${env:TEST_CM_A",
+		"$A and $B",
+		"} ${env:TEST_CM_A}",
+	}
+	for _, value := range inputs {
+		t.Run(value, func(t *testing.T) {
+			cfgYAML := "exporters:\n  bigquery:\n    project: my-proj\n    dataset: my_ds\n    traces:\n      table: '" + value + "'\n"
+			loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "parity.yaml", "")
+			if err != nil {
+				t.Fatalf("LoadCollectorConfigReader(%q): %v", value, err)
+			}
+			want, err := resolveWithLiveConfmap(t, cfgYAML, env)
+			if err != nil {
+				t.Fatalf("confmap.Resolve(%q): %v", value, err)
+			}
+			if got := loaded.Exporter.Traces.Table; got != want {
+				t.Errorf("expand(%q) = %q, Collector confmap resolved %q", value, got, want)
+			}
+		})
+	}
+
+	// Scheme-less ${NAME:-default} must be rejected just as in Collector confmap.
+	for _, badExpr := range []string{"${TEST_CM_A:-fallback}", "${TEST_CM_UNSET:-fallback}", "${FOO:-fallback}"} {
+		t.Run("reject_schemeless_"+badExpr, func(t *testing.T) {
+			cfgYAML := "exporters:\n  bigquery:\n    project: my-proj\n    dataset: my_ds\n    traces:\n      table: '" + badExpr + "'\n"
+			if _, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "schemeless.yaml", ""); err == nil {
+				t.Errorf("LoadCollectorConfigReader(%q): expected error, got nil", badExpr)
+			}
+			if _, err := resolveWithLiveConfmap(t, cfgYAML, env); err == nil {
+				t.Errorf("confmap.Resolve(%q): expected error, got nil", badExpr)
+			}
+		})
+	}
+}
+
+func TestCollectorConfigNestedBracesAndEscapedFallbacks(t *testing.T) {
+	t.Run("env-injected closing brace in nested fallback does not corrupt outer expression", func(t *testing.T) {
+		t.Setenv("PROBE_OUTER", "override")
+		t.Setenv("PROBE_INNER", "foo}bar")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    traces:
+      table: "${env:PROBE_OUTER:-${env:PROBE_INNER}}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "repro1.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if got := loaded.Exporter.Traces.Table; got != "override" {
+			t.Errorf("table = %q, want %q", got, "override")
+		}
+	})
+
+	t.Run("unset outer with env-injected closing brace in nested fallback preserves inner value verbatim", func(t *testing.T) {
+		t.Setenv("PROBE_INNER", "foo}bar")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    traces:
+      table: "${env:PROBE_OUTER_UNSET:-${env:PROBE_INNER}}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "repro1-unset.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if got := loaded.Exporter.Traces.Table; got != "foo}bar" {
+			t.Errorf("table = %q, want %q", got, "foo}bar")
+		}
+	})
+
+	t.Run("escaped inner reference inside fallback does not corrupt outer expression", func(t *testing.T) {
+		t.Setenv("PROBE_OUTER", "override")
+		t.Setenv("B", "should-not-expand")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    traces:
+      table: "${env:PROBE_OUTER:-pre$${B}post}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "repro2.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if got := loaded.Exporter.Traces.Table; got != "override" {
+			t.Errorf("table = %q, want %q", got, "override")
+		}
+	})
+
+	t.Run("unset outer with escaped inner reference in fallback unescapes template $$ cleanly", func(t *testing.T) {
+		t.Setenv("B", "should-not-expand")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    traces:
+      table: "${env:PROBE_OUTER_UNSET:-pre$${B}post}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "repro2-unset.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if got := loaded.Exporter.Traces.Table; got != "pre${B}post" {
+			t.Errorf("table = %q, want %q", got, "pre${B}post")
+		}
+	})
+
+	t.Run("env values are neither re-expanded nor dollar-unescaped", func(t *testing.T) {
+		t.Setenv("TEST_CHAIN_A", "${env:TEST_TARGET}")
+		t.Setenv("TEST_TARGET", "leaked")
+		t.Setenv("TEST_TRAILING", "foo$")
+		t.Setenv("TEST_DOLLARS", "a$$b")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: "${env:TEST_CHAIN_A}"
+    dataset: "${env:TEST_TRAILING}{env:TEST_TARGET}"
+    traces:
+      table: "${env:TEST_DOLLARS}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "verbatim.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if loaded.Exporter.Project != "${env:TEST_TARGET}" {
+			t.Errorf("project = %q, want verbatim ${env:TEST_TARGET}", loaded.Exporter.Project)
+		}
+		if loaded.Exporter.Dataset != "foo${env:TEST_TARGET}" {
+			t.Errorf("dataset = %q, want foo${env:TEST_TARGET}", loaded.Exporter.Dataset)
+		}
+		if loaded.Exporter.Traces.Table != "a$$b" {
+			t.Errorf("table = %q, want a$$b", loaded.Exporter.Traces.Table)
+		}
+	})
+
+	t.Run("escaped sibling stays literal when identical unescaped ref appears in same scalar", func(t *testing.T) {
+		t.Setenv("TEST_SIB_A", "alpha")
+		t.Setenv("TEST_SIB_REF", "{env:TEST_SIB_SECRET}")
+		t.Setenv("TEST_SIB_SECRET", "leaked")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: "$${env:TEST_SIB_A} ${env:TEST_SIB_A}"
+    dataset: "${env:TEST_SIB_A}_$${env:TEST_SIB_A}"
+    traces:
+      table: "$${env:TEST_SIB_REF}_${env:TEST_SIB_REF}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "sibling.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		if loaded.Exporter.Project != "${env:TEST_SIB_A} alpha" {
+			t.Errorf("project = %q, want %q", loaded.Exporter.Project, "${env:TEST_SIB_A} alpha")
+		}
+		if loaded.Exporter.Dataset != "alpha_${env:TEST_SIB_A}" {
+			t.Errorf("dataset = %q, want %q", loaded.Exporter.Dataset, "alpha_${env:TEST_SIB_A}")
+		}
+		if loaded.Exporter.Traces.Table != "${env:TEST_SIB_REF}_{env:TEST_SIB_SECRET}" {
+			t.Errorf("table = %q, want %q", loaded.Exporter.Traces.Table, "${env:TEST_SIB_REF}_{env:TEST_SIB_SECRET}")
+		}
+	})
+
+	t.Run("overlong unknown provider scheme is not echoed", func(t *testing.T) {
+		longScheme := strings.Repeat("s", 48)
+		cfgYAML := "exporters:\n  bigquery:\n    project: my-proj\n    dataset: my_ds\n    traces:\n      table: '${" + longScheme + ":secret-opaque}'\n"
+		_, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "long-scheme.yaml", "")
+		if err == nil {
+			t.Fatalf("expected error for overlong provider scheme")
+		}
+		if strings.Contains(err.Error(), longScheme) || strings.Contains(err.Error(), "secret-opaque") {
+			t.Errorf("error leaked overlong scheme or opaque value: %q", err)
+		}
+	})
+}
+
+func TestSanitizeConfmapErrorStripsMultilineValues(t *testing.T) {
+	raw := errors.New("2 error(s) decoding:\n\n" +
+		"* error decoding 'credentials.json': expected type 'string', got unconvertible type 'map[string]interface {}', value: map[key:-----BEGIN PRIVATE KEY-----\n" +
+		"SUPER_SECRET_PEM_LINE_2\n" +
+		"\n" +
+		"-----END PRIVATE KEY-----]\n" +
+		"* error decoding 'dataset': expected type 'string', got unconvertible type 'int', value: 42")
+
+	got := sanitizeConfmapError(raw)
+	if !strings.Contains(got, "* error decoding 'credentials.json'") || !strings.Contains(got, "* error decoding 'dataset'") {
+		t.Errorf("sanitized error dropped expected field context:\n%s", got)
+	}
+	for _, secret := range []string{"BEGIN PRIVATE KEY", "SUPER_SECRET_PEM_LINE_2", "END PRIVATE KEY", ", value:", "42"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("sanitized error leaked %q:\n%s", secret, got)
+		}
 	}
 }

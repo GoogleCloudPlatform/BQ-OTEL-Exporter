@@ -21,6 +21,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
@@ -1065,5 +1066,227 @@ exporters:
 				t.Errorf("stderr=%q, want substring %q", stderr, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestCLINestedSourceCredentialsFailClosedAndCLIOverridesYAMLAuth(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	// Build a depth-10 impersonated_service_account chain whose leaf carries
+	// an untrusted universe_domain; inspection must fail closed on max depth.
+	buildDeepChain := func(depth int, leaf string) string {
+		cur := leaf
+		for range depth {
+			cur = `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":` + cur + `}`
+		}
+		return cur
+	}
+	deepChainJSON := buildDeepChain(10, `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rt","universe_domain":"evil.example.com"}`)
+	deepChainFile := filepath.Join(t.TempDir(), "deep-chain.json")
+	if err := os.WriteFile(deepChainFile, []byte(deepChainJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const nestedSecret = "NESTED_SECRET_VALUE_DO_NOT_ECHO_777"
+	malformedNestedJSON := `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":"` + nestedSecret + `"}`
+	unsupportedNestedJSON := `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"unsupported_custom_cred","universe_domain":"googleapis.com"}}`
+	missingTypeNestedJSON := `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"universe_domain":"googleapis.com"}}`
+
+	failCases := []struct {
+		name      string
+		envCreds  string
+		yamlCreds string
+		wantErr   string
+		forbid    string
+	}{
+		{
+			name:      "depth-10 inline credentials.json rejected",
+			envCreds:  deepChainJSON,
+			yamlCreds: "      json: ${env:TEST_NESTED_CREDS}\n",
+			wantErr:   "maximum depth",
+		},
+		{
+			name:      "depth-10 credentials.file rejected",
+			yamlCreds: "      file: " + deepChainFile + "\n",
+			wantErr:   "maximum depth",
+		},
+		{
+			name:      "malformed nested source_credentials rejected with redacted error",
+			envCreds:  malformedNestedJSON,
+			yamlCreds: "      json: ${env:TEST_NESTED_CREDS}\n",
+			wantErr:   "source_credentials must be a valid JSON object",
+			forbid:    nestedSecret,
+		},
+		{
+			name:      "unsupported nested source_credentials type rejected",
+			envCreds:  unsupportedNestedJSON,
+			yamlCreds: "      json: ${env:TEST_NESTED_CREDS}\n",
+			wantErr:   "unsupported source_credentials type",
+		},
+		{
+			name:      "missing nested source_credentials type rejected",
+			envCreds:  missingTypeNestedJSON,
+			yamlCreds: "      json: ${env:TEST_NESTED_CREDS}\n",
+			wantErr:   `missing required "type" field`,
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.envCreds != "" {
+				t.Setenv("TEST_NESTED_CREDS", tc.envCreds)
+			}
+			p := filepath.Join(t.TempDir(), "nested.yaml")
+			yamlBody := "exporters:\n  bigquery:\n    project: test-project\n    dataset: telemetry\n    credentials:\n" + tc.yamlCreds
+			if err := os.WriteFile(p, []byte(yamlBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr := runCommand(t, "-source-gcs-prefix="+testSource, "-config="+p, "-dry-run")
+			if code != 2 {
+				t.Fatalf("exit=%d, want 2 (stderr=%q)", code, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantErr) {
+				t.Errorf("stderr=%q, want substring %q", stderr, tc.wantErr)
+			}
+			if tc.forbid != "" && strings.Contains(stderr, tc.forbid) {
+				t.Errorf("stderr leaked %q: %q", tc.forbid, stderr)
+			}
+		})
+	}
+
+	// Explicit CLI -credentials-file / -impersonate-service-account cleanly
+	// override conflicting YAML credential sources.
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"cli-override-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+	cliCredFile := writeBackfillExtCreds(t, tokenSrv.URL, "")
+
+	t.Run("CLI -credentials-file overrides conflicting YAML credentials", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "yaml-conflict-auth.yaml")
+		if err := os.WriteFile(p, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      file: /nonexistent/yaml-cred.json
+      impersonate_service_account: yaml-sa@test-project.iam.gserviceaccount.com
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gcs := &fakeGCS{objects: map[string][]byte{}}
+		gcs.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv := httptest.NewServer(gcs)
+		defer gcsSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+p,
+			"-credentials-file="+cliCredFile,
+			"-storage-endpoint="+gcsSrv.URL,
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !slices.Contains(gcs.authHeaders, "Bearer cli-override-token") {
+			t.Errorf("GCS auth headers = %q, want Bearer cli-override-token", gcs.authHeaders)
+		}
+	})
+
+	t.Run("CLI -impersonate-service-account overrides conflicting YAML credentials", func(t *testing.T) {
+		iamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"accessToken":"cli-imp-override-token","expireTime":"2099-01-01T00:00:00Z"}`)
+		}))
+		defer iamSrv.Close()
+		iamURL, err := url.Parse(iamSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", cliCredFile)
+		restore := cliauth.SetImpersonationHTTPTransport(func(http.RoundTripper) http.RoundTripper {
+			return rewriteBackfillTransport{base: iamSrv.Client().Transport, target: iamURL}
+		})
+		defer restore()
+
+		p := filepath.Join(t.TempDir(), "yaml-file-auth.yaml")
+		if err := os.WriteFile(p, []byte(`
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    credentials:
+      file: /nonexistent/yaml-cred.json
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gcs := &fakeGCS{objects: map[string][]byte{}}
+		gcs.put("exports/a.jsonl", jsonl(spansLine))
+		gcsSrv := httptest.NewServer(gcs)
+		defer gcsSrv.Close()
+
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+p,
+			"-impersonate-service-account=cli-writer@test-project.iam.gserviceaccount.com",
+			"-storage-endpoint="+gcsSrv.URL,
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !slices.Contains(gcs.authHeaders, "Bearer cli-imp-override-token") {
+			t.Errorf("GCS auth headers = %q, want Bearer cli-imp-override-token", gcs.authHeaders)
+		}
+	})
+}
+
+func TestCLICheckpointSaveFailureExitsOne(t *testing.T) {
+	cpPath := filepath.Join(t.TempDir(), "cp.jsonl")
+	gcs := &fakeGCS{objects: map[string][]byte{}}
+	gcs.put("exports/01.jsonl", jsonl(spansLine))
+
+	var once sync.Once
+	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("alt") == "media" {
+			// Replace the not-yet-created checkpoint path with a directory
+			// mid-run so renaming the temp checkpoint file onto cpPath fails on
+			// every OS regardless of process privileges.
+			once.Do(func() {
+				_ = os.Mkdir(cpPath, 0o700)
+			})
+		}
+		gcs.ServeHTTP(w, r)
+	}))
+	defer gcsSrv.Close()
+
+	_, addr, _ := startLoopbackWriteGRPC(t)
+	prevStorage := storageClientOptions
+	prevWrite := writeClientOptions
+	storageClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()}
+	}
+	writeClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{
+			option.WithEndpoint(addr),
+			option.WithoutAuthentication(),
+			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+		}
+	}
+	t.Cleanup(func() {
+		storageClientOptions = prevStorage
+		writeClientOptions = prevWrite
+	})
+
+	code, _, stderr := runCommand(t, withRequired("-checkpoint-file="+cpPath)...)
+	if code != 1 {
+		t.Fatalf("checkpoint save failure exit=%d, want 1 (stderr=%q)", code, stderr)
+	}
+	if !strings.Contains(stderr, "saving checkpoint") {
+		t.Errorf("stderr=%q, want saving checkpoint error", stderr)
 	}
 }
