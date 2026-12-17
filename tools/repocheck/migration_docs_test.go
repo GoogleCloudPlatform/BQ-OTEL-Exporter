@@ -218,6 +218,126 @@ func TestMigrationDocsCutoffsAndChecksContract(t *testing.T) {
 	}
 }
 
+func v1_0ToV1_1MigrationProblems(doc string) []string {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	var problems []string
+
+	if !strings.Contains(doc, "| `v1.1.0` |") || !strings.Contains(doc, "(#v100--v110)") {
+		problems = append(problems, "docs/migration.md schema version history missing `v1.1.0` entry linking to (#v100--v110)")
+	}
+
+	const heading = "#### `v1.0.0` → `v1.1.0`\n"
+	idx := strings.Index(doc, heading)
+	if idx < 0 {
+		problems = append(problems, "docs/migration.md missing heading \"#### `v1.0.0` → `v1.1.0`\"")
+		return problems
+	}
+	rest := doc[idx+len(heading):]
+	if nextIdx := strings.Index(rest, "\n#### "); nextIdx >= 0 {
+		rest = rest[:nextIdx]
+	}
+	if nextH3 := strings.Index(rest, "\n### "); nextH3 >= 0 {
+		rest = rest[:nextH3]
+	}
+
+	normSection := strings.Join(strings.Fields(rest), " ")
+	for _, want := range []string{
+		"ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
+		"ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN is_truncated BOOL;",
+		"ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN is_truncated BOOL;",
+		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_spans'",
+		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
+		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_metrics'",
+		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_quarantine'",
+		"COALESCE(is_truncated, FALSE) ASC",
+		"0.3.x",
+		"policy tags",
+		"`otel_quarantine`",
+	} {
+		if !strings.Contains(normSection, want) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 section missing %q", want))
+		}
+	}
+	if strings.Contains(normSection, "otel_quarantine` ADD COLUMN is_truncated") {
+		problems = append(problems, "docs/migration.md must not add is_truncated to otel_quarantine")
+	}
+	return problems
+}
+
+func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
+	v11Raw := testsupport.ReadRepoText(t, filepath.Join("internal", "schema", "testdata", "v1.1.0_golden.json"))
+	var v11Snap v0Alpha2GoldenSnapshot
+	if err := json.Unmarshal([]byte(v11Raw), &v11Snap); err != nil {
+		t.Fatalf("parse v1.1.0_golden.json: %v", err)
+	}
+	if v11Snap.Version != schema.VersionV1_1 {
+		t.Fatalf("v1.1.0_golden.json version = %q, want %q", v11Snap.Version, schema.VersionV1_1)
+	}
+	for _, tbl := range v11Snap.Tables {
+		hasTrunc := false
+		for _, f := range tbl.Fields {
+			if f.Name == "is_truncated" {
+				hasTrunc = true
+				if f.Type != "BOOL" || f.Mode != "NULLABLE" {
+					t.Errorf("v1.1.0_golden.json %s.is_truncated = (%s, %s), want (BOOL, NULLABLE)", tbl.Name, f.Type, f.Mode)
+				}
+			}
+		}
+		wantTrunc := tbl.Name != "otel_quarantine"
+		if hasTrunc != wantTrunc {
+			t.Errorf("v1.1.0_golden.json %s has is_truncated=%v, want %v", tbl.Name, hasTrunc, wantTrunc)
+		}
+	}
+
+	doc := testsupport.ReadRepoText(t, filepath.Join("docs", "migration.md"))
+	for _, p := range v1_0ToV1_1MigrationProblems(doc) {
+		t.Error(p)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		old, rep string
+		wantSubs string
+	}{
+		{
+			name:     "missing_alter_table_spans",
+			old:      "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
+			rep:      "-- omitted",
+			wantSubs: "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
+		},
+		{
+			name:     "missing_bq_update_minor_label",
+			old:      "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
+			rep:      "bq update --set_label otel_schema_minor:0 'my-project:otel_v1.otel_logs'",
+			wantSubs: "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
+		},
+		{
+			name:     "missing_v1_1_anchor_in_history",
+			old:      "(#v100--v110)",
+			rep:      "(#broken-anchor)",
+			wantSubs: "(#v100--v110)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := strings.Replace(doc, tc.old, tc.rep, 1)
+			if mutated == doc {
+				t.Fatalf("mutation %s did not change docs/migration.md", tc.name)
+			}
+			problems := v1_0ToV1_1MigrationProblems(mutated)
+			found := false
+			for _, p := range problems {
+				if strings.Contains(p, tc.wantSubs) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
+	}
+}
+
 func extractSQLCodeBlocks(md string) []string {
 	var blocks []string
 	var buf strings.Builder

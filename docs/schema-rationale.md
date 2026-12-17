@@ -156,14 +156,21 @@ The promise is deliberately narrow: **the views remove retry duplicates**.
   which ordinarily advances across backoff retries; because retry copies of an
   unmutated batch carry identical OTLP payloads, keeping any copy is
   payload-equivalent even when two attempts tie on a coarse clock or step
-  backward across an NTP adjustment or persistent-queue restart. For
-  payload-divergent rows that tie on every `v1.0.0` ordering key
-  (`otel_spans_dedup`: `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;
-  `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
-  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`),
-  `ROW_NUMBER()` intentionally selects an arbitrary winner (see the settled
-  `ORDER BY` key contract below, including the reserved
-  `COALESCE(is_truncated, FALSE) ASC` leading term for `v1.1` (`v0.5.0`)).
+  backward across an NTP adjustment or persistent-queue restart. Under
+  `v1.0.0` (`otel_spans_dedup`:
+  `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  `otel_logs_dedup`:
+  `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
+  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`) and under
+  `v1.1.0` (staged for `v0.5.0` truncate-and-flag, prepending
+  `COALESCE(is_truncated, FALSE) ASC` so untruncated `NULL`/`FALSE` copies
+  always outrank truncated `TRUE` copies —
+  `otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  `otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`;
+  `otel_metrics_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`),
+  for payload-divergent rows that tie on every ordering key, `ROW_NUMBER()`
+  intentionally selects an arbitrary winner (see the settled `ORDER BY` key
+  contract below).
 - Duplicates from outside the retry window (fan-out to several pipelines,
   several collectors exporting the same telemetry, upstream SDK retries) are
   outside what the exporter can bound. The view is the correctness backstop for
@@ -409,24 +416,30 @@ WHERE service_name = 'checkout-agent';
   operators may set `logs.synthesize_insert_id: false` on high-volume access-log
   pipelines at the explicit cost of withdrawing retry deduplication for ID-less logs.
 - **Settled `*_dedup` `ORDER BY` keys.**
-  Settled in `v1.0.0`: each signal's `*_dedup` view orders candidates strictly
-  on its documented window keys (`otel_spans_dedup`:
+  Settled in `v1.0.0` and extended in `v1.1.0` (`v0.5.0`): under `v1.0.0`,
+  each signal's `*_dedup` view orders candidates strictly on its documented
+  window keys (`otel_spans_dedup`:
   `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;
   `otel_logs_dedup`:
   `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
-  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`). Across
-  exporter retries, `receive_time_unix_nano` stamps exporter wall-clock
+  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`). Under
+  `v1.1.0` (staged for `v0.5.0` truncate-and-flag; `v1.0.0` views omit
+  `is_truncated` so tables without the column remain valid),
+  `COALESCE(is_truncated, FALSE) ASC` leads each `ORDER BY` clause so an
+  untruncated copy (`NULL` from `v1.0.0` writers or `FALSE` from `v1.1.0`
+  writers) always outranks a truncated copy (`TRUE`) before timestamp
+  tie-breakers run (
+  `otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  `otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`;
+  `otel_metrics_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`).
+  Across exporter retries, `receive_time_unix_nano` stamps exporter wall-clock
   `time.Now().UnixNano()`, which ordinarily advances across backoff retries;
-  because retry copies of an unmutated batch carry identical OTLP payloads,
-  keeping any copy is payload-equivalent even when two attempts tie on a coarse
-  clock or step backward across an NTP adjustment or persistent-queue restart.
-  For payload-divergent rows from distinct producers or parallel collectors
-  that tie on every `v1.0.0` ordering key, `ROW_NUMBER()` intentionally picks
-  an arbitrary winner rather than hashing `JSON` payload columns at query time.
-  Once truncate-and-flag lands in `v1.1` (`v0.5.0`),
-  `COALESCE(is_truncated, FALSE) ASC` is reserved as the leading `ORDER BY`
-  term so a full copy always outranks a truncated copy before the timestamp
-  tie-breakers run.
+  because retry copies of an unmutated batch carry identical OTLP payloads, keeping any copy is payload-equivalent even when two
+  attempts tie on a coarse clock or step backward across an NTP adjustment or
+  persistent-queue restart. For payload-divergent rows from distinct
+  producers or parallel collectors that tie on every ordering key,
+  `ROW_NUMBER()` intentionally picks an arbitrary winner rather than hashing
+  `JSON` payload columns at query time.
 
 ## Why the schema is the durable artifact
 

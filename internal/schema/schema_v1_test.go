@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	bq "cloud.google.com/go/bigquery"
@@ -1421,6 +1422,699 @@ func TestValidateAdmitsCustomerColumnsResemblingRetiredV0Alpha2Columns(t *testin
 			}
 			if len(warnings) != 0 {
 				t.Fatalf("unexpected warnings: %v", warnings)
+			}
+		})
+	}
+}
+
+func TestContractV1_1CoordinatesAndDefaultUnchanged(t *testing.T) {
+	if DefaultContract != ContractV1 {
+		t.Fatalf("DefaultContract = %v, want ContractV1 (%v)", DefaultContract, ContractV1)
+	}
+	if ContractV1Candidate != ContractV1 {
+		t.Fatalf("ContractV1Candidate = %v, want ContractV1", ContractV1Candidate)
+	}
+	if Version != "v1.0.0" {
+		t.Fatalf("Version = %q, want %q", Version, "v1.0.0")
+	}
+	if VersionV1_1 != "v1.1.0" {
+		t.Fatalf("VersionV1_1 = %q, want %q", VersionV1_1, "v1.1.0")
+	}
+	if ContractV1_1 == ContractV1 || ContractV1_1 == ContractV0Alpha3Candidate {
+		t.Fatalf("ContractV1_1 (%d) must be distinct from ContractV1 (%d) and ContractV0Alpha3Candidate (%d)",
+			ContractV1_1, ContractV1, ContractV0Alpha3Candidate)
+	}
+	if got := ContractV1_1.String(); got != "v1.1.0" {
+		t.Fatalf("ContractV1_1.String() = %q, want %q", got, "v1.1.0")
+	}
+	maj, minVer, pat, variant, ok := ContractV1_1.VersionCoordinates()
+	if !ok || maj != 1 || minVer != 1 || pat != 0 || variant != SchemaVariantDefault {
+		t.Fatalf("ContractV1_1.VersionCoordinates() = (%d, %d, %d, %q, %v), want (1, 1, 0, %q, true)",
+			maj, minVer, pat, variant, ok, SchemaVariantDefault)
+	}
+	wantLabels := map[string]string{
+		LabelSchemaMajor:   "1",
+		LabelSchemaMinor:   "1",
+		LabelSchemaPatch:   "0",
+		LabelSchemaVariant: SchemaVariantDefault,
+	}
+	if got := ContractLabels(ContractV1_1); !maps.Equal(got, wantLabels) {
+		t.Fatalf("ContractLabels(ContractV1_1) = %v, want %v", got, wantLabels)
+	}
+}
+
+func TestContractTableSchemasAndClassifyMatrix(t *testing.T) {
+	type signalEntry struct {
+		signal     string
+		table      string
+		v1Cols     int
+		v1_1Cols   int
+		hasTruncV1 bool
+		forFn      func(Contract) *storagepb.TableSchema
+		baseFn     func() *storagepb.TableSchema
+	}
+	entries := []signalEntry{
+		{SignalSpans, "otel_spans", 28, 29, true, SpansTableSchemaForContract, SpansTableSchema},
+		{SignalLogs, "otel_logs", 24, 25, true, LogsTableSchemaForContract, LogsTableSchema},
+		{SignalMetrics, "otel_metrics", 37, 38, true, MetricsTableSchemaForContract, MetricsTableSchema},
+		{SignalQuarantine, "otel_quarantine", 11, 11, false, QuarantineTableSchemaForContract, QuarantineTableSchema},
+	}
+
+	for _, e := range entries {
+		t.Run(e.signal+"/ContractV1", func(t *testing.T) {
+			s := e.forFn(ContractV1)
+			if got := len(s.GetFields()); got != e.v1Cols {
+				t.Fatalf("%s ContractV1 col count = %d, want %d", e.table, got, e.v1Cols)
+			}
+			if !proto.Equal(s, e.baseFn()) {
+				t.Fatalf("%s ContractV1 schema differs from base *TableSchema()", e.table)
+			}
+			for _, fld := range s.GetFields() {
+				if fld.GetName() == "is_truncated" {
+					t.Fatalf("%s ContractV1 unexpectedly contains is_truncated", e.table)
+				}
+			}
+			sig, gotContract, ok := ClassifyTableSchema(s)
+			if !ok || sig != e.signal || gotContract != ContractV1 {
+				t.Fatalf("ClassifyTableSchema(%s ContractV1) = (%q, %v, %v), want (%q, ContractV1, true)",
+					e.table, sig, gotContract, ok, e.signal)
+			}
+			if got := ContractForSchema(s); got != ContractV1 {
+				t.Fatalf("ContractForSchema(%s ContractV1) = %v, want ContractV1", e.table, got)
+			}
+		})
+
+		t.Run(e.signal+"/ContractV1_1", func(t *testing.T) {
+			s := e.forFn(ContractV1_1)
+			if got := len(s.GetFields()); got != e.v1_1Cols {
+				t.Fatalf("%s ContractV1_1 col count = %d, want %d", e.table, got, e.v1_1Cols)
+			}
+			base := e.baseFn()
+			if !e.hasTruncV1 {
+				if !proto.Equal(s, base) {
+					t.Fatalf("%s ContractV1_1 should match ContractV1 unchanged", e.table)
+				}
+				sig, gotContract, ok := ClassifyTableSchema(s)
+				if !ok || sig != SignalQuarantine || gotContract != ContractV1 {
+					t.Fatalf("ClassifyTableSchema(quarantine) = (%q, %v, %v), want (%q, ContractV1, true)",
+						sig, gotContract, ok, SignalQuarantine)
+				}
+				return
+			}
+
+			for i, wantFld := range base.GetFields() {
+				if !proto.Equal(s.GetFields()[i], wantFld) {
+					t.Fatalf("%s ContractV1_1 field[%d] = %v, want %v", e.table, i, s.GetFields()[i], wantFld)
+				}
+			}
+			tail := s.GetFields()[len(s.GetFields())-1]
+			if tail.GetName() != "is_truncated" ||
+				tail.GetType() != storagepb.TableFieldSchema_BOOL ||
+				tail.GetMode() != storagepb.TableFieldSchema_NULLABLE {
+				t.Fatalf("%s ContractV1_1 tail field = (%q, %s, %s), want (\"is_truncated\", BOOL, NULLABLE)",
+					e.table, tail.GetName(), tail.GetType(), tail.GetMode())
+			}
+
+			sig, gotContract, ok := ClassifyTableSchema(s)
+			if !ok || sig != e.signal || gotContract != ContractV1_1 {
+				t.Fatalf("ClassifyTableSchema(%s ContractV1_1) = (%q, %v, %v), want (%q, ContractV1_1, true)",
+					e.table, sig, gotContract, ok, e.signal)
+			}
+			if got := ContractForSchema(s); got != ContractV1_1 {
+				t.Fatalf("ContractForSchema(%s ContractV1_1) = %v, want ContractV1_1", e.table, got)
+			}
+
+			// Mutating a returned schema must never corrupt subsequent calls.
+			s.Fields[0].Name = "mutated_col"
+			fresh := e.forFn(ContractV1_1)
+			if fresh.GetFields()[0].GetName() == "mutated_col" {
+				t.Fatalf("mutating %s ContractV1_1 schema leaked into subsequent call", e.table)
+			}
+		})
+	}
+
+	t.Run("ClassifyTableSchema rejects nil and non-canonical schemas", func(t *testing.T) {
+		for _, bad := range []*storagepb.TableSchema{
+			nil,
+			{},
+			{Fields: []*storagepb.TableFieldSchema{{Name: "unknown", Type: storagepb.TableFieldSchema_STRING, Mode: storagepb.TableFieldSchema_NULLABLE}}},
+		} {
+			if sig, c, ok := ClassifyTableSchema(bad); ok || sig != "" || c != 0 {
+				t.Fatalf("ClassifyTableSchema(%v) = (%q, %v, %v), want (\"\", 0, false)", bad, sig, c, ok)
+			}
+			if got := ContractForSchema(bad); got != DefaultContract {
+				t.Fatalf("ContractForSchema(%v) = %v, want DefaultContract (%v)", bad, got, DefaultContract)
+			}
+		}
+		mutated := SpansTableSchemaForContract(ContractV1_1)
+		mutated.Fields[len(mutated.Fields)-1].Mode = storagepb.TableFieldSchema_REQUIRED
+		if sig, c, ok := ClassifyTableSchema(mutated); ok {
+			t.Fatalf("ClassifyTableSchema(REQUIRED is_truncated) = (%q, %v, %v), want false", sig, c, ok)
+		}
+	})
+
+	t.Run("ClassifyTableSchema concurrent goroutine safety", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 32 {
+					if sig, c, ok := ClassifyTableSchema(SpansTableSchemaForContract(ContractV1_1)); !ok || sig != SignalSpans || c != ContractV1_1 {
+						t.Errorf("concurrent ClassifyTableSchema(spans v1.1) = (%q, %v, %v)", sig, c, ok)
+						return
+					}
+					if sig, c, ok := ClassifyTableSchema(LogsTableSchema()); !ok || sig != SignalLogs || c != ContractV1 {
+						t.Errorf("concurrent ClassifyTableSchema(logs v1.0) = (%q, %v, %v)", sig, c, ok)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+
+	t.Run("bigquery helpers support ContractV1 and ContractV1_1 symmetrically", func(t *testing.T) {
+		for _, c := range []Contract{ContractV1, ContractV1_1} {
+			for _, sig := range []struct {
+				name   string
+				table  string
+				schema *storagepb.TableSchema
+			}{
+				{SignalSpans, "otel_spans", SpansTableSchemaForContract(c)},
+				{SignalLogs, "otel_logs", LogsTableSchemaForContract(c)},
+				{SignalMetrics, "otel_metrics", MetricsTableSchemaForContract(c)},
+			} {
+				t.Run(fmt.Sprintf("%s/%s", sig.name, c), func(t *testing.T) {
+					v1Schema := SpansTableSchema()
+					switch sig.name {
+					case SignalLogs:
+						v1Schema = LogsTableSchema()
+					case SignalMetrics:
+						v1Schema = MetricsTableSchema()
+					}
+					wantCluster, err := AllowedClusteringColumns(v1Schema)
+					if err != nil {
+						t.Fatalf("AllowedClusteringColumns(v1): %v", err)
+					}
+					gotCluster, err := AllowedClusteringColumns(sig.schema)
+					if err != nil {
+						t.Fatalf("AllowedClusteringColumns(%s): %v", c, err)
+					}
+					if !slices.Equal(gotCluster, wantCluster) {
+						t.Fatalf("AllowedClusteringColumns(%s) = %v, want %v", c, gotCluster, wantCluster)
+					}
+					if err := ValidateSignalClustering(sig.schema, []string{"is_truncated"}); err == nil {
+						t.Fatalf("ValidateSignalClustering(%s, is_truncated) unexpectedly succeeded", c)
+					}
+
+					defSearch, err := DefaultSearchIndexConfig(sig.schema)
+					if err != nil || len(defSearch.Columns) == 0 {
+						t.Fatalf("DefaultSearchIndexConfig(%s) = (%v, %v), want non-empty config", c, defSearch, err)
+					}
+					allowedSearch, err := AllowedSearchIndexColumns(sig.schema)
+					if err != nil {
+						t.Fatalf("AllowedSearchIndexColumns(%s): %v", c, err)
+					}
+					if slices.Contains(allowedSearch, "is_truncated") {
+						t.Fatalf("AllowedSearchIndexColumns(%s) must not include BOOL column is_truncated: %v", c, allowedSearch)
+					}
+					if _, err := BuildSearchIndexDDL(sig.schema, "my-proj", "my_ds", sig.table, SearchIndexConfig{}); err != nil {
+						t.Fatalf("BuildSearchIndexDDL(%s): %v", c, err)
+					}
+
+					md, dedupSQL, err := DestinationMetadataWithOptions(sig.schema, "my-proj", "my_ds", sig.table, DestinationOptions{
+						Labels: map[string]string{"env": "prod"},
+					})
+					if err != nil {
+						t.Fatalf("DestinationMetadataWithOptions(%s): %v", c, err)
+					}
+					wantMinor := "0"
+					if c == ContractV1_1 {
+						wantMinor = "1"
+					}
+					if md.Labels[LabelSchemaMinor] != wantMinor || md.Labels["env"] != "prod" {
+						t.Fatalf("DestinationMetadataWithOptions(%s) labels = %v, want minor=%s and env=prod", c, md.Labels, wantMinor)
+					}
+					hasTrunc := strings.Contains(dedupSQL, "COALESCE(is_truncated, FALSE) ASC")
+					if (c == ContractV1_1) != hasTrunc {
+						t.Fatalf("DestinationMetadataWithOptions(%s) dedupSQL has is_truncated=%v, want %v:\n%s",
+							c, hasTrunc, c == ContractV1_1, dedupSQL)
+					}
+				})
+			}
+		}
+
+		// Quarantine and mismatched contract/schema pairs must be rejected cleanly.
+		if _, err := AllowedClusteringColumns(QuarantineTableSchema()); err == nil {
+			t.Fatal("AllowedClusteringColumns(quarantine) unexpectedly succeeded")
+		}
+		if _, err := DefaultSearchIndexConfig(QuarantineTableSchema()); err == nil {
+			t.Fatal("DefaultSearchIndexConfig(quarantine) unexpectedly succeeded")
+		}
+		if _, _, err := DestinationMetadataForContract(ContractV1_1, SpansTableSchema(), "p", "d", "otel_spans", DestinationOptions{}); err == nil {
+			t.Fatal("DestinationMetadataForContract(ContractV1_1, v1.0 SpansTableSchema) must fail to prevent broken is_truncated view")
+		}
+		if _, _, err := DestinationMetadataForContract(ContractV1, SpansTableSchemaForContract(ContractV1_1), "p", "d", "otel_spans", DestinationOptions{}); err == nil {
+			t.Fatal("DestinationMetadataForContract(ContractV1, v1.1 SpansTableSchema) must fail on contract/schema mismatch")
+		}
+		// v0alpha3 candidate shares v1.0.0 physical columns and must continue to work.
+		candMD, candDedup, err := DestinationMetadataForContract(ContractV0Alpha3Candidate, SpansTableSchema(), "p", "d", "otel_spans", DestinationOptions{})
+		if err != nil {
+			t.Fatalf("DestinationMetadataForContract(ContractV0Alpha3Candidate, SpansTableSchema): %v", err)
+		}
+		if candMD.Labels[LabelSchemaMajor] != "0" || candMD.Labels[LabelSchemaMinor] != "3" {
+			t.Fatalf("candidate labels = %v, want 0.3.0", candMD.Labels)
+		}
+		if strings.Contains(candDedup, "is_truncated") {
+			t.Fatalf("candidate dedup query unexpectedly references is_truncated:\n%s", candDedup)
+		}
+	})
+}
+
+func TestDedupViewQueryForContractMatrix(t *testing.T) {
+	const proj, ds = "my-proj", "my_ds"
+	cases := []struct {
+		signal       string
+		table        string
+		v1Query      string
+		v1_1Query    string
+		v1_1DDL      string
+		wantV1_1Tail string
+	}{
+		{
+			signal:       SignalSpans,
+			table:        "otel_spans",
+			v1Query:      SpansDedupViewQuery,
+			v1_1Query:    SpansDedupViewQueryV1_1,
+			v1_1DDL:      SpansDedupViewDDLV1_1,
+			wantV1_1Tail: "ORDER BY\n    COALESCE(is_truncated, FALSE) ASC,\n    end_time_unix_nano DESC,\n    receive_time_unix_nano DESC",
+		},
+		{
+			signal:       SignalLogs,
+			table:        "otel_logs",
+			v1Query:      LogsDedupViewQuery,
+			v1_1Query:    LogsDedupViewQueryV1_1,
+			v1_1DDL:      LogsDedupViewDDLV1_1,
+			wantV1_1Tail: "ORDER BY\n    COALESCE(is_truncated, FALSE) ASC,\n    receive_time_unix_nano DESC,\n    receive_time DESC",
+		},
+		{
+			signal:       SignalMetrics,
+			table:        "otel_metrics",
+			v1Query:      MetricsDedupViewQuery,
+			v1_1Query:    MetricsDedupViewQueryV1_1,
+			v1_1DDL:      MetricsDedupViewDDLV1_1,
+			wantV1_1Tail: "ORDER BY\n    COALESCE(is_truncated, FALSE) ASC,\n    receive_time_unix_nano DESC",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.signal, func(t *testing.T) {
+			gotV1, err := DedupViewQueryForContract(ContractV1, tc.signal, proj, ds, tc.table)
+			if err != nil {
+				t.Fatalf("DedupViewQueryForContract(ContractV1, %s): %v", tc.signal, err)
+			}
+			wantV1 := fmt.Sprintf(tc.v1Query, proj, ds, tc.table)
+			if gotV1 != wantV1 {
+				t.Fatalf("ContractV1 query mismatch:\ngot:\n%s\nwant:\n%s", gotV1, wantV1)
+			}
+			if strings.Contains(gotV1, "is_truncated") {
+				t.Fatalf("ContractV1 %s dedup query must not reference is_truncated:\n%s", tc.signal, gotV1)
+			}
+
+			gotAlpha, err := DedupViewQueryForContract(ContractV0Alpha3Candidate, tc.signal, proj, ds, tc.table)
+			if err != nil || gotAlpha != wantV1 {
+				t.Fatalf("ContractV0Alpha3Candidate %s query = (%q, %v), want exact ContractV1 query", tc.signal, gotAlpha, err)
+			}
+
+			gotV1_1, err := DedupViewQueryForContract(ContractV1_1, tc.signal, proj, ds, tc.table)
+			if err != nil {
+				t.Fatalf("DedupViewQueryForContract(ContractV1_1, %s): %v", tc.signal, err)
+			}
+			wantV1_1 := fmt.Sprintf(tc.v1_1Query, proj, ds, tc.table)
+			if gotV1_1 == "" || gotV1_1 != wantV1_1 {
+				t.Fatalf("ContractV1_1 query mismatch:\ngot:\n%s\nwant:\n%s", gotV1_1, wantV1_1)
+			}
+			if !strings.Contains(gotV1_1, tc.wantV1_1Tail) {
+				t.Fatalf("ContractV1_1 %s query missing %q:\n%s", tc.signal, tc.wantV1_1Tail, gotV1_1)
+			}
+
+			// Verify PARTITION BY clause is byte-identical between v1.0.0 and v1.1.0 so
+			// partition, cluster, and search-index filter pushdown is preserved.
+			v1BeforeOrder, _, ok1 := strings.Cut(gotV1, "ORDER BY")
+			v1_1BeforeOrder, _, ok2 := strings.Cut(gotV1_1, "ORDER BY")
+			if !ok1 || !ok2 || v1BeforeOrder != v1_1BeforeOrder {
+				t.Fatalf("ContractV1_1 %s query altered prefix/PARTITION BY before ORDER BY:\nv1:\n%s\nv1.1:\n%s",
+					tc.signal, v1BeforeOrder, v1_1BeforeOrder)
+			}
+
+			renderedDDL := fmt.Sprintf(tc.v1_1DDL, proj, ds, tc.table)
+			viewName, viewBody, err := parseViewDDL(renderedDDL)
+			if err != nil {
+				t.Fatalf("parseViewDDL(%s v1.1): %v", tc.signal, err)
+			}
+			if viewName != tc.table+"_dedup" || strings.TrimSpace(viewBody) != strings.TrimSpace(gotV1_1) {
+				t.Fatalf("DDL view (%q) body mismatch against DedupViewQueryForContract", viewName)
+			}
+		})
+	}
+
+	for _, badSignal := range []string{SignalQuarantine, "unknown", ""} {
+		if got, err := DedupViewQueryForContract(ContractV1_1, badSignal, proj, ds, "tbl"); err == nil {
+			t.Fatalf("DedupViewQueryForContract(ContractV1_1, %q) = %q, want error", badSignal, got)
+		}
+	}
+	if got, err := DedupViewQueryForContract(Contract(999), SignalSpans, proj, ds, "otel_spans"); err == nil {
+		t.Fatalf("DedupViewQueryForContract(Contract(999)) = %q, want error", got)
+	}
+}
+
+func TestPromoteSchemaLabelsUpdate(t *testing.T) {
+	t.Run("promotes 1.0.0 to 1.1.0 preserving customer labels without mutating input", func(t *testing.T) {
+		in := map[string]string{
+			"env":              "prod",
+			"cost_center":      "analytics",
+			LabelSchemaMajor:   "1",
+			LabelSchemaMinor:   "0",
+			LabelSchemaPatch:   "0",
+			LabelSchemaVariant: SchemaVariantDefault,
+		}
+		origCopy := maps.Clone(in)
+		got, changed := PromoteSchemaLabelsUpdate(in, ContractV1_1)
+		if !changed {
+			t.Fatal("PromoteSchemaLabelsUpdate(1.0.0 -> ContractV1_1) changed = false, want true")
+		}
+		if !maps.Equal(in, origCopy) {
+			t.Fatalf("PromoteSchemaLabelsUpdate mutated caller map: got %v, want %v", in, origCopy)
+		}
+		want := map[string]string{
+			"env":              "prod",
+			"cost_center":      "analytics",
+			LabelSchemaMajor:   "1",
+			LabelSchemaMinor:   "1",
+			LabelSchemaPatch:   "0",
+			LabelSchemaVariant: SchemaVariantDefault,
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("PromoteSchemaLabelsUpdate = %v, want %v", got, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		labels  map[string]string
+		target  Contract
+		wantChg bool
+		wantMin string
+	}{
+		{
+			name:    "already at 1.1.0 is idempotent no-op",
+			labels:  ContractLabels(ContractV1_1),
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "1",
+		},
+		{
+			name:    "never downgrades 1.1.0 back to 1.0.0",
+			labels:  ContractLabels(ContractV1_1),
+			target:  ContractV1,
+			wantChg: false,
+			wantMin: "1",
+		},
+		{
+			name: "never downgrades 1.2.0 to 1.1.0",
+			labels: map[string]string{
+				LabelSchemaMajor:   "1",
+				LabelSchemaMinor:   "2",
+				LabelSchemaPatch:   "0",
+				LabelSchemaVariant: SchemaVariantDefault,
+			},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "2",
+		},
+		{
+			name: "never downgrades patch 1.1.2 to 1.1.0",
+			labels: map[string]string{
+				LabelSchemaMajor:   "1",
+				LabelSchemaMinor:   "1",
+				LabelSchemaPatch:   "2",
+				LabelSchemaVariant: SchemaVariantDefault,
+			},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "1",
+		},
+		{
+			name: "promotes 1.0.3 to 1.1.0",
+			labels: map[string]string{
+				LabelSchemaMajor:   "1",
+				LabelSchemaMinor:   "0",
+				LabelSchemaPatch:   "3",
+				LabelSchemaVariant: SchemaVariantDefault,
+			},
+			target:  ContractV1_1,
+			wantChg: true,
+			wantMin: "1",
+		},
+		{
+			name:    "does not touch 0.3.0 candidate labels",
+			labels:  ContractLabels(ContractV0Alpha3Candidate),
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "3",
+		},
+		{
+			name: "does not touch 2.0.0 major labels",
+			labels: map[string]string{
+				LabelSchemaMajor:   "2",
+				LabelSchemaMinor:   "0",
+				LabelSchemaPatch:   "0",
+				LabelSchemaVariant: SchemaVariantDefault,
+			},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "0",
+		},
+		{
+			name:    "does not stamp unlabeled legacy table",
+			labels:  map[string]string{"env": "staging"},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "",
+		},
+		{
+			name:    "does not touch malformed schema labels",
+			labels:  map[string]string{LabelSchemaMajor: "1"},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "",
+		},
+		{
+			name: "does not touch non-default variant",
+			labels: map[string]string{
+				LabelSchemaMajor:   "1",
+				LabelSchemaMinor:   "0",
+				LabelSchemaPatch:   "0",
+				LabelSchemaVariant: "custom",
+			},
+			target:  ContractV1_1,
+			wantChg: false,
+			wantMin: "0",
+		},
+		{
+			name:    "rejects non-1.x target contract",
+			labels:  ContractLabels(ContractV1),
+			target:  ContractV0Alpha3Candidate,
+			wantChg: false,
+			wantMin: "0",
+		},
+		{
+			name:    "rejects unknown target contract",
+			labels:  ContractLabels(ContractV1),
+			target:  Contract(999),
+			wantChg: false,
+			wantMin: "0",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := PromoteSchemaLabelsUpdate(tc.labels, tc.target)
+			if changed != tc.wantChg {
+				t.Fatalf("changed = %v, want %v (got=%v)", changed, tc.wantChg, got)
+			}
+			if got[LabelSchemaMinor] != tc.wantMin {
+				t.Fatalf("otel_schema_minor = %q, want %q (got=%v)", got[LabelSchemaMinor], tc.wantMin, got)
+			}
+		})
+	}
+}
+
+func TestContractV1_1RollingUpgradeAndReconcileMatrix(t *testing.T) {
+	tables := []struct {
+		name       string
+		hasTrunc   bool
+		v1Schema   *storagepb.TableSchema
+		v1_1Schema *storagepb.TableSchema
+		tagField   string
+		nestedRec  string
+		nestedFld  string
+	}{
+		{"otel_spans", true, SpansTableSchema(), SpansTableSchemaForContract(ContractV1_1), "attributes", "status", "message"},
+		{"otel_logs", true, LogsTableSchema(), LogsTableSchemaForContract(ContractV1_1), "body", "resource", "attributes"},
+		{"otel_metrics", true, MetricsTableSchema(), MetricsTableSchemaForContract(ContractV1_1), "attributes", "exemplars", "filtered_attributes"},
+		{"otel_quarantine", false, QuarantineTableSchema(), QuarantineTableSchemaForContract(ContractV1_1), "raw_payload", "payload_ref", "uri"},
+	}
+
+	for _, tbl := range tables {
+		t.Run(tbl.name, func(t *testing.T) {
+			v1BQ, err := ToBigQuery(tbl.v1Schema)
+			if err != nil {
+				t.Fatalf("ToBigQuery(v1): %v", err)
+			}
+			v1_1BQ, err := ToBigQuery(tbl.v1_1Schema)
+			if err != nil {
+				t.Fatalf("ToBigQuery(v1.1): %v", err)
+			}
+
+			// 1. 0.3.x tables are strictly refused by ContractV1_1 writers.
+			mdAlpha := &bq.TableMetadata{
+				FullID: "proj:ds." + tbl.name,
+				Schema: v1_1BQ,
+				Labels: ContractLabels(ContractV0Alpha3Candidate),
+			}
+			if _, err := ValidateTableLabelsAndStructure(ContractV1_1, tbl.v1_1Schema, mdAlpha, "destination table proj.ds."+tbl.name); err == nil ||
+				!strings.Contains(err.Error(), "0.3.0 are incompatible with writer v1.1.0") ||
+				!strings.Contains(err.Error(), MigrationGuideURL) {
+				t.Fatalf("0.3.0 table against ContractV1_1 err = %v, want incompatibility error naming 0.3.0, v1.1.0, and %s", err, MigrationGuideURL)
+			}
+
+			// 2. ContractV1 writer against upgraded ContractV1_1 table (1.0 -> 1.1 rolling coexistence).
+			mdV1_1 := &bq.TableMetadata{
+				FullID: "proj:ds." + tbl.name,
+				Schema: v1_1BQ,
+				Labels: ContractLabels(ContractV1_1),
+			}
+			warnings, err := ValidateTableLabelsAndStructure(ContractV1, tbl.v1Schema, mdV1_1, "destination table proj.ds."+tbl.name)
+			if err != nil {
+				t.Fatalf("ContractV1 writer against v1.1.0 table failed: %v", err)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], "1.1.0 are ahead of writer v1.0.0") {
+				t.Fatalf("ContractV1 writer against v1.1.0 table warnings = %v, want ahead warning", warnings)
+			}
+
+			// 3. ContractV1_1 writer against 1.0.0-labeled table once is_truncated column exists.
+			mdColsReadyLabelsBehind := &bq.TableMetadata{
+				FullID: "proj:ds." + tbl.name,
+				Schema: v1_1BQ,
+				Labels: ContractLabels(ContractV1),
+			}
+			warnings, err = ValidateTableLabelsAndStructure(ContractV1_1, tbl.v1_1Schema, mdColsReadyLabelsBehind, "destination table proj.ds."+tbl.name)
+			if err != nil {
+				t.Fatalf("ContractV1_1 writer against column-upgraded 1.0.0-labeled table failed: %v", err)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], "1.0.0 are behind writer v1.1.0") {
+				t.Fatalf("ContractV1_1 writer against 1.0.0-labeled table warnings = %v, want behind warning", warnings)
+			}
+
+			// 4. ContractV1_1 writer against unmigrated v1.0.0 table (auto_create.tables: false).
+			mdUnmigratedV1 := &bq.TableMetadata{
+				FullID: "proj:ds." + tbl.name,
+				Schema: v1BQ,
+				Labels: ContractLabels(ContractV1),
+			}
+			_, err = ValidateTableLabelsAndStructure(ContractV1_1, tbl.v1_1Schema, mdUnmigratedV1, "destination table proj.ds."+tbl.name)
+			if tbl.hasTrunc {
+				if err == nil || !strings.Contains(err.Error(), "is_truncated is missing") || !strings.Contains(err.Error(), MigrationGuideURL) {
+					t.Fatalf("ContractV1_1 writer against unmigrated v1.0.0 %s err = %v, want missing is_truncated error with %s",
+						tbl.name, err, MigrationGuideURL)
+				}
+			} else if err != nil {
+				t.Fatalf("ContractV1_1 writer against v1.0.0 %s failed unexpectedly: %v", tbl.name, err)
+			}
+
+			// 5. ReconcileAdditiveSchema: v1.0.0 -> v1.1.0 appends is_truncated once, is idempotent
+			// on second pass, and preserves both top-level and nested PolicyTags + column casing.
+			const topTag = "projects/p/locations/us/taxonomies/1/policyTags/top"
+			const nestedTag = "projects/p/locations/us/taxonomies/1/policyTags/nested"
+			taggedV1, err := ToBigQuery(tbl.v1Schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range taggedV1 {
+				if f.Name == "service_name" {
+					f.Name = "Service_Name"
+				}
+				if f.Name == tbl.tagField {
+					f.PolicyTags = &bq.PolicyTagList{Names: []string{topTag}}
+				}
+				if f.Name == tbl.nestedRec {
+					for _, nf := range f.Schema {
+						if nf.Name == tbl.nestedFld {
+							nf.PolicyTags = &bq.PolicyTagList{Names: []string{nestedTag}}
+						}
+					}
+				}
+			}
+
+			reconciled, changed, err := ReconcileAdditiveSchema(taggedV1, tbl.v1_1Schema)
+			if err != nil {
+				t.Fatalf("ReconcileAdditiveSchema(v1 -> v1.1): %v", err)
+			}
+			if changed != tbl.hasTrunc {
+				t.Fatalf("ReconcileAdditiveSchema(%s) changed = %v, want %v", tbl.name, changed, tbl.hasTrunc)
+			}
+			if tbl.hasTrunc {
+				last := reconciled[len(reconciled)-1]
+				if last.Name != "is_truncated" || last.Type != bq.BooleanFieldType || last.Required || last.Repeated {
+					t.Fatalf("reconciled tail field = %+v, want NULLABLE BOOL is_truncated", last)
+				}
+			}
+			// Verify casing and policy tags survived intact.
+			var sawCase, sawTopTag, sawNestedTag bool
+			for _, f := range reconciled {
+				if f.Name == "Service_Name" {
+					sawCase = true
+				}
+				if f.Name == tbl.tagField && f.PolicyTags != nil && slices.Equal(f.PolicyTags.Names, []string{topTag}) {
+					sawTopTag = true
+				}
+				if f.Name == tbl.nestedRec {
+					for _, nf := range f.Schema {
+						if nf.Name == tbl.nestedFld && nf.PolicyTags != nil && slices.Equal(nf.PolicyTags.Names, []string{nestedTag}) {
+							sawNestedTag = true
+						}
+					}
+				}
+			}
+			if !sawCase || !sawTopTag || !sawNestedTag {
+				t.Fatalf("reconciled %s lost casing or policy tags (case=%v topTag=%v nestedTag=%v)",
+					tbl.name, sawCase, sawTopTag, sawNestedTag)
+			}
+
+			// Second pass must be a strict idempotent no-op.
+			reconciled2, changed2, err := ReconcileAdditiveSchema(reconciled, tbl.v1_1Schema)
+			if err != nil {
+				t.Fatalf("second ReconcileAdditiveSchema: %v", err)
+			}
+			if changed2 {
+				t.Fatalf("second ReconcileAdditiveSchema(%s) changed = true, want idempotent false", tbl.name)
+			}
+			if len(reconciled2) != len(reconciled) {
+				t.Fatalf("second ReconcileAdditiveSchema(%s) len = %d, want %d", tbl.name, len(reconciled2), len(reconciled))
+			}
+
+			// Case-insensitive pre-existing IS_TRUNCATED must also be a no-op.
+			if tbl.hasTrunc {
+				upperExisting, err := ToBigQuery(tbl.v1Schema)
+				if err != nil {
+					t.Fatal(err)
+				}
+				upperExisting = append(upperExisting, &bq.FieldSchema{Name: "IS_TRUNCATED", Type: bq.BooleanFieldType})
+				mergedUpper, chgUpper, err := ReconcileAdditiveSchema(upperExisting, tbl.v1_1Schema)
+				if err != nil || chgUpper || len(mergedUpper) != len(upperExisting) {
+					t.Fatalf("ReconcileAdditiveSchema with existing IS_TRUNCATED = (len=%d, chg=%v, err=%v), want no-op",
+						len(mergedUpper), chgUpper, err)
+				}
 			}
 		})
 	}

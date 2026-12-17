@@ -23,7 +23,10 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 )
 
-const goldenSchemaPath = "testdata/v1.0.0_golden.json"
+const (
+	goldenSchemaPath    = "testdata/v1.0.0_golden.json"
+	goldenSchemaV11Path = "testdata/v1.1.0_golden.json"
+)
 
 // SchemaSnapshot captures the complete versioned BigQuery schema contract for
 // golden comparison, backward-compatibility verification, and live
@@ -125,6 +128,10 @@ func sqlDigestHex(sql string) string {
 }
 
 func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
+	return buildSchemaSnapshotForContract(DefaultContract)
+}
+
+func buildSchemaSnapshotForContract(c Contract) (SchemaSnapshot, error) {
 	const (
 		proj         = "proj"
 		ds           = "ds"
@@ -134,6 +141,15 @@ func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
 		quarantineTb = "otel_quarantine"
 	)
 
+	spansDedupDDL := SpansDedupViewDDL
+	logsDedupDDL := LogsDedupViewDDL
+	metricsDedupDDL := MetricsDedupViewDDL
+	if c == ContractV1_1 {
+		spansDedupDDL = SpansDedupViewDDLV1_1
+		logsDedupDDL = LogsDedupViewDDLV1_1
+		metricsDedupDDL = MetricsDedupViewDDLV1_1
+	}
+
 	type signalSpec struct {
 		name         string
 		schema       *storagepb.TableSchema
@@ -141,9 +157,9 @@ func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
 		searchIdxDDL string
 	}
 	signals := []signalSpec{
-		{spansTbl, SpansTableSchema(), SpansDedupViewDDL, SpansSearchIndexDDL},
-		{logsTbl, LogsTableSchema(), LogsDedupViewDDL, LogsSearchIndexDDL},
-		{metricsTbl, MetricsTableSchema(), MetricsDedupViewDDL, MetricsSearchIndexDDL},
+		{spansTbl, SpansTableSchemaForContract(c), spansDedupDDL, SpansSearchIndexDDL},
+		{logsTbl, LogsTableSchemaForContract(c), logsDedupDDL, LogsSearchIndexDDL},
+		{metricsTbl, MetricsTableSchemaForContract(c), metricsDedupDDL, MetricsSearchIndexDDL},
 	}
 
 	tables := make([]TableSnapshot, 0, 4)
@@ -153,16 +169,19 @@ func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
 		if err != nil {
 			return SchemaSnapshot{}, fmt.Errorf("%s fields: %w", sig.name, err)
 		}
-		md, dedupQuery, err := DestinationMetadata(sig.schema, proj, ds, sig.name)
+		md, dedupQuery, err := DestinationMetadataForContract(c, sig.schema, proj, ds, sig.name, DestinationOptions{})
 		if err != nil {
 			return SchemaSnapshot{}, fmt.Errorf("%s metadata: %w", sig.name, err)
 		}
 		if strings.TrimSpace(dedupQuery) == "" {
 			return SchemaSnapshot{}, fmt.Errorf("%s dedup query is empty", sig.name)
 		}
-		dedupName, _, err := parseViewDDL(fmt.Sprintf(sig.dedupDDL, proj, ds, sig.name))
+		dedupName, ddlBody, err := parseViewDDL(fmt.Sprintf(sig.dedupDDL, proj, ds, sig.name))
 		if err != nil {
 			return SchemaSnapshot{}, fmt.Errorf("%s dedup DDL: %w", sig.name, err)
+		}
+		if sqlDigestHex(ddlBody) != sqlDigestHex(dedupQuery) {
+			return SchemaSnapshot{}, fmt.Errorf("%s dedup DDL body and DestinationMetadataForContract query diverged", sig.name)
 		}
 		dedupDigests[dedupName] = sqlDigestHex(dedupQuery)
 		searchIdx, err := parseSearchIndexSnapshot(fmt.Sprintf(sig.searchIdxDDL, proj, ds, sig.name))
@@ -184,11 +203,13 @@ func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
 		})
 	}
 
-	qFields, err := fieldsToSnapshots(QuarantineTableSchema().GetFields())
+	qFields, err := fieldsToSnapshots(QuarantineTableSchemaForContract(c).GetFields())
 	if err != nil {
 		return SchemaSnapshot{}, fmt.Errorf("%s fields: %w", quarantineTb, err)
 	}
-	qMD, err := QuarantineDestinationMetadata()
+	qMD, err := QuarantineDestinationMetadataForContract(c, DestinationOptions{
+		PartitionExpirationDays: DefaultQuarantinePartitionExpirationDays,
+	})
 	if err != nil {
 		return SchemaSnapshot{}, fmt.Errorf("%s metadata: %w", quarantineTb, err)
 	}
@@ -204,17 +225,17 @@ func buildCurrentSchemaSnapshot() (SchemaSnapshot, error) {
 		Labels:           qMD.Labels,
 	})
 
-	companionViews, viewDigests, err := collectCompanionViews(proj, ds, spansTbl, logsTbl, metricsTbl)
+	companionViews, viewDigests, err := collectCompanionViewsForContract(c, proj, ds, spansTbl, logsTbl, metricsTbl)
 	if err != nil {
 		return SchemaSnapshot{}, err
 	}
-	companionTVFs, tvfDigests, err := collectCompanionTVFs(proj, ds, spansTbl, logsTbl)
+	companionTVFs, tvfDigests, err := collectCompanionTVFsForContract(c, proj, ds, spansTbl, logsTbl)
 	if err != nil {
 		return SchemaSnapshot{}, err
 	}
 
 	return SchemaSnapshot{
-		Version:              Version,
+		Version:              c.String(),
 		Tables:               tables,
 		CompanionViews:       companionViews,
 		CompanionTVFs:        companionTVFs,
@@ -443,10 +464,6 @@ func parseSearchIndexSnapshot(ddl string) (*SearchIndexSnapshot, error) {
 		idx.Columns = splitColumns(colsRaw)
 	}
 	return idx, nil
-}
-
-func collectCompanionViews(proj, ds, spansTbl, logsTbl, metricsTbl string) ([]string, map[string]string, error) {
-	return collectCompanionViewsForContract(DefaultContract, proj, ds, spansTbl, logsTbl, metricsTbl)
 }
 
 func collectCompanionViewsForContract(c Contract, proj, ds, spansTbl, logsTbl, metricsTbl string) ([]string, map[string]string, error) {
@@ -1283,7 +1300,16 @@ func TestShippedContractsHaveNoCaseInsensitiveDuplicateColumns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build DDL schema snapshot: %v", err)
 	}
-	for name, snap := range map[string]SchemaSnapshot{"golden": golden, "current": current, "ddl": ddlCurrent} {
+	v1_1Current, err := buildSchemaSnapshotForContract(ContractV1_1)
+	if err != nil {
+		t.Fatalf("build v1.1.0 schema snapshot: %v", err)
+	}
+	for name, snap := range map[string]SchemaSnapshot{
+		"golden":       golden,
+		"current":      current,
+		"ddl":          ddlCurrent,
+		"v1.1_current": v1_1Current,
+	} {
 		var violations []string
 		var walk func(prefix string, fields []FieldSnapshot)
 		walk = func(prefix string, fields []FieldSnapshot) {
@@ -2426,5 +2452,75 @@ func TestV0Alpha3CandidateGoldenMatchesV1PhysicalLayout(t *testing.T) {
 	}
 	if !bytes.Equal(rawCand, rawV1) {
 		t.Fatalf("normalized v0alpha3 candidate JSON differs from v1.0.0 golden JSON")
+	}
+}
+
+func TestV1_1GoldenSchemaMatchesContractAndBackwardCompatibility(t *testing.T) {
+	v1Golden, _ := loadGoldenSchemaSnapshot(t)
+
+	v11Raw, err := os.ReadFile(goldenSchemaV11Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", goldenSchemaV11Path, err)
+	}
+	var v11Golden SchemaSnapshot
+	if err := json.Unmarshal(v11Raw, &v11Golden); err != nil {
+		t.Fatalf("unmarshal %s: %v", goldenSchemaV11Path, err)
+	}
+	if v11Golden.Version != VersionV1_1 {
+		t.Fatalf("v1.1 golden Version = %q, want %q", v11Golden.Version, VersionV1_1)
+	}
+
+	liveV11, err := buildSchemaSnapshotForContract(ContractV1_1)
+	if err != nil {
+		t.Fatalf("buildSchemaSnapshotForContract(ContractV1_1): %v", err)
+	}
+	liveJSON := marshalCanonicalSnapshot(t, liveV11)
+	if !bytes.Equal(bytes.TrimSpace(v11Raw), bytes.TrimSpace(liveJSON)) {
+		t.Fatalf("%s drifted from live ContractV1_1 snapshot", goldenSchemaV11Path)
+	}
+
+	wantCols := map[string]int{
+		"otel_spans":      29,
+		"otel_logs":       25,
+		"otel_metrics":    38,
+		"otel_quarantine": 11,
+	}
+	for _, tbl := range v11Golden.Tables {
+		if len(tbl.Fields) != wantCols[tbl.Name] {
+			t.Fatalf("v1.1 %s field count = %d, want %d", tbl.Name, len(tbl.Fields), wantCols[tbl.Name])
+		}
+		if tbl.Labels[LabelSchemaMajor] != "1" || tbl.Labels[LabelSchemaMinor] != "1" ||
+			tbl.Labels[LabelSchemaPatch] != "0" || tbl.Labels[LabelSchemaVariant] != SchemaVariantDefault {
+			t.Fatalf("v1.1 %s labels = %v, want 1/1/0/default", tbl.Name, tbl.Labels)
+		}
+		if tbl.Name != "otel_quarantine" {
+			last := tbl.Fields[len(tbl.Fields)-1]
+			if last.Name != "is_truncated" || last.Type != "BOOL" || last.Mode != "NULLABLE" {
+				t.Fatalf("v1.1 %s tail field = %+v, want NULLABLE BOOL is_truncated", tbl.Name, last)
+			}
+		}
+	}
+
+	// Unacknowledged minor digest changes on the 3 *_dedup views MUST be flagged.
+	unackedViolations := checkSchemaBackwardCompatibility(v1Golden, v11Golden)
+	for _, dedupView := range []string{"otel_spans_dedup", "otel_logs_dedup", "otel_metrics_dedup"} {
+		if !slices.ContainsFunc(unackedViolations, func(v string) bool {
+			return strings.Contains(v, fmt.Sprintf("dedup_view_digests[%q] SQL digest changed in minor bump v1.0.0 -> v1.1.0", dedupView))
+		}) {
+			t.Fatalf("expected unacknowledged minor-bump violation for %s, got %v", dedupView, unackedViolations)
+		}
+	}
+
+	// With explicit acknowledgement of the 3 dedup view ORDER BY updates, v1.0.0 -> v1.1.0
+	// is 100% backward compatible across all physical tables, companion views, and TVFs.
+	ackedViolations := checkSchemaBackwardCompatibilityWithOptions(v1Golden, v11Golden, compatibilityOptions{
+		AllowedDedupViewChanges: map[string]bool{
+			"otel_spans_dedup":   true,
+			"otel_logs_dedup":    true,
+			"otel_metrics_dedup": true,
+		},
+	})
+	if len(ackedViolations) > 0 {
+		t.Fatalf("v1.0.0 -> v1.1.0 backward-compatibility violations:\n  - %s", strings.Join(ackedViolations, "\n  - "))
 	}
 }
