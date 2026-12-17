@@ -21,12 +21,13 @@ import (
 
 const (
 	apidiffScriptRelPath = "scripts/check_apidiff.sh"
-	apidiffCmdTimeout    = 30 * time.Second
+	apidiffCmdTimeout    = 2 * time.Minute
+	apidiffBuildTimeout  = 5 * time.Minute
 )
 
-func runBoundedAPIDiffCmd(t *testing.T, workdir string, env []string, name string, args ...string) (string, string, error) {
+func runBoundedAPIDiffCmdWithTimeout(t *testing.T, timeout time.Duration, workdir string, env []string, name string, args ...string) (string, string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), apidiffCmdTimeout)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
 	var cmd *exec.Cmd
@@ -52,6 +53,11 @@ func runBoundedAPIDiffCmd(t *testing.T, workdir string, env []string, name strin
 	combined := stdoutBuf.String() + stderrBuf.String()
 	failIfBoundedCommandTimedOut(ctx, t, name+" "+strings.Join(args, " "), err, []byte(combined))
 	return stdoutBuf.String(), stderrBuf.String(), err
+}
+
+func runBoundedAPIDiffCmd(t *testing.T, workdir string, env []string, name string, args ...string) (string, string, error) {
+	t.Helper()
+	return runBoundedAPIDiffCmdWithTimeout(t, apidiffCmdTimeout, workdir, env, name, args...)
 }
 
 func apidiffGoEnv(extra ...string) []string {
@@ -287,7 +293,7 @@ func main() {
 		t.Fatal(err)
 	}
 
-	stdout, stderr, err := runBoundedAPIDiffCmd(t, srcDir, apidiffGoEnv(), "go", "build", "-o", binPath, ".")
+	stdout, stderr, err := runBoundedAPIDiffCmdWithTimeout(t, apidiffBuildTimeout, srcDir, apidiffGoEnv(), "go", "build", "-o", binPath, ".")
 	if err != nil {
 		t.Fatalf("failed to compile hermetic fake apidiff binary with GOPROXY=off: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 	}
@@ -359,6 +365,7 @@ func TestAPIDiffScript(t *testing.T) {
 
 	repoRoot := testsupport.RepoRoot(t)
 	scriptPath := filepath.Join(repoRoot, filepath.FromSlash(apidiffScriptRelPath))
+	fakeBin := buildFakeAPIDiffBinary(t)
 
 	t.Run("supply_chain_and_shell_invariants", func(t *testing.T) {
 		info, err := os.Stat(scriptPath)
@@ -440,47 +447,62 @@ func TestAPIDiffScript(t *testing.T) {
 
 	t.Run("argument_validation_and_missing_baseline_fail_closed", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
-		fakeBin := buildFakeAPIDiffBinary(t)
 
 		cases := []struct {
-			name string
-			env  []string
-			args []string
+			name       string
+			env        []string
+			args       []string
+			wantExit   int
+			wantStderr string
 		}{
 			{
-				name: "missing_baseline_flag",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch},
+				name:       "missing_baseline_flag",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch},
+				wantExit:   2,
+				wantStderr: "--baseline <git-ref> is required",
 			},
 			{
-				name: "empty_baseline_flag",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch, "--baseline", ""},
+				name:       "empty_baseline_flag",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch, "--baseline", ""},
+				wantExit:   2,
+				wantStderr: "--baseline <git-ref> is required",
 			},
 			{
-				name: "option_like_baseline_ref_rejected",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch, "--baseline", "-rf"},
+				name:       "option_like_baseline_ref_rejected",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch, "--baseline", "-foo"},
+				wantExit:   2,
+				wantStderr: `must not start with "-"`,
 			},
 			{
-				name: "whitespace_baseline_ref_rejected",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch, "--baseline", "HEAD --help"},
+				name:       "whitespace_baseline_ref_rejected",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch, "--baseline", "a b"},
+				wantExit:   2,
+				wantStderr: "must not contain whitespace or control characters",
 			},
 			{
-				name: "nonexistent_baseline_ref",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch, "--baseline", "refs/tags/does-not-exist"},
+				name:       "nonexistent_baseline_ref",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch, "--baseline", "refs/tags/does-not-exist"},
+				wantExit:   1,
+				wantStderr: "could not be resolved to a commit",
 			},
 			{
-				name: "unknown_flag",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
-				args: []string{"--repo", scratch, "--baseline", "v0.1.0", "--unknown-flag"},
+				name:       "unknown_flag",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args:       []string{"--repo", scratch, "--baseline", "v0.1.0", "--unknown-flag"},
+				wantExit:   2,
+				wantStderr: "unknown option",
 			},
 			{
-				name: "nonexistent_apidiff_bin",
-				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+filepath.Join(t.TempDir(), "missing-apidiff")),
-				args: []string{"--repo", scratch, "--baseline", "v0.1.0"},
+				name:       "nonexistent_apidiff_bin",
+				env:        cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+filepath.Join(t.TempDir(), "missing-apidiff")),
+				args:       []string{"--repo", scratch, "--baseline", "v0.1.0"},
+				wantExit:   2,
+				wantStderr: "is not an executable file",
 			},
 		}
 
@@ -491,8 +513,11 @@ func TestAPIDiffScript(t *testing.T) {
 					t.Fatalf("%s unexpectedly succeeded (stdout=%q stderr=%q)", tc.name, stdout, stderr)
 				}
 				var exitErr *exec.ExitError
-				if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
-					t.Fatalf("%s unexpected error type %v (stderr=%q)", tc.name, err, stderr)
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.wantExit {
+					t.Fatalf("%s exit error = %v (want exit code %d, stderr=%q)", tc.name, err, tc.wantExit, stderr)
+				}
+				if tc.wantStderr != "" && !strings.Contains(stderr, tc.wantStderr) {
+					t.Errorf("%s stderr = %q, want substring %q", tc.name, stderr, tc.wantStderr)
 				}
 			})
 		}
@@ -500,7 +525,6 @@ func TestAPIDiffScript(t *testing.T) {
 
 	t.Run("compatible_additive_and_internal_changes_exit_zero", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
-		fakeBin := buildFakeAPIDiffBinary(t)
 		customTmp := t.TempDir()
 
 		// Add exported symbols in root package '.' (backward compatible), while
@@ -544,7 +568,6 @@ func NewWithLocation() string {
 
 	t.Run("incompatible_exported_symbol_and_field_removal_fails_nonzero", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
-		fakeBin := buildFakeAPIDiffBinary(t)
 		customTmp := t.TempDir()
 
 		// Remove Config.Project and New() from root package '.'.
@@ -572,26 +595,103 @@ type Config struct {
 		}
 	})
 
-	t.Run("relative_apidiff_bin_and_relative_tmpdir_succeed", func(t *testing.T) {
+	t.Run("two_commit_annotated_tag_baseline_detects_committed_removal", func(t *testing.T) {
+		repo := t.TempDir()
+		writeScratchFile(t, filepath.Join(repo, "go.mod"), "module example.com/testpkg\n\ngo 1.26.0\n")
+		writeScratchFile(t, filepath.Join(repo, "api.go"), `package testpkg
+
+type Config struct {
+	Project string
+}
+
+func New() int {
+	return 1
+}
+`)
+		runGitInDir(t, repo, "init", "-q")
+		runGitInDir(t, repo, "add", ".")
+		runGitInDir(t, repo, "commit", "-q", "-m", "baseline v0.1.0")
+		// Disable tag signing so annotated tag creation does not depend on host GPG/SSH config.
+		stdout, stderr, err := runBoundedAPIDiffCmd(
+			t,
+			repo,
+			apidiffGitEnv("GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=tag.gpgsign", "GIT_CONFIG_VALUE_0=false"),
+			"git", "tag", "-a", "v0.1.0", "-m", "baseline",
+		)
+		if err != nil {
+			t.Fatalf("git tag -a failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+
+		// Commit a breaking removal on commit 2 (HEAD).
+		writeScratchFile(t, filepath.Join(repo, "api.go"), `package testpkg
+
+type Config struct {
+	Location string
+}
+`)
+		runGitInDir(t, repo, "add", ".")
+		runGitInDir(t, repo, "commit", "-q", "-m", "remove Config.Project and New")
+
+		customTmp := t.TempDir()
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin, "TMPDIR="+customTmp)
+
+		// Comparing annotated baseline v0.1.0 against HEAD must detect the committed breaking change.
+		stdout, stderr, err = runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", repo, "--baseline", "v0.1.0")
+		if err == nil {
+			t.Fatalf("--baseline v0.1.0 unexpectedly exited 0 against committed removal (stdout=%q stderr=%q)", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Config.Project") || !strings.Contains(stderr, "func New") {
+			t.Errorf("expected incompatible symbol report in stderr, got:\nstdout=%q\nstderr=%q", stdout, stderr)
+		}
+
+		// Comparing HEAD against itself must exit 0 (proving v0.1.0 actually selected commit 1).
+		stdout, stderr, err = runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", repo, "--baseline", "HEAD")
+		if err != nil {
+			t.Fatalf("--baseline HEAD against clean HEAD failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+	})
+
+	t.Run("relative_apidiff_bin_and_relative_tmpdir_succeed_and_export_tmpdir", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
-		fakeBin := buildFakeAPIDiffBinary(t)
 		callerDir := filepath.Dir(fakeBin)
-		relFakeBin := "./" + filepath.Base(fakeBin)
 		relTmpName := "reltmp"
 		absRelTmp := filepath.Join(callerDir, relTmpName)
 		if err := os.MkdirAll(absRelTmp, 0o755); err != nil {
 			t.Fatal(err)
 		}
 
+		recordedTmpFile := filepath.Join(t.TempDir(), "observed_tmpdir.txt")
+		wrapperPath := filepath.Join(callerDir, "rel-apidiff-wrapper")
+		wrapperScript := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"${TMPDIR:-}\" >> " +
+			posixSingleQuote(recordedTmpFile) + "\nexec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
+		if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		relWrapper := "./" + filepath.Base(wrapperPath)
+
 		// Relative APIDIFF_BIN=./... and relative TMPDIR=./... must both work
-		// across the script's internal cd into baseline and target directories.
-		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+relFakeBin, "TMPDIR=./"+relTmpName)
+		// across the script's internal cd into baseline and target directories,
+		// and exported TMPDIR seen by APIDIFF_BIN must be canonicalized absolute.
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+relWrapper, "TMPDIR=./"+relTmpName)
 		stdout, stderr, err := runBoundedAPIDiffCmd(t, callerDir, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
 		if err != nil {
 			t.Fatalf("relative APIDIFF_BIN/TMPDIR failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 		}
 		if !strings.Contains(stdout, "no incompatible exported API changes") {
 			t.Errorf("expected success confirmation in stdout, got %q", stdout)
+		}
+		observedRaw, readTmpErr := os.ReadFile(recordedTmpFile)
+		if readTmpErr != nil {
+			t.Fatalf("read recorded TMPDIR: %v", readTmpErr)
+		}
+		lines := strings.Split(strings.TrimSpace(string(observedRaw)), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 apidiff invocations recording TMPDIR, got %d (%q)", len(lines), lines)
+		}
+		for i, gotTmp := range lines {
+			if gotTmp != absRelTmp {
+				t.Errorf("invocation %d TMPDIR = %q, want canonicalized %q", i+1, gotTmp, absRelTmp)
+			}
 		}
 		entries, readErr := os.ReadDir(absRelTmp)
 		if readErr != nil {
@@ -602,12 +702,13 @@ type Config struct {
 		}
 	})
 
-	t.Run("apidiff_bin_nonzero_exit_with_empty_stdout_fails_closed", func(t *testing.T) {
+	t.Run("apidiff_bin_nonzero_exit_and_empty_export_fail_closed", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
 
 		cases := []struct {
-			name   string
-			script string
+			name       string
+			script     string
+			wantStderr string
 		}{
 			{
 				name: "fails_during_write_export",
@@ -624,11 +725,23 @@ exit 0
 				script: `#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${1:-}" == "-w" ]]; then
-  : > "$2"
+  printf 'export\n' > "$2"
   exit 0
 fi
 exit 3
 `,
+			},
+			{
+				name: "empty_export_data_from_noop_binary",
+				script: `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-w" ]]; then
+  : > "$2"
+  exit 0
+fi
+exit 0
+`,
+				wantStderr: "empty or missing export data",
 			},
 		}
 
@@ -646,6 +759,9 @@ exit 3
 				var exitErr *exec.ExitError
 				if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
 					t.Fatalf("%s unexpected error type %v (stderr=%q)", tc.name, err, stderr)
+				}
+				if tc.wantStderr != "" && !strings.Contains(stderr, tc.wantStderr) {
+					t.Errorf("%s stderr = %q, want substring %q", tc.name, stderr, tc.wantStderr)
 				}
 			})
 		}

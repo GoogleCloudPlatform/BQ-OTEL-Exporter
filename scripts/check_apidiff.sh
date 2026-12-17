@@ -5,8 +5,11 @@
 # Checks the public root Go package ('.') for incompatible exported API changes
 # against a baseline Git ref using golang.org/x/exp/cmd/apidiff.
 # Subpackages (internal/..., cmd/..., tools/...) are intentionally excluded.
+# Scope & assumptions: evaluates the active Go host GOOS/GOARCH build tags, and
+# APIDIFF_VERSION is coupled to the golang.org/x/exp pin in go.mod.
 
 set -euo pipefail
+unset CDPATH
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -21,6 +24,8 @@ Usage: scripts/check_apidiff.sh --baseline <git-ref> [--repo <dir>]
 
 Checks ONLY the public root Go package ('.') for incompatible exported API
 changes relative to <git-ref> (excluding internal/..., cmd/..., and tools/...).
+Evaluates using the active Go host GOOS/GOARCH build tags; APIDIFF_VERSION is
+coupled to the golang.org/x/exp version pinned in go.mod.
 
 Options:
   --baseline <git-ref>  Required baseline Git ref (tag, commit SHA, or branch)
@@ -202,6 +207,12 @@ run_apidiff() {
   cd -- "${REPO_ROOT}"
   run_apidiff -w "${NEW_EXPORT}" .
 )
+
+if [[ ! -s "${OLD_EXPORT}" || ! -s "${NEW_EXPORT}" ]]; then
+  printf 'ERROR: apidiff -w produced empty or missing export data (%s, %s)\n' \
+    "${OLD_EXPORT}" "${NEW_EXPORT}" >&2
+  exit 1
+fi
 
 INCOMPAT_OUT="$(run_apidiff -incompatible "${OLD_EXPORT}" "${NEW_EXPORT}")"
 TRIMMED_INCOMPAT="${INCOMPAT_OUT//[[:space:]]/}"
