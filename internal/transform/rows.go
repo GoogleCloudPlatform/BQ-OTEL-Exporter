@@ -1054,13 +1054,14 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 		idx := 0
 		for rIdx := 0; rIdx < td.ResourceSpans().Len(); rIdx++ {
 			rs := td.ResourceSpans().At(rIdx)
+			rawRes := rs.Resource()
 			rp := &plan.res[rIdx]
 			var svc string
 			var res encodedBag
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
 					res = encodeBagForContract(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -1932,7 +1933,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
 					res = encodeBagForContract(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -2319,6 +2320,13 @@ func logRowV1(
 	// Fast-path per ADR-07: resolve upstream insert_id BEFORE any hashing. When
 	// present, or when !opts.SynthesizeInsertID, skip SHA-256 completely and do
 	// not touch the batch fingerprinter map.
+	//
+	// All dedup-view identity columns (service_name, log_name, insert_id) plus
+	// event_name are derived from the pre-offload record origLR and pre-offload
+	// origin.rawRes / origin.rawScope so offloading large attributes (including
+	// resource.attributes["service.name"] into a UTC-dated <offloaded:...> URI)
+	// never alters logical identity or breaks retry deduplication across UTC
+	// midnight.
 	resolvedInsertID := firstStringAttr(origLR.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
 	if resolvedInsertID == "" && opts.SynthesizeInsertID {
 		if *hasher == nil {

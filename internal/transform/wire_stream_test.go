@@ -2727,9 +2727,9 @@ func TestEnvelopeOffload1000RecordsDedupAndInsertIDFidelity(t *testing.T) {
 			t.Fatalf("LogRows[%d] insert_id = %v, want %v (must match pre-offload origin)",
 				i, gotLogRows[i]["insert_id"], wantLogRows[i]["insert_id"])
 		}
-		gotSvc, _ := gotLogRows[i]["service_name"].(string)
-		if !strings.HasPrefix(gotSvc, "<offloaded:gs://dedup1000-bucket/otel/logs/") {
-			t.Fatalf("LogRows[%d] service_name = %q, want post-offload placeholder", i, gotSvc)
+		if gotLogRows[i]["service_name"] != bigServiceName {
+			t.Fatalf("LogRows[%d] service_name = %v, want pre-offload %q",
+				i, gotLogRows[i]["service_name"], bigServiceName)
 		}
 	}
 
@@ -2792,9 +2792,8 @@ func TestEnvelopeOffload1000RecordsDedupAndInsertIDFidelity(t *testing.T) {
 			if len(sRej) != 0 || len(sRows) != batchSize {
 				t.Fatalf("SpanRows = (%d, %+v)", len(sRows), sRej)
 			}
-			gotSvc, _ := sRows[0]["service_name"].(string)
-			if !strings.HasPrefix(gotSvc, "<offloaded:gs://dedup1000-bucket/otel/spans/") {
-				t.Fatalf("SpanRows service_name = %q, want post-offload placeholder", gotSvc)
+			if sRows[0]["service_name"] != bigServiceName {
+				t.Fatalf("SpanRows service_name = %v, want pre-offload %q", sRows[0]["service_name"], bigServiceName)
 			}
 		} else {
 			sEnc, sKept, sRej, sDrops := transform.StreamSpanRows(td, spanOpts, 1<<20, spanEnc)

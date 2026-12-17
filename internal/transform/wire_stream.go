@@ -230,6 +230,7 @@ func StreamSpanRows(
 		idx := 0
 		for rIdx := 0; rIdx < td.ResourceSpans().Len(); rIdx++ {
 			rs := td.ResourceSpans().At(rIdx)
+			rawRes := rs.Resource()
 			rp := &plan.res[rIdx]
 			resSchemaURL := sanitize(rs.SchemaUrl())
 			var svc string
@@ -237,7 +238,7 @@ func StreamSpanRows(
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
 					resWire = sink.EncodeSpanResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -397,9 +398,12 @@ func StreamLogRows(
 	var v1Hash hash.Hash
 
 	emitLog := func(idx int, origLR, rowLR plog.LogRecord, origin *logOrigin, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef) {
-		// Derive identity columns (insert_id, log_name, event_name) from the
-		// pre-offload record origLR rather than rowLR, matching logRowV1 so
-		// GCS offload placeholders do not alter logical record identity.
+		// Derive all dedup-view identity columns (service_name via origin.svc,
+		// log_name, insert_id) plus event_name from pre-offload origLR and
+		// pre-offload origin.rawRes / origin.rawScope, matching logRowV1 so GCS
+		// offload placeholders (including UTC-dated URIs when
+		// resource.attributes["service.name"] is offloaded) never alter logical
+		// record identity or break retry deduplication across UTC midnight.
 		resolvedInsertID := firstStringAttr(origLR.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
 		if resolvedInsertID == "" && opts.SynthesizeInsertID {
 			if v1Hash == nil {
@@ -533,7 +537,7 @@ func StreamLogRows(
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rp.effRes.Attributes(), serviceNameAttr))
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
 					resWire = sink.EncodeLogResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()

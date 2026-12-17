@@ -98,7 +98,7 @@ func (b *barrierEnvelopeOffloader) OffloadResource(ctx context.Context, signal s
 	} else {
 		select {
 		case <-b.resGate:
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 		}
 	}
 	return b.inner.OffloadResource(ctx, signal, res)
@@ -112,7 +112,7 @@ func (b *barrierEnvelopeOffloader) OffloadScope(ctx context.Context, signal stri
 	} else {
 		select {
 		case <-b.scopeGate:
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 		}
 	}
 	return b.inner.OffloadScope(ctx, signal, scope)
@@ -223,7 +223,7 @@ func TestEnvelopeOffloadConcurrentResourcesAndScopes(t *testing.T) {
 	}
 }
 
-func TestEnvelopeOffloadServiceNameMatchesPostOffloadResource(t *testing.T) {
+func TestEnvelopeOffloadPreservesPreOffloadServiceNameAndDedupIdentity(t *testing.T) {
 	fixedTime := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
 	bigServiceName := "oversized-service-" + strings.Repeat("s", 260)
 
@@ -322,8 +322,8 @@ func TestEnvelopeOffloadServiceNameMatchesPostOffloadResource(t *testing.T) {
 			if !strings.HasPrefix(wantPlaceholder, "<offloaded:gs://svc-offload-bucket/otel/spans/") {
 				t.Fatalf("row[%d] resource.attributes[service.name] = %q, want <offloaded:...>", i, wantPlaceholder)
 			}
-			if gotSvc != wantPlaceholder {
-				t.Fatalf("SpanRows[%d] service_name = %q, want post-offload placeholder %q", i, gotSvc, wantPlaceholder)
+			if gotSvc != bigServiceName {
+				t.Fatalf("SpanRows[%d] service_name = %q, want pre-offload %q", i, gotSvc, bigServiceName)
 			}
 		}
 	})
@@ -356,8 +356,8 @@ func TestEnvelopeOffloadServiceNameMatchesPostOffloadResource(t *testing.T) {
 			if !strings.HasPrefix(wantPlaceholder, "<offloaded:gs://svc-offload-bucket/otel/spans/") {
 				t.Fatalf("wire span[%d] resource.attributes[service.name] = %q, want <offloaded:...>", i, wantPlaceholder)
 			}
-			if gotSvc != wantPlaceholder {
-				t.Fatalf("StreamSpanRows[%d] service_name = %q, want post-offload placeholder %q", i, gotSvc, wantPlaceholder)
+			if gotSvc != bigServiceName {
+				t.Fatalf("StreamSpanRows[%d] service_name = %q, want pre-offload %q", i, gotSvc, bigServiceName)
 			}
 		}
 	})
@@ -381,8 +381,11 @@ func TestEnvelopeOffloadServiceNameMatchesPostOffloadResource(t *testing.T) {
 			if !strings.HasPrefix(wantPlaceholder, "<offloaded:gs://svc-offload-bucket/otel/logs/") {
 				t.Fatalf("row[%d] resource.attributes[service.name] = %q, want <offloaded:...>", i, wantPlaceholder)
 			}
-			if gotSvc != wantPlaceholder {
-				t.Fatalf("LogRows[%d] service_name = %q, want post-offload placeholder %q", i, gotSvc, wantPlaceholder)
+			if gotSvc != bigServiceName {
+				t.Fatalf("LogRows[%d] service_name = %q, want pre-offload %q", i, gotSvc, bigServiceName)
+			}
+			if gotLN, _ := row["log_name"].(string); gotLN != bigServiceName {
+				t.Fatalf("LogRows[%d] fallback log_name = %q, want pre-offload %q", i, gotLN, bigServiceName)
 			}
 			if row["insert_id"] != baseLogRows[i]["insert_id"] {
 				t.Fatalf("LogRows[%d] insert_id = %v, want pre-offload %v", i, row["insert_id"], baseLogRows[i]["insert_id"])
@@ -419,8 +422,11 @@ func TestEnvelopeOffloadServiceNameMatchesPostOffloadResource(t *testing.T) {
 			if !strings.HasPrefix(wantPlaceholder, "<offloaded:gs://svc-offload-bucket/otel/logs/") {
 				t.Fatalf("wire log[%d] resource.attributes[service.name] = %q, want <offloaded:...>", i, wantPlaceholder)
 			}
-			if gotSvc != wantPlaceholder {
-				t.Fatalf("StreamLogRows[%d] service_name = %q, want post-offload placeholder %q", i, gotSvc, wantPlaceholder)
+			if gotSvc != bigServiceName {
+				t.Fatalf("StreamLogRows[%d] service_name = %q, want pre-offload %q", i, gotSvc, bigServiceName)
+			}
+			if gotLN := msg.Get(logMD.Fields().ByName("log_name")).String(); gotLN != bigServiceName {
+				t.Fatalf("StreamLogRows[%d] fallback log_name = %q, want pre-offload %q", i, gotLN, bigServiceName)
 			}
 			gotInsertID := msg.Get(logMD.Fields().ByName("insert_id")).String()
 			if gotInsertID != baseLogRows[i]["insert_id"] {
@@ -653,7 +659,7 @@ func TestEnvelopeVsLegacyDifferentialParity(t *testing.T) {
 	{
 		rs := td.ResourceSpans().AppendEmpty()
 		rs.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
-		rs.Resource().Attributes().PutStr("service.name", "parity-svc-0")
+		rs.Resource().Attributes().PutStr("service.name", "parity-svc-0-"+strings.Repeat("n", 220))
 		rs.Resource().Attributes().PutStr("res.big", strings.Repeat("R", 256))
 		ss := rs.ScopeSpans().AppendEmpty()
 		ss.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
@@ -734,7 +740,7 @@ func TestEnvelopeVsLegacyDifferentialParity(t *testing.T) {
 	{
 		rl := ld.ResourceLogs().AppendEmpty()
 		rl.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
-		rl.Resource().Attributes().PutStr("service.name", "parity-log-0")
+		rl.Resource().Attributes().PutStr("service.name", "parity-log-0-"+strings.Repeat("n", 220))
 		rl.Resource().Attributes().PutStr("res.big", strings.Repeat("R", 256))
 		sl := rl.ScopeLogs().AppendEmpty()
 		sl.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
@@ -865,5 +871,180 @@ func TestEnvelopeVsLegacyDifferentialParity(t *testing.T) {
 					envLKept, legLKept, envLRej, legLRej, envLDrops, legLDrops)
 			}
 		})
+	}
+}
+
+func TestOffloadServiceNameTwoUTCDatesInsertIDInvariantAndPathParity(t *testing.T) {
+	day1 := time.Date(2026, 12, 17, 23, 59, 0, 0, time.UTC)
+	day2 := time.Date(2026, 12, 18, 0, 1, 0, 0, time.UTC)
+	bigSvc := "midnight-svc-" + strings.Repeat("m", 220)
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", bigSvc)
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 9})
+	sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 9})
+	sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", bigSvc)
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	lr.Body().SetStr("midnight-log")
+
+	baseLogs, baseRej := transform.LogRows(ld, transform.Options{
+		Limits:             transform.DefaultLimits(),
+		Now:                func() time.Time { return day1 },
+		Contract:           schema.ContractV1Candidate,
+		SynthesizeInsertID: true,
+	})
+	if len(baseRej) != 0 || len(baseLogs) != 1 {
+		t.Fatalf("reference LogRows = (%d, %+v)", len(baseLogs), baseRej)
+	}
+	wantInsertID := baseLogs[0]["insert_id"].(string)
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	logMD := buildTestMessageDescriptor(t, "two_dates_logs", logEnc.Descriptor())
+
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 140
+
+	newOff := func(t *testing.T, ts time.Time) *offload.Offloader {
+		t.Helper()
+		off, err := offload.New(&deterministicVersionStore{inner: offload.NewMemoryBlobStore()}, offload.Options{
+			Bucket:         "midnight-bucket",
+			Prefix:         "otel",
+			MinBytes:       200,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 2,
+			Now:            func() time.Time { return ts },
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		return off
+	}
+
+	extractResSvc := func(t *testing.T, rawJSON string) string {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal([]byte(rawJSON), &m); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", rawJSON, err)
+		}
+		s, _ := m["service.name"].(string)
+		return s
+	}
+
+	type dayOutcome struct {
+		logResSvc  string
+		spanResSvc string
+	}
+	outcomes := make([]dayOutcome, 2)
+
+	for dIdx, tc := range []struct {
+		ts         time.Time
+		wantSubstr string
+	}{
+		{day1, "/2026-12-17/"},
+		{day2, "/2026-12-18/"},
+	} {
+		envOpts := transform.Options{
+			Limits:             lim,
+			Now:                func() time.Time { return day1 },
+			PayloadOffloader:   newOff(t, tc.ts),
+			Contract:           schema.ContractV1Candidate,
+			SynthesizeInsertID: true,
+		}
+		legOpts := transform.Options{
+			Limits:             lim,
+			Now:                func() time.Time { return day1 },
+			PayloadOffloader:   &legacyAdapter{off: newOff(t, tc.ts), conc: 2},
+			Contract:           schema.ContractV1Candidate,
+			SynthesizeInsertID: true,
+		}
+
+		// SpanRows & StreamSpanRows parity + pre-offload service_name invariance.
+		envSpanRows, envSpanRej := transform.SpanRows(td, envOpts)
+		legSpanRows, legSpanRej := transform.SpanRows(td, legOpts)
+		if len(envSpanRej) != 0 || len(envSpanRows) != 1 || !reflect.DeepEqual(envSpanRows, legSpanRows) || !slices.Equal(envSpanRej, legSpanRej) {
+			t.Fatalf("day %s SpanRows mismatch: env=(%d,%+v) leg=(%d,%+v)", tc.wantSubstr, len(envSpanRows), envSpanRej, len(legSpanRows), legSpanRej)
+		}
+		spanSvc := envSpanRows[0]["service_name"].(string)
+		spanResSvc := extractResSvc(t, envSpanRows[0]["resource"].(transform.Row)["attributes"].(string))
+		if spanSvc != bigSvc {
+			t.Fatalf("day %s SpanRows service_name = %q, want invariant pre-offload %q", tc.wantSubstr, spanSvc, bigSvc)
+		}
+		if !strings.HasPrefix(spanResSvc, "<offloaded:gs://midnight-bucket/otel/spans") || !strings.Contains(spanResSvc, tc.wantSubstr) {
+			t.Fatalf("day %s SpanRows resource.attributes[service.name] = %q, want URI with %q", tc.wantSubstr, spanResSvc, tc.wantSubstr)
+		}
+
+		envOpts.PayloadOffloader = newOff(t, tc.ts)
+		legOpts.PayloadOffloader = &legacyAdapter{off: newOff(t, tc.ts), conc: 2}
+		envSEnc, _, envSRej, envSDrops := transform.StreamSpanRows(td, envOpts, 1<<20, spanEnc)
+		legSEnc, _, legSRej, legSDrops := transform.StreamSpanRows(td, legOpts, 1<<20, spanEnc)
+		if len(envSRej) != 0 || len(envSDrops) != 0 || !slices.EqualFunc(envSEnc, legSEnc, bytes.Equal) || !slices.Equal(envSRej, legSRej) || !slices.Equal(envSDrops, legSDrops) {
+			t.Fatalf("day %s StreamSpanRows parity mismatch", tc.wantSubstr)
+		}
+
+		// LogRows & StreamLogRows parity + full dedup-identity invariance across UTC dates.
+		envOpts.PayloadOffloader = newOff(t, tc.ts)
+		legOpts.PayloadOffloader = &legacyAdapter{off: newOff(t, tc.ts), conc: 2}
+		envLogRows, envLogRej := transform.LogRows(ld, envOpts)
+		legLogRows, legLogRej := transform.LogRows(ld, legOpts)
+		if len(envLogRej) != 0 || len(envLogRows) != 1 || !reflect.DeepEqual(envLogRows, legLogRows) || !slices.Equal(envLogRej, legLogRej) {
+			t.Fatalf("day %s LogRows mismatch: env=(%d,%+v) leg=(%d,%+v)", tc.wantSubstr, len(envLogRows), envLogRej, len(legLogRows), legLogRej)
+		}
+		logSvc := envLogRows[0]["service_name"].(string)
+		logName := envLogRows[0]["log_name"].(string)
+		logResSvc := extractResSvc(t, envLogRows[0]["resource"].(transform.Row)["attributes"].(string))
+		if logSvc != bigSvc || logName != bigSvc {
+			t.Fatalf("day %s LogRows (service_name=%q, log_name=%q), want invariant pre-offload %q", tc.wantSubstr, logSvc, logName, bigSvc)
+		}
+		if !strings.HasPrefix(logResSvc, "<offloaded:gs://midnight-bucket/otel/logs") || !strings.Contains(logResSvc, tc.wantSubstr) {
+			t.Fatalf("day %s LogRows resource.attributes[service.name] = %q, want URI with %q", tc.wantSubstr, logResSvc, tc.wantSubstr)
+		}
+		if gotID := envLogRows[0]["insert_id"].(string); gotID != wantInsertID {
+			t.Fatalf("day %s LogRows insert_id = %q, want invariant %q", tc.wantSubstr, gotID, wantInsertID)
+		}
+
+		envOpts.PayloadOffloader = newOff(t, tc.ts)
+		legOpts.PayloadOffloader = &legacyAdapter{off: newOff(t, tc.ts), conc: 2}
+		envLEnc, _, envLRej, envLDrops := transform.StreamLogRows(ld, envOpts, 1<<20, logEnc)
+		legLEnc, _, legLRej, legLDrops := transform.StreamLogRows(ld, legOpts, 1<<20, logEnc)
+		if len(envLRej) != 0 || len(envLDrops) != 0 || !slices.EqualFunc(envLEnc, legLEnc, bytes.Equal) || !slices.Equal(envLRej, legLRej) || !slices.Equal(envLDrops, legLDrops) {
+			t.Fatalf("day %s StreamLogRows parity mismatch", tc.wantSubstr)
+		}
+		msg := dynamicpb.NewMessage(logMD)
+		if err := proto.Unmarshal(envLEnc[0], msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		if gotID := msg.Get(logMD.Fields().ByName("insert_id")).String(); gotID != wantInsertID {
+			t.Fatalf("day %s StreamLogRows insert_id = %q, want invariant %q", tc.wantSubstr, gotID, wantInsertID)
+		}
+		if gotSvc := msg.Get(logMD.Fields().ByName("service_name")).String(); gotSvc != bigSvc {
+			t.Fatalf("day %s StreamLogRows service_name = %q, want invariant pre-offload %q", tc.wantSubstr, gotSvc, bigSvc)
+		}
+		if gotLN := msg.Get(logMD.Fields().ByName("log_name")).String(); gotLN != bigSvc {
+			t.Fatalf("day %s StreamLogRows log_name = %q, want invariant pre-offload %q", tc.wantSubstr, gotLN, bigSvc)
+		}
+
+		outcomes[dIdx] = dayOutcome{logResSvc: logResSvc, spanResSvc: spanResSvc}
+	}
+
+	if outcomes[0].logResSvc == outcomes[1].logResSvc {
+		t.Fatalf("expected distinct UTC-dated log resource.attributes[service.name] placeholders across midnight, both got %q", outcomes[0].logResSvc)
+	}
+	if outcomes[0].spanResSvc == outcomes[1].spanResSvc {
+		t.Fatalf("expected distinct UTC-dated span resource.attributes[service.name] placeholders across midnight, both got %q", outcomes[0].spanResSvc)
 	}
 }
