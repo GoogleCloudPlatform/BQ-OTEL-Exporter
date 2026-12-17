@@ -1,0 +1,556 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package repocheck
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
+)
+
+const (
+	apidiffScriptRelPath = "scripts/check_apidiff.sh"
+	apidiffCmdTimeout    = 30 * time.Second
+)
+
+func runBoundedAPIDiffCmd(t *testing.T, workdir string, env []string, name string, args ...string) (string, string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), apidiffCmdTimeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if name == "bash" {
+		cmd = newBoundedBashCommand(ctx, args...)
+	} else {
+		cmd = newBoundedCommand(ctx, name, args...)
+	}
+	if workdir != "" {
+		cmd.Dir = workdir
+	}
+	if env != nil {
+		cmd.Env = env
+	} else {
+		cmd.Env = cleanBashEnv()
+	}
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	err := cmd.Run()
+	combined := stdoutBuf.String() + stderrBuf.String()
+	failIfBoundedCommandTimedOut(ctx, t, name+" "+strings.Join(args, " "), err, []byte(combined))
+	return stdoutBuf.String(), stderrBuf.String(), err
+}
+
+func apidiffGoEnv(extra ...string) []string {
+	entries := append([]string(nil), extra...)
+	for _, key := range []string{"GOCACHE", "GOPATH", "GOMODCACHE", "HOME", "GOTMPDIR", "XDG_CACHE_HOME"} {
+		if val, ok := os.LookupEnv(key); ok && val != "" {
+			entries = append(entries, key+"="+val)
+		}
+	}
+	entries = append(entries, "GOPROXY=off")
+	return cleanBashEnv(entries...)
+}
+
+func apidiffGitEnv(extra ...string) []string {
+	entries := []string{
+		"GIT_AUTHOR_NAME=Test Author",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test Committer",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_SYSTEM=/dev/null",
+	}
+	entries = append(entries, extra...)
+	return cleanBashEnv(entries...)
+}
+
+func buildFakeAPIDiffBinary(t *testing.T) string {
+	t.Helper()
+	srcDir := t.TempDir()
+	binPath := filepath.Join(t.TempDir(), "fake-apidiff")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+
+	const fakeSrc = `package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type apiSnapshot struct {
+	Symbols map[string]string ` + "`json:\"symbols\"`" + `
+}
+
+func extractSignature(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.StarExpr:
+		return "*" + extractSignature(e.X)
+	case *ast.SelectorExpr:
+		return extractSignature(e.X) + "." + e.Sel.Name
+	case *ast.ArrayType:
+		if e.Len == nil {
+			return "[]" + extractSignature(e.Elt)
+		}
+		return "[N]" + extractSignature(e.Elt)
+	case *ast.FuncType:
+		var params []string
+		if e.Params != nil {
+			for _, f := range e.Params.List {
+				t := extractSignature(f.Type)
+				n := len(f.Names)
+				if n == 0 {
+					n = 1
+				}
+				for i := 0; i < n; i++ {
+					params = append(params, t)
+				}
+			}
+		}
+		var results []string
+		if e.Results != nil {
+			for _, f := range e.Results.List {
+				t := extractSignature(f.Type)
+				n := len(f.Names)
+				if n == 0 {
+					n = 1
+				}
+				for i := 0; i < n; i++ {
+					results = append(results, t)
+				}
+			}
+		}
+		return "func(" + strings.Join(params, ",") + ")(" + strings.Join(results, ",") + ")"
+	default:
+		return fmt.Sprintf("%T", expr)
+	}
+}
+
+func collectRootPackageAPI(dir string) (apiSnapshot, error) {
+	snap := apiSnapshot{Symbols: map[string]string{}}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return snap, err
+	}
+	fset := token.NewFileSet()
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			return snap, err
+		}
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.IsExported() {
+					snap.Symbols["func "+d.Name.Name] = extractSignature(d.Type)
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if !s.Name.IsExported() {
+							continue
+						}
+						snap.Symbols["type "+s.Name.Name] = "type"
+						if st, ok := s.Type.(*ast.StructType); ok && st.Fields != nil {
+							for _, field := range st.Fields.List {
+								ft := extractSignature(field.Type)
+								for _, fn := range field.Names {
+									if fn.IsExported() {
+										snap.Symbols["field "+s.Name.Name+"."+fn.Name] = ft
+									}
+								}
+							}
+						}
+					case *ast.ValueSpec:
+						for _, vn := range s.Names {
+							if vn.IsExported() {
+								snap.Symbols["val "+vn.Name] = extractSignature(s.Type)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return snap, nil
+}
+
+func main() {
+	outFile := flag.String("w", "", "write export data")
+	incompatibleOnly := flag.Bool("incompatible", false, "display only incompatible changes")
+	moduleMode := flag.Bool("m", false, "module mode")
+	flag.Parse()
+
+	if *moduleMode {
+		fmt.Fprintln(os.Stderr, "unexpected -m module mode: script must compare only root package '.'")
+		os.Exit(2)
+	}
+
+	if *outFile != "" {
+		if len(flag.Args()) != 1 || flag.Arg(0) != "." {
+			fmt.Fprintf(os.Stderr, "expected single '.' target, got %v\n", flag.Args())
+			os.Exit(2)
+		}
+		snap, err := collectRootPackageAPI(".")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "collectRootPackageAPI: %v\n", err)
+			os.Exit(1)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "marshal: %v\n", err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*outFile, raw, 0o600); err != nil {
+			fmt.Fprintf(os.Stderr, "write %s: %v\n", *outFile, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if !*incompatibleOnly || len(flag.Args()) != 2 {
+		fmt.Fprintf(os.Stderr, "expected -incompatible OLD NEW, got incompatible=%v args=%v\n", *incompatibleOnly, flag.Args())
+		os.Exit(2)
+	}
+
+	var oldSnap, newSnap apiSnapshot
+	oldRaw, err := os.ReadFile(flag.Arg(0))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read old: %v\n", err)
+		os.Exit(1)
+	}
+	newRaw, err := os.ReadFile(flag.Arg(1))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read new: %v\n", err)
+		os.Exit(1)
+	}
+	if err := json.Unmarshal(oldRaw, &oldSnap); err != nil {
+		fmt.Fprintf(os.Stderr, "unmarshal old: %v\n", err)
+		os.Exit(1)
+	}
+	if err := json.Unmarshal(newRaw, &newSnap); err != nil {
+		fmt.Fprintf(os.Stderr, "unmarshal new: %v\n", err)
+		os.Exit(1)
+	}
+
+	var diffs []string
+	for sym, oldSig := range oldSnap.Symbols {
+		newSig, ok := newSnap.Symbols[sym]
+		if !ok {
+			diffs = append(diffs, fmt.Sprintf("- %s: removed", sym))
+			continue
+		}
+		if newSig != oldSig {
+			diffs = append(diffs, fmt.Sprintf("- %s: changed from %s to %s", sym, oldSig, newSig))
+		}
+	}
+	sort.Strings(diffs)
+	for _, d := range diffs {
+		fmt.Println(d)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "go.mod"), []byte("module example.com/fakeapidiff\n\ngo 1.26.0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(fakeSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, err := runBoundedAPIDiffCmd(t, srcDir, apidiffGoEnv(), "go", "build", "-o", binPath, ".")
+	if err != nil {
+		t.Fatalf("failed to compile hermetic fake apidiff binary with GOPROXY=off: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	return binPath
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	stdout, stderr, err := runBoundedAPIDiffCmd(t, dir, apidiffGitEnv(), "git", args...)
+	if err != nil {
+		t.Fatalf("git %s failed: %v\nstdout:\n%s\nstderr:\n%s", strings.Join(args, " "), err, stdout, stderr)
+	}
+	return stdout
+}
+
+func writeScratchFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func initScratchAPIDiffRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+
+	writeScratchFile(t, filepath.Join(repo, "go.mod"), "module example.com/testpkg\n\ngo 1.26.0\n")
+	writeScratchFile(t, filepath.Join(repo, "api.go"), `package testpkg
+
+type Config struct {
+	Project string
+}
+
+func New() int {
+	return 1
+}
+`)
+	writeScratchFile(t, filepath.Join(repo, "internal", "secret", "secret.go"), `package secret
+
+func InternalHelper() string {
+	return "v1"
+}
+`)
+	writeScratchFile(t, filepath.Join(repo, "cmd", "tool", "main.go"), `package main
+
+func CmdHelper() {}
+
+func main() {}
+`)
+	writeScratchFile(t, filepath.Join(repo, "tools", "helper", "helper.go"), `package helper
+
+func ToolHelper() {}
+`)
+
+	runGitInDir(t, repo, "init", "-q")
+	runGitInDir(t, repo, "add", ".")
+	runGitInDir(t, repo, "commit", "-q", "-m", "baseline v0.1.0")
+	runGitInDir(t, repo, "tag", "v0.1.0")
+	return repo
+}
+
+func TestAPIDiffScript(t *testing.T) {
+	requirePOSIXTool(t, "bash")
+	requirePOSIXTool(t, "git")
+	requirePOSIXTool(t, "tar")
+
+	repoRoot := testsupport.RepoRoot(t)
+	scriptPath := filepath.Join(repoRoot, filepath.FromSlash(apidiffScriptRelPath))
+
+	t.Run("supply_chain_and_shell_invariants", func(t *testing.T) {
+		info, err := os.Stat(scriptPath)
+		if err != nil {
+			t.Fatalf("stat %s: %v", apidiffScriptRelPath, err)
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("%s must be a regular file", apidiffScriptRelPath)
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("%s must be executable (got mode %#o)", apidiffScriptRelPath, info.Mode().Perm())
+		}
+
+		raw, err := os.ReadFile(scriptPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", apidiffScriptRelPath, err)
+		}
+		text := string(raw)
+
+		if !strings.HasPrefix(text, "#!/usr/bin/env bash\n") {
+			t.Errorf("%s must start with #!/usr/bin/env bash", apidiffScriptRelPath)
+		}
+		if !strings.Contains(text, "set -euo pipefail") {
+			t.Errorf("%s must enable set -euo pipefail", apidiffScriptRelPath)
+		}
+		if !strings.Contains(text, "trap cleanup EXIT") {
+			t.Errorf("%s must register trap cleanup EXIT for temporary checkout removal", apidiffScriptRelPath)
+		}
+		if !strings.Contains(text, "APIDIFF_BIN") {
+			t.Errorf("%s must support APIDIFF_BIN override for hermetic offline testing", apidiffScriptRelPath)
+		}
+
+		pinnedRe := regexp.MustCompile(`golang\.org/x/exp/cmd/apidiff` + `["'{}A-Za-z0-9_/${}:@=-]*v0\.\d+\.\d+-[0-9]{14}-[0-9a-f]{12}|APIDIFF_VERSION="v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{14}-[0-9a-f]{12}"`)
+		if !pinnedRe.MatchString(text) {
+			t.Errorf("%s must pin an exact versioned golang.org/x/exp/cmd/apidiff release", apidiffScriptRelPath)
+		}
+		if strings.Contains(text, "@latest") || strings.Contains(text, "@main") || strings.Contains(text, "@master") {
+			t.Errorf("%s must not reference floating @latest/@main/@master tool versions", apidiffScriptRelPath)
+		}
+
+		if stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, cleanBashEnv(), "bash", "-n", scriptPath); err != nil {
+			t.Fatalf("bash -n %s failed: %v\nstdout:\n%s\nstderr:\n%s", apidiffScriptRelPath, err, stdout, stderr)
+		}
+
+		if shellcheckBin, lookErr := exec.LookPath("shellcheck"); lookErr == nil {
+			if stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, cleanBashEnv(), shellcheckBin, scriptPath); err != nil {
+				t.Fatalf("shellcheck %s failed: %v\nstdout:\n%s\nstderr:\n%s", apidiffScriptRelPath, err, stdout, stderr)
+			}
+		}
+	})
+
+	t.Run("help_flag_exits_zero", func(t *testing.T) {
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, cleanBashEnv(), scriptPath, "--help")
+		if err != nil {
+			t.Fatalf("%s --help failed: %v\nstdout:\n%s\nstderr:\n%s", apidiffScriptRelPath, err, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "--baseline") || !strings.Contains(stdout, "APIDIFF_BIN") {
+			t.Fatalf("--help output missing expected usage details:\n%s", stdout)
+		}
+	})
+
+	t.Run("argument_validation_and_missing_baseline_fail_closed", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		fakeBin := buildFakeAPIDiffBinary(t)
+
+		cases := []struct {
+			name string
+			env  []string
+			args []string
+		}{
+			{
+				name: "missing_baseline_flag",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch},
+			},
+			{
+				name: "empty_baseline_flag",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch, "--baseline", ""},
+			},
+			{
+				name: "option_like_baseline_ref_rejected",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch, "--baseline", "-rf"},
+			},
+			{
+				name: "whitespace_baseline_ref_rejected",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch, "--baseline", "HEAD --help"},
+			},
+			{
+				name: "nonexistent_baseline_ref",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch, "--baseline", "refs/tags/does-not-exist"},
+			},
+			{
+				name: "unknown_flag",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin),
+				args: []string{"--repo", scratch, "--baseline", "v0.1.0", "--unknown-flag"},
+			},
+			{
+				name: "nonexistent_apidiff_bin",
+				env:  cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+filepath.Join(t.TempDir(), "missing-apidiff")),
+				args: []string{"--repo", scratch, "--baseline", "v0.1.0"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, tc.env, scriptPath, tc.args...)
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded (stdout=%q stderr=%q)", tc.name, stdout, stderr)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+					t.Fatalf("%s unexpected error type %v (stderr=%q)", tc.name, err, stderr)
+				}
+			})
+		}
+	})
+
+	t.Run("compatible_additive_and_internal_changes_exit_zero", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		fakeBin := buildFakeAPIDiffBinary(t)
+		customTmp := t.TempDir()
+
+		// Add exported symbols in root package '.' (backward compatible), while
+		// breaking exported symbols under internal/, cmd/, and tools/ which must
+		// be excluded from the public root package comparison.
+		writeScratchFile(t, filepath.Join(scratch, "api.go"), `package testpkg
+
+type Config struct {
+	Project  string
+	Location string
+}
+
+func New() int {
+	return 1
+}
+
+func NewWithLocation() string {
+	return "US"
+}
+`)
+		writeScratchFile(t, filepath.Join(scratch, "internal", "secret", "secret.go"), "package secret\n")
+		writeScratchFile(t, filepath.Join(scratch, "cmd", "tool", "main.go"), "package main\n\nfunc main() {}\n")
+		writeScratchFile(t, filepath.Join(scratch, "tools", "helper", "helper.go"), "package helper\n")
+
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin, "TMPDIR="+customTmp)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("compatible additive change failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "no incompatible exported API changes") {
+			t.Errorf("expected success confirmation in stdout, got %q", stdout)
+		}
+		entries, readErr := os.ReadDir(customTmp)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected trap cleanup to remove all temp dirs in %s, leftover: %v", customTmp, entries)
+		}
+	})
+
+	t.Run("incompatible_exported_symbol_and_field_removal_fails_nonzero", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		fakeBin := buildFakeAPIDiffBinary(t)
+		customTmp := t.TempDir()
+
+		// Remove Config.Project and New() from root package '.'.
+		writeScratchFile(t, filepath.Join(scratch, "api.go"), `package testpkg
+
+type Config struct {
+	Location string
+}
+`)
+
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+fakeBin, "TMPDIR="+customTmp)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err == nil {
+			t.Fatalf("incompatible exported API removal unexpectedly exited 0 (stdout=%q stderr=%q)", stdout, stderr)
+		}
+		if !strings.Contains(stderr, "Config.Project") || !strings.Contains(stderr, "func New") {
+			t.Errorf("expected incompatible symbol report in stderr, got:\nstdout=%q\nstderr=%q", stdout, stderr)
+		}
+		entries, readErr := os.ReadDir(customTmp)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected trap cleanup on failure to remove all temp dirs in %s, leftover: %v", customTmp, entries)
+		}
+	})
+}
