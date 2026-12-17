@@ -114,8 +114,13 @@ When `auto_create.tables` is `false`:
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-source-gcs-prefix` | string | `""` | `gs://bucket/prefix` whose `.jsonl` and `.jsonl.gz` objects are appended; end it with `/` to select one folder (required). |
-| `-project` | string | `""` | BigQuery project that holds `-dataset` (required). |
-| `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required). |
+| `-config` | string | `""` | Path to an OpenTelemetry Collector YAML config file (or `/dev/stdin`, 4 MiB cap) whose `bigquery` exporter block supplies defaults (`project`, `dataset`, signal tables, `credentials.*`, `endpoint.*`, `logs.*`, `redaction.*`, `limits.*`, `write.stream_pool_size`); supports `${env:NAME}`, `${env:NAME:-default}`, `${NAME}`, and `$$`. Explicit CLI flags always override YAML values. |
+| `-exporter` | string | `""` | BigQuery exporter component ID in `-config` (`bigquery` or `bigquery/<name>`); required when `-config` defines more than one `bigquery` exporter, and rejected when `-config` is omitted. |
+| `-project` | string | `""` | BigQuery project that holds `-dataset` (required unless supplied by `-config`). |
+| `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required unless supplied by `-config`). |
+| `-checkpoint-file` | string | `""` | Path to an atomic (`0600`) JSON object-completion ledger for resuming interrupted runs. Validates `-source-gcs-prefix`, skips objects already completed cleanly, and records each object only after it finishes with zero failures. Under `-dry-run`, an existing checkpoint is read to preview remaining objects and is never created or modified. |
+| `-start-time` | string | `""` | Inclusive lower record timestamp bound in RFC3339 / RFC3339Nano format (`ts >= start-time`). Filters spans by `start_time`, logs by `timestamp` (falling back to `observed_timestamp` when `timestamp` is zero), and metrics across all five data-point types by `timestamp`. Records with unset zero timestamps are excluded when any time bound is active. |
+| `-end-time` | string | `""` | Exclusive upper record timestamp bound in RFC3339 / RFC3339Nano format (`ts < end-time`); must be strictly after `-start-time` when both are set. Uses the same per-signal timestamp rules as `-start-time` and excludes unset zero timestamps. |
 | `-signal` | string | `auto` | Signal to append: traces, logs, metrics, or auto for every signal found. |
 | `-batch-size` | int | (default) | Rows per append. |
 | `-max-workers` | int | (default) | Objects read and appended at once. |
@@ -202,4 +207,45 @@ bq-otel-backfill \
   -signal=logs \
   -log-name-attribute=logger.name \
   -insert-id-attribute=event_id
+```
+
+### Resumable Backfill with Checkpointing and Time Windows
+
+Pass `-checkpoint-file` to persist completed GCS object names atomically (`0600`
+temp file + `fsync` + rename) so an interrupted backfill resumes without
+re-reading already completed objects. Combine with `-start-time` (inclusive) and
+`-end-time` (exclusive) to replay a bounded historical window:
+
+```bash
+bq-otel-backfill \
+  -source-gcs-prefix=gs://my-bucket/historical-otlp/ \
+  -project=my-project \
+  -dataset=otel \
+  -checkpoint-file=/var/lib/bq-otel/backfill-2026-03.json \
+  -start-time=2026-03-14T00:00:00Z \
+  -end-time=2026-03-15T00:00:00Z
+```
+
+When any time bound (`-start-time` or `-end-time`) is set:
+- Traces filter spans by `start_time` (dropping empty scopes and resources).
+- Logs filter by `timestamp`, falling back to `observed_timestamp` when
+  `timestamp` is zero; records where both timestamps are zero are excluded.
+- Metrics filter data points across Gauge, Sum, Histogram, ExponentialHistogram,
+  and Summary by `timestamp` (dropping empty metrics, scopes, and resources).
+
+### Loading Settings from Collector YAML
+
+Pass `-config` (and `-exporter` when the Collector config defines multiple
+`bigquery` exporters) to inherit `project`, `dataset`, signal table names,
+`credentials.*`, `endpoint.*`, `logs.*` (including `synthesize_insert_id`),
+`redaction.*`, `limits.*`, and `write.stream_pool_size` directly from your
+deployment's Collector config. Any explicit CLI flag overrides the value from
+YAML:
+
+```bash
+bq-otel-backfill \
+  -source-gcs-prefix=gs://my-bucket/historical-otlp/ \
+  -config=/etc/otelcol/config.yaml \
+  -exporter=bigquery/prod \
+  -dry-run
 ```

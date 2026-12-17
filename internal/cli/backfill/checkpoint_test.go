@@ -1,0 +1,476 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package backfill
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// countingStore wraps an ObjectStore and records every Open call.
+type countingStore struct {
+	inner  ObjectStore
+	mu     sync.Mutex
+	opened []string
+	failOn map[string]error
+}
+
+func (s *countingStore) List(ctx context.Context, bucket, prefix string, fn func(Object) error) error {
+	return s.inner.List(ctx, bucket, prefix, fn)
+}
+
+func (s *countingStore) Open(ctx context.Context, bucket string, obj Object) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.opened = append(s.opened, obj.Name)
+	err := s.failOn[obj.Name]
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.inner.Open(ctx, bucket, obj)
+}
+
+func (s *countingStore) openedSorted() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := slices.Clone(s.opened)
+	slices.Sort(out)
+	return out
+}
+
+func newCountingStore(t *testing.T, e *testEnv, failOn map[string]error) *countingStore {
+	t.Helper()
+	cfg := e.config()
+	if err := cfg.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	gs, err := newGCSStore(context.Background(), cfg, cfg.StorageClientOptions...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(gs.close)
+	return &countingStore{inner: gs, failOn: failOn}
+}
+
+func TestCheckpointAtomicSaveAndResume(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 2, "a", spanStart)))
+	e.gcs.put("exports/b.jsonl", jsonl(spansLine(t, 1, "b", spanStart.Add(time.Minute))))
+	e.gcs.put("exports/c.jsonl", jsonl(logsLine(t, 3, "c", logTime)))
+
+	cpPath := filepath.Join(t.TempDir(), "backfill-checkpoint.json")
+
+	// First run processes all 3 objects and persists the checkpoint.
+	store1 := newCountingStore(t, e, nil)
+	cfg1 := e.config()
+	cfg1.Store = store1
+	cfg1.CheckpointFile = cpPath
+	rep1 := mustRun(t, cfg1)
+	if rep1.Objects != 3 || rep1.SkippedCheckpointed != 0 {
+		t.Fatalf("first run objects=%d skipped_checkpointed=%d, want 3 and 0", rep1.Objects, rep1.SkippedCheckpointed)
+	}
+	if got := store1.openedSorted(); !slices.Equal(got, []string{"exports/a.jsonl", "exports/b.jsonl", "exports/c.jsonl"}) {
+		t.Fatalf("first run opened = %q, want all 3 objects", got)
+	}
+
+	// Verify file permissions (0600) and JSON structure.
+	info, err := os.Stat(cpPath)
+	if err != nil {
+		t.Fatalf("stat checkpoint: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("checkpoint mode = %#o, want 0600", perm)
+	}
+	raw, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatalf("read checkpoint: %v", err)
+	}
+	var state struct {
+		Version   int       `json:"version"`
+		Source    string    `json:"source"`
+		Completed []string  `json:"completed"`
+		UpdatedAt time.Time `json:"updated_at"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("unmarshal checkpoint: %v", err)
+	}
+	if state.Version != 1 || state.Source != testSource {
+		t.Errorf("checkpoint header = {version:%d source:%q}, want {1 %q}", state.Version, state.Source, testSource)
+	}
+	if !slices.Equal(state.Completed, []string{"exports/a.jsonl", "exports/b.jsonl", "exports/c.jsonl"}) {
+		t.Errorf("checkpoint completed = %q, want sorted 3 objects", state.Completed)
+	}
+	if state.UpdatedAt.IsZero() {
+		t.Errorf("checkpoint updated_at is zero")
+	}
+
+	// Add a 4th object and resume; the 3 completed objects must never be opened.
+	e.gcs.put("exports/d.jsonl", jsonl(metricsLine(t, 2, metricTime)))
+	store2 := newCountingStore(t, e, nil)
+	cfg2 := e.config()
+	cfg2.Store = store2
+	cfg2.CheckpointFile = cpPath
+	rep2 := mustRun(t, cfg2)
+	if rep2.Objects != 1 || rep2.SkippedCheckpointed != 3 {
+		t.Fatalf("resume objects=%d skipped_checkpointed=%d, want 1 and 3", rep2.Objects, rep2.SkippedCheckpointed)
+	}
+	if got := store2.openedSorted(); !slices.Equal(got, []string{"exports/d.jsonl"}) {
+		t.Fatalf("resume opened = %q, want only exports/d.jsonl", got)
+	}
+	if got := e.bq.RowCount("otel_spans"); got != 3 {
+		t.Errorf("otel_spans rows = %d, want 3 (no duplicate append from resumed objects)", got)
+	}
+	if got := e.bq.RowCount("otel_metrics"); got != 2 {
+		t.Errorf("otel_metrics rows = %d, want 2", got)
+	}
+}
+
+func TestCheckpointDoesNotMarkFailedOrMalformedObjects(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/good.jsonl", jsonl(spansLine(t, 1, "good", spanStart)))
+	e.gcs.put("exports/malformed.jsonl", jsonl(spansLine(t, 1, "ok", spanStart), "{broken json"))
+	e.gcs.put("exports/unreadable.jsonl", jsonl(spansLine(t, 1, "unreadable", spanStart)))
+
+	cpPath := filepath.Join(t.TempDir(), "cp.json")
+	store1 := newCountingStore(t, e, map[string]error{"exports/unreadable.jsonl": errors.New("transient read failure")})
+	cfg := e.config()
+	cfg.Store = store1
+	cfg.CheckpointFile = cpPath
+	rep1, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("unexpected fatal error: %v", err)
+	}
+	if rep1.Complete() {
+		t.Fatalf("expected incomplete report with failures")
+	}
+
+	raw, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatalf("read checkpoint: %v", err)
+	}
+	var state struct {
+		Completed []string `json:"completed"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("unmarshal checkpoint: %v", err)
+	}
+	if !slices.Equal(state.Completed, []string{"exports/good.jsonl"}) {
+		t.Fatalf("completed = %q, want only [exports/good.jsonl]", state.Completed)
+	}
+
+	// Fix both failed objects and resume; only the two previously failed objects run.
+	e.gcs.put("exports/malformed.jsonl", jsonl(spansLine(t, 1, "fixed", spanStart)))
+	store2 := newCountingStore(t, e, nil)
+	cfg.Store = store2
+	rep2 := mustRun(t, cfg)
+	if rep2.SkippedCheckpointed != 1 || rep2.Objects != 2 {
+		t.Fatalf("resume skipped_checkpointed=%d objects=%d, want 1 and 2", rep2.SkippedCheckpointed, rep2.Objects)
+	}
+	if got := store2.openedSorted(); !slices.Equal(got, []string{"exports/malformed.jsonl", "exports/unreadable.jsonl"}) {
+		t.Fatalf("resume opened = %q, want malformed and unreadable only", got)
+	}
+}
+
+func TestCheckpointSourcePrefixMismatchRejected(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 1, "a", spanStart)))
+	e.gcs.put("other/a.jsonl", jsonl(spansLine(t, 1, "other", spanStart)))
+
+	cpPath := filepath.Join(t.TempDir(), "cp.json")
+	cfg1 := e.config()
+	cfg1.CheckpointFile = cpPath
+	mustRun(t, cfg1)
+
+	store2 := newCountingStore(t, e, nil)
+	cfg2 := e.config()
+	cfg2.Source = "gs://" + testBucket + "/other/"
+	cfg2.Store = store2
+	cfg2.CheckpointFile = cpPath
+	rep, err := Run(context.Background(), cfg2)
+	if err == nil {
+		t.Fatalf("expected error on checkpoint source mismatch, got nil (report=%+v)", rep)
+	}
+	if !strings.Contains(err.Error(), testSource) || !strings.Contains(err.Error(), cfg2.Source) {
+		t.Errorf("error %q should name both checkpoint source and current source", err)
+	}
+	if len(store2.openedSorted()) != 0 {
+		t.Errorf("opened objects on source mismatch: %q", store2.openedSorted())
+	}
+}
+
+func TestCheckpointCorruptAndInvalidFilesRejected(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		path    string
+		content string
+		wantErr string
+	}{
+		{
+			name:    "corrupt json",
+			path:    filepath.Join(dir, "corrupt.json"),
+			content: "{not valid json",
+			wantErr: "checkpoint",
+		},
+		{
+			name:    "unknown field",
+			path:    filepath.Join(dir, "unknown.json"),
+			content: `{"version":1,"source":"` + testSource + `","completed":[],"extra":true}`,
+			wantErr: "checkpoint",
+		},
+		{
+			name:    "trailing data",
+			path:    filepath.Join(dir, "trailing.json"),
+			content: `{"version":1,"source":"` + testSource + `","completed":[]} trailing`,
+			wantErr: "checkpoint",
+		},
+		{
+			name:    "unsupported version",
+			path:    filepath.Join(dir, "v2.json"),
+			content: `{"version":2,"source":"` + testSource + `","completed":[]}`,
+			wantErr: "version",
+		},
+		{
+			name:    "directory path",
+			path:    dir,
+			wantErr: "directory",
+		},
+		{
+			name:    "whitespace only path",
+			path:    "   ",
+			wantErr: "checkpoint",
+		},
+		{
+			name:    "nul byte in path",
+			path:    filepath.Join(dir, "bad\x00.json"),
+			wantErr: "checkpoint",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.content != "" {
+				if err := os.WriteFile(tc.path, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e := newTestEnv(t)
+			cfg := e.config()
+			cfg.CheckpointFile = tc.path
+			_, err := Run(context.Background(), cfg)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckpointDryRunReadsButNeverWrites(t *testing.T) {
+	e := newTestEnv(t)
+	e.gcs.put("exports/a.jsonl", jsonl(spansLine(t, 2, "a", spanStart)))
+	e.gcs.put("exports/b.jsonl", jsonl(spansLine(t, 3, "b", spanStart.Add(time.Minute))))
+
+	// Case 1: Checkpoint does not exist yet -> dry run must NOT create it.
+	missingCP := filepath.Join(t.TempDir(), "does-not-exist", "cp.json")
+	cfg1 := e.config()
+	cfg1.DryRun = true
+	cfg1.CheckpointFile = missingCP
+	rep1 := mustRun(t, cfg1)
+	if rep1.Objects != 2 || rep1.SkippedCheckpointed != 0 {
+		t.Fatalf("dry run without checkpoint: objects=%d skipped=%d, want 2 and 0", rep1.Objects, rep1.SkippedCheckpointed)
+	}
+	if _, err := os.Stat(missingCP); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry run must not create checkpoint file, stat err=%v", err)
+	}
+
+	// Case 2: Checkpoint exists with a.jsonl completed -> dry run skips a.jsonl and never modifies the file.
+	existingCP := filepath.Join(t.TempDir(), "existing.json")
+	initialContent := fmt.Sprintf(`{"version":1,"source":%q,"completed":["exports/a.jsonl"],"updated_at":"2026-01-01T00:00:00Z"}`+"\n", testSource)
+	if err := os.WriteFile(existingCP, []byte(initialContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := newCountingStore(t, e, nil)
+	cfg2 := e.config()
+	cfg2.DryRun = true
+	cfg2.Store = store
+	cfg2.CheckpointFile = existingCP
+	rep2 := mustRun(t, cfg2)
+	if rep2.SkippedCheckpointed != 1 || rep2.Objects != 1 {
+		t.Fatalf("dry run with checkpoint: skipped=%d objects=%d, want 1 and 1", rep2.SkippedCheckpointed, rep2.Objects)
+	}
+	if got := store.openedSorted(); !slices.Equal(got, []string{"exports/b.jsonl"}) {
+		t.Fatalf("dry run opened = %q, want only exports/b.jsonl", got)
+	}
+	if rep2.Signals[0].WouldAppend == nil || rep2.Signals[0].WouldAppend.Rows != 3 {
+		t.Fatalf("dry run would_append = %+v, want 3 rows from b.jsonl", rep2.Signals[0].WouldAppend)
+	}
+	after, err := os.ReadFile(existingCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != initialContent {
+		t.Errorf("dry run modified checkpoint file!\nbefore: %s\nafter:  %s", initialContent, string(after))
+	}
+}
+
+func TestCheckpointAtomicWriteOrderAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	cpPath := filepath.Join(dir, "cp.json")
+
+	var events []string
+	var mu sync.Mutex
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	origFS := defaultCheckpointFS
+	t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+	var createdTmp string
+	defaultCheckpointFS = checkpointFS{
+		createTemp: func(d, pattern string) (*os.File, error) {
+			if d != dir {
+				t.Errorf("temp file dir = %q, want %q", d, dir)
+			}
+			f, err := origFS.createTemp(d, pattern)
+			if err == nil {
+				createdTmp = f.Name()
+			}
+			record("createTemp")
+			return f, err
+		},
+		chmod: func(f *os.File, mode os.FileMode) error {
+			if mode != 0o600 {
+				t.Errorf("chmod mode = %#o, want 0600", mode)
+			}
+			record("chmod")
+			return origFS.chmod(f, mode)
+		},
+		syncFile: func(f *os.File) error {
+			record("syncFile")
+			return origFS.syncFile(f)
+		},
+		rename: func(oldpath, newpath string) error {
+			if oldpath != createdTmp || newpath != cpPath {
+				t.Errorf("rename(%q, %q), want (%q, %q)", oldpath, newpath, createdTmp, cpPath)
+			}
+			record("rename")
+			return origFS.rename(oldpath, newpath)
+		},
+		remove: func(name string) error {
+			record("remove")
+			return origFS.remove(name)
+		},
+		syncDir: func(d string) error {
+			if d != dir {
+				t.Errorf("syncDir(%q), want %q", d, dir)
+			}
+			record("syncDir")
+			return origFS.syncDir(d)
+		},
+	}
+
+	cp, err := openCheckpoint(cpPath, testSource, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint: %v", err)
+	}
+	if err := cp.markCompleted("exports/a.jsonl"); err != nil {
+		t.Fatalf("markCompleted: %v", err)
+	}
+	wantOrder := []string{"createTemp", "chmod", "syncFile", "rename", "syncDir"}
+	if !slices.Equal(events, wantOrder) {
+		t.Errorf("write order = %v, want %v", events, wantOrder)
+	}
+
+	// Inject rename failure: temp file must be removed and in-memory state rolled back.
+	events = nil
+	defaultCheckpointFS.rename = func(_, _ string) error {
+		record("rename-fail")
+		return errors.New("injected rename error")
+	}
+	if err := cp.markCompleted("exports/b.jsonl"); err == nil {
+		t.Fatalf("expected error on rename failure")
+	}
+	if cp.isCompleted("exports/b.jsonl") {
+		t.Errorf("failed save must roll back in-memory completion for exports/b.jsonl")
+	}
+	if !slices.Contains(events, "remove") {
+		t.Errorf("expected temp file cleanup on rename failure, events=%v", events)
+	}
+}
+
+func TestCheckpointConcurrentWorkers(t *testing.T) {
+	e := newTestEnv(t)
+	const nObjects = 16
+	for i := range nObjects {
+		name := fmt.Sprintf("exports/obj-%02d.jsonl", i)
+		e.gcs.put(name, jsonl(spansLine(t, 1, fmt.Sprintf("s%02d", i), spanStart.Add(time.Duration(i)*time.Second))))
+	}
+	cpPath := filepath.Join(t.TempDir(), "concurrent.json")
+	cfg := e.config()
+	cfg.MaxWorkers = 8
+	cfg.CheckpointFile = cpPath
+	rep := mustRun(t, cfg)
+	if rep.Objects != nObjects || rep.FailureCount != 0 {
+		t.Fatalf("objects=%d failures=%d, want %d and 0", rep.Objects, rep.FailureCount, nObjects)
+	}
+
+	// Re-run with same checkpoint: every object must be skipped.
+	store2 := newCountingStore(t, e, nil)
+	cfg.Store = store2
+	rep2 := mustRun(t, cfg)
+	if rep2.SkippedCheckpointed != nObjects || rep2.Objects != 0 {
+		t.Fatalf("second run skipped=%d objects=%d, want %d and 0", rep2.SkippedCheckpointed, rep2.Objects, nObjects)
+	}
+	if len(store2.openedSorted()) != 0 {
+		t.Errorf("expected 0 opened objects on second run, got %d", len(store2.openedSorted()))
+	}
+}
+
+func TestCheckpointReportTextAndJSON(t *testing.T) {
+	rep := &Report{
+		Source:              testSource,
+		Project:             testProject,
+		Dataset:             testDataset,
+		Objects:             1,
+		SkippedCheckpointed: 2,
+		Skipped:             3,
+		Signals: []SignalReport{
+			{Signal: SignalTraces, Table: DefaultTracesTable, Records: 1, Appended: 1},
+		},
+		Failures: []Failure{},
+	}
+	var textBuf bytes.Buffer
+	if err := rep.WriteText(&textBuf); err != nil {
+		t.Fatal(err)
+	}
+	wantLine := "objects  1 archives, 2 checkpointed skipped, 3 other objects skipped, 0 with failures\n"
+	if !strings.Contains(textBuf.String(), wantLine) {
+		t.Errorf("WriteText missing %q:\n%s", wantLine, textBuf.String())
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := rep.WriteJSON(&jsonBuf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(jsonBuf.String(), `"skipped_checkpointed": 2`) {
+		t.Errorf("WriteJSON missing skipped_checkpointed:\n%s", jsonBuf.String())
+	}
+}

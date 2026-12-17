@@ -157,6 +157,26 @@ type Config struct {
 	// nothing is appended. WriteClientOptions is not used, so a dry run
 	// needs no BigQuery credentials.
 	DryRun bool
+	// CheckpointFile, when non-empty, points to an atomic JSON object ledger
+	// recording completed GCS object names for Config.Source. Restarted runs
+	// skip objects already recorded in the ledger and persist each newly
+	// completed object (only when the object finished with zero failures).
+	// Under DryRun, an existing checkpoint file is read to skip already
+	// completed objects, and the file is never created or modified.
+	CheckpointFile string
+	// StartTime, when non-nil, keeps only telemetry records whose effective
+	// timestamp is >= *StartTime.
+	StartTime *time.Time
+	// EndTime, when non-nil, keeps only telemetry records whose effective
+	// timestamp is < *EndTime.
+	EndTime *time.Time
+	// Limits overrides the structural transform limits applied before
+	// serialization (the exporter's limits.*). Nil means
+	// transform.DefaultLimits().
+	Limits *transform.Limits
+	// SynthesizeInsertID overrides the exporter's logs.synthesize_insert_id
+	// setting. Nil defaults to true, matching the exporter default.
+	SynthesizeInsertID *bool
 
 	// Redact enables client-side redaction (the exporter's
 	// redaction.enabled, which defaults to false). Like the live exporter,
@@ -306,6 +326,18 @@ func (c *Config) normalize() error {
 	if c.RetryMaxBackoff < c.RetryBackoff {
 		c.RetryMaxBackoff = c.RetryBackoff
 	}
+	if err := validateCheckpointPath(c.CheckpointFile); err != nil {
+		return err
+	}
+	if c.StartTime != nil && c.EndTime != nil && !c.StartTime.Before(*c.EndTime) {
+		return fmt.Errorf("start_time (%s) must be before end_time (%s)",
+			c.StartTime.UTC().Format(time.RFC3339Nano), c.EndTime.UTC().Format(time.RFC3339Nano))
+	}
+	if c.Limits != nil {
+		if err := c.Limits.Validate(); err != nil {
+			return err
+		}
+	}
 	if _, err := c.redactor(); err != nil {
 		return fmt.Errorf("redaction: %w", err)
 	}
@@ -426,12 +458,15 @@ type Report struct {
 	// appended, and each signal's WouldAppend says what a real run would
 	// append.
 	DryRun bool `json:"dry_run,omitempty"`
-	// Objects counts the .jsonl and .jsonl.gz objects found, and Skipped
-	// the other objects under the prefix. FailedObjects counts objects
-	// with at least one failure.
-	Objects       int `json:"objects"`
-	Skipped       int `json:"skipped"`
-	FailedObjects int `json:"failed_objects"`
+	// Objects counts the .jsonl and .jsonl.gz objects found,
+	// SkippedCheckpointed counts archive objects skipped because they were
+	// already recorded in Config.CheckpointFile, and Skipped counts the
+	// other (non-archive) objects under the prefix. FailedObjects counts
+	// objects with at least one failure.
+	Objects             int `json:"objects"`
+	SkippedCheckpointed int `json:"skipped_checkpointed,omitempty"`
+	Skipped             int `json:"skipped"`
+	FailedObjects       int `json:"failed_objects"`
 	// Lines counts the non-blank lines read. MalformedLines counts those
 	// that were not an OTLP JSON export request, and OtherSignalLines
 	// those of a signal Config.Signal did not select.
@@ -455,6 +490,9 @@ type SignalReport struct {
 	Table  string `json:"table"`
 	// Records counts the spans, log records, or metric data points read.
 	Records int64 `json:"records"`
+	// Filtered counts records excluded by Config.StartTime / Config.EndTime
+	// before transformation and append.
+	Filtered int64 `json:"filtered,omitempty"`
 	// Appended counts the rows BigQuery acknowledged. A dry run appends
 	// nothing, so there it is zero.
 	Appended int64 `json:"appended"`
@@ -529,8 +567,13 @@ func (r *Report) WriteText(w io.Writer) error {
 	if r.DryRun {
 		b.WriteString("DRY RUN  nothing is appended to BigQuery\n")
 	}
-	fmt.Fprintf(&b, "objects  %d archives, %d other objects skipped, %d with failures\n",
-		r.Objects, r.Skipped, r.FailedObjects)
+	if r.SkippedCheckpointed > 0 {
+		fmt.Fprintf(&b, "objects  %d archives, %d checkpointed skipped, %d other objects skipped, %d with failures\n",
+			r.Objects, r.SkippedCheckpointed, r.Skipped, r.FailedObjects)
+	} else {
+		fmt.Fprintf(&b, "objects  %d archives, %d other objects skipped, %d with failures\n",
+			r.Objects, r.Skipped, r.FailedObjects)
+	}
 	fmt.Fprintf(&b, "lines    %d read, %d malformed, %d of other signals\n",
 		r.Lines, r.MalformedLines, r.OtherSignalLines)
 	// rows totals the rows appended or, in a dry run, the rows that would
@@ -559,8 +602,12 @@ func (r *Report) WriteText(w io.Writer) error {
 		} else {
 			rows += s.Appended
 		}
-		fmt.Fprintf(&b, "%-8s %s: %d %s, %s, %d rejected%s, %d unwritten\n",
-			s.Signal, s.Table, s.Records, recordUnit(s.Signal), sent, rejected, detail, s.Unwritten)
+		filtered := ""
+		if s.Filtered > 0 {
+			filtered = fmt.Sprintf(", %d filtered", s.Filtered)
+		}
+		fmt.Fprintf(&b, "%-8s %s: %d %s%s, %s, %d rejected%s, %d unwritten\n",
+			s.Signal, s.Table, s.Records, recordUnit(s.Signal), filtered, sent, rejected, detail, s.Unwritten)
 	}
 	for _, f := range r.Failures {
 		where := f.Object
@@ -640,6 +687,14 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}
 	}
 
+	var cp *checkpoint
+	if cfg.CheckpointFile != "" {
+		cp, err = openCheckpoint(cfg.CheckpointFile, cfg.Source, cfg.DryRun, cfg.Now)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	store := cfg.Store
 	if store == nil {
 		gs, err := newGCSStore(ctx, cfg, cfg.StorageClientOptions...)
@@ -665,16 +720,27 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	// close, so a close error loses nothing.
 	defer closeSinks()
 
+	limits := transform.DefaultLimits()
+	if cfg.Limits != nil {
+		limits = *cfg.Limits
+	}
+	synthInsertID := true
+	if cfg.SynthesizeInsertID != nil {
+		synthInsertID = *cfg.SynthesizeInsertID
+	}
+
 	r := &run{
-		cfg:    cfg,
-		store:  store,
-		bucket: bucket,
-		sinks:  sinks,
+		cfg:        cfg,
+		store:      store,
+		bucket:     bucket,
+		sinks:      sinks,
+		checkpoint: cp,
+		window:     timeWindow{start: cfg.StartTime, end: cfg.EndTime},
 		opts: transform.Options{
-			Limits:             transform.DefaultLimits(),
+			Limits:             limits,
 			LogNameAttribute:   cfg.LogNameAttribute,
 			InsertIDAttribute:  cfg.InsertIDAttribute,
-			SynthesizeInsertID: true,
+			SynthesizeInsertID: synthInsertID,
 			MaxRowBytes:        maxRowBytes,
 			Now:                cfg.Now,
 			Redactor:           rd,
@@ -823,11 +889,13 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 
 // run is the state of one Run call.
 type run struct {
-	cfg    Config
-	store  ObjectStore
-	bucket string
-	sinks  map[string]*sink
-	opts   transform.Options
+	cfg        Config
+	store      ObjectStore
+	bucket     string
+	sinks      map[string]*sink
+	checkpoint *checkpoint
+	window     timeWindow
+	opts       transform.Options
 
 	mu     sync.Mutex
 	report Report
@@ -856,6 +924,12 @@ func (r *run) execute(parent context.Context, prefix string) error {
 		if !isArchive(obj.Name) {
 			r.mu.Lock()
 			r.report.Skipped++
+			r.mu.Unlock()
+			return nil
+		}
+		if r.checkpoint != nil && r.checkpoint.isCompleted(obj.Name) {
+			r.mu.Lock()
+			r.report.SkippedCheckpointed++
 			r.mu.Unlock()
 			return nil
 		}
@@ -904,6 +978,7 @@ func (r *run) abort(err error) {
 // signalStats counts one signal, for one object or for the whole run.
 type signalStats struct {
 	records  int64
+	filtered int64
 	encoded  int64
 	appended int64
 	// wouldAppend and wouldAppendBytes count, in a dry run, the rows of the
@@ -956,6 +1031,11 @@ func (r *run) object(ctx context.Context, obj Object) {
 	var permanent *PermanentError
 	switch {
 	case err == nil:
+		if r.checkpoint != nil && !r.cfg.DryRun && st.failureCount == 0 && ctx.Err() == nil {
+			if saveErr := r.checkpoint.markCompleted(obj.Name); saveErr != nil {
+				r.abort(fmt.Errorf("saving checkpoint for %s: %w", obj.Name, saveErr))
+			}
+		}
 	case errors.As(err, &permanent):
 		// Run returns it; recording it once per object would only repeat it.
 		r.abort(err)
@@ -982,6 +1062,7 @@ func (r *run) merge(st *objectStats, err error) {
 			r.totals[name] = total
 		}
 		total.records += s.records
+		total.filtered += s.filtered
 		total.encoded += s.encoded
 		total.appended += s.appended
 		total.wouldAppend += s.wouldAppend
@@ -1028,6 +1109,7 @@ func (r *run) finish() *Report {
 			Signal:   name,
 			Table:    r.cfg.table(name),
 			Records:  s.records,
+			Filtered: s.filtered,
 			Appended: s.appended,
 			// The built rows that were neither appended (in a dry run,
 			// counted as rows a real run would append) nor refused by the
@@ -1239,6 +1321,12 @@ func (r *run) line(ctx context.Context, st *objectStats, b *batcher, n int64, li
 			break
 		}
 		s.records += int64(td.SpanCount())
+		if r.window.active() {
+			s.filtered += r.window.filterTraces(td)
+			if td.SpanCount() == 0 {
+				return nil
+			}
+		}
 		rows, rejects = transform.SpanRows(td, r.opts)
 	case SignalLogs:
 		ld, uerr := (&plog.JSONUnmarshaler{}).UnmarshalLogs(line)
@@ -1247,6 +1335,12 @@ func (r *run) line(ctx context.Context, st *objectStats, b *batcher, n int64, li
 			break
 		}
 		s.records += int64(ld.LogRecordCount())
+		if r.window.active() {
+			s.filtered += r.window.filterLogs(ld)
+			if ld.LogRecordCount() == 0 {
+				return nil
+			}
+		}
 		rows, rejects = transform.LogRows(ld, r.opts)
 	default:
 		md, uerr := (&pmetric.JSONUnmarshaler{}).UnmarshalMetrics(line)
@@ -1255,6 +1349,12 @@ func (r *run) line(ctx context.Context, st *objectStats, b *batcher, n int64, li
 			break
 		}
 		s.records += int64(md.DataPointCount())
+		if r.window.active() {
+			s.filtered += r.window.filterMetrics(md)
+			if md.DataPointCount() == 0 {
+				return nil
+			}
+		}
 		rows, rejects = transform.MetricRows(md, r.opts)
 	}
 	if err != nil {
