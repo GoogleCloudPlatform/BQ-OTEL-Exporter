@@ -977,3 +977,283 @@ func assertIntegrationTrajectoryDryRunAndPartitionFilter(ctx context.Context, cl
 	}
 	return nil
 }
+
+// TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery verifies that
+// cold-start and idempotent restart with AutoCreate.CompanionTVFs enabled on
+// require_partition_filter=true base tables skip the three unprunable companion
+// views, provision all three bounded-window companion TVFs when exporters start
+// in traces -> logs -> metrics order, and produce TVFs that pass BigQuery
+// dry-run partition-filter validation without full-table scan errors.
+func TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery(t *testing.T) {
+	project := os.Getenv("BQ_PROJECT")
+	if project == "" {
+		if os.Getenv("REQUIRE_LIVE_BQ") == "1" {
+			t.Fatal("REQUIRE_LIVE_BQ=1 is set but BQ_PROJECT is empty")
+		}
+		t.Skip("BQ_PROJECT is unset; skipping live BigQuery companion TVF require_partition_filter integration test")
+	}
+	location := os.Getenv("BQ_LOCATION")
+	if location == "" {
+		location = "US"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	// Register cancel first so t.Cleanup's LIFO order runs dataset deletion
+	// and admin.Close before canceling ctx.
+	t.Cleanup(cancel)
+	dataset := testsupport.UniqueEphemeralDatasetID("otel_exporter_tvf_rpf_it")
+
+	admin, _, cleanupAdmin := testsupport.NewLiveBigQueryClient(ctx, t, project)
+	t.Cleanup(cleanupAdmin)
+
+	cfg := validConfig()
+	cfg.Project = project
+	cfg.Dataset = dataset
+	cfg.Location = location
+	// Leave cfg.TimeoutSettings.Timeout at the 5s default from
+	// createDefaultConfig() so cold-dataset provisioning exercises per-call
+	// metadata and DDL timeouts rather than an artificially raised budget.
+	cfg.AutoCreate.Dataset = true
+	cfg.AutoCreate.Tables = true
+	cfg.AutoCreate.CompanionViews = true
+	cfg.AutoCreate.AllowUnprunableViews = false
+	cfg.AutoCreate.CompanionTVFs = true
+	cfg.Traces.RequirePartitionFilter = true
+	cfg.Logs.RequirePartitionFilter = true
+	cfg.Metrics.RequirePartitionFilter = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate(): %v", err)
+	}
+	settings := component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: noop.NewMeterProvider(),
+	}
+
+	// Start exporters in traces -> logs -> metrics order so prerequisite views
+	// (otel_spans_dedup, v_gen_ai_spans, otel_logs_dedup, v_gen_ai_metrics)
+	// exist on cold start for all three companion TVFs.
+	traces, err := newTracesExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startAndRegisterColdStartCleanup(
+		ctx,
+		func(ctx context.Context) error { return traces.start(ctx, nil) },
+		traces.signalExporter,
+		t.Cleanup,
+		func(err error) { t.Errorf("%v", err) },
+		admin,
+		dataset,
+		t.Fatalf,
+	)
+	defer func() { _ = traces.shutdown(context.Background()) }()
+	if !traces.createdDataset.Load() {
+		t.Fatalf("first trace startup did not cold-create dataset %s.%s (createdDataset=false)", project, dataset)
+	}
+
+	logs, err := newLogsExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := logs.start(ctx, nil); err != nil {
+		t.Fatalf("first log startup: %v", err)
+	}
+	defer func() { _ = logs.shutdown(context.Background()) }()
+	if logs.createdDataset.Load() {
+		t.Fatalf("first log startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
+	}
+
+	metrics, err := newMetricsExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := metrics.start(ctx, nil); err != nil {
+		t.Fatalf("first metric startup: %v", err)
+	}
+	defer func() { _ = metrics.shutdown(context.Background()) }()
+	if metrics.createdDataset.Load() {
+		t.Fatalf("first metric startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
+	}
+
+	for _, table := range []string{cfg.Traces.Table, cfg.Logs.Table, cfg.Metrics.Table} {
+		md, err := admin.Dataset(dataset).Table(table).Metadata(ctx)
+		if err != nil {
+			t.Fatalf("table %s metadata: %v", table, err)
+		}
+		if !tableRequiresPartitionFilter(md) {
+			t.Errorf("table %s RequirePartitionFilter = false, want true", table)
+		}
+		unfiltered := admin.Query(fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.%s`", project, dataset, table))
+		unfiltered.Location = location
+		unfiltered.DryRun = true
+		if _, rpfErr := unfiltered.Run(ctx); rpfErr == nil {
+			t.Errorf("dry-run unfiltered SELECT over %s with require_partition_filter=true succeeded, want rejection", table)
+		} else {
+			lowerErr := strings.ToLower(rpfErr.Error())
+			if !strings.Contains(lowerErr, "partition") || !strings.Contains(lowerErr, "filter") {
+				t.Errorf("dry-run unfiltered SELECT over %s error = %v, want partition filter rejection", table, rpfErr)
+			}
+		}
+	}
+
+	for _, view := range []string{
+		cfg.Traces.Table + "_dedup",
+		cfg.Logs.Table + "_dedup",
+		cfg.Metrics.Table + "_dedup",
+		schema.SpansAsAllSpansViewName,
+		schema.LogsAsAllLogsViewName,
+		schema.GenAISpansViewName,
+		schema.GenAIMetricsViewName,
+		schema.GenAIModelCostsViewName,
+		schema.GenAISessionsViewName,
+		schema.GenAIToolUsageViewName,
+		schema.MCPSpansViewName,
+		schema.MCPToolUsageViewName,
+	} {
+		if _, err := admin.Dataset(dataset).Table(view).Metadata(ctx); err != nil {
+			t.Errorf("prunable view %s metadata: %v", view, err)
+		}
+	}
+
+	assertSkippedUnprunableViews := func(phase string) {
+		for _, view := range []string{
+			schema.GenAILogsViewName,
+			schema.GenAIMetricExemplarsViewName,
+			schema.GenAIAgentTrajectoryViewName,
+		} {
+			_, err := admin.Dataset(dataset).Table(view).Metadata(ctx)
+			if err == nil {
+				t.Errorf("%s: unprunable view %s exists, want skipped when require_partition_filter=true and allow_unprunable_views=false", phase, view)
+				continue
+			}
+			if !isNotFound(err) {
+				t.Errorf("%s: unprunable view %s metadata error = %v, want NotFound", phase, view, err)
+			}
+		}
+	}
+	assertSkippedUnprunableViews("cold start")
+
+	wantQueries := schema.CompanionTVFQueries(project, dataset, cfg.Traces.Table, cfg.Logs.Table)
+	tvfCases := []struct {
+		name     string
+		args     []string
+		callArgs string
+	}{
+		{
+			name:     schema.GenAILogsTVFName,
+			args:     []string{"start_ts", "end_ts"},
+			callArgs: "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR), CURRENT_TIMESTAMP()",
+		},
+		{
+			name:     schema.GenAIMetricExemplarsTVFName,
+			args:     []string{"start_ts", "end_ts"},
+			callArgs: "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR), CURRENT_TIMESTAMP()",
+		},
+		{
+			name: schema.GenAIAgentTrajectoryTVFName,
+			args: []string{"start_ts", "end_ts", "context_start_ts", "context_end_ts"},
+			callArgs: "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR), CURRENT_TIMESTAMP(), " +
+				"TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 25 HOUR), TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)",
+		},
+	}
+
+	firstModified := make(map[string]time.Time, len(tvfCases))
+	verifyTVFs := func(phase string, recordModified bool) {
+		for _, tc := range tvfCases {
+			md, err := admin.Dataset(dataset).Routine(tc.name).Metadata(ctx)
+			if err != nil {
+				t.Errorf("%s: companion TVF %s metadata: %v", phase, tc.name, err)
+				continue
+			}
+			if !routineMatches(md, tc.args, wantQueries[tc.name]) {
+				t.Errorf("%s: companion TVF %s metadata did not match expected routine definition (type=%q, lang=%q, args=%d)",
+					phase, tc.name, md.Type, md.Language, len(md.Arguments))
+			}
+			if recordModified {
+				firstModified[tc.name] = md.LastModifiedTime
+			} else if wantMod, ok := firstModified[tc.name]; ok && !md.LastModifiedTime.Equal(wantMod) {
+				t.Errorf("%s: companion TVF %s LastModifiedTime = %v, want unchanged %v (expected idempotent metadata-match skip)",
+					phase, tc.name, md.LastModifiedTime, wantMod)
+			}
+
+			q := admin.Query(fmt.Sprintf(
+				"SELECT * FROM `%s.%s.%s`(%s)",
+				project, dataset, tc.name, tc.callArgs,
+			))
+			q.Location = location
+			q.DryRun = true
+			dryJob, err := q.Run(ctx)
+			if err != nil {
+				t.Errorf("%s: companion TVF %s dry-run failed: %v", phase, tc.name, err)
+				continue
+			}
+			st := dryJob.LastStatus()
+			if st == nil {
+				t.Errorf("%s: companion TVF %s dry-run returned nil status", phase, tc.name)
+				continue
+			}
+			if err := st.Err(); err != nil {
+				t.Errorf("%s: companion TVF %s dry-run status error: %v", phase, tc.name, err)
+				continue
+			}
+			if st.Statistics == nil {
+				t.Errorf("%s: companion TVF %s dry-run returned nil statistics", phase, tc.name)
+				continue
+			}
+			if got := st.Statistics.TotalBytesProcessed; got != 0 {
+				t.Errorf("%s: companion TVF %s dry-run TotalBytesProcessed = %d, want 0 on empty tables", phase, tc.name, got)
+			}
+		}
+	}
+	verifyTVFs("cold start", true)
+
+	// Verify second startup per signal is idempotent against existing RPF
+	// tables, views, and companion TVFs.
+	secondTraces, err := newTracesExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secondTraces.start(ctx, nil); err != nil {
+		t.Fatalf("second trace startup was not idempotent: %v", err)
+	}
+	secondTracesCreated := secondTraces.createdDataset.Load()
+	if err := secondTraces.shutdown(ctx); err != nil {
+		t.Fatalf("second trace shutdown: %v", err)
+	}
+	if secondTracesCreated {
+		t.Fatalf("second trace startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
+	}
+
+	secondLogs, err := newLogsExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secondLogs.start(ctx, nil); err != nil {
+		t.Fatalf("second log startup was not idempotent: %v", err)
+	}
+	secondLogsCreated := secondLogs.createdDataset.Load()
+	if err := secondLogs.shutdown(ctx); err != nil {
+		t.Fatalf("second log shutdown: %v", err)
+	}
+	if secondLogsCreated {
+		t.Fatalf("second log startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
+	}
+
+	secondMetrics, err := newMetricsExporter(settings, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secondMetrics.start(ctx, nil); err != nil {
+		t.Fatalf("second metric startup was not idempotent: %v", err)
+	}
+	secondMetricsCreated := secondMetrics.createdDataset.Load()
+	if err := secondMetrics.shutdown(ctx); err != nil {
+		t.Fatalf("second metric shutdown: %v", err)
+	}
+	if secondMetricsCreated {
+		t.Fatalf("second metric startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
+	}
+
+	assertSkippedUnprunableViews("second start")
+	verifyTVFs("second start", false)
+}
