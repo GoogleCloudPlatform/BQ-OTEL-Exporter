@@ -96,13 +96,15 @@ func (s checkpointScope) diff(other checkpointScope) []string {
 // append a checkpoint ledger. Tests swap fields to verify durability ordering
 // and error handling.
 type checkpointFS struct {
-	createTemp func(dir, pattern string) (*os.File, error)
-	openAppend func(name string) (*os.File, error)
-	chmod      func(f *os.File, mode os.FileMode) error
-	syncFile   func(f *os.File) error
-	rename     func(oldpath, newpath string) error
-	remove     func(name string) error
-	syncDir    func(dir string) error
+	createTemp   func(dir, pattern string) (*os.File, error)
+	openAppend   func(name string) (*os.File, error)
+	writeFile    func(f *os.File, p []byte) (int, error)
+	truncateFile func(f *os.File, size int64) error
+	chmod        func(f *os.File, mode os.FileMode) error
+	syncFile     func(f *os.File) error
+	rename       func(oldpath, newpath string) error
+	remove       func(name string) error
+	syncDir      func(dir string) error
 }
 
 var defaultCheckpointFS = checkpointFS{
@@ -110,11 +112,13 @@ var defaultCheckpointFS = checkpointFS{
 	openAppend: func(name string) (*os.File, error) {
 		return os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
 	},
-	chmod:    func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) },
-	syncFile: func(f *os.File) error { return f.Sync() },
-	rename:   os.Rename,
-	remove:   os.Remove,
-	syncDir:  syncDirectoryBestEffort,
+	writeFile:    func(f *os.File, p []byte) (int, error) { return f.Write(p) },
+	truncateFile: func(f *os.File, size int64) error { return f.Truncate(size) },
+	chmod:        func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) },
+	syncFile:     func(f *os.File) error { return f.Sync() },
+	rename:       os.Rename,
+	remove:       os.Remove,
+	syncDir:      syncDirectoryBestEffort,
 }
 
 func syncDirectoryBestEffort(dir string) error {
@@ -173,10 +177,13 @@ type checkpoint struct {
 	dryRun bool
 	now    func() time.Time
 
-	mu         sync.Mutex
-	completed  map[string]struct{}
-	fileExists bool
-	fileBytes  int64
+	mu              sync.Mutex
+	completed       map[string]struct{}
+	headerUpdatedAt time.Time
+	fileExists      bool
+	fileBytes       int64
+	reservedBytes   int64
+	writeErr        error
 }
 
 func validateCheckpointPath(path string) error {
@@ -232,6 +239,12 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 			}
 			if !dirInfo.IsDir() {
 				return nil, fmt.Errorf("checkpoint parent %q is not a directory", dir)
+			}
+			// Create the header-only ledger atomically upfront so unwritable
+			// directories or over-limit headers fail fast before any GCS read
+			// or BigQuery append.
+			if werr := cp.writeFullLocked(); werr != nil {
+				return nil, fmt.Errorf("initializing checkpoint file %q: %w", path, werr)
 			}
 		}
 		return cp, nil
@@ -340,18 +353,54 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 		cp.completed[entry.Object] = struct{}{}
 	}
 
+	cp.headerUpdatedAt = header.UpdatedAt.UTC()
 	cp.fileExists = true
 	cp.fileBytes = int64(len(data))
 
-	// Compact atomically on open if duplicate entries exist, a torn tail record
-	// was discarded, or the ledger lacks a terminating newline before future
-	// O_APPEND writes; dry-run never modifies the file.
-	if !dryRun && (hasDuplicates || hasTornTail || !hasTrailingNewline) {
-		if err := cp.writeFullLocked(); err != nil {
-			return nil, fmt.Errorf("compacting checkpoint file %q: %w", path, err)
+	// For non-dry runs, verify write access immediately before any object is
+	// read or appended, and compact atomically if duplicate entries exist, a
+	// torn tail record was discarded, or the ledger lacks a terminating newline
+	// before future O_APPEND writes. Dry-run never opens for write or mutates.
+	if !dryRun {
+		if err := verifyCheckpointWritable(path, info); err != nil {
+			return nil, err
+		}
+		if hasDuplicates || hasTornTail || !hasTrailingNewline {
+			if err := cp.writeFullLocked(); err != nil {
+				return nil, fmt.Errorf("compacting checkpoint file %q: %w", path, err)
+			}
 		}
 	}
 	return cp, nil
+}
+
+func verifyCheckpointWritable(path string, origInfo os.FileInfo) error {
+	fs := defaultCheckpointFS
+	f, err := fs.openAppend(path)
+	if err != nil {
+		return fmt.Errorf("opening checkpoint file %q for write verification: %w", path, err)
+	}
+	fInfo, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat checkpoint file %q: %w", path, serr)
+	}
+	if !fInfo.Mode().IsRegular() || !os.SameFile(origInfo, fInfo) {
+		_ = f.Close()
+		return fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing checkpoint file %q: %w", path, err)
+	}
+	return nil
+}
+
+func checkpointEntryLine(name string) ([]byte, error) {
+	line, err := json.Marshal(checkpointEntry{Object: name})
+	if err != nil {
+		return nil, fmt.Errorf("encoding checkpoint entry: %w", err)
+	}
+	return append(line, '\n'), nil
 }
 
 func (c *checkpoint) isCompleted(name string) bool {
@@ -361,11 +410,67 @@ func (c *checkpoint) isCompleted(name string) bool {
 	return ok
 }
 
-func (c *checkpoint) markCompleted(name string) error {
+// reserveCapacity verifies under c.mu that appending name fits within
+// checkpointMaxBytes alongside all in-flight reservations and reserves its
+// exact serialized JSONL line length before the object is read or appended to
+// BigQuery. Every successful non-zero reservation must be balanced by either
+// completeReserved or releaseReservation.
+func (c *checkpoint) reserveCapacity(name string) (int64, error) {
+	if c.dryRun {
+		return 0, nil
+	}
+	line, err := checkpointEntryLine(name)
+	if err != nil {
+		return 0, err
+	}
+	needed := int64(len(line))
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.writeErr != nil {
+		return 0, fmt.Errorf("checkpoint file %q previously failed: %w", c.path, c.writeErr)
+	}
+	if _, existed := c.completed[name]; existed {
+		return 0, nil
+	}
+	limit := checkpointMaxBytes
+	if c.fileBytes+c.reservedBytes+needed > limit {
+		return 0, fmt.Errorf("checkpoint file %q would exceed maximum size of %d bytes", c.path, limit)
+	}
+	c.reservedBytes += needed
+	return needed, nil
+}
+
+func (c *checkpoint) releaseReservation(reserved int64) {
+	if reserved <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.reservedBytes -= reserved
+	if c.reservedBytes < 0 {
+		c.reservedBytes = 0
+	}
+	c.mu.Unlock()
+}
+
+func (c *checkpoint) markCompleted(name string) error {
+	return c.completeReserved(name, 0)
+}
+
+func (c *checkpoint) completeReserved(name string, reserved int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if reserved > 0 {
+		c.reservedBytes -= reserved
+		if c.reservedBytes < 0 {
+			c.reservedBytes = 0
+		}
+	}
 	if c.dryRun {
 		return nil
+	}
+	if c.writeErr != nil {
+		return fmt.Errorf("checkpoint file %q previously failed: %w", c.path, c.writeErr)
 	}
 	if _, existed := c.completed[name]; existed {
 		return nil
@@ -376,7 +481,6 @@ func (c *checkpoint) markCompleted(name string) error {
 			delete(c.completed, name)
 			return err
 		}
-		c.fileExists = true
 		return nil
 	}
 	if err := c.appendEntryLocked(name); err != nil {
@@ -393,6 +497,13 @@ func (c *checkpoint) writeFullLocked() error {
 	}
 	slices.Sort(completed)
 
+	// Preserve original updated_at during open-time compaction so variable-width
+	// RFC3339Nano re-marshaling cannot push a valid near-cap ledger over
+	// checkpointMaxBytes.
+	updatedAt := c.headerUpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = c.now().UTC()
+	}
 	headerBytes, err := json.Marshal(checkpointHeader{
 		Version:      checkpointVersion,
 		Source:       c.scope.Source,
@@ -404,7 +515,7 @@ func (c *checkpoint) writeFullLocked() error {
 		TracesTable:  c.scope.TracesTable,
 		LogsTable:    c.scope.LogsTable,
 		MetricsTable: c.scope.MetricsTable,
-		UpdatedAt:    c.now().UTC(),
+		UpdatedAt:    updatedAt,
 	})
 	if err != nil {
 		return fmt.Errorf("encoding checkpoint header: %w", err)
@@ -445,7 +556,10 @@ func (c *checkpoint) writeFullLocked() error {
 		cleanupTmp()
 		return fmt.Errorf("setting checkpoint permissions: %w", err)
 	}
-	if _, err := tmp.Write(payload); err != nil {
+	if n, err := fs.writeFile(tmp, payload); err != nil || n != len(payload) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		cleanupTmp()
 		return fmt.Errorf("writing temporary checkpoint file: %w", err)
 	}
@@ -461,19 +575,21 @@ func (c *checkpoint) writeFullLocked() error {
 		_ = fs.remove(tmpName)
 		return fmt.Errorf("renaming checkpoint file: %w", err)
 	}
-	if err := fs.syncDir(dir); err != nil && !isIgnorableDirSyncError(err) {
-		return fmt.Errorf("syncing checkpoint directory: %w", err)
-	}
+	c.headerUpdatedAt = updatedAt
+	c.fileExists = true
 	c.fileBytes = int64(len(payload))
+	if err := fs.syncDir(dir); err != nil && !isIgnorableDirSyncError(err) {
+		c.writeErr = fmt.Errorf("syncing checkpoint directory: %w", err)
+		return c.writeErr
+	}
 	return nil
 }
 
 func (c *checkpoint) appendEntryLocked(name string) error {
-	line, err := json.Marshal(checkpointEntry{Object: name})
+	line, err := checkpointEntryLine(name)
 	if err != nil {
-		return fmt.Errorf("encoding checkpoint entry: %w", err)
+		return err
 	}
-	line = append(line, '\n')
 
 	limit := checkpointMaxBytes
 	if c.fileBytes+int64(len(line)) > limit {
@@ -507,21 +623,38 @@ func (c *checkpoint) appendEntryLocked(name string) error {
 		_ = f.Close()
 		return fmt.Errorf("checkpoint file %q changed or is not a regular file", c.path)
 	}
-	if fInfo.Size()+int64(len(line)) > limit {
+	origSize := fInfo.Size()
+	if origSize+int64(len(line)) > limit {
 		_ = f.Close()
 		return fmt.Errorf("checkpoint file %q would exceed maximum size of %d bytes", c.path, limit)
 	}
-	if _, err := f.Write(line); err != nil {
+	n, werr := fs.writeFile(f, line)
+	if werr == nil && n != len(line) {
+		werr = io.ErrShortWrite
+	}
+	if werr != nil {
+		errs := []error{fmt.Errorf("appending checkpoint file %q: %w", c.path, werr)}
+		if n > 0 {
+			if terr := fs.truncateFile(f, origSize); terr != nil {
+				errs = append(errs, fmt.Errorf("rolling back partial append to checkpoint file %q: %w", c.path, terr))
+			} else if rserr := fs.syncFile(f); rserr != nil {
+				errs = append(errs, fmt.Errorf("syncing rolled-back checkpoint file %q: %w", c.path, rserr))
+			}
+		}
 		_ = f.Close()
-		return fmt.Errorf("appending checkpoint file %q: %w", c.path, err)
+		joined := errors.Join(errs...)
+		c.writeErr = joined
+		return joined
 	}
 	if err := fs.syncFile(f); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("syncing checkpoint file %q: %w", c.path, err)
+		c.writeErr = fmt.Errorf("syncing checkpoint file %q: %w", c.path, err)
+		return c.writeErr
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("closing checkpoint file %q: %w", c.path, err)
+		c.writeErr = fmt.Errorf("closing checkpoint file %q: %w", c.path, err)
+		return c.writeErr
 	}
-	c.fileBytes = fInfo.Size() + int64(len(line))
+	c.fileBytes = origSize + int64(len(line))
 	return nil
 }

@@ -12,7 +12,6 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -135,7 +134,7 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
 		budget := maxExpandedYAMLNodes
-		expanded, err := decodeAndExpandNode(selectedNode, selectedID, map[*yaml.Node]struct{}{}, &budget)
+		expanded, err := decodeAndExpandNode(selectedNode, selectedID, map[*yaml.Node]struct{}{}, &budget, true)
 		if err != nil {
 			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 		}
@@ -146,7 +145,11 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 		rawMap = m
 	}
 
-	coerced, _ := coerceExpandedForType(rawMap, reflect.TypeFor[bigqueryexporter.Config]()).(map[string]any)
+	coercedAny, err := coerceExpandedForType(rawMap, reflect.TypeFor[bigqueryexporter.Config](), selectedID)
+	if err != nil {
+		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
+	}
+	coerced, _ := coercedAny.(map[string]any)
 	expCfg, ok := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config)
 	if !ok {
 		return nil, errors.New("unexpected bigquery exporter default config type")
@@ -243,10 +246,11 @@ func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string
 	}
 }
 
-// expandedString marks a scalar string produced by expanding a ${...}
-// environment reference so struct-guided coercion can parse bool/int/float
-// targets while preserving literal strings and numeric strings for string
-// targets.
+// expandedString marks a scalar string produced by expanding a whole-value
+// ${...} environment reference so struct-guided coercion can YAML-decode
+// non-string targets (slices, maps, structs, booleans, numbers) matching
+// Collector confmap while preserving raw strings verbatim for string and
+// configopaque.String targets.
 type expandedString string
 
 func unwrapAlias(node *yaml.Node) (*yaml.Node, error) {
@@ -262,7 +266,7 @@ func unwrapAlias(node *yaml.Node) (*yaml.Node, error) {
 	return cur, nil
 }
 
-func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*yaml.Node]struct{}, nodeBudget *int) (any, error) {
+func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*yaml.Node]struct{}, nodeBudget *int, expandEnv bool) (any, error) {
 	if node == nil {
 		return nil, nil
 	}
@@ -280,7 +284,7 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 			return nil, fmt.Errorf("%s: circular YAML alias at line %d", fieldPath, node.Line)
 		}
 		activeAliases[target] = struct{}{}
-		val, err := decodeAndExpandNode(target, fieldPath, activeAliases, nodeBudget)
+		val, err := decodeAndExpandNode(target, fieldPath, activeAliases, nodeBudget, expandEnv)
 		delete(activeAliases, target)
 		return val, err
 	}
@@ -304,7 +308,7 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 				return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, key, kNode.Line)
 			}
 			seen[key] = struct{}{}
-			val, err := decodeAndExpandNode(vNode, fieldPath+"."+key, activeAliases, nodeBudget)
+			val, err := decodeAndExpandNode(vNode, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
 			if err != nil {
 				return nil, err
 			}
@@ -315,7 +319,7 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 	case yaml.SequenceNode:
 		out := make([]any, 0, len(node.Content))
 		for i, elem := range node.Content {
-			val, err := decodeAndExpandNode(elem, fmt.Sprintf("%s[%d]", fieldPath, i), activeAliases, nodeBudget)
+			val, err := decodeAndExpandNode(elem, fmt.Sprintf("%s[%d]", fieldPath, i), activeAliases, nodeBudget, expandEnv)
 			if err != nil {
 				return nil, err
 			}
@@ -329,14 +333,14 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 			return nil, fmt.Errorf("%s at line %d: %s", fieldPath, node.Line, describeYAMLError(err))
 		}
 		s, ok := decoded.(string)
-		if !ok {
+		if !ok || !expandEnv {
 			return decoded, nil
 		}
-		expanded, wasEnvRef, err := expandCollectorString(s)
+		expanded, wholeEnvRef, err := expandCollectorString(s)
 		if err != nil {
 			return nil, fmt.Errorf("%s at line %d: %w", fieldPath, node.Line, err)
 		}
-		if wasEnvRef {
+		if wholeEnvRef {
 			return expandedString(expanded), nil
 		}
 		return expanded, nil
@@ -354,14 +358,13 @@ type textSpan struct {
 // expandCollectorString expands Collector ${env:NAME}, ${env:NAME:-default},
 // ${NAME}, and $$ escapes. Environment values are preserved verbatim (their
 // own $$ sequences and ${...} tokens are neither unescaped nor re-expanded).
-// It reports whether any ${...} reference was expanded.
+// It reports whether the entire input was a single unescaped ${...} expression.
 func expandCollectorString(input string) (string, bool, error) {
 	if !strings.ContainsRune(input, '$') {
 		return input, false, nil
 	}
 
-	// Track whether the entire input is a single unescaped ${...} expression
-	// so struct-guided scalar coercion applies cleanly to typed fields.
+	wholeRef := isWholeValueEnvReference(input)
 	spans := []textSpan{{text: input, fromEnv: false}}
 	anyExpanded := false
 
@@ -380,7 +383,7 @@ func expandCollectorString(input string) (string, bool, error) {
 					b.WriteString(strings.ReplaceAll(sp.text, "$$", "$"))
 				}
 			}
-			return b.String(), anyExpanded, nil
+			return b.String(), wholeRef && anyExpanded, nil
 		}
 		anyExpanded = true
 		total := 0
@@ -393,6 +396,47 @@ func expandCollectorString(input string) (string, bool, error) {
 		spans = next
 	}
 	return "", false, errors.New("environment variable expansion exceeded maximum nesting depth")
+}
+
+// isWholeValueEnvReference reports whether s is a single unescaped "${...}"
+// expression spanning the entire string (with any balanced nested "${...}" or
+// escaped "$${...}" pairs inside it).
+func isWholeValueEnvReference(s string) bool {
+	if len(s) < 3 || s[0] != '$' || s[1] != '{' {
+		return false
+	}
+	var stack []openBrace
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '$':
+			j := i
+			for j < len(s) && s[j] == '$' {
+				j++
+			}
+			if j < len(s) && s[j] == '{' {
+				dollars := j - i
+				stack = append(stack, openBrace{
+					openIdx: j - 1,
+					escaped: dollars%2 == 0,
+				})
+				i = j + 1
+				continue
+			}
+			i = j
+		case '}':
+			if len(stack) == 0 {
+				return false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i == len(s)-1
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 // expandOneRound expands the first innermost unescaped ${...} inside non-env
@@ -545,42 +589,31 @@ func resolveEnvReference(expr string, exprMask []bool) (string, []bool, error) {
 }
 
 // coerceExpandedForType walks decoded YAML values alongside the target Go
-// struct type so values produced by ${env:...} expansion decode cleanly into
-// bool, int, and float fields under confmap's strict typing, while keeping
-// string/configopaque.String fields (including numeric strings) as strings.
-func coerceExpandedForType(val any, target reflect.Type) any {
+// struct type so whole-value ${env:...} expansions decode via YAML 1.2 for
+// non-string targets (slices, maps, structs, booleans, numbers) matching
+// Collector confmap.NewRetrievedFromYAML, while keeping string and
+// configopaque.String targets (including numeric strings and JSON payloads)
+// verbatim.
+func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any, error) {
 	for target != nil && target.Kind() == reflect.Pointer {
 		target = target.Elem()
 	}
 	switch v := val.(type) {
 	case expandedString:
 		s := string(v)
-		if target == nil || target == durationType {
-			return s
+		if target != nil && target.Kind() == reflect.String {
+			return s, nil
 		}
-		switch target.Kind() {
-		case reflect.Bool:
-			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
-				return b
-			}
-		case reflect.Int64:
-			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
-				return n
-			}
-		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32:
-			if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, target.Bits()); err == nil {
-				return int(n)
-			}
-		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-			if n, err := strconv.ParseUint(strings.TrimSpace(s), 10, target.Bits()); err == nil {
-				return n
-			}
-		case reflect.Float32, reflect.Float64:
-			if f, err := strconv.ParseFloat(strings.TrimSpace(s), target.Bits()); err == nil {
-				return f
+		decoded, err := decodeExpandedYAML(s, fieldPath)
+		if err != nil {
+			return nil, err
+		}
+		if target != nil && target != durationType && target.Kind() == reflect.Int64 {
+			if n, ok := decoded.(int); ok {
+				return int64(n), nil
 			}
 		}
-		return s
+		return decoded, nil
 
 	case map[string]any:
 		fieldTypes := structFieldTypes(target)
@@ -594,9 +627,13 @@ func coerceExpandedForType(val any, target reflect.Type) any {
 			if ft == nil {
 				ft = elemType
 			}
-			out[k] = coerceExpandedForType(item, ft)
+			coerced, err := coerceExpandedForType(item, ft, fieldPath+"."+k)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = coerced
 		}
-		return out
+		return out, nil
 
 	case []any:
 		var elemType reflect.Type
@@ -605,13 +642,39 @@ func coerceExpandedForType(val any, target reflect.Type) any {
 		}
 		out := make([]any, len(v))
 		for i, item := range v {
-			out[i] = coerceExpandedForType(item, elemType)
+			coerced, err := coerceExpandedForType(item, elemType, fmt.Sprintf("%s[%d]", fieldPath, i))
+			if err != nil {
+				return nil, err
+			}
+			out[i] = coerced
 		}
-		return out
+		return out, nil
 
 	default:
-		return val
+		return val, nil
 	}
+}
+
+func decodeExpandedYAML(s, fieldPath string) (any, error) {
+	var doc yaml.Node
+	dec := yaml.NewDecoder(bytes.NewReader([]byte(s)))
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s: invalid YAML in expanded environment value: %s", fieldPath, describeYAMLError(err))
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: invalid YAML in expanded environment value: %s", fieldPath, describeYAMLError(err))
+	} else if err == nil {
+		return nil, fmt.Errorf("%s: expanded environment value must be a single YAML document", fieldPath)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, nil
+	}
+	budget := maxExpandedYAMLNodes
+	return decodeAndExpandNode(doc.Content[0], fieldPath, map[*yaml.Node]struct{}{}, &budget, false)
 }
 
 func structFieldTypes(t reflect.Type) map[string]reflect.Type {
@@ -665,29 +728,84 @@ func describeYAMLError(err error) string {
 	return "invalid YAML syntax"
 }
 
-// sanitizeConfmapError strips raw decoded values (", value: ...") and any
-// multiline continuation lines that belong to those values from
-// mapstructure/confmap errors so secret values such as credentials.json or
-// multiline PEM keys are never echoed to stderr or logs.
+// sanitizeConfmapError strips raw decoded values (", value: ...") and parser
+// value echoes (such as time.ParseDuration or strconv.NumError payloads) from
+// mapstructure/confmap errors so secret values such as credentials.json,
+// multiline PEM keys, or multiline secrets containing "* " lines are never
+// echoed to stderr or logs.
 func sanitizeConfmapError(err error) string {
-	rawLines := strings.Split(err.Error(), "\n")
-	out := make([]string, 0, len(rawLines))
-	droppingValue := false
-	for _, line := range rawLines {
-		if droppingValue {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "decoding failed") {
-				droppingValue = false
-			} else {
-				continue
-			}
-		}
-		if idx := strings.Index(line, ", value:"); idx >= 0 {
-			out = append(out, line[:idx])
-			droppingValue = true
-			continue
-		}
-		out = append(out, line)
+	leaves := collectLeafErrors(err)
+	if len(leaves) == 0 {
+		return "invalid exporter configuration"
 	}
-	return strings.Join(out, "\n")
+	sanitized := make([]string, 0, len(leaves))
+	for _, leaf := range leaves {
+		if msg := sanitizeSingleConfmapError(leaf); msg != "" {
+			sanitized = append(sanitized, msg)
+		}
+	}
+	if len(sanitized) == 0 {
+		return "invalid exporter configuration"
+	}
+	if len(sanitized) == 1 {
+		return sanitized[0]
+	}
+	return "decoding failed:\n" + strings.Join(sanitized, "\n")
+}
+
+func collectLeafErrors(err error) []error {
+	if err == nil {
+		return nil
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		var out []error
+		for _, child := range multi.Unwrap() {
+			out = append(out, collectLeafErrors(child)...)
+		}
+		return out
+	}
+	// Walk single-unwrap chains (e.g. mapstructure's "decoding failed due to
+	// the following error(s):\n\n%w" wrapper) to reach an inner multi-error so
+	// each sub-error is sanitized independently.
+	for cur := errors.Unwrap(err); cur != nil; cur = errors.Unwrap(cur) {
+		if multi, ok := cur.(interface{ Unwrap() []error }); ok {
+			var out []error
+			for _, child := range multi.Unwrap() {
+				out = append(out, collectLeafErrors(child)...)
+			}
+			return out
+		}
+	}
+	return []error{err}
+}
+
+func sanitizeSingleConfmapError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Truncate everything from ", value:" to end-of-string with zero
+	// prefix-based resumption so multiline secrets containing "* " or
+	// "decoding failed" lines can never bypass redaction.
+	if idx := strings.Index(msg, ", value:"); idx >= 0 {
+		msg = msg[:idx]
+	}
+	// Strip echoed duration strings from time.ParseDuration errors (including
+	// mapstructure v2.5.0's wrapTimeParseDurationError, which only trims after
+	// the last space and can otherwise echo multi-word or multiline secrets).
+	for _, prefix := range []string{
+		"time: invalid duration",
+		"time: missing unit in duration",
+		"time: unknown unit",
+	} {
+		if idx := strings.Index(msg, prefix); idx >= 0 {
+			msg = msg[:idx+len(prefix)]
+			break
+		}
+	}
+	// Strip quoted values from any strconv.Parse* / strconv.NumError message.
+	if idx := strings.Index(msg, ": parsing \""); idx >= 0 {
+		msg = msg[:idx] + ": invalid syntax"
+	}
+	return strings.TrimSpace(msg)
 }

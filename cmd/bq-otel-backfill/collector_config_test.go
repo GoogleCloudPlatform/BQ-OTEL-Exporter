@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/collector/confmap"
+
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
 
 func TestLoadCollectorConfigSingleExporterFullFidelity(t *testing.T) {
@@ -344,7 +346,10 @@ exporters:
 	}
 
 	// coerceExpandedForType must preserve full 64-bit int64 without int narrowing.
-	got := coerceExpandedForType(expandedString("9000000000"), reflect.TypeFor[int64]())
+	got, err := coerceExpandedForType(expandedString("9000000000"), reflect.TypeFor[int64](), "test.int64")
+	if err != nil {
+		t.Fatalf("coerceExpandedForType(int64): %v", err)
+	}
 	v, ok := got.(int64)
 	if !ok || v != 9000000000 {
 		t.Errorf("coerceExpandedForType(int64) = %T(%v), want int64(9000000000)", got, got)
@@ -622,21 +627,312 @@ exporters:
 	})
 }
 
-func TestSanitizeConfmapErrorStripsMultilineValues(t *testing.T) {
-	raw := errors.New("2 error(s) decoding:\n\n" +
-		"* error decoding 'credentials.json': expected type 'string', got unconvertible type 'map[string]interface {}', value: map[key:-----BEGIN PRIVATE KEY-----\n" +
-		"SUPER_SECRET_PEM_LINE_2\n" +
-		"\n" +
-		"-----END PRIVATE KEY-----]\n" +
-		"* error decoding 'dataset': expected type 'string', got unconvertible type 'int', value: 42")
-
-	got := sanitizeConfmapError(raw)
-	if !strings.Contains(got, "* error decoding 'credentials.json'") || !strings.Contains(got, "* error decoding 'dataset'") {
-		t.Errorf("sanitized error dropped expected field context:\n%s", got)
+func resolveExporterWithLiveConfmap(t *testing.T, cfgYAML string, env map[string]string) (*bigqueryexporter.Config, error) {
+	t.Helper()
+	resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+		URIs:          []string{"yaml:config"},
+		DefaultScheme: "env",
+		ProviderFactories: []confmap.ProviderFactory{
+			confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+				return staticConfmapProvider{
+					scheme: "yaml",
+					retrieve: func(string) (*confmap.Retrieved, error) {
+						return confmap.NewRetrievedFromYAML([]byte(cfgYAML))
+					},
+				}
+			}),
+			confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+				return staticConfmapProvider{
+					scheme: "env",
+					retrieve: func(opaque string) (*confmap.Retrieved, error) {
+						name, fallback, hasFallback := strings.Cut(opaque, ":-")
+						if v, exists := env[name]; exists {
+							return confmap.NewRetrievedFromYAML([]byte(v))
+						}
+						if hasFallback {
+							return confmap.NewRetrievedFromYAML([]byte(fallback))
+						}
+						return confmap.NewRetrieved(nil)
+					},
+				}
+			}),
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
-	for _, secret := range []string{"BEGIN PRIVATE KEY", "SUPER_SECRET_PEM_LINE_2", "END PRIVATE KEY", ", value:", "42"} {
-		if strings.Contains(got, secret) {
-			t.Errorf("sanitized error leaked %q:\n%s", secret, got)
+	resolved, err := resolver.Resolve(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	sub, err := resolved.Sub("exporters::bigquery")
+	if err != nil {
+		return nil, err
+	}
+	expCfg, ok := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config)
+	if !ok {
+		t.Fatal("unexpected default config type")
+	}
+	if err := sub.Unmarshal(expCfg); err != nil {
+		return nil, err
+	}
+	return expCfg, nil
+}
+
+func TestCollectorConfigEnvYAMLStructuredAndTypedParity(t *testing.T) {
+	t.Run("flow and block YAML lists for redaction blocked_keys and blocked_value_patterns match confmap", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			blockedKeys  string
+			valuePats    string
+			wantKeys     []string
+			wantPatterns []string
+		}{
+			{
+				name:         "flow lists",
+				blockedKeys:  `[x-session, x-tenant-key]`,
+				valuePats:    `["tok-[0-9]{1,4}", "key-[a-z]{2,5}"]`,
+				wantKeys:     []string{"x-session", "x-tenant-key"},
+				wantPatterns: []string{"tok-[0-9]{1,4}", "key-[a-z]{2,5}"},
+			},
+			{
+				name:         "block lists",
+				blockedKeys:  "- x-session\n- x-tenant-key",
+				valuePats:    "- 'tok-[0-9]{1,4}'\n- 'key-[a-z]{2,5}'",
+				wantKeys:     []string{"x-session", "x-tenant-key"},
+				wantPatterns: []string{"tok-[0-9]{1,4}", "key-[a-z]{2,5}"},
+			},
+			{
+				name:         "empty flow list",
+				blockedKeys:  `[]`,
+				valuePats:    `[]`,
+				wantKeys:     []string{},
+				wantPatterns: []string{},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := map[string]string{
+					"TEST_BLOCKED_KEYS": tc.blockedKeys,
+					"TEST_VALUE_PATS":   tc.valuePats,
+					"TEST_LABELS":       "env: prod\nteam: data",
+					"TEST_INSECURE":     "true",
+					"TEST_PROJECT":      "0012345",
+				}
+				for k, v := range env {
+					t.Setenv(k, v)
+				}
+				cfgYAML := `
+exporters:
+  bigquery:
+    project: "${env:TEST_PROJECT}"
+    dataset: my_ds
+    labels: "${env:TEST_LABELS}"
+    endpoint:
+      insecure: "${env:TEST_INSECURE}"
+    redaction:
+      enabled: true
+      blocked_keys: "${env:TEST_BLOCKED_KEYS}"
+      blocked_value_patterns: "${env:TEST_VALUE_PATS}"
+`
+				loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "lists.yaml", "")
+				if err != nil {
+					t.Fatalf("LoadCollectorConfigReader: %v", err)
+				}
+				wantCfg, err := resolveExporterWithLiveConfmap(t, cfgYAML, env)
+				if err != nil {
+					t.Fatalf("resolveExporterWithLiveConfmap: %v", err)
+				}
+				if !slices.Equal(loaded.Exporter.Redaction.BlockedKeys, tc.wantKeys) {
+					t.Errorf("blocked_keys = %q, want %q", loaded.Exporter.Redaction.BlockedKeys, tc.wantKeys)
+				}
+				if !slices.Equal(loaded.Exporter.Redaction.BlockedKeys, wantCfg.Redaction.BlockedKeys) {
+					t.Errorf("blocked_keys = %q, confmap resolved %q", loaded.Exporter.Redaction.BlockedKeys, wantCfg.Redaction.BlockedKeys)
+				}
+				if !slices.Equal(loaded.Exporter.Redaction.BlockedValuePatterns, tc.wantPatterns) {
+					t.Errorf("blocked_value_patterns = %q, want %q", loaded.Exporter.Redaction.BlockedValuePatterns, tc.wantPatterns)
+				}
+				if !slices.Equal(loaded.Exporter.Redaction.BlockedValuePatterns, wantCfg.Redaction.BlockedValuePatterns) {
+					t.Errorf("blocked_value_patterns = %q, confmap resolved %q", loaded.Exporter.Redaction.BlockedValuePatterns, wantCfg.Redaction.BlockedValuePatterns)
+				}
+				if !reflect.DeepEqual(loaded.Exporter.Labels, wantCfg.Labels) {
+					t.Errorf("labels = %#v, confmap resolved %#v", loaded.Exporter.Labels, wantCfg.Labels)
+				}
+				if loaded.Exporter.Endpoint.Insecure != wantCfg.Endpoint.Insecure || !loaded.Exporter.Endpoint.Insecure {
+					t.Errorf("endpoint.insecure = %v, confmap resolved %v", loaded.Exporter.Endpoint.Insecure, wantCfg.Endpoint.Insecure)
+				}
+				if loaded.Exporter.Project != "0012345" || loaded.Exporter.Project != wantCfg.Project {
+					t.Errorf("project = %q, confmap resolved %q (want verbatim 0012345)", loaded.Exporter.Project, wantCfg.Project)
+				}
+			})
+		}
+	})
+
+	t.Run("strict YAML 1.2 bool coercion rejects 1, 0, t, T, yes matching confmap", func(t *testing.T) {
+		for _, badBool := range []string{"1", "0", "t", "T", "yes"} {
+			t.Run("bool_"+badBool, func(t *testing.T) {
+				env := map[string]string{"TEST_BAD_BOOL": badBool}
+				t.Setenv("TEST_BAD_BOOL", badBool)
+				cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      insecure: "${env:TEST_BAD_BOOL}"
+`
+				if _, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "bad-bool.yaml", ""); err == nil {
+					t.Errorf("LoadCollectorConfigReader accepted %q for bool field, want error", badBool)
+				}
+				if _, err := resolveExporterWithLiveConfmap(t, cfgYAML, env); err == nil {
+					t.Errorf("confmap accepted %q for bool field, expected rejection for parity", badBool)
+				}
+			})
+		}
+	})
+
+	t.Run("YAML-incompatible types and malformed YAML in env fail closed without echoing secret", func(t *testing.T) {
+		const secret = "SECRET_ENV_VALUE_999"
+		badCases := []struct {
+			name string
+			val  string
+		}{
+			{name: "map assigned to blocked_keys", val: "{key: " + secret + "}"},
+			{name: "int assigned to blocked_keys", val: "12345"},
+			{name: "unclosed flow list", val: "[x-session, " + secret},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("TEST_BAD_LIST", tc.val)
+				cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      enabled: true
+      blocked_keys: "${env:TEST_BAD_LIST}"
+`
+				_, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "bad-list.yaml", "")
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error leaked secret env value: %q", err)
+				}
+			})
+		}
+	})
+
+	t.Run("whole-struct YAML block in env expands into redaction config", func(t *testing.T) {
+		env := map[string]string{
+			"TEST_REDACT_BLOCK": "enabled: true\nblocked_keys:\n  - x-session\nmask_replacement: '<ENV_MASK>'",
+		}
+		t.Setenv("TEST_REDACT_BLOCK", env["TEST_REDACT_BLOCK"])
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction: "${env:TEST_REDACT_BLOCK}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "struct-env.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader: %v", err)
+		}
+		wantCfg, err := resolveExporterWithLiveConfmap(t, cfgYAML, env)
+		if err != nil {
+			t.Fatalf("resolveExporterWithLiveConfmap: %v", err)
+		}
+		if !loaded.Exporter.Redaction.Enabled ||
+			!slices.Equal(loaded.Exporter.Redaction.BlockedKeys, []string{"x-session"}) ||
+			loaded.Exporter.Redaction.MaskReplacement != "<ENV_MASK>" {
+			t.Errorf("redaction = %+v, want enabled with [x-session] and <ENV_MASK>", loaded.Exporter.Redaction)
+		}
+		if !reflect.DeepEqual(loaded.Exporter.Redaction, wantCfg.Redaction) {
+			t.Errorf("redaction = %+v, confmap resolved %+v", loaded.Exporter.Redaction, wantCfg.Redaction)
+		}
+	})
+}
+
+func TestSanitizeConfmapErrorStripsMultilineValues(t *testing.T) {
+	t.Run("structured multi-error strips multiline values including star-prefixed secret lines", func(t *testing.T) {
+		err1 := errors.New("error decoding 'credentials.json': expected type 'string', got unconvertible type 'map[string]interface {}', value: map[key:-----BEGIN PRIVATE KEY-----\n" +
+			"SUPER_SECRET_PEM_LINE_2\n" +
+			"  * api_key=SECRET_AFTER_BULLET\n" +
+			"decoding failed: SECRET_AFTER_DECODING_FAILED\n" +
+			"-----END PRIVATE KEY-----]")
+		err2 := errors.New("error decoding 'dataset': expected type 'string', got unconvertible type 'int', value: 42")
+
+		got := sanitizeConfmapError(errors.Join(err1, err2))
+		if !strings.Contains(got, "error decoding 'credentials.json'") || !strings.Contains(got, "error decoding 'dataset'") {
+			t.Errorf("sanitized error dropped expected field context:\n%s", got)
+		}
+		for _, secret := range []string{
+			"BEGIN PRIVATE KEY",
+			"SUPER_SECRET_PEM_LINE_2",
+			"SECRET_AFTER_BULLET",
+			"SECRET_AFTER_DECODING_FAILED",
+			"END PRIVATE KEY",
+			", value:",
+			"42",
+		} {
+			if strings.Contains(got, secret) {
+				t.Errorf("sanitized error leaked %q:\n%s", secret, got)
+			}
+		}
+	})
+
+	t.Run("flattened error drops everything after value with zero prefix-based resumption", func(t *testing.T) {
+		raw := errors.New("error decoding 'credentials.json': expected type 'string', value: line1\n" +
+			"  * api_key=MULTILINE_SECRET_BULLET\n" +
+			"decoding failed: MULTILINE_SECRET_DECODING")
+		got := sanitizeConfmapError(raw)
+		if !strings.Contains(got, "error decoding 'credentials.json'") {
+			t.Errorf("sanitized error dropped field name: %q", got)
+		}
+		for _, secret := range []string{"line1", "MULTILINE_SECRET_BULLET", "MULTILINE_SECRET_DECODING", ", value:"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("flattened sanitized error leaked %q:\n%s", secret, got)
+			}
+		}
+	})
+}
+
+func TestLoadCollectorConfigRealDecodeErrorsNeverLeakSecrets(t *testing.T) {
+	const secretBullet = "API_KEY_BULLET_SECRET_777"
+	const secretDur = "DURATION_TOKEN_SECRET_888"
+	const secretBool = "BOOL_TOKEN_SECRET_999"
+	const secretInt = "INT_TOKEN_SECRET_111"
+
+	cfgYAML := "exporters:\n" +
+		"  bigquery:\n" +
+		"    project: my-proj\n" +
+		"    dataset: my_ds\n" +
+		"    timeout: \"bad " + secretDur + "\\n  * api_key=" + secretBullet + "\"\n" +
+		"    endpoint:\n" +
+		"      insecure: \"" + secretBool + "\\n  * api_key=" + secretBullet + "\"\n" +
+		"    limits:\n" +
+		"      max_value_bytes: \"" + secretInt + "\\n  * api_key=" + secretBullet + "\"\n" +
+		"    credentials:\n" +
+		"      json:\n" +
+		"        nested: \"line1\\n  * api_key=" + secretBullet + "\"\n"
+
+	_, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "real-decode-secrets.yaml", "")
+	if err == nil {
+		t.Fatalf("expected decode error for invalid typed fields")
+	}
+	msg := err.Error()
+	for _, secret := range []string{secretBullet, secretDur, secretBool, secretInt} {
+		if strings.Contains(msg, secret) {
+			t.Errorf("real confmap decode error leaked %q:\n%s", secret, msg)
+		}
+	}
+	// Field context should still be preserved for operators.
+	for _, field := range []string{"timeout", "endpoint.insecure", "limits.max_value_bytes", "credentials.json"} {
+		if !strings.Contains(msg, field) {
+			t.Errorf("real confmap decode error dropped field %q:\n%s", field, msg)
 		}
 	}
 }

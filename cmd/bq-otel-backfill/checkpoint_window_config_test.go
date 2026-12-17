@@ -1253,10 +1253,11 @@ func TestCLICheckpointSaveFailureExitsOne(t *testing.T) {
 	var once sync.Once
 	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("alt") == "media" {
-			// Replace the not-yet-created checkpoint path with a directory
-			// mid-run so renaming the temp checkpoint file onto cpPath fails on
-			// every OS regardless of process privileges.
+			// Replace the initialized checkpoint file with a directory mid-run
+			// so the subsequent append fails on every OS regardless of process
+			// privileges.
 			once.Do(func() {
+				_ = os.Remove(cpPath)
 				_ = os.Mkdir(cpPath, 0o700)
 			})
 		}
@@ -1316,5 +1317,58 @@ func TestNestedSourceCredentialsDepthBoundary(t *testing.T) {
 	depth9 := []byte(buildChain(9, leaf))
 	if _, err := inspectAndValidateCredentialsJSON(depth9, "credentials.json", true, "partner.example", "-universe-domain", ""); err == nil || !strings.Contains(err.Error(), "maximum depth") {
 		t.Fatalf("depth 9 nested credentials err = %v, want maximum depth error", err)
+	}
+}
+
+func TestCLIConfigEnvSourcedBlockedKeysRedactsSecrets(t *testing.T) {
+	cases := []struct {
+		name string
+		env  string
+	}{
+		{name: "flow YAML list", env: "[x-session, x-tenant-key]"},
+		{name: "block YAML list", env: "- x-session\n- x-tenant-key"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEST_BACKFILL_BLOCKED_KEYS", tc.env)
+			yamlPath := filepath.Join(t.TempDir(), "collector.yaml")
+			yamlContent := `
+exporters:
+  bigquery:
+    project: yaml-project
+    dataset: yaml_dataset
+    traces:
+      table: yaml_spans
+    redaction:
+      enabled: true
+      blocked_keys: "${env:TEST_BACKFILL_BLOCKED_KEYS}"
+      mask_replacement: "<YAML_MASK>"
+`
+			if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			e := startEnv(t)
+			e.gcs.put("exports/data.jsonl", jsonl(spansLine))
+			code, stdout, stderr := runCommand(t,
+				"-source-gcs-prefix="+testSource,
+				"-config="+yamlPath,
+			)
+			if code != 0 {
+				t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+			}
+			rows := e.bq.Rows("yaml_spans")
+			if len(rows) != 2 {
+				t.Fatalf("yaml_spans rows = %d, want 2", len(rows))
+			}
+			attrsDump := strings.Join(column(rows, "attributes"), " ")
+			if strings.Contains(attrsDump, "session-cleartext") {
+				t.Errorf("cleartext x-session secret leaked to BigQuery: %s", attrsDump)
+			}
+			if !strings.Contains(attrsDump, "<YAML_MASK>") {
+				t.Errorf("expected <YAML_MASK> redaction marker in BigQuery rows: %s", attrsDump)
+			}
+		})
 	}
 }

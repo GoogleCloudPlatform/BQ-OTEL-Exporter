@@ -157,12 +157,13 @@ type Config struct {
 	// nothing is appended. WriteClientOptions is not used, so a dry run
 	// needs no BigQuery credentials.
 	DryRun bool
-	// CheckpointFile, when non-empty, points to an atomic JSON object ledger
-	// recording completed GCS object names for Config.Source. Restarted runs
-	// skip objects already recorded in the ledger and persist each newly
-	// completed object (only when the object finished with zero failures).
-	// Under DryRun, an existing checkpoint file is read to skip already
-	// completed objects, and the file is never created or modified.
+	// CheckpointFile, when non-empty, points to an append-only JSONL
+	// checkpoint ledger recording completed GCS object names for this run's
+	// scope. Restarted runs skip objects already recorded in the ledger and
+	// append each newly completed object (only when the object finished with
+	// zero failures). Under DryRun, an existing checkpoint file is read to
+	// skip already completed objects, and the file is never created or
+	// modified.
 	CheckpointFile string
 	// StartTime, when non-nil, keeps only telemetry records whose effective
 	// timestamp is >= *StartTime.
@@ -1023,16 +1024,30 @@ func (st *objectStats) fail(line int64, err error) {
 }
 
 func (r *run) object(ctx context.Context, obj Object) {
+	if ctx.Err() != nil {
+		return
+	}
+	var reserved int64
+	if r.checkpoint != nil && !r.cfg.DryRun {
+		n, err := r.checkpoint.reserveCapacity(obj.Name)
+		if err != nil {
+			r.abort(fmt.Errorf("reserving checkpoint capacity for %s: %w", obj.Name, err))
+			return
+		}
+		reserved = n
+	}
 	st := &objectStats{
 		url:     "gs://" + r.bucket + "/" + obj.Name,
 		signals: map[string]*signalStats{},
 	}
 	err := r.readObject(ctx, obj, st)
 	var permanent *PermanentError
+	committed := false
 	switch {
 	case err == nil:
 		if r.checkpoint != nil && !r.cfg.DryRun && st.failureCount == 0 && ctx.Err() == nil {
-			if saveErr := r.checkpoint.markCompleted(obj.Name); saveErr != nil {
+			committed = true
+			if saveErr := r.checkpoint.completeReserved(obj.Name, reserved); saveErr != nil {
 				r.abort(fmt.Errorf("saving checkpoint for %s: %w", obj.Name, saveErr))
 			}
 		}
@@ -1043,6 +1058,9 @@ func (r *run) object(ctx context.Context, obj Object) {
 		// The run is stopping, and Run reports why.
 	default:
 		st.fail(0, err)
+	}
+	if !committed && reserved > 0 {
+		r.checkpoint.releaseReservation(reserved)
 	}
 	r.merge(st, err)
 }
