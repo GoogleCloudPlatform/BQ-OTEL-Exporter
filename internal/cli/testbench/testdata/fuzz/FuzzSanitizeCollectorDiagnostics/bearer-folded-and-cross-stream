@@ -1,0 +1,6 @@
+go test fuzz v1
+string("Authorization: Bearer\n")
+string("abcbigquery/east/xyz_token_33\nAuthorization: Bearer direct_tok_33\n{\"Authorization\":[\"Bearer\",\"arr_tok_33\"]}\n")
+string("bigquery/east")
+string("Bearer")
+byte('\x02')
