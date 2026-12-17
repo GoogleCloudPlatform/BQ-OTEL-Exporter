@@ -22,13 +22,23 @@
 // at-least-once and running a backfill again appends its rows again; the
 // _dedup views collapse the copies.
 //
+// With -dry-run the command previews the backfill and appends nothing. It
+// lists and reads the archive and takes every record through the same
+// redaction, row transform, and row encoding, then reports per signal how
+// many rows a run would append, their encoded size, and how many records it
+// would reject and why. It creates no Storage Write API client, so a dry
+// run incurs no Storage Write API ingestion fees. It cannot see what only
+// BigQuery decides: a missing table, a schema mismatch, a missing
+// permission, or a row the service refuses.
+//
 // The identity running the command needs storage.objects.list and
-// storage.objects.get on the bucket, and bigquery.tables.updateData on the
-// tables.
+// storage.objects.get on the bucket and, unless -dry-run is set,
+// bigquery.tables.updateData on the tables.
 //
 // Exit status: 0 when every object was read to the end and every row that
-// could be built was appended, 1 when there were failures or the run could
-// not start or stopped early, and 2 for invalid flags.
+// could be built was appended (with -dry-run, would be appended), 1 when
+// there were failures or the run could not start or stopped early, and 2
+// for invalid flags.
 package main
 
 import (
@@ -79,6 +89,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.Usage = func() {
 		_, _ = fmt.Fprintln(stderr, "Usage of bq-otel-backfill:")
 		_, _ = fmt.Fprintln(stderr, "  Replays GCS OTLP JSONL via BigQuery Storage Write API (incurs Write API ingestion fees).")
+		_, _ = fmt.Fprintln(stderr, "  With -dry-run, reads and validates the archive and reports what would be appended, without appending.")
 		fs.PrintDefaults()
 	}
 
@@ -105,6 +116,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		maxLineBytes             = fs.Int("max-line-bytes", backfill.DefaultMaxLineBytes, "Longest line read; a longer line is reported and skipped")
 		format                   = fs.String("format", "text", "Report format: text or json")
 		progress                 = fs.Bool("progress", true, "Print a line to stderr as each object finishes")
+		dryRun                   = fs.Bool("dry-run", false, "Preview the run without appending: read, redact, and validate every record and report per signal the rows that would be appended and the records that would be rejected; no Storage Write API client is created and no BigQuery credentials are needed")
 	)
 	fs.Var(&valuePatterns, "redact-value-pattern", "RE2 expression whose matches are masked inside string values (the exporter's redaction.blocked_value_patterns); repeat for more")
 	authFlags := cliauth.RegisterFlags(fs)
@@ -177,6 +189,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		BatchSize:            *batchSize,
 		MaxWorkers:           *maxWorkers,
 		StreamPoolSize:       *streamPoolSize,
+		DryRun:               *dryRun,
 		Redact:               redactOn,
 		BlockedKeys:          keys,
 		DisableDefaultKeys:   *redactDisableDefaultKeys,
@@ -198,16 +211,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer closeStorageAuth()
-
-	writeOpts, closeWriteAuth, err := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
-		return 1
-	}
-	defer closeWriteAuth()
-
 	cfg.StorageClientOptions = storageOpts
-	cfg.WriteClientOptions = writeOpts
+
+	// A dry run appends nothing, so it resolves no Storage Write API client
+	// options and loads no BigQuery credentials.
+	if !*dryRun {
+		writeOpts, closeWriteAuth, werr := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
+		if werr != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", werr)
+			return 1
+		}
+		defer closeWriteAuth()
+		cfg.WriteClientOptions = writeOpts
+	}
+
 	cfg.OnWarning = func(msg string) {
 		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: warning: %s\n", msg)
 	}
@@ -220,8 +237,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			case r.Failures > 0:
 				status = count(int64(r.Failures), "failure")
 			}
-			_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %s: %s, %s appended, %s\n",
-				r.Object, count(r.Lines, "line"), count(r.Appended, "row"), status)
+			rows := count(r.Appended, "row") + " appended"
+			if *dryRun {
+				rows = count(r.WouldAppend, "row") + " would be appended"
+			}
+			_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %s: %s, %s, %s\n",
+				r.Object, count(r.Lines, "line"), rows, status)
 		}
 	}
 

@@ -382,11 +382,15 @@ func TestCLIBigQueryToOTLP(t *testing.T) {
 }
 
 func TestCLIFlagErrorsAndFileSafety(t *testing.T) {
-	t.Run("trailing positional arguments return exit 2", func(t *testing.T) {
+	t.Run("trailing positional arguments return exit 2 without echoing values", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"-bq-project=proj", "-bq-dataset=otel", "-dry-run", "stray-arg"}, strings.NewReader(""), &stdout, &stderr)
-		if code != 2 || !strings.Contains(stderr.String(), "unexpected arguments") {
-			t.Fatalf("code=%d stderr=%q, want exit 2 mentioning unexpected arguments", code, stderr.String())
+		const secret = "s3cr3t-stray-token"
+		code := run([]string{"-otlp-endpoint=http://127.0.0.1:4318", "-otlp-header", "Authorization=Bearer", secret}, strings.NewReader(""), &stdout, &stderr)
+		if code != 2 || !strings.Contains(stderr.String(), "unexpected positional arguments (got 1)") {
+			t.Fatalf("code=%d stderr=%q, want exit 2 reporting unexpected positional argument count", code, stderr.String())
+		}
+		if strings.Contains(stderr.String(), secret) || strings.Contains(stdout.String(), secret) {
+			t.Fatalf("positional argument error leaked value: stdout=%q stderr=%q", stdout.String(), stderr.String())
 		}
 	})
 

@@ -7,6 +7,10 @@
 // them by signal, error_code, and time window, reconstructs OTLP traces,
 // logs, and metrics, and writes replayed OTLP JSON envelopes to an output
 // stream or file, or sends them to an OTLP/HTTP receiver (-otlp-endpoint).
+// -otlp-header, -otlp-ca-file, -otlp-insecure, and -otlp-compression add
+// request headers, a CA bundle, loopback-only unverified TLS, and gzip to
+// that receiver's requests. -format=json prints the summary as one JSON
+// object on stdout instead of the text line on stderr.
 // -rate-limit paces the replay, and -checkpoint-file records its progress
 // so that a crashed run can be rerun from where it stopped (or, for legacy,
 // empty-key, or boundary-group-mutated BigQuery cursors whose saved
@@ -20,6 +24,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -80,6 +85,14 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		rateLimit      = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
 		checkpointPath = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
 	)
+	var (
+		otlpCAFile      = fs.String("otlp-ca-file", "", "PEM bundle of CA certificates that verifies an https -otlp-endpoint instead of the system roots")
+		otlpInsecure    = fs.Bool("otlp-insecure", false, "Skip TLS certificate verification for an https -otlp-endpoint; accepted only when its host is loopback (localhost, 127.0.0.0/8, or ::1)")
+		otlpCompression = fs.String("otlp-compression", "", "Compression of -otlp-endpoint request bodies: 'gzip', or 'none' or empty for no compression")
+		format          = fs.String("format", "text", "Summary format: text (a line on stderr) or json (one JSON object on stdout; needs -output set to a file, -otlp-endpoint, or -dry-run)")
+		otlpHeaders     otlpHeaderFlag
+	)
+	fs.Var(&otlpHeaders, "otlp-header", "Extra HTTP header for every -otlp-endpoint request, as Name=Value; repeat the flag for more headers. ${NAME} or ${env:NAME} in the value is replaced with that environment variable, which keeps a credential out of the command line. Headers need an https -otlp-endpoint or a loopback host")
 	authFlags := cliauth.RegisterFlags(fs)
 
 	if err := fs.Parse(args); err != nil {
@@ -95,7 +108,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return 2
 	}
 	if fs.NArg() > 0 {
-		return usage("unexpected arguments %q", fs.Args())
+		return usage("unexpected positional arguments (got %d)", fs.NArg())
 	}
 	if err := authFlags.Validate(); err != nil {
 		return usage("%v", err)
@@ -152,6 +165,20 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return usage("-dry-run cannot be combined with -checkpoint-file: it would record records as handled without replaying them")
 	case *rateLimit < 0 || math.IsNaN(*rateLimit) || math.IsInf(*rateLimit, 0):
 		return usage("invalid -rate-limit %v: want a non-negative, finite number of records per second", *rateLimit)
+	case *format != "text" && *format != "json":
+		return usage("invalid -format %q: want text or json", *format)
+	case *format == "json" && *otlpEndpoint == "" && !*dryRun && (*outputPath == "-" || *outputPath == ""):
+		return usage("-format=json prints the summary on stdout, which would mix with the replayed records: set -output to a file, or use -otlp-endpoint or -dry-run")
+	}
+	sinkOpts, err := otlpFlagValues{
+		endpoint:    *otlpEndpoint,
+		headers:     otlpHeaders.specs,
+		caFile:      *otlpCAFile,
+		insecure:    *otlpInsecure,
+		compression: *otlpCompression,
+	}.sinkOptions(set)
+	if err != nil {
+		return usage("%v", err)
 	}
 	src := quarantinereplay.BigQuerySource{Project: *bqProject, Dataset: *bqDataset, Table: *bqTable, Location: *bqLocation}
 	if bqMode {
@@ -171,7 +198,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 
 	var otlpSink *quarantinereplay.OTLPHTTPSink
 	if *otlpEndpoint != "" {
-		s, err := quarantinereplay.NewOTLPHTTPSink(*otlpEndpoint, quarantinereplay.OTLPHTTPSinkOptions{})
+		s, err := quarantinereplay.NewOTLPHTTPSink(*otlpEndpoint, sinkOpts)
 		if err != nil {
 			return usage("invalid -otlp-endpoint: %v", err)
 		}
@@ -282,36 +309,62 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		sink = quarantinereplay.NewJSONWriterSink(out)
 	}
 
-	var (
-		sum quarantinereplay.Summary
-		err error
-	)
+	var sum quarantinereplay.Summary
 	if bqMode {
 		sum, err = quarantinereplay.ReplayBigQuery(ctx, src, sink, opts, bqOpts...)
 	} else {
 		sum, err = quarantinereplay.Replay(ctx, in, sink, opts)
 	}
-	if deferredOut != nil && err == nil {
+	outErr := finishReplayOutput(deferredOut, outCloser, *outputPath, err)
+	return reportRun(*format, stdout, stderr, sum, err, outErr)
+}
+
+// finishReplayOutput finishes the output file after the replay. Tests
+// replace it to fail.
+var finishReplayOutput = finishOutput
+
+// finishOutput truncates a deferred output file that a clean replay wrote
+// nothing to, and closes the output file. runErr is the replay's own
+// error; when it is set, a failure here is not reported on top of it.
+func finishOutput(deferredOut *deferredTruncateFile, outCloser io.Closer, outputPath string, runErr error) error {
+	if deferredOut != nil && runErr == nil {
 		if terr := deferredOut.truncateOnce(); terr != nil {
 			_ = outCloser.Close()
-			_, _ = fmt.Fprintf(stderr, "%v\n", terr)
-			return 1
+			return terr
 		}
 	}
 	if outCloser != nil {
-		if cerr := outCloser.Close(); cerr != nil && err == nil {
-			_, _ = fmt.Fprintf(stderr, "closing output %q: %v\n", *outputPath, cerr)
-			return 1
+		if cerr := outCloser.Close(); cerr != nil && runErr == nil {
+			return fmt.Errorf("closing output %q: %w", outputPath, cerr)
 		}
 	}
-	_, _ = fmt.Fprintf(
-		stderr,
-		"quarantine replay summary: total_read=%d matched=%d replayed_spans=%d replayed_logs=%d replayed_metrics=%d skipped_filtered=%d skipped_no_payload=%d failed_unmarshal=%d failed_export=%d skipped_checkpointed=%d\n",
-		sum.TotalRead, sum.Matched, sum.ReplayedSpans, sum.ReplayedLogs, sum.ReplayedMetrics,
-		sum.SkippedFiltered, sum.SkippedNoPayload, sum.FailedUnmarshal, sum.FailedExport, sum.SkippedCheckpointed,
-	)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "quarantine replay completed with errors: %v\n", err)
+	return nil
+}
+
+// reportRun prints the summary and the run's error and returns the exit
+// status. outErr is finishOutput's error. With -format=json the summary is
+// printed in every case and carries the error; the text summary is left
+// out when the output file could not be finished, as it always was.
+func reportRun(format string, stdout, stderr io.Writer, sum quarantinereplay.Summary, runErr, outErr error) int {
+	if format == "json" {
+		if werr := writeSummaryJSON(stdout, sum, cmp.Or(runErr, outErr)); werr != nil {
+			_, _ = fmt.Fprintf(stderr, "writing the summary: %v\n", werr)
+			return 1
+		}
+	} else if outErr == nil {
+		_, _ = fmt.Fprintf(
+			stderr,
+			"quarantine replay summary: total_read=%d matched=%d replayed_spans=%d replayed_logs=%d replayed_metrics=%d skipped_filtered=%d skipped_no_payload=%d failed_unmarshal=%d failed_export=%d skipped_checkpointed=%d\n",
+			sum.TotalRead, sum.Matched, sum.ReplayedSpans, sum.ReplayedLogs, sum.ReplayedMetrics,
+			sum.SkippedFiltered, sum.SkippedNoPayload, sum.FailedUnmarshal, sum.FailedExport, sum.SkippedCheckpointed,
+		)
+	}
+	switch {
+	case outErr != nil:
+		_, _ = fmt.Fprintf(stderr, "%v\n", outErr)
+		return 1
+	case runErr != nil:
+		_, _ = fmt.Fprintf(stderr, "quarantine replay completed with errors: %v\n", runErr)
 		return 1
 	}
 	return 0
