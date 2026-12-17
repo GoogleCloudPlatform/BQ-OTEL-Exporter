@@ -39,7 +39,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Self-telemetry of the BigQuery exporter: acknowledged, rejected and quarantined rows, append latency, in-flight requests, adaptive backpressure and redaction.",
+  "description": "Self-telemetry of the BigQuery exporter: acknowledged, rejected and quarantined rows, append latency, in-flight requests, adaptive backpressure, redaction, and sending-queue utilization.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -1340,6 +1340,248 @@
         "w": 12,
         "x": 12,
         "y": 55
+      }
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 63
+      },
+      "id": 22,
+      "panels": [],
+      "title": "Sending queue",
+      "type": "row"
+    },
+    {
+      "type": "timeseries",
+      "title": "Sending queue utilization",
+      "description": "Ratio of queued batches to sending_queue capacity per Collector instance, exporter, and signal (exporterhelper metrics filtered to bigquery exporters).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_size\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"}) / (max by (instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"}) > 0)",
+          "legendFormat": "{{instance}} {{exporter}} {{data_type}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "id": 23,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 64
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Sending queue size and capacity",
+      "description": "Queued batches and configured sending_queue capacity per Collector instance, exporter, and signal.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_size\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"})",
+          "legendFormat": "size {{instance}} {{exporter}} {{data_type}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"})",
+          "legendFormat": "capacity {{instance}} {{exporter}} {{data_type}}",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "id": 24,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Sending queue enqueue failures per second",
+      "description": "Spans, log records, and metric points dropped on sending_queue admission per second.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 30,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "stacking": {
+              "group": "A",
+              "mode": "normal"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance, exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_spans(_total)?\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "spans {{instance}} {{exporter}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance, exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_log_records(_total)?\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "log records {{instance}} {{exporter}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (instance, exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_metric_points(_total)?\", exporter=~\"bigquery(/.*)?\", instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "metric points {{instance}} {{exporter}}",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "id": 25,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 72
       }
     }
   ],
