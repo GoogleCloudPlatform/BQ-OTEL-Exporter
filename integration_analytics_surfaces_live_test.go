@@ -465,7 +465,15 @@ func (e *selfTelemetryLiveEnv) verifyPrometheusSelfTelemetryContract(ctx context
 		}
 	}
 
-	// Verify every PromQL query selector & grouping label matches metadata.yaml and live emitted labels.
+	// Verify every PromQL query selector & grouping label matches metadata.yaml
+	// (or the explicit upstream exporterhelper sending-queue allowlist) and live emitted labels.
+	allowedExporterHelperMetrics := map[string][]string{
+		"otelcol_exporter_queue_size":                   {"exporter", "data_type"},
+		"otelcol_exporter_queue_capacity":               {"exporter", "data_type"},
+		"otelcol_exporter_enqueue_failed_spans":         {"exporter"},
+		"otelcol_exporter_enqueue_failed_log_records":   {"exporter"},
+		"otelcol_exporter_enqueue_failed_metric_points": {"exporter"},
+	}
 	nameRe := regexp.MustCompile(`__name__=~"([^"]+)"`)
 	byRe := regexp.MustCompile(`(?:sum|max)\s+by\s*\(([^)]+)\)`)
 	suffixStripRe := regexp.MustCompile(`(\([^)]*\)\??|_bucket|_total)$`)
@@ -488,36 +496,55 @@ func (e *selfTelemetryLiveEnv) verifyPrometheusSelfTelemetryContract(ctx context
 	if len(exprs) == 0 {
 		t.Fatal("no PromQL target expressions found in collector-self-telemetry.json")
 	}
+	type metricRef struct {
+		base      string
+		attrs     []string
+		checkLive bool
+	}
 	for _, expr := range exprs {
-		nm := nameRe.FindStringSubmatch(expr)
-		if len(nm) != 2 {
+		matches := nameRe.FindAllStringSubmatch(expr, -1)
+		if len(matches) == 0 {
 			t.Errorf("PromQL expression missing __name__ regex selector: %q", expr)
 			continue
 		}
-		base := nm[1]
-		for {
-			next := suffixStripRe.ReplaceAllString(base, "")
-			if next == base {
-				break
+		var refs []metricRef
+		for _, nm := range matches {
+			base := nm[1]
+			for {
+				next := suffixStripRe.ReplaceAllString(base, "")
+				if next == base {
+					break
+				}
+				base = next
 			}
-			base = next
-		}
-		decl, ok := md.Telemetry.Metrics[base]
-		if !ok {
+			if decl, ok := md.Telemetry.Metrics[base]; ok {
+				refs = append(refs, metricRef{base: base, attrs: decl.Attributes, checkLive: true})
+				continue
+			}
+			if helperAttrs, ok := allowedExporterHelperMetrics[base]; ok {
+				if !strings.Contains(expr, `exporter=~"bigquery(/.*)?"`) {
+					t.Errorf("PromQL for exporterhelper metric %q missing BigQuery exporter filter: %q", base, expr)
+				}
+				refs = append(refs, metricRef{base: base, attrs: helperAttrs, checkLive: false})
+				continue
+			}
 			t.Errorf("PromQL references undeclared metric %q (from %q)", base, nm[1])
-			continue
 		}
-		for _, bm := range byRe.FindAllStringSubmatch(expr, -1) {
-			for _, lbl := range strings.Split(bm[1], ",") {
-				lbl = strings.TrimSpace(lbl)
-				if lbl == "instance" || lbl == "le" {
-					continue
-				}
-				if !slices.Contains(decl.Attributes, lbl) {
-					t.Errorf("PromQL groups %s by undeclared attribute %q (declared: %v)", base, lbl, decl.Attributes)
-				}
-				if emittedAttrs, active := liveMetrics[base]; active && !emittedAttrs[lbl] {
-					t.Errorf("live metric %s did not emit label %q required by PromQL %q (emitted: %v)", base, lbl, expr, emittedAttrs)
+		for _, ref := range refs {
+			for _, bm := range byRe.FindAllStringSubmatch(expr, -1) {
+				for _, lbl := range strings.Split(bm[1], ",") {
+					lbl = strings.TrimSpace(lbl)
+					if lbl == "instance" || lbl == "le" {
+						continue
+					}
+					if !slices.Contains(ref.attrs, lbl) {
+						t.Errorf("PromQL groups %s by undeclared attribute %q (declared: %v)", ref.base, lbl, ref.attrs)
+					}
+					if ref.checkLive {
+						if emittedAttrs, active := liveMetrics[ref.base]; active && !emittedAttrs[lbl] {
+							t.Errorf("live metric %s did not emit label %q required by PromQL %q (emitted: %v)", ref.base, lbl, expr, emittedAttrs)
+						}
+					}
 				}
 			}
 		}

@@ -26,6 +26,31 @@ applying:
 kubectl apply -n monitoring -f deploy/alerts/prometheus-rules.yaml
 ```
 
+### Helm chart
+
+The Helm chart in [`../helm/bigquery-otel-collector`](../helm/bigquery-otel-collector/)
+can render the same `PrometheusRule` via
+[`templates/prometheusrule.yaml`](../helm/bigquery-otel-collector/templates/prometheusrule.yaml).
+It is disabled by default (`prometheusRule.enabled: false` in
+[`values.yaml`](../helm/bigquery-otel-collector/values.yaml)) so clusters without
+the Prometheus Operator CRD can install the chart unchanged.
+
+```bash
+helm upgrade --install bq-otel deploy/helm/bigquery-otel-collector \
+  --set prometheusRule.enabled=true \
+  --set prometheusRule.labels.release=kube-prometheus-stack
+```
+
+- `prometheusRule.enabled`: set to `true` to render the `PrometheusRule`
+  manifest (default `false`).
+- `prometheusRule.labels`: optional map of extra `metadata.labels` (for example
+  `release: kube-prometheus-stack` to match a Prometheus Operator `ruleSelector`,
+  or `role` to override the default `role: alert-rules`). Reserved chart identity
+  labels (`app.kubernetes.io/name`, `app.kubernetes.io/instance`,
+  `app.kubernetes.io/component`) cannot be overridden.
+- `prometheusRule.interval`: optional positive Prometheus duration (for example
+  `"1m"`) overriding the `30s` evaluation interval on every rule group.
+
 ### Standalone Prometheus
 
 Extract `spec.groups` into a standalone Prometheus rules file referenced under
