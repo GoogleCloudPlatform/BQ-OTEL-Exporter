@@ -680,6 +680,89 @@ collector that runs with `auto_create.tables` (see
 they are in the schema update that adds missing columns, and a restart against
 a table that already has every column sends no update.
 
+### Row-Level Security (Multi-Tenant Isolation)
+
+Set `row_access_policies` in the Terraform module to provision opt-in BigQuery
+row-level access policies on any of the four managed base tables
+(`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`):
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `row_access_policies` | `{}` | Map of BigQuery row access policies (`table`, `policy_id`, `filter_predicate`, `grantees`) for multi-tenant isolation on `otel_spans`, `otel_logs`, `otel_metrics`, and `otel_quarantine` |
+
+Each entry takes:
+
+- `table`: logical base table name (`otel_spans`, `otel_logs`, `otel_metrics`,
+  or `otel_quarantine`; automatically resolves custom `spans_table`,
+  `logs_table`, `metrics_table`, and `quarantine_table` overrides).
+- `policy_id`: BigQuery row access policy ID (starts with a letter or
+  underscore; letters, digits, and underscores only; 1–256 characters; unique
+  per `table`).
+- `filter_predicate`: non-empty BigQuery SQL boolean predicate (typically on
+  scalar columns such as `service_name`, since BigQuery row access policy
+  predicates cannot directly reference `JSON`-typed columns).
+- `grantees`: non-empty list of BigQuery IAM grantees (`user:...`, `group:...`,
+  `serviceAccount:...`, `domain:...`, `iamMember:...`, `principal://...`,
+  `principalSet://...`, `allAuthenticatedUsers`, or `allUsers`).
+
+Put your tenant definitions in a `.tfvars` file (for example `rls.tfvars`):
+
+```hcl
+row_access_policies = {
+  spans_tenant_a = {
+    table            = "otel_spans"
+    policy_id        = "tenant_a_spans"
+    filter_predicate = "service_name = 'tenant-a-agent'"
+    grantees         = ["group:tenant-a@example.com"]
+  }
+  spans_admins = {
+    table            = "otel_spans"
+    policy_id        = "admins_all_spans"
+    filter_predicate = "TRUE"
+    grantees         = ["group:otel-admins@example.com"]
+  }
+}
+```
+
+Apply with:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var-file="rls.tfvars"
+```
+
+The `row_access_policy_ids` output maps each configured key to its BigQuery row
+access policy resource ID (and is `{}` when `row_access_policies` is empty).
+
+Key operational and compatibility behavior:
+
+- **Default-off zero-drift upgrades.** Leaving `row_access_policies = {}` (the
+  default) creates zero row access policy resources and introduces zero
+  Terraform plan diff on existing deployments.
+- **Implicit deny and admin access.** Once a table has at least one row access
+  policy, BigQuery returns zero rows to any reader not covered by a policy on
+  that table. Include an explicit admin/service policy with
+  `filter_predicate = "TRUE"` for platform administrators, Dataform refresh
+  identities, or `cmd/bq-quarantine-replay` operators that need unfiltered
+  reads. Collector ingestion via the Storage Write API appends rows normally
+  and does not require a row access policy grant.
+- **Interaction with `_dedup` and companion views.** BigQuery enforces
+  base-table row access policies transparently when readers query ordinary
+  views such as `otel_spans_dedup`, `otel_logs_dedup`, `v_gen_ai_*`, `v_mcp_*`,
+  and `v_otel_*_redacted`. Readers still need read access to the underlying
+  tables unless views are published as authorized views in a separate dataset.
+- **Interaction with search indexes.** BigQuery search indexes work alongside
+  row access policies; queries using `SEARCH()` continue to enforce each
+  caller's row access policies on returned rows.
+- **Incompatibility with Continuous Queries (`enable_continuous_queries`).** BigQuery Continuous Queries do
+  not support tables with row-level access policies. Terraform enforces a
+  `lifecycle` precondition that rejects `enable_continuous_queries = true` when
+  any `row_access_policies` entry targets `otel_spans` or `otel_logs` (policies
+  on `otel_metrics` and `otel_quarantine` remain allowed).
+- **Compatibility with Column-Level Security.** Row-level security can be
+  combined with `enable_column_level_security = true` on the same deployment.
+
 ### Real-Time Alerting (Continuous Queries)
 
 [`deploy/continuous-queries/`](continuous-queries/README.md) ships three

@@ -505,6 +505,65 @@ variable "masked_reader_members" {
   default     = []
 }
 
+# --- Row-level security (multi-tenant isolation) ---
+#
+# Off by default (empty map). governance.tf creates one
+# google_bigquery_row_access_policy per entry, producing zero resources and
+# zero Terraform plan diff when left empty.
+
+variable "row_access_policies" {
+  description = "Opt-in map of BigQuery row-level access policies for multi-tenant isolation on the managed base tables (otel_spans, otel_logs, otel_metrics, otel_quarantine). Leave empty (the default) to create no policies. Cannot target otel_spans or otel_logs while enable_continuous_queries is true."
+  type = map(object({
+    table            = string
+    policy_id        = string
+    filter_predicate = string
+    grantees         = list(string)
+  }))
+  default = {}
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      contains(["otel_spans", "otel_logs", "otel_metrics", "otel_quarantine"], p.table)
+    ])
+    error_message = "Each row_access_policies entry table must be one of: otel_spans, otel_logs, otel_metrics, otel_quarantine."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      can(regex("^[A-Za-z_][A-Za-z0-9_]{0,255}$", p.policy_id))
+    ])
+    error_message = "Each row_access_policies entry policy_id must start with a letter or underscore, contain only letters, digits, and underscores, and be 1 to 256 characters long."
+  }
+
+  validation {
+    condition = length(distinct([
+      for p in values(var.row_access_policies) : "${p.table}/${p.policy_id}"
+    ])) == length(var.row_access_policies)
+    error_message = "row_access_policies entries must not declare duplicate (table, policy_id) pairs."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      length(trimspace(p.filter_predicate)) > 0
+    ])
+    error_message = "Each row_access_policies entry filter_predicate must be non-empty."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      length(p.grantees) > 0 && alltrue([
+        for g in p.grantees :
+        length(trimspace(g)) > 0 && can(regex("^(?:(?:user|group|serviceAccount|domain|iamMember):[^\\s]+|principal(?:Set)?://[^\\s]+|allAuthenticatedUsers|allUsers)$", g))
+      ])
+    ])
+    error_message = "Each row_access_policies entry must specify at least one valid BigQuery grantee (user:..., group:..., serviceAccount:..., domain:..., iamMember:..., principal://..., principalSet://..., allAuthenticatedUsers, or allUsers) with no whitespace."
+  }
+}
+
 # --- Real-time alerting (Continuous Queries) ---
 #
 # Off by default. When enable_continuous_queries is set, main.tf provisions the

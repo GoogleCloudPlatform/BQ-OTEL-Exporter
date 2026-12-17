@@ -1,11 +1,12 @@
-# Column-level security and data masking for the STRING columns that can hold
-# free-form telemetry content. Every resource here is created only when
-# enable_column_level_security is set, which it is not by default.
+# Data governance resources: opt-in column-level security (data masking and
+# redacted views, gated on enable_column_level_security) and opt-in row-level
+# security (multi-tenant row access policies, gated on var.row_access_policies).
+# Both features are off by default and produce zero plan diff when unset.
 #
-# This file adds the second and third of three layers that keep that content
-# from readers who should not see it. The first is the collector's own
-# redaction (redaction.enabled in the collector config), which runs before
-# rows are written.
+# For column-level security, this file adds the second and third of three layers
+# that keep free-form STRING telemetry content from readers who should not see
+# it. The first is the collector's own redaction (redaction.enabled in the
+# collector config), which runs before rows are written.
 #
 # 2. A policy tag, sensitive_payload, in a taxonomy with fine-grained access
 #    control activated, and a data masking policy on the tag. main.tf attaches
@@ -28,6 +29,16 @@ locals {
   sensitive_column = var.enable_column_level_security ? {
     policyTags = { names = [google_data_catalog_policy_tag.sensitive_payload[0].id] }
   } : null
+
+  # Maps each logical base table name accepted by var.row_access_policies to the
+  # managed table's configured table_id so custom table-name overrides stay in
+  # sync and Terraform orders base-table creation before row access policies.
+  row_access_policy_tables = {
+    otel_spans      = google_bigquery_table.otel_spans.table_id
+    otel_logs       = google_bigquery_table.otel_logs.table_id
+    otel_metrics    = google_bigquery_table.otel_metrics.table_id
+    otel_quarantine = google_bigquery_table.otel_quarantine.table_id
+  }
 }
 
 # --- Policy tag taxonomy and data masking policy ---
@@ -198,5 +209,28 @@ resource "google_bigquery_table" "v_otel_logs_redacted" {
         insert_id
       FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs_dedup.table_id}`
     EOT
+  }
+}
+
+# --- Row-level security (multi-tenant isolation) ---
+#
+# Opt-in via var.row_access_policies (default {}). Each policy filters rows on
+# one of the four managed base tables for the listed IAM grantees.
+
+resource "google_bigquery_row_access_policy" "tenant" {
+  for_each = var.row_access_policies
+
+  project          = var.project_id
+  dataset_id       = google_bigquery_dataset.otel.dataset_id
+  table_id         = local.row_access_policy_tables[each.value.table]
+  policy_id        = each.value.policy_id
+  filter_predicate = each.value.filter_predicate
+  grantees         = each.value.grantees
+
+  lifecycle {
+    precondition {
+      condition     = !(var.enable_continuous_queries && contains(["otel_spans", "otel_logs"], each.value.table))
+      error_message = "BigQuery Continuous Queries do not support tables with row-level access policies; disable enable_continuous_queries or remove row_access_policies entries targeting otel_spans or otel_logs."
+    }
   }
 }

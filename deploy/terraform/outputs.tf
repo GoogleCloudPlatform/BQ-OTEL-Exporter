@@ -83,6 +83,14 @@ output "data_policy_id" {
   value       = var.enable_column_level_security ? google_bigquery_datapolicy_data_policy.sensitive_payload_mask[0].name : null
 }
 
+output "row_access_policy_ids" {
+  description = "Map of row_access_policies keys to their BigQuery row access policy resource IDs, or an empty map when row_access_policies is empty"
+  value = {
+    for k, policy in google_bigquery_row_access_policy.tenant :
+    k => policy.id
+  }
+}
+
 output "otel_alerts_table_id" {
   description = "Fully-qualified otel_alerts table ID, or null unless enable_continuous_queries is set"
   value       = var.enable_continuous_queries ? google_bigquery_table.otel_alerts[0].id : null

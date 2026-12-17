@@ -122,12 +122,28 @@ func TestTerraformColumnSecurityVariablesAndResources(t *testing.T) {
 			"labels":              "var.labels",
 		},
 	}
+	// governance.tf holds both the opt-in column-level security resources
+	// (gated on enable_column_level_security) and the opt-in row-level security
+	// policy resource (gated via for_each = var.row_access_policies, default {}).
+	const rlsResourceHeader = `resource "google_bigquery_row_access_policy" "tenant"`
 	headers := regexp.MustCompile(`(?m)^(?:resource|data|module) "[^"]+"(?: "[^"]+")? \{$`).FindAllString(governance, -1)
-	if len(headers) != len(blocks) {
-		t.Errorf("governance.tf declares %d resources, data sources, and modules, want the %d this test checks: %q", len(headers), len(blocks), headers)
-	}
+	var clsHeaders []string
+	rlsCount := 0
 	for _, header := range headers {
-		header = strings.TrimSuffix(header, " {")
+		trimmed := strings.TrimSuffix(header, " {")
+		if trimmed == rlsResourceHeader {
+			rlsCount++
+			continue
+		}
+		clsHeaders = append(clsHeaders, trimmed)
+	}
+	if rlsCount != 1 {
+		t.Errorf("governance.tf declares %s %d times, want 1", rlsResourceHeader, rlsCount)
+	}
+	if len(clsHeaders) != len(blocks) {
+		t.Errorf("governance.tf declares %d non-RLS resources, data sources, and modules, want the %d CLS resources this test checks: %q", len(clsHeaders), len(blocks), clsHeaders)
+	}
+	for _, header := range clsHeaders {
 		want, ok := blocks[header]
 		if !ok {
 			t.Errorf("governance.tf declares %s, which this test does not check is gated on %s", header, columnSecurityGate)
@@ -141,9 +157,16 @@ func TestTerraformColumnSecurityVariablesAndResources(t *testing.T) {
 		}
 	}
 
-	if got := strings.Join(strings.Fields(terraformCode(testsupport.TerraformBlock(governance, "locals"))), " "); got !=
-		"sensitive_column = "+columnSecurityGate+" ? { policyTags = { names = [google_data_catalog_policy_tag.sensitive_payload[0].id] } } : null" {
-		t.Errorf("governance.tf locals are %q, want only sensitive_column, attaching the policy tag while the option is on and null while it is off", got)
+	localsCode := strings.Join(strings.Fields(terraformCode(testsupport.TerraformBlock(governance, "locals"))), " ")
+	wantLocals := "sensitive_column = " + columnSecurityGate + " ? { policyTags = { names = [google_data_catalog_policy_tag.sensitive_payload[0].id] } } : null " +
+		"row_access_policy_tables = { " +
+		"otel_spans = google_bigquery_table.otel_spans.table_id " +
+		"otel_logs = google_bigquery_table.otel_logs.table_id " +
+		"otel_metrics = google_bigquery_table.otel_metrics.table_id " +
+		"otel_quarantine = google_bigquery_table.otel_quarantine.table_id " +
+		"}"
+	if localsCode != wantLocals {
+		t.Errorf("governance.tf locals are:\n%s\nwant:\n%s", localsCode, wantLocals)
 	}
 	if n := strings.Count(governance, "policyTags"); n != 1 {
 		t.Errorf("governance.tf names policyTags %d times, want once, in local.sensitive_column", n)
@@ -944,6 +967,232 @@ func TestTerraformSearchIndexJobsFailLoudlyRetryFreshAndFollowTheirTables(t *tes
 	for _, signal := range []string{"spans", "logs", "metrics"} {
 		if !regexp.MustCompile(`(?m)^\s+` + signal + `\s+= local\.` + signal + `_search_index_ddl$`).MatchString(ddl) {
 			t.Errorf("local.search_index_ddl does not hold local.%s_search_index_ddl:\n%s", signal, ddl)
+		}
+	}
+}
+
+// Multi-tenant BigQuery Row-Level Security is opt-in through
+// var.row_access_policies (default {} so existing deployments see zero plan
+// diff). variables.tf validates target tables, BigQuery policy_id format and
+// per-table uniqueness, non-empty filter predicates, and IAM grantee format;
+// governance.tf binds each policy to the managed base table's configured
+// table_id and blocks coexistence with Continuous Queries on every CQ source
+// table; outputs.tf exports the created policy IDs; and
+// rls_governance.tftest.hcl exercises valid and rejected configurations.
+func TestTerraformRowAccessPoliciesContract(t *testing.T) {
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	rlsVar := testsupport.TerraformBlock(vars, `variable "row_access_policies"`)
+	if rlsVar == "" {
+		t.Fatal(`variables.tf does not declare variable "row_access_policies"`)
+	}
+	if got := testsupport.TerraformAttribute(rlsVar, "default"); got != "{}" {
+		t.Errorf("row_access_policies default = %q, want {}", got)
+	}
+	for _, field := range []string{
+		"table            = string",
+		"policy_id        = string",
+		"filter_predicate = string",
+		"grantees         = list(string)",
+	} {
+		// Normalize spacing around '=' so formatting alignment does not couple
+		// the schema check to column widths.
+		wantField := strings.Join(strings.Fields(field), " ")
+		if !strings.Contains(strings.Join(strings.Fields(rlsVar), " "), wantField) {
+			t.Errorf("row_access_policies type does not declare field %q:\n%s", wantField, rlsVar)
+		}
+	}
+
+	// Verify allowed base tables list in validation.
+	allowedTablesRaw := testsupport.FirstCapture(`contains\(\[([^\]]*)\], p\.table\)`, rlsVar)
+	var allowedTables []string
+	for _, m := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(allowedTablesRaw, -1) {
+		allowedTables = append(allowedTables, m[1])
+	}
+	if want := []string{"otel_spans", "otel_logs", "otel_metrics", "otel_quarantine"}; !slices.Equal(allowedTables, want) {
+		t.Errorf("row_access_policies table validation accepts %q, want %q", allowedTables, want)
+	}
+
+	// Verify policy_id regex from variables.tf compiles and enforces BigQuery rules.
+	policyIDPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", p\.policy_id\)\)`, rlsVar)
+	if policyIDPattern == "" {
+		t.Fatalf("row_access_policies has no regex validation on p.policy_id:\n%s", rlsVar)
+	}
+	policyIDRe, err := regexp.Compile(strings.ReplaceAll(policyIDPattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("row_access_policies policy_id regex %q failed to compile: %v", policyIDPattern, err)
+	}
+	for _, valid := range []string{"tenant_a", "_policy_1", "TenantA123", strings.Repeat("a", 256)} {
+		if !policyIDRe.MatchString(valid) {
+			t.Errorf("policy_id regex %q unexpectedly rejected valid ID %q", policyIDPattern, valid)
+		}
+	}
+	for _, invalid := range []string{"", "1_tenant", "tenant-a", "tenant a", "tenant.a", strings.Repeat("a", 257)} {
+		if policyIDRe.MatchString(invalid) {
+			t.Errorf("policy_id regex %q unexpectedly accepted invalid ID %q", policyIDPattern, invalid)
+		}
+	}
+
+	// Verify duplicate (table, policy_id) check and non-empty filter_predicate check.
+	normalizedVar := strings.Join(strings.Fields(rlsVar), " ")
+	for _, needle := range []string{
+		`length(distinct([ for p in values(var.row_access_policies) : "${p.table}/${p.policy_id}" ])) == length(var.row_access_policies)`,
+		`length(trimspace(p.filter_predicate)) > 0`,
+		`length(p.grantees) > 0`,
+	} {
+		if !strings.Contains(normalizedVar, needle) {
+			t.Errorf("row_access_policies validation is missing %q:\n%s", needle, rlsVar)
+		}
+	}
+
+	// Verify grantees regex from variables.tf compiles and accepts/rejects expected formats.
+	granteePattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", g\)\)`, rlsVar)
+	if granteePattern == "" {
+		t.Fatalf("row_access_policies has no regex validation on grantee g:\n%s", rlsVar)
+	}
+	granteeRe, err := regexp.Compile(strings.ReplaceAll(granteePattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("row_access_policies grantee regex %q failed to compile: %v", granteePattern, err)
+	}
+	for _, valid := range []string{
+		"user:alice@example.com",
+		"group:tenant-a@example.com",
+		"serviceAccount:reader@my-project.iam.gserviceaccount.com",
+		"domain:example.com",
+		"iamMember:user:alice@example.com",
+		"principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/alice",
+		"principalSet://iam.googleapis.com/locations/global/workforcePools/pool/group/team-a",
+		"allAuthenticatedUsers",
+		"allUsers",
+	} {
+		if !granteeRe.MatchString(valid) {
+			t.Errorf("grantee regex %q unexpectedly rejected valid grantee %q", granteePattern, valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"   ",
+		"alice@example.com",
+		"user:",
+		"group:",
+		"serviceAccount:",
+		"domain:",
+		"iamMember:",
+		"principal://",
+		"principalSet://",
+		" user:alice@example.com",
+		"user:alice@example.com ",
+		"user:alice bob@example.com",
+		"unknown:alice@example.com",
+	} {
+		if granteeRe.MatchString(invalid) {
+			t.Errorf("grantee regex %q unexpectedly accepted invalid grantee %q", granteePattern, invalid)
+		}
+	}
+
+	// Verify governance.tf resource wiring and Continuous Queries precondition.
+	governance := testsupport.ReadRepoText(t, "deploy/terraform/governance.tf")
+	rlsResource := testsupport.TerraformBlock(governance, `resource "google_bigquery_row_access_policy" "tenant"`)
+	if rlsResource == "" {
+		t.Fatal(`governance.tf does not declare resource "google_bigquery_row_access_policy" "tenant"`)
+	}
+	for _, attr := range []struct{ name, want string }{
+		{"for_each", "var.row_access_policies"},
+		{"project", "var.project_id"},
+		{"dataset_id", "google_bigquery_dataset.otel.dataset_id"},
+		{"table_id", "local.row_access_policy_tables[each.value.table]"},
+		{"policy_id", "each.value.policy_id"},
+		{"filter_predicate", "each.value.filter_predicate"},
+		{"grantees", "each.value.grantees"},
+		{"condition", `!(var.enable_continuous_queries && contains(["otel_spans", "otel_logs"], each.value.table))`},
+	} {
+		if got := testsupport.TerraformAttribute(rlsResource, attr.name); got != attr.want {
+			t.Errorf("google_bigquery_row_access_policy.tenant %s = %q, want %q", attr.name, got, attr.want)
+		}
+	}
+	if !strings.Contains(rlsResource, "lifecycle {") || !strings.Contains(rlsResource, "precondition {") {
+		t.Errorf("google_bigquery_row_access_policy.tenant must enforce CQ mutual exclusion inside a lifecycle precondition:\n%s", rlsResource)
+	}
+	// Cross-check every shipped Continuous Query SQL template's APPENDS source
+	// table is covered by the RLS CQ precondition list.
+	cqBlockedRaw := testsupport.FirstCapture(`contains\(\[([^\]]*)\], each\.value\.table\)`, rlsResource)
+	var cqBlocked []string
+	for _, m := range regexp.MustCompile(`"([^"]*)"`).FindAllStringSubmatch(cqBlockedRaw, -1) {
+		cqBlocked = append(cqBlocked, m[1])
+	}
+	for _, tmpl := range []string{
+		"deploy/continuous-queries/tool_error_rate_alert.sql",
+		"deploy/continuous-queries/token_budget_burn.sql",
+		"deploy/continuous-queries/agent_latency_p95.sql",
+	} {
+		sql := testsupport.ReadRepoText(t, tmpl)
+		for _, m := range regexp.MustCompile(`\$\{(spans|logs|metrics|quarantine)_table\}`).FindAllStringSubmatch(sql, -1) {
+			logicalTable := "otel_" + m[1]
+			if !slices.Contains(cqBlocked, logicalTable) {
+				t.Errorf("CQ template %s reads %s, which is missing from google_bigquery_row_access_policy.tenant precondition list %q", tmpl, logicalTable, cqBlocked)
+			}
+		}
+	}
+
+	// Verify outputs.tf exports row_access_policy_ids.
+	outputs := testsupport.ReadRepoText(t, "deploy/terraform/outputs.tf")
+	rlsOutput := testsupport.TerraformBlock(outputs, `output "row_access_policy_ids"`)
+	if rlsOutput == "" {
+		t.Fatal(`outputs.tf does not declare output "row_access_policy_ids"`)
+	}
+	normalizedOut := strings.Join(strings.Fields(rlsOutput), " ")
+	if !strings.Contains(normalizedOut, "for k, policy in google_bigquery_row_access_policy.tenant : k => policy.id") {
+		t.Errorf("outputs.tf row_access_policy_ids does not map google_bigquery_row_access_policy.tenant keys to policy.id:\n%s", rlsOutput)
+	}
+
+	// Verify rls_governance.tftest.hcl covers defaults, all four tables,
+	// validation rejections, and CQ precondition enforcement.
+	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/rls_governance.tftest.hcl")
+	for _, want := range []string{
+		"length(google_bigquery_row_access_policy.tenant) == 0",
+		`"otel_spans"`,
+		`"otel_logs"`,
+		`"otel_metrics"`,
+		`"otel_quarantine"`,
+		"expect_failures = [var.row_access_policies]",
+		"expect_failures = [google_bigquery_row_access_policy.tenant]",
+		"enable_continuous_queries = true",
+		"output.row_access_policy_ids",
+	} {
+		if !strings.Contains(tfTest, want) {
+			t.Errorf("deploy/terraform/tests/rls_governance.tftest.hcl does not cover %s", want)
+		}
+	}
+}
+
+// deploy/README.md documents opt-in Row-Level Security in its own section:
+// the row_access_policies variable and default, row_access_policy_ids output,
+// base tables, interactions with _dedup views, search indexes, and Continuous
+// Queries, admin full-access policy guidance, and zero-drift default behavior.
+func TestDeployReadmeDocumentsRowAccessPolicies(t *testing.T) {
+	section := testsupport.FirstCapture(`(?s)\n### Row-Level Security \(Multi-Tenant Isolation\)\n(.*?)(?:\n##+ |\z)`, testsupport.ReadRepoText(t, "deploy/README.md"))
+	if section == "" {
+		t.Fatal("deploy/README.md has no Row-Level Security (Multi-Tenant Isolation) section")
+	}
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	wantDefault := testsupport.TerraformAttribute(testsupport.TerraformBlock(vars, `variable "row_access_policies"`), "default")
+	if got := testsupport.FirstCapture("(?m)^\\| `row_access_policies` \\| `([^`]*)` \\|", section); wantDefault == "" || got != wantDefault {
+		t.Errorf("deploy/README.md gives row_access_policies default %q, want %q", got, wantDefault)
+	}
+	for _, want := range []string{
+		"terraform -chdir=deploy/terraform",
+		"`row_access_policy_ids`",
+		"`otel_spans`",
+		"`otel_logs`",
+		"`otel_metrics`",
+		"`otel_quarantine`",
+		"`otel_spans_dedup`",
+		"search index",
+		"`enable_continuous_queries`",
+		"filter_predicate = \"TRUE\"",
+		"zero",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the Row-Level Security (Multi-Tenant Isolation) section does not mention %s", want)
 		}
 	}
 }
