@@ -902,21 +902,29 @@ func isLoopbackEndpoint(endpoint string) bool {
 				break
 			}
 		}
+		if strings.Contains(host, "://") {
+			return false
+		}
 		if i := strings.IndexByte(host, '/'); i >= 0 {
 			host = host[:i]
 		}
+		if strings.ContainsRune(host, '@') {
+			return false
+		}
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h
-		} else if i := strings.LastIndexByte(host, ':'); i >= 0 && !strings.Contains(host, "]") {
-			host = host[:i]
+		} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			inner := host[1 : len(host)-1]
+			if strings.ContainsRune(inner, ':') && net.ParseIP(inner) != nil {
+				host = inner
+			}
 		}
 	}
-	h := strings.Trim(host, "[]")
-	switch h {
+	switch host {
 	case "localhost", "127.0.0.1", "::1":
 		return true
 	}
-	ip := net.ParseIP(h)
+	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
 

@@ -50,6 +50,17 @@ func TestMetadataYAMLDeclaresGoleakIgnoreMatchingGeneratedPackageTest(t *testing
 		t.Error("generated_package_test.go must chain integrationGoleakOptions() for build-tag-isolated unit and live integration runs")
 	}
 
+	wantIgnoreAnyCall := `goleak.IgnoreAnyFunction("` + wantManagedWriterAny + `")`
+	for _, path := range []string{"goleak_options_unit_test.go", "goleak_options_integration_test.go"} {
+		src := testsupport.ReadRepoText(t, path)
+		if !strings.Contains(src, "func integrationGoleakOptions()") {
+			t.Errorf("%s missing func integrationGoleakOptions()", path)
+		}
+		if !strings.Contains(src, wantIgnoreAnyCall) {
+			t.Errorf("%s missing %s (must stay in sync with metadata.yaml)", path, wantIgnoreAnyCall)
+		}
+	}
+
 	genComp := testsupport.ReadRepoText(t, "generated_component_test.go")
 	if !strings.Contains(genComp, "func TestComponentLifecycle(") {
 		t.Error("generated_component_test.go missing func TestComponentLifecycle(")

@@ -218,7 +218,8 @@ tests:
   config:
     project: my-project
     dataset: otel
-  # Start needs Google Cloud credentials and a reachable BigQuery API.
+  # Every create function returns errNotImplemented until the export path lands
+  # in pull request 2, so lifecycle tests are skipped here and enabled offline there.
   skip_lifecycle: true
   # The export path is not part of this component version, so every create
   # function returns an error on purpose.

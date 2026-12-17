@@ -94,7 +94,7 @@ mdatagen:
 			exit 1; \
 		fi && \
 		if ! test -f "$$stage/generated_component_test.go"; then \
-			echo "mdatagen did not generate generated_component_test.go (metadata.yaml may skip lifecycle tests)" >&2; \
+			echo "mdatagen did not generate generated_component_test.go (check status.class and metadata.yaml component generation)" >&2; \
 			exit 1; \
 		fi && \
 		{ printf '%s\n' '// Copyright 2026 Google LLC' '// SPDX-License-Identifier: Apache-2.0' ''; \

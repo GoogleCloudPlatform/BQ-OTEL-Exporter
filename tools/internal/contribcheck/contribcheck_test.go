@@ -575,6 +575,52 @@ func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
 	}
 }
 
+func TestIsLoopbackEndpoint(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		want     bool
+	}{
+		{endpoint: "localhost:9050", want: true},
+		{endpoint: "localhost:9050/", want: true},
+		{endpoint: "127.0.0.1:1", want: true},
+		{endpoint: "127.0.0.2:4317", want: true},
+		{endpoint: "http://localhost:9050", want: true},
+		{endpoint: "HTTP://localhost:9090/", want: true},
+		{endpoint: "HTTPS://[::1]:9050/", want: true},
+		{endpoint: "::1", want: true},
+		{endpoint: "[::1]", want: true},
+		{endpoint: "[::1]:443", want: true},
+		{endpoint: "dns:///::1", want: true},
+		{endpoint: "dns:///[::1]:443", want: true},
+		{endpoint: "passthrough:///127.0.0.1:4317", want: true},
+		{endpoint: "DNS:///localhost:4317/extra", want: true},
+
+		{endpoint: "", want: false},
+		{endpoint: "   ", want: false},
+		{endpoint: "bigquery.googleapis.com:443", want: false},
+		{endpoint: "10.0.0.5:9050", want: false},
+		{endpoint: "http://10.0.0.5:9050", want: false},
+		{endpoint: "http://localhost:80@attacker.com", want: false},
+		{endpoint: "localhost://example.com:443", want: false},
+		{endpoint: "127.0.0.1://example.com:443", want: false},
+		{endpoint: "dns:///localhost://example.com:443", want: false},
+		{endpoint: "[localhost:80", want: false},
+		{endpoint: "[::1", want: false},
+		{endpoint: "::1]", want: false},
+		{endpoint: "::1:443", want: false},
+		{endpoint: "[localhost]", want: false},
+		{endpoint: "localhost:80@attacker.com", want: false},
+		{endpoint: "[[::1]]", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.endpoint, func(t *testing.T) {
+			if got := isLoopbackEndpoint(tt.endpoint); got != tt.want {
+				t.Errorf("isLoopbackEndpoint(%q) = %t, want %t", tt.endpoint, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestStagedMetadataTestConfigsDecode(t *testing.T) {
 	files := stagedFiles(t)
 	for _, e := range expects {
