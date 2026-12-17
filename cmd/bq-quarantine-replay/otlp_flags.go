@@ -57,8 +57,12 @@ func (v otlpFlagValues) sinkOptions(set map[string]bool) (quarantinereplay.OTLPH
 		}
 		return opts, nil
 	}
-	switch v.protocol {
-	case "", quarantinereplay.OTLPProtocolHTTP, quarantinereplay.OTLPProtocolGRPC:
+	protocol := v.protocol
+	if protocol == "" && !set["otlp-protocol"] {
+		protocol = quarantinereplay.OTLPProtocolHTTP
+	}
+	switch protocol {
+	case quarantinereplay.OTLPProtocolHTTP, quarantinereplay.OTLPProtocolGRPC:
 	default:
 		return opts, fmt.Errorf("invalid -otlp-protocol %q: want %q or %q", v.protocol, quarantinereplay.OTLPProtocolHTTP, quarantinereplay.OTLPProtocolGRPC)
 	}
@@ -78,7 +82,7 @@ func (v otlpFlagValues) sinkOptions(set map[string]bool) (quarantinereplay.OTLPH
 	if err != nil {
 		return opts, fmt.Errorf("invalid -otlp-header: %w", err)
 	}
-	if v.protocol == quarantinereplay.OTLPProtocolGRPC {
+	if protocol == quarantinereplay.OTLPProtocolGRPC {
 		if err := quarantinereplay.ValidateOTLPGRPCHeaders(headers); err != nil {
 			return opts, fmt.Errorf("invalid -otlp-header: %w", err)
 		}

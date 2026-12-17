@@ -711,7 +711,15 @@ func TestCLIOTLPProtocolAndBatchSizeFlags(t *testing.T) {
 		}{
 			{"invalid protocol", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=ws", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
 			{"uppercase protocol", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=GRPC", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
+			{"explicit empty protocol equals", []string{"-otlp-endpoint=http://127.0.0.1:4318", "-otlp-protocol=", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
+			{"explicit empty protocol arg", []string{"-otlp-endpoint=http://127.0.0.1:4318", "-otlp-protocol", "", "-otlp-header=Authorization=Bearer " + cliSecret}, "invalid -otlp-protocol"},
 			{"protocol without endpoint", []string{"-dry-run", "-otlp-protocol=grpc"}, "-otlp-protocol needs -otlp-endpoint"},
+			{"empty protocol without endpoint", []string{"-dry-run", "-otlp-protocol="}, "-otlp-protocol needs -otlp-endpoint"},
+			{"grpc header invalid tchar x!a", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=grpc", "-otlp-header=x!a=" + cliSecret}, "invalid -otlp-header"},
+			{"grpc header space in key", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=grpc", "-otlp-header=x a=" + cliSecret}, "invalid -otlp-header"},
+			{"grpc header colon in key", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=grpc", "-otlp-header=x:a=" + cliSecret}, "invalid -otlp-header"},
+			{"grpc header binary suffix", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=grpc", "-otlp-header=x-trace-bin=" + cliSecret}, "invalid -otlp-header"},
+			{"grpc header non-ASCII value", []string{"-otlp-endpoint=http://127.0.0.1:4317", "-otlp-protocol=grpc", "-otlp-header=x-tenant=café-" + cliSecret}, "invalid -otlp-header"},
 			{"batch-size zero", []string{"-dry-run", "-batch-size=0"}, "invalid -batch-size"},
 			{"batch-size negative", []string{"-dry-run", "-batch-size=-3"}, "invalid -batch-size"},
 			{"batch-size above max", []string{"-dry-run", "-batch-size=10001"}, "invalid -batch-size"},
@@ -904,6 +912,33 @@ func TestCLIOTLPProtocolAndBatchSizeFlags(t *testing.T) {
 		}
 		if !slices.Equal(gotDelivered, []string{"g-1", "g-2", "g-3"}) {
 			t.Errorf("gRPC delivered = %v, want [g-1 g-2 g-3]", gotDelivered)
+		}
+	})
+
+	t.Run("output file writes one JSONL envelope line per coalesced batch", func(t *testing.T) {
+		var input strings.Builder
+		for _, name := range []string{"b-1", "b-2", "b-3"} {
+			input.WriteString(quarantineLine(t, name))
+		}
+		outPath := filepath.Join(t.TempDir(), "batched.jsonl")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-output", outPath, "-batch-size", "2", "-format", "json"}, strings.NewReader(input.String()), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("code=%d stderr=%q, want exit 0", code, stderr.String())
+		}
+		raw, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("output has %d JSONL lines, want 2 (batch of 2 + batch of 1)", len(lines))
+		}
+		if !strings.Contains(lines[0], "b-1") || !strings.Contains(lines[0], "b-2") || strings.Contains(lines[0], "b-3") {
+			t.Errorf("line 0 = %s, want b-1 and b-2 coalesced", lines[0])
+		}
+		if !strings.Contains(lines[1], "b-3") {
+			t.Errorf("line 1 = %s, want b-3", lines[1])
 		}
 	})
 }

@@ -666,6 +666,18 @@ func TestOTLPGRPCSinkHeadersAndSecretRedaction(t *testing.T) {
 		t.Fatalf("second ExportLogs: %v", err)
 	}
 
+	// Keys using all permitted gRPC metadata characters ([0-9a-zA-Z_.-]) succeed.
+	validKeySink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{
+		Headers: []OTLPHeader{
+			{Name: "X-Custom_Key.v1", Value: "ok-val"},
+		},
+		MaxAttempts: 1,
+	})
+	if err != nil {
+		t.Fatalf("NewOTLPGRPCSink with [0-9a-zA-Z_.-] key: %v", err)
+	}
+	defer validKeySink.Close()
+
 	svc.mu.Lock()
 	mds := slices.Clone(svc.mdReceived)
 	svc.mu.Unlock()
@@ -688,6 +700,16 @@ func TestOTLPGRPCSinkHeadersAndSecretRedaction(t *testing.T) {
 		{{Name: "Grpc-Encoding", Value: testSecret}},
 		{{Name: "X-Key", Value: "a"}, {Name: "x-key", Value: testSecret}},
 		{{Name: "Authorization", Value: "Bearer " + testSecret + "\r\n"}},
+		{{Name: "x!a", Value: testSecret}},
+		{{Name: "x#key", Value: testSecret}},
+		{{Name: "x~key", Value: testSecret}},
+		{{Name: "x!" + testSecret, Value: "val"}},
+		{{Name: "x a", Value: testSecret}},
+		{{Name: "x:a", Value: testSecret}},
+		{{Name: ":authority", Value: testSecret}},
+		{{Name: "x-payload-bin", Value: testSecret}},
+		{{Name: "x-tenant", Value: "café-" + testSecret}},
+		{{Name: "x-raw", Value: "tok\x80" + testSecret}},
 	} {
 		s, err := NewOTLPGRPCSink("http://127.0.0.1:4317", OTLPGRPCSinkOptions{Headers: bad})
 		if err == nil {
@@ -896,6 +918,31 @@ func TestOTLPGRPCSinkStatusCodesAndRetries(t *testing.T) {
 			wantErr:       []string{"Unimplemented", "unknown service"},
 			wantPermanent: false,
 			wantCalls:     1,
+		},
+		{
+			name:          "ResourceExhausted received message larger than max fails fast without retry and is not PermanentError",
+			signal:        "traces",
+			steps:         []grpcScriptedStep{{err: status.Error(codes.ResourceExhausted, "grpc: received message larger than max (5242880 vs. 4194304)")}},
+			wantErr:       []string{"ResourceExhausted", "larger than max"},
+			wantPermanent: false,
+			wantCalls:     1,
+		},
+		{
+			name:          "ResourceExhausted send message larger than max fails fast without retry and is not PermanentError",
+			signal:        "logs",
+			steps:         []grpcScriptedStep{{err: status.Error(codes.ResourceExhausted, "trying to send message larger than max (5242880 vs. 4194304)")}},
+			wantErr:       []string{"ResourceExhausted", "larger than max"},
+			wantPermanent: false,
+			wantCalls:     1,
+		},
+		{
+			name:        "ResourceExhausted quota exceeded retries until MaxAttempts",
+			signal:      "traces",
+			steps:       []grpcScriptedStep{{err: status.Error(codes.ResourceExhausted, "quota exceeded for metric")}},
+			maxAttempts: 3,
+			wantErr:     []string{"ResourceExhausted", "quota exceeded", "gave up after 3 attempts"},
+			wantCalls:   3,
+			wantDelays:  []time.Duration{500 * time.Millisecond, time.Second},
 		},
 	}
 

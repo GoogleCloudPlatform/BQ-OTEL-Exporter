@@ -6,10 +6,12 @@ package quarantinereplay
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,9 +19,12 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -134,6 +139,113 @@ func TestReplayBatchCoalescingSameSignalAndBoundaries(t *testing.T) {
 	if err2 != nil || sum2.SkippedCheckpointed != 10 || sum2.TotalRead != 0 {
 		t.Fatalf("resumed Replay = (%+v, %v), want 10 skipped_checkpointed and nil error", sum2, err2)
 	}
+
+	t.Run("unmarshal-corrupt record flushes buffered batch before advancing checkpoint", func(t *testing.T) {
+		crashRecords := []Record{
+			{IngestTime: "2026-10-11T10:00:00Z", Signal: "spans", ErrorCode: "OVERSIZE_ROW", RawPayload: sampleSpanJSON(t, "buf-0")},
+			{IngestTime: "2026-10-11T10:00:01Z", Signal: "spans", ErrorCode: "OVERSIZE_ROW", RawPayload: sampleSpanJSON(t, "buf-1")},
+			{IngestTime: "2026-10-11T10:00:02Z", Signal: "spans", ErrorCode: "OVERSIZE_ROW", RawPayload: "{corrupt-trace-payload"},
+			{IngestTime: "2026-10-11T10:00:03Z", Signal: "spans", ErrorCode: "OVERSIZE_ROW", RawPayload: sampleSpanJSON(t, "buf-3")},
+		}
+		var crashInput strings.Builder
+		for _, r := range crashRecords {
+			line, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			crashInput.Write(line)
+			crashInput.WriteByte('\n')
+		}
+
+		// Subtest 1: If flushing [buf-0, buf-1] before corrupt record 2 fails transiently,
+		// the checkpoint must NOT advance to record 2 or lose [buf-0, buf-1].
+		crashCkpt := filepath.Join(t.TempDir(), "unmarshal-crash.ckpt")
+		failingSink := &recordingSink{
+			fail: func(call int) error {
+				if call == 1 {
+					return errors.New("transient flush failure before corrupt record")
+				}
+				return nil
+			},
+		}
+		_, err := Replay(context.Background(), strings.NewReader(crashInput.String()), failingSink, Options{
+			BatchSize:  4,
+			Checkpoint: &CheckpointConfig{Path: crashCkpt, Source: "file:unmarshal-crash"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "transient flush failure") {
+			t.Fatalf("Replay during transient pre-unmarshal flush = %v, want transient flush error", err)
+		}
+		if _, statErr := os.Stat(crashCkpt); !errors.Is(statErr, os.ErrNotExist) {
+			st := readCheckpointFile(t, crashCkpt)
+			if st.Next != 0 || st.Handled != 0 {
+				t.Fatalf("checkpoint advanced on failed flush before unmarshal error: %+v, want Next=0 Handled=0", st)
+			}
+		}
+
+		// Resuming with a healthy sink must deliver buf-0, buf-1, and buf-3 while recording 1 FailedUnmarshal.
+		var events []string
+		prevHooks := checkpointHooks
+		checkpointHooks.rename = func(oldpath, newpath string) error {
+			raw, rerr := os.ReadFile(oldpath)
+			if rerr == nil {
+				var st checkpointState
+				if json.Unmarshal(raw, &st) == nil {
+					events = append(events, fmt.Sprintf("ckpt:%d", st.Next))
+				}
+			}
+			return prevHooks.rename(oldpath, newpath)
+		}
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		healthySink := &recordingSink{
+			fail: func(_ int) error { return nil },
+		}
+		orderCheckSink := &eventRecordingTraceSink{
+			inner:  healthySink,
+			events: &events,
+		}
+		sum, err := Replay(context.Background(), strings.NewReader(crashInput.String()), orderCheckSink, Options{
+			BatchSize:  4,
+			Checkpoint: &CheckpointConfig{Path: crashCkpt, Source: "file:unmarshal-crash"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "record 2: unmarshaling traces") {
+			t.Fatalf("resumed Replay err = %v, want record 2 unmarshal error", err)
+		}
+		if sum.ReplayedSpans != 3 || sum.FailedUnmarshal != 1 || sum.SkippedCheckpointed != 0 {
+			t.Fatalf("resumed Summary = %+v, want ReplayedSpans=3 FailedUnmarshal=1 SkippedCheckpointed=0", sum)
+		}
+		if want := []string{"buf-0", "buf-1", "buf-3"}; !slices.Equal(healthySink.names, want) {
+			t.Fatalf("replayed spans = %v, want %v", healthySink.names, want)
+		}
+		wantEvents := []string{
+			"export:buf-0,buf-1",
+			"ckpt:2",
+			"ckpt:3",
+			"export:buf-3",
+			"ckpt:4",
+		}
+		if !slices.Equal(events, wantEvents) {
+			t.Fatalf("durability ordering = %v, want %v (flush export + ckpt:2 must precede corrupt record ckpt:3)", events, wantEvents)
+		}
+	})
+}
+
+type eventRecordingTraceSink struct {
+	inner  Sink
+	events *[]string
+}
+
+func (s *eventRecordingTraceSink) ExportTraces(ctx context.Context, td ptrace.Traces) error {
+	*s.events = append(*s.events, "export:"+strings.Join(extractSpanNames(td), ","))
+	return s.inner.ExportTraces(ctx, td)
+}
+
+func (s *eventRecordingTraceSink) ExportLogs(ctx context.Context, ld plog.Logs) error {
+	return s.inner.ExportLogs(ctx, ld)
+}
+
+func (s *eventRecordingTraceSink) ExportMetrics(ctx context.Context, md pmetric.Metrics) error {
+	return s.inner.ExportMetrics(ctx, md)
 }
 
 func TestReplayGRPCBatchThroughput5msRTT(t *testing.T) {
@@ -538,7 +650,179 @@ func TestReplayPoisonPillBatchBisection(t *testing.T) {
 			t.Fatalf("total delivered across crash/resume = %v, want %v", gotDelivered, want)
 		}
 	})
+
+	t.Run("mid-bisect context cancellation aborts immediately even without checkpoint", func(t *testing.T) {
+		const total = 64
+		names := make([]string, total)
+		for i := range total {
+			names[i] = fmt.Sprintf("cancel-span-%02d", i)
+		}
+		input := buildNamedSpanRecordsJSONL(t, names)
+
+		for _, returnPermAfterCancel := range []bool{false, true} {
+			name := "sink_returns_ctx_canceled"
+			if returnPermAfterCancel {
+				name = "sink_returns_permanent_after_cancel"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				calls := 0
+				sink := &funcTraceSink{
+					onTraces: func(_ context.Context, _ ptrace.Traces) error {
+						calls++
+						if calls == 1 {
+							// Full 64-record batch rejected permanently to trigger bisection.
+							return &PermanentError{Err: errors.New("poison in batch")}
+						}
+						// Cancel context on the very first bisected half ([0..31]); must NOT
+						// descend further or invoke [32..63] even with Checkpoint == nil.
+						cancel()
+						if returnPermAfterCancel {
+							return &PermanentError{Err: errors.New("poison in left half")}
+						}
+						return ctx.Err()
+					},
+				}
+
+				_, err := Replay(ctx, strings.NewReader(input), sink, Options{BatchSize: total})
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Replay err = %v, want context.Canceled", err)
+				}
+				if calls != 2 {
+					t.Fatalf("export calls = %d, want 2 (must stop bisecting immediately once ctx is canceled)", calls)
+				}
+			})
+		}
+	})
+
+	t.Run("gRPC oversize ResourceExhausted bisects multi-record batches while rate-limit ResourceExhausted stays transient", func(t *testing.T) {
+		t.Run("oversize batch exceeding gRPC MaxRecvMsgSize splits and delivers all valid records", func(t *testing.T) {
+			// Build 8 spans (~450 bytes each) so an 8-span batch (>3.5 KiB) exceeds the
+			// server's 1.6 KiB MaxRecvMsgSize while 2-span sub-batches fit cleanly.
+			padding := strings.Repeat("x", 350)
+			names := make([]string, 8)
+			for i := range 8 {
+				names[i] = fmt.Sprintf("oversize-%d-%s", i, padding)
+			}
+			input := buildNamedSpanRecordsJSONL(t, names)
+
+			svc := newHermeticOTLPGRPCServer(nil)
+			addr := startHermeticOTLPGRPCServer(t, svc, grpc.MaxRecvMsgSize(1600))
+			sink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{MaxAttempts: 3})
+			if err != nil {
+				t.Fatalf("NewOTLPGRPCSink: %v", err)
+			}
+			defer sink.Close()
+
+			ckpt := filepath.Join(t.TempDir(), "grpc-oversize.ckpt")
+			sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+				BatchSize:  8,
+				Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:grpc-oversize"},
+			})
+			if err != nil {
+				t.Fatalf("Replay(gRPC oversize batch) failed: %v", err)
+			}
+			if sum.ReplayedSpans != 8 || sum.FailedExport != 0 {
+				t.Fatalf("Summary = %+v, want ReplayedSpans=8 FailedExport=0", sum)
+			}
+			svc.mu.Lock()
+			gotItems := slices.Clone(svc.items)
+			svc.mu.Unlock()
+			if !slices.Equal(gotItems, names) {
+				t.Fatalf("delivered %d items, want all 8 in exact order", len(gotItems))
+			}
+
+			// Verify message-size phrasing ("exceeded maximum message size") also bisects cleanly.
+			msgNames := []string{"ms-0", "ms-1", "ms-2", "ms-3"}
+			msgInput := buildNamedSpanRecordsJSONL(t, msgNames)
+			msgSvc := newHermeticOTLPGRPCServer(nil)
+			var msgDelivered []string
+			msgSvc.onTraces = func(_ context.Context, td ptrace.Traces) (ptraceotlp.ExportResponse, error) {
+				got := extractSpanNames(td)
+				if len(got) > 2 {
+					return ptraceotlp.NewExportResponse(), status.Error(codes.ResourceExhausted, "exceeded maximum message size (4194304)")
+				}
+				msgSvc.mu.Lock()
+				msgDelivered = append(msgDelivered, got...)
+				msgSvc.mu.Unlock()
+				return ptraceotlp.NewExportResponse(), nil
+			}
+			msgAddr := startHermeticOTLPGRPCServer(t, msgSvc)
+			msgSink, err := NewOTLPGRPCSink("http://"+msgAddr, OTLPGRPCSinkOptions{MaxAttempts: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer msgSink.Close()
+			msgSum, err := Replay(context.Background(), strings.NewReader(msgInput), msgSink, Options{BatchSize: 4})
+			if err != nil || msgSum.ReplayedSpans != 4 {
+				t.Fatalf("Replay(message size phrasing) = (%+v, %v), want 4 replayed spans", msgSum, err)
+			}
+			if !slices.Equal(msgDelivered, msgNames) {
+				t.Fatalf("msgDelivered = %v, want %v", msgDelivered, msgNames)
+			}
+		})
+
+		t.Run("rate-limit and quota ResourceExhausted retry transiently without bisecting or advancing checkpoint", func(t *testing.T) {
+			names := []string{"rl-0", "rl-1", "rl-2", "rl-3"}
+			input := buildNamedSpanRecordsJSONL(t, names)
+
+			for _, quotaMsg := range []string{"quota exceeded for project", "rate limit exceeded"} {
+				t.Run(quotaMsg, func(t *testing.T) {
+					svc := newHermeticOTLPGRPCServer(map[string][]grpcScriptedStep{
+						"traces": {{err: status.Error(codes.ResourceExhausted, quotaMsg)}},
+					})
+					addr := startHermeticOTLPGRPCServer(t, svc)
+					sink, err := NewOTLPGRPCSink("http://"+addr, OTLPGRPCSinkOptions{MaxAttempts: 2})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer sink.Close()
+					sink.sleep = noSleep
+
+					ckpt := filepath.Join(t.TempDir(), "grpc-ratelimit.ckpt")
+					_, err = Replay(context.Background(), strings.NewReader(input), sink, Options{
+						BatchSize:  4,
+						Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:grpc-ratelimit"},
+					})
+					if err == nil {
+						t.Fatal("want transient rate-limit error")
+					}
+					svc.mu.Lock()
+					calls := svc.calls["traces"]
+					svc.scripts = nil
+					svc.items = nil
+					svc.mu.Unlock()
+					// MaxAttempts=2 -> 2 attempts on the full 4-record batch, zero bisection!
+					if calls != 2 {
+						t.Fatalf("calls = %d, want 2 transient attempts without bisection", calls)
+					}
+
+					sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+						BatchSize:  4,
+						Checkpoint: &CheckpointConfig{Path: ckpt, Source: "file:grpc-ratelimit"},
+					})
+					if err != nil || sum.ReplayedSpans != 4 || sum.SkippedCheckpointed != 0 {
+						t.Fatalf("retry Replay = (%+v, %v), want 4 replayed and 0 skipped_checkpointed", sum, err)
+					}
+				})
+			}
+		})
+	})
 }
+
+type funcTraceSink struct {
+	onTraces func(context.Context, ptrace.Traces) error
+}
+
+func (s *funcTraceSink) ExportTraces(ctx context.Context, td ptrace.Traces) error {
+	return s.onTraces(ctx, td)
+}
+
+func (s *funcTraceSink) ExportLogs(context.Context, plog.Logs) error { return nil }
+
+func (s *funcTraceSink) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
 func TestReplayBigQueryBatchCoalescingAndCheckpointMonotonicity(t *testing.T) {
 	// Verify ReplayBigQuery coalesces batches and updates v2 BigQuery cursor digests monotonically.

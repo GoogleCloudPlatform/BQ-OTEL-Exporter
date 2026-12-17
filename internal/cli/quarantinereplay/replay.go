@@ -615,11 +615,11 @@ func (rp *replayer) advanceOne(pos recordPosition) error {
 }
 
 func (rp *replayer) stopRetryableRecord(index int) error {
-	if rp.cp == nil {
-		return nil
-	}
 	if err := rp.ctx.Err(); err != nil {
 		return err
+	}
+	if rp.cp == nil {
+		return nil
 	}
 	return fmt.Errorf("record %d: replay stopped at a failure that may be transient; rerun with checkpoint %q to retry from this record", index, rp.cp.path)
 }
@@ -638,13 +638,18 @@ func (rp *replayer) flush() error {
 // deliverSlice exports items as one coalesced OTLP batch. When a multi-record
 // batch fails with a PermanentError (such as HTTP 400/413, gRPC
 // InvalidArgument/FailedPrecondition, or OTLP partial_success with rejected
-// items), deliverSlice recursively binary-bisects items in left-to-right order
-// so valid sibling records are delivered and checkpointed monotonically while
-// only genuinely poison-pill single records are counted in FailedExport.
-// Auth and transient errors are never bisected and never advance the checkpoint.
+// items) or a splittable batch-size overflow (gRPC ResourceExhausted message
+// size exceeded), deliverSlice recursively binary-bisects items in
+// left-to-right order so valid sibling records are delivered and checkpointed
+// monotonically while only genuinely poison-pill single records are counted in
+// FailedExport. Auth and transient/quota errors are never bisected and never
+// advance the checkpoint.
 func (rp *replayer) deliverSlice(items []pendingRecord) error {
 	if len(items) == 0 {
 		return nil
+	}
+	if err := rp.ctx.Err(); err != nil {
+		return err
 	}
 	eerr := rp.exportPending(items)
 	if eerr == nil {
@@ -668,10 +673,16 @@ func (rp *replayer) deliverSlice(items []pendingRecord) error {
 		}
 		return nil
 	}
+	if err := rp.ctx.Err(); err != nil {
+		return err
+	}
 
-	if len(items) > 1 && isPermanent(eerr) {
+	if len(items) > 1 && (isPermanent(eerr) || isSplittableBatch(eerr)) {
 		mid := len(items) / 2
 		if err := rp.deliverSlice(items[:mid]); err != nil {
+			return err
+		}
+		if err := rp.ctx.Err(); err != nil {
 			return err
 		}
 		return rp.deliverSlice(items[mid:])

@@ -71,7 +71,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 
 	var (
 		inputPath      = fs.String("input", "-", "Path to quarantine JSONL or JSON array file ('-' for stdin)")
-		outputPath     = fs.String("output", "-", "Path to write replayed OTLP JSONL ('-' for stdout)")
+		outputPath     = fs.String("output", "-", "Path to write replayed OTLP JSONL, one JSON envelope line per exported batch ('-' for stdout)")
 		signal         = fs.String("signal", "", "Optional comma-separated signal filter ('spans', 'logs', 'metrics')")
 		errorCodes     = fs.String("error-code", "", "Optional comma-separated error_code filter (for example, 'OVERSIZE_ROW,ROW_ERROR')")
 		sinceStr       = fs.String("since", "", "Optional inclusive lower bound on ingest_time (RFC3339)")
@@ -89,13 +89,13 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		checkpointPath = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
 	)
 	var (
-		otlpCAFile      = fs.String("otlp-ca-file", "", "PEM bundle of CA certificates that verifies an https -otlp-endpoint instead of the system roots")
-		otlpInsecure    = fs.Bool("otlp-insecure", false, "Skip TLS certificate verification for an https -otlp-endpoint; accepted only when its host is loopback (localhost, 127.0.0.0/8, or ::1)")
-		otlpCompression = fs.String("otlp-compression", "", "Compression of -otlp-endpoint request bodies: 'gzip', or 'none' or empty for no compression")
+		otlpCAFile      = fs.String("otlp-ca-file", "", "PEM bundle of CA certificates that verifies a TLS -otlp-endpoint (https:// or gRPC host:port) instead of the system roots")
+		otlpInsecure    = fs.Bool("otlp-insecure", false, "Skip TLS certificate verification for a TLS -otlp-endpoint; accepted only when its host is loopback (localhost, 127.0.0.0/8, or ::1)")
+		otlpCompression = fs.String("otlp-compression", "", "Compression of -otlp-endpoint requests: 'gzip', or 'none' or empty for no compression")
 		format          = fs.String("format", "text", "Summary format: text (a line on stderr) or json (one JSON object on stdout; needs -output set to a file, -otlp-endpoint, or -dry-run)")
 		otlpHeaders     otlpHeaderFlag
 	)
-	fs.Var(&otlpHeaders, "otlp-header", "Extra HTTP header for every -otlp-endpoint request, as Name=Value; repeat the flag for more headers. ${NAME} or ${env:NAME} in the value is replaced with that environment variable, which keeps a credential out of the command line. Headers need an https -otlp-endpoint or a loopback host")
+	fs.Var(&otlpHeaders, "otlp-header", "Extra HTTP header or outgoing gRPC metadata entry for every -otlp-endpoint request, as Name=Value; repeat the flag for more headers. ${NAME} or ${env:NAME} in the value is replaced with that environment variable, which keeps a credential out of the command line. Headers need a TLS -otlp-endpoint (https:// or gRPC host:port) or a loopback host")
 	authFlags := cliauth.RegisterFlags(fs)
 
 	if err := fs.Parse(args); err != nil {
