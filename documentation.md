@@ -2,6 +2,31 @@
 
 # bigquery
 
+## Sending Queue
+
+**Support:** This component overrides the default QueueBatch configuration.
+
+**Rationale:** Consumer concurrency matches the in-flight request window of the BigQuery Storage Write API client; more consumers only add export attempts that wait on that window. Batching stays off, which is also the default while the pkg.exporterhelper.queueBatchEnabled feature gate is disabled.
+
+```yaml
+sending_queue:
+    enabled: true              # OVERRIDE
+    wait_for_result: false     # default
+    sizer: requests            # default
+    queue_size: 1000           # default
+    block_on_overflow: false   # default
+    storage: null              # default
+    num_consumers: 8           # OVERRIDE
+    batch:
+        enabled: false         # OVERRIDE
+        flush_timeout: 200ms   # default
+        sizer: items           # default
+        min_size: 8192         # default
+        max_size: 0            # default
+        partition:
+            metadata_keys: []  # default
+```
+
 ## Internal Telemetry
 
 The following telemetry is emitted by this component.
