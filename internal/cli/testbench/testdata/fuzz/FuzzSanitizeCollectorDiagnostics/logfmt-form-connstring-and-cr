@@ -1,0 +1,6 @@
+go test fuzz v1
+string("progress 10%\rlevel=info password=pw_seed_77 client_secret=cs_seed_77\n")
+string("grant_type=refresh_token&client_secret=form_sec_77 host=db;password=conn_sec_77\xff\xfe\x00")
+string("bigquery/logfmt")
+string("cs_seed_77")
+byte('\x0d')

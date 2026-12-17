@@ -1,0 +1,6 @@
+go test fuzz v1
+string("level=info password=pw_seed_77\n")
+string("")
+string("")
+string("=[REDAC")
+byte('\x00')

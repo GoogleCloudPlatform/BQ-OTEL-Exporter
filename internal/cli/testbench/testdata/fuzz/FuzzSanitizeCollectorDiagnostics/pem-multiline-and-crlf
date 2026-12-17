@@ -1,0 +1,6 @@
+go test fuzz v1
+string("error: failed loading key:\n-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA0000\nPEM_SEED_SECRET_11\n-----END PRIVATE KEY-----\npost_pem_ok\n")
+string("startup:\r\n-----BEGIN RSA PRIVATE KEY-----\r\nRSA_SEED_SECRET_11\r\n-----END RSA PRIVATE KEY-----\r\n")
+string("bigquery/seed")
+string("PEM_SEED_SECRET_11")
+byte('\x00')
