@@ -103,7 +103,7 @@ variable "storage_billing_model" {
   nullable    = true
 
   validation {
-    condition     = var.storage_billing_model == null || contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)
+    condition     = var.storage_billing_model == null ? true : contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)
     error_message = "storage_billing_model must be null, LOGICAL, or PHYSICAL."
   }
 }
@@ -115,7 +115,7 @@ variable "max_time_travel_hours" {
   nullable    = true
 
   validation {
-    condition     = var.max_time_travel_hours == null || contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)
+    condition     = var.max_time_travel_hours == null ? true : contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)
     error_message = "max_time_travel_hours must be null or a multiple of 24 hours between 48 and 168 (48, 72, 96, 120, 144, or 168)."
   }
 }
@@ -245,7 +245,7 @@ variable "allow_unprunable_views" {
 # --- Table layout, search indexes, and BACKGROUND indexing reservation ---
 
 variable "spans_partition_type" {
-  description = "Creation-time time partitioning granularity for otel_spans (HOUR or DAY). Existing BigQuery tables cannot be repartitioned in place; changing this on an existing table forces replacement."
+  description = "Creation-time time partitioning granularity for otel_spans (HOUR or DAY). Existing BigQuery tables cannot be repartitioned in place (in-place apply fails in BigQuery); changing an existing table requires terraform apply -replace=google_bigquery_table.otel_spans with table_deletion_protection = false (drops existing data), or migrating data to a new table."
   type        = string
   default     = "HOUR"
 

@@ -596,6 +596,8 @@ run "search_indexes_default_metrics_off_apply" {
   }
 }
 
+# Verifies the opt-in configuration that existing enable_search_indexes = true
+# users set on upgrade to keep the metrics search index job and outputs intact.
 run "search_indexes_upgrade_preserve_metrics_apply" {
   variables {
     enable_search_indexes       = true

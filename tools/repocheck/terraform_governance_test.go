@@ -550,8 +550,7 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		t.Errorf("variables.tf storage_billing_model nullable = %q, want true", got)
 	}
 	for _, want := range []string{
-		`var.storage_billing_model == null`,
-		`contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)`,
+		`var.storage_billing_model == null ? true : contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)`,
 	} {
 		if !strings.Contains(storageModelVar, want) {
 			t.Errorf("variables.tf storage_billing_model validation missing %q:\n%s", want, storageModelVar)
@@ -562,8 +561,7 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		t.Errorf("variables.tf max_time_travel_hours nullable = %q, want true", got)
 	}
 	for _, want := range []string{
-		`var.max_time_travel_hours == null`,
-		`contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)`,
+		`var.max_time_travel_hours == null ? true : contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)`,
 	} {
 		if !strings.Contains(timeTravelVar, want) {
 			t.Errorf("variables.tf max_time_travel_hours validation missing %q:\n%s", want, timeTravelVar)
@@ -579,7 +577,7 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 
 	// Search index column allowlists in variables.tf must match schema.AllowedSearchIndexColumns
 	// and compare ALL COLUMNS via tolist(...) == tolist(["ALL COLUMNS"]) without [0] indexing
-	// (HCL2 && does not short-circuit, so [0] crashes on []).
+	// (On Terraform < 1.12, HCL2 && does not short-circuit, so [0] crashes on []).
 	for _, sc := range []struct {
 		signal  string
 		varName string
