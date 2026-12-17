@@ -22,9 +22,14 @@ OTLP/HTTP receiver.
 | `-bq-dataset` | string | `""` | BigQuery dataset that holds the quarantine table (with `-bq-project`). |
 | `-bq-table` | string | `otel_quarantine` | BigQuery quarantine table (with `-bq-project` and `-bq-dataset`). |
 | `-bq-location` | string | `""` | BigQuery dataset and query job location (optional; auto-detected from dataset metadata when empty). |
-| `-otlp-endpoint` | string | `""` | Send replayed batches to this OTLP/HTTP receiver instead of `-output`, e.g. `http://localhost:4318`. |
+| `-otlp-endpoint` | string | `""` | Send replayed batches to this OTLP/HTTP receiver instead of `-output`, e.g. `http://localhost:4318`. The URL must not contain `user:password@`; send credentials with `-otlp-header`. |
+| `-otlp-header` | string (repeatable) | none | Extra HTTP header for every `-otlp-endpoint` request, as `Name=Value`; repeat the flag for more headers. `${NAME}` or `${env:NAME}` in the value is replaced with that environment variable, which keeps a credential out of the command line; an unset or empty variable is an error. Because a header can carry a credential, headers need an `https://` endpoint or a loopback host (`localhost`, `127.0.0.0/8`, or `::1`): `http://` to any other host is rejected, and over loopback `http://` the tool connects only to loopback addresses and uses no proxy. Header values are never printed. |
+| `-otlp-ca-file` | string | `""` | PEM bundle of CA certificates that verifies an `https://` `-otlp-endpoint` instead of the system roots. |
+| `-otlp-insecure` | bool | `false` | Skip TLS certificate verification for an `https://` `-otlp-endpoint`. Accepted only when the endpoint host is loopback (`localhost`, `127.0.0.0/8`, or `::1`); the tool then connects only to loopback addresses and uses no proxy. Cannot be combined with `-otlp-ca-file`. |
+| `-otlp-compression` | string | `""` | Compression of `-otlp-endpoint` request bodies: `gzip`, or `none` or empty for no compression. |
 | `-rate-limit` | float64 | `0` | Maximum records replayed per second (0 means no limit). |
 | `-checkpoint-file` | string | `""` | File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record. |
+| `-format` | string | `text` | Summary format: `text` (a line on stderr) or `json` (one JSON object on stdout with the counters of the text summary and, when a started replay or output finish fails, an `error` field; pre-replay setup errors such as input/output open or client auth failures write to stderr and exit 1 without JSON on stdout; needs `-output` set to a file, `-otlp-endpoint`, or `-dry-run`). |
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
 | `-impersonate-service-account` | string | `""` | Target service account email to impersonate using ambient Application Default Credentials. |
 | `-quota-project` | string | `""` | Google Cloud project ID billed for API quota (`X-Goog-User-Project`). |
@@ -65,6 +70,21 @@ bq-quarantine-replay \
   -bq-dataset=otel \
   -otlp-endpoint=http://localhost:4318 \
   -rate-limit=200 \
+  -checkpoint-file=/tmp/replay.ckpt
+```
+
+### Replaying to an Authenticated OTLP Receiver
+
+```bash
+# OTLP_TOKEN is read from the environment, so the token is not in the command line
+bq-quarantine-replay \
+  -bq-project=my-project \
+  -bq-dataset=otel \
+  -otlp-endpoint=https://collector.example.com:4318 \
+  -otlp-header='Authorization=Bearer ${env:OTLP_TOKEN}' \
+  -otlp-ca-file=/etc/ssl/private-ca.pem \
+  -otlp-compression=gzip \
+  -format=json \
   -checkpoint-file=/tmp/replay.ckpt
 ```
 
