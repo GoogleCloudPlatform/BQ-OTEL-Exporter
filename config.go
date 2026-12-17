@@ -1014,6 +1014,11 @@ func (cfg *Config) validateEndpoint() []error {
 			errs = append(errs, errors.New("endpoint.storage_url must be an absolute http(s):// URL"))
 		case u.Scheme == "http" && !isLoopbackHost(u.Hostname()):
 			errs = append(errs, errors.New("endpoint.storage_url must use https:// unless it is a loopback address"))
+		case u.User != nil || strings.ContainsAny(e.StorageURL, "?#"):
+			// Offload appends its own object paths and query parameters to
+			// this base and authenticates with the exporter credentials, so
+			// the base may carry only a scheme, host, and path.
+			errs = append(errs, errors.New("endpoint.storage_url must not contain user info, a query, or a fragment"))
 		}
 	}
 

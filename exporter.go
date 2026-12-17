@@ -1020,41 +1020,58 @@ func normalizeEndpointURL(raw string) string {
 // supply either a bare host URL (https://storage.<universe>) or a GCS JSON API
 // root ending in /storage/v1 or /upload/storage/v1; stripping that suffix here
 // avoids doubling the API path when NewGCSBlobStore appends
-// /upload/storage/v1/b/... and /storage/v1/b/....
+// /upload/storage/v1/b/... and /storage/v1/b/.... Only the scheme, host, and
+// path are kept: validation rejects user info, queries, and fragments, and
+// none of them may reach the offload client.
 func normalizeStorageEndpointURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
 	u, err := url.Parse(trimmed)
-	if err != nil {
+	if err != nil || u.Host == "" {
 		return strings.TrimRight(trimmed, "/")
 	}
-	trimTrailingSlashes := func() {
-		if u.RawPath == "" {
-			u.Path = strings.TrimRight(u.Path, "/")
-			return
-		}
-		for strings.HasSuffix(u.Path, "/") && strings.HasSuffix(u.RawPath, "/") {
-			u.Path = strings.TrimSuffix(u.Path, "/")
-			u.RawPath = strings.TrimSuffix(u.RawPath, "/")
-		}
-	}
-	trimTrailingSlashes()
-	for _, suffix := range []string{"/upload/storage/v1", "/storage/v1"} {
-		if strings.HasSuffix(u.Path, suffix) && (u.RawPath == "" || strings.HasSuffix(u.RawPath, suffix)) {
-			u.Path = strings.TrimSuffix(u.Path, suffix)
-			if u.RawPath != "" {
-				u.RawPath = strings.TrimSuffix(u.RawPath, suffix)
-			}
-			trimTrailingSlashes()
+	// Compare escaped paths so an escaped slash (%2F) stays inside its
+	// segment and never matches an API root boundary.
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	for _, root := range []string{"/upload/storage/v1", "/storage/v1"} {
+		if prefix, ok := strings.CutSuffix(path, root); ok {
+			path = strings.TrimRight(prefix, "/")
 			break
 		}
 	}
-	return u.String()
+	origin := url.URL{Scheme: u.Scheme, Host: u.Host}
+	return origin.String() + path
+}
+
+// writerConnection renders the Storage Write endpoint target and identity.
+// Start renders them once so the primary and quarantine clients share one
+// credential and token pool.
+func (e *signalExporter) writerConnection(ctx context.Context) (string, []option.ClientOption, error) {
+	var target string
+	if rawURL := e.cfg.Endpoint.URL; rawURL != "" {
+		target = normalizeEndpointURL(rawURL)
+		if target == "" {
+			return "", nil, errors.New("endpoint.url must specify a non-empty target")
+		}
+	}
+	if e.cfg.Endpoint.WithoutAuthentication {
+		return target, nil, nil
+	}
+	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
+	if err != nil {
+		return "", nil, err
+	}
+	return target, authOpts, nil
 }
 
 func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.ClientOption, error) {
+	target, authOpts, err := e.writerConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return e.primaryWriterOptions(target, authOpts), nil
+}
+
+func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
 	// Each signalExporter creates its own managedwriter.Client for one table.
 	// Passing WithMultiplexing() when StreamPoolSize > 1 attaches all N
 	// default-stream slots onto a single shared multiConn (1 AppendRows stream),
@@ -1065,33 +1082,21 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 	if e.cfg.Write.StreamPoolSize > 1 && e.cfg.Write.StreamPoolSize > connPool {
 		connPool = e.cfg.Write.StreamPoolSize
 	}
-	return e.writerClientOptionsFor(ctx, connPool, e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1)
+	return e.writerOptions(target, authOpts, connPool, e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1)
 }
 
-func (e *signalExporter) quarantineWriterClientOptions(ctx context.Context) ([]option.ClientOption, error) {
+func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
 	// The quarantine writer opens strictly one stream slot, so right-size its
 	// gRPC connection pool to 1 and honor write.enable_multiplexing directly.
-	return e.writerClientOptionsFor(ctx, 1, e.cfg.Write.EnableMultiplexing)
+	return e.writerOptions(target, authOpts, 1, e.cfg.Write.EnableMultiplexing)
 }
 
-func (e *signalExporter) writerClientOptionsFor(
-	ctx context.Context, connPool int, enableMultiplexing bool,
-) ([]option.ClientOption, error) {
-	var target string
-	if rawURL := e.cfg.Endpoint.URL; rawURL != "" {
-		target = normalizeEndpointURL(rawURL)
-		if target == "" {
-			return nil, errors.New("endpoint.url must specify a non-empty target")
-		}
-	}
-	var opts []option.ClientOption
-	if !e.cfg.Endpoint.WithoutAuthentication {
-		var err error
-		opts, err = e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
-		if err != nil {
-			return nil, err
-		}
-	}
+func (e *signalExporter) writerOptions(
+	target string, authOpts []option.ClientOption, connPool int, enableMultiplexing bool,
+) []option.ClientOption {
+	// Copy the shared identity so the primary and quarantine option lists
+	// never share a backing array.
+	opts := slices.Clone(authOpts)
 	if target != "" {
 		opts = append(opts, option.WithEndpoint(target))
 		if e.cfg.Endpoint.Insecure {
@@ -1124,9 +1129,7 @@ func (e *signalExporter) writerClientOptionsFor(
 		opts = append(opts, option.WithGRPCDialOption(
 			grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name))))
 	}
-	opts = append(opts, option.WithUserAgent(e.clientAgent()))
-
-	return opts, nil
+	return append(opts, option.WithUserAgent(e.clientAgent()))
 }
 
 func (e *signalExporter) offloadClientOptions(ctx context.Context) ([]option.ClientOption, error) {
@@ -1213,11 +1216,11 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		}
 	}
 
-	writerOpts, err := e.writerClientOptions(lifetimeCtx)
+	writerTarget, writerAuth, err := e.writerConnection(lifetimeCtx)
 	if err != nil {
 		return err
 	}
-	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, writerOpts...)
+	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
 	if err != nil {
 		return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
 	}
@@ -1282,11 +1285,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		// quarantine append that fails or stalls can never fail a signal
 		// append, and an idle quarantine stream never holds open a shared
 		// multiplexed connection when the signal writer retires its stream.
-		qWriterOpts, qOptsErr := e.quarantineWriterClientOptions(lifetimeCtx)
-		if qOptsErr != nil {
-			return qOptsErr
-		}
-		qClient, qClientErr := newManagedWriterClient(lifetimeCtx, e.cfg.Project, qWriterOpts...)
+		// It shares the signal client's credentials and token pool.
+		qClient, qClientErr := newManagedWriterClient(
+			lifetimeCtx, e.cfg.Project, e.quarantineWriterOptions(writerTarget, writerAuth)...)
 		if qClientErr != nil {
 			return fmt.Errorf("creating BigQuery quarantine Storage Write client: %w", qClientErr)
 		}

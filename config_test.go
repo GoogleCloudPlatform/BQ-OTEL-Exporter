@@ -848,6 +848,50 @@ func TestConfigEndpointStorageURLRequiresTLSUnlessLoopback(t *testing.T) {
 	})
 }
 
+func TestConfigEndpointStorageURLRejectsUserInfoQueryAndFragment(t *testing.T) {
+	const want = "endpoint.storage_url must not contain user info, a query, or a fragment"
+	secrets := []string{"alice", "s3cr3t_storage_userinfo", "tok_query", "tok_fragment", "tok_loopback"}
+	for _, storageURL := range []string{
+		"https://alice@storage.example.com",
+		"https://alice:s3cr3t_storage_userinfo@storage.example.com/storage/v1/",
+		"https://@storage.example.com",
+		"https://storage.example.com?alt=json",
+		"https://storage.example.com/storage/v1?key=tok_query",
+		"https://storage.example.com/?",
+		"https://storage.example.com#tok_fragment",
+		"https://storage.example.com/#",
+		"http://127.0.0.1:4443/?key=tok_loopback",
+		"http://alice@localhost:4443",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("storage_url %q: Validate() = %v, want an error containing %q", storageURL, err, want)
+			continue
+		}
+		for _, leaked := range append([]string{storageURL}, secrets...) {
+			if strings.Contains(err.Error(), leaked) {
+				t.Errorf("storage_url %q: Validate() leaked %q in error %q", storageURL, leaked, err.Error())
+			}
+		}
+	}
+
+	// A path prefix, such as a proxy route or an escaped slash, is not user
+	// info, a query, or a fragment.
+	for _, storageURL := range []string{
+		"https://proxy.example.com/gcs",
+		"https://proxy.example.com/gcs/storage/v1/",
+		"https://storage.example.com/a%2Fb",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("storage_url %q should be allowed: %v", storageURL, err)
+		}
+	}
+}
+
 func TestValidateEndpointRedactsURLCredentials(t *testing.T) {
 	t.Run("non-http admin_url strips URL and secrets", func(t *testing.T) {
 		cfg := validConfig()

@@ -7335,32 +7335,62 @@ func (c *stepDeadlineCtx) Deadline() (time.Time, bool) {
 
 func (c *stepDeadlineCtx) Err() error { return nil }
 
-func findEndpointOption(opts []option.ClientOption) (string, bool) {
+// lastAPIOption returns the last option in opts whose type is the named
+// google.golang.org/api/option type with the given kind, so a same-named type
+// from another package or a changed representation is never misread.
+func lastAPIOption(opts []option.ClientOption, name string, kind reflect.Kind) (reflect.Value, bool) {
 	var (
-		val   string
+		val   reflect.Value
 		found bool
 	)
 	for _, opt := range opts {
-		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withEndpoint" {
-			val = reflect.ValueOf(opt).String()
-			found = true
+		rt := reflect.TypeOf(opt)
+		if rt == nil || rt.PkgPath() != "google.golang.org/api/option" || rt.Name() != name || rt.Kind() != kind {
+			continue
 		}
+		val, found = reflect.ValueOf(opt), true
 	}
 	return val, found
 }
 
+func findEndpointOption(opts []option.ClientOption) (string, bool) {
+	v, ok := lastAPIOption(opts, "withEndpoint", reflect.String)
+	if !ok {
+		return "", false
+	}
+	return v.String(), true
+}
+
 func findGRPCConnectionPoolOption(opts []option.ClientOption) (int, bool) {
-	var (
-		val   int
-		found bool
-	)
-	for _, opt := range opts {
-		if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withGRPCConnectionPool" {
-			val = int(reflect.ValueOf(opt).Int())
-			found = true
+	v, ok := lastAPIOption(opts, "withGRPCConnectionPool", reflect.Int)
+	if !ok {
+		return 0, false
+	}
+	return int(v.Int()), true
+}
+
+// unexportedBool reads the bool at path through the unexported struct fields
+// of v, following pointers and interfaces. It fails the test, instead of
+// panicking, when a dependency changes that layout.
+func unexportedBool(t *testing.T, v any, path ...string) bool {
+	t.Helper()
+	field := strings.Join(path, ".")
+	rv := reflect.ValueOf(v)
+	for _, name := range path {
+		for (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && !rv.IsNil() {
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			t.Fatalf("reading %T.%s: no struct holds field %q", v, field, name)
+		}
+		if rv = rv.FieldByName(name); !rv.IsValid() {
+			t.Fatalf("reading %T.%s: missing field %q", v, field, name)
 		}
 	}
-	return val, found
+	if rv.Kind() != reflect.Bool {
+		t.Fatalf("reading %T.%s: kind %s, want bool", v, field, rv.Kind())
+	}
+	return rv.Bool()
 }
 
 func TestQuarantineClientPoolSizeOne(t *testing.T) {
@@ -7418,30 +7448,86 @@ func TestQuarantineClientPoolSizeOne(t *testing.T) {
 				t.Errorf("quarantine WithGRPCConnectionPool = (%d, %v), want (1, true)", quarantinePool, ok)
 			}
 
-			primaryClient := e.client.(*managedwriter.Client)
-			primaryUseMux := reflect.ValueOf(primaryClient).Elem().FieldByName("cfg").Elem().FieldByName("useMultiplex").Bool()
-			if primaryUseMux {
+			primaryClient, ok := e.client.(*managedwriter.Client)
+			if !ok {
+				t.Fatalf("primary client = %T, want *managedwriter.Client", e.client)
+			}
+			if unexportedBool(t, primaryClient, "cfg", "useMultiplex") {
 				t.Errorf("primary managedwriter.Client useMultiplex = true with StreamPoolSize=16, want false")
 			}
 
-			quarantineClient := e.quarantineClient.(*managedwriter.Client)
-			quarantineUseMux := reflect.ValueOf(quarantineClient).Elem().FieldByName("cfg").Elem().FieldByName("useMultiplex").Bool()
+			quarantineClient, ok := e.quarantineClient.(*managedwriter.Client)
+			if !ok {
+				t.Fatalf("quarantine client = %T, want *managedwriter.Client", e.quarantineClient)
+			}
+			quarantineUseMux := unexportedBool(t, quarantineClient, "cfg", "useMultiplex")
 			if quarantineUseMux != enableMultiplexing {
 				t.Errorf("quarantine managedwriter.Client useMultiplex = %v, want %v", quarantineUseMux, enableMultiplexing)
 			}
 
-			primaryWriter := e.writer.(*bqi.Writer)
-			primaryWriterMux := reflect.ValueOf(primaryWriter).Elem().FieldByName("multiplexed").Bool()
-			if primaryWriterMux {
+			primaryWriter, ok := e.writer.(*bqi.Writer)
+			if !ok {
+				t.Fatalf("primary writer = %T, want *bqi.Writer", e.writer)
+			}
+			if unexportedBool(t, primaryWriter, "multiplexed") {
 				t.Errorf("primary Writer.multiplexed = true with StreamPoolSize=16, want false")
 			}
 
-			quarantineWriter := e.quarantine.(*bqi.Writer)
-			quarantineWriterMux := reflect.ValueOf(quarantineWriter).Elem().FieldByName("multiplexed").Bool()
+			quarantineWriter, ok := e.quarantine.(*bqi.Writer)
+			if !ok {
+				t.Fatalf("quarantine writer = %T, want *bqi.Writer", e.quarantine)
+			}
+			quarantineWriterMux := unexportedBool(t, quarantineWriter, "multiplexed")
 			if quarantineWriterMux != enableMultiplexing {
 				t.Errorf("quarantine Writer.multiplexed = %v, want %v", quarantineWriterMux, enableMultiplexing)
 			}
 		})
+	}
+}
+
+// Start renders the Storage Write identity once: the quarantine client shares
+// the primary client's credentials and token pool, and sizes only its own
+// connection pool.
+func TestStartSharesWriterCredentialsWithQuarantineClient(t *testing.T) {
+	origAdmin, origWriter := newDestinationAdmin, newManagedWriterClient
+	t.Cleanup(func() { newDestinationAdmin, newManagedWriterClient = origAdmin, origWriter })
+	newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+		return &fakeDestinationAdmin{datasetMetadata: &bq.DatasetMetadata{}, tableMetadataErr: notFound()}, nil
+	}
+	var captured [][]option.ClientOption
+	newManagedWriterClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+		captured = append(captured, slices.Clone(opts))
+		return &managedwriter.Client{}, nil
+	}
+
+	cfg := validConfig()
+	cfg.Credentials.JSON = configopaque.String(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`)
+	cfg.AutoCreate.Tables = true
+	cfg.Quarantine.Enabled = true
+
+	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if err := e.start(context.Background(), nil); err != nil {
+		t.Fatalf("start() = %v", err)
+	}
+	// The stub clients never connected and cannot be closed.
+	e.client, e.quarantineClient = nil, nil
+	t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+
+	if len(captured) != 2 {
+		t.Fatalf("newManagedWriterClient calls = %d, want 2 (primary + quarantine)", len(captured))
+	}
+	primaryCreds, quarantineCreds := findAuthCredentialsOption(captured[0]), findAuthCredentialsOption(captured[1])
+	if primaryCreds == nil || primaryCreds != quarantineCreds {
+		t.Errorf("quarantine credentials = %p, want the primary credentials %p", quarantineCreds, primaryCreds)
+	}
+	if got := len(e.authCleanup); got != 1 {
+		t.Errorf("len(authCleanup) = %d after start(), want 1 (one shared writer token pool)", got)
+	}
+	if pool, ok := findGRPCConnectionPoolOption(captured[0]); !ok || pool != cfg.Write.ConnectionPoolSize {
+		t.Errorf("primary WithGRPCConnectionPool = (%d, %v), want (%d, true)", pool, ok, cfg.Write.ConnectionPoolSize)
+	}
+	if pool, ok := findGRPCConnectionPoolOption(captured[1]); !ok || pool != 1 {
+		t.Errorf("quarantine WithGRPCConnectionPool = (%d, %v), want (1, true)", pool, ok)
 	}
 }
 
@@ -7531,9 +7617,22 @@ func TestNormalizeStorageEndpointURL(t *testing.T) {
 		{in: "http://127.0.0.1:4443/upload/storage/v1/", want: "http://127.0.0.1:4443"},
 		{in: "https://storage.example.com/proxy/storage/v1/", want: "https://storage.example.com/proxy"},
 		{in: "https://storage.example.com/proxy/upload/storage/v1/", want: "https://storage.example.com/proxy"},
-		{in: "https://storage.example.com/storage/v1/?alt=json", want: "https://storage.example.com?alt=json"},
-		{in: "https://storage.example.com/proxy/storage/v1/?alt=json", want: "https://storage.example.com/proxy?alt=json"},
+		{in: "http://[::1]:4443/upload/storage/v1/", want: "http://[::1]:4443"},
+		{in: " https://storage.example.com/storage/v1 ", want: "https://storage.example.com"},
+		// Only a whole trailing API root is removed, once.
+		{in: "https://storage.example.com/gcs//storage/v1//", want: "https://storage.example.com/gcs"},
+		{in: "https://storage.example.com/upload/storage/v1/storage/v1", want: "https://storage.example.com/upload/storage/v1"},
+		{in: "https://storage.example.com/mystorage/v1", want: "https://storage.example.com/mystorage/v1"},
+		// An escaped slash belongs to its path segment and is preserved.
 		{in: "https://storage.example.com/a%2Fb/storage/v1/", want: "https://storage.example.com/a%2Fb"},
+		{in: "https://storage.example.com/storage%2Fv1", want: "https://storage.example.com/storage%2Fv1"},
+		{in: "https://storage.example.com/a%2Fstorage/v1", want: "https://storage.example.com/a%2Fstorage/v1"},
+		{in: "https://storage.example.com/a%2F/", want: "https://storage.example.com/a%2F"},
+		// Validation rejects user info, queries, and fragments; normalization
+		// never forwards them to the offload client either.
+		{in: "https://storage.example.com/storage/v1/?alt=json", want: "https://storage.example.com"},
+		{in: "https://storage.example.com/proxy/storage/v1/?alt=json", want: "https://storage.example.com/proxy"},
+		{in: "https://user:pw@storage.example.com/storage/v1#frag", want: "https://storage.example.com"},
 	}
 	for _, tc := range cases {
 		if got := normalizeStorageEndpointURL(tc.in); got != tc.want {
