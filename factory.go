@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/component"
-	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/exporter"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
@@ -96,17 +95,16 @@ func CreateDefaultConfig() component.Config {
 func createDefaultConfig() component.Config {
 	backoff := configretry.NewDefaultBackOffConfig()
 	backoff.MaxElapsedTime = defaultMaxElapsedTime
-	queue := exporterhelper.NewDefaultQueueConfig()
-	// Keep exporterhelper's sender concurrency within managedwriter's request
-	// window. Higher values only add blocked attempt contexts under pressure.
-	queue.NumConsumers = defaultMaxInflightRequests
 
 	limits := transform.DefaultLimits()
 
 	return &Config{
 		TimeoutSettings: exporterhelper.NewDefaultTimeoutConfig(),
-		QueueSettings:   configoptional.Some(queue),
-		BackOffConfig:   backoff,
+		// Keep exporterhelper's sender concurrency within managedwriter's request
+		// window (8 consumers, batching off), matching metadata.yaml's sending_queue
+		// overrides so mdatagen's TestComponentDefaultQueueBatchSender stays in sync.
+		QueueSettings: metadata.NewDefaultSendingQueueConfig(),
+		BackOffConfig: backoff,
 		Traces: SignalConfig{
 			Table:                defaultSpansTable,
 			PartitionGranularity: schema.PartitionGranularityHour,

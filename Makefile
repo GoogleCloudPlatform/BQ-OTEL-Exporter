@@ -73,8 +73,9 @@ collector-image:
 #   inputs are therefore staged in a scratch directory named after the package.
 # * The exporter's self-telemetry is written by hand in
 #   internal/metadata/telemetry.go, so the Go code that mdatagen generates from
-#   the telemetry section is validated and then discarded. Two files are copied
-#   back: generated_status.go, under the repository's license header, and
+#   the telemetry section is validated and then discarded. Three files are
+#   copied back: internal/metadata/generated_status.go and
+#   generated_component_test.go, under the repository's license header, and
 #   documentation.md, which lists that telemetry, exactly as mdatagen wrote it.
 #   generated_package_test.go is deliberately not regenerated: it carries goleak
 #   options that mdatagen cannot express (see goleak_options_unit_test.go).
@@ -92,8 +93,14 @@ mdatagen:
 			echo "mdatagen did not generate documentation.md (metadata.yaml may have no telemetry section)" >&2; \
 			exit 1; \
 		fi && \
+		if ! test -f "$$stage/generated_component_test.go"; then \
+			echo "mdatagen did not generate generated_component_test.go (check status.class and metadata.yaml component generation)" >&2; \
+			exit 1; \
+		fi && \
 		{ printf '%s\n' '// Copyright 2026 Google LLC' '// SPDX-License-Identifier: Apache-2.0' ''; \
 		  cat "$$stage/internal/metadata/generated_status.go"; } > internal/metadata/generated_status.go && \
+		{ printf '%s\n' '// Copyright 2026 Google LLC' '// SPDX-License-Identifier: Apache-2.0' ''; \
+		  cat "$$stage/generated_component_test.go"; } > generated_component_test.go && \
 		cp "$$stage/documentation.md" documentation.md
 
 # Local pre-release verification: runs the Go module release checks that
