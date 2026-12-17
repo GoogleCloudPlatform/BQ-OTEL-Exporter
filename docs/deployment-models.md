@@ -239,6 +239,107 @@ metric data-point types in a single relational table) and is wired by default
 in the Helm chart, Cloud Run image, and example config. Disable it by
 removing the `metrics:` entry from `service.pipelines`.
 
+### Queue Batching and Sizing Profiles (`sending_queue.batch`)
+
+By default, the `bigquery` exporter configures `sending_queue` with
+`sizer: requests`, `num_consumers: 8`, `queue_size: 1000`, and leaves
+`sending_queue.batch` unset (disabled). When you enable `sending_queue.batch`
+on OpenTelemetry Collector `v0.166.0`+, keep three validation and sizing rules in
+mind:
+
+1. **Always set `sending_queue.batch.sizer` explicitly alongside `sending_queue.sizer`**:
+   `sending_queue.batch.sizer` supports only `items` or `bytes`. If omitted on
+   a `batch:` block, Collector `v0.166.0`+ inherits `sending_queue.sizer`, so
+   pairing `sending_queue.sizer: requests` with an implicit batch sizer fails
+   startup validation (`"requests"` is rejected on `batch.sizer`). Always set
+   `sending_queue.batch.sizer: items` (or `bytes`).
+2. **Override upstream `min_size: 8192` explicitly when you want `min_size: 0`**:
+   `exporterhelper` defaults `sending_queue.batch.min_size` to `8192` when
+   omitted and requires `max_size == 0 || max_size >= min_size`. Set
+   `min_size: 0` explicitly for immediate dispatch without waiting to coalesce
+   small batches (or whenever configuring a smaller `max_size`).
+3. **Keep `sending_queue.batch.max_size: 0` whenever `logs.synthesize_insert_id: true`**:
+   By default (`logs.synthesize_insert_id: true`), the log transform assigns
+   `insert_id` digests using a content hash plus an intra-batch ordinal
+   (`0, 1, 2, ...`). Setting a non-zero `sending_queue.batch.max_size` splits an
+   OTLP log batch before transform and resets the intra-batch ordinal at every
+   split boundary, collapsing identical ID-less log records in `otel_logs_dedup`
+   (for example, 6,000 identical logs split at `max_size: 4000` collapse to
+   4,000 distinct `insert_id` values). Leave `max_size: 0` so pre-transform
+   batching never splits a batch; post-transform `write.max_request_bytes`
+   (default 8 MiB, beneath the 10 MB Storage Write API limit) still splits
+   oversized `AppendRows` RPCs without resetting ordinals. Set `max_size > 0`
+   (with `min_size <= max_size`) only if `logs.synthesize_insert_id: false`
+   and every upstream log record already carries a unique explicit ID.
+
+#### Low-Latency Agent Traces Profile
+
+For low-latency agent trace pipelines (`otel_spans`), keep `min_size: 0` and
+`flush_timeout: 200ms` so spans dispatch without waiting to accumulate large
+batches while bounding queue backlog in request slots:
+
+```yaml
+exporters:
+  bigquery/traces:
+    project: my-project
+    dataset: otel
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 900s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      num_consumers: 8
+      queue_size: 1000
+      batch:
+        flush_timeout: 200ms
+        sizer: items
+        min_size: 0
+        max_size: 0
+```
+
+#### High-Volume Access Logs Profile
+
+For high-volume access logs (`otel_logs`) with bursty payloads and identical
+ID-less records, pair `sending_queue.sizer: requests` with `queue_size: 10000`,
+multi-stream Storage Write API throughput (`write.stream_pool_size: 8`), adaptive
+backpressure, and `max_size: 0`:
+
+```yaml
+exporters:
+  bigquery/logs:
+    project: my-project
+    dataset: otel
+    logs:
+      synthesize_insert_id: true
+    write:
+      stream_pool_size: 8
+      backpressure:
+        enabled: true
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 900s
+    sending_queue:
+      enabled: true
+      sizer: requests
+      num_consumers: 8
+      queue_size: 10000
+      batch:
+        flush_timeout: 200ms
+        sizer: items
+        min_size: 0
+        max_size: 0
+```
+
+With `min_size: 0`, each dequeued request exports immediately; raise `min_size`
+(for example to `1000`) when producers emit many tiny batches that should
+coalesce within `flush_timeout: 200ms`, keeping `max_size: 0`. In Kubernetes,
+pair this profile with persistent queue storage (`storage: file_storage`) and
+HPA scale-in protection as configured in
+[values-high-volume-logs.yaml](../deploy/helm/bigquery-otel-collector/values-high-volume-logs.yaml)
+and detailed in
+[Safe Autoscaling (HPA), Persistent Queue Scale-Down, and Metrics Adapter Rules](../deploy/README.md#safe-autoscaling-hpa-persistent-queue-scale-down-and-metrics-adapter-rules).
+
 ### GCS Offload
 
 Large prompts, completions, and multimodal payloads can be offloaded to Google
