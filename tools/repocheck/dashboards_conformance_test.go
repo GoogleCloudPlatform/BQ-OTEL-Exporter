@@ -25,6 +25,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -4104,29 +4106,82 @@ func (m dashMetric) promPattern(name string) string {
 }
 
 var (
-	dashPromSelector     = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	dashPromMatcher      = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	dashPromGroup        = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	dashPromBy           = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
-	dashPromLegend       = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape        = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
-	dashPromNonHistShape = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
-	dashPromWord         = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	dashPromLabelValues  = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
+	dashPromSelector        = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	dashPromMatcher         = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	dashPromGroup           = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	dashPromBy              = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
+	dashPromLegend          = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
+	dashPromShape           = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromNonHistShape    = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
+	dashPromQueueRatioShape = regexp.MustCompile(`^max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) */ *\(max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) *> *0\)$`)
+	dashPromWord            = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	dashPromLabelValues     = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
 
 	// dashPromRequired are the metrics the acceptance criteria name.
 	dashPromRequired = []string{
 		"acknowledged_rows", "append_result_wait", "inflight_requests", "backpressure_events",
 		"backpressure_level", "effective_request_bytes", "quarantined_rows", "redacted_values", "rejected_rows",
 	}
+
+	// dashAllowedExporterHelperMetrics declares the upstream OpenTelemetry
+	// Collector exporterhelper sending_queue metrics displayed on the collector
+	// self-telemetry dashboard (outside metadata.yaml). Units and kinds match
+	// go.opentelemetry.io/collector/exporter/exporterhelper/metadata.yaml
+	// (pinned by TestDashAllowedExporterHelperMetricsMatchPinnedModule);
+	// exporter and data_type labels are added at runtime by exporterhelper.
+	dashAllowedExporterHelperMetrics = map[string]dashMetric{
+		"otelcol_exporter_queue_size": {
+			Unit:       "{batch}",
+			Gauge:      &struct{}{},
+			Attributes: []string{"exporter", "data_type"},
+		},
+		"otelcol_exporter_queue_capacity": {
+			Unit:       "{batch}",
+			Gauge:      &struct{}{},
+			Attributes: []string{"exporter", "data_type"},
+		},
+		"otelcol_exporter_enqueue_failed_spans": {
+			Unit: "{span}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
+			Attributes: []string{"exporter"},
+		},
+		"otelcol_exporter_enqueue_failed_log_records": {
+			Unit: "{record}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
+			Attributes: []string{"exporter"},
+		},
+		"otelcol_exporter_enqueue_failed_metric_points": {
+			Unit: "{datapoint}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
+			Attributes: []string{"exporter"},
+		},
+	}
 )
+
+// dashLookupPromMetric resolves a metric name against metadata.yaml first and
+// then against dashAllowedExporterHelperMetrics.
+func dashLookupPromMetric(md *dashMetadata, name string) (m dashMetric, isHelper bool, ok bool) {
+	if m, ok = md.Telemetry.Metrics[name]; ok {
+		return m, false, true
+	}
+	if m, ok = dashAllowedExporterHelperMetrics[name]; ok {
+		return m, true, true
+	}
+	return dashMetric{}, false, false
+}
 
 // dashPromMetric resolves the name pattern of a selector to the metric it
 // stands for. problem is empty when the metric is declared and the pattern is
 // the one the declaration needs.
 func dashPromMetric(md *dashMetadata, pattern string) (name string, m dashMetric, problem string) {
 	name = strings.TrimSuffix(dashPromGroup.ReplaceAllString(pattern, ""), "_bucket")
-	m, ok := md.Telemetry.Metrics[name]
+	m, _, ok := dashLookupPromMetric(md, name)
 	switch want := m.promPattern(name); {
 	case !ok:
 		problem = fmt.Sprintf("reads %s, which metadata.yaml does not declare", name)
@@ -4138,8 +4193,9 @@ func dashPromMetric(md *dashMetadata, pattern string) (name string, m dashMetric
 
 // dashPromRead is a metric a query reads and the labels it groups by.
 type dashPromRead struct {
-	metric string
-	by     []string
+	metric       string
+	by           []string
+	isQueueRatio bool
 }
 
 // dashCheckPromExpr checks one query of the collector dashboard.
@@ -4159,7 +4215,8 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		if problem != "" {
 			p.addf("%s", problem)
 		}
-		if _, declared := md.Telemetry.Metrics[name]; !declared {
+		_, isHelper, declared := dashLookupPromMetric(md, name)
+		if !declared {
 			continue
 		}
 		readNames = append(readNames, name)
@@ -4167,6 +4224,7 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 			allowed[a] = true
 		}
 		hasInstance := false
+		hasBigQueryExporter := false
 		for _, mm := range dashPromMatcher.FindAllStringSubmatch(matchers, -1) {
 			label, op, value := mm[1], mm[2], mm[3]
 			if label == "instance" {
@@ -4175,6 +4233,14 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 			}
 			if !slices.Contains(metric.Attributes, label) {
 				p.addf("%s is filtered on %s, which is not one of its attributes %v", name, label, metric.Attributes)
+				continue
+			}
+			if isHelper && label == "exporter" {
+				if op == "=~" && value == promExporterFilter {
+					hasBigQueryExporter = true
+				} else {
+					p.addf("%s filters exporter with %s %q, want =~%q", name, op, value, promExporterFilter)
+				}
 				continue
 			}
 			values := []string{value}
@@ -4190,6 +4256,9 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		if !hasInstance {
 			p.addf(`%s is not filtered on instance=~"$instance"`, name)
 		}
+		if isHelper && !hasBigQueryExporter {
+			p.addf("%s is a shared exporterhelper metric and must be filtered on exporter=~%q", name, promExporterFilter)
+		}
 		wrapped := strings.HasSuffix(expr[:loc[0]], "rate(") && strings.HasPrefix(expr[loc[1]:], "[$__rate_interval])")
 		switch {
 		case metric.rated() && !wrapped:
@@ -4200,6 +4269,7 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		histogram = histogram || metric.Histogram != nil
 	}
 	var by []string
+	isQueueRatio := false
 	parseBy := func(raw string) []string {
 		var out []string
 		for _, l := range strings.Split(raw, ",") {
@@ -4227,14 +4297,26 @@ func dashCheckPromExpr(md *dashMetadata, expr, legend string) ([]dashPromRead, [
 		}
 	} else if strings.Contains(shape, "histogram_quantile") {
 		p.addf("histogram_quantile is applied to something that is not a histogram")
+	} else if m := dashPromQueueRatioShape.FindStringSubmatch(shape); m != nil {
+		numBy := parseBy(m[1])
+		denBy := parseBy(m[2])
+		switch {
+		case len(readNames) != 2 || readNames[0] != "otelcol_exporter_queue_size" || readNames[1] != "otelcol_exporter_queue_capacity":
+			p.addf("sending queue ratio query must divide otelcol_exporter_queue_size by otelcol_exporter_queue_capacity, got %v", readNames)
+		case !slices.Equal(numBy, denBy):
+			p.addf("sending queue ratio query must group numerator and denominator identically, got %v vs %v", numBy, denBy)
+		default:
+			isQueueRatio = true
+		}
+		by = numBy
 	} else if m := dashPromNonHistShape.FindStringSubmatch(shape); m == nil {
-		p.addf("a non-histogram query is read as sum|max [by (...)] (rate(<metric>[$__rate_interval])) or sum|max [by (...)] (<metric>), not as %q", shape)
+		p.addf("a non-histogram query is read as sum|max [by (...)] (rate(<metric>[$__rate_interval])) or sum|max [by (...)] (<metric>) (or max by (...) (queue_size) / (max by (...) (queue_capacity) > 0)), not as %q", shape)
 	} else if m[1] != "" {
 		by = parseBy(m[1])
 	}
 	reads := make([]dashPromRead, 0, len(readNames))
 	for _, name := range readNames {
-		reads = append(reads, dashPromRead{metric: name, by: by})
+		reads = append(reads, dashPromRead{metric: name, by: by, isQueueRatio: isQueueRatio})
 	}
 	allowed["le"] = histogram
 	for _, l := range by {
@@ -4320,6 +4402,7 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 	p = append(p, common...)
 	p = append(p, dashCheckPromVar(md, g)...)
 	reads := map[string][][]string{}
+	hasQueueRatio := false
 	for _, pn := range g.Panels {
 		if pn.Type == "row" {
 			continue
@@ -4338,6 +4421,9 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 			}
 			for _, r := range rs {
 				reads[r.metric] = append(reads[r.metric], r.by)
+				if r.isQueueRatio {
+					hasQueueRatio = true
+				}
 			}
 		}
 	}
@@ -4349,6 +4435,34 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 	for _, fullName := range dashSortedKeys(md.Telemetry.Metrics) {
 		if len(reads[fullName]) == 0 {
 			p.addf("%s: no panel reads %s, which metadata.yaml declares", dashGrafanaProm, strings.TrimPrefix(fullName, testsupport.PromMetricPrefix))
+		}
+	}
+	for _, fullName := range dashSortedKeys(dashAllowedExporterHelperMetrics) {
+		if len(reads[fullName]) == 0 {
+			p.addf("%s: no panel reads %s, which the sending-queue row requires", dashGrafanaProm, fullName)
+		}
+	}
+	if !hasQueueRatio {
+		p.addf("%s: no panel computes sending-queue utilization ratio (otelcol_exporter_queue_size / (otelcol_exporter_queue_capacity > 0))", dashGrafanaProm)
+	}
+	for _, queueMetric := range []string{"otelcol_exporter_queue_size", "otelcol_exporter_queue_capacity"} {
+		queueReads := reads[queueMetric]
+		if len(queueReads) > 0 && slices.ContainsFunc(queueReads, func(by []string) bool {
+			return !slices.Contains(by, "instance") || !slices.Contains(by, "exporter") || !slices.Contains(by, "data_type")
+		}) {
+			p.addf("%s: every %s query must split by instance, exporter, and data_type", dashGrafanaProm, queueMetric)
+		}
+	}
+	for _, enqueueMetric := range []string{
+		"otelcol_exporter_enqueue_failed_spans",
+		"otelcol_exporter_enqueue_failed_log_records",
+		"otelcol_exporter_enqueue_failed_metric_points",
+	} {
+		enqueueReads := reads[enqueueMetric]
+		if len(enqueueReads) > 0 && slices.ContainsFunc(enqueueReads, func(by []string) bool {
+			return !slices.Contains(by, "instance") || !slices.Contains(by, "exporter")
+		}) {
+			p.addf("%s: every %s query must split by instance and exporter", dashGrafanaProm, enqueueMetric)
 		}
 	}
 	if !slices.ContainsFunc(reads[testsupport.PromMetricPrefix+"backpressure_events"], func(by []string) bool { return slices.Contains(by, "trigger") }) {
@@ -4490,7 +4604,7 @@ func dashCheckGrafanaDoc(files dashFileSet) []string {
 	needles := []string{
 		"Grafana 10.4", "grafana-bigquery-datasource", "`roles/bigquery.dataViewer`", "`roles/bigquery.jobUser`",
 		"`__inputs`", "`DS_BIGQUERY`", "`DS_PROMETHEUS`", "`VAR_PROJECT`", "`VAR_DATASET`", "at least once",
-		"Variables > service",
+		"Variables > service", "four rows",
 	}
 	for _, source := range dashSortedKeys(dashGrafanaTime) {
 		needles = append(needles, "`"+source+"`")
@@ -4504,18 +4618,30 @@ func dashCheckGrafanaDoc(files dashFileSet) []string {
 
 	lines := strings.Split(files[doc], "\n")
 	var documented map[string]bool
+	var documentedHelper map[string]bool
 	for i, line := range lines {
-		if !strings.HasPrefix(line, "| Metric, without the `"+testsupport.PromMetricPrefix+"` prefix |") {
-			continue
-		}
-		documented = map[string]bool{}
-		for _, row := range lines[i+2:] {
-			if !strings.HasPrefix(row, "|") {
-				break
+		switch {
+		case strings.HasPrefix(line, "| Metric, without the `"+testsupport.PromMetricPrefix+"` prefix |"):
+			documented = map[string]bool{}
+			for _, row := range lines[i+2:] {
+				if !strings.HasPrefix(row, "|") {
+					break
+				}
+				cell, _, _ := strings.Cut(strings.TrimPrefix(row, "|"), "|")
+				for _, m := range dashBacktickName.FindAllStringSubmatch(cell, -1) {
+					documented[testsupport.PromMetricPrefix+m[1]] = true
+				}
 			}
-			cell, _, _ := strings.Cut(strings.TrimPrefix(row, "|"), "|")
-			for _, m := range dashBacktickName.FindAllStringSubmatch(cell, -1) {
-				documented[testsupport.PromMetricPrefix+m[1]] = true
+		case strings.HasPrefix(line, "| Collector `exporterhelper` metric |"):
+			documentedHelper = map[string]bool{}
+			for _, row := range lines[i+2:] {
+				if !strings.HasPrefix(row, "|") {
+					break
+				}
+				cell, _, _ := strings.Cut(strings.TrimPrefix(row, "|"), "|")
+				for _, m := range dashBacktickName.FindAllStringSubmatch(cell, -1) {
+					documentedHelper[m[1]] = true
+				}
 			}
 		}
 	}
@@ -4536,8 +4662,31 @@ func dashCheckGrafanaDoc(files dashFileSet) []string {
 			}
 		}
 		for _, name := range dashSortedKeys(read) {
+			if _, isHelper := dashAllowedExporterHelperMetrics[name]; isHelper {
+				continue
+			}
 			if !documented[name] {
 				p.addf("%s does not document %s, which a panel reads", doc, name)
+			}
+		}
+		if documentedHelper == nil {
+			p.addf("%s has no table of the collector exporterhelper metrics", doc)
+		} else {
+			for _, name := range dashSortedKeys(documentedHelper) {
+				if _, ok := dashAllowedExporterHelperMetrics[name]; !ok {
+					p.addf("%s documents exporterhelper metric %s, which is not in the allowlist", doc, name)
+				}
+				if !read[name] {
+					p.addf("%s documents exporterhelper metric %s, which no panel of the collector dashboard reads", doc, name)
+				}
+			}
+			for _, name := range dashSortedKeys(read) {
+				if _, isHelper := dashAllowedExporterHelperMetrics[name]; !isHelper {
+					continue
+				}
+				if !documentedHelper[name] {
+					p.addf("%s does not document exporterhelper metric %s, which a panel reads", doc, name)
+				}
 			}
 		}
 	}
@@ -5596,6 +5745,50 @@ var dashMutations = []dashMutation{
 			}
 			return errors.New("the dashboard has no instance variable")
 		}), "whose All value is .*"},
+	{"grafana_prometheus", "exporterhelper queue metric drops exporter filter", dashGrafanaProm,
+		dashEditTarget("Sending queue size and capacity", "expr", `, exporter=~"bigquery(/.*)?"`, ""),
+		`otelcol_exporter_queue_size is a shared exporterhelper metric and must be filtered on exporter=~"bigquery(/.*)?"`},
+	{"grafana_prometheus", "exporterhelper queue metric widens exporter filter", dashGrafanaProm,
+		dashEditTarget("Sending queue size and capacity", "expr", `exporter=~"bigquery(/.*)?"`, `exporter=~".*"`),
+		`otelcol_exporter_queue_size filters exporter with =~ ".*", want =~"bigquery(/.*)?"`},
+	{"grafana_prometheus", "exporterhelper queue metric drops instance filter", dashGrafanaProm,
+		dashEditTarget("Sending queue size and capacity", "expr", `, instance=~"$instance"`, ""),
+		`otelcol_exporter_queue_size is not filtered on instance=~"$instance"`},
+	{"grafana_prometheus", "exporterhelper queue gauge is read with rate", dashGrafanaProm,
+		dashSetTarget("Sending queue size and capacity", "expr", `max by (instance, exporter, data_type) (rate({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", instance=~"$instance"}[$__rate_interval]))`),
+		"otelcol_exporter_queue_size is a gauge, whose rate() is meaningless"},
+	{"grafana_prometheus", "exporterhelper enqueue failure counter is read without rate", dashGrafanaProm,
+		dashSetTarget("Sending queue enqueue failures per second", "expr", `sum by (instance, exporter) ({__name__=~"otelcol_exporter_enqueue_failed_spans(_total)?", exporter=~"bigquery(/.*)?", instance=~"$instance"})`),
+		"otelcol_exporter_enqueue_failed_spans is a counter and has to be read as rate(...[$__rate_interval])"},
+	{"grafana_prometheus", "sending queue utilization ratio drops denominator > 0 guard", dashGrafanaProm,
+		dashEditTarget("Sending queue utilization", "expr", " > 0)", ")"),
+		"a non-histogram query is read as sum|max [by (...)]"},
+	{"grafana_prometheus", "sending queue utilization ratio mismatches numerator and denominator grouping", dashGrafanaProm,
+		dashEditTarget("Sending queue utilization", "expr", "max by (instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\"", "max by (instance, exporter) ({__name__=~\"otelcol_exporter_queue_capacity\""),
+		"sending queue ratio query must group numerator and denominator identically"},
+	{"grafana_prometheus", "sending queue utilization ratio divides inverted metrics", dashGrafanaProm,
+		dashEditTarget("Sending queue utilization", "expr",
+			`max by (instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", instance=~"$instance"}) / (max by (instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?", instance=~"$instance"}) > 0)`,
+			`max by (instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_capacity", exporter=~"bigquery(/.*)?", instance=~"$instance"}) / (max by (instance, exporter, data_type) ({__name__=~"otelcol_exporter_queue_size", exporter=~"bigquery(/.*)?", instance=~"$instance"}) > 0)`),
+		"sending queue ratio query must divide otelcol_exporter_queue_size by otelcol_exporter_queue_capacity"},
+	{"grafana_prometheus", "sending queue size drops data_type grouping", dashGrafanaProm,
+		dashEditTarget("Sending queue size and capacity", "expr", "max by (instance, exporter, data_type)", "max by (instance, exporter)"),
+		"every otelcol_exporter_queue_size query must split by instance, exporter, and data_type"},
+	{"grafana_prometheus", "sending queue enqueue failures panel is dropped", dashGrafanaProm,
+		dashEditJSON(func(doc map[string]any) error {
+			panels, _ := doc["panels"].([]any)
+			var kept []any
+			for _, p := range panels {
+				if panel, _ := p.(map[string]any); panel == nil || panel["title"] != "Sending queue enqueue failures per second" {
+					kept = append(kept, p)
+				}
+			}
+			if len(kept) == len(panels) {
+				return errors.New("the dashboard has no Sending queue enqueue failures per second panel")
+			}
+			doc["panels"] = kept
+			return nil
+		}), "no panel reads otelcol_exporter_enqueue_failed_spans, which the sending-queue row requires"},
 
 	// --- The READMEs against the files they describe -------------------------
 	{"docs", "the Looker Studio README loses a required IAM role", dashLookerDir + "README.md",
@@ -5616,6 +5809,12 @@ var dashMutations = []dashMutation{
 	{"docs", "the metric table forgets a metric that a panel reads", "dashboards/README.md",
 		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |\n", ""),
 		"does not document otelcol_exporter_bigquery_acknowledged_rows, which a panel reads"},
+	{"docs", "the exporterhelper metric table names an unlisted metric", "dashboards/README.md",
+		dashReplaceFirst("| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity` |", "| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity`, `otelcol_exporter_queue_bogus` |"),
+		"documents exporterhelper metric otelcol_exporter_queue_bogus, which is not in the allowlist"},
+	{"docs", "the exporterhelper metric table forgets a metric that a panel reads", "dashboards/README.md",
+		dashReplaceFirst("`otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity`", "`otelcol_exporter_queue_capacity`"),
+		"does not document exporterhelper metric otelcol_exporter_queue_size, which a panel reads"},
 	{"docs", "a README claims exactly-once delivery", "dashboards/README.md",
 		dashAppend("\nThe exporter delivers each row exactly-once.\n"), "claims exactly-once processing"},
 	{"docs", "a README holds a character that is not ASCII", "dashboards/README.md",
@@ -6916,6 +7115,9 @@ func validateGrafanaPromQLMatchesReadmeSelfTelemetry(readme, metadataYAML, grafa
 				problems = append(problems, fmt.Sprintf("%s: panel %q: query %s: %s", dashGrafanaProm, q.Panel, q.RefID, msg))
 			}
 			for _, r := range rs {
+				if _, isHelper := dashAllowedExporterHelperMetrics[r.metric]; isHelper {
+					continue
+				}
 				grafanaSet[r.metric] = true
 			}
 		}
@@ -7163,5 +7365,67 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			}
 			t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
 		})
+	}
+}
+
+func TestDashAllowedExporterHelperMetricsMatchPinnedModule(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cmd := newBoundedCommand(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "go.opentelemetry.io/collector/exporter/exporterhelper")
+	cmd.Dir = testsupport.RepoRoot(t)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("resolve exporterhelper module directory: %v\nstderr: %s", err, stderr.String())
+	}
+	ehDir := strings.TrimSpace(stdout.String())
+	if ehDir == "" {
+		t.Fatal("go list -m returned empty directory for go.opentelemetry.io/collector/exporter/exporterhelper")
+	}
+	raw, err := os.ReadFile(filepath.Join(ehDir, "metadata.yaml"))
+	if err != nil {
+		t.Fatalf("read pinned exporterhelper metadata.yaml: %v", err)
+	}
+	var ehMD dashMetadata
+	if err := yaml.Unmarshal(raw, &ehMD); err != nil {
+		t.Fatalf("parse pinned exporterhelper metadata.yaml: %v", err)
+	}
+
+	for _, fullName := range dashSortedKeys(dashAllowedExporterHelperMetrics) {
+		want := dashAllowedExporterHelperMetrics[fullName]
+		key, ok := strings.CutPrefix(fullName, dashMdatagenPrefix)
+		if !ok {
+			t.Errorf("dashAllowedExporterHelperMetrics key %q must start with %q", fullName, dashMdatagenPrefix)
+			continue
+		}
+		got, exists := ehMD.Telemetry.Metrics[key]
+		if !exists {
+			t.Errorf("pinned exporterhelper metadata.yaml does not declare %q (for %s)", key, fullName)
+			continue
+		}
+		if got.Unit != want.Unit {
+			t.Errorf("%s unit = %q in dashAllowedExporterHelperMetrics, want %q from pinned exporterhelper metadata.yaml", fullName, want.Unit, got.Unit)
+		}
+		if got.kind() != want.kind() {
+			t.Errorf("%s kind = %q in dashAllowedExporterHelperMetrics, want %q from pinned exporterhelper metadata.yaml", fullName, want.kind(), got.kind())
+		}
+		alertSpec, inAlerts := promAlertAllowedHelperMetrics[fullName]
+		if !inAlerts {
+			t.Errorf("%s is in dashAllowedExporterHelperMetrics but missing from promAlertAllowedHelperMetrics", fullName)
+			continue
+		}
+		if want.promPattern(fullName) != alertSpec.pattern {
+			t.Errorf("%s promPattern = %q, want %q matching promAlertAllowedHelperMetrics", fullName, want.promPattern(fullName), alertSpec.pattern)
+		}
+		if want.kind() != alertSpec.kind {
+			t.Errorf("%s kind = %q, want %q matching promAlertAllowedHelperMetrics", fullName, want.kind(), alertSpec.kind)
+		}
+	}
+	for _, fullName := range dashSortedKeys(promAlertAllowedHelperMetrics) {
+		if _, ok := dashAllowedExporterHelperMetrics[fullName]; !ok {
+			t.Errorf("%s is in promAlertAllowedHelperMetrics but missing from dashAllowedExporterHelperMetrics", fullName)
+		}
 	}
 }
