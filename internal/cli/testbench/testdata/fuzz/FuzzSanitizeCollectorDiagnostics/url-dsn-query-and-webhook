@@ -1,0 +1,6 @@
+go test fuzz v1
+string("Post \"https://epuser:secret_ep_pass@write-private.example.test:443/v2?k=ab&token=secret_ep_tok\": tls error\n")
+string("level=warn uri=\"/v1/traces?access_token=url_tok_66&api_key=url_ak_66#token=frag_66\" Authorization: Webhook https://example.com/api/webhooks/123456/WebhookSecret66\n")
+string("")
+string("secret_ep_pass")
+byte('\x15')
