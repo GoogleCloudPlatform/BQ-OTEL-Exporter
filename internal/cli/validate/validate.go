@@ -22,10 +22,13 @@
 //
 //   - offload: storage.objects.create and storage.objects.get on the GCS
 //     offload bucket;
-//   - cmek: cloudkms.cryptoKeyVersions.useToEncrypt and useToDecrypt on each
-//     configured Cloud KMS key;
-//   - auto_create: bigquery.datasets.create, bigquery.tables.create, and
-//     bigquery.routines.create on the BigQuery project.
+//   - cmek: verifies the BigQuery encryption service agent holds
+//     roles/cloudkms.cryptoKeyEncrypterDecrypter on each configured Cloud KMS
+//     key;
+//   - auto_create: verifies project-level create/job permissions via Cloud
+//     Resource Manager, table-level update/index permissions via BigQuery
+//     tables.testIamPermissions, and warns when dataset-scoped creation
+//     bindings cannot be observed at the project level.
 //
 // Every failed check carries a remediation. Dry runs process no data, and no
 // check writes to BigQuery or Cloud Storage.
@@ -38,7 +41,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -166,9 +168,9 @@ type Config struct {
 	KMSKeys []string
 	// AutoCreate enables the opt-in auto_create IAM probe when Checks is empty.
 	AutoCreate bool
-	// AutoCreatePermissions overrides the project-level BigQuery permissions
-	// checked by CategoryAutoCreate. Empty defaults to bigquery.datasets.create,
-	// bigquery.tables.create, and bigquery.routines.create.
+	// AutoCreatePermissions overrides the BigQuery permissions checked by
+	// CategoryAutoCreate (for example, the subset implied by -config
+	// auto_create.* settings). Empty probes the default set for -auto-create.
 	AutoCreatePermissions []string
 	// ClientOptions configure the BigQuery REST client. With none, it uses
 	// Application Default Credentials.
@@ -357,29 +359,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	var client *bq.Client
 	if cfg.needsRESTClient() {
-		ua := clientinfo.Agent(clientinfo.ValidateToken, "")
-		httpOpts := make([]option.ClientOption, 0, len(cfg.ClientOptions)+1)
-		httpOpts = append(httpOpts, option.WithUserAgent(ua))
-		httpOpts = append(httpOpts, cfg.ClientOptions...)
-		hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
+		var closeClient func()
+		var err error
+		client, closeClient, err = newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("creating BigQuery HTTP client: %w", err)
+			return nil, err
 		}
-		defer cleanup()
-		opts := []option.ClientOption{option.WithHTTPClient(hc)}
-		if endpoint != "" {
-			opts = append(opts, option.WithEndpoint(endpoint))
-		}
-		for _, opt := range httpOpts {
-			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-				opts = append(opts, opt)
-			}
-		}
-		client, err = newBigQueryClient(ctx, cfg.Project, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("creating BigQuery client: %w", err)
-		}
-		defer func() { _ = client.Close() }()
+		defer closeClient()
 	}
 
 	v := &validator{
@@ -538,11 +524,14 @@ func (c *Config) checkDistinctTableNames() error {
 }
 
 type validator struct {
-	cfg      Config
-	client   *bq.Client
-	location string
-	tables   []*tableSpec
-	checks   map[Category][]Check
+	cfg             Config
+	client          *bq.Client
+	location        string
+	tables          []*tableSpec
+	checks          map[Category][]Check
+	datasetChecked  bool
+	datasetExists   bool
+	datasetNotFound bool
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
@@ -678,11 +667,13 @@ func (v *validator) run(ctx context.Context) {
 // view, and permission checks can go on. A missing dataset fails the report
 // whenever any REST check category (schema, views, or iam) runs.
 func (v *validator) checkDataset(ctx context.Context) bool {
+	v.datasetChecked = true
 	id := v.cfg.Project + "." + v.cfg.Dataset
 	md, err := v.client.Dataset(v.cfg.Dataset).Metadata(ctx)
 	e := describe(err)
 	switch {
 	case err == nil:
+		v.datasetExists = true
 		if v.location == "" && md != nil {
 			v.location = strings.TrimSpace(md.Location)
 		}
@@ -695,6 +686,7 @@ func (v *validator) checkDataset(ctx context.Context) bool {
 		}
 		return true
 	case e.code == http.StatusNotFound:
+		v.datasetNotFound = true
 		v.add(Check{Category: CategorySchema, Name: "dataset", Resource: id, Status: StatusFail,
 			Detail:      "dataset not found: " + e.message,
 			Remediation: v.createDatasetRemediation()})

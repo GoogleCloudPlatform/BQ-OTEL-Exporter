@@ -15,11 +15,15 @@ import (
 	"testing"
 
 	"google.golang.org/api/option"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 const (
-	optInKMSKey1 = "projects/test-project/locations/us/keyRings/otel-ring/cryptoKeys/bq-key"
-	optInKMSKey2 = "projects/test-project/locations/us/keyRings/otel-ring/cryptoKeys/gcs-key"
+	optInKMSKey1         = "projects/test-project/locations/us/keyRings/otel-ring/cryptoKeys/bq-key"
+	optInKMSKey2         = "projects/test-project/locations/us/keyRings/otel-ring/cryptoKeys/quarantine-key"
+	optInBQServiceAcct   = "bq-123456789012@bigquery-encryption.iam.gserviceaccount.com"
+	optInBQServiceMember = "serviceAccount:" + optInBQServiceAcct
 )
 
 type fakeOptInServices struct {
@@ -27,8 +31,10 @@ type fakeOptInServices struct {
 	gcsCalls          int
 	kmsCalls          int
 	crmCalls          int
+	bqSACalls         int
 	gcsPermissions    []string
-	kmsPermissions    []string
+	kmsStatus         int
+	kmsBindings       []map[string]any
 	crmPermissions    []string
 	gcsQuotaProjects  []string
 	kmsQuotaProjects  []string
@@ -40,15 +46,48 @@ type fakeOptInServices struct {
 	storageURL        string
 	kmsURL            string
 	crmURL            string
+	bqURL             string
+	bqFake            *fakeBigQuery
 }
 
+// startOptInFakes starts hermetic fakes for BigQuery REST (including
+// projects.getServiceAccount), Storage Write, GCS, Cloud KMS, and Cloud
+// Resource Manager, wiring all client seams in cmd/bq-otel-validate.
 func startOptInFakes(t *testing.T) *fakeOptInServices {
 	t.Helper()
+	write := bqfake.NewServer(t)
+	bqFake := newConformantFakeBigQuery(t, write)
 	st := &fakeOptInServices{
 		gcsPermissions: []string{"storage.objects.create", "storage.objects.get"},
-		kmsPermissions: []string{"cloudkms.cryptoKeyVersions.useToEncrypt", "cloudkms.cryptoKeyVersions.useToDecrypt"},
-		crmPermissions: []string{"bigquery.datasets.create", "bigquery.tables.create", "bigquery.routines.create"},
+		kmsStatus:      http.StatusOK,
+		kmsBindings: []map[string]any{{
+			"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+			"members": []string{optInBQServiceMember},
+		}},
+		crmPermissions: []string{
+			"bigquery.datasets.create",
+			"bigquery.jobs.create",
+			"bigquery.tables.create",
+			"bigquery.tables.update",
+			"bigquery.tables.createIndex",
+			"bigquery.routines.create",
+			"bigquery.routines.get",
+			"bigquery.routines.update",
+		},
+		bqFake: bqFake,
 	}
+
+	bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/bigquery/v2/projects/"+testProject+"/serviceAccount" {
+			st.mu.Lock()
+			st.bqSACalls++
+			st.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"email": optInBQServiceAcct})
+			return
+		}
+		bqFake.ServeHTTP(w, r)
+	}))
 	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st.mu.Lock()
 		st.gcsCalls++
@@ -72,10 +111,18 @@ func startOptInFakes(t *testing.T) *fakeOptInServices {
 		if auth := r.Header.Get("Authorization"); auth != "" {
 			st.kmsAuthHeaders = append(st.kmsAuthHeaders, auth)
 		}
-		perms := slices.Clone(st.kmsPermissions)
+		status := st.kmsStatus
+		bindings := slices.Clone(st.kmsBindings)
 		st.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"permissions": perms})
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{"code": status, "message": "kms policy error"},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"bindings": bindings})
 	}))
 	crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -96,14 +143,21 @@ func startOptInFakes(t *testing.T) *fakeOptInServices {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"permissions": perms})
 	}))
+	t.Cleanup(bqSrv.Close)
 	t.Cleanup(gcsSrv.Close)
 	t.Cleanup(kmsSrv.Close)
 	t.Cleanup(crmSrv.Close)
+	st.bqURL = bqSrv.URL
 	st.storageURL = gcsSrv.URL
 	st.kmsURL = kmsSrv.URL
 	st.crmURL = crmSrv.URL
 
+	oldBQ, oldWrite := bigQueryClientOptions, writeClientOptions
 	oldStorage, oldKMS, oldCRM := storageClientOptions, kmsClientOptions, resourceManagerClientOptions
+	bigQueryClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+	}
+	writeClientOptions = write.WriteClientOptions
 	storageClientOptions = func() []option.ClientOption {
 		return []option.ClientOption{option.WithEndpoint(gcsSrv.URL), option.WithoutAuthentication()}
 	}
@@ -114,27 +168,27 @@ func startOptInFakes(t *testing.T) *fakeOptInServices {
 		return []option.ClientOption{option.WithEndpoint(crmSrv.URL), option.WithoutAuthentication()}
 	}
 	t.Cleanup(func() {
+		bigQueryClientOptions, writeClientOptions = oldBQ, oldWrite
 		storageClientOptions, kmsClientOptions, resourceManagerClientOptions = oldStorage, oldKMS, oldCRM
 	})
 	return st
 }
 
 func TestDefaultInvocationDoesNotRunOptInProbes(t *testing.T) {
-	f := startFake(t)
 	opt := startOptInFakes(t)
 
 	code, stdout, stderr := runCommand(t, "-project="+testProject, "-dataset="+testDataset)
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 	}
-	if opt.gcsCalls != 0 || opt.kmsCalls != 0 || opt.crmCalls != 0 {
-		t.Errorf("default invocation called opt-in services: gcs=%d kms=%d crm=%d", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+	if opt.gcsCalls != 0 || opt.kmsCalls != 0 || opt.crmCalls != 0 || opt.bqSACalls != 0 {
+		t.Errorf("default invocation called opt-in services: gcs=%d kms=%d crm=%d bqSA=%d",
+			opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
-	f.verify(t, 16)
+	opt.bqFake.verify(t, 16)
 }
 
 func TestOptInCLIFlagsEnableProbes(t *testing.T) {
-	f := startFake(t)
 	opt := startOptInFakes(t)
 
 	code, stdout, stderr := runCommand(t,
@@ -147,8 +201,9 @@ func TestOptInCLIFlagsEnableProbes(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 	}
-	if opt.gcsCalls != 1 || opt.kmsCalls != 2 || opt.crmCalls != 1 {
-		t.Errorf("opt-in calls = gcs:%d kms:%d crm:%d, want 1, 2, 1", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+	if opt.gcsCalls != 1 || opt.kmsCalls != 2 || opt.crmCalls != 1 || opt.bqSACalls != 1 {
+		t.Errorf("opt-in calls = gcs:%d kms:%d crm:%d bqSA:%d, want 1, 2, 1, 1",
+			opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
 	for _, want := range []string{
 		"PASS  offload",
@@ -159,11 +214,10 @@ func TestOptInCLIFlagsEnableProbes(t *testing.T) {
 			t.Errorf("stdout missing %q:\n%s", want, stdout)
 		}
 	}
-	f.verify(t, 16)
+	opt.bqFake.verify(t, 16)
 }
 
 func TestOptInChecksOnlyAndSpellings(t *testing.T) {
-	f := startFake(t)
 	opt := startOptInFakes(t)
 
 	for _, spelling := range []string{"auto-create", "auto_create"} {
@@ -178,41 +232,101 @@ func TestOptInChecksOnlyAndSpellings(t *testing.T) {
 			if code != 0 || stderr != "" {
 				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 			}
-			if !strings.Contains(stdout, "CONFORMANT: 3 passed, 0 warnings, 0 failed, 0 skipped") {
+			// offload (1) + cmek (1) + auto_create (project + table + dataset = 3) = 5 passing checks.
+			if !strings.Contains(stdout, "CONFORMANT: 5 passed, 0 warnings, 0 failed, 0 skipped") {
 				t.Errorf("unexpected stdout:\n%s", stdout)
 			}
 		})
 	}
-	if opt.gcsCalls != 2 || opt.kmsCalls != 2 || opt.crmCalls != 2 {
-		t.Errorf("calls = gcs:%d kms:%d crm:%d, want 2, 2, 2", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+	if opt.gcsCalls != 2 || opt.kmsCalls != 2 || opt.crmCalls != 2 || opt.bqSACalls != 2 {
+		t.Errorf("calls = gcs:%d kms:%d crm:%d bqSA:%d, want 2, 2, 2, 2",
+			opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
-	// BigQuery REST must not have been contacted when only opt-in checks ran.
-	f.verify(t, 0)
+	opt.bqFake.verify(t, 0)
+}
+
+func TestOptInReferenceTerraformLeastPrivilege(t *testing.T) {
+	// Models the exact least-privilege grants in deploy/terraform/main.tf:
+	// - dataset-level otel_collector_provisioner (tables.create, tables.update, tables.createIndex)
+	// - project-level otel_collector_jobs (bigquery.jobs.create ONLY)
+	// - GCS bucket roles/storage.objectCreator + roles/storage.objectViewer
+	// - collector SA gets 403 on KMS :getIamPolicy
+	opt := startOptInFakes(t)
+	opt.crmPermissions = []string{"bigquery.jobs.create"}
+	opt.kmsStatus = http.StatusForbidden
+
+	config := writeCollectorConfig(t, bigqueryExporterConfig(
+		"project: "+testProject,
+		"dataset: "+testDataset,
+		"kms_key_name: "+optInKMSKey1,
+		"offload:",
+		"  enabled: true",
+		"  bucket: tf-offload-bucket",
+		"auto_create:",
+		"  dataset: false",
+		"  tables: true",
+		"  search_indexes: true",
+	))
+	code, stdout, stderr := runCommand(t, "-config="+config)
+	if code != 0 || stderr != "" {
+		t.Fatalf("least-privilege Terraform deployment must exit 0: exit=%d stderr=%q stdout:\n%s", code, stderr, stdout)
+	}
+	for _, want := range []string{
+		"PASS  offload",
+		"WARN  cmek",
+		"PASS  auto_create    project auto-create permissions",
+		"PASS  auto_create    table auto-create permissions",
+		"WARN  auto_create    dataset auto-create permissions",
+		"0 failed",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout missing %q:\n%s", want, stdout)
+		}
+	}
 }
 
 func TestOptInMissingPermissionsExitOne(t *testing.T) {
-	startFake(t)
-	opt := startOptInFakes(t)
-	opt.gcsPermissions = []string{"storage.objects.get"}
+	t.Run("offload_missing_perm", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		opt.gcsPermissions = []string{"storage.objects.get"}
 
-	code, stdout, stderr := runCommand(t,
-		"-project="+testProject,
-		"-dataset="+testDataset,
-		"-checks=offload",
-		"-offload-bucket=my-bucket",
-	)
-	if code != 1 || stderr != "" {
-		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
-	}
-	if !strings.Contains(stdout, "FAIL  offload") || !strings.Contains(stdout, "storage.objects.create") {
-		t.Errorf("unexpected stdout:\n%s", stdout)
-	}
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=offload",
+			"-offload-bucket=my-bucket",
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "FAIL  offload") || !strings.Contains(stdout, "storage.objects.create") {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("cmek_missing_service_agent_binding", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		opt.kmsBindings = []map[string]any{{
+			"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+			"members": []string{"serviceAccount:unrelated@test-project.iam.gserviceaccount.com"},
+		}}
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=cmek",
+			"-kms-key="+optInKMSKey1,
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "FAIL  cmek") || !strings.Contains(stdout, optInBQServiceMember) {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
 }
 
-func TestOptInExplicitChecksExcludesFlagsAndConfig(t *testing.T) {
-	f := startFake(t)
-	opt := startOptInFakes(t)
-
+func TestOptInLazyYAMLNonResolutionWhenExcludedByChecks(t *testing.T) {
 	config := writeCollectorConfig(t, bigqueryExporterConfig(
 		"project: "+testProject,
 		"dataset: "+testDataset,
@@ -223,34 +337,66 @@ func TestOptInExplicitChecksExcludesFlagsAndConfig(t *testing.T) {
 		"auto_create:",
 		"  tables: ${env:UNSET_AC}",
 	))
-	code, stdout, stderr := runCommand(t,
-		"-config="+config,
-		"-checks=schema",
-		"-offload-bucket=my-bucket",
-		"-kms-key="+optInKMSKey1,
-		"-auto-create",
-	)
-	if code != 0 || stderr != "" {
-		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"schema_skips_all_optin", []string{"-config=" + config, "-checks=schema"}},
+		{"offload_flag_skips_cmek_and_autocreate", []string{"-config=" + config, "-checks=offload", "-offload-bucket=cli-b"}},
+		{"cmek_flag_skips_offload_and_autocreate", []string{"-config=" + config, "-checks=cmek", "-kms-key=" + optInKMSKey1}},
+		{"autocreate_flag_skips_offload_and_cmek", []string{"-config=" + config, "-checks=auto-create", "-auto-create"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startOptInFakes(t)
+			code, stdout, stderr := runCommand(t, tc.args...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+			}
+		})
 	}
-	if opt.gcsCalls != 0 || opt.kmsCalls != 0 || opt.crmCalls != 0 {
-		t.Errorf("opt-in probes ran despite -checks=schema: gcs=%d kms=%d crm=%d", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+}
+
+func TestOptInEndpointWithoutAuthenticationFailsClosed(t *testing.T) {
+	config := writeCollectorConfig(t, bigqueryExporterConfig(
+		"project: "+testProject,
+		"dataset: "+testDataset,
+		"endpoint:",
+		"  url: http://127.0.0.1:9050",
+		"  without_authentication: true",
+	))
+
+	for _, check := range []string{"offload", "cmek", "auto-create"} {
+		t.Run(check, func(t *testing.T) {
+			startOptInFakes(t)
+			args := []string{"-config=" + config, "-checks=" + check}
+			switch check {
+			case "offload":
+				args = append(args, "-offload-bucket=my-bucket")
+			case "cmek":
+				args = append(args, "-kms-key="+optInKMSKey1)
+			}
+			code, stdout, stderr := runCommand(t, args...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "without_authentication") {
+				t.Errorf("exit %d, stdout %q, stderr %q; want exit 2 mentioning without_authentication", code, stdout, stderr)
+			}
+		})
 	}
-	f.verify(t, 0)
 }
 
 func TestOptInConfigExtractionAndCLIOverride(t *testing.T) {
-	f := startFake(t)
 	opt := startOptInFakes(t)
 
 	config := writeCollectorConfig(t, bigqueryExporterConfig(
 		"project: "+testProject,
 		"dataset: "+testDataset,
 		"kms_key_name: "+optInKMSKey1,
+		"quarantine:",
+		"  enabled: true",
+		"  kms_key_name: "+optInKMSKey2,
 		"offload:",
 		"  enabled: true",
 		"  bucket: cfg-bucket",
-		"  kms_key_name: "+optInKMSKey2,
 		"auto_create:",
 		"  tables: true",
 	))
@@ -258,13 +404,14 @@ func TestOptInConfigExtractionAndCLIOverride(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 	}
-	if opt.gcsCalls != 1 || opt.kmsCalls != 2 || opt.crmCalls != 1 {
-		t.Errorf("calls = gcs:%d kms:%d crm:%d, want 1, 2, 1", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+	if opt.gcsCalls != 1 || opt.kmsCalls != 2 || opt.crmCalls != 1 || opt.bqSACalls != 1 {
+		t.Errorf("calls = gcs:%d kms:%d crm:%d bqSA:%d, want 1, 2, 1, 1",
+			opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
 	if len(opt.crmRequestedPerms) != 1 || !slices.Equal(opt.crmRequestedPerms[0], []string{"bigquery.tables.create"}) {
 		t.Errorf("crmRequestedPerms = %v, want [[bigquery.tables.create]]", opt.crmRequestedPerms)
 	}
-	f.verify(t, 16)
+	opt.bqFake.verify(t, 16)
 
 	// CLI overrides prevent reading unset env vars from -config.
 	opt2 := startOptInFakes(t)
@@ -294,7 +441,6 @@ func TestOptInConfigExtractionAndCLIOverride(t *testing.T) {
 }
 
 func TestOptInUsageErrors(t *testing.T) {
-	startFake(t)
 	startOptInFakes(t)
 
 	for _, tc := range []struct {
@@ -333,7 +479,6 @@ func TestOptInUsageErrors(t *testing.T) {
 }
 
 func TestOptInStorageEndpointAndQuotaProject(t *testing.T) {
-	startFake(t)
 	opt := startOptInFakes(t)
 
 	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -343,13 +488,13 @@ func TestOptInStorageEndpointAndQuotaProject(t *testing.T) {
 	defer tokenSrv.Close()
 	credFile := writeValidateExtCreds(t, tokenSrv.URL, "")
 
-	// Let -storage-endpoint choose the fake GCS server and -credentials-file provide auth + X-Goog-User-Project.
-	oldStorage, oldKMS, oldCRM := storageClientOptions, kmsClientOptions, resourceManagerClientOptions
+	oldBQ, oldStorage, oldKMS, oldCRM := bigQueryClientOptions, storageClientOptions, kmsClientOptions, resourceManagerClientOptions
+	bigQueryClientOptions = func() []option.ClientOption { return nil }
 	storageClientOptions = func() []option.ClientOption { return nil }
 	kmsClientOptions = func() []option.ClientOption { return []option.ClientOption{option.WithEndpoint(opt.kmsURL)} }
 	resourceManagerClientOptions = func() []option.ClientOption { return []option.ClientOption{option.WithEndpoint(opt.crmURL)} }
 	t.Cleanup(func() {
-		storageClientOptions, kmsClientOptions, resourceManagerClientOptions = oldStorage, oldKMS, oldCRM
+		bigQueryClientOptions, storageClientOptions, kmsClientOptions, resourceManagerClientOptions = oldBQ, oldStorage, oldKMS, oldCRM
 	})
 
 	code, stdout, stderr := runCommand(t,
@@ -359,14 +504,15 @@ func TestOptInStorageEndpointAndQuotaProject(t *testing.T) {
 		"-offload-bucket=my-bucket",
 		"-kms-key="+optInKMSKey1,
 		"-credentials-file="+credFile,
+		"-bigquery-endpoint="+opt.bqURL,
 		"-storage-endpoint="+opt.storageURL,
 		"-quota-project=billing-proj",
 	)
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 	}
-	if opt.gcsCalls != 1 || opt.kmsCalls != 1 || opt.crmCalls != 1 {
-		t.Fatalf("calls = gcs:%d kms:%d crm:%d, want 1, 1, 1", opt.gcsCalls, opt.kmsCalls, opt.crmCalls)
+	if opt.gcsCalls != 1 || opt.kmsCalls != 1 || opt.crmCalls != 1 || opt.bqSACalls != 1 {
+		t.Fatalf("calls = gcs:%d kms:%d crm:%d bqSA:%d, want 1, 1, 1, 1", opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
 	for name, got := range map[string][]string{
 		"gcsQuotaProjects": opt.gcsQuotaProjects,

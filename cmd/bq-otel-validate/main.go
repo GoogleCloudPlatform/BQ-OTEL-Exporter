@@ -8,8 +8,12 @@
 // filter (which finds require_partition_filter conflicts), the identity
 // running the command has bigquery.datasets.get, bigquery.tables.get, and
 // bigquery.tables.updateData, and the Storage Write API gRPC endpoint is
-// reachable. Every failed check comes with a remediation. The command never
-// writes to BigQuery: the view checks are dry runs, which process no data.
+// reachable. Opt-in probes (-offload-bucket, -kms-key, -auto-create, or
+// -checks=offload,cmek,auto-create) also verify GCS offload bucket permissions,
+// Cloud KMS encryption bindings for the BigQuery service agent, and BigQuery
+// auto-create permissions. Every failed check comes with a remediation. The
+// command never writes to BigQuery or Cloud Storage: the view checks are dry
+// runs, which process no data.
 //
 // The permission checks test the identity running the command, so run it as
 // the collector's identity, for example after
@@ -179,6 +183,9 @@ func (d *exporterDefaults) endpoints(flagValue string, needsREST, needsWrite boo
 	if d == nil || d.explicit["bigquery-endpoint"] {
 		return flagValue, flagValue, nil
 	}
+	if err := d.exporter.CheckEndpointAuthenticates(); err != nil {
+		return "", "", d.fail(err, "-bigquery-endpoint")
+	}
 	if needsREST {
 		if rest, err = d.exporter.RESTEndpoint(); err != nil {
 			return "", "", d.fail(err, "-bigquery-endpoint")
@@ -242,23 +249,9 @@ func (d *exporterDefaults) optInDefaults(
 	wantCMEK := !explicitChecks || slices.Contains(selected, validate.CategoryCMEK)
 	wantAutoCreate := !explicitChecks || slices.Contains(selected, validate.CategoryAutoCreate)
 
-	offloadEnabledKnown := false
-	offloadEnabled := false
-	readOffloadEnabled := func() (bool, error) {
-		if !offloadEnabledKnown {
-			var rErr error
-			offloadEnabled, rErr = d.exporter.OffloadEnabled()
-			if rErr != nil {
-				return false, rErr
-			}
-			offloadEnabledKnown = true
-		}
-		return offloadEnabled, nil
-	}
-
 	if wantOffload && !d.explicit["offload-bucket"] {
 		if !explicitChecks {
-			enabled, rErr := readOffloadEnabled()
+			enabled, rErr := d.exporter.OffloadEnabled()
 			if rErr != nil {
 				return nil, d.fail(rErr, "-offload-bucket")
 			}
@@ -285,17 +278,7 @@ func (d *exporterDefaults) optInDefaults(
 	}
 
 	if wantCMEK && !d.explicit["kms-key"] {
-		includeOffload := false
-		if d.explicit["offload-bucket"] {
-			includeOffload = d.fs.Lookup("offload-bucket").Value.String() != ""
-		} else {
-			enabled, rErr := readOffloadEnabled()
-			if rErr != nil {
-				return nil, d.fail(rErr, "-kms-key")
-			}
-			includeOffload = enabled
-		}
-		keys, kErr := d.exporter.KMSKeys(signals, quarantine, includeOffload)
+		keys, kErr := d.exporter.KMSKeys(signals, quarantine)
 		if kErr != nil {
 			return nil, d.fail(kErr, "-kms-key")
 		}
@@ -340,7 +323,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		checks          = fs.String("checks", "schema,views,iam,storage-write", "Comma-separated checks to run: schema, views, iam, storage-write, plus opt-in offload, cmek, auto-create")
 		offloadBucket   = fs.String("offload-bucket", "", "GCS bucket name for the opt-in offload IAM check (enables offload check when -checks is unset; with -config, defaults to offload.bucket when offload.enabled is true)")
 		kmsKey          = fs.String("kms-key", "", "Comma-separated Cloud KMS crypto key resource name(s) (projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}) for the opt-in cmek IAM check (enables cmek check when -checks is unset; with -config, defaults to configured kms_key_name fields)")
-		autoCreate      = fs.Bool("auto-create", false, "Run the opt-in auto-create IAM check (bigquery.datasets.create, bigquery.tables.create, bigquery.routines.create; enables auto-create check when -checks is unset; with -config, defaults to true when any auto_create.* setting is enabled)")
+		autoCreate      = fs.Bool("auto-create", false, "Run the opt-in auto-create IAM check (project, table, and dataset auto-create permissions; enables auto-create check when -checks is unset; with -config, defaults to true when any auto_create.* setting is enabled)")
 		format          = fs.String("format", "text", "Report format: text or json")
 		timeout         = fs.Duration("timeout", 5*time.Minute, "Time limit for the whole run")
 		probeTimeout    = fs.Duration("probe-timeout", validate.DefaultProbeTimeout, "Time limit for the Storage Write API reachability probe")
@@ -444,10 +427,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	needsOffload := slices.Contains(cats, validate.CategoryOffload)
 	needsCMEK := slices.Contains(cats, validate.CategoryCMEK)
 	needsAutoCreate := slices.Contains(cats, validate.CategoryAutoCreate)
+	needsBQREST := needsREST || needsCMEK || needsAutoCreate
 	// The REST checks and the Storage Write probe each get a copy of the
 	// credential flags, because with -config their endpoints can differ.
 	restAuth, writeAuth := *authFlags, *authFlags
-	restAuth.BigQueryEndpoint, writeAuth.BigQueryEndpoint, err = defaults.endpoints(authFlags.BigQueryEndpoint, needsREST, needsWrite)
+	restAuth.BigQueryEndpoint, writeAuth.BigQueryEndpoint, err = defaults.endpoints(authFlags.BigQueryEndpoint, needsBQREST, needsWrite)
 	if err != nil {
 		return usage("%v", err)
 	}
@@ -494,7 +478,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	if needsREST {
+	if needsBQREST {
 		bqOpts, closeBQAuth, err := restAuth.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)

@@ -24,7 +24,7 @@ Storage.
 | `-checks` | string | `schema,views,iam,storage-write` | Comma-separated checks to run: default categories `schema`, `views`, `iam`, `storage-write`, plus opt-in categories `offload`, `cmek`, and `auto-create` (also accepted as `auto_create`). |
 | `-offload-bucket` | string | `""` | Bare GCS bucket name (without `gs://`) for the opt-in `offload` IAM probe. Enables `offload` when `-checks` is unset; with `-config`, defaults to `offload.bucket` when `offload.enabled` is `true`. |
 | `-kms-key` | string | `""` | Comma-separated Cloud KMS crypto key resource name(s) (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) for the opt-in `cmek` IAM probe. Enables `cmek` when `-checks` is unset; with `-config`, defaults to configured `kms_key_name` fields. |
-| `-auto-create` | bool | `false` | Run the opt-in `auto-create` IAM probe (`bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.routines.create`). Enables `auto-create` when `-checks` is unset; with `-config`, defaults to `true` when any `auto_create.*` setting is enabled. |
+| `-auto-create` | bool | `false` | Run the opt-in `auto-create` IAM probe (checks project, table, and dataset auto-create permissions). Enables `auto-create` when `-checks` is unset; with `-config`, defaults to `true` when any `auto_create.*` setting is enabled. |
 | `-format` | string | `text` | Report format: text or json. |
 | `-timeout` | duration | `5m` | Time limit for the whole run. |
 | `-probe-timeout` | duration | (default) | Time limit for the Storage Write API reachability probe. |
@@ -77,7 +77,7 @@ wins, and the setting it replaces is not read at all.
 | `quarantine.enabled` | `-quarantine` (off unless the exporter enables quarantine) |
 | `quarantine.table` | `-quarantine-table` (checked only while quarantine is enabled; pass `-quarantine` too if the exporter leaves `quarantine.enabled` off) |
 | `offload.enabled`, `offload.bucket` | `-offload-bucket` (read when `offload.enabled` is `true`, or when `-checks` explicitly requests `offload`) |
-| `kms_key_name`, `{traces,logs,metrics,quarantine,offload}.kms_key_name` | `-kms-key` (checked signals plus enabled quarantine/offload sections) |
+| `kms_key_name`, `{traces,logs,metrics,quarantine}.kms_key_name` | `-kms-key` (checked signals plus enabled quarantine section) |
 | `auto_create.{dataset,tables,companion_views,search_indexes,companion_tvfs}` | `-auto-create` (probes only the create permissions needed by the enabled `auto_create.*` settings) |
 | `credentials.file` | `-credentials-file` |
 | `credentials.impersonate_service_account` | `-impersonate-service-account` |
@@ -144,27 +144,36 @@ followed by the list of flags that took the exporter's value.
 ### Opt-In IAM Probes (`offload`, `cmek`, `auto-create`)
 
 Default invocations run only `schema`, `views`, `iam`, and `storage-write`.
-Three non-destructive `testIamPermissions` probes are opt-in and run only when
-selected via `-checks`, activated by their CLI flags (`-offload-bucket`,
-`-kms-key`, `-auto-create`), or implied by `-config` settings (unless an
-explicit `-checks` flag excludes them):
+Three non-destructive IAM probes are opt-in and run only when selected via
+`-checks`, activated by their CLI flags (`-offload-bucket`, `-kms-key`,
+`-auto-create`), or implied by `-config` settings (unless an explicit `-checks`
+flag excludes them):
 
 - **`offload`**: tests `storage.objects.create` and `storage.objects.get` on
   `-offload-bucket` via Cloud Storage `buckets.testIamPermissions` (`GET`,
-  respecting `-storage-endpoint`). Grant `roles/storage.objectUser` (or a
-  custom role with both permissions) on the bucket.
-- **`cmek`**: tests `cloudkms.cryptoKeyVersions.useToEncrypt` and
-  `cloudkms.cryptoKeyVersions.useToDecrypt` on each key in `-kms-key` via Cloud
-  KMS `cryptoKeys.testIamPermissions` (`POST`). Note that `bq-otel-validate`
-  checks the identity running the command; BigQuery CMEK requires
-  `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the BigQuery encryption
-  service agent (`bq-<PROJECT_NUMBER>@bigquery-encryption.iam.gserviceaccount.com`),
-  and GCS CMEK offload requires it on the Cloud Storage service agent.
-- **`auto-create`** (also accepted as `auto_create`): tests
-  `bigquery.datasets.create`, `bigquery.tables.create`, and
-  `bigquery.routines.create` on `-project` via Cloud Resource Manager
-  `projects.testIamPermissions` (`POST`). This probe runs even before `-dataset`
-  exists (`404`).
+  respecting `-storage-endpoint`). Grant `roles/storage.objectCreator` and
+  `roles/storage.objectViewer` on the bucket (as `deploy/terraform` does), or a
+  custom role with both permissions.
+- **`cmek`**: looks up the project's BigQuery encryption service agent via
+  BigQuery `projects.getServiceAccount` (`GET`) and inspects each key in
+  `-kms-key` via Cloud KMS `cryptoKeys.getIamPolicy` (`GET`) to confirm
+  `serviceAccount:bq-<PROJECT_NUMBER>@bigquery-encryption.iam.gserviceaccount.com`
+  holds `roles/cloudkms.cryptoKeyEncrypterDecrypter`. Missing bindings or a
+  missing (`404`) key fail; `403` from a least-privilege collector identity
+  without `cloudkms.cryptoKeys.getIamPolicy` or `bigquery.jobs.create` emits a
+  `WARN` with the exact `gcloud` command to verify the binding.
+- **`auto-create`** (also accepted as `auto_create`): checks project-scoped
+  permissions (`bigquery.datasets.create` when `auto_create.dataset` is enabled
+  or `-dataset` does not yet exist, and `bigquery.jobs.create` for search
+  indexes or companion TVFs) via Cloud Resource Manager
+  `projects.testIamPermissions` (`POST`, `FAIL` if missing); checks table-level
+  permissions (`bigquery.tables.update`, `bigquery.tables.createIndex`) via
+  BigQuery `tables.testIamPermissions` on an existing signal table (`FAIL` if
+  missing); and checks dataset-scoped creation permissions
+  (`bigquery.tables.create`, `bigquery.routines.{create,get,update}`) via
+  `projects.testIamPermissions`, emitting `WARN` rather than `FAIL` when
+  absent at the project level so least-privilege dataset-level bindings (such
+  as `deploy/terraform`'s `otel_collector_provisioner`) exit `0`.
 
 ```bash
 bq-otel-validate \
