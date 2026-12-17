@@ -11,6 +11,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -7937,5 +7938,761 @@ func TestNormalizeStreamCloseError(t *testing.T) {
 				t.Fatalf("normalizeStreamCloseError(%v) = %v, want nil", tc.in, got)
 			}
 		})
+	}
+}
+
+type readyCountingResult struct {
+	*controlledResult
+	readyCalls atomic.Int32
+}
+
+func newReadyCountingResult() *readyCountingResult {
+	return &readyCountingResult{controlledResult: newControlledResult()}
+}
+
+func (r *readyCountingResult) Ready() <-chan struct{} {
+	r.readyCalls.Add(1)
+	return r.controlledResult.Ready()
+}
+
+type recordingWaitObserver struct {
+	fakeObserver
+	waitDurations []time.Duration
+}
+
+func (o *recordingWaitObserver) RecordAppendResultWait(_ context.Context, d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.waits++
+	o.waitDurations = append(o.waitDurations, d)
+}
+
+func (o *recordingWaitObserver) durations() []time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]time.Duration(nil), o.waitDurations...)
+}
+
+func countWriterAppendGoroutines() (total int, appendStacks []string) {
+	buf := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+	for _, block := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(block, "(*Writer).Append") {
+			total++
+			appendStacks = append(appendStacks, block)
+		}
+	}
+	return total, appendStacks
+}
+
+func TestWriterAppend_StalledSlotDoesNotBlockHealthySiblings(t *testing.T) {
+	t.Run("multi_subrequest_batch_bypasses_stalled_slot0_and_drains_healthy_siblings", func(t *testing.T) {
+		const poolSize = 4
+		var (
+			slotIdx         atomic.Int32
+			armStall        atomic.Bool
+			stalledOnce     sync.Once
+			slot0Dispatched = make(chan struct{})
+			stalledRes      = newControlledResult()
+			healthyCalls    [poolSize]atomic.Int32
+			totalHealthy    atomic.Int32
+		)
+		releaseStalled := sync.OnceFunc(func() { stalledRes.complete(nil) })
+
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     200, // one 100-byte row per sub-request
+			MaxInflightRequests: 1,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      poolSize,
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			idx := int(slotIdx.Add(1) - 1)
+			return &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					if idx == 0 && armStall.Load() {
+						stalledOnce.Do(func() { close(slot0Dispatched) })
+						return stalledRes, nil
+					}
+					if armStall.Load() {
+						healthyCalls[idx].Add(1)
+						res := newControlledResult()
+						go func() {
+							time.Sleep(time.Millisecond)
+							res.complete(nil)
+							totalHealthy.Add(1)
+						}()
+						return res, nil
+					}
+					return fakeResult{}, nil
+				},
+			}, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer releaseStalled()
+
+		// Warm up all 4 slots before arming the slot-0 stall.
+		row := make([]byte, 100)
+		for i := range poolSize {
+			if out := w.Append(context.Background(), [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("warmup append %d = %+v, want 1 acked row", i, out)
+			}
+		}
+		if got := slotIdx.Load(); got != poolSize {
+			t.Fatalf("opened %d streams during warmup, want %d", got, poolSize)
+		}
+
+		// Arm slot 0 stall and start a 12-subrequest batch beginning on slot 0.
+		armStall.Store(true)
+		w.nextSlot.Store(0)
+		const totalSubReqs = 12
+		rows := make([][]byte, totalSubReqs)
+		for i := range rows {
+			rows[i] = row
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		appendDone := make(chan AppendOutcome, 1)
+		go func() {
+			appendDone <- w.Append(ctx, rows)
+		}()
+
+		select {
+		case <-slot0Dispatched:
+		case <-time.After(time.Second):
+			t.Fatal("slot 0 did not receive the stalled sub-request")
+		}
+
+		// All 11 healthy sub-requests must complete across slots 1..3 while slot 0
+		// remains stalled and unacknowledged.
+		wantHealthy := int32(totalSubReqs - 1)
+		deadline := time.Now().Add(time.Second)
+		for {
+			if totalHealthy.Load() >= wantHealthy {
+				allHealthyDrained := true
+				w.mu.Lock()
+				slots := w.slots
+				w.mu.Unlock()
+				for i := 1; i < poolSize; i++ {
+					if slots[i].pending.Load() != 0 {
+						allHealthyDrained = false
+						break
+					}
+				}
+				if allHealthyDrained {
+					break
+				}
+			}
+			if time.Now().After(deadline) {
+				beforeTotal := totalHealthy.Load()
+				s1, s2, s3 := healthyCalls[1].Load(), healthyCalls[2].Load(), healthyCalls[3].Load()
+				releaseStalled()
+				<-appendDone
+				t.Fatalf("stalled slot 0 blocked healthy siblings: completed=%d/%d (slot1=%d slot2=%d slot3=%d)",
+					beforeTotal, wantHealthy, s1, s2, s3)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		for i := 1; i < poolSize; i++ {
+			if got := healthyCalls[i].Load(); got == 0 {
+				t.Errorf("healthy slot %d received 0 dispatches, want > 0", i)
+			}
+		}
+
+		releaseStalled()
+		select {
+		case out := <-appendDone:
+			if out.Err != nil || out.AcknowledgedRows != totalSubReqs || len(out.AckedRanges) != totalSubReqs {
+				t.Fatalf("Append outcome = %+v, want %d acked rows across %d ranges", out, totalSubReqs, totalSubReqs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Append did not finish after releasing stalled slot 0")
+		}
+	})
+
+	t.Run("concurrent_sibling_batches_sustain_throughput_while_slot0_stalled", func(t *testing.T) {
+		const poolSize = 4
+		obs := &fakeObserver{}
+		var (
+			slotIdx         atomic.Int32
+			armStall        atomic.Bool
+			stalledOnce     sync.Once
+			slot0Dispatched = make(chan struct{})
+			stalledRes      = newControlledResult()
+			healthyCalls    [poolSize]atomic.Int32
+		)
+		releaseStalled := sync.OnceFunc(func() { stalledRes.complete(nil) })
+
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     200,
+			MaxInflightRequests: 1,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      poolSize,
+			Observer:            obs,
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			idx := int(slotIdx.Add(1) - 1)
+			return &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					if idx == 0 && armStall.Load() {
+						stalledOnce.Do(func() { close(slot0Dispatched) })
+						return stalledRes, nil
+					}
+					if armStall.Load() {
+						healthyCalls[idx].Add(1)
+						res := newControlledResult()
+						go func() {
+							time.Sleep(time.Millisecond)
+							res.complete(nil)
+						}()
+						return res, nil
+					}
+					return fakeResult{}, nil
+				},
+			}, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer releaseStalled()
+
+		row := make([]byte, 100)
+		for i := range poolSize {
+			if out := w.Append(context.Background(), [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("warmup append %d = %+v, want 1 acked row", i, out)
+			}
+		}
+
+		armStall.Store(true)
+		w.nextSlot.Store(0)
+
+		// Mixed caller sends 6 sub-requests; sub-request 0 stalls on slot 0 while
+		// sub-requests 1..5 must drain promptly from slots 1..3 so sibling callers
+		// never time out waiting on healthy slots.
+		mixedRows := [][]byte{row, row, row, row, row, row}
+		mixedCtx, cancelMixed := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelMixed()
+		mixedDone := make(chan AppendOutcome, 1)
+		go func() {
+			mixedDone <- w.Append(mixedCtx, mixedRows)
+		}()
+
+		select {
+		case <-slot0Dispatched:
+		case <-time.After(time.Second):
+			t.Fatal("slot 0 did not receive stalled sub-request")
+		}
+
+		const (
+			numCallers       = 3
+			batchesPerCaller = 10
+		)
+		var (
+			wg        sync.WaitGroup
+			succeeded atomic.Int32
+			failures  atomic.Int32
+		)
+		twoRows := [][]byte{row, row}
+		for range numCallers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range batchesPerCaller {
+					cctx, ccancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+					out := w.Append(cctx, twoRows)
+					ccancel()
+					if out.Err == nil && out.AcknowledgedRows == 2 {
+						succeeded.Add(1)
+					} else {
+						failures.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		releaseStalled()
+		select {
+		case out := <-mixedDone:
+			if out.Err != nil || out.AcknowledgedRows != len(mixedRows) {
+				t.Fatalf("mixed caller outcome = %+v, want %d acked rows", out, len(mixedRows))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("mixed caller did not finish after releasing stalled slot 0")
+		}
+
+		if got, want := succeeded.Load(), int32(numCallers*batchesPerCaller); got != want || failures.Load() != 0 {
+			t.Fatalf("concurrent sibling batches succeeded=%d/%d failures=%d (healthy slot calls: %d, %d, %d)",
+				got, want, failures.Load(),
+				healthyCalls[1].Load(), healthyCalls[2].Load(), healthyCalls[3].Load())
+		}
+		if _, _, _, _, retirements := obs.snapshot(); retirements != 0 {
+			t.Fatalf("stream retirements = %d, want 0", retirements)
+		}
+	})
+
+	t.Run("multiplexed_wait_over_eight_inflight_uses_ready_first", func(t *testing.T) {
+		const (
+			poolSize     = 4
+			maxInflight  = 3 // 12 total concurrent in-flight slots (> 8 fast-path cap)
+			totalSubReqs = 15
+		)
+		var (
+			slotIdx         atomic.Int32
+			armStall        atomic.Bool
+			slot0Calls      atomic.Int32
+			slot0Dispatched = make(chan struct{})
+			stalledRes      = newControlledResult()
+			healthyDone     atomic.Int32
+		)
+		releaseStalled := sync.OnceFunc(func() { stalledRes.complete(nil) })
+
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     200,
+			MaxInflightRequests: maxInflight,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      poolSize,
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			idx := int(slotIdx.Add(1) - 1)
+			return &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					if idx == 0 && armStall.Load() && slot0Calls.Add(1) == 1 {
+						close(slot0Dispatched)
+						return stalledRes, nil
+					}
+					if armStall.Load() {
+						res := newControlledResult()
+						go func() {
+							time.Sleep(2 * time.Millisecond)
+							res.complete(nil)
+							healthyDone.Add(1)
+						}()
+						return res, nil
+					}
+					return fakeResult{}, nil
+				},
+			}, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer releaseStalled()
+
+		row := make([]byte, 100)
+		for i := range poolSize {
+			if out := w.Append(context.Background(), [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("warmup append %d = %+v", i, out)
+			}
+		}
+
+		armStall.Store(true)
+		w.nextSlot.Store(0)
+		rows := make([][]byte, totalSubReqs)
+		for i := range rows {
+			rows[i] = row
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		appendDone := make(chan AppendOutcome, 1)
+		go func() {
+			appendDone <- w.Append(ctx, rows)
+		}()
+
+		select {
+		case <-slot0Dispatched:
+		case <-time.After(time.Second):
+			t.Fatal("slot 0 did not receive stalled sub-request")
+		}
+
+		wantHealthy := int32(totalSubReqs - 1)
+		deadline := time.Now().Add(time.Second)
+		for healthyDone.Load() < wantHealthy {
+			if time.Now().After(deadline) {
+				beforeDone := healthyDone.Load()
+				releaseStalled()
+				<-appendDone
+				t.Fatalf("healthy sub-requests completed = %d/%d while slot 0 stalled (>8 inflight)",
+					beforeDone, wantHealthy)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		releaseStalled()
+		select {
+		case out := <-appendDone:
+			if out.Err != nil || out.AcknowledgedRows != totalSubReqs {
+				t.Fatalf("Append outcome = %+v, want %d acked rows", out, totalSubReqs)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Append did not finish after releasing stalled slot 0")
+		}
+	})
+
+	t.Run("multiplexed_wait_respects_context_cancellation_and_preserves_ready_sibling", func(t *testing.T) {
+		stalled0 := newReadyCountingResult()
+		fast1 := newReadyCountingResult()
+		stalled2 := newReadyCountingResult()
+		releaseAll := sync.OnceFunc(func() {
+			stalled0.complete(nil)
+			stalled2.complete(nil)
+		})
+
+		s := &scriptedStream{results: []appendResult{stalled0, fast1, stalled2}}
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     200,
+			MaxInflightRequests: 4,
+			StreamPoolSize:      1,
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer releaseAll()
+
+		row := make([]byte, 100)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan AppendOutcome, 1)
+		go func() {
+			done <- w.Append(ctx, [][]byte{row, row, row})
+		}()
+
+		// Wait until all 3 sub-requests are in flight and polled.
+		deadline := time.Now().Add(time.Second)
+		for stalled2.readyCalls.Load() < 3 {
+			if time.Now().After(deadline) {
+				cancel()
+				releaseAll()
+				<-done
+				t.Fatalf("sub-request 2 Ready() calls = %d, want >= 3", stalled2.readyCalls.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// Complete middle sibling first; it must be harvested before cancellation.
+		fast1.complete(nil)
+		fast1.waitForCalls(t, 1)
+
+		// Cancel ctx while stalled0 and stalled2 remain unready.
+		cancel()
+		var out AppendOutcome
+		select {
+		case out = <-done:
+		case <-time.After(time.Second):
+			releaseAll()
+			<-done
+			t.Fatal("Append did not return promptly on context cancellation")
+		}
+		if !errors.Is(out.Err, context.Canceled) {
+			t.Fatalf("out.Err = %v, want context.Canceled", out.Err)
+		}
+		if out.Verdict.Class != Uncertain {
+			t.Fatalf("out.Verdict = %+v, want Uncertain", out.Verdict)
+		}
+		if out.AcknowledgedRows != 1 || !out.IsAcked(1) || out.IsAcked(0) || out.IsAcked(2) {
+			t.Fatalf("acked = %d ranges=%v, want only row 1 acked", out.AcknowledgedRows, out.AckedRanges)
+		}
+
+		releaseAll()
+		if err := w.Close(); err != nil {
+			t.Fatalf("Writer.Close() = %v", err)
+		}
+	})
+
+	t.Run("poll_ready_preserves_append_result_wait_and_aimd_latency_under_stall", func(t *testing.T) {
+		bp := NewBackpressureController(BackpressureOptions{
+			MinRequestBytes:     256,
+			MaxRequestBytes:     256,
+			MinInflightRequests: 1,
+			MaxInflightRequests: 4,
+			DecreaseFactor:      0.5,
+			RecoveryInterval:    time.Minute,
+			LatencyThreshold:    100 * time.Millisecond,
+		})
+		obs := &recordingWaitObserver{}
+		var calls atomic.Int32
+		s := &funcStream{
+			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+				if calls.Add(1) == 1 {
+					return newDelayedAppendResult(180*time.Millisecond, status.Error(codes.Internal, "slow internal error")), nil
+				}
+				return newDelayedAppendResult(10*time.Millisecond, nil), nil
+			},
+		}
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "otel_spans",
+			Signal:              "spans",
+			MaxRequestBytes:     256,
+			MaxInflightRequests: 4,
+			Observer:            obs,
+			Backpressure:        bp,
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return s, nil
+		}
+		defer func() { _ = w.Close() }()
+
+		row := make([]byte, 200)
+		out := w.Append(context.Background(), [][]byte{row, row})
+		if out.AcknowledgedRows != 1 {
+			t.Fatalf("AcknowledgedRows = %d, want 1", out.AcknowledgedRows)
+		}
+		if got := bp.EffectiveInflightRequests(); got != 4 {
+			t.Fatalf("EffectiveInflightRequests() = %d, want 4 (fast sibling must not trigger AIMD latency step-down)", got)
+		}
+		waits := obs.durations()
+		if len(waits) != 2 {
+			t.Fatalf("recorded %d append_result_wait samples, want 2", len(waits))
+		}
+		// Fast sibling finishes at ~10ms and must be recorded well below the 100ms
+		// latency threshold rather than inflated by the 180ms slow sibling.
+		minWait := min(waits[0], waits[1])
+		if minWait >= 100*time.Millisecond {
+			t.Fatalf("fast sibling append_result_wait = %v (all=%v), want < 100ms", minWait, waits)
+		}
+	})
+}
+
+func TestWriterAppend_ZeroWatcherGoroutines(t *testing.T) {
+	const numSubReqs = 16
+	results := make([]*readyCountingResult, numSubReqs)
+	for i := range results {
+		results[i] = newReadyCountingResult()
+	}
+	releaseAll := sync.OnceFunc(func() {
+		for i := numSubReqs - 1; i >= 0; i-- {
+			results[i].complete(nil)
+		}
+	})
+
+	var calls atomic.Int32
+	w := NewWriter(context.Background(), nil, WriterOptions{
+		Project:             "p",
+		Dataset:             "d",
+		Table:               "t",
+		MaxRequestBytes:     200,
+		MaxInflightRequests: numSubReqs,
+		MaxInflightBytes:    64 * 1024,
+		StreamPoolSize:      1,
+	})
+	w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+		return &funcStream{
+			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					return fakeResult{}, nil // warmup
+				}
+				return results[n-2], nil
+			},
+		}, nil
+	}
+	defer func() { _ = w.Close() }()
+	defer releaseAll()
+
+	row := make([]byte, 100)
+	if out := w.Append(context.Background(), [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("warmup append = %+v", out)
+	}
+
+	rows := make([][]byte, numSubReqs)
+	for i := range rows {
+		rows[i] = row
+	}
+	appendDone := make(chan AppendOutcome, 1)
+	go func() {
+		appendDone <- w.Append(context.Background(), rows)
+	}()
+
+	// Wait until all 16 unready sub-requests have been dispatched and entered the
+	// drain/wait phase.
+	deadline := time.Now().Add(2 * time.Second)
+	for results[numSubReqs-1].readyCalls.Load() < 3 {
+		if time.Now().After(deadline) {
+			releaseAll()
+			<-appendDone
+			t.Fatalf("last sub-request Ready() calls = %d, want >= 3", results[numSubReqs-1].readyCalls.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	gotGoroutines, stacks := countWriterAppendGoroutines()
+	releaseAll()
+
+	select {
+	case out := <-appendDone:
+		if out.Err != nil || out.AcknowledgedRows != numSubReqs {
+			t.Fatalf("Append outcome = %+v, want %d acked rows", out, numSubReqs)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Append did not complete after releasing all results")
+	}
+
+	// Only the single goroutine executing Writer.Append may be present; zero
+	// per-subrequest readiness watcher goroutines are permitted.
+	if gotGoroutines != 1 {
+		t.Fatalf("found %d goroutines in (*Writer).Append (want 1 caller + 0 watchers):\n%s",
+			gotGoroutines, strings.Join(stacks, "\n---\n"))
+	}
+}
+
+func TestWriterAppend_CachedDescriptorSize(t *testing.T) {
+	makeFields := func(start, count int32) []*descriptorpb.FieldDescriptorProto {
+		fields := make([]*descriptorpb.FieldDescriptorProto, 0, count)
+		for i := start; i < start+count; i++ {
+			fields = append(fields, &descriptorpb.FieldDescriptorProto{
+				Name:   proto.String(fmt.Sprintf("attribute_field_%03d", i)),
+				Number: proto.Int32(i),
+				Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+				Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+			})
+		}
+		return fields
+	}
+
+	desc := &descriptorpb.DescriptorProto{
+		Name:  proto.String("SpanRow"),
+		Field: makeFields(1, 10),
+	}
+	initialDescSize := proto.Size(desc)
+
+	var requests [][]int
+	s := &funcStream{
+		appendFn: func(_ context.Context, rows [][]byte) (appendResult, error) {
+			sizes := make([]int, len(rows))
+			for i, r := range rows {
+				sizes[i] = len(r)
+			}
+			requests = append(requests, sizes)
+			return fakeResult{}, nil
+		},
+	}
+
+	opts := WriterOptions{
+		Project:             "p",
+		Dataset:             "d",
+		Table:               "otel_spans",
+		TraceID:             "otel-bigqueryexporter",
+		Descriptor:          desc,
+		MaxInflightRequests: 4,
+		MaxInflightBytes:    64 * 1024,
+	}
+
+	origSizeFn := descriptorProtoSize
+	var sizeCalls atomic.Int64
+	descriptorProtoSize = func(d *descriptorpb.DescriptorProto) int {
+		sizeCalls.Add(1)
+		return origSizeFn(d)
+	}
+	t.Cleanup(func() { descriptorProtoSize = origSizeFn })
+
+	w := NewWriter(context.Background(), nil, opts)
+	if got := sizeCalls.Load(); got != 1 {
+		t.Fatalf("descriptorProtoSize calls during NewWriter = %d, want 1", got)
+	}
+	w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+		return s, nil
+	}
+	defer func() { _ = w.Close() }()
+
+	wantEnvelope := requestEnvelopeOverheadBytes +
+		initialDescSize + 16 +
+		len(opts.TableRef()) + len("/streams/_default") + 8 +
+		len(opts.TraceID) + 8
+	if got := w.envelopeOverheadBytes(); got != wantEnvelope {
+		t.Fatalf("initial envelopeOverheadBytes() = %d, want %d", got, wantEnvelope)
+	}
+
+	// Mutating the caller's DescriptorProto after NewWriter must not change the
+	// cached wire size used by envelopeOverheadBytes or Append splitting.
+	desc.Field = append(desc.Field, makeFields(11, 40)...)
+	if proto.Size(desc) <= initialDescSize+500 {
+		t.Fatalf("mutated proto.Size(desc) = %d, want > %d", proto.Size(desc), initialDescSize+500)
+	}
+	if got := w.envelopeOverheadBytes(); got != wantEnvelope {
+		t.Fatalf("envelopeOverheadBytes() after descriptor mutation = %d, want cached %d", got, wantEnvelope)
+	}
+
+	// Budget fits cached envelope + two 80-byte rows (164 wire bytes) in a single
+	// sub-request, but would overflow if proto.Size were recomputed on Append.
+	w.opts.MaxRequestBytes = wantEnvelope + 200
+	row := make([]byte, 80)
+	for range 5 {
+		out := w.Append(context.Background(), [][]byte{row, row})
+		if out.Err != nil || out.AcknowledgedRows != 2 {
+			t.Fatalf("Append outcome = %+v, want 2 acked rows", out)
+		}
+	}
+	if len(requests) != 5 {
+		t.Fatalf("sub-request count = %d, want 5 (1 per Append using cached descriptor size)", len(requests))
+	}
+	if got := sizeCalls.Load(); got != 1 {
+		t.Fatalf("descriptorProtoSize calls after 5 Appends = %d, want 1 (0 per-append proto.Size calls)", got)
+	}
+
+	// envelopeOverheadBytes must not allocate on the hot path.
+	if allocs := testing.AllocsPerRun(100, func() { _ = w.envelopeOverheadBytes() }); allocs != 0 {
+		t.Fatalf("envelopeOverheadBytes() allocs/run = %.1f, want 0", allocs)
+	}
+
+	// Nil descriptor omits descriptor overhead cleanly and does not call proto.Size.
+	wNil := NewWriter(context.Background(), nil, WriterOptions{
+		Project: "p",
+		Dataset: "d",
+		Table:   "otel_spans",
+		TraceID: "otel-bigqueryexporter",
+	})
+	defer func() { _ = wNil.Close() }()
+	wantNilEnvelope := requestEnvelopeOverheadBytes +
+		len(wNil.opts.TableRef()) + len("/streams/_default") + 8 +
+		len(wNil.opts.TraceID) + 8
+	if got := wNil.envelopeOverheadBytes(); got != wantNilEnvelope {
+		t.Fatalf("nil-descriptor envelopeOverheadBytes() = %d, want %d", got, wantNilEnvelope)
+	}
+	if got := sizeCalls.Load(); got != 1 {
+		t.Fatalf("descriptorProtoSize calls after nil-descriptor NewWriter = %d, want 1", got)
+	}
+
+	// Bare struct-literal Writer (bypassing NewWriter in internal tests) still
+	// computes exact descriptor overhead via the fallback path.
+	desc2 := &descriptorpb.DescriptorProto{
+		Name:  proto.String("FallbackRow"),
+		Field: makeFields(1, 5),
+	}
+	wBare := &Writer{
+		opts: WriterOptions{
+			Project:    "p",
+			Dataset:    "d",
+			Table:      "otel_spans",
+			TraceID:    "t",
+			Descriptor: desc2,
+		},
+	}
+	wantBare := requestEnvelopeOverheadBytes +
+		proto.Size(desc2) + 16 +
+		len(wBare.opts.TableRef()) + len("/streams/_default") + 8 +
+		len(wBare.opts.TraceID) + 8
+	if got := wBare.envelopeOverheadBytes(); got != wantBare {
+		t.Fatalf("bare-struct envelopeOverheadBytes() = %d, want %d", got, wantBare)
 	}
 }
