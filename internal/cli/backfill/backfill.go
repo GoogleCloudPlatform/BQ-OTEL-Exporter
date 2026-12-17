@@ -31,6 +31,15 @@
 // because span identity and the log and metric fingerprints come from the
 // telemetry, not from when it was appended. Finally, the destination tables
 // must already exist; bq-otel-validate checks them.
+//
+// A dry run (Config.DryRun) previews a backfill without performing it. It
+// lists and reads the same objects and takes every record through the same
+// redaction, row building, and row encoding, then reports per signal the
+// rows a real run would append and the records it would reject. It creates
+// no Storage Write API client, opens no stream, and appends nothing, so it
+// needs no BigQuery credentials or permissions. What only the service can
+// decide is beyond it: a missing table, a schema mismatch, a missing
+// permission, or a row the service refuses.
 package backfill // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/backfill"
 
 import (
@@ -141,6 +150,13 @@ type Config struct {
 	// StreamPoolSize sets the number of default-stream ManagedStream slots
 	// opened per destination table (1..16). Zero means DefaultStreamPoolSize.
 	StreamPoolSize int
+	// DryRun previews the run instead of performing it: the archive is
+	// listed, read, redacted, and transformed as usual, and the report
+	// counts per signal the rows a real run would append and the records
+	// it would reject, but no Storage Write API client is created and
+	// nothing is appended. WriteClientOptions is not used, so a dry run
+	// needs no BigQuery credentials.
+	DryRun bool
 
 	// Redact enables client-side redaction (the exporter's
 	// redaction.enabled, which defaults to false). Like the live exporter,
@@ -406,6 +422,10 @@ type Report struct {
 	Source  string `json:"source"`
 	Project string `json:"project"`
 	Dataset string `json:"dataset"`
+	// DryRun marks the report of a dry run (Config.DryRun): nothing was
+	// appended, and each signal's WouldAppend says what a real run would
+	// append.
+	DryRun bool `json:"dry_run,omitempty"`
 	// Objects counts the .jsonl and .jsonl.gz objects found, and Skipped
 	// the other objects under the prefix. FailedObjects counts objects
 	// with at least one failure.
@@ -435,18 +455,37 @@ type SignalReport struct {
 	Table  string `json:"table"`
 	// Records counts the spans, log records, or metric data points read.
 	Records int64 `json:"records"`
-	// Appended counts the rows BigQuery acknowledged.
+	// Appended counts the rows BigQuery acknowledged. A dry run appends
+	// nothing, so there it is zero.
 	Appended int64 `json:"appended"`
+	// WouldAppend is set only in the report of a dry run: the rows a real
+	// run would send to BigQuery.
+	WouldAppend *AppendPreview `json:"would_append,omitempty"`
 	// Rejected counts, by reason, records that were not appended and never
 	// will be: the transform's reasons (structural limits, invalid IDs,
 	// missing timestamps), "serialization" and "row_bytes" for rows that
 	// could not be encoded or exceeded the 1 MiB row limit, and
 	// "row_error" for rows the service refused. The exporter rejects the
-	// same records.
+	// same records. A dry run reports every reason but "row_error", which
+	// only the service can decide.
 	Rejected map[string]int64 `json:"rejected,omitempty"`
 	// Unwritten counts rows that were built but neither appended nor
-	// refused because their object failed or the run stopped.
+	// refused because their object failed or the run stopped. In a dry run
+	// they are the rows a real run would have left unwritten for the same
+	// reason, and they are not part of WouldAppend.
 	Unwritten int64 `json:"unwritten"`
+}
+
+// AppendPreview is what a dry run found a real run would append for one
+// signal.
+type AppendPreview struct {
+	// Rows counts the rows that passed every local check (the transform's
+	// limits, the row encoder, and the 1 MiB row limit) and reached a
+	// batch a real run would have sent.
+	Rows int64 `json:"rows"`
+	// Bytes is the encoded size of those rows: the row payload the appends
+	// would carry.
+	Bytes int64 `json:"bytes"`
 }
 
 // Failure is a problem confined to one object.
@@ -464,6 +503,9 @@ type ObjectResult struct {
 	Object   string
 	Lines    int64
 	Appended int64
+	// WouldAppend counts, in a dry run, the rows a real run would have
+	// appended from the object.
+	WouldAppend int64
 	// Failures counts the object's failures, including Err.
 	Failures int
 	// Err is the problem that stopped the object early, if any.
@@ -472,8 +514,9 @@ type ObjectResult struct {
 
 // Complete reports whether the run found nothing to fix: it read every
 // object to the end, every line was an OTLP JSON export request, and every
-// row that could be built was appended. Rejected records do not count
-// against it, because the exporter rejects them too.
+// row that could be built was appended (in a dry run, would be appended).
+// Rejected records do not count against it, because the exporter rejects
+// them too.
 func (r *Report) Complete() bool {
 	return r.Error == "" && r.FailureCount == 0
 }
@@ -482,13 +525,17 @@ func (r *Report) Complete() bool {
 func (r *Report) WriteText(w io.Writer) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "backfill %s -> %s.%s\n", r.Source, r.Project, r.Dataset)
+	if r.DryRun {
+		b.WriteString("DRY RUN  nothing is appended to BigQuery\n")
+	}
 	fmt.Fprintf(&b, "objects  %d archives, %d other objects skipped, %d with failures\n",
 		r.Objects, r.Skipped, r.FailedObjects)
 	fmt.Fprintf(&b, "lines    %d read, %d malformed, %d of other signals\n",
 		r.Lines, r.MalformedLines, r.OtherSignalLines)
-	var appended int64
+	// rows totals the rows appended or, in a dry run, the rows that would
+	// be.
+	var rows int64
 	for _, s := range r.Signals {
-		appended += s.Appended
 		var rejected int64
 		reasons := make([]string, 0, len(s.Rejected))
 		for reason, n := range s.Rejected {
@@ -500,8 +547,19 @@ func (r *Report) WriteText(w io.Writer) error {
 		if len(reasons) > 0 {
 			detail = " (" + strings.Join(reasons, ", ") + ")"
 		}
-		fmt.Fprintf(&b, "%-8s %s: %d %s, %d appended, %d rejected%s, %d unwritten\n",
-			s.Signal, s.Table, s.Records, recordUnit(s.Signal), s.Appended, rejected, detail, s.Unwritten)
+		sent := fmt.Sprintf("%d appended", s.Appended)
+		if r.DryRun {
+			var would AppendPreview
+			if s.WouldAppend != nil {
+				would = *s.WouldAppend
+			}
+			rows += would.Rows
+			sent = fmt.Sprintf("%d would be appended (%d bytes)", would.Rows, would.Bytes)
+		} else {
+			rows += s.Appended
+		}
+		fmt.Fprintf(&b, "%-8s %s: %d %s, %s, %d rejected%s, %d unwritten\n",
+			s.Signal, s.Table, s.Records, recordUnit(s.Signal), sent, rejected, detail, s.Unwritten)
 	}
 	for _, f := range r.Failures {
 		where := f.Object
@@ -516,10 +574,14 @@ func (r *Report) WriteText(w io.Writer) error {
 	if r.Error != "" {
 		fmt.Fprintf(&b, "STOPPED  %s\n", r.Error)
 	}
+	prefix, verb := "", "appended"
+	if r.DryRun {
+		prefix, verb = "DRY RUN ", "would be appended"
+	}
 	if r.Complete() {
-		fmt.Fprintf(&b, "COMPLETE: %d rows appended\n", appended)
+		fmt.Fprintf(&b, "%sCOMPLETE: %d rows %s\n", prefix, rows, verb)
 	} else {
-		fmt.Fprintf(&b, "INCOMPLETE: %d rows appended, %d failures\n", appended, r.FailureCount)
+		fmt.Fprintf(&b, "%sINCOMPLETE: %d rows %s, %d failures\n", prefix, rows, verb, r.FailureCount)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -554,7 +616,8 @@ func (e *PermanentError) Unwrap() error {
 }
 
 // Run appends every archive object under cfg.Source and reports what
-// happened.
+// happened. With cfg.DryRun it appends nothing and reports what it would
+// have appended.
 //
 // It returns an error, with the partial report, when the source cannot be
 // listed, when an append fails permanently, or when ctx ends. Problems
@@ -585,7 +648,15 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		defer gs.close()
 		store = gs
 	}
-	sinks, closeSinks, err := openSinks(cfg)
+	var (
+		sinks      map[string]*sink
+		closeSinks = func() {}
+	)
+	if cfg.DryRun {
+		sinks, err = dryRunSinks(cfg)
+	} else {
+		sinks, closeSinks, err = openSinks(cfg)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -612,6 +683,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			Source:   cfg.Source,
 			Project:  cfg.Project,
 			Dataset:  cfg.Dataset,
+			DryRun:   cfg.DryRun,
 			Failures: []Failure{},
 		},
 	}
@@ -625,8 +697,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 
 // sink is one destination table.
 type sink struct {
-	table  string
-	enc    *protoenc.Encoder
+	table string
+	enc   *protoenc.Encoder
+	// writer appends to the table. A dry run has none.
 	writer *bqi.Writer
 }
 
@@ -656,6 +729,33 @@ func writeClientOptions(poolSize int, opts []option.ClientOption) []option.Clien
 		out = append(out, option.WithGRPCConnectionPool(poolSize))
 	}
 	return append(out, opts...)
+}
+
+// rowEncoder returns the encoder for the rows of signal's table and the
+// table schema's signal label. Real and dry runs both encode with it, so a
+// dry run measures exactly the rows a real run sends.
+func rowEncoder(signal string) (*protoenc.Encoder, string, error) {
+	ts, label := tableSchema(signal)
+	enc, err := protoenc.New(ts)
+	if err != nil {
+		return nil, "", fmt.Errorf("building the %s row encoder: %w", signal, err)
+	}
+	return enc, label, nil
+}
+
+// dryRunSinks returns the sinks of a dry run: one per selected signal, with
+// its row encoder and no writer. It loads no credentials and creates no
+// Storage Write API client, so a dry run has nothing to append with.
+func dryRunSinks(cfg Config) (map[string]*sink, error) {
+	sinks := map[string]*sink{}
+	for _, signal := range cfg.signals() {
+		enc, _, err := rowEncoder(signal)
+		if err != nil {
+			return nil, err
+		}
+		sinks[signal] = &sink{table: cfg.table(signal), enc: enc}
+	}
+	return sinks, nil
 }
 
 // openSinks opens one writer per selected signal on a shared client. The
@@ -695,11 +795,10 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 		closeCreds()
 	}
 	for _, signal := range cfg.signals() {
-		ts, label := tableSchema(signal)
-		enc, err := protoenc.New(ts)
+		enc, label, err := rowEncoder(signal)
 		if err != nil {
 			closeAll()
-			return nil, nil, fmt.Errorf("building the %s row encoder: %w", signal, err)
+			return nil, nil, err
 		}
 		sinks[signal] = &sink{
 			table: cfg.table(signal),
@@ -806,7 +905,11 @@ type signalStats struct {
 	records  int64
 	encoded  int64
 	appended int64
-	rejected map[string]int64
+	// wouldAppend and wouldAppendBytes count, in a dry run, the rows of the
+	// batches a real run would have appended and their encoded size.
+	wouldAppend      int64
+	wouldAppendBytes int64
+	rejected         map[string]int64
 }
 
 func (s *signalStats) reject(reason string, n int64) {
@@ -870,7 +973,7 @@ func (r *run) merge(st *objectStats, err error) {
 	rep.Lines += st.lines
 	rep.MalformedLines += st.malformed
 	rep.OtherSignalLines += st.otherSignal
-	var appended int64
+	var appended, wouldAppend int64
 	for name, s := range st.signals {
 		total, ok := r.totals[name]
 		if !ok {
@@ -880,10 +983,13 @@ func (r *run) merge(st *objectStats, err error) {
 		total.records += s.records
 		total.encoded += s.encoded
 		total.appended += s.appended
+		total.wouldAppend += s.wouldAppend
+		total.wouldAppendBytes += s.wouldAppendBytes
 		for reason, n := range s.rejected {
 			total.reject(reason, n)
 		}
 		appended += s.appended
+		wouldAppend += s.wouldAppend
 	}
 	if st.failureCount > 0 {
 		rep.FailedObjects++
@@ -893,11 +999,12 @@ func (r *run) merge(st *objectStats, err error) {
 	}
 	if r.cfg.OnObject != nil {
 		r.cfg.OnObject(ObjectResult{
-			Object:   st.url,
-			Lines:    st.lines,
-			Appended: appended,
-			Failures: st.failureCount,
-			Err:      err,
+			Object:      st.url,
+			Lines:       st.lines,
+			Appended:    appended,
+			WouldAppend: wouldAppend,
+			Failures:    st.failureCount,
+			Err:         err,
 		})
 	}
 }
@@ -917,11 +1024,17 @@ func (r *run) finish() *Report {
 			s = &signalStats{}
 		}
 		sr := SignalReport{
-			Signal:    name,
-			Table:     r.cfg.table(name),
-			Records:   s.records,
-			Appended:  s.appended,
-			Unwritten: s.encoded - s.appended - s.rejected[string(transform.ReasonRowError)],
+			Signal:   name,
+			Table:    r.cfg.table(name),
+			Records:  s.records,
+			Appended: s.appended,
+			// The built rows that were neither appended (in a dry run,
+			// counted as rows a real run would append) nor refused by the
+			// service.
+			Unwritten: s.encoded - s.appended - s.wouldAppend - s.rejected[string(transform.ReasonRowError)],
+		}
+		if r.cfg.DryRun {
+			sr.WouldAppend = &AppendPreview{Rows: s.wouldAppend, Bytes: s.wouldAppendBytes}
 		}
 		if len(s.rejected) > 0 {
 			sr.Rejected = map[string]int64{}
@@ -1191,6 +1304,9 @@ func (b *batcher) flush(ctx context.Context, signal string, line int64) error {
 		return nil
 	}
 	b.rows[signal] = nil
+	if b.run.cfg.DryRun {
+		return b.preview(ctx, signal, rows)
+	}
 	sk := b.run.sinks[signal]
 	acked, refused, err := b.run.appendRows(ctx, sk, rows)
 	s := b.st.signal(signal)
@@ -1213,6 +1329,22 @@ func (b *batcher) flushAll(ctx context.Context, line int64) error {
 		if err := b.flush(ctx, signal, line); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// preview is a dry run's flush: it counts the batch a real run would append
+// at this point and sends nothing. Like an append, it fails once ctx has
+// ended, so a dry run stops where a real run would and leaves the same rows
+// unwritten.
+func (b *batcher) preview(ctx context.Context, signal string, rows [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := b.st.signal(signal)
+	s.wouldAppend += int64(len(rows))
+	for _, row := range rows {
+		s.wouldAppendBytes += int64(len(row))
 	}
 	return nil
 }
