@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -117,6 +118,11 @@ var defaultCheckpointFS = checkpointFS{
 }
 
 func syncDirectoryBestEffort(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows does not support FlushFileBuffers on a directory handle opened
+		// via os.Open (GENERIC_READ), returning ERROR_ACCESS_DENIED.
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return nil
@@ -301,13 +307,28 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 	}
 
 	hasDuplicates := false
+	hasTornTail := false
 	for i := 1; i < len(lines); i++ {
 		line := bytes.TrimSuffix(lines[i], []byte("\r"))
+		isUnterminatedFinalLine := i == len(lines)-1 && !hasTrailingNewline
 		if len(bytes.TrimSpace(line)) == 0 {
+			if isUnterminatedFinalLine {
+				hasTornTail = true
+				continue
+			}
 			return nil, fmt.Errorf("decoding checkpoint file %q line %d: empty entry", path, i+1)
 		}
 		var entry checkpointEntry
 		if err := decodeStrictJSONLine(line, &entry); err != nil {
+			if isUnterminatedFinalLine {
+				// A crash, ENOSPC, or I/O error mid-append can leave one
+				// unacknowledged partial record without a trailing newline.
+				// Discard only that torn tail so resume re-reads at most one
+				// unacknowledged object; header line 1, middle lines, and
+				// newline-terminated lines always fail closed.
+				hasTornTail = true
+				continue
+			}
 			return nil, fmt.Errorf("decoding checkpoint file %q line %d: %w", path, i+1, err)
 		}
 		if strings.TrimSpace(entry.Object) == "" {
@@ -322,9 +343,10 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 	cp.fileExists = true
 	cp.fileBytes = int64(len(data))
 
-	// Compact atomically on open if duplicate entries exist or the ledger lacks
-	// a terminating newline before future O_APPEND writes; dry-run never writes.
-	if !dryRun && (hasDuplicates || !hasTrailingNewline) {
+	// Compact atomically on open if duplicate entries exist, a torn tail record
+	// was discarded, or the ledger lacks a terminating newline before future
+	// O_APPEND writes; dry-run never modifies the file.
+	if !dryRun && (hasDuplicates || hasTornTail || !hasTrailingNewline) {
 		if err := cp.writeFullLocked(); err != nil {
 			return nil, fmt.Errorf("compacting checkpoint file %q: %w", path, err)
 		}

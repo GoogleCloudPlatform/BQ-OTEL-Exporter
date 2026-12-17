@@ -1290,3 +1290,31 @@ func TestCLICheckpointSaveFailureExitsOne(t *testing.T) {
 		t.Errorf("stderr=%q, want saving checkpoint error", stderr)
 	}
 }
+
+func TestNestedSourceCredentialsDepthBoundary(t *testing.T) {
+	buildChain := func(depth int, leaf string) string {
+		cur := leaf
+		for range depth {
+			cur = `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken","source_credentials":` + cur + `}`
+		}
+		return cur
+	}
+	leaf := `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rt","universe_domain":"partner.example"}`
+
+	// Depth 8 (exactly maxNestedCredentialDepth nested source_credentials levels)
+	// must be accepted and propagate the leaf universe_domain.
+	depth8 := []byte(buildChain(8, leaf))
+	inspected, err := inspectAndValidateCredentialsJSON(depth8, "credentials.json", true, "partner.example", "-universe-domain", "")
+	if err != nil {
+		t.Fatalf("depth 8 nested credentials unexpectedly rejected: %v", err)
+	}
+	if inspected.effectiveUniverse != "partner.example" {
+		t.Errorf("depth 8 effectiveUniverse = %q, want partner.example", inspected.effectiveUniverse)
+	}
+
+	// Depth 9 (one level beyond maxNestedCredentialDepth) must fail closed.
+	depth9 := []byte(buildChain(9, leaf))
+	if _, err := inspectAndValidateCredentialsJSON(depth9, "credentials.json", true, "partner.example", "-universe-domain", ""); err == nil || !strings.Contains(err.Error(), "maximum depth") {
+		t.Fatalf("depth 9 nested credentials err = %v, want maximum depth error", err)
+	}
+}

@@ -378,7 +378,7 @@ func inspectAndValidateCredentialsJSON(
 	nestedSourceUniverse := ""
 	hasGDCH := credType == credentials.GDCHServiceAccount
 	if credType == credentials.ImpersonatedServiceAccount {
-		srcUniverse, srcGDCH, err := inspectNestedSourceCredentials(header.SourceCredentials, label, redactDetail, 0)
+		srcUniverse, srcGDCH, err := inspectNestedSourceCredentials(header.SourceCredentials, label, redactDetail, 1)
 		if err != nil {
 			return inspectedCreds{}, err
 		}

@@ -196,7 +196,7 @@ When `auto_create.tables` is `false`:
 | `-exporter` | string | `""` | BigQuery exporter component ID in `-config` (`bigquery` or `bigquery/<name>`); required when `-config` defines more than one `bigquery` exporter, and rejected when `-config` is omitted. |
 | `-project` | string | `""` | BigQuery project that holds `-dataset` (required unless supplied by `-config`). |
 | `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required unless supplied by `-config`). |
-| `-checkpoint-file` | string | `""` | Path to an append-only JSONL (`0600`, 32 MiB cap) object-completion ledger for resuming interrupted runs. Initial creation and open-time duplicate compaction are atomic (`temp` + `fsync` + `rename`); subsequent completions append one JSONL record via `O_APPEND` + `fsync`. Scoped to `-source-gcs-prefix`, `-signal`, `-start-time`/`-end-time`, `-project`, `-dataset`, and signal tables (mismatches exit 2; use a separate checkpoint file per scope). Skips objects already completed cleanly and records each object only after zero failures. Under `-dry-run`, an existing checkpoint is read to preview remaining objects and is never created or modified. |
+| `-checkpoint-file` | string | `""` | Path to an append-only JSONL (`0600`, 32 MiB cap, single writer at a time) object-completion ledger for resuming interrupted runs. Initial creation and open-time duplicate/tail compaction are atomic (`temp` + `fsync` + `rename`); subsequent completions append one JSONL record via `O_APPEND` + `fsync` (exceeding the 32 MiB cap aborts the run). Scoped to `-source-gcs-prefix`, `-signal`, `-start-time`/`-end-time`, `-project`, `-dataset`, and signal tables (mismatches exit 2; use a separate checkpoint file per scope). Skips objects already completed cleanly and records each object only after zero failures. Under `-dry-run`, an existing checkpoint is read to preview remaining objects and is never created or modified. |
 | `-start-time` | string | `""` | Inclusive lower record timestamp bound in RFC3339 / RFC3339Nano format (`ts >= start-time`). Filters spans by `start_time`, logs by `timestamp` (falling back to `observed_timestamp` when `timestamp` is zero), and metrics across all five data-point types by `timestamp`. Records with unset zero timestamps are excluded when any time bound is active. |
 | `-end-time` | string | `""` | Exclusive upper record timestamp bound in RFC3339 / RFC3339Nano format (`ts < end-time`); must be strictly after `-start-time` when both are set. Uses the same per-signal timestamp rules as `-start-time` and excludes unset zero timestamps. |
 | `-signal` | string | `auto` | Signal to append: traces, logs, metrics, or auto for every signal found. |
@@ -291,16 +291,19 @@ bq-otel-backfill \
 
 Pass `-checkpoint-file` to persist completed GCS object names in an append-only
 JSONL ledger (line 1 stores the versioned scope header; each subsequent line
-appends one `{"object":"..."}` record via `O_APPEND` + `fsync`). Initial ledger
-creation and open-time compaction of duplicate entries are atomic (`0600` temp
+appends one `{"object":"..."}` record via `O_APPEND` + `fsync`). A checkpoint
+file supports a single writer at a time (do not share one file across concurrent
+`bq-otel-backfill` processes). Initial ledger creation and open-time compaction
+of duplicate entries or a crash-truncated trailing line are atomic (`0600` temp
 file + `fsync` + rename), and ledger size is capped at 32 MiB on both read and
-write (if a prefix has enough objects to approach 32 MiB of ledger entries,
-split the backfill across narrower prefixes or time windows with separate
-checkpoint files). Each checkpoint file is scoped to its `-source-gcs-prefix`,
-`-signal`, `-start-time`/`-end-time` window, and destination dataset/tables
-(mismatches fail fast with exit code 2); use a separate checkpoint file per
-time window, signal, or destination. Combine with `-start-time` (inclusive) and
-`-end-time` (exclusive) to replay a bounded historical window:
+write — exceeding the 32 MiB cap aborts the run (if a prefix has enough objects
+to approach 32 MiB of ledger entries, split the backfill across narrower GCS
+prefixes with separate checkpoint files). Each checkpoint file is scoped to its
+`-source-gcs-prefix`, `-signal`, `-start-time`/`-end-time` window, and
+destination dataset/tables (mismatches fail fast with exit code 2); use a
+separate checkpoint file per time window, signal, or destination. Combine with
+`-start-time` (inclusive) and `-end-time` (exclusive) to replay a bounded
+historical window:
 
 ```bash
 bq-otel-backfill \

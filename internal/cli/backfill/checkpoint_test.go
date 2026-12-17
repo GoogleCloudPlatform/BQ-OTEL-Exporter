@@ -730,7 +730,8 @@ func TestCheckpointMaxBytesEnforcedOnWriteAndAppend(t *testing.T) {
 		t.Errorf("oversized initial write must roll back completed state")
 	}
 
-	// Case 2: Initial write succeeds within limit, subsequent O(1) append exceeding limit fails BEFORE writing.
+	// Case 2: Initial write succeeds within limit; exact-cap append succeeds and
+	// reopens cleanly, while +1 byte over the cap fails closed before writing.
 	cpAppend := filepath.Join(t.TempDir(), "append-cap.jsonl")
 	checkpointMaxBytes = 4096
 	cp2, err := openCheckpoint(cpAppend, scope, false, func() time.Time { return receiveTime })
@@ -744,20 +745,208 @@ func TestCheckpointMaxBytesEnforcedOnWriteAndAppend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Tighten cap so appending exports/b.jsonl exceeds it by a few bytes.
-	checkpointMaxBytes = int64(len(beforeBytes)) + 5
+	entryB, err := json.Marshal(checkpointEntry{Object: "exports/b.jsonl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lineBLen := int64(len(entryB) + 1)
+
+	// One byte short of fitting exports/b.jsonl must fail closed before writing.
+	checkpointMaxBytes = int64(len(beforeBytes)) + lineBLen - 1
 	if err := cp2.markCompleted("exports/b.jsonl"); err == nil || !strings.Contains(err.Error(), "exceed maximum size") {
-		t.Fatalf("append over limit err = %v, want exceed maximum size", err)
+		t.Fatalf("append +1 byte over limit err = %v, want exceed maximum size", err)
 	}
 	if cp2.isCompleted("exports/b.jsonl") {
 		t.Errorf("oversized append must not mark exports/b.jsonl complete")
 	}
-	afterBytes, err := os.ReadFile(cpAppend)
+	afterFailBytes, err := os.ReadFile(cpAppend)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(beforeBytes, afterBytes) {
+	if !bytes.Equal(beforeBytes, afterFailBytes) {
 		t.Errorf("oversized append modified checkpoint file on disk")
+	}
+
+	// Exact boundary (len(before) + len(lineB) == checkpointMaxBytes) must succeed and reopen cleanly.
+	checkpointMaxBytes = int64(len(beforeBytes)) + lineBLen
+	if err := cp2.markCompleted("exports/b.jsonl"); err != nil {
+		t.Fatalf("append reaching exact limit failed: %v", err)
+	}
+	exactBytes, err := os.ReadFile(cpAppend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(exactBytes)) != checkpointMaxBytes {
+		t.Fatalf("on-disk size = %d, want exact cap %d", len(exactBytes), checkpointMaxBytes)
+	}
+	reopened, err := openCheckpoint(cpAppend, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint at exact cap: %v", err)
+	}
+	if !reopened.isCompleted("exports/a.jsonl") || !reopened.isCompleted("exports/b.jsonl") {
+		t.Errorf("reopened exact-cap checkpoint missing expected entries")
+	}
+}
+
+func TestSyncDirectoryBestEffortRealTempDir(t *testing.T) {
+	if err := syncDirectoryBestEffort(t.TempDir()); err != nil {
+		t.Fatalf("syncDirectoryBestEffort(t.TempDir()) = %v, want nil", err)
+	}
+}
+
+func TestCheckpointTornTrailingLineRecoveryAndCorruptFailClosed(t *testing.T) {
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	validHdr := validScopeHeaderLine(t)
+
+	t.Run("torn partial final line without newline recovered in dry-run and compacted in normal mode", func(t *testing.T) {
+		cpPath := filepath.Join(t.TempDir(), "torn-tail.jsonl")
+		tornContent := validHdr + "\n" + `{"object":"exports/a.jsonl"}` + "\n" + `{"object":"exports/b.js`
+		if err := os.WriteFile(cpPath, []byte(tornContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run reads safely without mutating the file.
+		dryCP, err := openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint(dryRun) on torn tail: %v", err)
+		}
+		if !dryCP.isCompleted("exports/a.jsonl") || dryCP.isCompleted("exports/b.jsonl") {
+			t.Fatalf("dry-run torn tail state unexpected: a=%v b=%v", dryCP.isCompleted("exports/a.jsonl"), dryCP.isCompleted("exports/b.jsonl"))
+		}
+		afterDry, err := os.ReadFile(cpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterDry) != tornContent {
+			t.Fatalf("dry-run modified torn checkpoint file")
+		}
+
+		// Normal open discards the torn tail and compacts atomically.
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint(normal) on torn tail: %v", err)
+		}
+		if !cp.isCompleted("exports/a.jsonl") || cp.isCompleted("exports/b.jsonl") {
+			t.Fatalf("normal torn tail state unexpected: a=%v b=%v", cp.isCompleted("exports/a.jsonl"), cp.isCompleted("exports/b.jsonl"))
+		}
+		compacted, err := os.ReadFile(cpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasSuffix(compacted, []byte("\n")) || strings.Contains(string(compacted), "exports/b.js") {
+			t.Fatalf("compacted checkpoint still contains torn tail or lacks trailing newline:\n%s", string(compacted))
+		}
+		// Subsequent completion appends cleanly and persists on reopen.
+		if err := cp.markCompleted("exports/b.jsonl"); err != nil {
+			t.Fatalf("markCompleted(b) after torn-tail compaction: %v", err)
+		}
+		reopened, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("reopen after torn-tail recovery: %v", err)
+		}
+		if !reopened.isCompleted("exports/a.jsonl") || !reopened.isCompleted("exports/b.jsonl") {
+			t.Fatalf("reopened checkpoint missing expected entries after recovery")
+		}
+	})
+
+	t.Run("newline-terminated corrupt tail, corrupt middle line, and corrupt header fail closed", func(t *testing.T) {
+		failCases := []struct {
+			name    string
+			content string
+		}{
+			{
+				name:    "corrupt final line with trailing newline",
+				content: validHdr + "\n" + `{"object":"exports/a.jsonl"}` + "\n" + `{"object":"exports/b.js` + "\n",
+			},
+			{
+				name:    "corrupt middle line",
+				content: validHdr + "\n" + `{"object":"exports/broken` + "\n" + `{"object":"exports/a.jsonl"}` + "\n",
+			},
+			{
+				name:    "corrupt header without trailing newline",
+				content: `{"version":1,"source":"gs://truncated`,
+			},
+			{
+				name:    "corrupt header with trailing newline",
+				content: `{"version":1,"source":"gs://truncated` + "\n",
+			},
+		}
+		for _, tc := range failCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cpPath := filepath.Join(t.TempDir(), "corrupt.jsonl")
+				if err := os.WriteFile(cpPath, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime }); err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestCheckpointUnterminatedValidFinalLineCompacted(t *testing.T) {
+	scope := checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+	cpPath := filepath.Join(t.TempDir(), "no-trailing-nl.jsonl")
+	initial := validScopeHeaderLine(t) + "\n" + `{"object":"exports/a.jsonl"}`
+	if err := os.WriteFile(cpPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run open must leave on-disk bytes unchanged.
+	dryCP, err := openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(dryRun): %v", err)
+	}
+	if !dryCP.isCompleted("exports/a.jsonl") {
+		t.Fatalf("dry-run expected exports/a.jsonl completed")
+	}
+	afterDry, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterDry) != initial {
+		t.Fatalf("dry-run modified file without trailing newline")
+	}
+
+	// Normal open compacts so file ends with '\n', then subsequent markCompleted appends cleanly.
+	cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("openCheckpoint(normal): %v", err)
+	}
+	afterOpen, err := os.ReadFile(cpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasSuffix(afterOpen, []byte("\n")) {
+		t.Fatalf("normal open did not compact missing trailing newline")
+	}
+	if err := cp.markCompleted("exports/b.jsonl"); err != nil {
+		t.Fatalf("markCompleted(b): %v", err)
+	}
+	reopened, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+	if err != nil {
+		t.Fatalf("reopen after append: %v", err)
+	}
+	if !reopened.isCompleted("exports/a.jsonl") || !reopened.isCompleted("exports/b.jsonl") {
+		t.Errorf("reopened checkpoint missing expected entries: a=%v b=%v",
+			reopened.isCompleted("exports/a.jsonl"), reopened.isCompleted("exports/b.jsonl"))
 	}
 }
 
