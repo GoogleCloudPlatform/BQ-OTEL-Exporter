@@ -391,9 +391,27 @@ func TestAPIDiffScript(t *testing.T) {
 			t.Errorf("%s must support APIDIFF_BIN override for hermetic offline testing", apidiffScriptRelPath)
 		}
 
-		pinnedRe := regexp.MustCompile(`golang\.org/x/exp/cmd/apidiff` + `["'{}A-Za-z0-9_/${}:@=-]*v0\.\d+\.\d+-[0-9]{14}-[0-9a-f]{12}|APIDIFF_VERSION="v[0-9]+\.[0-9]+\.[0-9]+-[0-9]{14}-[0-9a-f]{12}"`)
-		if !pinnedRe.MatchString(text) {
-			t.Errorf("%s must pin an exact versioned golang.org/x/exp/cmd/apidiff release", apidiffScriptRelPath)
+		goModRaw, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+		if err != nil {
+			t.Fatalf("read go.mod: %v", err)
+		}
+		expModRe := regexp.MustCompile(`(?m)^\s*golang\.org/x/exp\s+(v[^\s]+)`)
+		expMatches := expModRe.FindStringSubmatch(string(goModRaw))
+		if len(expMatches) != 2 {
+			t.Fatalf("failed to find golang.org/x/exp version in go.mod")
+		}
+		wantExpVersion := expMatches[1]
+
+		if !strings.Contains(text, `readonly APIDIFF_MODULE_PATH="golang.org/x/exp/cmd/apidiff"`) {
+			t.Errorf("%s must define readonly APIDIFF_MODULE_PATH=\"golang.org/x/exp/cmd/apidiff\"", apidiffScriptRelPath)
+		}
+		wantVersionDecl := `readonly APIDIFF_VERSION="` + wantExpVersion + `"`
+		if !strings.Contains(text, wantVersionDecl) {
+			t.Errorf("%s must pin %s matching go.mod", apidiffScriptRelPath, wantVersionDecl)
+		}
+		if !strings.Contains(text, `readonly APIDIFF_TOOL="${APIDIFF_MODULE_PATH}@${APIDIFF_VERSION}"`) ||
+			!strings.Contains(text, `go run "${APIDIFF_TOOL}"`) {
+			t.Errorf("%s must invoke go run \"${APIDIFF_TOOL}\" with ${APIDIFF_MODULE_PATH}@${APIDIFF_VERSION}", apidiffScriptRelPath)
 		}
 		if strings.Contains(text, "@latest") || strings.Contains(text, "@main") || strings.Contains(text, "@master") {
 			t.Errorf("%s must not reference floating @latest/@main/@master tool versions", apidiffScriptRelPath)
@@ -551,6 +569,85 @@ type Config struct {
 		}
 		if len(entries) != 0 {
 			t.Errorf("expected trap cleanup on failure to remove all temp dirs in %s, leftover: %v", customTmp, entries)
+		}
+	})
+
+	t.Run("relative_apidiff_bin_and_relative_tmpdir_succeed", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		fakeBin := buildFakeAPIDiffBinary(t)
+		callerDir := filepath.Dir(fakeBin)
+		relFakeBin := "./" + filepath.Base(fakeBin)
+		relTmpName := "reltmp"
+		absRelTmp := filepath.Join(callerDir, relTmpName)
+		if err := os.MkdirAll(absRelTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Relative APIDIFF_BIN=./... and relative TMPDIR=./... must both work
+		// across the script's internal cd into baseline and target directories.
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+relFakeBin, "TMPDIR=./"+relTmpName)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, callerDir, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("relative APIDIFF_BIN/TMPDIR failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "no incompatible exported API changes") {
+			t.Errorf("expected success confirmation in stdout, got %q", stdout)
+		}
+		entries, readErr := os.ReadDir(absRelTmp)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected trap cleanup to remove all temp dirs in %s, leftover: %v", absRelTmp, entries)
+		}
+	})
+
+	t.Run("apidiff_bin_nonzero_exit_with_empty_stdout_fails_closed", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+
+		cases := []struct {
+			name   string
+			script string
+		}{
+			{
+				name: "fails_during_write_export",
+				script: `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-w" ]]; then
+  exit 3
+fi
+exit 0
+`,
+			},
+			{
+				name: "fails_during_incompatible_check",
+				script: `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-w" ]]; then
+  : > "$2"
+  exit 0
+fi
+exit 3
+`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stubBin := filepath.Join(t.TempDir(), "stub-apidiff")
+				if err := os.WriteFile(stubBin, []byte(tc.script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+stubBin)
+				stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+				if err == nil {
+					t.Fatalf("%s unexpectedly exited 0 (stdout=%q stderr=%q)", tc.name, stdout, stderr)
+				}
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() == 0 {
+					t.Fatalf("%s unexpected error type %v (stderr=%q)", tc.name, err, stderr)
+				}
+			})
 		}
 	})
 }

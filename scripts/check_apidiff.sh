@@ -8,8 +8,8 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 readonly APIDIFF_MODULE_PATH="golang.org/x/exp/cmd/apidiff"
 readonly APIDIFF_VERSION="v0.0.0-20261113113407-e3970619a1a4"
@@ -106,7 +106,7 @@ if [[ -z "${REPO_ROOT}" || ! -d "${REPO_ROOT}" ]]; then
   printf 'ERROR: repository directory does not exist: %q\n' "${REPO_ROOT}" >&2
   exit 2
 fi
-REPO_ROOT="$(cd "${REPO_ROOT}" && pwd)"
+REPO_ROOT="$(cd -- "${REPO_ROOT}" && pwd)"
 if [[ ! -f "${REPO_ROOT}/go.mod" ]]; then
   printf 'ERROR: repository root %q does not contain go.mod\n' "${REPO_ROOT}" >&2
   exit 2
@@ -130,9 +130,20 @@ if [[ -n "${APIDIFF_BIN:-}" ]]; then
       printf 'ERROR: APIDIFF_BIN %q is not an executable file\n' "${APIDIFF_BIN}" >&2
       exit 2
     fi
-  elif ! command -v "${APIDIFF_BIN}" >/dev/null 2>&1; then
-    printf 'ERROR: APIDIFF_BIN %q was not found in PATH\n' "${APIDIFF_BIN}" >&2
-    exit 2
+    apidiff_dir="$(cd -- "$(dirname -- "${APIDIFF_BIN}")" && pwd)"
+    APIDIFF_BIN="${apidiff_dir%/}/$(basename -- "${APIDIFF_BIN}")"
+  else
+    APIDIFF_RESOLVED="$(command -v -- "${APIDIFF_BIN}" 2>/dev/null || true)"
+    if [[ -z "${APIDIFF_RESOLVED}" ]]; then
+      printf 'ERROR: APIDIFF_BIN %q was not found in PATH\n' "${APIDIFF_BIN}" >&2
+      exit 2
+    fi
+    if [[ "${APIDIFF_RESOLVED}" != */* || ! -f "${APIDIFF_RESOLVED}" || ! -x "${APIDIFF_RESOLVED}" ]]; then
+      printf 'ERROR: APIDIFF_BIN %q must resolve to an executable file (got %q)\n' "${APIDIFF_BIN}" "${APIDIFF_RESOLVED}" >&2
+      exit 2
+    fi
+    apidiff_dir="$(cd -- "$(dirname -- "${APIDIFF_RESOLVED}")" && pwd)"
+    APIDIFF_BIN="${apidiff_dir%/}/$(basename -- "${APIDIFF_RESOLVED}")"
   fi
 elif ! command -v go >/dev/null 2>&1; then
   printf 'ERROR: go command not found in PATH and APIDIFF_BIN is unset\n' >&2
@@ -149,7 +160,14 @@ if [[ ! "${BASELINE_COMMIT}" =~ ${COMMIT_HEX_RE} ]]; then
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check_apidiff.XXXXXX")"
+BASE_TMPDIR="${TMPDIR:-/tmp}"
+if [[ ! -d "${BASE_TMPDIR}" ]]; then
+  printf 'ERROR: TMPDIR directory does not exist: %q\n' "${BASE_TMPDIR}" >&2
+  exit 2
+fi
+BASE_TMPDIR="$(cd -- "${BASE_TMPDIR}" && pwd)"
+export TMPDIR="${BASE_TMPDIR}"
+TMP_DIR="$(mktemp -d "${BASE_TMPDIR%/}/check_apidiff.XXXXXX")"
 cleanup() {
   if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
     rm -rf "${TMP_DIR}"
@@ -177,11 +195,11 @@ run_apidiff() {
 }
 
 (
-  cd "${BASELINE_DIR}"
+  cd -- "${BASELINE_DIR}"
   run_apidiff -w "${OLD_EXPORT}" .
 )
 (
-  cd "${REPO_ROOT}"
+  cd -- "${REPO_ROOT}"
   run_apidiff -w "${NEW_EXPORT}" .
 )
 
