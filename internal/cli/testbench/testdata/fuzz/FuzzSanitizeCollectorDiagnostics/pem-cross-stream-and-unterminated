@@ -1,0 +1,6 @@
+go test fuzz v1
+string("-----BEGIN PRIVATE KEY-----\nSTDOUT_OPEN_PEM_22\n")
+string("earlier=[REDACTED_PRIVATE_KEY]\nSTDERR_MID -----BEGIN PRIVATE KEY-----INNER_22-----END PRIVATE KEY----- ok\n-----BEGIN RSA PRIVATE KEY-----\nUNTERM_22\n")
+string("")
+string("")
+byte('\x01')
