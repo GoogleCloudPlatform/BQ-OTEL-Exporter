@@ -4,9 +4,11 @@
 package validate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -363,13 +365,9 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		env[fmt.Sprintf("DOUBLE_%d", i)] = next + next
 	}
 	env["DOUBLE_17"] = "x"
-	// EMPTY_0 expands to two references to EMPTY_1, and so on, down to an
-	// empty string: output stays 0 bytes, so expansion count bounds it.
-	for i := range 25 {
-		next := fmt.Sprintf("${env:EMPTY_%d}", i+1)
-		env[fmt.Sprintf("EMPTY_%d", i)] = next + next
-	}
-	env["EMPTY_25"] = ""
+	// FANOUT tests the pre-ReplaceAll size check against many repeated references
+	// to a large value that would otherwise allocate tens of MiB before failing.
+	env["FANOUT"] = strings.Repeat("x", maxExpandedBytes)
 	for _, tc := range []struct {
 		value   string // the YAML scalar, written in single quotes
 		want    string
@@ -396,24 +394,21 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		{value: "$${env:A}", want: "${env:A}"},
 		{value: "$$${env:A}", want: "$alpha"},
 		{value: "$$$${env:A}", want: "$${env:A}"},
-		// Escaped $${...} references are never substituted when the same
-		// reference also appears unescaped in the same setting.
-		{value: "$${env:A} ${env:A}", want: "${env:A} alpha"},
-		{value: "$${env:FOO}_${env:FOO}", want: "${env:FOO}_bar"},
-		{value: "${env:FOO}_$${env:FOO}", want: "bar_${env:FOO}"},
-		{value: "$${env:FOO_REF}_${env:FOO_REF}", want: "${env:FOO_REF}_{env:BAR}"},
+		// Upstream confmap replaces every occurrence of the matched reference
+		// with strings.ReplaceAll and unescapes $$ -> $ after expansion; pin
+		// exact Collector parity on mixed escaped/unescaped and $$ inputs.
+		{value: "$${env:A} ${env:A}", want: "$alpha alpha"},
+		{value: "$${env:FOO}_${env:FOO}", want: "$bar_bar"},
+		{value: "${env:FOO}_$${env:FOO}", want: "bar_$bar"},
+		{value: "$${env:FOO_REF}_${env:FOO_REF}", want: "secret_{env:BAR}"},
 		{value: "$$${env:FOO_REF}", want: "${env:BAR}"},
-		// Literal $$ inside resolved environment variable values is never
-		// unescaped, and a trailing $ in a resolved value never merges with
-		// the surrounding YAML template.
-		{value: "${env:DOLLARS}", want: "a$$b"},
-		{value: "cost$$-${env:DOLLARS}-$$", want: "cost$-a$$b-$"},
-		{value: "${env:TRAILING_DOLLAR}$${env:B}", want: "foo$${env:B}"},
-		{value: "${env:TRAILING_DOLLAR}{env:BAR}", want: "foo${env:BAR}"},
-		{value: "${env:TRAILING_DOLLAR}$", want: "foo$$"},
-		{value: "${env:ESCAPED_REF}", want: "$${env:BAR}"},
-		// A value can hold further references (multi-pass, matching the
-		// Collector's confmap resolver), and a reference can be nested.
+		{value: "${env:DOLLARS}", want: "a$b"},
+		{value: "cost$$-${env:DOLLARS}-$$", want: "cost$-a$b-$"},
+		{value: "${env:TRAILING_DOLLAR}$${env:B}", want: "foo$beta"},
+		{value: "${env:TRAILING_DOLLAR}{env:BAR}", want: "foosecret"},
+		{value: "${env:TRAILING_DOLLAR}$", want: "foo$"},
+		{value: "${env:ESCAPED_REF}", want: "${env:BAR}"},
+		// A value can hold further references, and a reference can be nested.
 		{value: "${env:CHAIN_A}", want: "beta"},
 		{value: "${env:NESTED}", want: "alpha-beta"},
 		{value: "${env:${env:NAME_OF_A}}", want: "alpha"},
@@ -439,12 +434,12 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		{value: "${:" + secret + "}", wantErr: "has a malformed ${...} reference"},
 		{value: "${env:A$" + secret + "}", wantErr: "has a malformed ${...} reference"},
 		{value: "${env:LOOP}", wantErr: "has ${...} references that expand without end"},
-		{value: "${env:EMPTY_0}", wantErr: "has ${...} references that expand without end"},
 		{value: "${env:DOUBLE_0}", wantErr: "expands to more than 65536 bytes"},
 		{value: "${env:DOUBLE_12}", want: strings.Repeat("x", 32)},
 		{value: "${env:HALF}${env:HALF}", want: strings.Repeat("x", maxExpandedBytes)},
 		{value: "${env:HALF}${env:HALF}x", wantErr: "expands to more than 65536 bytes"},
 		{value: "${env:HUGE}", wantErr: "expands to more than 65536 bytes"},
+		{value: strings.Repeat("${env:FANOUT}", 1024), wantErr: "expands to more than 65536 bytes"},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			s := exporterSettings(t, env, exporterBlock("traces:", "  table: '"+tc.value+"'", "credentials:", "  quota_project: '"+tc.value+"'"))
@@ -463,6 +458,148 @@ func TestExporterSettingsExpansion(t *testing.T) {
 			}
 			if err != nil || !ok || got != tc.want {
 				t.Errorf("value = %q, %v, %v; want %q", got, ok, err, tc.want)
+			}
+		})
+	}
+}
+
+type staticConfmapProvider struct {
+	scheme   string
+	retrieve func(opaque string) (*confmap.Retrieved, error)
+}
+
+func (p staticConfmapProvider) Scheme() string { return p.scheme }
+func (p staticConfmapProvider) Retrieve(_ context.Context, uri string, _ confmap.WatcherFunc) (*confmap.Retrieved, error) {
+	opaque, ok := strings.CutPrefix(uri, p.scheme+":")
+	if !ok {
+		return nil, fmt.Errorf("unexpected scheme in %q", uri)
+	}
+	return p.retrieve(opaque)
+}
+func (p staticConfmapProvider) Shutdown(context.Context) error { return nil }
+
+// TestExporterSettingsExpansionMatchesConfmap runs ExporterSettings.expand
+// side-by-side against go.opentelemetry.io/collector/confmap.Resolver to pin
+// exact parity with the Collector on escaped $${...}, $$, and multi-pass inputs.
+func TestExporterSettingsExpansionMatchesConfmap(t *testing.T) {
+	env := testEnv{
+		"A":               "alpha",
+		"B":               "beta",
+		"FOO":             "bar",
+		"BAR":             "secret",
+		"FOO_REF":         "{env:BAR}",
+		"DOLLARS":         "a$$b",
+		"TRAILING_DOLLAR": "foo$",
+		"ESCAPED_REF":     "$${env:BAR}",
+		"NAME_OF_A":       "A",
+		"NESTED":          "${env:A}-${env:B}",
+		"CHAIN_A":         "${env:B}",
+		"EMPTY":           "",
+	}
+	inputs := []string{
+		"plain",
+		"${env:A}",
+		"${A}",
+		"cost$$",
+		"$${env:A}",
+		"$$${env:A}",
+		"$$$${env:A}",
+		"$${env:A} ${env:A}",
+		"$${env:FOO}_${env:FOO}",
+		"${env:FOO}_$${env:FOO}",
+		"$${env:FOO_REF}_${env:FOO_REF}",
+		"$$${env:FOO_REF}",
+		"${env:DOLLARS}",
+		"cost$$-${env:DOLLARS}-$$",
+		"${env:TRAILING_DOLLAR}$${env:B}",
+		"${env:TRAILING_DOLLAR}{env:BAR}",
+		"${env:TRAILING_DOLLAR}$",
+		"${env:ESCAPED_REF}",
+		"${env:CHAIN_A}",
+		"${env:NESTED}",
+		"${env:${env:NAME_OF_A}}",
+		"${env:UNSET:-fallback}",
+		"${env:A:-fallback}",
+		"${env:EMPTY:-fallback}",
+		"${env:A",
+		"$A and $B",
+		"} ${env:A}",
+	}
+	for _, value := range inputs {
+		t.Run(value, func(t *testing.T) {
+			cfgYAML := exporterBlock("traces:", "  table: '"+value+"'")
+			s := exporterSettings(t, env, cfgYAML)
+			got, ok, err := s.str("traces", "table")
+			if err != nil || !ok {
+				t.Fatalf("ExporterSettings.str(%q) = %q, %v, %v", value, got, ok, err)
+			}
+
+			resolver, err := confmap.NewResolver(confmap.ResolverSettings{
+				URIs:          []string{"yaml:config"},
+				DefaultScheme: "env",
+				ProviderFactories: []confmap.ProviderFactory{
+					confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+						return staticConfmapProvider{
+							scheme: "yaml",
+							retrieve: func(string) (*confmap.Retrieved, error) {
+								return confmap.NewRetrievedFromYAML([]byte(cfgYAML))
+							},
+						}
+					}),
+					confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
+						return staticConfmapProvider{
+							scheme: "env",
+							retrieve: func(opaque string) (*confmap.Retrieved, error) {
+								name, fallback, hasFallback := strings.Cut(opaque, ":-")
+								if v, exists := env[name]; exists {
+									return confmap.NewRetrievedFromYAML([]byte(v))
+								}
+								if hasFallback {
+									return confmap.NewRetrievedFromYAML([]byte(fallback))
+								}
+								return confmap.NewRetrieved(nil)
+							},
+						}
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("confmap.NewResolver: %v", err)
+			}
+			resolved, err := resolver.Resolve(context.Background())
+			if err != nil {
+				t.Fatalf("confmap.Resolve(%q): %v", value, err)
+			}
+			want, _ := resolved.Get("exporters::bigquery::traces::table").(string)
+			if got != want {
+				t.Errorf("expand(%q) = %q, Collector confmap resolved %q", value, got, want)
+			}
+		})
+	}
+}
+
+func TestExpandedLenExceedsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		textLen int
+		count   int
+		refLen  int
+		valLen  int
+		limit   int
+		want    bool
+	}{
+		{name: "exact limit on growth", textLen: 22, count: 2, refLen: 11, valLen: 32768, limit: 65536, want: false},
+		{name: "one byte over limit on growth", textLen: 23, count: 2, refLen: 11, valLen: 32768, limit: 65536, want: true},
+		{name: "already at limit and growing", textLen: 65536, count: 1, refLen: 8, valLen: 9, limit: 65536, want: true},
+		{name: "already at limit and unchanged", textLen: 65536, count: 1, refLen: 8, valLen: 8, limit: 65536, want: false},
+		{name: "shrinks back to exact limit", textLen: 65540, count: 1, refLen: 12, valLen: 8, limit: 65536, want: false},
+		{name: "shrinks but still above limit", textLen: 70000, count: 1, refLen: 12, valLen: 0, limit: 65536, want: true},
+		{name: "overflow-safe huge fanout", textLen: 1000, count: math.MaxInt / 2, refLen: 3, valLen: math.MaxInt, limit: 65536, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := expandedLenExceedsLimit(tc.textLen, tc.count, tc.refLen, tc.valLen, tc.limit); got != tc.want {
+				t.Errorf("expandedLenExceedsLimit(%d, %d, %d, %d, %d) = %v, want %v",
+					tc.textLen, tc.count, tc.refLen, tc.valLen, tc.limit, got, tc.want)
 			}
 		})
 	}
@@ -563,7 +700,7 @@ func TestExporterSettingsTables(t *testing.T) {
 }
 
 func TestExporterSettingsQuarantineEnabled(t *testing.T) {
-	env := testEnv{"ON": "true", "OFF": "false", "UPPER": "TRUE", "EMPTY": "", "NULL": "null", "YES": "yes", "ONE": "1", "TEXT": "'true'", "INDIRECT": "${env:ON}"}
+	env := testEnv{"ON": "true", "OFF": "false", "UPPER": "TRUE", "EMPTY": "", "NULL": "null", "YES": "yes", "ONE": "1", "TEXT": "'true'", "INDIRECT": "${env:ON}", "NAME_OF_ON": "ON"}
 	const notBoolean = "exporters::bigquery::quarantine::enabled is not a boolean"
 	for _, tc := range []struct {
 		value   string
@@ -575,6 +712,7 @@ func TestExporterSettingsQuarantineEnabled(t *testing.T) {
 		{value: "True", want: true},
 		{value: "${env:ON}", want: true},
 		{value: "${ON}", want: true},
+		{value: "${env:${env:NAME_OF_ON}}", want: true},
 		{value: "${env:OFF}"},
 		{value: "${env:UPPER}", want: true},
 		{value: "${env:UNSET:-true}", want: true},
@@ -698,9 +836,10 @@ func TestExporterSettingsEndpoints(t *testing.T) {
 	const secret = "ADMIN_URL_SECRET_8821"
 	env := testEnv{"WRITE_HOST": "bigquerystorage.example", "PLAINTEXT": "true", "NO_AUTH": "true"}
 	const (
-		noAuth        = "exporters::bigquery::endpoint::without_authentication is set, and bq-otel-validate always authenticates"
-		restPathErr   = "exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/) so bq-otel-validate checks the exact URL the exporter calls"
-		restSchemeErr = "exporters::bigquery::endpoint::admin_url must be an absolute http(s):// URL with an explicit trailing-slash path (for example, /bigquery/v2/)"
+		noAuth         = "exporters::bigquery::endpoint::without_authentication is set, and bq-otel-validate always authenticates"
+		restPathErr    = "exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/) so bq-otel-validate checks the exact URL the exporter calls"
+		restRawPathErr = "exporters::bigquery::endpoint::admin_url uses percent-encoded path segments that bq-otel-validate cannot preserve verbatim"
+		restSchemeErr  = "exporters::bigquery::endpoint::admin_url must be an absolute http(s):// URL with an explicit trailing-slash path (for example, /bigquery/v2/)"
 	)
 	for _, tc := range []struct {
 		name      string
@@ -791,6 +930,16 @@ func TestExporterSettingsEndpoints(t *testing.T) {
 			name:     "REST endpoint error does not echo URL or credentials",
 			endpoint: []string{"admin_url: https://user:" + secret + "@psc.example.com/bigquery/v2?token=" + secret},
 			restErr:  restPathErr,
+		},
+		{
+			name:     "REST endpoint with percent-encoded path segment is rejected",
+			endpoint: []string{"admin_url: https://psc.example.com/a%2Fb/"},
+			restErr:  restRawPathErr,
+		},
+		{
+			name:     "REST endpoint percent-encoded error does not echo URL or credentials",
+			endpoint: []string{"admin_url: https://user:" + secret + "@psc.example.com/a%2Fb/?token=" + secret},
+			restErr:  restRawPathErr,
 		},
 		{
 			name:     "REST endpoint without http(s) scheme is rejected",

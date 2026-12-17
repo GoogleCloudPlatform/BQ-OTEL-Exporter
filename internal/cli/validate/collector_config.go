@@ -27,11 +27,9 @@ const exporterType = "bigquery"
 const (
 	// maxCollectorConfigBytes bounds the Collector configuration file read.
 	maxCollectorConfigBytes = 4 << 20
-	// maxExpansionRounds, maxTotalExpansions, and maxExpandedBytes bound the
-	// resolution of one setting, whose ${...} references can expand to further
-	// references.
+	// maxExpansionRounds and maxExpandedBytes bound the resolution of one
+	// setting, whose ${...} references can expand to further references.
 	maxExpansionRounds = 100
-	maxTotalExpansions = maxExpandedBytes * 4
 	maxExpandedBytes   = 64 << 10
 	// maxEchoedSchemeBytes bounds the provider scheme an error message names.
 	maxEchoedSchemeBytes = 32
@@ -367,8 +365,11 @@ func (s *ExporterSettings) RESTEndpoint() (string, error) {
 	if parseErr != nil || !u.IsAbs() || (scheme != "https" && scheme != "http") || u.Host == "" {
 		return "", fmt.Errorf("%s must be an absolute http(s):// URL with an explicit trailing-slash path (for example, /bigquery/v2/)", s.keyName("endpoint", "admin_url"))
 	}
-	if u.Path == "" || u.Path == "/" || !strings.HasSuffix(u.Path, "/") || (u.RawPath != "" && !strings.HasSuffix(u.RawPath, "/")) {
+	if u.Path == "" || u.Path == "/" || !strings.HasSuffix(u.Path, "/") {
 		return "", fmt.Errorf("%s must include an explicit trailing-slash path (for example, /bigquery/v2/) so bq-otel-validate checks the exact URL the exporter calls", s.keyName("endpoint", "admin_url"))
+	}
+	if u.RawPath != "" {
+		return "", fmt.Errorf("%s uses percent-encoded path segments that bq-otel-validate cannot preserve verbatim", s.keyName("endpoint", "admin_url"))
 	}
 	return endpoint, nil
 }
@@ -548,181 +549,66 @@ func isUnset(v any) bool {
 	return false
 }
 
-// expand resolves the ${...} references of a YAML string setting in a
-// left-to-right scan and turns template $$ into $. Escaped $${...} spans in
-// the template are never substituted, and literal $$ inside resolved
-// environment variable values is never unescaped. A resolved value that itself
-// holds ${...} references is expanded recursively up to maxExpansionRounds
-// (matching the Collector's confmap resolver) without merging its characters
-// into surrounding template syntax. Errors complete the sentence
-// "<setting> ...".
+// expand resolves the ${...} references of a string setting, then turns $$
+// into $, matching go.opentelemetry.io/collector/confmap (expand.go and
+// resolver.go), which substitutes every occurrence of the matched reference
+// with strings.ReplaceAll on each round and unescapes "$$" to "$" after
+// expansion completes. Preserving that exact behavior keeps bq-otel-validate
+// aligned with what the Collector passes to the exporter. Errors complete the
+// sentence "<setting> ...".
 func (s *ExporterSettings) expand(text string) (string, error) {
-	var resolutions int
-	return s.expandString(text, true, 0, maxExpandedBytes, &resolutions)
-}
-
-func (s *ExporterSettings) expandString(text string, isTemplate bool, depth, outBudget int, resolutions *int) (string, error) {
-	if depth >= maxExpansionRounds {
-		return "", errors.New("has ${...} references that expand without end")
-	}
-	if !strings.Contains(text, "${") {
-		out := text
-		if isTemplate {
-			out = strings.ReplaceAll(text, "$$", "$")
+	for range maxExpansionRounds {
+		ref := findReference(text)
+		if ref == "" {
+			return strings.ReplaceAll(text, "$$", "$"), nil
 		}
-		if depth > 0 && len(out) > outBudget {
+		value, err := s.resolve(ref)
+		if err != nil {
+			return "", err
+		}
+		count := strings.Count(text, ref)
+		if expandedLenExceedsLimit(len(text), count, len(ref), len(value), maxExpandedBytes) {
 			return "", fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
 		}
-		return out, nil
+		text = strings.ReplaceAll(text, ref, value)
 	}
+	return "", errors.New("has ${...} references that expand without end")
+}
 
-	// frames[0] accumulates the finalized output of this call (bounded by
-	// outBudget); frames[1:] hold currently open ${...} reference bodies
-	// (collectively bounded by maxExpandedBytes).
-	frames := []*strings.Builder{{}}
-	openBuffered := 0
-	writeTo := func(idx int, chunk string) error {
-		if idx == 0 {
-			if len(chunk) > outBudget-frames[0].Len() {
-				return fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
-			}
-			frames[0].WriteString(chunk)
-			return nil
-		}
-		if len(chunk) > maxExpandedBytes-openBuffered {
-			return fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
-		}
-		frames[idx].WriteString(chunk)
-		openBuffered += len(chunk)
-		return nil
+// expandedLenExceedsLimit reports whether replacing count occurrences of a
+// refLen-byte reference with a valLen-byte value in a textLen-byte string
+// would exceed limit, without allocating or overflowing int.
+func expandedLenExceedsLimit(textLen, count, refLen, valLen, limit int) bool {
+	if count <= 0 || valLen <= refLen {
+		return textLen-count*(refLen-valLen) > limit
 	}
-	writeDollars := func(idx, count int) error {
-		if count == 0 {
-			return nil
-		}
-		if idx == 0 {
-			if count > outBudget-frames[0].Len() {
-				return fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
-			}
-			for range count {
-				frames[0].WriteByte('$')
-			}
-			return nil
-		}
-		if count > maxExpandedBytes-openBuffered {
-			return fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
-		}
-		for range count {
-			frames[idx].WriteByte('$')
-		}
-		openBuffered += count
-		return nil
+	if textLen >= limit {
+		return true
 	}
+	return valLen-refLen > (limit-textLen)/count
+}
 
-	for i := 0; i < len(text); {
-		top := len(frames) - 1
-		switch text[i] {
-		case '$':
-			j := i
-			for j < len(text) && text[j] == '$' {
-				j++
-			}
-			n := j - i
-			if j < len(text) && text[j] == '{' {
-				if n%2 == 1 {
-					// Even number of '$' before "${": emit any preceding
-					// literal dollars and open a new reference frame.
-					lit := n - 1
-					if isTemplate {
-						lit /= 2
-					}
-					if err := writeDollars(top, lit); err != nil {
-						return "", err
-					}
-					frames = append(frames, &strings.Builder{})
-				} else {
-					// Odd number of '$' before "${": escaped literal.
-					lit := n
-					if isTemplate {
-						lit /= 2
-					}
-					if err := writeDollars(top, lit); err != nil {
-						return "", err
-					}
-					if err := writeTo(top, "{"); err != nil {
-						return "", err
-					}
-				}
-				i = j + 1
-				continue
-			}
-			lit := n
-			if isTemplate {
-				lit = (n + 1) / 2
-			}
-			if err := writeDollars(top, lit); err != nil {
-				return "", err
-			}
-			i = j
-		case '}':
-			if top == 0 {
-				if err := writeTo(0, "}"); err != nil {
-					return "", err
-				}
-				i++
-				continue
-			}
-			body := frames[top].String()
-			openBuffered -= len(body)
-			frames[top] = nil
-			frames = frames[:top]
-			top--
-
-			*resolutions++
-			if *resolutions > maxTotalExpansions {
-				return "", errors.New("has ${...} references that expand without end")
-			}
-			val, err := s.resolve("${" + body + "}")
-			if err != nil {
-				return "", err
-			}
-			if len(val) > maxExpandedBytes {
-				return "", fmt.Errorf("expands to more than %d bytes", maxExpandedBytes)
-			}
-			childBudget := maxExpandedBytes - openBuffered
-			if top == 0 {
-				childBudget = outBudget - frames[0].Len()
-			}
-			expanded, err := s.expandString(val, false, depth+1, childBudget, resolutions)
-			if err != nil {
-				return "", err
-			}
-			if err := writeTo(top, expanded); err != nil {
-				return "", err
-			}
-			i++
-		default:
-			j := i + 1
-			for j < len(text) && text[j] != '$' && text[j] != '}' {
-				j++
-			}
-			if err := writeTo(top, text[i:j]); err != nil {
-				return "", err
-			}
-			i = j
+// findReference returns the first ${...} reference in text that the Collector
+// would expand, or "". It is the innermost reference that ends at the first
+// "}" with a "${" before it, unless an odd number of "$" directly before the
+// "${" escapes it.
+func findReference(text string) string {
+	for {
+		end := strings.Index(text, "}")
+		if end < 0 {
+			return ""
 		}
+		if start := strings.LastIndex(text[:end+1], "${"); start >= 0 {
+			dollars := 0
+			for i := start - 1; i >= 0 && text[i] == '$'; i-- {
+				dollars++
+			}
+			if dollars%2 == 0 {
+				return text[start : end+1]
+			}
+		}
+		text = text[end+1:]
 	}
-
-	// Flush any unclosed "${" frames verbatim into frames[0].
-	for k := 1; k < len(frames); k++ {
-		if err := writeTo(0, "${"); err != nil {
-			return "", err
-		}
-		if err := writeTo(0, frames[k].String()); err != nil {
-			return "", err
-		}
-	}
-	return frames[0].String(), nil
 }
 
 // isSingleReference reports whether text is one complete unescaped ${...}

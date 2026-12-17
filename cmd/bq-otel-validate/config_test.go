@@ -798,6 +798,20 @@ func TestConfigEndpointSettings(t *testing.T) {
 			wantCode: 2,
 			want:     []string{"exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/)", "; fix it or pass -bigquery-endpoint\n"},
 		},
+		{
+			name:     "REST endpoint with percent-encoded path segment",
+			endpoint: []string{"admin_url: https://psc.example.com/a%2Fb/"},
+			checks:   "schema",
+			wantCode: 2,
+			want:     []string{"exporters::bigquery::endpoint::admin_url uses percent-encoded path segments that bq-otel-validate cannot preserve verbatim", "; fix it or pass -bigquery-endpoint\n"},
+		},
+		{
+			name:     "REST endpoint with trailing slash and embedded credentials does not echo secret",
+			endpoint: []string{"admin_url: https://user:ADMIN_URL_SECRET_8821@psc.example.com/bigquery/v2/?token=ADMIN_URL_SECRET_8821"},
+			checks:   "schema",
+			wantCode: 2,
+			want:     []string{"invalid -bigquery-endpoint: userinfo is not permitted in endpoint URL\n", supplied},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			unsetEnv(t, "BQ_OTEL_VALIDATE_TEST_UNSET_ADMIN_URL")
@@ -816,8 +830,8 @@ func TestConfigEndpointSettings(t *testing.T) {
 					t.Errorf("stderr does not contain %q:\n%s", want, stderr)
 				}
 			}
-			if strings.Contains(stderr, "psc.example.com") {
-				t.Errorf("stderr echoed endpoint.admin_url value:\n%s", stderr)
+			if strings.Contains(stderr, "psc.example.com") || strings.Contains(stderr, "ADMIN_URL_SECRET_8821") {
+				t.Errorf("stderr echoed endpoint.admin_url value or credentials:\n%s", stderr)
 			}
 			f.verify(t, 0)
 		})
