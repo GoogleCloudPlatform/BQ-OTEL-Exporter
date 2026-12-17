@@ -831,10 +831,13 @@ func (e *signalExporter) authenticationOptions(
 
 	case e.cfg.Credentials.ImpersonateServiceAccount != "":
 		if e.lifetimeCancel != nil {
+			// Leave DetectOptions.UniverseDomain empty so the source credentials
+			// keep their declared universe_domain. The IAM Credentials client
+			// below then fails closed, before it sends a token, when that
+			// universe differs from the configured one.
 			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
-				UniverseDomain: effectiveUniverse,
-				STSAudience:    e.cfg.Credentials.STSAudience,
+				STSAudience: e.cfg.Credentials.STSAudience,
 			}, nil, policy())
 			if err != nil {
 				return nil, err
@@ -881,11 +884,18 @@ func (e *signalExporter) authenticationOptions(
 	// A running exporter owns the token pools too. Keep option inspection
 	// outside Start free of credential discovery and transport allocation.
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
-		creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+		detect := credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
-			UniverseDomain: effectiveUniverse,
-			STSAudience:    e.cfg.Credentials.STSAudience,
-		}, rawJSON, policy())
+			STSAudience: e.cfg.Credentials.STSAudience,
+		}
+		if rawJSON != nil {
+			// credentials.file and credentials.json were checked against the
+			// configured universe domain when they were loaded. Application
+			// default credentials keep their declared universe_domain so a
+			// key from another universe fails closed before it sends a token.
+			detect.UniverseDomain = effectiveUniverse
+		}
+		creds, closeAuth, err := googlehttp.CredentialsWithPolicy(detect, rawJSON, policy())
 		if err != nil {
 			return nil, err
 		}
