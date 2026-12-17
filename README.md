@@ -1222,7 +1222,7 @@ See [Known Limitations and Misuse Warnings](docs/troubleshooting.md#known-limita
 
 This exporter registers no component-specific feature gates.
 
-Queue batching and persistent-queue behavior depend on the OpenTelemetry Collector core `pkg.exporterhelper.queueBatchEnabled` feature gate rather than an exporter-owned gate: the exporter defaults `sending_queue.num_consumers` to `8` (matching the default-stream `write.max_inflight_requests` ceiling) with `sending_queue.batch` (`configoptional.Optional[queuebatch.BatchConfig]`) left unset so batching is disabled by default unless `pkg.exporterhelper.queueBatchEnabled` is enabled or `sending_queue.batch` is configured. If you configure `sending_queue.batch`, check the Collector distribution's state for `pkg.exporterhelper.queueBatchEnabled`.
+Queue batching and persistent-queue behavior depend on the OpenTelemetry Collector core `pkg.exporterhelper.queueBatchEnabled` feature gate rather than an exporter-owned gate: `createDefaultConfig()` (`factory.go`) assigns `metadata.NewDefaultSendingQueueConfig()`, which defaults `sending_queue.num_consumers` to `8` (matching the default-stream `write.max_inflight_requests` ceiling) and sets `sending_queue.batch` (`configoptional.Optional[queuebatch.BatchConfig]`) via `configoptional.Default(...)` so batching stays disabled by default even when `pkg.exporterhelper.queueBatchEnabled` is enabled, unless `sending_queue.batch` is explicitly configured. If you configure `sending_queue.batch`, check the Collector distribution's state for `pkg.exporterhelper.queueBatchEnabled`.
 
 ## Internal telemetry
 

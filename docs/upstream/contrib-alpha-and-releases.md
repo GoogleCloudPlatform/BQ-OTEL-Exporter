@@ -79,14 +79,23 @@ tests:
   config:
     project: my-project
     dataset: otel
-  # Start needs Google Cloud credentials and a reachable BigQuery API.
-  skip_lifecycle: true
+    timeout: 500ms
+    endpoint:
+      url: 127.0.0.1:1
+      insecure: true
+      without_authentication: true
+    retry_on_failure:
+      enabled: false
   goleak:
     ignore:
       top:
         # The BigQuery Storage Write API client links opencensus, whose stats
         # view worker starts at package init and runs for the process lifetime.
         - "go.opencensus.io/stats/view.(*worker).start"
+      any:
+        # managedwriter cancels a connection's previous context after a fixed
+        # 20 s grace period, including on first open; the goroutine exits on its own.
+        - "cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"
 ```
 
 ### README.md
@@ -301,7 +310,7 @@ library documents the read-time deduplication views for that case.
 
 This component registers no component-specific feature gates.
 
-Queue batching and persistent-queue behavior depend on the OpenTelemetry Collector core `pkg.exporterhelper.queueBatchEnabled` feature gate rather than an exporter-owned gate: the exporter defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) with `sending_queue.batch` (`configoptional.Optional[queuebatch.BatchConfig]`) left unset (batching disabled by default unless `pkg.exporterhelper.queueBatchEnabled` is enabled or `sending_queue.batch` is configured), so any use of `sending_queue.batch` relies on the Collector distribution's state for `pkg.exporterhelper.queueBatchEnabled`.
+Queue batching and persistent-queue behavior are governed by OpenTelemetry Collector core (`pkg.exporterhelper.queueBatchEnabled`) rather than an exporter-owned feature gate: `metadata.NewDefaultSendingQueueConfig()` defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) and sets `sending_queue.batch` to `configoptional.Default(...)`, keeping batching disabled by default even when `pkg.exporterhelper.queueBatchEnabled` is enabled unless `sending_queue.batch` is explicitly configured.
 ````
 
 ### cmd/otelcontribcol/builder-config.yaml
