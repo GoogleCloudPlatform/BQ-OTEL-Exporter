@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -304,7 +305,25 @@ func TestOptInMissingPermissionsExitOne(t *testing.T) {
 		}
 	})
 
-	t.Run("cmek_missing_service_agent_binding", func(t *testing.T) {
+	t.Run("cmek_key_not_found_exits_one", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		opt.kmsStatus = http.StatusNotFound
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=cmek",
+			"-kms-key="+optInKMSKey1,
+		)
+		if code != 1 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "FAIL  cmek") || !strings.Contains(stdout, "KMS key not found") {
+			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("cmek_absent_direct_binding_warns_and_exits_zero", func(t *testing.T) {
 		opt := startOptInFakes(t)
 		opt.kmsBindings = []map[string]any{{
 			"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
@@ -317,11 +336,58 @@ func TestOptInMissingPermissionsExitOne(t *testing.T) {
 			"-checks=cmek",
 			"-kms-key="+optInKMSKey1,
 		)
-		if code != 1 || stderr != "" {
+		if code != 0 || stderr != "" {
 			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 		}
-		if !strings.Contains(stdout, "FAIL  cmek") || !strings.Contains(stdout, optInBQServiceMember) {
+		if !strings.Contains(stdout, "WARN  cmek") ||
+			!strings.Contains(stdout, optInBQServiceMember) ||
+			!strings.Contains(stdout, "gcloud kms keys add-iam-policy-binding") {
 			t.Errorf("unexpected stdout:\n%s", stdout)
+		}
+	})
+}
+
+func TestOptInExplicitChecksExcludesFlagsAndConfig(t *testing.T) {
+	t.Run("cli_flags_excluded_by_explicit_checks", func(t *testing.T) {
+		opt := startOptInFakes(t)
+
+		code, stdout, stderr := runCommand(t,
+			"-project="+testProject,
+			"-dataset="+testDataset,
+			"-checks=schema",
+			"-offload-bucket=my-bucket",
+			"-kms-key="+optInKMSKey1,
+			"-auto-create",
+		)
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if opt.gcsCalls != 0 || opt.kmsCalls != 0 || opt.crmCalls != 0 || opt.bqSACalls != 0 {
+			t.Errorf("explicit -checks=schema ran opt-in probes despite CLI flags: gcs=%d kms=%d crm=%d bqSA=%d",
+				opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
+		}
+	})
+
+	t.Run("config_yaml_excluded_by_explicit_checks", func(t *testing.T) {
+		opt := startOptInFakes(t)
+		config := writeCollectorConfig(t, bigqueryExporterConfig(
+			"project: "+testProject,
+			"dataset: "+testDataset,
+			"kms_key_name: "+optInKMSKey1,
+			"offload:",
+			"  enabled: true",
+			"  bucket: cfg-bucket",
+			"auto_create:",
+			"  tables: true",
+		))
+
+		code, stdout, stderr := runCommand(t, "-config="+config, "-checks=schema")
+		if code != 0 || stderr != "" {
+			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+		}
+		if opt.gcsCalls != 0 || opt.kmsCalls != 0 || opt.crmCalls != 0 || opt.bqSACalls != 0 {
+			t.Errorf("explicit -checks=schema ran opt-in probes despite -config: gcs=%d kms=%d crm=%d bqSA=%d",
+				opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 		}
 	})
 }
@@ -531,6 +597,135 @@ func TestOptInStorageEndpointAndQuotaProject(t *testing.T) {
 		if !slices.Equal(got, []string{"Bearer optin-bearer-token"}) {
 			t.Errorf("%s = %v, want [Bearer optin-bearer-token]", name, got)
 		}
+	}
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func cliJSONResponse(status int, body any) *http.Response {
+	raw, _ := json.Marshal(body)
+	return &http.Response{
+		StatusCode: status,
+		Status:     http.StatusText(status),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewReader(raw)),
+	}
+}
+
+func TestOptInCLIUniverseDomainRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		envVal    string
+		extraArgs []string
+	}{
+		{
+			name:      "universe_domain_flag",
+			envVal:    "",
+			extraArgs: []string{"-universe-domain=example-universe.test"},
+		},
+		{
+			name:   "universe_domain_env",
+			envVal: "example-universe.test",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.envVal)
+
+			var (
+				mu          sync.Mutex
+				hostsByPath = map[string]string{}
+				allHosts    []string
+			)
+			hc := &http.Client{
+				Transport: cliRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					allHosts = append(allHosts, r.URL.Host)
+					hostsByPath[r.URL.Path] = r.URL.Host
+					mu.Unlock()
+
+					switch {
+					case strings.Contains(r.URL.Path, "/storage/v1/b/"):
+						return cliJSONResponse(http.StatusOK, map[string]any{
+							"permissions": []string{"storage.objects.create", "storage.objects.get"},
+						}), nil
+					case strings.HasSuffix(r.URL.Path, "/serviceAccount"):
+						return cliJSONResponse(http.StatusOK, map[string]any{"email": optInBQServiceAcct}), nil
+					case strings.HasSuffix(r.URL.Path, ":getIamPolicy"):
+						return cliJSONResponse(http.StatusOK, map[string]any{
+							"bindings": []map[string]any{{
+								"role":    "roles/cloudkms.cryptoKeyEncrypterDecrypter",
+								"members": []string{optInBQServiceMember},
+							}},
+						}), nil
+					case strings.Contains(r.URL.Path, "/v1/projects/") && strings.HasSuffix(r.URL.Path, ":testIamPermissions"):
+						return cliJSONResponse(http.StatusOK, map[string]any{
+							"permissions": []string{
+								"bigquery.jobs.create",
+								"bigquery.tables.create",
+								"bigquery.tables.update",
+								"bigquery.tables.createIndex",
+								"bigquery.routines.create",
+								"bigquery.routines.get",
+								"bigquery.routines.update",
+							},
+						}), nil
+					case strings.HasSuffix(r.URL.Path, "/datasets/"+testDataset):
+						return cliJSONResponse(http.StatusOK, map[string]any{
+							"datasetReference": map[string]any{"projectId": testProject, "datasetId": testDataset},
+						}), nil
+					default:
+						return cliJSONResponse(http.StatusNotFound, map[string]any{
+							"error": map[string]any{"code": 404, "message": "not found"},
+						}), nil
+					}
+				}),
+			}
+
+			oldBQ, oldStorage, oldKMS, oldCRM := bigQueryClientOptions, storageClientOptions, kmsClientOptions, resourceManagerClientOptions
+			seam := func() []option.ClientOption {
+				return []option.ClientOption{option.WithHTTPClient(hc), option.WithoutAuthentication()}
+			}
+			bigQueryClientOptions = seam
+			storageClientOptions = seam
+			kmsClientOptions = seam
+			resourceManagerClientOptions = seam
+			t.Cleanup(func() {
+				bigQueryClientOptions, storageClientOptions, kmsClientOptions, resourceManagerClientOptions = oldBQ, oldStorage, oldKMS, oldCRM
+			})
+
+			args := []string{
+				"-project=" + testProject,
+				"-dataset=" + testDataset,
+				"-checks=offload,cmek,auto-create",
+				"-offload-bucket=my-bucket",
+				"-kms-key=" + optInKMSKey1,
+			}
+			args = append(args, tc.extraArgs...)
+			code, stdout, stderr := runCommand(t, args...)
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+			}
+			for _, wantHost := range []string{
+				"storage.example-universe.test",
+				"bigquery.example-universe.test",
+				"cloudkms.example-universe.test",
+				"cloudresourcemanager.example-universe.test",
+			} {
+				if !slices.Contains(allHosts, wantHost) {
+					t.Errorf("hosts = %v, missing sovereign host %q (by path: %v)", allHosts, wantHost, hostsByPath)
+				}
+			}
+			if got := hostsByPath["/bigquery/v2/projects/"+testProject+"/serviceAccount"]; got != "bigquery.example-universe.test" {
+				t.Errorf("serviceAccount host = %q, want bigquery.example-universe.test", got)
+			}
+			for _, h := range allHosts {
+				if strings.HasSuffix(h, ".googleapis.com") {
+					t.Errorf("leaked sovereign CLI request to googleapis.com host %q", h)
+				}
+			}
+		})
 	}
 }
 

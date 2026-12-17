@@ -156,12 +156,18 @@ flag excludes them):
   custom role with both permissions.
 - **`cmek`**: looks up the project's BigQuery encryption service agent via
   BigQuery `projects.getServiceAccount` (`GET`) and inspects each key in
-  `-kms-key` via Cloud KMS `cryptoKeys.getIamPolicy` (`GET`) to confirm
+  `-kms-key` via Cloud KMS `cryptoKeys.getIamPolicy` (`GET`,
+  `options.requestedPolicyVersion=3`) to check whether
   `serviceAccount:bq-<PROJECT_NUMBER>@bigquery-encryption.iam.gserviceaccount.com`
-  holds `roles/cloudkms.cryptoKeyEncrypterDecrypter`. Missing bindings or a
-  missing (`404`) key fail; `403` from a least-privilege collector identity
-  without `cloudkms.cryptoKeys.getIamPolicy` or `bigquery.jobs.create` emits a
-  `WARN` with the exact `gcloud` command to verify the binding.
+  holds an unconditional encrypt/decrypt role
+  (`roles/cloudkms.cryptoKeyEncrypterDecrypter`, `roles/cloudkms.cryptoOperator`,
+  or both `roles/cloudkms.cryptoKeyEncrypter` and
+  `roles/cloudkms.cryptoKeyDecrypter`). A missing (`404`) key or `401` fails;
+  absent direct key-level bindings (which may still be inherited from the key
+  ring, project, or a custom role), conditional-only bindings, or `403` from a
+  least-privilege collector identity without `cloudkms.cryptoKeys.getIamPolicy`
+  or `bigquery.jobs.create` emit a `WARN` with the exact `gcloud` command to
+  verify or grant the binding.
 - **`auto-create`** (also accepted as `auto_create`): checks project-scoped
   permissions (`bigquery.datasets.create` when `auto_create.dataset` is enabled
   or `-dataset` does not yet exist, and `bigquery.jobs.create` for search

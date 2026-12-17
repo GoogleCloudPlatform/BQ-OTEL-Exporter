@@ -46,7 +46,9 @@ const (
 	permRoutinesUpdate    = "bigquery.routines.update"
 
 	roleKMSEncrypterDecrypter = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-	roleKMSAdmin              = "roles/cloudkms.admin"
+	roleKMSCryptoOperator     = "roles/cloudkms.cryptoOperator"
+	roleKMSEncrypter          = "roles/cloudkms.cryptoKeyEncrypter"
+	roleKMSDecrypter          = "roles/cloudkms.cryptoKeyDecrypter"
 	roleOwner                 = "roles/owner"
 
 	maxProbeResponseBytes = 64 << 10
@@ -435,20 +437,45 @@ func hasKMSCryptoRole(policy *iamPolicyResponse, member string) (matchedRole str
 	if policy == nil {
 		return "", false
 	}
+	var (
+		hasUncondEncrypter bool
+		hasUncondDecrypter bool
+		hasCondSingle      bool
+		hasCondEncrypter   bool
+		hasCondDecrypter   bool
+	)
 	for _, b := range policy.Bindings {
-		if b.Role != roleKMSEncrypterDecrypter && b.Role != roleKMSAdmin && b.Role != roleOwner {
-			continue
-		}
 		if !slices.Contains(b.Members, member) {
 			continue
 		}
-		if b.Condition != nil && strings.TrimSpace(b.Condition.Expression) != "" {
-			conditionalOnly = true
-			continue
+		isConditional := b.Condition != nil && strings.TrimSpace(b.Condition.Expression) != ""
+		switch b.Role {
+		case roleKMSEncrypterDecrypter, roleKMSCryptoOperator, roleOwner:
+			if !isConditional {
+				return b.Role, false
+			}
+			hasCondSingle = true
+		case roleKMSEncrypter:
+			if isConditional {
+				hasCondEncrypter = true
+			} else {
+				hasUncondEncrypter = true
+			}
+		case roleKMSDecrypter:
+			if isConditional {
+				hasCondDecrypter = true
+			} else {
+				hasUncondDecrypter = true
+			}
 		}
-		return b.Role, false
 	}
-	return "", conditionalOnly
+	if hasUncondEncrypter && hasUncondDecrypter {
+		return roleKMSEncrypter + " and " + roleKMSDecrypter, false
+	}
+	if hasCondSingle || ((hasUncondEncrypter || hasCondEncrypter) && (hasUncondDecrypter || hasCondDecrypter)) {
+		return "", true
+	}
+	return "", false
 }
 
 func (v *validator) fetchBigQueryServiceAccount(ctx context.Context) (string, error) {
@@ -524,7 +551,7 @@ func (v *validator) checkCMEK(ctx context.Context) {
 				"Pass a full Cloud KMS key resource name: projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}.")
 			continue
 		}
-		reqURL := fmt.Sprintf("%s/v1/%s:getIamPolicy", baseURL, escapedKey)
+		reqURL := fmt.Sprintf("%s/v1/%s:getIamPolicy?options.requestedPolicyVersion=3", baseURL, escapedKey)
 		var policy iamPolicyResponse
 		if err := doBoundedJSONRequest(ctx, hc, http.MethodGet, reqURL, nil, &policy); err != nil {
 			e := describeProbeError(err)
@@ -556,10 +583,10 @@ func (v *validator) checkCMEK(ctx context.Context) {
 				fmt.Sprintf("Confirm the IAM condition permits BigQuery encryption/decryption, or add an unconditional binding: %s",
 					kmsAddBindingCommand(key, member)))
 		default:
-			addKey(key, StatusFail,
-				fmt.Sprintf("%s is missing %s", member, roleKMSEncrypterDecrypter),
-				fmt.Sprintf("Grant %s to the BigQuery encryption service agent: %s",
-					roleKMSEncrypterDecrypter, kmsAddBindingCommand(key, member)))
+			addKey(key, StatusWarn,
+				fmt.Sprintf("no direct key-level encrypt/decrypt binding found for %s on %s (inherited key-ring, project, or custom-role bindings are not inspected)", member, key),
+				fmt.Sprintf("If %s does not inherit %s from the key ring, project, or a custom role, grant it directly on the key: %s",
+					member, roleKMSEncrypterDecrypter, kmsAddBindingCommand(key, member)))
 		}
 	}
 }
@@ -591,18 +618,18 @@ func isDatasetCreateAutoCreatePerm(p string) bool {
 	return p == permTablesCreate || p == permRoutinesCreate || p == permRoutinesGet || p == permRoutinesUpdate
 }
 
-func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Context) (datasetExists bool, existingTable *tableSpec, cleanup func()) {
+func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Context) (datasetNotFound bool, existingTable *tableSpec, cleanup func()) {
 	cleanup = func() {}
 	if v.datasetChecked {
 		if v.datasetExists {
 			for _, t := range v.tables {
 				if t.signal != "" && t.err == nil && t.md != nil {
-					return true, t, cleanup
+					return false, t, cleanup
 				}
 			}
-			return true, nil, cleanup
+			return false, nil, cleanup
 		}
-		return false, nil, cleanup
+		return v.datasetNotFound, nil, cleanup
 	}
 	client := v.client
 	if client == nil {
@@ -617,11 +644,12 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 			closeFn()
 		}
 	}
+	v.datasetChecked = true
 	if _, err := client.Dataset(v.cfg.Dataset).Metadata(ctx); err != nil {
 		if describe(err).code == http.StatusNotFound {
 			v.datasetNotFound = true
 		}
-		return false, nil, cleanup
+		return v.datasetNotFound, nil, cleanup
 	}
 	v.datasetExists = true
 	for _, t := range v.tables {
@@ -631,21 +659,21 @@ func (v *validator) resolveDatasetAndSignalTableForAutoCreate(ctx context.Contex
 		md, err := client.Dataset(v.cfg.Dataset).Table(t.id).Metadata(ctx)
 		if err == nil && md != nil {
 			t.md = md
-			return true, t, cleanup
+			return false, t, cleanup
 		}
 	}
-	return true, nil, cleanup
+	return false, nil, cleanup
 }
 
 func (v *validator) checkAutoCreate(ctx context.Context) {
-	datasetExists, existingTable, closeBQ := v.resolveDatasetAndSignalTableForAutoCreate(ctx)
+	datasetNotFound, existingTable, closeBQ := v.resolveDatasetAndSignalTableForAutoCreate(ctx)
 	defer closeBQ()
 
 	wantPerms := v.cfg.AutoCreatePermissions
 	if len(wantPerms) == 0 {
 		// Generic -auto-create / -checks=auto-create: only require
-		// bigquery.datasets.create when the dataset does not yet exist.
-		if !datasetExists {
+		// bigquery.datasets.create when datasets.get specifically returned 404.
+		if datasetNotFound {
 			wantPerms = append(wantPerms, permDatasetsCreate)
 		}
 		wantPerms = append(wantPerms,

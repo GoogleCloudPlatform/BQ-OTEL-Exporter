@@ -326,12 +326,13 @@ func TestRunCMEKProbe(t *testing.T) {
 		return srv
 	}
 
-	t.Run("auditor_bound_and_missing_service_agent", func(t *testing.T) {
+	t.Run("auditor_direct_and_absent_key_level_bindings", func(t *testing.T) {
 		bqSrv := newBQServiceAcctServer(t, http.StatusOK, testBQServiceAcct)
 		var (
-			mu       sync.Mutex
-			requests []string
-			gotUA    string
+			mu         sync.Mutex
+			requests   []string
+			policyVers []string
+			gotUA      string
 		)
 		kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
@@ -340,6 +341,7 @@ func TestRunCMEKProbe(t *testing.T) {
 			}
 			mu.Lock()
 			requests = append(requests, r.URL.Path)
+			policyVers = append(policyVers, r.URL.Query().Get("options.requestedPolicyVersion"))
 			gotUA = r.Header.Get("User-Agent")
 			mu.Unlock()
 
@@ -353,7 +355,9 @@ func TestRunCMEKProbe(t *testing.T) {
 				})
 				return
 			}
-			// Caller SA is bound, but the BigQuery encryption service agent is NOT -> must FAIL!
+			// Caller SA is bound, but the BigQuery encryption service agent has no direct
+			// key-level binding -> must WARN (not PASS, and not FAIL because inherited
+			// key-ring/project/custom-role bindings are not inspected).
 			_ = json.NewEncoder(w).Encode(iamPolicyResponse{
 				Bindings: []iamPolicyBinding{{
 					Role:    roleKMSEncrypterDecrypter,
@@ -374,8 +378,8 @@ func TestRunCMEKProbe(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Run() error = %v", err)
 		}
-		if rep.Conforms || rep.Summary.Pass != 1 || rep.Summary.Fail != 1 {
-			t.Fatalf("summary = %+v checks = %+v", rep.Summary, rep.Checks)
+		if !rep.Conforms || rep.Summary.Pass != 1 || rep.Summary.Warn != 1 || rep.Summary.Fail != 0 {
+			t.Fatalf("summary = %+v checks = %+v, want 1 pass, 1 warn, 0 fail", rep.Summary, rep.Checks)
 		}
 		wantPaths := []string{
 			"/v1/" + testKMSKey1 + ":getIamPolicy",
@@ -384,15 +388,109 @@ func TestRunCMEKProbe(t *testing.T) {
 		if !slices.Equal(requests, wantPaths) {
 			t.Errorf("paths = %v, want %v", requests, wantPaths)
 		}
+		if !slices.Equal(policyVers, []string{"3", "3"}) {
+			t.Errorf("options.requestedPolicyVersion = %v, want [3 3]", policyVers)
+		}
 		if !strings.Contains(gotUA, clientinfo.ValidateToken) {
 			t.Errorf("User-Agent = %q, want %q token", gotUA, clientinfo.ValidateToken)
 		}
-		if rep.Checks[0].Status != StatusPass || rep.Checks[1].Status != StatusFail {
+		if rep.Checks[0].Status != StatusPass || rep.Checks[1].Status != StatusWarn {
 			t.Errorf("checks = %+v", rep.Checks)
+		}
+		if !strings.Contains(rep.Checks[1].Detail, "inherited") {
+			t.Errorf("detail = %q, want note about inherited bindings", rep.Checks[1].Detail)
 		}
 		if !strings.Contains(rep.Checks[1].Remediation, "gcloud kms keys add-iam-policy-binding") ||
 			!strings.Contains(rep.Checks[1].Remediation, testBQServiceMember) {
 			t.Errorf("remediation = %q, want gcloud add-iam-policy-binding for %s", rep.Checks[1].Remediation, testBQServiceMember)
+		}
+	})
+
+	t.Run("kms_roles_and_conditional_binding", func(t *testing.T) {
+		bqSrv := newBQServiceAcctServer(t, http.StatusOK, testBQServiceAcct)
+		for _, tc := range []struct {
+			name       string
+			bindings   []iamPolicyBinding
+			wantStatus Status
+			wantSub    string
+		}{
+			{
+				name: "cloudkms_admin_does_not_pass",
+				bindings: []iamPolicyBinding{{
+					Role:    "roles/cloudkms.admin",
+					Members: []string{testBQServiceMember},
+				}},
+				wantStatus: StatusWarn,
+				wantSub:    "no direct key-level encrypt/decrypt binding",
+			},
+			{
+				name: "conditional_binding_warns",
+				bindings: []iamPolicyBinding{{
+					Role:      roleKMSEncrypterDecrypter,
+					Members:   []string{testBQServiceMember},
+					Condition: &iamPolicyCondition{Expression: "request.time < timestamp('2030-01-01T00:00:00Z')"},
+				}},
+				wantStatus: StatusWarn,
+				wantSub:    "conditional KMS binding",
+			},
+			{
+				name: "crypto_operator_passes",
+				bindings: []iamPolicyBinding{{
+					Role:    roleKMSCryptoOperator,
+					Members: []string{testBQServiceMember},
+				}},
+				wantStatus: StatusPass,
+				wantSub:    roleKMSCryptoOperator,
+			},
+			{
+				name: "separate_encrypter_and_decrypter_pass",
+				bindings: []iamPolicyBinding{
+					{Role: roleKMSEncrypter, Members: []string{testBQServiceMember}},
+					{Role: roleKMSDecrypter, Members: []string{testBQServiceMember}},
+				},
+				wantStatus: StatusPass,
+				wantSub:    roleKMSEncrypter + " and " + roleKMSDecrypter,
+			},
+			{
+				name: "encrypter_only_does_not_pass",
+				bindings: []iamPolicyBinding{{
+					Role:    roleKMSEncrypter,
+					Members: []string{testBQServiceMember},
+				}},
+				wantStatus: StatusWarn,
+				wantSub:    "no direct key-level encrypt/decrypt binding",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotPolicyVer string
+				kmsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPolicyVer = r.URL.Query().Get("options.requestedPolicyVersion")
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(iamPolicyResponse{Bindings: tc.bindings})
+				}))
+				defer kmsSrv.Close()
+
+				rep, err := Run(context.Background(), Config{
+					Project:          testProject,
+					Dataset:          testDataset,
+					KMSKeys:          []string{testKMSKey1},
+					Checks:           []Category{CategoryCMEK},
+					ClientOptions:    []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+					KMSClientOptions: []option.ClientOption{option.WithEndpoint(kmsSrv.URL), option.WithoutAuthentication()},
+				})
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if gotPolicyVer != "3" {
+					t.Errorf("options.requestedPolicyVersion = %q, want 3", gotPolicyVer)
+				}
+				if rep.Checks[0].Status != tc.wantStatus {
+					t.Fatalf("status = %s, want %s (check=%+v)", rep.Checks[0].Status, tc.wantStatus, rep.Checks[0])
+				}
+				if !strings.Contains(rep.Checks[0].Detail, tc.wantSub) {
+					t.Errorf("detail = %q, want substring %q", rep.Checks[0].Detail, tc.wantSub)
+				}
+			})
 		}
 	})
 
@@ -554,6 +652,44 @@ func TestRunAutoCreateProbe(t *testing.T) {
 		}
 	})
 
+	t.Run("dataset_403_does_not_require_datasets_create", func(t *testing.T) {
+		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": 403, "message": "forbidden"}})
+		}))
+		defer bqSrv.Close()
+
+		var gotCRMPerms []string
+		crmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Permissions []string `json:"permissions"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotCRMPerms = req.Permissions
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"permissions": []string{permJobsCreate}})
+		}))
+		defer crmSrv.Close()
+
+		rep, err := Run(context.Background(), Config{
+			Project:                      testProject,
+			Dataset:                      testDataset,
+			Checks:                       []Category{CategoryAutoCreate},
+			ClientOptions:                []option.ClientOption{option.WithEndpoint(bqSrv.URL + "/bigquery/v2/"), option.WithoutAuthentication()},
+			ResourceManagerClientOptions: []option.ClientOption{option.WithEndpoint(crmSrv.URL), option.WithoutAuthentication()},
+		})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if !rep.Conforms || rep.Summary.Fail != 0 {
+			t.Fatalf("expected no failure on dataset 403 when bigquery.jobs.create is granted: summary=%+v checks=%+v", rep.Summary, rep.Checks)
+		}
+		if slices.Contains(gotCRMPerms, permDatasetsCreate) {
+			t.Errorf("CRM requested %v; non-404 dataset error must not require bigquery.datasets.create", gotCRMPerms)
+		}
+	})
+
 	t.Run("missing_dataset_requires_datasets_create_and_runs_even_with_schema_404", func(t *testing.T) {
 		bqSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -662,16 +798,16 @@ func TestRunAutoCreateProbe(t *testing.T) {
 }
 
 func TestOptInDefaultAndUniverseDomainEndpoints(t *testing.T) {
-	captureHosts := func(t *testing.T, opts ...option.ClientOption) []string {
+	captureRequests := func(t *testing.T, opts ...option.ClientOption) (hosts []string, bqSAHost string) {
 		t.Helper()
-		var (
-			mu    sync.Mutex
-			hosts []string
-		)
+		var mu sync.Mutex
 		hc := &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				mu.Lock()
 				hosts = append(hosts, r.URL.Host)
+				if strings.HasSuffix(r.URL.Path, "/serviceAccount") {
+					bqSAHost = r.URL.Host
+				}
 				mu.Unlock()
 				switch {
 				case strings.Contains(r.URL.Path, "/storage/v1/"):
@@ -708,12 +844,15 @@ func TestOptInDefaultAndUniverseDomainEndpoints(t *testing.T) {
 		if !rep.Conforms {
 			t.Fatalf("expected conformant report, got %+v", rep.Checks)
 		}
-		return hosts
+		return hosts, bqSAHost
 	}
 
 	t.Run("default_production_endpoints", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
-		hosts := captureHosts(t)
+		hosts, bqSAHost := captureRequests(t)
+		if bqSAHost != "bigquery.googleapis.com" {
+			t.Errorf("projects.getServiceAccount host = %q, want bigquery.googleapis.com", bqSAHost)
+		}
 		for _, want := range []string{
 			"storage.googleapis.com",
 			"bigquery.googleapis.com",
@@ -728,7 +867,10 @@ func TestOptInDefaultAndUniverseDomainEndpoints(t *testing.T) {
 
 	t.Run("sovereign_env_routes_all_probes", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "example-universe.test")
-		hosts := captureHosts(t)
+		hosts, bqSAHost := captureRequests(t)
+		if bqSAHost != "bigquery.example-universe.test" {
+			t.Errorf("projects.getServiceAccount host = %q, want bigquery.example-universe.test", bqSAHost)
+		}
 		for _, want := range []string{
 			"storage.example-universe.test",
 			"bigquery.example-universe.test",
@@ -748,7 +890,10 @@ func TestOptInDefaultAndUniverseDomainEndpoints(t *testing.T) {
 
 	t.Run("explicit_universe_option_overrides_env", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "example-universe.test")
-		hosts := captureHosts(t, option.WithUniverseDomain("googleapis.com"))
+		hosts, bqSAHost := captureRequests(t, option.WithUniverseDomain("googleapis.com"))
+		if bqSAHost != "bigquery.googleapis.com" {
+			t.Errorf("projects.getServiceAccount host = %q, want bigquery.googleapis.com", bqSAHost)
+		}
 		for _, want := range []string{
 			"storage.googleapis.com",
 			"bigquery.googleapis.com",
