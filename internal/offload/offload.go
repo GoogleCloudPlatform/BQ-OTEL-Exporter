@@ -1051,10 +1051,24 @@ type offloadCandidate struct {
 	data        []byte
 }
 
-// HasEligibleSpan reports whether span, resource, or scope contains any string
-// or bytes value within [minBytes, maxObjectBytes] that would be offloaded.
-func (o *Offloader) HasEligibleSpan(span ptrace.Span, resource pcommon.Resource, scope pcommon.InstrumentationScope) bool {
-	if o.hasEligibleMap(resource.Attributes()) || o.hasEligibleMap(scope.Attributes()) || o.hasEligibleMap(span.Attributes()) {
+var _ transform.EnvelopePayloadOffloader = (*Offloader)(nil)
+
+// HasEligibleResource reports whether resource contains any string or bytes
+// value within [minBytes, maxObjectBytes] that would be offloaded.
+func (o *Offloader) HasEligibleResource(resource pcommon.Resource) bool {
+	return o.hasEligibleMap(resource.Attributes())
+}
+
+// HasEligibleScope reports whether scope contains any string or bytes value
+// within [minBytes, maxObjectBytes] that would be offloaded.
+func (o *Offloader) HasEligibleScope(scope pcommon.InstrumentationScope) bool {
+	return o.hasEligibleMap(scope.Attributes())
+}
+
+// HasEligibleSpanRecord reports whether span itself (excluding resource and
+// scope) contains any string or bytes value within [minBytes, maxObjectBytes].
+func (o *Offloader) HasEligibleSpanRecord(span ptrace.Span) bool {
+	if o.hasEligibleMap(span.Attributes()) {
 		return true
 	}
 	for i := 0; i < span.Events().Len(); i++ {
@@ -1068,6 +1082,116 @@ func (o *Offloader) HasEligibleSpan(span ptrace.Span, resource pcommon.Resource,
 		}
 	}
 	return false
+}
+
+// HasEligibleLogRecord reports whether lr itself (excluding resource and scope)
+// contains any string or bytes value within [minBytes, maxObjectBytes].
+func (o *Offloader) HasEligibleLogRecord(lr plog.LogRecord) bool {
+	return o.hasEligibleValue(lr.Body()) || o.hasEligibleMap(lr.Attributes())
+}
+
+// OffloadResource inspects a working resource, offloading eligible large
+// values to object storage under signal and replacing them with URI
+// placeholders.
+func (o *Offloader) OffloadResource(ctx context.Context, signal string, resource pcommon.Resource) ([]transform.PayloadRef, bool, error) {
+	var candidates []offloadCandidate
+	o.collectMap(resource.Attributes(), "resource.attributes", &candidates)
+	if len(candidates) == 0 {
+		return nil, false, nil
+	}
+	if len(candidates) > 1 {
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
+	}
+	refs, err := o.uploadCandidates(ctx, signal, candidates)
+	if err != nil || len(refs) == 0 {
+		return nil, false, err
+	}
+	return refs, true, nil
+}
+
+// OffloadScope inspects a working instrumentation scope, offloading eligible
+// large values to object storage under signal and replacing them with URI
+// placeholders.
+func (o *Offloader) OffloadScope(ctx context.Context, signal string, scope pcommon.InstrumentationScope) ([]transform.PayloadRef, bool, error) {
+	var candidates []offloadCandidate
+	o.collectMap(scope.Attributes(), "instrumentation_scope.attributes", &candidates)
+	if len(candidates) == 0 {
+		return nil, false, nil
+	}
+	if len(candidates) > 1 {
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
+	}
+	refs, err := o.uploadCandidates(ctx, signal, candidates)
+	if err != nil || len(refs) == 0 {
+		return nil, false, err
+	}
+	return refs, true, nil
+}
+
+// OffloadSpanRecordTracked offloads eligible values on span (excluding resource
+// and scope).
+func (o *Offloader) OffloadSpanRecordTracked(ctx context.Context, span ptrace.Span) (transform.OffloadReport, error) {
+	var candidates []offloadCandidate
+	o.collectMap(span.Attributes(), "attributes", &candidates)
+	for i := 0; i < span.Events().Len(); i++ {
+		o.collectMap(span.Events().At(i).Attributes(), fmt.Sprintf("events[%d].attributes", i), &candidates)
+	}
+	for i := 0; i < span.Links().Len(); i++ {
+		o.collectMap(span.Links().At(i).Attributes(), fmt.Sprintf("links[%d].attributes", i), &candidates)
+	}
+	if len(candidates) == 0 {
+		return transform.OffloadReport{}, nil
+	}
+	if len(candidates) > 1 {
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
+	}
+	refs, err := o.uploadCandidates(ctx, schema.SignalSpans, candidates)
+	if err != nil || len(refs) == 0 {
+		return transform.OffloadReport{}, err
+	}
+	return transform.OffloadReport{
+		Refs:    refs,
+		Mutated: true,
+	}, nil
+}
+
+// OffloadLogRecordTracked offloads eligible values on lr (excluding resource
+// and scope) and populates BodyRefCount with the prefix length of Refs
+// originating from lr.Body().
+func (o *Offloader) OffloadLogRecordTracked(ctx context.Context, lr plog.LogRecord) (transform.OffloadReport, error) {
+	var candidates []offloadCandidate
+	o.collectValue(lr.Body(), "body", &candidates)
+	bodyCount := len(candidates)
+	o.collectMap(lr.Attributes(), "attributes", &candidates)
+	if len(candidates) == 0 {
+		return transform.OffloadReport{}, nil
+	}
+	if len(candidates) > 1 {
+		var releaseCache func()
+		ctx, releaseCache = transform.WithScopedBatchUploadCache(ctx)
+		defer releaseCache()
+	}
+	refs, err := o.uploadCandidates(ctx, schema.SignalLogs, candidates)
+	if err != nil || len(refs) == 0 {
+		return transform.OffloadReport{}, err
+	}
+	return transform.OffloadReport{
+		Refs:         refs,
+		BodyRefCount: bodyCount,
+		Mutated:      true,
+	}, nil
+}
+
+// HasEligibleSpan reports whether span, resource, or scope contains any string
+// or bytes value within [minBytes, maxObjectBytes] that would be offloaded.
+func (o *Offloader) HasEligibleSpan(span ptrace.Span, resource pcommon.Resource, scope pcommon.InstrumentationScope) bool {
+	return o.HasEligibleResource(resource) || o.HasEligibleScope(scope) || o.HasEligibleSpanRecord(span)
 }
 
 // HasEligibleLog reports whether lr, resource, or scope contains any string or
@@ -1196,6 +1320,7 @@ func (o *Offloader) OffloadLogTracked(
 	}
 	return transform.OffloadReport{
 		Refs:            refs,
+		BodyRefCount:    beforeRes,
 		Mutated:         true,
 		ResourceMutated: resCount > 0,
 		ScopeMutated:    scopeCount > 0,

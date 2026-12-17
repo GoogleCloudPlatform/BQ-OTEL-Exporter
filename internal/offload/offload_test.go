@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/api/option"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
@@ -5857,4 +5858,153 @@ func (c *deadlineAfterHeadersConn) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+func TestEnvelopePayloadOffloaderSignalRoutingAndBodyRefCount(t *testing.T) {
+	store := NewMemoryBlobStore()
+	var offloadedPayloads, dedupHits atomic.Int64
+
+	off, err := New(store, Options{
+		Bucket:         "env-bucket",
+		Prefix:         "otel-prefix",
+		MinBytes:       32,
+		MaxObjectBytes: 4096,
+		Now:            func() time.Time { return fixedOffloadTime },
+		OnOffload: func(payloads int, _ int64, errClass string) {
+			if errClass == "" {
+				offloadedPayloads.Add(int64(payloads))
+			}
+		},
+		OnDedupHit: func() {
+			dedupHits.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var envOff transform.EnvelopePayloadOffloader = off
+
+	// 1. Eligibility split between envelope and child records.
+	resSmall := pcommon.NewResource()
+	resSmall.Attributes().PutStr("service.name", "svc")
+	resBig := pcommon.NewResource()
+	resBig.Attributes().PutStr("res.dup_a", strings.Repeat("R", 64))
+	resBig.Attributes().PutStr("res.dup_b", strings.Repeat("R", 64))
+
+	scopeSmall := pcommon.NewInstrumentationScope()
+	scopeSmall.SetName("scope")
+	scopeBig := pcommon.NewInstrumentationScope()
+	scopeBig.Attributes().PutStr("scope.blob", strings.Repeat("S", 64))
+
+	if envOff.HasEligibleResource(resSmall) {
+		t.Fatal("HasEligibleResource(resSmall) = true, want false")
+	}
+	if !envOff.HasEligibleResource(resBig) {
+		t.Fatal("HasEligibleResource(resBig) = false, want true")
+	}
+	if envOff.HasEligibleScope(scopeSmall) {
+		t.Fatal("HasEligibleScope(scopeSmall) = true, want false")
+	}
+	if !envOff.HasEligibleScope(scopeBig) {
+		t.Fatal("HasEligibleScope(scopeBig) = false, want true")
+	}
+
+	spSmall := ptrace.NewSpan()
+	spSmall.Attributes().PutStr("k", "small")
+	if envOff.HasEligibleSpanRecord(spSmall) {
+		t.Fatal("HasEligibleSpanRecord(spSmall) = true, want false")
+	}
+	spEventBig := ptrace.NewSpan()
+	spEventBig.Events().AppendEmpty().Attributes().PutStr("ev", strings.Repeat("E", 64))
+	if !envOff.HasEligibleSpanRecord(spEventBig) {
+		t.Fatal("HasEligibleSpanRecord(spEventBig) = false, want true")
+	}
+	spLinkBig := ptrace.NewSpan()
+	spLinkBig.Links().AppendEmpty().Attributes().PutStr("lk", strings.Repeat("L", 64))
+	if !envOff.HasEligibleSpanRecord(spLinkBig) {
+		t.Fatal("HasEligibleSpanRecord(spLinkBig) = false, want true")
+	}
+
+	lrSmall := plog.NewLogRecord()
+	lrSmall.Body().SetStr("small")
+	if envOff.HasEligibleLogRecord(lrSmall) {
+		t.Fatal("HasEligibleLogRecord(lrSmall) = true, want false")
+	}
+	lrAttrBig := plog.NewLogRecord()
+	lrAttrBig.Attributes().PutStr("attr.big", strings.Repeat("A", 64))
+	if !envOff.HasEligibleLogRecord(lrAttrBig) {
+		t.Fatal("HasEligibleLogRecord(lrAttrBig) = false, want true")
+	}
+
+	// 2. OffloadResource & OffloadScope route GCS object keys and callbacks by signal.
+	smallRefs, smallMut, err := envOff.OffloadResource(context.Background(), schema.SignalSpans, resSmall)
+	if err != nil || smallMut || len(smallRefs) != 0 {
+		t.Fatalf("OffloadResource(resSmall) = (%v, %v, %v), want (nil, false, nil)", smallRefs, smallMut, err)
+	}
+
+	workResSpans := pcommon.NewResource()
+	resBig.CopyTo(workResSpans)
+	spanResRefs, spanResMut, err := envOff.OffloadResource(context.Background(), schema.SignalSpans, workResSpans)
+	if err != nil || !spanResMut || len(spanResRefs) != 2 {
+		t.Fatalf("OffloadResource(spans) = (len=%d, mut=%v, err=%v), want (2, true, nil)", len(spanResRefs), spanResMut, err)
+	}
+	for _, ref := range spanResRefs {
+		if !strings.HasPrefix(ref.ObjectRef.URI, "gs://env-bucket/otel-prefix/spans/") {
+			t.Fatalf("OffloadResource(spans) URI = %q, want gs://env-bucket/otel-prefix/spans/... prefix", ref.ObjectRef.URI)
+		}
+	}
+
+	workScopeLogs := pcommon.NewInstrumentationScope()
+	scopeBig.CopyTo(workScopeLogs)
+	logScopeRefs, logScopeMut, err := envOff.OffloadScope(context.Background(), schema.SignalLogs, workScopeLogs)
+	if err != nil || !logScopeMut || len(logScopeRefs) != 1 {
+		t.Fatalf("OffloadScope(logs) = (len=%d, mut=%v, err=%v), want (1, true, nil)", len(logScopeRefs), logScopeMut, err)
+	}
+	if !strings.HasPrefix(logScopeRefs[0].ObjectRef.URI, "gs://env-bucket/otel-prefix/logs/") {
+		t.Fatalf("OffloadScope(logs) URI = %q, want gs://env-bucket/otel-prefix/logs/... prefix", logScopeRefs[0].ObjectRef.URI)
+	}
+	if logScopeRefs[0].AttributePath != "instrumentation_scope.attributes.scope.blob" {
+		t.Fatalf("OffloadScope(logs) AttributePath = %q, want instrumentation_scope.attributes.scope.blob", logScopeRefs[0].AttributePath)
+	}
+
+	if offloadedPayloads.Load() != 2 {
+		t.Fatalf("offloadedPayloads = %d, want 2 (1 unique span resource upload + 1 log scope upload)", offloadedPayloads.Load())
+	}
+	if dedupHits.Load() != 1 {
+		t.Fatalf("dedupHits = %d, want 1 (duplicate span resource payload)", dedupHits.Load())
+	}
+
+	// 3. OffloadLogRecordTracked & OffloadLogTracked populate BodyRefCount.
+	lrMulti := plog.NewLogRecord()
+	bodyMap := lrMulti.Body().SetEmptyMap()
+	bodyMap.PutStr("b1", strings.Repeat("1", 64))
+	bodyMap.PutStr("b2", strings.Repeat("2", 64))
+	lrMulti.Attributes().PutStr("a1", strings.Repeat("3", 64))
+
+	lrCopy := plog.NewLogRecord()
+	lrMulti.CopyTo(lrCopy)
+	recRep, err := envOff.OffloadLogRecordTracked(context.Background(), lrCopy)
+	if err != nil {
+		t.Fatalf("OffloadLogRecordTracked: %v", err)
+	}
+	if !recRep.Mutated || recRep.BodyRefCount != 2 || len(recRep.Refs) != 3 {
+		t.Fatalf("OffloadLogRecordTracked = %+v, want Mutated=true BodyRefCount=2 len(Refs)=3", recRep)
+	}
+	if !strings.HasPrefix(recRep.Refs[0].AttributePath, "body.") || !strings.HasPrefix(recRep.Refs[1].AttributePath, "body.") || recRep.Refs[2].AttributePath != "attributes.a1" {
+		t.Fatalf("OffloadLogRecordTracked refs paths = [%s, %s, %s], want two body.* then attributes.a1",
+			recRep.Refs[0].AttributePath, recRep.Refs[1].AttributePath, recRep.Refs[2].AttributePath)
+	}
+
+	fullRes := pcommon.NewResource()
+	resBig.CopyTo(fullRes)
+	fullScope := pcommon.NewInstrumentationScope()
+	scopeBig.CopyTo(fullScope)
+	fullRep, err := off.OffloadLogTracked(context.Background(), lrMulti, fullRes, fullScope)
+	if err != nil {
+		t.Fatalf("OffloadLogTracked: %v", err)
+	}
+	if fullRep.BodyRefCount != 2 {
+		t.Fatalf("OffloadLogTracked BodyRefCount = %d, want 2", fullRep.BodyRefCount)
+	}
 }
