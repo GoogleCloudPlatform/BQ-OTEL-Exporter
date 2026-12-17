@@ -1,0 +1,6 @@
+go test fuzz v1
+string("failed exporters.bigquery/projsecret-routealpha\nroute=exporters/bigquery%2fprojsecret-routealpha/logs\n")
+string("{\"otelcol.component.id\":\"bigquery\\u002fprojsecret-routealpha\",\"private_key\":\"pre-bigquery/projsecret-routealpha-post\"}\n")
+string("bigquery/projsecret-routealpha")
+string("projsecret")
+byte('\x06')
