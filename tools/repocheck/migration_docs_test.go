@@ -242,23 +242,25 @@ func v1_0ToV1_1MigrationProblems(doc string) []string {
 
 	normSection := strings.Join(strings.Fields(rest), " ")
 	for _, want := range []string{
-		"ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
-		"ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN is_truncated BOOL;",
-		"ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN is_truncated BOOL;",
-		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_spans'",
-		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
-		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_metrics'",
-		"bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_quarantine'",
+		"ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
+		"ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
+		"ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'",
 		"COALESCE(is_truncated, FALSE) ASC",
 		"0.3.x",
 		"policy tags",
 		"`otel_quarantine`",
+		"`auto_create.tables: false`",
+		"`ensureView`",
 	} {
 		if !strings.Contains(normSection, want) {
 			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 section missing %q", want))
 		}
 	}
-	if strings.Contains(normSection, "otel_quarantine` ADD COLUMN is_truncated") {
+	if strings.Contains(normSection, "otel_quarantine` ADD COLUMN") {
 		problems = append(problems, "docs/migration.md must not add is_truncated to otel_quarantine")
 	}
 	return problems
@@ -301,15 +303,21 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 	}{
 		{
 			name:     "missing_alter_table_spans",
-			old:      "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
-			rep:      "-- omitted",
-			wantSubs: "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
+			old:      "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
+			rep:      "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;",
+			wantSubs: "ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
 		},
 		{
-			name:     "missing_bq_update_minor_label",
-			old:      "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
-			rep:      "bq update --set_label otel_schema_minor:0 'my-project:otel_v1.otel_logs'",
-			wantSubs: "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
+			name:     "missing_bq_update_minor_and_patch_label",
+			old:      "bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
+			rep:      "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
+			wantSubs: "bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
+		},
+		{
+			name:     "missing_auto_create_caveat",
+			old:      "`auto_create.tables: false`",
+			rep:      "`auto_create.tables: true`",
+			wantSubs: "`auto_create.tables: false`",
 		},
 		{
 			name:     "missing_v1_1_anchor_in_history",

@@ -1571,6 +1571,15 @@ func TestContractTableSchemasAndClassifyMatrix(t *testing.T) {
 		if sig, c, ok := ClassifyTableSchema(mutated); ok {
 			t.Fatalf("ClassifyTableSchema(REQUIRED is_truncated) = (%q, %v, %v), want false", sig, c, ok)
 		}
+
+		// Quarantine remains unchanged in v1.1.0 and must never carry is_truncated.
+		quarantineWithTrunc := withIsTruncatedField(QuarantineTableSchema())
+		if sig, c, ok := ClassifyTableSchema(quarantineWithTrunc); ok || sig != "" || c != 0 {
+			t.Fatalf("ClassifyTableSchema(quarantine + is_truncated) = (%q, %v, %v), want (\"\", 0, false)", sig, c, ok)
+		}
+		if got := ContractForSchema(quarantineWithTrunc); got == ContractV1_1 || got != DefaultContract {
+			t.Fatalf("ContractForSchema(quarantine + is_truncated) = %v, want DefaultContract (%v)", got, DefaultContract)
+		}
 	})
 
 	t.Run("ClassifyTableSchema concurrent goroutine safety", func(t *testing.T) {
@@ -1817,6 +1826,111 @@ func TestPromoteSchemaLabelsUpdate(t *testing.T) {
 		}
 		if !maps.Equal(got, want) {
 			t.Fatalf("PromoteSchemaLabelsUpdate = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rejects non-1.x existing major versions and non-1.x target contracts", func(t *testing.T) {
+		for _, maj := range []string{"0", "2", "3"} {
+			existing := map[string]string{
+				"env":              "prod",
+				LabelSchemaMajor:   maj,
+				LabelSchemaMinor:   "0",
+				LabelSchemaPatch:   "0",
+				LabelSchemaVariant: SchemaVariantDefault,
+			}
+			for _, target := range []Contract{ContractV1, ContractV1_1} {
+				got, changed := PromoteSchemaLabelsUpdate(existing, target)
+				if changed {
+					t.Fatalf("PromoteSchemaLabelsUpdate(major=%s, target=%s) changed = true, want false", maj, target)
+				}
+				if !maps.Equal(got, existing) {
+					t.Fatalf("PromoteSchemaLabelsUpdate(major=%s, target=%s) = %v, want %v", maj, target, got, existing)
+				}
+			}
+		}
+		v1Existing := ContractLabels(ContractV1)
+		gotCand, changedCand := PromoteSchemaLabelsUpdate(v1Existing, ContractV0Alpha3Candidate)
+		if changedCand || !maps.Equal(gotCand, v1Existing) {
+			t.Fatalf("PromoteSchemaLabelsUpdate(1.0.0, ContractV0Alpha3Candidate) = (%v, %v), want (%v, false)",
+				gotCand, changedCand, v1Existing)
+		}
+	})
+
+	t.Run("post-call mutations do not alias between input and returned maps", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			existing map[string]string
+			target   Contract
+			wantChg  bool
+		}{
+			{
+				name: "promoted 1.0.0 to 1.1.0",
+				existing: map[string]string{
+					"env":              "prod",
+					LabelSchemaMajor:   "1",
+					LabelSchemaMinor:   "0",
+					LabelSchemaPatch:   "0",
+					LabelSchemaVariant: SchemaVariantDefault,
+				},
+				target:  ContractV1_1,
+				wantChg: true,
+			},
+			{
+				name: "no-op already at 1.1.0",
+				existing: map[string]string{
+					"env":              "prod",
+					LabelSchemaMajor:   "1",
+					LabelSchemaMinor:   "1",
+					LabelSchemaPatch:   "0",
+					LabelSchemaVariant: SchemaVariantDefault,
+				},
+				target:  ContractV1_1,
+				wantChg: false,
+			},
+			{
+				name: "rejected major 2.0.0",
+				existing: map[string]string{
+					"env":              "prod",
+					LabelSchemaMajor:   "2",
+					LabelSchemaMinor:   "0",
+					LabelSchemaPatch:   "0",
+					LabelSchemaVariant: SchemaVariantDefault,
+				},
+				target:  ContractV1_1,
+				wantChg: false,
+			},
+			{
+				name:     "rejected non-1.x target contract",
+				existing: ContractLabels(ContractV1),
+				target:   ContractV0Alpha3Candidate,
+				wantChg:  false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				callerInput := maps.Clone(tc.existing)
+				origInput := maps.Clone(tc.existing)
+				got, changed := PromoteSchemaLabelsUpdate(callerInput, tc.target)
+				if changed != tc.wantChg {
+					t.Fatalf("changed = %v, want %v", changed, tc.wantChg)
+				}
+				origGot := maps.Clone(got)
+
+				// Mutating callerInput after the call must not affect got.
+				callerInput["post_caller_mutation"] = "mutated"
+				callerInput[LabelSchemaMinor] = "99"
+				if !maps.Equal(got, origGot) {
+					t.Fatalf("mutating caller input leaked into returned map: got %v, want %v", got, origGot)
+				}
+
+				// Mutating returned map must not affect a fresh caller input.
+				callerInput2 := maps.Clone(origInput)
+				got2, _ := PromoteSchemaLabelsUpdate(callerInput2, tc.target)
+				got2["post_return_mutation"] = "mutated"
+				got2[LabelSchemaMinor] = "88"
+				if !maps.Equal(callerInput2, origInput) {
+					t.Fatalf("mutating returned map leaked into caller input: got %v, want %v", callerInput2, origInput)
+				}
+			})
 		}
 	})
 

@@ -199,26 +199,30 @@ Add the nullable `is_truncated` column at the tail of `otel_spans`,
 does not carry `is_truncated`):
 
 ```sql
-ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN is_truncated BOOL;
-ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN is_truncated BOOL;
-ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN is_truncated BOOL;
+ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
+ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
+ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
 ```
 
-Appending a `NULLABLE` column in BigQuery (either via `ALTER TABLE` above or
-via the exporter's additive schema reconciliation) rewrites `0` existing rows
-and preserves all column-level security policy tags and existing column casing.
+Appending a `NULLABLE` column in BigQuery via `ALTER TABLE` above rewrites `0`
+existing rows, is idempotent across re-runs, and preserves all column-level
+security policy tags and existing column casing. Automated exporter-driven
+additive reconciliation for `is_truncated` lands with the upcoming
+`limits.on_oversize: truncate` follow-up and is not yet active on default
+`v1.0.0` (`ContractV1`) writers.
 
 **2. Promote `otel_schema_minor` table labels (`0` → `1`)**
 
-Advance `otel_schema_minor` to `1` across all four provisioned tables while
-preserving existing custom table labels (never downgrade a table whose
-`otel_schema_minor` is already `>= 1`):
+Advance `otel_schema_minor` to `1` and set `otel_schema_patch` to `0` across all
+four provisioned tables while preserving existing custom table labels (matching
+`PromoteSchemaLabelsUpdate`; never downgrade a table whose `otel_schema_minor`
+is already `>= 1`):
 
 ```bash
-bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_spans'
-bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'
-bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_metrics'
-bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_quarantine'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'
 ```
 
 **3. Refresh `*_dedup` views after `is_truncated` exists**
@@ -238,6 +242,13 @@ apply the `v1.1.0` deduplication view SQL to a `v1.0.0` table before adding
 `COALESCE(is_truncated, FALSE) ASC` ranks alongside untruncated `FALSE` rows
 ahead of truncated `TRUE` duplicates), and `v1.1.0` writers admit `1.0.0`-labeled
 tables with a non-fatal startup notice once `is_truncated` is present.
+
+Note on `auto_create.tables: true`: a `v1.0.0` collector started with
+`auto_create.tables: true` reconciles `*_dedup` views back to `v1.0.0` SQL on
+startup (`ensureView`). In a mixed `v1.0.0`/`v1.1.0` fleet, keep
+`auto_create.tables: false` during view cutover or recreate the `v1.1.0`
+deduplication views once all writers are upgraded (reverting a view to `v1.0.0`
+SQL has zero data-loss impact while `is_truncated` is unused).
 
 #### `v0alpha3` → `v1.0.0`
 

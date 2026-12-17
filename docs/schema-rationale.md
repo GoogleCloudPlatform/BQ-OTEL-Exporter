@@ -428,15 +428,16 @@ WHERE service_name = 'checkout-agent';
   `COALESCE(is_truncated, FALSE) ASC` leads each `ORDER BY` clause so an
   untruncated copy (`NULL` from `v1.0.0` writers or `FALSE` from `v1.1.0`
   writers) always outranks a truncated copy (`TRUE`) before timestamp
-  tie-breakers run (
-  `otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  tie-breakers run
+  (`otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`;
   `otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`;
   `otel_metrics_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`).
   Across exporter retries, `receive_time_unix_nano` stamps exporter wall-clock
   `time.Now().UnixNano()`, which ordinarily advances across backoff retries;
-  because retry copies of an unmutated batch carry identical OTLP payloads, keeping any copy is payload-equivalent even when two
-  attempts tie on a coarse clock or step backward across an NTP adjustment or
-  persistent-queue restart. For payload-divergent rows from distinct
+  because retry copies of an unmutated batch carry identical OTLP payloads,
+  keeping any copy is payload-equivalent even when two attempts tie on a coarse
+  clock or step backward across an NTP adjustment or persistent-queue restart.
+  For payload-divergent rows from distinct
   producers or parallel collectors that tie on every ordering key,
   `ROW_NUMBER()` intentionally picks an arbitrary winner rather than hashing
   `JSON` payload columns at query time.

@@ -229,7 +229,10 @@ var (
 )
 
 // ClassifyTableSchema identifies the canonical signal ("spans", "logs",
-// "metrics", or "quarantine") and schema contract for ts.
+// "metrics", or "quarantine") and schema contract for ts by exact equality
+// against the exporter's canonical in-memory *storagepb.TableSchema values. It
+// does not classify arbitrary live BigQuery table schemas carrying custom or
+// extra columns, policy tags, descriptions, or altered casing.
 func ClassifyTableSchema(ts *storagepb.TableSchema) (signal string, c Contract, ok bool) {
 	if ts == nil {
 		return "", 0, false
