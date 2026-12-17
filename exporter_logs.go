@@ -53,6 +53,12 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		offloadFailedIndices = append(offloadFailedIndices, index)
 		offloadFailures = append(offloadFailures, offloadFailure{index: index, err: err})
 	}
+	if opts.SynthesizeInsertID {
+		// A partial retry below picks ordinal peers by the redacted content
+		// that the transform fingerprints. The Redactor for this attempt keeps
+		// the batch the transform redacts, so that step can read it.
+		opts.Redactor = opts.Redactor.Remembering()
+	}
 
 	var (
 		encoded       [][]byte
@@ -115,7 +121,7 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 	//
 	// When synthesize_insert_id is false or every retried record carries an
 	// explicit upstream insert_id, no retried record uses an ordinal hash, so
-	// both the Redactor copy and peer widening are skipped.
+	// both the redacted batch and peer widening are skipped.
 	var retry []int
 	switch {
 	case !e.opts.SynthesizeInsertID:
@@ -128,10 +134,12 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 			candidates = mergeSortedIndices(candidates, retryableOffloadIndices)
 		}
 		ldForPeers := ld
-		if e.opts.Redactor != nil && len(decision.retryableIndices) > 0 {
-			// Peer fingerprints must see the post-redaction content that LogRows hashed,
-			// without firing OnRedact twice or mutating the unredacted retry payload.
-			ldForPeers = e.opts.Redactor.CloneLogs(ld)
+		if opts.Redactor != nil && len(decision.retryableIndices) > 0 {
+			// Peer fingerprints must see the post-redaction content that LogRows
+			// hashed. opts.Redactor hands back the batch it redacted for the
+			// transform above: ld is not redacted again, OnRedact does not fire
+			// twice, and the unredacted retry payload is left alone.
+			ldForPeers = opts.Redactor.CloneLogs(ld)
 		}
 		retry = transform.PreserveLogOrdinalPeersForContract(ldForPeers, candidates, decision.retryableIndices, e.opts)
 	}

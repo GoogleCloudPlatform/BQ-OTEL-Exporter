@@ -45,6 +45,12 @@ func (e *metricsExporter) shutdown(ctx context.Context) error {
 func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metrics) error {
 	opID := diag.OperationID()
 
+	// A partial retry below picks ordinal peers by the redacted content that
+	// the transform fingerprints. The Redactor for this attempt keeps the batch
+	// the transform redacts, so that step can read it.
+	opts := e.opts
+	opts.Redactor = opts.Redactor.Remembering()
+
 	var (
 		encoded        [][]byte
 		pointIndex     []int
@@ -54,7 +60,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 		candidateCells []int
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalMetrics) {
-		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, e.opts, e.cfg.Write.MaxRowBytes, wireEnc)
+		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, opts, e.cfg.Write.MaxRowBytes, wireEnc)
 		e.recordRejections(ctx, rejects, opID)
 		e.recordEncodeDrops(ctx, drops, opID)
 		candidateCells = pointIndex
@@ -66,7 +72,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 			candidateCells = mergeSortedIndices(pointIndex, dropIdx)
 		}
 	} else {
-		rows, rj := transform.MetricRows(md, e.opts)
+		rows, rj := transform.MetricRows(md, opts)
 		rejects = rj
 		e.recordRejections(ctx, rejects, opID)
 
@@ -99,10 +105,12 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 	candidates := validRecordIndices(candidateCells, decision.rowErrors)
 	mdForPeers := md
-	if e.opts.Redactor != nil && len(decision.retryableIndices) > 0 {
+	if opts.Redactor != nil && len(decision.retryableIndices) > 0 {
 		// Peer fingerprints must see the post-redaction content that MetricRows
-		// hashed, without firing OnRedact twice or mutating the unredacted retry payload.
-		mdForPeers = e.opts.Redactor.CloneMetrics(md)
+		// hashed. opts.Redactor hands back the batch it redacted for the
+		// transform above: md is not redacted again, OnRedact does not fire
+		// twice, and the unredacted retry payload is left alone.
+		mdForPeers = opts.Redactor.CloneMetrics(md)
 	}
 	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts.Contract)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))
