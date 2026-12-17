@@ -98,8 +98,8 @@ aggregate or rate-limit alerts.
    with `continuous_query_autoscale_max_slots = 100`), but note that a
    reservation running a Continuous Query still does not scale down to zero
    billed slots because an idle Continuous Query uses ~1 active slot
-   continuously (triggering BigQuery's minimum autoscaler slot increment while
-   the job is running).
+   continuously, which rounds up to BigQuery Enterprise autoscaling's 50-slot
+   minimum increment (a 50-slot billing floor while the job is running).
 3. **Service Account and IAM Roles**:
    - **Continuous Query service account**:
      - `roles/bigquery.jobUser` on the project (`bigquery.jobs.create`).

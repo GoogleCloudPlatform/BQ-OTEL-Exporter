@@ -506,8 +506,8 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		typ  string
 		def  string
 	}{
-		{"storage_billing_model", "string", `"LOGICAL"`},
-		{"max_time_travel_hours", "number", "168"},
+		{"storage_billing_model", "string", "null"},
+		{"max_time_travel_hours", "number", "null"},
 		{"spans_partition_type", "string", `"HOUR"`},
 		{"logs_partition_type", "string", `"DAY"`},
 		{"table_deletion_protection", "bool", "true"},
@@ -542,29 +542,68 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		}
 	}
 
-	// Dataset storage billing model and time-travel retention.
+	// Dataset storage billing model and time-travel retention default to null
+	// (nullable = true) so upgrades never overwrite out-of-band dataset settings,
+	// and max_time_travel_hours accepts only BigQuery-valid multiples of 24.
+	storageModelVar := testsupport.TerraformBlock(vars, `variable "storage_billing_model"`)
+	if got := testsupport.TerraformAttribute(storageModelVar, "nullable"); got != "true" {
+		t.Errorf("variables.tf storage_billing_model nullable = %q, want true", got)
+	}
+	for _, want := range []string{
+		`var.storage_billing_model == null`,
+		`contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)`,
+	} {
+		if !strings.Contains(storageModelVar, want) {
+			t.Errorf("variables.tf storage_billing_model validation missing %q:\n%s", want, storageModelVar)
+		}
+	}
+	timeTravelVar := testsupport.TerraformBlock(vars, `variable "max_time_travel_hours"`)
+	if got := testsupport.TerraformAttribute(timeTravelVar, "nullable"); got != "true" {
+		t.Errorf("variables.tf max_time_travel_hours nullable = %q, want true", got)
+	}
+	for _, want := range []string{
+		`var.max_time_travel_hours == null`,
+		`contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)`,
+	} {
+		if !strings.Contains(timeTravelVar, want) {
+			t.Errorf("variables.tf max_time_travel_hours validation missing %q:\n%s", want, timeTravelVar)
+		}
+	}
 	datasetBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_dataset" "otel"`)
 	if got := testsupport.TerraformAttribute(datasetBlock, "storage_billing_model"); got != "var.storage_billing_model" {
 		t.Errorf("main.tf otel dataset storage_billing_model = %q, want var.storage_billing_model", got)
 	}
-	if got := testsupport.TerraformAttribute(datasetBlock, "max_time_travel_hours"); got != "tostring(var.max_time_travel_hours)" {
-		t.Errorf("main.tf otel dataset max_time_travel_hours = %q, want tostring(var.max_time_travel_hours)", got)
+	if got := testsupport.TerraformAttribute(datasetBlock, "max_time_travel_hours"); got != "var.max_time_travel_hours == null ? null : tostring(var.max_time_travel_hours)" {
+		t.Errorf("main.tf otel dataset max_time_travel_hours = %q, want null-safe ternary tostring(var.max_time_travel_hours)", got)
 	}
 
-	// Search index column allowlists in variables.tf must match schema.AllowedSearchIndexColumns.
+	// Search index column allowlists in variables.tf must match schema.AllowedSearchIndexColumns
+	// and compare ALL COLUMNS via tolist(...) == tolist(["ALL COLUMNS"]) without [0] indexing
+	// (HCL2 && does not short-circuit, so [0] crashes on []).
 	for _, sc := range []struct {
+		signal  string
 		varName string
 		allowed func() ([]string, error)
 	}{
-		{"spans_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.SpansTableSchema()) }},
-		{"logs_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.LogsTableSchema()) }},
-		{"metrics_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.MetricsTableSchema()) }},
+		{"spans", "spans_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.SpansTableSchema()) }},
+		{"logs", "logs_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.LogsTableSchema()) }},
+		{"metrics", "metrics_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.MetricsTableSchema()) }},
 	} {
 		wantCols, err := sc.allowed()
 		if err != nil {
 			t.Fatalf("AllowedSearchIndexColumns(%s): %v", sc.varName, err)
 		}
 		varBlock := testsupport.TerraformBlock(vars, `variable "`+sc.varName+`"`)
+		if strings.Contains(varBlock, "[0]") {
+			t.Errorf("variables.tf %s must not index [0] inside HCL2 validation (crashes on empty list []):\n%s", sc.varName, varBlock)
+		}
+		wantAllCols := `tolist(var.` + sc.varName + `) == tolist(["ALL COLUMNS"])`
+		if !strings.Contains(varBlock, wantAllCols) {
+			t.Errorf("variables.tf %s missing type-safe empty-list-safe check %q:\n%s", sc.varName, wantAllCols, varBlock)
+		}
+		if !strings.Contains(mainTF, wantAllCols) {
+			t.Errorf("main.tf missing type-safe ALL COLUMNS check %q for %s", wantAllCols, sc.signal)
+		}
 		rawList := testsupport.FirstCapture(`(?m)contains\(\[([^\]]+)\]`, varBlock)
 		var gotCols []string
 		for _, m := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(rawList, -1) {
@@ -572,6 +611,30 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		}
 		if !slices.Equal(gotCols, wantCols) {
 			t.Errorf("variables.tf %s allowlist = %q, want %q", sc.varName, gotCols, wantCols)
+		}
+	}
+
+	// Continuous Queries autoscaling billing floor and deploy/README.md upgrade/layout notes.
+	cqAutoVar := testsupport.TerraformBlock(vars, `variable "continuous_query_autoscale_max_slots"`)
+	if !strings.Contains(cqAutoVar, "50-slot") {
+		t.Errorf("variables.tf continuous_query_autoscale_max_slots description must clarify the 50-slot Enterprise autoscaling billing floor:\n%s", cqAutoVar)
+	}
+	cqReadme := testsupport.ReadRepoText(t, "deploy/continuous-queries/README.md")
+	if !strings.Contains(cqReadme, "50-slot") {
+		t.Errorf("deploy/continuous-queries/README.md must clarify the 50-slot Enterprise autoscaling billing floor")
+	}
+	deployReadme := testsupport.ReadRepoText(t, "deploy/README.md")
+	for _, want := range []string{
+		"| `storage_billing_model` | `null` |",
+		"| `max_time_travel_hours` | `null` |",
+		"48, 72, 96, 120, 144, 168",
+		"traces.partition_granularity: DAY",
+		"table_deletion_protection = true",
+		"enable_metrics_search_index = true",
+		"DROP SEARCH INDEX",
+	} {
+		if !strings.Contains(deployReadme, want) {
+			t.Errorf("deploy/README.md missing required FinOps/layout/upgrade documentation snippet %q", want)
 		}
 	}
 

@@ -62,7 +62,7 @@ resource "google_bigquery_dataset" "otel" {
   dataset_id            = var.dataset_id
   location              = var.location
   storage_billing_model = var.storage_billing_model
-  max_time_travel_hours = tostring(var.max_time_travel_hours)
+  max_time_travel_hours = var.max_time_travel_hours == null ? null : tostring(var.max_time_travel_hours)
 
   dynamic "default_encryption_configuration" {
     for_each = var.kms_key_name == "" ? [] : [1]
@@ -3172,7 +3172,7 @@ locals {
     : "${google_bigquery_table.otel_spans.table_id}_search_idx"
   )
   spans_search_index_columns_sql = (
-    length(var.spans_search_index_columns) == 1 && var.spans_search_index_columns[0] == "ALL COLUMNS"
+    tolist(var.spans_search_index_columns) == tolist(["ALL COLUMNS"])
     ? "ALL COLUMNS"
     : join(", ", var.spans_search_index_columns)
   )
@@ -3186,7 +3186,7 @@ locals {
     : "${google_bigquery_table.otel_logs.table_id}_search_idx"
   )
   logs_search_index_columns_sql = (
-    length(var.logs_search_index_columns) == 1 && var.logs_search_index_columns[0] == "ALL COLUMNS"
+    tolist(var.logs_search_index_columns) == tolist(["ALL COLUMNS"])
     ? "ALL COLUMNS"
     : join(", ", var.logs_search_index_columns)
   )
@@ -3200,7 +3200,7 @@ locals {
     : "${google_bigquery_table.otel_metrics.table_id}_search_idx"
   )
   metrics_search_index_columns_sql = (
-    length(var.metrics_search_index_columns) == 1 && var.metrics_search_index_columns[0] == "ALL COLUMNS"
+    tolist(var.metrics_search_index_columns) == tolist(["ALL COLUMNS"])
     ? "ALL COLUMNS"
     : join(", ", var.metrics_search_index_columns)
   )

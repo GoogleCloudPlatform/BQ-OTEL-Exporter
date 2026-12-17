@@ -374,17 +374,17 @@ require a partition filter on queries:
 
 | Variable | Default | Applies to |
 |:---|:---|:---|
-| `storage_billing_model` | `"LOGICAL"` | `otel` dataset storage billing (`LOGICAL` default, or opt-in `PHYSICAL` compressed bytes) |
-| `max_time_travel_hours` | `168` | `otel` dataset time-travel retention window in whole hours (`48` to `168`) |
-| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; changing on an existing table forces replacement) |
+| `storage_billing_model` | `null` | `otel` dataset storage billing (`LOGICAL` or opt-in `PHYSICAL` compressed bytes; `null` leaves existing out-of-band settings untouched and uses BigQuery's `LOGICAL` default on new datasets) |
+| `max_time_travel_hours` | `null` | `otel` dataset time-travel retention window in whole 24-hour increments (`48, 72, 96, 120, 144, 168`; `null` leaves existing out-of-band settings untouched and uses BigQuery's `168`h default on new datasets) |
+| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; pair `DAY` with collector `traces.partition_granularity: DAY`; changing on an existing table replaces the table—blocked while `table_deletion_protection = true`, destructive when `false`) |
 | `spans_partition_expiration_days` | `0` | `otel_spans` (hourly or daily partitions on `start_time` via `spans_partition_type`, default `HOUR`) |
 | `logs_partition_expiration_days` | `0` | `otel_logs` (daily or hourly partitions on `timestamp` via `logs_partition_type`, default `DAY`) |
 | `metrics_partition_expiration_days` | `0` | `otel_metrics` (daily partitions on `timestamp`) |
 | `quarantine_partition_expiration_days` | `30` | `otel_quarantine` (daily partitions on `ingest_time`) |
 | `require_partition_filter` | `false` | All four tables (and `otel_alerts` when `enable_continuous_queries` is `true`) |
 | `allow_unprunable_views` | `false` | `v_gen_ai_logs`, `v_gen_ai_metric_exemplars`, and `v_gen_ai_agent_trajectory`: create them even with `require_partition_filter=true` |
-| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`) |
-| `table_deletion_protection` | `true` | Deletion protection on base tables (`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`) |
+| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`; changing on an existing table replaces the table—blocked while `table_deletion_protection = true`, destructive when `false`) |
+| `table_deletion_protection` | `true` | Deletion protection on base tables (`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`); blocks destructive table replacement (such as changing partition type) while `true` |
 | `spans_clustering` | `["service_name", "trace_id", "name"]` | `otel_spans` clustering (1–4 columns from `otel_spans_dedup` window) |
 | `logs_clustering` | `["service_name", "trace_id", "severity_number"]` | `otel_logs` clustering (1–4 columns from `otel_logs_dedup` window) |
 | `enable_search_indexes` | `false` | Master switch for create-only `CREATE SEARCH INDEX IF NOT EXISTS` jobs (`enable_spans_search_index`, `enable_logs_search_index`, `enable_metrics_search_index`) |
@@ -409,8 +409,11 @@ for both the signal tables and the quarantine table (when explicitly configured
 to `0`; leaving `quarantine.partition_expiration_days` unset in the collector
 defaults to 30 days). BigQuery allows at most 10,000 partitions per table, which is
 about 416 days of hourly partitions. The module partitions `otel_spans` by hour
-by default (`spans_partition_type = "HOUR"`, or `"DAY"` at creation time;
-changing `spans_partition_type` on an existing table forces replacement), and
+by default (`spans_partition_type = "HOUR"`, or `"DAY"` at creation time—pair
+`spans_partition_type = "DAY"` with collector `traces.partition_granularity: DAY`
+so startup validation does not emit a layout-drift warning; changing partition
+type on an existing table replaces the table, which is blocked while
+`table_deletion_protection = true` and destructive when `false`), and
 `otel_logs` too with `logs_partition_type = "HOUR"`, so with the default `0`
 such a table eventually reaches that limit; `check "hourly_partition_limit"`
 warns on plan/apply whenever an hourly-partitioned table has expiration `0` or
@@ -466,6 +469,17 @@ INDEX` statement fails because another creator, such as a collector with
 `auto_create.search_indexes`, indexed the table first, the job succeeds as well;
 any other error fails the job.
 
+- **Upgrading existing `enable_search_indexes = true` deployments.**
+  Because `enable_metrics_search_index` defaults to `false`, upgrading an
+  existing `enable_search_indexes = true` deployment without overriding it
+  removes `google_bigquery_job.otel_metrics_search_index[0]` from Terraform
+  state and omits the `metrics` key from `search_index_ddl` and
+  `search_index_job_ids`, without dropping the underlying search index in
+  BigQuery (search index jobs are create-only). To keep existing state and
+  outputs unchanged, set `enable_metrics_search_index = true`. If you want to
+  turn off metrics search indexing and stop index storage and refresh billing
+  on `otel_metrics`, leave `enable_metrics_search_index = false` and manually
+  run `DROP SEARCH INDEX` on `otel_metrics` in BigQuery.
 - **The apply waits for each job.** The provider records a job as soon as
   BigQuery accepts it, so the module then waits, for up to
   `search_index_job_wait_timeout_seconds` (default `300`), until BigQuery
@@ -721,8 +735,9 @@ before `terraform apply`). Provisioning
 Enterprise slots; to use `0`-baseline autoscaling instead, set
 `continuous_query_slot_capacity = 0` and `continuous_query_autoscale_max_slots`
 to a positive multiple of 50 (at most `500`), noting that a running Continuous
-Query still uses ~1 active slot continuously when idle so the reservation does
-not scale all the way down to zero billed slots. Terraform attaches a Pub/Sub
+Query still uses ~1 active slot continuously when idle, which triggers BigQuery
+Enterprise autoscaling's 50-slot minimum billing increment (a 50-slot billing
+floor while the job is running, rather than scaling to zero billed slots). Terraform attaches a Pub/Sub
 BigQuery subscription (`otel_alerts_pubsub_subscription_id`) on
 `otel-alerts-<dataset_id>` (or the sanitized topic in
 `otel_alerts_pubsub_topic_id`) to populate `otel_alerts` automatically, and you

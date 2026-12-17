@@ -35,10 +35,28 @@ run "dataset_billing_and_time_travel_defaults" {
 
   assert {
     condition = (
+      var.storage_billing_model == null &&
+      var.max_time_travel_hours == null &&
+      google_bigquery_dataset.otel.dataset_id == "otel"
+    )
+    error_message = "storage_billing_model and max_time_travel_hours must default to null so upgrades preserve out-of-band dataset settings."
+  }
+}
+
+run "dataset_billing_logical_and_168h_explicit" {
+  command = plan
+
+  variables {
+    storage_billing_model = "LOGICAL"
+    max_time_travel_hours = 168
+  }
+
+  assert {
+    condition = (
       google_bigquery_dataset.otel.storage_billing_model == "LOGICAL" &&
       google_bigquery_dataset.otel.max_time_travel_hours == "168"
     )
-    error_message = "otel dataset must default to LOGICAL storage_billing_model and 168h max_time_travel_hours."
+    error_message = "otel dataset must wire explicit LOGICAL storage_billing_model and 168h max_time_travel_hours."
   }
 }
 
@@ -56,6 +74,19 @@ run "dataset_billing_physical_and_48h_opt_in" {
       google_bigquery_dataset.otel.max_time_travel_hours == "48"
     )
     error_message = "otel dataset must wire opt-in PHYSICAL storage_billing_model and 48h max_time_travel_hours."
+  }
+}
+
+run "dataset_time_travel_96h_multiple_of_24_accepted" {
+  command = plan
+
+  variables {
+    max_time_travel_hours = 96
+  }
+
+  assert {
+    condition     = google_bigquery_dataset.otel.max_time_travel_hours == "96"
+    error_message = "otel dataset must accept multiples of 24 hours such as 96."
   }
 }
 
@@ -84,6 +115,26 @@ run "dataset_time_travel_above_max_rejected" {
 
   variables {
     max_time_travel_hours = 169
+  }
+
+  expect_failures = [var.max_time_travel_hours]
+}
+
+run "dataset_time_travel_non_multiple_of_24_60_rejected" {
+  command = plan
+
+  variables {
+    max_time_travel_hours = 60
+  }
+
+  expect_failures = [var.max_time_travel_hours]
+}
+
+run "dataset_time_travel_non_multiple_of_24_100_rejected" {
+  command = plan
+
+  variables {
+    max_time_travel_hours = 100
   }
 
   expect_failures = [var.max_time_travel_hours]
@@ -169,6 +220,25 @@ run "bg_zero_baseline_and_zero_autoscale_rejected" {
   expect_failures = [google_bigquery_reservation.background_indexing]
 }
 
+run "cq_baseline_plus_autoscale_at_500_boundary_passes" {
+  command = plan
+
+  variables {
+    enable_continuous_queries            = true
+    continuous_query_slot_capacity       = 250
+    continuous_query_autoscale_max_slots = 250
+  }
+
+  assert {
+    condition = (
+      google_bigquery_reservation.continuous_queries[0].slot_capacity == 250 &&
+      length(google_bigquery_reservation.continuous_queries[0].autoscale) == 1 &&
+      google_bigquery_reservation.continuous_queries[0].autoscale[0].max_slots == 250
+    )
+    error_message = "CONTINUOUS reservation must accept slot_capacity + autoscale_max_slots == 500."
+  }
+}
+
 run "cq_baseline_plus_autoscale_above_500_rejected" {
   command = plan
 
@@ -189,6 +259,26 @@ run "cq_autoscale_non_multiple_of_50_rejected" {
   }
 
   expect_failures = [var.continuous_query_autoscale_max_slots]
+}
+
+run "bg_slots_non_multiple_of_50_rejected" {
+  command = plan
+
+  variables {
+    background_reservation_slots = 25
+  }
+
+  expect_failures = [var.background_reservation_slots]
+}
+
+run "bg_slots_negative_rejected" {
+  command = plan
+
+  variables {
+    background_reservation_slots = -50
+  }
+
+  expect_failures = [var.background_reservation_slots]
 }
 
 run "bg_autoscale_non_multiple_of_50_rejected" {
@@ -402,6 +492,54 @@ run "spans_and_metrics_custom_search_index_ddl" {
   }
 }
 
+run "spans_and_logs_all_columns_search_index_ddl" {
+  command = plan
+
+  variables {
+    enable_search_indexes      = true
+    spans_search_index_columns = ["ALL COLUMNS"]
+    logs_search_index_columns  = ["ALL COLUMNS"]
+  }
+
+  assert {
+    condition = (
+      strcontains(output.search_index_ddl.spans, "CREATE SEARCH INDEX IF NOT EXISTS `otel_spans_search_idx`\nON `test-project.otel.otel_spans` (ALL COLUMNS) OPTIONS (analyzer = 'NO_OP_ANALYZER');") &&
+      strcontains(output.search_index_ddl.logs, "CREATE SEARCH INDEX IF NOT EXISTS `otel_logs_search_idx`\nON `test-project.otel.otel_logs` (ALL COLUMNS) OPTIONS (analyzer = 'NO_OP_ANALYZER');")
+    )
+    error_message = "ALL COLUMNS must be accepted and rendered without quotes for spans and logs search indexes."
+  }
+}
+
+run "spans_search_index_empty_list_rejected" {
+  command = plan
+
+  variables {
+    spans_search_index_columns = []
+  }
+
+  expect_failures = [var.spans_search_index_columns]
+}
+
+run "logs_search_index_empty_list_rejected" {
+  command = plan
+
+  variables {
+    logs_search_index_columns = []
+  }
+
+  expect_failures = [var.logs_search_index_columns]
+}
+
+run "metrics_search_index_empty_list_rejected" {
+  command = plan
+
+  variables {
+    metrics_search_index_columns = []
+  }
+
+  expect_failures = [var.metrics_search_index_columns]
+}
+
 run "spans_search_index_invalid_column_rejected" {
   command = plan
 
@@ -455,5 +593,23 @@ run "search_indexes_default_metrics_off_apply" {
       !contains(keys(output.search_index_job_ids), "metrics")
     )
     error_message = "Applying with default per-signal search index toggles must emit spans and logs job IDs without metrics."
+  }
+}
+
+run "search_indexes_upgrade_preserve_metrics_apply" {
+  variables {
+    enable_search_indexes       = true
+    enable_metrics_search_index = true
+  }
+
+  assert {
+    condition = (
+      length(google_bigquery_job.otel_metrics_search_index) == 1 &&
+      contains(keys(output.search_index_ddl), "metrics") &&
+      strcontains(output.search_index_ddl.metrics, "CREATE SEARCH INDEX IF NOT EXISTS `otel_metrics_trace_lookup_idx`\nON `test-project.otel.otel_metrics` (ALL COLUMNS) OPTIONS (analyzer = 'NO_OP_ANALYZER');") &&
+      length(keys(output.search_index_job_ids)) == 3 &&
+      startswith(output.search_index_job_ids.metrics, "otel_search_idx_metrics_")
+    )
+    error_message = "Upgrading enable_search_indexes = true with enable_metrics_search_index = true must preserve the metrics search index job, DDL, and job ID output."
   }
 }

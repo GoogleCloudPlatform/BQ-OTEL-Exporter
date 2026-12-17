@@ -97,24 +97,26 @@ variable "grant_auto_create" {
 # --- Enterprise governance ---
 
 variable "storage_billing_model" {
-  description = "BigQuery dataset storage billing model: LOGICAL (default, preserves existing deployments) or PHYSICAL (opt-in compressed physical bytes; BigQuery bills time-travel and fail-safe bytes separately under PHYSICAL and enforces a 14-day cooldown between model changes)."
+  description = "Optional BigQuery dataset storage billing model: LOGICAL or PHYSICAL (opt-in compressed physical bytes; BigQuery bills time-travel and fail-safe bytes separately under PHYSICAL and enforces a 14-day cooldown between model changes). Defaults to null (unset), leaving existing out-of-band dataset settings untouched on upgrade and using BigQuery's default (LOGICAL) on new datasets."
   type        = string
-  default     = "LOGICAL"
+  default     = null
+  nullable    = true
 
   validation {
-    condition     = contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)
-    error_message = "storage_billing_model must be LOGICAL or PHYSICAL."
+    condition     = var.storage_billing_model == null || contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)
+    error_message = "storage_billing_model must be null, LOGICAL, or PHYSICAL."
   }
 }
 
 variable "max_time_travel_hours" {
-  description = "BigQuery dataset time-travel retention window in whole hours (48 to 168; default 168 matches BigQuery's 7-day default). Lowering this reduces time-travel storage under PHYSICAL billing."
+  description = "Optional BigQuery dataset time-travel retention window in whole 24-hour increments (48, 72, 96, 120, 144, or 168 hours; 2 to 7 days). Defaults to null (unset), leaving existing out-of-band dataset settings untouched on upgrade and using BigQuery's 168-hour (7-day) default on new datasets. Lowering this reduces time-travel storage under PHYSICAL billing."
   type        = number
-  default     = 168
+  default     = null
+  nullable    = true
 
   validation {
-    condition     = var.max_time_travel_hours >= 48 && var.max_time_travel_hours <= 168 && floor(var.max_time_travel_hours) == var.max_time_travel_hours
-    error_message = "max_time_travel_hours must be a whole number of hours between 48 and 168."
+    condition     = var.max_time_travel_hours == null || contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)
+    error_message = "max_time_travel_hours must be null or a multiple of 24 hours between 48 and 168 (48, 72, 96, 120, 144, or 168)."
   }
 }
 
@@ -321,7 +323,7 @@ variable "enable_logs_search_index" {
 }
 
 variable "enable_metrics_search_index" {
-  description = "When enable_search_indexes is true, create the search index on otel_metrics. Defaults to false because metric queries typically prune via clustering on (service_name, metric_name, metric_type) rather than full-text search."
+  description = "When enable_search_indexes is true, create the search index on otel_metrics. Defaults to false because metric queries typically prune via clustering on (service_name, metric_name, metric_type) rather than full-text search. Upgrade note: existing enable_search_indexes = true deployments should set enable_metrics_search_index = true to keep state and search_index_* outputs unchanged, or run DROP SEARCH INDEX in BigQuery manually if they want index storage and refresh billing on otel_metrics to stop."
   type        = bool
   default     = false
 }
@@ -336,7 +338,7 @@ variable "spans_search_index_columns" {
       length(var.spans_search_index_columns) >= 1 &&
       length(distinct(var.spans_search_index_columns)) == length(var.spans_search_index_columns) &&
       (
-        (length(var.spans_search_index_columns) == 1 && var.spans_search_index_columns[0] == "ALL COLUMNS") ||
+        tolist(var.spans_search_index_columns) == tolist(["ALL COLUMNS"]) ||
         alltrue([for c in var.spans_search_index_columns : contains(["trace_id", "span_id", "parent_span_id", "trace_state", "name", "kind_name", "status", "attributes", "service_name", "resource", "resource_schema_url", "instrumentation_scope", "scope_schema_url", "events", "links", "object_refs"], c)])
       )
     )
@@ -365,7 +367,7 @@ variable "logs_search_index_columns" {
       length(var.logs_search_index_columns) >= 1 &&
       length(distinct(var.logs_search_index_columns)) == length(var.logs_search_index_columns) &&
       (
-        (length(var.logs_search_index_columns) == 1 && var.logs_search_index_columns[0] == "ALL COLUMNS") ||
+        tolist(var.logs_search_index_columns) == tolist(["ALL COLUMNS"]) ||
         alltrue([for c in var.logs_search_index_columns : contains(["timestamp_source", "trace_id", "span_id", "event_name", "severity_text", "body", "attributes", "service_name", "resource", "resource_schema_url", "instrumentation_scope", "scope_schema_url", "object_refs", "log_name", "insert_id"], c)])
       )
     )
@@ -394,7 +396,7 @@ variable "metrics_search_index_columns" {
       length(var.metrics_search_index_columns) >= 1 &&
       length(distinct(var.metrics_search_index_columns)) == length(var.metrics_search_index_columns) &&
       (
-        (length(var.metrics_search_index_columns) == 1 && var.metrics_search_index_columns[0] == "ALL COLUMNS") ||
+        tolist(var.metrics_search_index_columns) == tolist(["ALL COLUMNS"]) ||
         alltrue([for c in var.metrics_search_index_columns : contains(["service_name", "metric_name", "metric_description", "metric_unit", "metric_type", "aggregation_temporality", "attributes", "metric_metadata", "value_type", "exemplars", "resource", "resource_schema_url", "instrumentation_scope", "scope_schema_url", "point_fingerprint"], c)])
       )
     )
@@ -530,7 +532,7 @@ variable "continuous_query_slot_capacity" {
 }
 
 variable "continuous_query_autoscale_max_slots" {
-  description = "Maximum autoscaling slots added on top of continuous_query_slot_capacity for the CONTINUOUS reservation when enable_continuous_queries is set (0 disables autoscaling, or a whole multiple of 50 up to 500; continuous_query_slot_capacity + continuous_query_autoscale_max_slots cannot exceed 500). Note that a reservation running a Continuous Query still consumes ~1 active slot continuously when idle."
+  description = "Maximum autoscaling slots added on top of continuous_query_slot_capacity for the CONTINUOUS reservation when enable_continuous_queries is set (0 disables autoscaling, or a whole multiple of 50 up to 500; continuous_query_slot_capacity + continuous_query_autoscale_max_slots cannot exceed 500). Note that an idle running Continuous Query consumes ~1 active slot continuously, which triggers BigQuery Enterprise autoscaling's 50-slot minimum billing increment (50-slot floor while the job is running)."
   type        = number
   default     = 0
 
