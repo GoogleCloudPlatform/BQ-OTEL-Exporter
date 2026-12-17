@@ -326,3 +326,18 @@ podSecurityContext:
   fsGroup: 65532
   seccompProfile:
     type: RuntimeDefault
+
+# Optional Prometheus Operator PrometheusRule (monitoring.coreos.com/v1).
+# Disabled by default so clusters without the Prometheus Operator CRD can
+# install the chart unchanged. When enabled, renders the same alerting rules as
+# deploy/alerts/prometheus-rules.yaml.
+prometheusRule:
+  enabled: false
+  # Additional metadata.labels (for example `release: kube-prometheus-stack` to
+  # match a Prometheus Operator ruleSelector). Reserved chart identity labels
+  # (app.kubernetes.io/name, app.kubernetes.io/instance,
+  # app.kubernetes.io/component) cannot be overridden.
+  labels: {}
+  # Optional evaluation interval override applied to every rule group (for
+  # example "1m"). Empty preserves the standalone default ("30s").
+  interval: ""

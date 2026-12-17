@@ -7,14 +7,18 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +53,20 @@ type OTLPHTTPSinkOptions struct {
 	// MaxAttempts bounds the attempts made for one batch, the first one
 	// included. Zero means 5.
 	MaxAttempts int
+	// Headers are sent with every request, for example to authenticate.
+	// ParseOTLPHeaders describes what makes a header valid. Because a
+	// header can carry a credential, headers need an https endpoint or a
+	// loopback host.
+	Headers []OTLPHeader
+	// RootCAs, when set, verifies an https receiver's certificate instead
+	// of the system roots. LoadOTLPCAFile reads one from a PEM file.
+	RootCAs *x509.CertPool
+	// InsecureSkipVerify turns off verification of an https receiver's
+	// certificate. It is accepted only for a loopback endpoint.
+	InsecureSkipVerify bool
+	// Compression is OTLPCompressionGzip to gzip request bodies, or empty
+	// or OTLPCompressionNone to send them as they are.
+	Compression string
 }
 
 // OTLPHTTPSink sends replayed batches to an OTLP/HTTP receiver, such as an
@@ -68,6 +86,13 @@ type OTLPHTTPSinkOptions struct {
 // batch (a wrong URL or missing credentials, for example), so the next run
 // retries it.
 //
+// TLS connections need TLS 1.2 or later.
+//
+// A sink that skips TLS verification, or that sends headers over plain
+// http, is safe only while its endpoint really is on this host. Such a sink
+// therefore connects to loopback addresses only, whatever the host name
+// resolves to, and never through a proxy.
+//
 // The sink owns its HTTP transport. Close releases the transport's
 // connections.
 type OTLPHTTPSink struct {
@@ -76,6 +101,8 @@ type OTLPHTTPSink struct {
 	client      *http.Client
 	transport   *http.Transport
 	maxAttempts int
+	headers     []OTLPHeader
+	gzip        bool
 	sleep       func(context.Context, time.Duration) error
 	backoff     func(int) time.Duration
 }
@@ -86,25 +113,56 @@ type OTLPHTTPSink struct {
 func NewOTLPHTTPSink(endpoint string, opts OTLPHTTPSinkOptions) (*OTLPHTTPSink, error) {
 	u, err := url.Parse(strings.TrimSpace(endpoint))
 	if err != nil {
-		return nil, fmt.Errorf("invalid OTLP endpoint: %w", err)
+		// The parse error quotes the URL, which may hold a password.
+		return nil, errors.New("invalid OTLP endpoint: malformed URL")
 	}
 	switch {
+	case u.User != nil || strings.Contains(u.Host, "@") || strings.Contains(u.Opaque, "@") || strings.Contains(u.Path, "@"):
+		// Checked first, and without quoting the URL, so that no later
+		// message can show a user name or password.
+		return nil, errors.New("invalid OTLP endpoint: user information is not permitted in the URL; send credentials in a header")
 	case u.Scheme != "http" && u.Scheme != "https":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: the scheme must be http or https", u.Redacted())
+		return nil, errors.New("invalid OTLP endpoint: the scheme must be http or https")
 	case u.Host == "":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: it names no host", u.Redacted())
-	case u.RawQuery != "" || u.Fragment != "":
-		return nil, fmt.Errorf("invalid OTLP endpoint %q: it must not carry a query or fragment", u.Redacted())
+		return nil, errors.New("invalid OTLP endpoint: it names no host")
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "":
+		return nil, errors.New("invalid OTLP endpoint: it must not carry a query or fragment")
 	case opts.Timeout < 0:
 		return nil, fmt.Errorf("OTLP timeout must not be negative, got %v", opts.Timeout)
 	case opts.MaxAttempts < 0:
 		return nil, fmt.Errorf("OTLP max attempts must not be negative, got %d", opts.MaxAttempts)
+	case opts.InsecureSkipVerify && opts.RootCAs != nil:
+		return nil, errors.New("skipping TLS verification cannot be combined with a custom CA bundle")
+	case opts.RootCAs != nil && u.Scheme != "https":
+		return nil, fmt.Errorf("invalid OTLP endpoint %q: a custom CA bundle needs an https endpoint", u.Redacted())
+	case opts.InsecureSkipVerify && u.Scheme != "https":
+		return nil, fmt.Errorf("invalid OTLP endpoint %q: skipping TLS verification needs an https endpoint", u.Redacted())
+	case opts.InsecureSkipVerify && !isLoopbackHost(u.Hostname()):
+		return nil, fmt.Errorf("invalid OTLP endpoint %q: TLS verification can be skipped only for a loopback host (localhost, 127.0.0.0/8, or ::1)", u.Redacted())
+	case len(opts.Headers) > 0 && u.Scheme != "https" && !isLoopbackHost(u.Hostname()):
+		return nil, fmt.Errorf("invalid OTLP endpoint %q: headers can carry credentials, so they need an https endpoint or a loopback host (localhost, 127.0.0.0/8, or ::1)", u.Redacted())
+	}
+	gzipBodies, err := parseOTLPCompression(opts.Compression)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOTLPHeaders(opts.Headers); err != nil {
+		return nil, fmt.Errorf("invalid OTLP headers: %w", err)
 	}
 	var transport *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		transport = dt.Clone()
 	} else {
 		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.TLSClientConfig = otlpTLSConfig(transport.TLSClientConfig, opts)
+	if otlpLoopbackOnly(u.Scheme, opts) {
+		// A proxy would carry the unverified TLS session or the cleartext
+		// headers off this host, and the environment's proxy rules do not
+		// exempt every spelling of a loopback host ("LOCALHOST").
+		transport.Proxy = nil
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, Control: loopbackOnlyControl}
+		transport.DialContext = dialer.DialContext
 	}
 	return &OTLPHTTPSink{
 		endpoint: strings.TrimRight(u.String(), "/"),
@@ -118,8 +176,47 @@ func NewOTLPHTTPSink(endpoint string, opts OTLPHTTPSinkOptions) (*OTLPHTTPSink, 
 		},
 		transport:   transport,
 		maxAttempts: cmp.Or(opts.MaxAttempts, defaultOTLPMaxAttempts),
+		headers:     slices.Clone(opts.Headers),
+		gzip:        gzipBodies,
 		sleep:       sleepContext,
 	}, nil
+}
+
+// otlpLoopbackOnly reports whether the options are safe only for an
+// endpoint on this host: TLS without verification, or headers over plain
+// http. NewOTLPHTTPSink accepts them only with a loopback host name; the
+// sink's transport then also refuses proxies and non-loopback addresses.
+func otlpLoopbackOnly(scheme string, opts OTLPHTTPSinkOptions) bool {
+	return opts.InsecureSkipVerify || (scheme == "http" && len(opts.Headers) > 0)
+}
+
+// String returns a summary of the sink with header values redacted.
+func (s *OTLPHTTPSink) String() string {
+	if s == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("OTLPHTTPSink{endpoint:%q, headers:%v, gzip:%t}", s.display, s.headers, s.gzip)
+}
+
+// Format implements fmt.Formatter so that every verb, %#v and %+v included,
+// prints the redacted summary without exposing header values.
+func (s *OTLPHTTPSink) Format(f fmt.State, _ rune) {
+	_, _ = io.WriteString(f, s.String())
+}
+
+// otlpTLSConfig returns the sink's TLS settings: a copy of base, the
+// settings of the transport the sink's own was cloned from, with opts
+// applied. The TLS 1.2 floor is set explicitly rather than left to the
+// crypto/tls default, and a higher floor in base is kept.
+func otlpTLSConfig(base *tls.Config, opts OTLPHTTPSinkOptions) *tls.Config {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if base != nil {
+		cfg = base.Clone()
+		cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
+	}
+	cfg.RootCAs = opts.RootCAs
+	cfg.InsecureSkipVerify = opts.InsecureSkipVerify
+	return cfg
 }
 
 // ExportTraces implements Sink.
@@ -211,6 +308,13 @@ func unmarshalOTLPResponse(r otlpResponse, body []byte, isJSON bool) error {
 // send posts body to path, retrying as the type comment describes. unit
 // names the items partial success counts.
 func (s *OTLPHTTPSink) send(ctx context.Context, path string, body []byte, unit string, partial partialSuccessFunc) error {
+	if s.gzip {
+		compressed, err := gzipOTLPBody(body)
+		if err != nil {
+			return fmt.Errorf("compressing the OTLP request: %w", err)
+		}
+		body = compressed
+	}
 	for attempt := 1; ; attempt++ {
 		retry, wait, err := s.post(ctx, path, body, unit, partial)
 		if err == nil {
@@ -245,7 +349,13 @@ func (s *OTLPHTTPSink) post(ctx context.Context, path string, body []byte, unit 
 	if err != nil {
 		return false, 0, &PermanentError{Err: fmt.Errorf("building the OTLP request: %w", err)}
 	}
+	for _, h := range s.headers {
+		req.Header.Set(h.Name, h.Value)
+	}
 	req.Header.Set("Content-Type", otlpProtobufContentType)
+	if s.gzip {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return true, 0, fmt.Errorf("POST %s%s: %w", s.display, path, err)

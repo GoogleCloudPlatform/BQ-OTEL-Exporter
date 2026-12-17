@@ -13,15 +13,36 @@ tests:
   config:
     project: my-project
     dataset: otel
+    timeout: 500ms
+    endpoint:
+      url: 127.0.0.1:1
+      insecure: true
+      without_authentication: true
+    retry_on_failure:
+      enabled: false
     traces:
       table: otel_spans
     logs:
       table: otel_logs
-  skip_lifecycle: true
   goleak:
     ignore:
       top:
         - "go.opencensus.io/stats/view.(*worker).start"
+      any:
+        - "cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"
+
+sending_queue:
+  support: has_overrides
+  rationale: >-
+    Consumer concurrency matches the in-flight request window of the BigQuery
+    Storage Write API client; more consumers only add export attempts that
+    wait on that window. Batching stays off, which is also the default while
+    the pkg.exporterhelper.queueBatchEnabled feature gate is disabled.
+  overrides:
+    enabled: true
+    num_consumers: 8
+    batch:
+      enabled: false
 
 # Delivery-critical self-telemetry.
 #
