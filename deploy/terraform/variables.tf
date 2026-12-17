@@ -96,6 +96,28 @@ variable "grant_auto_create" {
 
 # --- Enterprise governance ---
 
+variable "storage_billing_model" {
+  description = "BigQuery dataset storage billing model: LOGICAL (default, preserves existing deployments) or PHYSICAL (opt-in compressed physical bytes; BigQuery bills time-travel and fail-safe bytes separately under PHYSICAL and enforces a 14-day cooldown between model changes)."
+  type        = string
+  default     = "LOGICAL"
+
+  validation {
+    condition     = contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)
+    error_message = "storage_billing_model must be LOGICAL or PHYSICAL."
+  }
+}
+
+variable "max_time_travel_hours" {
+  description = "BigQuery dataset time-travel retention window in whole hours (48 to 168; default 168 matches BigQuery's 7-day default). Lowering this reduces time-travel storage under PHYSICAL billing."
+  type        = number
+  default     = 168
+
+  validation {
+    condition     = var.max_time_travel_hours >= 48 && var.max_time_travel_hours <= 168 && floor(var.max_time_travel_hours) == var.max_time_travel_hours
+    error_message = "max_time_travel_hours must be a whole number of hours between 48 and 168."
+  }
+}
+
 variable "kms_key_name" {
   description = "Cloud KMS key resource name for CMEK encryption of the BigQuery dataset and tables. Leave empty to use Google-managed encryption. When set, also grants the BigQuery service agent decrypt permission on the key."
   type        = string
@@ -220,6 +242,17 @@ variable "allow_unprunable_views" {
 
 # --- Table layout, search indexes, and BACKGROUND indexing reservation ---
 
+variable "spans_partition_type" {
+  description = "Creation-time time partitioning granularity for otel_spans (HOUR or DAY). Existing BigQuery tables cannot be repartitioned in place; changing this on an existing table forces replacement."
+  type        = string
+  default     = "HOUR"
+
+  validation {
+    condition     = contains(["HOUR", "DAY"], var.spans_partition_type)
+    error_message = "spans_partition_type must be HOUR or DAY."
+  }
+}
+
 variable "logs_partition_type" {
   description = "Creation-time time partitioning granularity for otel_logs (DAY or HOUR). Existing BigQuery tables cannot be repartitioned in place."
   type        = string
@@ -229,6 +262,12 @@ variable "logs_partition_type" {
     condition     = contains(["DAY", "HOUR"], var.logs_partition_type)
     error_message = "logs_partition_type must be DAY or HOUR."
   }
+}
+
+variable "table_deletion_protection" {
+  description = "Deletion protection on the base OTel tables (otel_spans, otel_logs, otel_metrics, otel_quarantine). Defaults to true to match the Google provider default; set to false in ephemeral or test environments so terraform destroy can remove tables."
+  type        = bool
+  default     = true
 }
 
 variable "spans_clustering" {
@@ -264,13 +303,60 @@ variable "logs_clustering" {
 }
 
 variable "enable_search_indexes" {
-  description = "Run create-only CREATE SEARCH INDEX IF NOT EXISTS DDL jobs on otel_spans, otel_logs, and otel_metrics. BigQuery limits each base table to 1 search index and 1 analyzer; edits after initial creation never drop or rebuild an existing index."
+  description = "Master switch to run create-only CREATE SEARCH INDEX IF NOT EXISTS DDL jobs on signal tables enabled via enable_spans_search_index (default true), enable_logs_search_index (default true), and enable_metrics_search_index (default false). BigQuery limits each base table to 1 search index and 1 analyzer; edits after initial creation never drop or rebuild an existing index."
   type        = bool
   default     = false
 }
 
+variable "enable_spans_search_index" {
+  description = "When enable_search_indexes is true, create the search index on otel_spans."
+  type        = bool
+  default     = true
+}
+
+variable "enable_logs_search_index" {
+  description = "When enable_search_indexes is true, create the search index on otel_logs."
+  type        = bool
+  default     = true
+}
+
+variable "enable_metrics_search_index" {
+  description = "When enable_search_indexes is true, create the search index on otel_metrics. Defaults to false because metric queries typically prune via clustering on (service_name, metric_name, metric_type) rather than full-text search."
+  type        = bool
+  default     = false
+}
+
+variable "spans_search_index_columns" {
+  description = "Columns indexed on otel_spans when enable_search_indexes and enable_spans_search_index are true, or [\"ALL COLUMNS\"] to index all supported STRING and JSON columns."
+  type        = list(string)
+  default     = ["trace_id", "span_id"]
+
+  validation {
+    condition = (
+      length(var.spans_search_index_columns) >= 1 &&
+      length(distinct(var.spans_search_index_columns)) == length(var.spans_search_index_columns) &&
+      (
+        (length(var.spans_search_index_columns) == 1 && var.spans_search_index_columns[0] == "ALL COLUMNS") ||
+        alltrue([for c in var.spans_search_index_columns : contains(["trace_id", "span_id", "parent_span_id", "trace_state", "name", "kind_name", "status", "attributes", "service_name", "resource", "resource_schema_url", "instrumentation_scope", "scope_schema_url", "events", "links", "object_refs"], c)])
+      )
+    )
+    error_message = "spans_search_index_columns must be [\"ALL COLUMNS\"] or 1+ unique indexable otel_spans STRING, JSON, or STRUCT columns."
+  }
+}
+
+variable "spans_search_index_analyzer" {
+  description = "Analyzer for the otel_spans search index when enable_search_indexes and enable_spans_search_index are true: NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
+  type        = string
+  default     = "NO_OP_ANALYZER"
+
+  validation {
+    condition     = contains(["NO_OP_ANALYZER", "LOG_ANALYZER", "PATTERN_ANALYZER"], var.spans_search_index_analyzer)
+    error_message = "spans_search_index_analyzer must be NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
+  }
+}
+
 variable "logs_search_index_columns" {
-  description = "Columns indexed on otel_logs when enable_search_indexes is true, or [\"ALL COLUMNS\"] to index all supported STRING and JSON columns."
+  description = "Columns indexed on otel_logs when enable_search_indexes and enable_logs_search_index are true, or [\"ALL COLUMNS\"] to index all supported STRING and JSON columns."
   type        = list(string)
   default     = ["trace_id", "span_id"]
 
@@ -288,13 +374,42 @@ variable "logs_search_index_columns" {
 }
 
 variable "logs_search_index_analyzer" {
-  description = "Analyzer for the otel_logs search index when enable_search_indexes is true: NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
+  description = "Analyzer for the otel_logs search index when enable_search_indexes and enable_logs_search_index are true: NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
   type        = string
   default     = "NO_OP_ANALYZER"
 
   validation {
     condition     = contains(["NO_OP_ANALYZER", "LOG_ANALYZER", "PATTERN_ANALYZER"], var.logs_search_index_analyzer)
     error_message = "logs_search_index_analyzer must be NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
+  }
+}
+
+variable "metrics_search_index_columns" {
+  description = "Columns indexed on otel_metrics when enable_search_indexes and enable_metrics_search_index are true, or [\"ALL COLUMNS\"] to index all supported STRING and JSON columns."
+  type        = list(string)
+  default     = ["ALL COLUMNS"]
+
+  validation {
+    condition = (
+      length(var.metrics_search_index_columns) >= 1 &&
+      length(distinct(var.metrics_search_index_columns)) == length(var.metrics_search_index_columns) &&
+      (
+        (length(var.metrics_search_index_columns) == 1 && var.metrics_search_index_columns[0] == "ALL COLUMNS") ||
+        alltrue([for c in var.metrics_search_index_columns : contains(["service_name", "metric_name", "metric_description", "metric_unit", "metric_type", "aggregation_temporality", "attributes", "metric_metadata", "value_type", "exemplars", "resource", "resource_schema_url", "instrumentation_scope", "scope_schema_url", "point_fingerprint"], c)])
+      )
+    )
+    error_message = "metrics_search_index_columns must be [\"ALL COLUMNS\"] or 1+ unique indexable otel_metrics STRING, JSON, or STRUCT columns."
+  }
+}
+
+variable "metrics_search_index_analyzer" {
+  description = "Analyzer for the otel_metrics search index when enable_search_indexes and enable_metrics_search_index are true: NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
+  type        = string
+  default     = "NO_OP_ANALYZER"
+
+  validation {
+    condition     = contains(["NO_OP_ANALYZER", "LOG_ANALYZER", "PATTERN_ANALYZER"], var.metrics_search_index_analyzer)
+    error_message = "metrics_search_index_analyzer must be NO_OP_ANALYZER, LOG_ANALYZER, or PATTERN_ANALYZER."
   }
 }
 
@@ -316,13 +431,24 @@ variable "enable_background_reservation" {
 }
 
 variable "background_reservation_slots" {
-  description = "Baseline slot capacity for the BACKGROUND reservation when enable_background_reservation is true (whole multiple of 50, at least 50)."
+  description = "Baseline slot capacity for the BACKGROUND reservation when enable_background_reservation is true (0 or a whole multiple of 50; 0 is allowed only when background_reservation_autoscale_max_slots > 0)."
   type        = number
   default     = 50
 
   validation {
-    condition     = var.background_reservation_slots >= 50 && var.background_reservation_slots % 50 == 0 && floor(var.background_reservation_slots) == var.background_reservation_slots
-    error_message = "background_reservation_slots must be a whole multiple of 50 (at least 50)."
+    condition     = var.background_reservation_slots >= 0 && var.background_reservation_slots % 50 == 0 && floor(var.background_reservation_slots) == var.background_reservation_slots
+    error_message = "background_reservation_slots must be 0 or a whole multiple of 50."
+  }
+}
+
+variable "background_reservation_autoscale_max_slots" {
+  description = "Maximum autoscaling slots added on top of background_reservation_slots for the BACKGROUND reservation when enable_background_reservation is true (0 disables autoscaling, or a whole multiple of 50)."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.background_reservation_autoscale_max_slots >= 0 && var.background_reservation_autoscale_max_slots % 50 == 0 && floor(var.background_reservation_autoscale_max_slots) == var.background_reservation_autoscale_max_slots
+    error_message = "background_reservation_autoscale_max_slots must be 0 or a whole multiple of 50."
   }
 }
 
@@ -393,13 +519,24 @@ variable "enable_continuous_queries" {
 }
 
 variable "continuous_query_slot_capacity" {
-  description = "Baseline slot capacity of the BigQuery reservation created for CONTINUOUS jobs when enable_continuous_queries is set (whole multiple of 50 from 50 to 500; each continuous query job needs at least 10 slots to start, while Enterprise reservation baseline capacity is configured in multiples of 50 up to the 500-slot CONTINUOUS cap)."
+  description = "Baseline slot capacity of the BigQuery reservation created for CONTINUOUS jobs when enable_continuous_queries is set (whole multiple of 50 from 0 to 500; 0 is allowed when continuous_query_autoscale_max_slots > 0, and baseline + autoscale max_slots cannot exceed BigQuery's 500-slot CONTINUOUS cap)."
   type        = number
   default     = 100
 
   validation {
-    condition     = var.continuous_query_slot_capacity >= 50 && var.continuous_query_slot_capacity <= 500 && var.continuous_query_slot_capacity % 50 == 0 && floor(var.continuous_query_slot_capacity) == var.continuous_query_slot_capacity
-    error_message = "continuous_query_slot_capacity must be a whole multiple of 50 between 50 and 500."
+    condition     = var.continuous_query_slot_capacity >= 0 && var.continuous_query_slot_capacity <= 500 && var.continuous_query_slot_capacity % 50 == 0 && floor(var.continuous_query_slot_capacity) == var.continuous_query_slot_capacity
+    error_message = "continuous_query_slot_capacity must be a whole multiple of 50 between 0 and 500."
+  }
+}
+
+variable "continuous_query_autoscale_max_slots" {
+  description = "Maximum autoscaling slots added on top of continuous_query_slot_capacity for the CONTINUOUS reservation when enable_continuous_queries is set (0 disables autoscaling, or a whole multiple of 50 up to 500; continuous_query_slot_capacity + continuous_query_autoscale_max_slots cannot exceed 500). Note that a reservation running a Continuous Query still consumes ~1 active slot continuously when idle."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.continuous_query_autoscale_max_slots >= 0 && var.continuous_query_autoscale_max_slots <= 500 && var.continuous_query_autoscale_max_slots % 50 == 0 && floor(var.continuous_query_autoscale_max_slots) == var.continuous_query_autoscale_max_slots
+    error_message = "continuous_query_autoscale_max_slots must be a whole multiple of 50 between 0 and 500."
   }
 }
 

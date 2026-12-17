@@ -374,18 +374,26 @@ require a partition filter on queries:
 
 | Variable | Default | Applies to |
 |:---|:---|:---|
-| `spans_partition_expiration_days` | `0` | `otel_spans` (hourly partitions on `start_time`) |
+| `storage_billing_model` | `"LOGICAL"` | `otel` dataset storage billing (`LOGICAL` default, or opt-in `PHYSICAL` compressed bytes) |
+| `max_time_travel_hours` | `168` | `otel` dataset time-travel retention window in whole hours (`48` to `168`) |
+| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; changing on an existing table forces replacement) |
+| `spans_partition_expiration_days` | `0` | `otel_spans` (hourly or daily partitions on `start_time` via `spans_partition_type`, default `HOUR`) |
 | `logs_partition_expiration_days` | `0` | `otel_logs` (daily or hourly partitions on `timestamp` via `logs_partition_type`, default `DAY`) |
 | `metrics_partition_expiration_days` | `0` | `otel_metrics` (daily partitions on `timestamp`) |
 | `quarantine_partition_expiration_days` | `30` | `otel_quarantine` (daily partitions on `ingest_time`) |
 | `require_partition_filter` | `false` | All four tables (and `otel_alerts` when `enable_continuous_queries` is `true`) |
 | `allow_unprunable_views` | `false` | `v_gen_ai_logs`, `v_gen_ai_metric_exemplars`, and `v_gen_ai_agent_trajectory`: create them even with `require_partition_filter=true` |
 | `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`) |
+| `table_deletion_protection` | `true` | Deletion protection on base tables (`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`) |
 | `spans_clustering` | `["service_name", "trace_id", "name"]` | `otel_spans` clustering (1–4 columns from `otel_spans_dedup` window) |
 | `logs_clustering` | `["service_name", "trace_id", "severity_number"]` | `otel_logs` clustering (1–4 columns from `otel_logs_dedup` window) |
-| `enable_search_indexes` | `false` | Create-only `CREATE SEARCH INDEX IF NOT EXISTS` jobs (`logs_search_index_columns`, `logs_search_index_analyzer`) |
+| `enable_search_indexes` | `false` | Master switch for create-only `CREATE SEARCH INDEX IF NOT EXISTS` jobs (`enable_spans_search_index`, `enable_logs_search_index`, `enable_metrics_search_index`) |
+| `enable_spans_search_index` | `true` | Create the `otel_spans` search index when `enable_search_indexes=true` (`spans_search_index_columns`, `spans_search_index_analyzer`) |
+| `enable_logs_search_index` | `true` | Create the `otel_logs` search index when `enable_search_indexes=true` (`logs_search_index_columns`, `logs_search_index_analyzer`) |
+| `enable_metrics_search_index` | `false` | Opt-in search index on `otel_metrics` when `enable_search_indexes=true` (`metrics_search_index_columns`, `metrics_search_index_analyzer`) |
 | `search_index_job_wait_timeout_seconds` | `300` | Seconds `terraform apply` waits for each search index job to finish (`0` does not wait); see [Search Index Jobs](#search-index-jobs) |
-| `enable_background_reservation` | `false` | Enterprise/Enterprise Plus `BACKGROUND` reservation (`background_reservation_slots`, default `50`) for search index maintenance |
+| `enable_background_reservation` | `false` | Enterprise/Enterprise Plus `BACKGROUND` reservation (`background_reservation_slots`, default `50`, or `0` with `background_reservation_autoscale_max_slots > 0`) for search index maintenance |
+| `background_reservation_autoscale_max_slots` | `0` | Optional autoscaling ceiling (multiple of 50) added on top of `background_reservation_slots` for the `BACKGROUND` reservation |
 
 ```bash
 terraform -chdir=deploy/terraform apply \
@@ -400,15 +408,19 @@ expiration. This matches the collector's `partition_expiration_days` options
 for both the signal tables and the quarantine table (when explicitly configured
 to `0`; leaving `quarantine.partition_expiration_days` unset in the collector
 defaults to 30 days). BigQuery allows at most 10,000 partitions per table, which is
-about 416 days of hourly partitions. The module always partitions `otel_spans`
-by hour, and `otel_logs` too with `logs_partition_type = "HOUR"`, so with the
-default `0` such a table eventually reaches that limit; set
-`spans_partition_expiration_days` (and, for hourly logs,
-`logs_partition_expiration_days`) to 416 or less to stay under it. The module
-always partitions `otel_metrics` by day, but a table the collector creates
-with hourly partitions (the default for `otel_spans`, or
-`logs.partition_granularity: HOUR` / `metrics.partition_granularity: HOUR`)
-needs the same bound on that table's `partition_expiration_days`.
+about 416 days of hourly partitions. The module partitions `otel_spans` by hour
+by default (`spans_partition_type = "HOUR"`, or `"DAY"` at creation time;
+changing `spans_partition_type` on an existing table forces replacement), and
+`otel_logs` too with `logs_partition_type = "HOUR"`, so with the default `0`
+such a table eventually reaches that limit; `check "hourly_partition_limit"`
+warns on plan/apply whenever an hourly-partitioned table has expiration `0` or
+`> 416` days. Set `spans_partition_expiration_days` (and, for hourly logs,
+`logs_partition_expiration_days`) to 416 or less—or switch to `"DAY"`
+partitioning—to stay under the ceiling. The module always partitions
+`otel_metrics` by day, but a table the collector creates with hourly partitions
+(the default for `otel_spans`, or `logs.partition_granularity: HOUR` /
+`metrics.partition_granularity: HOUR`) needs the same bound on that table's
+`partition_expiration_days`.
 
 With `require_partition_filter=true`, BigQuery rejects a query over these
 tables, over `otel_alerts` (partitioned daily on `event_time`, when
@@ -441,8 +453,12 @@ spans without `mcp.method.name` group under `mcp_method_name IS NULL`).
 
 ### Search Index Jobs
 
-With `enable_search_indexes=true`, the module runs one BigQuery job per signal
-table. Each job runs a script that creates the table's search index only when
+With `enable_search_indexes=true`, the module runs one BigQuery job per enabled
+signal table (`enable_spans_search_index` default `true`,
+`enable_logs_search_index` default `true`, and `enable_metrics_search_index`
+default `false`, since metric queries typically filter on clustered
+`(service_name, metric_name, metric_type)` rather than full-text search). Each
+job runs a script that creates the table's search index only when
 `INFORMATION_SCHEMA.SEARCH_INDEXES` lists no index on the table. BigQuery
 allows a table one search index, so a table that already has one, under any
 name, keeps it, and the job succeeds without changing it. If the `CREATE SEARCH
@@ -474,11 +490,13 @@ any other error fails the job.
   again. The module tells by the table's creation time, so updating a table
   in place (clustering, labels, partition expiration) leaves its job alone.
 - **A changed index definition is reported, not applied.** Changing
-  `logs_search_index_columns` or `logs_search_index_analyzer` after the logs
-  job has run plans no job change and leaves the existing index as it is.
+  `spans_search_index_columns`/`spans_search_index_analyzer`,
+  `logs_search_index_columns`/`logs_search_index_analyzer`, or
+  `metrics_search_index_columns`/`metrics_search_index_analyzer` after a job
+  has run plans no job change and leaves the existing index as it is.
   Every plan and apply then warns, through the `search_index_definitions`
   check, that the job ran with a different definition. To rebuild the index,
-  drop it with `DROP SEARCH INDEX` first, then retry the logs job with
+  drop it with `DROP SEARCH INDEX` first, then retry that signal's job with
   `-replace`. Replacing the job without dropping the index only ends the
   warning, because the job leaves an existing index alone. To keep the index,
   set the variables back.
@@ -675,7 +693,8 @@ bindings, and Enterprise `CONTINUOUS` reservation assignment:
 | Variable | Default | Purpose |
 |:---|:---|:---|
 | `enable_continuous_queries` | `false` | Create `otel_alerts`, the Pub/Sub alert topic and BigQuery subscription, the Continuous Queries service account and IAM bindings, and the `CONTINUOUS` reservation assignment |
-| `continuous_query_slot_capacity` | `100` | Baseline slot capacity for the `CONTINUOUS` reservation (whole multiple of 50 from 50 to 500) |
+| `continuous_query_slot_capacity` | `100` | Baseline slot capacity for the `CONTINUOUS` reservation (whole multiple of 50 from 0 to 500; 0 allowed when `continuous_query_autoscale_max_slots > 0`) |
+| `continuous_query_autoscale_max_slots` | `0` | Optional autoscaling ceiling (multiple of 50 up to 500; baseline + autoscale max_slots <= 500) added on top of `continuous_query_slot_capacity` |
 | `continuous_query_edition` | `ENTERPRISE` | BigQuery edition for the `CONTINUOUS` reservation: `ENTERPRISE` or `ENTERPRISE_PLUS` |
 | `continuous_query_max_turn_input_tokens` | `100000` | Stateless per-span input token threshold rendered into `token_budget_burn.sql` |
 | `continuous_query_max_turn_output_tokens` | `32000` | Stateless per-span output token threshold rendered into `token_budget_burn.sql` |
@@ -699,13 +718,18 @@ Pub/Sub service agent has not yet been provisioned, run
 `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`
 before `terraform apply`). Provisioning
 `continuous_query_slot_capacity = 100` creates 100 always-on baseline
-Enterprise slots; Terraform attaches a Pub/Sub BigQuery subscription
-(`otel_alerts_pubsub_subscription_id`) on `otel-alerts-<dataset_id>` (or the
-sanitized topic in `otel_alerts_pubsub_topic_id`) to populate `otel_alerts`
-automatically, and you can add extra pull/push subscriptions for external
-alert consumers. Terraform renders the SQL templates into
-`continuous_queries_rendered_sql` and prints ready-to-run stdin-piped
-`bq query --continuous=true` commands in `continuous_queries_bq_cli_commands`.
-See [`deploy/continuous-queries/README.md`](continuous-queries/README.md) for
-IAM roles, replay/watermark/150-day runtime limits, and downstream
-deduplication on `alert_id`.
+Enterprise slots; to use `0`-baseline autoscaling instead, set
+`continuous_query_slot_capacity = 0` and `continuous_query_autoscale_max_slots`
+to a positive multiple of 50 (at most `500`), noting that a running Continuous
+Query still uses ~1 active slot continuously when idle so the reservation does
+not scale all the way down to zero billed slots. Terraform attaches a Pub/Sub
+BigQuery subscription (`otel_alerts_pubsub_subscription_id`) on
+`otel-alerts-<dataset_id>` (or the sanitized topic in
+`otel_alerts_pubsub_topic_id`) to populate `otel_alerts` automatically, and you
+can add extra pull/push subscriptions for external alert consumers. Terraform
+renders the SQL templates into `continuous_queries_rendered_sql` and prints
+ready-to-run stdin-piped `bq query --continuous=true` commands in
+`continuous_queries_bq_cli_commands`. See
+[`deploy/continuous-queries/README.md`](continuous-queries/README.md) for IAM
+roles, replay/watermark/150-day runtime limits, and downstream deduplication on
+`alert_id`.

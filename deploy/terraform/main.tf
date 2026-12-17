@@ -59,8 +59,10 @@ locals {
 # --- Dataset ---
 
 resource "google_bigquery_dataset" "otel" {
-  dataset_id = var.dataset_id
-  location   = var.location
+  dataset_id            = var.dataset_id
+  location              = var.location
+  storage_billing_model = var.storage_billing_model
+  max_time_travel_hours = tostring(var.max_time_travel_hours)
 
   dynamic "default_encryption_configuration" {
     for_each = var.kms_key_name == "" ? [] : [1]
@@ -84,14 +86,15 @@ resource "google_bigquery_dataset" "otel" {
 # expiration. require_partition_filter is set on the table itself, because the
 # time_partitioning argument of that name is deprecated.
 
-# otel_spans: 28-column v1.0.0 span table, hourly-partitioned on start_time,
-# clustered by var.spans_clustering (default: service_name, trace_id, name).
+# otel_spans: 28-column v1.0.0 span table, HOUR- or DAY-partitioned on
+# start_time, clustered by var.spans_clustering (default: service_name, trace_id, name).
 resource "google_bigquery_table" "otel_spans" {
-  dataset_id = google_bigquery_dataset.otel.dataset_id
-  table_id   = var.spans_table
+  dataset_id          = google_bigquery_dataset.otel.dataset_id
+  table_id            = var.spans_table
+  deletion_protection = var.table_deletion_protection
 
   time_partitioning {
-    type          = "HOUR"
+    type          = var.spans_partition_type
     field         = "start_time"
     expiration_ms = var.spans_partition_expiration_days > 0 ? var.spans_partition_expiration_days * 86400000 : null
   }
@@ -180,8 +183,9 @@ resource "google_bigquery_table" "otel_spans" {
 # otel_logs: 24-column v1.0.0 log table, DAY- or HOUR-partitioned on timestamp,
 # clustered by var.logs_clustering (default: service_name, trace_id, severity_number).
 resource "google_bigquery_table" "otel_logs" {
-  dataset_id = google_bigquery_dataset.otel.dataset_id
-  table_id   = var.logs_table
+  dataset_id          = google_bigquery_dataset.otel.dataset_id
+  table_id            = var.logs_table
+  deletion_protection = var.table_deletion_protection
 
   time_partitioning {
     type          = var.logs_partition_type
@@ -237,8 +241,9 @@ resource "google_bigquery_table" "otel_logs" {
 # otel_metrics: 37-column v1.0.0 metric data-point table, daily-partitioned on
 # timestamp, clustered by (service_name, metric_name, metric_type).
 resource "google_bigquery_table" "otel_metrics" {
-  dataset_id = google_bigquery_dataset.otel.dataset_id
-  table_id   = var.metrics_table
+  dataset_id          = google_bigquery_dataset.otel.dataset_id
+  table_id            = var.metrics_table
+  deletion_protection = var.table_deletion_protection
 
   time_partitioning {
     type          = "DAY"
@@ -345,8 +350,9 @@ resource "google_bigquery_table" "otel_metrics" {
 # daily-partitioned on ingest_time with a 30-day partition expiration by
 # default, clustered by (signal, error_code, service_name).
 resource "google_bigquery_table" "otel_quarantine" {
-  dataset_id = google_bigquery_dataset.otel.dataset_id
-  table_id   = var.quarantine_table
+  dataset_id          = google_bigquery_dataset.otel.dataset_id
+  table_id            = var.quarantine_table
+  deletion_protection = var.table_deletion_protection
 
   time_partitioning {
     type          = "DAY"
@@ -384,6 +390,19 @@ resource "google_bigquery_table" "otel_quarantine" {
   ])
 
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
+}
+
+# BigQuery caps a table at 10,000 partitions (~416 days at HOUR granularity).
+# Warn when an hourly-partitioned table has no partition expiration (0) or an
+# expiration above 416 days so operators either cap retention or switch to DAY.
+check "hourly_partition_limit" {
+  assert {
+    condition = (
+      (var.spans_partition_type != "HOUR" || (var.spans_partition_expiration_days > 0 && var.spans_partition_expiration_days <= 416)) &&
+      (var.logs_partition_type != "HOUR" || (var.logs_partition_expiration_days > 0 && var.logs_partition_expiration_days <= 416))
+    )
+    error_message = "Hourly-partitioned tables (spans_partition_type = \"HOUR\" or logs_partition_type = \"HOUR\") hit BigQuery's 10,000-partition ceiling after ~416 days unless their *_partition_expiration_days is between 1 and 416. Set spans_partition_expiration_days / logs_partition_expiration_days <= 416 or switch to DAY partitioning."
+  }
 }
 
 # --- Deduplication & Companion Views (matching internal/schema/schema.go) ---
@@ -3099,6 +3118,13 @@ resource "google_bigquery_reservation" "continuous_queries" {
   edition           = var.continuous_query_edition
   ignore_idle_slots = false
 
+  dynamic "autoscale" {
+    for_each = var.continuous_query_autoscale_max_slots > 0 ? [1] : []
+    content {
+      max_slots = var.continuous_query_autoscale_max_slots
+    }
+  }
+
   lifecycle {
     precondition {
       condition     = !var.enable_column_level_security
@@ -3107,6 +3133,14 @@ resource "google_bigquery_reservation" "continuous_queries" {
     precondition {
       condition     = can(regex("^[a-z][a-z0-9-]{0,62}[a-z0-9]$", local.continuous_query_reservation_name)) && length(local.continuous_query_reservation_name) <= 64
       error_message = "Derived BigQuery reservation name ${local.continuous_query_reservation_name} must match ^[a-z][a-z0-9-]{0,62}[a-z0-9]$ and be at most 64 characters."
+    }
+    precondition {
+      condition     = var.continuous_query_slot_capacity > 0 || var.continuous_query_autoscale_max_slots > 0
+      error_message = "At least one of continuous_query_slot_capacity or continuous_query_autoscale_max_slots must be greater than 0 when enable_continuous_queries is true."
+    }
+    precondition {
+      condition     = var.continuous_query_slot_capacity + var.continuous_query_autoscale_max_slots <= 500
+      error_message = "continuous_query_slot_capacity + continuous_query_autoscale_max_slots must be at most 500 (BigQuery CONTINUOUS assignment cap)."
     }
   }
 }
@@ -3123,6 +3157,25 @@ resource "google_bigquery_reservation_assignment" "continuous_queries" {
 # --- Optional Search Indexes (create-only) and BACKGROUND Reservation ---
 
 locals {
+  effective_search_indexes = {
+    spans   = var.enable_search_indexes && var.enable_spans_search_index
+    logs    = var.enable_search_indexes && var.enable_logs_search_index
+    metrics = var.enable_search_indexes && var.enable_metrics_search_index
+  }
+  spans_search_index_is_default = (
+    join(",", var.spans_search_index_columns) == "trace_id,span_id" &&
+    var.spans_search_index_analyzer == "NO_OP_ANALYZER"
+  )
+  spans_search_index_name = (
+    local.spans_search_index_is_default
+    ? "${google_bigquery_table.otel_spans.table_id}_trace_lookup_idx"
+    : "${google_bigquery_table.otel_spans.table_id}_search_idx"
+  )
+  spans_search_index_columns_sql = (
+    length(var.spans_search_index_columns) == 1 && var.spans_search_index_columns[0] == "ALL COLUMNS"
+    ? "ALL COLUMNS"
+    : join(", ", var.spans_search_index_columns)
+  )
   logs_search_index_is_default = (
     join(",", var.logs_search_index_columns) == "trace_id,span_id" &&
     var.logs_search_index_analyzer == "NO_OP_ANALYZER"
@@ -3137,12 +3190,28 @@ locals {
     ? "ALL COLUMNS"
     : join(", ", var.logs_search_index_columns)
   )
+  metrics_search_index_is_default = (
+    join(",", var.metrics_search_index_columns) == "ALL COLUMNS" &&
+    var.metrics_search_index_analyzer == "NO_OP_ANALYZER"
+  )
+  metrics_search_index_name = (
+    local.metrics_search_index_is_default
+    ? "${google_bigquery_table.otel_metrics.table_id}_trace_lookup_idx"
+    : "${google_bigquery_table.otel_metrics.table_id}_search_idx"
+  )
+  metrics_search_index_columns_sql = (
+    length(var.metrics_search_index_columns) == 1 && var.metrics_search_index_columns[0] == "ALL COLUMNS"
+    ? "ALL COLUMNS"
+    : join(", ", var.metrics_search_index_columns)
+  )
   spans_search_index_ddl = format(
-    "CREATE SEARCH INDEX IF NOT EXISTS `%s_trace_lookup_idx`\nON `%s.%s.%s` (trace_id, span_id) OPTIONS (analyzer = 'NO_OP_ANALYZER');",
-    google_bigquery_table.otel_spans.table_id,
+    "CREATE SEARCH INDEX IF NOT EXISTS `%s`\nON `%s.%s.%s` (%s) OPTIONS (analyzer = '%s');",
+    local.spans_search_index_name,
     var.project_id,
     google_bigquery_dataset.otel.dataset_id,
     google_bigquery_table.otel_spans.table_id,
+    local.spans_search_index_columns_sql,
+    var.spans_search_index_analyzer,
   )
   logs_search_index_ddl = format(
     "CREATE SEARCH INDEX IF NOT EXISTS `%s`\nON `%s.%s.%s` (%s) OPTIONS (analyzer = '%s');",
@@ -3154,11 +3223,13 @@ locals {
     var.logs_search_index_analyzer,
   )
   metrics_search_index_ddl = format(
-    "CREATE SEARCH INDEX IF NOT EXISTS `%s_trace_lookup_idx`\nON `%s.%s.%s` (ALL COLUMNS) OPTIONS (analyzer = 'NO_OP_ANALYZER');",
-    google_bigquery_table.otel_metrics.table_id,
+    "CREATE SEARCH INDEX IF NOT EXISTS `%s`\nON `%s.%s.%s` (%s) OPTIONS (analyzer = '%s');",
+    local.metrics_search_index_name,
     var.project_id,
     google_bigquery_dataset.otel.dataset_id,
     google_bigquery_table.otel_metrics.table_id,
+    local.metrics_search_index_columns_sql,
+    var.metrics_search_index_analyzer,
   )
   # The script each search index job runs. BigQuery gives a table a single
   # search index, and CREATE SEARCH INDEX IF NOT EXISTS fails when the table
@@ -3209,11 +3280,11 @@ locals {
 # plans a table that is missing from its state as a create, which
 # replace_triggered_by ignores.
 resource "terraform_data" "search_index_table" {
-  for_each = var.enable_search_indexes ? {
-    spans   = google_bigquery_table.otel_spans.creation_time
-    logs    = google_bigquery_table.otel_logs.creation_time
-    metrics = google_bigquery_table.otel_metrics.creation_time
-  } : {}
+  for_each = merge(
+    local.effective_search_indexes.spans ? { spans = google_bigquery_table.otel_spans.creation_time } : {},
+    local.effective_search_indexes.logs ? { logs = google_bigquery_table.otel_logs.creation_time } : {},
+    local.effective_search_indexes.metrics ? { metrics = google_bigquery_table.otel_metrics.creation_time } : {},
+  )
 
   input = each.value
 }
@@ -3240,7 +3311,7 @@ resource "terraform_data" "search_index_table" {
 #   with an error, and every later plan once a refresh shows it ended with
 #   one, until the job is replaced with terraform apply -replace.
 resource "google_bigquery_job" "otel_spans_search_index" {
-  count = var.enable_search_indexes ? 1 : 0
+  count = local.effective_search_indexes.spans ? 1 : 0
 
   job_id   = "otel_search_idx_spans_${substr(sha256("${google_bigquery_dataset.otel.dataset_id}:${google_bigquery_table.otel_spans.table_id}"), 0, 8)}_${replace(uuid(), "-", "")}"
   location = var.location
@@ -3266,7 +3337,7 @@ resource "google_bigquery_job" "otel_spans_search_index" {
 }
 
 resource "google_bigquery_job" "otel_logs_search_index" {
-  count = var.enable_search_indexes ? 1 : 0
+  count = local.effective_search_indexes.logs ? 1 : 0
 
   job_id   = "otel_search_idx_logs_${substr(sha256("${google_bigquery_dataset.otel.dataset_id}:${google_bigquery_table.otel_logs.table_id}"), 0, 8)}_${replace(uuid(), "-", "")}"
   location = var.location
@@ -3292,7 +3363,7 @@ resource "google_bigquery_job" "otel_logs_search_index" {
 }
 
 resource "google_bigquery_job" "otel_metrics_search_index" {
-  count = var.enable_search_indexes ? 1 : 0
+  count = local.effective_search_indexes.metrics ? 1 : 0
 
   job_id   = "otel_search_idx_metrics_${substr(sha256("${google_bigquery_dataset.otel.dataset_id}:${google_bigquery_table.otel_metrics.table_id}"), 0, 8)}_${replace(uuid(), "-", "")}"
   location = var.location
@@ -3318,21 +3389,22 @@ resource "google_bigquery_job" "otel_metrics_search_index" {
 }
 
 locals {
-  # The search index jobs, which exist only when enable_search_indexes is
-  # true, and the CREATE SEARCH INDEX statement configured for each signal.
-  search_index_jobs = var.enable_search_indexes ? {
-    spans   = google_bigquery_job.otel_spans_search_index[0]
-    logs    = google_bigquery_job.otel_logs_search_index[0]
-    metrics = google_bigquery_job.otel_metrics_search_index[0]
-  } : {}
+  # The search index jobs, which exist only for enabled signals when
+  # enable_search_indexes is true, and the CREATE SEARCH INDEX statement
+  # configured for each signal.
+  search_index_jobs = merge(
+    local.effective_search_indexes.spans ? { spans = google_bigquery_job.otel_spans_search_index[0] } : {},
+    local.effective_search_indexes.logs ? { logs = google_bigquery_job.otel_logs_search_index[0] } : {},
+    local.effective_search_indexes.metrics ? { metrics = google_bigquery_job.otel_metrics_search_index[0] } : {},
+  )
   search_index_ddl = {
     spans   = local.spans_search_index_ddl
     logs    = local.logs_search_index_ddl
     metrics = local.metrics_search_index_ddl
   }
   # The jobs whose script does not hold the statement configured now. A job
-  # keeps the script it ran, so these ran before logs_search_index_columns or
-  # logs_search_index_analyzer changed. Whitespace is collapsed because the
+  # keeps the script it ran, so these ran before *_search_index_columns or
+  # *_search_index_analyzer changed. Whitespace is collapsed because the
   # script indents the statement.
   search_index_jobs_with_old_definition = [
     for signal, job in local.search_index_jobs :
@@ -3349,7 +3421,7 @@ locals {
 # output; it expires within the hour, and setting
 # search_index_job_wait_timeout_seconds = 0 skips reading it.
 data "google_client_config" "search_index_job_wait" {
-  count = var.enable_search_indexes && var.search_index_job_wait_timeout_seconds > 0 ? 1 : 0
+  count = anytrue(values(local.effective_search_indexes)) && var.search_index_job_wait_timeout_seconds > 0 ? 1 : 0
 
   depends_on = [
     google_bigquery_job.otel_spans_search_index,
@@ -3402,15 +3474,15 @@ check "search_index_jobs_finished" {
   }
 }
 
-# Search index jobs are create-only: when logs_search_index_columns or
-# logs_search_index_analyzer changes after a job has run, the job keeps its
+# Search index jobs are create-only: when *_search_index_columns or
+# *_search_index_analyzer changes after a job has run, the job keeps its
 # script and BigQuery keeps the index. This warns on every plan and apply
 # while a job's script and the configuration disagree, and plans no change to
 # the job or the index.
 check "search_index_definitions" {
   assert {
     condition     = length(local.search_index_jobs_with_old_definition) == 0
-    error_message = "These search index jobs ran with a different index definition than the one configured now: ${join(", ", local.search_index_jobs_with_old_definition)}. Search index jobs are create-only, so each table keeps the index it has. To rebuild an index, drop it with DROP SEARCH INDEX, then run terraform apply -replace on its job; to keep it, set logs_search_index_columns and logs_search_index_analyzer back to the values the job ran with."
+    error_message = "These search index jobs ran with a different index definition than the one configured now: ${join(", ", local.search_index_jobs_with_old_definition)}. Search index jobs are create-only, so each table keeps the index it has. To rebuild an index, drop it with DROP SEARCH INDEX, then run terraform apply -replace on its job; to keep it, set that signal's *_search_index_columns and *_search_index_analyzer (spans_search_index_columns/spans_search_index_analyzer, logs_search_index_columns/logs_search_index_analyzer, or metrics_search_index_columns/metrics_search_index_analyzer) back to the values the job ran with."
   }
 }
 
@@ -3423,10 +3495,21 @@ resource "google_bigquery_reservation" "background_indexing" {
   edition           = var.background_reservation_edition
   ignore_idle_slots = false
 
+  dynamic "autoscale" {
+    for_each = var.background_reservation_autoscale_max_slots > 0 ? [1] : []
+    content {
+      max_slots = var.background_reservation_autoscale_max_slots
+    }
+  }
+
   lifecycle {
     precondition {
       condition     = can(regex("^[a-z][a-z0-9-]{0,62}[a-z0-9]$", local.background_reservation_name)) && length(local.background_reservation_name) <= 64
       error_message = "Derived BigQuery reservation name ${local.background_reservation_name} must match ^[a-z][a-z0-9-]{0,62}[a-z0-9]$ and be at most 64 characters."
+    }
+    precondition {
+      condition     = var.background_reservation_slots > 0 || var.background_reservation_autoscale_max_slots > 0
+      error_message = "At least one of background_reservation_slots or background_reservation_autoscale_max_slots must be greater than 0 when enable_background_reservation is true."
     }
   }
 }
