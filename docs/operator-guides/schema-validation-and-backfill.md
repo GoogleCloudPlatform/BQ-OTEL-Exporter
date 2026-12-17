@@ -72,12 +72,12 @@ wins, and the setting it replaces is not read at all.
 | `dataset` | `-dataset` |
 | `traces.table`, `logs.table`, `metrics.table` | `-traces-table`, `-logs-table`, `-metrics-table` |
 | `quarantine.enabled` | `-quarantine` (off unless the exporter enables quarantine) |
-| `quarantine.table` | `-quarantine-table` |
+| `quarantine.table` | `-quarantine-table` (checked only while quarantine is enabled; pass `-quarantine` too if the exporter leaves `quarantine.enabled` off) |
 | `credentials.file` | `-credentials-file` |
 | `credentials.impersonate_service_account` | `-impersonate-service-account` |
 | `credentials.quota_project` | `-quota-project` |
 | `credentials.universe_domain` | `-universe-domain` |
-| `endpoint.admin_url` | `-bigquery-endpoint` for the `schema`, `views`, and `iam` checks |
+| `endpoint.admin_url` | `-bigquery-endpoint` for the `schema`, `views`, and `iam` checks (requires an explicit trailing-slash path such as `/bigquery/v2/`) |
 | `endpoint.url` and `endpoint.insecure` | `-bigquery-endpoint` for the `storage-write` check |
 
 When the exporter block sets `project` and `dataset`, `-config` is the only
@@ -108,14 +108,20 @@ bq-otel-validate \
   as `${file:...}` are not resolved; pass the flag for that setting instead.
 - **Credentials**: `-credentials-file` or `-impersonate-service-account`
   replaces the exporter's whole credential source, and an empty
-  `-credentials-file=` selects Application Default Credentials.
-  `credentials.json`, `credentials.impersonate_delegates`, and
+  `-credentials-file=` selects Application Default Credentials. Relative
+  `credentials.file` paths resolve against `bq-otel-validate`'s working
+  directory. `credentials.json`, `credentials.impersonate_delegates`, and
   `credentials.sts_audience` have no flag, so the run stops unless one of the
-  two credential flags is set.
+  two credential flags is set; `credentials.json` is refused fail-closed
+  without expanding `${env:...}` references, even if the referenced variable is
+  empty or unset.
 - **Endpoints**: the exporter's REST and Storage Write endpoints are used for
-  their own checks, so one run covers both. `-bigquery-endpoint` replaces the
-  whole `endpoint` block. Unless it is set, `endpoint.without_authentication`
-  stops the run, and so does a gRPC resolver scheme in `endpoint.url` (such as
+  their own checks, so one run covers both. `endpoint.admin_url` must include
+  an explicit trailing-slash path (such as `/bigquery/v2/`) so
+  `bq-otel-validate` checks the exact URL the exporter calls instead of
+  rewriting an empty or `/` path. `-bigquery-endpoint` replaces the whole
+  `endpoint` block. Unless it is set, `endpoint.without_authentication` stops
+  the run, and so does a gRPC resolver scheme in `endpoint.url` (such as
   `dns:///`) when the `storage-write` check runs.
 - **Trusted input**: use `-config` only with a configuration you trust, as you
   would to start a Collector. Its `credentials` and `endpoint` settings choose

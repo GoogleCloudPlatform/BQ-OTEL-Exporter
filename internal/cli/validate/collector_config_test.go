@@ -338,15 +338,23 @@ func TestExporterSettingsUnset(t *testing.T) {
 func TestExporterSettingsExpansion(t *testing.T) {
 	const secret = "EXPANSION_SECRET_2718"
 	env := testEnv{
-		"A":         "alpha",
-		"B":         "beta",
-		"EMPTY":     "",
-		"NAME_OF_A": "A",
-		"NESTED":    "${env:A}-${B}",
-		"LOOP":      "${env:LOOP}",
-		"HUGE":      strings.Repeat("x", maxExpandedBytes+1),
-		"QUOTED":    `"alpha"`,
-		"NUMBER":    "0123",
+		"A":               "alpha",
+		"B":               "beta",
+		"FOO":             "bar",
+		"FOO_REF":         "{env:BAR}",
+		"BAR":             "secret",
+		"DOLLARS":         "a$$b",
+		"TRAILING_DOLLAR": "foo$",
+		"CHAIN_A":         "${env:B}",
+		"ESCAPED_REF":     "$${env:BAR}",
+		"EMPTY":           "",
+		"NAME_OF_A":       "A",
+		"NESTED":          "${env:A}-${B}",
+		"LOOP":            "${env:LOOP}",
+		"HALF":            strings.Repeat("x", maxExpandedBytes/2),
+		"HUGE":            strings.Repeat("x", maxExpandedBytes+1),
+		"QUOTED":          `"alpha"`,
+		"NUMBER":          "0123",
 	}
 	// DOUBLE_0 expands to two references to DOUBLE_1, and so on, down to one
 	// byte for DOUBLE_17: every value is short, and DOUBLE_0 is 128 KiB.
@@ -355,6 +363,13 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		env[fmt.Sprintf("DOUBLE_%d", i)] = next + next
 	}
 	env["DOUBLE_17"] = "x"
+	// EMPTY_0 expands to two references to EMPTY_1, and so on, down to an
+	// empty string: output stays 0 bytes, so expansion count bounds it.
+	for i := range 25 {
+		next := fmt.Sprintf("${env:EMPTY_%d}", i+1)
+		env[fmt.Sprintf("EMPTY_%d", i)] = next + next
+	}
+	env["EMPTY_25"] = ""
 	for _, tc := range []struct {
 		value   string // the YAML scalar, written in single quotes
 		want    string
@@ -381,10 +396,25 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		{value: "$${env:A}", want: "${env:A}"},
 		{value: "$$${env:A}", want: "$alpha"},
 		{value: "$$$${env:A}", want: "$${env:A}"},
-		// The resolver replaces every occurrence of a reference it expands,
-		// including an escaped one.
-		{value: "$${env:A} ${env:A}", want: "$alpha alpha"},
-		// A value can hold further references, and a reference can be nested.
+		// Escaped $${...} references are never substituted when the same
+		// reference also appears unescaped in the same setting.
+		{value: "$${env:A} ${env:A}", want: "${env:A} alpha"},
+		{value: "$${env:FOO}_${env:FOO}", want: "${env:FOO}_bar"},
+		{value: "${env:FOO}_$${env:FOO}", want: "bar_${env:FOO}"},
+		{value: "$${env:FOO_REF}_${env:FOO_REF}", want: "${env:FOO_REF}_{env:BAR}"},
+		{value: "$$${env:FOO_REF}", want: "${env:BAR}"},
+		// Literal $$ inside resolved environment variable values is never
+		// unescaped, and a trailing $ in a resolved value never merges with
+		// the surrounding YAML template.
+		{value: "${env:DOLLARS}", want: "a$$b"},
+		{value: "cost$$-${env:DOLLARS}-$$", want: "cost$-a$$b-$"},
+		{value: "${env:TRAILING_DOLLAR}$${env:B}", want: "foo$${env:B}"},
+		{value: "${env:TRAILING_DOLLAR}{env:BAR}", want: "foo${env:BAR}"},
+		{value: "${env:TRAILING_DOLLAR}$", want: "foo$$"},
+		{value: "${env:ESCAPED_REF}", want: "$${env:BAR}"},
+		// A value can hold further references (multi-pass, matching the
+		// Collector's confmap resolver), and a reference can be nested.
+		{value: "${env:CHAIN_A}", want: "beta"},
 		{value: "${env:NESTED}", want: "alpha-beta"},
 		{value: "${env:${env:NAME_OF_A}}", want: "alpha"},
 		// Text that is not a complete reference stays as it is.
@@ -409,8 +439,11 @@ func TestExporterSettingsExpansion(t *testing.T) {
 		{value: "${:" + secret + "}", wantErr: "has a malformed ${...} reference"},
 		{value: "${env:A$" + secret + "}", wantErr: "has a malformed ${...} reference"},
 		{value: "${env:LOOP}", wantErr: "has ${...} references that expand without end"},
+		{value: "${env:EMPTY_0}", wantErr: "has ${...} references that expand without end"},
 		{value: "${env:DOUBLE_0}", wantErr: "expands to more than 65536 bytes"},
 		{value: "${env:DOUBLE_12}", want: strings.Repeat("x", 32)},
+		{value: "${env:HALF}${env:HALF}", want: strings.Repeat("x", maxExpandedBytes)},
+		{value: "${env:HALF}${env:HALF}x", wantErr: "expands to more than 65536 bytes"},
 		{value: "${env:HUGE}", wantErr: "expands to more than 65536 bytes"},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
@@ -662,8 +695,13 @@ func TestExporterSettingsCredentialSource(t *testing.T) {
 }
 
 func TestExporterSettingsEndpoints(t *testing.T) {
+	const secret = "ADMIN_URL_SECRET_8821"
 	env := testEnv{"WRITE_HOST": "bigquerystorage.example", "PLAINTEXT": "true", "NO_AUTH": "true"}
-	const noAuth = "exporters::bigquery::endpoint::without_authentication is set, and bq-otel-validate always authenticates"
+	const (
+		noAuth        = "exporters::bigquery::endpoint::without_authentication is set, and bq-otel-validate always authenticates"
+		restPathErr   = "exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/) so bq-otel-validate checks the exact URL the exporter calls"
+		restSchemeErr = "exporters::bigquery::endpoint::admin_url must be an absolute http(s):// URL with an explicit trailing-slash path (for example, /bigquery/v2/)"
+	)
 	for _, tc := range []struct {
 		name      string
 		endpoint  []string
@@ -720,9 +758,44 @@ func TestExporterSettingsEndpoints(t *testing.T) {
 		{name: "without authentication from the environment", endpoint: []string{"url: 127.0.0.1:9050", "without_authentication: ${env:NO_AUTH}"}, restErr: noAuth, writeErr: noAuth},
 		{
 			name:      "without authentication set to false",
-			endpoint:  []string{"url: 127.0.0.1:9050", "admin_url: http://127.0.0.1:9050", "insecure: true", "without_authentication: false"},
-			wantREST:  "http://127.0.0.1:9050",
+			endpoint:  []string{"url: 127.0.0.1:9050", "admin_url: http://127.0.0.1:9050/bigquery/v2/", "insecure: true", "without_authentication: false"},
+			wantREST:  "http://127.0.0.1:9050/bigquery/v2/",
 			wantWrite: "http://127.0.0.1:9050",
+		},
+		{
+			name:     "REST endpoint with explicit /bigquery/v2/ path",
+			endpoint: []string{"admin_url: https://psc.example.com/bigquery/v2/"},
+			wantREST: "https://psc.example.com/bigquery/v2/",
+		},
+		{
+			name:     "REST endpoint with custom trailing-slash path",
+			endpoint: []string{"admin_url: https://psc.example.com/custom-prefix/"},
+			wantREST: "https://psc.example.com/custom-prefix/",
+		},
+		{
+			name:     "REST endpoint without a path is rejected",
+			endpoint: []string{"admin_url: https://psc.example.com"},
+			restErr:  restPathErr,
+		},
+		{
+			name:     "REST endpoint with root slash path is rejected",
+			endpoint: []string{"admin_url: https://psc.example.com/"},
+			restErr:  restPathErr,
+		},
+		{
+			name:     "REST endpoint without trailing slash is rejected",
+			endpoint: []string{"admin_url: https://psc.example.com/bigquery/v2"},
+			restErr:  restPathErr,
+		},
+		{
+			name:     "REST endpoint error does not echo URL or credentials",
+			endpoint: []string{"admin_url: https://user:" + secret + "@psc.example.com/bigquery/v2?token=" + secret},
+			restErr:  restPathErr,
+		},
+		{
+			name:     "REST endpoint without http(s) scheme is rejected",
+			endpoint: []string{"admin_url: psc.example.com:443"},
+			restErr:  restSchemeErr,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -734,6 +807,9 @@ func TestExporterSettingsEndpoints(t *testing.T) {
 			rest, err := s.RESTEndpoint()
 			if rest != tc.wantREST && tc.restErr == "" || (err == nil) != (tc.restErr == "") || (err != nil && err.Error() != tc.restErr) {
 				t.Errorf("RESTEndpoint() = %q, %v; want %q, error %q", rest, err, tc.wantREST, tc.restErr)
+			}
+			if err != nil && strings.Contains(err.Error(), secret) {
+				t.Errorf("RESTEndpoint() error leaked secret: %v", err)
 			}
 			write, err := s.WriteEndpoint()
 			if write != tc.wantWrite || (err == nil) != (tc.writeErr == "") || (err != nil && err.Error() != tc.writeErr) {

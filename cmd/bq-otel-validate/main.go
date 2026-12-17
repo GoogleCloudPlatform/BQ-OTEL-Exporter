@@ -132,7 +132,9 @@ func (d *exporterDefaults) tablesAndCredentials(signals []validate.Signal, quara
 		}
 	}
 	// The exporter writes to the quarantine table only while quarantine is
-	// enabled, which it is not by default.
+	// enabled, which it is not by default. As with -signals and the signal
+	// table flags, -quarantine controls whether quarantine is checked and
+	// -quarantine-table sets the table name only when it is.
 	if err := d.set("quarantine", func() (string, bool, error) {
 		enabled, err := d.exporter.QuarantineEnabled()
 		return strconv.FormatBool(enabled), true, err

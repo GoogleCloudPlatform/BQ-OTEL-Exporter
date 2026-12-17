@@ -158,6 +158,8 @@ func TestConfigQuarantineFollowsExporter(t *testing.T) {
 		{name: "exporter enables quarantine", settings: []string{"quarantine:", "  enabled: true"}, want: withQuarantine},
 		{name: "exporter enables quarantine on a missing table", settings: []string{"quarantine:", "  enabled: true"}, dropQuarantine: true, wantCode: 1, want: missingQuarantine},
 		{name: "-quarantine overrides an exporter that leaves it off", args: []string{"-quarantine"}, dropQuarantine: true, wantCode: 1, want: missingQuarantine},
+		{name: "-quarantine-table alone follows exporter quarantine.enabled=false", settings: []string{"quarantine:", "  enabled: false"}, args: []string{"-quarantine-table=custom_dlq"}, dropQuarantine: true, want: withoutQuarantine},
+		{name: "-quarantine with -quarantine-table overrides disabled quarantine", settings: []string{"quarantine:", "  enabled: false"}, args: []string{"-quarantine", "-quarantine-table=custom_dlq"}, dropQuarantine: true, wantCode: 1, want: "FAIL  schema         quarantine table (test-project.telemetry.custom_dlq): table not found\n"},
 		{name: "-quarantine=false overrides an exporter that enables it", settings: []string{"quarantine:", "  enabled: true"}, args: []string{"-quarantine=false"}, dropQuarantine: true, want: withoutQuarantine},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -775,6 +777,27 @@ func TestConfigEndpointSettings(t *testing.T) {
 			wantCode: 2,
 			want:     []string{"exporters::bigquery::endpoint::admin_url references environment variable BQ_OTEL_VALIDATE_TEST_UNSET_ADMIN_URL, which is not set; fix it or pass -bigquery-endpoint\n"},
 		},
+		{
+			name:     "REST endpoint without path",
+			endpoint: []string{"admin_url: https://psc.example.com"},
+			checks:   "schema",
+			wantCode: 2,
+			want:     []string{"exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/)", "; fix it or pass -bigquery-endpoint\n"},
+		},
+		{
+			name:     "REST endpoint with root slash only",
+			endpoint: []string{"admin_url: https://psc.example.com/"},
+			checks:   "schema",
+			wantCode: 2,
+			want:     []string{"exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/)", "; fix it or pass -bigquery-endpoint\n"},
+		},
+		{
+			name:     "REST endpoint without trailing slash",
+			endpoint: []string{"admin_url: https://psc.example.com/bigquery/v2"},
+			checks:   "schema",
+			wantCode: 2,
+			want:     []string{"exporters::bigquery::endpoint::admin_url must include an explicit trailing-slash path (for example, /bigquery/v2/)", "; fix it or pass -bigquery-endpoint\n"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			unsetEnv(t, "BQ_OTEL_VALIDATE_TEST_UNSET_ADMIN_URL")
@@ -792,6 +815,9 @@ func TestConfigEndpointSettings(t *testing.T) {
 				if !strings.Contains(stderr, want) {
 					t.Errorf("stderr does not contain %q:\n%s", want, stderr)
 				}
+			}
+			if strings.Contains(stderr, "psc.example.com") {
+				t.Errorf("stderr echoed endpoint.admin_url value:\n%s", stderr)
 			}
 			f.verify(t, 0)
 		})
