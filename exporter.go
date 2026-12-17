@@ -79,6 +79,11 @@ var newBlobStore = func(ctx context.Context, opts ...option.ClientOption) (offlo
 // used when authenticationOptions is inspected outside Start.
 var newImpersonatedTokenSource = impersonate.CredentialsTokenSource
 
+// newRunningCredentials builds the credentials, and their token pool, that a
+// running exporter owns. Tests replace it to see which client universe domain
+// those credentials check.
+var newRunningCredentials = googlehttp.CredentialsForUniverse
+
 // rowAppender is the append surface the push paths depend on. Narrowing it to
 // an interface is what lets the FR6 subset logic be tested without a live
 // BigQuery client, which is the part most worth testing.
@@ -403,7 +408,9 @@ const defaultGoogleUniverseDomain = "googleapis.com"
 // GOOGLE_CLOUD_UNIVERSE_DOMAIN is set to a non-default universe (or canonical
 // "googleapis.com"), and the credential omits universe_domain, effective is left
 // empty so google.golang.org/api preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN
-// fail-closed validation.
+// fail-closed validation. effective configures clients only: credentials keep
+// the universe_domain they declare (googleapis.com when they omit it), so a
+// credential from another universe fails closed.
 func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
 	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
 	if err != nil {
@@ -790,6 +797,15 @@ func (e *signalExporter) authenticationOptions(
 			clientUniverseDomain(effectiveUniverse, envUniverse), e.cfg.Credentials.STSAudience,
 		)
 	}
+	// The auth transports skip their universe domain check for metadata
+	// server tokens. When a universe domain is configured, the credentials
+	// that a running exporter owns compare it themselves.
+	checkedUniverse := func() string {
+		if e.cfg.Credentials.UniverseDomain == "" && envUniverse == "" {
+			return ""
+		}
+		return clientUniverseDomain(effectiveUniverse, envUniverse)
+	}
 	if err := validateSTSAudience("credentials.sts_audience", e.cfg.Credentials.STSAudience); err != nil {
 		return nil, err
 	}
@@ -835,10 +851,10 @@ func (e *signalExporter) authenticationOptions(
 			// keep their declared universe_domain. The IAM Credentials client
 			// below then fails closed, before it sends a token, when that
 			// universe differs from the configured one.
-			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+			creds, closeAuth, err := newRunningCredentials(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
 				STSAudience: e.cfg.Credentials.STSAudience,
-			}, nil, policy())
+			}, nil, policy(), checkedUniverse())
 			if err != nil {
 				return nil, err
 			}
@@ -884,18 +900,16 @@ func (e *signalExporter) authenticationOptions(
 	// A running exporter owns the token pools too. Keep option inspection
 	// outside Start free of credential discovery and transport allocation.
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
+		// Leave DetectOptions.UniverseDomain empty so every credential keeps
+		// its declared universe_domain, including a credentials.file or
+		// credentials.json key that omits it and so belongs to googleapis.com.
+		// A credential from another universe then fails closed before it
+		// sends a token.
 		detect := credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
 			STSAudience: e.cfg.Credentials.STSAudience,
 		}
-		if rawJSON != nil {
-			// credentials.file and credentials.json were checked against the
-			// configured universe domain when they were loaded. Application
-			// default credentials keep their declared universe_domain so a
-			// key from another universe fails closed before it sends a token.
-			detect.UniverseDomain = effectiveUniverse
-		}
-		creds, closeAuth, err := googlehttp.CredentialsWithPolicy(detect, rawJSON, policy())
+		creds, closeAuth, err := newRunningCredentials(detect, rawJSON, policy(), checkedUniverse())
 		if err != nil {
 			return nil, err
 		}

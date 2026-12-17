@@ -71,6 +71,18 @@ func Credentials(detect credentials.DetectOptions, data []byte) (*auth.Credentia
 func CredentialsWithPolicy(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy,
 ) (*auth.Credentials, func(), error) {
+	return CredentialsForUniverse(detect, data, policy, "")
+}
+
+// CredentialsForUniverse is CredentialsWithPolicy for clients whose universe
+// domain is configured: clientUniverse is their option.WithUniverseDomain, or
+// else GOOGLE_CLOUD_UNIVERSE_DOMAIN. The auth transports do not check the
+// universe domain of metadata server credentials, so a non-empty
+// clientUniverse must equal it before such a credential returns a token. An
+// empty clientUniverse adds no check and no metadata server request.
+func CredentialsForUniverse(
+	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
+) (*auth.Credentials, func(), error) {
 	base, err := newBase()
 	if err != nil {
 		return nil, nil, err
@@ -100,7 +112,7 @@ func CredentialsWithPolicy(
 	detect.DisableAsyncRefresh = true
 	// Resolve ADC when the API constructor first asks for a credential
 	// property. Merely rendering client options must not consult ADC.
-	lazy := &lazyCredentials{detect: detect, data: data, policy: policy}
+	lazy := &lazyCredentials{detect: detect, data: data, policy: policy, clientUniverse: clientUniverse}
 	creds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider:          auth.NewCachedTokenProvider(lazy, &auth.CachedTokenProviderOptions{DisableAsyncRefresh: true}),
 		JSON:                   data,
@@ -117,6 +129,7 @@ type lazyCredentials struct {
 	detect                credentials.DetectOptions
 	data                  []byte
 	policy                CredentialsPolicy
+	clientUniverse        string
 	creds                 *auth.Credentials
 	err                   error
 }
@@ -275,7 +288,34 @@ func (l *lazyCredentials) Token(ctx context.Context) (*auth.Token, error) {
 		defer closeConnections()
 		ctx = httptrace.WithClientTrace(ctx, trace)
 	}
-	return creds.Token(ctx)
+	token, err := creds.Token(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.checkMetadataServerUniverse(ctx, creds, token); err != nil {
+		return nil, err
+	}
+	return token, nil
+}
+
+// checkMetadataServerUniverse rejects a metadata server token from a universe
+// other than the configured client universe domain. The auth transports skip
+// this check for such tokens; they check every other token themselves.
+func (l *lazyCredentials) checkMetadataServerUniverse(ctx context.Context, creds *auth.Credentials, token *auth.Token) error {
+	if l.clientUniverse == "" || token.MetadataString("auth.google.tokenSource") != "compute-metadata" {
+		return nil
+	}
+	universe, err := creds.UniverseDomain(ctx)
+	if err != nil {
+		return fmt.Errorf("looking up the universe domain of metadata server credentials: %w", err)
+	}
+	if universe != l.clientUniverse {
+		return fmt.Errorf(
+			"the configured universe domain (%q) does not match the universe domain found in the credentials (%q)",
+			l.clientUniverse, universe,
+		)
+	}
+	return nil
 }
 
 func tokenConnectionTrace() (*httptrace.ClientTrace, func()) {
@@ -304,6 +344,25 @@ func (l *lazyCredentials) property(get func(*auth.Credentials, context.Context) 
 		}
 		return get(creds, ctx)
 	})
+}
+
+// configuredUniverseDomain returns the universe domain that the API transport
+// checks credentials against, when one is configured: the last
+// option.WithUniverseDomain, or else GOOGLE_CLOUD_UNIVERSE_DOMAIN. It returns
+// "" when neither is set.
+func configuredUniverseDomain(opts []option.ClientOption) string {
+	universe := ""
+	for _, opt := range opts {
+		typ := reflect.TypeOf(opt)
+		if typ != nil && typ.PkgPath() == "google.golang.org/api/option" &&
+			typ.Name() == "withUniverseDomain" && typ.Kind() == reflect.String {
+			universe = reflect.ValueOf(opt).String()
+		}
+	}
+	if universe == "" {
+		universe = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	}
+	return universe
 }
 
 func hasAuthOption(opts []option.ClientOption) bool {
@@ -337,7 +396,10 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		// external_account, impersonated_service_account, and ambient ADC keep
 		// their declared universe_domain. The API transport then fails closed,
 		// before sending a token, when it differs from the configured universe.
-		creds, cleanup, err := Credentials(credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true}, nil)
+		// The credentials check metadata server tokens, which the transport
+		// sends unchecked, against a configured universe domain themselves.
+		creds, cleanup, err := CredentialsForUniverse(
+			credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true}, nil, nil, configuredUniverseDomain(opts))
 		if err != nil {
 			return nil, "", nil, err
 		}
