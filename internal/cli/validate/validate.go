@@ -17,8 +17,18 @@
 //   - storage_write: the Storage Write API gRPC endpoint answers a
 //     GetWriteStream call for a table's _default stream.
 //
+// Opt-in categories (enabled only when requested via -checks, CLI flags, or
+// matching -config settings) perform non-destructive testIamPermissions probes:
+//
+//   - offload: storage.objects.create and storage.objects.get on the GCS
+//     offload bucket;
+//   - cmek: cloudkms.cryptoKeyVersions.useToEncrypt and useToDecrypt on each
+//     configured Cloud KMS key;
+//   - auto_create: bigquery.datasets.create, bigquery.tables.create, and
+//     bigquery.routines.create on the BigQuery project.
+//
 // Every failed check carries a remediation. Dry runs process no data, and no
-// check writes to BigQuery.
+// check writes to BigQuery or Cloud Storage.
 package validate
 
 import (
@@ -84,9 +94,16 @@ const (
 	CategoryViews        Category = "views"
 	CategoryIAM          Category = "iam"
 	CategoryStorageWrite Category = "storage_write"
+	CategoryOffload      Category = "offload"
+	CategoryCMEK         Category = "cmek"
+	CategoryAutoCreate   Category = "auto_create"
 )
 
-var allCategories = []Category{CategorySchema, CategoryViews, CategoryIAM, CategoryStorageWrite}
+var (
+	defaultCategories = []Category{CategorySchema, CategoryViews, CategoryIAM, CategoryStorageWrite}
+	optInCategories   = []Category{CategoryOffload, CategoryCMEK, CategoryAutoCreate}
+	allCategories     = append(slices.Clone(defaultCategories), optInCategories...)
+)
 
 // Status is the outcome of one check. Only StatusFail makes a report
 // non-conforming.
@@ -137,14 +154,40 @@ type Config struct {
 	LogsTable       string
 	MetricsTable    string
 	QuarantineTable string
-	// Checks lists the categories to run. Empty means all of them.
+	// Checks lists the categories to run. Empty runs the default categories
+	// (schema, views, iam, storage_write) plus any opt-in category implied by
+	// OffloadBucket, KMSKeys, or AutoCreate.
 	Checks []Category
+	// OffloadBucket names the GCS bucket checked by the opt-in offload IAM
+	// probe. Setting it enables CategoryOffload when Checks is empty.
+	OffloadBucket string
+	// KMSKeys lists Cloud KMS crypto key resource names checked by the opt-in
+	// cmek IAM probe. Setting it enables CategoryCMEK when Checks is empty.
+	KMSKeys []string
+	// AutoCreate enables the opt-in auto_create IAM probe when Checks is empty.
+	AutoCreate bool
+	// AutoCreatePermissions overrides the project-level BigQuery permissions
+	// checked by CategoryAutoCreate. Empty defaults to bigquery.datasets.create,
+	// bigquery.tables.create, and bigquery.routines.create.
+	AutoCreatePermissions []string
 	// ClientOptions configure the BigQuery REST client. With none, it uses
 	// Application Default Credentials.
 	ClientOptions []option.ClientOption
 	// WriteClientOptions configure the Storage Write API client. Nil means
 	// Application Default Credentials and the default endpoint.
 	WriteClientOptions []option.ClientOption
+	// StorageClientOptions configure the Cloud Storage HTTP client used by
+	// CategoryOffload. Nil means Application Default Credentials and the
+	// default endpoint.
+	StorageClientOptions []option.ClientOption
+	// KMSClientOptions configure the Cloud KMS HTTP client used by
+	// CategoryCMEK. Nil means Application Default Credentials and the default
+	// endpoint.
+	KMSClientOptions []option.ClientOption
+	// ResourceManagerClientOptions configure the Cloud Resource Manager HTTP
+	// client used by CategoryAutoCreate. Nil means Application Default
+	// Credentials and the default endpoint.
+	ResourceManagerClientOptions []option.ClientOption
 	// ProbeTimeout bounds the Storage Write API probe. Zero means
 	// DefaultProbeTimeout.
 	ProbeTimeout time.Duration
@@ -214,7 +257,8 @@ func ParseSignals(s string) ([]Signal, error) {
 }
 
 // ParseCategories parses a comma-separated list of check categories.
-// "storage-write" is accepted for CategoryStorageWrite.
+// Hyphenated spellings ("storage-write", "auto-create") are canonicalized to
+// their underscored Category constants.
 func ParseCategories(s string) ([]Category, error) {
 	var out []Category
 	for _, part := range strings.Split(s, ",") {
@@ -224,7 +268,7 @@ func ParseCategories(s string) ([]Category, error) {
 		}
 		cat := Category(strings.ReplaceAll(part, "-", "_"))
 		if !slices.Contains(allCategories, cat) {
-			return nil, fmt.Errorf("unknown check %q: want schema, views, iam, or storage-write", part)
+			return nil, fmt.Errorf("unknown check %q: want schema, views, iam, storage-write, offload, cmek, or auto-create", part)
 		}
 		if !slices.Contains(out, cat) {
 			out = append(out, cat)
@@ -389,13 +433,59 @@ func (c *Config) normalize() error {
 	if err := c.checkDistinctTableNames(); err != nil {
 		return err
 	}
+	c.OffloadBucket = strings.TrimSpace(c.OffloadBucket)
+	if len(c.KMSKeys) > 0 {
+		deduped := make([]string, 0, len(c.KMSKeys))
+		for _, raw := range c.KMSKeys {
+			key := strings.TrimSpace(raw)
+			if err := validateKMSKey(key); err != nil {
+				return err
+			}
+			if !slices.Contains(deduped, key) {
+				deduped = append(deduped, key)
+			}
+		}
+		c.KMSKeys = deduped
+	}
 	if len(c.Checks) == 0 {
-		c.Checks = slices.Clone(allCategories)
+		c.Checks = slices.Clone(defaultCategories)
+		if c.OffloadBucket != "" {
+			c.Checks = append(c.Checks, CategoryOffload)
+		}
+		if len(c.KMSKeys) > 0 {
+			c.Checks = append(c.Checks, CategoryCMEK)
+		}
+		if c.AutoCreate {
+			c.Checks = append(c.Checks, CategoryAutoCreate)
+		}
 	}
 	for _, cat := range c.Checks {
 		if !slices.Contains(allCategories, cat) {
 			return fmt.Errorf("unknown check category %q", cat)
 		}
+	}
+	if c.OffloadBucket != "" {
+		if err := validateGCSBucket(c.OffloadBucket); err != nil {
+			return err
+		}
+	} else if slices.Contains(c.Checks, CategoryOffload) {
+		return errors.New("offload check requires -offload-bucket or offload.bucket in -config")
+	}
+	if slices.Contains(c.Checks, CategoryCMEK) && len(c.KMSKeys) == 0 {
+		return errors.New("cmek check requires -kms-key or kms_key_name in -config")
+	}
+	if len(c.AutoCreatePermissions) > 0 {
+		deduped := make([]string, 0, len(c.AutoCreatePermissions))
+		for _, perm := range c.AutoCreatePermissions {
+			p := strings.TrimSpace(perm)
+			if !iamPermissionPattern.MatchString(p) {
+				return fmt.Errorf("invalid IAM permission %q", perm)
+			}
+			if !slices.Contains(deduped, p) {
+				deduped = append(deduped, p)
+			}
+		}
+		c.AutoCreatePermissions = deduped
 	}
 	if c.ProbeTimeout < 0 {
 		return fmt.Errorf("probe timeout must not be negative, got %v", c.ProbeTimeout)
@@ -572,6 +662,15 @@ func (v *validator) run(ctx context.Context) {
 	}
 	if v.enabled(CategoryStorageWrite) {
 		v.checkStorageWrite(ctx)
+	}
+	if v.enabled(CategoryOffload) {
+		v.checkOffload(ctx)
+	}
+	if v.enabled(CategoryCMEK) {
+		v.checkCMEK(ctx)
+	}
+	if v.enabled(CategoryAutoCreate) {
+		v.checkAutoCreate(ctx)
 	}
 }
 
