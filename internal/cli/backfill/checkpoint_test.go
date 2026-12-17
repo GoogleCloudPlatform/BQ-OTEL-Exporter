@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -95,8 +96,10 @@ func TestCheckpointAtomicSaveAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat checkpoint: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("checkpoint mode = %#o, want 0600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("checkpoint mode = %#o, want 0600", perm)
+		}
 	}
 	raw, err := os.ReadFile(cpPath)
 	if err != nil {
