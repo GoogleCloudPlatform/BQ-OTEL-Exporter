@@ -52,9 +52,10 @@ before filing.
   `exporter default config must define sending_queue`.
 - **metadata.yaml declares the sending queue default.**
   `sending_queue.support: has_overrides` with `num_consumers: 8` and batching
-  off repeats the library default: `createDefaultConfig` in this repository's
-  `factory.go` sets `queue.NumConsumers = defaultMaxInflightRequests`, which
-  is 8. The wrapper's `createDefaultConfig` assigns
+  off matches the library default: `createDefaultConfig` in this repository's
+  `factory.go` assigns `metadata.NewDefaultSendingQueueConfig()`, keeping
+  `num_consumers: 8` aligned with `defaultMaxInflightRequests` and batching
+  off. The wrapper's `createDefaultConfig` also assigns
   `metadata.NewDefaultSendingQueueConfig()`. In an author-reported scratch run
   (2026-10-25, outside CI), the generated `TestComponentDefaultQueueBatchSender`
   failed with the queue-batch feature gate enabled until it did.
@@ -64,13 +65,23 @@ before filing.
   `tests.skip_shutdown: true` keeps mdatagen from generating
   `TestComponentLifecycle`, whose subtests create each exporter and require no
   error. Pull request 2 removes the setting.
-- **The generated start test is skipped.** `tests.skip_lifecycle: true`,
-  because `Start` needs Google Cloud credentials and a reachable BigQuery API.
-- **goleak ignores the opencensus stats worker**,
-  `go.opencensus.io/stats/view.(*worker).start`. The metadata.yaml of
-  `exporter/googlecloudexporter` carries the same entry. In an author-reported
-  scratch run (2026-10-25, outside CI), the generated package test failed goleak
-  without it.
+- **Pull request 2 enables the generated lifecycle test offline.** Pull request
+  1 sets `tests.skip_lifecycle: true` alongside `tests.skip_shutdown: true`
+  because its create functions return `errNotImplemented`. Pull request 2
+  removes both settings and points `tests.config` at an offline loopback
+  endpoint (`127.0.0.1:1`, `insecure: true`, `without_authentication: true`,
+  `retry_on_failure.enabled: false`, `timeout: 500ms`) so
+  `TestComponentLifecycle` exercises `Start`, export, and `Shutdown` without
+  Google Cloud credentials or network access.
+- **goleak ignores the opencensus stats worker and managedwriter's 20 s close grace timer.**
+  Every staged PR ignores `go.opencensus.io/stats/view.(*worker).start` under
+  `tests.goleak.ignore.top`, matching `exporter/googlecloudexporter` (an
+  author-reported scratch run on 2026-10-25 outside CI failed goleak without
+  it). Starting in pull request 2, when `TestComponentLifecycle` opens a
+  `managedwriter` connection against the loopback endpoint, `tests.goleak.ignore.any`
+  also ignores `cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1`,
+  which cancels the connection's prior context after a fixed 20 s grace period
+  even on first open and exits on its own.
 - **`//go:generate make mdatagen` is in `doc.go`**, as in the `doc.go` example
   in `docs/new-components.md` (lines 174-183). `check-stability-mod`
   (Makefile.Common:310) looks for that string in a component's Go files, and
@@ -600,7 +611,7 @@ library documents the read-time deduplication views for that case.
 
 This component registers no component-specific feature gates.
 
-Queue batching and persistent-queue behavior depend on the OpenTelemetry Collector core `pkg.exporterhelper.queueBatchEnabled` feature gate rather than an exporter-owned gate: the exporter defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) with `sending_queue.batch` (`configoptional.Optional[queuebatch.BatchConfig]`) left unset (batching disabled by default unless `pkg.exporterhelper.queueBatchEnabled` is enabled or `sending_queue.batch` is configured), so any use of `sending_queue.batch` relies on the Collector distribution's state for `pkg.exporterhelper.queueBatchEnabled`.
+Queue batching and persistent-queue behavior are governed by OpenTelemetry Collector core (`pkg.exporterhelper.queueBatchEnabled`) rather than an exporter-owned feature gate: `metadata.NewDefaultSendingQueueConfig()` defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) and sets `sending_queue.batch` to `configoptional.Default(...)`, keeping batching disabled by default even when `pkg.exporterhelper.queueBatchEnabled` is enabled unless `sending_queue.batch` is explicitly configured.
 ````
 
 <!-- contribcheck:file pr=1 path=exporter/bigqueryexporter/testdata/config.yaml -->
@@ -719,7 +730,11 @@ Description draft:
 > library at `v0.2.0`, which owns the Storage Write API client, the table
 > schemas, and the timeout, queue, and retry settings, following the pattern
 > of `exporter/googlecloudexporter`. Creating an exporter needs no
-> credentials; `Start` does, so the generated start test stays skipped.
+> credentials, and `tests.config` points at an offline loopback endpoint
+> (`127.0.0.1:1`, `insecure: true`, `without_authentication: true`,
+> `retry_on_failure.enabled: false`, `timeout: 500ms`) so the generated
+> `TestComponentLifecycle` exercises `Start`, export, and `Shutdown` offline
+> without credentials or network access.
 
 Pull request 2 replaces five files and keeps the other five of pull request 1.
 
@@ -828,8 +843,9 @@ func TestCreateExporters(t *testing.T) {
 }
 ```
 
-`tests.skip_shutdown` is removed, so mdatagen generates the
-create-and-shut-down test:
+`tests.skip_shutdown` and `tests.skip_lifecycle` are removed, and `tests.config`
+points at an offline loopback endpoint with authentication and retries disabled,
+so mdatagen generates the full `TestComponentLifecycle` test:
 
 <!-- contribcheck:file pr=2 path=exporter/bigqueryexporter/metadata.yaml -->
 ```yaml
@@ -862,14 +878,23 @@ tests:
   config:
     project: my-project
     dataset: otel
-  # Start needs Google Cloud credentials and a reachable BigQuery API.
-  skip_lifecycle: true
+    timeout: 500ms
+    endpoint:
+      url: 127.0.0.1:1
+      insecure: true
+      without_authentication: true
+    retry_on_failure:
+      enabled: false
   goleak:
     ignore:
       top:
         # The BigQuery Storage Write API client links opencensus, whose stats
         # view worker starts at package init and runs for the process lifetime.
         - "go.opencensus.io/stats/view.(*worker).start"
+      any:
+        # managedwriter cancels a connection's previous context after a fixed
+        # 20 s grace period, including on first open; the goroutine exits on its own.
+        - "cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"
 ```
 
 The README replaces the note that creating an exporter fails:
@@ -1028,7 +1053,7 @@ library documents the read-time deduplication views for that case.
 
 This component registers no component-specific feature gates.
 
-Queue batching and persistent-queue behavior depend on the OpenTelemetry Collector core `pkg.exporterhelper.queueBatchEnabled` feature gate rather than an exporter-owned gate: the exporter defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) with `sending_queue.batch` (`configoptional.Optional[queuebatch.BatchConfig]`) left unset (batching disabled by default unless `pkg.exporterhelper.queueBatchEnabled` is enabled or `sending_queue.batch` is configured), so any use of `sending_queue.batch` relies on the Collector distribution's state for `pkg.exporterhelper.queueBatchEnabled`.
+Queue batching and persistent-queue behavior are governed by OpenTelemetry Collector core (`pkg.exporterhelper.queueBatchEnabled`) rather than an exporter-owned feature gate: `metadata.NewDefaultSendingQueueConfig()` defaults `sending_queue.num_consumers` to `8` (the Storage Write API default-stream in-flight window) and sets `sending_queue.batch` to `configoptional.Default(...)`, keeping batching disabled by default even when `pkg.exporterhelper.queueBatchEnabled` is enabled unless `sending_queue.batch` is explicitly configured.
 ````
 
 `go.opentelemetry.io/collector/pdata` is added because the generated

@@ -50,7 +50,7 @@ var expects = []struct {
 	pr   int
 	want Expect
 }{
-	{1, Expect{Stability: "development", SkipShutdown: true}},
+	{1, Expect{Stability: "development", SkipLifecycle: true, SkipShutdown: true}},
 	{2, Expect{Stability: "development"}},
 	{3, Expect{Stability: "alpha", Distributions: []string{"contrib"}}},
 }
@@ -498,6 +498,7 @@ func TestCheckTreeMutations(t *testing.T) {
 		{"repeated codeowner", edit("metadata.yaml", "schan1031]", "<sponsor>]"), []string{"metadata.yaml: metadata", "metadata.yaml: metadata"}},
 		{"sending queue support", edit("metadata.yaml", "  support: has_overrides\n", "  support: unsupported\n"), []string{"metadata.yaml: metadata"}},
 		{"sending queue overrides", edit("metadata.yaml", "    batch:\n      enabled: false\n", ""), []string{"metadata.yaml: metadata"}},
+		{"skip_lifecycle", edit("metadata.yaml", "  skip_lifecycle: true\n", "  skip_lifecycle: false\n"), []string{"metadata.yaml: metadata"}},
 		{"skip_shutdown", edit("metadata.yaml", "  skip_shutdown: true\n", "  skip_shutdown: false\n"), []string{"metadata.yaml: metadata"}},
 		{"test configuration", edit("metadata.yaml", "    project: my-project\n", "    project: \"\"\n"), []string{"metadata.yaml: metadata"}},
 		{"goleak ignore list", edit("metadata.yaml", opencensusWorker, "example.com/worker.run"), []string{"metadata.yaml: metadata"}},
@@ -522,6 +523,72 @@ func TestCheckTreeMutations(t *testing.T) {
 			slices.Sort(got)
 			if !slices.Equal(got, slices.Sorted(slices.Values(tt.want))) {
 				t.Errorf("CheckTree = %q; want problems %q", problems, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  mutation
+		wantSub string
+	}{
+		{"unchanged", nil, ""},
+		{"skip_lifecycle enabled", edit("metadata.yaml", "tests:\n", "tests:\n  skip_lifecycle: true\n"), "tests.skip_lifecycle true; want false"},
+		{"non-loopback endpoint url", edit("metadata.yaml", "url: 127.0.0.1:1\n", "url: bigquery.googleapis.com:443\n"), "tests.config.endpoint.url"},
+		{"endpoint insecure false", edit("metadata.yaml", "insecure: true\n", "insecure: false\n"), "tests.config.endpoint.insecure"},
+		{"endpoint without_authentication false", edit("metadata.yaml", "without_authentication: true\n", "without_authentication: false\n"), "tests.config.endpoint.without_authentication"},
+		{"retry_on_failure enabled true", edit("metadata.yaml", "retry_on_failure:\n      enabled: false\n", "retry_on_failure:\n      enabled: true\n"), "tests.config.retry_on_failure.enabled"},
+		{"retry_on_failure omitted", edit("metadata.yaml", "    retry_on_failure:\n      enabled: false\n", ""), "tests.config.retry_on_failure is not declared"},
+		{"timeout exceeds 5s", edit("metadata.yaml", "timeout: 500ms\n", "timeout: 30s\n"), "tests.config.timeout"},
+		{"managedwriter goleak ignore replaced", edit("metadata.yaml", managedWriterGetStream, "example.com/other.func"), "tests.goleak.ignore.any"},
+		{"managedwriter goleak ignore omitted", edit("metadata.yaml", "      any:\n        # managedwriter cancels a connection's previous context after a fixed\n        # 20 s grace period, including on first open; the goroutine exits on its own.\n        - \"cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1\"\n", ""), "tests.goleak.ignore.any"},
+	}
+	files := stagedFiles(t)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tree := stagedTree(t, files, 2)
+			if tt.mutate != nil {
+				tt.mutate(t, tree)
+			}
+			problems, err := CheckTree(writeStaged(t, tree), expects[1].want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantSub == "" {
+				if len(problems) != 0 {
+					t.Errorf("CheckTree = %q; want no problems", problems)
+				}
+				return
+			}
+			found := false
+			for _, p := range problems {
+				if p.Path == "metadata.yaml" && p.Check == "metadata" && strings.Contains(p.Msg, tt.wantSub) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("CheckTree = %q; want metadata problem containing %q", problems, tt.wantSub)
+			}
+		})
+	}
+}
+
+func TestStagedMetadataTestConfigsDecode(t *testing.T) {
+	files := stagedFiles(t)
+	for _, e := range expects {
+		t.Run("pr"+strconv.Itoa(e.pr), func(t *testing.T) {
+			m, err := decodeMetadata(stagedTree(t, files, e.pr)["metadata.yaml"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := bqotel.NewFactory().CreateDefaultConfig()
+			if err := confmap.NewFromStringMap(m.Tests.Config).Unmarshal(cfg); err != nil {
+				t.Fatalf("tests.config does not decode: %v", err)
+			}
+			if err := confmap.Validate(cfg); err != nil {
+				t.Fatalf("tests.config fails Validate: %v", err)
 			}
 		})
 	}
