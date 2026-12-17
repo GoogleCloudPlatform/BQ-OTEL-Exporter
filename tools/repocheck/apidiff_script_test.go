@@ -358,6 +358,76 @@ func ToolHelper() {}
 	return repo
 }
 
+func canonicalPath(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("filepath.Abs(%q): %v", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(%q): %v", abs, err)
+	}
+	return filepath.Clean(resolved)
+}
+
+func verifyRelativeAPIDiffAndTMPDIR(t *testing.T, scriptPath, fakeBin, scratch, callerDir string) {
+	t.Helper()
+	relTmpName := "reltmp"
+	absRelTmp := filepath.Join(callerDir, relTmpName)
+	if err := os.MkdirAll(absRelTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	recordedTmpFile := filepath.Join(t.TempDir(), "observed_tmpdir.txt")
+	wrapperPath := filepath.Join(callerDir, "rel-apidiff-wrapper")
+	wrapperScript := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"${TMPDIR:-}\" >> " +
+		posixSingleQuote(recordedTmpFile) + "\nexec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
+	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relWrapper := "./" + filepath.Base(wrapperPath)
+
+	// Relative APIDIFF_BIN=./... and relative TMPDIR=./... must both work
+	// across the script's internal cd into baseline and target directories,
+	// and exported TMPDIR seen by APIDIFF_BIN must be canonicalized absolute.
+	env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+relWrapper, "TMPDIR=./"+relTmpName)
+	stdout, stderr, err := runBoundedAPIDiffCmd(t, callerDir, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+	if err != nil {
+		t.Fatalf("relative APIDIFF_BIN/TMPDIR failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "no incompatible exported API changes") {
+		t.Errorf("expected success confirmation in stdout, got %q", stdout)
+	}
+	observedRaw, readTmpErr := os.ReadFile(recordedTmpFile)
+	if readTmpErr != nil {
+		t.Fatalf("read recorded TMPDIR: %v", readTmpErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(observedRaw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 apidiff invocations recording TMPDIR, got %d (%q)", len(lines), lines)
+	}
+	wantCanonicalTmp := canonicalPath(t, absRelTmp)
+	for i, gotTmp := range lines {
+		if !filepath.IsAbs(gotTmp) {
+			t.Errorf("invocation %d TMPDIR = %q, want absolute path", i+1, gotTmp)
+			continue
+		}
+		gotCanonicalTmp := canonicalPath(t, gotTmp)
+		if gotCanonicalTmp != wantCanonicalTmp {
+			t.Errorf("invocation %d TMPDIR = %q (canonical %q), want canonicalized %q (from %q)",
+				i+1, gotTmp, gotCanonicalTmp, wantCanonicalTmp, absRelTmp)
+		}
+	}
+	entries, readErr := os.ReadDir(absRelTmp)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected trap cleanup to remove all temp dirs in %s, leftover: %v", absRelTmp, entries)
+	}
+}
+
 func TestAPIDiffScript(t *testing.T) {
 	requirePOSIXTool(t, "bash")
 	requirePOSIXTool(t, "git")
@@ -653,53 +723,24 @@ type Config struct {
 
 	t.Run("relative_apidiff_bin_and_relative_tmpdir_succeed_and_export_tmpdir", func(t *testing.T) {
 		scratch := initScratchAPIDiffRepo(t)
-		callerDir := filepath.Dir(fakeBin)
-		relTmpName := "reltmp"
-		absRelTmp := filepath.Join(callerDir, relTmpName)
-		if err := os.MkdirAll(absRelTmp, 0o755); err != nil {
+		verifyRelativeAPIDiffAndTMPDIR(t, scriptPath, fakeBin, scratch, filepath.Dir(fakeBin))
+	})
+
+	t.Run("relative_tmpdir_through_symlinked_parent_dir_matches_canonical_path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		scratch := initScratchAPIDiffRepo(t)
+		baseDir := t.TempDir()
+		realCallerDir := filepath.Join(baseDir, "private", "caller")
+		if err := os.MkdirAll(realCallerDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-
-		recordedTmpFile := filepath.Join(t.TempDir(), "observed_tmpdir.txt")
-		wrapperPath := filepath.Join(callerDir, "rel-apidiff-wrapper")
-		wrapperScript := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"${TMPDIR:-}\" >> " +
-			posixSingleQuote(recordedTmpFile) + "\nexec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
-		if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0o755); err != nil {
+		symCallerDir := filepath.Join(baseDir, "var_caller")
+		if err := os.Symlink(realCallerDir, symCallerDir); err != nil {
 			t.Fatal(err)
 		}
-		relWrapper := "./" + filepath.Base(wrapperPath)
-
-		// Relative APIDIFF_BIN=./... and relative TMPDIR=./... must both work
-		// across the script's internal cd into baseline and target directories,
-		// and exported TMPDIR seen by APIDIFF_BIN must be canonicalized absolute.
-		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+relWrapper, "TMPDIR=./"+relTmpName)
-		stdout, stderr, err := runBoundedAPIDiffCmd(t, callerDir, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
-		if err != nil {
-			t.Fatalf("relative APIDIFF_BIN/TMPDIR failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
-		}
-		if !strings.Contains(stdout, "no incompatible exported API changes") {
-			t.Errorf("expected success confirmation in stdout, got %q", stdout)
-		}
-		observedRaw, readTmpErr := os.ReadFile(recordedTmpFile)
-		if readTmpErr != nil {
-			t.Fatalf("read recorded TMPDIR: %v", readTmpErr)
-		}
-		lines := strings.Split(strings.TrimSpace(string(observedRaw)), "\n")
-		if len(lines) != 3 {
-			t.Fatalf("expected 3 apidiff invocations recording TMPDIR, got %d (%q)", len(lines), lines)
-		}
-		for i, gotTmp := range lines {
-			if gotTmp != absRelTmp {
-				t.Errorf("invocation %d TMPDIR = %q, want canonicalized %q", i+1, gotTmp, absRelTmp)
-			}
-		}
-		entries, readErr := os.ReadDir(absRelTmp)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		if len(entries) != 0 {
-			t.Errorf("expected trap cleanup to remove all temp dirs in %s, leftover: %v", absRelTmp, entries)
-		}
+		verifyRelativeAPIDiffAndTMPDIR(t, scriptPath, fakeBin, scratch, symCallerDir)
 	})
 
 	t.Run("apidiff_bin_nonzero_exit_and_empty_export_fail_closed", func(t *testing.T) {
