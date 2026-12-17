@@ -32,6 +32,7 @@ import (
 )
 
 const (
+	readmeDocRelPath          = "README.md"
 	troubleshootingDocRelPath = "docs/troubleshooting.md"
 	stagedAlphaDocRelPath     = "docs/upstream/contrib-alpha-and-releases.md"
 	troubleshootingContribURL = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/troubleshooting.md"
@@ -3089,6 +3090,73 @@ func troubleshootingCrossLinkProblems(stagedAlphaDoc string) []string {
 	return probs
 }
 
+func troubleshootingReadmeLinkProblems(readme, troubleshootingDoc string) []string {
+	var probs []string
+	normReadme := docsNormalizeEOL(readme)
+	anchors := tsHeadingAnchors(docsNormalizeEOL(troubleshootingDoc))
+
+	fenceLen := 0
+	openLine := 0
+	inConfigOrLater := false
+	topLevelLinks := 0
+	operationalLinks := 0
+
+	for i, line := range strings.Split(normReadme, "\n") {
+		trimmed := strings.TrimSpace(line)
+		runLen := leadingBackticks(trimmed)
+		if fenceLen == 0 {
+			if runLen >= 3 {
+				fenceLen = runLen
+				openLine = i + 1
+				continue
+			}
+		} else {
+			if runLen >= fenceLen && strings.TrimSpace(trimmed[runLen:]) == "" {
+				fenceLen = 0
+				openLine = 0
+			}
+			continue
+		}
+
+		if trimmed == "## Configuration" {
+			inConfigOrLater = true
+		}
+
+		for _, m := range tsMDLinkRE.FindAllStringSubmatch(line, -1) {
+			target := m[1]
+			if strings.Contains(target, "://") || strings.HasPrefix(target, "mailto:") {
+				continue
+			}
+			filePart, anchor, hasAnchor := strings.Cut(target, "#")
+			resolved := path.Clean(filePart)
+			if resolved != troubleshootingDocRelPath {
+				continue
+			}
+			if hasAnchor {
+				if anchor == "" || !anchors[anchor] {
+					probs = append(probs, fmt.Sprintf("%s:%d: link %q points to missing heading anchor #%s in %s", readmeDocRelPath, i+1, target, anchor, troubleshootingDocRelPath))
+					continue
+				}
+			}
+			if inConfigOrLater {
+				operationalLinks++
+			} else {
+				topLevelLinks++
+			}
+		}
+	}
+	if fenceLen != 0 {
+		probs = append(probs, fmt.Sprintf("%s:%d: unclosed fenced code block", readmeDocRelPath, openLine))
+	}
+	if topLevelLinks == 0 {
+		probs = append(probs, fmt.Sprintf("%s: missing top-level navigation link to %s before ## Configuration", readmeDocRelPath, troubleshootingDocRelPath))
+	}
+	if operationalLinks == 0 {
+		probs = append(probs, fmt.Sprintf("%s: missing operational/error-recovery link to %s after ## Configuration", readmeDocRelPath, troubleshootingDocRelPath))
+	}
+	return probs
+}
+
 var tsOffloadStatusTokenRE = regexp.MustCompile("`?\\b[45][0-9]{2}\\b`?")
 
 func tsIsPermanentOffloadTableRow(line string) ([]string, bool) {
@@ -3189,6 +3257,7 @@ func tsInsertIntoPermanentOffloadMeaning(doc, insert string) string {
 
 func TestTroubleshootingDocsConformance(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
+	readme := docsNormalizeEOL(testsupport.ReadRepoText(t, readmeDocRelPath))
 	doc := docsNormalizeEOL(testsupport.ReadRepoText(t, troubleshootingDocRelPath))
 	stagedAlpha := docsNormalizeEOL(testsupport.ReadRepoText(t, stagedAlphaDocRelPath))
 
@@ -3245,7 +3314,14 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		}
 	})
 
+	t.Run("readme_links_to_troubleshooting", func(t *testing.T) {
+		for _, p := range troubleshootingReadmeLinkProblems(readme, doc) {
+			t.Error(p)
+		}
+	})
+
 	t.Run("crlf_normalization_passes", func(t *testing.T) {
+		crlfReadme := strings.ReplaceAll(readme, "\n", "\r\n")
 		crlfDoc := strings.ReplaceAll(doc, "\n", "\r\n")
 		crlfStaged := strings.ReplaceAll(stagedAlpha, "\n", "\r\n")
 		require.Empty(t, troubleshootingLinkProblems(repoRoot, troubleshootingDocRelPath, crlfDoc))
@@ -3256,11 +3332,13 @@ func TestTroubleshootingDocsConformance(t *testing.T) {
 		require.Empty(t, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, crlfDoc))
 		require.Empty(t, troubleshootingCrossLinkProblems(crlfStaged))
+		require.Empty(t, troubleshootingReadmeLinkProblems(crlfReadme, crlfDoc))
 	})
 }
 
 func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
+	baseReadme := docsNormalizeEOL(testsupport.ReadRepoText(t, readmeDocRelPath))
 	baseDoc := docsNormalizeEOL(testsupport.ReadRepoText(t, troubleshootingDocRelPath))
 	baseStaged := docsNormalizeEOL(testsupport.ReadRepoText(t, stagedAlphaDocRelPath))
 
@@ -3269,7 +3347,7 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 	liveStructKeys := exporterKeySet()
 	cliFlags := tsLoadCLIFlags(t)
 
-	allProblems := func(doc, staged string) []string {
+	allProblems := func(doc, staged, readme string) []string {
 		var probs []string
 		probs = append(probs, troubleshootingLinkProblems(repoRoot, troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingMetricProblems(liveBQMetrics, troubleshootingDocRelPath, doc)...)
@@ -3279,14 +3357,16 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		probs = append(probs, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingOffloadEligibilityProblems(troubleshootingDocRelPath, doc)...)
 		probs = append(probs, troubleshootingCrossLinkProblems(staged)...)
+		probs = append(probs, troubleshootingReadmeLinkProblems(readme, doc)...)
 		return probs
 	}
 
-	require.Empty(t, allProblems(baseDoc, baseStaged), "clean baseline must have zero problems")
+	require.Empty(t, allProblems(baseDoc, baseStaged, baseReadme), "clean baseline must have zero problems")
 
 	cases := []struct {
 		name     string
 		mutate   func(doc, staged string) (string, string)
+		mutateRM func(readme string) string
 		wantSubs string
 		alsoWant []string
 	}{
@@ -4022,13 +4102,57 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 			},
 			wantSubs: "missing link to " + troubleshootingContribURL,
 		},
+		{
+			name: "readme_missing_all_troubleshooting_links",
+			mutateRM: func(readme string) string {
+				return strings.ReplaceAll(readme, troubleshootingDocRelPath, "docs/removed.md")
+			},
+			wantSubs: "missing top-level navigation link to " + troubleshootingDocRelPath,
+			alsoWant: []string{"missing operational/error-recovery link to " + troubleshootingDocRelPath},
+		},
+		{
+			name: "readme_missing_top_level_troubleshooting_link",
+			mutateRM: func(readme string) string {
+				head, tail, ok := strings.Cut(readme, "## Configuration")
+				if !ok {
+					return readme
+				}
+				return strings.ReplaceAll(head, troubleshootingDocRelPath, "docs/removed.md") + "## Configuration" + tail
+			},
+			wantSubs: "missing top-level navigation link to " + troubleshootingDocRelPath,
+		},
+		{
+			name: "readme_missing_operational_troubleshooting_link",
+			mutateRM: func(readme string) string {
+				head, tail, ok := strings.Cut(readme, "## Configuration")
+				if !ok {
+					return readme
+				}
+				return head + "## Configuration" + strings.ReplaceAll(tail, troubleshootingDocRelPath, "docs/removed.md")
+			},
+			wantSubs: "missing operational/error-recovery link to " + troubleshootingDocRelPath,
+		},
+		{
+			name: "readme_troubleshooting_link_broken_anchor",
+			mutateRM: func(readme string) string {
+				return strings.Replace(readme, troubleshootingDocRelPath+"#startup-403-404-iam-cmek-and-vpc-sc-errors", troubleshootingDocRelPath+"#no-such-troubleshooting-section", 1)
+			},
+			wantSubs: "points to missing heading anchor #no-such-troubleshooting-section in " + troubleshootingDocRelPath,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mutDoc, mutStaged := tc.mutate(baseDoc, baseStaged)
-			require.Truef(t, mutDoc != baseDoc || mutStaged != baseStaged, "mutation %s did not change input", tc.name)
-			probs := allProblems(mutDoc, mutStaged)
+			mutDoc, mutStaged := baseDoc, baseStaged
+			if tc.mutate != nil {
+				mutDoc, mutStaged = tc.mutate(baseDoc, baseStaged)
+			}
+			mutReadme := baseReadme
+			if tc.mutateRM != nil {
+				mutReadme = tc.mutateRM(baseReadme)
+			}
+			require.Truef(t, mutDoc != baseDoc || mutStaged != baseStaged || mutReadme != baseReadme, "mutation %s did not change input", tc.name)
+			probs := allProblems(mutDoc, mutStaged, mutReadme)
 			for _, want := range append([]string{tc.wantSubs}, tc.alsoWant...) {
 				if !slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, want) }) {
 					t.Fatalf("expected problem containing %q, got %v", want, probs)
@@ -6158,4 +6282,37 @@ func TestTroubleshootingClauseTail(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTroubleshootingReadmeLinkProblems(t *testing.T) {
+	troubleshootingDoc := "# Troubleshooting\n\n## Startup Errors\n"
+
+	t.Run("valid_top_level_and_operational_links_pass", func(t *testing.T) {
+		readme := "# Exporter\n\nSee [guide](docs/troubleshooting.md).\n\n## Configuration\n\nSee [startup](docs/troubleshooting.md#startup-errors).\n"
+		require.Empty(t, troubleshootingReadmeLinkProblems(readme, troubleshootingDoc))
+	})
+
+	t.Run("fenced_code_block_links_are_ignored", func(t *testing.T) {
+		readme := "# Exporter\n\n```markdown\n[guide](docs/troubleshooting.md)\n```\n\n## Configuration\n\n```markdown\n[startup](docs/troubleshooting.md#startup-errors)\n```\n"
+		probs := troubleshootingReadmeLinkProblems(readme, troubleshootingDoc)
+		require.Len(t, probs, 2)
+		require.Contains(t, probs[0], "missing top-level navigation link")
+		require.Contains(t, probs[1], "missing operational/error-recovery link")
+	})
+
+	t.Run("broken_anchor_fails_closed", func(t *testing.T) {
+		readme := "# Exporter\n\nSee [guide](docs/troubleshooting.md).\n\n## Configuration\n\nSee [missing](docs/troubleshooting.md#missing-anchor).\n"
+		probs := troubleshootingReadmeLinkProblems(readme, troubleshootingDoc)
+		require.NotEmpty(t, probs)
+		require.True(t, slices.ContainsFunc(probs, func(p string) bool {
+			return strings.Contains(p, "points to missing heading anchor #missing-anchor in docs/troubleshooting.md")
+		}))
+	})
+
+	t.Run("unclosed_fence_fails_closed", func(t *testing.T) {
+		readme := "# Exporter\n\nSee [guide](docs/troubleshooting.md).\n\n## Configuration\n\nSee [startup](docs/troubleshooting.md).\n\n```yaml\nexporters:\n"
+		probs := troubleshootingReadmeLinkProblems(readme, troubleshootingDoc)
+		require.Len(t, probs, 1)
+		require.Contains(t, probs[0], "unclosed fenced code block")
+	})
 }
