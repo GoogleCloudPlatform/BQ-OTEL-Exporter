@@ -143,7 +143,8 @@ func TestLoadConfig(t *testing.T) {
 					UniverseDomain:            "googleapis.com",
 				}
 				cfg.Endpoint = EndpointConfig{
-					AdminURL: "https://bigquery.googleapis.com",
+					AdminURL:   "https://bigquery.googleapis.com",
+					StorageURL: "https://storage.googleapis.com",
 				}
 				cfg.AutoCreate = AutoCreateConfig{
 					Dataset:              true,

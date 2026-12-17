@@ -109,6 +109,7 @@ bigquery/full:
     universe_domain: googleapis.com
   endpoint:
     admin_url: https://bigquery.googleapis.com
+    storage_url: https://storage.googleapis.com
   auto_create:
     dataset: true
     tables: true
