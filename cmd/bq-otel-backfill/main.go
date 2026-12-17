@@ -160,7 +160,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		yamlExtras *yamlAuthExtras
 	)
 	if *configPath != "" {
-		loaded, err := backfill.LoadCollectorConfig(*configPath, *exporterID)
+		loaded, err := LoadCollectorConfig(*configPath, *exporterID)
 		if err != nil {
 			return usage("%v", err)
 		}

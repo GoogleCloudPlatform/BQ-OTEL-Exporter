@@ -1,7 +1,7 @@
 // Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
-package backfill
+package main
 
 import (
 	"os"
@@ -10,11 +10,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"go.opentelemetry.io/collector/pdata/pcommon"
-	"go.opentelemetry.io/collector/pdata/plog"
-
-	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestLoadCollectorConfigSingleExporterFullFidelity(t *testing.T) {
@@ -348,46 +343,5 @@ exporters:
 	v, ok := got.(int64)
 	if !ok || v != 9000000000 {
 		t.Errorf("coerceExpandedForType(int64) = %T(%v), want int64(9000000000)", got, got)
-	}
-}
-
-func TestLimitsAndSynthesizeInsertIDInBackfill(t *testing.T) {
-	e := newTestEnv(t)
-
-	// One span with a 100-byte attribute value and one with a 10-byte attribute value.
-	td, spans := newSpans(2, "lim", spanStart)
-	spans.At(0).Attributes().PutStr("k", strings.Repeat("x", 100))
-	spans.At(1).Attributes().PutStr("k", "short")
-
-	// One ID-less log record.
-	ld := plog.NewLogs()
-	rl := ld.ResourceLogs().AppendEmpty()
-	rl.Resource().Attributes().PutStr("service.name", "checkout")
-	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
-	lr.SetTimestamp(pcommon.NewTimestampFromTime(logTime))
-	lr.Body().SetStr("no-id-log")
-
-	e.gcs.put("exports/data.jsonl", jsonl(tracesJSON(t, td), logsJSON(t, ld)))
-
-	limits := transform.DefaultLimits()
-	limits.MaxValueBytes = 32
-	synth := false
-
-	cfg := e.config()
-	cfg.Limits = &limits
-	cfg.SynthesizeInsertID = &synth
-	rep := mustRun(t, cfg)
-
-	// Span 0 rejected by value_size limit; span 1 appended.
-	if rep.Signals[0].Appended != 1 || rep.Signals[0].Rejected[string(transform.ReasonValueSize)] != 1 {
-		t.Fatalf("traces signal report = %+v, want 1 appended and 1 value_size rejected", rep.Signals[0])
-	}
-	// Log record has NULL insert_id when SynthesizeInsertID is false.
-	logRows := e.bq.Rows("otel_logs")
-	if len(logRows) != 1 {
-		t.Fatalf("otel_logs rows = %d, want 1", len(logRows))
-	}
-	if v, ok := logRows[0]["insert_id"]; ok && v != nil && v != "" {
-		t.Errorf("insert_id = %#v, want nil/empty when SynthesizeInsertID=false", v)
 	}
 }

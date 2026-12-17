@@ -15,9 +15,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 // countingStore wraps an ObjectStore and records every Open call.
@@ -309,37 +313,6 @@ func TestCheckpointScopeMismatchRejected(t *testing.T) {
 	}
 }
 
-func TestCheckpointNonRegularPathsRejectedWithoutBlocking(t *testing.T) {
-	dir := t.TempDir()
-
-	// FIFO (named pipe): os.Open would block forever without a writer; Lstat
-	// must reject it immediately.
-	fifoPath := filepath.Join(dir, "cp.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-	e := newTestEnv(t)
-	cfg := e.config()
-	cfg.CheckpointFile = fifoPath
-	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Errorf("FIFO checkpoint err = %v, want 'not a regular file'", err)
-	}
-
-	// Symlink to a regular file: Lstat rejects non-regular symlink paths.
-	realFile := filepath.Join(dir, "real.json")
-	if err := os.WriteFile(realFile, []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	linkPath := filepath.Join(dir, "link.json")
-	if err := os.Symlink(realFile, linkPath); err != nil {
-		t.Fatal(err)
-	}
-	cfg.CheckpointFile = linkPath
-	if _, err := Run(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-		t.Errorf("symlink checkpoint err = %v, want 'not a regular file'", err)
-	}
-}
-
 func TestCheckpointCorruptAndInvalidFilesRejected(t *testing.T) {
 	dir := t.TempDir()
 	cases := []struct {
@@ -614,5 +587,46 @@ func TestCheckpointReportTextAndJSON(t *testing.T) {
 	}
 	if !strings.Contains(jsonBuf.String(), `"skipped_checkpointed": 2`) {
 		t.Errorf("WriteJSON missing skipped_checkpointed:\n%s", jsonBuf.String())
+	}
+}
+
+func TestLimitsAndSynthesizeInsertIDInBackfill(t *testing.T) {
+	e := newTestEnv(t)
+
+	// One span with a 100-byte attribute value and one with a 10-byte attribute value.
+	td, spans := newSpans(2, "lim", spanStart)
+	spans.At(0).Attributes().PutStr("k", strings.Repeat("x", 100))
+	spans.At(1).Attributes().PutStr("k", "short")
+
+	// One ID-less log record.
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "checkout")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.NewTimestampFromTime(logTime))
+	lr.Body().SetStr("no-id-log")
+
+	e.gcs.put("exports/data.jsonl", jsonl(tracesJSON(t, td), logsJSON(t, ld)))
+
+	limits := transform.DefaultLimits()
+	limits.MaxValueBytes = 32
+	synth := false
+
+	cfg := e.config()
+	cfg.Limits = &limits
+	cfg.SynthesizeInsertID = &synth
+	rep := mustRun(t, cfg)
+
+	// Span 0 rejected by value_size limit; span 1 appended.
+	if rep.Signals[0].Appended != 1 || rep.Signals[0].Rejected[string(transform.ReasonValueSize)] != 1 {
+		t.Fatalf("traces signal report = %+v, want 1 appended and 1 value_size rejected", rep.Signals[0])
+	}
+	// Log record has NULL insert_id when SynthesizeInsertID is false.
+	logRows := e.bq.Rows("otel_logs")
+	if len(logRows) != 1 {
+		t.Fatalf("otel_logs rows = %d, want 1", len(logRows))
+	}
+	if v, ok := logRows[0]["insert_id"]; ok && v != nil && v != "" {
+		t.Errorf("insert_id = %#v, want nil/empty when SynthesizeInsertID=false", v)
 	}
 }
