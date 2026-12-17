@@ -52,13 +52,7 @@ func (writerBenchSyncStream) Close() error { return nil }
 
 // writerBenchAsyncResult starts unready and completes asynchronously when the
 // owning stream's responder closes ready, exercising Writer.Append's async
-// readiness watcher and sub-request drain path without sleep jitter.
-//
-// Because the responder closes ready concurrently as soon as AppendRows
-// enqueues it on ackCh, the responder can occasionally close ready before
-// Writer.Append reaches pollReady. Those calls skip spawning the readiness
-// watcher goroutine, which explains rare 1 alloc/op jitter (for example 88 vs
-// 89 allocs/op on multi_subreq/ack=async/mode=serial).
+// ready-first harvesting and multiplexed drain path without sleep jitter.
 type writerBenchAsyncResult struct {
 	ready chan struct{}
 }
@@ -191,29 +185,25 @@ func newBenchmarkWriter(
 	async bool,
 ) (*Writer, *atomic.Int64) {
 	var opened atomic.Int64
-	w := &Writer{
-		opts: WriterOptions{
-			Project:             "bench-project",
-			Dataset:             "otel",
-			Table:               "otel_spans",
-			Signal:              "traces",
-			Descriptor:          desc,
-			MaxRequestBytes:     maxRequestBytes,
-			MaxInflightRequests: maxInflightReqs,
-			MaxInflightBytes:    64 * 1024 * 1024,
-			StreamPoolSize:      poolSize,
-			TraceID:             "bq-otel-bench",
-		},
-		lifetimeCtx: context.Background(),
-		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
-			opened.Add(1)
-			if async {
-				return newWriterBenchAsyncStream(), nil
-			}
-			return writerBenchSyncStream{}, nil
-		},
+	w := NewWriter(context.Background(), nil, WriterOptions{
+		Project:             "bench-project",
+		Dataset:             "otel",
+		Table:               "otel_spans",
+		Signal:              "traces",
+		Descriptor:          desc,
+		MaxRequestBytes:     maxRequestBytes,
+		MaxInflightRequests: maxInflightReqs,
+		MaxInflightBytes:    64 * 1024 * 1024,
+		StreamPoolSize:      poolSize,
+		TraceID:             "bq-otel-bench",
+	})
+	w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+		opened.Add(1)
+		if async {
+			return newWriterBenchAsyncStream(), nil
+		}
+		return writerBenchSyncStream{}, nil
 	}
-	w.ensureSlotsLocked()
 	return w, &opened
 }
 
@@ -631,30 +621,26 @@ func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
 			opened      atomic.Int64
 		)
 		sentinelErr := errors.New("bench injected append failure")
-		w := &Writer{
-			opts: WriterOptions{
-				Project:             "bench-project",
-				Dataset:             "otel",
-				Table:               "otel_spans",
-				Signal:              "traces",
-				Descriptor:          desc,
-				MaxRequestBytes:     bc.maxRequestBytes,
-				MaxInflightRequests: bc.maxInflightReqs,
-				MaxInflightBytes:    64 * 1024 * 1024,
-				StreamPoolSize:      1,
-				TraceID:             "bq-otel-bench",
-			},
-			lifetimeCtx: context.Background(),
-			factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
-				opened.Add(1)
-				return writerBenchToggleFailStream{
-					fail:        &fail,
-					failedCalls: &failedCalls,
-					err:         sentinelErr,
-				}, nil
-			},
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "bench-project",
+			Dataset:             "otel",
+			Table:               "otel_spans",
+			Signal:              "traces",
+			Descriptor:          desc,
+			MaxRequestBytes:     bc.maxRequestBytes,
+			MaxInflightRequests: bc.maxInflightReqs,
+			MaxInflightBytes:    64 * 1024 * 1024,
+			StreamPoolSize:      1,
+			TraceID:             "bq-otel-bench",
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			opened.Add(1)
+			return writerBenchToggleFailStream{
+				fail:        &fail,
+				failedCalls: &failedCalls,
+				err:         sentinelErr,
+			}, nil
 		}
-		w.ensureSlotsLocked()
 		t.Cleanup(func() { _ = w.Close() })
 		warmBenchmarkWriter(t, w, 1, warmRows, &opened)
 

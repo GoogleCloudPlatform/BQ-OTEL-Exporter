@@ -1,0 +1,6 @@
+go test fuzz v1
+string("failed exporters.bigquery/east: boom\n")
+string("")
+string("bigquery/east")
+string(">: b")
+byte('\x00')
