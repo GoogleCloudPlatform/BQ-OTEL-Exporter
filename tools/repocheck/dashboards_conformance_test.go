@@ -4106,11 +4106,11 @@ func (m dashMetric) promPattern(name string) string {
 }
 
 var (
-	dashPromSelector     = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	dashPromMatcher      = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	dashPromGroup        = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	dashPromBy           = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
-	dashPromLegend       = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
+	dashPromSelector        = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	dashPromMatcher         = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	dashPromGroup           = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	dashPromBy              = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
+	dashPromLegend          = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
 	dashPromShape           = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
 	dashPromNonHistShape    = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
 	dashPromQueueRatioShape = regexp.MustCompile(`^max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) */ *\(max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) *> *0\)$`)
@@ -4141,18 +4141,24 @@ var (
 			Attributes: []string{"exporter", "data_type"},
 		},
 		"otelcol_exporter_enqueue_failed_spans": {
-			Unit:       "{span}",
-			Sum:        &struct{ Monotonic bool `yaml:"monotonic"` }{Monotonic: true},
+			Unit: "{span}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
 			Attributes: []string{"exporter"},
 		},
 		"otelcol_exporter_enqueue_failed_log_records": {
-			Unit:       "{record}",
-			Sum:        &struct{ Monotonic bool `yaml:"monotonic"` }{Monotonic: true},
+			Unit: "{record}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
 			Attributes: []string{"exporter"},
 		},
 		"otelcol_exporter_enqueue_failed_metric_points": {
-			Unit:       "{datapoint}",
-			Sum:        &struct{ Monotonic bool `yaml:"monotonic"` }{Monotonic: true},
+			Unit: "{datapoint}",
+			Sum: &struct {
+				Monotonic bool `yaml:"monotonic"`
+			}{Monotonic: true},
 			Attributes: []string{"exporter"},
 		},
 	}

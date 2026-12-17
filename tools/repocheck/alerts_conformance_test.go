@@ -3322,11 +3322,11 @@ func loadPromAlertsRepoFiles(t *testing.T) (rulesYAML, alertsReadme, metadataYAM
 		"deploy/README.md":      read("deploy/README.md"),
 		"metadata.yaml":         metadataYAML,
 		promConfigInventoryPath: read(promConfigInventoryPath),
-		path.Join("dashboards", "grafana", "collector-self-telemetry.json"):             read("dashboards/grafana/collector-self-telemetry.json"),
-		path.Join("deploy", "helm", "bigquery-otel-collector", "values.yaml"):         read("deploy/helm/bigquery-otel-collector/values.yaml"),
-		path.Join("docs", "operator-guides", "load-testbench-and-sizing.md"):          read("docs/operator-guides/load-testbench-and-sizing.md"),
-		path.Join("docs", "operator-guides", "quarantine-replay-and-dlq.md"):          read("docs/operator-guides/quarantine-replay-and-dlq.md"),
-		path.Join("docs", "operator-guides", "schema-validation-and-backfill.md"):     read("docs/operator-guides/schema-validation-and-backfill.md"),
+		path.Join("dashboards", "grafana", "collector-self-telemetry.json"):       read("dashboards/grafana/collector-self-telemetry.json"),
+		path.Join("deploy", "helm", "bigquery-otel-collector", "values.yaml"):     read("deploy/helm/bigquery-otel-collector/values.yaml"),
+		path.Join("docs", "operator-guides", "load-testbench-and-sizing.md"):      read("docs/operator-guides/load-testbench-and-sizing.md"),
+		path.Join("docs", "operator-guides", "quarantine-replay-and-dlq.md"):      read("docs/operator-guides/quarantine-replay-and-dlq.md"),
+		path.Join("docs", "operator-guides", "schema-validation-and-backfill.md"): read("docs/operator-guides/schema-validation-and-backfill.md"),
 	}
 	helmPromRuleRel := path.Join("deploy", "helm", "bigquery-otel-collector", "templates", "prometheusrule.yaml")
 	if raw, err := os.ReadFile(filepath.Join(testsupport.RepoRoot(t), filepath.FromSlash(helmPromRuleRel))); err == nil {
