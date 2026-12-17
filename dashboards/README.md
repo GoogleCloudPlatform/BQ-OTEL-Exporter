@@ -20,7 +20,7 @@ how.
 | File | Dashboard | Data source | Reads |
 |:---|:---|:---|:---|
 | [`grafana/genai-and-mcp-overview.json`](grafana/genai-and-mcp-overview.json) | GenAI, MCP & Trajectory Analytics | Google BigQuery | `v_gen_ai_model_costs`, `v_gen_ai_tool_usage`, `v_gen_ai_sessions`, `v_mcp_tool_usage`, `otel_alerts` |
-| [`grafana/collector-self-telemetry.json`](grafana/collector-self-telemetry.json) | Collector BigQuery Exporter Self-Telemetry | Prometheus | The `otelcol_exporter_bigquery_*` metrics that [`metadata.yaml`](../metadata.yaml) declares |
+| [`grafana/collector-self-telemetry.json`](grafana/collector-self-telemetry.json) | Collector BigQuery Exporter Self-Telemetry | Prometheus | The `otelcol_exporter_bigquery_*` metrics that [`metadata.yaml`](../metadata.yaml) declares, plus the Collector `exporterhelper` sending-queue metrics (`otelcol_exporter_queue_*` and `otelcol_exporter_enqueue_failed_*`) |
 
 ### Requirements
 
@@ -113,10 +113,11 @@ requires a partition filter, and so the Grafana dashboard leaves it out.
 
 ### Collector BigQuery Exporter Self-Telemetry
 
-The dashboard has three rows: delivery (acknowledged, rejected, quarantined rows
-and redacted values), append latency and flow control, and retries, uncertainty
-and offload. The `instance` variable filters on the Prometheus `instance` label,
-and **All** matches every instance.
+The dashboard has four rows: delivery (acknowledged, rejected, quarantined rows
+and redacted values), append latency and flow control, retries, uncertainty and
+offload, and sending queue (utilization ratio, queue size vs. capacity, and
+enqueue failures). The `instance` variable filters on the Prometheus `instance`
+label, and **All** matches every instance.
 
 | Metric, without the `otelcol_exporter_bigquery_` prefix | Panels |
 |:---|:---|
@@ -133,6 +134,11 @@ and **All** matches every instance.
 | `retries` | Retries per second, by `signal` and `class` |
 | `timeouts_after_dispatch`, `uncertain_ack_replays`, `stream_retirements` | Timeouts and retired streams by `signal` and `stream_role`, and uncertain acknowledgements replayed by `signal` |
 | `offloaded_payloads`, `offloaded_bytes`, `offload_dedup_hits`, `offload_errors` | Offload volume and deduplicated payloads, and offload errors by `signal` and `class` |
+
+| Collector `exporterhelper` metric | Panels |
+|:---|:---|
+| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity` | Sending queue utilization (`size / capacity`) and queue size vs. capacity, filtered to `exporter=~"bigquery(/.*)?"` and grouped by `instance`, `exporter`, and `data_type` |
+| `otelcol_exporter_enqueue_failed_spans`, `otelcol_exporter_enqueue_failed_log_records`, `otelcol_exporter_enqueue_failed_metric_points` | Sending queue enqueue failures per second across spans, log records, and metric points, filtered to `exporter=~"bigquery(/.*)?"` and grouped by `instance` and `exporter` |
 
 Prometheus can add suffixes to the names that `metadata.yaml` declares: `_total`
 on counters, a unit suffix such as `_bytes` or `_seconds`, `_ratio` on a gauge
