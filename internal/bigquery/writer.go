@@ -188,6 +188,12 @@ type Writer struct {
 	closeDone     chan struct{}
 	closeErr      error
 
+	// descriptorWireBytes caches proto.Size(opts.Descriptor) once in NewWriter
+	// so Append and envelopeOverheadBytes never re-walk the immutable protobuf
+	// descriptor on the hot path.
+	descriptorWireBytes       int
+	descriptorWireBytesCached bool
+
 	appendWG      sync.WaitGroup
 	constructorWG sync.WaitGroup
 	drainWG       sync.WaitGroup
@@ -298,10 +304,16 @@ func NewWriter(
 	} else {
 		multiplexed = clientUsesMultiplexing(client)
 	}
+	var descriptorWireBytes int
+	if opts.Descriptor != nil {
+		descriptorWireBytes = descriptorProtoSize(opts.Descriptor)
+	}
 	w := &Writer{
-		opts:        opts,
-		lifetimeCtx: lifetimeCtx,
-		multiplexed: multiplexed,
+		opts:                      opts,
+		lifetimeCtx:               lifetimeCtx,
+		multiplexed:               multiplexed,
+		descriptorWireBytes:       descriptorWireBytes,
+		descriptorWireBytesCached: true,
 		factory: func(ctx context.Context, wopts ...managedwriter.WriterOption) (stream, error) {
 			ms, err := client.NewManagedStream(ctx, wopts...)
 			if err != nil {
@@ -1296,9 +1308,18 @@ func (w *Writer) now() time.Time {
 	return time.Now()
 }
 
+func (w *Writer) observeResultWaitDuration(elapsed time.Duration) {
+	if w.opts.Observer != nil {
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		w.opts.Observer.RecordAppendResultWait(context.Background(), elapsed)
+	}
+}
+
 func (w *Writer) observeResultWait(started time.Time) {
 	if w.opts.Observer != nil {
-		w.opts.Observer.RecordAppendResultWait(context.Background(), w.now().Sub(started))
+		w.observeResultWaitDuration(w.now().Sub(started))
 	}
 }
 
@@ -1397,10 +1418,10 @@ func (w *Writer) recordCleanOrSlowAck(elapsed time.Duration, gen *streamGenerati
 }
 
 func (w *Writer) finishResult(
-	slot *streamSlot, gen *streamGeneration, reqBytes int, started time.Time,
+	slot *streamSlot, gen *streamGeneration, reqBytes int, elapsed time.Duration,
 ) {
 	w.observeInflight(-1)
-	w.observeResultWait(started)
+	w.observeResultWaitDuration(elapsed)
 	w.releaseResult(slot, gen, reqBytes)
 }
 
@@ -1561,10 +1582,11 @@ type AppendOutcome struct {
 	// AcknowledgedRows counts rows the service confirmed.
 	AcknowledgedRows int
 	// AckedRanges records the half-open [start, end) batch row index intervals
-	// of sub-requests that the service acknowledged.
+	// of sub-requests that the service acknowledged, in sub-request completion
+	// order.
 	AckedRanges [][2]int
 	// RowErrors lists rows the service rejected, indexed within the batch
-	// passed to Append.
+	// passed to Append and recorded in sub-request completion order.
 	RowErrors []RowError
 	// Verdict classifies the batch's transport-level failures, if any. With
 	// several requests it is the failure that still owes its rows the most:
@@ -1593,9 +1615,11 @@ type requestSlice struct {
 	splitLimitBytes int
 }
 
-// pendingAppend tracks one in-flight AppendRows sub-request and stamps its
-// completion time as soon as Ready() closes so later local dispatch or drain
-// delays do not inflate acknowledgement latency.
+// pendingAppend tracks one in-flight AppendRows sub-request and records its
+// completion time when Ready() is observed closed at dispatch, multiplexed-wait,
+// and drain poll boundaries, reducing inflation of acknowledgement latency from
+// subsequent local dispatch or drain work without spawning per-request watcher
+// goroutines. It is owned solely by the goroutine executing Writer.Append.
 type pendingAppend struct {
 	slot              *streamSlot
 	gen               *streamGeneration
@@ -1605,9 +1629,7 @@ type pendingAppend struct {
 	start             int
 	count             int
 	dispatched        time.Time
-	completedUnixNano atomic.Int64
-	done              chan struct{}
-	stopOnce          sync.Once
+	completedUnixNano int64
 }
 
 func stampNano(t time.Time) int64 {
@@ -1618,7 +1640,7 @@ func stampNano(t time.Time) int64 {
 }
 
 func (p *pendingAppend) pollReady(nowFn func() time.Time) bool {
-	if p.completedUnixNano.Load() != 0 {
+	if p.completedUnixNano != 0 {
 		return true
 	}
 	ready := p.res.Ready()
@@ -1627,24 +1649,17 @@ func (p *pendingAppend) pollReady(nowFn func() time.Time) bool {
 	}
 	select {
 	case <-ready:
-		p.completedUnixNano.CompareAndSwap(0, stampNano(nowFn()))
+		p.completedUnixNano = stampNano(nowFn())
 		return true
 	default:
 		return false
 	}
 }
 
-func (p *pendingAppend) stopWatcher() {
-	if p.done == nil {
-		return
-	}
-	p.stopOnce.Do(func() { close(p.done) })
-}
-
 func (p *pendingAppend) ackDuration(nowFn func() time.Time) time.Duration {
 	p.pollReady(nowFn)
-	if completed := p.completedUnixNano.Load(); completed != 0 {
-		if d := time.Duration(completed - p.dispatched.UnixNano()); d >= 0 {
+	if p.completedUnixNano != 0 {
+		if d := time.Duration(p.completedUnixNano - p.dispatched.UnixNano()); d >= 0 {
 			return d
 		}
 		return 0
@@ -1655,10 +1670,254 @@ func (p *pendingAppend) ackDuration(nowFn func() time.Time) time.Duration {
 	return 0
 }
 
-func pollInflightReady(inflight []*pendingAppend, nowFn func() time.Time) {
-	for _, p := range inflight {
-		p.pollReady(nowFn)
+func pollInflightReady(inflight []pendingAppend, nowFn func() time.Time) {
+	for i := range inflight {
+		inflight[i].pollReady(nowFn)
 	}
+}
+
+// firstReadyInflight polls every in-flight entry (stamping completion times on
+// all ready entries) and returns the lowest ready index, or -1 if none is ready.
+func firstReadyInflight(inflight []pendingAppend, nowFn func() time.Time) int {
+	first := -1
+	for i := range inflight {
+		if inflight[i].pollReady(nowFn) && first < 0 {
+			first = i
+		}
+	}
+	return first
+}
+
+func removeInflight(inflight []pendingAppend, idx int) (pendingAppend, []pendingAppend) {
+	p := inflight[idx]
+	copy(inflight[idx:], inflight[idx+1:])
+	inflight[len(inflight)-1] = pendingAppend{}
+	return p, inflight[:len(inflight)-1]
+}
+
+// waitAnyChannel blocks until any non-nil channel in signals closes or ctx is
+// canceled, returning true if ctx.Done() fired. It never spawns goroutines.
+func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone bool) {
+	if len(signals) <= 8 {
+		var (
+			ch    [8]<-chan struct{}
+			valid int
+		)
+		for i, s := range signals {
+			if s != nil {
+				ch[i] = s
+				valid++
+			}
+		}
+		if valid == 0 {
+			return false
+		}
+		ctxCh := ctx.Done()
+		select {
+		case <-ch[0]:
+			return false
+		case <-ch[1]:
+			return false
+		case <-ch[2]:
+			return false
+		case <-ch[3]:
+			return false
+		case <-ch[4]:
+			return false
+		case <-ch[5]:
+			return false
+		case <-ch[6]:
+			return false
+		case <-ch[7]:
+			return false
+		case <-ctxCh:
+			return true
+		}
+	}
+
+	cases := make([]reflect.SelectCase, 0, len(signals)+1)
+	for _, s := range signals {
+		if s != nil {
+			cases = append(cases, reflect.SelectCase{
+				Dir:  reflect.SelectRecv,
+				Chan: reflect.ValueOf(s),
+			})
+		}
+	}
+	if len(cases) == 0 {
+		return false
+	}
+	ctxIdx := -1
+	if ctxCh := ctx.Done(); ctxCh != nil {
+		ctxIdx = len(cases)
+		cases = append(cases, reflect.SelectCase{
+			Dir:  reflect.SelectRecv,
+			Chan: reflect.ValueOf(ctxCh),
+		})
+	}
+	chosen, _, _ := reflect.Select(cases)
+	return chosen == ctxIdx
+}
+
+// waitForAnySlotOrBytes blocks until any slot in a multi-slot pool becomes
+// available for dispatch, pool-wide byte budget frees up, or ctx ends. Waiting
+// across all pool slots prevents a caller with no in-flight requests from
+// parking exclusively behind one stalled slot while healthy siblings finish.
+func (w *Writer) waitForAnySlotOrBytes(
+	ctx context.Context, slots []*streamSlot, reqBytes int,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if reqBytes > 0 {
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return errWriterClosed
+		}
+		if w.inflightBytes+reqBytes > w.opts.MaxInflightBytes && w.inflightBytes != 0 {
+			sig := w.byteSignalLocked()
+			w.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-sig:
+				return nil
+			}
+		}
+		w.mu.Unlock()
+	}
+
+	var sigBuf [8]<-chan struct{}
+	signals := sigBuf[:0]
+	allClosed := true
+	for _, s := range slots {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			continue
+		}
+		allClosed = false
+		switch {
+		case !s.retiring && s.ms != nil && !s.ms.retired && s.ms.dispatched < w.EffectiveMaxInflightRequests():
+			s.mu.Unlock()
+			return nil
+		case !s.retiring && s.ms == nil && s.creation == nil && s.activeGenerations < maxActiveStreamGenerations:
+			s.mu.Unlock()
+			return nil
+		case s.ms != nil && !s.ms.retired:
+			sig := slotSignalLocked(s.ms)
+			retiredDone := s.ms.retiredDone
+			s.mu.Unlock()
+			signals = append(signals, sig, retiredDone)
+		case s.creation != nil:
+			done := s.creation.done
+			s.mu.Unlock()
+			signals = append(signals, done)
+		default:
+			sig := s.generationSignalLocked()
+			s.mu.Unlock()
+			signals = append(signals, sig)
+		}
+	}
+	if allClosed {
+		return errWriterClosed
+	}
+	if len(signals) == 0 {
+		return nil
+	}
+	if waitAnyChannel(ctx, signals) {
+		return ctx.Err()
+	}
+	return nil
+}
+
+// waitAnyInflightReady blocks until any in-flight result's Ready() channel
+// closes or ctx is canceled. It never spawns goroutines.
+func waitAnyInflightReady(ctx context.Context, inflight []pendingAppend) (readyIdx int, ctxDone bool) {
+	if len(inflight) <= 8 {
+		var (
+			rch        [8]<-chan struct{}
+			validReady int
+		)
+		for i := range inflight {
+			if ch := inflight[i].res.Ready(); ch != nil {
+				rch[i] = ch
+				validReady++
+			}
+		}
+		if validReady == 0 {
+			return 0, false
+		}
+		ctxCh := ctx.Done()
+		select {
+		case <-rch[0]:
+			return 0, false
+		case <-rch[1]:
+			return 1, false
+		case <-rch[2]:
+			return 2, false
+		case <-rch[3]:
+			return 3, false
+		case <-rch[4]:
+			return 4, false
+		case <-rch[5]:
+			return 5, false
+		case <-rch[6]:
+			return 6, false
+		case <-rch[7]:
+			return 7, false
+		case <-ctxCh:
+			return -1, true
+		}
+	}
+
+	cases := make([]reflect.SelectCase, 0, len(inflight)+1)
+	inflightIndices := make([]int, 0, len(inflight))
+	for i := range inflight {
+		if ch := inflight[i].res.Ready(); ch != nil {
+			cases = append(cases, reflect.SelectCase{
+				Dir:  reflect.SelectRecv,
+				Chan: reflect.ValueOf(ch),
+			})
+			inflightIndices = append(inflightIndices, i)
+		}
+	}
+	if len(cases) == 0 {
+		return 0, false
+	}
+	ctxIdx := -1
+	if ctxCh := ctx.Done(); ctxCh != nil {
+		ctxIdx = len(cases)
+		cases = append(cases, reflect.SelectCase{
+			Dir:  reflect.SelectRecv,
+			Chan: reflect.ValueOf(ctxCh),
+		})
+	}
+	chosen, _, _ := reflect.Select(cases)
+	if chosen == ctxIdx {
+		return -1, true
+	}
+	return inflightIndices[chosen], false
+}
+
+func popNextReadyOrWait(
+	ctx context.Context, inflight []pendingAppend, nowFn func() time.Time,
+) (pendingAppend, []pendingAppend) {
+	if idx := firstReadyInflight(inflight, nowFn); idx >= 0 {
+		return removeInflight(inflight, idx)
+	}
+	if len(inflight) == 1 || ctx.Err() != nil {
+		return removeInflight(inflight, 0)
+	}
+	readyIdx, _ := waitAnyInflightReady(ctx, inflight)
+	if idx := firstReadyInflight(inflight, nowFn); idx >= 0 {
+		return removeInflight(inflight, idx)
+	}
+	if readyIdx >= 0 && readyIdx < len(inflight) {
+		return removeInflight(inflight, readyIdx)
+	}
+	return removeInflight(inflight, 0)
 }
 
 // Append splits rows into requests under the size threshold and sends them,
@@ -1700,7 +1959,8 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 
 	requests := splitRequestSlicesWithEnvelope(rows, w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
 
-	inflight := make([]*pendingAppend, 0, len(requests))
+	var inflightBuf [8]pendingAppend
+	inflight := inflightBuf[:0]
 	out := AppendOutcome{}
 	// fail folds one request's failure into the batch. Err keeps the first
 	// failure for diagnosis, but the verdict follows delivery precedence
@@ -1723,8 +1983,8 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	replayOwed := func() bool {
 		return out.Err != nil && (out.Verdict.Class != Permanent || out.Verdict.StreamRecreate)
 	}
-	drainOne := func(p *pendingAppend) {
-		defer p.stopWatcher()
+	drainOne := func(p pendingAppend) {
+		p.pollReady(w.now)
 		pollInflightReady(inflight, w.now)
 		// A result that has already arrived is read under a context that
 		// cannot end. GetResult picks pseudo-randomly between a ready result
@@ -1734,12 +1994,15 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 		// service already holds. Only a result still outstanding when the
 		// attempt ends is ambiguous.
 		readCtx := ctx
-		select {
-		case <-p.res.Ready():
-			readCtx = context.Background()
-		default:
+		if ready := p.res.Ready(); ready != nil {
+			select {
+			case <-ready:
+				readCtx = context.Background()
+			default:
+			}
 		}
 		resp, rerr := p.res.FullResponse(readCtx)
+		p.pollReady(w.now)
 		pollInflightReady(inflight, w.now)
 		elapsed := p.ackDuration(w.now)
 		if rerr != nil {
@@ -1747,7 +2010,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 			// appended when any row in it fails.
 			rowErrs := extractRowErrorsFromResponse(resp, p.start)
 			if len(rowErrs) > 0 {
-				w.finishResult(p.slot, p.gen, p.reqBytes, p.dispatched)
+				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 				out.RowErrors = append(out.RowErrors, rowErrs...)
 				return
 			}
@@ -1755,7 +2018,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 			if attemptEnded {
 				w.trackResult(p.slot, p.gen, p.reqBytes, p.res, p.dispatched)
 			} else {
-				w.finishResult(p.slot, p.gen, p.reqBytes, p.dispatched)
+				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 			}
 			if shouldRetire {
 				w.retireStream(p.slot, p.gen)
@@ -1768,7 +2031,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 			fail(v, rerr)
 			return
 		}
-		w.finishResult(p.slot, p.gen, p.reqBytes, p.dispatched)
+		w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 		w.recordCleanOrSlowAck(elapsed, p.gen)
 		if updated := resp.GetUpdatedSchema(); updated != nil {
 			w.observeUpdatedSchema(p.gen, updated)
@@ -1823,8 +2086,9 @@ dispatch:
 				if !ensured {
 					kicked = slot
 					w.releaseRetiredSlotGens(slots, slotGens)
-					drainOne(inflight[0])
-					inflight = inflight[1:]
+					var p pendingAppend
+					p, inflight = popNextReadyOrWait(ctx, inflight, w.now)
+					drainOne(p)
 					continue
 				}
 				slotGens[slot.index] = gen
@@ -1843,16 +2107,20 @@ dispatch:
 			}
 			if len(inflight) > 0 {
 				w.releaseRetiredSlotGens(slots, slotGens)
-				drainOne(inflight[0])
-				inflight = inflight[1:]
+				var p pendingAppend
+				p, inflight = popNextReadyOrWait(ctx, inflight, w.now)
+				drainOne(p)
 				continue
 			}
 			w.releaseRetiredSlotGens(slots, slotGens)
-			if acquireErr := w.waitForDispatchSlot(ctx, slot, gen, reqBytes); acquireErr != nil {
-				if len(slots) > 1 && errors.Is(acquireErr, errStreamRetired) {
-					w.releaseRetiredSlotGens(slots, slotGens)
-					continue
+			if len(slots) > 1 {
+				if waitErr := w.waitForAnySlotOrBytes(ctx, slots, reqBytes); waitErr != nil {
+					fail(w.classifyPreDispatchFailure(ctx, waitErr), waitErr)
+					break dispatch
 				}
+				continue
+			}
+			if acquireErr := w.waitForDispatchSlot(ctx, slot, gen, reqBytes); acquireErr != nil {
 				fail(w.classifyPreDispatchFailure(ctx, acquireErr), acquireErr)
 				break dispatch
 			}
@@ -1888,27 +2156,18 @@ dispatch:
 		}
 		w.registerResult(slot, gen)
 		w.observeInflight(1)
-		p := &pendingAppend{
+		p := pendingAppend{
 			slot: slot, gen: gen, reqBytes: reqBytes,
 			res: res, req: req, start: start, count: len(req.rows), dispatched: dispatched,
-			done: make(chan struct{}),
 		}
-		if !p.pollReady(w.now) {
-			if ready := res.Ready(); ready != nil {
-				go func() {
-					select {
-					case <-ready:
-						p.completedUnixNano.CompareAndSwap(0, stampNano(w.now()))
-					case <-p.done:
-					}
-				}()
-			}
-		}
+		p.pollReady(w.now)
 		inflight = append(inflight, p)
 	}
 
 	w.releaseRetiredSlotGens(slots, slotGens)
-	for _, p := range inflight {
+	for len(inflight) > 0 {
+		var p pendingAppend
+		p, inflight = popNextReadyOrWait(ctx, inflight, w.now)
 		drainOne(p)
 	}
 	return out
@@ -2437,6 +2696,19 @@ func rowWireBytes(row []byte) int {
 	return 1 + protowire.SizeVarint(uint64(len(row))) + len(row)
 }
 
+// descriptorProtoSize wraps proto.Size for DescriptorProto sizing so unit tests
+// can verify that NewWriter computes the wire size once and Append never
+// re-walks the descriptor.
+var descriptorProtoSize = func(d *descriptorpb.DescriptorProto) int {
+	return proto.Size(d)
+}
+
+// tableRefWireLen returns len(managedwriter.TableParentFromParts(project, dataset, table))
+// without allocating a formatted string on the hot path.
+func tableRefWireLen(project, dataset, table string) int {
+	return len("projects/") + len(project) + len("/datasets/") + len(dataset) + len("/tables/") + len(table)
+}
+
 // envelopeOverheadBytes returns the conservative AppendRowsRequest wire
 // framing overhead outside ProtoRows.serialized_rows, including the write
 // stream name, schema descriptor, and trace ID that managedwriter sends on the
@@ -2444,10 +2716,14 @@ func rowWireBytes(row []byte) int {
 func (w *Writer) envelopeOverheadBytes() int {
 	size := requestEnvelopeOverheadBytes
 	if w.opts.Descriptor != nil {
-		size += proto.Size(w.opts.Descriptor) + 16
+		if w.descriptorWireBytesCached {
+			size += w.descriptorWireBytes + 16
+		} else {
+			size += descriptorProtoSize(w.opts.Descriptor) + 16
+		}
 	}
 	if w.opts.Table != "" {
-		size += len(w.opts.TableRef()) + len("/streams/_default") + 8
+		size += tableRefWireLen(w.opts.Project, w.opts.Dataset, w.opts.Table) + len("/streams/_default") + 8
 	}
 	if w.opts.TraceID != "" {
 		size += len(w.opts.TraceID) + 8
