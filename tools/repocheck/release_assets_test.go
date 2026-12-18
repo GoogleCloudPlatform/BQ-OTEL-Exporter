@@ -367,6 +367,22 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
 		},
 		{
+			name: "release.yml adds extra setup-go step with go-version-file",
+			path: releaseWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "release", func(t *testing.T, jobNode *yaml.Node) {
+					steps := yamlMustMapValue(t, jobNode, "steps")
+					withNode := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(withNode, "go-version-file", "!!str", "go.mod")
+					extra := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(extra, "uses", "!!str", "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0")
+					yamlSetMapValue(extra, "with", withNode)
+					steps.Content = append(steps.Content, extra)
+				})
+			},
+			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
+		},
+		{
 			name:    "release.yml drops its setup-go step",
 			path:    releaseWorkflow,
 			mutate:  dropSetupGo("release"),
@@ -467,6 +483,85 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			path:    benchFuzz,
 			mutate:  dropVerifyGo("fuzz"),
 			wantErr: benchFuzz + ` job "fuzz" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name: "testbench-parity.yml sets step GOTOOLCHAIN=go1.27.5 on setup-go",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateWorkflowSetupGoStep(t, s, "testbench-parity", func(t *testing.T, step *yaml.Node) {
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "go1.27.5")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" sets GOTOOLCHAIN="go1.27.5" with go-version-file`,
+		},
+		{
+			name: "testbench-parity.yml sets continue-on-error on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name: "testbench-parity.yml sets shell sh on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "shell", "!!str", "sh")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step shell = "sh", want bash`,
+		},
+		{
+			name: "testbench-parity.yml sets env GOTOOLCHAIN on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "go1.27.5")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml sets non-GOTOOLCHAIN env on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetEnvVarChecked(t, step, "CI_DEBUG", "1")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml sets working-directory on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "tools")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml inserts step between setup-go and Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					steps, _, idx := yamlFindJobStep(t, jobNode, "testbench-parity", isSetupGoStepNode)
+					interloper := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(interloper, "name", "!!str", "Interloper")
+					yamlSetMapScalar(interloper, "run", "!!str", "echo ok")
+					steps.Content = slices.Insert(steps.Content, idx+1, interloper)
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" must run unconditional Verify Go toolchain immediately after actions/setup-go`,
 		},
 		{
 			name: "ci.yml build-checks sets GOTOOLCHAIN=auto",
@@ -5862,7 +5957,7 @@ var wantVerifyGoToolchainLines = []string{
 	`echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2`,
 	`exit 1`,
 	`fi`,
-	`got="$(go version)"`,
+	`got="$(GOTOOLCHAIN=local go version)"`,
 	`printf '%s\n' "${got}"`,
 	`case "${got}" in`,
 	`"go version ${want} "*|"go version ${want}") ;;`,
@@ -6985,6 +7080,11 @@ var goPinnedWorkflowJobs = []struct {
 // goVersionFileWorkflowJobs lists CI workflow jobs that must select Go from the
 // repository root go.mod via go-version-file: go.mod (no hardcoded go-version
 // and no GOTOOLCHAIN override) and immediately verify `go version` against go.mod.
+// Conditional live workflows (collector-soak.yml and live-integration.yml)
+// gate actions/setup-go behind `if: steps.check-config.outputs.configured == 'true'`
+// so unconfigured scheduled runs skip Go setup; they are verified by the
+// fallback checkWorkflowGoPins branch rather than requiring an unconditional
+// Verify Go toolchain step here.
 var goVersionFileWorkflowJobs = []struct {
 	path string
 	jobs []string
