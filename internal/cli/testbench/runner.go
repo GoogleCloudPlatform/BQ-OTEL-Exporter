@@ -435,6 +435,9 @@ func (c *RunnerConfig) Normalize() error {
 		if sched.HasKind(FaultKindCollectorRestart) && c.Mode != ModeCollector {
 			return errors.New("fault_schedule rule collector_restart is supported only when mode is \"collector\"")
 		}
+		if isLiveSinkConfig(*c) && sched.HasKind(FaultKindCollectorRestart) && !c.ReconcileBQ {
+			return errors.New("fault_schedule rule collector_restart in live mode requires -reconcile-bq to verify end-to-end delivery across rolling restarts")
+		}
 		if sched.HasKind(FaultKindCredRefresh) && c.Mode != ModeBQFake {
 			return errors.New("fault_schedule rule cred_refresh is supported only when mode is \"bqfake\" (live GCP ADC/WIF rotates OAuth2 tokens automatically; external Collector processes cannot have synthetic credentials injected in-process)")
 		}
@@ -3352,9 +3355,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								localRedactedValues.Add(int64(vals))
 							}
 							if faultBlobStore != nil {
-								consumeErr = offloadWithFaultRetry(callCtx, func() error {
-									return offloadTraceBatch(callCtx, localOffloader, cloned)
-								})
+								consumeErr = offloadTraceBatchWithFaultRetry(callCtx, localOffloader, cloned)
 							} else {
 								consumeErr = offloadTraceBatch(callCtx, localOffloader, cloned)
 							}
@@ -3407,9 +3408,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								localRedactedValues.Add(int64(vals))
 							}
 							if faultBlobStore != nil {
-								consumeErr = offloadWithFaultRetry(callCtx, func() error {
-									return offloadLogBatch(callCtx, localOffloader, cloned)
-								})
+								consumeErr = offloadLogBatchWithFaultRetry(callCtx, localOffloader, cloned)
 							} else {
 								consumeErr = offloadLogBatch(callCtx, localOffloader, cloned)
 							}
@@ -3659,8 +3658,13 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		quarantineBeforeSnap bqfake.TableStatsSnapshot
 		steadySubmitted      *bqfake.SubmittedKeySet
 		sampleTracker        *reconcileSampleTracker
-		quarantineTableKey   = bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, "otel_quarantine")
+		quarantineTable      = strings.TrimSpace(expCfg.Quarantine.Table)
+		quarantineTableKey   string
 	)
+	if quarantineTable == "" {
+		quarantineTable = "otel_quarantine"
+	}
+	quarantineTableKey = bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, quarantineTable)
 	if fakeSrv != nil {
 		fakeSrv.BeginUniqueAckedPhase(targetTableKey)
 		beforeSnap = fakeSrv.TableStatsSnapshotForTable(targetTableKey)
@@ -3953,7 +3957,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			observedQuarantined := max(int64(0), quarantineAfterSnap.AckedRows-quarantineBeforeSnap.AckedRows)
 			samples, matchedSamples := sampleTracker.VerifyObservedChecksums()
 			bqRec = buildBQFakeReconciliationSummary(
-				cfg, signal, targetTable,
+				cfg, signal, targetTable, expCfg.Quarantine.Table,
 				submitted, deliveredRows, missingRows, unexpectedRows,
 				telem.QuarantinedRows, observedQuarantined,
 				samples, matchedSamples,
@@ -4624,6 +4628,14 @@ func (s *localDirBlobStore) WriteObject(ctx context.Context, bucket, object, _ s
 }
 
 func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Traces) error {
+	return offloadTraceBatchWithOptions(ctx, o, td, false)
+}
+
+func offloadTraceBatchWithFaultRetry(ctx context.Context, o *offload.Offloader, td ptrace.Traces) error {
+	return offloadTraceBatchWithOptions(ctx, o, td, true)
+}
+
+func offloadTraceBatchWithOptions(ctx context.Context, o *offload.Offloader, td ptrace.Traces, retryFaults bool) error {
 	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
 	defer releaseCache()
 	rss := td.ResourceSpans()
@@ -4634,7 +4646,17 @@ func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Trac
 			scope := sss.At(j).Scope()
 			spans := sss.At(j).Spans()
 			for k := 0; k < spans.Len(); k++ {
-				if _, err := o.OffloadSpan(ctx, spans.At(k), res, scope); err != nil {
+				sp := spans.At(k)
+				var err error
+				if retryFaults {
+					err = offloadWithFaultRetry(ctx, func() error {
+						_, offErr := o.OffloadSpan(ctx, sp, res, scope)
+						return offErr
+					})
+				} else {
+					_, err = o.OffloadSpan(ctx, sp, res, scope)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -4644,6 +4666,14 @@ func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Trac
 }
 
 func offloadLogBatch(ctx context.Context, o *offload.Offloader, ld plog.Logs) error {
+	return offloadLogBatchWithOptions(ctx, o, ld, false)
+}
+
+func offloadLogBatchWithFaultRetry(ctx context.Context, o *offload.Offloader, ld plog.Logs) error {
+	return offloadLogBatchWithOptions(ctx, o, ld, true)
+}
+
+func offloadLogBatchWithOptions(ctx context.Context, o *offload.Offloader, ld plog.Logs, retryFaults bool) error {
 	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
 	defer releaseCache()
 	rls := ld.ResourceLogs()
@@ -4654,7 +4684,17 @@ func offloadLogBatch(ctx context.Context, o *offload.Offloader, ld plog.Logs) er
 			scope := sls.At(j).Scope()
 			lrs := sls.At(j).LogRecords()
 			for k := 0; k < lrs.Len(); k++ {
-				if _, err := o.OffloadLog(ctx, lrs.At(k), res, scope); err != nil {
+				lr := lrs.At(k)
+				var err error
+				if retryFaults {
+					err = offloadWithFaultRetry(ctx, func() error {
+						_, offErr := o.OffloadLog(ctx, lr, res, scope)
+						return offErr
+					})
+				} else {
+					_, err = o.OffloadLog(ctx, lr, res, scope)
+				}
+				if err != nil {
 					return err
 				}
 			}

@@ -165,6 +165,8 @@ for sig in traces logs metrics; do
       -workers=4 \
       -stream-pool-size=8 \
       -connection-pool-size=8 \
+      -payload-bytes=8192 \
+      -unique-payloads \
       -offload-gcs-bucket="your-soak-offload-bucket" \
       -offload-threshold-bytes=4096
   ) &
@@ -186,6 +188,8 @@ SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
   -workers=4 \
   -stream-pool-size=8 \
   -connection-pool-size=8 \
+  -payload-bytes=8192 \
+  -unique-payloads \
   -offload-gcs-bucket="your-soak-offload-bucket" \
   -offload-threshold-bytes=4096
 ```
@@ -279,6 +283,10 @@ the sanitized summary (no credentials, tokens, or internal-only hostnames) in
 - **Duration:** `72h` steady-state (+ warmup discard)
 
 ## Part 1: Offline Fault Matrix Verification (`bqfake` / `collector-smoke`)
+
+> Note: Offline `cred_refresh` validates sink-side bearer token rotation through
+> the loopback auth proxy; real GCP ADC/WIF OAuth2 token rotation (~1h) is
+> exercised during the live GCE/GKE run in Part 2.
 
 | Scenario | Preset | Faults Exercised & Recovered | Checksums Matched | Status |
 |---|---|---|---|---|

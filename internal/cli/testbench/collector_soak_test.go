@@ -1379,6 +1379,8 @@ type fakeCollectorHelperServer struct {
 	warmupMu             sync.Mutex
 	warmupRows           []transform.Row
 	steadyWarmupReplayed bool
+	pendingSigtermMu     sync.Mutex
+	pendingSigtermRows   [][]byte
 }
 
 func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Context, rawPayload string) error {
@@ -1728,6 +1730,26 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 				if wErr := os.WriteFile(pendingPath, payload, 0o600); wErr != nil {
 					return resp, wErr
 				}
+				return resp, nil
+			}
+		}
+		_, err := s.appendEncodedRowsToBQFake(ctx, rows)
+		return resp, err
+	case "restart_sigterm_flush":
+		if seq == 1 && s.storageDir != "" {
+			flushedMarker := filepath.Join(s.storageDir, "sigterm_flushed.marker")
+			if _, statErr := os.Stat(flushedMarker); errors.Is(statErr, os.ErrNotExist) {
+				serialized := make([][]byte, 0, len(rows))
+				for _, r := range rows {
+					raw, encErr := s.enc.Encode(r)
+					if encErr != nil {
+						return resp, encErr
+					}
+					serialized = append(serialized, raw)
+				}
+				s.pendingSigtermMu.Lock()
+				s.pendingSigtermRows = append(s.pendingSigtermRows, serialized...)
+				s.pendingSigtermMu.Unlock()
 				return resp, nil
 			}
 		}
@@ -2113,6 +2135,21 @@ func runFakeCollectorHelperMain(mode string) {
 	if mode == "drain_stall" || mode == "drain_stall_exit_error_on_sigterm" {
 		// Flush extra rows during shutdown AFTER drain cutoff to verify pre-shutdown byte snapshot.
 		_, _ = helper.appendRowsToBQFake(context.Background(), []string{"post-cutoff-1", "post-cutoff-2", "post-cutoff-3", "post-cutoff-4"})
+	}
+	if mode == "restart_sigterm_flush" {
+		helper.pendingSigtermMu.Lock()
+		pending := helper.pendingSigtermRows
+		helper.pendingSigtermRows = nil
+		helper.pendingSigtermMu.Unlock()
+		if len(pending) > 0 {
+			if _, flushErr := helper.appendSerializedRowsToBQFake(context.Background(), pending); flushErr != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "sigterm flush to bqfake: %v\n", flushErr)
+				os.Exit(2)
+			}
+			if fileStorageDir != "" {
+				_ = os.WriteFile(filepath.Join(fileStorageDir, "sigterm_flushed.marker"), []byte("ok\n"), 0o600)
+			}
+		}
 	}
 	grpcSrv.Stop()
 	if mode == "exit_error_on_sigterm" || mode == "drain_stall_exit_error_on_sigterm" {

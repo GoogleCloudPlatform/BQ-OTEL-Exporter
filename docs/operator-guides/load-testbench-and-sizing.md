@@ -259,6 +259,7 @@ default to OFF so existing scheduled CI soak workflows remain unchanged.
 bq-otel-testbench \
   -mode=bqfake \
   -signals=traces,logs,metrics \
+  -unique-payloads \
   -offload-dir=/tmp/bq-soak-offload \
   -offload-threshold-bytes=256 \
   -payload-bytes=1024 \

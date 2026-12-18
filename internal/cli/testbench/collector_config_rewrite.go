@@ -398,12 +398,35 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 	meta.effectiveQuarantineEnabled = defaultExpCfg.Quarantine.Enabled
 	meta.effectiveQuarantineTable = strings.TrimSpace(defaultExpCfg.Quarantine.Table)
 	if rawQ, ok := bq["quarantine"].(map[string]any); ok && rawQ != nil {
-		if enabled, ok := rawQ["enabled"].(bool); ok {
-			meta.effectiveQuarantineEnabled = enabled
+		if rawEnabled, hasEnabled := rawQ["enabled"]; hasEnabled {
+			resolvedEnabled, qBoolErr := resolveCollectorYAMLBoolWithLookupWithOptions(
+				rawEnabled,
+				exporterPath+".quarantine.enabled",
+				lookupEnv,
+				meta.activeExporterBodyEnvSourced,
+			)
+			if qBoolErr != nil {
+				return qBoolErr
+			}
+			meta.effectiveQuarantineEnabled = resolvedEnabled
 		}
-		if tbl, ok := rawQ["table"].(string); ok && strings.TrimSpace(tbl) != "" {
-			meta.effectiveQuarantineTable = strings.TrimSpace(tbl)
+		if rawTbl, hasTbl := rawQ["table"]; hasTbl {
+			resolvedTblAny, qTblErr := resolveCollectorEnvYAMLValueWithOptions(
+				rawTbl,
+				exporterPath+".quarantine.table",
+				lookupEnv,
+				meta.activeExporterBodyEnvSourced,
+			)
+			if qTblErr != nil {
+				return qTblErr
+			}
+			if tbl, ok := resolvedTblAny.(string); ok && strings.TrimSpace(tbl) != "" {
+				meta.effectiveQuarantineTable = strings.TrimSpace(tbl)
+			}
 		}
+	}
+	if meta.effectiveQuarantineTable == "" {
+		meta.effectiveQuarantineTable = "otel_quarantine"
 	}
 	return nil
 }

@@ -276,6 +276,7 @@ type startedCollectorProcess struct {
 	tempCfg            string
 	storageDir         string
 	preserveStorageDir bool
+	expectedExit       atomic.Bool
 }
 
 func (s *startedCollectorProcess) terminate() {
@@ -2198,6 +2199,7 @@ type collectorRuntimeHandle struct {
 	hasPostRestartSinkBaseline bool
 	totalSubmitted             atomic.Int64
 	preRestartSubmitted        int64
+	carriedUniqueBound         int64
 	postRestartBatches         atomic.Int64
 }
 
@@ -2209,6 +2211,7 @@ type collectorDrainSnapshot struct {
 	carriedEnqueueFailed       int64
 	restartsCompleted          int64
 	preRestartSubmitted        int64
+	carriedUniqueBound         int64
 	postRestartBatches         int64
 	postRestartUniqueBefore    int64
 	hasPostRestartSinkBaseline bool
@@ -2284,7 +2287,25 @@ func (h *collectorRuntimeHandle) watchChildExits() {
 		case <-h.swapCh:
 			continue
 		case <-proc.doneCh:
-			if h.restarting.Load() {
+			h.mu.RLock()
+			curProc := h.proc
+			restarting := h.restarting.Load()
+			h.mu.RUnlock()
+			replaced := curProc != proc
+			if proc.expectedExit.Load() || restarting || replaced {
+				if replaced && curProc != nil {
+					// Drain any pending swap signal for the already-visible replacement
+					// and continue watching curProc without closing unexpectedExitCh.
+					select {
+					case <-h.swapCh:
+					default:
+					}
+					continue
+				}
+				if !restarting && curProc == nil {
+					h.unexpectedOnce.Do(func() { close(h.unexpectedExitCh) })
+					return
+				}
 				select {
 				case <-h.stopWatchCh:
 					return
@@ -2539,6 +2560,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	if oldConn != nil {
 		_ = oldConn.Close()
 	}
+	oldProc.expectedExit.Store(true)
 	oldTerminated = true
 	oldProc.terminate()
 	if oldProc.tempCfg != "" {
@@ -2576,6 +2598,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.carriedEnqueueFailed += deltaEF
 	h.restartsCompleted++
 	h.preRestartSubmitted = submittedAtBoundary
+	h.carriedUniqueBound = min(h.carriedUniqueBound+deltaTelem.AcknowledgedRows, submittedAtBoundary)
 	h.postRestartBatches.Store(0)
 	if hasSinkBoundary {
 		h.postRestartUniqueBefore = uniqueAtBoundary
@@ -2618,10 +2641,83 @@ func (h *collectorRuntimeHandle) SnapshotForDrain() collectorDrainSnapshot {
 		carriedEnqueueFailed:       h.carriedEnqueueFailed,
 		restartsCompleted:          h.restartsCompleted,
 		preRestartSubmitted:        h.preRestartSubmitted,
+		carriedUniqueBound:         h.carriedUniqueBound,
 		postRestartBatches:         h.postRestartBatches.Load(),
 		postRestartUniqueBefore:    h.postRestartUniqueBefore,
 		hasPostRestartSinkBaseline: h.hasPostRestartSinkBaseline,
 	}
+}
+
+func buildCollectorDrainPlan(
+	drainSnap collectorDrainSnapshot,
+	hasFakeSink bool,
+	steadySubmitted int64,
+	sinkAckedBefore int64,
+	batchWaitCfg collectorBatchWaitConfig,
+	reconcileBQ bool,
+) (drainExpectedSubmitted, drainSinkAckedBefore int64, drainOpts collectorDrainOptions) {
+	drainExpectedSubmitted = steadySubmitted
+	drainSinkAckedBefore = sinkAckedBefore
+	if drainSnap.restartsCompleted <= 0 {
+		return drainExpectedSubmitted, drainSinkAckedBefore, drainOpts
+	}
+	if hasFakeSink && drainSnap.hasPostRestartSinkBaseline {
+		preRestartUnique := max(int64(0), drainSnap.postRestartUniqueBefore-sinkAckedBefore)
+		drainExpectedSubmitted = max(int64(0), steadySubmitted-preRestartUnique)
+		drainSinkAckedBefore = drainSnap.postRestartUniqueBefore
+	} else {
+		// Cap pre-restart acknowledged credit by the per-restart clamped
+		// carriedUniqueBound (never exceeding preRestartSubmitted) so duplicate
+		// replays on an old Collector never subtract from rows submitted after
+		// a rolling restart.
+		carriedUniqueBound := drainSnap.carriedUniqueBound
+		if carriedUniqueBound == 0 && drainSnap.carriedTelem.AcknowledgedRows > 0 {
+			carriedUniqueBound = min(drainSnap.carriedTelem.AcknowledgedRows, drainSnap.preRestartSubmitted)
+		} else {
+			carriedUniqueBound = min(carriedUniqueBound, drainSnap.preRestartSubmitted)
+		}
+		postRestartSubmitted := max(int64(0), steadySubmitted-drainSnap.preRestartSubmitted)
+		drainExpectedSubmitted = max(postRestartSubmitted, steadySubmitted-carriedUniqueBound)
+		if reconcileBQ {
+			drainOpts.allowIdleAfterMinAccounted = true
+			drainOpts.minIdleAccounted = postRestartSubmitted
+			drainOpts.idleQuiesce = max(2*time.Second, 2*(batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout))
+		}
+	}
+	if drainSnap.postRestartBatches > 0 || drainExpectedSubmitted == 0 {
+		drainOpts.minQuiesce = max(100*time.Millisecond, batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout)
+	}
+	return drainExpectedSubmitted, drainSinkAckedBefore, drainOpts
+}
+
+func applyCollectorLiveReconcileRUA(
+	restartsCompleted int64,
+	submitted int64,
+	ackedRows int64,
+	bqRec *BQReconciliationSummary,
+	deliveredRows int64,
+	elapsedSec float64,
+	cpuCoresUsed float64,
+	cpuUnavailable bool,
+) (restartUnobservedAcks, newDeliveredRows int64, rowsPerSec, cpuCoresPer10k float64) {
+	newDeliveredRows = deliveredRows
+	if elapsedSec > 0 {
+		rowsPerSec = float64(deliveredRows) / elapsedSec
+		if !cpuUnavailable && rowsPerSec > 0 {
+			cpuCoresPer10k = cpuCoresUsed / (rowsPerSec / 10000.0)
+		}
+	}
+	if restartsCompleted > 0 && bqRec != nil && bqRec.Passed && ackedRows < submitted {
+		restartUnobservedAcks = submitted - ackedRows
+		newDeliveredRows = submitted
+		if elapsedSec > 0 {
+			rowsPerSec = float64(newDeliveredRows) / elapsedSec
+			if !cpuUnavailable && rowsPerSec > 0 {
+				cpuCoresPer10k = cpuCoresUsed / (rowsPerSec / 10000.0)
+			}
+		}
+	}
+	return restartUnobservedAcks, newDeliveredRows, rowsPerSec, cpuCoresPer10k
 }
 
 func (h *collectorRuntimeHandle) ComputeCPUDelta() (float64, bool) {
@@ -2912,10 +3008,15 @@ func runCollectorWorkerPhasePreparedWithOptions(
 					rejected int64
 					rpcErr   error
 					rpcMs    float64
+					exported bool
 				)
 				const maxRestartRetries = 8
 				for attempt := range maxRestartRetries {
 					if attempt > 0 && runtimeHandle != nil && !runtimeHandle.WaitReady(rpcParentCtx) {
+						rpcErr = rpcParentCtx.Err()
+						if rpcErr == nil {
+							rpcErr = errors.New("collector OTLP client unavailable after restart")
+						}
 						break
 					}
 					var usedConn *grpc.ClientConn
@@ -2942,10 +3043,20 @@ func runCollectorWorkerPhasePreparedWithOptions(
 					rejected, rpcErr = exportCollectorBatch(rpcCtx, signal, batch, tCli, lCli, mCli)
 					rpcMs = float64(time.Since(rpcStart).Microseconds()) / 1000.0
 					cancel()
+					if rpcErr == nil {
+						exported = true
+						if runtimeHandle != nil {
+							if acc := max(int64(0), batch.recordCount-rejected); acc > 0 {
+								runtimeHandle.RecordAccepted(acc)
+							}
+							runtimeHandle.endRPC()
+						}
+						break
+					}
 					if runtimeHandle != nil {
 						runtimeHandle.endRPC()
 					}
-					if rpcErr == nil || runtimeHandle == nil || ctx.Err() != nil {
+					if runtimeHandle == nil || ctx.Err() != nil {
 						break
 					}
 					// Retry the same batch transparently when an OTLP RPC fails across
@@ -2974,10 +3085,13 @@ func runCollectorWorkerPhasePreparedWithOptions(
 					break
 				}
 
-				if rpcErr != nil {
+				if !exported || rpcErr != nil {
 					phaseSamples.DiscardPending(pendingSamples)
-					if ctx.Err() != nil {
+					if ctx.Err() != nil || phaseCtx.Err() != nil {
 						return
+					}
+					if rpcErr == nil {
+						rpcErr = errors.New("collector OTLP batch not exported before restart retry limit")
 					}
 					batchesFailed.Add(1)
 					errOnce.Do(func() { firstErr = rpcErr })
@@ -3034,9 +3148,6 @@ func runCollectorWorkerPhasePreparedWithOptions(
 				}
 				batchesSucceeded.Add(1)
 				recordsSubmitted.Add(accepted)
-				if runtimeHandle != nil {
-					runtimeHandle.RecordAccepted(accepted)
-				}
 			}
 		}(workerID)
 	}
@@ -3547,8 +3658,13 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		sampleTracker        *reconcileSampleTracker
 		sinkAckedBefore      int64
 		sinkAckedFn          func() int64
-		quarantineTableKey   = bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, "otel_quarantine")
+		quarantineTable      = strings.TrimSpace(meta.effectiveQuarantineTable)
+		quarantineTableKey   string
 	)
+	if quarantineTable == "" {
+		quarantineTable = "otel_quarantine"
+	}
+	quarantineTableKey = bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, quarantineTable)
 	if fakeSrv != nil {
 		fakeSrv.BeginUniqueAckedPhase(targetTableKey)
 		steadyBeforeSnap = fakeSrv.TableStatsSnapshotForTable(targetTableKey)
@@ -3750,31 +3866,14 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		carriedSendFailed = drainSnap.carriedSendFailed
 		carriedEnqueueFailed = drainSnap.carriedEnqueueFailed
 	}
-	drainExpectedSubmitted := steadyStats.recordsSubmitted
-	drainSinkAckedBefore := sinkAckedBefore
-	var drainOpts collectorDrainOptions
-	if drainSnap.restartsCompleted > 0 {
-		if fakeSrv != nil && drainSnap.hasPostRestartSinkBaseline {
-			preRestartUnique := max(int64(0), drainSnap.postRestartUniqueBefore-sinkAckedBefore)
-			drainExpectedSubmitted = max(int64(0), steadyStats.recordsSubmitted-preRestartUnique)
-			drainSinkAckedBefore = drainSnap.postRestartUniqueBefore
-		} else {
-			// Cap pre-restart acknowledged credit by preRestartSubmitted so
-			// duplicate replays on the old Collector never subtract from rows
-			// submitted after the rolling restart.
-			carriedUniqueBound := min(carriedTelem.AcknowledgedRows, drainSnap.preRestartSubmitted)
-			postRestartSubmitted := max(int64(0), steadyStats.recordsSubmitted-drainSnap.preRestartSubmitted)
-			drainExpectedSubmitted = max(postRestartSubmitted, steadyStats.recordsSubmitted-carriedUniqueBound)
-			if cfg.ReconcileBQ {
-				drainOpts.allowIdleAfterMinAccounted = true
-				drainOpts.minIdleAccounted = postRestartSubmitted
-				drainOpts.idleQuiesce = max(2*time.Second, 2*(batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout))
-			}
-		}
-		if drainSnap.postRestartBatches > 0 || drainExpectedSubmitted == 0 {
-			drainOpts.minQuiesce = max(100*time.Millisecond, batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout)
-		}
-	}
+	drainExpectedSubmitted, drainSinkAckedBefore, drainOpts := buildCollectorDrainPlan(
+		drainSnap,
+		fakeSrv != nil,
+		steadyStats.recordsSubmitted,
+		sinkAckedBefore,
+		batchWaitCfg,
+		cfg.ReconcileBQ,
+	)
 
 	var (
 		afterMetrics  collectorMetricsSample
@@ -4051,7 +4150,9 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		bqRec                 *BQReconciliationSummary
 		restartUnobservedAcks int64
 	)
+	hasWarmupCollision := sampleTracker != nil && sampleTracker.HasWarmupCollision()
 	if drainSnap.restartsCompleted > 0 && fakeSrv != nil && uniqueDeliveryVerified &&
+		(!cfg.ReconcileBQ || !hasWarmupCollision) &&
 		deliveredRows == steadyStats.recordsSubmitted && missingRows == 0 && unexpectedRows == 0 &&
 		ackedRows < steadyStats.recordsSubmitted {
 		restartUnobservedAcks = steadyStats.recordsSubmitted - ackedRows
@@ -4062,13 +4163,17 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			observedQuarantined := max(int64(0), quarantineAfterSnap.AckedRows-quarantineBeforeSnap.AckedRows)
 			samples, matchedSamples := sampleTracker.VerifyObservedChecksums()
 			bqRec = buildBQFakeReconciliationSummary(
-				cfg, signal, meta.effectiveTable,
+				cfg, signal, meta.effectiveTable, quarantineTable,
 				steadyStats.recordsSubmitted, deliveredRows, missingRows, unexpectedRows,
 				telem.QuarantinedRows, observedQuarantined,
 				samples, matchedSamples,
 				rssDriftPct, emitExtendedMemMetrics,
 				telem.UnresolvedResults,
 			)
+			if bqRec != nil && hasWarmupCollision {
+				bqRec.Passed = false
+				bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
+			}
 		} else {
 			epCopy := meta.effectiveEndpoint
 			credsCopy := meta.effectiveCredentials
@@ -4082,7 +4187,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 				{
 					Signal:                  signal,
 					Table:                   meta.effectiveTable,
-					QuarantineTable:         meta.effectiveQuarantineTable,
+					QuarantineTable:         quarantineTable,
 					QuarantineEnabled:       meta.effectiveQuarantineEnabled,
 					ExpectedAdmittedRows:    steadyStats.recordsSubmitted,
 					ExpectedQuarantinedRows: telem.QuarantinedRows,
@@ -4108,18 +4213,27 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			} else {
 				bqRec = recSum
 			}
-			if drainSnap.restartsCompleted > 0 && bqRec != nil && bqRec.Passed && ackedRows < steadyStats.recordsSubmitted {
-				restartUnobservedAcks = steadyStats.recordsSubmitted - ackedRows
-				deliveredRows = steadyStats.recordsSubmitted
-				rowsPerSec = float64(deliveredRows) / elapsedSec
+			if bqRec != nil && hasWarmupCollision {
+				bqRec.Passed = false
+				bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
+			}
+			var nextRowsPerSec, nextCPUPer10k float64
+			restartUnobservedAcks, deliveredRows, nextRowsPerSec, nextCPUPer10k = applyCollectorLiveReconcileRUA(
+				drainSnap.restartsCompleted,
+				steadyStats.recordsSubmitted,
+				ackedRows,
+				bqRec,
+				deliveredRows,
+				elapsedSec,
+				cpuCoresUsed,
+				cpuUnavailable,
+			)
+			if restartUnobservedAcks > 0 {
+				rowsPerSec = nextRowsPerSec
 				if !cpuUnavailable && rowsPerSec > 0 {
-					cpuCoresPer10k = cpuCoresUsed / (rowsPerSec / 10000.0)
+					cpuCoresPer10k = nextCPUPer10k
 				}
 			}
-		}
-		if bqRec != nil && sampleTracker.HasWarmupCollision() {
-			bqRec.Passed = false
-			bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
 		}
 	}
 

@@ -21,10 +21,12 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -196,6 +198,20 @@ func TestFaultScheduleNormalizeModeValidation(t *testing.T) {
 	}
 	if err := overflowSeqCfg.Normalize(); err == nil || !strings.Contains(err.Error(), "warmup sequence boundary") {
 		t.Fatalf("ReconcileBQ exceeding warmupSeqOffset Normalize() err = %v, want warmup sequence boundary error", err)
+	}
+
+	liveMissingReconcile := RunnerConfig{
+		Mode:               ModeCollector,
+		CollectorBin:       os.Args[0],
+		CollectorConfig:    cfgPath,
+		CollectorAllowLive: true,
+		ProjectID:          "my-proj",
+		DatasetID:          "my_ds",
+		FaultSchedule:      "72h-ga-live",
+		ReconcileBQ:        false,
+	}
+	if err := liveMissingReconcile.Normalize(); err == nil || !strings.Contains(err.Error(), "requires -reconcile-bq") {
+		t.Fatalf("live collector with collector_restart and ReconcileBQ=false Normalize() err = %v, want requires -reconcile-bq", err)
 	}
 
 	liveValid := RunnerConfig{
@@ -622,6 +638,9 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 			if !strings.Contains(chkSQL, tc.wantPart) || !strings.Contains(chkSQL, tc.wantKey) {
 				t.Errorf("%s checksum SQL missing expected formula %q / %q:\n%s", tc.signal, tc.wantPart, tc.wantKey, chkSQL)
 			}
+			if tc.signal == "logs" && !strings.Contains(chkSQL, "COALESCE(time_unix_nano, 0)") {
+				t.Errorf("logs checksum SQL missing COALESCE(time_unix_nano, 0):\n%s", chkSQL)
+			}
 		}
 		qSQL := buildQuarantineRowCountSQL("p", "d", "otel_quarantine")
 		if !strings.Contains(qSQL, "AND signal = @signal") {
@@ -630,19 +649,21 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 	})
 
 	t.Run("golden_vector_go_sql_sha256_parity", func(t *testing.T) {
-		// Verify Go payload checksum helpers produce the exact SHA-256 hex of
-		// the SQL CONCAT(...) expressions, including empty strings and UTF-8.
-		wantSpan := sha256HexForTest("0102030405060708090a0b0c0d0e0f10|0102030405060708|chat.completion/α|")
-		if got := tracePayloadChecksum("0102030405060708090a0b0c0d0e0f10", "0102030405060708", "chat.completion/α", ""); got != wantSpan {
-			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpan)
+		// Verify Go payload checksum helpers produce the exact precomputed SHA-256
+		// hex of the SQL CONCAT(...) expressions, including empty strings and UTF-8.
+		const (
+			wantSpanHex   = "acec9d683e9599a9a0ca0465a3153d3fd2c7285c453cf240c48ea8e49c9a0434"
+			wantLogHex    = "eb0e367b85ce4b2649233772234b0f47762756b744c3e291336972d29c05c120"
+			wantMetricHex = "91c36ba1cb3883a2e11c2ec25da32ead33b506ec7d2c5a38b53b7466860235ae"
+		)
+		if got := tracePayloadChecksum("0102030405060708090a0b0c0d0e0f10", "0102030405060708", "chat.completion/α", ""); got != wantSpanHex {
+			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpanHex)
 		}
-		wantLog := sha256HexForTest("|ins-42|svc-β|17")
-		if got := logPayloadChecksum("", "ins-42", "svc-β", 17); got != wantLog {
-			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLog)
+		if got := logPayloadChecksum("", "ins-42", "svc-β", 17); got != wantLogHex {
+			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLogHex)
 		}
-		wantMetric := sha256HexForTest("gen_ai.tokens|HISTOGRAM|svc-γ|fp1:abc")
-		if got := metricPayloadChecksum("gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc"); got != wantMetric {
-			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetric)
+		if got := metricPayloadChecksum("gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc"); got != wantMetricHex {
+			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetricHex)
 		}
 	})
 }
@@ -1525,8 +1546,8 @@ func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testin
 		var scrapeCount atomic.Int64
 		// Simulate new Collector acknowledging its post-restart batch (100 rows)
 		// only after 4 scrapes (200ms). Because preRestartSubmitted=500 and
-		// carriedTelem.AcknowledgedRows=650 (150 duplicate replays), capping
-		// carriedUniqueBound at preRestartSubmitted=500 gives drainExpectedSubmitted=100,
+		// carriedTelem.AcknowledgedRows=650 (150 duplicate replays), production
+		// buildCollectorDrainPlan caps carriedUniqueBound at 500 -> drainExpected=100,
 		// so drain MUST wait for all 100 post-restart rows instead of exiting at 0.
 		srv := makeMetricsServer(t, func() (int64, int64, int64) {
 			n := scrapeCount.Add(1)
@@ -1537,21 +1558,30 @@ func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testin
 		})
 		defer srv.Close()
 
-		preRestartSubmitted := int64(500)
-		steadySubmitted := int64(600)
-		carriedAcked := int64(650) // inflated by pre-restart duplicate replays
-		carriedUniqueBound := min(carriedAcked, preRestartSubmitted)
-		postRestartSubmitted := max(int64(0), steadySubmitted-preRestartSubmitted)
-		drainExpected := max(postRestartSubmitted, steadySubmitted-carriedUniqueBound)
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   1,
+			preRestartSubmitted: 500,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 650},
+			carriedUniqueBound:  500,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, drainOpts := buildCollectorDrainPlan(
+			drainSnap, false, 600, 0,
+			collectorBatchWaitConfig{batchProcTimeout: 100 * time.Millisecond},
+			false,
+		)
 		if drainExpected != 100 {
-			t.Fatalf("drainExpected = %d, want 100", drainExpected)
+			t.Fatalf("buildCollectorDrainPlan drainExpected = %d, want 100", drainExpected)
+		}
+		if drainOpts.minQuiesce < 100*time.Millisecond {
+			t.Fatalf("buildCollectorDrainPlan minQuiesce = %s, want >= 100ms", drainOpts.minQuiesce)
 		}
 
 		sample, _, err := drainCollectorPipelineWithOptions(
 			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
 			collectorMetricsSample{}, drainExpected, 5*time.Second, nil, nil, nil, 0, nil,
 			collectorBatchWaitConfig{batchProcTimeout: 100 * time.Millisecond},
-			collectorDrainOptions{minQuiesce: 100 * time.Millisecond},
+			drainOpts,
 		)
 		if err != nil {
 			t.Fatalf("drainCollectorPipelineWithOptions error = %v", err)
@@ -1561,27 +1591,60 @@ func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testin
 		}
 	})
 
+	t.Run("multi_restart_per_restart_clamped_bound_prevents_replay_masking", func(t *testing.T) {
+		// Restart #1 had 100 submitted and 150 acked (clamped to 100).
+		// Restart #2 had 200 total submitted and 50 delta acked (clamped to min(100+50, 200)=150, NOT min(150+50, 200)=200).
+		// Total steadySubmitted=250 -> postRestartSubmitted=50, drainExpected=max(50, 250-150)=100.
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   2,
+			preRestartSubmitted: 200,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 200},
+			carriedUniqueBound:  150,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, _ := buildCollectorDrainPlan(drainSnap, false, 250, 0, collectorBatchWaitConfig{}, false)
+		if drainExpected != 100 {
+			t.Fatalf("multi-restart drainExpected = %d, want 100", drainExpected)
+		}
+	})
+
 	t.Run("live_sigterm_flush_after_presample_drains_cleanly_for_bq_reconcile", func(t *testing.T) {
 		// Simulate old Collector flushing 50 rows during SIGTERM after preSample
 		// (so carriedAcked=450, preRestartSubmitted=500, postRestartSubmitted=100,
-		// drainExpected=150). New Collector only receives and acks the 100 post-restart
-		// rows, then stays idle. With allowIdleAfterMinAccounted=true (live -reconcile-bq),
-		// drain completes cleanly after idleQuiesce instead of timing out.
+		// drainExpected=150). Production buildCollectorDrainPlan sets
+		// allowIdleAfterMinAccounted=true and minIdleAccounted=100 so drain
+		// completes cleanly after idleQuiesce instead of timing out.
 		srv := makeMetricsServer(t, func() (int64, int64, int64) {
 			return 100, 0, 0
 		})
 		defer srv.Close()
 
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   1,
+			preRestartSubmitted: 500,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 450},
+			carriedUniqueBound:  450,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, drainOpts := buildCollectorDrainPlan(
+			drainSnap, false, 600, 0,
+			collectorBatchWaitConfig{},
+			true,
+		)
+		if drainExpected != 150 {
+			t.Fatalf("buildCollectorDrainPlan drainExpected = %d, want 150", drainExpected)
+		}
+		if !drainOpts.allowIdleAfterMinAccounted || drainOpts.minIdleAccounted != 100 || drainOpts.idleQuiesce < 2*time.Second {
+			t.Fatalf("unexpected live -reconcile-bq drainOpts = %+v", drainOpts)
+		}
+		// Shorten idleQuiesce only after asserting production helper configured it >= 2s.
+		drainOpts.idleQuiesce = 150 * time.Millisecond
+
 		sample, _, err := drainCollectorPipelineWithOptions(
 			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
-			collectorMetricsSample{}, 150, 5*time.Second, nil, nil, nil, 0, nil,
+			collectorMetricsSample{}, drainExpected, 5*time.Second, nil, nil, nil, 0, nil,
 			collectorBatchWaitConfig{},
-			collectorDrainOptions{
-				minQuiesce:                 100 * time.Millisecond,
-				allowIdleAfterMinAccounted: true,
-				minIdleAccounted:           100,
-				idleQuiesce:                150 * time.Millisecond,
-			},
+			drainOpts,
 		)
 		if err != nil {
 			t.Fatalf("expected live SIGTERM-flush idle drain to succeed, got %v", err)
@@ -1589,7 +1652,409 @@ func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testin
 		if sample.Telemetry.AcknowledgedRows != 100 {
 			t.Fatalf("sample.Telemetry.AcknowledgedRows = %d, want 100", sample.Telemetry.AcknowledgedRows)
 		}
+
+		// Exercise production applyCollectorLiveReconcileRUA: passing live
+		// reconciliation credits RestartUnobservedAcks=50 and deliveredRows=600,
+		// whereas a failed reconciliation (e.g., warmup collision) refuses credit.
+		passedRec := &BQReconciliationSummary{Enabled: true, Passed: true, Source: "bigquery"}
+		rua, delivered, rps, cpuPer10k := applyCollectorLiveReconcileRUA(1, 600, 550, passedRec, 550, 2.0, 0.3, false)
+		if rua != 50 || delivered != 600 || rps != 300.0 || cpuPer10k <= 0 {
+			t.Fatalf("applyCollectorLiveReconcileRUA(passed) = (rua=%d, delivered=%d, rps=%.2f, cpu=%.4f), want (50, 600, 300.0, >0)",
+				rua, delivered, rps, cpuPer10k)
+		}
+		failedRec := &BQReconciliationSummary{Enabled: true, Passed: false, Source: "bigquery", Failures: []string{"warmup collision"}}
+		ruaFail, deliveredFail, rpsFail, _ := applyCollectorLiveReconcileRUA(1, 600, 550, failedRec, 550, 2.0, 0.3, false)
+		if ruaFail != 0 || deliveredFail != 550 || rpsFail != 275.0 {
+			t.Fatalf("applyCollectorLiveReconcileRUA(failed) = (rua=%d, delivered=%d, rps=%.2f), want (0, 550, 275.0)",
+				ruaFail, deliveredFail, rpsFail)
+		}
 	})
+}
+
+func TestFaultingBlobStoreClassifiesOffloadErrors(t *testing.T) {
+	t.Parallel()
+
+	base := &localDirBlobStore{rootDir: t.TempDir()}
+	store := newFaultingBlobStore(base)
+	store.EnqueueHTTPFault(http.StatusTooManyRequests)
+	store.EnqueueHTTPFault(http.StatusServiceUnavailable)
+
+	_, err429 := store.WriteObject(t.Context(), "b", "obj1", "text/plain", []byte("payload"))
+	if err429 == nil {
+		t.Fatal("expected HTTP 429 error from WriteObject")
+	}
+	if cls, perm := offload.ClassifyOffloadError(err429); cls != "http_429" || perm {
+		t.Fatalf("ClassifyOffloadError(429) = (%q, %v), want (\"http_429\", false)", cls, perm)
+	}
+	_, err503 := store.WriteObject(t.Context(), "b", "obj2", "text/plain", []byte("payload"))
+	if err503 == nil {
+		t.Fatal("expected HTTP 503 error from WriteObject")
+	}
+	if cls, perm := offload.ClassifyOffloadError(err503); cls != "http_5xx" || perm {
+		t.Fatalf("ClassifyOffloadError(503) = (%q, %v), want (\"http_5xx\", false)", cls, perm)
+	}
+	if _, errOK := store.WriteObject(t.Context(), "b", "obj3", "text/plain", []byte("payload")); errOK != nil {
+		t.Fatalf("WriteObject after faults drained failed: %v", errOK)
+	}
+	c429, c503 := store.ConsumedCounts()
+	if c429 != 1 || c503 != 1 {
+		t.Fatalf("ConsumedCounts() = (%d, %d), want (1, 1)", c429, c503)
+	}
+}
+
+func TestCollectorConfigRewriteResolvesQuarantineEnvVars(t *testing.T) {
+	t.Setenv("TEST_Q_ENABLED", "true")
+	t.Setenv("TEST_Q_TABLE", "custom_quarantine_tbl")
+
+	rawYAML := []byte(`extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: proj
+    dataset: ds
+    quarantine:
+      enabled: ${env:TEST_Q_ENABLED}
+      table: ${env:TEST_Q_TABLE}
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+	cfg := RunnerConfig{
+		Mode:      ModeCollector,
+		ProjectID: "bench-project",
+		DatasetID: "otel_bench",
+	}
+	_, meta, err := rewriteCollectorLoopbackConfig(
+		rawYAML, cfg, "logs",
+		collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:14317",
+			healthAddr:  "127.0.0.1:13133",
+			metricsHost: "127.0.0.1",
+			metricsPort: 18888,
+			useBQFake:   true,
+			fakeGRPCURL: "127.0.0.1:19000",
+			fakeRESTURL: "http://127.0.0.1:19001",
+		},
+	)
+	if err != nil {
+		t.Fatalf("rewriteCollectorLoopbackConfig() err = %v", err)
+	}
+	if !meta.effectiveQuarantineEnabled {
+		t.Fatal("effectiveQuarantineEnabled = false, want true")
+	}
+	if meta.effectiveQuarantineTable != "custom_quarantine_tbl" {
+		t.Fatalf("effectiveQuarantineTable = %q, want custom_quarantine_tbl", meta.effectiveQuarantineTable)
+	}
+}
+
+func TestCollectorRuntimeHandleWatchSurvivesRestartAndDetectsSubsequentCrash(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-watch-restart.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawYAML, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		ProjectID:       "bench-project",
+		DatasetID:       "otel_bench",
+	}
+	fakeSrv, err := bqfake.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fakeSrv.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	spec := collectorLaunchSpec{
+		collectorBin:    binPath,
+		collectorBinArg: binPath,
+		rawYAML:         rawYAML,
+		cfg:             cfg,
+		signal:          "logs",
+		useBQFake:       true,
+		fakeSrv:         fakeSrv,
+		reuseStorageDir: queueDir,
+	}
+	started, err := startCollectorWithLoopbackRetry(ctx, spec)
+	if err != nil {
+		t.Fatalf("startCollectorWithLoopbackRetry() err = %v", err)
+	}
+	conn, err := dialCollectorOTLPClient(started.otlpAddr)
+	if err != nil {
+		started.cleanup()
+		t.Fatalf("dialCollectorOTLPClient() err = %v", err)
+	}
+	metricsHTTP := &http.Client{Timeout: 2 * time.Second}
+	handle := newCollectorRuntimeHandle(ctx, started, conn, collectorMetricsSample{}, spec, metricsHTTP, "logs", started.meta.activeExporterID)
+	defer handle.Close()
+
+	// Restart 3 times back-to-back to exercise any race between oldProc.doneCh,
+	// swapCh, and restarting.Store(false).
+	for i := range 3 {
+		if err := handle.Restart(ctx); err != nil {
+			t.Fatalf("Restart #%d err = %v", i+1, err)
+		}
+		select {
+		case <-handle.UnexpectedExitCh():
+			t.Fatalf("UnexpectedExitCh closed spuriously after Restart #%d", i+1)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+
+	// Now kill the replacement Collector unexpectedly and confirm watchChildExits
+	// is still alive and detects the unexpected crash promptly.
+	handle.mu.RLock()
+	activeProc := handle.proc
+	handle.mu.RUnlock()
+	if activeProc == nil || activeProc.cmd == nil || activeProc.cmd.Process == nil {
+		t.Fatal("expected live replacement collector process after Restart")
+	}
+	if err := activeProc.cmd.Process.Kill(); err != nil {
+		t.Fatalf("killing replacement collector: %v", err)
+	}
+	select {
+	case <-handle.UnexpectedExitCh():
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnexpectedExitCh did not close after replacement collector crashed")
+	}
+}
+
+func TestCollectorRollingRestartSIGTERMFlushCreditsUnobservedAcks(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_sigterm_flush")
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-sigterm-flush.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var rssTick atomic.Int64
+	baseTime := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	probes := collectorProcessSampler{
+		now: func() time.Time {
+			return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
+		},
+		readMemMB: func(int) (float64, float64, bool) {
+			rssTick.Add(1)
+			return 128.0, 128.0, true
+		},
+		readFDs: func(int) (int, bool) { return 20, true },
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       8,
+		Duration:        600 * time.Millisecond,
+		CallTimeout:     10 * time.Second,
+		FaultSchedule:   "collector_restart@220ms",
+		ReconcileBQ:     true,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if hardErr != nil {
+		t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v (soft=%v)", hardErr, softErr)
+	}
+	if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+		t.Fatalf("expected RestartsCompleted >= 1, got %+v", res.FaultScheduleSummary)
+	}
+	if !res.UniqueDeliveryVerified || res.DeliveredRows != res.RecordsSubmitted || res.MissingRows != 0 {
+		t.Fatalf("expected unique verified lossless delivery, got verified=%v delivered=%d submitted=%d missing=%d",
+			res.UniqueDeliveryVerified, res.DeliveredRows, res.RecordsSubmitted, res.MissingRows)
+	}
+	if res.Telemetry.AcknowledgedRows >= res.RecordsSubmitted {
+		t.Fatalf("expected SIGTERM-flushed rows to be unobserved in pre-terminate scrape (acked=%d, submitted=%d)",
+			res.Telemetry.AcknowledgedRows, res.RecordsSubmitted)
+	}
+	wantUnobs := res.RecordsSubmitted - res.Telemetry.AcknowledgedRows
+	if res.RestartUnobservedAcks != wantUnobs || res.RestartUnobservedAcks <= 0 {
+		t.Fatalf("RestartUnobservedAcks = %d, want %d (> 0)", res.RestartUnobservedAcks, wantUnobs)
+	}
+	if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+		t.Fatalf("expected passed BQReconciliation, got %+v", res.BQReconciliation)
+	}
+	if sigErr := checkSignalResultLossless(cfg, "logs", res, softErr); sigErr != nil {
+		t.Fatalf("checkSignalResultLossless failed for SIGTERM-flushed rows: %v (res=%+v)", sigErr, res)
+	}
+}
+
+func TestCollectorWorkerRestartRetryNeverCreditsUnexportedBatch(t *testing.T) {
+	t.Parallel()
+
+	// Construct a runtime handle whose OTLP connection is nil (unavailable after
+	// failed restart) and verify the worker retry loop never exits with
+	// rpcErr == nil / credits an unexported batch as succeeded.
+	handle := &collectorRuntimeHandle{
+		unexpectedExitCh: make(chan struct{}),
+		swapCh:           make(chan struct{}, 1),
+		stopWatchCh:      make(chan struct{}),
+	}
+	handle.inflightCond = sync.NewCond(&handle.inflightMu)
+
+	cfg := RunnerConfig{
+		Mode:        ModeCollector,
+		Signals:     []string{"logs"},
+		Workers:     1,
+		BatchSize:   4,
+		Duration:    50 * time.Millisecond,
+		CallTimeout: time.Second,
+		maxBatches:  1,
+	}
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc-retry-test")
+	lrs := rl.ScopeLogs().AppendEmpty().LogRecords()
+	for i := range cfg.BatchSize {
+		lr := lrs.AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(DefaultBaseTime.Add(time.Duration(i) * 100 * time.Microsecond)))
+		lr.Body().SetStr("retry-guard-record")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", fmt.Sprintf("retry-ins-%d", i))
+	}
+	slot := collectorPreparedBatch{
+		logsReq:     plogotlp.NewExportRequestFromLogs(ld),
+		sourceBytes: logsSourceContentBytes(ld),
+		otlpBytes:   128,
+		recordCount: int64(cfg.BatchSize),
+	}
+	samples := newReconcileSampleTrackerForSignal("logs", "", 8)
+	submitted := bqfake.NewSubmittedKeySet()
+
+	stats := runCollectorWorkerPhasePreparedWithOptions(
+		t.Context(),
+		cfg,
+		"logs",
+		cfg.Duration,
+		1,
+		nil,
+		1,
+		0,
+		func(int) (collectorPreparedBatch, error) { return slot, nil },
+		nil, nil, nil,
+		nil,
+		nil,
+		submitted,
+		traceKeyRecordOptions{},
+		logKeyRecordOptions{synthesizeInsertID: true},
+		metricKeyRecordOptions{},
+		handle,
+		samples,
+		nil,
+		"",
+	)
+	if stats.batchesSucceeded != 0 || stats.recordsSubmitted != 0 {
+		t.Fatalf("unexported batch was credited: batchesSucceeded=%d recordsSubmitted=%d", stats.batchesSucceeded, stats.recordsSubmitted)
+	}
+	if stats.batchesFailed == 0 || stats.firstErr == nil {
+		t.Fatalf("expected non-zero batchesFailed and non-nil firstErr when conn is nil, got failed=%d err=%v", stats.batchesFailed, stats.firstErr)
+	}
+	if got := samples.Samples(); len(got) != 0 {
+		t.Fatalf("unexported batch committed %d samples, want 0", len(got))
+	}
 }
 
 func TestCheckSignalResultLosslessLiveVerifiedReplay(t *testing.T) {

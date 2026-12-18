@@ -553,14 +553,6 @@ func (r *faultScheduleRunner) Summary() *FaultScheduleSummary {
 	return summary
 }
 
-type faultBlobHTTPError struct {
-	statusCode int
-}
-
-func (e *faultBlobHTTPError) Error() string {
-	return fmt.Sprintf("simulated GCS offload HTTP %d (%s)", e.statusCode, http.StatusText(e.statusCode))
-}
-
 type faultingBlobStore struct {
 	base offload.BlobStore
 
@@ -617,7 +609,11 @@ func (s *faultingBlobStore) WriteObject(ctx context.Context, bucket, object, con
 		case http.StatusServiceUnavailable:
 			s.injected503.Add(1)
 		}
-		return "", &faultBlobHTTPError{statusCode: code}
+		return "", &offload.GCSHTTPError{
+			StatusCode: code,
+			Status:     fmt.Sprintf("%d %s", code, http.StatusText(code)),
+			Operation:  offload.OpUpload,
+		}
 	}
 	return s.base.WriteObject(ctx, bucket, object, contentType, data)
 }
@@ -630,8 +626,10 @@ func offloadWithFaultRetry(ctx context.Context, fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		var httpFault *faultBlobHTTPError
-		if !errors.As(err, &httpFault) || attempt == maxAttempts-1 {
+		var gcsErr *offload.GCSHTTPError
+		retryable := errors.As(err, &gcsErr) &&
+			(gcsErr.StatusCode == http.StatusTooManyRequests || gcsErr.StatusCode == http.StatusServiceUnavailable)
+		if !retryable || attempt == maxAttempts-1 {
 			return err
 		}
 		timer := time.NewTimer(backoff)

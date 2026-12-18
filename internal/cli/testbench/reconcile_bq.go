@@ -788,12 +788,12 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 		)
 	default:
 		return fmt.Sprintf(
-			"SELECT COALESCE(NULLIF(insert_id, ''), CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', CAST(time_unix_nano AS STRING))) AS sample_key, "+
+			"SELECT COALESCE(NULLIF(insert_id, ''), CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', CAST(COALESCE(time_unix_nano, 0) AS STRING))) AS sample_key, "+
 				"TO_HEX(SHA256(CONCAT(COALESCE(log_name, ''), '|', COALESCE(insert_id, ''), '|', COALESCE(service_name, ''), '|', CAST(COALESCE(severity_number, 0) AS STRING)))) AS payload_checksum "+
 				"FROM `%s.%s.%s` "+
 				"WHERE timestamp >= @window_start AND timestamp <= @window_end "+
 				"AND MOD(UNIX_MICROS(timestamp), 100) = 0 "+
-				"AND COALESCE(NULLIF(insert_id, ''), CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', CAST(time_unix_nano AS STRING))) IN UNNEST(@sample_keys)",
+				"AND COALESCE(NULLIF(insert_id, ''), CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', CAST(COALESCE(time_unix_nano, 0) AS STRING))) IN UNNEST(@sample_keys)",
 			projectID, datasetID, dedupView,
 		)
 	}
@@ -1130,6 +1130,7 @@ func buildBQFakeReconciliationSummary(
 	cfg RunnerConfig,
 	signal string,
 	baseTable string,
+	quarantineTable string,
 	expectedAdmitted int64,
 	observedDedup int64,
 	missingRows int64,
@@ -1143,6 +1144,10 @@ func buildBQFakeReconciliationSummary(
 	unresolvedResults *int64,
 ) *BQReconciliationSummary {
 	dedupView := dedupViewNameForSignal(signal, baseTable)
+	qTable := strings.TrimSpace(quarantineTable)
+	if qTable == "" {
+		qTable = "otel_quarantine"
+	}
 	expectedDedup := max(int64(0), expectedAdmitted-expectedQuarantined)
 	summary := &BQReconciliationSummary{
 		Enabled:                 true,
@@ -1170,8 +1175,8 @@ func buildBQFakeReconciliationSummary(
 	qPassed := observedQuarantined == expectedQuarantined
 	if !qPassed {
 		summary.Failures = append(summary.Failures, fmt.Sprintf(
-			"otel_quarantine row count mismatch: observed=%d, expected=%d",
-			observedQuarantined, expectedQuarantined,
+			"%s row count mismatch: observed=%d, expected=%d",
+			qTable, observedQuarantined, expectedQuarantined,
 		))
 	}
 
@@ -1187,7 +1192,7 @@ func buildBQFakeReconciliationSummary(
 		},
 		{
 			Signal:       "quarantine",
-			Table:        "otel_quarantine",
+			Table:        qTable,
 			ExpectedRows: expectedQuarantined,
 			ObservedRows: observedQuarantined,
 			Passed:       qPassed,
