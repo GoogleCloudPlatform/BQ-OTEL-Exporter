@@ -31,6 +31,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componentstatus"
+	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.uber.org/zap"
 	"golang.org/x/oauth2/google"
@@ -64,6 +65,30 @@ const scopeRead = "https://www.googleapis.com/auth/bigquery.readonly"
 
 // scopeStorageReadWrite authorizes uploading offloaded payloads to GCS.
 const scopeStorageReadWrite = "https://www.googleapis.com/auth/devstorage.read_write"
+
+// retryHorizonMargin is how much of exporterhelper's retry budget the
+// writer's retry horizon leaves for the attempt that finds a stream outage
+// past it, so that attempt can still quarantine the batch before the retry
+// sender gives up on it.
+const retryHorizonMargin = 30 * time.Second
+
+// writerRetryHorizon derives the signal writer's retry horizon from the
+// retry_on_failure settings. A sustained stream outage stays retryable until
+// it is this old; the first attempt that finds it older fails the batch
+// permanently, which routes the rows to the quarantine table when quarantine
+// is enabled. A budget longer than twice the margin keeps retryHorizonMargin
+// of it in hand, and a shorter one is used whole. With retries disabled
+// exporterhelper makes a single attempt, and with no elapsed-time limit it
+// never gives up, so neither has a horizon.
+func writerRetryHorizon(cfg configretry.BackOffConfig) time.Duration {
+	if !cfg.Enabled || cfg.MaxElapsedTime <= 0 {
+		return 0
+	}
+	if cfg.MaxElapsedTime > 2*retryHorizonMargin {
+		return cfg.MaxElapsedTime - retryHorizonMargin
+	}
+	return cfg.MaxElapsedTime
+}
 
 // newManagedWriterClient is the external constructor seam. Keeping it narrow
 // lets lifecycle tests prove which context is retained without opening a real
@@ -121,6 +146,9 @@ type signalExporter struct {
 	authCleanup    []func()
 	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
 	tvfRetryDelay func(int) time.Duration
+	// writerNow replaces the writers' clock in unit tests; nil keeps the
+	// wall clock.
+	writerNow func() time.Time
 
 	// writerMu guards writer and quarantine between concurrent push calls and
 	// shutdown detach. Always released before any network call or wait.
@@ -1289,6 +1317,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Observer:            newWriterObserver(e.tel, signal, metadata.StreamRolePrimary),
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
+		Logger:              e.logger,
+		RetryHorizon:        writerRetryHorizon(e.cfg.BackOffConfig),
+		Now:                 e.writerNow,
 	})
 	e.writerMu.Lock()
 	e.writer = primaryWriter
@@ -1331,6 +1362,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			TraceID:             e.clientAgent(),
 			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
 			Multiplexed:         &qMultiplexed,
+			// Quarantine appends are never retried, so they need no retry
+			// horizon. The recreation cooldown still paces their streams.
+			Logger: e.logger,
+			Now:    e.writerNow,
 		})
 		e.writerMu.Lock()
 		e.quarantine = quarantineWriter
