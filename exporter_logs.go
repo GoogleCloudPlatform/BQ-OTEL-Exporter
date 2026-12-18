@@ -5,8 +5,10 @@ package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Expor
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configtelemetry"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/plog"
 
@@ -22,10 +24,14 @@ type logsExporter struct {
 }
 
 func newLogsExporter(set component.TelemetrySettings, cfg *Config) (*logsExporter, error) {
+	return newLogsExporterWithLevel(set, cfg, configtelemetry.LevelDetailed)
+}
+
+func newLogsExporterWithLevel(set component.TelemetrySettings, cfg *Config, level configtelemetry.Level) (*logsExporter, error) {
 	if cfg == nil {
 		return nil, errUnexpectedConfigType
 	}
-	tel, err := metadata.NewTelemetry(set.MeterProvider)
+	tel, err := metadata.NewTelemetryWithLevel(set.MeterProvider, level)
 	if err != nil {
 		return nil, err
 	}
@@ -70,6 +76,7 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		opts.Redactor = opts.Redactor.Remembering()
 	}
 
+	transformStart := time.Now()
 	var (
 		encoded       [][]byte
 		recordIndex   []int
@@ -105,6 +112,7 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 		}
 		candidateRows = rowToRecord
 	}
+	e.tel.RecordTransformDuration(ctx, schema.SignalLogs, time.Since(transformStart))
 
 	decision := e.appendEncoded(ctx, encoded, recordIndex, opID)
 	decision, retryableOffloadIndices := e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)

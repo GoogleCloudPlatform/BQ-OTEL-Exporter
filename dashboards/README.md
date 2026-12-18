@@ -126,6 +126,7 @@ label, and **All** matches every instance.
 | `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows and quarantine write failures per second, by `signal` and `reason` |
 | `redacted_values` | Redacted values per second, by `signal` and `match_type` |
 | `append_result_wait` | p50, p95 and p99 of the wait for an append result, by `stream_role` |
+| `transform_duration` | p50, p95 and p99 of pre-append transform, redaction, offload, and encoding duration, by `signal` (emitted at `detailed` telemetry level) |
 | `inflight_requests`, `unresolved_results` | Requests in flight and results not yet resolved, by `instance`, `signal`, and `stream_role` |
 | `backpressure_events` | Events per second, by `signal` and `trigger` (`latency`, `recovery` or `throttle`) |
 | `backpressure_level` | Current level, by `signal` and `table` |

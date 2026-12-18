@@ -96,6 +96,359 @@ tests:
         # managedwriter cancels a connection's previous context after a fixed
         # 20 s grace period, including on first open; the goroutine exits on its own.
         - "cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"
+
+telemetry:
+  metrics:
+    exporter_bigquery_acknowledged_rows:
+      enabled: true
+      stability: beta
+      description: >-
+        Rows acknowledged by the BigQuery Storage Write API. Incremented only
+        after acknowledgement, never at enqueue time, so it can be compared
+        against what the producer sent.
+      unit: "{row}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_append_bytes:
+      enabled: true
+      stability: beta
+      description: >-
+        Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
+      unit: By
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_append_result_wait:
+      enabled: true
+      stability: beta
+      description: Time from append dispatch until its result owner finishes.
+      unit: s
+      histogram:
+        value_type: double
+        bucket_boundaries: [0.001, 0.01, 0.1, 1, 5, 30, 70, 120]
+      attributes: [signal, stream_role]
+
+    exporter_bigquery_backpressure_events:
+      enabled: true
+      stability: beta
+      description: >-
+        Count of adaptive AIMD backpressure step-down and recovery transitions,
+        by signal, destination table, and trigger.
+      unit: "{event}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal, table, trigger]
+
+    exporter_bigquery_backpressure_level:
+      enabled: true
+      stability: beta
+      description: >-
+        Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means
+        the writer is at its configured ceiling and 1 means effective request
+        bytes or in-flight concurrency is at its configured floor.
+      unit: "1"
+      gauge:
+        value_type: double
+      attributes: [signal, table]
+
+    exporter_bigquery_effective_request_bytes:
+      enabled: true
+      stability: beta
+      description: >-
+        Current effective per-request byte split threshold controlled by
+        adaptive AIMD backpressure.
+      unit: By
+      gauge:
+        value_type: int
+      attributes: [signal, table]
+
+    exporter_bigquery_inflight_requests:
+      enabled: true
+      stability: beta
+      description: >-
+        Dispatched append results that have not reached an exporter-owned
+        terminal state.
+      unit: "{request}"
+      sum:
+        value_type: int
+        monotonic: false
+      attributes: [signal, stream_role]
+
+    exporter_bigquery_offload_dedup_hits:
+      enabled: true
+      stability: beta
+      description: >-
+        Payload offload requests satisfied from the intra-batch coalescing
+        cache or cross-batch generation LRU cache without a GCS upload, by
+        signal.
+      unit: "{hit}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_offload_errors:
+      enabled: true
+      stability: beta
+      description: >-
+        Payload offload attempts to external object storage that failed, by
+        signal and error class.
+      unit: "{error}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [class, signal]
+
+    exporter_bigquery_offloaded_bytes:
+      enabled: true
+      stability: beta
+      description: >-
+        Payload bytes offloaded to external object storage.
+      unit: By
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_offloaded_payloads:
+      enabled: true
+      stability: beta
+      description: >-
+        Multimodal or oversized payloads offloaded to external object storage.
+      unit: "{payload}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_quarantine_failed_rows:
+      enabled: true
+      stability: beta
+      description: >-
+        Rows targeted for quarantine that could not be written due to
+        serialization, size limit, or quarantine stream append failures.
+      unit: "{row}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [reason, signal]
+
+    exporter_bigquery_quarantined_rows:
+      enabled: true
+      stability: beta
+      description: >-
+        Rows acknowledged by the BigQuery quarantine table stream, by signal and
+        reason.
+      unit: "{row}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [reason, signal]
+
+    exporter_bigquery_redacted_values:
+      enabled: true
+      stability: beta
+      description: >-
+        Attribute keys and string values masked by the redaction step before
+        the batch is offloaded, size-checked, fingerprinted, or quarantined,
+        by signal and match type. Key names and values are never recorded.
+      unit: "{value}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [match_type, signal]
+
+    exporter_bigquery_rejected_rows:
+      enabled: true
+      stability: beta
+      description: >-
+        Rows permanently rejected and dropped from the signal tables, by signal
+        and reason. Counted whether or not quarantine is enabled. With
+        quarantine disabled, the default, this counter is the only record that
+        the data existed; with quarantine.enabled the rejected record is also
+        written to the otel_quarantine table.
+      unit: "{row}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [reason, signal]
+
+    exporter_bigquery_retries:
+      enabled: true
+      stability: beta
+      description: Retryable append failures, by signal and error class.
+      unit: "{failure}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [class, signal]
+
+    exporter_bigquery_stream_retirements:
+      enabled: true
+      stability: beta
+      description: >-
+        Managed stream generations retired after an unsafe append outcome.
+      unit: "{retirement}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal, stream_role]
+
+    exporter_bigquery_timeouts_after_dispatch:
+      enabled: true
+      stability: beta
+      description: Append attempts whose context ended after dispatch began.
+      unit: "{timeout}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal, stream_role]
+
+    exporter_bigquery_transform_duration:
+      enabled: true
+      stability: development
+      description: >-
+        Time spent transforming, redacting, offloading, and encoding rows before
+        AppendRows dispatch.
+      unit: s
+      histogram:
+        value_type: double
+        bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5]
+      attributes: [signal]
+
+    exporter_bigquery_uncertain_ack_replays:
+      enabled: true
+      stability: beta
+      description: >-
+        Append replays triggered by an uncertain acknowledgement. This is the
+        observable side of the duplicate bound: N replays permit at most N+1
+        physical copies of a logical record. Crash replays from the persistent
+        queue are explicitly out of scope and are not counted here.
+      unit: "{replay}"
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [signal]
+
+    exporter_bigquery_unresolved_results:
+      enabled: true
+      stability: beta
+      description: >-
+        Append results retained by lifecycle drainers after their original
+        exporterhelper attempt ended.
+      unit: "{result}"
+      sum:
+        value_type: int
+        monotonic: false
+      attributes: [signal, stream_role]
+
+attributes:
+  class:
+    description: >-
+      The error class of a retryable append or offload failure. Bounded by
+      construction; this enumeration is the whole domain.
+    type: string
+    enum:
+      - quota_exhausted
+      - oversize_request
+      - unavailable
+      - internal
+      - permission_denied
+      - credential
+      - invalid_stream
+      - schema_mismatch
+      - invalid_argument
+      - uncertain_ack
+      - connection
+      - request_canceled
+      - shutdown_timeout
+      - http_400
+      - http_401
+      - http_403
+      - http_404
+      - http_408
+      - http_429
+      - http_4xx
+      - http_5xx
+      - content_type_mismatch
+      - md5_mismatch
+      - size_mismatch
+      - unknown
+
+  match_type:
+    description: >-
+      Whether a redaction replaced the value of a blocked attribute key or a
+      substring of a string value that matched a blocked pattern. Bounded by
+      construction; this enumeration is the whole domain.
+    type: string
+    enum:
+      - key
+      - value
+
+  reason:
+    description: >-
+      Why a row was permanently rejected or quarantined. Bounded by construction;
+      this enumeration is the whole domain.
+    type: string
+    enum:
+      - attribute_count
+      - attribute_key_size
+      - event_count
+      - link_count
+      - nesting_depth
+      - collection_size
+      - value_size
+      - serialization
+      - offload_permanent
+      - request_permanent
+      - row_bytes
+      - row_error
+      - invalid_id
+      - missing_timestamp
+      - timestamp_overflow
+      - other
+
+  signal:
+    description: >-
+      The pipeline signal the exporter instance serves. Bounded by
+      construction; this enumeration is the whole domain.
+    type: string
+    enum:
+      - logs
+      - metrics
+      - spans
+
+  stream_role:
+    description: >-
+      Whether a Storage Write API writer serves the primary signal destination
+      table or the quarantine table. Bounded by construction; this enumeration
+      is the whole domain.
+    type: string
+    enum:
+      - primary
+      - quarantine
+
+  table:
+    description: >-
+      The configured destination BigQuery table ID for the signal writer.
+      Bounded by configuration (one table per signal exporter).
+    type: string
+
+  trigger:
+    description: >-
+      What caused an adaptive AIMD backpressure transition. Bounded by
+      construction; this enumeration is the whole domain.
+    type: string
+    enum:
+      - latency
+      - recovery
+      - throttle
 ```
 
 ### README.md

@@ -1017,6 +1017,92 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Transform duration",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "showPoints": "never",
+            "spanNulls": false,
+            "axisPlacement": "auto",
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "mean",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, signal) (rate({__name__=~\"otelcol_exporter_bigquery_transform_duration(_seconds)?_bucket\", instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{signal}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, signal) (rate({__name__=~\"otelcol_exporter_bigquery_transform_duration(_seconds)?_bucket\", instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{signal}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.99, sum by (le, signal) (rate({__name__=~\"otelcol_exporter_bigquery_transform_duration(_seconds)?_bucket\", instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "p99 {{signal}}",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (emitted at detailed telemetry level). Buckets end at 5 s.",
+      "id": 26,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 46
+      }
+    },
+    {
       "id": 17,
       "type": "row",
       "title": "Retries, uncertainty and offload",
@@ -1025,7 +1111,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 46
+        "y": 54
       },
       "panels": []
     },
@@ -1089,7 +1175,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 55
       }
     },
     {
@@ -1174,7 +1260,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 55
       }
     },
     {
@@ -1276,7 +1362,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 55
+        "y": 63
       }
     },
     {
@@ -1339,7 +1425,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 55
+        "y": 63
       }
     },
     {
@@ -1348,7 +1434,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 63
+        "y": 71
       },
       "id": 22,
       "panels": [],
@@ -1418,7 +1504,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 64
+        "y": 72
       }
     },
     {
@@ -1494,7 +1580,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 64
+        "y": 72
       }
     },
     {
@@ -1581,7 +1667,7 @@
         "h": 8,
         "w": 24,
         "x": 0,
-        "y": 72
+        "y": 80
       }
     }
   ],

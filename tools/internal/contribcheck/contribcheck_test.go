@@ -421,6 +421,64 @@ func TestCheckPromotion(t *testing.T) {
 	}
 }
 
+func TestStagedMetadataTelemetryParity(t *testing.T) {
+	rootMeta, err := os.ReadFile(filepath.Join("..", "..", "..", "metadata.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := stagedFiles(t)
+	for _, pr := range []int{2, 3} {
+		t.Run("pr"+strconv.Itoa(pr), func(t *testing.T) {
+			staged := stagedTree(t, files, pr)["metadata.yaml"]
+			if problems := CheckTelemetryParity(staged, rootMeta); len(problems) != 0 {
+				t.Errorf("CheckTelemetryParity(pr%d, root) = %v; want none", pr, problems)
+			}
+		})
+	}
+
+	pr2 := stagedTree(t, files, 2)["metadata.yaml"]
+	mutations := []struct {
+		name    string
+		staged  []byte
+		wantSub string
+	}{
+		{
+			name:    "PR1 skeleton without telemetry fails parity",
+			staged:  stagedTree(t, files, 1)["metadata.yaml"],
+			wantSub: "telemetry section is missing",
+		},
+		{
+			name:    "drifted metric stability fails parity",
+			staged:  replaceOnce(t, pr2, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"),
+			wantSub: "telemetry section differs",
+		},
+		{
+			name:    "drifted attribute enum fails parity",
+			staged:  replaceOnce(t, pr2, "      - throttle\n", "      - throttle\n      - extra_trigger\n"),
+			wantSub: "attributes section differs",
+		},
+		{
+			name:    "unknown field rejected",
+			staged:  append(slices.Clone(pr2), "\nunknown_telemetry_key: true\n"...),
+			wantSub: "decoding metadata.yaml",
+		},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			problems := CheckTelemetryParity(tc.staged, rootMeta)
+			found := false
+			for _, p := range problems {
+				if p.Check == "telemetry" && p.Path == "metadata.yaml" && strings.Contains(p.Msg, tc.wantSub) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("CheckTelemetryParity = %v; want telemetry problem containing %q", problems, tc.wantSub)
+			}
+		})
+	}
+}
+
 // mutation changes a staged tree.
 type mutation func(t *testing.T, tree map[string][]byte)
 

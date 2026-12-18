@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/collector/config/configtelemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 )
 
 // Telemetry holds the delivery-critical instruments.
@@ -86,6 +88,10 @@ type Telemetry struct {
 	// BackpressureEvents counts AIMD step-down and recovery transitions by
 	// signal, destination table, and trigger.
 	BackpressureEvents metric.Int64Counter
+
+	// TransformDuration measures time spent transforming, redacting, offloading,
+	// and encoding rows prior to Storage Write API AppendRows dispatch.
+	TransformDuration metric.Float64Histogram
 }
 
 // Metric names. Each is a key of telemetry.metrics in metadata.yaml behind the
@@ -112,6 +118,7 @@ const (
 	nameBackpressureLevel     = "otelcol_exporter_bigquery_backpressure_level"
 	nameEffectiveRequestBytes = "otelcol_exporter_bigquery_effective_request_bytes"
 	nameBackpressureEvents    = "otelcol_exporter_bigquery_backpressure_events"
+	nameTransformDuration     = "otelcol_exporter_bigquery_transform_duration"
 )
 
 // Label keys.
@@ -131,112 +138,163 @@ const (
 	StreamRoleQuarantine = "quarantine"
 )
 
-// NewTelemetry builds the instrument set.
+// NewTelemetry builds the full instrument set on mp. In OpenTelemetry
+// Collector v1.x, service.telemetry.metrics.level is enforced via SDK metric
+// views on MeterProvider (see TelemetryViews); callers who want explicit
+// construction-time filtering can call NewTelemetryWithLevel directly.
 func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
-	m := mp.Meter(ScopeName)
+	return NewTelemetryWithLevel(mp, configtelemetry.LevelDetailed)
+}
+
+// NewTelemetryWithLevel builds the instrument set, wiring instruments below
+// level to mp and suppressed instruments to a no-op meter so recording methods
+// remain branch-free and safe at every configtelemetry.Level.
+func NewTelemetryWithLevel(mp metric.MeterProvider, level configtelemetry.Level) (*Telemetry, error) {
+	if mp == nil {
+		mp = noop.NewMeterProvider()
+	}
+	realMeter := mp.Meter(ScopeName)
+	noopMeter := noop.NewMeterProvider().Meter(ScopeName)
+	meterFor := func(name string) metric.Meter {
+		if shouldEmit(name, level) {
+			return realMeter
+		}
+		return noopMeter
+	}
+
 	t := &Telemetry{}
 
-	var err error
+	var (
+		m   metric.Meter
+		err error
+	)
+	m = meterFor(nameAcknowledgedRows)
 	if t.AcknowledgedRows, err = m.Int64Counter(nameAcknowledgedRows,
 		metric.WithDescription("Rows acknowledged by the BigQuery Storage Write API."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameAcknowledgedRows, err)
 	}
+	m = meterFor(nameRejectedRows)
 	if t.RejectedRows, err = m.Int64Counter(nameRejectedRows,
 		metric.WithDescription("Rows permanently rejected and dropped, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameRejectedRows, err)
 	}
+	m = meterFor(nameRetries)
 	if t.Retries, err = m.Int64Counter(nameRetries,
 		metric.WithDescription("Retryable append failures, by signal and error class."),
 		metric.WithUnit("{failure}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameRetries, err)
 	}
+	m = meterFor(nameUncertainAckReplays)
 	if t.UncertainAckReplays, err = m.Int64Counter(nameUncertainAckReplays,
 		metric.WithDescription("Append replays triggered by an uncertain acknowledgement."),
 		metric.WithUnit("{replay}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameUncertainAckReplays, err)
 	}
+	m = meterFor(nameInflightRequests)
 	if t.InflightRequests, err = m.Int64UpDownCounter(nameInflightRequests,
 		metric.WithDescription("Dispatched append results awaiting an exporter-owned terminal state."),
 		metric.WithUnit("{request}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameInflightRequests, err)
 	}
+	m = meterFor(nameUnresolvedResults)
 	if t.UnresolvedResults, err = m.Int64UpDownCounter(nameUnresolvedResults,
 		metric.WithDescription("Append results retained by lifecycle drainers after their attempt ended."),
 		metric.WithUnit("{result}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameUnresolvedResults, err)
 	}
+	m = meterFor(nameAppendResultWait)
 	if t.AppendResultWait, err = m.Float64Histogram(nameAppendResultWait,
 		metric.WithDescription("Time from append dispatch until its result owner finishes."),
 		metric.WithUnit("s"),
 		metric.WithExplicitBucketBoundaries(0.001, 0.01, 0.1, 1, 5, 30, 70, 120)); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameAppendResultWait, err)
 	}
+	m = meterFor(nameTimeoutsAfterDispatch)
 	if t.TimeoutsAfterDispatch, err = m.Int64Counter(nameTimeoutsAfterDispatch,
 		metric.WithDescription("Append attempts whose context ended after dispatch began."),
 		metric.WithUnit("{timeout}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameTimeoutsAfterDispatch, err)
 	}
+	m = meterFor(nameStreamRetirements)
 	if t.StreamRetirements, err = m.Int64Counter(nameStreamRetirements,
 		metric.WithDescription("Managed stream generations retired after an unsafe outcome."),
 		metric.WithUnit("{retirement}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameStreamRetirements, err)
 	}
+	m = meterFor(nameQuarantinedRows)
 	if t.QuarantinedRows, err = m.Int64Counter(nameQuarantinedRows,
 		metric.WithDescription("Rows acknowledged by the BigQuery quarantine table stream, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameQuarantinedRows, err)
 	}
+	m = meterFor(nameQuarantineFailedRows)
 	if t.QuarantineFailedRows, err = m.Int64Counter(nameQuarantineFailedRows,
 		metric.WithDescription("Rows targeted for quarantine that could not be written, by signal and reason."),
 		metric.WithUnit("{row}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameQuarantineFailedRows, err)
 	}
+	m = meterFor(nameAppendBytes)
 	if t.AppendBytes, err = m.Int64Counter(nameAppendBytes,
 		metric.WithDescription("Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API."),
 		metric.WithUnit("By")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameAppendBytes, err)
 	}
+	m = meterFor(nameOffloadedPayloads)
 	if t.OffloadedPayloads, err = m.Int64Counter(nameOffloadedPayloads,
 		metric.WithDescription("Multimodal or oversized payloads offloaded to external object storage."),
 		metric.WithUnit("{payload}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadedPayloads, err)
 	}
+	m = meterFor(nameOffloadedBytes)
 	if t.OffloadedBytes, err = m.Int64Counter(nameOffloadedBytes,
 		metric.WithDescription("Payload bytes offloaded to external object storage."),
 		metric.WithUnit("By")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadedBytes, err)
 	}
+	m = meterFor(nameOffloadDedupHits)
 	if t.OffloadDedupHits, err = m.Int64Counter(nameOffloadDedupHits,
 		metric.WithDescription("Payload offload requests satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache without a GCS upload, by signal."),
 		metric.WithUnit("{hit}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadDedupHits, err)
 	}
+	m = meterFor(nameOffloadErrors)
 	if t.OffloadErrors, err = m.Int64Counter(nameOffloadErrors,
 		metric.WithDescription("Payload offload attempts to external object storage that failed, by signal and error class."),
 		metric.WithUnit("{error}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameOffloadErrors, err)
 	}
+	m = meterFor(nameRedactedValues)
 	if t.RedactedValues, err = m.Int64Counter(nameRedactedValues,
 		metric.WithDescription("Attribute keys and string values masked by redaction before offload, fingerprinting, or quarantine, by signal and match type."),
 		metric.WithUnit("{value}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameRedactedValues, err)
 	}
+	m = meterFor(nameBackpressureLevel)
 	if t.BackpressureLevel, err = m.Float64Gauge(nameBackpressureLevel,
 		metric.WithDescription("Current adaptive AIMD backpressure level in [0.0, 1.0]."),
 		metric.WithUnit("1")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameBackpressureLevel, err)
 	}
+	m = meterFor(nameEffectiveRequestBytes)
 	if t.EffectiveRequestBytes, err = m.Int64Gauge(nameEffectiveRequestBytes,
 		metric.WithDescription("Current effective per-request byte split threshold."),
 		metric.WithUnit("By")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameEffectiveRequestBytes, err)
 	}
+	m = meterFor(nameBackpressureEvents)
 	if t.BackpressureEvents, err = m.Int64Counter(nameBackpressureEvents,
 		metric.WithDescription("Count of adaptive AIMD backpressure step-down and recovery transitions."),
 		metric.WithUnit("{event}")); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameBackpressureEvents, err)
+	}
+	m = meterFor(nameTransformDuration)
+	if t.TransformDuration, err = m.Float64Histogram(nameTransformDuration,
+		metric.WithDescription("Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch."),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5)); err != nil {
+		return nil, fmt.Errorf("creating %s: %w", nameTransformDuration, err)
 	}
 	return t, nil
 }
@@ -452,4 +510,13 @@ func (t *Telemetry) RecordBackpressureEvent(ctx context.Context, signal, table, 
 		attribute.String(AttrTable, table),
 		attribute.String(AttrTrigger, trigger),
 	))
+}
+
+// RecordTransformDuration records time spent transforming, redacting,
+// offloading, and encoding rows prior to Storage Write API AppendRows dispatch.
+func (t *Telemetry) RecordTransformDuration(ctx context.Context, signal string, elapsed time.Duration) {
+	if t == nil {
+		return
+	}
+	t.TransformDuration.Record(ctx, elapsed.Seconds(), metric.WithAttributes(attribute.String(AttrSignal, signal)))
 }

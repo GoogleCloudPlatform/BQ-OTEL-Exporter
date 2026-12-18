@@ -69,7 +69,7 @@ telemetry:
   metrics:
     exporter_bigquery_acknowledged_rows:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Rows acknowledged by the BigQuery Storage Write API. Incremented only
         after acknowledgement, never at enqueue time, so it can be compared
@@ -82,7 +82,7 @@ telemetry:
 
     exporter_bigquery_append_bytes:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
       unit: By
@@ -93,7 +93,7 @@ telemetry:
 
     exporter_bigquery_append_result_wait:
       enabled: true
-      stability: development
+      stability: beta
       description: Time from append dispatch until its result owner finishes.
       unit: s
       histogram:
@@ -103,7 +103,7 @@ telemetry:
 
     exporter_bigquery_backpressure_events:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Count of adaptive AIMD backpressure step-down and recovery transitions,
         by signal, destination table, and trigger.
@@ -115,7 +115,7 @@ telemetry:
 
     exporter_bigquery_backpressure_level:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means
         the writer is at its configured ceiling and 1 means effective request
@@ -127,7 +127,7 @@ telemetry:
 
     exporter_bigquery_effective_request_bytes:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Current effective per-request byte split threshold controlled by
         adaptive AIMD backpressure.
@@ -138,7 +138,7 @@ telemetry:
 
     exporter_bigquery_inflight_requests:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Dispatched append results that have not reached an exporter-owned
         terminal state.
@@ -150,7 +150,7 @@ telemetry:
 
     exporter_bigquery_offload_dedup_hits:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Payload offload requests satisfied from the intra-batch coalescing
         cache or cross-batch generation LRU cache without a GCS upload, by
@@ -163,7 +163,7 @@ telemetry:
 
     exporter_bigquery_offload_errors:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Payload offload attempts to external object storage that failed, by
         signal and error class.
@@ -175,7 +175,7 @@ telemetry:
 
     exporter_bigquery_offloaded_bytes:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Payload bytes offloaded to external object storage.
       unit: By
@@ -186,7 +186,7 @@ telemetry:
 
     exporter_bigquery_offloaded_payloads:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Multimodal or oversized payloads offloaded to external object storage.
       unit: "{payload}"
@@ -197,7 +197,7 @@ telemetry:
 
     exporter_bigquery_quarantine_failed_rows:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Rows targeted for quarantine that could not be written due to
         serialization, size limit, or quarantine stream append failures.
@@ -209,7 +209,7 @@ telemetry:
 
     exporter_bigquery_quarantined_rows:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Rows acknowledged by the BigQuery quarantine table stream, by signal and
         reason.
@@ -221,7 +221,7 @@ telemetry:
 
     exporter_bigquery_redacted_values:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Attribute keys and string values masked by the redaction step before
         the batch is offloaded, size-checked, fingerprinted, or quarantined,
@@ -234,7 +234,7 @@ telemetry:
 
     exporter_bigquery_rejected_rows:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Rows permanently rejected and dropped from the signal tables, by signal
         and reason. Counted whether or not quarantine is enabled. With
@@ -249,7 +249,7 @@ telemetry:
 
     exporter_bigquery_retries:
       enabled: true
-      stability: development
+      stability: beta
       description: Retryable append failures, by signal and error class.
       unit: "{failure}"
       sum:
@@ -259,7 +259,7 @@ telemetry:
 
     exporter_bigquery_stream_retirements:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Managed stream generations retired after an unsafe append outcome.
       unit: "{retirement}"
@@ -270,7 +270,7 @@ telemetry:
 
     exporter_bigquery_timeouts_after_dispatch:
       enabled: true
-      stability: development
+      stability: beta
       description: Append attempts whose context ended after dispatch began.
       unit: "{timeout}"
       sum:
@@ -278,9 +278,21 @@ telemetry:
         monotonic: true
       attributes: [signal, stream_role]
 
-    exporter_bigquery_uncertain_ack_replays:
+    exporter_bigquery_transform_duration:
       enabled: true
       stability: development
+      description: >-
+        Time spent transforming, redacting, offloading, and encoding rows before
+        AppendRows dispatch.
+      unit: s
+      histogram:
+        value_type: double
+        bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5]
+      attributes: [signal]
+
+    exporter_bigquery_uncertain_ack_replays:
+      enabled: true
+      stability: beta
       description: >-
         Append replays triggered by an uncertain acknowledgement. This is the
         observable side of the duplicate bound: N replays permit at most N+1
@@ -294,7 +306,7 @@ telemetry:
 
     exporter_bigquery_unresolved_results:
       enabled: true
-      stability: development
+      stability: beta
       description: >-
         Append results retained by lifecycle drainers after their original
         exporterhelper attempt ended.

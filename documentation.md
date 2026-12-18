@@ -37,7 +37,7 @@ Rows acknowledged by the BigQuery Storage Write API. Incremented only after ackn
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Development |
+| {row} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -51,7 +51,7 @@ Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| By | Sum | Int | true | Development |
+| By | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -65,7 +65,7 @@ Time from append dispatch until its result owner finishes.
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| s | Histogram | Double | Development |
+| s | Histogram | Double | Beta |
 
 #### Attributes
 
@@ -80,7 +80,7 @@ Count of adaptive AIMD backpressure step-down and recovery transitions, by signa
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {event} | Sum | Int | true | Development |
+| {event} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -96,7 +96,7 @@ Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means the writer
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| 1 | Gauge | Double | Development |
+| 1 | Gauge | Double | Beta |
 
 #### Attributes
 
@@ -111,7 +111,7 @@ Current effective per-request byte split threshold controlled by adaptive AIMD b
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| By | Gauge | Int | Development |
+| By | Gauge | Int | Beta |
 
 #### Attributes
 
@@ -126,7 +126,7 @@ Dispatched append results that have not reached an exporter-owned terminal state
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {request} | Sum | Int | false | Development |
+| {request} | Sum | Int | false | Beta |
 
 #### Attributes
 
@@ -141,7 +141,7 @@ Payload offload requests satisfied from the intra-batch coalescing cache or cros
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {hit} | Sum | Int | true | Development |
+| {hit} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -155,7 +155,7 @@ Payload offload attempts to external object storage that failed, by signal and e
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {error} | Sum | Int | true | Development |
+| {error} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -170,7 +170,7 @@ Payload bytes offloaded to external object storage.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| By | Sum | Int | true | Development |
+| By | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -184,7 +184,7 @@ Multimodal or oversized payloads offloaded to external object storage.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {payload} | Sum | Int | true | Development |
+| {payload} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -198,7 +198,7 @@ Rows targeted for quarantine that could not be written due to serialization, siz
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Development |
+| {row} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -213,7 +213,7 @@ Rows acknowledged by the BigQuery quarantine table stream, by signal and reason.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Development |
+| {row} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -228,7 +228,7 @@ Attribute keys and string values masked by the redaction step before the batch i
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {value} | Sum | Int | true | Development |
+| {value} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -243,7 +243,7 @@ Rows permanently rejected and dropped from the signal tables, by signal and reas
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Development |
+| {row} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -258,7 +258,7 @@ Retryable append failures, by signal and error class.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {failure} | Sum | Int | true | Development |
+| {failure} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -273,7 +273,7 @@ Managed stream generations retired after an unsafe append outcome.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {retirement} | Sum | Int | true | Development |
+| {retirement} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -288,7 +288,7 @@ Append attempts whose context ended after dispatch began.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {timeout} | Sum | Int | true | Development |
+| {timeout} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -297,13 +297,27 @@ Append attempts whose context ended after dispatch began.
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 | stream_role | Whether a Storage Write API writer serves the primary signal destination table or the quarantine table. Bounded by construction; this enumeration is the whole domain. | Str: ``primary``, ``quarantine`` | - |
 
+### otelcol_exporter_bigquery_transform_duration
+
+Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch.
+
+| Unit | Metric Type | Value Type | Stability |
+| ---- | ----------- | ---------- | --------- |
+| s | Histogram | Double | Development |
+
+#### Attributes
+
+| Name | Description | Values | Semantic Convention |
+| ---- | ----------- | ------ | ------------------- |
+| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
+
 ### otelcol_exporter_bigquery_uncertain_ack_replays
 
 Append replays triggered by an uncertain acknowledgement. This is the observable side of the duplicate bound: N replays permit at most N+1 physical copies of a logical record. Crash replays from the persistent queue are explicitly out of scope and are not counted here.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {replay} | Sum | Int | true | Development |
+| {replay} | Sum | Int | true | Beta |
 
 #### Attributes
 
@@ -317,7 +331,7 @@ Append results retained by lifecycle drainers after their original exporterhelpe
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {result} | Sum | Int | false | Development |
+| {result} | Sum | Int | false | Beta |
 
 #### Attributes
 

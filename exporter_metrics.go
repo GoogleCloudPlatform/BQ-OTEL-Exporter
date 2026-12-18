@@ -5,8 +5,10 @@ package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Expor
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configtelemetry"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
@@ -22,10 +24,14 @@ type metricsExporter struct {
 }
 
 func newMetricsExporter(set component.TelemetrySettings, cfg *Config) (*metricsExporter, error) {
+	return newMetricsExporterWithLevel(set, cfg, configtelemetry.LevelDetailed)
+}
+
+func newMetricsExporterWithLevel(set component.TelemetrySettings, cfg *Config, level configtelemetry.Level) (*metricsExporter, error) {
 	if cfg == nil {
 		return nil, errUnexpectedConfigType
 	}
-	tel, err := metadata.NewTelemetry(set.MeterProvider)
+	tel, err := metadata.NewTelemetryWithLevel(set.MeterProvider, level)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +66,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	opts := e.opts
 	opts.Redactor = opts.Redactor.Remembering()
 
+	transformStart := time.Now()
 	var (
 		encoded        [][]byte
 		pointIndex     []int
@@ -95,6 +102,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 		}
 		candidateCells = rowToPoint
 	}
+	e.tel.RecordTransformDuration(ctx, schema.SignalMetrics, time.Since(transformStart))
 
 	decision := e.appendEncoded(ctx, encoded, pointIndex, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
