@@ -2384,6 +2384,25 @@ func TestValidateEndpointTLS(t *testing.T) {
 					c.Endpoint.TLS.Insecure = true
 				},
 			},
+			{
+				name: "insecure_skip_verify_on_loopback_without_auth",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+			},
+			{
+				name: "insecure_skip_verify_on_loopback_with_all_loopback_endpoints",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.AdminURL = "https://127.0.0.1:9051"
+					c.Endpoint.StorageURL = "https://localhost:9052"
+					c.Offload.Enabled = true
+					c.Offload.Bucket = "local-bucket"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+			},
 		}
 		for _, tc := range validCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2508,6 +2527,81 @@ func TestValidateEndpointTLS(t *testing.T) {
 					c.Endpoint.TLS.ReloadInterval = -time.Second
 				},
 				wantErr: "endpoint.tls.reload_interval must not be negative",
+			},
+			{
+				name: "insecure_skip_verify_without_endpoint_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify requires endpoint.url",
+			},
+			{
+				name: "insecure_skip_verify_on_non_loopback_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.example.com:443"
+					c.Endpoint.WithoutAuthentication = false
+					c.Endpoint.AdminURL = "https://127.0.0.1:9051"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint",
+			},
+			{
+				name: "insecure_skip_verify_on_non_loopback_admin_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.AdminURL = "https://bigquery.example.com"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed when endpoint.admin_url is a loopback address",
+			},
+			{
+				name: "insecure_skip_verify_missing_admin_url_with_auth",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify requires a loopback endpoint.admin_url or endpoint.without_authentication",
+			},
+			{
+				name: "insecure_skip_verify_on_non_loopback_storage_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.StorageURL = "https://storage.example.com"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed when endpoint.storage_url is a loopback address",
+			},
+			{
+				name: "insecure_skip_verify_missing_storage_url_with_offload_enabled",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Offload.Enabled = true
+					c.Offload.Bucket = "local-bucket"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify requires a loopback endpoint.storage_url when offload.enabled is set",
+			},
+			{
+				name: "insecure_skip_verify_conflicts_with_ca_file",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.TLS.InsecureSkipVerify = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem",
+			},
+			{
+				name: "insecure_skip_verify_conflicts_with_ca_pem",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.TLS.InsecureSkipVerify = true
+					c.Endpoint.TLS.CAPem = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----"
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem",
 			},
 		}
 		for _, tc := range invalidCases {

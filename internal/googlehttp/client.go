@@ -491,6 +491,28 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	return client, endpoint, cleanup, nil
 }
 
+// ConfigureAPICertificate resolves ambient (SecureConnect/DCA/workload) or
+// explicit option.WithClientCertSource client certificate callbacks and
+// installs the resulting provider on base.TLSClientConfig.GetClientCertificate.
+func ConfigureAPICertificate(base *http.Transport, opts []option.ClientOption) error {
+	return configureAPICertificate(base, opts)
+}
+
+// ResolveClientCertProvider resolves any ambient (SecureConnect/DCA/workload)
+// or explicit option.WithClientCertSource client certificate callback for opts.
+// It returns (nil, nil) when no client certificate provider is active.
+func ResolveClientCertProvider(opts []option.ClientOption) (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+	base := &http.Transport{}
+	defer base.CloseIdleConnections()
+	if err := configureAPICertificate(base, opts); err != nil {
+		return nil, err
+	}
+	if base.TLSClientConfig == nil {
+		return nil, nil
+	}
+	return base.TLSClientConfig.GetClientCertificate, nil
+}
+
 // configureAPICertificate resolves the provider before auth middleware wraps the
 // retained pool. NewTransport leaves this step to callers supplying a base.
 func configureAPICertificate(base *http.Transport, opts []option.ClientOption) error {

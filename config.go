@@ -1059,6 +1059,30 @@ func (cfg *Config) validateEndpoint() []error {
 			}
 		}
 	}
+	if e.TLS.InsecureSkipVerify {
+		if e.TLS.CAFile != "" || e.TLS.CAPem != "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem"))
+		}
+		if e.URL == "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires endpoint.url"))
+		} else if normalizeEndpointURL(e.URL) != "" && !isLoopback(e.URL) {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint"))
+		}
+		if e.AdminURL != "" {
+			if u, err := url.Parse(e.AdminURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.admin_url is a loopback address"))
+			}
+		} else if !e.WithoutAuthentication {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.admin_url or endpoint.without_authentication"))
+		}
+		if e.StorageURL != "" {
+			if u, err := url.Parse(e.StorageURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.storage_url is a loopback address"))
+			}
+		} else if cfg.Offload.Enabled {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.storage_url when offload.enabled is set"))
+		}
+	}
 
 	if e.URL == "" {
 		if e.Insecure {

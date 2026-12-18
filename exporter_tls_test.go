@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	grpccreds "google.golang.org/grpc/credentials"
@@ -207,6 +209,25 @@ func (s *tlsRecordingWriteServer) AppendRows(stream storagepb.BigQueryWrite_Appe
 	}
 }
 
+func assertTLSFailure(t *testing.T, contextLabel string, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s unexpectedly succeeded against untrusted self-signed mTLS server", contextLabel)
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostErr     x509.HostnameError
+		alertErr    tls.AlertError
+	)
+	lower := strings.ToLower(err.Error())
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) || errors.As(err, &alertErr) ||
+		strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate") || strings.Contains(lower, "tls:") {
+		return
+	}
+	t.Fatalf("%s error = %v, want TLS/x509 verification failure", contextLabel, err)
+}
+
 func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsRecordingWriteServer) {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -263,9 +284,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := e.pushTraceData(ctx, newTestTraces(1)); err == nil {
-			t.Fatal("pushTraceData() unexpectedly succeeded against untrusted self-signed mTLS gRPC server")
-		}
+		assertTLSFailure(t, "gRPC pushTraceData() without endpoint.tls", e.pushTraceData(ctx, newTestTraces(1)))
 	})
 
 	// 2. With endpoint.tls custom CA + mTLS cert/key (file + PEM), AppendRows succeeds.
@@ -512,11 +531,9 @@ func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newDestinationAdmin(plain) error = %v", err)
 	}
-	if _, err := plainAdmin.DatasetMetadata(context.Background()); err == nil {
-		_ = plainAdmin.Close()
-		t.Fatal("DatasetMetadata() unexpectedly succeeded without endpoint.tls against self-signed mTLS server")
-	}
+	_, plainErr := plainAdmin.DatasetMetadata(context.Background())
 	_ = plainAdmin.Close()
+	assertTLSFailure(t, "BigQuery REST DatasetMetadata() without endpoint.tls", plainErr)
 
 	// 2. With endpoint.tls CA + mTLS client cert, DatasetMetadata succeeds and Close() cleans up idle conns.
 	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
@@ -641,9 +658,7 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("x", 256))
-		if err := e.pushTraceData(context.Background(), td); err == nil {
-			t.Fatal("pushTraceData() offload unexpectedly succeeded against untrusted self-signed mTLS GCS server")
-		}
+		assertTLSFailure(t, "HTTPS GCS offload pushTraceData() without endpoint.tls", e.pushTraceData(context.Background(), td))
 	})
 
 	// 2. With endpoint.tls CA + mTLS cert/key, HTTPS GCS offload succeeds and shutdown closes idle conns.
@@ -720,5 +735,275 @@ func TestEndpointTLS_StartFailsFastOnInvalidCAFileEvenWithoutAuth(t *testing.T) 
 	err = e.start(context.Background(), nil)
 	if err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
 		t.Fatalf("start() error = %v, want endpoint.tls load failure", err)
+	}
+}
+
+func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
+	t.Run("rejects_insecure_and_non_loopback_bypassing_validate", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mutate  func(*Config)
+			wantErr string
+		}{
+			{
+				name: "endpoint_insecure_plus_explicit_tls",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.Insecure = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "insecure transport cannot be combined with explicit endpoint.tls settings",
+			},
+			{
+				name: "tls_insecure_plus_explicit_tls",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.Insecure = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "insecure transport cannot be combined with explicit endpoint.tls settings",
+			},
+			{
+				name: "tls_insecure_non_loopback_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.example.com:443"
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure is only allowed for a loopback endpoint",
+			},
+			{
+				name: "tls_insecure_empty_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure is only allowed for a loopback endpoint",
+			},
+			{
+				name: "insecure_skip_verify_non_loopback_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.example.com:443"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint",
+			},
+			{
+				name: "insecure_skip_verify_empty_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint",
+			},
+			{
+				name: "insecure_skip_verify_with_ca_file",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				_, err := e.endpointTLSConfig(context.Background())
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("endpointTLSConfig() error = %v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("warns_on_start_when_insecure_skip_verify_enabled_on_loopback", func(t *testing.T) {
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() { newManagedWriterClient = origWriter })
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return &managedwriter.Client{}, nil
+		}
+
+		core, logs := observer.New(zap.WarnLevel)
+		cfg := validConfig()
+		cfg.Endpoint.URL = "127.0.0.1:19050"
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Endpoint.TLS.InsecureSkipVerify = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.New(core), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("start() error = %v", err)
+		}
+		e.client = nil
+		defer func() { _ = e.shutdown(context.Background()) }()
+
+		var foundWarn bool
+		for _, entry := range logs.All() {
+			if entry.Level == zap.WarnLevel && strings.Contains(entry.Message, "endpoint.tls.insecure_skip_verify") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected WARN log mentioning endpoint.tls.insecure_skip_verify; got %+v", logs.All())
+		}
+	})
+}
+
+// TestEndpointTLS_AmbientClientCertPreserved verifies that CA-only endpoint.tls
+// preserves ambient GOOGLE_API_USE_CLIENT_CERTIFICATE / GOOGLE_API_CERTIFICATE_CONFIG
+// client certificates across BOTH BigQuery REST metadata and Storage Write gRPC.
+// Runs in a subprocess because the auth library caches the default certificate
+// provider in a process singleton.
+func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
+	if os.Getenv("BQ_TEST_ENDPOINT_TLS_AMBIENT_CERT") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestEndpointTLS_AmbientClientCertPreserved$", "-test.v")
+		cmd.Env = append(os.Environ(), "BQ_TEST_ENDPOINT_TLS_AMBIENT_CERT=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ambient cert subprocess failed: %v\n%s", err, output)
+		}
+		return
+	}
+
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+
+	pki := newEndpointTLSPKI(t)
+	certCfgPath := filepath.Join(t.TempDir(), "certificate_config.json")
+	certCfgJSON := fmt.Sprintf(
+		`{"cert_configs":{"workload":{"cert_path":%q,"key_path":%q}}}`,
+		pki.clientCertF, pki.clientKeyF,
+	)
+	if err := os.WriteFile(certCfgPath, []byte(certCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", certCfgPath)
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := writeAmbientServiceAccountKey(t, rsaKey, "")
+
+	// 1. BigQuery REST metadata server requiring mTLS client cert.
+	var (
+		restHits   atomic.Int32
+		restPeerCN atomic.Value
+	)
+	adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		restHits.Add(1)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			restPeerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+	}))
+	adminSrv.EnableHTTP2 = true
+	adminSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	adminSrv.StartTLS()
+	t.Cleanup(adminSrv.Close)
+
+	// 2. Storage Write gRPC server requiring mTLS client cert.
+	grpcAddr, grpcRec := startTLSWriteGRPCServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	})
+
+	// Configure CA-only endpoint.tls (NO cert_file/key_file).
+	cfg := validConfig()
+	cfg.Credentials.File = keyFile
+	cfg.Endpoint.URL = grpcAddr
+	cfg.Endpoint.AdminURL = adminSrv.URL
+	cfg.Write.ConnectionPoolSize = 1
+	cfg.Write.EnableMultiplexing = false
+	cfg.Endpoint.TLS = configtls.ClientConfig{
+		Config: configtls.Config{
+			CAFile: pki.caFile,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate() error = %v", err)
+	}
+
+	e, err := newTracesExporter(
+		component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+		cfg,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify BigQuery REST metadata preserves ambient client cert with CA-only endpoint.tls.
+	// Use a running-exporter lifetime context so authenticationOptions enables
+	// UseSelfSignedJWT on the service account key (matching start()).
+	restCtx, restCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer restCancel()
+	e.lifetimeCtx, e.lifetimeCancel = restCtx, restCancel
+	metaOpts, err := e.metadataClientOptions(restCtx)
+	if err != nil {
+		t.Fatalf("metadataClientOptions() error = %v", err)
+	}
+	admin, err := newDestinationAdmin(restCtx, cfg.Project, cfg.Dataset, metaOpts...)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin() error = %v", err)
+	}
+	if _, err := admin.DatasetMetadata(restCtx); err != nil {
+		_ = admin.Close()
+		t.Fatalf("DatasetMetadata() with CA-only endpoint.tls + ambient cert error = %v", err)
+	}
+	if err := admin.Close(); err != nil {
+		t.Fatalf("admin.Close() error = %v", err)
+	}
+	_ = e.shutdownStatus(context.Background(), false)
+	if restHits.Load() != 1 {
+		t.Fatalf("BigQuery REST hits = %d, want 1", restHits.Load())
+	}
+	if gotCN, _ := restPeerCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("BigQuery REST observed peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+
+	// Verify Storage Write gRPC preserves ambient client cert with CA-only endpoint.tls.
+	origAdmin := newDestinationAdmin
+	t.Cleanup(func() { newDestinationAdmin = origAdmin })
+	newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+		return &fakeDestinationAdmin{
+			tableMetadata: &bq.TableMetadata{Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema())},
+		}, nil
+	}
+	if err := e.start(context.Background(), nil); err != nil {
+		t.Fatalf("start() with CA-only endpoint.tls + ambient cert error = %v", err)
+	}
+	defer func() { _ = e.shutdown(context.Background()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.pushTraceData(ctx, newTestTraces(1)); err != nil {
+		t.Fatalf("pushTraceData() with CA-only endpoint.tls + ambient cert error = %v", err)
+	}
+	grpcRec.mu.Lock()
+	gotCount := grpcRec.appendCount
+	gotCNs := append([]string(nil), grpcRec.peerCNs...)
+	grpcRec.mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("gRPC AppendRows count = %d, want 1", gotCount)
+	}
+	if len(gotCNs) != 1 || gotCNs[0] != pki.clientCN {
+		t.Fatalf("gRPC observed peer CNs = %v, want [%q]", gotCNs, pki.clientCN)
 	}
 }

@@ -123,6 +123,7 @@ type signalExporter struct {
 	authCleanup    []func()
 	tlsMu          sync.RWMutex
 	tlsConfig      *tls.Config
+	grpcClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
 	tvfRetryDelay func(int) time.Duration
 
@@ -1014,7 +1015,18 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 		if hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
 			return nil, errors.New("insecure transport cannot be combined with explicit endpoint.tls settings")
 		}
+		if e.cfg.Endpoint.TLS.Insecure && (e.cfg.Endpoint.URL == "" || !isLoopback(e.cfg.Endpoint.URL)) {
+			return nil, errors.New("endpoint.tls.insecure is only allowed for a loopback endpoint")
+		}
 		return nil, nil
+	}
+	if e.cfg.Endpoint.TLS.InsecureSkipVerify {
+		if e.cfg.Endpoint.TLS.CAFile != "" || e.cfg.Endpoint.TLS.CAPem != "" {
+			return nil, errors.New("endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem")
+		}
+		if e.cfg.Endpoint.URL == "" || !isLoopback(e.cfg.Endpoint.URL) {
+			return nil, errors.New("endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint")
+		}
 	}
 	if !hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
 		return nil, nil
@@ -1038,10 +1050,10 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 	return e.tlsConfig, nil
 }
 
-func (e *signalExporter) cachedTLSConfig() *tls.Config {
+func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) {
 	e.tlsMu.RLock()
 	defer e.tlsMu.RUnlock()
-	return e.tlsConfig
+	return e.tlsConfig, e.grpcClientCert
 }
 
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
@@ -1127,7 +1139,8 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 			return "", nil, errors.New("endpoint.url must specify a non-empty target")
 		}
 	}
-	if _, err := e.endpointTLSConfig(ctx); err != nil {
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
 		return "", nil, err
 	}
 	if e.cfg.Endpoint.WithoutAuthentication {
@@ -1136,6 +1149,19 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
 	if err != nil {
 		return "", nil, err
+	}
+	if tlsCfg != nil && tlsCfg.GetClientCertificate == nil && len(tlsCfg.Certificates) == 0 {
+		resolveOpts := slices.Clone(authOpts)
+		if target != "" {
+			resolveOpts = append(resolveOpts, option.WithEndpoint(target))
+		}
+		provider, certErr := googlehttp.ResolveClientCertProvider(resolveOpts)
+		if certErr != nil {
+			return "", nil, fmt.Errorf("resolving ambient client certificate for Storage Write: %w", certErr)
+		}
+		e.tlsMu.Lock()
+		e.grpcClientCert = provider
+		e.tlsMu.Unlock()
 	}
 	return target, authOpts, nil
 }
@@ -1186,9 +1212,13 @@ func (e *signalExporter) writerOptions(
 		}
 	}
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
-		if tlsCfg := e.cachedTLSConfig(); tlsCfg != nil {
+		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
+			cloned := tlsCfg.Clone()
+			if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 && ambientCert != nil {
+				cloned.GetClientCertificate = ambientCert
+			}
 			opts = append(opts, option.WithGRPCDialOption(
-				grpc.WithTransportCredentials(grpccreds.NewTLS(tlsCfg.Clone()))))
+				grpc.WithTransportCredentials(grpccreds.NewTLS(cloned))))
 		}
 	}
 	if enableMultiplexing {
@@ -1269,6 +1299,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 
 	if _, err = e.endpointTLSConfig(ctx); err != nil {
 		return err
+	}
+	if e.cfg.Endpoint.TLS.InsecureSkipVerify {
+		e.logger.Warn("endpoint.tls.insecure_skip_verify is enabled; TLS server certificate verification is disabled for loopback endpoints",
+			zap.String("endpoint", e.cfg.Endpoint.URL))
 	}
 
 	if !e.cfg.Endpoint.WithoutAuthentication {
@@ -1554,6 +1588,7 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 	e.authCleanup = nil
 	e.tlsMu.Lock()
 	e.tlsConfig = nil
+	e.grpcClientCert = nil
 	e.tlsMu.Unlock()
 	if report {
 		componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusStopped))

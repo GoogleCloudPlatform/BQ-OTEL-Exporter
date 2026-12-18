@@ -1451,6 +1451,10 @@ func TestWithTLSConfig(t *testing.T) {
 		if reqErr == nil {
 			t.Fatal("GET without WithTLSConfig unexpectedly succeeded against self-signed mTLS server")
 		}
+		var unknownAuth x509.UnknownAuthorityError
+		if !errors.As(reqErr, &unknownAuth) && !strings.Contains(strings.ToLower(reqErr.Error()), "certificate") {
+			t.Fatalf("GET without WithTLSConfig error = %v, want x509.UnknownAuthorityError or certificate error", reqErr)
+		}
 
 		// Use a fresh connection-tracked server so conn open/close counts reflect
 		// strictly the mTLS client's keep-alive pool.

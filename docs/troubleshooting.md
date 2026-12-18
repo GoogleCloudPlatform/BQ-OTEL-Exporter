@@ -558,12 +558,17 @@ exporters:
   post-transform `write.max_request_bytes` splitter still bounds every
   `AppendRows` RPC), or set `logs.synthesize_insert_id: false` only when every
   log carries a unique upstream `logs.insert_id_attribute`.
-- **`endpoint.insecure: true` and `endpoint.without_authentication: true` are loopback-only.**
-  Startup validation rejects disabling TLS or authentication for any
-  non-loopback `endpoint.url`, rejects plain `http://` on non-loopback
-  `endpoint.admin_url`, and rejects combining
-  `endpoint.without_authentication: true` with `auto_create.dataset`,
-  `auto_create.tables`, or `auto_create.search_indexes`.
+- **`endpoint.insecure: true`, `endpoint.without_authentication: true`, and `endpoint.tls` `insecure: true` / `insecure_skip_verify: true` are loopback-only.**
+  Startup validation rejects disabling TLS, skipping TLS certificate verification,
+  or disabling authentication for any non-loopback `endpoint.url`, rejects plain
+  `http://` on non-loopback `endpoint.admin_url` or `endpoint.storage_url`,
+  rejects `insecure_skip_verify: true` combined with `ca_file`/`ca_pem` or
+  without loopback `endpoint.admin_url`/`endpoint.storage_url` targets, and
+  rejects combining `endpoint.without_authentication: true` with
+  `auto_create.dataset`, `auto_create.tables`, or `auto_create.search_indexes`.
+  Custom `endpoint.tls` settings apply to Storage Write gRPC, BigQuery REST
+  metadata, and HTTPS GCS offload connections; OAuth2 token endpoints retain
+  system trust roots.
 - **Do not mix `auto_create.tables: true` with Terraform-managed production tables.**
   `auto_create.*` is intended for local development and quickstarts. In
   production, manage datasets, tables, views, CMEK, and search indexes in
