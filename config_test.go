@@ -143,7 +143,8 @@ func TestLoadConfig(t *testing.T) {
 					UniverseDomain:            "googleapis.com",
 				}
 				cfg.Endpoint = EndpointConfig{
-					AdminURL: "https://bigquery.googleapis.com",
+					AdminURL:   "https://bigquery.googleapis.com",
+					StorageURL: "https://storage.googleapis.com",
 				}
 				cfg.AutoCreate = AutoCreateConfig{
 					Dataset:              true,
@@ -753,6 +754,140 @@ func TestEndpointAdminURLRequiresTLSUnlessLoopback(t *testing.T) {
 		}
 		if err != nil && strings.Contains(err.Error(), adminURL) {
 			t.Errorf("admin_url %q: Validate() leaked raw URL in error %q", adminURL, err.Error())
+		}
+	}
+}
+
+func TestConfigEndpointStorageURLRequiresTLSUnlessLoopback(t *testing.T) {
+	for _, storageURL := range []string{
+		"https://storage.example.com",
+		"https://storage.apis-tpclp.goog/storage/v1/",
+		"http://127.0.0.1:4443",
+		"http://localhost:4443",
+		"http://[::1]:4443",
+		"http://127.0.0.1:4443/upload/storage/v1/",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("storage_url %q should be allowed: %v", storageURL, err)
+		}
+	}
+
+	for storageURL, want := range map[string]string{
+		"http://storage.example.com":       "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://10.0.0.5:4443":             "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://localhost:80@attacker.com": "endpoint.storage_url must use https:// unless it is a loopback address",
+		"http://attacker.com#localhost":    "endpoint.storage_url must use https:// unless it is a loopback address",
+		"ftp://storage.example.com":        "endpoint.storage_url must be an absolute http(s):// URL",
+		"not-a-url":                        "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://":                         "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://:4443":                    "endpoint.storage_url must be an absolute http(s):// URL",
+		"https://storage.example.com:":     "endpoint.storage_url must be an absolute http(s):// URL",
+		"http://[::1]:":                    "endpoint.storage_url must be an absolute http(s):// URL",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("storage_url %q: Validate() = %v, want an error containing %q", storageURL, err, want)
+		}
+		if err != nil && strings.Contains(err.Error(), storageURL) {
+			t.Errorf("storage_url %q: Validate() leaked raw URL in error %q", storageURL, err.Error())
+		}
+	}
+
+	t.Run("non-loopback http storage_url rejected even with without_authentication", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "127.0.0.1:9050"
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Endpoint.StorageURL = "http://storage.example.com"
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "endpoint.storage_url must use https:// unless it is a loopback address") {
+			t.Fatalf("Validate() = %v, want loopback guard error for storage_url", err)
+		}
+	})
+
+	t.Run("storage_url errors redact embedded URL credentials", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			raw     string
+			wantErr string
+			secrets []string
+		}{
+			{
+				name:    "non-http scheme",
+				raw:     "ftp://alice:s3cr3t_storage_ftp@storage.example.com/v1?token=tok_ftp",
+				wantErr: "endpoint.storage_url must be an absolute http(s):// URL",
+				secrets: []string{"alice", "s3cr3t_storage_ftp", "tok_ftp"},
+			},
+			{
+				name:    "non-loopback http",
+				raw:     "http://bob:s3cr3t_storage_http@10.0.0.5:4443/v1?key=tok_http",
+				wantErr: "endpoint.storage_url must use https:// unless it is a loopback address",
+				secrets: []string{"bob", "s3cr3t_storage_http", "tok_http"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Endpoint.StorageURL = tc.raw
+				err := cfg.Validate()
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Validate() = %v, want error containing %q", err, tc.wantErr)
+				}
+				if strings.Contains(err.Error(), tc.raw) {
+					t.Fatalf("Validate() leaked raw URL: %v", err)
+				}
+				for _, secret := range tc.secrets {
+					if strings.Contains(err.Error(), secret) {
+						t.Fatalf("Validate() leaked %q: %v", secret, err)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestConfigEndpointStorageURLRejectsUserInfoQueryAndFragment(t *testing.T) {
+	const want = "endpoint.storage_url must not contain user info, a query, or a fragment"
+	secrets := []string{"alice", "s3cr3t_storage_userinfo", "tok_query", "tok_fragment", "tok_loopback"}
+	for _, storageURL := range []string{
+		"https://alice@storage.example.com",
+		"https://alice:s3cr3t_storage_userinfo@storage.example.com/storage/v1/",
+		"https://@storage.example.com",
+		"https://storage.example.com?alt=json",
+		"https://storage.example.com/storage/v1?key=tok_query",
+		"https://storage.example.com/?",
+		"https://storage.example.com#tok_fragment",
+		"https://storage.example.com/#",
+		"http://127.0.0.1:4443/?key=tok_loopback",
+		"http://alice@localhost:4443",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("storage_url %q: Validate() = %v, want an error containing %q", storageURL, err, want)
+			continue
+		}
+		for _, leaked := range append([]string{storageURL}, secrets...) {
+			if strings.Contains(err.Error(), leaked) {
+				t.Errorf("storage_url %q: Validate() leaked %q in error %q", storageURL, leaked, err.Error())
+			}
+		}
+	}
+
+	// A path prefix, such as a proxy route or an escaped slash, is not user
+	// info, a query, or a fragment.
+	for _, storageURL := range []string{
+		"https://proxy.example.com/gcs",
+		"https://proxy.example.com/gcs/storage/v1/",
+		"https://storage.example.com/a%2Fb",
+	} {
+		cfg := validConfig()
+		cfg.Endpoint.StorageURL = storageURL
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("storage_url %q should be allowed: %v", storageURL, err)
 		}
 	}
 }

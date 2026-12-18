@@ -87,13 +87,19 @@ aggregate or rate-limit alerts.
    an `ENTERPRISE` or `ENTERPRISE_PLUS` reservation and a reservation
    assignment with `job_type = "CONTINUOUS"`. Each Continuous Query job needs
    at least 10 slots to start, and a `CONTINUOUS` assignment is capped at 500
-   slots. Enterprise reservation baseline capacity
-   (`continuous_query_slot_capacity`) is configured in multiples of 50 slots
-   (50 to 500). Setting `continuous_query_slot_capacity = 100` provisions 100
-   always-on baseline Enterprise slots, which incur continuous capacity charges
-   while the reservation exists; a reservation running a Continuous Query does
-   not scale down to zero because an idle Continuous Query uses ~1 slot
-   continuously.
+   slots (`continuous_query_slot_capacity + continuous_query_autoscale_max_slots <= 500`).
+   Enterprise reservation baseline capacity (`continuous_query_slot_capacity`) is
+   configured in multiples of 50 slots (0 to 500; 0 is allowed when
+   `continuous_query_autoscale_max_slots` is set to a positive multiple of 50).
+   Setting `continuous_query_slot_capacity = 100` provisions 100 always-on
+   baseline Enterprise slots, which incur continuous capacity charges while the
+   reservation exists. For lower fixed baseline commitment, you can configure
+   `0`-baseline autoscaling (for example `continuous_query_slot_capacity = 0`
+   with `continuous_query_autoscale_max_slots = 100`), but note that a
+   reservation running a Continuous Query still does not scale down to zero
+   billed slots because an idle Continuous Query uses ~1 active slot
+   continuously, which rounds up to BigQuery Enterprise autoscaling's 50-slot
+   minimum increment (a 50-slot billing floor while the job is running).
 3. **Service Account and IAM Roles**:
    - **Continuous Query service account**:
      - `roles/bigquery.jobUser` on the project (`bigquery.jobs.create`).

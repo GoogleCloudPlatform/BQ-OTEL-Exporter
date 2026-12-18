@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"google.golang.org/protobuf/proto"
 )
 
 // Contract identifies an internal BigQuery table schema contract generation.
@@ -23,7 +24,13 @@ const (
 	// ContractV0Alpha3Candidate is the v0alpha3 (0.3.0) pre-freeze candidate
 	// contract, retained for bidirectional rolling-upgrade/rollback tests.
 	ContractV0Alpha3Candidate
+	// ContractV1_1 is the additive v1.1.0 table schema contract adding
+	// is_truncated BOOL NULLABLE to signal tables and leading dedup tie-breaking.
+	ContractV1_1
 )
+
+// VersionV1_1 is the schema contract version string for ContractV1_1.
+const VersionV1_1 = "v1.1.0"
 
 // ContractV1Candidate aliases ContractV1 so callers referencing the former
 // candidate constant seamlessly resolve to the frozen v1.0.0 contract.
@@ -40,6 +47,8 @@ func (c Contract) String() string {
 		return Version
 	case ContractV0Alpha3Candidate:
 		return "v0alpha3"
+	case ContractV1_1:
+		return VersionV1_1
 	default:
 		return fmt.Sprintf("unknown(%d)", int(c))
 	}
@@ -53,6 +62,8 @@ func (c Contract) VersionCoordinates() (major, minor, patch int, variant string,
 		return 1, 0, 0, SchemaVariantDefault, true
 	case ContractV0Alpha3Candidate:
 		return 0, 3, 0, SchemaVariantDefault, true
+	case ContractV1_1:
+		return 1, 1, 0, SchemaVariantDefault, true
 	default:
 		return 0, 0, 0, "", false
 	}
@@ -207,23 +218,74 @@ func mergeContractLabels(userLabels map[string]string, c Contract) map[string]st
 	return out
 }
 
+var (
+	canonicalSpansV1      = SpansTableSchema()
+	canonicalSpansV1_1    = withIsTruncatedField(SpansTableSchema())
+	canonicalLogsV1       = LogsTableSchema()
+	canonicalLogsV1_1     = withIsTruncatedField(LogsTableSchema())
+	canonicalMetricsV1    = MetricsTableSchema()
+	canonicalMetricsV1_1  = withIsTruncatedField(MetricsTableSchema())
+	canonicalQuarantineV1 = QuarantineTableSchema()
+)
+
+// ClassifyTableSchema identifies the canonical signal ("spans", "logs",
+// "metrics", or "quarantine") and schema contract for ts by exact equality
+// against the exporter's canonical in-memory *storagepb.TableSchema values. It
+// does not classify arbitrary live BigQuery table schemas carrying custom or
+// extra columns, policy tags, descriptions, or altered casing.
+func ClassifyTableSchema(ts *storagepb.TableSchema) (signal string, c Contract, ok bool) {
+	if ts == nil {
+		return "", 0, false
+	}
+	switch {
+	case proto.Equal(ts, canonicalSpansV1):
+		return SignalSpans, ContractV1, true
+	case proto.Equal(ts, canonicalSpansV1_1):
+		return SignalSpans, ContractV1_1, true
+	case proto.Equal(ts, canonicalLogsV1):
+		return SignalLogs, ContractV1, true
+	case proto.Equal(ts, canonicalLogsV1_1):
+		return SignalLogs, ContractV1_1, true
+	case proto.Equal(ts, canonicalMetricsV1):
+		return SignalMetrics, ContractV1, true
+	case proto.Equal(ts, canonicalMetricsV1_1):
+		return SignalMetrics, ContractV1_1, true
+	case proto.Equal(ts, canonicalQuarantineV1):
+		return SignalQuarantine, ContractV1, true
+	default:
+		return "", 0, false
+	}
+}
+
 // ContractForSchema returns the active Contract for s.
-func ContractForSchema(_ *storagepb.TableSchema) Contract {
-	return ContractV1
+func ContractForSchema(s *storagepb.TableSchema) Contract {
+	if _, c, ok := ClassifyTableSchema(s); ok {
+		return c
+	}
+	return DefaultContract
 }
 
 // SpansTableSchemaForContract returns the span TableSchema for c.
-func SpansTableSchemaForContract(_ Contract) *storagepb.TableSchema {
+func SpansTableSchemaForContract(c Contract) *storagepb.TableSchema {
+	if c == ContractV1_1 {
+		return withIsTruncatedField(SpansTableSchema())
+	}
 	return SpansTableSchema()
 }
 
 // LogsTableSchemaForContract returns the log TableSchema for c.
-func LogsTableSchemaForContract(_ Contract) *storagepb.TableSchema {
+func LogsTableSchemaForContract(c Contract) *storagepb.TableSchema {
+	if c == ContractV1_1 {
+		return withIsTruncatedField(LogsTableSchema())
+	}
 	return LogsTableSchema()
 }
 
 // MetricsTableSchemaForContract returns the metric TableSchema for c.
-func MetricsTableSchemaForContract(_ Contract) *storagepb.TableSchema {
+func MetricsTableSchemaForContract(c Contract) *storagepb.TableSchema {
+	if c == ContractV1_1 {
+		return withIsTruncatedField(MetricsTableSchema())
+	}
 	return MetricsTableSchema()
 }
 

@@ -5,6 +5,8 @@ package googlehttp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -28,6 +30,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 )
 
 func resetAmbientAuthEnv(t *testing.T) {
@@ -934,4 +937,389 @@ func slicesEqualPolicyCalls(got, want []policyCall) bool {
 		}
 	}
 	return true
+}
+
+// newServiceAccountKeyFile writes a service_account key that declares
+// universeDomain, or omits universe_domain when it is empty, and returns the
+// file path. NewClient signs a self-signed JWT with the key, so its token_uri
+// is never contacted.
+func newServiceAccountKeyFile(t *testing.T, key *rsa.PrivateKey, universeDomain string) string {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey() = %v", err)
+	}
+	file := map[string]string{
+		"type":           "service_account",
+		"project_id":     "test-project",
+		"private_key_id": "test-key-id",
+		"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"client_email":   "exporter@test-project.iam.gserviceaccount.com",
+		"client_id":      "1234567890",
+		"token_uri":      "http://127.0.0.1:1/token",
+	}
+	if universeDomain != "" {
+		file["universe_domain"] = universeDomain
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatalf("json.Marshal(service account key) = %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "service-account.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(%q) = %v", path, err)
+	}
+	return path
+}
+
+// apiRequests records the requests that reach a test API server.
+type apiRequests struct {
+	count         atomic.Int32
+	authorization atomic.Value // Authorization header of the latest request
+}
+
+func (r *apiRequests) lastAuthorization() string {
+	s, _ := r.authorization.Load().(string)
+	return s
+}
+
+func startRecordingAPIServer(t *testing.T) (*httptest.Server, *apiRequests) {
+	t.Helper()
+	got := &apiRequests{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.count.Add(1)
+		got.authorization.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, got
+}
+
+// getThroughADCClient sends one GET to srv through a NewClient that resolves
+// application default credentials. It returns the error from NewClient or
+// from the request.
+func getThroughADCClient(srv *httptest.Server, opts ...option.ClientOption) error {
+	opts = append([]option.ClientOption{option.WithEndpoint(srv.URL)}, opts...)
+	client, _, cleanup, err := NewClient(context.Background(),
+		[]string{"https://www.googleapis.com/auth/devstorage.read_write"}, opts...)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
+// TestNewClientADCKeepsCredentialUniverseDomain proves that the universe
+// domain configured for the API never replaces the universe domain that
+// application default credentials declare. Credentials from another universe
+// must fail closed before any request, and so any bearer token, leaves the
+// client.
+func TestNewClientADCKeepsCredentialUniverseDomain(t *testing.T) {
+	const configuredUniverse = "apis-tpclp.goog"
+
+	isolateADC := func(t *testing.T) {
+		t.Helper()
+		resetAmbientAuthEnv(t)
+		home := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", home)
+		t.Setenv("APPDATA", home)
+		t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+	}
+	assertFailedClosed := func(t *testing.T, err error, got *apiRequests) {
+		t.Helper()
+		if n := got.count.Load(); n != 0 {
+			t.Fatalf("API server received %d request(s) with Authorization %.24q (request error %v); want none",
+				n, got.lastAuthorization(), err)
+		}
+		if err == nil || !strings.Contains(err.Error(), "does not match the universe domain found in the credentials") {
+			t.Fatalf("request error = %v, want a universe domain mismatch", err)
+		}
+	}
+	assertSentOnce := func(t *testing.T, err error, got *apiRequests) string {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("request error = %v, want nil", err)
+		}
+		if n := got.count.Load(); n != 1 {
+			t.Fatalf("API server received %d request(s), want 1", n)
+		}
+		token, ok := strings.CutPrefix(got.lastAuthorization(), "Bearer ")
+		if !ok {
+			t.Fatalf("Authorization = %q, want a Bearer token", got.lastAuthorization())
+		}
+		return token
+	}
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() = %v", err)
+	}
+	for _, tc := range []struct {
+		name         string
+		keyUniverse  string // empty omits universe_domain, which means googleapis.com
+		wantRejected bool
+	}{
+		{name: "service_account_key_from_default_universe_fails_closed", keyUniverse: "googleapis.com", wantRejected: true},
+		{name: "service_account_key_without_universe_fails_closed", wantRejected: true},
+		{name: "service_account_key_from_configured_universe_succeeds", keyUniverse: configuredUniverse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateADC(t)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", newServiceAccountKeyFile(t, key, tc.keyUniverse))
+			srv, got := startRecordingAPIServer(t)
+
+			err := getThroughADCClient(srv, option.WithUniverseDomain(configuredUniverse))
+			if tc.wantRejected {
+				assertFailedClosed(t, err, got)
+				return
+			}
+			// A service account key signs a self-signed JWT locally.
+			if token := assertSentOnce(t, err, got); strings.Count(token, ".") != 2 {
+				t.Fatalf("Bearer token = %q, want a self-signed JWT", token)
+			}
+		})
+	}
+
+	// stubAmbientADC replaces the remaining default detection, which finds
+	// metadata server and workload credentials, with credentials that declare
+	// universe. As in the credential loaders, a non-empty
+	// DetectOptions.UniverseDomain replaces the declared universe domain. The
+	// returned function reports the universe domain that detection received.
+	stubAmbientADC := func(t *testing.T, universe string) func() string {
+		t.Helper()
+		var requested atomic.Value
+		orig := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = orig })
+		detectDefaultCredentials = func(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+			requested.Store(opts.UniverseDomain)
+			effective := universe
+			if opts.UniverseDomain != "" {
+				effective = opts.UniverseDomain
+			}
+			return auth.NewCredentials(&auth.CredentialsOptions{
+				TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+					return &auth.Token{Value: "ambient-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+				}),
+				UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+					return effective, nil
+				}),
+			}), nil
+		}
+		return func() string {
+			s, ok := requested.Load().(string)
+			if !ok {
+				t.Fatal("default credential detection was not called")
+			}
+			return s
+		}
+	}
+
+	t.Run("ambient_credentials_from_configured_universe_succeed", func(t *testing.T) {
+		isolateADC(t)
+		requested := stubAmbientADC(t, configuredUniverse)
+		srv, got := startRecordingAPIServer(t)
+
+		err := getThroughADCClient(srv, option.WithUniverseDomain(configuredUniverse))
+		if token := assertSentOnce(t, err, got); token != "ambient-token" {
+			t.Fatalf("Bearer token = %q, want %q", token, "ambient-token")
+		}
+		if u := requested(); u != "" {
+			t.Fatalf("DetectOptions.UniverseDomain = %q, want empty", u)
+		}
+	})
+
+	t.Run("ambient_credentials_from_default_universe_fail_closed", func(t *testing.T) {
+		isolateADC(t)
+		requested := stubAmbientADC(t, "googleapis.com")
+		srv, got := startRecordingAPIServer(t)
+
+		assertFailedClosed(t, getThroughADCClient(srv, option.WithUniverseDomain(configuredUniverse)), got)
+		if u := requested(); u != "" {
+			t.Fatalf("DetectOptions.UniverseDomain = %q, want empty", u)
+		}
+	})
+
+	t.Run("configured_universe_still_resolves_default_endpoint_template", func(t *testing.T) {
+		isolateADC(t)
+		stubAmbientADC(t, configuredUniverse)
+
+		_, endpoint, cleanup, err := NewClient(context.Background(),
+			[]string{"https://www.googleapis.com/auth/devstorage.read_write"},
+			internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN"),
+			option.WithUniverseDomain(configuredUniverse),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() = %v", err)
+		}
+		defer cleanup()
+		if want := "https://storage." + configuredUniverse; endpoint != want {
+			t.Fatalf("NewClient() endpoint = %q, want %q", endpoint, want)
+		}
+	})
+}
+
+// stubMetadataServerADC isolates application default credentials and replaces
+// the remaining default detection with credentials that declare universe and
+// mark their tokens as the metadata server does, so the auth transports skip
+// their universe domain check. The universe domain lookup returns lookupErr
+// when it is set. The returned counter reports how often the universe domain
+// was looked up, which costs a metadata server request.
+func stubMetadataServerADC(t *testing.T, universe string, lookupErr error) *atomic.Int32 {
+	t.Helper()
+	resetAmbientAuthEnv(t)
+	home := t.TempDir()
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", home)
+	t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+	lookups := &atomic.Int32{}
+	orig := detectDefaultCredentials
+	t.Cleanup(func() { detectDefaultCredentials = orig })
+	detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+		return auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{
+					Value: "metadata-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour),
+					Metadata: map[string]interface{}{"auth.google.tokenSource": "compute-metadata"},
+				}, nil
+			}),
+			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				lookups.Add(1)
+				if lookupErr != nil {
+					return "", lookupErr
+				}
+				return universe, nil
+			}),
+		}), nil
+	}
+	return lookups
+}
+
+// TestNewClientChecksMetadataServerCredentialUniverseDomain proves that a
+// configured universe domain also applies to metadata server credentials,
+// whose tokens the auth transports send without checking the universe domain.
+// Such credentials from another universe, or whose universe domain cannot be
+// looked up, must fail closed before any request, and so any bearer token,
+// leaves the client.
+func TestNewClientChecksMetadataServerCredentialUniverseDomain(t *testing.T) {
+	const (
+		configuredUniverse = "apis-tpclp.goog"
+		universeMismatch   = "does not match the universe domain found in the credentials"
+	)
+	lookupErr := errors.New("metadata server unavailable")
+	for _, tc := range []struct {
+		name        string
+		credsDomain string
+		lookupErr   error
+		option      string // configured with option.WithUniverseDomain unless empty
+		env         string // GOOGLE_CLOUD_UNIVERSE_DOMAIN
+		wantErr     string // empty when the request must succeed
+		wantLookups int32
+	}{
+		{
+			name: "option_rejects_credentials_from_default_universe", credsDomain: "googleapis.com",
+			option: configuredUniverse, wantErr: universeMismatch, wantLookups: 1,
+		},
+		{
+			name: "environment_rejects_credentials_from_default_universe", credsDomain: "googleapis.com",
+			env: configuredUniverse, wantErr: universeMismatch, wantLookups: 1,
+		},
+		{
+			name: "option_rejects_credentials_from_configured_environment_universe", credsDomain: configuredUniverse,
+			option: "googleapis.com", env: configuredUniverse, wantErr: universeMismatch, wantLookups: 1,
+		},
+		{
+			name: "failed_universe_lookup_fails_closed", lookupErr: lookupErr,
+			option: configuredUniverse, wantErr: lookupErr.Error(), wantLookups: 1,
+		},
+		{name: "credentials_from_configured_universe_succeed", credsDomain: configuredUniverse, option: configuredUniverse, wantLookups: 1},
+		// Without a configured universe domain, the metadata server is not
+		// asked for one, as in the auth transports.
+		{name: "unconfigured_universe_is_not_looked_up", credsDomain: "googleapis.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := stubMetadataServerADC(t, tc.credsDomain, tc.lookupErr)
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.env)
+			srv, got := startRecordingAPIServer(t)
+			var opts []option.ClientOption
+			if tc.option != "" {
+				opts = append(opts, option.WithUniverseDomain(tc.option))
+			}
+
+			err := getThroughADCClient(srv, opts...)
+			if tc.wantErr != "" {
+				if n := got.count.Load(); n != 0 {
+					t.Fatalf("API server received %d request(s) with Authorization %.24q (request error %v); want none",
+						n, got.lastAuthorization(), err)
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("request error = %v, want it to contain %q", err, tc.wantErr)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("request error = %v, want nil", err)
+				}
+				if n, authorization := got.count.Load(), got.lastAuthorization(); n != 1 || authorization != "Bearer metadata-token" {
+					t.Fatalf("API server received %d request(s) with Authorization %q, want 1 with the metadata server token",
+						n, authorization)
+				}
+			}
+			if n := lookups.Load(); n != tc.wantLookups {
+				t.Fatalf("universe domain lookups = %d, want %d", n, tc.wantLookups)
+			}
+		})
+	}
+}
+
+// TestCredentialsForUniverseChecksMetadataServerCredentials proves that
+// credentials a caller passes to its own clients, together with their
+// configured universe domain, check metadata server tokens against that
+// universe domain before any request, and so any bearer token, leaves a client.
+func TestCredentialsForUniverseChecksMetadataServerCredentials(t *testing.T) {
+	const configuredUniverse = "apis-tpclp.goog"
+	for _, tc := range []struct {
+		name         string
+		credsDomain  string
+		wantRejected bool
+	}{
+		{name: "credentials_from_default_universe_fail_closed", credsDomain: "googleapis.com", wantRejected: true},
+		{name: "credentials_from_configured_universe_succeed", credsDomain: configuredUniverse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubMetadataServerADC(t, tc.credsDomain, nil)
+			creds, closeAuth, err := CredentialsForUniverse(credentials.DetectOptions{
+				Scopes: []string{"https://www.googleapis.com/auth/bigquery"}, UseSelfSignedJWT: true,
+			}, nil, nil, configuredUniverse)
+			if err != nil {
+				t.Fatalf("CredentialsForUniverse() = %v", err)
+			}
+			defer closeAuth()
+			srv, got := startRecordingAPIServer(t)
+
+			err = getThroughADCClient(srv, option.WithAuthCredentials(creds), option.WithUniverseDomain(configuredUniverse))
+			if tc.wantRejected {
+				if n := got.count.Load(); n != 0 {
+					t.Fatalf("API server received %d request(s) with Authorization %.24q (request error %v); want none",
+						n, got.lastAuthorization(), err)
+				}
+				if err == nil || !strings.Contains(err.Error(), "does not match the universe domain found in the credentials") {
+					t.Fatalf("request error = %v, want a universe domain mismatch", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("request error = %v, want nil", err)
+			}
+			if n, authorization := got.count.Load(), got.lastAuthorization(); n != 1 || authorization != "Bearer metadata-token" {
+				t.Fatalf("API server received %d request(s) with Authorization %q, want 1 with the metadata server token",
+					n, authorization)
+			}
+		})
+	}
 }

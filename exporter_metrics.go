@@ -45,6 +45,21 @@ func (e *metricsExporter) shutdown(ctx context.Context) error {
 func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metrics) error {
 	opID := diag.OperationID()
 
+	// A partial retry below always widens ordinal peers by the redacted
+	// content that the transform fingerprints (unlike logs, which gate this on
+	// SynthesizeInsertID), so Remembering is called unconditionally here. When
+	// any value in the batch (including resource/scope attributes or values
+	// exceeding MaxNestingDepth) triggers redaction, the per-attempt
+	// remembering Redactor retains the full step-0 redacted copy across the
+	// single in-flight Storage Write Append call (including any in-call
+	// transport/stream wait), scaling with sending_queue.num_consumers
+	// concurrent pushes and counting against memory_limiter; unmatched batches
+	// hold no extra copy (in == out). References become GC-eligible as soon as
+	// pushMetricsData returns, before any exporterhelper retry_on_failure
+	// backoff begins (which retains only the unredacted retry subset).
+	opts := e.opts
+	opts.Redactor = opts.Redactor.Remembering()
+
 	var (
 		encoded        [][]byte
 		pointIndex     []int
@@ -54,7 +69,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 		candidateCells []int
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalMetrics) {
-		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, e.opts, e.cfg.Write.MaxRowBytes, wireEnc)
+		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, opts, e.cfg.Write.MaxRowBytes, wireEnc)
 		e.recordRejections(ctx, rejects, opID)
 		e.recordEncodeDrops(ctx, drops, opID)
 		candidateCells = pointIndex
@@ -66,7 +81,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 			candidateCells = mergeSortedIndices(pointIndex, dropIdx)
 		}
 	} else {
-		rows, rj := transform.MetricRows(md, e.opts)
+		rows, rj := transform.MetricRows(md, opts)
 		rejects = rj
 		e.recordRejections(ctx, rejects, opID)
 
@@ -99,10 +114,12 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 	candidates := validRecordIndices(candidateCells, decision.rowErrors)
 	mdForPeers := md
-	if e.opts.Redactor != nil && len(decision.retryableIndices) > 0 {
+	if opts.Redactor != nil {
 		// Peer fingerprints must see the post-redaction content that MetricRows
-		// hashed, without firing OnRedact twice or mutating the unredacted retry payload.
-		mdForPeers = e.opts.Redactor.CloneMetrics(md)
+		// hashed. opts.Redactor hands back the batch it redacted for the
+		// transform above: md is not redacted again, OnRedact does not fire
+		// twice, and the unredacted retry payload is left alone.
+		mdForPeers = opts.Redactor.CloneMetrics(md)
 	}
 	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts.Contract)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))

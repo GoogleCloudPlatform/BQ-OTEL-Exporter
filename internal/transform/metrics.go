@@ -53,40 +53,53 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 		var res encodedBag
-		if !resTooDeep {
-			res = encodeBag(resource.Attributes(), resource.DroppedAttributesCount())
+		resEncoded := false
+		ensureRes := func() {
+			if !resEncoded {
+				res = encodeBag(resource.Attributes(), resource.DroppedAttributesCount())
+				if opts.onEncodeResource != nil {
+					opts.onEncodeResource()
+				}
+				resEncoded = true
+			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
-			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
-			var sc encodedScope
-			var originDigest [32]byte
-			if !scopeTooDeep {
-				sc = encodedScope{
-					name:    sanitize(scope.Name()),
-					version: sanitize(scope.Version()),
-					bag:     encodeBag(scope.Attributes(), scope.DroppedAttributesCount()),
-				}
-				originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
+			var scopeBad *Violation
+			if resBad == nil {
+				scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 			}
 			origin := metricOrigin{
-				res:            res,
 				resSchemaURL:   rm.SchemaUrl(),
-				scope:          sc,
 				scopeSchemaURL: sm.SchemaUrl(),
 				svc:            svc,
-				v1Digest:       originDigest,
+			}
+			scopeEncoded := false
+			ensureOrigin := func() {
+				ensureRes()
+				if !scopeEncoded {
+					origin.res = res
+					origin.scope = encodedScope{
+						name:    sanitize(scope.Name()),
+						version: sanitize(scope.Version()),
+						bag:     encodeBag(scope.Attributes(), scope.DroppedAttributesCount()),
+					}
+					if opts.onEncodeScope != nil {
+						opts.onEncodeScope()
+					}
+					origin.v1Digest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
+					scopeEncoded = true
+				}
 			}
 
 			for _, m := range sm.Metrics().All() {
-				metaTooDeep := scopeTooDeep || opts.Limits.exceedsMaxDepthMap(m.Metadata())
-				var metaJSON string
-				if !metaTooDeep {
-					metaJSON = otlpjson.EncodePlainMap(m.Metadata())
+				var metaBad *Violation
+				if resBad == nil && scopeBad == nil {
+					metaBad = checkEnvelopeMap(opts, m.Metadata(), "metric_metadata", true)
 				}
 				desc := metricDescriptor{
 					name:    sanitize(m.Name()),
@@ -95,9 +108,26 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					rawDesc: m.Description(),
 					unit:    sanitize(m.Unit()),
 					rawUnit: m.Unit(),
-					meta:    metaJSON,
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
+				}
+				var topStrBad *Violation
+				if resBad == nil && scopeBad == nil && metaBad == nil {
+					topStrBad = checkMetricTopStrings(desc, opts.Limits)
+				}
+				envLim := metricEnvelopeLimits{
+					resBad:    resBad,
+					scopeBad:  scopeBad,
+					metaBad:   metaBad,
+					topStrBad: topStrBad,
+				}
+				metaEncoded := false
+				ensurePointReady := func() {
+					ensureOrigin()
+					if !metaEncoded {
+						desc.meta = otlpjson.EncodePlainMap(m.Metadata())
+						metaEncoded = true
+					}
 				}
 
 				switch m.Type() {
@@ -105,9 +135,13 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					desc.metricType = MetricTypeGauge
 					for _, dp := range m.Gauge().DataPoints().All() {
 						idx++
-						if bad := checkNumberPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkNumberPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
+						}
+						ensurePointReady()
+						if opts.onEncodeRecord != nil {
+							opts.onEncodeRecord()
 						}
 						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
 					}
@@ -119,9 +153,13 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					desc.monotonic = &monotonic
 					for _, dp := range m.Sum().DataPoints().All() {
 						idx++
-						if bad := checkNumberPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkNumberPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
+						}
+						ensurePointReady()
+						if opts.onEncodeRecord != nil {
+							opts.onEncodeRecord()
 						}
 						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
 					}
@@ -131,9 +169,13 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					desc.temporality = temporalityName(m.Histogram().AggregationTemporality())
 					for _, dp := range m.Histogram().DataPoints().All() {
 						idx++
-						if bad := checkHistogramPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkHistogramPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
+						}
+						ensurePointReady()
+						if opts.onEncodeRecord != nil {
+							opts.onEncodeRecord()
 						}
 						rows = append(rows, histogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
 					}
@@ -143,9 +185,13 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					desc.temporality = temporalityName(m.ExponentialHistogram().AggregationTemporality())
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
 						idx++
-						if bad := checkExpHistogramPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkExpHistogramPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
+						}
+						ensurePointReady()
+						if opts.onEncodeRecord != nil {
+							opts.onEncodeRecord()
 						}
 						rows = append(rows, expHistogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
 					}
@@ -154,9 +200,13 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					desc.metricType = MetricTypeSummary
 					for _, dp := range m.Summary().DataPoints().All() {
 						idx++
-						if bad := checkSummaryPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkSummaryPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
+						}
+						ensurePointReady()
+						if opts.onEncodeRecord != nil {
+							opts.onEncodeRecord()
 						}
 						rows = append(rows, summaryPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
 					}
@@ -217,13 +267,19 @@ func checkMetricTopStrings(desc metricDescriptor, l Limits) *Violation {
 	return l.checkStringBytes(desc.rawUnit, "metric_unit")
 }
 
+type metricEnvelopeLimits struct {
+	resBad    *Violation
+	scopeBad  *Violation
+	metaBad   *Violation
+	topStrBad *Violation
+}
+
 func checkCommonPoint(
 	ts, startTS pcommon.Timestamp,
 	attrs pcommon.Map,
 	exemplars pmetric.ExemplarSlice,
 	desc metricDescriptor,
-	resource pcommon.Resource,
-	scope pcommon.InstrumentationScope,
+	env metricEnvelopeLimits,
 	l Limits,
 ) *Violation {
 	switch {
@@ -236,14 +292,14 @@ func checkCommonPoint(
 	case overflowsInt64(startTS):
 		return &Violation{Reason: ReasonTimestampOverflow, FieldPath: "start_time_unix_nano"}
 	}
-	if bad := l.checkMap(resource.Attributes(), "resource.attributes"); bad != nil {
-		return bad
+	if env.resBad != nil {
+		return env.resBad
 	}
-	if bad := l.checkMap(scope.Attributes(), "instrumentation_scope.attributes"); bad != nil {
-		return bad
+	if env.scopeBad != nil {
+		return env.scopeBad
 	}
-	if bad := l.checkMap(desc.rawMeta, "metric_metadata"); bad != nil {
-		return bad
+	if env.metaBad != nil {
+		return env.metaBad
 	}
 	if bad := l.checkMap(attrs, "attributes"); bad != nil {
 		return bad
@@ -265,24 +321,22 @@ func checkCommonPoint(
 func checkNumberPoint(
 	dp pmetric.NumberDataPoint,
 	desc metricDescriptor,
-	resource pcommon.Resource,
-	scope pcommon.InstrumentationScope,
+	env metricEnvelopeLimits,
 	l Limits,
 ) *Violation {
-	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
+	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, env, l); bad != nil {
 		return bad
 	}
-	return checkMetricTopStrings(desc, l)
+	return env.topStrBad
 }
 
 func checkHistogramPoint(
 	dp pmetric.HistogramDataPoint,
 	desc metricDescriptor,
-	resource pcommon.Resource,
-	scope pcommon.InstrumentationScope,
+	env metricEnvelopeLimits,
 	l Limits,
 ) *Violation {
-	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
+	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, env, l); bad != nil {
 		return bad
 	}
 	if !hasNoRecordedValue(dp.Flags()) {
@@ -301,17 +355,16 @@ func checkHistogramPoint(
 			}
 		}
 	}
-	return checkMetricTopStrings(desc, l)
+	return env.topStrBad
 }
 
 func checkExpHistogramPoint(
 	dp pmetric.ExponentialHistogramDataPoint,
 	desc metricDescriptor,
-	resource pcommon.Resource,
-	scope pcommon.InstrumentationScope,
+	env metricEnvelopeLimits,
 	l Limits,
 ) *Violation {
-	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, resource, scope, l); bad != nil {
+	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), dp.Exemplars(), desc, env, l); bad != nil {
 		return bad
 	}
 	if !hasNoRecordedValue(dp.Flags()) {
@@ -338,17 +391,16 @@ func checkExpHistogramPoint(
 			}
 		}
 	}
-	return checkMetricTopStrings(desc, l)
+	return env.topStrBad
 }
 
 func checkSummaryPoint(
 	dp pmetric.SummaryDataPoint,
 	desc metricDescriptor,
-	resource pcommon.Resource,
-	scope pcommon.InstrumentationScope,
+	env metricEnvelopeLimits,
 	l Limits,
 ) *Violation {
-	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, resource, scope, l); bad != nil {
+	if bad := checkCommonPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, env, l); bad != nil {
 		return bad
 	}
 	if !hasNoRecordedValue(dp.Flags()) {
@@ -359,7 +411,7 @@ func checkSummaryPoint(
 			return bad
 		}
 	}
-	return checkMetricTopStrings(desc, l)
+	return env.topStrBad
 }
 
 func expBucketsRow(b pmetric.ExponentialHistogramDataPointBuckets) Row {
