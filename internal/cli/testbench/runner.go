@@ -16,7 +16,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
 	"math/bits"
@@ -40,6 +39,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery"
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/testbench/diagredact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
@@ -1177,20 +1177,26 @@ type LatencySummary struct {
 
 // MemorySummary reports runtime memory and CPU deltas captured across the run.
 type MemorySummary struct {
-	HeapAllocBytes       uint64  `json:"heap_alloc_bytes"`
-	HeapAllocMB          float64 `json:"heap_alloc_mb"`
-	TotalAllocDeltaBytes uint64  `json:"total_alloc_delta_bytes"`
-	TotalAllocDeltaMB    float64 `json:"total_alloc_delta_mb"`
-	MallocsDelta         uint64  `json:"mallocs_delta"`
-	NumGCDelta           uint32  `json:"num_gc_delta"`
-	SysMB                float64 `json:"sys_mb"`
-	PeakRSSMB            float64 `json:"peak_rss_mb"`
-	PeakRSSUnavailable   bool    `json:"peak_rss_unavailable,omitempty"`
-	Goroutines           int     `json:"goroutines"`
-	CPUSeconds           float64 `json:"cpu_seconds"`
-	CPUCoresUsed         float64 `json:"cpu_cores_used"`
-	CPUCoresPer10kRowsS  float64 `json:"cpu_cores_per_10k_rows_s"`
-	CPUUnavailable       bool    `json:"cpu_unavailable,omitempty"`
+	HeapAllocBytes       uint64   `json:"heap_alloc_bytes"`
+	HeapAllocMB          float64  `json:"heap_alloc_mb"`
+	TotalAllocDeltaBytes uint64   `json:"total_alloc_delta_bytes"`
+	TotalAllocDeltaMB    float64  `json:"total_alloc_delta_mb"`
+	MallocsDelta         uint64   `json:"mallocs_delta"`
+	NumGCDelta           uint32   `json:"num_gc_delta"`
+	SysMB                float64  `json:"sys_mb"`
+	PeakRSSMB            float64  `json:"peak_rss_mb"`
+	PeakRSSUnavailable   bool     `json:"peak_rss_unavailable,omitempty"`
+	RSSStartMB           *float64 `json:"rss_start_mb,omitempty"`
+	RSSEndMB             *float64 `json:"rss_end_mb,omitempty"`
+	RSSSlopeMBPerHr      *float64 `json:"rss_slope_mb_per_hr,omitempty"`
+	RSSDriftPct          *float64 `json:"rss_drift_pct,omitempty"`
+	Goroutines           int      `json:"goroutines"`
+	GoroutineDelta       *int     `json:"goroutine_delta,omitempty"`
+	FDDelta              *int     `json:"fd_delta,omitempty"`
+	CPUSeconds           float64  `json:"cpu_seconds"`
+	CPUCoresUsed         float64  `json:"cpu_cores_used"`
+	CPUCoresPer10kRowsS  float64  `json:"cpu_cores_per_10k_rows_s"`
+	CPUUnavailable       bool     `json:"cpu_unavailable,omitempty"`
 }
 
 // TelemetrySnapshot holds the exporter's OpenTelemetry self-telemetry metrics
@@ -1201,6 +1207,7 @@ type TelemetrySnapshot struct {
 	Retries               int64            `json:"retries"`
 	ReplayedRows          int64            `json:"replayed_rows,omitempty"`
 	QuarantinedRows       int64            `json:"quarantined_rows"`
+	UnresolvedResults     *int64           `json:"unresolved_results,omitempty"`
 	AppendWaitCount       uint64           `json:"append_result_wait_count"`
 	AppendWaitSumSeconds  float64          `json:"append_result_wait_sum_s"`
 	AppendWaitMeanMs      float64          `json:"append_result_wait_mean_ms"`
@@ -1634,44 +1641,12 @@ func resolveLiveRESTUniverseDomain(cfgUniverse, jsonUniverse string) (effective,
 const maxLiveRESTCredentialFileBytes = 1 << 20 // 1 MiB upper bound for credentials JSON and CA bundle files
 
 var (
-	errLiveRESTNotRegularFile = errors.New("not a regular file")
-	errLiveRESTFileTooLarge   = errors.New("file exceeds maximum size")
+	errLiveRESTNotRegularFile = diagredact.ErrNotRegularFile
+	errLiveRESTFileTooLarge   = diagredact.ErrFileTooLarge
 )
 
 func readBoundedLiveRESTRegularFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, errLiveRESTNotRegularFile
-	}
-	if info.Size() > maxBytes {
-		return nil, errLiveRESTFileTooLarge
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	fInfo, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fInfo.Mode().IsRegular() {
-		return nil, errLiveRESTNotRegularFile
-	}
-	if fInfo.Size() > maxBytes {
-		return nil, errLiveRESTFileTooLarge
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, errLiveRESTFileTooLarge
-	}
-	return data, nil
+	return diagredact.ReadBoundedRegularFile(path, maxBytes)
 }
 
 func validateLiveRESTGDCHPayload(rawJSON []byte) error {
@@ -3524,9 +3499,49 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	var memBefore runtime.MemStats
 	runtime.ReadMemStats(&memBefore)
 	cpuBefore, _ := readProcessCPUAndRSS()
+	selfPID := os.Getpid()
+	goroutinesBefore := runtime.NumGoroutine()
+	fdBefore, fdBeforeOK := readPIDOpenFDs(selfPID)
+
+	var (
+		procRSSMu     sync.Mutex
+		procRSSSeries rssTracker
+		stopProcRSSCh = make(chan struct{})
+		procRSSDoneWg sync.WaitGroup
+	)
+	sampleProcRSS := func() {
+		if rss, _, ok := readProcPIDMemoryMB(selfPID); ok && rss > 0 {
+			now := time.Now()
+			procRSSMu.Lock()
+			procRSSSeries.Add(now, rss)
+			procRSSMu.Unlock()
+		}
+	}
+	sampleProcRSS()
+	procRSSDoneWg.Add(1)
+	go func() {
+		defer procRSSDoneWg.Done()
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopProcRSSCh:
+				return
+			case <-ticker.C:
+				sampleProcRSS()
+			}
+		}
+	}()
+	stopProcRSSSampler := sync.OnceFunc(func() {
+		close(stopProcRSSCh)
+		procRSSDoneWg.Wait()
+	})
+	defer stopProcRSSSampler()
 
 	startWall := time.Now()
 	runWorkers(cfg.Duration, cfg.maxBatches, 0, steadySubmitted)
+	stopProcRSSSampler()
+	sampleProcRSS()
 	if panicErr != nil {
 		_ = shutdownExporter()
 		return SignalResult{}, firstConsumeErr, panicErr
@@ -3537,6 +3552,15 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	}
 
 	goroutinesDuring := runtime.NumGoroutine()
+	goroutineDelta := intPtr(goroutinesDuring - goroutinesBefore)
+	fdAfter, fdAfterOK := readPIDOpenFDs(selfPID)
+	var fdDelta *int
+	if fdBeforeOK && fdAfterOK {
+		fdDelta = intPtr(fdAfter - fdBefore)
+	}
+	procRSSMu.Lock()
+	rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct := procRSSSeries.Summary()
+	procRSSMu.Unlock()
 	var memAfter runtime.MemStats
 	runtime.ReadMemStats(&memAfter)
 	cpuAfter, peakRSSMB := readProcessCPUAndRSS()
@@ -3741,7 +3765,13 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			SysMB:                round2(float64(memAfter.Sys) / (1024.0 * 1024.0)),
 			PeakRSSMB:            round2(peakRSSMB),
 			PeakRSSUnavailable:   peakRSSMB <= 0,
+			RSSStartMB:           rssStartMB,
+			RSSEndMB:             rssEndMB,
+			RSSSlopeMBPerHr:      rssSlopeMBPerHr,
+			RSSDriftPct:          rssDriftPct,
 			Goroutines:           goroutinesDuring,
+			GoroutineDelta:       goroutineDelta,
+			FDDelta:              fdDelta,
 			CPUSeconds:           round2(cpuDeltaSec),
 			CPUCoresUsed:         round2(cpuCoresUsed),
 			CPUCoresPer10kRowsS:  round2(cpuCoresPer10k),
@@ -4218,6 +4248,9 @@ func subtractTelemetrySnapshot(after, before TelemetrySnapshot) TelemetrySnapsho
 	out.RejectedRows = max(int64(0), after.RejectedRows-before.RejectedRows)
 	out.Retries = max(int64(0), after.Retries-before.Retries)
 	out.QuarantinedRows = max(int64(0), after.QuarantinedRows-before.QuarantinedRows)
+	if after.UnresolvedResults != nil {
+		out.UnresolvedResults = int64Ptr(*after.UnresolvedResults)
+	}
 	if after.AppendWaitCount >= before.AppendWaitCount {
 		out.AppendWaitCount = after.AppendWaitCount - before.AppendWaitCount
 	} else {
@@ -4553,14 +4586,27 @@ func extractTelemetrySnapshot(rm metricdata.ResourceMetrics) TelemetrySnapshot {
 		RedactedByMatchType: make(map[string]int64),
 		BackpressureEvents:  make(map[string]int64),
 	}
-	var rawWaitSum float64
+	var (
+		rawWaitSum        float64
+		hasExporterSeries bool
+		unresolved        int64
+	)
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
+			if strings.HasPrefix(m.Name, "otelcol_exporter_bigquery_") {
+				hasExporterSeries = true
+			}
 			switch m.Name {
 			case "otelcol_exporter_bigquery_acknowledged_rows":
 				if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
 					for _, dp := range sum.DataPoints {
 						snap.AcknowledgedRows += dp.Value
+					}
+				}
+			case "otelcol_exporter_bigquery_unresolved_results":
+				if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
+					for _, dp := range sum.DataPoints {
+						unresolved += dp.Value
 					}
 				}
 			case "otelcol_exporter_bigquery_rejected_rows":
@@ -4655,6 +4701,9 @@ func extractTelemetrySnapshot(rm metricdata.ResourceMetrics) TelemetrySnapshot {
 				}
 			}
 		}
+	}
+	if hasExporterSeries {
+		snap.UnresolvedResults = int64Ptr(unresolved)
 	}
 	snap.appendWaitSumSecondsRaw = rawWaitSum
 	snap.hasRawAppendWaitSum = true

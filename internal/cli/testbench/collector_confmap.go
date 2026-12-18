@@ -1596,6 +1596,7 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".credentials.sts_audience",
 		".endpoint.url",
 		".endpoint.admin_url",
+		".endpoint.storage_url",
 		".write.compression",
 		".redaction.mask_replacement",
 		".offload.bucket",
@@ -1806,7 +1807,7 @@ func decodeCollectorEndpointMap(
 			continue
 		}
 		switch k {
-		case "url", "admin_url":
+		case "url", "admin_url", "storage_url":
 			if _, ok := val.(string); !ok {
 				return fmt.Errorf("decoding collector exporter %q endpoint config: %s.endpoint.%s must be a string, got %T", exporterID, exporterPath, k, val)
 			}

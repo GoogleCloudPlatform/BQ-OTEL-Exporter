@@ -186,11 +186,13 @@ jobs:
           workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}
 
-      # Verifies live-mode delivery, clean drain, and peak RSS pass bars emitted
-      # by today's bq-otel-testbench JSON schema. Enable
-      # SOAK_REQUIRE_EXTENDED_METRICS="1" with SOAK_MAX_RSS_SLOPE_MIB_PER_HR="5.0"
-      # and SOAK_MAX_RSS_DRIFT_PCT="5.0" once bq-otel-testbench emits post-warmup
-      # RSS slope/drift, goroutine/FD deltas, and unresolved_results directly.
+      # Verifies live-mode delivery, clean drain, peak RSS, post-warmup RSS
+      # slope/drift (< 5 MiB/hr and < 5%), open FD delta (0), and
+      # unresolved_results (0) emitted by bq-otel-testbench.
+      # SOAK_REQUIRE_GOROUTINE_DELTA is set to "0" because otelcol-bq uses
+      # otelconf@v0.27.0's isolated Prometheus registry and Collector
+      # proctelemetry does not expose a goroutine gauge on /metrics (if a
+      # Collector build emits one, non-zero goroutine_delta still fails closed).
       - name: Run multi-signal live Collector soak and verify pass bars
         if: steps.check-config.outputs.configured == 'true'
         env:
@@ -201,6 +203,10 @@ jobs:
           SOAK_JOB_TIMEOUT_MINUTES: "90"
           SOAK_JSON_OUT: soak-report.json
           SOAK_VERIFY_THRESHOLDS: "1"
+          SOAK_REQUIRE_EXTENDED_METRICS: "1"
+          SOAK_MAX_RSS_SLOPE_MIB_PER_HR: "5.0"
+          SOAK_MAX_RSS_DRIFT_PCT: "5.0"
+          SOAK_REQUIRE_GOROUTINE_DELTA: "0"
           BQ_PROJECT: ${{ vars.BQ_PROJECT }}
           BQ_DATASET: ${{ vars.BQ_SOAK_DATASET }}
           BQ_LOCATION: ${{ vars.BQ_LOCATION || 'US' }}

@@ -133,12 +133,113 @@ type collectorMetricsSample struct {
 	Sent                     int64
 	HasSentMetric            bool
 	HasAppendBytesMetric     bool
+	HasExporterSeries        bool
+	UnresolvedResults        int64
 	SendFailed               int64
 	EnqueueFailed            int64
 	RejectedRequestPermanent int64
 	RejectedRowError         int64
 	RejectedOffloadPermanent int64
 	HeapAllocBytes           uint64
+	MemoryRSSBytes           uint64
+	Goroutines               int
+	HasGoroutines            bool
+}
+
+type collectorProcessSampler struct {
+	now       func() time.Time
+	readMemMB func(pid int) (vmRSSMB, vmHWMMB float64, ok bool)
+	readFDs   func(pid int) (int, bool)
+}
+
+func defaultCollectorProcessSampler() collectorProcessSampler {
+	return collectorProcessSampler{
+		now:       time.Now,
+		readMemMB: readPIDMemoryMB,
+		readFDs:   readPIDOpenFDs,
+	}
+}
+
+// rssTracker computes post-warmup RSS start/end, OLS linear-regression slope
+// (MiB/hr), and end-to-end percentage drift in O(1) memory using Welford's
+// online covariance recurrence.
+type rssTracker struct {
+	count    int
+	t0       time.Time
+	firstRSS float64
+	lastRSS  float64
+	meanX    float64
+	meanY    float64
+	m2X      float64
+	cXY      float64
+}
+
+func (r *rssTracker) Add(at time.Time, rssMB float64) {
+	if math.IsNaN(rssMB) || math.IsInf(rssMB, 0) || rssMB <= 0 {
+		return
+	}
+	if r.count == 0 {
+		r.count = 1
+		r.t0 = at
+		r.firstRSS = rssMB
+		r.lastRSS = rssMB
+		r.meanX = 0
+		r.meanY = rssMB
+		return
+	}
+	x := at.Sub(r.t0).Seconds() / 3600.0
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		return
+	}
+	r.count++
+	dx := x - r.meanX
+	r.meanX += dx / float64(r.count)
+	dy := rssMB - r.meanY
+	r.meanY += dy / float64(r.count)
+	dx2 := x - r.meanX
+	r.m2X += dx * dx2
+	r.cXY += dx * (rssMB - r.meanY)
+	r.lastRSS = rssMB
+}
+
+func normalizeZeroFloat(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func float64Ptr(v float64) *float64 {
+	v = normalizeZeroFloat(v)
+	return &v
+}
+
+func intPtr(v int) *int {
+	return &v
+}
+
+func int64Ptr(v int64) *int64 {
+	return &v
+}
+
+func (r *rssTracker) Summary() (startMB, endMB, slopeMBPerHr, driftPct *float64) {
+	if r.count < 2 || r.firstRSS <= 0 || r.lastRSS <= 0 {
+		return nil, nil, nil, nil
+	}
+	startMB = float64Ptr(round2(r.firstRSS))
+	endMB = float64Ptr(round2(r.lastRSS))
+
+	rawDrift := ((r.lastRSS - r.firstRSS) / r.firstRSS) * 100.0
+	if !math.IsNaN(rawDrift) && !math.IsInf(rawDrift, 0) {
+		driftPct = float64Ptr(round2(rawDrift))
+	}
+	if r.m2X > 0 && !math.IsNaN(r.m2X) && !math.IsInf(r.m2X, 0) {
+		rawSlope := r.cXY / r.m2X
+		if !math.IsNaN(rawSlope) && !math.IsInf(rawSlope, 0) {
+			slopeMBPerHr = float64Ptr(round2(rawSlope))
+		}
+	}
+	return startMB, endMB, slopeMBPerHr, driftPct
 }
 
 type collectorPreparedBatch struct {
@@ -660,18 +761,12 @@ func readPIDCPUSeconds(pid int) (float64, bool) {
 	return float64(utimeTicks+stimeTicks) / linuxUserHZ, true
 }
 
-func readPIDMemoryMB(pid int) (vmRSSMB, vmHWMMB float64, ok bool) {
+func readProcPIDMemoryMB(pid int) (vmRSSMB, vmHWMMB float64, ok bool) {
 	if pid <= 0 {
 		return 0, 0, false
 	}
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
 	if err != nil {
-		if pid == os.Getpid() {
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			sysMB := float64(ms.Sys) / (1024.0 * 1024.0)
-			return sysMB, sysMB, sysMB > 0
-		}
 		return 0, 0, false
 	}
 	for line := range strings.SplitSeq(string(raw), "\n") {
@@ -686,15 +781,40 @@ func readPIDMemoryMB(pid int) (vmRSSMB, vmHWMMB float64, ok bool) {
 		vmHWMMB = vmRSSMB
 	}
 	if vmRSSMB <= 0 && vmHWMMB <= 0 {
-		if pid == os.Getpid() {
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			sysMB := float64(ms.Sys) / (1024.0 * 1024.0)
-			return sysMB, sysMB, sysMB > 0
-		}
 		return 0, 0, false
 	}
 	return vmRSSMB, vmHWMMB, true
+}
+
+func readPIDMemoryMB(pid int) (vmRSSMB, vmHWMMB float64, ok bool) {
+	if rss, hwm, ok := readProcPIDMemoryMB(pid); ok {
+		return rss, hwm, true
+	}
+	if pid > 0 && pid == os.Getpid() {
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		sysMB := float64(ms.Sys) / (1024.0 * 1024.0)
+		return sysMB, sysMB, sysMB > 0
+	}
+	return 0, 0, false
+}
+
+func readPIDOpenFDsFromProcRoot(procRoot string, pid int) (int, bool) {
+	if pid <= 0 || procRoot == "" {
+		return 0, false
+	}
+	entries, err := os.ReadDir(filepath.Join(procRoot, strconv.Itoa(pid), "fd"))
+	if err != nil {
+		return 0, false
+	}
+	return len(entries), true
+}
+
+func readPIDOpenFDs(pid int) (int, bool) {
+	if runtime.GOOS != "linux" {
+		return 0, false
+	}
+	return readPIDOpenFDsFromProcRoot("/proc", pid)
 }
 
 func parseProcStatusKBToMB(rawVal string) float64 {
@@ -1385,6 +1505,7 @@ func parseCollectorPrometheusMetrics(body, signal, exporterID string) collectorM
 		case "otelcol_exporter_bigquery_acknowledged_rows":
 			if matchesSignalLabel(labels, signal) && matchesExporterLabel(labels, exporterID) {
 				s.Telemetry.AcknowledgedRows += int64(math.Round(val))
+				s.HasExporterSeries = true
 			}
 		case "otelcol_exporter_bigquery_rejected_rows":
 			if matchesSignalLabel(labels, signal) && matchesExporterLabel(labels, exporterID) {
@@ -1478,6 +1599,12 @@ func parseCollectorPrometheusMetrics(body, signal, exporterID string) collectorM
 		case "otelcol_exporter_bigquery_inflight_requests":
 			if matchesSignalLabel(labels, signal) && matchesExporterLabel(labels, exporterID) {
 				s.InflightRequests += int64(math.Round(val))
+				s.HasExporterSeries = true
+			}
+		case "otelcol_exporter_bigquery_unresolved_results":
+			if matchesSignalLabel(labels, signal) && matchesExporterLabel(labels, exporterID) {
+				s.UnresolvedResults += int64(math.Round(val))
+				s.HasExporterSeries = true
 			}
 		case sentMetricName:
 			if sentMetricName != "" && matchesExporterLabel(labels, exporterID) {
@@ -1496,7 +1623,19 @@ func parseCollectorPrometheusMetrics(body, signal, exporterID string) collectorM
 			if val >= 0 {
 				s.HeapAllocBytes = uint64(math.Round(val))
 			}
+		case "otelcol_process_memory_rss":
+			if val > 0 {
+				s.MemoryRSSBytes = uint64(math.Round(val))
+			}
+		case "go_goroutines", "process_runtime_go_goroutines", "otelcol_process_runtime_go_goroutines":
+			if val >= 0 {
+				s.Goroutines = int(math.Round(val))
+				s.HasGoroutines = true
+			}
 		}
+	}
+	if s.HasExporterSeries {
+		s.Telemetry.UnresolvedResults = int64Ptr(s.UnresolvedResults)
 	}
 	rawWaitSum := s.Telemetry.AppendWaitSumSeconds
 	s.Telemetry.appendWaitSumSecondsRaw = rawWaitSum
@@ -1541,12 +1680,18 @@ func diffCollectorTelemetry(before, after collectorMetricsSample) (TelemetrySnap
 		}
 	}
 
+	var unresolved *int64
+	if after.Telemetry.UnresolvedResults != nil {
+		unresolved = int64Ptr(*after.Telemetry.UnresolvedResults)
+	}
+
 	deltaSendFailed := max(int64(0), after.SendFailed-before.SendFailed)
 	return TelemetrySnapshot{
 		AcknowledgedRows:        max(int64(0), after.Telemetry.AcknowledgedRows-before.Telemetry.AcknowledgedRows),
 		RejectedRows:            max(int64(0), after.Telemetry.RejectedRows-before.Telemetry.RejectedRows),
 		QuarantinedRows:         max(int64(0), after.Telemetry.QuarantinedRows-before.Telemetry.QuarantinedRows),
 		Retries:                 max(int64(0), after.Telemetry.Retries-before.Telemetry.Retries),
+		UnresolvedResults:       unresolved,
 		AppendBytesTotal:        max(int64(0), after.Telemetry.AppendBytesTotal-before.Telemetry.AppendBytesTotal),
 		AppendWaitCount:         waitCount,
 		AppendWaitSumSeconds:    round2(waitSumSec),
@@ -2192,6 +2337,19 @@ func runCollectorSingleSignal(ctx context.Context, cfg RunnerConfig, signal stri
 }
 
 func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal string, injectedFake *bqfake.Server) (SignalResult, error, error) {
+	return runCollectorSingleSignalWithProbes(ctx, cfg, signal, injectedFake, defaultCollectorProcessSampler())
+}
+
+func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, signal string, injectedFake *bqfake.Server, probes collectorProcessSampler) (SignalResult, error, error) {
+	if probes.now == nil {
+		probes.now = time.Now
+	}
+	if probes.readMemMB == nil {
+		probes.readMemMB = readPIDMemoryMB
+	}
+	if probes.readFDs == nil {
+		probes.readFDs = readPIDOpenFDs
+	}
 	if isLiveSinkConfig(cfg) && cfg.liveRunBaseTime.IsZero() {
 		cfg.liveRunBaseTime = time.Now().UTC().Truncate(time.Second)
 	}
@@ -2617,23 +2775,27 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		}
 	}
 	cpuBeforeSec, cpuBeforeOK := readPIDCPUSeconds(pid)
+	fdBefore, fdBeforeOK := probes.readFDs(pid)
 
 	var (
 		memMu        sync.Mutex
 		lastRSSMB    float64
 		peakRSSMB    float64
 		memSampledOK bool
+		rssSeries    rssTracker
 		stopMemCh    = make(chan struct{})
 		memDoneWg    sync.WaitGroup
 	)
 	sampleMem := func() {
-		rss, hwm, ok := readPIDMemoryMB(pid)
+		rss, hwm, ok := probes.readMemMB(pid)
+		sampleAt := probes.now()
 		memMu.Lock()
 		if ok {
 			memSampledOK = true
 		}
 		if rss > 0 {
 			lastRSSMB = rss
+			rssSeries.Add(sampleAt, rss)
 		}
 		if hwm > peakRSSMB {
 			peakRSSMB = hwm
@@ -2681,6 +2843,7 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 	}
 
 	startWall := time.Now()
+	probeStartWall := probes.now()
 	steadyStats := runCollectorWorkerPhasePrepared(
 		phaseRunCtx, cfg, signal, cfg.Duration, cfg.maxBatches,
 		workerBatches, treeStride, 0,
@@ -2730,6 +2893,8 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		fakeUniqueAckedSaturated = cutoffSnap.UniqueSaturated || reconcileRes.Saturated
 	}
 	cpuAfterDrainSec, cpuAfterOK := readPIDCPUSeconds(pid)
+	fdAfter, fdAfterOK := probes.readFDs(pid)
+	drainWall := probes.now()
 
 	stopMemSampler()
 	sampleMem()
@@ -2896,6 +3061,36 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 		}
 	}
 
+	memMu.Lock()
+	rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct := rssSeries.Summary()
+	memMu.Unlock()
+	if rssStartMB == nil && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
+		var fallbackRSS rssTracker
+		fallbackRSS.Add(probeStartWall, float64(baseMetrics.MemoryRSSBytes)/(1024.0*1024.0))
+		fallbackRSS.Add(drainWall, float64(afterMetrics.MemoryRSSBytes)/(1024.0*1024.0))
+		rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = fallbackRSS.Summary()
+		if !memSampledOK {
+			afterRSSMB := float64(afterMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
+			beforeRSSMB := float64(baseMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
+			lastRSSMB = afterRSSMB
+			peakRSSMB = max(peakRSSMB, max(beforeRSSMB, afterRSSMB))
+			memSampledOK = peakRSSMB > 0
+		}
+	}
+
+	var goroutineDelta *int
+	var collectorGoroutines int
+	if afterMetrics.HasGoroutines {
+		collectorGoroutines = afterMetrics.Goroutines
+		if baseMetrics.HasGoroutines {
+			goroutineDelta = intPtr(afterMetrics.Goroutines - baseMetrics.Goroutines)
+		}
+	}
+	var fdDelta *int
+	if fdBeforeOK && fdAfterOK {
+		fdDelta = intPtr(fdAfter - fdBefore)
+	}
+
 	res := SignalResult{
 		Signal:                        signal,
 		Mode:                          cfg.Mode,
@@ -2937,6 +3132,13 @@ func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, sig
 			SysMB:               round2(lastRSSMB),
 			PeakRSSMB:           round2(peakRSSMB),
 			PeakRSSUnavailable:  !memSampledOK,
+			RSSStartMB:          rssStartMB,
+			RSSEndMB:            rssEndMB,
+			RSSSlopeMBPerHr:     rssSlopeMBPerHr,
+			RSSDriftPct:         rssDriftPct,
+			Goroutines:          collectorGoroutines,
+			GoroutineDelta:      goroutineDelta,
+			FDDelta:             fdDelta,
 			CPUUnavailable:      cpuUnavailable,
 			CPUSeconds:          round2(cpuDeltaSec),
 			CPUCoresUsed:        round2(cpuCoresUsed),
