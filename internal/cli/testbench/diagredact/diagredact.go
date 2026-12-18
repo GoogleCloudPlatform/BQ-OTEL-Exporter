@@ -117,3 +117,15 @@ func BuildExporterIDRedactionForms(rawID string) []string {
 func FindClosingDoubleQuote(s string) int {
 	return findClosingDoubleQuote(s)
 }
+
+var (
+	// ErrNotRegularFile reports that a bounded file read targeted a non-regular file.
+	ErrNotRegularFile = errCredentialNotRegularFile
+	// ErrFileTooLarge reports that a bounded file read exceeded its byte limit.
+	ErrFileTooLarge = errCredentialFileTooLarge
+)
+
+// ReadBoundedRegularFile reads path as a regular file whose size does not exceed maxBytes.
+func ReadBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	return readBoundedCredentialRegularFile(path, maxBytes)
+}
