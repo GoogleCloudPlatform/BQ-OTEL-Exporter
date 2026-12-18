@@ -26,10 +26,16 @@ succeed:
    report (`telemetry.unresolved_results` and
    `bq_reconciliation.unresolved_results`) and the Collector Prometheus scrape.
 4. **Full fault-injection resilience:** Zero unrecovered batch failures across
-   periodic Write API 429/503 throttling, GCS offload 429/503 throttling,
-   bidirectional stream drops, credential rotation/refresh cycles, and
-   Collector rolling restarts replaying persistent `sending_queue` buffers
-   backed by `file_storage`.
+   both verification layers:
+   - Offline `bqfake` (`72h-ga` / `smoke`): exporter-path Write API
+     `write_429`/`write_503` throttling and `stream_drop` disconnects, harness
+     pre-`Consume*` offloader `gcs_429`/`gcs_503` retry recovery, and loopback
+     auth-proxy upstream `cred_refresh` bearer token rotation.
+   - Live `collector` (`72h-ga-live`): Collector `collector_restart` rolling
+     restarts replaying persistent `sending_queue` buffers backed by
+     `file_storage`, natural ~1h OAuth2 credential refresh via GCE metadata /
+     GKE Workload Identity Federation, plus optional external egress fault proxy
+     for live Write API/GCS network faults.
 
 ## Prerequisites
 
@@ -128,9 +134,13 @@ every ~1h on live runs).
 > listed in `SOAK_SIGNALS` sequentially. For a true **72-hour continuous
 > multi-signal certification**, launch three single-signal invocations
 > (`traces`, `logs`, `metrics`) in parallel with `SOAK_DURATION="72h"` and
-> dedicated `file_storage` queue directories and `SOAK_JSON_OUT` files (primary
-> recipe below). An optional lower-cost sequential alternative (`24h` per signal
-> = `72h` combined wall clock) is also provided.
+> dedicated `SOAK_JSON_OUT` files (primary recipe below). Because
+> `bq-otel-testbench -mode=collector` isolates each subprocess's `file_storage`
+> queue and compaction directories under `os.TempDir()`, exporting
+> `TMPDIR="/var/lib/otelcol-bq/queue"` places every parallel signal's persistent
+> queue on the mounted SSD without needing per-signal YAML rewrites. An optional
+> lower-cost sequential alternative (`24h` per signal = `72h` combined wall
+> clock) is also provided.
 
 ```bash
 # 1. Build the Collector binary once on the GCE VM
@@ -143,6 +153,8 @@ go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 \
 #    egress through a fault proxy aligned to the 72h-ga cadence.
 export BQ_PROJECT="your-gcp-project-id"
 export BQ_LOCATION="US"
+export TMPDIR="/var/lib/otelcol-bq/queue"
+export COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml"
 export SOAK_TARGET="live"
 export SOAK_EPHEMERAL_DATASET="1"
 export SOAK_WORKLOAD_PROFILE="genai-mixed"
@@ -153,12 +165,9 @@ export SOAK_VERIFY_THRESHOLDS="1"
 export SOAK_REQUIRE_EXTENDED_METRICS="1"
 export REBUILD_COLLECTOR="0"
 
+mkdir -p "${TMPDIR}"
 for sig in traces logs metrics; do
-  mkdir -p "/var/lib/otelcol-bq/queue-${sig}"
-  sed "s|/var/lib/otelcol-bq/queue|/var/lib/otelcol-bq/queue-${sig}|g" \
-    /etc/otelcol-bq/soak-persistent-queue.yaml > "/tmp/soak-${sig}.yaml"
   (
-    COLLECTOR_CONFIG="/tmp/soak-${sig}.yaml" \
     SOAK_SIGNALS="${sig}" \
     SOAK_JSON_OUT="/var/tmp/soak-72h-gce-${sig}.json" \
     ./scripts/run_collector_soak.sh \
@@ -180,6 +189,7 @@ Optional sequential single-process variant (`24h` per signal, `72h` combined
 wall clock):
 
 ```bash
+TMPDIR="/var/lib/otelcol-bq/queue" \
 COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml" \
 SOAK_SIGNALS="traces,logs,metrics" \
 SOAK_DURATION="24h" \
@@ -248,12 +258,18 @@ certification run inside a dedicated GKE soak pod:
      `scripts/run_collector_soak.sh` inside a dedicated GKE soak pod (with a
      PVC mounted at `/var/lib/otelcol-bq/queue`, Workload Identity Federation
      enabled, and the local Collector binary) setting
+     `BQ_PROJECT`, `BQ_LOCATION="US"`,
+     `SOAK_EPHEMERAL_DATASET=1` (or `BQ_DATASET`),
+     `TMPDIR=/var/lib/otelcol-bq/queue`,
      `COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml`,
-     `SOAK_TARGET=live`, `SOAK_FAULT_SCHEDULE=72h-ga-live`,
-     `SOAK_RECONCILE_BQ=1`, `SOAK_VERIFY_THRESHOLDS=1`, and
-     `SOAK_REQUIRE_EXTENDED_METRICS=1`. Always set `SOAK_RECONCILE_BQ=1`
-     (instead of passing `-reconcile-bq` as a trailing argument) so
-     `scripts/run_collector_soak.sh` automatically enforces
+     `SOAK_TARGET=live`, `SOAK_WORKLOAD_PROFILE=genai-mixed`,
+     `SOAK_SIGNALS="traces"` (or parallel per-signal pods for `traces`, `logs`,
+     `metrics`), `SOAK_DURATION=72h` (explicitly set so it never defaults to
+     `65s`), `SOAK_JSON_OUT=/var/tmp/soak-72h-gke-<signal>.json`,
+     `SOAK_FAULT_SCHEDULE=72h-ga-live`, `SOAK_RECONCILE_BQ=1`,
+     `SOAK_VERIFY_THRESHOLDS=1`, and `SOAK_REQUIRE_EXTENDED_METRICS=1`. Always
+     set `SOAK_RECONCILE_BQ=1` (instead of passing `-reconcile-bq` as a trailing
+     argument) so `scripts/run_collector_soak.sh` automatically enforces
      `SOAK_REQUIRE_BQ_RECONCILIATION=1`.
    - To re-verify an archived JSON report alongside a captured Collector
      Prometheus scrape (`SOAK_PROMETHEUS_METRICS_FILE`), run:
@@ -320,9 +336,13 @@ the sanitized summary (no credentials, tokens, or internal-only hostnames) in
 
 ## Part 1: Offline Fault Matrix Verification (`bqfake` / `collector-smoke`)
 
-> Note: Offline `cred_refresh` validates sink-side bearer token rotation through
-> the loopback auth proxy; real GCP ADC/WIF OAuth2 token rotation (~1h) is
-> exercised during the live GCE/GKE run in Part 2.
+> Note: Offline `bqfake` (`smoke` / `72h-ga`) verifies exporter-path Write API
+> `write_429`/`write_503`/`stream_drop`, harness pre-`Consume*` offloader
+> `gcs_429`/`gcs_503` retry recovery, and loopback auth-proxy upstream
+> `cred_refresh` rotation. Live GCE/GKE runs (`72h-ga-live` in Part 2) verify
+> `collector_restart` rolling restarts with `file_storage` replay plus real GCP
+> ADC/WIF OAuth2 token rotation (~1h TTL), and pair with an external egress
+> fault proxy when exercising live Write API/GCS network faults.
 
 | Scenario | Preset | Faults Exercised & Recovered | Checksums Matched | Status |
 |---|---|---|---|---|

@@ -104,6 +104,7 @@ if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION+x}" == "x" ]]; then
   fi
 fi
 
+_extra_reconcile_bq=0
 if [[ $# -gt 0 ]]; then
   for _arg in "$@"; do
     if [[ -n "${SOAK_FAULT_SCHEDULE}" ]]; then
@@ -121,8 +122,19 @@ if [[ $# -gt 0 ]]; then
           exit 2
           ;;
       esac
+    else
+      case "${_arg}" in
+        -reconcile-bq|--reconcile-bq|-reconcile-bq=true|--reconcile-bq=true|-reconcile-bq=1|--reconcile-bq=1)
+          _extra_reconcile_bq=1
+          ;;
+      esac
     fi
   done
+fi
+
+if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION:-0}" == "1" && "${SOAK_RECONCILE_BQ}" != "1" && "${_extra_reconcile_bq}" != "1" ]]; then
+  printf 'error: SOAK_REQUIRE_BQ_RECONCILIATION=1 requires SOAK_RECONCILE_BQ=1 (or -reconcile-bq)\n' >&2
+  exit 2
 fi
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then

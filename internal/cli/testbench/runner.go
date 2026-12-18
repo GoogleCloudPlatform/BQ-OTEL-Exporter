@@ -1457,6 +1457,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 	}
 	if cfg.ReconcileBQ {
 		report.BQReconciliation = aggregateBQReconciliations(cfg, report.Results)
+		// -allow-partial-failures treats BigQuery reconciliation failures as
+		// non-fatal while preserving them in report.BQReconciliation.Failures.
 		if report.BQReconciliation != nil && !report.BQReconciliation.Passed && !cfg.AllowPartialFailures && runErr == nil {
 			runErr = fmt.Errorf("BigQuery reconciliation failed: %s", strings.Join(report.BQReconciliation.Failures, "; "))
 		}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -39,9 +40,10 @@ const (
 )
 
 var (
-	reconcileProjectIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
-	reconcileTableIDPattern   = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
-	reconcileQueryTimeout     = 10 * time.Minute
+	reconcileProjectIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
+	reconcileTableIDPattern    = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+	offloadedBodyDigestPattern = regexp.MustCompile(`^<offloaded:[^>]*/([0-9a-f]{64})(?:\.[A-Za-z0-9]+)?>$`)
+	reconcileQueryTimeout      = 10 * time.Minute
 )
 
 // BQTableReconciliation captures row-count and sampled payload checksum
@@ -343,16 +345,140 @@ func sha256HexString(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func tracePayloadChecksum(traceID, spanID, name, serviceName string) string {
-	return sha256HexString(traceID + "|" + spanID + "|" + name + "|" + serviceName)
+// canonicalOffloadOrTextDigest returns the lowercase 64-hex SHA-256 of s, or
+// extracts the content-addressed 64-hex SHA-256 directly when s is an offload
+// URI placeholder ("<offloaded:gs://.../<sha256>[.ext]>") so inline and
+// GCS-offloaded rows produce identical digests across Go and BigQuery SQL.
+func canonicalOffloadOrTextDigest(s string) string {
+	if m := offloadedBodyDigestPattern.FindStringSubmatch(s); len(m) == 2 {
+		return m[1]
+	}
+	return sha256HexString(s)
 }
 
-func logPayloadChecksum(logName, insertID, serviceName string, severityNumber int64) string {
-	return sha256HexString(logName + "|" + insertID + "|" + serviceName + "|" + strconv.FormatInt(severityNumber, 10))
+func jsonScalarToString(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	// Match BigQuery JSON_VALUE on scalar non-string primitives (number/bool);
+	// arrays and objects return "" (NULL coalesced to '').
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return ""
+	}
+	return trimmed
 }
 
-func metricPayloadChecksum(metricName, metricType, serviceName, pointFingerprint string) string {
-	return sha256HexString(metricName + "|" + metricType + "|" + serviceName + "|" + pointFingerprint)
+// canonicalLogBodyDigest computes a deterministic digest over a log record's
+// JSON-encoded body that matches the BigQuery SQL CASE expression in
+// buildDedupSampleChecksumsSQL identically for both inline and GCS-offloaded
+// rows (covering both plain string bodies and GenAI map bodies with content).
+func canonicalLogBodyDigest(bodyJSON string) string {
+	trimmed := strings.TrimSpace(bodyJSON)
+	if trimmed == "" {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal([]byte(trimmed), &s); err == nil {
+			return "str:" + canonicalOffloadOrTextDigest(s)
+		}
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
+			if rawContent, ok := obj["content"]; ok {
+				var content string
+				if err := json.Unmarshal(rawContent, &content); err == nil {
+					role := jsonScalarToString(obj["role"])
+					model := jsonScalarToString(obj["model"])
+					return "obj:" + sha256HexString(role+"|"+model+"|"+canonicalOffloadOrTextDigest(content))
+				}
+			}
+		}
+	}
+	return "json:" + sha256HexString(trimmed)
+}
+
+// formatCanonicalFloat64 renders an optional float64 identically to the
+// BigQuery SQL FORMAT('%.6f', ...) expression used in metric payload checksums.
+func formatCanonicalFloat64(v float64, present bool) string {
+	if !present {
+		return ""
+	}
+	if math.IsNaN(v) {
+		return "NaN"
+	}
+	if math.IsInf(v, 1) {
+		return "+Inf"
+	}
+	if math.IsInf(v, -1) {
+		return "-Inf"
+	}
+	if v == 0 {
+		v = 0 // normalize -0.0 -> +0.0
+	}
+	return fmt.Sprintf("%.6f", v)
+}
+
+func tracePayloadChecksum(
+	traceID, spanID, parentSpanID, name, serviceName string,
+	kind, statusCode int64,
+	statusMessage string,
+	startTimeNano, endTimeNano, durationNano int64,
+) string {
+	return sha256HexString(
+		traceID + "|" + spanID + "|" + parentSpanID + "|" +
+			name + "|" + serviceName + "|" +
+			strconv.FormatInt(kind, 10) + "|" +
+			strconv.FormatInt(statusCode, 10) + "|" +
+			statusMessage + "|" +
+			strconv.FormatInt(startTimeNano, 10) + "|" +
+			strconv.FormatInt(endTimeNano, 10) + "|" +
+			strconv.FormatInt(durationNano, 10),
+	)
+}
+
+func logPayloadChecksum(
+	logName, insertID, serviceName string,
+	severityNumber int64,
+	severityText, eventName, traceID, spanID string,
+	timeUnixNano int64,
+	bodyDigest string,
+) string {
+	return sha256HexString(
+		logName + "|" + insertID + "|" + serviceName + "|" +
+			strconv.FormatInt(severityNumber, 10) + "|" +
+			severityText + "|" + eventName + "|" +
+			traceID + "|" + spanID + "|" +
+			strconv.FormatInt(timeUnixNano, 10) + "|" +
+			bodyDigest,
+	)
+}
+
+func metricPayloadChecksum(
+	metricName, metricType, serviceName, pointFingerprint string,
+	timeUnixNano, startTimeUnixNano int64,
+	valueType string,
+	valueInt64 int64,
+	valueDoubleCanonical string,
+	count int64,
+	sumCanonical string,
+) string {
+	return sha256HexString(
+		metricName + "|" + metricType + "|" + serviceName + "|" + pointFingerprint + "|" +
+			strconv.FormatInt(timeUnixNano, 10) + "|" +
+			strconv.FormatInt(startTimeUnixNano, 10) + "|" +
+			valueType + "|" +
+			strconv.FormatInt(valueInt64, 10) + "|" +
+			valueDoubleCanonical + "|" +
+			strconv.FormatInt(count, 10) + "|" +
+			sumCanonical,
+	)
 }
 
 func protoFieldString(msg protoreflect.Message, name protoreflect.Name) string {
@@ -371,6 +497,22 @@ func protoFieldInt64(msg protoreflect.Message, name protoreflect.Name) int64 {
 	return msg.Get(fd).Int()
 }
 
+func protoFieldFloat64(msg protoreflect.Message, name protoreflect.Name) (float64, bool) {
+	fd := msg.Descriptor().Fields().ByName(name)
+	if fd == nil || !msg.Has(fd) {
+		return 0, false
+	}
+	return msg.Get(fd).Float(), true
+}
+
+func protoFieldMessage(msg protoreflect.Message, name protoreflect.Name) protoreflect.Message {
+	fd := msg.Descriptor().Fields().ByName(name)
+	if fd == nil || !msg.Has(fd) {
+		return nil
+	}
+	return msg.Get(fd).Message()
+}
+
 func extractCommittedRowChecksum(signal string, msg protoreflect.Message) (key, checksum string, ok bool) {
 	switch signal {
 	case "traces":
@@ -379,9 +521,23 @@ func extractCommittedRowChecksum(signal string, msg protoreflect.Message) (key, 
 		if traceID == "" || spanID == "" {
 			return "", "", false
 		}
+		parentSpanID := protoFieldString(msg, "parent_span_id")
 		name := protoFieldString(msg, "name")
 		svcName := protoFieldString(msg, "service_name")
-		return traceID + "|" + spanID, tracePayloadChecksum(traceID, spanID, name, svcName), true
+		kind := protoFieldInt64(msg, "kind")
+		var statusCode int64
+		var statusMsg string
+		if st := protoFieldMessage(msg, "status"); st != nil {
+			statusCode = protoFieldInt64(st, "code")
+			statusMsg = protoFieldString(st, "message")
+		}
+		startNano := protoFieldInt64(msg, "start_time_unix_nano")
+		endNano := protoFieldInt64(msg, "end_time_unix_nano")
+		durNano := protoFieldInt64(msg, "duration_nano")
+		return traceID + "|" + spanID, tracePayloadChecksum(
+			traceID, spanID, parentSpanID, name, svcName,
+			kind, statusCode, statusMsg, startNano, endNano, durNano,
+		), true
 	case "metrics":
 		fp := protoFieldString(msg, "point_fingerprint")
 		if fp == "" {
@@ -390,7 +546,20 @@ func extractCommittedRowChecksum(signal string, msg protoreflect.Message) (key, 
 		metricName := protoFieldString(msg, "metric_name")
 		metricType := protoFieldString(msg, "metric_type")
 		svcName := protoFieldString(msg, "service_name")
-		return fp, metricPayloadChecksum(metricName, metricType, svcName, fp), true
+		timeNano := protoFieldInt64(msg, "time_unix_nano")
+		startNano := protoFieldInt64(msg, "start_time_unix_nano")
+		valueType := protoFieldString(msg, "value_type")
+		valueInt64 := protoFieldInt64(msg, "value_int64")
+		valDouble, hasValDouble := protoFieldFloat64(msg, "value_double")
+		count := protoFieldInt64(msg, "count")
+		sumVal, hasSum := protoFieldFloat64(msg, "sum")
+		return fp, metricPayloadChecksum(
+			metricName, metricType, svcName, fp,
+			timeNano, startNano, valueType, valueInt64,
+			formatCanonicalFloat64(valDouble, hasValDouble),
+			count,
+			formatCanonicalFloat64(sumVal, hasSum),
+		), true
 	default:
 		logName := protoFieldString(msg, "log_name")
 		insertID := protoFieldString(msg, "insert_id")
@@ -398,12 +567,17 @@ func extractCommittedRowChecksum(signal string, msg protoreflect.Message) (key, 
 		traceID := protoFieldString(msg, "trace_id")
 		spanID := protoFieldString(msg, "span_id")
 		sevNum := protoFieldInt64(msg, "severity_number")
+		sevText := protoFieldString(msg, "severity_text")
+		eventName := protoFieldString(msg, "event_name")
 		timeNano := protoFieldInt64(msg, "time_unix_nano")
+		bodyDigest := canonicalLogBodyDigest(protoFieldString(msg, "body"))
 		k := insertID
 		if k == "" {
 			k = fmt.Sprintf("%s|%s|%d", traceID, spanID, timeNano)
 		}
-		return k, logPayloadChecksum(logName, insertID, svcName, sevNum), true
+		return k, logPayloadChecksum(
+			logName, insertID, svcName, sevNum, sevText, eventName, traceID, spanID, timeNano, bodyDigest,
+		), true
 	}
 }
 
@@ -416,10 +590,11 @@ func recordTracesEventBounds(tracker *reconcileSampleTracker, td ptrace.Traces) 
 	for _, rs := range td.ResourceSpans().All() {
 		for _, ss := range rs.ScopeSpans().All() {
 			for _, sp := range ss.Spans().All() {
-				ts := sp.StartTimestamp().AsTime().UTC()
-				if ts.IsZero() {
+				raw := sp.StartTimestamp()
+				if raw == 0 {
 					continue
 				}
+				ts := raw.AsTime().UTC()
 				if !has {
 					minTS, maxTS, has = ts, ts, true
 				} else {
@@ -559,14 +734,27 @@ func prepareReconcileTraceSamples(tracker *reconcileSampleTracker, td ptrace.Tra
 				if slotIdx, want := wantByOffset[idx]; want {
 					traceID := traceIDToHex(sp.TraceID())
 					spanID := spanIDToHex(sp.SpanID())
+					parentSpanID := ""
+					if !sp.ParentSpanID().IsEmpty() {
+						parentSpanID = spanIDToHex(sp.ParentSpanID())
+					}
 					name := sanitizeOTELStr(sp.Name())
+					kind := int64(sp.Kind())
+					statusCode := int64(sp.Status().Code())
+					statusMsg := sanitizeOTELStr(sp.Status().Message())
+					startNano := int64(sp.StartTimestamp())
+					endNano := int64(sp.EndTimestamp())
+					durNano := max(0, endNano-startNano)
 					key := traceID + "|" + spanID
 					out = append(out, pendingSampleSlot{
 						slotIdx: slotIdx,
 						sample: reconcileSample{
-							Signal:   "traces",
-							Key:      key,
-							Checksum: tracePayloadChecksum(traceID, spanID, name, svcName),
+							Signal: "traces",
+							Key:    key,
+							Checksum: tracePayloadChecksum(
+								traceID, spanID, parentSpanID, name, svcName,
+								kind, statusCode, statusMsg, startNano, endNano, durNano,
+							),
 						},
 					})
 				}
@@ -614,6 +802,9 @@ func prepareReconcileLogSamples(tracker *reconcileSampleTracker, ld plog.Logs, o
 		svcName, _ := row["service_name"].(string)
 		traceID, _ := row["trace_id"].(string)
 		spanID, _ := row["span_id"].(string)
+		sevText, _ := row["severity_text"].(string)
+		eventName, _ := row["event_name"].(string)
+		bodyJSON, _ := row["body"].(string)
 		var sevNum int64
 		if v, ok := row["severity_number"].(int64); ok {
 			sevNum = v
@@ -629,9 +820,12 @@ func prepareReconcileLogSamples(tracker *reconcileSampleTracker, ld plog.Logs, o
 		out = append(out, pendingSampleSlot{
 			slotIdx: p.slotIdx,
 			sample: reconcileSample{
-				Signal:   "logs",
-				Key:      key,
-				Checksum: logPayloadChecksum(logName, insertID, svcName, sevNum),
+				Signal: "logs",
+				Key:    key,
+				Checksum: logPayloadChecksum(
+					logName, insertID, svcName, sevNum, sevText, eventName, traceID, spanID, timeNano,
+					canonicalLogBodyDigest(bodyJSON),
+				),
 			},
 		})
 	}
@@ -674,12 +868,25 @@ func prepareReconcileMetricSamples(tracker *reconcileSampleTracker, md pmetric.M
 		if fp == "" {
 			continue
 		}
+		timeNano, _ := row["time_unix_nano"].(int64)
+		startNano, _ := row["start_time_unix_nano"].(int64)
+		valueType, _ := row["value_type"].(string)
+		valueInt64, _ := row["value_int64"].(int64)
+		valDouble, hasValDouble := row["value_double"].(float64)
+		count, _ := row["count"].(int64)
+		sumVal, hasSum := row["sum"].(float64)
 		out = append(out, pendingSampleSlot{
 			slotIdx: p.slotIdx,
 			sample: reconcileSample{
-				Signal:   "metrics",
-				Key:      fp,
-				Checksum: metricPayloadChecksum(metricName, metricType, svcName, fp),
+				Signal: "metrics",
+				Key:    fp,
+				Checksum: metricPayloadChecksum(
+					metricName, metricType, svcName, fp,
+					timeNano, startNano, valueType, valueInt64,
+					formatCanonicalFloat64(valDouble, hasValDouble),
+					count,
+					formatCanonicalFloat64(sumVal, hasSum),
+				),
 			},
 		})
 	}
@@ -769,7 +976,16 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 	case "traces":
 		return fmt.Sprintf(
 			"SELECT CONCAT(trace_id, '|', span_id) AS sample_key, "+
-				"TO_HEX(SHA256(CONCAT(trace_id, '|', span_id, '|', name, '|', COALESCE(service_name, '')))) AS payload_checksum "+
+				"TO_HEX(SHA256(CONCAT("+
+				"trace_id, '|', span_id, '|', COALESCE(parent_span_id, ''), '|', "+
+				"name, '|', COALESCE(service_name, ''), '|', "+
+				"CAST(kind AS STRING), '|', "+
+				"CAST(COALESCE(status.code, 0) AS STRING), '|', "+
+				"COALESCE(status.message, ''), '|', "+
+				"CAST(start_time_unix_nano AS STRING), '|', "+
+				"CAST(end_time_unix_nano AS STRING), '|', "+
+				"CAST(duration_nano AS STRING)"+
+				"))) AS payload_checksum "+
 				"FROM `%s.%s.%s` "+
 				"WHERE start_time >= @window_start AND start_time <= @window_end "+
 				"AND MOD(UNIX_MICROS(start_time), 100) = 0 "+
@@ -779,7 +995,16 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 	case "metrics":
 		return fmt.Sprintf(
 			"SELECT point_fingerprint AS sample_key, "+
-				"TO_HEX(SHA256(CONCAT(metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint))) AS payload_checksum "+
+				"TO_HEX(SHA256(CONCAT("+
+				"metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint, '|', "+
+				"CAST(time_unix_nano AS STRING), '|', "+
+				"CAST(COALESCE(start_time_unix_nano, 0) AS STRING), '|', "+
+				"COALESCE(value_type, ''), '|', "+
+				"CAST(COALESCE(value_int64, 0) AS STRING), '|', "+
+				"CASE WHEN value_double IS NULL THEN '' WHEN IS_NAN(value_double) THEN 'NaN' WHEN IS_INF(value_double) THEN IF(value_double > 0, '+Inf', '-Inf') ELSE FORMAT('%%.6f', IF(value_double = 0, 0.0, value_double)) END, '|', "+
+				"CAST(COALESCE(count, 0) AS STRING), '|', "+
+				"CASE WHEN sum IS NULL THEN '' WHEN IS_NAN(sum) THEN 'NaN' WHEN IS_INF(sum) THEN IF(sum > 0, '+Inf', '-Inf') ELSE FORMAT('%%.6f', IF(sum = 0, 0.0, sum)) END"+
+				"))) AS payload_checksum "+
 				"FROM `%s.%s.%s` "+
 				"WHERE timestamp >= @window_start AND timestamp <= @window_end "+
 				"AND MOD(UNIX_MICROS(timestamp), 100) = 0 "+
@@ -789,7 +1014,19 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 	default:
 		return fmt.Sprintf(
 			"SELECT COALESCE(NULLIF(insert_id, ''), CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', CAST(COALESCE(time_unix_nano, 0) AS STRING))) AS sample_key, "+
-				"TO_HEX(SHA256(CONCAT(COALESCE(log_name, ''), '|', COALESCE(insert_id, ''), '|', COALESCE(service_name, ''), '|', CAST(COALESCE(severity_number, 0) AS STRING)))) AS payload_checksum "+
+				"TO_HEX(SHA256(CONCAT("+
+				"COALESCE(log_name, ''), '|', COALESCE(insert_id, ''), '|', COALESCE(service_name, ''), '|', "+
+				"CAST(COALESCE(severity_number, 0) AS STRING), '|', "+
+				"COALESCE(severity_text, ''), '|', COALESCE(event_name, ''), '|', "+
+				"COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', "+
+				"CAST(COALESCE(time_unix_nano, 0) AS STRING), '|', "+
+				"CASE "+
+				"WHEN body IS NULL THEN '' "+
+				"WHEN JSON_TYPE(body) = 'string' THEN CONCAT('str:', COALESCE(REGEXP_EXTRACT(JSON_VALUE(body), r'^<offloaded:[^>]*/([0-9a-f]{64})(?:\\.[A-Za-z0-9]+)?>$'), TO_HEX(SHA256(JSON_VALUE(body))))) "+
+				"WHEN JSON_TYPE(body) = 'object' AND JSON_TYPE(body.content) = 'string' THEN CONCAT('obj:', TO_HEX(SHA256(CONCAT(COALESCE(JSON_VALUE(body.role), ''), '|', COALESCE(JSON_VALUE(body.model), ''), '|', COALESCE(REGEXP_EXTRACT(JSON_VALUE(body.content), r'^<offloaded:[^>]*/([0-9a-f]{64})(?:\\.[A-Za-z0-9]+)?>$'), TO_HEX(SHA256(JSON_VALUE(body.content)))))))) "+
+				"ELSE CONCAT('json:', TO_HEX(SHA256(TO_JSON_STRING(body)))) "+
+				"END"+
+				"))) AS payload_checksum "+
 				"FROM `%s.%s.%s` "+
 				"WHERE timestamp >= @window_start AND timestamp <= @window_end "+
 				"AND MOD(UNIX_MICROS(timestamp), 100) = 0 "+
@@ -807,13 +1044,16 @@ func runBQJobWithCancel(ctx context.Context, q *bigquery.Query, consume func(*bi
 	if err != nil {
 		return err
 	}
-	status, err := job.Wait(qCtx)
-	if err != nil {
+	cancelJobIfCtxDone := func() {
 		if qCtx.Err() != nil {
 			cancelCtx, cancelDone := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = job.Cancel(cancelCtx)
 			cancelDone()
 		}
+	}
+	status, err := job.Wait(qCtx)
+	if err != nil {
+		cancelJobIfCtxDone()
 		return err
 	}
 	if status != nil && status.Err() != nil {
@@ -821,14 +1061,11 @@ func runBQJobWithCancel(ctx context.Context, q *bigquery.Query, consume func(*bi
 	}
 	it, err := job.Read(qCtx)
 	if err != nil {
+		cancelJobIfCtxDone()
 		return err
 	}
 	if err := consume(it); err != nil {
-		if qCtx.Err() != nil {
-			cancelCtx, cancelDone := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = job.Cancel(cancelCtx)
-			cancelDone()
-		}
+		cancelJobIfCtxDone()
 		return err
 	}
 	return nil

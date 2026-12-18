@@ -632,6 +632,10 @@ def main() -> int:
                     f"{sig}: invalid restart_unobserved_acks={restart_unobs!r}, want non-negative integer"
                 )
                 restart_unobs = 0
+            # Post-verification identity: credit SIGTERM-flushed acks missed by the
+            # final Prometheus scrape only when restarts_completed > 0, sink or
+            # bq_reconciliation independently proves completeness, and
+            # acknowledged_rows + restart_unobserved_acks == records_submitted.
             restart_ack_verified = (
                 sched_restarts > 0
                 and restart_unobs > 0
@@ -715,6 +719,7 @@ def main() -> int:
                 failures.append(f"bq_reconciliation.passed={bq_rec.get('passed')!r}, want true{detail}")
             rec_tables = bq_rec.get("tables")
             dedup_by_signal = {}
+            has_quarantine_table = False
             if not isinstance(rec_tables, list) or len(rec_tables) == 0:
                 failures.append("bq_reconciliation.tables must be a non-empty list")
             else:
@@ -744,6 +749,16 @@ def main() -> int:
                             failures.append(
                                 f"bq_reconciliation table {tname!r}: sampled_checksums={samp_c!r}, want > 0"
                             )
+                    if (isinstance(tsig, str) and tsig.strip() == "quarantine") or (
+                        isinstance(tname, str) and "quarantine" in tname
+                    ):
+                        has_quarantine_table = True
+            total_quar_rows = sum(q for _, q in signal_submitted.values())
+            exp_quar_total = bq_rec.get("expected_quarantined_rows", 0)
+            if (total_quar_rows > 0 or (is_exact_int(exp_quar_total) and exp_quar_total > 0)) and not has_quarantine_table:
+                failures.append(
+                    "bq_reconciliation missing otel_quarantine table entry despite non-zero quarantined_rows"
+                )
             for sig_name, (sub_rows, quar_rows) in sorted(signal_submitted.items()):
                 dedup_tbl = dedup_by_signal.get(sig_name)
                 if dedup_tbl is None:

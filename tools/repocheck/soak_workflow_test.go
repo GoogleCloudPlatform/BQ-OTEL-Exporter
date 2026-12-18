@@ -3680,6 +3680,20 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 				t.Errorf("deploy/soak/README.md missing verbatim rules for preset %q: want %q", name, rules)
 			}
 		}
+		// Verify every relative markdown link in deploy/soak/README.md resolves on disk.
+		linkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)`)
+		soakDir := filepath.Join(testsupport.RepoRoot(t), "deploy", "soak")
+		for _, m := range linkRe.FindAllStringSubmatch(runbook, -1) {
+			target := m[1]
+			if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
+				continue
+			}
+			targetPath, _, _ := strings.Cut(target, "#")
+			resolved := filepath.Join(soakDir, filepath.FromSlash(targetPath))
+			if _, err := os.Stat(resolved); err != nil {
+				t.Errorf("deploy/soak/README.md broken relative link %q (resolved %q): %v", target, resolved, err)
+			}
+		}
 	})
 
 	t.Run("run_collector_soak_opt_in_fault_and_reconcile_env", func(t *testing.T) {
@@ -3705,6 +3719,20 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
 			t.Fatalf("invalid SOAK_RECONCILE_BQ err=%v out=%s, want exit 2", err, string(out))
+		}
+
+		// Fail fast before launching soak if SOAK_REQUIRE_BQ_RECONCILIATION=1 is
+		// requested without enabling SOAK_RECONCILE_BQ=1 or -reconcile-bq.
+		cmdReq := newBoundedBashCommand(t.Context(), scriptPath)
+		cmdReq.Env = append(os.Environ(),
+			"SOAK_VERIFY_THRESHOLDS=1",
+			"SOAK_JSON_OUT="+filepath.Join(t.TempDir(), "soak.json"),
+			"SOAK_REQUIRE_BQ_RECONCILIATION=1",
+		)
+		outReq, errReq := cmdReq.CombinedOutput()
+		var exitErrReq *exec.ExitError
+		if !errors.As(errReq, &exitErrReq) || exitErrReq.ExitCode() != 2 || !strings.Contains(string(outReq), "SOAK_REQUIRE_BQ_RECONCILIATION=1") {
+			t.Fatalf("SOAK_REQUIRE_BQ_RECONCILIATION=1 without SOAK_RECONCILE_BQ=1 err=%v out=%s, want exit 2", errReq, string(outReq))
 		}
 	})
 
@@ -3950,6 +3978,24 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 
 		if _, stderr, err := runCheck(t, baseLiveReport(nil), env); err == nil || !strings.Contains(stderr, "bq_reconciliation") {
 			t.Fatalf("missing required bq_reconciliation expected failure, got err=%v stderr=%q", err, stderr)
+		}
+
+		// Non-zero quarantined rows without an otel_quarantine table entry must fail closed.
+		missingQuarantineRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 5,
+			"observed_quarantined_rows": 5,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"unresolved_results":        0,
+			"tables":                    goodTables[:3], // omits otel_quarantine
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(missingQuarantineRec), env); err == nil || !strings.Contains(stderr, "otel_quarantine") {
+			t.Fatalf("missing otel_quarantine entry when quarantined_rows > 0 expected failure, got err=%v stderr=%q", err, stderr)
 		}
 	})
 }

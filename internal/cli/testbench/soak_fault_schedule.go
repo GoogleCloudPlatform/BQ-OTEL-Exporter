@@ -323,13 +323,15 @@ func (r *faultScheduleRunner) ActiveKinds(now time.Time) []FaultEventKind {
 // When a rule has Duration > 0, its active window [fireAt, fireAt + Duration)
 // stays open across the interval and is re-checked on subsequent ticks.
 func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Time) {
-	if r == nil || r.sched == nil || len(r.sched.Rules) == 0 {
+	if r == nil || r.sched == nil || len(r.sched.Rules) == 0 || ctx.Err() != nil {
 		return
 	}
 	type dueEvent struct {
 		ruleIdx        int
 		kind           FaultEventKind
 		at             time.Time
+		nextFire       time.Time
+		activeUntil    time.Time
 		isContinuation bool
 	}
 
@@ -339,23 +341,23 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 	for i, rule := range r.sched.Rules {
 		if !r.nextFire[i].After(now) {
 			due := r.nextFire[i]
-			// Coalesce missed intervals: advance nextFire strictly past now
+			// Coalesce missed intervals: compute nextFire strictly past now
 			// while anchoring any active Duration window to the most recent
-			// scheduled tick <= now.
+			// scheduled tick <= now. State mutation is deferred until dispatch
+			// so canceled contexts never advance or count un-dispatched rules.
 			steps := now.Sub(due)/rule.Interval + 1
 			lastFire := due.Add((steps - 1) * rule.Interval)
-			r.nextFire[i] = due.Add(steps * rule.Interval)
-			r.windowCounted[i] = false
+			nextFire := due.Add(steps * rule.Interval)
+			var activeUntil time.Time
 			if rule.Duration > 0 {
-				r.activeUntil[i] = lastFire.Add(rule.Duration)
-			} else {
-				r.activeUntil[i] = time.Time{}
+				activeUntil = lastFire.Add(rule.Duration)
 			}
-			r.scheduled[rule.Kind]++
 			events = append(events, dueEvent{
-				ruleIdx: i,
-				kind:    rule.Kind,
-				at:      lastFire,
+				ruleIdx:     i,
+				kind:        rule.Kind,
+				at:          lastFire,
+				nextFire:    nextFire,
+				activeUntil: activeUntil,
 			})
 		} else if rule.Duration > 0 && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
 			// Window is still active: emit a continuation tick so sustained
@@ -384,6 +386,14 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 	for _, ev := range events {
 		if ctx.Err() != nil {
 			return
+		}
+		if !ev.isContinuation {
+			r.mu.Lock()
+			r.nextFire[ev.ruleIdx] = ev.nextFire
+			r.windowCounted[ev.ruleIdx] = false
+			r.activeUntil[ev.ruleIdx] = ev.activeUntil
+			r.scheduled[ev.kind]++
+			r.mu.Unlock()
 		}
 		r.fireEvent(ctx, ev.ruleIdx, ev.kind, ev.isContinuation)
 	}
@@ -939,7 +949,7 @@ func (p *bqfakeAuthProxy) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServe
 				if upErr != nil {
 					return upErr
 				}
-				return io.EOF
+				return nil
 			case rr = <-recvCh:
 			}
 		}

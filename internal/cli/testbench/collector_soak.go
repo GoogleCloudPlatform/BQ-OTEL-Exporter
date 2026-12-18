@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -2117,6 +2118,11 @@ func runCollectorWorkerPhaseWithSeq(
 
 func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 	out := a
+	out.RedactedByMatchType = maps.Clone(a.RedactedByMatchType)
+	out.BackpressureEvents = maps.Clone(a.BackpressureEvents)
+	if a.UnresolvedResults != nil {
+		out.UnresolvedResults = int64Ptr(*a.UnresolvedResults)
+	}
 	out.AcknowledgedRows += b.AcknowledgedRows
 	out.RejectedRows += b.RejectedRows
 	out.QuarantinedRows += b.QuarantinedRows
@@ -2413,11 +2419,13 @@ func (h *collectorRuntimeHandle) endRPC() {
 }
 
 func (h *collectorRuntimeHandle) waitInflightRPCs(ctx context.Context, timeout time.Duration) {
-	if h.inflightCond == nil {
+	if h.inflightCond == nil || timeout <= 0 {
 		return
 	}
+	var timedOut bool
 	timer := time.AfterFunc(timeout, func() {
 		h.inflightMu.Lock()
+		timedOut = true
 		h.inflightCond.Broadcast()
 		h.inflightMu.Unlock()
 	})
@@ -2429,9 +2437,8 @@ func (h *collectorRuntimeHandle) waitInflightRPCs(ctx context.Context, timeout t
 	})
 	defer stopCtx()
 
-	deadline := time.Now().Add(timeout)
 	h.inflightMu.Lock()
-	for h.inflightRPCs > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
+	for h.inflightRPCs > 0 && !timedOut && ctx.Err() == nil {
 		h.inflightCond.Wait()
 	}
 	h.inflightMu.Unlock()

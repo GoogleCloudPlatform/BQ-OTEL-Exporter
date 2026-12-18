@@ -8,7 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,18 +24,30 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestParseFaultScheduleValidation(t *testing.T) {
@@ -598,7 +614,7 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 		lr.SetSeverityNumber(plog.SeverityNumberInfo)
 		lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/app")
 		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-1")
-		lr.Body().SetStr("secret token sk-1234567890abcdefghijklmnop")
+		lr.Body().SetStr("secret token Bearer sk-1234567890abcdefghijklmnop")
 
 		opts := logKeyRecordOptions{
 			synthesizeInsertID: true,
@@ -614,7 +630,29 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 		if len(samples) != 1 {
 			t.Fatalf("len(samples) = %d, want 1", len(samples))
 		}
-		want := logPayloadChecksum("projects/p/logs/app", "ins-1", "rewritten-svc", int64(plog.SeverityNumberInfo))
+		redactedBodyJSON, err := json.Marshal("secret token " + redact.DefaultMaskReplacement)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		unredactedBodyJSON, err := json.Marshal("secret token Bearer sk-1234567890abcdefghijklmnop")
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		want := logPayloadChecksum(
+			"projects/p/logs/app", "ins-1", "rewritten-svc",
+			int64(plog.SeverityNumberInfo), "", "", "", "",
+			time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC).UnixNano(),
+			canonicalLogBodyDigest(string(redactedBodyJSON)),
+		)
+		unredactedWant := logPayloadChecksum(
+			"projects/p/logs/app", "ins-1", "rewritten-svc",
+			int64(plog.SeverityNumberInfo), "", "", "", "",
+			time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC).UnixNano(),
+			canonicalLogBodyDigest(string(unredactedBodyJSON)),
+		)
+		if samples[0].Checksum == unredactedWant {
+			t.Fatalf("checksum matched unredacted secret body; redaction did not run before checksumming")
+		}
 		if samples[0].Checksum != want {
 			t.Fatalf("post-attrOps/redaction checksum = %q, want %q", samples[0].Checksum, want)
 		}
@@ -622,25 +660,56 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 
 	t.Run("sql_checksum_and_warmup_filter_formula_parity", func(t *testing.T) {
 		for _, tc := range []struct {
-			signal   string
-			table    string
-			wantPart string
-			wantKey  string
+			signal    string
+			table     string
+			wantPart  string
+			wantSnips []string
 		}{
-			{"traces", "otel_spans_dedup", "MOD(UNIX_MICROS(start_time), 100) = 0", "CONCAT(trace_id, '|', span_id, '|', name, '|', COALESCE(service_name, ''))"},
-			{"logs", "otel_logs_dedup", "MOD(UNIX_MICROS(timestamp), 100) = 0", "CONCAT(COALESCE(log_name, ''), '|', COALESCE(insert_id, ''), '|', COALESCE(service_name, ''), '|', CAST(COALESCE(severity_number, 0) AS STRING))"},
-			{"metrics", "otel_metrics_dedup", "MOD(UNIX_MICROS(timestamp), 100) = 0", "CONCAT(metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint)"},
+			{
+				signal:   "traces",
+				table:    "otel_spans_dedup",
+				wantPart: "MOD(UNIX_MICROS(start_time), 100) = 0",
+				wantSnips: []string{
+					"trace_id, '|', span_id, '|', COALESCE(parent_span_id, ''), '|'",
+					"COALESCE(status.message, '')",
+					"CAST(duration_nano AS STRING)",
+				},
+			},
+			{
+				signal:   "logs",
+				table:    "otel_logs_dedup",
+				wantPart: "MOD(UNIX_MICROS(timestamp), 100) = 0",
+				wantSnips: []string{
+					"COALESCE(severity_text, ''), '|', COALESCE(event_name, ''), '|'",
+					"COALESCE(time_unix_nano, 0)",
+					"WHEN JSON_TYPE(body) = 'string'",
+					"WHEN JSON_TYPE(body) = 'object' AND JSON_TYPE(body.content) = 'string'",
+				},
+			},
+			{
+				signal:   "metrics",
+				table:    "otel_metrics_dedup",
+				wantPart: "MOD(UNIX_MICROS(timestamp), 100) = 0",
+				wantSnips: []string{
+					"metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint, '|'",
+					"CAST(COALESCE(value_int64, 0) AS STRING)",
+					"FORMAT('%.6f', IF(value_double = 0, 0.0, value_double))",
+					"FORMAT('%.6f', IF(sum = 0, 0.0, sum))",
+				},
+			},
 		} {
 			countSQL := buildDedupRowCountSQL("p", "d", tc.table, tc.signal)
 			if !strings.Contains(countSQL, tc.wantPart) {
 				t.Errorf("%s count SQL missing warmup exclusion %q:\n%s", tc.signal, tc.wantPart, countSQL)
 			}
 			chkSQL := buildDedupSampleChecksumsSQL("p", "d", tc.table, tc.signal)
-			if !strings.Contains(chkSQL, tc.wantPart) || !strings.Contains(chkSQL, tc.wantKey) {
-				t.Errorf("%s checksum SQL missing expected formula %q / %q:\n%s", tc.signal, tc.wantPart, tc.wantKey, chkSQL)
+			if !strings.Contains(chkSQL, tc.wantPart) {
+				t.Errorf("%s checksum SQL missing warmup exclusion %q:\n%s", tc.signal, tc.wantPart, chkSQL)
 			}
-			if tc.signal == "logs" && !strings.Contains(chkSQL, "COALESCE(time_unix_nano, 0)") {
-				t.Errorf("logs checksum SQL missing COALESCE(time_unix_nano, 0):\n%s", chkSQL)
+			for _, snip := range tc.wantSnips {
+				if !strings.Contains(chkSQL, snip) {
+					t.Errorf("%s checksum SQL missing expected formula snippet %q:\n%s", tc.signal, snip, chkSQL)
+				}
 			}
 		}
 		qSQL := buildQuarantineRowCountSQL("p", "d", "otel_quarantine")
@@ -650,21 +719,42 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 	})
 
 	t.Run("golden_vector_go_sql_sha256_parity", func(t *testing.T) {
-		// Verify Go payload checksum helpers produce the exact precomputed SHA-256
-		// hex of the SQL CONCAT(...) expressions, including empty strings and UTF-8.
-		const (
-			wantSpanHex   = "acec9d683e9599a9a0ca0465a3153d3fd2c7285c453cf240c48ea8e49c9a0434"
-			wantLogHex    = "eb0e367b85ce4b2649233772234b0f47762756b744c3e291336972d29c05c120"
-			wantMetricHex = "91c36ba1cb3883a2e11c2ec25da32ead33b506ec7d2c5a38b53b7466860235ae"
+		// Verify Go payload checksum helpers produce the exact SHA-256 hex of
+		// the SQL CONCAT(...) expressions across all identity and non-identity
+		// payload fields, including empty strings, UTF-8, float64 canonicalization,
+		// and inline vs offloaded log bodies.
+		wantSpan := sha256HexForTest(
+			"0102030405060708090a0b0c0d0e0f10|0102030405060708|a1a2a3a4a5a6a7a8|chat.completion/α||2|2|rate-limited|1000|1500|500",
 		)
-		if got := tracePayloadChecksum("0102030405060708090a0b0c0d0e0f10", "0102030405060708", "chat.completion/α", ""); got != wantSpanHex {
-			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpanHex)
+		if got := tracePayloadChecksum(
+			"0102030405060708090a0b0c0d0e0f10", "0102030405060708", "a1a2a3a4a5a6a7a8",
+			"chat.completion/α", "", 2, 2, "rate-limited", 1000, 1500, 500,
+		); got != wantSpan {
+			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpan)
 		}
-		if got := logPayloadChecksum("", "ins-42", "svc-β", 17); got != wantLogHex {
-			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLogHex)
+
+		bodyDigest := canonicalLogBodyDigest(`"hello-β"`)
+		wantLog := sha256HexForTest(
+			"|ins-42|svc-β|17|ERROR|gen_ai.choice|0102030405060708090a0b0c0d0e0f10|0102030405060708|1700000000000000000|" + bodyDigest,
+		)
+		if got := logPayloadChecksum(
+			"", "ins-42", "svc-β", 17, "ERROR", "gen_ai.choice",
+			"0102030405060708090a0b0c0d0e0f10", "0102030405060708",
+			1700000000000000000, bodyDigest,
+		); got != wantLog {
+			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLog)
 		}
-		if got := metricPayloadChecksum("gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc"); got != wantMetricHex {
-			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetricHex)
+
+		wantMetric := sha256HexForTest(
+			"gen_ai.tokens|HISTOGRAM|svc-γ|fp1:abc|1700000000000000000|1699999999000000000|DOUBLE|0|0.000000|42|123.456789",
+		)
+		if got := metricPayloadChecksum(
+			"gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc",
+			1700000000000000000, 1699999999000000000,
+			"DOUBLE", 0, formatCanonicalFloat64(math.Copysign(0, -1), true),
+			42, formatCanonicalFloat64(123.456789, true),
+		); got != wantMetric {
+			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetric)
 		}
 	})
 }
@@ -2179,4 +2269,542 @@ func evalMockReconcileSQL(q string, params map[string]string, counts, quarantine
 		})
 	}
 	return schema, rows
+}
+
+func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
+	t.Parallel()
+
+	unresA := int64(2)
+	carried := TelemetrySnapshot{
+		AcknowledgedRows:    100,
+		RedactedByMatchType: map[string]int64{"api_key": 3},
+		BackpressureEvents:  map[string]int64{"throttle": 1},
+		UnresolvedResults:   &unresA,
+	}
+	unresB := int64(4)
+	cur := TelemetrySnapshot{
+		AcknowledgedRows:    50,
+		RedactedByMatchType: map[string]int64{"api_key": 2, "email": 5},
+		BackpressureEvents:  map[string]int64{"throttle": 2, "shed": 1},
+		UnresolvedResults:   &unresB,
+	}
+
+	first := addTelemetrySnapshot(carried, cur)
+	second := addTelemetrySnapshot(carried, cur)
+
+	if carried.RedactedByMatchType["api_key"] != 3 || len(carried.RedactedByMatchType) != 1 {
+		t.Fatalf("carried.RedactedByMatchType mutated in place: %v", carried.RedactedByMatchType)
+	}
+	if carried.BackpressureEvents["throttle"] != 1 || len(carried.BackpressureEvents) != 1 {
+		t.Fatalf("carried.BackpressureEvents mutated in place: %v", carried.BackpressureEvents)
+	}
+	if first.RedactedByMatchType["api_key"] != 5 || first.RedactedByMatchType["email"] != 5 {
+		t.Fatalf("first.RedactedByMatchType = %v, want api_key=5 email=5", first.RedactedByMatchType)
+	}
+	if second.RedactedByMatchType["api_key"] != 5 || second.BackpressureEvents["throttle"] != 3 {
+		t.Fatalf("repeated addTelemetrySnapshot double-counted carried maps: %+v", second)
+	}
+	*first.UnresolvedResults = 99
+	if *carried.UnresolvedResults != 2 {
+		t.Fatalf("mutating output UnresolvedResults mutated carried: got %d, want 2", *carried.UnresolvedResults)
+	}
+
+	// Verify concurrent readers of carried alongside addTelemetrySnapshot are race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				snap := addTelemetrySnapshot(carried, cur)
+				_ = snap.RedactedByMatchType["api_key"]
+				_ = carried.RedactedByMatchType["api_key"]
+				_ = carried.BackpressureEvents["throttle"]
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
+	t.Parallel()
+
+	h := &collectorRuntimeHandle{}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
+	h.inflightMu.Lock()
+	h.inflightRPCs = 1
+	h.inflightMu.Unlock()
+
+	// Non-positive timeout must return immediately without blocking.
+	startZero := time.Now()
+	h.waitInflightRPCs(t.Context(), 0)
+	h.waitInflightRPCs(t.Context(), -time.Millisecond)
+	if elapsed := time.Since(startZero); elapsed > time.Second {
+		t.Fatalf("waitInflightRPCs(<=0) blocked for %v", elapsed)
+	}
+
+	// Tiny timeout repeated 20x must never deadlock even if AfterFunc fires
+	// immediately before Cond.Wait is entered.
+	for i := range 20 {
+		start := time.Now()
+		h.waitInflightRPCs(t.Context(), time.Nanosecond)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("iter %d: waitInflightRPCs(1ns) blocked for %v (possible timer race)", i, elapsed)
+		}
+	}
+
+	// Completing the inflight RPC wakes waitInflightRPCs promptly well before the timeout.
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		h.endRPC()
+	}()
+	startDrain := time.Now()
+	h.waitInflightRPCs(t.Context(), 5*time.Second)
+	if elapsed := time.Since(startDrain); elapsed > 2*time.Second {
+		t.Fatalf("waitInflightRPCs did not wake promptly after endRPC (elapsed %v)", elapsed)
+	}
+	h.inflightMu.Lock()
+	rem := h.inflightRPCs
+	h.inflightMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("inflightRPCs = %d after endRPC, want 0", rem)
+	}
+}
+
+func TestReconcileChecksumsDetectNonIdentityPayloadTamperingAndOffloadParity(t *testing.T) {
+	t.Parallel()
+
+	encodeDynamicRow := func(t *testing.T, ts *storagepb.TableSchema, row transform.Row) protoreflect.Message {
+		t.Helper()
+		enc, err := protoenc.New(ts)
+		if err != nil {
+			t.Fatalf("protoenc.New: %v", err)
+		}
+		raw, err := enc.Encode(row)
+		if err != nil {
+			t.Fatalf("enc.Encode: %v", err)
+		}
+		md, err := adapt.StorageSchemaToProto2Descriptor(ts, "root")
+		if err != nil {
+			t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
+		}
+		msg := dynamicpb.NewMessage(md.(protoreflect.MessageDescriptor))
+		if err := proto.Unmarshal(raw, msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		return msg
+	}
+
+	t.Run("traces_detects_status_and_timestamp_tampering", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-t")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		traceID := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		spanID := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+		parentID := [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
+		startT := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+		endT := startT.Add(25 * time.Millisecond)
+		sp.SetTraceID(pcommon.TraceID(traceID))
+		sp.SetSpanID(pcommon.SpanID(spanID))
+		sp.SetParentSpanID(pcommon.SpanID(parentID))
+		sp.SetName("llm.invoke")
+		sp.SetKind(ptrace.SpanKindClient)
+		sp.Status().SetCode(ptrace.StatusCodeError)
+		sp.Status().SetMessage("upstream 503")
+		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(startT))
+		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(endT))
+
+		tracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		pending := prepareReconcileTraceSamples(tracker, td, traceKeyRecordOptions{})
+		tracker.CommitPending(pending)
+
+		baseRow := transform.Row{
+			"trace_id":               traceIDToHex(sp.TraceID()),
+			"span_id":                spanIDToHex(sp.SpanID()),
+			"parent_span_id":         spanIDToHex(sp.ParentSpanID()),
+			"name":                   "llm.invoke",
+			"service_name":           "svc-t",
+			"kind":                   int64(ptrace.SpanKindClient),
+			"status":                 transform.Row{"code": int64(ptrace.StatusCodeError), "message": "upstream 503"},
+			"start_time":             startT.UnixMicro(),
+			"start_time_unix_nano":   startT.UnixNano(),
+			"end_time":               endT.UnixMicro(),
+			"end_time_unix_nano":     endT.UnixNano(),
+			"receive_time":           endT.UnixMicro(),
+			"receive_time_unix_nano": endT.UnixNano(),
+			"duration_nano":          int64(25 * time.Millisecond),
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), baseRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("untampered span matched = %d, want 1", matched)
+		}
+
+		tamperedStatus := transform.Row{}
+		for k, v := range baseRow {
+			tamperedStatus[k] = v
+		}
+		tamperedStatus["status"] = transform.Row{"code": int64(ptrace.StatusCodeError), "message": "tampered-msg"}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), tamperedStatus))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered status.message was NOT caught (matched=%d)", matched)
+		}
+
+		tamperedEnd := transform.Row{}
+		for k, v := range baseRow {
+			tamperedEnd[k] = v
+		}
+		tamperedEnd["end_time_unix_nano"] = endT.Add(time.Millisecond).UnixNano()
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), tamperedEnd))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered end_time_unix_nano was NOT caught (matched=%d)", matched)
+		}
+	})
+
+	t.Run("logs_detects_body_and_severity_tampering_and_matches_offloaded_uri", func(t *testing.T) {
+		ts := time.Date(2026, 12, 18, 2, 5, 0, 0, time.UTC)
+		largeContent := strings.Repeat("prompt-token-", 64)
+		contentSHA := sha256HexForTest(largeContent)
+		offloadedURI := fmt.Sprintf("<offloaded:gs://bench-bucket/otel/logs/2026-12-18/%s.txt>", contentSHA)
+
+		// Plain string body inline vs offloaded parity.
+		if inline, off := canonicalLogBodyDigest(fmt.Sprintf("%q", largeContent)), canonicalLogBodyDigest(fmt.Sprintf("%q", offloadedURI)); inline != off {
+			t.Fatalf("plain string body digest mismatch inline=%q offloaded=%q", inline, off)
+		}
+
+		// GenAI map body inline vs offloaded content parity.
+		inlineMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": largeContent})
+		offloadedMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": offloadedURI})
+		if inline, off := canonicalLogBodyDigest(string(inlineMapJSON)), canonicalLogBodyDigest(string(offloadedMapJSON)); inline != off {
+			t.Fatalf("GenAI map body digest mismatch inline=%q offloaded=%q", inline, off)
+		}
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-l")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		lr.SetSeverityNumber(plog.SeverityNumberWarn)
+		lr.SetSeverityText("WARN")
+		lr.SetEventName("gen_ai.choice")
+		lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/genai")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-offload-1")
+		bm := lr.Body().SetEmptyMap()
+		bm.PutStr("role", "assistant")
+		bm.PutStr("model", "gemini-2.5-pro")
+		bm.PutStr("content", largeContent)
+
+		tracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+		pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{synthesizeInsertID: true})
+		tracker.CommitPending(pending)
+
+		// Offloaded committed row must match the pre-export inline sample checksum.
+		offloadedRow := transform.Row{
+			"timestamp":               ts.UnixMicro(),
+			"timestamp_source":        "time_unix_nano",
+			"time_unix_nano":          ts.UnixNano(),
+			"observed_time_unix_nano": ts.UnixNano(),
+			"receive_time":            ts.UnixMicro(),
+			"receive_time_unix_nano":  ts.UnixNano(),
+			"log_name":                "projects/p/logs/genai",
+			"insert_id":               "ins-offload-1",
+			"service_name":            "svc-l",
+			"severity_number":         int64(plog.SeverityNumberWarn),
+			"severity_text":           "WARN",
+			"event_name":              "gen_ai.choice",
+			"body":                    string(offloadedMapJSON),
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), offloadedRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("offloaded GenAI log body matched = %d, want 1", matched)
+		}
+
+		// Tampering body.content must be caught even with identical identity keys.
+		tamperedMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": largeContent + "X"})
+		tamperedBody := transform.Row{}
+		for k, v := range offloadedRow {
+			tamperedBody[k] = v
+		}
+		tamperedBody["body"] = string(tamperedMapJSON)
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), tamperedBody))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered log body.content was NOT caught (matched=%d)", matched)
+		}
+
+		// Tampering severity_text must be caught.
+		tamperedSev := transform.Row{}
+		for k, v := range offloadedRow {
+			tamperedSev[k] = v
+		}
+		tamperedSev["severity_text"] = "INFO"
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), tamperedSev))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered severity_text was NOT caught (matched=%d)", matched)
+		}
+	})
+
+	t.Run("metrics_detects_value_double_count_and_sum_tampering", func(t *testing.T) {
+		ts := time.Date(2026, 12, 18, 2, 10, 0, 0, time.UTC)
+		startTS := ts.Add(-time.Minute)
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc-m")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("gen_ai.latency_ms")
+		hdp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+		hdp.SetStartTimestamp(pcommon.NewTimestampFromTime(startTS))
+		hdp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		hdp.SetCount(10)
+		hdp.SetSum(42.5)
+		hdp.Attributes().PutStr("model", "gemini")
+
+		tracker := newReconcileSampleTrackerForSignal("metrics", "", 4)
+		pending := prepareReconcileMetricSamples(tracker, md, metricKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1", len(samples))
+		}
+
+		baseRow := transform.Row{
+			"timestamp":              ts.UnixMicro(),
+			"time_unix_nano":         ts.UnixNano(),
+			"start_time_unix_nano":   startTS.UnixNano(),
+			"receive_time":           ts.UnixMicro(),
+			"receive_time_unix_nano": ts.UnixNano(),
+			"metric_name":            "gen_ai.latency_ms",
+			"metric_type":            "HISTOGRAM",
+			"service_name":           "svc-m",
+			"point_fingerprint":      samples[0].Key,
+			"count":                  int64(10),
+			"sum":                    42.5,
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), baseRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("untampered metric matched = %d, want 1", matched)
+		}
+
+		tamperedSum := transform.Row{}
+		for k, v := range baseRow {
+			tamperedSum[k] = v
+		}
+		tamperedSum["sum"] = 99.25
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), tamperedSum))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered metric sum was NOT caught (matched=%d)", matched)
+		}
+
+		tamperedCount := transform.Row{}
+		for k, v := range baseRow {
+			tamperedCount[k] = v
+		}
+		tamperedCount["count"] = int64(11)
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), tamperedCount))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered metric count was NOT caught (matched=%d)", matched)
+		}
+	})
+}
+
+func TestPreflightQuarantineDefaultAndInvalidFaultSchedule(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "collector-quarantine-default.yaml")
+	yamlBody := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    quarantine:
+      enabled: true
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	meta, err := validateCollectorPreflightConfigWithMeta(cfg, "logs")
+	if err != nil {
+		t.Fatalf("validateCollectorPreflightConfigWithMeta valid config error = %v", err)
+	}
+	if !meta.effectiveQuarantineEnabled || meta.effectiveQuarantineTable != "otel_quarantine" {
+		t.Fatalf("meta quarantine = (enabled=%v, table=%q), want (true, %q)",
+			meta.effectiveQuarantineEnabled, meta.effectiveQuarantineTable, "otel_quarantine")
+	}
+
+	badCfg := cfg
+	badCfg.FaultSchedule = "bogus_fault@10s"
+	if _, err := validateCollectorPreflightConfigWithMeta(badCfg, "logs"); err == nil || !strings.Contains(err.Error(), "invalid fault_schedule") {
+		t.Fatalf("expected invalid fault_schedule error, got %v", err)
+	}
+}
+
+func TestRecordTracesEventBoundsIgnoresZeroTimestamp(t *testing.T) {
+	t.Parallel()
+
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	spZero := ss.Spans().AppendEmpty()
+	spZero.SetStartTimestamp(0)
+
+	validTS := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	spValid := ss.Spans().AppendEmpty()
+	spValid.SetStartTimestamp(pcommon.NewTimestampFromTime(validTS))
+
+	tracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+	recordTracesEventBounds(tracker, td)
+	minT, maxT, ok := tracker.EventTimeBounds()
+	if !ok {
+		t.Fatal("EventTimeBounds() ok = false, want true")
+	}
+	if !minT.Equal(validTS) || !maxT.Equal(validTS) {
+		t.Fatalf("EventTimeBounds() = [%v, %v], want [%v, %v] (zero timestamp must not poison min)",
+			minT, maxT, validTS, validTS)
+	}
+}
+
+func TestFaultScheduleRunnerAdvanceToRespectsCancellation(t *testing.T) {
+	t.Parallel()
+
+	sched, err := ParseFaultSchedule("write_429@1s:500ms, write_503@1s:500ms")
+	if err != nil {
+		t.Fatalf("ParseFaultSchedule: %v", err)
+	}
+	start := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+
+	// 1. Pre-canceled context must fire zero rules and record zero scheduled counts.
+	canceledCtx, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	var preFired atomic.Int64
+	rPre := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) { preFired.Add(1); return true, nil },
+		onWrite503: func(context.Context) (bool, error) { preFired.Add(1); return true, nil },
+	})
+	rPre.AdvanceTo(canceledCtx, start, start.Add(2*time.Second))
+	if preFired.Load() != 0 {
+		t.Fatalf("pre-canceled AdvanceTo fired %d callbacks, want 0", preFired.Load())
+	}
+	if sum := rPre.Summary(); len(sum.ScheduledByKind) != 0 {
+		t.Fatalf("pre-canceled AdvanceTo recorded ScheduledByKind = %v, want empty", sum.ScheduledByKind)
+	}
+
+	// 2. Canceling ctx inside the first due rule must prevent the second due rule
+	// from advancing nextFire/activeUntil or inflating ScheduledByKind.
+	midCtx, cancelMid := context.WithCancel(t.Context())
+	var fired429, fired503 atomic.Int64
+	rMid := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) {
+			fired429.Add(1)
+			cancelMid()
+			return true, nil
+		},
+		onWrite503: func(context.Context) (bool, error) {
+			fired503.Add(1)
+			return true, nil
+		},
+	})
+	rMid.AdvanceTo(midCtx, start, start.Add(2*time.Second))
+	if fired429.Load() != 1 || fired503.Load() != 0 {
+		t.Fatalf("mid-cancel fired (429=%d, 503=%d), want (1, 0)", fired429.Load(), fired503.Load())
+	}
+	sum := rMid.Summary()
+	if sum.ScheduledByKind[string(FaultKindWrite429)] != 1 {
+		t.Fatalf("ScheduledByKind[write_429] = %d, want 1", sum.ScheduledByKind[string(FaultKindWrite429)])
+	}
+	if sum.ScheduledByKind[string(FaultKindWrite503)] != 0 {
+		t.Fatalf("ScheduledByKind[write_503] = %d, want 0 (unfired rule must not be counted)", sum.ScheduledByKind[string(FaultKindWrite503)])
+	}
+	rMid.mu.Lock()
+	active503 := rMid.activeUntil[1]
+	rMid.mu.Unlock()
+	if !active503.IsZero() {
+		t.Fatalf("unfired write_503 activeUntil = %v, want zero", active503)
+	}
+}
+
+type cleanEOFWriteServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+}
+
+func (*cleanEOFWriteServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	if _, err := srv.Recv(); err != nil {
+		return err
+	}
+	// Close the stream cleanly with status OK without an error.
+	return nil
+}
+
+func TestBQFakeAuthProxyCleanUpstreamEOFReturnsOKNotUnknown(t *testing.T) {
+	t.Parallel()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	upSrv := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(upSrv, &cleanEOFWriteServer{})
+	go func() { _ = upSrv.Serve(lis) }()
+	defer func() {
+		upSrv.Stop()
+		_ = lis.Close()
+	}()
+
+	proxy, err := startBQFakeAuthProxy(lis.Addr().String(), newRotatingOAuthTokenSource(nil))
+	if err != nil {
+		t.Fatalf("startBQFakeAuthProxy: %v", err)
+	}
+	defer proxy.Close()
+
+	conn, err := grpc.NewClient(proxy.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := storagepb.NewBigQueryWriteClient(conn)
+	stream, err := client.AppendRows(t.Context())
+	if err != nil {
+		t.Fatalf("AppendRows: %v", err)
+	}
+	if err := stream.Send(&storagepb.AppendRowsRequest{WriteStream: "projects/p/datasets/d/tables/t/_default"}); err != nil {
+		t.Fatalf("stream.Send: %v", err)
+	}
+	_, recvErr := stream.Recv()
+	if !errors.Is(recvErr, io.EOF) {
+		t.Fatalf("stream.Recv() err = %v (code=%v), want io.EOF (clean OK)", recvErr, status.Code(recvErr))
+	}
+	if st, isStatus := status.FromError(recvErr); isStatus && st.Code() != codes.OK {
+		t.Fatalf("stream.Recv() returned gRPC status error %v, want clean io.EOF", st)
+	}
 }

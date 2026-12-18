@@ -2176,9 +2176,15 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 	meta.effectiveLabels = maps.Clone(expCfg.Labels)
 	meta.effectiveQuarantineEnabled = expCfg.Quarantine.Enabled
 	meta.effectiveQuarantineTable = strings.TrimSpace(expCfg.Quarantine.Table)
+	if meta.effectiveQuarantineTable == "" {
+		meta.effectiveQuarantineTable = "otel_quarantine"
+	}
 	if strings.TrimSpace(cfg.FaultSchedule) != "" {
-		if sched, sErr := ParseFaultSchedule(cfg.FaultSchedule); sErr == nil &&
-			sched.HasKind(FaultKindCollectorRestart) && !meta.hasPersistentSendingQueueStorage {
+		sched, sErr := ParseFaultSchedule(cfg.FaultSchedule)
+		if sErr != nil {
+			return emptyMeta, fmt.Errorf("invalid fault_schedule %q: %w", cfg.FaultSchedule, sErr)
+		}
+		if sched.HasKind(FaultKindCollectorRestart) && !meta.hasPersistentSendingQueueStorage {
 			return emptyMeta, fmt.Errorf(
 				"fault_schedule includes collector_restart, which requires persistent sending_queue.storage (file_storage*) enabled on collector exporter %q and in service.extensions",
 				diagExporterID,
