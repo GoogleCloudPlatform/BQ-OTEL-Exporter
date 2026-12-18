@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/confmap"
 
@@ -756,8 +757,15 @@ exporters:
 				if !slices.Equal(loaded.Exporter.Redaction.BlockedValuePatterns, wantCfg.Redaction.BlockedValuePatterns) {
 					t.Errorf("blocked_value_patterns = %q, confmap resolved %q", loaded.Exporter.Redaction.BlockedValuePatterns, wantCfg.Redaction.BlockedValuePatterns)
 				}
-				if !reflect.DeepEqual(loaded.Exporter.Labels, wantCfg.Labels) {
-					t.Errorf("labels = %#v, confmap resolved %#v", loaded.Exporter.Labels, wantCfg.Labels)
+				if loaded.Exporter.Labels != nil {
+					t.Errorf("unused labels field should not be decoded, got %#v", loaded.Exporter.Labels)
+				}
+				coercedLabels, err := coerceExpandedForType(expandedString(env["TEST_LABELS"]), reflect.TypeFor[map[string]string](), "bigquery.labels")
+				if err != nil {
+					t.Fatalf("coerceExpandedForType(map[string]string): %v", err)
+				}
+				if !reflect.DeepEqual(coercedLabels, map[string]any{"env": "prod", "team": "data"}) {
+					t.Errorf("coercedLabels = %#v, want env=prod team=data", coercedLabels)
 				}
 				if loaded.Exporter.Endpoint.Insecure != wantCfg.Endpoint.Insecure || !loaded.Exporter.Endpoint.Insecure {
 					t.Errorf("endpoint.insecure = %v, confmap resolved %v", loaded.Exporter.Endpoint.Insecure, wantCfg.Endpoint.Insecure)
@@ -910,7 +918,6 @@ func TestLoadCollectorConfigRealDecodeErrorsNeverLeakSecrets(t *testing.T) {
 		"  bigquery:\n" +
 		"    project: my-proj\n" +
 		"    dataset: my_ds\n" +
-		"    timeout: \"bad " + secretDur + "\\n  * api_key=" + secretBullet + "\"\n" +
 		"    endpoint:\n" +
 		"      insecure: \"" + secretBool + "\\n  * api_key=" + secretBullet + "\"\n" +
 		"    limits:\n" +
@@ -924,15 +931,35 @@ func TestLoadCollectorConfigRealDecodeErrorsNeverLeakSecrets(t *testing.T) {
 		t.Fatalf("expected decode error for invalid typed fields")
 	}
 	msg := err.Error()
-	for _, secret := range []string{secretBullet, secretDur, secretBool, secretInt} {
+	for _, secret := range []string{secretBullet, secretBool, secretInt} {
 		if strings.Contains(msg, secret) {
 			t.Errorf("real confmap decode error leaked %q:\n%s", secret, msg)
 		}
 	}
 	// Field context should still be preserved for operators.
-	for _, field := range []string{"timeout", "endpoint.insecure", "limits.max_value_bytes", "credentials.json"} {
+	for _, field := range []string{"endpoint.insecure", "limits.max_value_bytes", "credentials.json"} {
 		if !strings.Contains(msg, field) {
 			t.Errorf("real confmap decode error dropped field %q:\n%s", field, msg)
+		}
+	}
+
+	// Verify real confmap/mapstructure duration-parse error redaction directly.
+	var durTarget struct {
+		Timeout time.Duration `mapstructure:"timeout"`
+	}
+	durErr := confmap.NewFromStringMap(map[string]any{
+		"timeout": "bad " + secretDur + "\n  * api_key=" + secretBullet,
+	}).Unmarshal(&durTarget)
+	if durErr == nil {
+		t.Fatalf("expected duration decode error")
+	}
+	sanitizedDur := sanitizeConfmapError(durErr)
+	if !strings.Contains(sanitizedDur, "timeout") {
+		t.Errorf("sanitized duration error dropped field name: %q", sanitizedDur)
+	}
+	for _, secret := range []string{secretDur, secretBullet} {
+		if strings.Contains(sanitizedDur, secret) {
+			t.Errorf("sanitized duration error leaked %q: %q", secret, sanitizedDur)
 		}
 	}
 }
@@ -981,4 +1008,326 @@ exporters:
 			}
 		})
 	}
+}
+
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("os.Unsetenv(%q): %v", k, err)
+		}
+	}
+}
+
+func TestLoadCollectorConfigSkipsUnusedSectionsAndProviders(t *testing.T) {
+	unsetEnvForTest(t,
+		"UNSET_LOCATION",
+		"UNSET_KMS",
+		"UNSET_LABEL",
+		"UNSET_TIMEOUT",
+		"UNSET_OFFLOAD_ENABLED",
+		"UNSET_OFFLOAD_BUCKET",
+		"UNSET_QUARANTINE_ENABLED",
+		"UNSET_QUEUE_SIZE",
+		"UNSET_RETRY_MAX",
+		"UNSET_AUTO_CREATE",
+		"UNSET_ADMIN_URL",
+		"UNSET_MAX_REQ",
+		"UNSET_TRACES_KMS",
+		"UNSET_LOGS_TTL",
+		"UNSET_METRICS_STALENESS",
+	)
+
+	cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    location: "${env:UNSET_LOCATION}"
+    kms_key_name: "${file:/nonexistent/kms-key}"
+    labels:
+      env: "${env:UNSET_LABEL}"
+    timeout: "${env:UNSET_TIMEOUT}"
+    auto_create:
+      dataset: "${env:UNSET_AUTO_CREATE}"
+      tables: "${file:/nonexistent/auto-create}"
+    offload:
+      enabled: "${env:UNSET_OFFLOAD_ENABLED}"
+      bucket: "${env:UNSET_OFFLOAD_BUCKET}"
+      authorizer: "${file:/nonexistent/offload-auth}"
+    quarantine:
+      enabled: "${env:UNSET_QUARANTINE_ENABLED}"
+      table: "${file:/nonexistent/quarantine-table}"
+    sending_queue:
+      enabled: true
+      queue_size: "${env:UNSET_QUEUE_SIZE}"
+      storage: "${file:/nonexistent/storage-ext}"
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: "${env:UNSET_RETRY_MAX}"
+    traces:
+      table: custom_spans
+      kms_key_name: "${env:UNSET_TRACES_KMS}"
+    logs:
+      table: custom_logs
+      partition_expiration_days: "${env:UNSET_LOGS_TTL}"
+      synthesize_insert_id: false
+    metrics:
+      table: custom_metrics
+      max_staleness: "${env:UNSET_METRICS_STALENESS}"
+    endpoint:
+      url: https://bigquerystorage.googleapis.com:443
+      admin_url: "${env:UNSET_ADMIN_URL}"
+    write:
+      stream_pool_size: 4
+      max_request_bytes: "${env:UNSET_MAX_REQ}"
+      compression: "${file:/nonexistent/compression}"
+`
+	loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "unused-sections.yaml", "")
+	if err != nil {
+		t.Fatalf("LoadCollectorConfigReader failed on unused Collector sections: %v", err)
+	}
+	if loaded.Exporter.Project != "my-proj" || loaded.Exporter.Dataset != "my_ds" {
+		t.Errorf("project/dataset = %q/%q, want my-proj/my_ds", loaded.Exporter.Project, loaded.Exporter.Dataset)
+	}
+	if loaded.Exporter.Traces.Table != "custom_spans" || loaded.Exporter.Logs.Table != "custom_logs" || loaded.Exporter.Metrics.Table != "custom_metrics" {
+		t.Errorf("tables = %q/%q/%q", loaded.Exporter.Traces.Table, loaded.Exporter.Logs.Table, loaded.Exporter.Metrics.Table)
+	}
+	if loaded.Exporter.Logs.SynthesizeInsertID {
+		t.Errorf("logs.synthesize_insert_id = true, want false")
+	}
+	if loaded.Exporter.Write.StreamPoolSize != 4 {
+		t.Errorf("write.stream_pool_size = %d, want 4", loaded.Exporter.Write.StreamPoolSize)
+	}
+	if loaded.Exporter.Endpoint.URL != "https://bigquerystorage.googleapis.com:443" {
+		t.Errorf("endpoint.url = %q", loaded.Exporter.Endpoint.URL)
+	}
+}
+
+func TestLoadCollectorConfigWithOptionsScopedOverridesAndUnknownKeys(t *testing.T) {
+	t.Run("every CLI-overridable field skips expansion when overridden and fails closed when not overridden", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			flagName    string
+			yamlSnippet string
+			unsetVar    string
+		}{
+			{
+				name:        "project",
+				flagName:    "project",
+				yamlSnippet: "    project: \"${env:UNSET_OV_PROJECT}\"\n    dataset: my_ds\n",
+				unsetVar:    "UNSET_OV_PROJECT",
+			},
+			{
+				name:        "dataset",
+				flagName:    "dataset",
+				yamlSnippet: "    project: my-proj\n    dataset: \"${env:UNSET_OV_DATASET}\"\n",
+				unsetVar:    "UNSET_OV_DATASET",
+			},
+			{
+				name:        "traces.table",
+				flagName:    "traces-table",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    traces:\n      table: \"${env:UNSET_OV_TRACES_TBL}\"\n",
+				unsetVar:    "UNSET_OV_TRACES_TBL",
+			},
+			{
+				name:        "logs.table",
+				flagName:    "logs-table",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    logs:\n      table: \"${env:UNSET_OV_LOGS_TBL}\"\n",
+				unsetVar:    "UNSET_OV_LOGS_TBL",
+			},
+			{
+				name:        "logs.log_name_attribute",
+				flagName:    "log-name-attribute",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    logs:\n      log_name_attribute: \"${env:UNSET_OV_LOG_NAME}\"\n",
+				unsetVar:    "UNSET_OV_LOG_NAME",
+			},
+			{
+				name:        "logs.insert_id_attribute",
+				flagName:    "insert-id-attribute",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    logs:\n      insert_id_attribute: \"${env:UNSET_OV_INSERT_ID}\"\n",
+				unsetVar:    "UNSET_OV_INSERT_ID",
+			},
+			{
+				name:        "metrics.table",
+				flagName:    "metrics-table",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    metrics:\n      table: \"${env:UNSET_OV_METRICS_TBL}\"\n",
+				unsetVar:    "UNSET_OV_METRICS_TBL",
+			},
+			{
+				name:        "write.stream_pool_size",
+				flagName:    "stream-pool-size",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    write:\n      stream_pool_size: \"${env:UNSET_OV_POOL_SIZE}\"\n",
+				unsetVar:    "UNSET_OV_POOL_SIZE",
+			},
+			{
+				name:        "redaction.enabled",
+				flagName:    "redact",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: \"${env:UNSET_OV_REDACT_EN}\"\n",
+				unsetVar:    "UNSET_OV_REDACT_EN",
+			},
+			{
+				name:        "redaction.blocked_keys",
+				flagName:    "redact-keys",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: \"${env:UNSET_OV_REDACT_EN_IMP}\"\n      blocked_keys: \"${env:UNSET_OV_REDACT_KEYS}\"\n",
+				unsetVar:    "UNSET_OV_REDACT_EN_IMP",
+			},
+			{
+				name:        "redaction.disable_default_keys",
+				flagName:    "redact-disable-default-keys",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      disable_default_keys: \"${env:UNSET_OV_DISABLE_DEF}\"\n",
+				unsetVar:    "UNSET_OV_DISABLE_DEF",
+			},
+			{
+				name:        "redaction.blocked_value_patterns",
+				flagName:    "redact-value-pattern",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      blocked_value_patterns: \"${env:UNSET_OV_VAL_PATS}\"\n",
+				unsetVar:    "UNSET_OV_VAL_PATS",
+			},
+			{
+				name:        "redaction.mask_replacement",
+				flagName:    "redact-mask-replacement",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      mask_replacement: \"${env:UNSET_OV_MASK_REPL}\"\n",
+				unsetVar:    "UNSET_OV_MASK_REPL",
+			},
+			{
+				name:        "redaction.redact_log_body",
+				flagName:    "redact-log-body",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      redact_log_body: \"${env:UNSET_OV_LOG_BODY}\"\n",
+				unsetVar:    "UNSET_OV_LOG_BODY",
+			},
+			{
+				name:        "credentials.quota_project",
+				flagName:    "quota-project",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    credentials:\n      quota_project: \"${env:UNSET_OV_QUOTA_PROJ}\"\n",
+				unsetVar:    "UNSET_OV_QUOTA_PROJ",
+			},
+			{
+				name:        "credentials.universe_domain",
+				flagName:    "universe-domain",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    credentials:\n      universe_domain: \"${env:UNSET_OV_UNIV_DOM}\"\n",
+				unsetVar:    "UNSET_OV_UNIV_DOM",
+			},
+			{
+				name:        "credentials auth sources via credentials-file",
+				flagName:    "credentials-file",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    credentials:\n      file: \"${file:/nonexistent/sa.json}\"\n      json: \"${env:UNSET_OV_CRED_JSON}\"\n      impersonate_service_account: \"${env:UNSET_OV_IMP_SA}\"\n      impersonate_delegates: \"${env:UNSET_OV_IMP_DEL}\"\n",
+				unsetVar:    "unsupported config provider",
+			},
+			{
+				name:        "credentials auth sources via impersonate-service-account",
+				flagName:    "impersonate-service-account",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    credentials:\n      file: \"${env:UNSET_OV_CRED_FILE}\"\n      json: \"${env:UNSET_OV_CRED_JSON}\"\n      impersonate_service_account: \"${env:UNSET_OV_IMP_SA}\"\n      impersonate_delegates: \"${env:UNSET_OV_IMP_DEL}\"\n",
+				unsetVar:    "UNSET_OV_CRED_FILE",
+			},
+			{
+				name:        "endpoint via bigquery-endpoint",
+				flagName:    "bigquery-endpoint",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    endpoint:\n      url: \"${env:UNSET_OV_EP_URL}\"\n      admin_url: \"${file:/nonexistent/admin}\"\n      insecure: \"${env:UNSET_OV_EP_INSEC}\"\n      without_authentication: \"${env:UNSET_OV_EP_NOAUTH}\"\n",
+				unsetVar:    "UNSET_OV_EP_URL",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if !strings.Contains(tc.unsetVar, " ") {
+					unsetEnvForTest(t, tc.unsetVar)
+				}
+				fullYAML := "exporters:\n  bigquery:\n" + tc.yamlSnippet
+
+				// When overridden by CLI flag, loading succeeds without expanding the overridden field.
+				if _, err := LoadCollectorConfigReaderWithOptions(
+					strings.NewReader(fullYAML),
+					"override.yaml",
+					"",
+					LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{tc.flagName: true}},
+				); err != nil {
+					t.Fatalf("with -%s override, expected success, got: %v", tc.flagName, err)
+				}
+
+				// Without CLI override, loading must fail closed.
+				_, err := LoadCollectorConfigReaderWithOptions(
+					strings.NewReader(fullYAML),
+					"no-override.yaml",
+					"",
+					LoadCollectorConfigOptions{},
+				)
+				if err == nil {
+					t.Fatalf("without -%s override, expected fail-closed error, got nil", tc.flagName)
+				}
+				if !strings.Contains(err.Error(), tc.unsetVar) {
+					t.Errorf("without -%s override, err = %q, want substring %q", tc.flagName, err, tc.unsetVar)
+				}
+			})
+		}
+	})
+
+	t.Run("partial subtree override preserves sibling expansion and non-overridable fields fail closed", func(t *testing.T) {
+		unsetEnvForTest(t, "UNSET_STS_AUD", "UNSET_LIMITS_DEPTH")
+		t.Setenv("SET_QUOTA_PROJ", "billing-proj-1")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    credentials:
+      file: "${file:/nonexistent/ignored-when-overridden}"
+      quota_project: "${env:SET_QUOTA_PROJ}"
+      sts_audience: "${env:UNSET_STS_AUD}"
+`
+		// Overriding credentials-file skips credentials.file, still expands quota_project, and fails closed on sts_audience.
+		_, err := LoadCollectorConfigReaderWithOptions(
+			strings.NewReader(cfgYAML),
+			"partial-creds.yaml",
+			"",
+			LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{"credentials-file": true}},
+		)
+		if err == nil || !strings.Contains(err.Error(), "UNSET_STS_AUD") {
+			t.Fatalf("err = %v, want UNSET_STS_AUD error", err)
+		}
+
+		t.Setenv("UNSET_STS_AUD", "https://sts.partner.example")
+		loaded, err := LoadCollectorConfigReaderWithOptions(
+			strings.NewReader(cfgYAML),
+			"partial-creds-ok.yaml",
+			"",
+			LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{"credentials-file": true}},
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if loaded.Exporter.Credentials.QuotaProject != "billing-proj-1" ||
+			loaded.Exporter.Credentials.STSAudience != "https://sts.partner.example" ||
+			loaded.Exporter.Credentials.File != "" {
+			t.Errorf("credentials = %+v", loaded.Exporter.Credentials)
+		}
+
+		// limits.* has no CLI flag override and must always fail closed on unset env.
+		limitsYAML := "exporters:\n  bigquery:\n    project: my-proj\n    dataset: my_ds\n    limits:\n      max_nesting_depth: \"${env:UNSET_LIMITS_DEPTH}\"\n"
+		if _, err := LoadCollectorConfigReader(strings.NewReader(limitsYAML), "limits.yaml", ""); err == nil || !strings.Contains(err.Error(), "UNSET_LIMITS_DEPTH") {
+			t.Fatalf("limits unset env err = %v, want UNSET_LIMITS_DEPTH", err)
+		}
+	})
+
+	t.Run("unknown typo keys are still rejected without expanding secrets", func(t *testing.T) {
+		const secret = "UNKNOWN_KEY_SECRET_DO_NOT_LEAK"
+		typoYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    projct_typo: "${file:/secret/` + secret + `}"
+`
+		_, err := LoadCollectorConfigReader(strings.NewReader(typoYAML), "typo.yaml", "")
+		if err == nil {
+			t.Fatalf("expected unknown key error for typo")
+		}
+		if !strings.Contains(err.Error(), "projct_typo") {
+			t.Errorf("err = %q, want invalid key projct_typo", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("err leaked secret from unknown key: %q", err)
+		}
+	})
 }

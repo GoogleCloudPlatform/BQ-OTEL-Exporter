@@ -331,7 +331,10 @@ Pass `-config` (and `-exporter` when the Collector config defines multiple
 `credentials.*`, `endpoint.*`, `logs.*` (including `synthesize_insert_id`),
 `redaction.*`, `limits.*`, and `write.stream_pool_size` directly from your
 deployment's Collector config. Any explicit CLI flag overrides the value from
-YAML:
+YAML. `${...}` references are expanded only on keys consumed by
+`bq-otel-backfill` that are not overridden by CLI flags, so unused Collector
+settings (such as `location`, `offload.*`, `quarantine.*`, or `sending_queue.*`)
+and CLI-overridden fields do not require environment variables to be set:
 
 ```bash
 bq-otel-backfill \

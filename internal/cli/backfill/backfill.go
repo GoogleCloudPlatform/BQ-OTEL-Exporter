@@ -372,11 +372,16 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 	if mask == "" {
 		mask = redact.DefaultMaskReplacement
 	}
+	var maxNestingDepth int
+	if c.Limits != nil {
+		maxNestingDepth = c.Limits.MaxNestingDepth
+	}
 	rd, err := redact.New(redact.Config{
 		BlockedKeys:          keys,
 		BlockedValuePatterns: c.BlockedValuePatterns,
 		MaskReplacement:      mask,
 		RedactLogBody:        c.RedactLogBody,
+		MaxNestingDepth:      maxNestingDepth,
 	})
 	if err != nil {
 		return nil, err

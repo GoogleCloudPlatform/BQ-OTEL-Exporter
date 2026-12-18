@@ -160,7 +160,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		yamlExtras *yamlAuthExtras
 	)
 	if *configPath != "" {
-		loaded, err := LoadCollectorConfig(*configPath, *exporterID)
+		loaded, err := LoadCollectorConfigWithOptions(*configPath, *exporterID, LoadCollectorConfigOptions{
+			OverriddenFlags: visited,
+		})
 		if err != nil {
 			return usage("%v", err)
 		}

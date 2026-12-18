@@ -1372,3 +1372,215 @@ exporters:
 		})
 	}
 }
+
+func TestCLIConfigRepoExamplesWithOverridesAndUnsetEnv(t *testing.T) {
+	for _, relPath := range []string{
+		filepath.Join("..", "..", "example", "otel-collector-config.yml"),
+		filepath.Join("..", "..", "example", "otel-collector-high-volume-logs.yaml"),
+	} {
+		t.Run(filepath.Base(relPath)+"_cli_overrides_unset_env", func(t *testing.T) {
+			unsetEnvForTest(t, "BQ_PROJECT", "BQ_DATASET", "BQ_LOCATION")
+			e := startEnv(t)
+			e.gcs.put("exports/a.jsonl", jsonl(spansLine, logsLine))
+
+			code, stdout, stderr := runCommand(t,
+				"-source-gcs-prefix="+testSource,
+				"-config="+relPath,
+				"-project=cli-override-proj",
+				"-dataset=cli_override_ds",
+				"-dry-run",
+			)
+			if code != 0 {
+				t.Fatalf("exit=%d, want 0 (stderr=%q, stdout:\n%s)", code, stderr, stdout)
+			}
+			if !strings.Contains(stdout, "cli-override-proj.cli_override_ds") {
+				t.Errorf("stdout missing overridden destination:\n%s", stdout)
+			}
+		})
+
+		t.Run(filepath.Base(relPath)+"_env_project_dataset_unset_location", func(t *testing.T) {
+			unsetEnvForTest(t, "BQ_LOCATION")
+			t.Setenv("BQ_PROJECT", "env-example-proj")
+			t.Setenv("BQ_DATASET", "env_example_ds")
+			e := startEnv(t)
+			e.gcs.put("exports/a.jsonl", jsonl(spansLine, logsLine))
+
+			code, stdout, stderr := runCommand(t,
+				"-source-gcs-prefix="+testSource,
+				"-config="+relPath,
+				"-dry-run",
+			)
+			if code != 0 {
+				t.Fatalf("exit=%d, want 0 (stderr=%q, stdout:\n%s)", code, stderr, stdout)
+			}
+			if !strings.Contains(stdout, "env-example-proj.env_example_ds") {
+				t.Errorf("stdout missing env destination:\n%s", stdout)
+			}
+		})
+
+		t.Run(filepath.Base(relPath)+"_unset_project_without_override_fails_closed", func(t *testing.T) {
+			unsetEnvForTest(t, "BQ_PROJECT", "BQ_LOCATION")
+			t.Setenv("BQ_DATASET", "env_example_ds")
+
+			code, _, stderr := runCommand(t,
+				"-source-gcs-prefix="+testSource,
+				"-config="+relPath,
+				"-dry-run",
+			)
+			if code != 2 {
+				t.Fatalf("exit=%d, want 2 (stderr=%q)", code, stderr)
+			}
+			if !strings.Contains(stderr, "BQ_PROJECT") {
+				t.Errorf("stderr=%q, want unset BQ_PROJECT error", stderr)
+			}
+		})
+	}
+}
+
+func TestCLIConfigLimitsMaxNestingDepthPreservesDeepAttributeWithRedaction(t *testing.T) {
+	// Build a depth-18 nested kvlistValue attribute inside an OTLP traces JSONL line.
+	const deepVal = "deep-cli-value-18"
+	nestedVal := `{"stringValue":"` + deepVal + `"}`
+	for range 17 {
+		nestedVal = `{"kvlistValue":{"values":[{"key":"n","value":` + nestedVal + `}]}}`
+	}
+	deepSpanLine := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"deep-op","startTimeUnixNano":"1741944413589793000","endTimeUnixNano":"1741944413689793000","attributes":[{"key":"authorization","value":{"stringValue":"Bearer cli-secret"}},{"key":"nested","value":` + nestedVal + `}]}]}]}]}`
+
+	yamlPath := filepath.Join(t.TempDir(), "deep-limits.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`
+exporters:
+  bigquery:
+    project: yaml-project
+    dataset: yaml_dataset
+    redaction:
+      enabled: true
+    limits:
+      max_nesting_depth: 20
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	e := startEnv(t)
+	e.gcs.put("exports/deep.jsonl", jsonl(deepSpanLine))
+	code, stdout, stderr := runCommand(t,
+		"-source-gcs-prefix="+testSource,
+		"-config="+yamlPath,
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+	}
+	rows := e.bq.Rows("otel_spans")
+	if len(rows) != 1 {
+		t.Fatalf("otel_spans rows = %d, want 1", len(rows))
+	}
+	attrsDump := strings.Join(column(rows, "attributes"), " ")
+	if !strings.Contains(attrsDump, deepVal) {
+		t.Errorf("depth-18 attribute value was silently redacted: %s", attrsDump)
+	}
+	if strings.Contains(attrsDump, "Bearer cli-secret") {
+		t.Errorf("authorization secret leaked to BigQuery: %s", attrsDump)
+	}
+}
+
+func TestCLIConfigOverriddenFieldsAndIgnoredSectionsEndToEnd(t *testing.T) {
+	unsetEnvForTest(t,
+		"UNSET_CLI_PROJECT",
+		"UNSET_CLI_DATASET",
+		"UNSET_CLI_LOCATION",
+		"UNSET_CLI_TRACES",
+		"UNSET_CLI_LOGS",
+		"UNSET_CLI_METRICS",
+		"UNSET_CLI_POOL",
+		"UNSET_CLI_LOG_NAME",
+		"UNSET_CLI_INSERT_ID",
+		"UNSET_CLI_REDACT_EN",
+		"UNSET_CLI_REDACT_KEYS",
+		"UNSET_CLI_QUOTA",
+		"UNSET_CLI_UNIVERSE",
+		"UNSET_CLI_EP_URL",
+		"UNSET_CLI_EP_INSEC",
+		"UNSET_CLI_CRED_JSON",
+		"UNSET_CLI_OFFLOAD_BUCKET",
+		"UNSET_CLI_QUARANTINE_TBL",
+	)
+
+	yamlPath := filepath.Join(t.TempDir(), "all-overridden.yaml")
+	if err := os.WriteFile(yamlPath, []byte(`
+exporters:
+  bigquery:
+    project: "${env:UNSET_CLI_PROJECT}"
+    dataset: "${env:UNSET_CLI_DATASET}"
+    location: "${env:UNSET_CLI_LOCATION}"
+    offload:
+      enabled: true
+      bucket: "${env:UNSET_CLI_OFFLOAD_BUCKET}"
+    quarantine:
+      enabled: true
+      table: "${env:UNSET_CLI_QUARANTINE_TBL}"
+    sending_queue:
+      enabled: true
+      storage: "${file:/nonexistent/queue-ext}"
+    traces:
+      table: "${env:UNSET_CLI_TRACES}"
+    logs:
+      table: "${env:UNSET_CLI_LOGS}"
+      log_name_attribute: "${env:UNSET_CLI_LOG_NAME}"
+      insert_id_attribute: "${env:UNSET_CLI_INSERT_ID}"
+    metrics:
+      table: "${env:UNSET_CLI_METRICS}"
+    write:
+      stream_pool_size: "${env:UNSET_CLI_POOL}"
+    redaction:
+      enabled: "${env:UNSET_CLI_REDACT_EN}"
+      blocked_keys: "${env:UNSET_CLI_REDACT_KEYS}"
+    credentials:
+      file: "${file:/nonexistent/collector-sa.json}"
+      json: "${env:UNSET_CLI_CRED_JSON}"
+      quota_project: "${env:UNSET_CLI_QUOTA}"
+      universe_domain: "${env:UNSET_CLI_UNIVERSE}"
+    endpoint:
+      url: "${env:UNSET_CLI_EP_URL}"
+      insecure: "${env:UNSET_CLI_EP_INSEC}"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"scoped-cli-token","token_type":"Bearer","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+	cliCredFile := writeBackfillExtCreds(t, tokenSrv.URL, "")
+
+	gcs := &fakeGCS{objects: map[string][]byte{}}
+	gcs.put("exports/a.jsonl", jsonl(spansLine, logsLine))
+	gcsSrv := httptest.NewServer(gcs)
+	defer gcsSrv.Close()
+
+	code, stdout, stderr := runCommand(t,
+		"-source-gcs-prefix="+testSource,
+		"-config="+yamlPath,
+		"-project=cli-proj",
+		"-dataset=cli_ds",
+		"-traces-table=cli_spans",
+		"-logs-table=cli_logs",
+		"-metrics-table=cli_metrics",
+		"-stream-pool-size=2",
+		"-log-name-attribute=cli.log_name",
+		"-insert-id-attribute=cli.insert_id",
+		"-redact=false",
+		"-redact-keys=x-cli-key",
+		"-quota-project=cli-quota-proj",
+		"-universe-domain=googleapis.com",
+		"-credentials-file="+cliCredFile,
+		"-bigquery-endpoint=https://bigquerystorage.googleapis.com:443",
+		"-storage-endpoint="+gcsSrv.URL,
+		"-dry-run",
+	)
+	if code != 0 {
+		t.Fatalf("exit=%d, want 0 (stderr=%q, stdout:\n%s)", code, stderr, stdout)
+	}
+	if !strings.Contains(stdout, "cli-proj.cli_ds") {
+		t.Errorf("stdout missing overridden destination:\n%s", stdout)
+	}
+}

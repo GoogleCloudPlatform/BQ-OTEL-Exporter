@@ -46,10 +46,155 @@ type LoadedCollectorConfig struct {
 	Exporter   *bigqueryexporter.Config
 }
 
+// LoadCollectorConfigOptions customizes Collector YAML loading.
+type LoadCollectorConfigOptions struct {
+	// OverriddenFlags names CLI flags explicitly set on the command line
+	// (such as "project", "dataset", "traces-table", "credentials-file", or
+	// "bigquery-endpoint"). YAML keys overridden by those flags are skipped
+	// without expanding ${...} references or decoding their values.
+	OverriddenFlags map[string]bool
+}
+
+// consumedFieldScope describes which keys of a bigquery exporter YAML mapping
+// bq-otel-backfill actually consumes after accounting for CLI overrides.
+// Only keys matching this scope have ${...} references expanded and decoded.
+type consumedFieldScope struct {
+	leaf     bool
+	children map[string]consumedFieldScope
+}
+
+func backfillConsumedScope(overridden map[string]bool) consumedFieldScope {
+	isSet := func(name string) bool { return overridden[name] }
+
+	top := map[string]consumedFieldScope{}
+	if !isSet("project") {
+		top["project"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("dataset") {
+		top["dataset"] = consumedFieldScope{leaf: true}
+	}
+
+	if !isSet("traces-table") {
+		top["traces"] = consumedFieldScope{
+			children: map[string]consumedFieldScope{
+				"table": {leaf: true},
+			},
+		}
+	}
+
+	logsChildren := map[string]consumedFieldScope{
+		"synthesize_insert_id": {leaf: true},
+	}
+	if !isSet("logs-table") {
+		logsChildren["table"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("log-name-attribute") {
+		logsChildren["log_name_attribute"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("insert-id-attribute") {
+		logsChildren["insert_id_attribute"] = consumedFieldScope{leaf: true}
+	}
+	top["logs"] = consumedFieldScope{children: logsChildren}
+
+	if !isSet("metrics-table") {
+		top["metrics"] = consumedFieldScope{
+			children: map[string]consumedFieldScope{
+				"table": {leaf: true},
+			},
+		}
+	}
+
+	if !isSet("stream-pool-size") {
+		top["write"] = consumedFieldScope{
+			children: map[string]consumedFieldScope{
+				"stream_pool_size": {leaf: true},
+			},
+		}
+	}
+
+	top["limits"] = consumedFieldScope{
+		children: map[string]consumedFieldScope{
+			"max_attribute_count":     {leaf: true},
+			"max_event_count":         {leaf: true},
+			"max_link_count":          {leaf: true},
+			"max_nesting_depth":       {leaf: true},
+			"max_collection_size":     {leaf: true},
+			"max_attribute_key_bytes": {leaf: true},
+			"max_value_bytes":         {leaf: true},
+		},
+	}
+
+	redactChildren := map[string]consumedFieldScope{}
+	cliRedactOther := isSet("redact-keys") ||
+		isSet("redact-disable-default-keys") ||
+		isSet("redact-value-pattern") ||
+		isSet("redact-mask-replacement") ||
+		isSet("redact-log-body")
+	if !isSet("redact") && !cliRedactOther {
+		redactChildren["enabled"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("redact-keys") {
+		redactChildren["blocked_keys"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("redact-disable-default-keys") {
+		redactChildren["disable_default_keys"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("redact-value-pattern") {
+		redactChildren["blocked_value_patterns"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("redact-mask-replacement") {
+		redactChildren["mask_replacement"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("redact-log-body") {
+		redactChildren["redact_log_body"] = consumedFieldScope{leaf: true}
+	}
+	if len(redactChildren) > 0 {
+		top["redaction"] = consumedFieldScope{children: redactChildren}
+	}
+
+	credsChildren := map[string]consumedFieldScope{
+		"sts_audience": {leaf: true},
+	}
+	if !isSet("quota-project") {
+		credsChildren["quota_project"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("universe-domain") {
+		credsChildren["universe_domain"] = consumedFieldScope{leaf: true}
+	}
+	if !isSet("credentials-file") && !isSet("impersonate-service-account") {
+		credsChildren["file"] = consumedFieldScope{leaf: true}
+		credsChildren["json"] = consumedFieldScope{leaf: true}
+		credsChildren["impersonate_service_account"] = consumedFieldScope{leaf: true}
+		credsChildren["impersonate_delegates"] = consumedFieldScope{leaf: true}
+	}
+	top["credentials"] = consumedFieldScope{children: credsChildren}
+
+	if !isSet("bigquery-endpoint") {
+		top["endpoint"] = consumedFieldScope{
+			children: map[string]consumedFieldScope{
+				"url":                    {leaf: true},
+				"insecure":               {leaf: true},
+				"without_authentication": {leaf: true},
+			},
+		}
+	}
+
+	return consumedFieldScope{children: top}
+}
+
 // LoadCollectorConfig reads an OpenTelemetry Collector YAML file (or pipe such
-// as /dev/stdin) and decodes the selected bigquery exporter block via
-// go.opentelemetry.io/collector/confmap into *bigqueryexporter.Config.
+// as /dev/stdin) and decodes the consumed keys of the selected bigquery
+// exporter block via go.opentelemetry.io/collector/confmap into
+// *bigqueryexporter.Config.
 func LoadCollectorConfig(path, exporterID string) (*LoadedCollectorConfig, error) {
+	return LoadCollectorConfigWithOptions(path, exporterID, LoadCollectorConfigOptions{})
+}
+
+// LoadCollectorConfigWithOptions reads an OpenTelemetry Collector YAML file
+// (or pipe such as /dev/stdin) and decodes only the keys of the selected
+// bigquery exporter block consumed by bq-otel-backfill that are not overridden
+// by opts.OverriddenFlags.
+func LoadCollectorConfigWithOptions(path, exporterID string, opts LoadCollectorConfigOptions) (*LoadedCollectorConfig, error) {
 	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, 0) {
 		return nil, errors.New("invalid -config: path must not be blank or contain NUL bytes")
 	}
@@ -66,12 +211,19 @@ func LoadCollectorConfig(path, exporterID string) (*LoadedCollectorConfig, error
 	if info.IsDir() {
 		return nil, fmt.Errorf("reading -config %q: path is a directory", path)
 	}
-	return LoadCollectorConfigReader(f, path, exporterID)
+	return LoadCollectorConfigReaderWithOptions(f, path, exporterID, opts)
 }
 
-// LoadCollectorConfigReader decodes the selected bigquery exporter block from
-// an io.Reader carrying an OpenTelemetry Collector YAML document.
+// LoadCollectorConfigReader decodes the consumed keys of the selected bigquery
+// exporter block from an io.Reader carrying an OpenTelemetry Collector YAML
+// document.
 func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*LoadedCollectorConfig, error) {
+	return LoadCollectorConfigReaderWithOptions(r, sourceName, exporterID, LoadCollectorConfigOptions{})
+}
+
+// LoadCollectorConfigReaderWithOptions decodes only the consumed, non-overridden
+// keys of the selected bigquery exporter block from r.
+func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID string, opts LoadCollectorConfigOptions) (*LoadedCollectorConfig, error) {
 	if exporterID != "" {
 		if err := validateBigQueryComponentID(exporterID); err != nil {
 			return nil, err
@@ -121,6 +273,9 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
 
+	rootType := reflect.TypeFor[bigqueryexporter.Config]()
+	scope := backfillConsumedScope(opts.OverriddenFlags)
+
 	rawMap := map[string]any{}
 	if selectedNode != nil && (selectedNode.Kind != yaml.ScalarNode || selectedNode.Tag != "!!null") {
 		if selectedNode.Kind == yaml.AliasNode {
@@ -134,7 +289,7 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
 		budget := maxExpandedYAMLNodes
-		expanded, err := decodeAndExpandNode(selectedNode, selectedID, map[*yaml.Node]struct{}{}, &budget, true)
+		expanded, err := decodeAndExpandScopedNode(selectedNode, rootType, scope, selectedID, map[*yaml.Node]struct{}{}, &budget, true)
 		if err != nil {
 			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 		}
@@ -145,7 +300,7 @@ func LoadCollectorConfigReader(r io.Reader, sourceName, exporterID string) (*Loa
 		rawMap = m
 	}
 
-	coercedAny, err := coerceExpandedForType(rawMap, reflect.TypeFor[bigqueryexporter.Config](), selectedID)
+	coercedAny, err := coerceExpandedForTypeScoped(rawMap, rootType, scope, selectedID)
 	if err != nil {
 		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
@@ -266,7 +421,15 @@ func unwrapAlias(node *yaml.Node) (*yaml.Node, error) {
 	return cur, nil
 }
 
-func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*yaml.Node]struct{}, nodeBudget *int, expandEnv bool) (any, error) {
+func decodeAndExpandScopedNode(
+	node *yaml.Node,
+	target reflect.Type,
+	scope consumedFieldScope,
+	fieldPath string,
+	activeAliases map[*yaml.Node]struct{},
+	nodeBudget *int,
+	expandEnv bool,
+) (any, error) {
 	if node == nil {
 		return nil, nil
 	}
@@ -276,16 +439,16 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 	*nodeBudget--
 
 	if node.Kind == yaml.AliasNode {
-		target := node.Alias
-		if target == nil {
+		targetNode := node.Alias
+		if targetNode == nil {
 			return nil, fmt.Errorf("%s: unresolved YAML alias at line %d", fieldPath, node.Line)
 		}
-		if _, cyclic := activeAliases[target]; cyclic {
+		if _, cyclic := activeAliases[targetNode]; cyclic {
 			return nil, fmt.Errorf("%s: circular YAML alias at line %d", fieldPath, node.Line)
 		}
-		activeAliases[target] = struct{}{}
-		val, err := decodeAndExpandNode(target, fieldPath, activeAliases, nodeBudget, expandEnv)
-		delete(activeAliases, target)
+		activeAliases[targetNode] = struct{}{}
+		val, err := decodeAndExpandScopedNode(targetNode, target, scope, fieldPath, activeAliases, nodeBudget, expandEnv)
+		delete(activeAliases, targetNode)
 		return val, err
 	}
 	if node.Anchor != "" {
@@ -294,10 +457,17 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 			defer delete(activeAliases, node)
 		}
 	}
+	for target != nil && target.Kind() == reflect.Pointer {
+		target = target.Elem()
+	}
 	switch node.Kind {
 	case yaml.MappingNode:
 		out := make(map[string]any, len(node.Content)/2)
 		seen := make(map[string]struct{}, len(node.Content)/2)
+		var knownFields map[string]reflect.Type
+		if !scope.leaf {
+			knownFields = structFieldTypes(target)
+		}
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			kNode, vNode := node.Content[i], node.Content[i+1]
 			if kNode.Kind != yaml.ScalarNode {
@@ -308,7 +478,29 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 				return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, key, kNode.Line)
 			}
 			seen[key] = struct{}{}
-			val, err := decodeAndExpandNode(vNode, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
+			if !scope.leaf {
+				childScope, consumed := scope.children[key]
+				if !consumed {
+					if _, known := knownFields[key]; known {
+						// Known bigquery exporter field that is either unused
+						// by bq-otel-backfill or overridden by an explicit CLI
+						// flag: skip without expanding ${...} or decoding.
+						continue
+					}
+					// Preserve unknown keys with a benign placeholder so
+					// confmap.Unmarshal still rejects typos without expanding
+					// ${...} references or echoing secret values.
+					out[key] = ""
+					continue
+				}
+				val, err := decodeAndExpandScopedNode(vNode, knownFields[key], childScope, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
+				if err != nil {
+					return nil, err
+				}
+				out[key] = val
+				continue
+			}
+			val, err := decodeAndExpandScopedNode(vNode, nil, scope, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
 			if err != nil {
 				return nil, err
 			}
@@ -317,9 +509,13 @@ func decodeAndExpandNode(node *yaml.Node, fieldPath string, activeAliases map[*y
 		return out, nil
 
 	case yaml.SequenceNode:
+		var elemType reflect.Type
+		if target != nil && target.Kind() == reflect.Slice {
+			elemType = target.Elem()
+		}
 		out := make([]any, 0, len(node.Content))
 		for i, elem := range node.Content {
-			val, err := decodeAndExpandNode(elem, fmt.Sprintf("%s[%d]", fieldPath, i), activeAliases, nodeBudget, expandEnv)
+			val, err := decodeAndExpandScopedNode(elem, elemType, consumedFieldScope{leaf: true}, fmt.Sprintf("%s[%d]", fieldPath, i), activeAliases, nodeBudget, expandEnv && scope.leaf)
 			if err != nil {
 				return nil, err
 			}
@@ -595,6 +791,10 @@ func resolveEnvReference(expr string, exprMask []bool) (string, []bool, error) {
 // configopaque.String targets (including numeric strings and JSON payloads)
 // verbatim.
 func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any, error) {
+	return coerceExpandedForTypeScoped(val, target, consumedFieldScope{leaf: true}, fieldPath)
+}
+
+func coerceExpandedForTypeScoped(val any, target reflect.Type, scope consumedFieldScope, fieldPath string) (any, error) {
 	for target != nil && target.Kind() == reflect.Pointer {
 		target = target.Elem()
 	}
@@ -604,7 +804,7 @@ func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any,
 		if target != nil && target.Kind() == reflect.String {
 			return s, nil
 		}
-		decoded, err := decodeExpandedYAML(s, fieldPath)
+		decoded, err := decodeExpandedYAML(s, target, scope, fieldPath)
 		if err != nil {
 			return nil, err
 		}
@@ -627,7 +827,13 @@ func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any,
 			if ft == nil {
 				ft = elemType
 			}
-			coerced, err := coerceExpandedForType(item, ft, fieldPath+"."+k)
+			childScope := consumedFieldScope{leaf: true}
+			if !scope.leaf {
+				if cs, ok := scope.children[k]; ok {
+					childScope = cs
+				}
+			}
+			coerced, err := coerceExpandedForTypeScoped(item, ft, childScope, fieldPath+"."+k)
 			if err != nil {
 				return nil, err
 			}
@@ -642,7 +848,7 @@ func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any,
 		}
 		out := make([]any, len(v))
 		for i, item := range v {
-			coerced, err := coerceExpandedForType(item, elemType, fmt.Sprintf("%s[%d]", fieldPath, i))
+			coerced, err := coerceExpandedForTypeScoped(item, elemType, consumedFieldScope{leaf: true}, fmt.Sprintf("%s[%d]", fieldPath, i))
 			if err != nil {
 				return nil, err
 			}
@@ -655,7 +861,7 @@ func coerceExpandedForType(val any, target reflect.Type, fieldPath string) (any,
 	}
 }
 
-func decodeExpandedYAML(s, fieldPath string) (any, error) {
+func decodeExpandedYAML(s string, target reflect.Type, scope consumedFieldScope, fieldPath string) (any, error) {
 	var doc yaml.Node
 	dec := yaml.NewDecoder(bytes.NewReader([]byte(s)))
 	if err := dec.Decode(&doc); err != nil {
@@ -674,7 +880,7 @@ func decodeExpandedYAML(s, fieldPath string) (any, error) {
 		return nil, nil
 	}
 	budget := maxExpandedYAMLNodes
-	return decodeAndExpandNode(doc.Content[0], fieldPath, map[*yaml.Node]struct{}{}, &budget, false)
+	return decodeAndExpandScopedNode(doc.Content[0], target, scope, fieldPath, map[*yaml.Node]struct{}{}, &budget, false)
 }
 
 func structFieldTypes(t reflect.Type) map[string]reflect.Type {
