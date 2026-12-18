@@ -27,10 +27,12 @@ succeed:
    `bq_reconciliation.unresolved_results`) and the Collector Prometheus scrape.
 4. **Full fault-injection resilience:** Zero unrecovered batch failures across
    both verification layers:
-   - Offline `bqfake` (`72h-ga` / `smoke`): exporter-path Write API
-     `write_429`/`write_503` throttling and `stream_drop` disconnects, harness
-     pre-`Consume*` offloader `gcs_429`/`gcs_503` retry recovery, and loopback
-     auth-proxy upstream `cred_refresh` bearer token rotation.
+   - Offline `bqfake` (`72h-ga` / `smoke` / `collector-smoke`): exporter-path
+     Write API `write_429`/`write_503` throttling and `stream_drop`
+     disconnects, harness pre-`Consume*` offloader `gcs_429`/`gcs_503` retry
+     recovery, loopback auth-proxy upstream `cred_refresh` bearer token
+     rotation, and (`collector-smoke`) Collector `collector_restart` with
+     `file_storage` replay against `bqfake`.
    - Live `collector` (`72h-ga-live`): Collector `collector_restart` rolling
      restarts replaying persistent `sending_queue` buffers backed by
      `file_storage`, natural ~1h OAuth2 credential refresh via GCE metadata /
@@ -138,7 +140,9 @@ every ~1h on live runs).
 > `bq-otel-testbench -mode=collector` isolates each subprocess's `file_storage`
 > queue and compaction directories under `os.TempDir()`, exporting
 > `TMPDIR="/var/lib/otelcol-bq/queue"` places every parallel signal's persistent
-> queue on the mounted SSD without needing per-signal YAML rewrites. An optional
+> queue on the mounted SSD without needing per-signal YAML rewrites (ensure
+> `/var/lib/otelcol-bq/queue` is not mounted `noexec` if invoking `go run`, or
+> pre-build the `bq-otel-testbench` binary outside `TMPDIR`). An optional
 > lower-cost sequential alternative (`24h` per signal = `72h` combined wall
 > clock) is also provided.
 

@@ -3997,5 +3997,52 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		if _, stderr, err := runCheck(t, baseLiveReport(missingQuarantineRec), env); err == nil || !strings.Contains(stderr, "otel_quarantine") {
 			t.Fatalf("missing otel_quarantine entry when quarantined_rows > 0 expected failure, got err=%v stderr=%q", err, stderr)
 		}
+
+		// A *_dedup table whose name happens to contain "quarantine" must NOT
+		// satisfy the otel_quarantine table requirement.
+		dedupNamedQuarantineRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 5,
+			"observed_quarantined_rows": 5,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"unresolved_results":        0,
+			"tables": []any{
+				goodTables[0],
+				goodTables[1],
+				goodTables[2],
+				map[string]any{"signal": "logs", "table": "otel_quarantine_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 32, "matched_checksums": 32, "passed": true},
+			},
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(dedupNamedQuarantineRec), env); err == nil || !strings.Contains(stderr, "missing otel_quarantine") {
+			t.Fatalf("*_dedup table named quarantine expected failure, got err=%v stderr=%q", err, stderr)
+		}
+
+		// An otel_quarantine table entry with mismatched row counts (0 vs 5) must fail closed.
+		wrongQuarantineCountRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 5,
+			"observed_quarantined_rows": 5,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"unresolved_results":        0,
+			"tables": []any{
+				goodTables[0],
+				goodTables[1],
+				goodTables[2],
+				map[string]any{"signal": "quarantine", "table": "otel_quarantine", "expected_rows": 0, "observed_rows": 0, "passed": true},
+			},
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(wrongQuarantineCountRec), env); err == nil || !strings.Contains(stderr, "otel_quarantine rows mismatch") {
+			t.Fatalf("mismatched otel_quarantine rows expected failure, got err=%v stderr=%q", err, stderr)
+		}
 	})
 }

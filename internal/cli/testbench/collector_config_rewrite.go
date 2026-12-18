@@ -2174,6 +2174,8 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 	}
 	meta.effectiveKMSKeyName = strings.TrimSpace(expCfg.KMSKeyName)
 	meta.effectiveLabels = maps.Clone(expCfg.Labels)
+	meta.effectiveLimits = expCfg.Limits
+	meta.effectiveOffloadConfig = expCfg.Offload
 	meta.effectiveQuarantineEnabled = expCfg.Quarantine.Enabled
 	meta.effectiveQuarantineTable = strings.TrimSpace(expCfg.Quarantine.Table)
 	if meta.effectiveQuarantineTable == "" {

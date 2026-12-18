@@ -42,6 +42,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
@@ -670,9 +671,9 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 				table:    "otel_spans_dedup",
 				wantPart: "MOD(UNIX_MICROS(start_time), 100) = 0",
 				wantSnips: []string{
-					"trace_id, '|', span_id, '|', COALESCE(parent_span_id, ''), '|'",
+					"COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', COALESCE(parent_span_id, ''), '|'",
 					"COALESCE(status.message, '')",
-					"CAST(duration_nano AS STRING)",
+					"CAST(COALESCE(duration_nano, 0) AS STRING)",
 				},
 			},
 			{
@@ -682,8 +683,10 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 				wantSnips: []string{
 					"COALESCE(severity_text, ''), '|', COALESCE(event_name, ''), '|'",
 					"COALESCE(time_unix_nano, 0)",
-					"WHEN JSON_TYPE(body) = 'string'",
-					"WHEN JSON_TYPE(body) = 'object' AND JSON_TYPE(body.content) = 'string'",
+					"WHEN JSON_TYPE(body) = 'string' THEN CONCAT('str:',",
+					"WHEN JSON_TYPE(body) = 'object' AND JSON_TYPE(body.content) = 'string' THEN CONCAT('obj:',",
+					"ELSE CONCAT('json:', TO_HEX(SHA256(TO_JSON_STRING(body))))",
+					"r'" + offloadedBodyDigestPattern.String() + "'",
 				},
 			},
 			{
@@ -691,7 +694,7 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 				table:    "otel_metrics_dedup",
 				wantPart: "MOD(UNIX_MICROS(timestamp), 100) = 0",
 				wantSnips: []string{
-					"metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint, '|'",
+					"COALESCE(metric_name, ''), '|', COALESCE(metric_type, ''), '|', COALESCE(service_name, ''), '|', COALESCE(point_fingerprint, ''), '|'",
 					"CAST(COALESCE(value_int64, 0) AS STRING)",
 					"FORMAT('%.6f', IF(value_double = 0, 0.0, value_double))",
 					"FORMAT('%.6f', IF(sum = 0, 0.0, sum))",
@@ -733,14 +736,28 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpan)
 		}
 
-		bodyDigest := canonicalLogBodyDigest(`"hello-β"`)
+		// Verify literal preimage parity for string, GenAI object, and fallback JSON
+		// log body digests (without calling canonicalLogBodyDigest on both sides).
+		wantStrDigest := "str:" + sha256HexForTest("hello-β")
+		if got := canonicalLogBodyDigest(`"hello-β"`); got != wantStrDigest {
+			t.Errorf("canonicalLogBodyDigest(string) = %q, want %q", got, wantStrDigest)
+		}
+		wantObjDigest := "obj:" + sha256HexForTest("assistant|gemini-2.5|"+sha256HexForTest("hello-β"))
+		if got := canonicalLogBodyDigest(`{"role":"assistant","model":"gemini-2.5","content":"hello-β"}`); got != wantObjDigest {
+			t.Errorf("canonicalLogBodyDigest(object) = %q, want %q", got, wantObjDigest)
+		}
+		wantJSONDigest := "json:" + sha256HexForTest(`[1,2,3]`)
+		if got := canonicalLogBodyDigest(`[1,2,3]`); got != wantJSONDigest {
+			t.Errorf("canonicalLogBodyDigest(array) = %q, want %q", got, wantJSONDigest)
+		}
+
 		wantLog := sha256HexForTest(
-			"|ins-42|svc-β|17|ERROR|gen_ai.choice|0102030405060708090a0b0c0d0e0f10|0102030405060708|1700000000000000000|" + bodyDigest,
+			"|ins-42|svc-β|17|ERROR|gen_ai.choice|0102030405060708090a0b0c0d0e0f10|0102030405060708|1700000000000000000|" + wantStrDigest,
 		)
 		if got := logPayloadChecksum(
 			"", "ins-42", "svc-β", 17, "ERROR", "gen_ai.choice",
 			"0102030405060708090a0b0c0d0e0f10", "0102030405060708",
-			1700000000000000000, bodyDigest,
+			1700000000000000000, canonicalLogBodyDigest(`"hello-β"`),
 		); got != wantLog {
 			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLog)
 		}
@@ -2308,6 +2325,18 @@ func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
 	if *carried.UnresolvedResults != 2 {
 		t.Fatalf("mutating output UnresolvedResults mutated carried: got %d, want 2", *carried.UnresolvedResults)
 	}
+	if *cur.UnresolvedResults != 4 {
+		t.Fatalf("mutating output UnresolvedResults mutated cur: got %d, want 4", *cur.UnresolvedResults)
+	}
+
+	// Missing post-restart UnresolvedResults scrape (b.UnresolvedResults == nil)
+	// must NOT inherit stale pre-restart carried.UnresolvedResults (fail closed).
+	curMissingUnres := cur
+	curMissingUnres.UnresolvedResults = nil
+	afterMissingScrape := addTelemetrySnapshot(carried, curMissingUnres)
+	if afterMissingScrape.UnresolvedResults != nil {
+		t.Fatalf("addTelemetrySnapshot inherited stale pre-restart UnresolvedResults = %d, want nil", *afterMissingScrape.UnresolvedResults)
+	}
 
 	// Verify concurrent readers of carried alongside addTelemetrySnapshot are race-free.
 	var wg sync.WaitGroup
@@ -2329,11 +2358,17 @@ func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
 func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 	t.Parallel()
 
-	h := &collectorRuntimeHandle{}
+	dummyConn, err := grpc.NewClient("passthrough:///127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = dummyConn.Close() }()
+
+	h := &collectorRuntimeHandle{conn: dummyConn}
 	h.inflightCond = sync.NewCond(&h.inflightMu)
-	h.inflightMu.Lock()
-	h.inflightRPCs = 1
-	h.inflightMu.Unlock()
+	if conn, _, _, _ := h.beginRPC(); conn == nil {
+		t.Fatal("beginRPC() returned nil conn")
+	}
 
 	// Non-positive timeout must return immediately without blocking.
 	startZero := time.Now()
@@ -2343,13 +2378,15 @@ func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 		t.Fatalf("waitInflightRPCs(<=0) blocked for %v", elapsed)
 	}
 
-	// Tiny timeout repeated 20x must never deadlock even if AfterFunc fires
-	// immediately before Cond.Wait is entered.
-	for i := range 20 {
-		start := time.Now()
-		h.waitInflightRPCs(t.Context(), time.Nanosecond)
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
-			t.Fatalf("iter %d: waitInflightRPCs(1ns) blocked for %v (possible timer race)", i, elapsed)
+	// Tiny (1ns) and short (100us) timeouts repeated 20x with an inflight RPC
+	// must never deadlock even when AfterFunc fires before Cond.Wait is entered.
+	for _, timeout := range []time.Duration{time.Nanosecond, 100 * time.Microsecond} {
+		for i := range 20 {
+			start := time.Now()
+			h.waitInflightRPCs(t.Context(), timeout)
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("timeout=%v iter %d: waitInflightRPCs blocked for %v (possible timer race)", timeout, i, elapsed)
+			}
 		}
 	}
 
@@ -2806,5 +2843,232 @@ func TestBQFakeAuthProxyCleanUpstreamEOFReturnsOKNotUnknown(t *testing.T) {
 	}
 	if st, isStatus := status.FromError(recvErr); isStatus && st.Code() != codes.OK {
 		t.Fatalf("stream.Recv() returned gRPC status error %v, want clean io.EOF", st)
+	}
+}
+
+func TestPrepareReconcileSamplesMixedValidAndQuarantinedBatches(t *testing.T) {
+	t.Parallel()
+
+	baseTS := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+
+	t.Run("traces_excludes_quarantined_spans_and_samples_valid_spans", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-mixed-t")
+		ss := rs.ScopeSpans().AppendEmpty()
+
+		// Span 0: invalid (empty TraceID + zero StartTimestamp) -> quarantined.
+		badSpan := ss.Spans().AppendEmpty()
+		badSpan.SetName("bad-span")
+
+		// Span 1: valid -> admitted.
+		goodSpan := ss.Spans().AppendEmpty()
+		goodSpan.SetTraceID(pcommon.TraceID([16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}))
+		goodSpan.SetSpanID(pcommon.SpanID([8]byte{1, 2, 3, 4, 5, 6, 7, 8}))
+		goodSpan.SetName("good-span")
+		goodSpan.SetKind(ptrace.SpanKindServer)
+		goodSpan.SetStartTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		goodSpan.SetEndTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(10 * time.Millisecond)))
+
+		tracker := newReconcileSampleTrackerForSignal("traces", "", 8)
+		pending := prepareReconcileTraceSamples(tracker, td, traceKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (only valid span)", len(samples))
+		}
+		wantKey := traceIDToHex(goodSpan.TraceID()) + "|" + spanIDToHex(goodSpan.SpanID())
+		if samples[0].Key != wantKey {
+			t.Fatalf("sampled trace key = %q, want %q", samples[0].Key, wantKey)
+		}
+	})
+
+	t.Run("logs_retains_valid_records_when_batch_contains_quarantined_record", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-mixed-l")
+		sl := rl.ScopeLogs().AppendEmpty()
+
+		// Record 0: oversized body (> 256 KiB without offload) -> rejected/quarantined.
+		badLog := sl.LogRecords().AppendEmpty()
+		badLog.SetTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		badLog.Attributes().PutStr("gcp.log_name", "projects/p/logs/mixed")
+		badLog.Attributes().PutStr("logging.googleapis.com/insertId", "bad-ins")
+		badLog.Body().SetStr(strings.Repeat("x", 300*1024))
+
+		// Record 1: valid -> admitted.
+		goodLog := sl.LogRecords().AppendEmpty()
+		goodLog.SetTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(100 * time.Microsecond)))
+		goodLog.SetSeverityNumber(plog.SeverityNumberInfo)
+		goodLog.SetSeverityText("INFO")
+		goodLog.Attributes().PutStr("gcp.log_name", "projects/p/logs/mixed")
+		goodLog.Attributes().PutStr("logging.googleapis.com/insertId", "good-ins")
+		goodLog.Body().SetStr("admitted-body")
+
+		tracker := newReconcileSampleTrackerForSignal("logs", "", 8)
+		pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{synthesizeInsertID: true})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (valid log must not be dropped when sibling is quarantined)", len(samples))
+		}
+		if samples[0].Key != "good-ins" {
+			t.Fatalf("sampled log key = %q, want %q", samples[0].Key, "good-ins")
+		}
+	})
+
+	t.Run("metrics_retains_valid_datapoints_when_batch_contains_quarantined_datapoint", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc-mixed-m")
+		sm := rm.ScopeMetrics().AppendEmpty()
+
+		// Metric 0: invalid empty name -> rejected/quarantined.
+		badM := sm.Metrics().AppendEmpty()
+		badM.SetName("")
+		badDP := badM.SetEmptyGauge().DataPoints().AppendEmpty()
+		badDP.SetTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		badDP.SetDoubleValue(1.0)
+
+		// Metric 1: valid -> admitted.
+		goodM := sm.Metrics().AppendEmpty()
+		goodM.SetName("valid.gauge")
+		goodDP := goodM.SetEmptyGauge().DataPoints().AppendEmpty()
+		goodDP.SetTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(100 * time.Microsecond)))
+		goodDP.SetDoubleValue(7.25)
+
+		tracker := newReconcileSampleTrackerForSignal("metrics", "", 8)
+		pending := prepareReconcileMetricSamples(tracker, md, metricKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (valid metric must not be dropped when sibling is quarantined)", len(samples))
+		}
+		if samples[0].Key == "" {
+			t.Fatal("sampled metric key is empty")
+		}
+	})
+}
+
+func TestPrepareReconcileSamplesCollectorModeLargePayloadOffload(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 18, 5, 30, 0, 0, time.UTC)
+	largeBody := strings.Repeat("large-genai-prompt-", 20000) // ~380 KiB > 256 KiB DefaultLimits.MaxValueBytes
+	if len(largeBody) <= 256*1024 {
+		t.Fatalf("largeBody len = %d, want > 256 KiB", len(largeBody))
+	}
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc-offload-collector")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+	lr.SetSeverityNumber(plog.SeverityNumberInfo)
+	lr.SetSeverityText("INFO")
+	lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/offload")
+	lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-large-1")
+	bm := lr.Body().SetEmptyMap()
+	bm.PutStr("role", "assistant")
+	bm.PutStr("model", "gemini-2.5-pro")
+	bm.PutStr("content", largeBody)
+
+	offCfg := bigqueryexporter.OffloadConfig{
+		Enabled:        true,
+		Bucket:         "soak-offload-bucket",
+		Prefix:         "otel-offload",
+		MinBytes:       4096,
+		MaxObjectBytes: 64 * 1024 * 1024,
+	}
+	digestOff := newDigestOnlyPayloadOffloader(offCfg)
+	if digestOff == nil {
+		t.Fatal("newDigestOnlyPayloadOffloader returned nil for enabled offload config")
+	}
+
+	tracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+	pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{
+		synthesizeInsertID: true,
+		limits:             transformLimitsFromExporterConfig(bigqueryexporter.LimitsConfig{}),
+		payloadOffloader:   digestOff,
+	})
+	tracker.CommitPending(pending)
+	samples := tracker.Samples()
+	if len(samples) != 1 {
+		t.Fatalf("len(samples) = %d, want 1 (>256 KiB body must be admitted via digest-only offloader)", len(samples))
+	}
+
+	// Verify caller's OTLP batch was NOT mutated by digest-only offload prediction.
+	if gotContent, ok := lr.Body().Map().Get("content"); !ok || gotContent.Str() != largeBody {
+		t.Fatalf("prepareReconcileLogSamples mutated caller's plog.Logs body content")
+	}
+
+	// Verify checksum matches the exact offloaded SHA-256 digest that BigQuery SQL computes.
+	wantDigest := "obj:" + sha256HexForTest("assistant|gemini-2.5-pro|"+sha256HexForTest(largeBody))
+	wantChecksum := logPayloadChecksum(
+		"projects/p/logs/offload", "ins-large-1", "svc-offload-collector",
+		int64(plog.SeverityNumberInfo), "INFO", "", "", "",
+		ts.UnixNano(), wantDigest,
+	)
+	if samples[0].Checksum != wantChecksum {
+		t.Fatalf("offloaded large log checksum = %q, want %q", samples[0].Checksum, wantChecksum)
+	}
+}
+
+func TestCanonicalLogBodyDigestNullAndNonStringContentMatchesGoogleSQL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "null_content", body: `{"role":"assistant","content":null}`},
+		{name: "numeric_content", body: `{"role":"assistant","content":42}`},
+		{name: "bool_content", body: `{"role":"assistant","content":true}`},
+		{name: "array_content", body: `{"role":"assistant","content":["a","b"]}`},
+		{name: "object_content", body: `{"role":"assistant","content":{"nested":"x"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := canonicalLogBodyDigest(tc.body)
+			want := "json:" + sha256HexForTest(tc.body)
+			if got != want {
+				t.Fatalf("canonicalLogBodyDigest(%s) = %q, want %q (must take fallback json: branch matching GoogleSQL JSON_TYPE(body.content) = 'string')", tc.body, got, want)
+			}
+		})
+	}
+}
+
+func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T) {
+	t.Parallel()
+
+	sched, err := ParseFaultSchedule("write_429@1s")
+	if err != nil {
+		t.Fatalf("ParseFaultSchedule: %v", err)
+	}
+	start := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	var fired atomic.Int64
+	r := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) {
+			time.Sleep(5 * time.Millisecond)
+			fired.Add(1)
+			return true, nil
+		},
+	})
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.AdvanceTo(t.Context(), start, start.Add(1500*time.Millisecond))
+		}()
+	}
+	wg.Wait()
+
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("concurrent AdvanceTo fired write_429 %d times, want exactly 1", got)
+	}
+	if sum := r.Summary(); sum.ScheduledByKind[string(FaultKindWrite429)] != 1 {
+		t.Fatalf("ScheduledByKind[write_429] = %d, want 1", sum.ScheduledByKind[string(FaultKindWrite429)])
 	}
 }

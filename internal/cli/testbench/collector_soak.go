@@ -90,6 +90,8 @@ type collectorRewriteMeta struct {
 	effectiveLabels                  map[string]string
 	effectiveRedaction               bool
 	effectiveRedactionConfig         bigqueryexporter.RedactionConfig
+	effectiveLimits                  bigqueryexporter.LimitsConfig
+	effectiveOffloadConfig           bigqueryexporter.OffloadConfig
 	effectiveBackpressure            bool
 	effectiveStreamPoolSize          int
 	effectiveConnectionPoolSize      int
@@ -2120,9 +2122,10 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 	out := a
 	out.RedactedByMatchType = maps.Clone(a.RedactedByMatchType)
 	out.BackpressureEvents = maps.Clone(a.BackpressureEvents)
-	if a.UnresolvedResults != nil {
-		out.UnresolvedResults = int64Ptr(*a.UnresolvedResults)
-	}
+	// UnresolvedResults is an instantaneous gauge from the active Collector
+	// process; never inherit a stale pre-restart reading when the latest
+	// scrape omits or fails to report it.
+	out.UnresolvedResults = nil
 	out.AcknowledgedRows += b.AcknowledgedRows
 	out.RejectedRows += b.RejectedRows
 	out.QuarantinedRows += b.QuarantinedRows
@@ -3482,9 +3485,13 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	if canReconcile {
 		attrOps = meta.nonIdentityAttrOps
 	}
+	effectiveLimits := transformLimitsFromExporterConfig(meta.effectiveLimits)
+	digestOffloader := newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig)
 	traceKeyOpts := traceKeyRecordOptions{
-		redactor: keyRedactor,
-		attrOps:  attrOps,
+		redactor:         keyRedactor,
+		attrOps:          attrOps,
+		limits:           effectiveLimits,
+		payloadOffloader: digestOffloader,
 	}
 	logKeyOpts := logKeyRecordOptions{
 		logNameAttr:        meta.effectiveLogsLogNameAttr,
@@ -3493,11 +3500,14 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		predictDerivedTag:  canPredictDerivedTag,
 		redactor:           keyRedactor,
 		attrOps:            attrOps,
+		limits:             effectiveLimits,
+		payloadOffloader:   digestOffloader,
 	}
 	metricKeyOpts := metricKeyRecordOptions{
 		predictDerivedTag: canPredictDerivedTag,
 		redactor:          keyRedactor,
 		attrOps:           attrOps,
+		limits:            effectiveLimits,
 	}
 	// Enable unique tracking once per signal before any warmup phase so steady-state
 	// replays of warmup rows remain recognized and counted against delta tracking.

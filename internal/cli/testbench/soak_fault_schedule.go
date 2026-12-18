@@ -233,6 +233,7 @@ type faultScheduleRunner struct {
 	sched     *FaultSchedule
 	callbacks faultScheduleCallbacks
 
+	advanceMu         sync.Mutex
 	mu                sync.Mutex
 	initialized       bool
 	nextFire          []time.Time
@@ -324,6 +325,11 @@ func (r *faultScheduleRunner) ActiveKinds(now time.Time) []FaultEventKind {
 // stays open across the interval and is re-checked on subsequent ticks.
 func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Time) {
 	if r == nil || r.sched == nil || len(r.sched.Rules) == 0 || ctx.Err() != nil {
+		return
+	}
+	r.advanceMu.Lock()
+	defer r.advanceMu.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
 	type dueEvent struct {

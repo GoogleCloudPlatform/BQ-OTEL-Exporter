@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
@@ -376,7 +377,11 @@ func jsonScalarToString(raw json.RawMessage) string {
 // canonicalLogBodyDigest computes a deterministic digest over a log record's
 // JSON-encoded body that matches the BigQuery SQL CASE expression in
 // buildDedupSampleChecksumsSQL identically for both inline and GCS-offloaded
-// rows (covering both plain string bodies and GenAI map bodies with content).
+// rows. Supported body shapes:
+//   - empty / NULL -> ""
+//   - JSON string -> "str:<sha256-or-offloaded-sha256>"
+//   - JSON object with a JSON string "content" field -> "obj:<sha256(role|model|<content-sha256-or-offloaded-sha256>)>"
+//   - all other JSON shapes (including {"content": null} or non-string content) -> "json:<sha256(raw)>"
 func canonicalLogBodyDigest(bodyJSON string) string {
 	trimmed := strings.TrimSpace(bodyJSON)
 	if trimmed == "" {
@@ -392,11 +397,17 @@ func canonicalLogBodyDigest(bodyJSON string) string {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
 			if rawContent, ok := obj["content"]; ok {
-				var content string
-				if err := json.Unmarshal(rawContent, &content); err == nil {
-					role := jsonScalarToString(obj["role"])
-					model := jsonScalarToString(obj["model"])
-					return "obj:" + sha256HexString(role+"|"+model+"|"+canonicalOffloadOrTextDigest(content))
+				contentTrimmed := strings.TrimSpace(string(rawContent))
+				// Match BigQuery SQL JSON_TYPE(body.content) = 'string':
+				// JSON null, numbers, booleans, arrays, and objects must take
+				// the fallback "json:" branch rather than unmarshaling into "".
+				if len(contentTrimmed) > 0 && contentTrimmed[0] == '"' {
+					var content string
+					if err := json.Unmarshal([]byte(contentTrimmed), &content); err == nil {
+						role := jsonScalarToString(obj["role"])
+						model := jsonScalarToString(obj["model"])
+						return "obj:" + sha256HexString(role+"|"+model+"|"+canonicalOffloadOrTextDigest(content))
+					}
 				}
 			}
 		}
@@ -706,13 +717,86 @@ func recordMetricsEventBounds(tracker *reconcileSampleTracker, md pmetric.Metric
 	}
 }
 
-func prepareReconcileTraceSamples(tracker *reconcileSampleTracker, td ptrace.Traces, opts traceKeyRecordOptions) []pendingSampleSlot {
-	if tracker == nil {
+// noopDigestBlobStore satisfies offload.BlobStore with zero network or disk
+// I/O so reconciliation sample preparation can run the exact production
+// offload.Offloader (EnvelopePayloadOffloader) locally to predict
+// <offloaded:gs://.../<sha256>[.ext]> markers and accept payloads up to
+// MaxObjectBytes (e.g. 64 MiB) before Collector export.
+type noopDigestBlobStore struct{}
+
+func (noopDigestBlobStore) WriteObject(context.Context, string, string, string, []byte) (string, error) {
+	return "1", nil
+}
+
+func transformLimitsFromExporterConfig(cfg bigqueryexporter.LimitsConfig) *transform.Limits {
+	lim := transform.DefaultLimits()
+	if cfg.MaxAttributeCount > 0 {
+		lim.MaxAttributeCount = cfg.MaxAttributeCount
+	}
+	if cfg.MaxEventCount > 0 {
+		lim.MaxEventCount = cfg.MaxEventCount
+	}
+	if cfg.MaxLinkCount > 0 {
+		lim.MaxLinkCount = cfg.MaxLinkCount
+	}
+	if cfg.MaxNestingDepth > 0 {
+		lim.MaxNestingDepth = cfg.MaxNestingDepth
+	}
+	if cfg.MaxCollectionSize > 0 {
+		lim.MaxCollectionSize = cfg.MaxCollectionSize
+	}
+	if cfg.MaxAttributeKeyBytes > 0 {
+		lim.MaxAttributeKeyBytes = cfg.MaxAttributeKeyBytes
+	}
+	if cfg.MaxValueBytes > 0 {
+		lim.MaxValueBytes = cfg.MaxValueBytes
+	}
+	return &lim
+}
+
+func effectiveReconcileLimits(lim *transform.Limits) transform.Limits {
+	if lim != nil {
+		return *lim
+	}
+	return transform.DefaultLimits()
+}
+
+func newDigestOnlyPayloadOffloader(cfg bigqueryexporter.OffloadConfig) transform.PayloadOffloader {
+	if !cfg.Enabled || strings.TrimSpace(cfg.Bucket) == "" {
 		return nil
 	}
-	n := td.SpanCount()
-	picks := tracker.selectReservoirSlots(n)
-	if len(picks) == 0 {
+	minBytes := cfg.MinBytes
+	maxObjBytes := cfg.MaxObjectBytes
+	if minBytes <= 0 || maxObjBytes <= 0 {
+		if defCfg, ok := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config); ok {
+			if minBytes <= 0 {
+				minBytes = defCfg.Offload.MinBytes
+			}
+			if maxObjBytes <= 0 {
+				maxObjBytes = defCfg.Offload.MaxObjectBytes
+			}
+		}
+	}
+	if maxObjBytes < minBytes {
+		maxObjBytes = minBytes
+	}
+	off, err := offload.New(noopDigestBlobStore{}, offload.Options{
+		Bucket:         cfg.Bucket,
+		Prefix:         cfg.Prefix,
+		Authorizer:     cfg.Authorizer,
+		MinBytes:       minBytes,
+		MaxObjectBytes: maxObjBytes,
+		MaxConcurrency: 1,
+		CacheSize:      0,
+	})
+	if err != nil {
+		return nil
+	}
+	return off
+}
+
+func prepareReconcileTraceSamples(tracker *reconcileSampleTracker, td ptrace.Traces, opts traceKeyRecordOptions) []pendingSampleSlot {
+	if tracker == nil || td.SpanCount() == 0 {
 		return nil
 	}
 	if len(opts.attrOps) > 0 {
@@ -721,58 +805,64 @@ func prepareReconcileTraceSamples(tracker *reconcileSampleTracker, td ptrace.Tra
 	if opts.redactor != nil {
 		td = opts.redactor.Traces(td)
 	}
-	wantByOffset := make(map[int]int, len(picks))
-	for _, p := range picks {
-		wantByOffset[p.itemOffset] = p.slotIdx
+	// Transform and validate FIRST so rejected/quarantined spans never enter
+	// the otel_spans_dedup reservoir and reservoir offsets align 1:1 with
+	// admitted rows.
+	rows, _ := transform.SpanRows(td, transform.Options{
+		Contract:         schema.ContractV1Candidate,
+		Limits:           effectiveReconcileLimits(opts.limits),
+		PayloadOffloader: opts.payloadOffloader,
+	})
+	if len(rows) == 0 {
+		return nil
+	}
+	picks := tracker.selectReservoirSlots(len(rows))
+	if len(picks) == 0 {
+		return nil
 	}
 	out := make([]pendingSampleSlot, 0, len(picks))
-	idx := 0
-	for _, rs := range td.ResourceSpans().All() {
-		svcName := sanitizeOTELStr(stringMapAttr(rs.Resource().Attributes(), "service.name"))
-		for _, ss := range rs.ScopeSpans().All() {
-			for _, sp := range ss.Spans().All() {
-				if slotIdx, want := wantByOffset[idx]; want {
-					traceID := traceIDToHex(sp.TraceID())
-					spanID := spanIDToHex(sp.SpanID())
-					parentSpanID := ""
-					if !sp.ParentSpanID().IsEmpty() {
-						parentSpanID = spanIDToHex(sp.ParentSpanID())
-					}
-					name := sanitizeOTELStr(sp.Name())
-					kind := int64(sp.Kind())
-					statusCode := int64(sp.Status().Code())
-					statusMsg := sanitizeOTELStr(sp.Status().Message())
-					startNano := int64(sp.StartTimestamp())
-					endNano := int64(sp.EndTimestamp())
-					durNano := max(0, endNano-startNano)
-					key := traceID + "|" + spanID
-					out = append(out, pendingSampleSlot{
-						slotIdx: slotIdx,
-						sample: reconcileSample{
-							Signal: "traces",
-							Key:    key,
-							Checksum: tracePayloadChecksum(
-								traceID, spanID, parentSpanID, name, svcName,
-								kind, statusCode, statusMsg, startNano, endNano, durNano,
-							),
-						},
-					})
-				}
-				idx++
-			}
+	for _, p := range picks {
+		if p.itemOffset < 0 || p.itemOffset >= len(rows) {
+			continue
 		}
+		row := rows[p.itemOffset]
+		traceID, _ := row["trace_id"].(string)
+		spanID, _ := row["span_id"].(string)
+		if traceID == "" || spanID == "" {
+			continue
+		}
+		parentSpanID, _ := row["parent_span_id"].(string)
+		name, _ := row["name"].(string)
+		svcName, _ := row["service_name"].(string)
+		kind, _ := row["kind"].(int64)
+		var statusCode int64
+		var statusMsg string
+		if st, ok := row["status"].(transform.Row); ok && st != nil {
+			statusCode, _ = st["code"].(int64)
+			statusMsg, _ = st["message"].(string)
+		}
+		startNano, _ := row["start_time_unix_nano"].(int64)
+		endNano, _ := row["end_time_unix_nano"].(int64)
+		durNano, _ := row["duration_nano"].(int64)
+		key := traceID + "|" + spanID
+		out = append(out, pendingSampleSlot{
+			slotIdx: p.slotIdx,
+			sample: reconcileSample{
+				Signal: "traces",
+				Key:    key,
+				Checksum: tracePayloadChecksum(
+					traceID, spanID, parentSpanID, name, svcName,
+					kind, statusCode, statusMsg, startNano, endNano, durNano,
+				),
+			},
+		})
 	}
 	tracker.RegisterPending(out)
 	return out
 }
 
 func prepareReconcileLogSamples(tracker *reconcileSampleTracker, ld plog.Logs, opts logKeyRecordOptions) []pendingSampleSlot {
-	if tracker == nil {
-		return nil
-	}
-	n := ld.LogRecordCount()
-	picks := tracker.selectReservoirSlots(n)
-	if len(picks) == 0 {
+	if tracker == nil || ld.LogRecordCount() == 0 {
 		return nil
 	}
 	if len(opts.attrOps) > 0 {
@@ -781,14 +871,21 @@ func prepareReconcileLogSamples(tracker *reconcileSampleTracker, ld plog.Logs, o
 	if opts.redactor != nil {
 		ld = opts.redactor.Logs(ld)
 	}
-	rows, err := transform.LogRows(ld, transform.Options{
+	// Transform and validate FIRST so mixed valid+quarantined batches retain
+	// every admitted row and reservoir offsets align 1:1 with admitted rows.
+	rows, _ := transform.LogRows(ld, transform.Options{
 		Contract:           schema.ContractV1Candidate,
-		Limits:             transform.DefaultLimits(),
+		Limits:             effectiveReconcileLimits(opts.limits),
+		PayloadOffloader:   opts.payloadOffloader,
 		SynthesizeInsertID: opts.synthesizeInsertID,
 		LogNameAttribute:   opts.logNameAttr,
 		InsertIDAttribute:  opts.insertIDAttr,
 	})
-	if err != nil {
+	if len(rows) == 0 {
+		return nil
+	}
+	picks := tracker.selectReservoirSlots(len(rows))
+	if len(picks) == 0 {
 		return nil
 	}
 	out := make([]pendingSampleSlot, 0, len(picks))
@@ -834,12 +931,7 @@ func prepareReconcileLogSamples(tracker *reconcileSampleTracker, ld plog.Logs, o
 }
 
 func prepareReconcileMetricSamples(tracker *reconcileSampleTracker, md pmetric.Metrics, opts metricKeyRecordOptions) []pendingSampleSlot {
-	if tracker == nil {
-		return nil
-	}
-	n := md.DataPointCount()
-	picks := tracker.selectReservoirSlots(n)
-	if len(picks) == 0 {
+	if tracker == nil || md.DataPointCount() == 0 {
 		return nil
 	}
 	if len(opts.attrOps) > 0 {
@@ -848,11 +940,17 @@ func prepareReconcileMetricSamples(tracker *reconcileSampleTracker, md pmetric.M
 	if opts.redactor != nil {
 		md = opts.redactor.Metrics(md)
 	}
-	rows, err := transform.MetricRows(md, transform.Options{
+	// Transform and validate FIRST so mixed valid+quarantined batches retain
+	// every admitted row and reservoir offsets align 1:1 with admitted rows.
+	rows, _ := transform.MetricRows(md, transform.Options{
 		Contract: schema.ContractV1Candidate,
-		Limits:   transform.DefaultLimits(),
+		Limits:   effectiveReconcileLimits(opts.limits),
 	})
-	if err != nil {
+	if len(rows) == 0 {
+		return nil
+	}
+	picks := tracker.selectReservoirSlots(len(rows))
+	if len(picks) == 0 {
 		return nil
 	}
 	out := make([]pendingSampleSlot, 0, len(picks))
@@ -975,29 +1073,29 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 	switch signal {
 	case "traces":
 		return fmt.Sprintf(
-			"SELECT CONCAT(trace_id, '|', span_id) AS sample_key, "+
+			"SELECT CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, '')) AS sample_key, "+
 				"TO_HEX(SHA256(CONCAT("+
-				"trace_id, '|', span_id, '|', COALESCE(parent_span_id, ''), '|', "+
-				"name, '|', COALESCE(service_name, ''), '|', "+
-				"CAST(kind AS STRING), '|', "+
+				"COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', COALESCE(parent_span_id, ''), '|', "+
+				"COALESCE(name, ''), '|', COALESCE(service_name, ''), '|', "+
+				"CAST(COALESCE(kind, 0) AS STRING), '|', "+
 				"CAST(COALESCE(status.code, 0) AS STRING), '|', "+
 				"COALESCE(status.message, ''), '|', "+
-				"CAST(start_time_unix_nano AS STRING), '|', "+
-				"CAST(end_time_unix_nano AS STRING), '|', "+
-				"CAST(duration_nano AS STRING)"+
+				"CAST(COALESCE(start_time_unix_nano, 0) AS STRING), '|', "+
+				"CAST(COALESCE(end_time_unix_nano, 0) AS STRING), '|', "+
+				"CAST(COALESCE(duration_nano, 0) AS STRING)"+
 				"))) AS payload_checksum "+
 				"FROM `%s.%s.%s` "+
 				"WHERE start_time >= @window_start AND start_time <= @window_end "+
 				"AND MOD(UNIX_MICROS(start_time), 100) = 0 "+
-				"AND CONCAT(trace_id, '|', span_id) IN UNNEST(@sample_keys)",
+				"AND CONCAT(COALESCE(trace_id, ''), '|', COALESCE(span_id, '')) IN UNNEST(@sample_keys)",
 			projectID, datasetID, dedupView,
 		)
 	case "metrics":
 		return fmt.Sprintf(
-			"SELECT point_fingerprint AS sample_key, "+
+			"SELECT COALESCE(point_fingerprint, '') AS sample_key, "+
 				"TO_HEX(SHA256(CONCAT("+
-				"metric_name, '|', metric_type, '|', COALESCE(service_name, ''), '|', point_fingerprint, '|', "+
-				"CAST(time_unix_nano AS STRING), '|', "+
+				"COALESCE(metric_name, ''), '|', COALESCE(metric_type, ''), '|', COALESCE(service_name, ''), '|', COALESCE(point_fingerprint, ''), '|', "+
+				"CAST(COALESCE(time_unix_nano, 0) AS STRING), '|', "+
 				"CAST(COALESCE(start_time_unix_nano, 0) AS STRING), '|', "+
 				"COALESCE(value_type, ''), '|', "+
 				"CAST(COALESCE(value_int64, 0) AS STRING), '|', "+
@@ -1008,7 +1106,7 @@ func buildDedupSampleChecksumsSQL(projectID, datasetID, dedupView, signal string
 				"FROM `%s.%s.%s` "+
 				"WHERE timestamp >= @window_start AND timestamp <= @window_end "+
 				"AND MOD(UNIX_MICROS(timestamp), 100) = 0 "+
-				"AND point_fingerprint IN UNNEST(@sample_keys)",
+				"AND COALESCE(point_fingerprint, '') IN UNNEST(@sample_keys)",
 			projectID, datasetID, dedupView,
 		)
 	default:

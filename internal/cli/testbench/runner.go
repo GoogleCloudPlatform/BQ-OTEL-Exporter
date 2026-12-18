@@ -3189,8 +3189,12 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	if expCfg.Redaction.Enabled {
 		keyRedactor, keyPredictOK = buildBenchRedactor(expCfg.Redaction)
 	}
+	effectiveLimits := transformLimitsFromExporterConfig(expCfg.Limits)
+	digestOffloader := newDigestOnlyPayloadOffloader(expCfg.Offload)
 	traceKeyOpts := traceKeyRecordOptions{
-		redactor: keyRedactor,
+		redactor:         keyRedactor,
+		limits:           effectiveLimits,
+		payloadOffloader: digestOffloader,
 	}
 	logKeyOpts := logKeyRecordOptions{
 		logNameAttr:        expCfg.Logs.LogNameAttribute,
@@ -3198,10 +3202,13 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		synthesizeInsertID: expCfg.Logs.SynthesizeInsertID,
 		predictDerivedTag:  keyPredictOK,
 		redactor:           keyRedactor,
+		limits:             effectiveLimits,
+		payloadOffloader:   digestOffloader,
 	}
 	metricKeyOpts := metricKeyRecordOptions{
 		predictDerivedTag: keyPredictOK,
 		redactor:          keyRedactor,
+		limits:            effectiveLimits,
 	}
 
 	runWorkers := func(windowDuration time.Duration, maxWindowBatches int, epochOffset uint64, phaseSubmitted *bqfake.SubmittedKeySet, phaseSamples *reconcileSampleTracker) {
@@ -4172,8 +4179,10 @@ type collectorAttrOp struct {
 }
 
 type traceKeyRecordOptions struct {
-	redactor *redact.Redactor
-	attrOps  []collectorAttrOp
+	redactor         *redact.Redactor
+	attrOps          []collectorAttrOp
+	limits           *transform.Limits
+	payloadOffloader transform.PayloadOffloader
 }
 
 type logKeyRecordOptions struct {
@@ -4183,12 +4192,15 @@ type logKeyRecordOptions struct {
 	predictDerivedTag  bool
 	redactor           *redact.Redactor
 	attrOps            []collectorAttrOp
+	limits             *transform.Limits
+	payloadOffloader   transform.PayloadOffloader
 }
 
 type metricKeyRecordOptions struct {
 	predictDerivedTag bool
 	redactor          *redact.Redactor
 	attrOps           []collectorAttrOp
+	limits            *transform.Limits
 }
 
 func putCollectorAttrScalar(attrs pcommon.Map, key string, val any) {
