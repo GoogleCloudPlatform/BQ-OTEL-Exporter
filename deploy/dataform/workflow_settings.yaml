@@ -40,3 +40,8 @@ vars:
   # value disables them, so traces-only deployments and require_partition_filter
   # datasets without v_gen_ai_metric_exemplars never run them.
   enable_metric_exemplars_rollup: "false"
+  # "true" enables the opt-in OpenInference attribute normalization view
+  # (tag otel_openinference: stg_openinference_gen_ai_spans over
+  # otel_spans_dedup). Any other value disables it so default deployments never
+  # create or run it.
+  enable_openinference_normalization: "false"

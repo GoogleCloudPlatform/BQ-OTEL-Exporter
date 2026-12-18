@@ -73,6 +73,8 @@ func (s *dfxSim) disabled(a *dfxAction) bool {
 		return s.vars["enable_log_volume_rollup"] != "true"
 	case dfxMetricExemplarsToggleExpr:
 		return s.vars["enable_metric_exemplars_rollup"] != "true"
+	case dfxOpenInferenceToggleExpr:
+		return s.vars["enable_openinference_normalization"] != "true"
 	}
 	s.t.Fatalf("%s: the simulation does not know disabled: %s", a.name, a.cfg.disabled)
 	return false
@@ -326,10 +328,10 @@ func TestDataformTracesOnlyDAGNeverReadsLogs(t *testing.T) {
 	}
 	for _, n := range traces {
 		a := sim.pkg.byName[n]
-		if n == dfxLogRollup || n == dfxLogsRunWindow || n == dfxMetricExemplarsMart || n == dfxMetricExemplarsRunWindow {
+		if n == dfxLogRollup || n == dfxLogsRunWindow || n == dfxMetricExemplarsMart || n == dfxMetricExemplarsRunWindow || n == dfxOpenInferenceView {
 			t.Fatalf("--tags %s selects the opt-in action %s", dfxTag, n)
 		}
-		if slices.Contains(dfxRefs(a), dfxLogsSource) || slices.Contains(dfxRefs(a), dfxMetricExemplarsSource) {
+		if slices.Contains(dfxRefs(a), dfxLogsSource) || slices.Contains(dfxRefs(a), dfxMetricExemplarsSource) || slices.Contains(dfxRefs(a), dfxSpansDedupSource) {
 			t.Errorf("%s (tag %s) reads opt-in source %v", n, dfxTag, dfxRefs(a))
 		}
 		for _, up := range sim.upstream(a) {
@@ -363,11 +365,12 @@ func TestDataformTracesOnlyDAGNeverReadsLogs(t *testing.T) {
 		t.Fatalf("the run after a failed %s read %v, want the uncommitted %v", dfxToolUsageMart, got, want)
 	}
 
-	// An untagged run with the default settings: the log and metric exemplars actions are disabled.
+	// An untagged run with the default settings: the log, metric exemplars, and OpenInference actions are disabled.
 	untagged := newDfxSim(t, files, nil)
 	ru := untagged.run(dfxAt(10), untagged.all())
 	if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxLogsRunWindow) ||
-		!slices.Contains(ru.skipped, dfxMetricExemplarsMart) || !slices.Contains(ru.skipped, dfxMetricExemplarsRunWindow) {
+		!slices.Contains(ru.skipped, dfxMetricExemplarsMart) || !slices.Contains(ru.skipped, dfxMetricExemplarsRunWindow) ||
+		!slices.Contains(ru.skipped, dfxOpenInferenceView) {
 		t.Fatalf("an untagged run with defaults ran opt-in actions: %+v", ru)
 	}
 	if _, ok := ru.reads[dfxLogRollup]; ok || len(ru.failed) != 0 || !untagged.windows[dfxRunWindow].committed {
@@ -553,4 +556,94 @@ func TestDataformMetricExemplarsOnlyRunsAdvanceTheirOwnWindow(t *testing.T) {
 	if _, touched := sim.windows[dfxLogsRunWindow]; touched {
 		t.Fatalf("a metric-exemplars-only run created or changed %s", dfxLogsRunWindow)
 	}
+}
+
+// TestDataformOptInUntaggedCompilationAndTagIsolation verifies that enabling
+// opt-in flags (enable_metric_exemplars_rollup and
+// enable_openinference_normalization) compiles and executes cleanly in both
+// untagged runs and dedicated tag runs without leaking into --tags otel_marts
+// or coupling failures across independent run-window barriers.
+func TestDataformOptInUntaggedCompilationAndTagIsolation(t *testing.T) {
+	files := dashLoadFileSet(t)
+
+	t.Run("untagged_with_metric_exemplars_enabled_isolates_failures_from_trace_dag", func(t *testing.T) {
+		sim := newDfxSim(t, files, map[string]string{
+			"enable_metric_exemplars_rollup": "true",
+		})
+		// --tags otel_marts never selects opt-in actions even when enabled.
+		traces := sim.byTag(dfxTag)
+		if slices.Contains(traces, dfxMetricExemplarsMart) || slices.Contains(traces, dfxMetricExemplarsRunWindow) {
+			t.Fatalf("--tags %s leaked metric exemplars actions: %v", dfxTag, traces)
+		}
+		// Untagged run where m_gen_ai_metric_exemplars fails: trace DAG still commits,
+		// metric exemplars window stays uncommitted, and disabled log/OpenInference stay skipped.
+		r1 := sim.run(dfxAt(10), sim.all(), dfxMetricExemplarsMart)
+		if !sim.windows[dfxRunWindow].committed {
+			t.Fatalf("trace window %s was not committed when %s failed: %+v", dfxRunWindow, dfxMetricExemplarsMart, r1)
+		}
+		if sim.windows[dfxMetricExemplarsRunWindow] == nil || sim.windows[dfxMetricExemplarsRunWindow].committed {
+			t.Fatalf("%s should remain uncommitted after failed %s: %+v", dfxMetricExemplarsRunWindow, dfxMetricExemplarsMart, sim.windows[dfxMetricExemplarsRunWindow])
+		}
+		if !slices.Contains(r1.skipped, dfxLogRollup) || !slices.Contains(r1.skipped, dfxOpenInferenceView) {
+			t.Fatalf("disabled opt-in actions should stay skipped: %+v", r1)
+		}
+		// Next untagged run replays metric exemplars from epoch while traces advance to lookback.
+		r2 := sim.run(dfxAt(11), sim.all())
+		if got, want := r2.reads[dfxTraj], dfxHour(8); !got.Equal(want) {
+			t.Fatalf("trace trajectory read %v, want %v", got, want)
+		}
+		if got := r2.reads[dfxMetricExemplarsMart]; !got.Equal(dfxEpoch) {
+			t.Fatalf("%s read %v after failure, want epoch replay", dfxMetricExemplarsMart, got)
+		}
+		if !sim.windows[dfxMetricExemplarsRunWindow].committed {
+			t.Fatalf("%s did not commit after successful replay", dfxMetricExemplarsRunWindow)
+		}
+		if _, touched := sim.windows[dfxLogsRunWindow]; touched {
+			t.Fatalf("disabled %s was unexpectedly created", dfxLogsRunWindow)
+		}
+	})
+
+	t.Run("openinference_tag_and_untagged_toggle_isolation", func(t *testing.T) {
+		// Disabled by default: --tags otel_openinference skips stg_openinference_gen_ai_spans.
+		disabledSim := newDfxSim(t, files, nil)
+		oiSel := disabledSim.byTag(dfxOpenInferenceTag)
+		if want := []string{dfxOpenInferenceView}; !slices.Equal(oiSel, want) {
+			t.Fatalf("--tags %s selects %v, want %v", dfxOpenInferenceTag, oiSel, want)
+		}
+		rd := disabledSim.run(dfxAt(10), oiSel)
+		if len(rd.executed) != 0 || !slices.Equal(rd.skipped, []string{dfxOpenInferenceView}) {
+			t.Fatalf("disabled --tags %s run = %+v, want [%s] skipped", dfxOpenInferenceTag, rd, dfxOpenInferenceView)
+		}
+
+		// Enabled: --tags otel_openinference runs only stg_openinference_gen_ai_spans and touches no run windows.
+		enabledSim := newDfxSim(t, files, map[string]string{
+			"enable_openinference_normalization": "true",
+		})
+		if slices.Contains(enabledSim.byTag(dfxTag), dfxOpenInferenceView) {
+			t.Fatalf("--tags %s leaked %s when enabled", dfxTag, dfxOpenInferenceView)
+		}
+		re := enabledSim.run(dfxAt(10), enabledSim.byTag(dfxOpenInferenceTag))
+		if !slices.Equal(re.executed, []string{dfxOpenInferenceView}) || len(re.failed)+len(re.skipped) != 0 {
+			t.Fatalf("enabled --tags %s run = %+v, want only %s executed", dfxOpenInferenceTag, re, dfxOpenInferenceView)
+		}
+		if len(enabledSim.windows) != 0 {
+			t.Fatalf("--tags %s unexpectedly touched run windows: %+v", dfxOpenInferenceTag, enabledSim.windows)
+		}
+
+		// Untagged with enable_openinference_normalization=true runs stg_openinference_gen_ai_spans
+		// alongside trace marts while keeping disabled log and metric exemplars actions skipped.
+		untaggedSim := newDfxSim(t, files, map[string]string{
+			"enable_openinference_normalization": "true",
+		})
+		ru := untaggedSim.run(dfxAt(10), untaggedSim.all())
+		if !slices.Contains(ru.executed, dfxOpenInferenceView) || len(ru.failed) != 0 {
+			t.Fatalf("untagged run with OpenInference enabled = %+v, want %s executed with no failures", ru, dfxOpenInferenceView)
+		}
+		if !untaggedSim.windows[dfxRunWindow].committed {
+			t.Fatalf("untagged run with OpenInference enabled did not commit %s", dfxRunWindow)
+		}
+		if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxMetricExemplarsMart) {
+			t.Fatalf("disabled log/metric actions should stay skipped: %+v", ru)
+		}
+	})
 }

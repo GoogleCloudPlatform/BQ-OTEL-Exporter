@@ -83,6 +83,17 @@ var semconvAllowlist = map[string]string{
 	// Core keys that the MCP conventions still use but later semconv releases
 	// renamed.
 	"rpc.response.status_code": "Renamed to rpc.status_code in semconv v1.45.0; kept in v_mcp_spans because the v1.41.0 MCP conventions still emit this key",
+
+	// Opt-in OpenInference fallback attributes (internal/schema/openinference.go).
+	"input.value":                "OpenInference fallback coalesced behind gen_ai.input.messages in opt-in v_openinference_gen_ai_spans",
+	"llm.invocation_parameters":  "OpenInference invocation parameters attribute projected in opt-in v_openinference_gen_ai_spans",
+	"llm.model_name":             "OpenInference model name fallback coalesced behind gen_ai.request.model and gen_ai.response.model in opt-in v_openinference_gen_ai_spans",
+	"llm.token_count.completion": "OpenInference completion token fallback coalesced behind gen_ai.usage.output_tokens in opt-in v_openinference_gen_ai_spans",
+	"llm.token_count.prompt":     "OpenInference prompt token fallback coalesced behind gen_ai.usage.input_tokens in opt-in v_openinference_gen_ai_spans",
+	"llm.token_count.total":      "OpenInference total token fallback coalesced behind OTel token sum in opt-in v_openinference_gen_ai_spans",
+	"openinference.span.kind":    "OpenInference span kind fallback coalesced behind gen_ai.operation.name in opt-in v_openinference_gen_ai_spans",
+	"output.value":               "OpenInference fallback coalesced behind gen_ai.output.messages in opt-in v_openinference_gen_ai_spans",
+	"tool.name":                  "OpenInference tool name fallback coalesced behind gen_ai.tool.name in opt-in v_openinference_gen_ai_spans",
 }
 
 // semconvSupplementalKeyPrefixes lists the attribute namespaces taken from the
@@ -1683,6 +1694,80 @@ func TestSemConvConformanceRejectsStaleAllowlist(t *testing.T) {
 			t.Fatalf("expected empty rationale violation for gcp.log_name, got: %q", joined)
 		}
 	})
+}
+
+func TestSemConvConformanceOpenInferenceKeyCoupling(t *testing.T) {
+	repoRoot := testsupport.RepoRoot(t)
+	baseline := loadPinnedSemConvBaseline(t, repoRoot)
+
+	const openInferencePath = "internal/schema/openinference.go"
+	src := testsupport.ReadRepoText(t, openInferencePath)
+	oiRefs, err := extractGoSQLAttributeRefs(openInferencePath, src)
+	if err != nil {
+		t.Fatalf("extract SQL attributes from %s: %v", openInferencePath, err)
+	}
+	if len(oiRefs) == 0 {
+		t.Fatalf("extracted 0 attribute references from %s", openInferencePath)
+	}
+
+	openInferenceAllowKeys := []string{
+		"input.value",
+		"llm.invocation_parameters",
+		"llm.model_name",
+		"llm.token_count.completion",
+		"llm.token_count.prompt",
+		"llm.token_count.total",
+		"openinference.span.kind",
+		"output.value",
+		"tool.name",
+	}
+
+	// Build a minimal allowlist matching only the non-standard keys referenced by openinference.go.
+	scopedAllow := make(map[string]string, len(openInferenceAllowKeys)+8)
+	for _, ref := range oiRefs {
+		if _, isStd := baseline.keys[ref.Key]; isStd {
+			continue
+		}
+		rationale, ok := semconvAllowlist[ref.Key]
+		if !ok {
+			t.Fatalf("%s references non-standard key %q missing from semconvAllowlist", openInferencePath, ref.Key)
+		}
+		scopedAllow[ref.Key] = rationale
+	}
+	for _, key := range openInferenceAllowKeys {
+		if _, ok := scopedAllow[key]; !ok {
+			t.Fatalf("expected OpenInference allowlist key %q to appear in %s", key, openInferencePath)
+		}
+	}
+	if violations := checkSemConvConformance(oiRefs, baseline, scopedAllow); len(violations) != 0 {
+		t.Fatalf("baseline check for %s failed: %v", openInferencePath, violations)
+	}
+
+	for _, key := range openInferenceAllowKeys {
+		t.Run("removing_from_openinference_go_triggers_stale_"+key, func(t *testing.T) {
+			filtered := make([]semconvAttrRef, 0, len(oiRefs))
+			for _, ref := range oiRefs {
+				if ref.Key != key {
+					filtered = append(filtered, ref)
+				}
+			}
+			violations := checkSemConvConformance(filtered, baseline, scopedAllow)
+			joined := strings.Join(violations, "\n")
+			if !strings.Contains(joined, "stale semconvAllowlist entry") || !strings.Contains(joined, key) {
+				t.Fatalf("expected stale semconvAllowlist entry for %q, got: %q", key, joined)
+			}
+		})
+
+		t.Run("removing_from_allowlist_triggers_unrecognized_"+key, func(t *testing.T) {
+			trimmedAllow := maps.Clone(scopedAllow)
+			delete(trimmedAllow, key)
+			violations := checkSemConvConformance(oiRefs, baseline, trimmedAllow)
+			joined := strings.Join(violations, "\n")
+			if !strings.Contains(joined, "unrecognized OpenTelemetry attribute") || !strings.Contains(joined, key) {
+				t.Fatalf("expected unrecognized OpenTelemetry attribute for %q, got: %q", key, joined)
+			}
+		})
+	}
 }
 
 func TestParseSemconvVersion(t *testing.T) {
