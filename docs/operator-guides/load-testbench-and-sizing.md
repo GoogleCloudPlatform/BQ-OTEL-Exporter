@@ -41,6 +41,8 @@ OpenTelemetry Collector subprocess (`collector`).
 | `-offload-threshold-bytes` | int | `4096` | Byte threshold when `-offload-dir` or `-offload-gcs-bucket` is enabled. |
 | `-simulate-ack-delay` | duration | `0` | Inject `FaultDelayedAck` into `bqfake` on batch 1 and every 3rd batch (supported in `bqfake` and non-live `collector` modes; rejected with `-mode=live` or `-collector-allow-live`). |
 | `-simulate-throttle-every` | int | `0` | Inject `FaultResourceExhausted` into `bqfake` every N batches (supported in `bqfake` and non-live `collector` modes; rejected with `-mode=live` or `-collector-allow-live`). |
+| `-fault-schedule` | string | `""` | Optional deterministic soak fault-injection schedule (OFF by default). Accepts named presets (`72h-ga`, `smoke`, `collector-smoke`) or comma-separated `<kind>@<interval>` rules (`write_429`, `write_503`, `gcs_429`, `gcs_503`, `stream_drop`, `cred_refresh`, `collector_restart`; `collector_restart` requires `-mode=collector`). |
+| `-reconcile-bq` | bool | `false` | Optional end-of-run BigQuery reconciliation (OFF by default) verifying 100% of admitted non-rejected records across `otel_spans_dedup`, `otel_logs_dedup`, `otel_metrics_dedup`, and `otel_quarantine` (row counts + deterministic sampled SHA-256 payload checksums), steady-state RSS drift `< 5%`, and `unresolved_results == 0`. |
 | `-call-timeout` | duration | `0` | Optional per-batch Consume* timeout override. |
 | `-allow-partial-failures` | bool | `false` | Allow non-zero failed batches, rejected/quarantined/replayed rows, delivery shortfalls or surplus rows, collector warmup gate failures, and steady-state drain timeouts when at least one batch succeeds, at least one row is delivered/acknowledged, and (for reconciled runs) at least one submitted row identity matches (`matched_rows > 0`; strict mode requires exact submitted-vs-delivered/acknowledged equality). |
 | `-project` | string | `""` | GCP project ID (required when `-mode=live` or `-mode=collector -collector-allow-live`; defaults to loopback `bench-project` when `-mode=collector` without `-collector-allow-live`). |
@@ -240,6 +242,41 @@ distinct-commit, and ack bounds), `bq-otel-testbench` still emits the
 cutoff `SignalResult` (with `incomplete_drain: true` on drain timeouts)
 alongside `-json-out`, `-memprofile`, and the formatted report before exiting
 non-zero.
+
+### 72-Hour Multi-Signal Fault-Injection Soak & BigQuery Reconciliation
+
+For GA soak certification across traces, logs, and metrics with scheduled
+Write API/GCS 429/503 throttling, stream drops, credential rotation, Collector
+rolling restarts replaying `sending_queue.storage`, and end-of-run BigQuery
+reconciliation against `otel_*_dedup` and `otel_quarantine`, follow the
+dedicated runbook in [deploy/soak/README.md](../../deploy/soak/README.md).
+Both `-fault-schedule` and `-reconcile-bq` (plus `SOAK_FAULT_SCHEDULE` and
+`SOAK_RECONCILE_BQ` in `scripts/run_collector_soak.sh`) are strictly opt-in and
+default to OFF so existing scheduled CI soak workflows remain unchanged.
+
+```bash
+# Fast offline fault-injection + reconciliation verification against bqfake
+bq-otel-testbench \
+  -mode=bqfake \
+  -signals=traces,logs,metrics \
+  -offload-dir=/tmp/bq-soak-offload \
+  -fault-schedule=smoke \
+  -reconcile-bq \
+  -duration=5s
+
+# Opt-in live Collector soak wrapper with fault schedule and BigQuery reconciliation
+SOAK_TARGET=live \
+SOAK_EPHEMERAL_DATASET=1 \
+BQ_PROJECT=my-project \
+SOAK_SIGNALS=traces,logs,metrics \
+SOAK_DURATION=72h \
+SOAK_FAULT_SCHEDULE=72h-ga \
+SOAK_RECONCILE_BQ=1 \
+SOAK_VERIFY_THRESHOLDS=1 \
+SOAK_REQUIRE_EXTENDED_METRICS=1 \
+SOAK_JSON_OUT=/tmp/soak-72h-report.json \
+./scripts/run_collector_soak.sh
+```
 
 ## 5-Layer Byte Accounting and Quota Math
 

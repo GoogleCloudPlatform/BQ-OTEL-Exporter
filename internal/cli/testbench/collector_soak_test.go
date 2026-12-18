@@ -5,6 +5,7 @@ package testbench
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1374,6 +1375,7 @@ type fakeCollectorHelperServer struct {
 	logNameAttr          string
 	insertIDAttr         string
 	synthesizeInsertID   bool
+	storageDir           string
 	warmupMu             sync.Mutex
 	warmupRows           []transform.Row
 	steadyWarmupReplayed bool
@@ -1434,27 +1436,27 @@ func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Cont
 	return nil
 }
 
-func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Context, rows []transform.Row) (int64, error) {
-	if s.bqWriteCli == nil || len(rows) == 0 {
+func (s *fakeCollectorHelperServer) appendSerializedRowsToBQFake(ctx context.Context, serialized [][]byte) (int64, error) {
+	if s.bqWriteCli == nil || len(serialized) == 0 {
 		return 0, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	serialized := make([][]byte, 0, len(rows))
 	var totalBytes int64
-	for _, r := range rows {
-		raw, err := s.enc.Encode(r)
-		if err != nil {
-			return 0, err
-		}
-		serialized = append(serialized, raw)
+	for _, raw := range serialized {
 		totalBytes += int64(len(raw))
 	}
 
-	for attempt := range 6 {
+	const maxAttempts = 16
+	for attempt := range maxAttempts {
 		stream, err := s.bqWriteCli.AppendRows(ctx)
 		if err != nil {
+			if attempt < maxAttempts-1 {
+				s.retries.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
 			return 0, err
 		}
 		req := &storagepb.AppendRowsRequest{
@@ -1468,16 +1470,21 @@ func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Contex
 		}
 		if sendErr := stream.Send(req); sendErr != nil {
 			_ = stream.CloseSend()
+			if attempt < maxAttempts-1 {
+				s.retries.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
 			return 0, sendErr
 		}
 		_ = stream.CloseSend()
 		resp, recvErr := stream.Recv()
 		if recvErr == nil && resp.GetError() == nil {
-			s.ackedRows.Add(int64(len(rows)))
+			s.ackedRows.Add(int64(len(serialized)))
 			s.appendBytes.Add(totalBytes)
 			return totalBytes, nil
 		}
-		if attempt < 5 {
+		if attempt < maxAttempts-1 {
 			s.retries.Add(1)
 			time.Sleep(5 * time.Millisecond)
 			continue
@@ -1488,6 +1495,21 @@ func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Contex
 		return 0, fmt.Errorf("bqfake status %d: %s", resp.GetError().GetCode(), resp.GetError().GetMessage())
 	}
 	return 0, nil
+}
+
+func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Context, rows []transform.Row) (int64, error) {
+	if s.bqWriteCli == nil || len(rows) == 0 {
+		return 0, nil
+	}
+	serialized := make([][]byte, 0, len(rows))
+	for _, r := range rows {
+		raw, err := s.enc.Encode(r)
+		if err != nil {
+			return 0, err
+		}
+		serialized = append(serialized, raw)
+	}
+	return s.appendSerializedRowsToBQFake(ctx, serialized)
 }
 
 func (s *fakeCollectorHelperServer) appendRowsToBQFake(ctx context.Context, ids []string) (int64, error) {
@@ -1686,6 +1708,31 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 	case "live_missing_append_bytes":
 		s.ackedRows.Add(int64(n))
 		return resp, nil
+	case "restart_storage_replay":
+		if seq == 1 && s.storageDir != "" {
+			replayedMarker := filepath.Join(s.storageDir, "replayed.marker")
+			pendingPath := filepath.Join(s.storageDir, "pending_queue.json")
+			if _, statErr := os.Stat(replayedMarker); errors.Is(statErr, os.ErrNotExist) {
+				serialized := make([][]byte, 0, len(rows))
+				for _, r := range rows {
+					raw, encErr := s.enc.Encode(r)
+					if encErr != nil {
+						return resp, encErr
+					}
+					serialized = append(serialized, raw)
+				}
+				payload, mErr := json.Marshal(serialized)
+				if mErr != nil {
+					return resp, mErr
+				}
+				if wErr := os.WriteFile(pendingPath, payload, 0o600); wErr != nil {
+					return resp, wErr
+				}
+				return resp, nil
+			}
+		}
+		_, err := s.appendEncodedRowsToBQFake(ctx, rows)
+		return resp, err
 	case "live_ok":
 		s.ackedRows.Add(int64(n))
 		s.appendBytes.Add(int64(n) * 640)
@@ -1746,11 +1793,14 @@ func runFakeCollectorHelperMain(mode string) {
 	grpcMap, _ := protos["grpc"].(map[string]any)
 	otlpEndpoint, _ := grpcMap["endpoint"].(string)
 
-	var hcEndpoint, hcPath string
+	var hcEndpoint, hcPath, fileStorageDir string
 	if exts, ok := doc["extensions"].(map[string]any); ok {
 		if hc, ok := exts["health_check"].(map[string]any); ok {
 			hcEndpoint, _ = hc["endpoint"].(string)
 			hcPath, _ = hc["path"].(string)
+		}
+		if fsExt, ok := exts["file_storage"].(map[string]any); ok {
+			fileStorageDir, _ = fsExt["directory"].(string)
 		}
 	}
 	if hcPath == "" {
@@ -1915,6 +1965,7 @@ func runFakeCollectorHelperMain(mode string) {
 		logNameAttr:          logNameAttr,
 		insertIDAttr:         insertIDAttr,
 		synthesizeInsertID:   synthesizeInsertID,
+		storageDir:           fileStorageDir,
 	}
 	if bqFakeURL != "" {
 		conn, dialErr := grpc.NewClient(bqFakeURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -1923,6 +1974,20 @@ func runFakeCollectorHelperMain(mode string) {
 			os.Exit(2)
 		}
 		helper.bqWriteCli = storagepb.NewBigQueryWriteClient(conn)
+	}
+	if mode == "restart_storage_replay" && fileStorageDir != "" {
+		pendingPath := filepath.Join(fileStorageDir, "pending_queue.json")
+		if rawPending, readErr := os.ReadFile(pendingPath); readErr == nil {
+			var pending [][]byte
+			if uErr := json.Unmarshal(rawPending, &pending); uErr == nil && len(pending) > 0 {
+				if _, repErr := helper.appendSerializedRowsToBQFake(context.Background(), pending); repErr != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "replay pending_queue.json: %v\n", repErr)
+					os.Exit(2)
+				}
+			}
+			_ = os.Remove(pendingPath)
+			_ = os.WriteFile(filepath.Join(fileStorageDir, "replayed.marker"), []byte("ok\n"), 0o600)
+		}
 	}
 
 	listenOutcome := func(listenErr error) string {
@@ -1994,6 +2059,20 @@ func runFakeCollectorHelperMain(mode string) {
 			if mode == "live_missing_append_bytes" {
 				appendBytesLine = fmt.Sprintf("otelcol_exporter_sent_log_records{exporter=%q} %d\n", activeExpID, acked)
 			}
+			extraMetrics := ""
+			if mode == "metrics_rss_and_goroutines" {
+				rssBytes := int64(100 * 1024 * 1024)
+				goroutines := 40
+				if acked > 0 {
+					rssBytes = int64(102 * 1024 * 1024)
+					goroutines = 43
+				}
+				extraMetrics = fmt.Sprintf(
+					"otelcol_process_memory_rss %d\n"+
+						"go_goroutines %d\n",
+					rssBytes, goroutines,
+				)
+			}
 			_, _ = fmt.Fprintf(w,
 				"otelcol_exporter_bigquery_acknowledged_rows{exporter=%q,signal=\"logs\"} %d\n"+
 					"otelcol_exporter_bigquery_rejected_rows{exporter=%q,signal=\"logs\"} %d\n"+
@@ -2003,7 +2082,7 @@ func runFakeCollectorHelperMain(mode string) {
 					"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
 					"otelcol_exporter_queue_size{exporter=%q} 0\n"+
 					"otelcol_exporter_bigquery_inflight_requests{exporter=%q,signal=\"logs\"} 0\n"+
-					"otelcol_process_runtime_heap_alloc_bytes 1048576\n",
+					"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
 				activeExpID, acked,
 				activeExpID, helper.rejectedRows.Load(),
 				activeExpID, helper.quarantinedRows.Load(),
@@ -2011,6 +2090,7 @@ func runFakeCollectorHelperMain(mode string) {
 				activeExpID, helper.retries.Load(),
 				activeExpID, helper.enqueueFailed.Load(),
 				activeExpID, activeExpID,
+				extraMetrics,
 			)
 		})
 		mSrv := &http.Server{Handler: mMux, ReadHeaderTimeout: 2 * time.Second}

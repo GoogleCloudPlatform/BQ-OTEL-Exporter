@@ -56,7 +56,9 @@ if [[ "${SOAK_REQUIRE_EXTENDED_METRICS}" == "1" && "${SOAK_VERIFY_THRESHOLDS}" !
   exit 2
 fi
 
+SOAK_REQUIRE_GOROUTINE_DELTA_SET=0
 if [[ "${SOAK_REQUIRE_GOROUTINE_DELTA+x}" == "x" ]]; then
+  SOAK_REQUIRE_GOROUTINE_DELTA_SET=1
   case "${SOAK_REQUIRE_GOROUTINE_DELTA}" in
     0|1)
       ;;
@@ -69,6 +71,58 @@ if [[ "${SOAK_REQUIRE_GOROUTINE_DELTA+x}" == "x" ]]; then
     printf 'error: SOAK_REQUIRE_GOROUTINE_DELTA=1 requires SOAK_VERIFY_THRESHOLDS=1 (got %q)\n' "${SOAK_VERIFY_THRESHOLDS}" >&2
     exit 2
   fi
+fi
+
+SOAK_FAULT_SCHEDULE="${SOAK_FAULT_SCHEDULE:-}"
+if [[ -n "${SOAK_FAULT_SCHEDULE}" && -z "${SOAK_FAULT_SCHEDULE//[[:space:]]/}" ]]; then
+  printf 'error: SOAK_FAULT_SCHEDULE must not be whitespace-only\n' >&2
+  exit 2
+fi
+
+SOAK_RECONCILE_BQ="${SOAK_RECONCILE_BQ:-0}"
+case "${SOAK_RECONCILE_BQ}" in
+  0|1)
+    ;;
+  *)
+    printf 'error: SOAK_RECONCILE_BQ must be "0" or "1", got %q\n' "${SOAK_RECONCILE_BQ}" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION+x}" == "x" ]]; then
+  case "${SOAK_REQUIRE_BQ_RECONCILIATION}" in
+    0|1)
+      ;;
+    *)
+      printf 'error: SOAK_REQUIRE_BQ_RECONCILIATION must be "0" or "1", got %q\n' "${SOAK_REQUIRE_BQ_RECONCILIATION}" >&2
+      exit 2
+      ;;
+  esac
+  if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION}" == "1" && "${SOAK_VERIFY_THRESHOLDS}" != "1" ]]; then
+    printf 'error: SOAK_REQUIRE_BQ_RECONCILIATION=1 requires SOAK_VERIFY_THRESHOLDS=1 (got %q)\n' "${SOAK_VERIFY_THRESHOLDS}" >&2
+    exit 2
+  fi
+fi
+
+if [[ $# -gt 0 ]]; then
+  for _arg in "$@"; do
+    if [[ -n "${SOAK_FAULT_SCHEDULE}" ]]; then
+      case "${_arg}" in
+        -fault-schedule|--fault-schedule|-fault-schedule=*|--fault-schedule=*)
+          printf 'error: do not pass %q when SOAK_FAULT_SCHEDULE is set (use SOAK_FAULT_SCHEDULE to control fault injection)\n' "${_arg}" >&2
+          exit 2
+          ;;
+      esac
+    fi
+    if [[ "${SOAK_RECONCILE_BQ}" == "1" ]]; then
+      case "${_arg}" in
+        -reconcile-bq|--reconcile-bq|-reconcile-bq=*|--reconcile-bq=*)
+          printf 'error: do not pass %q when SOAK_RECONCILE_BQ=1 (use SOAK_RECONCILE_BQ to control BigQuery reconciliation)\n' "${_arg}" >&2
+          exit 2
+          ;;
+      esac
+    fi
+  done
 fi
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
@@ -392,6 +446,14 @@ if [[ "${#LIVE_ARGS[@]}" -gt 0 ]]; then
   TESTBENCH_ARGS+=("${LIVE_ARGS[@]}")
 fi
 
+if [[ -n "${SOAK_FAULT_SCHEDULE}" ]]; then
+  TESTBENCH_ARGS+=(-fault-schedule="${SOAK_FAULT_SCHEDULE}")
+fi
+
+if [[ "${SOAK_RECONCILE_BQ}" == "1" ]]; then
+  TESTBENCH_ARGS+=(-reconcile-bq)
+fi
+
 if [[ -n "${SOAK_JSON_OUT:-}" ]]; then
   if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]] && [[ -f "${SOAK_JSON_OUT}" || -L "${SOAK_JSON_OUT}" ]]; then
     rm -f -- "${SOAK_JSON_OUT}"
@@ -403,8 +465,18 @@ go run ./cmd/bq-otel-testbench "${TESTBENCH_ARGS[@]}" ${1+"$@"}
 
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
   # Unset or empty SOAK_EXPECTED_SIGNALS falls back to SOAK_SIGNALS.
-  SOAK_TARGET="${SOAK_TARGET}" \
-    SOAK_EXPECTED_SIGNALS="${SOAK_EXPECTED_SIGNALS:-${SOAK_SIGNALS}}" \
-    SOAK_REQUIRE_EXTENDED_METRICS="${SOAK_REQUIRE_EXTENDED_METRICS}" \
-    "${SCRIPT_DIR}/check_soak_thresholds.sh" "${SOAK_JSON_OUT}"
+  _req_bq_reconcile="${SOAK_RECONCILE_BQ}"
+  if [[ "${SOAK_REQUIRE_BQ_RECONCILIATION+x}" == "x" ]]; then
+    _req_bq_reconcile="${SOAK_REQUIRE_BQ_RECONCILIATION}"
+  fi
+  _check_env=(
+    SOAK_TARGET="${SOAK_TARGET}"
+    SOAK_EXPECTED_SIGNALS="${SOAK_EXPECTED_SIGNALS:-${SOAK_SIGNALS}}"
+    SOAK_REQUIRE_EXTENDED_METRICS="${SOAK_REQUIRE_EXTENDED_METRICS}"
+    SOAK_REQUIRE_BQ_RECONCILIATION="${_req_bq_reconcile}"
+  )
+  if [[ "${SOAK_REQUIRE_GOROUTINE_DELTA_SET}" == "1" ]]; then
+    _check_env+=(SOAK_REQUIRE_GOROUTINE_DELTA="${SOAK_REQUIRE_GOROUTINE_DELTA}")
+  fi
+  env "${_check_env[@]}" "${SCRIPT_DIR}/check_soak_thresholds.sh" "${SOAK_JSON_OUT}"
 fi

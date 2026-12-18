@@ -2140,11 +2140,11 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 		}{
 			{name: "positive_fd_delta", fdVal: 1, gVal: 0, wantSub: "fd_delta=1, want <= 0"},
 			{name: "positive_goroutine_delta", fdVal: 0, gVal: 1, wantSub: "goroutine_delta=1, want <= 0"},
-			{name: "bool_fd_delta", fdVal: true, gVal: 0, wantSub: "fd_delta=True, want <= 0"},
-			{name: "float_fd_delta", fdVal: 1.5, gVal: 0, wantSub: "fd_delta=1.5, want <= 0"},
+			{name: "bool_fd_delta", fdVal: false, gVal: 0, wantSub: "fd_delta=False, want <= 0"},
+			{name: "float_fd_delta", fdVal: -0.5, gVal: 0, wantSub: "fd_delta=-0.5, want <= 0"},
 			{name: "string_fd_delta", fdVal: "0", gVal: 0, wantSub: "fd_delta='0', want <= 0"},
-			{name: "bool_goroutine_delta", fdVal: 0, gVal: true, wantSub: "goroutine_delta=True, want <= 0"},
-			{name: "float_goroutine_delta", fdVal: 0, gVal: 1.5, wantSub: "goroutine_delta=1.5, want <= 0"},
+			{name: "bool_goroutine_delta", fdVal: 0, gVal: false, wantSub: "goroutine_delta=False, want <= 0"},
+			{name: "float_goroutine_delta", fdVal: 0, gVal: -0.5, wantSub: "goroutine_delta=-0.5, want <= 0"},
 			{name: "string_goroutine_delta", fdVal: 0, gVal: "0", wantSub: "goroutine_delta='0', want <= 0"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2155,6 +2155,24 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 				}
 			})
 		}
+		t.Run("missing_unresolved_results_single_field", func(t *testing.T) {
+			m := makeExtended(0, 0)
+			delete(m["results"].([]any)[1].(map[string]any)["telemetry"].(map[string]any), "unresolved_results")
+			stdout, stderr, err := runCheckerMap(t, m, env)
+			assertExitCode(t, "missing_unresolved_results_single_field", err, 1, stdout, stderr)
+			if !strings.Contains(stderr, "unresolved_results") {
+				t.Errorf("stderr = %q, want unresolved_results failure", stderr)
+			}
+		})
+		t.Run("negative_unresolved_results_rejected", func(t *testing.T) {
+			m := makeExtended(0, 0)
+			m["results"].([]any)[0].(map[string]any)["telemetry"].(map[string]any)["unresolved_results"] = -1
+			stdout, stderr, err := runCheckerMap(t, m, env)
+			assertExitCode(t, "negative_unresolved_results_rejected", err, 1, stdout, stderr)
+			if !strings.Contains(stderr, "unresolved_results=-1") {
+				t.Errorf("stderr = %q, want unresolved_results=-1 failure", stderr)
+			}
+		})
 	})
 
 	for _, tc := range []struct {
@@ -3625,4 +3643,203 @@ func verifyGitHubOutputConfiguredTrue(ghOut string) error {
 		return fmt.Errorf("configured output assignment count = %d, want 1 in %q", configuredAssignments, ghOut)
 	}
 	return nil
+}
+
+func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
+	t.Run("runbook_deploy_soak_readme_conformance", func(t *testing.T) {
+		runbook := testsupport.ReadRepoText(t, "deploy/soak/README.md")
+		requiredSnippets := []string{
+			"72-hour",
+			"GCE",
+			"GKE",
+			"-fault-schedule",
+			"-reconcile-bq",
+			"otel_spans_dedup",
+			"otel_logs_dedup",
+			"otel_metrics_dedup",
+			"otel_quarantine",
+			"unresolved_results",
+			"5%",
+			"sending_queue",
+			"file_storage",
+			"scripts/run_collector_soak.sh",
+			"scripts/check_soak_thresholds.sh",
+			"docs/benchmarks/v1.0.0-soak-certification.md",
+		}
+		for _, want := range requiredSnippets {
+			if !strings.Contains(runbook, want) {
+				t.Errorf("deploy/soak/README.md missing required snippet %q", want)
+			}
+		}
+	})
+
+	t.Run("run_collector_soak_opt_in_fault_and_reconcile_env", func(t *testing.T) {
+		scriptText := testsupport.ReadRepoText(t, "scripts/run_collector_soak.sh")
+		for _, want := range []string{"SOAK_FAULT_SCHEDULE", "SOAK_RECONCILE_BQ", "-fault-schedule=", "-reconcile-bq"} {
+			if !strings.Contains(scriptText, want) {
+				t.Errorf("scripts/run_collector_soak.sh missing %q", want)
+			}
+		}
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX bash required")
+		}
+		if _, err := exec.LookPath("bash"); err != nil {
+			t.Skip("bash not found")
+		}
+		root := testsupport.RepoRoot(t)
+		scriptPath := filepath.Join(root, "scripts", "run_collector_soak.sh")
+		cmd := newBoundedBashCommand(t.Context(), scriptPath)
+		cmd.Env = append(os.Environ(),
+			"SOAK_RECONCILE_BQ=maybe",
+		)
+		out, err := cmd.CombinedOutput()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("invalid SOAK_RECONCILE_BQ err=%v out=%s, want exit 2", err, string(out))
+		}
+	})
+
+	t.Run("check_soak_thresholds_bq_reconciliation_gate", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX bash and python3 required")
+		}
+		if _, err := exec.LookPath("bash"); err != nil {
+			t.Skip("bash not found")
+		}
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skip("python3 not found")
+		}
+		root := testsupport.RepoRoot(t)
+		checkerPath := filepath.Join(root, "scripts", "check_soak_thresholds.sh")
+
+		runCheck := func(t *testing.T, report map[string]any, extraEnv map[string]string) (string, string, error) {
+			t.Helper()
+			p := filepath.Join(t.TempDir(), "report.json")
+			raw, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := newBoundedBashCommand(t.Context(), checkerPath, p)
+			env := os.Environ()
+			for k, v := range extraEnv {
+				env = append(env, k+"="+v)
+			}
+			cmd.Env = env
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err = cmd.Run()
+			return stdout.String(), stderr.String(), err
+		}
+
+		baseLiveReport := func(reconcile map[string]any) map[string]any {
+			cfg := map[string]any{
+				"mode":                 "collector",
+				"collector_allow_live": true,
+				"soak":                 true,
+				"duration":             int64(72 * time.Hour),
+				"fault_schedule":       "72h-ga",
+				"reconcile_bq":         true,
+				"signals":              []string{"traces", "logs", "metrics"},
+			}
+			results := make([]any, 0, 3)
+			for _, sig := range []string{"traces", "logs", "metrics"} {
+				results = append(results, map[string]any{
+					"signal":                sig,
+					"mode":                  "collector",
+					"elapsed_seconds":       72 * 3600.0,
+					"batches_attempted":     1000,
+					"batches_succeeded":     1000,
+					"batches_failed":        0,
+					"records_submitted":     50000,
+					"delivered_rows":        50000,
+					"missing_rows":          0,
+					"unexpected_rows":       0,
+					"achieved_rows_per_sec": 500.0,
+					"incomplete_drain":      false,
+					"latency":               map[string]any{"samples": 1000, "p99_ms": 25.0},
+					"memory": map[string]any{
+						"sys_mb":              151.0,
+						"peak_rss_mb":         180.0,
+						"rss_start_mb":        150.0,
+						"rss_end_mb":          151.0,
+						"rss_slope_mb_per_hr": 0.02,
+						"rss_drift_pct":       0.67,
+						"fd_delta":            0,
+						"goroutine_delta":     0,
+					},
+					"telemetry": map[string]any{
+						"acknowledged_rows":  50000,
+						"rejected_rows":      0,
+						"quarantined_rows":   0,
+						"retries":            12,
+						"replayed_rows":      0,
+						"unresolved_results": 0,
+					},
+				})
+			}
+			rep := map[string]any{
+				"config":  cfg,
+				"results": results,
+			}
+			if reconcile != nil {
+				rep["bq_reconciliation"] = reconcile
+			}
+			return rep
+		}
+
+		env := map[string]string{
+			"SOAK_TARGET":                    "live",
+			"SOAK_EXPECTED_SIGNALS":          "traces,logs,metrics",
+			"SOAK_REQUIRE_EXTENDED_METRICS":  "1",
+			"SOAK_REQUIRE_BQ_RECONCILIATION": "1",
+		}
+		goodTables := []any{
+			map[string]any{"signal": "traces", "table": "otel_spans_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 32, "matched_checksums": 32, "passed": true},
+			map[string]any{"signal": "logs", "table": "otel_logs_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 32, "matched_checksums": 32, "passed": true},
+			map[string]any{"signal": "metrics", "table": "otel_metrics_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 32, "matched_checksums": 32, "passed": true},
+			map[string]any{"signal": "quarantine", "table": "otel_quarantine", "expected_rows": 0, "observed_rows": 0, "passed": true},
+		}
+		goodRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery_rest",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"unresolved_results":        0,
+			"tables":                    goodTables,
+		}
+		if stdout, stderr, err := runCheck(t, baseLiveReport(goodRec), env); err != nil {
+			t.Fatalf("passing bq_reconciliation failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+
+		badRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    false,
+			"source":                    "bigquery_rest",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       149999,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    95,
+			"unresolved_results":        0,
+			"tables":                    goodTables,
+			"failures":                  []string{"otel_spans_dedup count mismatch"},
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(badRec), env); err == nil || !strings.Contains(stderr, "bq_reconciliation") {
+			t.Fatalf("failed bq_reconciliation expected failure mentioning bq_reconciliation, got err=%v stderr=%q", err, stderr)
+		}
+
+		if _, stderr, err := runCheck(t, baseLiveReport(nil), env); err == nil || !strings.Contains(stderr, "bq_reconciliation") {
+			t.Fatalf("missing required bq_reconciliation expected failure, got err=%v stderr=%q", err, stderr)
+		}
+	})
 }
