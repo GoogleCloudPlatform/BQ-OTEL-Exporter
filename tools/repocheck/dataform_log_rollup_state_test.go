@@ -71,6 +71,8 @@ func (s *dfxSim) disabled(a *dfxAction) bool {
 		return false
 	case dfxLogToggleExpr:
 		return s.vars["enable_log_volume_rollup"] != "true"
+	case dfxMetricExemplarsToggleExpr:
+		return s.vars["enable_metric_exemplars_rollup"] != "true"
 	}
 	s.t.Fatalf("%s: the simulation does not know disabled: %s", a.name, a.cfg.disabled)
 	return false
@@ -121,7 +123,7 @@ func (s *dfxSim) windowOf(a *dfxAction) string {
 		return ""
 	}
 	expr := dfxWindowExpr(st)
-	for _, w := range []string{dfxRunWindow, dfxLogsRunWindow} {
+	for _, w := range []string{dfxRunWindow, dfxLogsRunWindow, dfxMetricExemplarsRunWindow} {
 		if expr == dfxWindowExprFor(w) {
 			return w
 		}
@@ -215,6 +217,8 @@ func (s *dfxSim) run(now time.Time, selected []string, fail ...string) dfxRunRec
 				s.windows[dfxRunWindow].committed = true
 			case "commit logs_run_window":
 				s.windows[dfxLogsRunWindow].committed = true
+			case "commit metric_exemplars_run_window":
+				s.windows[dfxMetricExemplarsRunWindow].committed = true
 			}
 		}
 		rec.executed = append(rec.executed, n)
@@ -317,13 +321,16 @@ func TestDataformTracesOnlyDAGNeverReadsLogs(t *testing.T) {
 	files := dashLoadFileSet(t)
 	sim := newDfxSim(t, files, nil)
 	traces := sim.byTag(dfxTag)
+	if !slices.Contains(traces, dfxToolUsageMart) {
+		t.Fatalf("--tags %s = %v, want %s included", dfxTag, traces, dfxToolUsageMart)
+	}
 	for _, n := range traces {
 		a := sim.pkg.byName[n]
-		if n == dfxLogRollup || n == dfxLogsRunWindow {
-			t.Fatalf("--tags %s selects the log action %s", dfxTag, n)
+		if n == dfxLogRollup || n == dfxLogsRunWindow || n == dfxMetricExemplarsMart || n == dfxMetricExemplarsRunWindow {
+			t.Fatalf("--tags %s selects the opt-in action %s", dfxTag, n)
 		}
-		if slices.Contains(dfxRefs(a), dfxLogsSource) {
-			t.Errorf("%s (tag %s) reads %s", n, dfxTag, dfxLogsSource)
+		if slices.Contains(dfxRefs(a), dfxLogsSource) || slices.Contains(dfxRefs(a), dfxMetricExemplarsSource) {
+			t.Errorf("%s (tag %s) reads opt-in source %v", n, dfxTag, dfxRefs(a))
 		}
 		for _, up := range sim.upstream(a) {
 			if !slices.Contains(traces, up) {
@@ -347,15 +354,27 @@ func TestDataformTracesOnlyDAGNeverReadsLogs(t *testing.T) {
 	if got, want := sim.run(dfxAt(13), traces).reads[dfxTraj], dfxHour(9); !got.Equal(want) {
 		t.Fatalf("the run after a failed trace mart read %v, want the uncommitted %v", got, want)
 	}
+	// A failed m_gen_ai_tool_usage_hourly likewise blocks m_gen_ai_agent_trajectory.
+	rToolFail := sim.run(dfxAt(14), traces, dfxToolUsageMart)
+	if !slices.Contains(rToolFail.skipped, dfxTraj) || sim.windows[dfxRunWindow].committed {
+		t.Fatalf("a failed %s must skip %s and leave %s uncommitted: %+v", dfxToolUsageMart, dfxTraj, dfxRunWindow, rToolFail)
+	}
+	if got, want := sim.run(dfxAt(15), traces).reads[dfxTraj], dfxHour(11); !got.Equal(want) {
+		t.Fatalf("the run after a failed %s read %v, want the uncommitted %v", dfxToolUsageMart, got, want)
+	}
 
-	// An untagged run with the default settings: the log actions are disabled.
+	// An untagged run with the default settings: the log and metric exemplars actions are disabled.
 	untagged := newDfxSim(t, files, nil)
 	ru := untagged.run(dfxAt(10), untagged.all())
-	if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxLogsRunWindow) {
-		t.Fatalf("an untagged run with enable_log_volume_rollup=%q ran the log actions: %+v", untagged.vars["enable_log_volume_rollup"], ru)
+	if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxLogsRunWindow) ||
+		!slices.Contains(ru.skipped, dfxMetricExemplarsMart) || !slices.Contains(ru.skipped, dfxMetricExemplarsRunWindow) {
+		t.Fatalf("an untagged run with defaults ran opt-in actions: %+v", ru)
 	}
 	if _, ok := ru.reads[dfxLogRollup]; ok || len(ru.failed) != 0 || !untagged.windows[dfxRunWindow].committed {
-		t.Fatalf("an untagged traces-only run: %+v; want no log action and %s committed", ru, dfxRunWindow)
+		t.Fatalf("an untagged traces-only run: %+v; want no opt-in action and %s committed", ru, dfxRunWindow)
+	}
+	if _, ok := ru.reads[dfxMetricExemplarsMart]; ok {
+		t.Fatalf("an untagged traces-only run read %s: %+v", dfxMetricExemplarsMart, ru)
 	}
 
 	// Enabled and untagged, the rollup fails: the trace window still commits.
@@ -484,5 +503,54 @@ func TestDataformLogRollupSeverityAndErrorCount(t *testing.T) {
 		if severity != tc.severity || isError(severity) != tc.wantError || (number >= 500) != tc.wantError {
 			t.Errorf("(%v, %q): severity %s (%d), counted as an error %v; want %s, %v", tc.num, tc.text, severity, number, isError(severity), tc.severity, tc.wantError)
 		}
+	}
+}
+
+// TestDataformMetricExemplarsOnlyRunsAdvanceTheirOwnWindow runs the opt-in
+// metric exemplars mart alone (dataform run --tags otel_metric_marts) and
+// checks that its second run advances to the bounded lookback cutoff, a failed
+// run leaves stg_metric_exemplars_run_window uncommitted so the next run
+// replays it, and neither stg_run_window nor stg_logs_run_window is touched.
+func TestDataformMetricExemplarsOnlyRunsAdvanceTheirOwnWindow(t *testing.T) {
+	files := dashLoadFileSet(t)
+	sim := newDfxSim(t, files, map[string]string{"enable_metric_exemplars_rollup": "true"})
+	sel := sim.byTag(dfxMetricTag)
+	if want := []string{dfxMetricExemplarsMart, dfxMetricExemplarsRunWindow}; !slices.Equal(sel, want) {
+		t.Fatalf("--tags %s selects %v, want %v", dfxMetricTag, sel, want)
+	}
+
+	r1 := sim.run(dfxAt(10), sel)
+	if got := r1.reads[dfxMetricExemplarsMart]; !got.Equal(dfxEpoch) {
+		t.Fatalf("run 1: %s read window_start %v, want the epoch", dfxMetricExemplarsMart, got)
+	}
+	if row := sim.windows[dfxMetricExemplarsRunWindow]; row == nil || !row.committed {
+		t.Fatalf("run 1: %s is not committed after a successful run", dfxMetricExemplarsRunWindow)
+	}
+	r2 := sim.run(dfxAt(11), sel)
+	if got, want := r2.reads[dfxMetricExemplarsMart], dfxHour(8); !got.Equal(want) {
+		t.Fatalf("run 2: %s read window_start %v, want %v", dfxMetricExemplarsMart, got, want)
+	}
+	r3 := sim.run(dfxAt(12), sel, dfxMetricExemplarsMart)
+	if got, want := r3.reads[dfxMetricExemplarsMart], dfxHour(9); !got.Equal(want) {
+		t.Fatalf("run 3: %s read window_start %v, want %v", dfxMetricExemplarsMart, got, want)
+	}
+	if row := sim.windows[dfxMetricExemplarsRunWindow]; row.committed || !row.start.Equal(dfxHour(9)) {
+		t.Fatalf("run 3: after a failed mart %s = %+v, want window_start %v uncommitted", dfxMetricExemplarsRunWindow, *row, dfxHour(9))
+	}
+	r4 := sim.run(dfxAt(13), sel)
+	if got, want := r4.reads[dfxMetricExemplarsMart], dfxHour(9); !got.Equal(want) {
+		t.Fatalf("run 4: %s read window_start %v, want the uncommitted %v replayed", dfxMetricExemplarsMart, got, want)
+	}
+	if !sim.windows[dfxMetricExemplarsRunWindow].committed {
+		t.Fatalf("run 4: %s is not committed after replay", dfxMetricExemplarsRunWindow)
+	}
+	if got, want := sim.run(dfxAt(14), sel).reads[dfxMetricExemplarsMart], dfxHour(11); !got.Equal(want) {
+		t.Fatalf("run 5: %s read window_start %v, want %v", dfxMetricExemplarsMart, got, want)
+	}
+	if _, touched := sim.windows[dfxRunWindow]; touched {
+		t.Fatalf("a metric-exemplars-only run created or changed %s", dfxRunWindow)
+	}
+	if _, touched := sim.windows[dfxLogsRunWindow]; touched {
+		t.Fatalf("a metric-exemplars-only run created or changed %s", dfxLogsRunWindow)
 	}
 }
