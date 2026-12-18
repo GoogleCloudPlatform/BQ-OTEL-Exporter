@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"go.opentelemetry.io/collector/config/configopaque"
+
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/testbench/diagredact"
 )
 
 // diagFuzzPlaceholders lists the fixed replacement markers emitted by the
@@ -18,11 +20,11 @@ import (
 var diagFuzzPlaceholders = []string{
 	"[REDACTED]",
 	"[REDACTED_PRIVATE_KEY]",
-	interpolatedExporterPlaceholder,
-	invalidExporterIDPlaceholder,
-	collectorDiagOverlongOmittedMarker,
-	collectorDiagOverlongPEMOmittedMarker,
-	collectorDiagTruncatedMarker,
+	diagredact.InterpolatedExporterPlaceholder,
+	diagredact.InvalidExporterIDPlaceholder,
+	diagredact.OverlongOmittedMarker,
+	diagredact.OverlongPEMOmittedMarker,
+	diagredact.TruncatedMarker,
 }
 
 type diagFuzzPlantedCase struct {
@@ -142,9 +144,9 @@ func diagFuzzPlantedCases() []diagFuzzPlantedCase {
 // stdout/stderr splits, credential/exporter-ID configurations, and arbitrary
 // Write chunk boundaries. It verifies:
 //   - zero panics across direct, entry-state, streaming, and cross-stream paths;
-//   - idempotency of sanitizeCollectorDiagnosticsWithExporterID and boundedDiagBuffer.String;
-//   - chunk-split parity between single-write and chunked writes to boundedDiagBuffer
-//     and formatCombinedCollectorDiag (including >64 KiB truncation and >256 KiB overlong paths);
+//   - idempotency of diagredact.SanitizeCollectorDiagnostics and diagredact.BoundedDiagBuffer.String;
+//   - chunk-split parity between single-write and chunked writes to diagredact.BoundedDiagBuffer
+//     and diagredact.FormatCombinedCollectorDiag (including >64 KiB truncation and >256 KiB overlong paths);
 //   - zero leakage of configured literal secrets or planted PEM/Bearer/JSON/URL credentials.
 func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 	// Seed corpus covering PR #570 PEM/Bearer/JSON/cross-stream/URL cases.
@@ -227,14 +229,14 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 				URL:      "https://fuzzuser:fuzzpass_ep91@write.example.internal:443/v2?token=fuzztok_ep91",
 				AdminURL: "https://aduser:adpass_ep91@admin.example.internal:8443/v2?sig=fuzzsig_ep91",
 			}
-			rawExtra = append(rawExtra, collectEndpointURLSecrets(ep)...)
+			rawExtra = append(rawExtra, diagredact.CollectEndpointURLSecrets(ep)...)
 		}
 
 		if extraSecretAllowedForFuzz(extraSecret) {
 			rawExtra = append(rawExtra, extraSecret)
 		}
 
-		prepared := collectCollectorCredentialSecrets(creds, rawExtra...)
+		prepared := diagredact.CollectCollectorCredentialSecrets(creds, rawExtra...)
 		var safeSecrets []string
 		for _, s := range prepared {
 			if len(s) >= 4 && !diagFuzzOverlapsPlaceholder(s) {
@@ -245,7 +247,7 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 		effectiveExporterID := ""
 		var safeForms []string
 		if exporterID != "" && !diagFuzzOverlapsPlaceholder(exporterID) {
-			forms := buildExporterIDRedactionForms(exporterID)
+			forms := diagredact.BuildExporterIDRedactionForms(exporterID)
 			allSafe := true
 			for _, fm := range forms {
 				if diagFuzzOverlapsPlaceholder(fm) {
@@ -261,22 +263,22 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 
 		// 1. Direct sanitization (stdout & stderr): no panics, idempotency, literal secret non-leakage.
 		entryLogfmt := flags&0x08 != 0
-		direct := sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(stdoutRaw, safeSecrets, safeForms, entryLogfmt)
+		direct := diagredact.SanitizeCollectorDiagnosticsWithEntryState(stdoutRaw, safeSecrets, safeForms, entryLogfmt)
 		if !entryLogfmt {
-			direct2 := sanitizeCollectorDiagnosticsWithExporterID(direct, safeSecrets, safeForms)
+			direct2 := diagredact.SanitizeCollectorDiagnostics(direct, safeSecrets, safeForms)
 			if direct2 != direct {
-				t.Fatalf("sanitizeCollectorDiagnosticsWithExporterID not idempotent:\npass1=%q\npass2=%q", direct, direct2)
+				t.Fatalf("diagredact.SanitizeCollectorDiagnostics not idempotent:\npass1=%q\npass2=%q", direct, direct2)
 			}
 		} else {
-			direct2 := sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(direct, safeSecrets, safeForms, true)
+			direct2 := diagredact.SanitizeCollectorDiagnosticsWithEntryState(direct, safeSecrets, safeForms, true)
 			if direct2 != direct {
-				t.Fatalf("sanitizeCollectorDiagnosticsWithExporterIDAndEntryState(true) not idempotent:\npass1=%q\npass2=%q", direct, direct2)
+				t.Fatalf("diagredact.SanitizeCollectorDiagnosticsWithEntryState(true) not idempotent:\npass1=%q\npass2=%q", direct, direct2)
 			}
 		}
 
-		directErr := sanitizeCollectorDiagnosticsWithExporterID(stderrRaw, safeSecrets, safeForms)
-		if directErr2 := sanitizeCollectorDiagnosticsWithExporterID(directErr, safeSecrets, safeForms); directErr2 != directErr {
-			t.Fatalf("sanitizeCollectorDiagnosticsWithExporterID(stderr) not idempotent:\npass1=%q\npass2=%q", directErr, directErr2)
+		directErr := diagredact.SanitizeCollectorDiagnostics(stderrRaw, safeSecrets, safeForms)
+		if directErr2 := diagredact.SanitizeCollectorDiagnostics(directErr, safeSecrets, safeForms); directErr2 != directErr {
+			t.Fatalf("diagredact.SanitizeCollectorDiagnostics(stderr) not idempotent:\npass1=%q\npass2=%q", directErr, directErr2)
 		}
 
 		for _, sec := range safeSecrets {
@@ -288,8 +290,8 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 			}
 		}
 
-		// 2. Streaming boundedDiagBuffer: single-write vs chunked-write parity, determinism & 2-pass idempotency.
-		configureBuf := func(b *boundedDiagBuffer) {
+		// 2. Streaming diagredact.BoundedDiagBuffer: single-write vs chunked-write parity, determinism & 2-pass idempotency.
+		configureBuf := func(b *diagredact.BoundedDiagBuffer) {
 			if effectiveExporterID != "" {
 				b.SetExporterIDRedaction(effectiveExporterID)
 			}
@@ -298,7 +300,7 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 			}
 		}
 
-		outSingle, errSingle := newCollectorDiagBuffers()
+		outSingle, errSingle := diagredact.NewCollectorDiagBuffers()
 		configureBuf(outSingle)
 		configureBuf(errSingle)
 		if _, err := outSingle.Write([]byte(stdoutRaw)); err != nil {
@@ -308,7 +310,7 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 			t.Fatalf("errSingle.Write: %v", err)
 		}
 
-		outChunked, errChunked := newCollectorDiagBuffers()
+		outChunked, errChunked := diagredact.NewCollectorDiagBuffers()
 		configureBuf(outChunked)
 		configureBuf(errChunked)
 		writeDiagFuzzChunks(t, outChunked, stdoutRaw, flags)
@@ -317,39 +319,39 @@ func FuzzSanitizeCollectorDiagnostics(f *testing.F) {
 		outSingleStr1 := outSingle.String()
 		outSingleStr2 := outSingle.String()
 		if outSingleStr1 != outSingleStr2 {
-			t.Fatalf("boundedDiagBuffer.String() not deterministic:\nfirst=%q\nsecond=%q", outSingleStr1, outSingleStr2)
+			t.Fatalf("diagredact.BoundedDiagBuffer.String() not deterministic:\nfirst=%q\nsecond=%q", outSingleStr1, outSingleStr2)
 		}
 		outChunkedStr := outChunked.String()
 		if outSingleStr1 != outChunkedStr {
-			t.Fatalf("boundedDiagBuffer chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, outSingleStr1, outChunkedStr)
+			t.Fatalf("diagredact.BoundedDiagBuffer chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, outSingleStr1, outChunkedStr)
 		}
 
-		if !strings.HasSuffix(outSingleStr1, collectorDiagTruncatedMarker) {
-			var outPass2 boundedDiagBuffer
+		if !strings.HasSuffix(outSingleStr1, diagredact.TruncatedMarker) {
+			var outPass2 diagredact.BoundedDiagBuffer
 			configureBuf(&outPass2)
 			if _, err := outPass2.Write([]byte(outSingleStr1)); err != nil {
 				t.Fatalf("outPass2.Write: %v", err)
 			}
 			if outPass2Str := outPass2.String(); outPass2Str != outSingleStr1 {
-				t.Fatalf("boundedDiagBuffer not 2-pass idempotent:\npass1=%q\npass2=%q", outSingleStr1, outPass2Str)
+				t.Fatalf("diagredact.BoundedDiagBuffer not 2-pass idempotent:\npass1=%q\npass2=%q", outSingleStr1, outPass2Str)
 			}
 		}
 
 		errSingleStr := errSingle.String()
 		errChunkedStr := errChunked.String()
 		if errSingleStr != errChunkedStr {
-			t.Fatalf("stderr boundedDiagBuffer chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, errSingleStr, errChunkedStr)
+			t.Fatalf("stderr diagredact.BoundedDiagBuffer chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, errSingleStr, errChunkedStr)
 		}
 
-		// 3. Cross-stream formatCombinedCollectorDiag: determinism & chunk-split parity.
-		combSingle1 := formatCombinedCollectorDiag(outSingle, errSingle)
-		combSingle2 := formatCombinedCollectorDiag(outSingle, errSingle)
+		// 3. Cross-stream diagredact.FormatCombinedCollectorDiag: determinism & chunk-split parity.
+		combSingle1 := diagredact.FormatCombinedCollectorDiag(outSingle, errSingle)
+		combSingle2 := diagredact.FormatCombinedCollectorDiag(outSingle, errSingle)
 		if combSingle1 != combSingle2 {
-			t.Fatalf("formatCombinedCollectorDiag not deterministic:\nfirst=%q\nsecond=%q", combSingle1, combSingle2)
+			t.Fatalf("diagredact.FormatCombinedCollectorDiag not deterministic:\nfirst=%q\nsecond=%q", combSingle1, combSingle2)
 		}
-		combChunked := formatCombinedCollectorDiag(outChunked, errChunked)
+		combChunked := diagredact.FormatCombinedCollectorDiag(outChunked, errChunked)
 		if combSingle1 != combChunked {
-			t.Fatalf("formatCombinedCollectorDiag chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, combSingle1, combChunked)
+			t.Fatalf("diagredact.FormatCombinedCollectorDiag chunk-split parity mismatch (flags=0x%02x):\nsingle=%q\nchunked=%q", flags, combSingle1, combChunked)
 		}
 
 		for _, sec := range safeSecrets {
@@ -383,14 +385,14 @@ func extraSecretAllowedForFuzz(extraSecret string) bool {
 	if len(extraSecret) < 4 {
 		return false
 	}
-	// Never pass .json paths into collectCollectorCredentialSecrets, which stats/reads host files.
+	// Never pass .json paths into diagredact.CollectCollectorCredentialSecrets, which stats/reads host files.
 	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(extraSecret)), ".json") {
 		return false
 	}
 	if diagFuzzOverlapsPlaceholder(extraSecret) {
 		return false
 	}
-	for _, derived := range collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, extraSecret) {
+	for _, derived := range diagredact.CollectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, extraSecret) {
 		if diagFuzzOverlapsPlaceholder(derived) {
 			return false
 		}
@@ -398,7 +400,7 @@ func extraSecretAllowedForFuzz(extraSecret string) bool {
 	return true
 }
 
-func checkBoundedDiagStreamingScale(t *testing.T, stdoutRaw, stderrRaw string, flags uint8, configureBuf func(*boundedDiagBuffer)) {
+func checkBoundedDiagStreamingScale(t *testing.T, stdoutRaw, stderrRaw string, flags uint8, configureBuf func(*diagredact.BoundedDiagBuffer)) {
 	t.Helper()
 	unit := stdoutRaw
 	if unit == "" {
@@ -409,10 +411,10 @@ func checkBoundedDiagStreamingScale(t *testing.T, stdoutRaw, stderrRaw string, f
 	}
 
 	if flags&0x40 != 0 {
-		truncPayload := repeatToMinBytes(unit, collectorMaxDiagBytes+512)
-		out1, err1 := newCollectorDiagBuffers()
-		out2, err2 := newCollectorDiagBuffers()
-		for _, b := range []*boundedDiagBuffer{out1, err1, out2, err2} {
+		truncPayload := repeatToMinBytes(unit, diagredact.MaxDiagBytes+512)
+		out1, err1 := diagredact.NewCollectorDiagBuffers()
+		out2, err2 := diagredact.NewCollectorDiagBuffers()
+		for _, b := range []*diagredact.BoundedDiagBuffer{out1, err1, out2, err2} {
 			configureBuf(b)
 		}
 		if _, err := out1.Write([]byte(truncPayload)); err != nil {
@@ -424,13 +426,13 @@ func checkBoundedDiagStreamingScale(t *testing.T, stdoutRaw, stderrRaw string, f
 		writeDiagCoarseChunks(t, out2, truncPayload, 4099)
 		writeDiagCoarseChunks(t, err2, stderrRaw, 513)
 
-		maxBoundedLen := collectorMaxDiagBytes + 1 + max(len(collectorDiagTruncatedMarker), len(collectorDiagOverlongPEMOmittedMarker))
+		maxBoundedLen := diagredact.MaxDiagBytes + 1 + max(len(diagredact.TruncatedMarker), len(diagredact.OverlongPEMOmittedMarker))
 		if got1, got2 := out1.String(), out2.String(); got1 != got2 {
 			t.Fatalf("truncation chunk-split parity mismatch:\nsingle=%q\nchunked=%q", got1, got2)
 		} else if len(got1) > maxBoundedLen {
-			t.Fatalf("boundedDiagBuffer exceeded bounded cap %d: len=%d", maxBoundedLen, len(got1))
+			t.Fatalf("diagredact.BoundedDiagBuffer exceeded bounded cap %d: len=%d", maxBoundedLen, len(got1))
 		}
-		if comb1, comb2 := formatCombinedCollectorDiag(out1, err1), formatCombinedCollectorDiag(out2, err2); comb1 != comb2 {
+		if comb1, comb2 := diagredact.FormatCombinedCollectorDiag(out1, err1), diagredact.FormatCombinedCollectorDiag(out2, err2); comb1 != comb2 {
 			t.Fatalf("truncation combined chunk-split parity mismatch")
 		}
 	}
@@ -440,8 +442,8 @@ func checkBoundedDiagStreamingScale(t *testing.T, stdoutRaw, stderrRaw string, f
 		if singleLineUnit == "" {
 			singleLineUnit = "x"
 		}
-		overlongPayload := repeatToMinBytes(singleLineUnit, collectorMaxPendingDiagLineBytes+512) + "\n" + stderrRaw
-		var buf1, buf2 boundedDiagBuffer
+		overlongPayload := repeatToMinBytes(singleLineUnit, diagredact.MaxPendingDiagLineBytes+512) + "\n" + stderrRaw
+		var buf1, buf2 diagredact.BoundedDiagBuffer
 		configureBuf(&buf1)
 		configureBuf(&buf2)
 		if _, err := buf1.Write([]byte(overlongPayload)); err != nil {
@@ -462,7 +464,7 @@ func repeatToMinBytes(unit string, minBytes int) string {
 	return strings.Repeat(unit, reps)
 }
 
-func writeDiagCoarseChunks(t *testing.T, buf *boundedDiagBuffer, payload string, step int) {
+func writeDiagCoarseChunks(t *testing.T, buf *diagredact.BoundedDiagBuffer, payload string, step int) {
 	t.Helper()
 	if payload == "" {
 		return
@@ -479,25 +481,25 @@ func checkPlantedCase(t *testing.T, pc diagFuzzPlantedCase, flags uint8) {
 	t.Helper()
 	var forms []string
 	if pc.exporter != "" {
-		forms = buildExporterIDRedactionForms(pc.exporter)
+		forms = diagredact.BuildExporterIDRedactionForms(pc.exporter)
 	}
 	var secrets []string
 	if len(pc.secrets) > 0 {
-		secrets = collectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, pc.secrets...)
+		secrets = diagredact.CollectCollectorCredentialSecrets(bigqueryexporter.CredentialsConfig{}, pc.secrets...)
 	}
 
-	directOut := sanitizeCollectorDiagnosticsWithExporterID(pc.stdout, secrets, forms)
-	if directOut2 := sanitizeCollectorDiagnosticsWithExporterID(directOut, secrets, forms); directOut2 != directOut {
+	directOut := diagredact.SanitizeCollectorDiagnostics(pc.stdout, secrets, forms)
+	if directOut2 := diagredact.SanitizeCollectorDiagnostics(directOut, secrets, forms); directOut2 != directOut {
 		t.Fatalf("planted %s stdout not idempotent:\n%q\nvs\n%q", pc.name, directOut, directOut2)
 	}
-	directErr := sanitizeCollectorDiagnosticsWithExporterID(pc.stderr, secrets, forms)
-	if directErr2 := sanitizeCollectorDiagnosticsWithExporterID(directErr, secrets, forms); directErr2 != directErr {
+	directErr := diagredact.SanitizeCollectorDiagnostics(pc.stderr, secrets, forms)
+	if directErr2 := diagredact.SanitizeCollectorDiagnostics(directErr, secrets, forms); directErr2 != directErr {
 		t.Fatalf("planted %s stderr not idempotent:\n%q\nvs\n%q", pc.name, directErr, directErr2)
 	}
 
-	outSingle, errSingle := newCollectorDiagBuffers()
-	outChunked, errChunked := newCollectorDiagBuffers()
-	for _, b := range []*boundedDiagBuffer{outSingle, errSingle, outChunked, errChunked} {
+	outSingle, errSingle := diagredact.NewCollectorDiagBuffers()
+	outChunked, errChunked := diagredact.NewCollectorDiagBuffers()
+	for _, b := range []*diagredact.BoundedDiagBuffer{outSingle, errSingle, outChunked, errChunked} {
 		if pc.exporter != "" {
 			b.SetExporterIDRedaction(pc.exporter)
 		}
@@ -514,8 +516,8 @@ func checkPlantedCase(t *testing.T, pc diagFuzzPlantedCase, flags uint8) {
 	writeDiagFuzzChunks(t, outChunked, pc.stdout, flags)
 	writeDiagFuzzChunks(t, errChunked, pc.stderr, flags^0x05)
 
-	combSingle := formatCombinedCollectorDiag(outSingle, errSingle)
-	combChunked := formatCombinedCollectorDiag(outChunked, errChunked)
+	combSingle := diagredact.FormatCombinedCollectorDiag(outSingle, errSingle)
+	combChunked := diagredact.FormatCombinedCollectorDiag(outChunked, errChunked)
 	if combSingle != combChunked {
 		t.Fatalf("planted %s cross-stream chunk-split mismatch:\nsingle=%q\nchunked=%q", pc.name, combSingle, combChunked)
 	}
@@ -554,7 +556,7 @@ func diagFuzzOverlapsPlaceholder(s string) bool {
 	return false
 }
 
-func writeDiagFuzzChunks(t *testing.T, buf *boundedDiagBuffer, payload string, flags uint8) {
+func writeDiagFuzzChunks(t *testing.T, buf *diagredact.BoundedDiagBuffer, payload string, flags uint8) {
 	t.Helper()
 	if payload == "" {
 		return

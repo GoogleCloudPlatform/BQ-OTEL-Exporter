@@ -4341,3 +4341,19 @@ func TestRedactionFallbackCollisionsAndResolutionSemantics(t *testing.T) {
 		}
 	})
 }
+
+// WithTestHooks returns a copy of opts wired with internal instrumentation
+// callbacks so external transform_test suites can assert single-pass envelope
+// limits validation, encoding, and hashing alongside concrete offloader and
+// protobuf encoder implementations.
+func WithTestHooks(
+	opts Options,
+	onEncodeResource, onEncodeScope, onEncodeRecord, onSHA256, onCheckEnvelopeLimits func(),
+) Options {
+	opts.onEncodeResource = onEncodeResource
+	opts.onEncodeScope = onEncodeScope
+	opts.onEncodeRecord = onEncodeRecord
+	opts.onSHA256 = onSHA256
+	opts.onCheckEnvelopeLimits = onCheckEnvelopeLimits
+	return opts
+}

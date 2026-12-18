@@ -281,6 +281,9 @@ type EndpointConfig struct {
 	// AdminURL is the alternate BigQuery REST v2 control-plane endpoint
 	// used during startup metadata validation and DDL execution.
 	AdminURL string `mapstructure:"admin_url"`
+	// StorageURL is the alternate Cloud Storage REST API endpoint used for
+	// oversized payload offloading.
+	StorageURL string `mapstructure:"storage_url"`
 	// Insecure disables TLS. Refused unless the endpoint is a loopback
 	// address.
 	Insecure bool `mapstructure:"insecure"`
@@ -1001,6 +1004,21 @@ func (cfg *Config) validateEndpoint() []error {
 			errs = append(errs, errors.New("endpoint.admin_url must be an absolute http(s):// URL"))
 		case u.Scheme == "http" && !isLoopbackHost(u.Hostname()):
 			errs = append(errs, errors.New("endpoint.admin_url must use https:// unless it is a loopback address"))
+		}
+	}
+
+	if e.StorageURL != "" {
+		u, err := url.Parse(e.StorageURL)
+		switch {
+		case err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || (u.Scheme != "https" && u.Scheme != "http"):
+			errs = append(errs, errors.New("endpoint.storage_url must be an absolute http(s):// URL"))
+		case u.Scheme == "http" && !isLoopbackHost(u.Hostname()):
+			errs = append(errs, errors.New("endpoint.storage_url must use https:// unless it is a loopback address"))
+		case u.User != nil || strings.ContainsAny(e.StorageURL, "?#"):
+			// Offload appends its own object paths and query parameters to
+			// this base and authenticates with the exporter credentials, so
+			// the base may carry only a scheme, host, and path.
+			errs = append(errs, errors.New("endpoint.storage_url must not contain user info, a query, or a fragment"))
 		}
 	}
 

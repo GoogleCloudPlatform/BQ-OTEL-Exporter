@@ -8316,6 +8316,7 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	wantVars := []struct{ name, typ, def string }{
 		{"enable_continuous_queries", "bool", "false"},
 		{"continuous_query_slot_capacity", "number", "100"},
+		{"continuous_query_autoscale_max_slots", "number", "0"},
 		{"continuous_query_edition", "string", `"ENTERPRISE"`},
 		{"continuous_query_max_turn_input_tokens", "number", "100000"},
 		{"continuous_query_max_turn_output_tokens", "number", "32000"},
@@ -8343,12 +8344,22 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	}
 	slotBlock := testsupport.TerraformBlock(vars, `variable "continuous_query_slot_capacity"`)
 	for _, want := range []string{
-		"var.continuous_query_slot_capacity >= 50",
+		"var.continuous_query_slot_capacity >= 0",
 		"var.continuous_query_slot_capacity <= 500",
 		"var.continuous_query_slot_capacity % 50 == 0",
 	} {
 		if !strings.Contains(slotBlock, want) {
 			t.Errorf("continuous_query_slot_capacity validation missing %q:\n%s", want, slotBlock)
+		}
+	}
+	autoBlock := testsupport.TerraformBlock(vars, `variable "continuous_query_autoscale_max_slots"`)
+	for _, want := range []string{
+		"var.continuous_query_autoscale_max_slots >= 0",
+		"var.continuous_query_autoscale_max_slots <= 500",
+		"var.continuous_query_autoscale_max_slots % 50 == 0",
+	} {
+		if !strings.Contains(autoBlock, want) {
+			t.Errorf("continuous_query_autoscale_max_slots validation missing %q:\n%s", want, autoBlock)
 		}
 	}
 	saBlock := testsupport.TerraformBlock(vars, `variable "service_account_id"`)
@@ -8458,6 +8469,17 @@ func TestTerraformContinuousQueriesAreOptIn(t *testing.T) {
 	}
 	if !strings.Contains(reservation, `can(regex("^[a-z][a-z0-9-]{0,62}[a-z0-9]$", local.continuous_query_reservation_name))`) {
 		t.Errorf("continuous_queries reservation missing reservation name precondition:\n%s", reservation)
+	}
+	for _, want := range []string{
+		`dynamic "autoscale"`,
+		"for_each = var.continuous_query_autoscale_max_slots > 0 ? [1] : []",
+		"max_slots = var.continuous_query_autoscale_max_slots",
+		"var.continuous_query_slot_capacity > 0 || var.continuous_query_autoscale_max_slots > 0",
+		"var.continuous_query_slot_capacity + var.continuous_query_autoscale_max_slots <= 500",
+	} {
+		if !strings.Contains(reservation, want) {
+			t.Errorf("continuous_queries reservation missing %q:\n%s", want, reservation)
+		}
 	}
 
 	assignment := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_reservation_assignment" "continuous_queries"`)
