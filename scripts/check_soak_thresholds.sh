@@ -35,7 +35,14 @@
 # SOAK_REQUIRE_EXTENDED_METRICS=1 (or when SOAK_MAX_RSS_SLOPE_MIB_PER_HR /
 # SOAK_MAX_RSS_DRIFT_PCT / SOAK_PROMETHEUS_METRICS_FILE are explicitly set):
 #   - Post-warmup RSS growth slope < 5 MiB/hr and end-to-end drift < 5%.
-#   - Zero goroutine/FD leak deltas (goroutine_delta == 0, fd_delta == 0).
+#   - No goroutine/FD leaks (goroutine_delta <= 0, fd_delta <= 0; negative
+#     deltas from post-warmup idle connection reclamation pass, matching
+#     negative RSS slope/drift). SOAK_REQUIRE_GOROUTINE_DELTA defaults to
+#     SOAK_REQUIRE_EXTENDED_METRICS ("1" when extended metrics are required,
+#     "0" otherwise); setting SOAK_REQUIRE_GOROUTINE_DELTA=0 allows an omitted
+#     goroutine_delta when a Collector build does not expose a goroutine gauge
+#     on /metrics while still failing closed if goroutine_delta is present and
+#     positive (> 0) or invalid.
 #   - Zero unresolved results: telemetry.unresolved_results == 0 in JSON (when
 #     present, or required when SOAK_REQUIRE_EXTENDED_METRICS=1), and
 #     otelcol_exporter_bigquery_unresolved_results == 0 in
@@ -107,6 +114,18 @@ def main() -> int:
         print(f"soak threshold config error: SOAK_REQUIRE_EXTENDED_METRICS must be '0' or '1', got {req_ext_raw!r}", file=sys.stderr)
         return 2
     require_extended = req_ext_raw == "1"
+
+    if "SOAK_REQUIRE_GOROUTINE_DELTA" in os.environ:
+        req_goroutine_raw = os.environ["SOAK_REQUIRE_GOROUTINE_DELTA"].strip()
+        if req_goroutine_raw not in ("0", "1"):
+            print(
+                f"soak threshold config error: SOAK_REQUIRE_GOROUTINE_DELTA must be '0' or '1', got {req_goroutine_raw!r}",
+                file=sys.stderr,
+            )
+            return 2
+        require_goroutine_delta = req_goroutine_raw == "1"
+    else:
+        require_goroutine_delta = require_extended
 
     env_target = os.environ.get("SOAK_TARGET", "").strip()
     if env_target not in ("", "bqfake", "live"):
@@ -456,13 +475,19 @@ def main() -> int:
                     "(and rss_start_mb/rss_end_mb to derive it)"
                 )
 
-            for leak_field in ("goroutine_delta", "fd_delta"):
+            for leak_field, require_field in (
+                ("goroutine_delta", require_goroutine_delta),
+                ("fd_delta", require_extended),
+            ):
                 has_leak, val = lookup_optional(mem, res, leak_field)
                 if has_leak:
-                    if not is_exact_int(val) or val != 0:
-                        failures.append(f"{sig}: {leak_field}={val!r}, want 0")
-                elif require_extended:
-                    failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks {leak_field}")
+                    if not is_exact_int(val) or val > 0:
+                        failures.append(f"{sig}: {leak_field}={val!r}, want <= 0")
+                elif require_field:
+                    if leak_field == "goroutine_delta" and not require_extended:
+                        failures.append(f"{sig}: SOAK_REQUIRE_GOROUTINE_DELTA=1 but report lacks {leak_field}")
+                    else:
+                        failures.append(f"{sig}: SOAK_REQUIRE_EXTENDED_METRICS=1 but report lacks {leak_field}")
 
         telem = res.get("telemetry")
         if not isinstance(telem, dict):

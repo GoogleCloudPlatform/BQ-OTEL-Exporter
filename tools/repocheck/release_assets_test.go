@@ -216,9 +216,10 @@ func TestReleaseBuildUsesPinnedPatchedGoAndStampedVersion(t *testing.T) {
 	}
 	want := pinnedGoRelease(t)
 
-	// Every actions/setup-go step in every workflow sets up that release. CI
-	// tests the toolchain that ships, and the jobs in goPinnedWorkflowJobs
-	// build or test Go code, so they pin it themselves.
+	// Every actions/setup-go step in every workflow sets up the intended Go
+	// release: release workflows pin go-version explicitly, while CI
+	// workflows use go-version-file: go.mod (no GOTOOLCHAIN override) followed
+	// by an explicit Verify Go toolchain check.
 	for _, problem := range checkWorkflowGoPins(readWorkflows(t, os.DirFS(testsupport.RepoRoot(t))), want) {
 		t.Error(problem)
 	}
@@ -264,6 +265,8 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 		liveIntegration = ".github/workflows/live-integration.yml"
 		testbenchParity = ".github/workflows/testbench-parity.yml"
 		contribVerify   = ".github/workflows/contrib-verify.yml"
+		releaseWorkflow = ".github/workflows/release.yml"
+		prepareRelease  = ".github/workflows/prepare-release.yml"
 	)
 
 	setGoVersion := func(job, version string) func(t *testing.T, s string) string {
@@ -271,6 +274,7 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			t.Helper()
 			return mutateWorkflowSetupGoStep(t, s, job, func(t *testing.T, step *yaml.Node) {
 				with := yamlEnsureMapKey(step, "with")
+				yamlDeleteMapKey(with, "go-version-file")
 				yamlSetMapScalarChecked(t, with, "go-version", "!!str", version)
 			})
 		}
@@ -299,6 +303,33 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			})
 		}
 	}
+	dropVerifyGo := func(job string) func(t *testing.T, s string) string {
+		return func(t *testing.T, s string) string {
+			t.Helper()
+			return mutateCIJobYAML(t, s, job, func(t *testing.T, jobNode *yaml.Node) {
+				steps, _, idx := yamlFindJobStep(t, jobNode, job, isVerifyGoStepNode)
+				steps.Content = slices.Delete(steps.Content, idx, idx+1)
+			})
+		}
+	}
+	weakenVerifyGo := func(job string) func(t *testing.T, s string) string {
+		return func(t *testing.T, s string) string {
+			t.Helper()
+			return mutateCIJobYAML(t, s, job, func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, job, isVerifyGoStepNode)
+				yamlSetStepRun(t, step, "go version\n")
+			})
+		}
+	}
+	makeVerifyGoConditional := func(job, cond string) func(t *testing.T, s string) string {
+		return func(t *testing.T, s string) string {
+			t.Helper()
+			return mutateCIJobYAML(t, s, job, func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, job, isVerifyGoStepNode)
+				yamlSetMapScalarChecked(t, step, "if", "!!str", cond)
+			})
+		}
+	}
 
 	for _, tc := range []struct {
 		name    string
@@ -307,64 +338,145 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "testbench-parity.yml lags the bump",
-			path:    testbenchParity,
-			mutate:  setGoVersion("testbench-parity", lagging),
-			wantErr: testbenchParity + ` job "testbench-parity" sets up Go "` + lagging + `"`,
+			name:    "release.yml lags the bump",
+			path:    releaseWorkflow,
+			mutate:  setGoVersion("release", lagging),
+			wantErr: releaseWorkflow + ` job "release" sets up Go "` + lagging + `"`,
 		},
 		{
-			name:    "one contrib-verify.yml job lags the bump",
+			name:    "prepare-release.yml uses go-version-file instead of pinning",
+			path:    prepareRelease,
+			mutate:  useGoVersionFile("prepare", "go.mod"),
+			wantErr: prepareRelease + ` job "prepare" has an actions/setup-go step with go-version-file "go.mod"`,
+		},
+		{
+			name:    "release.yml uses go-version-file instead of pinning",
+			path:    releaseWorkflow,
+			mutate:  useGoVersionFile("release", "go.mod"),
+			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
+		},
+		{
+			name: "release.yml sets both go-version and go-version-file",
+			path: releaseWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateWorkflowSetupGoStep(t, s, "release", func(t *testing.T, step *yaml.Node) {
+					with := yamlEnsureMapKey(step, "with")
+					yamlSetMapScalarChecked(t, with, "go-version-file", "!!str", "go.mod")
+				})
+			},
+			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
+		},
+		{
+			name:    "release.yml drops its setup-go step",
+			path:    releaseWorkflow,
+			mutate:  dropSetupGo("release"),
+			wantErr: releaseWorkflow + ` job "release" has no unconditional actions/setup-go step pinning go-version`,
+		},
+		{
+			name:    "release.yml makes setup-go conditional",
+			path:    releaseWorkflow,
+			mutate:  makeSetupGoConditional("release", "github.event_name == 'workflow_dispatch'"),
+			wantErr: releaseWorkflow + ` job "release" only pins go-version in a conditional actions/setup-go step`,
+		},
+		{
+			name:    "testbench-parity.yml reverts to hardcoded go-version",
+			path:    testbenchParity,
+			mutate:  setGoVersion("testbench-parity", want),
+			wantErr: testbenchParity + ` job "testbench-parity" sets up Go "` + want + `" via go-version, want go-version-file: go.mod`,
+		},
+		{
+			name:    "one contrib-verify.yml job reverts to hardcoded go-version",
 			path:    contribVerify,
-			mutate:  setGoVersion("verify-contrib-gates", lagging),
-			wantErr: contribVerify + ` job "verify-contrib-gates" sets up Go "` + lagging + `"`,
+			mutate:  setGoVersion("verify-contrib-gates", want),
+			wantErr: contribVerify + ` job "verify-contrib-gates" sets up Go "` + want + `" via go-version, want go-version-file: go.mod`,
 		},
 		{
-			name:    "testbench-parity.yml reads go.mod instead of pinning",
-			path:    testbenchParity,
-			mutate:  useGoVersionFile("testbench-parity", "go.mod"),
-			wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version`,
+			name:    "ci.yml build-core reverts to hardcoded go-version",
+			path:    ciWorkflow,
+			mutate:  setGoVersion(ciBuildCoreJob, want),
+			wantErr: ciWorkflow + ` job "build-core" sets up Go "` + want + `" via go-version, want go-version-file: go.mod`,
 		},
 		{
-			name:    "testbench-parity.yml reads ./go.mod instead of pinning",
+			name:    "bench-fuzz.yml bench reverts to hardcoded go-version",
+			path:    benchFuzz,
+			mutate:  setGoVersion("bench", want),
+			wantErr: benchFuzz + ` job "bench" sets up Go "` + want + `" via go-version, want go-version-file: go.mod`,
+		},
+		{
+			name:    "testbench-parity.yml reads tools/go.mod instead of root go.mod",
 			path:    testbenchParity,
-			mutate:  useGoVersionFile("testbench-parity", "./go.mod"),
-			wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version`,
+			mutate:  useGoVersionFile("testbench-parity", "tools/go.mod"),
+			wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version-file: go.mod`,
 		},
 		{
 			name:    "testbench-parity.yml drops its setup-go step",
 			path:    testbenchParity,
 			mutate:  dropSetupGo("testbench-parity"),
-			wantErr: testbenchParity + ` job "testbench-parity" has no unconditional actions/setup-go step pinning go-version`,
+			wantErr: testbenchParity + ` job "testbench-parity" has no unconditional actions/setup-go step using go-version-file: go.mod`,
 		},
 		{
 			name:    "ci.yml terraform-apply drops its setup-go step",
 			path:    ciWorkflow,
 			mutate:  dropSetupGo("terraform-apply"),
-			wantErr: ciWorkflow + ` job "terraform-apply" has no unconditional actions/setup-go step pinning go-version`,
+			wantErr: ciWorkflow + ` job "terraform-apply" has no unconditional actions/setup-go step using go-version-file: go.mod`,
 		},
 		{
 			name:    "ci.yml cross-os drops its setup-go step",
 			path:    ciWorkflow,
 			mutate:  dropSetupGo("cross-os"),
-			wantErr: ciWorkflow + ` job "cross-os" has no unconditional actions/setup-go step pinning go-version`,
+			wantErr: ciWorkflow + ` job "cross-os" has no unconditional actions/setup-go step using go-version-file: go.mod`,
 		},
 		{
 			name:    "testbench-parity.yml makes setup-go conditional",
 			path:    testbenchParity,
 			mutate:  makeSetupGoConditional("testbench-parity", "github.event_name == 'push'"),
-			wantErr: testbenchParity + ` job "testbench-parity" only pins go-version in a conditional actions/setup-go step`,
+			wantErr: testbenchParity + ` job "testbench-parity" only sets go-version-file in a conditional actions/setup-go step`,
 		},
 		{
 			name:    "ci.yml build-core makes setup-go conditional",
 			path:    ciWorkflow,
 			mutate:  makeSetupGoConditional(ciBuildCoreJob, "github.event_name == 'push'"),
-			wantErr: ciWorkflow + ` job "build-core" only pins go-version in a conditional actions/setup-go step`,
+			wantErr: ciWorkflow + ` job "build-core" only sets go-version-file in a conditional actions/setup-go step`,
 		},
 		{
 			name:    "bench-fuzz.yml bench makes setup-go conditional while go test is unconditional",
 			path:    benchFuzz,
 			mutate:  makeSetupGoConditional("bench", "github.event_name == 'push'"),
-			wantErr: benchFuzz + ` job "bench" runs Go unconditionally, but its actions/setup-go step is conditional`,
+			wantErr: benchFuzz + ` job "bench" only sets go-version-file in a conditional actions/setup-go step`,
+		},
+		{
+			name:    "ci.yml build-core drops Verify Go toolchain step",
+			path:    ciWorkflow,
+			mutate:  dropVerifyGo(ciBuildCoreJob),
+			wantErr: ciWorkflow + ` job "build-core" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name:    "testbench-parity.yml weakens Verify Go toolchain step",
+			path:    testbenchParity,
+			mutate:  weakenVerifyGo("testbench-parity"),
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain script mismatch`,
+		},
+		{
+			name:    "contrib-verify.yml makes Verify Go toolchain conditional",
+			path:    contribVerify,
+			mutate:  makeVerifyGoConditional("verify-contrib-gates", "false"),
+			wantErr: contribVerify + ` job "verify-contrib-gates" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name:    "bench-fuzz.yml fuzz drops Verify Go toolchain step",
+			path:    benchFuzz,
+			mutate:  dropVerifyGo("fuzz"),
+			wantErr: benchFuzz + ` job "fuzz" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name: "ci.yml build-checks sets GOTOOLCHAIN=auto",
+			path: ciWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, ciBuildChecksJob, func(t *testing.T, jobNode *yaml.Node) {
+					yamlSetEnvVarChecked(t, jobNode, "GOTOOLCHAIN", "auto")
+				})
+			},
+			wantErr: ciWorkflow + ` job "build-checks" sets GOTOOLCHAIN="auto" with go-version-file`,
 		},
 		{
 			name:    "live-integration.yml reads another go.mod",
@@ -475,7 +587,7 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 
 	t.Run("GOTOOLCHAIN=local is accepted with literal go-version or auto override", func(t *testing.T) {
 		workflows := maps.Clone(base)
-		workflows[testbenchParity] = mutateWorkflowRootYAML(t, base[testbenchParity], func(t *testing.T, root *yaml.Node) {
+		workflows[releaseWorkflow] = mutateWorkflowRootYAML(t, base[releaseWorkflow], func(t *testing.T, root *yaml.Node) {
 			yamlSetEnvVarChecked(t, root, "GOTOOLCHAIN", "local")
 		})
 		if problems := checkWorkflowGoPins(workflows, want); len(problems) != 0 {
@@ -498,7 +610,7 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 
 	t.Run("mutations stay effective when step name, quoting, and blank lines change", func(t *testing.T) {
 		reformatted := strings.ReplaceAll(base[testbenchParity], "name: Set up Go", "name: Install Go")
-		reformatted = strings.ReplaceAll(reformatted, "'"+want+"'", `"`+want+`"`)
+		reformatted = strings.ReplaceAll(reformatted, "go-version-file: go.mod", `go-version-file: "./go.mod"`)
 		reformatted = strings.ReplaceAll(reformatted, "\n\n", "\n")
 		if reformatted == base[testbenchParity] {
 			t.Fatal("reformatting testbench-parity.yml had no effect")
@@ -514,24 +626,29 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			wantErr string
 		}{
 			{
-				name:    "lagging version",
-				mutate:  setGoVersion("testbench-parity", lagging),
-				wantErr: testbenchParity + ` job "testbench-parity" sets up Go "` + lagging + `"`,
+				name:    "hardcoded go-version",
+				mutate:  setGoVersion("testbench-parity", want),
+				wantErr: testbenchParity + ` job "testbench-parity" sets up Go "` + want + `" via go-version`,
 			},
 			{
-				name:    "go-version-file",
-				mutate:  useGoVersionFile("testbench-parity", "go.mod"),
-				wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version`,
+				name:    "non-root go-version-file",
+				mutate:  useGoVersionFile("testbench-parity", "tools/go.mod"),
+				wantErr: testbenchParity + ` job "testbench-parity" has an actions/setup-go step without go-version-file: go.mod`,
 			},
 			{
 				name:    "drop setup-go",
 				mutate:  dropSetupGo("testbench-parity"),
-				wantErr: testbenchParity + ` job "testbench-parity" has no unconditional actions/setup-go step pinning go-version`,
+				wantErr: testbenchParity + ` job "testbench-parity" has no unconditional actions/setup-go step using go-version-file: go.mod`,
 			},
 			{
 				name:    "conditional setup-go",
 				mutate:  makeSetupGoConditional("testbench-parity", "github.event_name == 'push'"),
-				wantErr: testbenchParity + ` job "testbench-parity" only pins go-version in a conditional actions/setup-go step`,
+				wantErr: testbenchParity + ` job "testbench-parity" only sets go-version-file in a conditional actions/setup-go step`,
+			},
+			{
+				name:    "drop verify-go",
+				mutate:  dropVerifyGo("testbench-parity"),
+				wantErr: testbenchParity + ` job "testbench-parity" must run unconditional Verify Go toolchain`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -568,6 +685,12 @@ func isSetupGoStepNode(step *yaml.Node) bool {
 	step = resolveYAMLAliasReadOnly(step)
 	uses, ok := yamlMapLookup(step, "uses")
 	return ok && uses != nil && strings.HasPrefix(uses.Value, "actions/setup-go@")
+}
+
+func isVerifyGoStepNode(step *yaml.Node) bool {
+	step = resolveYAMLAliasReadOnly(step)
+	name, ok := yamlMapLookup(step, "name")
+	return ok && name != nil && strings.TrimSpace(name.Value) == verifyGoToolchainStepName
 }
 
 func yamlEnsureMapKey(parent *yaml.Node, key string) *yaml.Node {
@@ -1967,8 +2090,7 @@ func checkCIWorkflowRequiresGawk(ciYAML string) error {
 // isolation and go test -json pass verification.
 func TestCrossOSMatrixInCIWorkflow(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
-	df := testsupport.ReadRepoText(t, "example/Dockerfile")
-	if err := checkCrossOSMatrixCIWorkflow(ci, df); err != nil {
+	if err := checkCrossOSMatrixCIWorkflow(ci); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2531,13 +2653,12 @@ steps:
 
 func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
-	df := testsupport.ReadRepoText(t, "example/Dockerfile")
 
 	t.Run("earlier unrelated matrix job", func(t *testing.T) {
 		variant := mutateCrossOSWorkflowYAML(t, ci, func(t *testing.T, root, _ *yaml.Node) {
 			addEarlierUnrelatedMatrixJobYAML(t, root)
 		})
-		if err := checkCrossOSMatrixCIWorkflow(variant, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(variant); err != nil {
 			t.Fatalf("rejected workflow with earlier unrelated matrix job: %v", err)
 		}
 	})
@@ -2549,7 +2670,7 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 			})
 			yamlSetMapScalar(step, "if", "!!str", "${{ matrix.os == 'macos-latest' }}")
 		})
-		if err := checkCrossOSMatrixCIWorkflow(variant, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(variant); err != nil {
 			t.Fatalf("rejected expression-wrapped macOS condition: %v", err)
 		}
 	})
@@ -2566,7 +2687,7 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 			})
 			yamlMutateStepRun(t, macStep, "set -euo pipefail", "# don't skip macOS baseline check\nset -euo pipefail")
 		})
-		if err := checkCrossOSMatrixCIWorkflow(variant, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(variant); err != nil {
 			t.Fatalf("rejected workflow with earlier step comment and apostrophe comment: %v", err)
 		}
 	})
@@ -2581,7 +2702,7 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 			yamlSetMapScalar(jobEnv, "CI_DISPLAY_LABEL", "!!str", "cross-os")
 			yamlSetMapValue(crossOS, "env", jobEnv)
 		})
-		if err := checkCrossOSMatrixCIWorkflow(variant, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(variant); err != nil {
 			t.Fatalf("rejected benign workflow/job env metadata: %v", err)
 		}
 	})
@@ -2597,13 +2718,13 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 			})
 			yamlSetMapScalar(step, "if", "!!str", "${{ matrix.os == 'macos-latest' }}")
 		})
-		if err := checkCrossOSMatrixCIWorkflow(baseVariant, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(baseVariant); err != nil {
 			t.Fatalf("combined valid variant unexpectedly failed: %v", err)
 		}
 		brokenRunsOn := mutateCrossOSWorkflowYAML(t, baseVariant, func(_ *testing.T, _, crossOS *yaml.Node) {
 			yamlSetMapScalar(crossOS, "runs-on", "!!str", "ubuntu-latest")
 		})
-		if err := checkCrossOSMatrixCIWorkflow(brokenRunsOn, df); err == nil || !strings.Contains(err.Error(), `cross-os job runs-on = "ubuntu-latest"`) {
+		if err := checkCrossOSMatrixCIWorkflow(brokenRunsOn); err == nil || !strings.Contains(err.Error(), `cross-os job runs-on = "ubuntu-latest"`) {
 			t.Fatalf("runs-on mutant on combined variant got err=%v, want cross-os job runs-on mismatch", err)
 		}
 		brokenCond := mutateCrossOSWorkflowYAML(t, baseVariant, func(t *testing.T, _, crossOS *yaml.Node) {
@@ -2612,7 +2733,7 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 			})
 			yamlSetMapScalar(step, "if", "!!str", "matrix.os != 'macos-latest'")
 		})
-		if err := checkCrossOSMatrixCIWorkflow(brokenCond, df); err == nil || !strings.Contains(err.Error(), "condition =") {
+		if err := checkCrossOSMatrixCIWorkflow(brokenCond); err == nil || !strings.Contains(err.Error(), "condition =") {
 			t.Fatalf("inverted condition mutant on combined variant got err=%v, want condition error", err)
 		}
 	})
@@ -2620,7 +2741,6 @@ func TestCrossOSMatrixInCIWorkflowAcceptsValidVariants(t *testing.T) {
 
 func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
-	df := testsupport.ReadRepoText(t, "example/Dockerfile")
 	baseDoc := parseWorkflowYAMLNode(t, ci)
 	baseMarshaledBytes, err := yaml.Marshal(baseDoc)
 	if err != nil {
@@ -2817,22 +2937,38 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 			wantErr: "must use a SHA-pinned actions/setup-go action",
 		},
 		{
-			name: "setup-go wrong go-version",
+			name: "setup-go uses unexpected go-version",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps := yamlMustMapValue(t, crossOS, "steps")
 				withNode := yamlMustMapValue(t, steps.Content[1], "with")
 				yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
 			},
-			wantErr: `cross-os job setup-go version = "1.26.0"`,
+			wantErr: `cross-os setup-go step sets unexpected with key "go-version"`,
 		},
 		{
-			name: "setup-go uses unexpected go-version-file",
+			name: "setup-go reads wrong go-version-file",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps := yamlMustMapValue(t, crossOS, "steps")
 				withNode := yamlMustMapValue(t, steps.Content[1], "with")
-				yamlSetMapScalar(withNode, "go-version-file", "!!str", "go.mod")
+				yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 			},
-			wantErr: `cross-os setup-go step sets unexpected with key "go-version-file"`,
+			wantErr: `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`,
+		},
+		{
+			name: "Verify Go toolchain step weakened to plain go version",
+			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
+				steps := yamlMustMapValue(t, crossOS, "steps")
+				yamlSetMapScalar(steps.Content[2], "run", "!!str", "go version\n")
+			},
+			wantErr: `Verify Go toolchain script mismatch`,
+		},
+		{
+			name: "Verify Go toolchain step made conditional",
+			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
+				steps := yamlMustMapValue(t, crossOS, "steps")
+				yamlSetMapScalar(steps.Content[2], "if", "!!bool", "false")
+			},
+			wantErr: `must run unconditional Verify Go toolchain`,
 		},
 		{
 			name: "extra step poisons GITHUB_PATH before baseline",
@@ -2847,13 +2983,13 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 				updated = append(updated, steps.Content[idx:]...)
 				steps.Content = updated
 			},
-			wantErr: "cross-os job has 7 steps, want exact 6-step sequence",
+			wantErr: "cross-os job has 8 steps, want exact 7-step sequence",
 		},
 		{
 			name: "swapped build and vet step order",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps := yamlMustMapValue(t, crossOS, "steps")
-				steps.Content[2], steps.Content[3] = steps.Content[3], steps.Content[2]
+				steps.Content[3], steps.Content[4] = steps.Content[4], steps.Content[3]
 			},
 			wantErr: "must run exact 'go build ./...' unconditionally",
 		},
@@ -3176,7 +3312,7 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 				steps, _, idx := yamlFindStep(t, crossOS, operatorTestPred)
 				steps.Content = append(steps.Content[:idx], steps.Content[idx+1:]...)
 			},
-			wantErr: "cross-os job has 5 steps, want exact 6-step sequence",
+			wantErr: "cross-os job has 6 steps, want exact 7-step sequence",
 		},
 		{
 			name: "conditional operator package test step",
@@ -3390,7 +3526,7 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 			if mutated == baseMarshaled {
 				t.Fatalf("test setup error: mutation %q had no effect", tc.name)
 			}
-			err := checkCrossOSMatrixCIWorkflow(mutated, df)
+			err := checkCrossOSMatrixCIWorkflow(mutated)
 			if err == nil {
 				t.Fatalf("accepted broken ci.yml for %s", tc.name)
 			}
@@ -3569,7 +3705,6 @@ func TestCrossOSMatrixInCIWorkflowRejectsBrokenConfigs(t *testing.T) {
 
 func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testing.T) {
 	ci := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
-	df := testsupport.ReadRepoText(t, "example/Dockerfile")
 
 	collectYAMLAnchors := func(root *yaml.Node) map[string]bool {
 		used := make(map[string]bool)
@@ -3755,7 +3890,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 
 	aliasedStepYAML := buildAliasedWorkflow(t, false)
 	assertWorkflowHasAliasedSteps(t, aliasedStepYAML, false)
-	if err := checkCrossOSMatrixCIWorkflow(aliasedStepYAML, df); err != nil {
+	if err := checkCrossOSMatrixCIWorkflow(aliasedStepYAML); err != nil {
 		t.Fatalf("checkCrossOSMatrixCIWorkflow rejected valid aliased workflow: %v", err)
 	}
 	aliasedStepDoc := parseWorkflowYAMLNode(t, aliasedStepYAML)
@@ -3782,22 +3917,22 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			wantErr: "must use a SHA-pinned actions/checkout action",
 		},
 		{
-			name: "aliased setup-go wrong go-version",
+			name: "aliased setup-go unexpected go-version",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps := yamlMustMapValue(t, crossOS, "steps")
 				withNode := yamlMustMapValue(t, steps.Content[1], "with")
 				yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
 			},
-			wantErr: `cross-os job setup-go version = "1.26.0"`,
+			wantErr: `cross-os setup-go step sets unexpected with key "go-version"`,
 		},
 		{
-			name: "aliased setup-go unexpected go-version-file",
+			name: "aliased setup-go wrong go-version-file",
 			mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 				steps := yamlMustMapValue(t, crossOS, "steps")
 				withNode := yamlMustMapValue(t, steps.Content[1], "with")
-				yamlSetMapScalar(withNode, "go-version-file", "!!str", "go.mod")
+				yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 			},
-			wantErr: `cross-os setup-go step sets unexpected with key "go-version-file"`,
+			wantErr: `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`,
 		},
 		{
 			name: "aliased baseline step yamlMutateStepRun",
@@ -3816,7 +3951,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 				t.Fatalf("test setup error: mutation %q produced no change", tc.name)
 			}
 			assertSiblingJobsUnchanged(t, aliasedStepYAML, mutated, ciBuildChecksJob, "unrelated-matrix")
-			err := checkCrossOSMatrixCIWorkflow(mutated, df)
+			err := checkCrossOSMatrixCIWorkflow(mutated)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("checkCrossOSMatrixCIWorkflow(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
 			}
@@ -3825,20 +3960,20 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 
 	aliasedWithYAML := buildAliasedWorkflow(t, true)
 	assertWorkflowHasAliasedSteps(t, aliasedWithYAML, true)
-	if err := checkCrossOSMatrixCIWorkflow(aliasedWithYAML, df); err != nil {
+	if err := checkCrossOSMatrixCIWorkflow(aliasedWithYAML); err != nil {
 		t.Fatalf("checkCrossOSMatrixCIWorkflow rejected valid setup-go with alias: %v", err)
 	}
 	mutatedWith := mutateCrossOSWorkflowYAML(t, aliasedWithYAML, func(t *testing.T, _, crossOS *yaml.Node) {
 		steps := yamlMustMapValue(t, crossOS, "steps")
 		withNode := yamlMustMapValue(t, steps.Content[1], "with")
-		yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
+		yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 	})
 	if mutatedWith == aliasedWithYAML {
 		t.Fatal("test setup error: with alias mutation produced no change")
 	}
 	assertSiblingJobsUnchanged(t, aliasedWithYAML, mutatedWith, ciBuildChecksJob, "unrelated-matrix")
-	if err := checkCrossOSMatrixCIWorkflow(mutatedWith, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
-		t.Fatalf("checkCrossOSMatrixCIWorkflow(with alias mutant) err = %v, want go-version mismatch", err)
+	if err := checkCrossOSMatrixCIWorkflow(mutatedWith); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`) {
+		t.Fatalf("checkCrossOSMatrixCIWorkflow(with alias mutant) err = %v, want go-version-file mismatch", err)
 	}
 
 	buildMergedYAMLFrom := func(t *testing.T, srcYAML string, seqMerge bool) string {
@@ -3963,7 +4098,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			resolveYAMLAliasReadOnly(resLintCheckout) != resolveYAMLAliasReadOnly(resBuildCheckout) {
 			t.Fatalf("expected existing &%s/*%s anchor preserved across build, lint, and cross-os:\n%s", expectedAnchor, expectedAnchor, aliasedThreeJob)
 		}
-		if err := checkCrossOSMatrixCIWorkflow(aliasedThreeJob, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(aliasedThreeJob); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected 3-job shared checkout alias: %v", err)
 		}
 		mutatedThreeJob := mutateCrossOSWorkflowYAML(t, aliasedThreeJob, func(t *testing.T, _, crossOS *yaml.Node) {
@@ -3971,11 +4106,11 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
 		assertSiblingJobsUnchanged(t, aliasedThreeJob, mutatedThreeJob, ciBuildChecksJob, "lint")
-		if err := checkCrossOSMatrixCIWorkflow(mutatedThreeJob, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
+		if err := checkCrossOSMatrixCIWorkflow(mutatedThreeJob); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("3-job checkout mutant err = %v, want SHA-pin failure", err)
 		}
 		mergedThreeJob := buildMergedYAMLFrom(t, threeJobYAML, false)
-		if err := checkCrossOSMatrixCIWorkflow(mergedThreeJob, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(mergedThreeJob); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected 3-job merge-key shared checkout: %v", err)
 		}
 	}
@@ -3987,7 +4122,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 
 		for _, seqMerge := range []bool{false, true} {
 			mergedYAML := buildMergedYAML(t, seqMerge)
-			if err := checkCrossOSMatrixCIWorkflow(mergedYAML, df); err != nil {
+			if err := checkCrossOSMatrixCIWorkflow(mergedYAML); err != nil {
 				t.Fatalf("checkCrossOSMatrixCIWorkflow(seqMerge=%v) rejected valid merge-key workflow: %v", seqMerge, err)
 			}
 			mergedDoc := parseWorkflowYAMLNode(t, mergedYAML)
@@ -4005,7 +4140,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 				yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 			})
 			assertSiblingJobsUnchanged(t, mergedYAML, mutCheckout, ciBuildChecksJob)
-			if err := checkCrossOSMatrixCIWorkflow(mutCheckout, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
+			if err := checkCrossOSMatrixCIWorkflow(mutCheckout); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 				t.Fatalf("mutated merge-key checkout err = %v, want SHA-pin failure", err)
 			}
 			mutSetupGo := mutateCrossOSDoc(t, mergedDoc, func(t *testing.T, _, crossOS *yaml.Node) {
@@ -4016,11 +4151,11 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 						t.Fatalf("seq-merged cache = %q, want true", cacheNode.Value)
 					}
 				}
-				yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
+				yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 			})
 			assertSiblingJobsUnchanged(t, mergedYAML, mutSetupGo, ciBuildChecksJob)
-			if err := checkCrossOSMatrixCIWorkflow(mutSetupGo, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
-				t.Fatalf("mutated merge-key setup-go err = %v, want go-version mismatch", err)
+			if err := checkCrossOSMatrixCIWorkflow(mutSetupGo); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`) {
+				t.Fatalf("mutated merge-key setup-go err = %v, want go-version-file mismatch", err)
 			}
 		}
 
@@ -4153,7 +4288,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		if rebuiltCrossCheckout.Value != checkoutAnchor || resolveYAMLAliasReadOnly(rebuiltCrossCheckout).Anchor != checkoutAnchor {
 			t.Fatalf("expected pre-shared &%s/*%s anchor preserved:\n%s", checkoutAnchor, checkoutAnchor, rebuiltStepAlias)
 		}
-		if err := checkCrossOSMatrixCIWorkflow(rebuiltStepAlias, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(rebuiltStepAlias); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected pre-shared workflow: %v", err)
 		}
 		mutCheckout := mutateCrossOSWorkflowYAML(t, rebuiltStepAlias, func(t *testing.T, _, crossOS *yaml.Node) {
@@ -4161,23 +4296,23 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
 		assertSiblingJobsUnchanged(t, rebuiltStepAlias, mutCheckout, ciBuildChecksJob, "unrelated-matrix")
-		if err := checkCrossOSMatrixCIWorkflow(mutCheckout, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
+		if err := checkCrossOSMatrixCIWorkflow(mutCheckout); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("pre-shared checkout mutant err = %v, want SHA-pin failure", err)
 		}
 
 		rebuiltWithAlias := buildAliasedWorkflowFrom(t, preSharedYAML, true)
 		assertWorkflowHasAliasedSteps(t, rebuiltWithAlias, true)
-		if err := checkCrossOSMatrixCIWorkflow(rebuiltWithAlias, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(rebuiltWithAlias); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected pre-shared with-alias workflow: %v", err)
 		}
 		mutWith := mutateCrossOSWorkflowYAML(t, rebuiltWithAlias, func(t *testing.T, _, crossOS *yaml.Node) {
 			steps := yamlMustMapValue(t, crossOS, "steps")
 			withNode := yamlMustMapValue(t, steps.Content[1], "with")
-			yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
+			yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 		})
 		assertSiblingJobsUnchanged(t, rebuiltWithAlias, mutWith, ciBuildChecksJob, "unrelated-matrix")
-		if err := checkCrossOSMatrixCIWorkflow(mutWith, df); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go version = "1.26.0"`) {
-			t.Fatalf("pre-shared with mutant err = %v, want go-version mismatch", err)
+		if err := checkCrossOSMatrixCIWorkflow(mutWith); err == nil || !strings.Contains(err.Error(), `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`) {
+			t.Fatalf("pre-shared with mutant err = %v, want go-version-file mismatch", err)
 		}
 	}
 
@@ -4221,7 +4356,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 
 		aliased := buildAliasedWorkflowFrom(t, srcYAML, false)
 		assertWorkflowHasAliasedSteps(t, aliased, false)
-		if err := checkCrossOSMatrixCIWorkflow(aliased, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(aliased); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected pre-shared pinned_checkout workflow: %v", err)
 		}
 		mut := mutateCrossOSWorkflowYAML(t, aliased, func(t *testing.T, _, crossOS *yaml.Node) {
@@ -4229,11 +4364,11 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			yamlSetMapScalar(steps.Content[0], "uses", "!!str", "actions/checkout@v7")
 		})
 		assertSiblingJobsUnchanged(t, aliased, mut, ciBuildChecksJob, "lint", "unrelated-matrix")
-		if err := checkCrossOSMatrixCIWorkflow(mut, df); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
+		if err := checkCrossOSMatrixCIWorkflow(mut); err == nil || !strings.Contains(err.Error(), "must use a SHA-pinned actions/checkout action") {
 			t.Fatalf("pre-shared pinned_checkout mutant err = %v, want SHA-pin failure", err)
 		}
 		merged := buildMergedYAMLFrom(t, srcYAML, false)
-		if err := checkCrossOSMatrixCIWorkflow(merged, df); err != nil {
+		if err := checkCrossOSMatrixCIWorkflow(merged); err != nil {
 			t.Fatalf("checkCrossOSMatrixCIWorkflow rejected pre-shared pinned_checkout merge workflow: %v", err)
 		}
 	})
@@ -4332,7 +4467,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 			if err := yaml.Unmarshal([]byte(outYAML), &parsed); err != nil {
 				t.Fatalf("generated workflow failed yaml.Unmarshal (dangling/unknown alias?): %v\n%s", err, outYAML)
 			}
-			if err := checkCrossOSMatrixCIWorkflow(outYAML, df); err != nil {
+			if err := checkCrossOSMatrixCIWorkflow(outYAML); err != nil {
 				t.Fatalf("checkCrossOSMatrixCIWorkflow rejected preserved shared build+lint workflow: %v", err)
 			}
 		}
@@ -4391,14 +4526,14 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 		for _, aliasWithOnly := range []bool{false, true} {
 			aliased := buildAliasedWorkflowFrom(t, collidingYAML, aliasWithOnly)
 			assertWorkflowHasAliasedSteps(t, aliased, aliasWithOnly)
-			if err := checkCrossOSMatrixCIWorkflow(aliased, df); err != nil {
+			if err := checkCrossOSMatrixCIWorkflow(aliased); err != nil {
 				t.Fatalf("collision-avoidance aliased (aliasWithOnly=%v) rejected: %v", aliasWithOnly, err)
 			}
 		}
 		for _, seqMerge := range []bool{false, true} {
 			merged := buildMergedYAMLFrom(t, collidingYAML, seqMerge)
 			_ = parseWorkflowYAMLNode(t, merged)
-			if err := checkCrossOSMatrixCIWorkflow(merged, df); err != nil {
+			if err := checkCrossOSMatrixCIWorkflow(merged); err != nil {
 				t.Fatalf("collision-avoidance merged (seqMerge=%v) rejected: %v", seqMerge, err)
 			}
 		}
@@ -4521,7 +4656,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 					t.Fatalf("test setup error: expected cross-os setup-go with to remain yaml.AliasNode in baseSharedYAML:\n%s", baseSharedYAML)
 				}
 			}
-			if err := checkCrossOSMatrixCIWorkflow(baseSharedYAML, df); err != nil {
+			if err := checkCrossOSMatrixCIWorkflow(baseSharedYAML); err != nil {
 				t.Fatalf("checkCrossOSMatrixCIWorkflow rejected workflow with cross-os shared anchors: %v", err)
 			}
 
@@ -4545,9 +4680,9 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 					mutate: func(t *testing.T, _, crossOS *yaml.Node) {
 						steps := yamlMustMapValue(t, crossOS, "steps")
 						withNode := yamlMustMapValue(t, steps.Content[1], "with")
-						yamlSetMapScalar(withNode, "go-version", "!!str", "1.26.0")
+						yamlSetMapScalar(withNode, "go-version-file", "!!str", "tools/go.mod")
 					},
-					wantErr:         `cross-os job setup-go version = "1.26.0"`,
+					wantErr:         `cross-os job setup-go go-version-file = "tools/go.mod", want go.mod`,
 					wantLocalAnchor: wantWithLocalAnchor,
 				},
 				{
@@ -4567,7 +4702,7 @@ func TestCrossOSMatrixInCIWorkflowHandlesAliasedCheckoutAndSetupGoSteps(t *testi
 					if tc.wantLocalAnchor != "" && (!strings.Contains(mutated, "&"+tc.wantLocalAnchor) || !strings.Contains(mutated, "*"+tc.wantLocalAnchor)) {
 						t.Fatalf("expected %s internal anchor/alias rename in mutated YAML:\n%s", tc.wantLocalAnchor, mutated)
 					}
-					if err := checkCrossOSMatrixCIWorkflow(mutated, df); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					if err := checkCrossOSMatrixCIWorkflow(mutated); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 						t.Fatalf("checkCrossOSMatrixCIWorkflow(%s) err = %v, want substring %q", tc.name, err, tc.wantErr)
 					}
 				})
@@ -5718,12 +5853,56 @@ func checkMacOSReleaseBaselineStep(rawRun string) error {
 	return fmt.Errorf("macOS baseline line count = %d, want %d (first diff at line %d)", len(lines), len(wantMacOSReleaseBaselineLines), common)
 }
 
+const verifyGoToolchainStepName = "Verify Go toolchain"
+
+var wantVerifyGoToolchainLines = []string{
+	`set -euo pipefail`,
+	`want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"`,
+	`if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then`,
+	`echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2`,
+	`exit 1`,
+	`fi`,
+	`got="$(go version)"`,
+	`printf '%s\n' "${got}"`,
+	`case "${got}" in`,
+	`"go version ${want} "*|"go version ${want}") ;;`,
+	`*)`,
+	`echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2`,
+	`exit 1`,
+	`;;`,
+	`esac`,
+}
+
+func verifyGoToolchainStepError(step crossOSMatrixStep, wfPath, jobName string) error {
+	if step.Uses != "" || strings.TrimSpace(step.Name) != verifyGoToolchainStepName ||
+		!unconditionalReleaseStep(step.If) || continueOnErrorSet(step.ContinueOnError) {
+		return fmt.Errorf("%s job %q must run unconditional %s immediately after actions/setup-go", wfPath, jobName, verifyGoToolchainStepName)
+	}
+	if strings.TrimSpace(step.Shell) != "bash" {
+		return fmt.Errorf("%s job %q %s step shell = %q, want bash", wfPath, jobName, verifyGoToolchainStepName, step.Shell)
+	}
+	if step.WorkingDirectory != "" || len(step.Env) != 0 {
+		return fmt.Errorf("%s job %q %s step cannot set working-directory or env", wfPath, jobName, verifyGoToolchainStepName)
+	}
+	if stepDisablesErrexit(step.Run) {
+		return fmt.Errorf("%s job %q %s step disables errexit", wfPath, jobName, verifyGoToolchainStepName)
+	}
+	lines, err := normalizeCrossOSScriptLines(step.Run)
+	if err != nil {
+		return fmt.Errorf("%s job %q %s script error: %w", wfPath, jobName, verifyGoToolchainStepName, err)
+	}
+	if !slices.Equal(lines, wantVerifyGoToolchainLines) {
+		return fmt.Errorf("%s job %q %s script mismatch: got %q, want %q", wfPath, jobName, verifyGoToolchainStepName, lines, wantVerifyGoToolchainLines)
+	}
+	return nil
+}
+
 // checkCrossOSMatrixCIWorkflow enforces an intentional ratchet over jobs.cross-os:
 // it restricts workflow-level and cross-os job-level env keys to a strict
 // benign-metadata allowlist (rejecting toolchain, shell, PATH, HOME, XDG_*,
 // APPDATA, LOCALAPPDATA, USERPROFILE, and arbitrary overrides) and allowlists
-// the exact 6-step sequence so all steps in cross-os remain guarded.
-func checkCrossOSMatrixCIWorkflow(ciYAML, dockerfileText string) error {
+// the exact 7-step sequence so all steps in cross-os remain guarded.
+func checkCrossOSMatrixCIWorkflow(ciYAML string) error {
 	var workflow struct {
 		Defaults crossOSMatrixRunDefaults `yaml:"defaults"`
 		Env      map[string]string        `yaml:"env"`
@@ -5791,12 +5970,8 @@ func checkCrossOSMatrixCIWorkflow(ciYAML, dockerfileText string) error {
 			return fmt.Errorf("cross-os matrix is missing %s", osName)
 		}
 	}
-	want := regexp.MustCompile(`golang:([0-9.]+)-`).FindStringSubmatch(dockerfileText)
-	if want == nil {
-		return errors.New("cannot find golang version in example/Dockerfile")
-	}
-	if len(job.Steps) != 6 {
-		return fmt.Errorf("cross-os job has %d steps, want exact 6-step sequence (checkout, setup-go, build, vet, operator test, macOS baseline)", len(job.Steps))
+	if len(job.Steps) != 7 {
+		return fmt.Errorf("cross-os job has %d steps, want exact 7-step sequence (checkout, setup-go, Verify Go toolchain, build, vet, operator test, macOS baseline)", len(job.Steps))
 	}
 	if err := checkCrossOSActionStep(job.Steps[0], 0, "actions/checkout@", func(with map[string]any) error {
 		if len(with) != 0 {
@@ -5807,20 +5982,23 @@ func checkCrossOSMatrixCIWorkflow(ciYAML, dockerfileText string) error {
 		return err
 	}
 	if err := checkCrossOSActionStep(job.Steps[1], 1, "actions/setup-go@", func(with map[string]any) error {
-		v, hasVer := with["go-version"]
-		if !hasVer {
-			return errors.New("cross-os job has a setup-go step with no go-version")
-		}
-		if version := fmt.Sprint(v); version != want[1] {
-			return fmt.Errorf("cross-os job setup-go version = %q, want %q (example/Dockerfile builder)", version, want[1])
-		}
 		for _, k := range slices.Sorted(maps.Keys(with)) {
-			if k != "go-version" && k != "cache" {
+			if k != "go-version-file" && k != "cache" {
 				return fmt.Errorf("cross-os setup-go step sets unexpected with key %q", k)
 			}
 		}
+		v, hasFile := with["go-version-file"]
+		if !hasFile {
+			return errors.New("cross-os job has a setup-go step with no go-version-file")
+		}
+		if file := fmt.Sprint(v); !isRootGoModPath(file) {
+			return fmt.Errorf("cross-os job setup-go go-version-file = %q, want go.mod", file)
+		}
 		return nil
 	}); err != nil {
+		return err
+	}
+	if err := verifyGoToolchainStepError(job.Steps[2], ".github/workflows/ci.yml", "cross-os"); err != nil {
 		return err
 	}
 	for _, cmdCheck := range []struct {
@@ -5828,9 +6006,9 @@ func checkCrossOSMatrixCIWorkflow(ciYAML, dockerfileText string) error {
 		label string
 		want  string
 	}{
-		{2, "build", "go build ./..."},
-		{3, "vet", "go vet ./..."},
-		{4, "operator test", "go test -count=1 ./cmd/... ./internal/... ./tools/internal/..."},
+		{3, "build", "go build ./..."},
+		{4, "vet", "go vet ./..."},
+		{5, "operator test", "go test -count=1 ./cmd/... ./internal/... ./tools/internal/..."},
 	} {
 		step := job.Steps[cmdCheck.idx]
 		if step.Uses != "" {
@@ -5847,16 +6025,16 @@ func checkCrossOSMatrixCIWorkflow(ciYAML, dockerfileText string) error {
 			return fmt.Errorf("cross-os step[%d] must run exact '%s' unconditionally, got %q", cmdCheck.idx, cmdCheck.want, lines)
 		}
 	}
-	macStep := job.Steps[5]
+	macStep := job.Steps[6]
 	if macStep.Uses != "" {
 		return fmt.Errorf("cross-os macOS baseline step must run inline command without uses %q", macStep.Uses)
 	}
 	cond := strings.Join(strings.Fields(fmt.Sprint(macStep.If)), " ")
 	if cond != "matrix.os == 'macos-latest'" && cond != "${{ matrix.os == 'macos-latest' }}" {
-		return fmt.Errorf("cross-os step[5] condition = %q, want matrix.os == 'macos-latest'", cond)
+		return fmt.Errorf("cross-os step[6] condition = %q, want matrix.os == 'macos-latest'", cond)
 	}
 	if macStep.Shell != "bash" {
-		return fmt.Errorf("cross-os step[5] shell = %q, want bash", macStep.Shell)
+		return fmt.Errorf("cross-os step[6] shell = %q, want bash", macStep.Shell)
 	}
 	if err := gateCrossOSStep(macStep, false); err != nil {
 		return fmt.Errorf("macOS baseline %w", err)
@@ -6792,18 +6970,28 @@ func goBuilderRelease(dockerfile string) (string, error) {
 	return releases[0], nil
 }
 
-// goPinnedWorkflowJobs lists the workflow jobs that build or test Go code. Each
-// pins the patched Go release in an unconditional actions/setup-go step of its
-// own, and every setup-go step in these workflows pins it, so none falls back
-// to the go.mod minimum or to the Go preinstalled on the runner.
+// goPinnedWorkflowJobs lists release workflow jobs that must pin the patched Go
+// release explicitly with go-version rather than reading go-version-file
+// (supply-chain boundary). Every setup-go step in these workflows pins go-version
+// explicitly, and each listed job has an unconditional pinning step.
 var goPinnedWorkflowJobs = []struct {
 	path string
 	jobs []string
 }{
-	{".github/workflows/ci.yml", []string{ciBuildChecksJob, ciBuildCoreJob, ciBuildTestbenchJob, ciBuildRepocheckJob, ciBuildClientCertJob, "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
-	{".github/workflows/contrib-verify.yml", []string{"verify-contrib-gates", "verify-contrib-gates-pr", "verify-contrib-floating-main"}},
 	{".github/workflows/prepare-release.yml", []string{"prepare"}},
 	{".github/workflows/release.yml", []string{"release", "publish-go-package"}},
+}
+
+// goVersionFileWorkflowJobs lists CI workflow jobs that must select Go from the
+// repository root go.mod via go-version-file: go.mod (no hardcoded go-version
+// and no GOTOOLCHAIN override) and immediately verify `go version` against go.mod.
+var goVersionFileWorkflowJobs = []struct {
+	path string
+	jobs []string
+}{
+	{".github/workflows/bench-fuzz.yml", []string{"bench", "fuzz"}},
+	{".github/workflows/ci.yml", []string{ciBuildChecksJob, ciBuildCoreJob, ciBuildTestbenchJob, ciBuildRepocheckJob, ciBuildClientCertJob, "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
+	{".github/workflows/contrib-verify.yml", []string{"verify-contrib-gates", "verify-contrib-gates-pr", "verify-contrib-floating-main"}},
 	{".github/workflows/testbench-parity.yml", []string{"testbench-parity"}},
 }
 
@@ -6835,15 +7023,18 @@ func readWorkflows(t *testing.T, repo fs.FS) map[string]string {
 	return workflows
 }
 
-// setupGoStep is an actions/setup-go step of a workflow job, with the
+// setupGoStep is an actions/setup-go step of a workflow job, with its index,
 // go-version, go-version-file, step condition, and effective GOTOOLCHAIN env
-// value it sees ("" when unset).
+// value it sees.
 type setupGoStep struct {
+	idx                                                int
 	job, ifCond, goVersion, goVersionFile, gotoolchain string
+	hasGOTOOLCHAIN                                     bool
 }
 
 type workflowGoJobInfo struct {
 	name               string
+	steps              []crossOSMatrixStep
 	setupSteps         []setupGoStep
 	hasUnconditionalGo bool
 }
@@ -6912,20 +7103,25 @@ func isRootGoModPath(raw string) bool {
 	return path.Clean(raw) == "go.mod"
 }
 
+func stringAnyMap(m map[string]string) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 // workflowGoJobs returns Go setup metadata for every job in a workflow, ordered
 // by job name.
 func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 	var workflow struct {
 		Env  map[string]any `yaml:"env"`
 		Jobs map[string]struct {
-			Env   map[string]any `yaml:"env"`
-			Steps []struct {
-				If   string         `yaml:"if"`
-				Uses string         `yaml:"uses"`
-				With map[string]any `yaml:"with"`
-				Env  map[string]any `yaml:"env"`
-				Run  string         `yaml:"run"`
-			} `yaml:"steps"`
+			Env   map[string]any      `yaml:"env"`
+			Steps []crossOSMatrixStep `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal([]byte(raw), &workflow); err != nil {
@@ -6934,9 +7130,15 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 	var jobs []workflowGoJobInfo
 	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
 		job := workflow.Jobs[name]
-		info := workflowGoJobInfo{name: name}
-		for _, step := range job.Steps {
-			ifCond := strings.TrimSpace(step.If)
+		info := workflowGoJobInfo{
+			name:  name,
+			steps: job.Steps,
+		}
+		for i, step := range job.Steps {
+			var ifCond string
+			if step.If != nil {
+				ifCond = strings.TrimSpace(fmt.Sprint(step.If))
+			}
 			if ifCond == "" && step.Run != "" && runInvokesGo(step.Run) {
 				info.hasUnconditionalGo = true
 			}
@@ -6944,6 +7146,7 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 				continue
 			}
 			s := setupGoStep{
+				idx:    i,
 				job:    name,
 				ifCond: ifCond,
 			}
@@ -6953,8 +7156,9 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 			if v := step.With["go-version-file"]; v != nil {
 				s.goVersionFile = fmt.Sprint(v)
 			}
-			if tc, ok := effectiveEnvValue("GOTOOLCHAIN", workflow.Env, job.Env, step.Env); ok {
+			if tc, ok := effectiveEnvValue("GOTOOLCHAIN", workflow.Env, job.Env, stringAnyMap(step.Env)); ok {
 				s.gotoolchain = tc
+				s.hasGOTOOLCHAIN = true
 			}
 			info.setupSteps = append(info.setupSteps, s)
 		}
@@ -6963,14 +7167,17 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 	return jobs, nil
 }
 
-// checkWorkflowGoPins reports every actions/setup-go step in workflows (text
-// keyed by repository-relative path) that does not set up the Go release want.
-// A step pins go-version to want, or, outside the workflows listed in
-// goPinnedWorkflowJobs, reads go-version-file: go.mod (or ./go.mod) without a
-// GOTOOLCHAIN override that prevents selecting the toolchain line. Each job in
-// goPinnedWorkflowJobs must also have an unconditional pinning step, and any
-// job that runs Go unconditionally must not rely solely on a conditional
-// actions/setup-go step.
+// checkWorkflowGoPins verifies every actions/setup-go step in workflows (text
+// keyed by repository-relative path):
+//   - Workflows in goPinnedWorkflowJobs must pin go-version to want and must not
+//     use go-version-file.
+//   - Workflows in goVersionFileWorkflowJobs must use go-version-file: go.mod
+//     with no GOTOOLCHAIN override, and every listed job must run an
+//     unconditional Verify Go toolchain step immediately after actions/setup-go.
+//   - Any remaining workflow may either pin go-version to want or use
+//     go-version-file: go.mod without a non-auto GOTOOLCHAIN override, and must
+//     not rely solely on a conditional actions/setup-go step when running Go
+//     unconditionally.
 func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 	mustPin := map[string]bool{}
 	mustPinJob := map[[2]string]bool{}
@@ -6980,9 +7187,19 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 			mustPinJob[[2]string{w.path, job}] = true
 		}
 	}
+	mustUseGoVersionFile := map[string]bool{}
+	mustUseGoVersionFileJob := map[[2]string]bool{}
+	for _, w := range goVersionFileWorkflowJobs {
+		mustUseGoVersionFile[w.path] = true
+		for _, job := range w.jobs {
+			mustUseGoVersionFileJob[[2]string{w.path, job}] = true
+		}
+	}
 	var problems []string
 	pinnedJobs := map[[2]string]bool{}
 	conditionalPinnedJobs := map[[2]string]string{}
+	versionFileJobs := map[[2]string]bool{}
+	conditionalVersionFileJobs := map[[2]string]string{}
 	for _, wfPath := range slices.Sorted(maps.Keys(workflows)) {
 		jobs, err := workflowGoJobs(workflows[wfPath])
 		if err != nil {
@@ -7002,6 +7219,42 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 					firstConditionalIf = step.ifCond
 				}
 				switch {
+				case mustPin[wfPath]:
+					if step.goVersionFile != "" {
+						problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step with go-version-file %q, want explicit go-version: %q only", wfPath, step.job, step.goVersionFile, want))
+					}
+					if step.goVersion == "" {
+						problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step without go-version, want go-version: %q", wfPath, step.job, want))
+						continue
+					}
+					if step.ifCond == "" {
+						pinnedJobs[jobKey] = true
+					} else if conditionalPinnedJobs[jobKey] == "" {
+						conditionalPinnedJobs[jobKey] = step.ifCond
+					}
+					if step.goVersion != want {
+						problems = append(problems, fmt.Sprintf("%s job %q sets up Go %q, example/Dockerfile builder = %q, want the same patched release", wfPath, step.job, step.goVersion, want))
+					}
+				case mustUseGoVersionFile[wfPath]:
+					switch {
+					case step.goVersion != "":
+						problems = append(problems, fmt.Sprintf("%s job %q sets up Go %q via go-version, want go-version-file: go.mod", wfPath, step.job, step.goVersion))
+					case !isRootGoModPath(step.goVersionFile):
+						problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step without go-version-file: go.mod (got %q)", wfPath, step.job, step.goVersionFile))
+					case step.hasGOTOOLCHAIN:
+						problems = append(problems, fmt.Sprintf("%s job %q sets GOTOOLCHAIN=%q with go-version-file %q; remove GOTOOLCHAIN override so go.mod toolchain %q is enforced directly", wfPath, step.job, step.gotoolchain, step.goVersionFile, want))
+					default:
+						if step.ifCond == "" {
+							versionFileJobs[jobKey] = true
+							if step.idx+1 >= len(job.steps) {
+								problems = append(problems, fmt.Sprintf("%s job %q must run unconditional %s immediately after actions/setup-go", wfPath, job.name, verifyGoToolchainStepName))
+							} else if verifyErr := verifyGoToolchainStepError(job.steps[step.idx+1], wfPath, job.name); verifyErr != nil {
+								problems = append(problems, verifyErr.Error())
+							}
+						} else if conditionalVersionFileJobs[jobKey] == "" {
+							conditionalVersionFileJobs[jobKey] = step.ifCond
+						}
+					}
 				case step.goVersion != "":
 					if step.ifCond == "" {
 						pinnedJobs[jobKey] = true
@@ -7011,15 +7264,13 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 					if step.goVersion != want {
 						problems = append(problems, fmt.Sprintf("%s job %q sets up Go %q, example/Dockerfile builder = %q, want the same patched release", wfPath, step.job, step.goVersion, want))
 					}
-				case mustPin[wfPath]:
-					problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step without go-version, want go-version: %q", wfPath, step.job, want))
 				case !isRootGoModPath(step.goVersionFile):
 					problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step with neither go-version: %q nor go-version-file: go.mod", wfPath, step.job, want))
 				case step.gotoolchain != "" && step.gotoolchain != "auto":
 					problems = append(problems, fmt.Sprintf("%s job %q sets GOTOOLCHAIN=%q with go-version-file %q, so actions/setup-go may not select toolchain %q; pin go-version: %q instead", wfPath, step.job, step.gotoolchain, step.goVersionFile, want, want))
 				}
 			}
-			if !mustPinJob[jobKey] && len(job.setupSteps) > 0 && !hasUnconditionalSetup && job.hasUnconditionalGo {
+			if !mustPinJob[jobKey] && !mustUseGoVersionFileJob[jobKey] && len(job.setupSteps) > 0 && !hasUnconditionalSetup && job.hasUnconditionalGo {
 				problems = append(problems, fmt.Sprintf("%s job %q runs Go unconditionally, but its actions/setup-go step is conditional (if: %s); remove if: from actions/setup-go or guard the Go steps", wfPath, job.name, firstConditionalIf))
 			}
 		}
@@ -7036,6 +7287,22 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 					problems = append(problems, fmt.Sprintf("%s job %q only pins go-version in a conditional actions/setup-go step (if: %s); want an unconditional actions/setup-go step pinning go-version", w.path, job, cond))
 				} else {
 					problems = append(problems, fmt.Sprintf("%s job %q has no unconditional actions/setup-go step pinning go-version", w.path, job))
+				}
+			}
+		}
+	}
+	for _, w := range goVersionFileWorkflowJobs {
+		if _, ok := workflows[w.path]; !ok {
+			problems = append(problems, fmt.Sprintf("%s is missing", w.path))
+			continue
+		}
+		for _, job := range w.jobs {
+			jobKey := [2]string{w.path, job}
+			if !versionFileJobs[jobKey] {
+				if cond := conditionalVersionFileJobs[jobKey]; cond != "" {
+					problems = append(problems, fmt.Sprintf("%s job %q only sets go-version-file in a conditional actions/setup-go step (if: %s); want an unconditional actions/setup-go step using go-version-file: go.mod", w.path, job, cond))
+				} else {
+					problems = append(problems, fmt.Sprintf("%s job %q has no unconditional actions/setup-go step using go-version-file: go.mod", w.path, job))
 				}
 			}
 		}

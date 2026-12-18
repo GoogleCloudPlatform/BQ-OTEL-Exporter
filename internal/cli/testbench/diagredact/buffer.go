@@ -473,10 +473,9 @@ func (b *BoundedDiagBuffer) SetCredentialRedactions(creds bigqueryexporter.Crede
 	b.SetCredentialRedactionsWithFiles(creds, nil, extraSecrets...)
 }
 
-// SetCredentialRedactionsWithFiles is SetCredentialRedactions that also reads
-// each credential file, such as an application default credentials file the
-// collector inherits, whatever its name.
-// SetCredentialRedactionsWithFiles configures credential secrets, credential files, and extra literals to redact.
+// SetCredentialRedactionsWithFiles configures credential secrets, extra
+// literals, and credential files (such as an inherited application default
+// credentials file, whatever its name) to redact.
 func (b *BoundedDiagBuffer) SetCredentialRedactionsWithFiles(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets ...string) {
 	prepared := collectCollectorCredentialSecretsWithFiles(creds, credentialFiles, extraSecrets...)
 	singlePrepared := extractSingleLinePreparedSecrets(prepared)

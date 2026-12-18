@@ -195,9 +195,7 @@ func workflowExpressions(s string) []string {
 }
 
 // validateContribVerifyWorkflow checks the contrib-verify workflow text raw.
-// goRelease is the patched Go release every setup-go step must pin, which
-// tests take from example/Dockerfile.
-func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
+func validateContribVerifyWorkflow(raw []byte) error {
 	var wf contribVerifyWorkflow
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return fmt.Errorf("unmarshal workflow YAML: %w", err)
@@ -396,7 +394,7 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 			return fmt.Errorf("job %q defaults.run.working-directory = %q, want empty", jobID, jobWD)
 		}
 
-		checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx := -1, -1, -1, -1, -1, -1
+		checkoutIdx, setupGoIdx, verifyGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx := -1, -1, -1, -1, -1, -1, -1
 		var verifyLogDir, uploadPath string
 		for i, step := range job.Steps {
 			if strings.Contains(step.Run, "${{") {
@@ -410,6 +408,9 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 			}
 			if stepWD := strings.TrimSpace(step.WorkingDirectory); stepWD != "" {
 				return fmt.Errorf("job %q step %d (%q) sets working-directory %q, want empty", jobID, i, step.Name, stepWD)
+			}
+			if tc, ok := effectiveEnvValue("GOTOOLCHAIN", stringAnyMap(wf.Env), stringAnyMap(job.Env), stringAnyMap(step.Env)); ok {
+				return fmt.Errorf("job %q step %d (%q) sets GOTOOLCHAIN=%q, want unset", jobID, i, step.Name, tc)
 			}
 			if step.Uses != "" {
 				if !fullSHAPinRE.MatchString(step.Uses) {
@@ -428,9 +429,21 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 					if strings.TrimSpace(step.If) != "" {
 						return fmt.Errorf("job %q setup-go step sets conditional if %q", jobID, step.If)
 					}
+					if len(step.Env) > 0 {
+						return fmt.Errorf("job %q setup-go step sets env %v, want empty", jobID, step.Env)
+					}
 					setupGoIdx = i
-					if got := fmt.Sprint(step.With["go-version"]); got != goRelease {
-						return fmt.Errorf("job %q setup-go go-version = %q, want %q", jobID, got, goRelease)
+					if ver, hasVer := step.With["go-version"]; hasVer {
+						return fmt.Errorf("job %q setup-go sets go-version = %q, want go-version-file: go.mod", jobID, fmt.Sprint(ver))
+					}
+					rawFile, hasFile := step.With["go-version-file"]
+					if !hasFile || !isRootGoModPath(fmt.Sprint(rawFile)) {
+						return fmt.Errorf("job %q setup-go go-version-file = %q, want go.mod", jobID, fmt.Sprint(rawFile))
+					}
+					for _, k := range slices.Sorted(maps.Keys(step.With)) {
+						if k != "go-version-file" && k != "cache" {
+							return fmt.Errorf("job %q setup-go sets unexpected with key %q", jobID, k)
+						}
 					}
 				case strings.HasPrefix(step.Uses, "actions/upload-artifact@"):
 					ifCond := strings.TrimSpace(step.If)
@@ -455,6 +468,23 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 				}
 			}
 			switch {
+			case step.Uses == "" && (strings.TrimSpace(step.Name) == verifyGoToolchainStepName || (verifyGoIdx < 0 && strings.Contains(step.Run, "go version"))):
+				if strings.TrimSpace(step.Name) != verifyGoToolchainStepName {
+					return fmt.Errorf("job %q verify-go step name = %q, want %q", jobID, step.Name, verifyGoToolchainStepName)
+				}
+				if strings.TrimSpace(step.If) != "" {
+					return fmt.Errorf("job %q verify-go step sets conditional if %q", jobID, step.If)
+				}
+				if strings.TrimSpace(step.Shell) != "bash" {
+					return fmt.Errorf("job %q verify-go step shell = %q, want bash", jobID, step.Shell)
+				}
+				if len(step.Env) != 0 {
+					return fmt.Errorf("job %q verify-go step sets env %v, want empty", jobID, step.Env)
+				}
+				if diff := diffShellStatements(shellStatements(step.Run), wantVerifyGoToolchainLines); diff != "" {
+					return fmt.Errorf("job %q verify-go step script %s (comments and blank lines are ignored)", jobID, diff)
+				}
+				verifyGoIdx = i
 			case spec.expectResolveMain && step.ID == "resolve-main":
 				if strings.TrimSpace(step.If) != "" {
 					return fmt.Errorf("job %q resolve-main step sets conditional if %q", jobID, step.If)
@@ -520,13 +550,20 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 		if setupGoIdx < 0 {
 			return fmt.Errorf("job %q missing actions/setup-go step", jobID)
 		}
+		if verifyGoIdx < 0 {
+			return fmt.Errorf("job %q missing %s step", jobID, verifyGoToolchainStepName)
+		}
+		if verifyGoIdx != setupGoIdx+1 {
+			return fmt.Errorf("job %q step order checkout=%d setup-go=%d verify-go=%d: %s must immediately follow actions/setup-go",
+				jobID, checkoutIdx, setupGoIdx, verifyGoIdx, verifyGoToolchainStepName)
+		}
 		if scriptIdx < 0 {
 			return fmt.Errorf("job %q missing step invoking scripts/verify_contrib_gates.sh", jobID)
 		}
 		if uploadIdx < 0 {
 			return fmt.Errorf("job %q missing actions/upload-artifact step", jobID)
 		}
-		order := []int{checkoutIdx, setupGoIdx}
+		order := []int{checkoutIdx, setupGoIdx, verifyGoIdx}
 		if spec.expectResolveMain {
 			if resolveIdx < 0 {
 				return fmt.Errorf("job %q missing resolve-main step", jobID)
@@ -542,8 +579,8 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 		}
 		for k := 1; k < len(order); k++ {
 			if order[k-1] >= order[k] {
-				return fmt.Errorf("job %q step order checkout=%d setup-go=%d resolve-main=%d verify=%d upload=%d report-drift=%d, want strictly increasing",
-					jobID, checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx)
+				return fmt.Errorf("job %q step order checkout=%d setup-go=%d verify-go=%d resolve-main=%d verify=%d upload=%d report-drift=%d, want strictly increasing",
+					jobID, checkoutIdx, setupGoIdx, verifyGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx)
 			}
 		}
 		if len(job.Steps) != len(order) {
@@ -559,13 +596,86 @@ func validateContribVerifyWorkflow(raw []byte, goRelease string) error {
 
 func TestContribVerifyWorkflowContract(t *testing.T) {
 	raw := []byte(testsupport.ReadRepoText(t, contribVerifyWorkflowPath))
-	goRelease := pinnedGoRelease(t)
-	require.NoError(t, validateContribVerifyWorkflow(raw, goRelease))
-	// The setup-go pins are compared with the release passed in, not with a
-	// literal: once example/Dockerfile moves to another release (here the
-	// pinned one with a 0 appended), the unchanged workflow lags it and fails.
-	bumped := goRelease + "0"
-	require.ErrorContains(t, validateContribVerifyWorkflow(raw, bumped), fmt.Sprintf("setup-go go-version = %q, want %q", goRelease, bumped))
+	require.NoError(t, validateContribVerifyWorkflow(raw))
+}
+
+func TestVerifyGoToolchainScriptBehavior(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX bash script test runs on Unix")
+	}
+	script := strings.Join(wantVerifyGoToolchainLines, "\n")
+	runScript := func(t *testing.T, goModContent, fakeGoVersionOut string) ([]byte, error) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goModContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fakeGo := "#!/bin/sh\necho " + "'" + fakeGoVersionOut + "'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "go"), []byte(fakeGo), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
+		cmd.Dir = dir
+		cmd.Env = cleanBashEnv("PATH=" + binDir + ":/usr/bin:/bin")
+		out, err := cmd.CombinedOutput()
+		failIfBoundedCommandTimedOut(ctx, t, "Verify Go toolchain script", err, out)
+		return out, err
+	}
+
+	t.Run("accepts matching go.mod toolchain", func(t *testing.T) {
+		out, err := runScript(t, "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\n", "go version go1.27.5 linux/amd64")
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "go version go1.27.5 linux/amd64")
+	})
+
+	t.Run("accepts CRLF go.mod", func(t *testing.T) {
+		out, err := runScript(t, "module example.com/test\r\n\r\ngo 1.26.0\r\n\r\ntoolchain go1.27.5\r\n", "go version go1.27.5 windows/amd64")
+		require.NoError(t, err, string(out))
+	})
+
+	for _, tc := range []struct {
+		name    string
+		goMod   string
+		gotVer  string
+		wantErr string
+	}{
+		{
+			name:    "rejects older go version",
+			goMod:   "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\n",
+			gotVer:  "go version go1.26.0 linux/amd64",
+			wantErr: "Go toolchain mismatch",
+		},
+		{
+			name:    "rejects prefix match go1.27.50 for go1.27.5",
+			goMod:   "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\n",
+			gotVer:  "go version go1.27.50 linux/amd64",
+			wantErr: "Go toolchain mismatch",
+		},
+		{
+			name:    "rejects missing toolchain directive",
+			goMod:   "module example.com/test\n\ngo 1.26.0\n",
+			gotVer:  "go version go1.26.0 linux/amd64",
+			wantErr: "go.mod must declare a single toolchain",
+		},
+		{
+			name:    "rejects multiple toolchain directives",
+			goMod:   "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\ntoolchain go1.27.6\n",
+			gotVer:  "go version go1.27.5 linux/amd64",
+			wantErr: "go.mod must declare a single toolchain",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runScript(t, tc.goMod, tc.gotVer)
+			require.Error(t, err)
+			assert.Contains(t, string(out), tc.wantErr)
+		})
+	}
 }
 
 // contribVerifyStepRun returns the run script of the step with the given id in
@@ -806,7 +916,6 @@ func TestContribVerifyWorkflowWeeklyCronRE(t *testing.T) {
 
 func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 	base := testsupport.ReadRepoText(t, contribVerifyWorkflowPath)
-	goRelease := pinnedGoRelease(t)
 
 	cases := []struct {
 		name    string
@@ -1081,7 +1190,7 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		{
 			name: "resolve-main exits early before writing GITHUB_OUTPUT",
 			mutate: func(s string) string {
-				return strings.Replace(s, "        run: |\n          set -euo pipefail\n", "        run: |\n          set -euo pipefail\n          exit 0\n", 1)
+				return strings.Replace(s, "        id: resolve-main\n        run: |\n          set -euo pipefail\n", "        id: resolve-main\n        run: |\n          set -euo pipefail\n          exit 0\n", 1)
 			},
 			wantErr: "resolve-main step script statement 2 is \"exit 0\"",
 		},
@@ -1323,11 +1432,91 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			wantErr: "step order",
 		},
 		{
-			name: "setup-go pins the go.mod minimum instead of the example/Dockerfile release",
+			name: "setup-go pins hardcoded go-version instead of reading go.mod",
 			mutate: func(s string) string {
-				return setContribVerifySetupGoVersion(t, s, "verify-contrib-gates", "1.26.0")
+				return setContribVerifySetupGoVersion(t, s, "verify-contrib-gates", "1.27.5")
 			},
-			wantErr: "setup-go go-version = \"1.26.0\"",
+			wantErr: `setup-go sets go-version = "1.27.5", want go-version-file: go.mod`,
+		},
+		{
+			name: "setup-go points go-version-file at non-root tools/go.mod",
+			mutate: func(s string) string {
+				return setContribVerifySetupGoVersionFile(t, s, "verify-contrib-gates", "tools/go.mod")
+			},
+			wantErr: `setup-go go-version-file = "tools/go.mod", want go.mod`,
+		},
+		{
+			name: "setup-go sets GOTOOLCHAIN=local",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						uses, ok := contribYAMLMapValue(step, "uses")
+						if !ok || !strings.HasPrefix(uses.Value, "actions/setup-go@") {
+							continue
+						}
+						envNode := &yaml.Node{
+							Kind: yaml.MappingNode,
+							Content: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "GOTOOLCHAIN"},
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "local"},
+							},
+						}
+						step.Content = append(step.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "env"},
+							envNode,
+						)
+						return
+					}
+					t.Fatal("missing actions/setup-go step")
+				})
+			},
+			wantErr: `sets GOTOOLCHAIN="local"`,
+		},
+		{
+			name: "drops Verify Go toolchain step",
+			mutate: func(s string) string {
+				return deleteContribVerifyJobStep(t, s, "verify-contrib-gates", verifyGoToolchainStepName)
+			},
+			wantErr: `missing Verify Go toolchain step`,
+		},
+		{
+			name: "Verify Go toolchain step weakened with true",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						nameNode, ok := contribYAMLMapValue(step, "name")
+						if !ok || nameNode.Value != verifyGoToolchainStepName {
+							continue
+						}
+						runNode, ok := contribYAMLMapValue(step, "run")
+						require.True(t, ok)
+						runNode.Value = "go version\n"
+						return
+					}
+					t.Fatal("missing Verify Go toolchain step")
+				})
+			},
+			wantErr: `verify-go step script`,
+		},
+		{
+			name: "Verify Go toolchain step made conditional",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						nameNode, ok := contribYAMLMapValue(step, "name")
+						if !ok || nameNode.Value != verifyGoToolchainStepName {
+							continue
+						}
+						step.Content = append(step.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "if"},
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "false"},
+						)
+						return
+					}
+					t.Fatal("missing Verify Go toolchain step")
+				})
+			},
+			wantErr: `verify-go step sets conditional if "false"`,
 		},
 	}
 
@@ -1335,7 +1524,7 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mutated := tc.mutate(base)
 			require.NotEqual(t, base, mutated, "test mutation had no effect")
-			err := validateContribVerifyWorkflow([]byte(mutated), goRelease)
+			err := validateContribVerifyWorkflow([]byte(mutated))
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
@@ -1343,16 +1532,16 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 
 	t.Run("setup-go mutations stay effective when step name, quoting, and blank lines change", func(t *testing.T) {
 		reformatted := strings.ReplaceAll(base, "name: Set up Go", "name: Install Go")
-		reformatted = strings.ReplaceAll(reformatted, "'"+goRelease+"'", `"`+goRelease+`"`)
+		reformatted = strings.ReplaceAll(reformatted, "go-version-file: go.mod", `go-version-file: "./go.mod"`)
 		reformatted = strings.ReplaceAll(reformatted, "\n\n", "\n")
 		require.NotEqual(t, base, reformatted)
-		require.NoError(t, validateContribVerifyWorkflow([]byte(reformatted), goRelease))
+		require.NoError(t, validateContribVerifyWorkflow([]byte(reformatted)))
 
 		swapped := swapContribVerifyJobSteps(t, reformatted, "verify-contrib-gates", "actions/checkout@", "actions/setup-go@")
-		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(swapped), goRelease), "step order")
+		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(swapped)), "step order")
 
 		lagged := setContribVerifySetupGoVersion(t, reformatted, "verify-contrib-gates", "1.26.0")
-		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(lagged), goRelease), `setup-go go-version = "1.26.0"`)
+		require.ErrorContains(t, validateContribVerifyWorkflow([]byte(lagged)), `setup-go sets go-version = "1.26.0"`)
 	})
 }
 
@@ -1433,14 +1622,56 @@ func setContribVerifySetupGoVersion(t *testing.T, raw, jobID, version string) st
 			}
 			withNode, ok := contribYAMLMapValue(step, "with")
 			require.True(t, ok, "job %q setup-go step missing with", jobID)
-			verNode, ok := contribYAMLMapValue(withNode, "go-version")
-			require.True(t, ok, "job %q setup-go step missing with.go-version", jobID)
-			require.NotEqual(t, version, verNode.Value, "job %q setup-go already set to %q", jobID, version)
-			verNode.Tag = "!!str"
-			verNode.Value = version
+			filtered := make([]*yaml.Node, 0, len(withNode.Content))
+			for i := 0; i+1 < len(withNode.Content); i += 2 {
+				if withNode.Content[i].Value == "go-version-file" || withNode.Content[i].Value == "go-version" {
+					continue
+				}
+				filtered = append(filtered, withNode.Content[i], withNode.Content[i+1])
+			}
+			filtered = append(filtered,
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "go-version"},
+				&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: version},
+			)
+			withNode.Content = filtered
 			return
 		}
 		t.Fatalf("job %q missing actions/setup-go step", jobID)
+	})
+}
+
+func setContribVerifySetupGoVersionFile(t *testing.T, raw, jobID, file string) string {
+	t.Helper()
+	return mutateContribVerifyJobSteps(t, raw, jobID, func(t *testing.T, steps *yaml.Node) {
+		for _, step := range steps.Content {
+			uses, ok := contribYAMLMapValue(step, "uses")
+			if !ok || !strings.HasPrefix(uses.Value, "actions/setup-go@") {
+				continue
+			}
+			withNode, ok := contribYAMLMapValue(step, "with")
+			require.True(t, ok, "job %q setup-go step missing with", jobID)
+			fileNode, ok := contribYAMLMapValue(withNode, "go-version-file")
+			require.True(t, ok, "job %q setup-go step missing with.go-version-file", jobID)
+			require.NotEqual(t, file, fileNode.Value, "job %q setup-go already set to %q", jobID, file)
+			fileNode.Tag = "!!str"
+			fileNode.Value = file
+			return
+		}
+		t.Fatalf("job %q missing actions/setup-go step", jobID)
+	})
+}
+
+func deleteContribVerifyJobStep(t *testing.T, raw, jobID, stepName string) string {
+	t.Helper()
+	return mutateContribVerifyJobSteps(t, raw, jobID, func(t *testing.T, steps *yaml.Node) {
+		for i, step := range steps.Content {
+			nameNode, ok := contribYAMLMapValue(step, "name")
+			if ok && nameNode.Value == stepName {
+				steps.Content = slices.Delete(steps.Content, i, i+1)
+				return
+			}
+		}
+		t.Fatalf("job %q missing step %q", jobID, stepName)
 	})
 }
 
