@@ -532,9 +532,9 @@ variable "row_access_policies" {
   validation {
     condition = alltrue([
       for p in values(var.row_access_policies) :
-      can(regex("^[A-Za-z_][A-Za-z0-9_]{0,255}$", p.policy_id))
+      can(regex("^[A-Za-z][A-Za-z0-9_]{0,255}$", p.policy_id))
     ])
-    error_message = "Each row_access_policies entry policy_id must start with a letter or underscore, contain only letters, digits, and underscores, and be 1 to 256 characters long."
+    error_message = "Each row_access_policies entry policy_id must start with a letter, contain only letters, digits, and underscores, and be 1 to 256 characters long."
   }
 
   validation {
@@ -557,10 +557,10 @@ variable "row_access_policies" {
       for p in values(var.row_access_policies) :
       length(p.grantees) > 0 && alltrue([
         for g in p.grantees :
-        length(trimspace(g)) > 0 && can(regex("^(?:(?:user|group|serviceAccount|domain|iamMember):[^\\s]+|principal(?:Set)?://[^\\s]+|allAuthenticatedUsers|allUsers)$", g))
+        length(trimspace(g)) > 0 && can(regex("^(?:(?:user|group|serviceAccount|domain):[^\\s]+|principal(?:Set)?://[^\\s]+|allAuthenticatedUsers|allUsers)$", g))
       ])
     ])
-    error_message = "Each row_access_policies entry must specify at least one valid BigQuery grantee (user:..., group:..., serviceAccount:..., domain:..., iamMember:..., principal://..., principalSet://..., allAuthenticatedUsers, or allUsers) with no whitespace."
+    error_message = "Each row_access_policies entry must specify at least one valid BigQuery grantee (user:..., group:..., serviceAccount:..., domain:..., principal://..., principalSet://..., allAuthenticatedUsers, or allUsers) with no whitespace."
   }
 }
 
@@ -574,7 +574,7 @@ variable "row_access_policies" {
 # deploy/continuous-queries/README.md for INSERT INTO and TUMBLE window variants.
 
 variable "enable_continuous_queries" {
-  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, Pub/Sub BigQuery subscription into otel_alerts, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, IAM, and Cloud Resource Manager APIs enabled, and cannot be combined with enable_column_level_security."
+  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, Pub/Sub BigQuery subscription into otel_alerts, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, IAM, and Cloud Resource Manager APIs enabled, and cannot be combined with enable_column_level_security or row_access_policies targeting otel_spans or otel_logs."
   type        = bool
   default     = false
 }

@@ -84,11 +84,11 @@ output "data_policy_id" {
 }
 
 output "row_access_policy_ids" {
-  description = "Map of row_access_policies keys to their BigQuery row access policy resource IDs, or an empty map when row_access_policies is empty"
-  value = {
+  description = "Map of row_access_policies keys to their BigQuery row access policy resource IDs, or null when row_access_policies is empty"
+  value = length(var.row_access_policies) > 0 ? {
     for k, policy in google_bigquery_row_access_policy.tenant :
     k => policy.id
-  }
+  } : null
 }
 
 output "otel_alerts_table_id" {
