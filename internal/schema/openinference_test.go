@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -382,11 +384,72 @@ func evalBigQueryJSONValue(attrs map[string]any, path string) (oiVal, error) {
 	}
 }
 
+var oiDecimalStringRE = regexp.MustCompile(`^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$`)
+
+// evalBigQueryLaxInt64String parses a JSON string under BigQuery GoogleSQL
+// LAX_INT64 semantics: decimal strings (including fractional and scientific
+// notation) are parsed as BIGNUMERIC and rounded half away from zero to INT64;
+// non-numeric or out-of-range strings return SQL NULL.
+func evalBigQueryLaxInt64String(raw string) oiVal {
+	s := strings.TrimSpace(raw)
+	if !oiDecimalStringRE.MatchString(s) {
+		return oiNull()
+	}
+	mantissa, expStr, hasExp := strings.Cut(s, "e")
+	if !hasExp {
+		mantissa, expStr, hasExp = strings.Cut(s, "E")
+	}
+	unsigned := strings.TrimLeft(mantissa, "+-")
+	intPart, fracPart, _ := strings.Cut(unsigned, ".")
+	digits := intPart + fracPart
+	firstNZ := strings.IndexFunc(digits, func(r rune) bool { return r != '0' })
+	if firstNZ < 0 {
+		return oiInt(0)
+	}
+	var exp int64
+	if hasExp {
+		parsedExp, err := strconv.ParseInt(expStr, 10, 64)
+		if err != nil {
+			if strings.HasPrefix(expStr, "-") {
+				return oiInt(0)
+			}
+			return oiNull()
+		}
+		exp = parsedExp
+	}
+	// Guard against huge exponents before calling big.Rat.SetString:
+	// |val| >= 10^20 cannot fit in INT64; |val| < 0.1 always rounds to 0.
+	sigOffset := int64(len(intPart) - 1 - firstNZ)
+	if exp > 100 || (exp > 0 && sigOffset > math.MaxInt64-exp) || sigOffset+exp > 19 {
+		return oiNull()
+	}
+	if exp < -100 || (exp < 0 && sigOffset < math.MinInt64-exp) || sigOffset+exp < -1 {
+		return oiInt(0)
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return oiNull()
+	}
+	neg := r.Sign() < 0
+	absR := new(big.Rat).Abs(r)
+	q, rem := new(big.Int).QuoRem(absR.Num(), absR.Denom(), new(big.Int))
+	if new(big.Int).Lsh(rem, 1).Cmp(absR.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	if neg {
+		q.Neg(q)
+	}
+	if !q.IsInt64() {
+		return oiNull()
+	}
+	return oiInt(q.Int64())
+}
+
 // evalBigQueryLaxInt64 models BigQuery GoogleSQL LAX_INT64(json_expr):
 //   - JSON null / SQL NULL -> SQL NULL
 //   - JSON integer / float -> rounded half away from zero to INT64 (NaN/Inf/out-of-range -> NULL)
 //   - JSON boolean -> true=1, false=0
-//   - JSON string -> integer strings parse to INT64; fractional strings like "12.0" return NULL
+//   - JSON string -> decimal strings parse via BIGNUMERIC and round half away from zero to INT64 (non-numeric / out-of-range -> NULL)
 //   - JSON object / array -> SQL NULL
 func evalBigQueryLaxInt64(v oiVal) oiVal {
 	if v.isNull() || v.kind != oiKindJSON || v.jsonVal == nil {
@@ -412,11 +475,7 @@ func evalBigQueryLaxInt64(v oiVal) oiVal {
 		}
 		return oiInt(0)
 	case string:
-		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		if err != nil {
-			return oiNull()
-		}
-		return oiInt(n)
+		return evalBigQueryLaxInt64String(x)
 	default:
 		return oiNull()
 	}
@@ -491,7 +550,9 @@ func (e oiFuncExpr) eval(in oiSpanInput) (oiVal, error) {
 			return oiNull(), err
 		}
 		if v.isNull() {
-			return oiNull(), nil // BigQuery TO_JSON_STRING(NULL) is SQL NULL
+			// BigQuery TO_JSON_STRING(NULL) returns the string "null" (not SQL NULL);
+			// NULLIF(..., 'null') converts it back to SQL NULL.
+			return oiStr("null"), nil
 		}
 		if v.kind != oiKindJSON {
 			return oiNull(), fmt.Errorf("TO_JSON_STRING expected JSON value, got %+v", v)
@@ -581,8 +642,17 @@ func (e oiFuncExpr) eval(in oiSpanInput) (oiVal, error) {
 		if x.isNull() || n.isNull() {
 			return oiNull(), nil
 		}
+		var xf float64
+		switch x.kind {
+		case oiKindFloat64:
+			xf = x.f64
+		case oiKindInt64:
+			xf = float64(x.i64)
+		default:
+			return oiNull(), fmt.Errorf("ROUND expected numeric first arg, got %+v", x)
+		}
 		pow := math.Pow(10, float64(n.i64))
-		return oiFloat(math.Round(x.f64*pow) / pow), nil
+		return oiFloat(math.Round(xf*pow) / pow), nil
 	default:
 		return oiNull(), fmt.Errorf("unsupported SQL function %q", e.name)
 	}
@@ -999,6 +1069,24 @@ func validateOpenInferenceSQL(sql string) []string {
 		expectStr("otel_precedence", row, "llm_invocation_parameters", `{"temperature":0.2}`)
 	}
 
+	// 1b. adk_session_id mirrors v_gen_ai_spans (gcp.vertex.agent.session_id before gen_ai.conversation.id),
+	// while gen_ai_conversation_id prefers gen_ai.conversation.id first (kills M21).
+	sessRow, sessOK, sessErr := view.evalRow(oiSpanInput{
+		ServiceName: "svc",
+		Attributes: map[string]any{
+			"gen_ai.operation.name":       "invoke_agent",
+			"gcp.vertex.agent.session_id": "vertex-sess-1",
+			"gen_ai.conversation.id":      "conv-otel-2",
+			"session.id":                  "oi-sess-3",
+		},
+	})
+	if sessErr != nil || !sessOK {
+		errs = append(errs, fmt.Sprintf("adk_session_id_precedence: matched=%v err=%v", sessOK, sessErr))
+	} else {
+		expectStr("adk_session_id_precedence", sessRow, "gen_ai_conversation_id", "conv-otel-2")
+		expectStr("adk_session_id_precedence", sessRow, "adk_session_id", "vertex-sess-1")
+	}
+
 	// 2. Pure OpenInference fallback + all span-kind CASE mappings (kills M7).
 	kindCases := []struct {
 		raw  string
@@ -1130,7 +1218,7 @@ func validateOpenInferenceSQL(sql string) []string {
 			"llm.model_name":             "fallback-model",
 			"gen_ai.usage.input_tokens":  12.7,   // LAX_INT64 rounds half away from zero -> 13
 			"gen_ai.usage.output_tokens": true,   // LAX_INT64(JSON 'true') -> 1
-			"llm.token_count.prompt":     "12.0", // fractional string -> LAX_INT64 returns NULL
+			"llm.token_count.prompt":     "12.0", // decimal string -> LAX_INT64 parses via BIGNUMERIC -> 12 (not used since OTel input_tokens is non-NULL)
 		},
 	})
 	if emptyErr != nil || !emptyOK {
@@ -1142,8 +1230,8 @@ func validateOpenInferenceSQL(sql string) []string {
 		expectInt("googlesql_empty_and_lax_int64", emptyRow, "gen_ai_usage_output_tokens", 1)
 		expectInt("googlesql_empty_and_lax_int64", emptyRow, "gen_ai_usage_total_tokens", 14)
 	}
-	// Float string "12.0" on gen_ai.usage.input_tokens returns NULL under BigQuery LAX_INT64,
-	// so COALESCE falls back to integer llm.token_count.prompt.
+	// Decimal string "12.0" on gen_ai.usage.input_tokens parses to 12 via BIGNUMERIC under
+	// BigQuery LAX_INT64 (so COALESCE keeps 12 rather than falling back to 42), while bool false -> 0.
 	floatStrRow, floatStrOK, floatStrErr := view.evalRow(oiSpanInput{
 		ServiceName: "svc",
 		Attributes: map[string]any{
@@ -1156,9 +1244,35 @@ func validateOpenInferenceSQL(sql string) []string {
 	if floatStrErr != nil || !floatStrOK {
 		errs = append(errs, fmt.Sprintf("lax_int64_float_string_and_bool: matched=%v err=%v", floatStrOK, floatStrErr))
 	} else {
-		expectInt("lax_int64_float_string_and_bool", floatStrRow, "gen_ai_usage_input_tokens", 42)
+		expectInt("lax_int64_float_string_and_bool", floatStrRow, "gen_ai_usage_input_tokens", 12)
 		expectInt("lax_int64_float_string_and_bool", floatStrRow, "gen_ai_usage_output_tokens", 0)
-		expectInt("lax_int64_float_string_and_bool", floatStrRow, "gen_ai_usage_total_tokens", 42)
+		expectInt("lax_int64_float_string_and_bool", floatStrRow, "gen_ai_usage_total_tokens", 12)
+	}
+	// Signed decimal string "+1.5" rounds half away from zero to 2; genuinely non-numeric string
+	// "abc" returns SQL NULL under LAX_INT64 and falls back via COALESCE to 42.
+	nonNumRow, nonNumOK, nonNumErr := view.evalRow(oiSpanInput{
+		ServiceName: "svc",
+		Attributes: map[string]any{
+			"openinference.span.kind":    "LLM",
+			"gen_ai.usage.input_tokens":  "+1.5",
+			"gen_ai.usage.output_tokens": "abc",
+			"llm.token_count.completion": int64(42),
+		},
+	})
+	if nonNumErr != nil || !nonNumOK {
+		errs = append(errs, fmt.Sprintf("lax_int64_rounding_and_non_numeric: matched=%v err=%v", nonNumOK, nonNumErr))
+	} else {
+		expectInt("lax_int64_rounding_and_non_numeric", nonNumRow, "gen_ai_usage_input_tokens", 2)
+		expectInt("lax_int64_rounding_and_non_numeric", nonNumRow, "gen_ai_usage_output_tokens", 42)
+		expectInt("lax_int64_rounding_and_non_numeric", nonNumRow, "gen_ai_usage_total_tokens", 44)
+	}
+	// Out-of-range scientific notation string "1e100" returns SQL NULL under LAX_INT64,
+	// so a span carrying only llm.token_count.total="1e100" does not match WHERE.
+	if _, ovOK, ovErr := view.evalRow(oiSpanInput{
+		ServiceName: "svc",
+		Attributes:  map[string]any{"llm.token_count.total": "1e100"},
+	}); ovErr != nil || ovOK {
+		errs = append(errs, fmt.Sprintf("lax_int64_overflow_string: matched=%v err=%v, want false", ovOK, ovErr))
 	}
 
 	// 5. Every single WHERE disjunct independently admits a span (kills all 15 M8 variants),
@@ -1470,6 +1584,18 @@ func TestOpenInferenceSQLMutantsKilled(t *testing.T) {
 				return mustReplace(t, q, "   OR JSON_VALUE(attributes, '$.\"tool.name\"') IS NOT NULL\n", "")
 			},
 			wantError: "where_disjunct(tool.name)",
+		},
+		{
+			name: "M21_swap_adk_session_id_coalesce_order",
+			mutate: func(t *testing.T, q string) string {
+				return mustReplace(
+					t,
+					q,
+					"  COALESCE(\n    JSON_VALUE(attributes, '$.\"gcp.vertex.agent.session_id\"'),\n    JSON_VALUE(attributes, '$.\"gen_ai.conversation.id\"'),\n    JSON_VALUE(attributes, '$.\"session.id\"')\n  ) AS adk_session_id,",
+					"  COALESCE(\n    JSON_VALUE(attributes, '$.\"gen_ai.conversation.id\"'),\n    JSON_VALUE(attributes, '$.\"gcp.vertex.agent.session_id\"'),\n    JSON_VALUE(attributes, '$.\"session.id\"')\n  ) AS adk_session_id,",
+				)
+			},
+			wantError: "adk_session_id_precedence",
 		},
 	}
 

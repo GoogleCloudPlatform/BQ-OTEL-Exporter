@@ -89,7 +89,7 @@ instead of re-reading the raw spans through the view chain on every run.
    | `vars.source_project`, `vars.source_dataset` | `project_id` and `dataset_id` of the exporter. Only read |
    | `vars.run_timestamp` | Optional ISO-8601 UTC timestamp override (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00`, with optional fractional seconds) for `stg_run_window`, `stg_metric_exemplars_run_window` and `stg_logs_run_window` (empty or omitted uses the run-start `CURRENT_TIMESTAMP()`; any non-empty value that does not match strict ISO-8601 UTC fails the `CAST`) |
    | `vars.otel_logs_table` | Name of the raw logs table in the exporter dataset (the exporter's `logs.table`, default `otel_logs` when unset or empty). Only the log rollup reads it |
-   | `vars.otel_spans_dedup_view` | Name of the deduplicated spans view in the exporter dataset (`<spans.table>_dedup`, default `otel_spans_dedup` when unset or empty). Only opt-in `stg_openinference_gen_ai_spans` reads it |
+   | `vars.otel_spans_dedup_view` | Name of the deduplicated spans view in the exporter dataset (`<traces.table>_dedup`, matching the exporter's `traces.table` or Terraform `spans_table`, default `otel_spans_dedup` when unset or empty). Only opt-in `stg_openinference_gen_ai_spans` reads it |
    | `vars.enable_log_volume_rollup` | `"true"` enables the log rollup actions (tag `otel_log_marts`); `"false"` (or omitting the variable) disables them, so a deployment without a logs table never runs them |
    | `vars.enable_metric_exemplars_rollup` | `"true"` enables the metric exemplars actions (tag `otel_metric_marts`); `"false"` (or omitting the variable) disables them, so traces-only deployments and `require_partition_filter` datasets without `v_gen_ai_metric_exemplars` never run them |
    | `vars.enable_openinference_normalization` | `"true"` enables the opt-in OpenInference attribute normalization view `stg_openinference_gen_ai_spans` (tag `otel_openinference`); `"false"` (or omitting the variable) disables it so default deployments never create it |
@@ -334,7 +334,8 @@ rows:
   - `input_value` / `output_value`: `gen_ai.input.messages` / `gen_ai.output.messages` over `input.value` / `output.value`
 - **Configurable dedup view.** The declaration `otel_spans_dedup` takes its
   name from `vars.otel_spans_dedup_view` (default `otel_spans_dedup`); set it
-  to `<spans.table>_dedup` when the exporter's `spans.table` is renamed.
+  to `<traces.table>_dedup` when the exporter's `traces.table` (or Terraform
+  `spans_table`) is renamed.
 - **CLS-safe projection.** `stg_openinference_gen_ai_spans` omits
   `status.message` (`status_message`) and raw attribute/event/link bags so it
   stays safe when `enable_column_level_security` is enabled.
