@@ -516,6 +516,27 @@ func TestRunCollectorSoakScriptContract(t *testing.T) {
 				wantSub:            "SOAK_REQUIRE_EXTENDED_METRICS=1 requires SOAK_VERIFY_THRESHOLDS=1",
 			},
 			{
+				name:    "invalid_require_goroutine_delta_value",
+				env:     map[string]string{"SOAK_REQUIRE_GOROUTINE_DELTA": "yes"},
+				wantSub: "SOAK_REQUIRE_GOROUTINE_DELTA must be",
+			},
+			{
+				name:    "empty_require_goroutine_delta_value",
+				env:     map[string]string{"SOAK_REQUIRE_GOROUTINE_DELTA": ""},
+				wantSub: "SOAK_REQUIRE_GOROUTINE_DELTA must be",
+			},
+			{
+				name:    "require_goroutine_delta_without_verify_thresholds",
+				env:     map[string]string{"SOAK_REQUIRE_GOROUTINE_DELTA": "1"},
+				wantSub: "SOAK_REQUIRE_GOROUTINE_DELTA=1 requires SOAK_VERIFY_THRESHOLDS=1",
+			},
+			{
+				name:               "require_goroutine_delta_with_verify_thresholds_zero",
+				env:                map[string]string{"SOAK_REQUIRE_GOROUTINE_DELTA": "1", "SOAK_VERIFY_THRESHOLDS": "0"},
+				useSentinelJSONOut: true,
+				wantSub:            "SOAK_REQUIRE_GOROUTINE_DELTA=1 requires SOAK_VERIFY_THRESHOLDS=1",
+			},
+			{
 				name:    "ephemeral_dataset_rejected_off_live",
 				env:     map[string]string{"SOAK_TARGET": "bqfake", "SOAK_EPHEMERAL_DATASET": "1"},
 				wantSub: "SOAK_EPHEMERAL_DATASET=1 requires SOAK_TARGET=live",
@@ -2082,6 +2103,57 @@ func TestCheckSoakThresholdsContract(t *testing.T) {
 			if !strings.Contains(stderr, "SOAK_REQUIRE_GOROUTINE_DELTA must be '0' or '1'") {
 				t.Errorf("badVal=%q stderr = %q, want config error", badVal, stderr)
 			}
+		}
+	})
+
+	t.Run("negative_fd_and_goroutine_deltas_pass_while_positive_and_non_int_fail", func(t *testing.T) {
+		makeExtended := func(fdVal, goroutineVal any) map[string]any {
+			m := marshalToMap(t, makeRealReport(true))
+			for _, item := range m["results"].([]any) {
+				res := item.(map[string]any)
+				mem := res["memory"].(map[string]any)
+				mem["rss_start_mb"] = 150.0
+				mem["rss_end_mb"] = 149.0
+				mem["rss_slope_mb_per_hr"] = -1.0
+				mem["rss_drift_pct"] = -0.67
+				mem["fd_delta"] = fdVal
+				mem["goroutine_delta"] = goroutineVal
+				res["telemetry"].(map[string]any)["unresolved_results"] = 0
+			}
+			return m
+		}
+		env := map[string]string{
+			"SOAK_TARGET":                   "live",
+			"SOAK_EXPECTED_SIGNALS":         "traces,logs,metrics",
+			"SOAK_REQUIRE_EXTENDED_METRICS": "1",
+			"SOAK_MAX_RSS_SLOPE_MIB_PER_HR": "5.0",
+			"SOAK_MAX_RSS_DRIFT_PCT":        "5.0",
+		}
+		if stdout, stderr, err := runCheckerMap(t, makeExtended(-2, -4), env); err != nil || stderr != "" {
+			t.Fatalf("negative reclaimed deltas unexpectedly failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+		for _, tc := range []struct {
+			name    string
+			fdVal   any
+			gVal    any
+			wantSub string
+		}{
+			{name: "positive_fd_delta", fdVal: 1, gVal: 0, wantSub: "fd_delta=1, want <= 0"},
+			{name: "positive_goroutine_delta", fdVal: 0, gVal: 1, wantSub: "goroutine_delta=1, want <= 0"},
+			{name: "bool_fd_delta", fdVal: true, gVal: 0, wantSub: "fd_delta=True, want <= 0"},
+			{name: "float_fd_delta", fdVal: 1.5, gVal: 0, wantSub: "fd_delta=1.5, want <= 0"},
+			{name: "string_fd_delta", fdVal: "0", gVal: 0, wantSub: "fd_delta='0', want <= 0"},
+			{name: "bool_goroutine_delta", fdVal: 0, gVal: true, wantSub: "goroutine_delta=True, want <= 0"},
+			{name: "float_goroutine_delta", fdVal: 0, gVal: 1.5, wantSub: "goroutine_delta=1.5, want <= 0"},
+			{name: "string_goroutine_delta", fdVal: 0, gVal: "0", wantSub: "goroutine_delta='0', want <= 0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stdout, stderr, err := runCheckerMap(t, makeExtended(tc.fdVal, tc.gVal), env)
+				assertExitCode(t, tc.name, err, 1, stdout, stderr)
+				if !strings.Contains(stderr, tc.wantSub) {
+					t.Errorf("%s stderr = %q, want substring %q", tc.name, stderr, tc.wantSub)
+				}
+			})
 		}
 	})
 

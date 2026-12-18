@@ -187,12 +187,14 @@ jobs:
           service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}
 
       # Verifies live-mode delivery, clean drain, peak RSS, post-warmup RSS
-      # slope/drift (< 5 MiB/hr and < 5%), open FD delta (0), and
-      # unresolved_results (0) emitted by bq-otel-testbench.
-      # SOAK_REQUIRE_GOROUTINE_DELTA is set to "0" because otelcol-bq uses
-      # otelconf@v0.27.0's isolated Prometheus registry and Collector
-      # proctelemetry does not expose a goroutine gauge on /metrics (if a
-      # Collector build emits one, non-zero goroutine_delta still fails closed).
+      # slope/drift (< 5 MiB/hr and < 5%), non-leaking open FD delta (<= 0,
+      # permitting negative deltas from idle WIF/HTTP keep-alive reclamation
+      # after the 5s -soak warmup), and unresolved_results (0) emitted by
+      # bq-otel-testbench. SOAK_REQUIRE_GOROUTINE_DELTA is set to "0" because
+      # otelcol-bq uses otelconf@v0.27.0's isolated Prometheus registry and
+      # Collector proctelemetry does not expose a goroutine gauge on /metrics
+      # (if a Collector build emits one, positive goroutine_delta > 0 still
+      # fails closed).
       - name: Run multi-signal live Collector soak and verify pass bars
         if: steps.check-config.outputs.configured == 'true'
         env:

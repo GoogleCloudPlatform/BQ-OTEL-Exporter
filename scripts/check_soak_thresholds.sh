@@ -35,12 +35,14 @@
 # SOAK_REQUIRE_EXTENDED_METRICS=1 (or when SOAK_MAX_RSS_SLOPE_MIB_PER_HR /
 # SOAK_MAX_RSS_DRIFT_PCT / SOAK_PROMETHEUS_METRICS_FILE are explicitly set):
 #   - Post-warmup RSS growth slope < 5 MiB/hr and end-to-end drift < 5%.
-#   - Zero goroutine/FD leak deltas (goroutine_delta == 0, fd_delta == 0).
-#     SOAK_REQUIRE_GOROUTINE_DELTA defaults to SOAK_REQUIRE_EXTENDED_METRICS
-#     ("1" when extended metrics are required, "0" otherwise); setting
-#     SOAK_REQUIRE_GOROUTINE_DELTA=0 allows an omitted goroutine_delta when a
-#     Collector build does not expose a goroutine gauge on /metrics while
-#     still failing closed if goroutine_delta is present and non-zero.
+#   - No goroutine/FD leaks (goroutine_delta <= 0, fd_delta <= 0; negative
+#     deltas from post-warmup idle connection reclamation pass, matching
+#     negative RSS slope/drift). SOAK_REQUIRE_GOROUTINE_DELTA defaults to
+#     SOAK_REQUIRE_EXTENDED_METRICS ("1" when extended metrics are required,
+#     "0" otherwise); setting SOAK_REQUIRE_GOROUTINE_DELTA=0 allows an omitted
+#     goroutine_delta when a Collector build does not expose a goroutine gauge
+#     on /metrics while still failing closed if goroutine_delta is present and
+#     positive (> 0) or invalid.
 #   - Zero unresolved results: telemetry.unresolved_results == 0 in JSON (when
 #     present, or required when SOAK_REQUIRE_EXTENDED_METRICS=1), and
 #     otelcol_exporter_bigquery_unresolved_results == 0 in
@@ -479,8 +481,8 @@ def main() -> int:
             ):
                 has_leak, val = lookup_optional(mem, res, leak_field)
                 if has_leak:
-                    if not is_exact_int(val) or val != 0:
-                        failures.append(f"{sig}: {leak_field}={val!r}, want 0")
+                    if not is_exact_int(val) or val > 0:
+                        failures.append(f"{sig}: {leak_field}={val!r}, want <= 0")
                 elif require_field:
                     if leak_field == "goroutine_delta" and not require_extended:
                         failures.append(f"{sig}: SOAK_REQUIRE_GOROUTINE_DELTA=1 but report lacks {leak_field}")

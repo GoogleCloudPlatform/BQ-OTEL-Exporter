@@ -152,14 +152,6 @@ type collectorProcessSampler struct {
 	readFDs   func(pid int) (int, bool)
 }
 
-func defaultCollectorProcessSampler() collectorProcessSampler {
-	return collectorProcessSampler{
-		now:       time.Now,
-		readMemMB: readPIDMemoryMB,
-		readFDs:   readPIDOpenFDs,
-	}
-}
-
 // rssTracker computes post-warmup RSS start/end, OLS linear-regression slope
 // (MiB/hr), and end-to-end percentage drift in O(1) memory using Welford's
 // online covariance recurrence.
@@ -2337,10 +2329,11 @@ func runCollectorSingleSignal(ctx context.Context, cfg RunnerConfig, signal stri
 }
 
 func runCollectorSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal string, injectedFake *bqfake.Server) (SignalResult, error, error) {
-	return runCollectorSingleSignalWithProbes(ctx, cfg, signal, injectedFake, defaultCollectorProcessSampler())
+	return runCollectorSingleSignalWithProbes(ctx, cfg, signal, injectedFake, collectorProcessSampler{})
 }
 
 func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, signal string, injectedFake *bqfake.Server, probes collectorProcessSampler) (SignalResult, error, error) {
+	hasCustomProbes := probes.now != nil || probes.readMemMB != nil || probes.readFDs != nil
 	if probes.now == nil {
 		probes.now = time.Now
 	}
@@ -3061,33 +3054,45 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		}
 	}
 
-	memMu.Lock()
-	rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct := rssSeries.Summary()
-	memMu.Unlock()
-	if rssStartMB == nil && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
-		var fallbackRSS rssTracker
-		fallbackRSS.Add(probeStartWall, float64(baseMetrics.MemoryRSSBytes)/(1024.0*1024.0))
-		fallbackRSS.Add(drainWall, float64(afterMetrics.MemoryRSSBytes)/(1024.0*1024.0))
-		rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = fallbackRSS.Summary()
-		if !memSampledOK {
-			afterRSSMB := float64(afterMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
-			beforeRSSMB := float64(baseMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
-			lastRSSMB = afterRSSMB
-			peakRSSMB = max(peakRSSMB, max(beforeRSSMB, afterRSSMB))
-			memSampledOK = peakRSSMB > 0
+	// Emit extended post-warmup RSS trend and FD/goroutine delta metrics only
+	// when a warmup phase ran (suppressing cold-start allocation/socket noise on
+	// short non-soak runs) or when synthetic probes are explicitly injected.
+	emitExtendedMemMetrics := cfg.WarmupDuration > 0 || hasCustomProbes
+	var (
+		rssStartMB      *float64
+		rssEndMB        *float64
+		rssSlopeMBPerHr *float64
+		rssDriftPct     *float64
+		goroutineDelta  *int
+		fdDelta         *int
+	)
+	if emitExtendedMemMetrics {
+		memMu.Lock()
+		rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = rssSeries.Summary()
+		memMu.Unlock()
+		if rssStartMB == nil && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
+			var fallbackRSS rssTracker
+			fallbackRSS.Add(probeStartWall, float64(baseMetrics.MemoryRSSBytes)/(1024.0*1024.0))
+			fallbackRSS.Add(drainWall, float64(afterMetrics.MemoryRSSBytes)/(1024.0*1024.0))
+			rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = fallbackRSS.Summary()
 		}
 	}
+	if !memSampledOK && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
+		afterRSSMB := float64(afterMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
+		beforeRSSMB := float64(baseMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
+		lastRSSMB = afterRSSMB
+		peakRSSMB = max(peakRSSMB, max(beforeRSSMB, afterRSSMB))
+		memSampledOK = peakRSSMB > 0
+	}
 
-	var goroutineDelta *int
 	var collectorGoroutines int
 	if afterMetrics.HasGoroutines {
 		collectorGoroutines = afterMetrics.Goroutines
-		if baseMetrics.HasGoroutines {
+		if emitExtendedMemMetrics && baseMetrics.HasGoroutines {
 			goroutineDelta = intPtr(afterMetrics.Goroutines - baseMetrics.Goroutines)
 		}
 	}
-	var fdDelta *int
-	if fdBeforeOK && fdAfterOK {
+	if emitExtendedMemMetrics && fdBeforeOK && fdAfterOK {
 		fdDelta = intPtr(fdAfter - fdBefore)
 	}
 

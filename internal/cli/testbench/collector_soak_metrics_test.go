@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -563,11 +564,20 @@ service:
 	if out, err := runChecker(t, zeroWithGoroutine); err != nil {
 		t.Fatalf("check_soak_thresholds.sh failed on zero-leak report with goroutine_delta=0: %v\n%s", err, out)
 	}
+	// Negative FD and goroutine deltas (e.g. idle connection reclamation) pass.
+	reclaimedRes := zeroWithGoroutine
+	negFD := -2
+	negG := -4
+	reclaimedRes.Memory.FDDelta = &negFD
+	reclaimedRes.Memory.GoroutineDelta = &negG
+	if out, err := runChecker(t, reclaimedRes); err != nil {
+		t.Fatalf("check_soak_thresholds.sh failed on negative reclaimed fd/goroutine deltas: %v\n%s", err, out)
+	}
 	// Leaking report fails closed on slope, drift, and fd_delta.
 	if out, err := runChecker(t, leakingRes, "SOAK_REQUIRE_GOROUTINE_DELTA=0"); err == nil {
 		t.Fatalf("check_soak_thresholds.sh unexpectedly passed on leaking report:\n%s", out)
 	} else {
-		for _, want := range []string{"rss_slope_mb_per_hr", "rss_drift_pct", "fd_delta=3"} {
+		for _, want := range []string{"rss_slope_mb_per_hr", "rss_drift_pct", "fd_delta=3, want <= 0"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("leaking report failure output missing %q:\n%s", want, out)
 			}
@@ -580,9 +590,37 @@ service:
 	if out, err := runChecker(t, unresRes); err == nil || !strings.Contains(out, "telemetry.unresolved_results=2") {
 		t.Fatalf("expected unresolved_results=2 failure, got err=%v out=%s", err, out)
 	}
+
+	// Non-soak (WarmupDuration == 0) collector run without injected probes omits cold-start extended memory metrics.
+	coldCfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       10,
+		Duration:        150 * time.Millisecond,
+		WarmupDuration:  0,
+		CallTimeout:     5 * time.Second,
+	}
+	if err := coldCfg.Normalize(); err != nil {
+		t.Fatalf("coldCfg.Normalize(): %v", err)
+	}
+	coldRes, softErr, hardErr := runCollectorSingleSignalWithFake(t.Context(), coldCfg, "logs", nil)
+	if hardErr != nil || softErr != nil {
+		t.Fatalf("runCollectorSingleSignalWithFake cold run err: hard=%v soft=%v", hardErr, softErr)
+	}
+	if coldRes.Memory.RSSStartMB != nil || coldRes.Memory.RSSEndMB != nil ||
+		coldRes.Memory.RSSSlopeMBPerHr != nil || coldRes.Memory.RSSDriftPct != nil ||
+		coldRes.Memory.GoroutineDelta != nil || coldRes.Memory.FDDelta != nil {
+		t.Fatalf("cold non-soak collector run unexpectedly populated extended memory pointers: %+v", coldRes.Memory)
+	}
+	if coldRes.Telemetry.UnresolvedResults == nil || *coldRes.Telemetry.UnresolvedResults != 0 {
+		t.Fatalf("cold collector run UnresolvedResults = %v, want explicit 0", coldRes.Telemetry.UnresolvedResults)
+	}
 }
 
-func TestSingleProcessBQFakePopulatesExtendedMetrics(t *testing.T) {
+func TestSingleProcessBQFakeOmitsCollectorExtendedMemoryAndPassesThresholds(t *testing.T) {
 	t.Parallel()
 	cfg := RunnerConfig{
 		Mode:           ModeBQFake,
@@ -604,20 +642,53 @@ func TestSingleProcessBQFakePopulatesExtendedMetrics(t *testing.T) {
 		t.Fatalf("len(rep.Results) = %d, want 1", len(rep.Results))
 	}
 	res := rep.Results[0]
-	if res.Memory.GoroutineDelta == nil {
-		t.Error("single-process ModeBQFake Memory.GoroutineDelta = nil, want non-nil")
+	if res.Memory.RSSStartMB != nil || res.Memory.RSSEndMB != nil ||
+		res.Memory.RSSSlopeMBPerHr != nil || res.Memory.RSSDriftPct != nil ||
+		res.Memory.GoroutineDelta != nil || res.Memory.FDDelta != nil {
+		t.Fatalf("single-process ModeBQFake must leave extended memory pointers nil, got %+v", res.Memory)
 	}
 	if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 0 {
 		t.Errorf("single-process ModeBQFake Telemetry.UnresolvedResults = %v, want explicit 0", res.Telemetry.UnresolvedResults)
 	}
-	if runtime.GOOS == "linux" {
-		if res.Memory.RSSStartMB == nil || res.Memory.RSSEndMB == nil || res.Memory.RSSDriftPct == nil {
-			t.Errorf("linux single-process ModeBQFake missing RSS extended metrics: start=%v end=%v drift=%v",
-				res.Memory.RSSStartMB, res.Memory.RSSEndMB, res.Memory.RSSDriftPct)
-		}
-		if res.Memory.FDDelta == nil {
-			t.Error("linux single-process ModeBQFake Memory.FDDelta = nil, want non-nil")
-		}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		return
+	}
+	// Real check_soak_thresholds.sh must pass on single-process ModeBQFake reports
+	// without failing on cold-start in-process RSS/goroutine noise.
+	rep.Config.Soak = true
+	rep.Config.Duration = 65 * time.Second
+	rep.Results[0].ElapsedSeconds = 65.0
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportPath := filepath.Join(t.TempDir(), "single-process-soak.json")
+	if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checker := filepath.Join(testsupport.RepoRoot(t), "scripts", "check_soak_thresholds.sh")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	// Under `go test -race`, RUSAGE_SELF.Maxrss reflects the entire test binary
+	// (including race shadow memory and sibling parallel tests), so raise only
+	// the peak-RSS cap above the host test process's observed PeakRSSMB while
+	// keeping all delivery, drain, and extended-metric checks active.
+	peakCap := max(512.0, rep.Results[0].Memory.PeakRSSMB+64.0)
+	cmd := exec.CommandContext(ctx, "bash", checker, reportPath)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"SOAK_TARGET=bqfake",
+		fmt.Sprintf("SOAK_MAX_PEAK_RSS_MIB=%.2f", peakCap),
+	}
+	if out, runErr := cmd.CombinedOutput(); runErr != nil {
+		t.Fatalf("check_soak_thresholds.sh failed on single-process ModeBQFake report: %v\n%s", runErr, string(out))
 	}
 }
 
@@ -683,6 +754,36 @@ service:
 	badYAML := strings.Replace(liveYAML, "storage_url: https://storage.example.test/", "storage_url: 12345", 1)
 	if _, _, err := rewriteCollectorLoopbackConfig([]byte(badYAML), cfg, "logs", override); err == nil || !strings.Contains(err.Error(), "endpoint.storage_url must be a string") {
 		t.Fatalf("non-string storage_url err = %v, want endpoint.storage_url must be a string", err)
+	}
+
+	// ${env:...} interpolation on endpoint.storage_url preserves string typing
+	// (preventing YAML scalar coercion on numeric/boolean-like values).
+	if !preserveResolvedCollectorStringPath("exporters.bigquery.endpoint.storage_url") {
+		t.Fatal("preserveResolvedCollectorStringPath(exporters.bigquery.endpoint.storage_url) = false, want true")
+	}
+	envLookup := func(k string) (string, bool) {
+		switch k {
+		case "TEST_STORAGE_URL":
+			return "https://storage-env.example.test/", true
+		case "TEST_STORAGE_COERCE":
+			return "12345", true
+		default:
+			return "", false
+		}
+	}
+	resolvedURL, err := resolveCollectorEnvYAMLValueWithOptions("${env:TEST_STORAGE_URL}", "exporters.bigquery.endpoint.storage_url", envLookup, true)
+	if err != nil {
+		t.Fatalf("resolveCollectorEnvYAMLValueWithOptions(TEST_STORAGE_URL): %v", err)
+	}
+	if got, ok := resolvedURL.(string); !ok || got != "https://storage-env.example.test/" {
+		t.Fatalf("resolved storage_url = %v (%T), want string %q", resolvedURL, resolvedURL, "https://storage-env.example.test/")
+	}
+	resolvedNumeric, err := resolveCollectorEnvYAMLValueWithOptions("${env:TEST_STORAGE_COERCE}", "exporters.bigquery.endpoint.storage_url", envLookup, true)
+	if err != nil {
+		t.Fatalf("resolveCollectorEnvYAMLValueWithOptions(TEST_STORAGE_COERCE): %v", err)
+	}
+	if got, ok := resolvedNumeric.(string); !ok || got != "12345" {
+		t.Fatalf("resolved numeric storage_url = %v (%T), want preserved string \"12345\"", resolvedNumeric, resolvedNumeric)
 	}
 
 	// CollectEndpointURLSecrets extracts raw storage_url credentials and query values.

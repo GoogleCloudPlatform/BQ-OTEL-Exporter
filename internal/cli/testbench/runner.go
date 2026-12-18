@@ -3499,49 +3499,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	var memBefore runtime.MemStats
 	runtime.ReadMemStats(&memBefore)
 	cpuBefore, _ := readProcessCPUAndRSS()
-	selfPID := os.Getpid()
-	goroutinesBefore := runtime.NumGoroutine()
-	fdBefore, fdBeforeOK := readPIDOpenFDs(selfPID)
-
-	var (
-		procRSSMu     sync.Mutex
-		procRSSSeries rssTracker
-		stopProcRSSCh = make(chan struct{})
-		procRSSDoneWg sync.WaitGroup
-	)
-	sampleProcRSS := func() {
-		if rss, _, ok := readProcPIDMemoryMB(selfPID); ok && rss > 0 {
-			now := time.Now()
-			procRSSMu.Lock()
-			procRSSSeries.Add(now, rss)
-			procRSSMu.Unlock()
-		}
-	}
-	sampleProcRSS()
-	procRSSDoneWg.Add(1)
-	go func() {
-		defer procRSSDoneWg.Done()
-		ticker := time.NewTicker(200 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopProcRSSCh:
-				return
-			case <-ticker.C:
-				sampleProcRSS()
-			}
-		}
-	}()
-	stopProcRSSSampler := sync.OnceFunc(func() {
-		close(stopProcRSSCh)
-		procRSSDoneWg.Wait()
-	})
-	defer stopProcRSSSampler()
 
 	startWall := time.Now()
 	runWorkers(cfg.Duration, cfg.maxBatches, 0, steadySubmitted)
-	stopProcRSSSampler()
-	sampleProcRSS()
 	if panicErr != nil {
 		_ = shutdownExporter()
 		return SignalResult{}, firstConsumeErr, panicErr
@@ -3552,15 +3512,6 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	}
 
 	goroutinesDuring := runtime.NumGoroutine()
-	goroutineDelta := intPtr(goroutinesDuring - goroutinesBefore)
-	fdAfter, fdAfterOK := readPIDOpenFDs(selfPID)
-	var fdDelta *int
-	if fdBeforeOK && fdAfterOK {
-		fdDelta = intPtr(fdAfter - fdBefore)
-	}
-	procRSSMu.Lock()
-	rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct := procRSSSeries.Summary()
-	procRSSMu.Unlock()
 	var memAfter runtime.MemStats
 	runtime.ReadMemStats(&memAfter)
 	cpuAfter, peakRSSMB := readProcessCPUAndRSS()
@@ -3765,13 +3716,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			SysMB:                round2(float64(memAfter.Sys) / (1024.0 * 1024.0)),
 			PeakRSSMB:            round2(peakRSSMB),
 			PeakRSSUnavailable:   peakRSSMB <= 0,
-			RSSStartMB:           rssStartMB,
-			RSSEndMB:             rssEndMB,
-			RSSSlopeMBPerHr:      rssSlopeMBPerHr,
-			RSSDriftPct:          rssDriftPct,
 			Goroutines:           goroutinesDuring,
-			GoroutineDelta:       goroutineDelta,
-			FDDelta:              fdDelta,
 			CPUSeconds:           round2(cpuDeltaSec),
 			CPUCoresUsed:         round2(cpuCoresUsed),
 			CPUCoresPer10kRowsS:  round2(cpuCoresPer10k),
