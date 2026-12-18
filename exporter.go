@@ -1347,6 +1347,11 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			if serr != nil {
 				return fmt.Errorf("creating GCS payload offloader: %w", serr)
 			}
+			if e.cfg.Offload.KMSKeyName != "" {
+				if setter, ok := store.(offload.KMSKeySetter); ok {
+					setter.SetKMSKeyName(e.cfg.Offload.KMSKeyName)
+				}
+			}
 			e.offloader.SetStore(store)
 		}
 		startedFields = append(startedFields, zap.String("offload_bucket", e.cfg.Offload.Bucket))

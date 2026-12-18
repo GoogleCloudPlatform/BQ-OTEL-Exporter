@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"go.opentelemetry.io/collector/config/configopaque"
@@ -473,6 +474,10 @@ type OffloadConfig struct {
 	// Authorizer is the optional BigQuery connection resource name
 	// recorded in ObjectRef.authorizer.
 	Authorizer string `mapstructure:"authorizer"`
+	// KMSKeyName is the optional Cloud KMS CryptoKey resource name
+	// (projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}) applied as
+	// customer-managed encryption (CMEK) on uploaded GCS offload objects.
+	KMSKeyName string `mapstructure:"kms_key_name"`
 	// MinBytes is the minimum byte length for a value to be offloaded.
 	MinBytes int `mapstructure:"min_bytes"`
 	// MaxObjectBytes is the maximum byte length eligible for offloading.
@@ -713,10 +718,8 @@ func (cfg *Config) validateGovernanceForContract(c schema.Contract) []error {
 		{"metrics.kms_key_name", cfg.Metrics.KMSKeyName},
 		{"quarantine.kms_key_name", cfg.Quarantine.KMSKeyName},
 	} {
-		if item.value != "" && !kmsKeyPattern.MatchString(item.value) {
-			errs = append(errs, fmt.Errorf(
-				"%s %q must match projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}",
-				item.field, item.value))
+		if err := validateKMSKeyName(item.field, item.value); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -1106,10 +1109,37 @@ func tableNamesCollide(a, b string) bool {
 	return idPattern.MatchString(a) && idPattern.MatchString(b) && strings.EqualFold(a, b)
 }
 
+// validateKMSKeyName validates an optional Cloud KMS CryptoKey resource path,
+// rejecting empty segments, extra path components (such as cryptoKeyVersions),
+// URL query/fragment delimiters, and whitespace or control characters.
+func validateKMSKeyName(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	if !kmsKeyPattern.MatchString(value) || strings.ContainsAny(value, "?#&") || hasSpaceOrControl(value) {
+		return fmt.Errorf(
+			"%s %q must match projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}",
+			field, value)
+	}
+	return nil
+}
+
+func hasSpaceOrControl(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
 func (cfg *Config) validateOffload() []error {
 	var errs []error
 	o := cfg.Offload
 
+	if err := validateKMSKeyName("offload.kms_key_name", o.KMSKeyName); err != nil {
+		errs = append(errs, err)
+	}
 	if o.MinBytes < 0 {
 		errs = append(errs, errors.New("offload.min_bytes must not be negative"))
 	}

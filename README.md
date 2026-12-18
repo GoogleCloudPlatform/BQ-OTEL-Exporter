@@ -229,6 +229,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `offload.bucket`                | —                     | GCS bucket name for offloaded payloads. Required when `offload.enabled` is true. |
 | `offload.prefix`                | `otel-offload`        | Object name prefix within the bucket. |
 | `offload.authorizer`             | —                     | BigQuery connection resource name for authorized GCS reads. |
+| `offload.kms_key_name`          | —                     | Cloud KMS key (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) sent as `kmsKeyName` on GCS payload offload uploads (independent of top-level `kms_key_name`). |
 | `offload.min_bytes`             | `262144` (256 KiB)    | Minimum payload size to offload. Smaller payloads stay inline. |
 | `offload.max_object_bytes`       | `67108864` (64 MiB)   | Maximum size of a single offloaded object. |
 | `offload.max_concurrency`        | `8`                   | Maximum concurrent GCS uploads. |

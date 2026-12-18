@@ -213,6 +213,7 @@ func TestReadmeOffloadDefaultsMatchFactory(t *testing.T) {
 		"offload.bucket":           literal(offload.Bucket),
 		"offload.prefix":           literal(offload.Prefix),
 		"offload.authorizer":       literal(offload.Authorizer),
+		"offload.kms_key_name":     literal(offload.KMSKeyName),
 		"offload.min_bytes":        readmeByteCount(offload.MinBytes),
 		"offload.max_object_bytes": readmeByteCount(offload.MaxObjectBytes),
 		"offload.max_concurrency":  literal(strconv.Itoa(offload.MaxConcurrency)),

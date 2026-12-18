@@ -8373,3 +8373,225 @@ func TestWriterOptionsDoNotShareIdentityBackingArray(t *testing.T) {
 		t.Error("writer options were written into the spare capacity of the shared identity")
 	}
 }
+
+func TestStartWiresOffloadKMSKeyNameEndToEnd(t *testing.T) {
+	const wantKey = "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload"
+
+	t.Run("gcs_blob_store_sends_kms_key_name_on_upload", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		var (
+			mu          sync.Mutex
+			gotRawQuery string
+			gotKey      string
+			gotHits     int
+		)
+		gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/cmek-offload-bucket/o" {
+				stdhttp.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			gotHits++
+			gotRawQuery = r.URL.RawQuery
+			gotKey = r.URL.Query().Get("kmsKeyName")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"generation":"55","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() { newManagedWriterClient = origWriter })
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return &managedwriter.Client{}, nil
+		}
+
+		core, logs := observer.New(zap.DebugLevel)
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Endpoint.StorageURL = gcsSrv.URL
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "cmek-offload-bucket"
+		cfg.Offload.KMSKeyName = wantKey
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.New(core), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatalf("newTracesExporter() error = %v", err)
+		}
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("start() error = %v", err)
+		}
+		e.client = nil
+		t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+		// Startup logs must not emit raw KMS key resource paths.
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, wantKey) {
+				t.Fatalf("startup log message leaked KMS key: %q", entry.Message)
+			}
+			for k, v := range entry.ContextMap() {
+				if strings.Contains(fmt.Sprint(v), wantKey) {
+					t.Fatalf("startup log field %q leaked KMS key: %v", k, v)
+				}
+			}
+		}
+
+		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("x", 256))
+		if err := e.pushTraceData(context.Background(), td); err != nil {
+			t.Fatalf("pushTraceData() error = %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotHits != 1 {
+			t.Fatalf("GCS upload hits = %d, want 1", gotHits)
+		}
+		if gotKey != wantKey {
+			t.Fatalf("GCS upload kmsKeyName = %q, want %q", gotKey, wantKey)
+		}
+		wantEscaped := "kmsKeyName=" + url.QueryEscape(wantKey)
+		if !strings.Contains(gotRawQuery, wantEscaped) {
+			t.Fatalf("GCS upload RawQuery = %q, want substring %q", gotRawQuery, wantEscaped)
+		}
+	})
+
+	t.Run("gcs_blob_store_omits_kms_key_name_when_unset", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		var (
+			mu        sync.Mutex
+			gotHasKMS bool
+			gotHits   int
+		)
+		gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/plain-offload-bucket/o" {
+				stdhttp.NotFound(w, r)
+				return
+			}
+			mu.Lock()
+			gotHits++
+			gotHasKMS = r.URL.Query().Has("kmsKeyName")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"generation":"56","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		origWriter := newManagedWriterClient
+		t.Cleanup(func() { newManagedWriterClient = origWriter })
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return &managedwriter.Client{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Endpoint.StorageURL = gcsSrv.URL
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "plain-offload-bucket"
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatalf("newTracesExporter() error = %v", err)
+		}
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("start() error = %v", err)
+		}
+		e.client = nil
+		t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("y", 256))
+		if err := e.pushTraceData(context.Background(), td); err != nil {
+			t.Fatalf("pushTraceData() error = %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotHits != 1 {
+			t.Fatalf("GCS upload hits = %d, want 1", gotHits)
+		}
+		if gotHasKMS {
+			t.Fatal("GCS upload unexpectedly carried kmsKeyName when offload.kms_key_name is unset")
+		}
+	})
+
+	t.Run("memory_blob_store_records_kms_key_name_via_start", func(t *testing.T) {
+		origWriter := newManagedWriterClient
+		origBlob := newBlobStore
+		t.Cleanup(func() {
+			newManagedWriterClient = origWriter
+			newBlobStore = origBlob
+		})
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return &managedwriter.Client{}, nil
+		}
+		memStore := offload.NewMemoryBlobStore()
+		newBlobStore = func(context.Context, ...option.ClientOption) (offload.BlobStore, error) {
+			return memStore, nil
+		}
+
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "mem-offload-bucket"
+		cfg.Offload.KMSKeyName = wantKey
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatalf("newTracesExporter() error = %v", err)
+		}
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("start() error = %v", err)
+		}
+		e.client = nil
+		t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+		if memStore.KMSKeyName() != wantKey {
+			t.Fatalf("memStore.KMSKeyName() = %q, want %q", memStore.KMSKeyName(), wantKey)
+		}
+		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("z", 256))
+		if err := e.pushTraceData(context.Background(), td); err != nil {
+			t.Fatalf("pushTraceData() error = %v", err)
+		}
+		if memStore.Count() != 1 {
+			t.Fatalf("memStore.Count() = %d, want 1", memStore.Count())
+		}
+	})
+}
