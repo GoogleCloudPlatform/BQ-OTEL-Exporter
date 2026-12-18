@@ -70,8 +70,10 @@ const scopeStorageReadWrite = "https://www.googleapis.com/auth/devstorage.read_w
 // writerRetryHorizon derives the signal writer's retry horizon from the
 // retry_on_failure settings and the attempt timeout. A sustained stream
 // outage stays retryable until it is this old; the first attempt that finds
-// it older fails the batch permanently, which routes the rows to the
-// quarantine table when quarantine is enabled.
+// it older fails the batch permanently, so that its rows reach the
+// quarantine table. The exporter sets the horizon only when quarantine is
+// enabled: without it, failing the batch permanently would just drop it
+// before its retry budget runs out.
 //
 // The horizon has to expire before exporterhelper's retry sender gives up,
 // or the batch is dropped instead. The sender gives up once the backoff
@@ -1315,6 +1317,13 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	}
 
 	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+	// Without quarantine a batch keeps its whole retry budget through a
+	// stream outage, because failing it permanently would only drop it
+	// sooner. The writer still paces stream recreation either way.
+	var retryHorizon time.Duration
+	if e.cfg.Quarantine.Enabled {
+		retryHorizon = writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout)
+	}
 	primaryWriter := bqi.NewWriter(lifetimeCtx, client, bqi.WriterOptions{
 		Project:             e.cfg.Project,
 		Dataset:             e.cfg.Dataset,
@@ -1330,8 +1339,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
 		Logger:              e.logger,
-		RetryHorizon:        writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout),
+		RetryHorizon:        retryHorizon,
 		RetryDisabled:       !e.cfg.BackOffConfig.Enabled,
+		QuarantineEnabled:   e.cfg.Quarantine.Enabled,
 		Now:                 e.writerNow,
 	})
 	e.writerMu.Lock()

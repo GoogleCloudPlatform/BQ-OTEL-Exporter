@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -312,6 +313,56 @@ func TestPushStreamOutageFollowsRetryPolicy(t *testing.T) {
 	})
 }
 
+// Without quarantine a permanent failure would only drop the batch early, so
+// the writer gets no retry horizon: however long a stream outage lasts, a
+// fresh batch keeps its own retry budget. Stream recreation is still paced,
+// so the batches a cooldown refuses never reach the table.
+func TestPushStreamOutageStaysRetryableWithoutQuarantine(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+
+	cfg := horizonConfig()
+	cfg.Quarantine.Enabled = false
+	clock := newHorizonClock()
+	tracesExp := startHorizonExporter(t, cfg, clock)
+	ctx := context.Background()
+
+	const spans = 3
+	srv.EnqueueFault(schemaMismatchFaults(30)...)
+	push := func(what string) {
+		t.Helper()
+		err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("%s: push error = %v, want a retryable error", what, err)
+		}
+	}
+	for i := range 3 {
+		push(fmt.Sprintf("outage failure %d", i+1))
+	}
+
+	// At the horizon a quarantining exporter would derive, the first fresh
+	// batch probes the table and the rest wait out the cooldown its failure
+	// starts.
+	clock.Advance(writerRetryHorizon(cfg.BackOffConfig, cfg.TimeoutSettings.Timeout))
+	_, before, _ := srv.Counts()
+	for i := range 20 {
+		push(fmt.Sprintf("fresh batch %d at the horizon", i+1))
+	}
+	if _, after, _ := srv.Counts(); after-before != 1 {
+		t.Fatalf("%d appends reached the table, want only the probe", after-before)
+	}
+
+	// The next cooldown lets one more probe through.
+	clock.Advance(2 * time.Second)
+	push("probe after the cooldown")
+	if _, after, _ := srv.Counts(); after-before != 2 {
+		t.Fatalf("%d appends reached the table, want the two probes", after-before)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != 0 {
+		t.Fatalf("%d quarantine rows, want none without quarantine", n)
+	}
+}
+
 // failPreconditionOnAppends rewrites every acknowledgement on an AppendRows
 // stream that writes to table into a bare FailedPrecondition, an in-band
 // error that names no stream-scoped cause.
@@ -357,18 +408,25 @@ func (s *preconditionStream) RecvMsg(m any) error {
 	return nil
 }
 
-// A bare FailedPrecondition that the fresh stream hits too fails the batch
-// permanently, so its rows reach the quarantine table at once instead of
-// being retried against a precondition no new stream can satisfy.
-func TestPushQuarantinesRowsWhenFreshStreamFailsPreconditionAgain(t *testing.T) {
-	srv := bqfake.NewServer(t)
-	wireFakeHooks(t, srv)
+// wirePreconditionFailures makes every acknowledgement for the spans table a
+// bare FailedPrecondition. It replaces the client constructor wireFakeHooks
+// installed, which restores the real one when the test ends.
+func wirePreconditionFailures(srv *bqfake.Server) {
 	interceptor := failPreconditionOnAppends("otel_spans")
 	newManagedWriterClient = func(ctx context.Context, projectID string, _ ...option.ClientOption) (*managedwriter.Client, error) {
 		opts := append([]option.ClientOption(nil), srv.WriteClientOptions()...)
 		opts = append(opts, option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(interceptor)))
 		return managedwriter.NewClient(ctx, projectID, opts...)
 	}
+}
+
+// A bare FailedPrecondition that the fresh stream hits too fails the batch
+// permanently, so its rows reach the quarantine table at once instead of
+// being retried against a precondition no new stream can satisfy.
+func TestPushQuarantinesRowsWhenFreshStreamFailsPreconditionAgain(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	wirePreconditionFailures(srv)
 	tracesExp := startHorizonExporter(t, horizonConfig(), newHorizonClock())
 	ctx := context.Background()
 
@@ -388,5 +446,36 @@ func TestPushQuarantinesRowsWhenFreshStreamFailsPreconditionAgain(t *testing.T) 
 		if n, want := srv.RowCount("otel_quarantine"), spans*(i+1); n != want {
 			t.Fatalf("precondition failure %d on the fresh stream: %d quarantine rows, want %d", i+1, n, want)
 		}
+	}
+}
+
+// Without quarantine a bare FailedPrecondition that the fresh stream hits
+// too goes back for retry instead of being dropped, so a precondition that
+// clears within the batch's retry budget loses no data. The writer still
+// keeps the fresh stream rather than rebuilding streams for every attempt.
+func TestPushKeepsPreconditionRetryableWithoutQuarantine(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	wirePreconditionFailures(srv)
+	cfg := horizonConfig()
+	cfg.Quarantine.Enabled = false
+	// Without multiplexing each write stream has a connection of its own, so
+	// the server's connection count is the number of streams that appended.
+	cfg.Write.EnableMultiplexing = false
+	tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+	ctx := context.Background()
+
+	const spans = 3
+	for i := range 3 {
+		err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("precondition failure %d: error = %v, want a retryable error", i+1, err)
+		}
+	}
+	if connections, _, _ := srv.Counts(); connections != 2 {
+		t.Fatalf("%d write streams appended, want the original and exactly one fresh one", connections)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != 0 {
+		t.Fatalf("%d quarantine rows, want none without quarantine", n)
 	}
 }

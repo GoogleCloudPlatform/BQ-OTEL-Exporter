@@ -85,8 +85,10 @@ type Verdict struct {
 	// SingleRecreate narrows StreamRecreate for a FailedPrecondition that
 	// names no stream-scoped cause. The failed precondition may belong to the
 	// project, the dataset, or an encryption key rather than the stream, so
-	// Writer grants one fresh stream per failure streak and fails the batch
-	// permanently when that stream fails the same way.
+	// Writer grants one fresh stream per failure streak. When that stream
+	// fails the same way, Writer keeps it rather than recreating it, and
+	// WriterOptions.QuarantineEnabled describes whether the batch then fails
+	// permanently or goes back for retry.
 	SingleRecreate bool
 }
 
