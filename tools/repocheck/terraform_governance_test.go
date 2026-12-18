@@ -1547,11 +1547,25 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 			want: "not preserved by",
 		},
 		{
+			name: "legend label missing from escaped-quote prometheusQuery rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, `legendTemplate = "spans $${labels.exporter}"`, `legendTemplate = "spans $${labels.exporter} $${labels.missing_label}"`, 1)
+			},
+			want: "not preserved by",
+		},
+		{
 			name: "legend label dropped from one or-branch by(...) rejected",
 			mutate: func(s string) string {
 				return strings.Replace(s, ") or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", ") or (sum by (other) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", 1)
 			},
 			want: "not preserved by",
+		},
+		{
+			name: "multi-branch or query dropping by(...) on branch 2 rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, ") or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", ") or (sum (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", 1)
+			},
+			want: "has no by(...) grouping clause",
 		},
 		{
 			name: "explicit zero xPos rejected",
@@ -1671,7 +1685,7 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monito
 		probs = append(probs, fmt.Sprintf("PromQL must not use __name__ regex metric-name selectors (%q is rejected by Cloud Monitoring API)", loc))
 	}
 
-	queryLines := regexp.MustCompile(`(?m)^\s*(?:query|prometheusQuery)\s*=\s*"(.*)"$`).FindAllStringSubmatch(code, -1)
+	queryLines := regexp.MustCompile(`(?m)^\s*(?:query|prometheusQuery)\s*=\s*"((?:[^"\\]|\\.)*)"$`).FindAllStringSubmatch(code, -1)
 	if len(queryLines) == 0 {
 		probs = append(probs, "contains no PromQL query or prometheusQuery assignments")
 	}
@@ -1726,7 +1740,7 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monito
 	if strings.Contains(code, "metric.labels.") {
 		probs = append(probs, "dashboard legendTemplate must use $${labels.*} (not $${metric.labels.*}, which evaluates empty in prometheusQuery charts)")
 	}
-	legends := regexp.MustCompile(`(?m)^\s*legendTemplate\s*=\s*"([^"]*)"$`).FindAllStringSubmatch(code, -1)
+	legends := regexp.MustCompile(`(?m)^\s*legendTemplate\s*=\s*"((?:[^"\\]|\\.)*)"$`).FindAllStringSubmatch(code, -1)
 	if len(legends) != 17 {
 		probs = append(probs, fmt.Sprintf("dashboard defines %d legendTemplate entries, want 17", len(legends)))
 	}
@@ -1736,8 +1750,9 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monito
 		}
 	}
 	// Cross-check every dashboard dataset's $${labels.<name>} references against
-	// every by (...) grouping clause in its paired prometheusQuery.
-	datasetRe := regexp.MustCompile(`(?s)legendTemplate\s*=\s*"([^"]*)".*?prometheusQuery\s*=\s*"([^"]*)"`)
+	// every top-level `or` union branch and every by (...) grouping clause in
+	// its paired prometheusQuery (handling escaped quotes inside HCL strings).
+	datasetRe := regexp.MustCompile(`(?s)legendTemplate\s*=\s*"((?:[^"\\]|\\.)*)".*?prometheusQuery\s*=\s*"((?:[^"\\]|\\.)*)"`)
 	legendLabelRe := regexp.MustCompile(`\$\$\{labels\.([a-zA-Z0-9_]+)\}`)
 	byClauseRe := regexp.MustCompile(`\bby\s*\(([^)]+)\)`)
 	datasets := datasetRe.FindAllStringSubmatch(code, -1)
@@ -1746,20 +1761,23 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monito
 	}
 	for _, ds := range datasets {
 		legend, query := ds[1], ds[2]
-		byClauses := byClauseRe.FindAllStringSubmatch(query, -1)
-		if len(byClauses) == 0 {
-			probs = append(probs, fmt.Sprintf("dashboard prometheusQuery %q has no by(...) grouping clause for legendTemplate %q", query, legend))
-			continue
-		}
-		for _, lm := range legendLabelRe.FindAllStringSubmatch(legend, -1) {
-			label := lm[1]
-			for _, bc := range byClauses {
-				var groupLabels []string
-				for _, part := range strings.Split(bc[1], ",") {
-					groupLabels = append(groupLabels, strings.TrimSpace(part))
-				}
-				if !slices.Contains(groupLabels, label) {
-					probs = append(probs, fmt.Sprintf("legendTemplate %q references $${labels.%s}, which is not preserved by grouping clause by (%s) in %q", legend, label, strings.TrimSpace(bc[1]), query))
+		branches := splitTopLevelPromQLOr(query)
+		for _, branch := range branches {
+			byClauses := byClauseRe.FindAllStringSubmatch(branch, -1)
+			if len(byClauses) == 0 {
+				probs = append(probs, fmt.Sprintf("dashboard prometheusQuery branch %q has no by(...) grouping clause for legendTemplate %q", strings.TrimSpace(branch), legend))
+				continue
+			}
+			for _, lm := range legendLabelRe.FindAllStringSubmatch(legend, -1) {
+				label := lm[1]
+				for _, bc := range byClauses {
+					var groupLabels []string
+					for _, part := range strings.Split(bc[1], ",") {
+						groupLabels = append(groupLabels, strings.TrimSpace(part))
+					}
+					if !slices.Contains(groupLabels, label) {
+						probs = append(probs, fmt.Sprintf("legendTemplate %q references $${labels.%s}, which is not preserved by grouping clause by (%s) in %q", legend, label, strings.TrimSpace(bc[1]), strings.TrimSpace(branch)))
+					}
 				}
 			}
 		}
@@ -1806,6 +1824,43 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monito
 		rects = append(rects, cur)
 	}
 	return probs
+}
+
+// splitTopLevelPromQLOr splits an HCL-encoded PromQL query on top-level ` or `
+// union operators (depth 0 outside parentheses/braces and escaped quotes).
+func splitTopLevelPromQLOr(query string) []string {
+	var branches []string
+	depth := 0
+	inQuote := false
+	start := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] == '\\' && i+1 < len(query) {
+			if query[i+1] == '"' {
+				inQuote = !inQuote
+			}
+			i++
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		switch query[i] {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ' ':
+			if depth == 0 && i+4 <= len(query) && strings.EqualFold(query[i:i+4], " or ") {
+				branches = append(branches, query[start:i])
+				start = i + 4
+				i += 3
+			}
+		}
+	}
+	branches = append(branches, query[start:])
+	return branches
 }
 
 // deploy/README.md documents opt-in Cloud Monitoring alert policies and
@@ -1916,7 +1971,7 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		}
 	}
 
-	// Verify offload_bucket_location regex.
+	// Verify offload_bucket_location regex accepts multi-regions, regions, and GCS dual-regions.
 	locVar := testsupport.TerraformBlock(vars, `variable "offload_bucket_location"`)
 	locPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", var\.offload_bucket_location\)\)`, locVar)
 	if locPattern == "" {
@@ -1926,7 +1981,7 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offload_bucket_location regex %q failed to compile: %v", locPattern, err)
 	}
-	for _, valid := range []string{"US", "EU", "us-central1", "europe-west4"} {
+	for _, valid := range []string{"US", "EU", "NAM4", "EUR4", "ASIA1", "EUR5", "EUR7", "EUR8", "us-central1", "europe-west4"} {
 		if !locRe.MatchString(valid) {
 			t.Errorf("offload_bucket_location regex %q rejected valid location %q", locPattern, valid)
 		}
@@ -1976,15 +2031,21 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		t.Errorf("offload_bucket_retention_days validation must enforce non-negative whole days:\n%s", retVar)
 	}
 
-	// Verify offload_object_reader_members IAM member regex (non-public only) and distinctness.
+	// Verify offload_object_reader_members IAM member regex (non-public only,
+	// including banning principalSet://goog/public:all) and distinctness.
 	readersVar := testsupport.TerraformBlock(vars, `variable "offload_object_reader_members"`)
-	readerPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", m\)\)`, readersVar)
-	if readerPattern == "" {
-		t.Fatalf("offload_object_reader_members has no regex validation on m:\n%s", readersVar)
+	readerPatterns := regexp.MustCompile(`can\(regex\("([^"]+)", m\)\)`).FindAllStringSubmatch(readersVar, -1)
+	if len(readerPatterns) < 2 {
+		t.Fatalf("offload_object_reader_members must have both IAM member format regex and public principalSet rejection regex:\n%s", readersVar)
 	}
+	readerPattern := readerPatterns[0][1]
 	readerRe, err := regexp.Compile(strings.ReplaceAll(readerPattern, `\\`, `\`))
 	if err != nil {
 		t.Fatalf("offload_object_reader_members regex %q failed to compile: %v", readerPattern, err)
+	}
+	publicPrincipalSetRe, err := regexp.Compile(strings.ReplaceAll(readerPatterns[1][1], `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_object_reader_members public principalSet regex %q failed to compile: %v", readerPatterns[1][1], err)
 	}
 	for _, valid := range []string{
 		"user:alice@example.com",
@@ -1994,8 +2055,8 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		"principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/alice",
 		"principalSet://iam.googleapis.com/locations/global/workforcePools/pool/group/team-a",
 	} {
-		if !readerRe.MatchString(valid) {
-			t.Errorf("offload_object_reader_members regex %q rejected valid member %q", readerPattern, valid)
+		if !readerRe.MatchString(valid) || publicPrincipalSetRe.MatchString(valid) {
+			t.Errorf("offload_object_reader_members validation rejected valid member %q", valid)
 		}
 	}
 	for _, invalid := range []string{
@@ -2003,17 +2064,23 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		"   ",
 		"allUsers",
 		"allAuthenticatedUsers",
+		"principalSet://goog/public:all",
+		"principalSet://goog/public:ALL",
 		"alice@example.com",
 		"user:",
 		" user:alice@example.com",
 		"user:alice@example.com ",
 	} {
-		if readerRe.MatchString(invalid) {
-			t.Errorf("offload_object_reader_members regex %q accepted invalid or public member %q", readerPattern, invalid)
+		if readerRe.MatchString(invalid) && !publicPrincipalSetRe.MatchString(invalid) {
+			t.Errorf("offload_object_reader_members validation accepted invalid or public member %q", invalid)
 		}
 	}
 	if !strings.Contains(strings.Join(strings.Fields(readersVar), " "), "length(distinct(var.offload_object_reader_members)) == length(var.offload_object_reader_members)") {
 		t.Errorf("offload_object_reader_members validation must reject duplicates:\n%s", readersVar)
+	}
+	labelsVar := testsupport.TerraformBlock(vars, `variable "labels"`)
+	if !strings.Contains(labelsVar, "create_offload_bucket") {
+		t.Errorf("variables.tf labels description should note labels also apply to the managed GCS offload bucket when create_offload_bucket is true:\n%s", labelsVar)
 	}
 
 	// Verify offload_bucket.tf, main.tf, and outputs.tf invariants.
@@ -2083,6 +2150,13 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 			wantDiagnostic: "locations/global",
 		},
 		{
+			name: "bare max(...) without min(...) == 0 retention guard rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "min(\n        var.spans_partition_expiration_days,\n        var.logs_partition_expiration_days,\n        var.quarantine_partition_expiration_days,\n      ) == 0\n      ? 0\n      : max(", "max(", 1)
+			},
+			wantDiagnostic: "effective_offload_retention_days",
+		},
+		{
 			name: "lifecycle_rule action changed from Delete rejected",
 			mutateOffload: func(s string) string {
 				return strings.Replace(s, `type = "Delete"`, `type = "AbortIncompleteMultipartUpload"`, 1)
@@ -2144,6 +2218,9 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		"google_storage_bucket_iam_member.otel_collector_offload_viewer[0]",
 		"google_storage_bucket_iam_member.offload_object_reader",
 		"output.offload_bucket_url == google_storage_bucket.offload[0].url",
+		`"NAM4"`,
+		`"principalSet://goog/public:all"`,
+		"metrics_partition_expiration_days    = 365",
 	} {
 		if !strings.Contains(tfTest, want) {
 			t.Errorf("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover %s", want)
@@ -2173,11 +2250,14 @@ func checkOffloadBucketHCL(offloadTF, mainTF, outputsTF string) []string {
 		`offload_bucket_name = var.create_offload_bucket ? google_storage_bucket.offload[0].name : var.offload_bucket`,
 		`effective_offload_location = var.offload_bucket_location != "" ? var.offload_bucket_location : var.location`,
 		`effective_offload_kms_key_name = var.offload_bucket_kms_key_name != "" ? var.offload_bucket_kms_key_name : var.kms_key_name`,
-		`effective_offload_retention_days = ( var.offload_bucket_retention_days > 0 ? var.offload_bucket_retention_days : max( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.metrics_partition_expiration_days, var.quarantine_partition_expiration_days, ) )`,
+		`effective_offload_retention_days = ( var.offload_bucket_retention_days > 0 ? var.offload_bucket_retention_days : ( min( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) == 0 ? 0 : max( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) ) )`,
 	} {
 		if !strings.Contains(localsNorm, want) {
 			probs = append(probs, fmt.Sprintf("offload_bucket.tf locals missing %q", want))
 		}
+	}
+	if strings.Contains(localsNorm, "metrics_partition_expiration_days") {
+		probs = append(probs, "offload_bucket.tf effective_offload_retention_days must exclude metrics_partition_expiration_days (metrics never offload)")
 	}
 
 	cmekGate := `var.create_offload_bucket && local.effective_offload_kms_key_name != "" ? 1 : 0`
@@ -2329,10 +2409,17 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"`offload_bucket_url`",
 		"`offload_bucket_iam`",
 		"`quarantine_partition_expiration_days`",
+		"principalSet://goog/public:all",
+		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
 		"zero resource changes",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the GCS Offload IAM section does not mention %s", want)
 		}
+	}
+
+	sideBySide := testsupport.FirstCapture(`(?s)\n### Side-by-Side Workspaces in One GCP Project\n(.*?)(?:\n##+ |\z)`, readme)
+	if !strings.Contains(sideBySide, "google_kms_crypto_key_iam_member.offload_gcs_cmek[0]") {
+		t.Error("the Side-by-Side Workspaces section does not mention google_kms_crypto_key_iam_member.offload_gcs_cmek[0] alongside bq_encryptor[0]")
 	}
 }

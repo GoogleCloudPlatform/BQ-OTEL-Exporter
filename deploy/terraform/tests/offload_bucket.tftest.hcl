@@ -222,6 +222,17 @@ run "public_all_authenticated_users_reader_rejected" {
   expect_failures = [var.offload_object_reader_members]
 }
 
+run "public_principal_set_reader_rejected" {
+  command = plan
+
+  variables {
+    offload_bucket                = "my-otel-offload-bucket"
+    offload_object_reader_members = ["principalSet://goog/public:all"]
+  }
+
+  expect_failures = [var.offload_object_reader_members]
+}
+
 run "duplicate_reader_members_rejected" {
   command = plan
 
@@ -247,15 +258,15 @@ run "readers_without_offload_bucket_rejected" {
   expect_failures = [google_storage_bucket_iam_member.offload_object_reader]
 }
 
-run "managed_bucket_google_managed_encryption_and_partition_aligned_retention" {
+run "managed_bucket_google_managed_encryption_and_all_bounded_retention" {
   command = plan
 
   variables {
     create_offload_bucket                = true
     offload_bucket                       = "my-otel-offload-bucket"
     spans_partition_expiration_days      = 90
-    logs_partition_expiration_days       = 120
-    metrics_partition_expiration_days    = 60
+    logs_partition_expiration_days       = 60
+    metrics_partition_expiration_days    = 365
     quarantine_partition_expiration_days = 30
     labels = {
       environment = "production"
@@ -276,28 +287,28 @@ run "managed_bucket_google_managed_encryption_and_partition_aligned_retention" {
       google_storage_bucket.offload[0].labels["environment"] == "production" &&
       length(google_storage_bucket.offload[0].encryption) == 0 &&
       length(google_storage_bucket.offload[0].lifecycle_rule) == 1 &&
-      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 120 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 90 &&
       one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete" &&
       length(google_storage_bucket_iam_member.otel_collector_offload_creator) == 1 &&
       length(google_storage_bucket_iam_member.otel_collector_offload_viewer) == 1 &&
       output.offload_bucket_iam == true &&
       output.offload_bucket_name == "my-otel-offload-bucket"
     )
-    error_message = "Managed offload bucket without CMEK must enforce UBLA and PAP, create zero GCS KMS data sources/IAM, inherit var.location, and align lifecycle Delete age to max configured table partition expiration (120d)."
+    error_message = "Managed offload bucket without CMEK must enforce UBLA and PAP, create zero GCS KMS data sources/IAM, inherit var.location, and align lifecycle Delete age to max(spans=90, logs=60, quarantine=30) == 90 while excluding metrics=365."
   }
 }
 
-run "managed_bucket_no_lifecycle_rule_when_all_expirations_zero" {
+run "managed_bucket_no_lifecycle_rule_under_defaults_non_expiring_tables" {
   command = plan
 
   variables {
     create_offload_bucket                = true
-    offload_bucket                       = "my-otel-offload-forever"
+    offload_bucket                       = "my-otel-offload-defaults"
     spans_partition_type                 = "DAY"
     spans_partition_expiration_days      = 0
     logs_partition_expiration_days       = 0
     metrics_partition_expiration_days    = 0
-    quarantine_partition_expiration_days = 0
+    quarantine_partition_expiration_days = 30
     offload_bucket_retention_days        = 0
   }
 
@@ -306,7 +317,72 @@ run "managed_bucket_no_lifecycle_rule_when_all_expirations_zero" {
       length(google_storage_bucket.offload) == 1 &&
       length(google_storage_bucket.offload[0].lifecycle_rule) == 0
     )
-    error_message = "When offload_bucket_retention_days and all table partition expirations are 0, zero lifecycle_rule blocks must be created."
+    error_message = "Under module defaults (spans=0, logs=0, quarantine=30) with offload_bucket_retention_days = 0, zero lifecycle_rule blocks must be created so objects referenced by non-expiring spans/logs are never deleted."
+  }
+}
+
+run "managed_bucket_no_lifecycle_rule_when_mixed_non_expiring_logs" {
+  command = plan
+
+  variables {
+    create_offload_bucket                = true
+    offload_bucket                       = "my-otel-offload-mixed"
+    spans_partition_expiration_days      = 90
+    logs_partition_expiration_days       = 0
+    quarantine_partition_expiration_days = 30
+    offload_bucket_retention_days        = 0
+  }
+
+  assert {
+    condition = (
+      length(google_storage_bucket.offload) == 1 &&
+      length(google_storage_bucket.offload[0].lifecycle_rule) == 0
+    )
+    error_message = "When any offload-referencing table (spans, logs, quarantine) has expiration 0 (never expire), zero lifecycle_rule blocks must be created."
+  }
+}
+
+run "managed_bucket_dual_region_locations_accepted" {
+  command = plan
+
+  variables {
+    create_offload_bucket                = true
+    offload_bucket                       = "my-otel-offload-nam4"
+    offload_bucket_location              = "NAM4"
+    spans_partition_type                 = "DAY"
+    spans_partition_expiration_days      = 0
+    logs_partition_expiration_days       = 0
+    quarantine_partition_expiration_days = 30
+    offload_bucket_retention_days        = 45
+  }
+
+  assert {
+    condition = (
+      length(google_storage_bucket.offload) == 1 &&
+      upper(google_storage_bucket.offload[0].location) == "NAM4" &&
+      length(google_storage_bucket.offload[0].lifecycle_rule) == 1 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 45 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete"
+    )
+    error_message = "Managed offload bucket must accept GCS dual-region locations like NAM4 and honor explicit offload_bucket_retention_days = 45 even when table expirations default to 0."
+  }
+}
+
+run "managed_bucket_eur4_dual_region_accepted" {
+  command = plan
+
+  variables {
+    create_offload_bucket   = true
+    offload_bucket          = "my-otel-offload-eur4"
+    offload_bucket_location = "EUR4"
+  }
+
+  assert {
+    condition = (
+      length(google_storage_bucket.offload) == 1 &&
+      upper(google_storage_bucket.offload[0].location) == "EUR4"
+    )
+    error_message = "Managed offload bucket must accept GCS dual-region location EUR4."
   }
 }
 

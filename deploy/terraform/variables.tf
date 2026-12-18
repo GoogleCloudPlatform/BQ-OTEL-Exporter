@@ -135,7 +135,7 @@ variable "kms_key_name" {
 }
 
 variable "labels" {
-  description = "Labels applied to the BigQuery dataset and all provisioned tables and views for cost allocation and governance."
+  description = "Labels applied to the BigQuery dataset, all provisioned tables and views, and (when create_offload_bucket is true) the managed GCS offload bucket for cost allocation and governance."
   type        = map(string)
   default     = {}
 
@@ -173,14 +173,14 @@ variable "create_offload_bucket" {
 }
 
 variable "offload_bucket_location" {
-  description = "Optional Google Cloud Storage location for the managed offload bucket when create_offload_bucket is true (for example US, EU, us-central1). Leave empty (default) to inherit var.location so the bucket is co-located with the BigQuery dataset."
+  description = "Optional Google Cloud Storage location for the managed offload bucket when create_offload_bucket is true (multi-region such as US or EU, dual-region such as NAM4, EUR4, or ASIA1, or region such as us-central1). Leave empty (default) to inherit var.location so the bucket is co-located with the BigQuery dataset."
   type        = string
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.offload_bucket_location == "" ? true : can(regex("^[A-Za-z]{2,20}(-[A-Za-z0-9]+)*$", var.offload_bucket_location))
-    error_message = "offload_bucket_location must be empty or a valid Google Cloud Storage location (letters, digits, and hyphens, e.g. US, EU, us-central1)."
+    condition     = var.offload_bucket_location == "" ? true : can(regex("^[A-Za-z]{2,20}[0-9]*(-[A-Za-z0-9]+)*$", var.offload_bucket_location))
+    error_message = "offload_bucket_location must be empty or a valid Google Cloud Storage location (e.g. US, EU, NAM4, EUR4, ASIA1, us-central1)."
   }
 }
 
@@ -208,7 +208,7 @@ variable "offload_bucket_kms_key_name" {
 }
 
 variable "offload_bucket_retention_days" {
-  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to align automatically with max(spans, logs, metrics, quarantine) partition expiration days (30 under module defaults because quarantine_partition_expiration_days defaults to 30); if all table partition expirations are also 0, no lifecycle Delete rule is created."
+  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine)."
   type        = number
   default     = 0
   nullable    = false
@@ -227,7 +227,7 @@ variable "offload_bucket_force_destroy" {
 }
 
 variable "offload_object_reader_members" {
-  description = "Optional non-public IAM principals (for example group:otel-analysts@example.com or serviceAccount:bq-connection@...) granted roles/storage.objectViewer on the offload bucket (for BigQuery ObjectRef / object-table readers). Public principals (allUsers, allAuthenticatedUsers) are rejected. Requires offload_bucket to be non-empty when set."
+  description = "Optional non-public IAM principals (for example group:otel-analysts@example.com or serviceAccount:bq-connection@...) granted roles/storage.objectViewer on the offload bucket (for BigQuery ObjectRef / object-table readers). Public principals (allUsers, allAuthenticatedUsers, principalSet://goog/public:all) are rejected. Requires offload_bucket to be non-empty when set."
   type        = list(string)
   default     = []
   nullable    = false
@@ -235,9 +235,10 @@ variable "offload_object_reader_members" {
   validation {
     condition = alltrue([
       for m in var.offload_object_reader_members :
-      can(regex("^(?:(?:user|group|serviceAccount|domain):[^\\s]+|principal(?:Set)?://[^\\s]+)$", m))
+      can(regex("^(?:(?:user|group|serviceAccount|domain):[^\\s]+|principal(?:Set)?://[^\\s]+)$", m)) &&
+      !can(regex("(?i)^principalSet://goog/public:", m))
     ])
-    error_message = "Each offload_object_reader_members entry must be a valid non-public IAM principal (user:..., group:..., serviceAccount:..., domain:..., principal://..., or principalSet://...) with no whitespace; allUsers and allAuthenticatedUsers are not allowed."
+    error_message = "Each offload_object_reader_members entry must be a valid non-public IAM principal (user:..., group:..., serviceAccount:..., domain:..., principal://..., or principalSet://...) with no whitespace; public principals (allUsers, allAuthenticatedUsers, principalSet://goog/public:all) are not allowed."
   }
 
   validation {

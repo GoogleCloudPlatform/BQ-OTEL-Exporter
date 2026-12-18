@@ -19,11 +19,18 @@ locals {
   effective_offload_retention_days = (
     var.offload_bucket_retention_days > 0
     ? var.offload_bucket_retention_days
-    : max(
-      var.spans_partition_expiration_days,
-      var.logs_partition_expiration_days,
-      var.metrics_partition_expiration_days,
-      var.quarantine_partition_expiration_days,
+    : (
+      min(
+        var.spans_partition_expiration_days,
+        var.logs_partition_expiration_days,
+        var.quarantine_partition_expiration_days,
+      ) == 0
+      ? 0
+      : max(
+        var.spans_partition_expiration_days,
+        var.logs_partition_expiration_days,
+        var.quarantine_partition_expiration_days,
+      )
     )
   )
 }
