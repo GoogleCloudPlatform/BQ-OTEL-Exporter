@@ -4044,5 +4044,28 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		if _, stderr, err := runCheck(t, baseLiveReport(wrongQuarantineCountRec), env); err == nil || !strings.Contains(stderr, "otel_quarantine rows mismatch") {
 			t.Fatalf("mismatched otel_quarantine rows expected failure, got err=%v stderr=%q", err, stderr)
 		}
+
+		// Even when want_quar == 0, a non-zero otel_quarantine table entry must fail closed.
+		unexpectedQuarantineRowsRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"unresolved_results":        0,
+			"tables": []any{
+				goodTables[0],
+				goodTables[1],
+				goodTables[2],
+				map[string]any{"signal": "quarantine", "table": "otel_quarantine", "expected_rows": 3, "observed_rows": 3, "passed": true},
+			},
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(unexpectedQuarantineRowsRec), env); err == nil || !strings.Contains(stderr, "otel_quarantine rows mismatch") {
+			t.Fatalf("unexpected non-zero otel_quarantine rows when want_quar==0 expected failure, got err=%v stderr=%q", err, stderr)
+		}
 	})
 }

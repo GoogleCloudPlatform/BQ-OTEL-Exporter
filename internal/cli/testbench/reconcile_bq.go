@@ -167,10 +167,10 @@ func (t *reconcileSampleTracker) EventTimeBounds() (minTS, maxTS time.Time, ok b
 	return t.minEventTime, t.maxEventTime, t.hasEventBounds
 }
 
-// selectReservoirSlots applies deterministic Algorithm R across a batch of
-// batchLen steady-state records and returns the (itemOffset, reservoirSlot)
-// pairs selected for sampling. When batchLen is past the initial fill, most
-// batches return nil in O(batchLen) integer draws without transforming rows.
+// selectReservoirSlots applies deterministic Algorithm R across batchLen
+// admitted steady-state rows (already transformed and validated so quarantined
+// records never advance seenCount) and returns the (itemOffset, reservoirSlot)
+// pairs selected for checksum sampling.
 type selectedReservoirItem struct {
 	itemOffset int
 	slotIdx    int // -1 means append if room, >=0 means replace slot

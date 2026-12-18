@@ -719,7 +719,7 @@ def main() -> int:
                 failures.append(f"bq_reconciliation.passed={bq_rec.get('passed')!r}, want true{detail}")
             rec_tables = bq_rec.get("tables")
             dedup_by_signal = {}
-            quarantine_tbl = None
+            quarantine_tbls = []
             if not isinstance(rec_tables, list) or len(rec_tables) == 0:
                 failures.append("bq_reconciliation.tables must be a non-empty list")
             else:
@@ -752,19 +752,25 @@ def main() -> int:
                     if (isinstance(tsig, str) and tsig.strip() == "quarantine") or (
                         isinstance(tname, str) and "quarantine" in tname and not tname.endswith("_dedup")
                     ):
-                        quarantine_tbl = tbl
+                        quarantine_tbls.append(tbl)
             total_quar_rows = sum(q for _, q in signal_submitted.values())
             exp_quar_total = bq_rec.get("expected_quarantined_rows", 0)
             want_quar = max(total_quar_rows, exp_quar_total if is_exact_int(exp_quar_total) else 0)
-            if want_quar > 0:
-                if quarantine_tbl is None:
+            if want_quar > 0 and len(quarantine_tbls) == 0:
+                failures.append(
+                    "bq_reconciliation missing otel_quarantine table entry despite non-zero quarantined_rows"
+                )
+            elif len(quarantine_tbls) > 0:
+                q_exp_vals = [t.get("expected_rows") for t in quarantine_tbls]
+                q_obs_vals = [t.get("observed_rows") for t in quarantine_tbls]
+                if not all(is_exact_int(v) for v in q_exp_vals) or not all(is_exact_int(v) for v in q_obs_vals):
                     failures.append(
-                        "bq_reconciliation missing otel_quarantine table entry despite non-zero quarantined_rows"
+                        f"bq_reconciliation otel_quarantine rows mismatch: expected_rows={q_exp_vals!r}, observed_rows={q_obs_vals!r}, want {want_quar}"
                     )
                 else:
-                    q_exp = quarantine_tbl.get("expected_rows")
-                    q_obs = quarantine_tbl.get("observed_rows")
-                    if not is_exact_int(q_exp) or q_exp != want_quar or not is_exact_int(q_obs) or q_obs != want_quar:
+                    q_exp = sum(q_exp_vals)
+                    q_obs = sum(q_obs_vals)
+                    if q_exp != want_quar or q_obs != want_quar:
                         failures.append(
                             f"bq_reconciliation otel_quarantine rows mismatch: expected_rows={q_exp!r}, observed_rows={q_obs!r}, want {want_quar}"
                         )

@@ -2877,6 +2877,9 @@ func TestPrepareReconcileSamplesMixedValidAndQuarantinedBatches(t *testing.T) {
 		if len(samples) != 1 {
 			t.Fatalf("len(samples) = %d, want 1 (only valid span)", len(samples))
 		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined span must not advance seenCount)", tracker.seenCount)
+		}
 		wantKey := traceIDToHex(goodSpan.TraceID()) + "|" + spanIDToHex(goodSpan.SpanID())
 		if samples[0].Key != wantKey {
 			t.Fatalf("sampled trace key = %q, want %q", samples[0].Key, wantKey)
@@ -2912,6 +2915,9 @@ func TestPrepareReconcileSamplesMixedValidAndQuarantinedBatches(t *testing.T) {
 		if len(samples) != 1 {
 			t.Fatalf("len(samples) = %d, want 1 (valid log must not be dropped when sibling is quarantined)", len(samples))
 		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined log must not advance seenCount)", tracker.seenCount)
+		}
 		if samples[0].Key != "good-ins" {
 			t.Fatalf("sampled log key = %q, want %q", samples[0].Key, "good-ins")
 		}
@@ -2943,6 +2949,9 @@ func TestPrepareReconcileSamplesMixedValidAndQuarantinedBatches(t *testing.T) {
 		samples := tracker.Samples()
 		if len(samples) != 1 {
 			t.Fatalf("len(samples) = %d, want 1 (valid metric must not be dropped when sibling is quarantined)", len(samples))
+		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined metric must not advance seenCount)", tracker.seenCount)
 		}
 		if samples[0].Key == "" {
 			t.Fatal("sampled metric key is empty")
@@ -3055,14 +3064,22 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 		},
 	})
 
+	startCh := make(chan struct{})
+	var ready sync.WaitGroup
 	var wg sync.WaitGroup
-	for range 8 {
+	const workers = 8
+	ready.Add(workers)
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			ready.Done()
+			<-startCh
 			r.AdvanceTo(t.Context(), start, start.Add(1500*time.Millisecond))
 		}()
 	}
+	ready.Wait()
+	close(startCh)
 	wg.Wait()
 
 	if got := fired.Load(); got != 1 {
@@ -3071,4 +3088,221 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 	if sum := r.Summary(); sum.ScheduledByKind[string(FaultKindWrite429)] != 1 {
 		t.Fatalf("ScheduledByKind[write_429] = %d, want 1", sum.ScheduledByKind[string(FaultKindWrite429)])
 	}
+}
+
+func TestRewriteCollectorLoopbackConfigPopulatesEffectiveLimitsAndOffload(t *testing.T) {
+	baseYAML := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+
+	t.Run("live_cli_offload_override_enables_digest_offloader_for_logs_and_traces", func(t *testing.T) {
+		cfg := RunnerConfig{
+			ProjectID:             "bench-project",
+			DatasetID:             "otel_bench",
+			Location:              "US",
+			CollectorAllowLive:    true,
+			OffloadGCSBucket:      "soak-bucket",
+			OffloadThresholdBytes: 4096,
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   false,
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(baseYAML, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if !meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = false, want true")
+		}
+		if meta.effectiveOffloadConfig.Bucket != "soak-bucket" {
+			t.Fatalf("meta.effectiveOffloadConfig.Bucket = %q, want %q", meta.effectiveOffloadConfig.Bucket, "soak-bucket")
+		}
+		if meta.effectiveOffloadConfig.MinBytes != 4096 {
+			t.Fatalf("meta.effectiveOffloadConfig.MinBytes = %d, want 4096", meta.effectiveOffloadConfig.MinBytes)
+		}
+		digestOff := newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig)
+		if digestOff == nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned nil for CLI-enabled offload config")
+		}
+		limits := transformLimitsFromExporterConfig(meta.effectiveLimits)
+
+		ts := time.Date(2026, 12, 18, 7, 0, 0, 0, time.UTC)
+		largePayload := strings.Repeat("large-genai-payload-", 20000) // ~400 KiB > 256 KiB MaxValueBytes
+
+		// Verify large log body checksum parity via meta's digest offloader.
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-cli-offload")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		lr.SetSeverityNumber(plog.SeverityNumberInfo)
+		lr.SetSeverityText("INFO")
+		lr.Attributes().PutStr("gcp.log_name", "projects/bench-project/logs/soak")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-cli-1")
+		lr.Body().SetStr(largePayload)
+
+		logTracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+		logPending := prepareReconcileLogSamples(logTracker, ld, logKeyRecordOptions{
+			synthesizeInsertID: true,
+			limits:             limits,
+			payloadOffloader:   digestOff,
+		})
+		logTracker.CommitPending(logPending)
+		logSamples := logTracker.Samples()
+		if len(logSamples) != 1 {
+			t.Fatalf("len(logSamples) = %d, want 1", len(logSamples))
+		}
+		wantLogChecksum := logPayloadChecksum(
+			"projects/bench-project/logs/soak", "ins-cli-1", "svc-cli-offload",
+			int64(plog.SeverityNumberInfo), "INFO", "", "", "",
+			ts.UnixNano(), "str:"+sha256HexForTest(largePayload),
+		)
+		if logSamples[0].Checksum != wantLogChecksum {
+			t.Fatalf("large log checksum = %q, want %q", logSamples[0].Checksum, wantLogChecksum)
+		}
+
+		// Verify large trace span attribute is admitted and checksummed via meta's digest offloader.
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-cli-offload")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		traceID := pcommon.TraceID([16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8})
+		spanID := pcommon.SpanID([8]byte{8, 7, 6, 5, 4, 3, 2, 1})
+		sp.SetTraceID(traceID)
+		sp.SetSpanID(spanID)
+		sp.SetName("large-genai-span")
+		sp.SetKind(ptrace.SpanKindServer)
+		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(ts))
+		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(ts.Add(25 * time.Millisecond)))
+		sp.Attributes().PutStr("gen_ai.prompt", largePayload)
+
+		// Without digestOff, the >256 KiB attribute would cause the span to be quarantined.
+		noOffTracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		noOffPending := prepareReconcileTraceSamples(noOffTracker, td, traceKeyRecordOptions{limits: limits})
+		noOffTracker.CommitPending(noOffPending)
+		if got := len(noOffTracker.Samples()); got != 0 {
+			t.Fatalf("without digestOff, oversized trace samples = %d, want 0 (quarantined)", got)
+		}
+
+		traceTracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		tracePending := prepareReconcileTraceSamples(traceTracker, td, traceKeyRecordOptions{
+			limits:           limits,
+			payloadOffloader: digestOff,
+		})
+		traceTracker.CommitPending(tracePending)
+		traceSamples := traceTracker.Samples()
+		if len(traceSamples) != 1 {
+			t.Fatalf("len(traceSamples) = %d, want 1 (oversized trace span admitted via digest offloader)", len(traceSamples))
+		}
+		wantTraceChecksum := tracePayloadChecksum(
+			traceIDToHex(traceID), spanIDToHex(spanID), "", "large-genai-span", "svc-cli-offload",
+			int64(ptrace.SpanKindServer), 0, "",
+			ts.UnixNano(), ts.Add(25*time.Millisecond).UnixNano(), int64(25*time.Millisecond),
+		)
+		if traceSamples[0].Checksum != wantTraceChecksum {
+			t.Fatalf("large trace checksum = %q, want %q", traceSamples[0].Checksum, wantTraceChecksum)
+		}
+	})
+
+	t.Run("live_yaml_env_offload_and_limits_resolved_into_meta", func(t *testing.T) {
+		t.Setenv("SOAK_BUCKET", "env-resolved-soak-bucket")
+		yamlWithEnv := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+    limits:
+      max_value_bytes: 128
+    offload:
+      enabled: true
+      bucket: "${SOAK_BUCKET}"
+      prefix: "custom/pfx"
+      min_bytes: 2048
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+		cfg := RunnerConfig{
+			ProjectID:          "bench-project",
+			DatasetID:          "otel_bench",
+			Location:           "US",
+			CollectorAllowLive: true,
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   false,
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(yamlWithEnv, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if !meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = false, want true")
+		}
+		if meta.effectiveOffloadConfig.Bucket != "env-resolved-soak-bucket" {
+			t.Fatalf("meta.effectiveOffloadConfig.Bucket = %q, want %q", meta.effectiveOffloadConfig.Bucket, "env-resolved-soak-bucket")
+		}
+		if meta.effectiveOffloadConfig.Prefix != "custom/pfx" {
+			t.Fatalf("meta.effectiveOffloadConfig.Prefix = %q, want %q", meta.effectiveOffloadConfig.Prefix, "custom/pfx")
+		}
+		if meta.effectiveOffloadConfig.MinBytes != 2048 {
+			t.Fatalf("meta.effectiveOffloadConfig.MinBytes = %d, want 2048", meta.effectiveOffloadConfig.MinBytes)
+		}
+		if meta.effectiveLimits.MaxValueBytes != 128 {
+			t.Fatalf("meta.effectiveLimits.MaxValueBytes = %d, want 128", meta.effectiveLimits.MaxValueBytes)
+		}
+		if newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig) == nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned nil for YAML env-resolved offload config")
+		}
+	})
+
+	t.Run("bqfake_mode_disables_effective_offload", func(t *testing.T) {
+		cfg := RunnerConfig{
+			ProjectID: "bench-project",
+			DatasetID: "otel_bench",
+			Location:  "US",
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   true,
+			fakeGRPCURL: "127.0.0.1:50051",
+			fakeRESTURL: "http://127.0.0.1:8080",
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(baseYAML, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = true in bqfake mode, want false")
+		}
+		if newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig) != nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned non-nil in bqfake mode, want nil")
+		}
+	})
 }

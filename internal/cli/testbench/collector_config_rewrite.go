@@ -260,6 +260,42 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 		bq["offload"] = map[string]any{"enabled": false}
 	}
 
+	meta.effectiveLimits = defaultExpCfg.Limits
+	if rawLimits, hasLimits := bq["limits"]; hasLimits && rawLimits != nil {
+		resolvedLimitsAny, resLimErr := resolveCollectorEnvYAMLValueWithOptions(rawLimits, exporterPath+".limits", lookupEnv, true)
+		if resLimErr != nil {
+			return resLimErr
+		}
+		resolvedLimitsRaw, normLimErr := normalizeNestedMapsToStringKeys(resolvedLimitsAny)
+		if normLimErr != nil {
+			return normLimErr
+		}
+		if resolvedLimitsMap, isMap := resolvedLimitsRaw.(map[string]any); isMap && resolvedLimitsMap != nil {
+			if err := confmap.NewFromStringMap(resolvedLimitsMap).Unmarshal(&defaultExpCfg.Limits); err != nil {
+				return fmt.Errorf("decoding collector exporter %q limits config: %w", exporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"limits"}, rawLimits, resolvedLimitsMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+			}
+			meta.effectiveLimits = defaultExpCfg.Limits
+		}
+	}
+
+	meta.effectiveOffloadConfig = defaultExpCfg.Offload
+	if rawOff, hasOff := bq["offload"]; hasOff && rawOff != nil {
+		resolvedOffAny, resOffErr := resolveCollectorEnvYAMLValueWithOptions(rawOff, exporterPath+".offload", lookupEnv, true)
+		if resOffErr != nil {
+			return resOffErr
+		}
+		resolvedOffRaw, normOffErr := normalizeNestedMapsToStringKeys(resolvedOffAny)
+		if normOffErr != nil {
+			return normOffErr
+		}
+		if resolvedOffMap, isMap := resolvedOffRaw.(map[string]any); isMap && resolvedOffMap != nil {
+			if err := confmap.NewFromStringMap(resolvedOffMap).Unmarshal(&defaultExpCfg.Offload); err != nil {
+				return fmt.Errorf("decoding collector exporter %q offload config: %w", exporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"offload"}, rawOff, resolvedOffMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+			}
+			meta.effectiveOffloadConfig = defaultExpCfg.Offload
+		}
+	}
+
 	quarantineMap, err := optionalInlineYAMLSubmap(bq, "quarantine", exporterPath+".quarantine")
 	if err != nil {
 		return err
