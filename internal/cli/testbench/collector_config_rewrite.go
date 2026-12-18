@@ -395,6 +395,16 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 			}
 		}
 	}
+	meta.effectiveQuarantineEnabled = defaultExpCfg.Quarantine.Enabled
+	meta.effectiveQuarantineTable = strings.TrimSpace(defaultExpCfg.Quarantine.Table)
+	if rawQ, ok := bq["quarantine"].(map[string]any); ok && rawQ != nil {
+		if enabled, ok := rawQ["enabled"].(bool); ok {
+			meta.effectiveQuarantineEnabled = enabled
+		}
+		if tbl, ok := rawQ["table"].(string); ok && strings.TrimSpace(tbl) != "" {
+			meta.effectiveQuarantineTable = strings.TrimSpace(tbl)
+		}
+	}
 	return nil
 }
 
@@ -1232,6 +1242,7 @@ func rewriteCollectorLoopbackConfig(rawYAML []byte, cfg RunnerConfig, signal str
 					}
 					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is not enabled in service.extensions", diagExporterID, stID)
 				}
+				meta.hasPersistentSendingQueueStorage = true
 			}
 		}
 		if sqExpCfg.QueueSettings.HasValue() {
@@ -2140,6 +2151,17 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 	}
 	meta.effectiveKMSKeyName = strings.TrimSpace(expCfg.KMSKeyName)
 	meta.effectiveLabels = maps.Clone(expCfg.Labels)
+	meta.effectiveQuarantineEnabled = expCfg.Quarantine.Enabled
+	meta.effectiveQuarantineTable = strings.TrimSpace(expCfg.Quarantine.Table)
+	if strings.TrimSpace(cfg.FaultSchedule) != "" {
+		if sched, sErr := ParseFaultSchedule(cfg.FaultSchedule); sErr == nil &&
+			sched.HasKind(FaultKindCollectorRestart) && !meta.hasPersistentSendingQueueStorage {
+			return emptyMeta, fmt.Errorf(
+				"fault_schedule includes collector_restart, which requires persistent sending_queue.storage (file_storage*) enabled on collector exporter %q and in service.extensions",
+				diagExporterID,
+			)
+		}
+	}
 	provisionsDedupView := (cfg.CollectorAllowLive && cfg.EphemeralDataset) || expCfg.AutoCreate.Tables || expCfg.AutoCreate.CompanionViews
 	meta.destinationTables = buildCollectorEphemeralTableSpecs(signal, diagExporterID, provisionsDedupView, expCfg)
 	if cfg.EphemeralDataset && cfg.CollectorAllowLive && meta.effectiveEndpoint.WithoutAuthentication {

@@ -36,62 +36,103 @@ succeed:
 - A dedicated GCP project (`BQ_PROJECT`) with:
   - BigQuery Storage Write API (`bigquerystorage.googleapis.com`) and BigQuery
     API (`bigquery.googleapis.com`) enabled.
-  - A GCS bucket (`SOAK_OFFLOAD_BUCKET`) for payload offload exercises (optional
-    if testing Write API only, required for full `gcs_429`/`gcs_503` coverage).
+  - A GCS bucket (passed via `-offload-gcs-bucket`) for payload offload
+    exercises (optional if testing Write API only, required for full
+    `gcs_429`/`gcs_503` coverage).
   - Workload Identity Federation (GKE) or an attached GCE service account with
     `roles/bigquery.dataEditor`, `roles/bigquery.jobUser`, and
-    `roles/storage.objectAdmin` (scoped to `SOAK_OFFLOAD_BUCKET`).
-- Go 1.24+, Python 3.10+, and `bash` available on the load-driver host.
+    `roles/storage.objectAdmin` (scoped to the offload GCS bucket).
+- Go 1.26+, Python 3.10+, and `bash` available on the load-driver host.
 - Collector config configured with persistent `sending_queue` backed by
-  `file_storage` (for example, `example/otel-collector-config.yml` with
-  `extensions.file_storage` and `exporters.bigquery.sending_queue.storage: file_storage`).
+  `file_storage`. Neither `example/otel-collector-config.yml` nor
+  `example/otel-collector-high-volume-logs.yaml` enables `file_storage` by
+  default, and `bq-otel-testbench` fails closed if `collector_restart` is
+  scheduled without `sending_queue.storage` referencing an active
+  `file_storage*` extension. Save a persistent-queue Collector config (for
+  example `/etc/otelcol-bq/soak-persistent-queue.yaml`) enabling:
+
+  ```yaml
+  extensions:
+    health_check:
+      endpoint: 127.0.0.1:13133
+    file_storage:
+      directory: /var/lib/otelcol-bq/queue
+      compaction:
+        on_rebound: true
+  exporters:
+    bigquery:
+      project: ${env:BQ_PROJECT}
+      dataset: ${env:BQ_DATASET}
+      sending_queue:
+        enabled: true
+        storage: file_storage
+        sizer: requests
+        queue_size: 10000
+      retry_on_failure:
+        enabled: true
+  service:
+    extensions: [health_check, file_storage]
+  ```
 - See [Load Testbench and Sizing Runbook](../../docs/operator-guides/load-testbench-and-sizing.md)
   for full flag semantics and sizing guidance.
 
 ## Fault Schedule Presets & Grammar (`-fault-schedule`)
 
 `-fault-schedule` is **OFF by default** (`""`). Enable it with a preset name or
-a comma-separated list of `<kind>@<interval>` rules:
+a comma-separated list of `<kind>@<interval>[:<duration>]` rules:
 
 | Preset | Rules | Intended Use |
 |--------|-------|--------------|
-| `72h-ga` | `write_429@30m,write_503@45m,gcs_429@1h,gcs_503@90m,stream_drop@2h,cred_refresh@55m,collector_restart@6h` | Full 72-hour GCE/GKE GA certification |
-| `smoke` | `write_429@80ms,write_503@120ms,gcs_429@100ms,gcs_503@140ms,stream_drop@160ms,cred_refresh@180ms` | Offline `bqfake` multi-signal fault verification |
-| `collector-smoke` | `write_429@80ms,stream_drop@140ms,cred_refresh@180ms,collector_restart@250ms` | Offline Collector rolling-restart & `file_storage` replay verification |
+| `72h-ga` | `write_429@30m:2m,write_503@1h:1m,gcs_429@45m:1m,gcs_503@2h:1m,stream_drop@20m,cred_refresh@50m,collector_restart@6h` | Full 72-hour GA fault-cadence reference (combine `72h-ga-live` with an egress fault proxy for Write API/GCS faults) |
+| `72h-ga-live` | `cred_refresh@50m,collector_restart@6h` | Live `-mode=collector -collector-allow-live` in-process schedule (no fake-only Write/GCS hooks) |
+| `smoke` | `write_429@80ms,write_503@110ms,gcs_429@90ms,gcs_503@130ms,stream_drop@100ms,cred_refresh@70ms` | Offline `bqfake` multi-signal fault + local offload (`-offload-dir`) verification |
+| `collector-smoke` | `write_429@120ms,write_503@180ms,stream_drop@160ms,cred_refresh@140ms,collector_restart@220ms` | Offline Collector rolling-restart & `file_storage` replay verification |
 
 Supported rule kinds:
 
-- `write_429` — Storage Write API `RESOURCE_EXHAUSTED` (HTTP 429) throttle.
-- `write_503` — Storage Write API `UNAVAILABLE` (HTTP 503) transient error.
-- `gcs_429` — GCS offload HTTP 429 throttle.
-- `gcs_503` — GCS offload HTTP 503 transient error.
-- `stream_drop` — Abrupt bidirectional `AppendRows` stream disconnect.
+- `write_429` — Storage Write API `RESOURCE_EXHAUSTED` (HTTP 429) throttle (`bqfake` only; use an egress proxy in live mode).
+- `write_503` — Storage Write API `UNAVAILABLE` (HTTP 503) transient error (`bqfake` only; use an egress proxy in live mode).
+- `gcs_429` — GCS offload HTTP 429 throttle (`-mode=bqfake -offload-dir` only; use an egress proxy in live mode).
+- `gcs_503` — GCS offload HTTP 503 transient error (`-mode=bqfake -offload-dir` only; use an egress proxy in live mode).
+- `stream_drop` — Abrupt bidirectional `AppendRows` stream disconnect (`bqfake` only; use an egress proxy in live mode).
 - `cred_refresh` — Credential rotation / OAuth token refresh trigger.
 - `collector_restart` — Controlled Collector rolling restart preserving the
   `file_storage` queue directory so `sending_queue` replays in-flight batches
-  (requires `-mode=collector`).
+  (requires `-mode=collector` and persistent `sending_queue.storage: file_storage`).
 
 ## Option A: Running on GCE (Single Dedicated VM)
 
 Provision a dedicated `c3-standard-8` (or `n2-standard-8`) GCE VM with a
 persistent SSD mounted at `/var/lib/otelcol-bq/queue` for `file_storage` and
-attached service account credentials:
+attached service account credentials.
+
+> **Wall-clock note:** `bq-otel-testbench` executes signals listed in
+> `SOAK_SIGNALS` sequentially. Setting `SOAK_SIGNALS="traces,logs,metrics"`
+> with `SOAK_DURATION="24h"` runs a combined **72-hour** multi-signal soak
+> (`24h` per signal + warmup/drain). To run **72 hours per signal
+> concurrently**, launch three single-signal invocations (`traces`, `logs`,
+> `metrics`) in parallel with `SOAK_DURATION="72h"` and separate
+> `SOAK_JSON_OUT` paths and queue directories.
 
 ```bash
 # 1. Build the Collector binary once on the GCE VM
 go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 \
   --config=example/otelcol-builder.yaml
 
-# 2. Launch the 72-hour multi-signal soak with fault injection + BigQuery reconciliation
+# 2. Launch the 72-hour combined multi-signal soak (24h x 3 signals) with
+#    persistent file_storage rolling restarts + BigQuery reconciliation
 #    inside tmux/screen so SSH disconnects do not interrupt the driver.
+#    For live Write API/GCS 429/503 and stream-drop injection, route Collector
+#    egress through a fault proxy aligned to the 72h-ga cadence.
 export BQ_PROJECT="your-gcp-project-id"
 export BQ_LOCATION="US"
+export COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml"
 export SOAK_TARGET="live"
 export SOAK_EPHEMERAL_DATASET="1"
 export SOAK_SIGNALS="traces,logs,metrics"
 export SOAK_WORKLOAD_PROFILE="genai-mixed"
-export SOAK_DURATION="72h"
-export SOAK_FAULT_SCHEDULE="72h-ga"
+export SOAK_DURATION="24h"
+export SOAK_FAULT_SCHEDULE="72h-ga-live"
 export SOAK_RECONCILE_BQ="1"
 export SOAK_VERIFY_THRESHOLDS="1"
 export SOAK_REQUIRE_EXTENDED_METRICS="1"
@@ -128,10 +169,11 @@ with a `PersistentVolumeClaim` mounted at `/var/lib/otelcol-bq/queue` for
      checkpointing and `file_storage` replay across pod restarts.
    - Inject periodic Write API/GCS 429/503 and TCP stream drops via an egress
      fault proxy or Envoy sidecar aligned to the `72h-ga` cadence, and use
-     short-lived Workload Identity tokens (`cred_refresh@55m`).
+     short-lived Workload Identity tokens (`cred_refresh@50m`).
 3. **Load driver & reconciliation:** Run `bq-otel-testbench` as a GKE Job
    targeting the Collector OTLP gRPC Service (or run `scripts/run_collector_soak.sh`
-   inside a dedicated driver pod with `-fault-schedule=72h-ga -reconcile-bq`),
+   inside a dedicated driver pod with `COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml`,
+   `-fault-schedule=72h-ga-live`, and `-reconcile-bq`),
    capture the Collector Prometheus scrape to `SOAK_PROMETHEUS_METRICS_FILE`,
    and verify the resulting JSON report:
 
@@ -161,6 +203,8 @@ go run ./cmd/bq-otel-testbench \
   -duration=5s
 
 # Collector rolling-restart + file_storage replay smoke test
+# (pass a Collector config with extensions.file_storage and sending_queue.storage: file_storage)
+COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml \
 SOAK_TARGET=bqfake \
 SOAK_SIGNALS=logs \
 SOAK_DURATION=65s \
@@ -217,8 +261,9 @@ Complete every step after archiving `SOAK_JSON_OUT` and updating
 - [ ] Confirm ephemeral BigQuery dataset deletion (`ephemeral_dataset_deleted: true`
       in the JSON report). If a persistent dataset was used, drop it with
       `bq rm -r -f -d "${BQ_PROJECT}:${BQ_DATASET}"`.
-- [ ] Purge temporary offloaded objects in `SOAK_OFFLOAD_BUCKET` (or verify the
-      bucket lifecycle policy expires objects within 1 day).
+- [ ] Purge temporary offloaded objects in the offload GCS bucket passed to
+      `-offload-gcs-bucket` (or verify the bucket lifecycle policy expires
+      objects within 1 day).
 - [ ] Delete the GCE soak VM (`gcloud compute instances delete ...`) or scale
       down / uninstall the GKE soak namespace (`kubectl delete namespace otel-soak`)
       including `PersistentVolumeClaim` disks used for `file_storage`.

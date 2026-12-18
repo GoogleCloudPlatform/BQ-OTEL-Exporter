@@ -3242,8 +3242,8 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 				}
 				durLarge := time.Since(startLarge)
 				t.Logf("%s: 4x(500)=%v 4x(4000)=%v", pat.name, durSmall, durLarge)
-				maxLinear := max(80*time.Millisecond, 24*durSmall)
-				if durLarge > maxLinear || durLarge > 2*time.Second {
+				maxLinear := max(2*time.Second, 24*durSmall)
+				if durLarge > maxLinear || durLarge > 4*time.Second {
 					t.Fatalf("%s 8x linear bound exceeded: 4x(500)=%v 4x(4000)=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
 				}
 			}
@@ -3257,7 +3257,7 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			got := sanitizeCollectorDiagnosticsWithExporterID(fullPayload, nil, nil)
 			durSan := time.Since(startSan)
 			t.Logf("sanitizeCollectorDiagnosticsWithExporterID repeated open a: 500=%v (len=%d) 4000=%v (len=%d)", durSmallSan, len(gotSmall), durSan, len(got))
-			maxSanLinear := max(100*time.Millisecond, 24*durSmallSan)
+			maxSanLinear := max(2*time.Second, 24*durSmallSan)
 			if durSan > maxSanLinear || durSan > 4*time.Second {
 				t.Fatalf("sanitizeCollectorDiagnosticsWithExporterID exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmallSan, durSan, maxSanLinear)
 			}

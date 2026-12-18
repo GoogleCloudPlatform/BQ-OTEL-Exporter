@@ -108,6 +108,9 @@ type collectorRewriteMeta struct {
 	nonIdentityAttrOps               []collectorAttrOp
 	rawCredentialSecrets             []string
 	adcCredentialPaths               []string
+	hasPersistentSendingQueueStorage bool
+	effectiveQuarantineEnabled       bool
+	effectiveQuarantineTable         string
 	destinationTables                []ephemeralTableSpec
 	ephemeralTables                  []ephemeralTableSpec
 }
@@ -2096,6 +2099,9 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 
 type collectorRuntimeHandle struct {
 	mu                   sync.RWMutex
+	inflightMu           sync.Mutex
+	inflightCond         *sync.Cond
+	inflightRPCs         int
 	proc                 *startedCollectorProcess
 	conn                 *grpc.ClientConn
 	tracesClient         ptraceotlp.GRPCClient
@@ -2154,6 +2160,7 @@ func newCollectorRuntimeHandle(
 		signal:           signal,
 		exporterID:       exporterID,
 	}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
 	h.pid.Store(int64(proc.cmd.Process.Pid))
 	h.watchWg.Add(1)
 	go h.watchChildExits()
@@ -2252,16 +2259,59 @@ func (h *collectorRuntimeHandle) WaitReady(ctx context.Context) bool {
 	}
 }
 
-func (h *collectorRuntimeHandle) ResetSteadyBaseline(base collectorMetricsSample) {
-	h.mu.Lock()
-	h.baseMetrics = base
-	h.carriedTelem = TelemetrySnapshot{}
-	h.carriedSendFailed = 0
-	h.carriedEnqueueFailed = 0
-	h.carriedCPUSeconds = 0
-	h.cpuUnavailable = false
-	h.cpuBeforeSec, h.cpuBeforeOK = readPIDCPUSeconds(int(h.pid.Load()))
-	h.mu.Unlock()
+func (h *collectorRuntimeHandle) beginRPC() (*grpc.ClientConn, ptraceotlp.GRPCClient, plogotlp.GRPCClient, pmetricotlp.GRPCClient) {
+	h.inflightMu.Lock()
+	if h.restarting.Load() {
+		h.inflightMu.Unlock()
+		return nil, nil, nil, nil
+	}
+	h.inflightRPCs++
+	h.inflightMu.Unlock()
+
+	h.mu.RLock()
+	conn, tCli, lCli, mCli := h.conn, h.tracesClient, h.logsClient, h.metricsClient
+	h.mu.RUnlock()
+	if conn == nil {
+		h.endRPC()
+		return nil, nil, nil, nil
+	}
+	return conn, tCli, lCli, mCli
+}
+
+func (h *collectorRuntimeHandle) endRPC() {
+	h.inflightMu.Lock()
+	if h.inflightRPCs > 0 {
+		h.inflightRPCs--
+	}
+	if h.inflightRPCs == 0 && h.inflightCond != nil {
+		h.inflightCond.Broadcast()
+	}
+	h.inflightMu.Unlock()
+}
+
+func (h *collectorRuntimeHandle) waitInflightRPCs(ctx context.Context, timeout time.Duration) {
+	if h.inflightCond == nil {
+		return
+	}
+	timer := time.AfterFunc(timeout, func() {
+		h.inflightMu.Lock()
+		h.inflightCond.Broadcast()
+		h.inflightMu.Unlock()
+	})
+	defer timer.Stop()
+	stopCtx := context.AfterFunc(ctx, func() {
+		h.inflightMu.Lock()
+		h.inflightCond.Broadcast()
+		h.inflightMu.Unlock()
+	})
+	defer stopCtx()
+
+	deadline := time.Now().Add(timeout)
+	h.inflightMu.Lock()
+	for h.inflightRPCs > 0 && ctx.Err() == nil && time.Now().Before(deadline) {
+		h.inflightCond.Wait()
+	}
+	h.inflightMu.Unlock()
 }
 
 func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
@@ -2276,9 +2326,15 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		h.mu.Unlock()
 		return nil
 	}
+	if h.proc == nil {
+		h.mu.Unlock()
+		return errors.New("collector process is not running")
+	}
 	resume := make(chan struct{})
 	h.resumeCh = resume
+	h.inflightMu.Lock()
 	h.restarting.Store(true)
+	h.inflightMu.Unlock()
 	oldProc := h.proc
 	oldConn := h.conn
 	oldBase := h.baseMetrics
@@ -2287,37 +2343,80 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	oldCPUBeforeOK := h.cpuBeforeOK
 	h.mu.Unlock()
 
+	oldTerminated := false
+	restarted := false
 	defer func() {
 		h.mu.Lock()
+		if oldTerminated && !restarted {
+			h.proc = nil
+			h.conn = nil
+			h.tracesClient = nil
+			h.logsClient = nil
+			h.metricsClient = nil
+		}
+		h.inflightMu.Lock()
 		h.restarting.Store(false)
+		h.inflightMu.Unlock()
 		h.resumeCh = nil
 		h.mu.Unlock()
+		if oldTerminated && !restarted {
+			h.unexpectedOnce.Do(func() { close(h.unexpectedExitCh) })
+			select {
+			case h.swapCh <- struct{}{}:
+			default:
+			}
+		}
 		close(resume)
 	}()
 
-	// Close the OTLP connection first so no new requests enter the old collector
-	// while we capture its final metrics snapshot. Once the old process is being
-	// replaced, bind the replacement lifetime to h.procCtx (not the fault-phase
-	// context) so the restarted collector survives into pipeline drain.
-	if oldConn != nil {
-		_ = oldConn.Close()
-	}
-	select {
-	case <-h.procCtx.Done():
-		return h.procCtx.Err()
-	case <-time.After(25 * time.Millisecond):
+	// Quiesce in-flight OTLP worker RPCs before closing oldConn so batches
+	// already handed to the old Collector complete cleanly without ambiguous
+	// mid-RPC disconnects.
+	h.waitInflightRPCs(h.procCtx, 500*time.Millisecond)
+	if err := h.procCtx.Err(); err != nil {
+		return err
 	}
 
-	scrapeCtx, cancelScrape := context.WithTimeout(context.Background(), 2*time.Second)
-	preSample, scrapeErr := scrapeCollectorMetrics(scrapeCtx, h.metricsHTTP, oldProc.metricsAddr, h.signal, h.exporterID)
-	cancelScrape()
+	// Wait briefly for in-flight BigQuery appends on the old Collector to
+	// settle before scraping its final metrics snapshot.
+	var (
+		preSample collectorMetricsSample
+		scrapeErr error
+	)
+	scrapeDeadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		scrapeCtx, cancelScrape := context.WithTimeout(context.Background(), 2*time.Second)
+		preSample, scrapeErr = scrapeCollectorMetrics(scrapeCtx, h.metricsHTTP, oldProc.metricsAddr, h.signal, h.exporterID)
+		cancelScrape()
+		if scrapeErr != nil || preSample.InflightRequests == 0 || !time.Now().Before(scrapeDeadline) {
+			break
+		}
+		select {
+		case <-h.procCtx.Done():
+			return h.procCtx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+	if scrapeErr != nil {
+		return fmt.Errorf("scraping collector metrics before rolling restart: %w", scrapeErr)
+	}
 
 	cpuNow, cpuOK := readPIDCPUSeconds(oldPID)
 
+	// Once the old process is being replaced, bind the replacement lifetime to
+	// h.procCtx (not the fault-phase context) so the restarted collector survives
+	// into pipeline drain.
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+	oldTerminated = true
 	oldProc.terminate()
 	if oldProc.tempCfg != "" {
 		_ = os.Remove(oldProc.tempCfg)
 		oldProc.tempCfg = ""
+	}
+	if err := h.procCtx.Err(); err != nil {
+		return err
 	}
 
 	newProc, err := startCollectorWithLoopbackRetry(h.procCtx, h.launchSpec)
@@ -2331,13 +2430,11 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	}
 
 	h.mu.Lock()
-	if scrapeErr == nil {
-		deltaTelem, deltaSF := diffCollectorTelemetry(oldBase, preSample)
-		deltaEF := max(int64(0), preSample.EnqueueFailed-oldBase.EnqueueFailed)
-		h.carriedTelem = addTelemetrySnapshot(h.carriedTelem, deltaTelem)
-		h.carriedSendFailed += deltaSF
-		h.carriedEnqueueFailed += deltaEF
-	}
+	deltaTelem, deltaSF := diffCollectorTelemetry(oldBase, preSample)
+	deltaEF := max(int64(0), preSample.EnqueueFailed-oldBase.EnqueueFailed)
+	h.carriedTelem = addTelemetrySnapshot(h.carriedTelem, deltaTelem)
+	h.carriedSendFailed += deltaSF
+	h.carriedEnqueueFailed += deltaEF
 	if oldCPUBeforeOK && cpuOK {
 		h.carriedCPUSeconds += max(0.0, cpuNow-oldCPUBefore)
 	} else {
@@ -2354,6 +2451,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.baseMetrics = collectorMetricsSample{}
 	h.pid.Store(int64(newProc.cmd.Process.Pid))
 	h.cpuBeforeSec, h.cpuBeforeOK = readPIDCPUSeconds(newProc.cmd.Process.Pid)
+	restarted = true
 	h.mu.Unlock()
 
 	select {
@@ -2432,7 +2530,7 @@ func runCollectorWorkerPhasePrepared(
 	return runCollectorWorkerPhasePreparedWithOptions(
 		ctx, cfg, signal, duration, maxBatches, workerBatches, treeStride, epochOffset,
 		makeBatch, tracesClient, logsClient, metricsClient, childDoneCh, dispatchSeq,
-		phaseSubmitted, traceKeyOpts, logKeyOpts, metricKeyOpts, nil, nil,
+		phaseSubmitted, traceKeyOpts, logKeyOpts, metricKeyOpts, nil, nil, nil, "",
 	)
 }
 
@@ -2457,6 +2555,8 @@ func runCollectorWorkerPhasePreparedWithOptions(
 	metricKeyOpts metricKeyRecordOptions,
 	runtimeHandle *collectorRuntimeHandle,
 	phaseSamples *reconcileSampleTracker,
+	fakeSrv *bqfake.Server,
+	targetTableKey string,
 ) collectorPhaseStats {
 	if dispatchSeq == nil {
 		dispatchSeq = new(atomic.Uint64)
@@ -2645,6 +2745,18 @@ func runCollectorWorkerPhasePreparedWithOptions(
 				dispatchedOTLPBytes.Add(batch.otlpBytes)
 				dispatchedRecords.Add(batch.recordCount)
 
+				var pendingSamples []pendingSampleSlot
+				if phaseSamples != nil {
+					switch signal {
+					case "traces":
+						pendingSamples = prepareReconcileTraceSamples(phaseSamples, batch.tracesReq.Traces(), traceKeyOpts)
+					case "logs":
+						pendingSamples = prepareReconcileLogSamples(phaseSamples, batch.logsReq.Logs(), logKeyOpts)
+					case "metrics":
+						pendingSamples = prepareReconcileMetricSamples(phaseSamples, batch.metricsReq.Metrics(), metricKeyOpts)
+					}
+				}
+
 				var (
 					rejected int64
 					rpcErr   error
@@ -2658,19 +2770,51 @@ func runCollectorWorkerPhasePreparedWithOptions(
 					var usedConn *grpc.ClientConn
 					tCli, lCli, mCli := tracesClient, logsClient, metricsClient
 					if runtimeHandle != nil {
-						usedConn, tCli, lCli, mCli = runtimeHandle.Clients()
+						usedConn, tCli, lCli, mCli = runtimeHandle.beginRPC()
+						if usedConn == nil {
+							if !runtimeHandle.WaitReady(rpcParentCtx) {
+								rpcErr = rpcParentCtx.Err()
+								if rpcErr == nil {
+									rpcErr = errors.New("collector OTLP client unavailable after restart")
+								}
+								break
+							}
+							if runtimeHandle.CurrentConn() == nil {
+								rpcErr = errors.New("collector OTLP client unavailable after restart")
+								break
+							}
+							continue
+						}
 					}
 					rpcCtx, cancel := context.WithTimeout(rpcParentCtx, callTimeout)
 					rpcStart := time.Now()
 					rejected, rpcErr = exportCollectorBatch(rpcCtx, signal, batch, tCli, lCli, mCli)
 					rpcMs = float64(time.Since(rpcStart).Microseconds()) / 1000.0
 					cancel()
+					if runtimeHandle != nil {
+						runtimeHandle.endRPC()
+					}
 					if rpcErr == nil || runtimeHandle == nil || ctx.Err() != nil {
 						break
 					}
 					// Retry the same batch transparently when an OTLP RPC fails across
 					// a scheduled rolling restart boundary.
 					if (runtimeHandle.IsRestarting() || runtimeHandle.CurrentConn() != usedConn) && attempt < maxRestartRetries-1 {
+						// Credit exact batch identities as uncertain commits in case the
+						// old Collector committed them to bqfake before the OTLP reply
+						// reached the client.
+						if fakeSrv != nil && targetTableKey != "" {
+							retryKeys := bqfake.NewSubmittedKeySet()
+							switch signal {
+							case "traces":
+								recordDispatchedTracesKeys(retryKeys, batch.tracesReq.Traces(), traceKeyOpts)
+							case "logs":
+								recordDispatchedLogsKeys(retryKeys, batch.logsReq.Logs(), logKeyOpts)
+							case "metrics":
+								recordDispatchedMetricsKeys(retryKeys, batch.metricsReq.Metrics(), metricKeyOpts)
+							}
+							fakeSrv.CreditUncertainSubmittedKeys(targetTableKey, retryKeys)
+						}
 						if !runtimeHandle.WaitReady(rpcParentCtx) {
 							break
 						}
@@ -2680,6 +2824,7 @@ func runCollectorWorkerPhasePreparedWithOptions(
 				}
 
 				if rpcErr != nil {
+					phaseSamples.DiscardPending(pendingSamples)
 					if ctx.Err() != nil {
 						return
 					}
@@ -2701,6 +2846,7 @@ func runCollectorWorkerPhasePreparedWithOptions(
 				}
 				accepted := max(int64(0), batch.recordCount-rejected)
 				if accepted == 0 && batch.recordCount > 0 {
+					phaseSamples.DiscardPending(pendingSamples)
 					batchesFailed.Add(1)
 					errOnce.Do(func() {
 						firstErr = fmt.Errorf("collector rejected all %d records in batch", batch.recordCount)
@@ -2720,14 +2866,19 @@ func runCollectorWorkerPhasePreparedWithOptions(
 						recordDispatchedMetricsKeys(workerSubmitted, batch.metricsReq.Metrics(), metricKeyOpts)
 					}
 				}
-				if phaseSamples != nil && !phaseSamples.Full() && rejected == 0 && accepted > 0 {
-					switch signal {
-					case "traces":
-						recordReconcileTraceSamples(phaseSamples, batch.tracesReq.Traces())
-					case "logs":
-						recordReconcileLogSamples(phaseSamples, batch.logsReq.Logs(), logKeyOpts)
-					case "metrics":
-						recordReconcileMetricSamples(phaseSamples, batch.metricsReq.Metrics())
+				if phaseSamples != nil {
+					if rejected == 0 && accepted > 0 {
+						phaseSamples.CommitPending(pendingSamples)
+						switch signal {
+						case "traces":
+							recordTracesEventBounds(phaseSamples, batch.tracesReq.Traces())
+						case "logs":
+							recordLogsEventBounds(phaseSamples, batch.logsReq.Logs())
+						case "metrics":
+							recordMetricsEventBounds(phaseSamples, batch.metricsReq.Metrics())
+						}
+					} else {
+						phaseSamples.DiscardPending(pendingSamples)
 					}
 				}
 				batchesSucceeded.Add(1)
@@ -2864,6 +3015,12 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		maxProcs:        cfg.MaxProcs,
 		reuseStorageDir: sharedStorageDir,
 		beforeStart: func(meta collectorRewriteMeta) error {
+			if faultSched != nil && faultSched.HasKind(FaultKindCollectorRestart) && !meta.hasPersistentSendingQueueStorage {
+				return fmt.Errorf(
+					"fault_schedule includes collector_restart, which requires persistent sending_queue.storage (file_storage*) enabled on collector exporter %q and in service.extensions",
+					meta.exporterDiagnosticID(),
+				)
+			}
 			if fakeSrv != nil && meta.effectiveTable != collectorTargetTable(signal) {
 				if seedErr := fakeSrv.SeedTable(cfg.ProjectID, cfg.DatasetID, meta.effectiveTable, signalTableSchema(signal)); seedErr != nil {
 					return fmt.Errorf("seeding custom table %q in bqfake: %w", meta.effectiveTable, seedErr)
@@ -3249,7 +3406,11 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		}
 	}
 	if cfg.ReconcileBQ {
-		sampleTracker = newReconcileSampleTracker(defaultReconcileMaxSamples)
+		sampleTracker = newReconcileSampleTrackerForSignal(signal, targetTableKey, defaultReconcileMaxSamples)
+		if fakeSrv != nil {
+			fakeSrv.SetOnRowCommitted(sampleTracker.ObserveCommittedRow)
+			defer fakeSrv.SetOnRowCommitted(nil)
+		}
 	}
 	if faultSched != nil && faultSched.HasKind(FaultKindCollectorRestart) {
 		runtimeHandle = newCollectorRuntimeHandle(ctx, started, conn, baseMetrics, launchSpec, metricsClientHTTP, signal, meta.activeExporterID)
@@ -3341,45 +3502,51 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			faultPhaseCtx, cancelFaultPhase = context.WithCancel(phaseRunCtx)
 		}
 		defer cancelFaultPhase()
-		credTracker := &credentialRefreshTracker{}
+		credSource := newBQFakeRotatingTokenSource(fakeSrv)
 		cb := faultScheduleCallbacks{
-			onCredRefresh: credTracker.Rotate,
+			onCredRefresh: credSource.Rotate,
 		}
 		if fakeSrv != nil {
-			cb.onWrite429 = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultResourceExhausted,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onWrite429 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultResourceExhausted,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
-			cb.onWrite503 = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultUnavailable,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onWrite503 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultUnavailable,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
-			cb.onStreamDrop = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultStreamClosed,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onStreamDrop = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultStreamClosed,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
 		}
 		if runtimeHandle != nil {
-			cb.onCollectorRestart = func(rCtx context.Context) error {
-				return runtimeHandle.Restart(rCtx)
+			cb.onCollectorRestart = func(rCtx context.Context) (bool, error) {
+				if err := runtimeHandle.Restart(rCtx); err != nil {
+					return false, err
+				}
+				return true, nil
 			}
 		}
 		faultRunner = newFaultScheduleRunner(faultSched, cb)
@@ -3400,7 +3567,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		phaseRunCtx, cfg, signal, cfg.Duration, cfg.maxBatches,
 		workerBatches, treeStride, 0,
 		steadyPartialMakeBatch, tracesClient, logsClient, metricsClient, phaseDoneCh, &dispatchSeq,
-		steadySubmitted, traceKeyOpts, logKeyOpts, metricKeyOpts, runtimeHandle, sampleTracker,
+		steadySubmitted, traceKeyOpts, logKeyOpts, metricKeyOpts, runtimeHandle, sampleTracker, fakeSrv, targetTableKey,
 	)
 	stopFaults()
 	if cancelFaultPhase != nil {
@@ -3427,7 +3594,11 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		idleBatchWait time.Duration
 		drainErr      error
 	)
-	if preSaturated {
+	switch {
+	case activeProc == nil:
+		afterMetrics = activeBaseMetrics
+		drainErr = errors.New("collector process unavailable after failed rolling restart")
+	case preSaturated:
 		mCtx, mCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		if mSample, mErr := scrapeCollectorMetrics(mCtx, metricsClientHTTP, activeProc.metricsAddr, signal, meta.activeExporterID); mErr == nil {
 			afterMetrics = mSample
@@ -3435,7 +3606,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			afterMetrics = activeBaseMetrics
 		}
 		mCancel()
-	} else {
+	default:
 		afterMetrics, idleBatchWait, drainErr = drainCollectorPipelineWithBatchWait(
 			ctx, metricsClientHTTP, activeProc.metricsAddr, signal, meta.activeExporterID,
 			activeBaseMetrics, drainExpectedSubmitted, drainTimeout, activeProc.doneCh, activeProc.cmdWaitErr, activeProc.diag,
@@ -3694,24 +3865,35 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		if fakeSrv != nil {
 			quarantineAfterSnap := fakeSrv.TableStatsSnapshotForTable(quarantineTableKey)
 			observedQuarantined := max(int64(0), quarantineAfterSnap.AckedRows-quarantineBeforeSnap.AckedRows)
+			samples, matchedSamples := sampleTracker.VerifyObservedChecksums()
 			bqRec = buildBQFakeReconciliationSummary(
 				cfg, signal, meta.effectiveTable,
 				steadyStats.recordsSubmitted, deliveredRows, missingRows, unexpectedRows,
 				telem.QuarantinedRows, observedQuarantined,
-				sampleTracker.Samples(),
+				samples, matchedSamples,
 				rssDriftPct, emitExtendedMemMetrics,
 				telem.UnresolvedResults,
 			)
 		} else {
 			epCopy := meta.effectiveEndpoint
 			credsCopy := meta.effectiveCredentials
+			winStart := startWall.UTC().Add(-5 * time.Minute)
+			winEnd := time.Now().UTC().Add(5 * time.Minute)
+			if minTS, maxTS, ok := sampleTracker.EventTimeBounds(); ok {
+				winStart = minTS.Add(-time.Second)
+				winEnd = maxTS.Add(time.Second)
+			}
 			recSum, recErr := reconcileBigQueryREST(ctx, cfg, []bqReconcileSignalInput{
 				{
 					Signal:                  signal,
 					Table:                   meta.effectiveTable,
+					QuarantineTable:         meta.effectiveQuarantineTable,
+					QuarantineEnabled:       meta.effectiveQuarantineEnabled,
 					ExpectedAdmittedRows:    steadyStats.recordsSubmitted,
 					ExpectedQuarantinedRows: telem.QuarantinedRows,
 					Samples:                 sampleTracker.Samples(),
+					WindowStart:             winStart,
+					WindowEnd:               winEnd,
 					RSSDriftPct:             rssDriftPct,
 					RequireRSSDrift:         emitExtendedMemMetrics,
 					UnresolvedResults:       telem.UnresolvedResults,
@@ -3723,7 +3905,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 				bqRec = &BQReconciliationSummary{
 					Enabled:   true,
 					Passed:    false,
-					Source:    "bigquery_rest",
+					Source:    "bigquery",
 					ProjectID: cfg.ProjectID,
 					DatasetID: cfg.DatasetID,
 					Failures:  []string{ensureSanitizedAdminError(recErr, "BigQuery reconciliation query failed").Error()},

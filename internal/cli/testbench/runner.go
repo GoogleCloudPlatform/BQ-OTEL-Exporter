@@ -435,6 +435,24 @@ func (c *RunnerConfig) Normalize() error {
 		if sched.HasKind(FaultKindCollectorRestart) && c.Mode != ModeCollector {
 			return errors.New("fault_schedule rule collector_restart is supported only when mode is \"collector\"")
 		}
+		if isLiveSinkConfig(*c) {
+			for _, k := range []FaultEventKind{
+				FaultKindWrite429, FaultKindWrite503, FaultKindStreamDrop,
+				FaultKindGCS429, FaultKindGCS503,
+			} {
+				if sched.HasKind(k) {
+					return fmt.Errorf("fault_schedule rule %q is simulated only against bqfake/local offload (not mode \"live\" or --collector-allow-live; use preset \"72h-ga-live\" or an external egress proxy for live Write API/GCS faults)", k)
+				}
+			}
+		}
+		if sched.HasGCSFaults() {
+			if c.Mode == ModeCollector {
+				return errors.New("fault_schedule rules gcs_429 and gcs_503 are not supported in-process in mode \"collector\" (use an external egress fault proxy for live Collector GCS faults)")
+			}
+			if c.Mode == ModeBQFake && strings.TrimSpace(c.OffloadDir) == "" {
+				return errors.New("fault_schedule rules gcs_429 and gcs_503 require -offload-dir when mode is \"bqfake\"")
+			}
+		}
 		c.FaultSchedule = sched.Raw
 	}
 	if c.CollectorAllowLive && c.Mode != ModeCollector {
@@ -1399,15 +1417,19 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 
 	var runErr error
 	for _, sig := range cfg.Signals {
+		sigCfg := cfg
+		if isLiveSinkConfig(sigCfg) {
+			sigCfg.liveRunBaseTime = time.Now().UTC().Truncate(time.Second)
+		}
 		var (
 			res             SignalResult
 			firstConsumeErr error
 			err             error
 		)
-		if cfg.Mode == ModeCollector {
-			res, firstConsumeErr, err = runCollectorSingleSignal(ctx, cfg, sig)
+		if sigCfg.Mode == ModeCollector {
+			res, firstConsumeErr, err = runCollectorSingleSignal(ctx, sigCfg, sig)
 		} else {
-			res, firstConsumeErr, err = runSingleSignal(ctx, cfg, sig)
+			res, firstConsumeErr, err = runSingleSignal(ctx, sigCfg, sig)
 		}
 		if res.Signal != "" {
 			report.Results = append(report.Results, res)
@@ -1418,7 +1440,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 		if ctx.Err() != nil {
 			return report, fmt.Errorf("benchmark signal %s interrupted before completion: %w", sig, ctx.Err())
 		}
-		if sigErr := checkSignalResultLossless(cfg, sig, res, firstConsumeErr); sigErr != nil && runErr == nil {
+		if sigErr := checkSignalResultLossless(sigCfg, sig, res, firstConsumeErr); sigErr != nil && runErr == nil {
 			runErr = sigErr
 		}
 	}
@@ -1462,7 +1484,22 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite503)]
 		}
 		observedFaultOrRetry := res.Telemetry.Retries > 0 || res.ObservedUncertainCommitFaults > 0 || schedReplayEvents > 0
-		replayAllowed := faultSimConfigured && res.UniqueDeliveryVerified && observedFaultOrRetry
+		liveBQRecVerified := false
+		if isLiveSinkConfig(cfg) && cfg.ReconcileBQ && res.BQReconciliation != nil && res.BQReconciliation.Passed {
+			for _, tbl := range res.BQReconciliation.Tables {
+				if tbl.Signal == sig && strings.HasSuffix(tbl.Table, "_dedup") &&
+					tbl.Passed &&
+					tbl.SampledChecksums > 0 &&
+					tbl.MatchedChecksums == tbl.SampledChecksums &&
+					tbl.ExpectedRows == max(int64(0), res.RecordsSubmitted-res.Telemetry.QuarantinedRows) &&
+					tbl.ObservedRows == tbl.ExpectedRows {
+					liveBQRecVerified = true
+					break
+				}
+			}
+		}
+		replayAllowed := (faultSimConfigured && res.UniqueDeliveryVerified && observedFaultOrRetry) ||
+			(liveBQRecVerified && observedFaultOrRetry)
 		ackMismatch := res.Telemetry.AcknowledgedRows != res.RecordsSubmitted
 		if replayAllowed {
 			ackMismatch = res.Telemetry.AcknowledgedRows < res.RecordsSubmitted ||
@@ -1472,7 +1509,7 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 			(res.DeliveredRows != res.RecordsSubmitted || res.MissingRows > 0 || res.UnexpectedRows > 0)) ||
 			ackMismatch
 		maxAllowedReplays := res.ObservedUncertainCommitRows
-		if res.ObservedDelayedAckFaults > 0 && res.Telemetry.Retries > 0 && res.BatchSize > 0 {
+		if (res.ObservedDelayedAckFaults > 0 || liveBQRecVerified) && res.Telemetry.Retries > 0 && res.BatchSize > 0 {
 			maxAllowedReplays += res.Telemetry.Retries * int64(res.BatchSize)
 		}
 		if res.FaultScheduleSummary != nil && res.BatchSize > 0 {
@@ -3242,6 +3279,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 						dispatchedTraces  ptrace.Traces
 						dispatchedLogs    plog.Logs
 						dispatchedMetrics pmetric.Metrics
+						pendingSamples    []pendingSampleSlot
 					)
 					d := uint64(wSeq - 1)
 					switch signal {
@@ -3292,6 +3330,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							stampTracesTreeEpoch(td, genBaseTime, treeStride, treeDelta, &dispatchSeq)
 						}
 						if consumeErr == nil {
+							if phaseSamples != nil {
+								pendingSamples = prepareReconcileTraceSamples(phaseSamples, td, traceKeyOpts)
+							}
 							consumeDispatched = true
 							dispatchedTraces = td
 							consumeErr = tracesExp.ConsumeTraces(callCtx, td)
@@ -3344,6 +3385,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							stampLogsTreeEpoch(ld, genBaseTime, treeStride, treeDelta, &dispatchSeq, cfg.UpstreamInsertID)
 						}
 						if consumeErr == nil {
+							if phaseSamples != nil {
+								pendingSamples = prepareReconcileLogSamples(phaseSamples, ld, logKeyOpts)
+							}
 							consumeDispatched = true
 							dispatchedLogs = ld
 							consumeErr = logsExp.ConsumeLogs(callCtx, ld)
@@ -3367,6 +3411,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								stampMetricsTreeEpoch(md, genBaseTime, treeStride, treeDelta, &dispatchSeq)
 							}
 						}
+						if phaseSamples != nil {
+							pendingSamples = prepareReconcileMetricSamples(phaseSamples, md, metricKeyOpts)
+						}
 						consumeDispatched = true
 						dispatchedMetrics = md
 						consumeErr = metricsExp.ConsumeMetrics(callCtx, md)
@@ -3375,6 +3422,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 					elapsedMs := float64(time.Since(t0).Microseconds()) / 1000.0
 
 					if consumeErr != nil {
+						phaseSamples.DiscardPending(pendingSamples)
 						if ctx.Err() != nil && (errors.Is(consumeErr, context.DeadlineExceeded) || errors.Is(consumeErr, context.Canceled)) {
 							return
 						}
@@ -3402,14 +3450,15 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							recordDispatchedMetricsKeys(workerSubmitted, dispatchedMetrics, metricKeyOpts)
 						}
 					}
-					if phaseSamples != nil && !phaseSamples.Full() {
+					if phaseSamples != nil {
+						phaseSamples.CommitPending(pendingSamples)
 						switch signal {
 						case "traces":
-							recordReconcileTraceSamples(phaseSamples, dispatchedTraces)
+							recordTracesEventBounds(phaseSamples, dispatchedTraces)
 						case "logs":
-							recordReconcileLogSamples(phaseSamples, dispatchedLogs, logKeyOpts)
+							recordLogsEventBounds(phaseSamples, dispatchedLogs)
 						case "metrics":
-							recordReconcileMetricSamples(phaseSamples, dispatchedMetrics)
+							recordMetricsEventBounds(phaseSamples, dispatchedMetrics)
 						}
 					}
 
@@ -3584,7 +3633,11 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		steadySubmitted = bqfake.NewSubmittedKeySet()
 	}
 	if cfg.ReconcileBQ {
-		sampleTracker = newReconcileSampleTracker(defaultReconcileMaxSamples)
+		sampleTracker = newReconcileSampleTrackerForSignal(signal, targetTableKey, defaultReconcileMaxSamples)
+		if fakeSrv != nil {
+			fakeSrv.SetOnRowCommitted(sampleTracker.ObserveCommittedRow)
+			defer fakeSrv.SetOnRowCommitted(nil)
+		}
 	}
 
 	var (
@@ -3600,50 +3653,51 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			faultPhaseCtx, cancelFaultPhase = context.WithCancel(signalCtx)
 		}
 		defer cancelFaultPhase()
-		credTracker := &credentialRefreshTracker{}
+		credSource := newBQFakeRotatingTokenSource(fakeSrv)
 		cb := faultScheduleCallbacks{
-			onCredRefresh: credTracker.Rotate,
+			onCredRefresh: credSource.Rotate,
 		}
 		if fakeSrv != nil {
-			cb.onWrite429 = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultResourceExhausted,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onWrite429 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultResourceExhausted,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
-			cb.onWrite503 = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultUnavailable,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onWrite503 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultUnavailable,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
-			cb.onStreamDrop = func(context.Context) error {
-				if fakeSrv.PendingFaultsForTable(targetTableKey) == 0 {
-					fakeSrv.EnqueueFault(bqfake.Fault{
-						Mode:  bqfake.FaultStreamClosed,
-						Table: targetTableKey,
-						Ctx:   faultPhaseCtx,
-					})
+			cb.onStreamDrop = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
 				}
-				return nil
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultStreamClosed,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
 			}
 		}
 		if faultBlobStore != nil {
-			cb.onGCS429 = func(context.Context) error {
-				faultBlobStore.EnqueueHTTPFault(http.StatusTooManyRequests)
-				return nil
+			cb.onGCS429 = func(context.Context) (bool, error) {
+				return faultBlobStore.EnqueueHTTPFault(http.StatusTooManyRequests), nil
 			}
-			cb.onGCS503 = func(context.Context) error {
-				faultBlobStore.EnqueueHTTPFault(http.StatusServiceUnavailable)
-				return nil
+			cb.onGCS503 = func(context.Context) (bool, error) {
+				return faultBlobStore.EnqueueHTTPFault(http.StatusServiceUnavailable), nil
 			}
 		}
 		faultRunner = newFaultScheduleRunner(faultSched, cb)
@@ -3848,22 +3902,33 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		if fakeSrv != nil {
 			quarantineAfterSnap := fakeSrv.TableStatsSnapshotForTable(quarantineTableKey)
 			observedQuarantined := max(int64(0), quarantineAfterSnap.AckedRows-quarantineBeforeSnap.AckedRows)
+			samples, matchedSamples := sampleTracker.VerifyObservedChecksums()
 			bqRec = buildBQFakeReconciliationSummary(
 				cfg, signal, targetTable,
 				submitted, deliveredRows, missingRows, unexpectedRows,
 				telem.QuarantinedRows, observedQuarantined,
-				sampleTracker.Samples(),
+				samples, matchedSamples,
 				nil, false,
 				telem.UnresolvedResults,
 			)
 		} else {
+			winStart := startWall.UTC().Add(-5 * time.Minute)
+			winEnd := time.Now().UTC().Add(5 * time.Minute)
+			if minTS, maxTS, ok := sampleTracker.EventTimeBounds(); ok {
+				winStart = minTS.Add(-time.Second)
+				winEnd = maxTS.Add(time.Second)
+			}
 			recSum, recErr := reconcileBigQueryREST(ctx, cfg, []bqReconcileSignalInput{
 				{
 					Signal:                  signal,
 					Table:                   targetTable,
+					QuarantineTable:         expCfg.Quarantine.Table,
+					QuarantineEnabled:       expCfg.Quarantine.Enabled,
 					ExpectedAdmittedRows:    submitted,
 					ExpectedQuarantinedRows: telem.QuarantinedRows,
 					Samples:                 sampleTracker.Samples(),
+					WindowStart:             winStart,
+					WindowEnd:               winEnd,
 					UnresolvedResults:       telem.UnresolvedResults,
 				},
 			}, startWall.UTC().Add(-5*time.Minute), time.Now().UTC().Add(5*time.Minute))
@@ -3871,7 +3936,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 				bqRec = &BQReconciliationSummary{
 					Enabled:   true,
 					Passed:    false,
-					Source:    "bigquery_rest",
+					Source:    "bigquery",
 					ProjectID: cfg.ProjectID,
 					DatasetID: cfg.DatasetID,
 					Failures:  []string{ensureSanitizedAdminError(recErr, "BigQuery reconciliation query failed").Error()},
@@ -5071,9 +5136,13 @@ func FormatMarkdown(report *BenchmarkReport) string {
 		if !rec.Passed {
 			statusLabel = "FAIL"
 		}
+		unresLabel := "unchecked"
+		if rec.UnresolvedResults != nil {
+			unresLabel = fmt.Sprintf("%d", *rec.UnresolvedResults)
+		}
 		sb.WriteString("\n#### BigQuery End-of-Run Reconciliation\n\n")
-		fmt.Fprintf(&sb, "- **Status:** %s (source=`%s`, dataset=`%s.%s`, unresolved_results=%d, checksums=%d/%d)\n\n",
-			statusLabel, rec.Source, rec.ProjectID, rec.DatasetID, rec.UnresolvedResults, rec.MatchedChecksumCount, rec.SampledChecksumCount)
+		fmt.Fprintf(&sb, "- **Status:** %s (source=`%s`, dataset=`%s.%s`, unresolved_results=%s, checksums=%d/%d)\n\n",
+			statusLabel, rec.Source, rec.ProjectID, rec.DatasetID, unresLabel, rec.MatchedChecksumCount, rec.SampledChecksumCount)
 		sb.WriteString("| Signal | Table / View | Expected Rows | Observed Rows | Checksums | Status |\n")
 		sb.WriteString("|---|---|---:|---:|---:|---|\n")
 		for _, tbl := range rec.Tables {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,7 +15,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/oauth2"
+
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 // FaultEventKind identifies a deterministic fault category supported by
@@ -53,8 +57,15 @@ var validFaultEventKinds = map[FaultEventKind]struct{}{
 
 var faultSchedulePresets = map[string]string{
 	"72h-ga":          "write_429@30m:2m,write_503@1h:1m,gcs_429@45m:1m,gcs_503@2h:1m,stream_drop@20m,cred_refresh@50m,collector_restart@6h",
+	"72h-ga-live":     "cred_refresh@50m,collector_restart@6h",
 	"smoke":           "write_429@80ms,write_503@110ms,gcs_429@90ms,gcs_503@130ms,stream_drop@100ms,cred_refresh@70ms",
 	"collector-smoke": "write_429@120ms,write_503@180ms,stream_drop@160ms,cred_refresh@140ms,collector_restart@220ms",
+}
+
+// FaultSchedulePresets returns a copy of the built-in -fault-schedule preset
+// name to rule-string mappings.
+func FaultSchedulePresets() map[string]string {
+	return maps.Clone(faultSchedulePresets)
 }
 
 // FaultScheduleRule describes one periodic fault-injection rule.
@@ -89,6 +100,11 @@ func (s *FaultSchedule) HasWriteFaults() bool {
 	return s.HasKind(FaultKindWrite429) || s.HasKind(FaultKindWrite503) || s.HasKind(FaultKindStreamDrop)
 }
 
+// HasGCSFaults reports whether s schedules any GCS offload HTTP fault.
+func (s *FaultSchedule) HasGCSFaults() bool {
+	return s.HasKind(FaultKindGCS429) || s.HasKind(FaultKindGCS503)
+}
+
 // FaultScheduleSummary reports fault-injection counts captured during a signal run.
 type FaultScheduleSummary struct {
 	Schedule            string           `json:"schedule"`
@@ -100,9 +116,9 @@ type FaultScheduleSummary struct {
 	Notes               []string         `json:"notes,omitempty"`
 }
 
-// ParseFaultSchedule parses a preset name ("72h-ga", "smoke", "collector-smoke")
-// or comma-separated list of "kind@interval[:duration]" fault rules.
-// An empty string returns (nil, nil).
+// ParseFaultSchedule parses a preset name ("72h-ga", "72h-ga-live", "smoke",
+// "collector-smoke") or comma-separated list of "kind@interval[:duration]"
+// fault rules. An empty string returns (nil, nil).
 func ParseFaultSchedule(spec string) (*FaultSchedule, error) {
 	trimmed := strings.TrimSpace(spec)
 	if trimmed == "" {
@@ -165,17 +181,22 @@ func ParseFaultSchedule(spec string) (*FaultSchedule, error) {
 	}, nil
 }
 
+// faultHandler returns (applied=true, nil) only when a fault was genuinely
+// injected or delivered. Returning (false, nil) skips incrementing
+// InjectedByKind so reported counts never fabricate unapplied ticks.
+type faultHandler func(context.Context) (applied bool, err error)
+
 type faultScheduleCallbacks struct {
-	onWrite429         func(context.Context) error
-	onWrite503         func(context.Context) error
-	onGCS429           func(context.Context) error
-	onGCS503           func(context.Context) error
-	onStreamDrop       func(context.Context) error
-	onCredRefresh      func(context.Context) error
-	onCollectorRestart func(context.Context) error
+	onWrite429         faultHandler
+	onWrite503         faultHandler
+	onGCS429           faultHandler
+	onGCS503           faultHandler
+	onStreamDrop       faultHandler
+	onCredRefresh      faultHandler
+	onCollectorRestart faultHandler
 }
 
-func (cb faultScheduleCallbacks) handlerFor(kind FaultEventKind) func(context.Context) error {
+func (cb faultScheduleCallbacks) handlerFor(kind FaultEventKind) faultHandler {
 	switch kind {
 	case FaultKindWrite429:
 		return cb.onWrite429
@@ -203,6 +224,7 @@ type faultScheduleRunner struct {
 	mu                sync.Mutex
 	initialized       bool
 	nextFire          []time.Time
+	activeUntil       []time.Time
 	injected          map[FaultEventKind]int64
 	scheduled         map[FaultEventKind]int64
 	restartsCompleted int64
@@ -227,6 +249,7 @@ func (r *faultScheduleRunner) ensureInitLocked(start time.Time) {
 		return
 	}
 	r.nextFire = make([]time.Time, len(r.sched.Rules))
+	r.activeUntil = make([]time.Time, len(r.sched.Rules))
 	for i, rule := range r.sched.Rules {
 		r.nextFire[i] = start.Add(rule.Interval)
 	}
@@ -244,8 +267,47 @@ func (r *faultScheduleRunner) addNoteLocked(note string) {
 	r.notes = append(r.notes, note)
 }
 
+// IsActive reports whether kind currently has an open Duration fault window
+// ([fireTime, fireTime + Duration)) at now.
+func (r *faultScheduleRunner) IsActive(kind FaultEventKind, now time.Time) bool {
+	if r == nil || r.sched == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, rule := range r.sched.Rules {
+		if rule.Kind != kind {
+			continue
+		}
+		if i < len(r.activeUntil) && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// ActiveKinds returns every fault kind whose Duration window is currently open at now.
+func (r *faultScheduleRunner) ActiveKinds(now time.Time) []FaultEventKind {
+	if r == nil || r.sched == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var active []FaultEventKind
+	for i, rule := range r.sched.Rules {
+		if i < len(r.activeUntil) && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
+			active = append(active, rule.Kind)
+		}
+	}
+	return active
+}
+
 // AdvanceTo deterministically executes every scheduled fault due on or before
-// now, in chronological order (breaking ties by rule order).
+// now, in chronological order (breaking ties by rule order). Each rule fires at
+// most once per AdvanceTo call and advances its nextFire strictly past now so
+// slow callbacks or paused scheduling never produce catch-up burst storms.
+// When a rule has Duration > 0, its active window [fireAt, fireAt + Duration)
+// stays open across the interval and is re-checked on subsequent ticks.
 func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Time) {
 	if r == nil || r.sched == nil || len(r.sched.Rules) == 0 {
 		return
@@ -256,35 +318,56 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 		at      time.Time
 	}
 
-	for {
+	r.mu.Lock()
+	r.ensureInitLocked(start)
+	var events []dueEvent
+	for i, rule := range r.sched.Rules {
+		if !r.nextFire[i].After(now) {
+			due := r.nextFire[i]
+			// Coalesce missed intervals: advance nextFire strictly past now
+			// while anchoring any active Duration window to the most recent
+			// scheduled tick <= now.
+			steps := now.Sub(due)/rule.Interval + 1
+			lastFire := due.Add((steps - 1) * rule.Interval)
+			r.nextFire[i] = due.Add(steps * rule.Interval)
+			if rule.Duration > 0 {
+				r.activeUntil[i] = lastFire.Add(rule.Duration)
+			} else {
+				r.activeUntil[i] = time.Time{}
+			}
+			r.scheduled[rule.Kind]++
+			events = append(events, dueEvent{
+				ruleIdx: i,
+				kind:    rule.Kind,
+				at:      lastFire,
+			})
+		} else if rule.Duration > 0 && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
+			// Window is still active: emit a continuation tick so sustained
+			// Duration faults keep re-arming until activeUntil elapses.
+			r.scheduled[rule.Kind]++
+			events = append(events, dueEvent{
+				ruleIdx: i,
+				kind:    rule.Kind,
+				at:      now,
+			})
+		}
+	}
+	r.mu.Unlock()
+
+	slices.SortStableFunc(events, func(a, b dueEvent) int {
+		if a.at.Before(b.at) {
+			return -1
+		}
+		if a.at.After(b.at) {
+			return 1
+		}
+		return a.ruleIdx - b.ruleIdx
+	})
+
+	for _, ev := range events {
 		if ctx.Err() != nil {
 			return
 		}
-		r.mu.Lock()
-		r.ensureInitLocked(start)
-		bestIdx := -1
-		var bestTime time.Time
-		for i := range r.sched.Rules {
-			if !r.nextFire[i].After(now) {
-				if bestIdx < 0 || r.nextFire[i].Before(bestTime) {
-					bestIdx = i
-					bestTime = r.nextFire[i]
-				}
-			}
-		}
-		if bestIdx < 0 {
-			r.mu.Unlock()
-			return
-		}
-		ev := dueEvent{
-			ruleIdx: bestIdx,
-			kind:    r.sched.Rules[bestIdx].Kind,
-			at:      bestTime,
-		}
-		r.nextFire[bestIdx] = r.nextFire[bestIdx].Add(r.sched.Rules[bestIdx].Interval)
-		r.scheduled[ev.kind]++
-		r.mu.Unlock()
-
 		r.fireEvent(ctx, ev.kind)
 	}
 }
@@ -297,7 +380,8 @@ func (r *faultScheduleRunner) fireEvent(ctx context.Context, kind FaultEventKind
 		r.mu.Unlock()
 		return
 	}
-	if err := fn(ctx); err != nil {
+	applied, err := fn(ctx)
+	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
@@ -307,6 +391,9 @@ func (r *faultScheduleRunner) fireEvent(ctx context.Context, kind FaultEventKind
 		}
 		r.addNoteLocked(fmt.Sprintf("%s error: %v", kind, err))
 		r.mu.Unlock()
+		return
+	}
+	if !applied {
 		return
 	}
 	r.mu.Lock()
@@ -336,11 +423,27 @@ func (r *faultScheduleRunner) Start(ctx context.Context) func() {
 	go func() {
 		defer close(done)
 		for {
+			now := time.Now()
 			r.mu.Lock()
 			var nextAt time.Time
+			hasNext := false
 			for i, t := range r.nextFire {
-				if i == 0 || t.Before(nextAt) {
+				if !hasNext || t.Before(nextAt) {
 					nextAt = t
+					hasNext = true
+				}
+				if i < len(r.sched.Rules) && r.sched.Rules[i].Duration > 0 && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
+					// While a Duration window is open, wake periodically so
+					// sustained faults remain active without tight-spinning.
+					step := min(max(r.sched.Rules[i].Duration/4, 25*time.Millisecond), time.Second)
+					wake := now.Add(step)
+					if wake.After(r.activeUntil[i]) {
+						wake = r.activeUntil[i]
+					}
+					if !hasNext || wake.Before(nextAt) {
+						nextAt = wake
+						hasNext = true
+					}
 				}
 			}
 			r.mu.Unlock()
@@ -431,12 +534,16 @@ func newFaultingBlobStore(base offload.BlobStore) *faultingBlobStore {
 	return &faultingBlobStore{base: base}
 }
 
-func (s *faultingBlobStore) EnqueueHTTPFault(statusCode int) {
+// EnqueueHTTPFault queues one transient GCS HTTP fault (up to 2 pending) and
+// returns true only if the fault was accepted into the queue.
+func (s *faultingBlobStore) EnqueueHTTPFault(statusCode int) bool {
 	s.mu.Lock()
-	if len(s.queuedCodes) < 2 {
-		s.queuedCodes = append(s.queuedCodes, statusCode)
+	defer s.mu.Unlock()
+	if len(s.queuedCodes) >= 2 {
+		return false
 	}
-	s.mu.Unlock()
+	s.queuedCodes = append(s.queuedCodes, statusCode)
+	return true
 }
 
 func (s *faultingBlobStore) ClearPending() {
@@ -467,8 +574,8 @@ func (s *faultingBlobStore) WriteObject(ctx context.Context, bucket, object, con
 }
 
 func offloadWithFaultRetry(ctx context.Context, fn func() error) error {
-	const maxAttempts = 6
-	backoff := 2 * time.Millisecond
+	const maxAttempts = 12
+	backoff := time.Millisecond
 	for attempt := range maxAttempts {
 		err := fn()
 		if err == nil {
@@ -485,30 +592,105 @@ func offloadWithFaultRetry(ctx context.Context, fn func() error) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		backoff = min(backoff*2, 50*time.Millisecond)
+		backoff = min(backoff*2, 25*time.Millisecond)
 	}
 	return nil
 }
 
-type credentialRefreshTracker struct {
-	generation atomic.Int64
-	onRotate   func(gen int64) error
+// rotatingOAuthTokenSource implements oauth2.TokenSource and deterministically
+// rotates bearer tokens whenever Rotate is invoked by cred_refresh ticks.
+type rotatingOAuthTokenSource struct {
+	mu         sync.Mutex
+	generation int64
+	current    *oauth2.Token
+	onRotate   func(tok *oauth2.Token) error
 }
 
-func (t *credentialRefreshTracker) Rotate(ctx context.Context) error {
+func newRotatingOAuthTokenSource(onRotate func(tok *oauth2.Token) error) *rotatingOAuthTokenSource {
+	ts := &rotatingOAuthTokenSource{
+		generation: 1,
+		onRotate:   onRotate,
+	}
+	ts.current = &oauth2.Token{
+		AccessToken: "soak-token-gen-1",
+		TokenType:   "Bearer",
+		Expiry:      time.Now().UTC().Add(time.Hour),
+	}
+	return ts
+}
+
+// Token implements oauth2.TokenSource.
+func (s *rotatingOAuthTokenSource) Token() (*oauth2.Token, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil {
+		s.generation = 1
+		s.current = &oauth2.Token{
+			AccessToken: "soak-token-gen-1",
+			TokenType:   "Bearer",
+			Expiry:      time.Now().UTC().Add(time.Hour),
+		}
+	}
+	cp := *s.current
+	return &cp, nil
+}
+
+// Rotate advances the credential generation, mints a fresh oauth2.Token, and
+// notifies onRotate. Returns (true, nil) only when a new token was minted.
+func (s *rotatingOAuthTokenSource) Rotate(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
-	gen := t.generation.Add(1)
-	if t.onRotate != nil {
-		return t.onRotate(gen)
+	s.mu.Lock()
+	s.generation++
+	gen := s.generation
+	tok := &oauth2.Token{
+		AccessToken: fmt.Sprintf("soak-token-gen-%d", gen),
+		TokenType:   "Bearer",
+		Expiry:      time.Now().UTC().Add(time.Hour),
 	}
-	return nil
+	s.current = tok
+	cb := s.onRotate
+	s.mu.Unlock()
+
+	issued, err := s.Token()
+	if err != nil {
+		return false, err
+	}
+	if cb != nil {
+		if err := cb(issued); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
-func (t *credentialRefreshTracker) Generation() int64 {
-	if t == nil {
+func (s *rotatingOAuthTokenSource) Generation() int64 {
+	if s == nil {
 		return 0
 	}
-	return t.generation.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation
 }
+
+func newBQFakeRotatingTokenSource(fakeSrv *bqfake.Server) *rotatingOAuthTokenSource {
+	var onRotate func(tok *oauth2.Token) error
+	if fakeSrv != nil {
+		onRotate = func(tok *oauth2.Token) error {
+			if tok != nil && tok.AccessToken != "" {
+				fakeSrv.RecordAuthToken("Bearer " + tok.AccessToken)
+			}
+			return nil
+		}
+	}
+	ts := newRotatingOAuthTokenSource(onRotate)
+	if fakeSrv != nil {
+		if initTok, err := ts.Token(); err == nil && initTok != nil && initTok.AccessToken != "" {
+			fakeSrv.RecordAuthToken("Bearer " + initTok.AccessToken)
+		}
+	}
+	return ts
+}
+
+var _ oauth2.TokenSource = (*rotatingOAuthTokenSource)(nil)

@@ -264,13 +264,17 @@ bq-otel-testbench \
   -reconcile-bq \
   -duration=5s
 
-# Opt-in live Collector soak wrapper with fault schedule and BigQuery reconciliation
+# Opt-in live Collector soak wrapper with fault schedule and BigQuery reconciliation.
+# Note: multi-signal runs execute each signal sequentially (SOAK_DURATION=24h x 3 = 72h total);
+# for 72h per signal in parallel, launch three single-signal jobs with SOAK_DURATION=72h.
+# collector_restart requires persistent sending_queue.storage (file_storage) in COLLECTOR_CONFIG.
 SOAK_TARGET=live \
 SOAK_EPHEMERAL_DATASET=1 \
 BQ_PROJECT=my-project \
+COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml \
 SOAK_SIGNALS=traces,logs,metrics \
-SOAK_DURATION=72h \
-SOAK_FAULT_SCHEDULE=72h-ga \
+SOAK_DURATION=24h \
+SOAK_FAULT_SCHEDULE=72h-ga-live \
 SOAK_RECONCILE_BQ=1 \
 SOAK_VERIFY_THRESHOLDS=1 \
 SOAK_REQUIRE_EXTENDED_METRICS=1 \

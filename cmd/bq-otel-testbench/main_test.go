@@ -1701,6 +1701,7 @@ func TestCLIFaultScheduleAndReconcileBQFlags(t *testing.T) {
 			"-batch-size=10",
 			"-workers=1",
 			"-stream-pool-size=1",
+			"-offload-dir=" + t.TempDir(),
 			"-fault-schedule=smoke",
 			"-reconcile-bq=true",
 			"-format=json",
@@ -1717,6 +1718,17 @@ func TestCLIFaultScheduleAndReconcileBQFlags(t *testing.T) {
 		}
 		if report.BQReconciliation == nil || !report.BQReconciliation.Passed {
 			t.Fatalf("BQReconciliation = %+v, want Passed=true", report.BQReconciliation)
+		}
+	})
+
+	t.Run("smoke_without_offload_dir_exits_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runArgs(ctx, []string{
+			"-mode=bqfake",
+			"-fault-schedule=smoke",
+		}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("runArgs(smoke without -offload-dir) = %d, want 2 (stderr=%q)", code, stderr.String())
 		}
 	})
 

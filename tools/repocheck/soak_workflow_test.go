@@ -3671,6 +3671,15 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 				t.Errorf("deploy/soak/README.md missing required snippet %q", want)
 			}
 		}
+		// Keep every preset name and verbatim rule string locked to code.
+		for name, rules := range testbench.FaultSchedulePresets() {
+			if !strings.Contains(runbook, "`"+name+"`") {
+				t.Errorf("deploy/soak/README.md missing preset name %q", name)
+			}
+			if !strings.Contains(runbook, "`"+rules+"`") {
+				t.Errorf("deploy/soak/README.md missing verbatim rules for preset %q: want %q", name, rules)
+			}
+		}
 	})
 
 	t.Run("run_collector_soak_opt_in_fault_and_reconcile_env", func(t *testing.T) {
@@ -3806,7 +3815,7 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		goodRec := map[string]any{
 			"enabled":                   true,
 			"passed":                    true,
-			"source":                    "bigquery_rest",
+			"source":                    "bigquery",
 			"expected_admitted_rows":    150000,
 			"observed_dedup_rows":       150000,
 			"expected_quarantined_rows": 0,
@@ -3820,10 +3829,82 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 			t.Fatalf("passing bq_reconciliation failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
 		}
 
+		// Live at-least-once replay with retries must pass when bq_reconciliation
+		// proves 100% dedup row count + checksum parity.
+		replayReport := baseLiveReport(goodRec)
+		replayResults := replayReport["results"].([]any)
+		firstRes := replayResults[0].(map[string]any)
+		firstRes["batch_size"] = 500
+		firstRes["workers"] = 4
+		firstTelem := firstRes["telemetry"].(map[string]any)
+		firstTelem["acknowledged_rows"] = 51000
+		firstTelem["replayed_rows"] = 1000
+		firstTelem["retries"] = 3
+		if stdout, stderr, err := runCheck(t, replayReport, env); err != nil {
+			t.Fatalf("verified live replay with bq_reconciliation failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+
+		// Zero sampled checksums must fail closed.
+		zeroSamplesRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    0,
+			"matched_checksum_count":    0,
+			"unresolved_results":        0,
+			"tables": []any{
+				map[string]any{"signal": "traces", "table": "otel_spans_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 0, "matched_checksums": 0, "passed": true},
+				map[string]any{"signal": "logs", "table": "otel_logs_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 0, "matched_checksums": 0, "passed": true},
+				map[string]any{"signal": "metrics", "table": "otel_metrics_dedup", "expected_rows": 50000, "observed_rows": 50000, "sampled_checksums": 0, "matched_checksums": 0, "passed": true},
+			},
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(zeroSamplesRec), env); err == nil || !strings.Contains(stderr, "sampled_checksum") {
+			t.Fatalf("zero sampled checksums expected failure, got err=%v stderr=%q", err, stderr)
+		}
+
+		// Missing signal *_dedup table entry must fail closed.
+		missingSigRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    100000,
+			"observed_dedup_rows":       100000,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    64,
+			"matched_checksum_count":    64,
+			"unresolved_results":        0,
+			"tables":                    goodTables[:2], // missing metrics
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(missingSigRec), env); err == nil || !strings.Contains(stderr, "missing *_dedup") {
+			t.Fatalf("missing signal *_dedup entry expected failure, got err=%v stderr=%q", err, stderr)
+		}
+
+		// Missing unresolved_results in bq_reconciliation must fail closed (not default to 0).
+		missingUnresRec := map[string]any{
+			"enabled":                   true,
+			"passed":                    true,
+			"source":                    "bigquery",
+			"expected_admitted_rows":    150000,
+			"observed_dedup_rows":       150000,
+			"expected_quarantined_rows": 0,
+			"observed_quarantined_rows": 0,
+			"sampled_checksum_count":    96,
+			"matched_checksum_count":    96,
+			"tables":                    goodTables,
+		}
+		if _, stderr, err := runCheck(t, baseLiveReport(missingUnresRec), env); err == nil || !strings.Contains(stderr, "unresolved_results") {
+			t.Fatalf("missing unresolved_results expected failure, got err=%v stderr=%q", err, stderr)
+		}
+
 		badRec := map[string]any{
 			"enabled":                   true,
 			"passed":                    false,
-			"source":                    "bigquery_rest",
+			"source":                    "bigquery",
 			"expected_admitted_rows":    150000,
 			"observed_dedup_rows":       149999,
 			"expected_quarantined_rows": 0,
