@@ -154,6 +154,7 @@ donated, the first contrib release) that writes it.
 | `v0alpha2` | v0.0.1 | initial tagged contract | legacy pre-v1 layout with `*_schema` sidecars, per-row `schema_version`, `record_fingerprint`, and 7-field `payload_refs` |
 | `v0alpha3` | unreleased (`v1.0.0-candidate`) | breaking alpha cutover (`otel_schema_*` labels `0.3.0/default`) | See [`v0alpha3` → `v1.0.0`](#v0alpha3--v100) below. |
 | `v1.0.0` | v0.2.0 | frozen v1 schema contract (`otel_schema_*` labels `1.0.0/default`) | Zero-rewrite label promotion from `v0alpha3`; full cutover from `v0alpha2` via [`v0alpha2` → `v1.0.0`](#v0alpha2--v100). |
+| `v1.1.0` | v0.5.0 (staged) | additive minor bump (`otel_schema_*` labels `1.1.0/default`, `is_truncated BOOL`) | Zero-rewrite additive upgrade via [`v1.0.0` → `v1.1.0`](#v100--v110); `v1.0.0` remains the active default until truncate-and-flag is enabled. |
 
 ### Upgrading across a schema version change
 
@@ -176,6 +177,78 @@ Tables written by earlier `v0alpha2` (and `v0alpha1`) builds are rejected at
 startup with an actionable migration error pointing here and are not written to
 or rewritten in place by a newer exporter; they stay queryable under their old
 table layout until you migrate or drop them.
+
+#### `v1.0.0` → `v1.1.0`
+
+`v1.1.0` (`1.1.0/default`) is an additive, backward-compatible `v1.x` minor
+schema update (`0` row rewrites) staged for `v0.5.0` truncate-and-flag support.
+`v1.0.0` remains the active default contract (`DefaultContract`) when
+oversize truncation is not enabled.
+
+**Prerequisite (`0.3.x` label promotion)**
+
+If any destination table still carries pre-freeze `0.3.x` (`v0alpha3`) labels,
+promote its labels to `1.0.0` first (see [`v0alpha3` → `v1.0.0`](#v0alpha3--v100)).
+Writers targeting `v1.1.0` and later strictly refuse unpromoted `0.3.x` table
+labels at startup.
+
+**1. Append `is_truncated BOOL` to the three signal tables**
+
+Add the nullable `is_truncated` column at the tail of `otel_spans`,
+`otel_logs`, and `otel_metrics` (`otel_quarantine` is unchanged in `v1.1.0` and
+does not carry `is_truncated`):
+
+```sql
+ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
+ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
+ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN IF NOT EXISTS is_truncated BOOL;
+```
+
+Appending a `NULLABLE` column in BigQuery via `ALTER TABLE` above rewrites `0`
+existing rows, is idempotent across re-runs, and preserves all column-level
+security policy tags and existing column casing. Automated exporter-driven
+additive reconciliation for `is_truncated` lands with the upcoming
+`limits.on_oversize: truncate` follow-up and is not yet active on default
+`v1.0.0` (`ContractV1`) writers.
+
+**2. Promote `otel_schema_minor` table labels (`0` → `1`)**
+
+Advance `otel_schema_minor` to `1` and set `otel_schema_patch` to `0` across all
+four provisioned tables while preserving existing custom table labels (matching
+`PromoteSchemaLabelsUpdate`; never downgrade a table whose `otel_schema_minor`
+is already `>= 1`):
+
+```bash
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'
+bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'
+```
+
+**3. Refresh `*_dedup` views after `is_truncated` exists**
+
+After `is_truncated` has been added to `otel_spans`, `otel_logs`, and
+`otel_metrics`, update `otel_spans_dedup`, `otel_logs_dedup`, and
+`otel_metrics_dedup` (using `SpansDedupViewDDLV1_1`, `LogsDedupViewDDLV1_1`,
+and `MetricsDedupViewDDLV1_1` in `internal/schema/dedup_v1_1.go`) so
+`COALESCE(is_truncated, FALSE) ASC` leads each view's `ORDER BY` clause. Do not
+apply the `v1.1.0` deduplication view SQL to a `v1.0.0` table before adding
+`is_truncated`.
+
+**Rolling `1.0` ↔ `1.1` coexistence**
+
+`v1.0.0` and `v1.1.0` writers coexist bidirectionally during rolling upgrades:
+`v1.0.0` writers leave `is_truncated` `NULL` on upgraded `v1.1.0` tables (which
+`COALESCE(is_truncated, FALSE) ASC` ranks alongside untruncated `FALSE` rows
+ahead of truncated `TRUE` duplicates), and `v1.1.0` writers admit `1.0.0`-labeled
+tables with a non-fatal startup notice once `is_truncated` is present.
+
+Note on `auto_create.tables: true`: a `v1.0.0` collector started with
+`auto_create.tables: true` reconciles `*_dedup` views back to `v1.0.0` SQL on
+startup (`ensureView`). In a mixed `v1.0.0`/`v1.1.0` fleet, keep
+`auto_create.tables: false` during view cutover or recreate the `v1.1.0`
+deduplication views once all writers are upgraded (reverting a view to `v1.0.0`
+SQL has zero data-loss impact while `is_truncated` is unused).
 
 #### `v0alpha3` → `v1.0.0`
 
