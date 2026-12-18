@@ -1541,7 +1541,7 @@ func collectEndpointURLSecrets(ep bigqueryexporter.EndpointConfig) []string {
 		seen[s] = struct{}{}
 		out = append(out, s)
 	}
-	for _, raw := range []string{ep.URL, ep.AdminURL} {
+	for _, raw := range []string{ep.URL, ep.AdminURL, ep.StorageURL} {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
