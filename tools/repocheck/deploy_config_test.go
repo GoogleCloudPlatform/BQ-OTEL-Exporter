@@ -1169,6 +1169,7 @@ var helmUnexposedExporterKeys = map[string]string{
 	"logs.log_name_attribute":    "the exporter falls back to well-known attributes, then the service name",
 	"logs.insert_id_attribute":   "the exporter falls back to well-known attributes, then the record fingerprint",
 	"auto_create.companion_tvfs": "requires a post-v0.2.0 Collector image; Helm exposes it once Chart.yaml appVersion advances past 0.2.0",
+	"offload.kms_key_name":       "requires a v0.4.0+ Collector image; Helm exposes it once Chart.yaml appVersion advances to 0.4.0",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {
