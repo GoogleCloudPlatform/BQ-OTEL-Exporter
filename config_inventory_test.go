@@ -184,6 +184,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"offload.bucket":           {Since: "v0.0.1", Stability: stabilityStable},
 	"offload.prefix":           {Since: "v0.0.1", Stability: stabilityStable},
 	"offload.authorizer":       {Since: "v0.0.1", Stability: stabilityStable},
+	"offload.kms_key_name":     {Since: "v0.4.0", Stability: stabilityStable},
 	"offload.min_bytes":        {Since: "v0.0.1", Stability: stabilityStable},
 	"offload.max_object_bytes": {Since: "v0.0.1", Stability: stabilityStable},
 	"offload.max_concurrency":  {Since: "v0.0.1", Stability: stabilityStable},

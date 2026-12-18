@@ -271,12 +271,50 @@ type MetadataBlobStore interface {
 	WriteObjectWithMetadata(ctx context.Context, bucket, object string, contentType string, data []byte) (ObjectMetadata, error)
 }
 
+// KMSKeySetter is an optional BlobStore extension for stores that support
+// customer-managed encryption keys (CMEK) on uploaded objects.
+type KMSKeySetter interface {
+	SetKMSKeyName(kmsKeyName string)
+}
+
+// GCSBlobStoreConfig holds GCS-specific upload settings for GCSBlobStore.
+type GCSBlobStoreConfig struct {
+	// KMSKeyName is the optional Cloud KMS CryptoKey resource name sent as the
+	// kmsKeyName query parameter on GCS JSON media uploads.
+	KMSKeyName string
+}
+
 // GCSBlobStore implements BlobStore over the Google Cloud Storage JSON upload
 // API using standard Google API HTTP transport options.
 type GCSBlobStore struct {
 	client  *http.Client
 	baseURL string
 	cleanup func()
+
+	mu         sync.RWMutex
+	kmsKeyName string
+}
+
+// SetKMSKeyName configures the Cloud KMS CryptoKey resource name sent as the
+// kmsKeyName query parameter on subsequent GCS JSON media uploads. Passing an
+// empty string clears the override and restores bucket-default encryption.
+func (s *GCSBlobStore) SetKMSKeyName(kmsKeyName string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.kmsKeyName = kmsKeyName
+	s.mu.Unlock()
+}
+
+// KMSKeyName returns the configured Cloud KMS CryptoKey resource name.
+func (s *GCSBlobStore) KMSKeyName() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.kmsKeyName
 }
 
 var newGoogleHTTPClient = googlehttp.NewClient
@@ -320,6 +358,12 @@ func redactedScheme(base, parsedScheme string) string {
 // NewGCSBlobStore creates a GCSBlobStore configured with the provided client
 // options.
 func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlobStore, error) {
+	return NewGCSBlobStoreWithConfig(ctx, GCSBlobStoreConfig{}, opts...)
+}
+
+// NewGCSBlobStoreWithConfig creates a GCSBlobStore configured with the provided
+// GCS upload settings and Google API client options.
+func NewGCSBlobStoreWithConfig(ctx context.Context, cfg GCSBlobStoreConfig, opts ...option.ClientOption) (*GCSBlobStore, error) {
 	allOpts := make([]option.ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, internaloption.WithDefaultEndpointTemplate(defaultGCSEndpointTemplate))
 	allOpts = append(allOpts, opts...)
@@ -375,9 +419,10 @@ func NewGCSBlobStore(ctx context.Context, opts ...option.ClientOption) (*GCSBlob
 		return nil, errors.New("invalid GCS endpoint: empty host")
 	}
 	return &GCSBlobStore{
-		client:  client,
-		baseURL: parsed.String(),
-		cleanup: cleanup,
+		client:     client,
+		baseURL:    parsed.String(),
+		kmsKeyName: cfg.KMSKeyName,
+		cleanup:    cleanup,
 	}, nil
 }
 
@@ -412,9 +457,11 @@ func trimTrailingBaseSlash(u *url.URL) (basePath, baseEscaped string) {
 // buildGCSUploadURL builds the GCS JSON media upload URL from baseURL. It
 // parses and re-encodes valid query parameters (sorting keys via
 // url.Values.Encode, where "%20" becomes "+"; invalid pairs are dropped),
-// while GCS upload parameters (uploadType, ifGenerationMatch, name, fields)
-// override colliding keys.
-func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
+// while GCS upload parameters (uploadType, ifGenerationMatch, name, fields,
+// and kmsKeyName) override colliding keys. When kmsKeyName is empty, any
+// colliding kmsKeyName parameter on baseURL is removed so bucket-default
+// encryption applies.
+func buildGCSUploadURL(baseURL, bucket, object, kmsKeyName string) (string, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
 		return "", err
@@ -428,6 +475,11 @@ func buildGCSUploadURL(baseURL, bucket, object string) (string, error) {
 	q.Set("ifGenerationMatch", "0")
 	q.Set("name", object)
 	q.Set("fields", gcsObjectMetadataFields)
+	if kmsKeyName != "" {
+		q.Set("kmsKeyName", kmsKeyName)
+	} else {
+		q.Del("kmsKeyName")
+	}
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -626,7 +678,7 @@ func (s *GCSBlobStore) WriteObjectWithMetadata(
 	if s == nil || s.client == nil {
 		return ObjectMetadata{}, errors.New("GCS blob store is not initialized")
 	}
-	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object)
+	uploadURL, err := buildGCSUploadURL(s.baseURL, bucket, object, s.KMSKeyName())
 	if err != nil {
 		return ObjectMetadata{}, fmt.Errorf("building GCS upload URL: %w", redactURLError(err))
 	}
@@ -785,14 +837,16 @@ type MemoryObject struct {
 	ContentType string
 	Data        []byte
 	Version     string
+	KMSKeyName  string
 }
 
 // MemoryBlobStore is a thread-safe in-memory BlobStore for hermetic tests.
 type MemoryBlobStore struct {
-	mu      sync.Mutex
-	objects map[string]MemoryObject
-	seq     int64
-	failErr error
+	mu         sync.Mutex
+	objects    map[string]MemoryObject
+	seq        int64
+	failErr    error
+	kmsKeyName string
 }
 
 // NewMemoryBlobStore returns an empty MemoryBlobStore.
@@ -800,6 +854,21 @@ func NewMemoryBlobStore() *MemoryBlobStore {
 	return &MemoryBlobStore{
 		objects: make(map[string]MemoryObject),
 	}
+}
+
+// SetKMSKeyName records the Cloud KMS CryptoKey resource name applied to
+// subsequently stored objects.
+func (m *MemoryBlobStore) SetKMSKeyName(kmsKeyName string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.kmsKeyName = kmsKeyName
+}
+
+// KMSKeyName returns the configured Cloud KMS CryptoKey resource name.
+func (m *MemoryBlobStore) KMSKeyName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.kmsKeyName
 }
 
 // SetError configures the store to fail every subsequent WriteObject with err.
@@ -841,6 +910,7 @@ func (m *MemoryBlobStore) WriteObject(
 		ContentType: contentType,
 		Data:        append([]byte(nil), data...),
 		Version:     ver,
+		KMSKeyName:  m.kmsKeyName,
 	}
 	return ver, nil
 }

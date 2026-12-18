@@ -3450,7 +3450,7 @@ func TestBuildGCSURLs(t *testing.T) {
 	t.Run("preserves_base_path_and_reencodes_query_params", func(t *testing.T) {
 		base := "https://gcs-proxy.test/prefix/?trace=1&msg=a%20b"
 
-		uploadStr, err := buildGCSUploadURL(base, bucket, object)
+		uploadStr, err := buildGCSUploadURL(base, bucket, object, "")
 		if err != nil {
 			t.Fatalf("buildGCSUploadURL() error = %v", err)
 		}
@@ -3496,7 +3496,7 @@ func TestBuildGCSURLs(t *testing.T) {
 			"https://gcs-proxy.test/proxy%2F",
 			"https://gcs-proxy.test/proxy%2F/",
 		} {
-			uploadStr, err := buildGCSUploadURL(base, bucket, object)
+			uploadStr, err := buildGCSUploadURL(base, bucket, object, "")
 			if err != nil {
 				t.Fatalf("buildGCSUploadURL(%q) error = %v", base, err)
 			}
@@ -3532,7 +3532,7 @@ func TestBuildGCSURLs(t *testing.T) {
 			"https://gcs-proxy.test/proxy//?trace=1":    "/proxy",
 			"https://gcs-proxy.test/proxy%2F//?trace=1": "/proxy%2F",
 		} {
-			uploadStr, err := buildGCSUploadURL(base, bucket, object)
+			uploadStr, err := buildGCSUploadURL(base, bucket, object, "")
 			if err != nil {
 				t.Fatalf("buildGCSUploadURL(%q) error = %v", base, err)
 			}
@@ -3559,7 +3559,7 @@ func TestBuildGCSURLs(t *testing.T) {
 
 	t.Run("gcs_params_override_base_query_collisions", func(t *testing.T) {
 		base := "https://gcs-proxy.test/p?fields=name&name=wrong&uploadType=resumable"
-		uploadStr, err := buildGCSUploadURL(base, bucket, object)
+		uploadStr, err := buildGCSUploadURL(base, bucket, object, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3593,7 +3593,7 @@ func TestBuildGCSURLs(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = store.Close() })
 
-		uploadStr, err := buildGCSUploadURL(store.baseURL, bucket, object)
+		uploadStr, err := buildGCSUploadURL(store.baseURL, bucket, object, "")
 		if err != nil {
 			t.Fatalf("buildGCSUploadURL(%q) error = %v", store.baseURL, err)
 		}
@@ -6036,4 +6036,312 @@ func TestEnvelopePayloadOffloaderSignalRoutingAndBodyRefCount(t *testing.T) {
 		t.Fatalf("OffloadSpanRecordTracked paths = [%s, %s], want events[1].attributes.ev.big and links[1].attributes.lk.big",
 			spRep.Refs[0].AttributePath, spRep.Refs[1].AttributePath)
 	}
+}
+
+func TestGCSBlobStoreKMSKeyName(t *testing.T) {
+	const (
+		bucket  = "my-bucket"
+		object  = "otel-offload/spans/2026-12-17/abc/def"
+		wantKey = "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload"
+	)
+
+	t.Run("buildGCSUploadURL_appends_and_escapes_kmsKeyName", func(t *testing.T) {
+		got, err := buildGCSUploadURL("https://storage.googleapis.com", bucket, object, wantKey)
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL() error = %v", err)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("url.Parse() error = %v", err)
+		}
+		if gotKey := u.Query().Get("kmsKeyName"); gotKey != wantKey {
+			t.Fatalf("kmsKeyName = %q, want %q", gotKey, wantKey)
+		}
+		wantEscaped := "kmsKeyName=" + url.QueryEscape(wantKey)
+		if !strings.Contains(u.RawQuery, wantEscaped) {
+			t.Fatalf("RawQuery = %q, want substring %q", u.RawQuery, wantEscaped)
+		}
+
+		// Overrides any colliding kmsKeyName on baseURL.
+		colliding, err := buildGCSUploadURL("https://gcs-proxy.test/p?kmsKeyName=wrong", bucket, object, wantKey)
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL(colliding) error = %v", err)
+		}
+		cu, err := url.Parse(colliding)
+		if err != nil {
+			t.Fatalf("url.Parse(colliding) error = %v", err)
+		}
+		if gotKey := cu.Query().Get("kmsKeyName"); gotKey != wantKey {
+			t.Fatalf("colliding kmsKeyName = %q, want %q", gotKey, wantKey)
+		}
+	})
+
+	t.Run("buildGCSUploadURL_omits_kmsKeyName_when_empty", func(t *testing.T) {
+		got, err := buildGCSUploadURL("https://storage.googleapis.com", bucket, object, "")
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL() error = %v", err)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("url.Parse() error = %v", err)
+		}
+		if u.Query().Has("kmsKeyName") {
+			t.Fatalf("RawQuery = %q, want no kmsKeyName parameter when empty", u.RawQuery)
+		}
+
+		// Also strips any colliding kmsKeyName carried in baseURL when unset.
+		stripped, err := buildGCSUploadURL("https://gcs-proxy.test/p?kmsKeyName=stale&trace=1", bucket, object, "")
+		if err != nil {
+			t.Fatalf("buildGCSUploadURL(stripped) error = %v", err)
+		}
+		su, err := url.Parse(stripped)
+		if err != nil {
+			t.Fatalf("url.Parse(stripped) error = %v", err)
+		}
+		if su.Query().Has("kmsKeyName") {
+			t.Fatalf("RawQuery = %q, want colliding kmsKeyName removed when unset", su.RawQuery)
+		}
+		if su.Query().Get("trace") != "1" {
+			t.Fatalf("RawQuery = %q, want trace=1 preserved", su.RawQuery)
+		}
+	})
+
+	t.Run("httptest_upload_with_kms_key_and_412_metadata_lookup", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		payload := []byte("cmek-protected-payload")
+		md5Sum := md5.Sum(payload)
+		md5B64 := base64.StdEncoding.EncodeToString(md5Sum[:])
+
+		var (
+			mu           sync.Mutex
+			uploadRawQs  []string
+			uploadKeys   []string
+			metaHasKMS   bool
+			attemptCount int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.Method {
+			case http.MethodPost:
+				attemptCount++
+				uploadRawQs = append(uploadRawQs, r.URL.RawQuery)
+				uploadKeys = append(uploadKeys, r.URL.Query().Get("kmsKeyName"))
+				w.Header().Set("Content-Type", "application/json")
+				if attemptCount == 2 {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					_, _ = io.WriteString(w, `{"error":{"code":412,"message":"precondition failed"}}`)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"generation":"101","updated":"2026-12-17T00:00:00Z","md5Hash":%q}`, md5B64)
+			case http.MethodGet:
+				metaHasKMS = r.URL.Query().Has("kmsKeyName")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"generation":"101","size":"%d","contentType":"text/plain","updated":"2026-12-17T00:00:00Z","md5Hash":%q}`, len(payload), md5B64)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStoreWithConfig(
+			t.Context(),
+			GCSBlobStoreConfig{KMSKeyName: wantKey},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStoreWithConfig() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		if store.KMSKeyName() != wantKey {
+			t.Fatalf("store.KMSKeyName() = %q, want %q", store.KMSKeyName(), wantKey)
+		}
+
+		// First upload succeeds (200) and carries kmsKeyName.
+		gen, err := store.WriteObject(t.Context(), bucket, object, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObject(1) error = %v", err)
+		}
+		if gen != "101" {
+			t.Fatalf("WriteObject(1) gen = %q, want 101", gen)
+		}
+
+		// Second upload hits 412 -> metadata GET must NOT carry kmsKeyName.
+		gen2, err := store.WriteObject(t.Context(), bucket, object, "text/plain", payload)
+		if err != nil {
+			t.Fatalf("WriteObject(2) error = %v", err)
+		}
+		if gen2 != "101" {
+			t.Fatalf("WriteObject(2) gen = %q, want 101", gen2)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(uploadKeys) != 2 {
+			t.Fatalf("upload count = %d, want 2", len(uploadKeys))
+		}
+		wantEscaped := "kmsKeyName=" + url.QueryEscape(wantKey)
+		for i, k := range uploadKeys {
+			if k != wantKey {
+				t.Errorf("upload[%d] kmsKeyName = %q, want %q", i, k, wantKey)
+			}
+			if !strings.Contains(uploadRawQs[i], wantEscaped) {
+				t.Errorf("upload[%d] RawQuery = %q, want %q", i, uploadRawQs[i], wantEscaped)
+			}
+		}
+		if metaHasKMS {
+			t.Error("metadata GET after HTTP 412 unexpectedly included kmsKeyName query param")
+		}
+	})
+
+	t.Run("httptest_upload_without_kms_key_omits_param", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		var gotHasKMS bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotHasKMS = r.URL.Query().Has("kmsKeyName")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":"7","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		if _, err := store.WriteObject(t.Context(), bucket, object, "text/plain", []byte("plain")); err != nil {
+			t.Fatalf("WriteObject() error = %v", err)
+		}
+		if gotHasKMS {
+			t.Fatal("upload unexpectedly carried kmsKeyName when unset")
+		}
+	})
+
+	t.Run("set_kms_key_name_clear_to_empty_omits_param", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		var (
+			mu        sync.Mutex
+			seenKeys  []string
+			seenFlags []bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenFlags = append(seenFlags, r.URL.Query().Has("kmsKeyName"))
+			seenKeys = append(seenKeys, r.URL.Query().Get("kmsKeyName"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":"8","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStoreWithConfig(
+			t.Context(),
+			GCSBlobStoreConfig{KMSKeyName: wantKey},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStoreWithConfig() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		if _, err := store.WriteObject(t.Context(), bucket, object+"-1", "text/plain", []byte("one")); err != nil {
+			t.Fatalf("WriteObject(1) error = %v", err)
+		}
+		store.SetKMSKeyName("")
+		if store.KMSKeyName() != "" {
+			t.Fatalf("store.KMSKeyName() after clear = %q, want empty", store.KMSKeyName())
+		}
+		if _, err := store.WriteObject(t.Context(), bucket, object+"-2", "text/plain", []byte("two")); err != nil {
+			t.Fatalf("WriteObject(2) error = %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenFlags) != 2 {
+			t.Fatalf("upload count = %d, want 2", len(seenFlags))
+		}
+		if !seenFlags[0] || seenKeys[0] != wantKey {
+			t.Fatalf("first upload = (has=%v, key=%q), want (true, %q)", seenFlags[0], seenKeys[0], wantKey)
+		}
+		if seenFlags[1] {
+			t.Fatalf("second upload unexpectedly carried kmsKeyName=%q after SetKMSKeyName(\"\")", seenKeys[1])
+		}
+	})
+
+	t.Run("upload_error_does_not_leak_kms_key_name", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"message":"denied for `+wantKey+`"}}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStoreWithConfig(
+			t.Context(),
+			GCSBlobStoreConfig{KMSKeyName: wantKey},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStoreWithConfig() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObject(t.Context(), bucket, object, "text/plain", []byte("data"))
+		if err == nil {
+			t.Fatal("WriteObject() = nil, want HTTP 403 error")
+		}
+		if strings.Contains(err.Error(), wantKey) || strings.Contains(err.Error(), "kmsKeyName") {
+			t.Fatalf("WriteObject() error leaked KMS key: %v", err)
+		}
+	})
+
+	t.Run("memory_blob_store_records_kms_key_name", func(t *testing.T) {
+		mem := NewMemoryBlobStore()
+		var setter KMSKeySetter = mem
+		setter.SetKMSKeyName(wantKey)
+		if mem.KMSKeyName() != wantKey {
+			t.Fatalf("mem.KMSKeyName() = %q, want %q", mem.KMSKeyName(), wantKey)
+		}
+		if _, err := mem.WriteObject(t.Context(), bucket, object, "text/plain", []byte("hello")); err != nil {
+			t.Fatalf("WriteObject() error = %v", err)
+		}
+		obj, ok := mem.Get(bucket, object)
+		if !ok {
+			t.Fatalf("Get(%q, %q) not found", bucket, object)
+		}
+		if obj.KMSKeyName != wantKey {
+			t.Fatalf("MemoryObject.KMSKeyName = %q, want %q", obj.KMSKeyName, wantKey)
+		}
+		mem.SetKMSKeyName("")
+		if _, err := mem.WriteObject(t.Context(), bucket, object+"-plain", "text/plain", []byte("world")); err != nil {
+			t.Fatalf("WriteObject(plain) error = %v", err)
+		}
+		plainObj, ok := mem.Get(bucket, object+"-plain")
+		if !ok {
+			t.Fatalf("Get(plain) not found")
+		}
+		if plainObj.KMSKeyName != "" {
+			t.Fatalf("MemoryObject(plain).KMSKeyName = %q, want empty", plainObj.KMSKeyName)
+		}
+	})
 }
