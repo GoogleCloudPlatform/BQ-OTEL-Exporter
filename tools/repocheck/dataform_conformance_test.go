@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"path"
 	"reflect"
@@ -51,6 +52,9 @@ const (
 	dfxTag       = "otel_marts"
 	dfxRunWindow = "stg_run_window"
 
+	dfxToolUsageView = "v_gen_ai_tool_usage"
+	dfxToolUsageMart = "m_gen_ai_tool_usage_hourly"
+
 	// The log rollup: its own tag, run window, toggle and logs-table variable,
 	// so it never couples to the trace marts.
 	dfxLogTag        = "otel_log_marts"
@@ -59,12 +63,21 @@ const (
 	dfxLogsSource    = "otel_logs"
 	dfxLogToggleExpr = dfxVarExpr + `enable_log_volume_rollup !== "true"`
 	dfxLogsTableExpr = dfxVarExpr + `otel_logs_table || "otel_logs"`
-	dfxStaging       = "stg_spans_dedup"
-	dfxModelPricing  = "dim_gen_ai_model_pricing"
-	dfxModelCosts    = "m_gen_ai_model_costs_hourly"
-	dfxTraj          = "m_gen_ai_agent_trajectory"
-	dfxTrajView      = "v_gen_ai_agent_trajectory"
-	dfxSpansView     = "v_gen_ai_spans"
+
+	// The metric exemplars mart: its own tag, run window, and opt-in toggle so
+	// traces-only deployments and require_partition_filter datasets without
+	// v_gen_ai_metric_exemplars never fail otel_marts.
+	dfxMetricTag                 = "otel_metric_marts"
+	dfxMetricExemplarsRunWindow  = "stg_metric_exemplars_run_window"
+	dfxMetricExemplarsMart       = "m_gen_ai_metric_exemplars"
+	dfxMetricExemplarsSource     = "v_gen_ai_metric_exemplars"
+	dfxMetricExemplarsToggleExpr = dfxVarExpr + `enable_metric_exemplars_rollup !== "true"`
+	dfxStaging                   = "stg_spans_dedup"
+	dfxModelPricing              = "dim_gen_ai_model_pricing"
+	dfxModelCosts                = "m_gen_ai_model_costs_hourly"
+	dfxTraj                      = "m_gen_ai_agent_trajectory"
+	dfxTrajView                  = "v_gen_ai_agent_trajectory"
+	dfxSpansView                 = "v_gen_ai_spans"
 
 	// dfxSharedWindowExpr is the incremental window_start expression that every
 	// staging table, mart and assertion reads from stg_run_window.
@@ -131,11 +144,12 @@ var (
 	dfxVarRE    = regexp.MustCompile(`dataform\.projectConfig\.vars\.([A-Za-z_][A-Za-z0-9_]*)`)
 )
 
-// dfxProtected are the columns of v_gen_ai_spans that no table of the package
-// may hold: the free text of a span status, which sits behind a policy tag with
+// dfxProtected are the columns of v_gen_ai_spans and v_gen_ai_metric_exemplars
+// that no table of the package may hold: the free text of a span status
+// (status_message and span_status_message), which sits behind a policy tag with
 // enable_column_level_security, and the raw bags, which a typed table has no
 // use for. A table that Dataform creates carries no policy tags.
-var dfxProtected = []string{"status_message", "object_refs", "attributes", "resource", "instrumentation_scope", "events", "links"}
+var dfxProtected = []string{"status_message", "span_status_message", "object_refs", "attributes", "resource", "instrumentation_scope", "events", "links"}
 
 // dfxActionPlan is the contract of one action of the package.
 type dfxActionPlan struct {
@@ -172,7 +186,9 @@ func (e dfxActionPlan) runWindow() string {
 
 // dfxIsRunWindow says whether the action is one of the run window actions,
 // which capture the clock instead of reading a window.
-func dfxIsRunWindow(name string) bool { return name == dfxRunWindow || name == dfxLogsRunWindow }
+func dfxIsRunWindow(name string) bool {
+	return name == dfxRunWindow || name == dfxLogsRunWindow || name == dfxMetricExemplarsRunWindow
+}
 
 // dfxWindowExprFor is the incremental window_start expression of an action
 // that reads the run window action window.
@@ -186,8 +202,11 @@ var dfxPlan = []dfxActionPlan{
 	{file: "sources/v_gen_ai_model_costs.sqlx", name: "v_gen_ai_model_costs", typ: "declaration"},
 	{file: "sources/v_gen_ai_sessions.sqlx", name: "v_gen_ai_sessions", typ: "declaration"},
 	{file: "sources/v_mcp_tool_usage.sqlx", name: "v_mcp_tool_usage", typ: "declaration"},
+	{file: "sources/v_gen_ai_tool_usage.sqlx", name: dfxToolUsageView, typ: "declaration"},
+	{file: "sources/v_gen_ai_metric_exemplars.sqlx", name: dfxMetricExemplarsSource, typ: "declaration"},
 	{file: "staging/stg_run_window.sqlx", name: dfxRunWindow, typ: "incremental", prune: "TRUE"},
 	{file: "staging/stg_logs_run_window.sqlx", name: dfxLogsRunWindow, typ: "incremental", prune: "TRUE", tag: dfxLogTag, window: dfxLogsRunWindow, disabled: dfxLogToggleExpr},
+	{file: "staging/stg_metric_exemplars_run_window.sqlx", name: dfxMetricExemplarsRunWindow, typ: "incremental", prune: "TRUE", tag: dfxMetricTag, window: dfxMetricExemplarsRunWindow, disabled: dfxMetricExemplarsToggleExpr},
 	{
 		file: "staging/stg_spans_dedup.sqlx", name: dfxStaging, typ: "incremental",
 		reads: []string{dfxRunWindow, dfxSpansView}, deps: []string{dfxRunWindow},
@@ -215,9 +234,15 @@ var dfxPlan = []dfxActionPlan{
 		view: "v_gen_ai_sessions", prune: "SESSION_START_DATE >= DATE ( WINDOW_START )",
 	},
 	{
+		file: "marts/m_gen_ai_tool_usage_hourly.sqlx", name: dfxToolUsageMart, typ: "incremental",
+		reads: []string{dfxRunWindow, dfxToolUsageView}, deps: []string{dfxRunWindow},
+		partitionBy: "DATE(usage_hour)", clusterBy: []string{"service_name", "gen_ai_tool_name"},
+		view: dfxToolUsageView, prune: "USAGE_HOUR >= WINDOW_START",
+	},
+	{
 		file: "marts/m_gen_ai_agent_trajectory.sqlx", name: dfxTraj, typ: "incremental",
 		reads:       []string{dfxRunWindow, dfxStaging},
-		deps:        []string{dfxRunWindow, dfxStaging, "m_gen_ai_model_costs_hourly", "m_mcp_tool_usage_hourly", "m_gen_ai_sessions_daily"},
+		deps:        []string{dfxRunWindow, dfxStaging, "m_gen_ai_model_costs_hourly", "m_mcp_tool_usage_hourly", "m_gen_ai_sessions_daily", dfxToolUsageMart},
 		partitionBy: "DATE(start_time)", clusterBy: []string{"service_name", "trace_id"}, view: dfxTrajView,
 	},
 	{
@@ -225,6 +250,13 @@ var dfxPlan = []dfxActionPlan{
 		reads: []string{dfxLogsRunWindow, dfxLogsSource}, deps: []string{dfxLogsRunWindow},
 		partitionBy: "DATE(usage_hour)", clusterBy: []string{"service_name", "log_name", "severity"},
 		prune: "USAGE_HOUR >= WINDOW_START", tag: dfxLogTag, window: dfxLogsRunWindow, disabled: dfxLogToggleExpr,
+	},
+	{
+		file: "marts/m_gen_ai_metric_exemplars.sqlx", name: dfxMetricExemplarsMart, typ: "incremental",
+		reads: []string{dfxMetricExemplarsRunWindow, dfxMetricExemplarsSource}, deps: []string{dfxMetricExemplarsRunWindow},
+		partitionBy: "DATE(metric_timestamp)", clusterBy: []string{"service_name", "metric_name"},
+		view: dfxMetricExemplarsSource, prune: "METRIC_TIMESTAMP >= WINDOW_START",
+		tag: dfxMetricTag, window: dfxMetricExemplarsRunWindow, disabled: dfxMetricExemplarsToggleExpr,
 	},
 	{
 		file: "assertions/assert_no_orphan_tokens.sqlx", name: "assert_no_orphan_tokens", typ: "assertion",
@@ -366,6 +398,7 @@ func dfxValidateSettings(files dashFileSet) []string {
 		{"vars.run_timestamp", s.Vars["run_timestamp"], ""},
 		{"vars.otel_logs_table", s.Vars["otel_logs_table"], dfxLogsSource},
 		{"vars.enable_log_volume_rollup", s.Vars["enable_log_volume_rollup"], "false"},
+		{"vars.enable_metric_exemplars_rollup", s.Vars["enable_metric_exemplars_rollup"], "false"},
 	} {
 		if f.got != f.want {
 			p.addf("workflow_settings.yaml: %s is %q, want the placeholder %s", f.name, f.got, f.want)
@@ -828,6 +861,7 @@ var dfxStmtKinds = []struct{ prefix, kind string }{
 	{"DELETE FROM SELF", "delete"},
 	{"UPDATE ref." + dfxRunWindow + " SET IS_COMMITTED = TRUE WHERE TRUE", "commit run_window"},
 	{"UPDATE ref." + dfxLogsRunWindow + " SET IS_COMMITTED = TRUE WHERE TRUE", "commit logs_run_window"},
+	{"UPDATE ref." + dfxMetricExemplarsRunWindow + " SET IS_COMMITTED = TRUE WHERE TRUE", "commit metric_exemplars_run_window"},
 }
 
 var dfxTopTempTablePrefixRE = regexp.MustCompile(`^CREATE (OR REPLACE )?(TEMP|TEMPORARY) TABLE [A-Z0-9_]+ AS$`)
@@ -1723,9 +1757,9 @@ func dfxCheckConfig(a *dfxAction, e dfxActionPlan) []string {
 	}
 	if cfg.disabled != e.disabled {
 		if e.disabled != "" {
-			p.addf("%s: disabled is %q, want %s so that the action runs only when vars.enable_log_volume_rollup is \"true\"", a.name, cfg.disabled, e.disabled)
+			p.addf("%s: disabled is %q, want %s", a.name, cfg.disabled, e.disabled)
 		} else {
-			p.addf("%s: disabled is %q, want no disabled key: only the log rollup actions are optional", a.name, cfg.disabled)
+			p.addf("%s: disabled is %q, want no disabled key: only opt-in rollup actions carry disabled", a.name, cfg.disabled)
 		}
 	}
 	if !dfxSameSet(cfg.deps, e.deps) {
@@ -1882,6 +1916,10 @@ func dfxCheckRun(a *dfxAction, e dfxActionPlan, run *dfxRun, incremental bool, r
 		// The rollup commits its own window, after its DELETE + INSERT.
 		wantPost = append(wantPost, "commit logs_run_window")
 	}
+	if e.name == dfxMetricExemplarsMart {
+		// The metric exemplars mart commits its own window, after its DELETE + INSERT.
+		wantPost = append(wantPost, "commit metric_exemplars_run_window")
+	}
 	for _, st := range slices.Concat(run.pre, run.post) {
 		p = append(p, dfxCheckRecursivePlacement(fmt.Sprintf("%s: in %s, %s", a.name, mode, st.kind), st.toks)...)
 	}
@@ -1953,7 +1991,7 @@ func dfxCheckClock(a *dfxAction, run *dfxRun, lookback int, window string) []str
 	if !dfxIsRunWindow(a.name) && !strings.Contains(joined, "ref."+window) {
 		p.addf("%s: does not read window_start from %s", a.name, window)
 	}
-	for _, other := range []string{dfxRunWindow, dfxLogsRunWindow} {
+	for _, other := range []string{dfxRunWindow, dfxLogsRunWindow, dfxMetricExemplarsRunWindow} {
 		if other != window && strings.Contains(joined, "ref."+other) {
 			p.addf("%s: reads %s, the run window of the other DAG; it has to read only %s", a.name, other, window)
 		}
@@ -1961,51 +1999,63 @@ func dfxCheckClock(a *dfxAction, run *dfxRun, lookback int, window string) []str
 	return p
 }
 
-// dfxCheckRunWindowTwin checks that stg_logs_run_window runs exactly the
-// statements of stg_run_window, in an incremental run and in a full refresh,
-// so the two windows share the lookback, the vars.run_timestamp override and
-// the uncommitted-window replay, and differ only in which action commits them.
+// dfxCheckRunWindowTwin checks that stg_logs_run_window and
+// stg_metric_exemplars_run_window run the exact statements of stg_run_window,
+// in an incremental run and in a full refresh, so the windows share the
+// lookback, the vars.run_timestamp override and the uncommitted-window replay,
+// and differ only in which action commits them.
 func dfxCheckRunWindowTwin(pkg *dfxPackage) []string {
-	traces, logs := pkg.byName[dfxRunWindow], pkg.byName[dfxLogsRunWindow]
-	if traces == nil || logs == nil {
+	traces := pkg.byName[dfxRunWindow]
+	if traces == nil {
 		return nil // the rules of the actions report the missing file
 	}
 	var p dashProblems
-	for _, incremental := range []bool{true, false} {
-		mode := "a full refresh"
-		if incremental {
-			mode = "an incremental run"
+	join := func(stmts []dfxStmt) string {
+		var parts []string
+		for _, st := range stmts {
+			parts = append(parts, dashJoin(st.toks))
 		}
-		want, err := dfxRender(traces, incremental)
-		if err != nil {
-			continue // the rules of stg_run_window report it
+		return strings.Join(parts, " ; ")
+	}
+	for _, twinName := range []string{dfxLogsRunWindow, dfxMetricExemplarsRunWindow} {
+		twin := pkg.byName[twinName]
+		if twin == nil {
+			continue // the rules of the actions report the missing file
 		}
-		got, err := dfxRender(logs, incremental)
-		if err != nil {
-			p.addf("%s: %s: %v", dfxLogsRunWindow, mode, err)
-			continue
-		}
-		join := func(stmts []dfxStmt) string {
-			var parts []string
-			for _, st := range stmts {
-				parts = append(parts, dashJoin(st.toks))
+		for _, incremental := range []bool{true, false} {
+			mode := "a full refresh"
+			if incremental {
+				mode = "an incremental run"
 			}
-			return strings.Join(parts, " ; ")
-		}
-		wantBody, werr := dashTokenize(want.body)
-		gotBody, gerr := dashTokenize(got.body)
-		switch {
-		case werr != nil || gerr != nil:
-			p.addf("%s: in %s, the query does not tokenize", dfxLogsRunWindow, mode)
-		case join(got.pre) != join(want.pre):
-			p.addf("%s: in %s, pre_operations differ from those of %s:\n  got  %s\n  want %s", dfxLogsRunWindow, mode, dfxRunWindow, join(got.pre), join(want.pre))
-		case dashJoin(gotBody) != dashJoin(wantBody):
-			p.addf("%s: in %s, the query differs from that of %s:\n  got  %s\n  want %s", dfxLogsRunWindow, mode, dfxRunWindow, dashJoin(gotBody), dashJoin(wantBody))
-		case join(got.post) != join(want.post):
-			p.addf("%s: in %s, post_operations differ from those of %s", dfxLogsRunWindow, mode, dfxRunWindow)
+			want, err := dfxRender(traces, incremental)
+			if err != nil {
+				continue // the rules of stg_run_window report it
+			}
+			got, err := dfxRender(twin, incremental)
+			if err != nil {
+				p.addf("%s: %s: %v", twinName, mode, err)
+				continue
+			}
+			wantBody, werr := dashTokenize(want.body)
+			gotBody, gerr := dashTokenize(got.body)
+			switch {
+			case werr != nil || gerr != nil:
+				p.addf("%s: in %s, the query does not tokenize", twinName, mode)
+			case join(got.pre) != join(want.pre):
+				p.addf("%s: in %s, pre_operations differ from those of %s:\n  got  %s\n  want %s", twinName, mode, dfxRunWindow, join(got.pre), join(want.pre))
+			case dashJoin(gotBody) != dashJoin(wantBody):
+				p.addf("%s: in %s, the query differs from that of %s:\n  got  %s\n  want %s", twinName, mode, dfxRunWindow, dashJoin(gotBody), dashJoin(wantBody))
+			case join(got.post) != join(want.post):
+				p.addf("%s: in %s, post_operations differ from those of %s", twinName, mode, dfxRunWindow)
+			}
 		}
 	}
 	// Exactly one action commits each window, and only the action of its own DAG.
+	wantCommitters := []struct{ kind, want string }{
+		{"commit run_window", dfxTraj},
+		{"commit logs_run_window", dfxLogRollup},
+		{"commit metric_exemplars_run_window", dfxMetricExemplarsMart},
+	}
 	committers := map[string][]string{}
 	for _, name := range dashSortedKeys(pkg.byName) {
 		a := pkg.byName[name]
@@ -2014,16 +2064,16 @@ func dfxCheckRunWindowTwin(pkg *dfxPackage) []string {
 			if err != nil {
 				continue
 			}
-			for _, kind := range []string{"commit run_window", "commit logs_run_window"} {
-				if run.find(kind) != nil && !slices.Contains(committers[kind], name) {
-					committers[kind] = append(committers[kind], name)
+			for _, wc := range wantCommitters {
+				if run.find(wc.kind) != nil && !slices.Contains(committers[wc.kind], name) {
+					committers[wc.kind] = append(committers[wc.kind], name)
 				}
 			}
 		}
 	}
-	for kind, want := range map[string]string{"commit run_window": dfxTraj, "commit logs_run_window": dfxLogRollup} {
-		if got := committers[kind]; !slices.Equal(got, []string{want}) {
-			p.addf("the actions %v %s, want only %s", got, strings.ReplaceAll(kind, "_", " "), want)
+	for _, wc := range wantCommitters {
+		if got := committers[wc.kind]; !slices.Equal(got, []string{wc.want}) {
+			p.addf("the actions %v %s, want only %s", got, strings.ReplaceAll(wc.kind, "_", " "), wc.want)
 		}
 	}
 	return p
@@ -2073,7 +2123,7 @@ func dfxValidateRefresh(files dashFileSet) []string {
 				if strings.Contains(joined, "CURRENT_TIMESTAMP") {
 					p.addf("%s: static dimension table must not call CURRENT_TIMESTAMP()", a.name)
 				}
-				for _, w := range []string{dfxRunWindow, dfxLogsRunWindow} {
+				for _, w := range []string{dfxRunWindow, dfxLogsRunWindow, dfxMetricExemplarsRunWindow} {
 					if strings.Contains(joined, "ref."+w) {
 						p.addf("%s: static dimension table must not read %s", a.name, w)
 					}
@@ -2118,7 +2168,8 @@ func dfxPlainItems(a *dfxAction, b *dashBranch) ([]string, []string) {
 }
 
 // dfxCheckProtected checks that the table of an action holds none of the
-// protected columns and that no statement of the action reads status_message.
+// protected columns and that no statement of the action reads status_message or
+// span_status_message.
 func dfxCheckProtected(a *dfxAction, run *dfxRun, q *dashQuery) []string {
 	cols, err := q.columns(0)
 	if err != nil {
@@ -2127,16 +2178,18 @@ func dfxCheckProtected(a *dfxAction, run *dfxRun, q *dashQuery) []string {
 	var p dashProblems
 	for _, c := range cols {
 		if slices.Contains(dfxProtected, c) {
-			p.addf("%s outputs %s, which no table of the package may hold: status_message sits behind a policy tag under enable_column_level_security and a table that Dataform creates has none, and the raw bags are left to the views", a.name, c)
+			p.addf("%s outputs %s, which no table of the package may hold: status_message and span_status_message sit behind a policy tag under enable_column_level_security and a table that Dataform creates has none, and the raw bags are left to the views", a.name, c)
 		}
 	}
-	for _, st := range slices.Concat(run.pre, run.post) {
-		if dfxMentions(st.toks, "status_message") {
-			p.addf("%s: the %s statement mentions status_message, which the package never reads", a.name, st.kind)
+	for _, statusCol := range []string{"status_message", "span_status_message"} {
+		for _, st := range slices.Concat(run.pre, run.post) {
+			if dfxMentions(st.toks, statusCol) {
+				p.addf("%s: the %s statement mentions %s, which the package never reads", a.name, st.kind, statusCol)
+			}
 		}
-	}
-	if toks, err := dashTokenize(run.body); err == nil && dfxMentions(toks, "status_message") {
-		p.addf("%s: the query mentions status_message, which the package never reads", a.name)
+		if toks, err := dashTokenize(run.body); err == nil && dfxMentions(toks, statusCol) {
+			p.addf("%s: the query mentions %s, which the package never reads", a.name, statusCol)
+		}
 	}
 	return p
 }
@@ -2165,7 +2218,7 @@ func dfxCheckKept(a *dfxAction, q *dashQuery) []string {
 	return p
 }
 
-// dfxCheckAggregate checks one of the three marts that keep the rows of a view.
+// dfxCheckAggregate checks one of the marts that keep the rows of a view.
 func dfxCheckAggregate(a *dfxAction, e dfxActionPlan, q *dashQuery) []string {
 	if len(q.ctes) != 0 || len(q.branches) != 1 {
 		return []string{a.name + ": the query is not a single SELECT"}
@@ -2173,9 +2226,15 @@ func dfxCheckAggregate(a *dfxAction, e dfxActionPlan, q *dashQuery) []string {
 	b := q.branches[0]
 	cols, probs := dfxPlainItems(a, b)
 	p := dashProblems(probs)
-	want, err := dashViewColumns(e.view)
+	viewCols, err := dashViewColumns(e.view)
 	if err != nil {
 		return append(p, err.Error())
+	}
+	want := viewCols
+	if e.name == dfxMetricExemplarsMart {
+		want = slices.DeleteFunc(slices.Clone(viewCols), func(c string) bool {
+			return c == "span_status_message"
+		})
 	}
 	if d := dfxDiffColumns(cols, want); d != "" {
 		p.addf("%s: the columns differ from those of %s, in its order: %s", a.name, e.view, d)
@@ -3808,13 +3867,14 @@ func dfxLookbackNeedles(pkg *dfxPackage, lookback, reach int) []string {
 			if slices.Contains(dfxRefs(a), dfxRunWindow) {
 				marts++ // the marts that read stg_run_window
 			}
-			if a.name != dfxTraj {
+			if a.name != dfxTraj && a.name != dfxMetricExemplarsMart {
 				aggregates++
 			}
 		}
 	}
 	return []string{
 		fmt.Sprintf("`INTERVAL %d HOUR` in `%s` (which `%s`, the %s marts and the %s assertions read)", lookback, dfxRunWindow, dfxStaging, dfxWord(marts), dfxWord(assertions)),
+		fmt.Sprintf("in `%s` (which `%s` reads)", dfxMetricExemplarsRunWindow, dfxMetricExemplarsMart),
 		fmt.Sprintf("and in `%s` (which `%s` reads)", dfxLogsRunWindow, dfxLogRollup),
 		fmt.Sprintf("so `T - %dh < window_start <= T - %dh`: the lookback `L` is %d to %d hours", lookback+1, lookback, lookback, lookback+1),
 		fmt.Sprintf("Do not read the latest %d to %d hours as final", lookback, lookback+1),
@@ -3843,7 +3903,9 @@ func dfxValidateDocs(files dashFileSet) []string {
 	needles := []string{
 		"All trace actions except the declarations carry the tag `" + dfxTag + "`.",
 		"The log rollup actions `" + dfxLogsRunWindow + "` and `" + dfxLogRollup + "` carry the tag `" + dfxLogTag + "` instead",
+		"The metric exemplars actions `" + dfxMetricExemplarsRunWindow + "` and `" + dfxMetricExemplarsMart + "` carry the tag `" + dfxMetricTag + "`",
 		"dataform run --tags " + dfxLogTag, "--vars=enable_log_volume_rollup=true",
+		"dataform run --tags " + dfxMetricTag, "--vars=enable_metric_exemplars_rollup=true",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
 		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
 		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
@@ -3866,10 +3928,14 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"Apply the raw retention check to every post-migration run (including the first ordinary incremental run after the schema upgrade as well as any targeted `--vars=run_timestamp=...` or widened-lookback re-run): first confirm `stg_run_window` has no uncommitted `is_committed = FALSE` row from a prior failed run or failed full refresh (which widens `window_start` via `prev_window_start`, potentially back to `1970-01-01`), and keep both the resulting `window_start` (after subtracting the lookback) and, because `otel_marts` also runs `m_gen_ai_sessions_daily`, the entire first UTC date `DATE(window_start)` fully inside raw retention.",
 		"Because `m_gen_ai_sessions_daily` deletes and recomputes whole UTC dates from `00:00 UTC`, during the first 3 hours of a UTC day (`00:00..02:59 UTC`) an ordinary incremental run (such as `02:05 UTC`, which sets `window_start` to `23:00 UTC` of the previous UTC day `D-1`) wipes `D-1` sessions whose spans sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`) retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG execution time) requires more than 26 hours of raw span retention (leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled).",
 		"protecting a mart alone does not preserve expired history during `dataform run --tags otel_marts --full-refresh`",
-		"causing `stg_spans_dedup` and the three trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
+		"causing `stg_spans_dedup` and the four trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
 		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
 		"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_logs_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts hours still present in raw `otel_logs`, even if `protected: true` is set.",
-		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"For the opt-in metric exemplars mart (disabled by default), running `dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_metric_exemplars_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_gen_ai_metric_exemplars` deletes every row (`metric_timestamp >= window_start`) since that cutoff and only re-inserts exemplars still present in `otel_metrics` (joined to surviving `otel_spans`), even if `protected: true` is set.",
+		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"reads all retained `otel_spans` partitions on each run",
+		"Even when `allow_unprunable_views = true` (`auto_create.allow_unprunable_views: true`) creates `v_gen_ai_metric_exemplars`, BigQuery rejects every query over it while `otel_spans` enforces `require_partition_filter = true`.",
+		"Enable `vars.enable_metric_exemplars_rollup` only when `v_gen_ai_metric_exemplars` exists and `otel_spans` does not require a partition filter (`require_partition_filter = false`); when `otel_spans` enforces `require_partition_filter = true`, keep `vars.enable_metric_exemplars_rollup` at `\"false\"` and query `tvf_gen_ai_metric_exemplars` instead.",
 		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled",
 		"incremental runs execute `DELETE` + `INSERT` within the existing table definition without changing schema, clustering, or partitioning",
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
@@ -3883,8 +3949,8 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"## Pointing the dashboards at the marts", "## Assertions", "## Datasets that require a partition filter",
 		"## Access and column-level security", "## Parity with the views", "## Full refresh and retention",
 		"## Dataform core versions", "at least once", "It is not exactly-once processing",
-		"never stages or materializes `status_message`", "`otel_logs.severity_text`", "a conformance test fails when they differ",
-		"`v_gen_ai_tool_usage` and `v_gen_ai_metric_exemplars` have no mart.", "`ANY_VALUE`", "`protected: true`",
+		"never stages or materializes `status_message`", "leaves out `span_status_message`", "`otel_logs.severity_text`", "a conformance test fails when they differ",
+		"`ANY_VALUE`", "`protected: true`",
 	}
 	if s, err := dfxDecodeSettings(files); err == nil { // the rules of the settings report an error
 		needles = append(needles,
@@ -3969,6 +4035,22 @@ func dfxValidateDocs(files dashFileSet) []string {
 	} {
 		if strings.Contains(squashed, stale) {
 			p.addf("%s still contains off-by-one UTC retention bound %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"`v_gen_ai_tool_usage` and `v_gen_ai_metric_exemplars` have no mart",
+		"The Looker Studio page for the metric exemplars has no mart",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still claims tool usage or metric exemplars has no mart %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"when `require_partition_filter` is `false` or `allow_unprunable_views` is `true`",
+		"or `allow_unprunable_views` is `true`",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still implies allow_unprunable_views alone permits querying v_gen_ai_metric_exemplars under require_partition_filter %q", dfxDoc, stale)
 		}
 	}
 	if rwText, ok := files[dfxFRunWindow]; ok {
@@ -4176,22 +4258,27 @@ const dfxFixedWindow = "TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTER
 
 // The files that the defects change.
 const (
-	dfxFSettings      = dfxDir + "workflow_settings.yaml"
-	dfxFIgnore        = dfxDir + ".gitignore"
-	dfxFSources       = dfxDefs + "sources/otel_sources.sqlx"
-	dfxFLogsSrc       = dfxDefs + "sources/otel_logs.sqlx"
-	dfxFRunWindow     = dfxDefs + "staging/stg_run_window.sqlx"
-	dfxFStaging       = dfxDefs + "staging/stg_spans_dedup.sqlx"
-	dfxFPricing       = dfxDefs + "dimensions/dim_gen_ai_model_pricing.sqlx"
-	dfxFCosts         = dfxDefs + "marts/m_gen_ai_model_costs_hourly.sqlx"
-	dfxFTools         = dfxDefs + "marts/m_mcp_tool_usage_hourly.sqlx"
-	dfxFSessions      = dfxDefs + "marts/m_gen_ai_sessions_daily.sqlx"
-	dfxFTraj          = dfxDefs + "marts/m_gen_ai_agent_trajectory.sqlx"
-	dfxFLogRollup     = dfxDefs + "marts/m_otel_log_volume_rollup.sqlx"
-	dfxFLogsRunWindow = dfxDefs + "staging/stg_logs_run_window.sqlx"
-	dfxFOrphans       = dfxDefs + "assertions/assert_no_orphan_tokens.sqlx"
-	dfxFCycles        = dfxDefs + "assertions/assert_no_unhandled_cycles.sqlx"
-	dfxFTerra         = dfxVariables
+	dfxFSettings                 = dfxDir + "workflow_settings.yaml"
+	dfxFIgnore                   = dfxDir + ".gitignore"
+	dfxFSources                  = dfxDefs + "sources/otel_sources.sqlx"
+	dfxFLogsSrc                  = dfxDefs + "sources/otel_logs.sqlx"
+	dfxFRunWindow                = dfxDefs + "staging/stg_run_window.sqlx"
+	dfxFStaging                  = dfxDefs + "staging/stg_spans_dedup.sqlx"
+	dfxFPricing                  = dfxDefs + "dimensions/dim_gen_ai_model_pricing.sqlx"
+	dfxFCosts                    = dfxDefs + "marts/m_gen_ai_model_costs_hourly.sqlx"
+	dfxFTools                    = dfxDefs + "marts/m_mcp_tool_usage_hourly.sqlx"
+	dfxFSessions                 = dfxDefs + "marts/m_gen_ai_sessions_daily.sqlx"
+	dfxFTraj                     = dfxDefs + "marts/m_gen_ai_agent_trajectory.sqlx"
+	dfxFLogRollup                = dfxDefs + "marts/m_otel_log_volume_rollup.sqlx"
+	dfxFLogsRunWindow            = dfxDefs + "staging/stg_logs_run_window.sqlx"
+	dfxFToolUsageSrc             = dfxDefs + "sources/v_gen_ai_tool_usage.sqlx"
+	dfxFToolUsageMart            = dfxDefs + "marts/m_gen_ai_tool_usage_hourly.sqlx"
+	dfxFMetricExemplarsSrc       = dfxDefs + "sources/v_gen_ai_metric_exemplars.sqlx"
+	dfxFMetricExemplarsRunWindow = dfxDefs + "staging/stg_metric_exemplars_run_window.sqlx"
+	dfxFMetricExemplarsMart      = dfxDefs + "marts/m_gen_ai_metric_exemplars.sqlx"
+	dfxFOrphans                  = dfxDefs + "assertions/assert_no_orphan_tokens.sqlx"
+	dfxFCycles                   = dfxDefs + "assertions/assert_no_unhandled_cycles.sqlx"
+	dfxFTerra                    = dfxVariables
 )
 
 // dfxMutations are the defects that the rules have to catch. The text each one
@@ -4221,6 +4308,8 @@ var dfxMutations = []dfxMutation{
 		edit: dfxDropLine("  otel_logs_table: otel_logs"), want: "the definitions read the variable otel_logs_table, which vars does not set"},
 	{area: "settings", name: "log_rollup_enabled_by_default", file: dfxFSettings,
 		edit: dashReplaceFirst("enable_log_volume_rollup: \"false\"", "enable_log_volume_rollup: \"true\""), want: "vars.enable_log_volume_rollup is \"true\", want the placeholder false"},
+	{area: "settings", name: "metric_exemplars_enabled_by_default", file: dfxFSettings,
+		edit: dashReplaceFirst("enable_metric_exemplars_rollup: \"false\"", "enable_metric_exemplars_rollup: \"true\""), want: "vars.enable_metric_exemplars_rollup is \"true\", want the placeholder false"},
 	{area: "settings", name: "core_version_2x", file: dfxFSettings,
 		edit: dashReplaceFirst("dataformCoreVersion: 3.1.2", "dataformCoreVersion: 2.9.0"), want: `dataformCoreVersion is "2.9.0", want a pinned 3.x.y release`},
 	{area: "settings", name: "core_version_floating", file: dfxFSettings,
@@ -4266,9 +4355,21 @@ var dfxMutations = []dfxMutation{
 	{area: "actions", name: "trajectory_reads_the_view", file: dfxFTraj,
 		edit: dashReplaceAll("${ref(\"stg_spans_dedup\")}", "${ref(\"v_gen_ai_spans\")}"), want: "m_gen_ai_agent_trajectory: reads [stg_run_window v_gen_ai_spans] through ref(), want [stg_run_window stg_spans_dedup]"},
 	{area: "actions", name: "trajectory_loses_its_dependency", file: dfxFTraj,
-		edit: dashReplaceFirst("  dependencies: [\"stg_run_window\", \"stg_spans_dedup\", \"m_gen_ai_model_costs_hourly\", \"m_mcp_tool_usage_hourly\", \"m_gen_ai_sessions_daily\"],\n", ""), want: "m_gen_ai_agent_trajectory: dependencies are [], want [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily]"},
+		edit: dashReplaceFirst("  dependencies: [\"stg_run_window\", \"stg_spans_dedup\", \"m_gen_ai_model_costs_hourly\", \"m_mcp_tool_usage_hourly\", \"m_gen_ai_sessions_daily\", \"m_gen_ai_tool_usage_hourly\"],\n", ""), want: "m_gen_ai_agent_trajectory: dependencies are [], want [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily m_gen_ai_tool_usage_hourly]"},
+	{area: "actions", name: "trajectory_missing_tool_usage_dep", file: dfxFTraj,
+		edit: dashReplaceFirst(", \"m_gen_ai_tool_usage_hourly\"],\n", "],\n"), want: "m_gen_ai_agent_trajectory: dependencies are [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily], want"},
 	{area: "actions", name: "trajectory_waits_on_log_rollup", file: dfxFTraj,
-		edit: dashReplaceFirst("\"m_gen_ai_sessions_daily\"],\n", "\"m_gen_ai_sessions_daily\", \"m_otel_log_volume_rollup\"],\n"), want: "m_gen_ai_agent_trajectory: dependencies are [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily m_otel_log_volume_rollup], want"},
+		edit: dashReplaceFirst("\"m_gen_ai_tool_usage_hourly\"],\n", "\"m_gen_ai_tool_usage_hourly\", \"m_otel_log_volume_rollup\"],\n"), want: "m_gen_ai_agent_trajectory: dependencies are [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily m_gen_ai_tool_usage_hourly m_otel_log_volume_rollup], want"},
+	{area: "actions", name: "trajectory_waits_on_metric_exemplars", file: dfxFTraj,
+		edit: dashReplaceFirst("\"m_gen_ai_tool_usage_hourly\"],\n", "\"m_gen_ai_tool_usage_hourly\", \"m_gen_ai_metric_exemplars\"],\n"), want: "m_gen_ai_agent_trajectory: dependencies are [stg_run_window stg_spans_dedup m_gen_ai_model_costs_hourly m_mcp_tool_usage_hourly m_gen_ai_sessions_daily m_gen_ai_tool_usage_hourly m_gen_ai_metric_exemplars], want"},
+	{area: "actions", name: "metric_exemplars_tagged_otel_marts", file: dfxFMetricExemplarsMart,
+		edit: dashReplaceFirst("tags: [\"otel_metric_marts\"]", "tags: [\"otel_marts\"]"), want: "m_gen_ai_metric_exemplars: tags are [otel_marts], want [otel_metric_marts]"},
+	{area: "actions", name: "metric_exemplars_run_window_tagged_otel_marts", file: dfxFMetricExemplarsRunWindow,
+		edit: dashReplaceFirst("tags: [\"otel_metric_marts\"]", "tags: [\"otel_marts\"]"), want: "stg_metric_exemplars_run_window: tags are [otel_marts], want [otel_metric_marts]"},
+	{area: "actions", name: "metric_exemplars_always_enabled", file: dfxFMetricExemplarsMart,
+		edit: dfxDropLine("  disabled: "), want: "m_gen_ai_metric_exemplars: disabled is \"\", want dataform.projectConfig.vars.enable_metric_exemplars_rollup !== \"true\""},
+	{area: "actions", name: "metric_exemplars_run_window_always_enabled", file: dfxFMetricExemplarsRunWindow,
+		edit: dfxDropLine("  disabled: "), want: "stg_metric_exemplars_run_window: disabled is \"\", want"},
 	{area: "actions", name: "log_rollup_reads_trace_run_window", file: dfxFLogRollup,
 		edit: dashReplaceAll("${ref(\"stg_logs_run_window\")}", "${ref(\"stg_run_window\")}"), want: "m_otel_log_volume_rollup: reads [otel_logs stg_run_window] through ref()"},
 	{area: "actions", name: "log_rollup_tagged_otel_marts", file: dfxFLogRollup,
@@ -4325,6 +4426,12 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("INTERVAL 3 HOUR", "INTERVAL 4 HOUR"), want: "stg_logs_run_window: in an incremental run, the query differs from that of stg_run_window"},
 	{area: "refresh", name: "logs_run_window_forgets_uncommitted_window", file: dfxFLogsRunWindow,
 		edit: dashReplaceFirst("MIN(IF(is_committed,", "MAX(IF(is_committed,"), want: "stg_logs_run_window: in an incremental run, pre_operations differ from those of stg_run_window"},
+	{area: "refresh", name: "metric_exemplars_never_commits_its_window", file: dfxFMetricExemplarsMart,
+		edit: dfxDropLine("UPDATE ${ref(\"stg_metric_exemplars_run_window\")} SET is_committed = TRUE WHERE TRUE"), want: "m_gen_ai_metric_exemplars: in an incremental run, post_operations run [commit transaction], want [commit transaction commit metric_exemplars_run_window]"},
+	{area: "refresh", name: "metric_exemplars_reads_the_trace_window", file: dfxFMetricExemplarsMart,
+		edit: dashReplaceFirst("(SELECT rw.window_start FROM ${ref(\"stg_metric_exemplars_run_window\")} AS rw)", "(SELECT rw.window_start FROM ${ref(\"stg_run_window\")} AS rw)"), want: "m_gen_ai_metric_exemplars: reads stg_run_window, the run window of the other DAG"},
+	{area: "refresh", name: "metric_exemplars_run_window_lookback_drifts", file: dfxFMetricExemplarsRunWindow,
+		edit: dashReplaceFirst("INTERVAL 3 HOUR", "INTERVAL 4 HOUR"), want: "stg_metric_exemplars_run_window: in an incremental run, the query differs from that of stg_run_window"},
 	{area: "refresh", name: "window_of_one_mart_shorter", file: dfxFCosts,
 		edit: dashReplaceFirst("(SELECT rw.window_start FROM ${ref(\"stg_run_window\")} AS rw)", "TIMESTAMP_TRUNC(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 HOUR), HOUR)"), want: "m_gen_ai_model_costs_hourly: in an incremental run, window_start is"},
 	{area: "refresh", name: "window_of_the_trajectory_longer", file: dfxFTraj,
@@ -4494,6 +4601,12 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("  error_type,\n  depth,\n", "  error_type,\n  status_message,\n  depth,\n"), want: "m_gen_ai_agent_trajectory outputs status_message, which no table of the package may hold"},
 	{area: "marts", name: "trajectory_reads_status_message", file: dfxFTraj,
 		edit: dashReplaceFirst("        s.error_type,\n", "        s.error_type,\n        s.status_message,\n"), want: "the temp table trajectory_rows statement mentions status_message, which the package never reads"},
+	{area: "marts", name: "metric_exemplars_holds_span_status_message", file: dfxFMetricExemplarsMart,
+		edit: dashReplaceFirst("  span_status_code,\n", "  span_status_code,\n  span_status_message,\n"), want: "m_gen_ai_metric_exemplars outputs span_status_message, which no table of the package may hold"},
+	{area: "marts", name: "metric_exemplars_reads_span_status_message", file: dfxFMetricExemplarsMart,
+		edit: dashReplaceFirst("WHERE metric_timestamp >= window_start\n\npost_operations", "WHERE metric_timestamp >= window_start AND span_status_message IS NULL\n\npost_operations"), want: "m_gen_ai_metric_exemplars: the query mentions span_status_message, which the package never reads"},
+	{area: "marts", name: "tool_usage_mart_columns_reordered", file: dfxFToolUsageMart,
+		edit: dashReplaceFirst("  usage_hour,\n  service_name,\n", "  service_name,\n  usage_hour,\n"), want: "m_gen_ai_tool_usage_hourly: the columns differ from those of v_gen_ai_tool_usage, in its order: column 1 is service_name, want usage_hour"},
 	{area: "marts", name: "trajectory_loses_its_last_column", file: dfxFTraj,
 		edit: dashReplaceFirst("  is_leaf,\n  is_token_leaf\nFROM trajectory_rows", "  is_leaf\nFROM trajectory_rows"), want: "lacks is_token_leaf"},
 	{area: "marts", name: "trajectory_depth_limit_changed", file: dfxFTraj,
@@ -4704,9 +4817,15 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "depth_limit_documented_wrongly", file: dfxDoc,
 		edit: dashReplaceFirst("deeper than 16 levels", "deeper than 12 levels"), want: "deeper than 16 levels"},
 	{area: "docs", name: "mart_count_documented_wrongly", file: dfxDoc,
-		edit: dashReplaceFirst("the four marts and the two\nassertions read)", "the five marts and the two\nassertions read)"), want: "the four marts and the two assertions read)"},
+		edit: dashReplaceFirst("the five marts and the two\nassertions read)", "the six marts and the two\nassertions read)"), want: "the five marts and the two assertions read)"},
 	{area: "docs", name: "log_tag_undocumented", file: dfxDoc,
 		edit: dashReplaceFirst("carry the tag `otel_log_marts` instead", "carry the tag `otel_marts` too"), want: "carry the tag `otel_log_marts` instead"},
+	{area: "docs", name: "metric_tag_undocumented", file: dfxDoc,
+		edit: dashReplaceFirst("carry the tag `otel_metric_marts`", "carry the tag `otel_marts`"), want: "carry the tag `otel_metric_marts`"},
+	{area: "docs", name: "tool_usage_mart_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `m_gen_ai_tool_usage_hourly` | incremental"), want: "the action table has no row for m_gen_ai_tool_usage_hourly"},
+	{area: "docs", name: "metric_exemplars_mart_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `m_gen_ai_metric_exemplars` | incremental"), want: "the action table has no row for m_gen_ai_metric_exemplars"},
 	{area: "docs", name: "logs_run_window_row_missing", file: dfxDoc,
 		edit: dfxDropLine("| `stg_logs_run_window` | incremental"), want: "the action table has no row for stg_logs_run_window"},
 	{area: "docs", name: "logs_window_lookback_undocumented", file: dfxDoc,
@@ -4764,7 +4883,15 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "full_refresh_ordinary_run_retention_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted", "Apply the raw retention check to any targeted"), want: "lacks \"Apply the raw retention check to every post-migration run (both that first ordinary incremental run"},
 	{area: "docs", name: "full_refresh_logs_run_window_omitted", file: dfxDoc,
-		edit: dfxReplaceProse("verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted", "verify `stg_run_window` has no uncommitted"), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted"},
+		edit: dfxReplaceProse("verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted", "verify `stg_run_window` has no uncommitted"), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted"},
+	{area: "docs", name: "full_refresh_metric_exemplars_var_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh`", "`dataform run --tags otel_metric_marts --full-refresh`"), want: "lacks \"For the opt-in metric exemplars mart (disabled by default), running `dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh`"},
+	{area: "docs", name: "full_refresh_metric_exemplars_run_window_omitted", file: dfxDoc,
+		edit: dfxReplaceProse(", or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart", ""), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted"},
+	{area: "docs", name: "metric_exemplars_scan_size_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("reads all retained `otel_spans` partitions on each run", "prunes `otel_spans` partitions on each run"), want: "lacks \"reads all retained `otel_spans` partitions on each run\""},
+	{area: "docs", name: "metric_exemplars_allow_unprunable_or_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("Enable `vars.enable_metric_exemplars_rollup` only when `v_gen_ai_metric_exemplars` exists and `otel_spans` does not require a partition filter (`require_partition_filter = false`);", "Enable `vars.enable_metric_exemplars_rollup` only when `require_partition_filter` is `false` or `allow_unprunable_views` is `true`;"), want: "still implies allow_unprunable_views alone permits querying v_gen_ai_metric_exemplars under require_partition_filter"},
 	{area: "docs", name: "full_refresh_ordinary_run_26h_example_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw retention, or `spans_partition_expiration_days >= 1`"), want: "keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention"},
 	{area: "docs", name: "full_refresh_clustering_in_place_omitted", file: dfxDoc,
@@ -5094,6 +5221,7 @@ func TestDfxReaders(t *testing.T) {
 			{"DELETE FROM t WHERE x", "unrecognized"},
 			{"UPDATE `ref.stg_run_window` SET is_committed = TRUE WHERE TRUE", "commit run_window"},
 			{"UPDATE `ref.stg_logs_run_window` SET is_committed = TRUE WHERE TRUE", "commit logs_run_window"},
+			{"UPDATE `ref.stg_metric_exemplars_run_window` SET is_committed = TRUE WHERE TRUE", "commit metric_exemplars_run_window"},
 			{"UPDATE `ref.stg_logs_run_window` SET is_committed = FALSE WHERE TRUE", "unrecognized"},
 		} {
 			toks, err := dashTokenize(tc.stmt)
@@ -5310,29 +5438,107 @@ func TestDfxReaders(t *testing.T) {
 	})
 }
 
-// TestDfxPlanAgreesWithTheDashboards ties the plan of this file to the one of
-// the dashboards: both name the same marts for the same views, and every
-// declaration stands for a view of the exporter.
-func TestDfxPlanAgreesWithTheDashboards(t *testing.T) {
-	views := dashViewSQLs()
-	marts := 0
-	for _, e := range dfxPlan {
+// dfxUnmappedDashboardMarts is the closed allowlist of Dataform view-backed
+// marts that do not yet have shipped Looker Studio / Grafana template mappings
+// in dashMartForView. Every entry must exist in dfxPlan and self-retires as
+// soon as dashMartForView maps its view.
+var dfxUnmappedDashboardMarts = map[string]bool{
+	"m_gen_ai_tool_usage_hourly": true,
+	"m_gen_ai_metric_exemplars":  true,
+}
+
+func dfxPlanDashboardProblems(plan []dfxActionPlan, dashMarts map[string]string, views map[string]string, unmappedAllowlist map[string]bool) []string {
+	var p dashProblems
+	planMarts := map[string]string{}
+	seenMartNames := map[string]bool{}
+	for _, e := range plan {
 		if e.view != "" {
-			marts++
-			if got := dashMartForView[e.view]; got != e.name {
-				t.Errorf("the plan keeps the columns of %s in %s, the dashboards name %q", e.view, e.name, got)
+			planMarts[e.view] = e.name
+			seenMartNames[e.name] = true
+			dashMart, inDash := dashMarts[e.view]
+			switch {
+			case inDash && unmappedAllowlist[e.name]:
+				p.addf("%s is now mapped by the dashboards (%s); remove it from dfxUnmappedDashboardMarts", e.name, e.view)
+			case inDash && dashMart != e.name:
+				p.addf("the plan keeps the columns of %s in %s, the dashboards name %q", e.view, e.name, dashMart)
+			case !inDash && !unmappedAllowlist[e.name]:
+				p.addf("%s keeps the columns of %s, which the dashboards do not map and is not in dfxUnmappedDashboardMarts", e.name, e.view)
 			}
 			if _, ok := views[e.view]; !ok {
-				t.Errorf("%s keeps the columns of %s, which is not a view of the exporter", e.name, e.view)
+				p.addf("%s keeps the columns of %s, which is not a view of the exporter", e.name, e.view)
 			}
 		}
 		_, isView := views[e.name]
 		isRawSource := e.name == "otel_logs"
 		if (isView || isRawSource) != (e.typ == "declaration") {
-			t.Errorf("%s is a %s action, and a view/source table of the exporter is %v", e.name, e.typ, isView || isRawSource)
+			p.addf("%s is a %s action, and a view/source table of the exporter is %v", e.name, e.typ, isView || isRawSource)
 		}
 	}
-	if marts != len(dashMartForView) {
-		t.Errorf("the plan keeps the columns of %d views, the dashboards name %d marts", marts, len(dashMartForView))
+	for view, dashMart := range dashMarts {
+		if planMarts[view] != dashMart {
+			p.addf("the dashboards map %s to %s, the Dataform plan maps it to %q", view, dashMart, planMarts[view])
+		}
+	}
+	for mart := range unmappedAllowlist {
+		if !seenMartNames[mart] {
+			p.addf("dfxUnmappedDashboardMarts lists %s, which is not a view-backed mart in dfxPlan", mart)
+		}
+	}
+	return p
+}
+
+// TestDfxPlanAgreesWithTheDashboards ties the plan of this file to the one of
+// the dashboards: every dashboard view-to-mart entry matches the Dataform plan,
+// every Dataform view-backed mart is either mapped in dashMartForView or listed
+// in the closed dfxUnmappedDashboardMarts allowlist (which self-retires once
+// mapped), and every declaration stands for a view or raw source table of the
+// exporter.
+func TestDfxPlanAgreesWithTheDashboards(t *testing.T) {
+	views := dashViewSQLs()
+	if problems := dfxPlanDashboardProblems(dfxPlan, dashMartForView, views, dfxUnmappedDashboardMarts); len(problems) != 0 {
+		for _, msg := range problems {
+			t.Error(msg)
+		}
+	}
+
+	t.Run("rejects_unallowlisted_plan_mart_without_dashboard", func(t *testing.T) {
+		extraPlan := append(slices.Clone(dfxPlan), dfxActionPlan{
+			file: dfxDefs + "marts/m_gen_ai_spans_hourly.sqlx",
+			name: "m_gen_ai_spans_hourly",
+			typ:  "incremental",
+			view: "v_gen_ai_spans",
+		})
+		problems := dfxPlanDashboardProblems(extraPlan, dashMartForView, views, dfxUnmappedDashboardMarts)
+		want := "m_gen_ai_spans_hourly keeps the columns of v_gen_ai_spans, which the dashboards do not map and is not in dfxUnmappedDashboardMarts"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+
+	t.Run("retires_allowlist_entry_once_dashboard_maps_it", func(t *testing.T) {
+		mapped := maps.Clone(dashMartForView)
+		mapped["v_gen_ai_tool_usage"] = "m_gen_ai_tool_usage_hourly"
+		problems := dfxPlanDashboardProblems(dfxPlan, mapped, views, dfxUnmappedDashboardMarts)
+		want := "m_gen_ai_tool_usage_hourly is now mapped by the dashboards (v_gen_ai_tool_usage); remove it from dfxUnmappedDashboardMarts"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+
+	t.Run("rejects_stale_allowlist_entry_missing_from_plan", func(t *testing.T) {
+		staleAllowlist := maps.Clone(dfxUnmappedDashboardMarts)
+		staleAllowlist["m_retired_mart"] = true
+		problems := dfxPlanDashboardProblems(dfxPlan, dashMartForView, views, staleAllowlist)
+		want := "dfxUnmappedDashboardMarts lists m_retired_mart, which is not a view-backed mart in dfxPlan"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+}
+
+func TestDataformReadmeExemplarsPrerequisites(t *testing.T) {
+	files := dashLoadFileSet(t)
+	if problems := dfxValidateDocs(files); len(problems) != 0 {
+		t.Fatalf("deploy/dataform/README.md failed conformance:\n  %s", strings.Join(problems, "\n  "))
 	}
 }

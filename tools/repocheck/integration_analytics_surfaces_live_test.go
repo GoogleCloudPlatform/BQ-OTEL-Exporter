@@ -889,9 +889,13 @@ type dataformWorkflowSettings struct {
 }
 
 // dataformLiveVarOverrides are the --vars the live run compiles with: the log
-// rollup is opt-in (vars.enable_log_volume_rollup), and the live run enables it
-// so that its SQL runs in BigQuery too.
-var dataformLiveVarOverrides = map[string]string{"enable_log_volume_rollup": "true"}
+// rollup and metric exemplars mart are opt-in (vars.enable_log_volume_rollup,
+// vars.enable_metric_exemplars_rollup), and the live run enables both so that
+// their SQL runs in BigQuery too.
+var dataformLiveVarOverrides = map[string]string{
+	"enable_log_volume_rollup":       "true",
+	"enable_metric_exemplars_rollup": "true",
+}
 
 var (
 	dataformVarNameRE  = regexp.MustCompile(`name:\s*dataform\.projectConfig\.vars\.([A-Za-z_][A-Za-z0-9_]*)(?:\s*\|\|\s*"([^"]*)")?`)
@@ -1427,6 +1431,24 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	if committed, start := logsWindow("stg_logs_run_window full refresh check"); !committed || !start.Equal(time.Unix(0, 0)) {
 		t.Fatalf("stg_logs_run_window after full refresh = (%v, %v), want committed at the epoch", committed, start)
 	}
+	exemplarsWindow := func(label string) (bool, time.Time) {
+		rows, _ := e.mustQueryRows(ctx, t, label,
+			fmt.Sprintf("SELECT is_committed, window_start FROM `%s.%s.stg_metric_exemplars_run_window`", e.project, e.martDataset))
+		if len(rows) != 1 {
+			t.Fatalf("%s: stg_metric_exemplars_run_window = %#v, want 1 row", label, rows)
+		}
+		committed, _ := rows[0][0].(bool)
+		start, _ := rows[0][1].(time.Time)
+		return committed, start
+	}
+	if committed, start := exemplarsWindow("stg_metric_exemplars_run_window full refresh check"); !committed || !start.Equal(time.Unix(0, 0)) {
+		t.Fatalf("stg_metric_exemplars_run_window after full refresh = (%v, %v), want committed at the epoch", committed, start)
+	}
+	exemplarsProtectedColRows, _ := e.mustQueryRows(ctx, t, "m_gen_ai_metric_exemplars CLS column omission check",
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.INFORMATION_SCHEMA.COLUMNS` WHERE table_name = 'm_gen_ai_metric_exemplars' AND column_name = 'span_status_message'", e.project, e.martDataset))
+	if leaked, _ := exemplarsProtectedColRows[0][0].(int64); leaked != 0 {
+		t.Fatalf("m_gen_ai_metric_exemplars unexpectedly exposes CLS-sensitive column span_status_message (%d)", leaked)
+	}
 	// error_count never exceeds log_count and is zero exactly on the rows
 	// grouped below ERROR.
 	rollupRows, _ := e.mustQueryRows(ctx, t, "m_otel_log_volume_rollup consistency",
@@ -1440,7 +1462,9 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",
+		"m_gen_ai_tool_usage_hourly",
 		"m_gen_ai_agent_trajectory",
+		"m_gen_ai_metric_exemplars",
 	} {
 		rows, _ := e.mustQueryRows(ctx, t, "count "+mart,
 			fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.%s`", e.project, e.martDataset, mart))
@@ -1533,6 +1557,9 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	if committed, start := logsWindow("stg_logs_run_window incremental check"); !committed || !start.After(time.Now().Add(-5*time.Hour)) {
 		t.Fatalf("stg_logs_run_window after an incremental pass = (%v, %v), want committed at the bounded lookback cutoff", committed, start)
 	}
+	if committed, start := exemplarsWindow("stg_metric_exemplars_run_window incremental check"); !committed || !start.After(time.Now().Add(-5*time.Hour)) {
+		t.Fatalf("stg_metric_exemplars_run_window after an incremental pass = (%v, %v), want committed at the bounded lookback cutoff", committed, start)
+	}
 
 	incCounts1 := e.captureMartSnapshot(ctx, t)
 	if incCounts1["dim_gen_ai_model_pricing"] != pricingCnt {
@@ -1552,6 +1579,8 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 			return "SELECT * EXCEPT (user_id, agent_name, top_error_types), TO_JSON_STRING(top_error_types) AS top_error_types_json FROM " + fqn
 		case "m_gen_ai_agent_trajectory":
 			return "SELECT * EXCEPT (agent_path), TO_JSON_STRING(agent_path) AS agent_path_json FROM " + fqn
+		case "m_gen_ai_metric_exemplars":
+			return "SELECT * EXCEPT (exemplar_filtered_attributes), TO_JSON_STRING(exemplar_filtered_attributes) AS exemplar_filtered_attributes_json FROM " + fqn
 		default:
 			return "SELECT * EXCEPT (top_error_types), TO_JSON_STRING(top_error_types) AS top_error_types_json FROM " + fqn
 		}
@@ -1559,6 +1588,12 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	e.assertZeroExceptDistinct(ctx, t, "m_gen_ai_agent_trajectory vs v_gen_ai_agent_trajectory",
 		martComparableSelect(e.martDataset, "m_gen_ai_agent_trajectory", "m_gen_ai_agent_trajectory"),
 		fmt.Sprintf("SELECT * EXCEPT (status_message, agent_path), TO_JSON_STRING(agent_path) AS agent_path_json FROM `%s.%s.v_gen_ai_agent_trajectory`", e.project, e.srcDataset))
+	e.assertZeroExceptDistinct(ctx, t, "m_gen_ai_tool_usage_hourly vs v_gen_ai_tool_usage",
+		martComparableSelect(e.martDataset, "m_gen_ai_tool_usage_hourly", "m_gen_ai_tool_usage_hourly"),
+		martComparableSelect(e.srcDataset, "v_gen_ai_tool_usage", "m_gen_ai_tool_usage_hourly"))
+	e.assertZeroExceptDistinct(ctx, t, "m_gen_ai_metric_exemplars vs v_gen_ai_metric_exemplars",
+		martComparableSelect(e.martDataset, "m_gen_ai_metric_exemplars", "m_gen_ai_metric_exemplars"),
+		fmt.Sprintf("SELECT * EXCEPT (span_status_message, exemplar_filtered_attributes), TO_JSON_STRING(exemplar_filtered_attributes) AS exemplar_filtered_attributes_json FROM `%s.%s.v_gen_ai_metric_exemplars`", e.project, e.srcDataset))
 
 	incMarts := []string{
 		"stg_spans_dedup",
@@ -1566,7 +1601,9 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",
+		"m_gen_ai_tool_usage_hourly",
 		"m_gen_ai_agent_trajectory",
+		"m_gen_ai_metric_exemplars",
 	}
 	for _, mart := range incMarts {
 		e.mustExecSQL(ctx, t, "snapshot pass1 "+mart, fmt.Sprintf(
@@ -1609,7 +1646,9 @@ func (e *analyticsLiveEnv) captureMartSnapshot(ctx context.Context, t *testing.T
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",
+		"m_gen_ai_tool_usage_hourly",
 		"m_gen_ai_agent_trajectory",
+		"m_gen_ai_metric_exemplars",
 	} {
 		rows, _ := e.mustQueryRows(ctx, t, "snapshot "+mart,
 			fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.%s`", e.project, e.martDataset, mart))

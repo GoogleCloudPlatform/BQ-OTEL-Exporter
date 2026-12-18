@@ -1,0 +1,14 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Declares the hourly GenAI tool usage view as a Dataform source. It is read by
+ * m_gen_ai_tool_usage_hourly. See otel_sources.sqlx.
+ */
+config {
+  type: "declaration",
+  database: dataform.projectConfig.vars.source_project,
+  schema: dataform.projectConfig.vars.source_dataset,
+  name: "v_gen_ai_tool_usage",
+  description: "Hourly GenAI tool call, error and latency aggregates (v_gen_ai_tool_usage)."
+}
