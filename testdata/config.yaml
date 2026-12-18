@@ -87,6 +87,7 @@ bigquery/full:
     bucket: my-otel-offload-bucket
     prefix: otel
     authorizer: my-project.us.otel-gcs
+    kms_key_name: projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload
     min_bytes: 1048576
     max_object_bytes: 67108864
     max_concurrency: 4
