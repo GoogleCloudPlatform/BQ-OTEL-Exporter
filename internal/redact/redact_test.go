@@ -5,8 +5,10 @@ package redact
 
 import (
 	"bytes"
+	"fmt"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -2162,4 +2164,315 @@ func TestCopyValueRedactedBoundedSliceScrubsSecrets(t *testing.T) {
 			t.Fatalf("CopyLogRecord body[1].password = %q, want redacted", v.Str())
 		}
 	})
+}
+
+// redactCounts adds up what a Redactor reports through OnRedact.
+type redactCounts struct {
+	keys, values int
+}
+
+// countingRedactor returns a Redactor with the default blocked keys and two
+// value patterns that reports into counts.
+func countingRedactor(t *testing.T, counts *redactCounts) *Redactor {
+	t.Helper()
+	return mustNew(t, Config{
+		BlockedKeys:          DefaultBlockedKeys(),
+		BlockedValuePatterns: []string{`(?i)bearer\s+\S+`, `sk-live-[0-9a-f]+`},
+		OnRedact: func(matchType string, n int) {
+			switch matchType {
+			case MatchKey:
+				counts.keys += n
+			case MatchValue:
+				counts.values += n
+			default:
+				t.Errorf("unexpected match type %q", matchType)
+			}
+		},
+	})
+}
+
+// cloneTestLogs builds a batch with one blocked key in the resource and one
+// blocked value in the scope and in the first of two records. user tells
+// batches apart and is not a secret.
+func cloneTestLogs(user string) plog.Logs {
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc")
+	rl.Resource().Attributes().PutStr("api_key", "resource-key")
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().Attributes().PutStr("note", "scope "+secret)
+	lr := sl.LogRecords().AppendEmpty()
+	lr.Attributes().PutStr("user", user)
+	lr.Attributes().PutStr("note", "record "+secret)
+	sl.LogRecords().AppendEmpty().Attributes().PutStr("user", user)
+	return ld
+}
+
+// cloneTestLogsUserAndNote returns the two attributes of the first record.
+func cloneTestLogsUserAndNote(ld plog.Logs) (user, note string) {
+	attrs := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes()
+	u, _ := attrs.Get("user")
+	n, _ := attrs.Get("note")
+	return u.Str(), n.Str()
+}
+
+// cloneTestMetrics is buildMetrics with a gauge value that tells batches
+// apart.
+func cloneTestMetrics(value int64) pmetric.Metrics {
+	md := buildMetrics()
+	md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).SetIntValue(value)
+	return md
+}
+
+func logsJSON(t *testing.T, ld plog.Logs) string {
+	t.Helper()
+	b, err := (&plog.JSONMarshaler{}).MarshalLogs(ld)
+	if err != nil {
+		t.Fatalf("MarshalLogs: %v", err)
+	}
+	return string(b)
+}
+
+func metricsJSON(t *testing.T, md pmetric.Metrics) string {
+	t.Helper()
+	b, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(md)
+	if err != nil {
+		t.Fatalf("MarshalMetrics: %v", err)
+	}
+	return string(b)
+}
+
+// TestCloneLogsReturnsTheBatchLogsRedacted checks what a remembering Redactor
+// adds: once Logs has redacted a batch, CloneLogs returns that same redacted
+// batch. It does not scan the input, copy it, or report to OnRedact again.
+func TestCloneLogsReturnsTheBatchLogsRedacted(t *testing.T) {
+	var counts redactCounts
+	r := countingRedactor(t, &counts).Remembering()
+
+	in := cloneTestLogs("u1")
+	before := logsJSON(t, in)
+	out := r.Logs(in)
+	if out == in {
+		t.Fatal("Logs returned a batch that holds secrets as it was")
+	}
+	if want := (redactCounts{keys: 1, values: 2}); counts != want {
+		t.Fatalf("Logs reported %+v, want %+v", counts, want)
+	}
+
+	clone := r.CloneLogs(in)
+	if clone != out {
+		t.Fatal("CloneLogs built a batch of its own; want the batch Logs returned for the same input")
+	}
+	if want := (redactCounts{keys: 1, values: 2}); counts != want {
+		t.Fatalf("after CloneLogs the counts are %+v, want them unchanged at %+v", counts, want)
+	}
+	if after := logsJSON(t, in); after != before {
+		t.Fatal("the input batch was changed")
+	}
+	if !raceEnabled {
+		if allocs := testing.AllocsPerRun(100, func() { r.CloneLogs(in) }); allocs != 0 {
+			t.Fatalf("CloneLogs of a remembered batch allocates %v times, want 0", allocs)
+		}
+	}
+
+	t.Run("a batch without a match", func(t *testing.T) {
+		clean := plog.NewLogs()
+		attrs := clean.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes()
+		attrs.PutStr("user", "u1")
+		if got := r.Logs(clean); got != clean {
+			t.Fatal("Logs copied a batch without a match")
+		}
+		// A second scan would find the key added here and return a redacted
+		// copy. Changing a batch between Logs and CloneLogs is outside the
+		// contract; the test does it only to make a second scan visible.
+		attrs.PutStr("password", "added after Logs")
+		if got := r.CloneLogs(clean); got != clean {
+			t.Fatal("CloneLogs scanned a batch that Logs had already found clean")
+		}
+	})
+}
+
+// TestCloneMetricsReturnsTheBatchMetricsRedacted is
+// TestCloneLogsReturnsTheBatchLogsRedacted for metrics.
+func TestCloneMetricsReturnsTheBatchMetricsRedacted(t *testing.T) {
+	var counts redactCounts
+	r := countingRedactor(t, &counts).Remembering()
+
+	in := cloneTestMetrics(1)
+	before := metricsJSON(t, in)
+	out := r.Metrics(in)
+	if out == in {
+		t.Fatal("Metrics returned a batch that holds secrets as it was")
+	}
+	if want := (redactCounts{keys: 7, values: 1}); counts != want {
+		t.Fatalf("Metrics reported %+v, want %+v", counts, want)
+	}
+
+	clone := r.CloneMetrics(in)
+	if clone != out {
+		t.Fatal("CloneMetrics built a batch of its own; want the batch Metrics returned for the same input")
+	}
+	if want := (redactCounts{keys: 7, values: 1}); counts != want {
+		t.Fatalf("after CloneMetrics the counts are %+v, want them unchanged at %+v", counts, want)
+	}
+	if after := metricsJSON(t, in); after != before {
+		t.Fatal("the input batch was changed")
+	}
+	if !raceEnabled {
+		if allocs := testing.AllocsPerRun(100, func() { r.CloneMetrics(in) }); allocs != 0 {
+			t.Fatalf("CloneMetrics of a remembered batch allocates %v times, want 0", allocs)
+		}
+	}
+
+	t.Run("a batch without a match", func(t *testing.T) {
+		clean := pmetric.NewMetrics()
+		m := clean.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		attrs := m.SetEmptyGauge().DataPoints().AppendEmpty().Attributes()
+		attrs.PutStr("user", "u1")
+		if got := r.Metrics(clean); got != clean {
+			t.Fatal("Metrics copied a batch without a match")
+		}
+		// See TestCloneLogsReturnsTheBatchLogsRedacted for why the batch is
+		// changed here.
+		attrs.PutStr("password", "added after Metrics")
+		if got := r.CloneMetrics(clean); got != clean {
+			t.Fatal("CloneMetrics scanned a batch that Metrics had already found clean")
+		}
+	})
+}
+
+// TestCloneRemembersOneBatchPerSignal checks the limits of what is
+// remembered: the latest batch of each signal and nothing older, with any
+// other batch redacted from scratch.
+func TestCloneRemembersOneBatchPerSignal(t *testing.T) {
+	var counts redactCounts
+	plain := countingRedactor(t, &counts)
+	r := plain.Remembering()
+
+	logsA, logsB := cloneTestLogs("a"), cloneTestLogs("b")
+	metricsA, metricsB := cloneTestMetrics(1), cloneTestMetrics(2)
+	outLogsA, outMetricsA := r.Logs(logsA), r.Metrics(metricsA)
+	reported := counts
+
+	// Logs and metrics are remembered side by side.
+	if r.CloneLogs(logsA) != outLogsA || r.CloneMetrics(metricsA) != outMetricsA {
+		t.Fatal("redacting a metrics batch made the Redactor forget the logs batch, or the reverse")
+	}
+
+	// A batch that never went through Logs or Metrics is redacted on the spot.
+	cloneLogsB, cloneMetricsB := r.CloneLogs(logsB), r.CloneMetrics(metricsB)
+	if cloneLogsB == logsB || cloneLogsB == outLogsA {
+		t.Fatal("CloneLogs of an unknown batch did not build a redacted copy of it")
+	}
+	if got, want := logsJSON(t, cloneLogsB), logsJSON(t, plain.CloneLogs(logsB)); got != want {
+		t.Fatalf("CloneLogs of an unknown batch:\n got %s\nwant %s", got, want)
+	}
+	if cloneMetricsB == metricsB || cloneMetricsB == outMetricsA {
+		t.Fatal("CloneMetrics of an unknown batch did not build a redacted copy of it")
+	}
+	if got, want := metricsJSON(t, cloneMetricsB), metricsJSON(t, plain.CloneMetrics(metricsB)); got != want {
+		t.Fatalf("CloneMetrics of an unknown batch:\n got %s\nwant %s", got, want)
+	}
+	if counts != reported {
+		t.Fatalf("CloneLogs and CloneMetrics reported to OnRedact: %+v, want %+v", counts, reported)
+	}
+
+	// Redacting the next batch replaces the previous one.
+	outLogsB, outMetricsB := r.Logs(logsB), r.Metrics(metricsB)
+	if r.CloneLogs(logsB) != outLogsB || r.CloneMetrics(metricsB) != outMetricsB {
+		t.Fatal("the latest batch is not the one remembered")
+	}
+	if again := r.CloneLogs(logsA); again == outLogsA {
+		t.Fatal("the Redactor still holds the logs batch it redacted before the latest one")
+	} else if got, want := logsJSON(t, again), logsJSON(t, outLogsA); got != want {
+		t.Fatalf("CloneLogs of a forgotten batch:\n got %s\nwant %s", got, want)
+	}
+	if again := r.CloneMetrics(metricsA); again == outMetricsA {
+		t.Fatal("the Redactor still holds the metrics batch it redacted before the latest one")
+	} else if got, want := metricsJSON(t, again), metricsJSON(t, outMetricsA); got != want {
+		t.Fatalf("CloneMetrics of a forgotten batch:\n got %s\nwant %s", got, want)
+	}
+}
+
+// TestCloneWithoutRememberingKeepsNoBatch checks the Redactor that New
+// returns, which an exporter shares between all its pushes: it holds on to no
+// batch, so every CloneLogs and CloneMetrics builds a copy. It also checks
+// that Remembering changes nothing else about a Redactor.
+func TestCloneWithoutRememberingKeepsNoBatch(t *testing.T) {
+	var counts redactCounts
+	plain := countingRedactor(t, &counts)
+
+	logs, metrics := cloneTestLogs("u1"), cloneTestMetrics(1)
+	outLogs, outMetrics := plain.Logs(logs), plain.Metrics(metrics)
+	cloneLogs, cloneMetrics := plain.CloneLogs(logs), plain.CloneMetrics(metrics)
+	if cloneLogs == outLogs || cloneLogs == logs {
+		t.Fatal("CloneLogs on a Redactor that does not remember must build its own redacted copy")
+	}
+	if cloneMetrics == outMetrics || cloneMetrics == metrics {
+		t.Fatal("CloneMetrics on a Redactor that does not remember must build its own redacted copy")
+	}
+	if logsJSON(t, cloneLogs) != logsJSON(t, outLogs) || metricsJSON(t, cloneMetrics) != metricsJSON(t, outMetrics) {
+		t.Fatal("a clone disagrees with the batch Logs or Metrics returned")
+	}
+
+	remembering := plain.Remembering()
+	if remembering == plain {
+		t.Fatal("Remembering returned the Redactor it was called on, which would make that one remember too")
+	}
+	if got, want := logsJSON(t, remembering.Logs(logs)), logsJSON(t, outLogs); got != want {
+		t.Fatalf("a remembering Redactor redacts differently:\n got %s\nwant %s", got, want)
+	}
+	if got, want := remembering.MaxNestingDepth(), plain.MaxNestingDepth(); got != want {
+		t.Fatalf("MaxNestingDepth of a remembering Redactor = %d, want %d", got, want)
+	}
+	if !remembering.KeyBlocked("api_key") || remembering.KeyBlocked("user") {
+		t.Fatal("a remembering Redactor blocks different keys")
+	}
+	if again := plain.CloneLogs(logs); again == outLogs {
+		t.Fatal("a remembering Redactor made the Redactor it came from remember")
+	}
+
+	var none *Redactor
+	if got := none.Remembering(); got != nil {
+		t.Fatalf("Remembering on a nil Redactor = %v, want nil", got)
+	}
+	noOp := &Redactor{}
+	if got := noOp.Remembering().CloneLogs(logs); got != logs {
+		t.Fatal("a Redactor without rules must return the batch it is given, remembering or not")
+	}
+}
+
+// TestCloneFromOneRememberingRedactorInParallel runs Logs and CloneLogs, and
+// their metrics counterparts, from several goroutines on one remembering
+// Redactor. Each goroutine may find that another has replaced the remembered
+// batch in between, so it accepts a fresh copy as well, but never the
+// redaction of a batch other than its own.
+func TestCloneFromOneRememberingRedactorInParallel(t *testing.T) {
+	r := defaultRedactor(t, `sk-live-[0-9a-f]+`).Remembering()
+	wantNote := "record " + DefaultMaskReplacement
+
+	var wg sync.WaitGroup
+	for worker := range 8 {
+		wg.Go(func() {
+			for i := range 100 {
+				user := fmt.Sprintf("worker-%d-%d", worker, i)
+				logs := cloneTestLogs(user)
+				r.Logs(logs)
+				if gotUser, gotNote := cloneTestLogsUserAndNote(r.CloneLogs(logs)); gotUser != user || gotNote != wantNote {
+					t.Errorf("CloneLogs for %s returned a batch of user %q with note %q", user, gotUser, gotNote)
+					return
+				}
+
+				value := int64(worker*1000 + i)
+				metrics := cloneTestMetrics(value)
+				r.Metrics(metrics)
+				point := r.CloneMetrics(metrics).ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
+				if token, _ := point.Attributes().Get("access_token"); point.IntValue() != value || token.Str() != DefaultMaskReplacement {
+					t.Errorf("CloneMetrics for %d returned a batch of value %d with access_token %q", value, point.IntValue(), token.Str())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

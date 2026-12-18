@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"runtime/debug"
 	"slices"
@@ -2203,4 +2204,929 @@ func TestOffloadDuplicateKeysEmitSingleObjectRefAfterRedaction(t *testing.T) {
 			t.Errorf("decoded StreamSpanRows links[0].attributes: %v", err)
 		}
 	})
+}
+
+type countingEnvelopeOffloader struct {
+	inner             transform.EnvelopePayloadOffloader
+	conc              int
+	offloadResCalls   atomic.Int64
+	offloadScopeCalls atomic.Int64
+	offloadSpanCalls  atomic.Int64
+	offloadLogCalls   atomic.Int64
+	resErr            error
+	scopeErr          error
+}
+
+func (c *countingEnvelopeOffloader) OffloadSpan(ctx context.Context, span ptrace.Span, res pcommon.Resource, scope pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return c.inner.OffloadSpan(ctx, span, res, scope)
+}
+
+func (c *countingEnvelopeOffloader) OffloadLog(ctx context.Context, lr plog.LogRecord, res pcommon.Resource, scope pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return c.inner.OffloadLog(ctx, lr, res, scope)
+}
+
+type envCountingBlobStore struct {
+	*offload.MemoryBlobStore
+	writes atomic.Int64
+}
+
+func newEnvCountingBlobStore() *envCountingBlobStore {
+	return &envCountingBlobStore{MemoryBlobStore: offload.NewMemoryBlobStore()}
+}
+
+func (s *envCountingBlobStore) WriteObject(ctx context.Context, bucket, object, contentType string, data []byte) (string, error) {
+	s.writes.Add(1)
+	return s.MemoryBlobStore.WriteObject(ctx, bucket, object, contentType, data)
+}
+
+func (s *envCountingBlobStore) WriteCount() int {
+	return int(s.writes.Load())
+}
+
+func (c *countingEnvelopeOffloader) MaxConcurrency() int {
+	if c.conc > 0 {
+		return c.conc
+	}
+	if cp, ok := c.inner.(transform.ConcurrentPayloadOffloader); ok {
+		return cp.MaxConcurrency()
+	}
+	return 1
+}
+
+func (c *countingEnvelopeOffloader) HasEligibleResource(res pcommon.Resource) bool {
+	return c.inner.HasEligibleResource(res)
+}
+
+func (c *countingEnvelopeOffloader) HasEligibleScope(scope pcommon.InstrumentationScope) bool {
+	return c.inner.HasEligibleScope(scope)
+}
+
+func (c *countingEnvelopeOffloader) HasEligibleSpanRecord(span ptrace.Span) bool {
+	return c.inner.HasEligibleSpanRecord(span)
+}
+
+func (c *countingEnvelopeOffloader) HasEligibleLogRecord(lr plog.LogRecord) bool {
+	return c.inner.HasEligibleLogRecord(lr)
+}
+
+func (c *countingEnvelopeOffloader) OffloadResource(ctx context.Context, signal string, res pcommon.Resource) ([]transform.PayloadRef, bool, error) {
+	c.offloadResCalls.Add(1)
+	if c.resErr != nil {
+		return nil, false, c.resErr
+	}
+	return c.inner.OffloadResource(ctx, signal, res)
+}
+
+func (c *countingEnvelopeOffloader) OffloadScope(ctx context.Context, signal string, scope pcommon.InstrumentationScope) ([]transform.PayloadRef, bool, error) {
+	c.offloadScopeCalls.Add(1)
+	if c.scopeErr != nil {
+		return nil, false, c.scopeErr
+	}
+	return c.inner.OffloadScope(ctx, signal, scope)
+}
+
+func (c *countingEnvelopeOffloader) OffloadSpanRecordTracked(ctx context.Context, span ptrace.Span) (transform.OffloadReport, error) {
+	c.offloadSpanCalls.Add(1)
+	return c.inner.OffloadSpanRecordTracked(ctx, span)
+}
+
+func (c *countingEnvelopeOffloader) OffloadLogRecordTracked(ctx context.Context, lr plog.LogRecord) (transform.OffloadReport, error) {
+	c.offloadLogCalls.Add(1)
+	return c.inner.OffloadLogRecordTracked(ctx, lr)
+}
+
+func decodeObjectRefURIsAndInsertID(t *testing.T, raw []byte, md protoreflect.MessageDescriptor) ([]string, string) {
+	t.Helper()
+	msg := dynamicpb.NewMessage(md)
+	if err := proto.Unmarshal(raw, msg); err != nil {
+		t.Fatalf("proto.Unmarshal: %v", err)
+	}
+	list := msg.Get(md.Fields().ByName("object_refs")).List()
+	out := make([]string, list.Len())
+	for i := 0; i < list.Len(); i++ {
+		rm := list.Get(i).Message()
+		d := rm.Descriptor().Fields()
+		out[i] = rm.Get(d.ByName("uri")).String()
+	}
+	var insertID string
+	if f := md.Fields().ByName("insert_id"); f != nil && msg.Has(f) {
+		insertID = msg.Get(f).String()
+	}
+	return out, insertID
+}
+
+func TestEnvelopeOffloadLogObjectRefsOrderMatchesTracked(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	newOff := func(t *testing.T) *offload.Offloader {
+		t.Helper()
+		off, err := offload.New(offload.NewMemoryBlobStore(), offload.Options{
+			Bucket:         "order-bucket",
+			Prefix:         "otel",
+			MinBytes:       32,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 4,
+			Now:            func() time.Time { return fixedTime },
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		return off
+	}
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "order-svc")
+	rl.Resource().Attributes().PutStr("res.blob", strings.Repeat("R", 64))
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().SetName("order-scope")
+	sl.Scope().Attributes().PutStr("scope.blob", strings.Repeat("S", 64))
+	lr := sl.LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	bodyMap := lr.Body().SetEmptyMap()
+	bodyMap.PutStr("b_first", strings.Repeat("1", 64))
+	bodyMap.PutStr("b_second", strings.Repeat("2", 64))
+	lr.Attributes().PutStr("attr.blob", strings.Repeat("A", 64))
+
+	// Compute reference ordering from OffloadLogTracked on cloned inputs.
+	refLR := plog.NewLogRecord()
+	lr.CopyTo(refLR)
+	refRes := pcommon.NewResource()
+	rl.Resource().CopyTo(refRes)
+	refScope := pcommon.NewInstrumentationScope()
+	sl.Scope().CopyTo(refScope)
+	wantReport, err := newOff(t).OffloadLogTracked(context.Background(), refLR, refRes, refScope)
+	if err != nil {
+		t.Fatalf("OffloadLogTracked: %v", err)
+	}
+	wantURIs := make([]string, len(wantReport.Refs))
+	for i, r := range wantReport.Refs {
+		wantURIs[i] = r.ObjectRef.URI
+	}
+	if len(wantURIs) != 5 {
+		t.Fatalf("wantURIs len = %d, want 5 (%v)", len(wantURIs), wantURIs)
+	}
+
+	spy := &countingEnvelopeOffloader{inner: newOff(t), conc: 4}
+	opts := transform.Options{
+		Limits:           transform.DefaultLimits(),
+		Now:              func() time.Time { return fixedTime },
+		PayloadOffloader: spy,
+		Contract:         schema.ContractV1Candidate,
+	}
+	rows, rejects := transform.LogRows(ld, opts)
+	if len(rejects) != 0 || len(rows) != 1 {
+		t.Fatalf("LogRows = (%d, %+v), want (1, [])", len(rows), rejects)
+	}
+	if spy.offloadResCalls.Load() != 1 || spy.offloadScopeCalls.Load() != 1 || spy.offloadLogCalls.Load() != 1 {
+		t.Fatalf("LogRows envelope calls = (res=%d, scope=%d, rec=%d), want (1, 1, 1)",
+			spy.offloadResCalls.Load(), spy.offloadScopeCalls.Load(), spy.offloadLogCalls.Load())
+	}
+	gotRowRefs := rows[0]["object_refs"].([]transform.Row)
+	gotRowURIs := make([]string, len(gotRowRefs))
+	for i, r := range gotRowRefs {
+		gotRowURIs[i] = r["uri"].(string)
+	}
+	if !slices.Equal(gotRowURIs, wantURIs) {
+		t.Fatalf("LogRows object_refs URIs = %v, want %v", gotRowURIs, wantURIs)
+	}
+
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	logMD := buildTestMessageDescriptor(t, "env_order_logs", logEnc.Descriptor())
+	streamSpy := &countingEnvelopeOffloader{inner: newOff(t), conc: 4}
+	opts.PayloadOffloader = streamSpy
+	enc, kept, sRej, drops := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+	if len(enc) != 1 || !slices.Equal(kept, []int{0}) || len(sRej) != 0 || len(drops) != 0 {
+		t.Fatalf("StreamLogRows = (enc=%d, kept=%v, rej=%+v, drops=%+v)", len(enc), kept, sRej, drops)
+	}
+	gotStreamURIs, _ := decodeObjectRefURIsAndInsertID(t, enc[0], logMD)
+	if !slices.Equal(gotStreamURIs, wantURIs) {
+		t.Fatalf("StreamLogRows object_refs URIs = %v, want %v", gotStreamURIs, wantURIs)
+	}
+}
+
+func TestEnvelopeOffloadThreeStepLifecycleConcurrentRace(t *testing.T) {
+	const batchSize = 100
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 140 // inline ceiling 140B (> 120B <offloaded:...> URI); offload threshold 200B -> [141..199] is ineligible oversized!
+
+	newSpy := func(t *testing.T) (*countingEnvelopeOffloader, *envCountingBlobStore) {
+		t.Helper()
+		store := newEnvCountingBlobStore()
+		off, err := offload.New(store, offload.Options{
+			Bucket:         "lifecycle-bucket",
+			Prefix:         "otel",
+			MinBytes:       200,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 4,
+			Now:            func() time.Time { return fixedTime },
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		return &countingEnvelopeOffloader{inner: off, conc: 4}, store
+	}
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+
+	t.Run("ineligible_170B_resource_rejected_with_zero_resource_encodes", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("ineligible.res", strings.Repeat("x", 170))
+		ss := rs.ScopeSpans().AppendEmpty()
+		for i := range batchSize {
+			sp := ss.Spans().AppendEmpty()
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+			sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+			sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		}
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("ineligible.res", strings.Repeat("x", 170))
+		sl := rl.ScopeLogs().AppendEmpty()
+		for i := range batchSize {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			lr.Body().SetStr("small")
+		}
+
+		for _, mode := range []string{"span_rows", "span_stream", "log_rows", "log_stream"} {
+			spy, store := newSpy(t)
+			var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+			opts := transform.WithTestHooks(transform.Options{
+				Limits:             lim,
+				Now:                func() time.Time { return fixedTime },
+				PayloadOffloader:   spy,
+				Contract:           schema.ContractV1Candidate,
+				SynthesizeInsertID: true,
+			},
+				func() { resEnc.Add(1) },
+				func() { scopeEnc.Add(1) },
+				func() { recEnc.Add(1) },
+				func() { shaCalls.Add(1) },
+				func() { envChecks.Add(1) },
+			)
+
+			var rej []transform.Rejection
+			switch mode {
+			case "span_rows":
+				rows, r := transform.SpanRows(td, opts)
+				if len(rows) != 0 {
+					t.Fatalf("%s rows = %d, want 0", mode, len(rows))
+				}
+				rej = r
+			case "span_stream":
+				enc, _, r, _ := transform.StreamSpanRows(td, opts, 1<<20, spanEnc)
+				if len(enc) != 0 {
+					t.Fatalf("%s enc = %d, want 0", mode, len(enc))
+				}
+				rej = r
+			case "log_rows":
+				rows, r := transform.LogRows(ld, opts)
+				if len(rows) != 0 {
+					t.Fatalf("%s rows = %d, want 0", mode, len(rows))
+				}
+				rej = r
+			case "log_stream":
+				enc, _, r, _ := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+				if len(enc) != 0 {
+					t.Fatalf("%s enc = %d, want 0", mode, len(enc))
+				}
+				rej = r
+			}
+			if len(rej) != batchSize || rej[0].Reason != transform.ReasonValueSize || rej[0].FieldPath != "resource.attributes" {
+				t.Fatalf("%s rejects = (len=%d, first=%+v), want %d ReasonValueSize(resource.attributes)", mode, len(rej), rej, batchSize)
+			}
+			if resEnc.Load() != 0 || scopeEnc.Load() != 0 || recEnc.Load() != 0 || shaCalls.Load() != 0 {
+				t.Fatalf("%s hooks = (res=%d, scope=%d, rec=%d, sha=%d), want all 0",
+					mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), shaCalls.Load())
+			}
+			if store.WriteCount() != 0 {
+				t.Fatalf("%s store writes = %d, want 0", mode, store.WriteCount())
+			}
+		}
+	})
+
+	t.Run("eligible_300B_resource_offloaded_once_and_encoded_once_across_100_children", func(t *testing.T) {
+		wantResVal := strings.Repeat("R", 300)
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "conc-svc")
+		rs.Resource().Attributes().PutStr("big.res", wantResVal)
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.Scope().SetName("conc-scope")
+		for i := range batchSize {
+			sp := ss.Spans().AppendEmpty()
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+			sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+			sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+			if i%10 == 0 {
+				sp.Attributes().PutStr("child.big", fmt.Sprintf("%s-%03d", strings.Repeat("C", 296), i))
+			} else {
+				sp.Attributes().PutStr("child.small", "ok")
+			}
+		}
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "conc-svc")
+		rl.Resource().Attributes().PutStr("big.res", wantResVal)
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("conc-scope")
+		for i := range batchSize {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			if i%10 == 0 {
+				lr.Body().SetStr(fmt.Sprintf("%s-%03d", strings.Repeat("B", 296), i))
+			} else {
+				lr.Body().SetStr("small")
+			}
+		}
+
+		for _, mode := range []string{"span_rows", "span_stream", "log_rows", "log_stream"} {
+			spy, store := newSpy(t)
+			var resEnc, scopeEnc, recEnc, envChecks atomic.Int64
+			opts := transform.WithTestHooks(transform.Options{
+				Limits:             lim,
+				Now:                func() time.Time { return fixedTime },
+				PayloadOffloader:   spy,
+				Contract:           schema.ContractV1Candidate,
+				SynthesizeInsertID: true,
+			},
+				func() { resEnc.Add(1) },
+				func() { scopeEnc.Add(1) },
+				func() { recEnc.Add(1) },
+				nil,
+				func() { envChecks.Add(1) },
+			)
+
+			switch mode {
+			case "span_rows":
+				rows, rej := transform.SpanRows(td, opts)
+				if len(rej) != 0 || len(rows) != batchSize {
+					t.Fatalf("%s = (%d, %+v), want (%d, [])", mode, len(rows), rej, batchSize)
+				}
+			case "span_stream":
+				enc, kept, rej, drops := transform.StreamSpanRows(td, opts, 1<<20, spanEnc)
+				if len(rej) != 0 || len(drops) != 0 || len(enc) != batchSize || len(kept) != batchSize {
+					t.Fatalf("%s = (%d, %d, %+v, %+v)", mode, len(enc), len(kept), rej, drops)
+				}
+			case "log_rows":
+				rows, rej := transform.LogRows(ld, opts)
+				if len(rej) != 0 || len(rows) != batchSize {
+					t.Fatalf("%s = (%d, %+v), want (%d, [])", mode, len(rows), rej, batchSize)
+				}
+			case "log_stream":
+				enc, kept, rej, drops := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+				if len(rej) != 0 || len(drops) != 0 || len(enc) != batchSize || len(kept) != batchSize {
+					t.Fatalf("%s = (%d, %d, %+v, %+v)", mode, len(enc), len(kept), rej, drops)
+				}
+			}
+
+			if spy.offloadResCalls.Load() != 1 {
+				t.Fatalf("%s OffloadResource calls = %d, want 1", mode, spy.offloadResCalls.Load())
+			}
+			if resEnc.Load() != 1 || scopeEnc.Load() != 1 || recEnc.Load() != batchSize {
+				t.Fatalf("%s encode hooks = (res=%d, scope=%d, rec=%d), want (1, 1, %d)",
+					mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), batchSize)
+			}
+			// 1 shared resource blob + 10 distinct child blobs = 11 writes.
+			if store.WriteCount() != 11 {
+				t.Fatalf("%s store WriteCount = %d, want 11", mode, store.WriteCount())
+			}
+		}
+
+		// Caller's input resource must remain unmutated.
+		if got, _ := rs.Resource().Attributes().Get("big.res"); got.Str() != wantResVal {
+			t.Fatalf("caller span resource mutated: got len=%d", len(got.Str()))
+		}
+		if got, _ := rl.Resource().Attributes().Get("big.res"); got.Str() != wantResVal {
+			t.Fatalf("caller log resource mutated: got len=%d", len(got.Str()))
+		}
+	})
+}
+
+func TestEnvelopeOffload1000RecordsDedupAndInsertIDFidelity(t *testing.T) {
+	const batchSize = 1000
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	bigServiceName := "checkout-service-" + strings.Repeat("n", 260)
+	bigResAttr := strings.Repeat("R", 300)
+	bigScopeAttr := strings.Repeat("S", 300)
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
+	rl.Resource().Attributes().PutStr("service.name", bigServiceName)
+	rl.Resource().Attributes().PutStr("res.prompt_template", bigResAttr)
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.SetSchemaUrl("https://opentelemetry.io/schemas/1.40.0")
+	sl.Scope().SetName("genai.logger")
+	sl.Scope().Attributes().PutStr("scope.system_instruction", bigScopeAttr)
+	for i := range batchSize {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+		lr.Body().SetStr(fmt.Sprintf("msg-%d", i))
+	}
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", bigServiceName)
+	rs.Resource().Attributes().PutStr("res.prompt_template", bigResAttr)
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().SetName("genai.tracer")
+	ss.Scope().Attributes().PutStr("scope.system_instruction", bigScopeAttr)
+	for i := range batchSize {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, byte(i >> 8), byte(i), 15, 16})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, byte(i >> 8), byte(i + 1)})
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+	}
+
+	// Compute reference pre-offload insert_ids without any PayloadOffloader.
+	baseOpts := transform.Options{
+		Limits:             transform.DefaultLimits(),
+		Now:                func() time.Time { return fixedTime },
+		Contract:           schema.ContractV1Candidate,
+		SynthesizeInsertID: true,
+	}
+	wantLogRows, wantRej := transform.LogRows(ld, baseOpts)
+	if len(wantRej) != 0 || len(wantLogRows) != batchSize {
+		t.Fatalf("reference LogRows = (%d, %+v)", len(wantLogRows), wantRej)
+	}
+
+	newSpy := func(t *testing.T) (*countingEnvelopeOffloader, *envCountingBlobStore) {
+		t.Helper()
+		store := newEnvCountingBlobStore()
+		off, err := offload.New(store, offload.Options{
+			Bucket:         "dedup1000-bucket",
+			Prefix:         "otel",
+			MinBytes:       200,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 4,
+			Now:            func() time.Time { return fixedTime },
+		})
+		if err != nil {
+			t.Fatalf("offload.New: %v", err)
+		}
+		return &countingEnvelopeOffloader{inner: off, conc: 4}, store
+	}
+
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 128
+
+	// 1. LogRows 1,000-record verification.
+	spyLogs, storeLogs := newSpy(t)
+	var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+	logOpts := transform.WithTestHooks(transform.Options{
+		Limits:             lim,
+		Now:                func() time.Time { return fixedTime },
+		PayloadOffloader:   spyLogs,
+		Contract:           schema.ContractV1Candidate,
+		SynthesizeInsertID: true,
+	},
+		func() { resEnc.Add(1) },
+		func() { scopeEnc.Add(1) },
+		func() { recEnc.Add(1) },
+		func() { shaCalls.Add(1) },
+		func() { envChecks.Add(1) },
+	)
+	gotLogRows, gotLogRej := transform.LogRows(ld, logOpts)
+	if len(gotLogRej) != 0 || len(gotLogRows) != batchSize {
+		t.Fatalf("LogRows = (%d, %+v), want (%d, [])", len(gotLogRows), gotLogRej, batchSize)
+	}
+	if resEnc.Load() != 1 || scopeEnc.Load() != 1 || recEnc.Load() != batchSize || envChecks.Load() != 2 {
+		t.Fatalf("LogRows hooks = (res=%d, scope=%d, rec=%d, envChecks=%d), want (1, 1, %d, 2)",
+			resEnc.Load(), scopeEnc.Load(), recEnc.Load(), envChecks.Load(), batchSize)
+	}
+	if spyLogs.offloadResCalls.Load() != 1 || spyLogs.offloadScopeCalls.Load() != 1 || spyLogs.offloadLogCalls.Load() != 0 {
+		t.Fatalf("LogRows offload calls = (res=%d, scope=%d, rec=%d), want (1, 1, 0)",
+			spyLogs.offloadResCalls.Load(), spyLogs.offloadScopeCalls.Load(), spyLogs.offloadLogCalls.Load())
+	}
+	// 2 resource blobs (service.name + res.prompt_template) + 1 scope blob = 3 writes.
+	if storeLogs.WriteCount() != 3 {
+		t.Fatalf("LogRows store WriteCount = %d, want 3", storeLogs.WriteCount())
+	}
+	for i := range batchSize {
+		if gotLogRows[i]["insert_id"] != wantLogRows[i]["insert_id"] {
+			t.Fatalf("LogRows[%d] insert_id = %v, want %v (must match pre-offload origin)",
+				i, gotLogRows[i]["insert_id"], wantLogRows[i]["insert_id"])
+		}
+		if gotLogRows[i]["service_name"] != bigServiceName {
+			t.Fatalf("LogRows[%d] service_name = %v, want pre-offload %q",
+				i, gotLogRows[i]["service_name"], bigServiceName)
+		}
+	}
+
+	// 2. StreamLogRows 1,000-record verification.
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	logMD := buildTestMessageDescriptor(t, "dedup1000_logs", logEnc.Descriptor())
+	spyStreamLogs, storeStreamLogs := newSpy(t)
+	resEnc.Store(0)
+	scopeEnc.Store(0)
+	recEnc.Store(0)
+	envChecks.Store(0)
+	logOpts.PayloadOffloader = spyStreamLogs
+	encLogs, keptLogs, sLogRej, lDrops := transform.StreamLogRows(ld, logOpts, 1<<20, logEnc)
+	if len(sLogRej) != 0 || len(lDrops) != 0 || len(encLogs) != batchSize || len(keptLogs) != batchSize {
+		t.Fatalf("StreamLogRows = (%d, %d, %+v, %+v)", len(encLogs), len(keptLogs), sLogRej, lDrops)
+	}
+	if resEnc.Load() != 1 || scopeEnc.Load() != 1 || recEnc.Load() != batchSize || envChecks.Load() != 2 {
+		t.Fatalf("StreamLogRows hooks = (res=%d, scope=%d, rec=%d, envChecks=%d), want (1, 1, %d, 2)",
+			resEnc.Load(), scopeEnc.Load(), recEnc.Load(), envChecks.Load(), batchSize)
+	}
+	if spyStreamLogs.offloadResCalls.Load() != 1 || spyStreamLogs.offloadScopeCalls.Load() != 1 || storeStreamLogs.WriteCount() != 3 {
+		t.Fatalf("StreamLogRows offload = (res=%d, scope=%d, writes=%d), want (1, 1, 3)",
+			spyStreamLogs.offloadResCalls.Load(), spyStreamLogs.offloadScopeCalls.Load(), storeStreamLogs.WriteCount())
+	}
+	for i := range batchSize {
+		_, gotInsertID := decodeObjectRefURIsAndInsertID(t, encLogs[i], logMD)
+		if gotInsertID != wantLogRows[i]["insert_id"] {
+			t.Fatalf("StreamLogRows[%d] insert_id = %q, want %v", i, gotInsertID, wantLogRows[i]["insert_id"])
+		}
+	}
+
+	// 3. SpanRows + StreamSpanRows 1,000-record verification.
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	for _, mode := range []string{"rows", "stream"} {
+		spySpans, storeSpans := newSpy(t)
+		resEnc.Store(0)
+		scopeEnc.Store(0)
+		recEnc.Store(0)
+		envChecks.Store(0)
+		spanOpts := transform.WithTestHooks(transform.Options{
+			Limits:           lim,
+			Now:              func() time.Time { return fixedTime },
+			PayloadOffloader: spySpans,
+			Contract:         schema.ContractV1Candidate,
+		},
+			func() { resEnc.Add(1) },
+			func() { scopeEnc.Add(1) },
+			func() { recEnc.Add(1) },
+			nil,
+			func() { envChecks.Add(1) },
+		)
+		if mode == "rows" {
+			sRows, sRej := transform.SpanRows(td, spanOpts)
+			if len(sRej) != 0 || len(sRows) != batchSize {
+				t.Fatalf("SpanRows = (%d, %+v)", len(sRows), sRej)
+			}
+			if sRows[0]["service_name"] != bigServiceName {
+				t.Fatalf("SpanRows service_name = %v, want pre-offload %q", sRows[0]["service_name"], bigServiceName)
+			}
+		} else {
+			sEnc, sKept, sRej, sDrops := transform.StreamSpanRows(td, spanOpts, 1<<20, spanEnc)
+			if len(sRej) != 0 || len(sDrops) != 0 || len(sEnc) != batchSize || len(sKept) != batchSize {
+				t.Fatalf("StreamSpanRows = (%d, %d, %+v, %+v)", len(sEnc), len(sKept), sRej, sDrops)
+			}
+		}
+		if resEnc.Load() != 1 || scopeEnc.Load() != 1 || recEnc.Load() != batchSize || envChecks.Load() != 2 {
+			t.Fatalf("spans(%s) hooks = (res=%d, scope=%d, rec=%d, envChecks=%d), want (1, 1, %d, 2)",
+				mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), envChecks.Load(), batchSize)
+		}
+		if spySpans.offloadResCalls.Load() != 1 || spySpans.offloadScopeCalls.Load() != 1 || storeSpans.WriteCount() != 3 {
+			t.Fatalf("spans(%s) offload = (res=%d, scope=%d, writes=%d), want (1, 1, 3)",
+				mode, spySpans.offloadResCalls.Load(), spySpans.offloadScopeCalls.Load(), storeSpans.WriteCount())
+		}
+	}
+}
+
+func TestEnvelopeOffloadSkipsUploadsWhenAllChildrenStructurallyInvalid(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	store := newEnvCountingBlobStore()
+	off, err := offload.New(store, offload.Options{
+		Bucket:         "invalid-children-bucket",
+		Prefix:         "otel",
+		MinBytes:       100,
+		MaxObjectBytes: 4096,
+		MaxConcurrency: 4,
+		Now:            func() time.Time { return fixedTime },
+	})
+	if err != nil {
+		t.Fatalf("offload.New: %v", err)
+	}
+	spy := &countingEnvelopeOffloader{inner: off, conc: 4}
+	lim := transform.DefaultLimits()
+	lim.MaxAttributeCount = 2
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("big.res", strings.Repeat("R", 256))
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().Attributes().PutStr("big.scope", strings.Repeat("S", 256))
+	for i := range 20 {
+		sp := ss.Spans().AppendEmpty()
+		if i%2 == 0 {
+			// Contract error: empty trace_id.
+			sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+			sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		} else {
+			// Pre-offload structural limit error: child attribute count > 2.
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+			sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+			sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+			sp.Attributes().PutInt("a", 1)
+			sp.Attributes().PutInt("b", 2)
+			sp.Attributes().PutInt("c", 3)
+		}
+	}
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("big.res", strings.Repeat("R", 256))
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().Attributes().PutStr("big.scope", strings.Repeat("S", 256))
+	for i := range 20 {
+		lr := sl.LogRecords().AppendEmpty()
+		if i%2 == 0 {
+			lr.SetTimestamp(pcommon.Timestamp(uint64(math.MaxInt64) + 1))
+		} else {
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Attributes().PutInt("a", 1)
+			lr.Attributes().PutInt("b", 2)
+			lr.Attributes().PutInt("c", 3)
+		}
+	}
+
+	var resEnc, scopeEnc atomic.Int64
+	opts := transform.WithTestHooks(transform.Options{
+		Limits:           lim,
+		Now:              func() time.Time { return fixedTime },
+		PayloadOffloader: spy,
+	},
+		func() { resEnc.Add(1) },
+		func() { scopeEnc.Add(1) },
+		nil, nil, nil,
+	)
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	if rows, rej := transform.SpanRows(td, opts); len(rows) != 0 || len(rej) != 20 {
+		t.Fatalf("SpanRows = (%d, %d), want (0, 20)", len(rows), len(rej))
+	}
+	if enc, _, rej, _ := transform.StreamSpanRows(td, opts, 1<<20, spanEnc); len(enc) != 0 || len(rej) != 20 {
+		t.Fatalf("StreamSpanRows = (%d, %d), want (0, 20)", len(enc), len(rej))
+	}
+	if rows, rej := transform.LogRows(ld, opts); len(rows) != 0 || len(rej) != 20 {
+		t.Fatalf("LogRows = (%d, %d), want (0, 20)", len(rows), len(rej))
+	}
+	if enc, _, rej, _ := transform.StreamLogRows(ld, opts, 1<<20, logEnc); len(enc) != 0 || len(rej) != 20 {
+		t.Fatalf("StreamLogRows = (%d, %d), want (0, 20)", len(enc), len(rej))
+	}
+	if store.WriteCount() != 0 || spy.offloadResCalls.Load() != 0 || spy.offloadScopeCalls.Load() != 0 {
+		t.Fatalf("uploads = (writes=%d, resCalls=%d, scopeCalls=%d), want all 0",
+			store.WriteCount(), spy.offloadResCalls.Load(), spy.offloadScopeCalls.Load())
+	}
+	if resEnc.Load() != 0 || scopeEnc.Load() != 0 {
+		t.Fatalf("encode hooks = (res=%d, scope=%d), want (0, 0)", resEnc.Load(), scopeEnc.Load())
+	}
+}
+
+func TestEnvelopeOffloadErrorInjectionSkipsValidChildrenOnly(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	lim := transform.DefaultLimits()
+	lim.MaxAttributeCount = 2
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("big.res", strings.Repeat("R", 256))
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().Attributes().PutStr("big.scope", strings.Repeat("S", 256))
+	for i := range 5 {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		switch i {
+		case 1:
+			// Missing trace_id -> rejected structurally.
+		case 3:
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+			sp.Attributes().PutInt("a", 1)
+			sp.Attributes().PutInt("b", 2)
+			sp.Attributes().PutInt("c", 3) // Over attribute count -> rejected structurally.
+		default:
+			sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+		}
+	}
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("big.res", strings.Repeat("R", 256))
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().Attributes().PutStr("big.scope", strings.Repeat("S", 256))
+	for i := range 5 {
+		lr := sl.LogRecords().AppendEmpty()
+		switch i {
+		case 1:
+			lr.SetTimestamp(pcommon.Timestamp(uint64(math.MaxInt64) + 1))
+		case 3:
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Attributes().PutInt("a", 1)
+			lr.Attributes().PutInt("b", 2)
+			lr.Attributes().PutInt("c", 3)
+		default:
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			lr.Body().SetStr("ok")
+		}
+	}
+
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+	boom := errors.New("transient gcs failure")
+
+	for _, failAt := range []string{"resource", "scope"} {
+		for _, conc := range []int{1, 4} {
+			for _, mode := range []string{"span_rows", "span_stream", "log_rows", "log_stream"} {
+				t.Run(fmt.Sprintf("%s_conc%d_%s", failAt, conc, mode), func(t *testing.T) {
+					off, err := offload.New(offload.NewMemoryBlobStore(), offload.Options{
+						Bucket:         "err-bucket",
+						Prefix:         "otel",
+						MinBytes:       100,
+						MaxObjectBytes: 4096,
+						MaxConcurrency: conc,
+						Now:            func() time.Time { return fixedTime },
+					})
+					if err != nil {
+						t.Fatalf("offload.New: %v", err)
+					}
+					spy := &countingEnvelopeOffloader{inner: off, conc: conc}
+					if failAt == "resource" {
+						spy.resErr = boom
+					} else {
+						spy.scopeErr = boom
+					}
+
+					var errIdx []int
+					var mu sync.Mutex
+					opts := transform.Options{
+						Limits:           lim,
+						Now:              func() time.Time { return fixedTime },
+						PayloadOffloader: spy,
+						OnOffloadError: func(index int, gotErr error) {
+							if !errors.Is(gotErr, boom) {
+								t.Errorf("OnOffloadError(%d) err = %v, want %v", index, gotErr, boom)
+							}
+							mu.Lock()
+							errIdx = append(errIdx, index)
+							mu.Unlock()
+						},
+					}
+
+					var rej []transform.Rejection
+					switch mode {
+					case "span_rows":
+						rows, r := transform.SpanRows(td, opts)
+						if len(rows) != 0 {
+							t.Fatalf("rows = %d, want 0", len(rows))
+						}
+						rej = r
+					case "span_stream":
+						enc, _, r, _ := transform.StreamSpanRows(td, opts, 1<<20, spanEnc)
+						if len(enc) != 0 {
+							t.Fatalf("enc = %d, want 0", len(enc))
+						}
+						rej = r
+					case "log_rows":
+						rows, r := transform.LogRows(ld, opts)
+						if len(rows) != 0 {
+							t.Fatalf("rows = %d, want 0", len(rows))
+						}
+						rej = r
+					case "log_stream":
+						enc, _, r, _ := transform.StreamLogRows(ld, opts, 1<<20, logEnc)
+						if len(enc) != 0 {
+							t.Fatalf("enc = %d, want 0", len(enc))
+						}
+						rej = r
+					}
+
+					sort.Ints(errIdx)
+					if !slices.Equal(errIdx, []int{0, 2, 4}) {
+						t.Fatalf("OnOffloadError indices = %v, want [0 2 4]", errIdx)
+					}
+					if len(rej) != 2 || rej[0].Index != 1 || rej[1].Index != 3 {
+						t.Fatalf("rejects = %+v, want indices [1 3]", rej)
+					}
+				})
+			}
+		}
+	}
+}
+
+type legacyOnlyMockOffloader struct {
+	conc  int
+	calls atomic.Int64
+}
+
+func (m *legacyOnlyMockOffloader) MaxConcurrency() int { return m.conc }
+
+func (m *legacyOnlyMockOffloader) OffloadSpan(_ context.Context, span ptrace.Span, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	m.calls.Add(1)
+	if v, ok := span.Attributes().Get("big"); ok && len(v.Str()) > 32 {
+		v.SetStr("<offloaded:gs://legacy/s>")
+		return []transform.PayloadRef{{AttributePath: "attributes.big", ObjectRef: transform.ObjectRef{URI: "gs://legacy/s"}}}, nil
+	}
+	return nil, nil
+}
+
+func (m *legacyOnlyMockOffloader) OffloadLog(_ context.Context, lr plog.LogRecord, _ pcommon.Resource, _ pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	m.calls.Add(1)
+	if lr.Body().Type() == pcommon.ValueTypeStr && len(lr.Body().Str()) > 32 {
+		lr.Body().SetStr("<offloaded:gs://legacy/l>")
+		return []transform.PayloadRef{{AttributePath: "body", ObjectRef: transform.ObjectRef{URI: "gs://legacy/l"}}}, nil
+	}
+	return nil, nil
+}
+
+func TestLegacyPayloadOffloaderFallbackWithoutEnvelopeInterface(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	spanEnc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(spans): %v", err)
+	}
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(logs): %v", err)
+	}
+
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	for i := range 4 {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, byte(i + 1)})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		sp.Attributes().PutStr("big", strings.Repeat("x", 64))
+	}
+
+	ld := plog.NewLogs()
+	sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+	for i := range 4 {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+		lr.Body().SetStr(strings.Repeat("y", 64))
+	}
+
+	for _, conc := range []int{1, 4} {
+		mock := &legacyOnlyMockOffloader{conc: conc}
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 40
+		opts := transform.Options{
+			Limits:           lim,
+			Now:              func() time.Time { return fixedTime },
+			PayloadOffloader: mock,
+		}
+		if rows, rej := transform.SpanRows(td, opts); len(rej) != 0 || len(rows) != 4 {
+			t.Fatalf("conc=%d SpanRows = (%d, %+v)", conc, len(rows), rej)
+		}
+		if enc, _, rej, _ := transform.StreamSpanRows(td, opts, 1<<20, spanEnc); len(rej) != 0 || len(enc) != 4 {
+			t.Fatalf("conc=%d StreamSpanRows = (%d, %+v)", conc, len(enc), rej)
+		}
+		if rows, rej := transform.LogRows(ld, opts); len(rej) != 0 || len(rows) != 4 {
+			t.Fatalf("conc=%d LogRows = (%d, %+v)", conc, len(rows), rej)
+		}
+		if enc, _, rej, _ := transform.StreamLogRows(ld, opts, 1<<20, logEnc); len(rej) != 0 || len(enc) != 4 {
+			t.Fatalf("conc=%d StreamLogRows = (%d, %+v)", conc, len(enc), rej)
+		}
+		if mock.calls.Load() != 16 {
+			t.Fatalf("conc=%d legacy mock calls = %d, want 16", conc, mock.calls.Load())
+		}
+	}
 }

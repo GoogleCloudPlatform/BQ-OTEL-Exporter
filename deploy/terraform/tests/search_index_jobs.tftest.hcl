@@ -18,8 +18,10 @@ mock_provider "google" {
 }
 
 variables {
-  project_id            = "test-project"
-  enable_search_indexes = true
+  project_id                      = "test-project"
+  spans_partition_expiration_days = 90
+  enable_search_indexes           = true
+  enable_metrics_search_index     = true
 }
 
 run "disabled_creates_no_jobs" {

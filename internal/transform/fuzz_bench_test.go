@@ -5,12 +5,15 @@ package transform
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -20,6 +23,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/otlpjson"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
@@ -935,6 +939,222 @@ func BenchmarkLogQuarantineRowsWideFlatMap4096(b *testing.B) {
 		rows := LogQuarantineRows(ld, entries, opts)
 		if len(rows) != 1 {
 			b.Fatalf("len(rows) = %d, want 1", len(rows))
+		}
+	}
+}
+
+type benchEnvelopeOffloader struct {
+	minBytes   int
+	resCalls   atomic.Int64
+	scopeCalls atomic.Int64
+}
+
+func (o *benchEnvelopeOffloader) MaxConcurrency() int { return 4 }
+
+func (o *benchEnvelopeOffloader) hasEligibleMap(m pcommon.Map) bool {
+	found := false
+	m.Range(func(_ string, v pcommon.Value) bool {
+		if v.Type() == pcommon.ValueTypeStr && len(v.Str()) >= o.minBytes {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func (o *benchEnvelopeOffloader) offloadMap(signal, prefix string, m pcommon.Map) ([]PayloadRef, bool) {
+	var refs []PayloadRef
+	m.Range(func(k string, v pcommon.Value) bool {
+		if v.Type() == pcommon.ValueTypeStr && len(v.Str()) >= o.minBytes {
+			sum := sha256.Sum256([]byte(v.Str()))
+			uri := "gs://bench-bucket/otel/" + signal + "/" + hex.EncodeToString(sum[:])
+			v.SetStr("<offloaded:" + uri + ">")
+			refs = append(refs, PayloadRef{
+				AttributePath: prefix + "." + k,
+				ByteSize:      int64(len(v.Str())),
+				ObjectRef:     ObjectRef{URI: uri},
+			})
+		}
+		return true
+	})
+	return refs, len(refs) > 0
+}
+
+func (o *benchEnvelopeOffloader) OffloadSpan(_ context.Context, span ptrace.Span, res pcommon.Resource, scope pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	r1, _ := o.offloadMap(schema.SignalSpans, "resource.attributes", res.Attributes())
+	r2, _ := o.offloadMap(schema.SignalSpans, "instrumentation_scope.attributes", scope.Attributes())
+	r3, _ := o.offloadMap(schema.SignalSpans, "attributes", span.Attributes())
+	return slices.Concat(r1, r2, r3), nil
+}
+
+func (o *benchEnvelopeOffloader) OffloadLog(_ context.Context, lr plog.LogRecord, res pcommon.Resource, scope pcommon.InstrumentationScope) ([]PayloadRef, error) {
+	var bodyRefs []PayloadRef
+	if lr.Body().Type() == pcommon.ValueTypeStr && len(lr.Body().Str()) >= o.minBytes {
+		sum := sha256.Sum256([]byte(lr.Body().Str()))
+		uri := "gs://bench-bucket/otel/logs/" + hex.EncodeToString(sum[:])
+		lr.Body().SetStr("<offloaded:" + uri + ">")
+		bodyRefs = append(bodyRefs, PayloadRef{AttributePath: "body", ObjectRef: ObjectRef{URI: uri}})
+	}
+	r1, _ := o.offloadMap(schema.SignalLogs, "resource.attributes", res.Attributes())
+	r2, _ := o.offloadMap(schema.SignalLogs, "instrumentation_scope.attributes", scope.Attributes())
+	r3, _ := o.offloadMap(schema.SignalLogs, "attributes", lr.Attributes())
+	return slices.Concat(bodyRefs, r1, r2, r3), nil
+}
+
+func (o *benchEnvelopeOffloader) HasEligibleResource(res pcommon.Resource) bool {
+	return o.hasEligibleMap(res.Attributes())
+}
+
+func (o *benchEnvelopeOffloader) HasEligibleScope(scope pcommon.InstrumentationScope) bool {
+	return o.hasEligibleMap(scope.Attributes())
+}
+
+func (o *benchEnvelopeOffloader) HasEligibleSpanRecord(span ptrace.Span) bool {
+	return o.hasEligibleMap(span.Attributes())
+}
+
+func (o *benchEnvelopeOffloader) HasEligibleLogRecord(lr plog.LogRecord) bool {
+	return (lr.Body().Type() == pcommon.ValueTypeStr && len(lr.Body().Str()) >= o.minBytes) ||
+		o.hasEligibleMap(lr.Attributes())
+}
+
+func (o *benchEnvelopeOffloader) OffloadResource(_ context.Context, signal string, res pcommon.Resource) ([]PayloadRef, bool, error) {
+	o.resCalls.Add(1)
+	refs, mut := o.offloadMap(signal, "resource.attributes", res.Attributes())
+	return refs, mut, nil
+}
+
+func (o *benchEnvelopeOffloader) OffloadScope(_ context.Context, signal string, scope pcommon.InstrumentationScope) ([]PayloadRef, bool, error) {
+	o.scopeCalls.Add(1)
+	refs, mut := o.offloadMap(signal, "instrumentation_scope.attributes", scope.Attributes())
+	return refs, mut, nil
+}
+
+func (o *benchEnvelopeOffloader) OffloadSpanRecordTracked(_ context.Context, span ptrace.Span) (OffloadReport, error) {
+	refs, mut := o.offloadMap(schema.SignalSpans, "attributes", span.Attributes())
+	return OffloadReport{Refs: refs, Mutated: mut}, nil
+}
+
+func (o *benchEnvelopeOffloader) OffloadLogRecordTracked(_ context.Context, lr plog.LogRecord) (OffloadReport, error) {
+	var bodyRefs []PayloadRef
+	if lr.Body().Type() == pcommon.ValueTypeStr && len(lr.Body().Str()) >= o.minBytes {
+		sum := sha256.Sum256([]byte(lr.Body().Str()))
+		uri := "gs://bench-bucket/otel/logs/" + hex.EncodeToString(sum[:])
+		lr.Body().SetStr("<offloaded:" + uri + ">")
+		bodyRefs = append(bodyRefs, PayloadRef{AttributePath: "body", ObjectRef: ObjectRef{URI: uri}})
+	}
+	attrRefs, _ := o.offloadMap(schema.SignalLogs, "attributes", lr.Attributes())
+	refs := slices.Concat(bodyRefs, attrRefs)
+	return OffloadReport{Refs: refs, BodyRefCount: len(bodyRefs), Mutated: len(refs) > 0}, nil
+}
+
+type benchLogWireSink struct{}
+
+func (benchLogWireSink) EncodeLogResource(attrs pcommon.Map, _ uint32) []byte {
+	return []byte(otlpjson.EncodePlainMap(attrs))
+}
+
+func (benchLogWireSink) EncodeLogScope(name, version string, attrs pcommon.Map, _ uint32) []byte {
+	return []byte(name + ":" + version + ":" + otlpjson.EncodePlainMap(attrs))
+}
+
+func (benchLogWireSink) EncodeLogWire(in *LogWireInput, _ int) ([]byte, int, bool) {
+	var buf []byte
+	buf = append(buf, in.ResourceWire...)
+	buf = append(buf, in.ScopeWire...)
+	buf = append(buf, in.InsertID...)
+	buf = otlpjson.AppendPlainMap(buf, in.Record.Attributes())
+	return buf, len(buf), false
+}
+
+func benchEnvelopeOffloadLogs1000() plog.Logs {
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "bench-envelope-agent")
+	rl.Resource().Attributes().PutStr("gen_ai.system_prompt", strings.Repeat("P", 4096))
+	rl.Resource().Attributes().PutStr("k8s.cluster.name", "prod-us-central1")
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.Scope().SetName("opentelemetry.instrumentation.genai")
+	sl.Scope().Attributes().PutStr("scope.tool_manifest", strings.Repeat("T", 2048))
+	for i := range 1000 {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)*1000))
+		lr.SetSeverityNumber(plog.SeverityNumberInfo)
+		lr.SetSeverityText("INFO")
+		lr.Body().SetStr("short turn event")
+		lr.Attributes().PutInt("turn.index", int64(i))
+	}
+	return ld
+}
+
+func BenchmarkLogRowsEnvelopeOffload1000(b *testing.B) {
+	ld := benchEnvelopeOffloadLogs1000()
+	off := &benchEnvelopeOffloader{minBytes: 512}
+	var resEnc, scopeEnc, envChecks atomic.Int64
+	lim := DefaultLimits()
+	lim.MaxValueBytes = 256
+	opts := Options{
+		Limits:                lim,
+		Now:                   func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+		PayloadOffloader:      off,
+		Contract:              schema.ContractV1Candidate,
+		SynthesizeInsertID:    true,
+		onEncodeResource:      func() { resEnc.Add(1) },
+		onEncodeScope:         func() { scopeEnc.Add(1) },
+		onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		off.resCalls.Store(0)
+		off.scopeCalls.Store(0)
+		resEnc.Store(0)
+		scopeEnc.Store(0)
+		envChecks.Store(0)
+		rows, rejects := LogRows(ld, opts)
+		if len(rows) != 1000 || len(rejects) != 0 {
+			b.Fatalf("unexpected result: rows=%d rejects=%d", len(rows), len(rejects))
+		}
+		if off.resCalls.Load() != 1 || off.scopeCalls.Load() != 1 || resEnc.Load() != 1 || scopeEnc.Load() != 1 || envChecks.Load() != 2 {
+			b.Fatalf("envelope counts = (offRes=%d, offScope=%d, encRes=%d, encScope=%d, envChecks=%d), want (1, 1, 1, 1, 2)",
+				off.resCalls.Load(), off.scopeCalls.Load(), resEnc.Load(), scopeEnc.Load(), envChecks.Load())
+		}
+	}
+}
+
+func BenchmarkStreamLogRowsEnvelopeOffload1000(b *testing.B) {
+	ld := benchEnvelopeOffloadLogs1000()
+	off := &benchEnvelopeOffloader{minBytes: 512}
+	var resEnc, scopeEnc, envChecks atomic.Int64
+	lim := DefaultLimits()
+	lim.MaxValueBytes = 256
+	opts := Options{
+		Limits:                lim,
+		Now:                   func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+		PayloadOffloader:      off,
+		Contract:              schema.ContractV1Candidate,
+		SynthesizeInsertID:    true,
+		onEncodeResource:      func() { resEnc.Add(1) },
+		onEncodeScope:         func() { scopeEnc.Add(1) },
+		onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+	}
+	var sink benchLogWireSink
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		off.resCalls.Store(0)
+		off.scopeCalls.Store(0)
+		resEnc.Store(0)
+		scopeEnc.Store(0)
+		envChecks.Store(0)
+		enc, kept, rejects, drops := StreamLogRows(ld, opts, 1<<20, sink)
+		if len(enc) != 1000 || len(kept) != 1000 || len(rejects) != 0 || len(drops) != 0 {
+			b.Fatalf("unexpected result: enc=%d kept=%d rejects=%d drops=%d", len(enc), len(kept), len(rejects), len(drops))
+		}
+		if off.resCalls.Load() != 1 || off.scopeCalls.Load() != 1 || resEnc.Load() != 1 || scopeEnc.Load() != 1 || envChecks.Load() != 2 {
+			b.Fatalf("envelope counts = (offRes=%d, offScope=%d, encRes=%d, encScope=%d, envChecks=%d), want (1, 1, 1, 1, 2)",
+				off.resCalls.Load(), off.scopeCalls.Load(), resEnc.Load(), scopeEnc.Load(), envChecks.Load())
 		}
 	}
 }
