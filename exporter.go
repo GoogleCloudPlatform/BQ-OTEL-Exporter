@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -66,28 +67,39 @@ const scopeRead = "https://www.googleapis.com/auth/bigquery.readonly"
 // scopeStorageReadWrite authorizes uploading offloaded payloads to GCS.
 const scopeStorageReadWrite = "https://www.googleapis.com/auth/devstorage.read_write"
 
-// retryHorizonMargin is how much of exporterhelper's retry budget the
-// writer's retry horizon leaves for the attempt that finds a stream outage
-// past it, so that attempt can still quarantine the batch before the retry
-// sender gives up on it.
-const retryHorizonMargin = 30 * time.Second
-
 // writerRetryHorizon derives the signal writer's retry horizon from the
-// retry_on_failure settings. A sustained stream outage stays retryable until
-// it is this old; the first attempt that finds it older fails the batch
-// permanently, which routes the rows to the quarantine table when quarantine
-// is enabled. A budget longer than twice the margin keeps retryHorizonMargin
-// of it in hand, and a shorter one is used whole. With retries disabled
-// exporterhelper makes a single attempt, and with no elapsed-time limit it
-// never gives up, so neither has a horizon.
-func writerRetryHorizon(cfg configretry.BackOffConfig) time.Duration {
-	if !cfg.Enabled || cfg.MaxElapsedTime <= 0 {
+// retry_on_failure settings and the attempt timeout. A sustained stream
+// outage stays retryable until it is this old; the first attempt that finds
+// it older fails the batch permanently, which routes the rows to the
+// quarantine table when quarantine is enabled.
+//
+// The horizon has to expire before exporterhelper's retry sender gives up,
+// or the batch is dropped instead. The sender gives up once the backoff
+// after a failed attempt would end past max_elapsed_time, so its last
+// attempt fails later than max_elapsed_time less the longest backoff: the
+// larger of initial_interval and max_interval, stretched by
+// randomization_factor. That attempt reaches its verdict at most one
+// timeout before it fails, and an outage the batch's first attempt found
+// began at most one timeout after the batch started, so at the last verdict
+// the outage is older than max_elapsed_time less the longest backoff and
+// two timeouts. That is the horizon: 845s with the default settings, which
+// still rides out a ten-minute outage. A budget too short to leave any gets
+// a 1ns horizon, so only the first failure of an outage is retried.
+//
+// With retries disabled exporterhelper makes a single attempt, and the
+// writer fails stream outages permanently from the start instead
+// (WriterOptions.RetryDisabled). With no elapsed-time limit the sender never
+// gives up. Neither has a horizon.
+func writerRetryHorizon(retry configretry.BackOffConfig, attemptTimeout time.Duration) time.Duration {
+	if !retry.Enabled || retry.MaxElapsedTime <= 0 {
 		return 0
 	}
-	if cfg.MaxElapsedTime > 2*retryHorizonMargin {
-		return cfg.MaxElapsedTime - retryHorizonMargin
+	longestWait := math.Ceil(float64(max(retry.InitialInterval, retry.MaxInterval, 0)) * (1 + math.Abs(retry.RandomizationFactor)))
+	margin := longestWait + 2*float64(max(attemptTimeout, 0))
+	if margin < float64(retry.MaxElapsedTime) {
+		return retry.MaxElapsedTime - time.Duration(margin)
 	}
-	return cfg.MaxElapsedTime
+	return time.Nanosecond
 }
 
 // newManagedWriterClient is the external constructor seam. Keeping it narrow
@@ -1318,7 +1330,8 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
 		Logger:              e.logger,
-		RetryHorizon:        writerRetryHorizon(e.cfg.BackOffConfig),
+		RetryHorizon:        writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout),
+		RetryDisabled:       !e.cfg.BackOffConfig.Enabled,
 		Now:                 e.writerNow,
 	})
 	e.writerMu.Lock()

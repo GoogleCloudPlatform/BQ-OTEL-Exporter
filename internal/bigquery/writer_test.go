@@ -8737,13 +8737,15 @@ func (c *recreateClock) Advance(d time.Duration) {
 
 // outageFactory opens streams whose appends all fail with appendErr, or fails
 // stream creation itself with createErr, and records the virtual time of
-// every creation that reached it.
+// every creation that reached it. When next is set, the next append on any
+// stream returns it instead, once.
 type outageFactory struct {
 	clock *recreateClock
 
 	mu        sync.Mutex
 	appendErr error
 	createErr error
+	next      appendResult
 	created   []time.Time
 }
 
@@ -8757,6 +8759,10 @@ func (f *outageFactory) create(context.Context, ...managedwriter.WriterOption) (
 	return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r := f.next; r != nil {
+			f.next = nil
+			return r, nil
+		}
 		return fakeResult{err: f.appendErr}, nil
 	}}, nil
 }
@@ -8765,6 +8771,18 @@ func (f *outageFactory) setAppendErr(err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.appendErr = err
+}
+
+func (f *outageFactory) setCreateErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createErr = err
+}
+
+func (f *outageFactory) setNext(r appendResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.next = r
 }
 
 func (f *outageFactory) creations() []time.Time {
@@ -8814,8 +8832,9 @@ func sustainedOutageErrors(t *testing.T) map[string]outageCase {
 }
 
 // exporterDefaultRetryHorizon is the horizon the exporter derives from its
-// default 900s retry budget.
-const exporterDefaultRetryHorizon = 870 * time.Second
+// default retry settings: the 900s budget less the longest jittered retry
+// wait (30s max interval scaled by 1.5) and two 5s attempt timeouts.
+const exporterDefaultRetryHorizon = 845 * time.Second
 
 // isRecreateRefusal reports a batch the cooldown sent back to exporterhelper
 // before it reached stream creation.
@@ -9192,5 +9211,562 @@ func TestWriterRecreateGovernorConcurrentPoolIsRaceFree(t *testing.T) {
 	wg.Wait()
 	if len(f.creations()) == 0 {
 		t.Fatal("no stream was ever created")
+	}
+}
+
+// waitClosed fails the test unless ch closes within a real-time bound that
+// only a hang can exceed.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// awaitOutcome returns the outcome an asynchronous append sends on ch, and
+// fails the test if none arrives within a real-time bound that only a hang
+// can exceed.
+func awaitOutcome(t *testing.T, ch <-chan AppendOutcome, what string) AppendOutcome {
+	t.Helper()
+	select {
+	case out := <-ch:
+		return out
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+		return AppendOutcome{}
+	}
+}
+
+// A bare FailedPrecondition from stream creation itself earns the same single
+// fresh stream as one from an append. Once the fresh creation fails too,
+// every batch fails permanently, including the ones refused during the
+// cooldown that follows, and no further stream is attempted until it has
+// passed.
+func TestWriterPreconditionCreationFailuresStayPermanentThroughCooldown(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, createErr: status.Error(codes.FailedPrecondition, "precondition failed")}
+	w := newOutageWriter(clock, f, 0)
+	core, logs := observer.New(zap.WarnLevel)
+	w.opts.Logger = zap.New(core)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
+		t.Fatalf("first creation failure: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+		t.Fatalf("fresh creation failure: verdict %+v, want permanent without a stream recreation", out.Verdict)
+	}
+	for _, step := range []time.Duration{0, 500 * time.Millisecond} {
+		clock.Advance(step)
+		if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("refused during the cooldown: verdict %+v, want permanent", out.Verdict)
+		}
+		if n := len(f.creations()); n != 2 {
+			t.Fatalf("refused during the cooldown: %d stream creations, want 2", n)
+		}
+	}
+
+	// Once the cooldown has passed, one creation probes the table again.
+	clock.Advance(500 * time.Millisecond)
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("probe after the cooldown: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := len(f.creations()); n != 3 {
+		t.Fatalf("probe after the cooldown: %d stream creations, want 3", n)
+	}
+	if n := logs.FilterMessageSnippet("precondition").Len(); n != 1 {
+		t.Fatalf("logged %d precondition warnings, want exactly one per streak", n)
+	}
+
+	f.setCreateErr(nil)
+	clock.Advance(time.Second)
+	for i := range 2 {
+		if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+			t.Fatalf("append %d after the precondition cleared failed: %v", i+1, out.Err)
+		}
+	}
+}
+
+// When the single fresh stream fails its precondition too, the pool's other
+// slots, which have no stream yet, must not each open one: their batches fail
+// permanently like the failing slot's, until a cooldown has passed.
+func TestWriterExhaustedPreconditionRefusesColdPoolSlots(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, appendErr: status.Error(codes.FailedPrecondition, "precondition failed")}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 4
+	core, logs := observer.New(zap.WarnLevel)
+	w.opts.Logger = zap.New(core)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
+		t.Fatalf("first failure: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("failure on the fresh stream: verdict %+v, want permanent", out.Verdict)
+	}
+	for i := range 4 {
+		if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("append %d after the fresh stream failed: verdict %+v, want permanent", i+1, out.Verdict)
+		}
+	}
+	if n := len(f.creations()); n != 2 {
+		t.Fatalf("created %d streams, want the original and exactly one fresh one", n)
+	}
+
+	clock.Advance(time.Second)
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("probe after the cooldown: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := len(f.creations()); n != 3 {
+		t.Fatalf("probe after the cooldown: %d stream creations, want 3", n)
+	}
+	if n := logs.FilterMessageSnippet("precondition").Len(); n != 1 {
+		t.Fatalf("logged %d precondition warnings, want exactly one per streak", n)
+	}
+
+	f.setAppendErr(nil)
+	clock.Advance(time.Second)
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+		t.Fatalf("append after the precondition cleared failed: %v", out.Err)
+	}
+}
+
+// A bare FailedPrecondition on a stream opened before the streak's latest
+// counted failure still earns its fresh stream. A sibling slot's stream that
+// was opened in between predates the precondition too, so its failing the
+// same way is no evidence that a fresh stream would.
+func TestWriterPreconditionOnStaleStreamStillGetsFreshStream(t *testing.T) {
+	clock := newRecreateClock()
+	precondition := status.Error(codes.FailedPrecondition, "precondition failed")
+	results := []*controlledResult{newControlledResult(), newControlledResult(), newControlledResult()}
+	var created atomic.Int32
+	w := &Writer{
+		opts: WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     1000,
+			MaxInflightRequests: 1,
+			StreamPoolSize:      2,
+			Now:                 clock.Now,
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			k := int(created.Add(1)) - 1
+			var r appendResult = fakeResult{err: precondition}
+			if k < len(results) {
+				r = results[k]
+			}
+			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+				return r, nil
+			}}, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	appendAsync := func() <-chan AppendOutcome {
+		ch := make(chan AppendOutcome, 1)
+		go func() { ch <- w.Append(ctx, [][]byte{{1}}) }()
+		return ch
+	}
+
+	// Each slot opens a stream and has a batch in flight on it.
+	first := appendAsync()
+	waitClosed(t, results[0].started, "the first stream's result wait")
+	second := appendAsync()
+	waitClosed(t, results[1].started, "the second stream's result wait")
+
+	// The first slot's table goes missing, the streak's first failure, and
+	// that slot opens a third stream for the next batch.
+	results[0].complete(tableNotFoundErr(t))
+	if out := awaitOutcome(t, first, "the first stream's append"); !out.Verdict.StreamRecreate {
+		t.Fatalf("table not found: verdict %+v, want a stream recreation", out.Verdict)
+	}
+	third := appendAsync()
+	waitClosed(t, results[2].started, "the third stream's result wait")
+
+	// A bare precondition then fails the second stream, which predates the
+	// streak, and the third, which predates the precondition. Neither is the
+	// fresh stream the precondition is owed.
+	results[1].complete(precondition)
+	if out := awaitOutcome(t, second, "the second stream's append"); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
+		t.Fatalf("precondition on a stream from before the streak: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+	results[2].complete(precondition)
+	if out := awaitOutcome(t, third, "the third stream's append"); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
+		t.Fatalf("precondition on a stream opened before it: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+
+	// Only when the fresh stream fails the same way is the batch permanent.
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("precondition on the fresh stream: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := created.Load(); n != 4 {
+		t.Fatalf("created %d streams, want 4", n)
+	}
+}
+
+// Once a cooldown has expired, the first slot to need a stream probes the
+// table, and the pool's other slots wait for that probe instead of each
+// opening a stream of their own at the same moment.
+func TestWriterRecreateProbeSerializesPoolCreations(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 4
+	var (
+		calls    atomic.Int32
+		blocking atomic.Bool
+	)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	w.factory = func(ctx context.Context, opts ...managedwriter.WriterOption) (stream, error) {
+		calls.Add(1)
+		if blocking.CompareAndSwap(true, false) {
+			close(entered)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return f.create(ctx, opts...)
+	}
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("creation failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+	clock.Advance(time.Second)
+	f.setCreateErr(nil)
+	blocking.Store(true)
+
+	probe := make(chan AppendOutcome, 1)
+	go func() { probe <- w.Append(ctx, [][]byte{{1}}) }()
+	waitClosed(t, entered, "the probe's stream creation")
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
+			t.Fatalf("append %d while the probe creates its stream: verdict %+v (error %v), want a retryable refusal",
+				i+1, out.Verdict, out.Err)
+		}
+	}
+	if n := calls.Load(); n != 4 {
+		t.Fatalf("factory called %d times, want the 3 failed creations and the probe", n)
+	}
+
+	close(gate)
+	if out := awaitOutcome(t, probe, "the probe's append"); out.Err != nil {
+		t.Fatalf("probe on the recovered table failed: %v", out.Err)
+	}
+}
+
+// With retries disabled nothing replays a retryable batch, so a failure that
+// needs a fresh stream is permanent from the start and the exporter can
+// quarantine its rows. The stream is still replaced, under the usual
+// cooldown, so the outage ends as soon as the table is back.
+func TestWriterRetryDisabledFailsStreamOutagesPermanently(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.RetryDisabled = true
+	core, logs := observer.New(zap.WarnLevel)
+	w.opts.Logger = zap.New(core)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		out := w.Append(ctx, [][]byte{{1}})
+		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("failure %d: verdict %+v, want permanent without a stream recreation", i+1, out.Verdict)
+		}
+		if n := len(f.creations()); n != i+1 {
+			t.Fatalf("failure %d: %d stream creations, want %d", i+1, n, i+1)
+		}
+	}
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("refused during the cooldown: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := len(f.creations()); n != 3 {
+		t.Fatalf("a refused batch reached stream creation: %d creations, want 3", n)
+	}
+	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != 1 {
+		t.Fatalf("logged %d retries-disabled warnings, want exactly one per streak", n)
+	}
+
+	clock.Advance(time.Second)
+	f.setAppendErr(nil)
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+		t.Fatalf("append after the cooldown on a healed table failed: %v", out.Err)
+	}
+	f.setAppendErr(tableNotFoundErr(t))
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("first failure of a new outage: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != 2 {
+		t.Fatalf("logged %d retries-disabled warnings over two outages, want one each", n)
+	}
+}
+
+// Past the retry horizon batches fail permanently, but each cooldown still
+// lets one creation probe the table, and once it is back an acknowledgement
+// ends the streak: the next outage gets immediate recreations and a fresh
+// horizon.
+func TestWriterRetryHorizonProbeRecoversAndResetsStreak(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
+	w := newOutageWriter(clock, f, 10*time.Second)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+	clock.Advance(10 * time.Second)
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("probe at the horizon: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := len(f.creations()); n != 4 {
+		t.Fatalf("probe at the horizon: %d stream creations, want 4", n)
+	}
+	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
+		t.Fatalf("refused past the horizon: verdict %+v, want permanent", out.Verdict)
+	}
+	if n := len(f.creations()); n != 4 {
+		t.Fatalf("refused past the horizon: %d stream creations, want 4", n)
+	}
+
+	clock.Advance(2 * time.Second)
+	f.setAppendErr(nil)
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+		t.Fatalf("probe on the recovered table failed: %v", out.Err)
+	}
+	f.setAppendErr(tableNotFoundErr(t))
+	for i := range 2 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("new outage failure %d: verdict %+v, want an immediate stream recreation", i+1, out.Verdict)
+		}
+	}
+}
+
+// An acknowledgement that arrives after its attempt gave up on it still
+// proves the stream works, so it ends the failure streak like any other: the
+// next failures recreate their streams at once.
+func TestWriterLateCleanAckEndsRecreateStreak(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
+	w := newOutageWriter(clock, f, 0)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+	clock.Advance(time.Second)
+	pending := newControlledResult()
+	f.setNext(pending)
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	done := make(chan AppendOutcome, 1)
+	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
+	waitClosed(t, pending.started, "the probe's result wait")
+	cancelAttempt()
+	if out := awaitOutcome(t, done, "the abandoned append"); out.Verdict.Class != Uncertain {
+		t.Fatalf("attempt ended before its result: verdict %+v, want uncertain", out.Verdict)
+	}
+
+	pending.complete(nil)
+	w.drainWG.Wait()
+	for i := range 2 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("failure %d after the late acknowledgement: verdict %+v, want an immediate stream recreation", i+1, out.Verdict)
+		}
+	}
+}
+
+// The outage a governor log reports is how long the streak has lasted, so it
+// is never negative, even when the clock steps back during the streak.
+func TestWriterRecreateOutageIsNeverNegative(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
+	w := newOutageWriter(clock, f, 0)
+	core, logs := observer.New(zap.InfoLevel)
+	w.opts.Logger = zap.New(core)
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+	clock.Advance(-time.Minute)
+	if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
+		t.Fatalf("after the clock stepped back: verdict %+v, want a cooldown refusal", out.Verdict)
+	}
+	cooling := logs.FilterMessageSnippet("cooling down").All()
+	if len(cooling) != 1 {
+		t.Fatalf("logged %d cooldown warnings, want 1", len(cooling))
+	}
+	if got := cooling[0].ContextMap()["outage"]; got != time.Duration(0) {
+		t.Fatalf("cooldown warning outage = %v, want 0", got)
+	}
+
+	// A late acknowledgement, after the clock stepped back further, ends the
+	// streak with a zero outage too.
+	clock.Advance(61 * time.Second)
+	pending := newControlledResult()
+	f.setNext(pending)
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	done := make(chan AppendOutcome, 1)
+	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
+	waitClosed(t, pending.started, "the probe's result wait")
+	cancelAttempt()
+	awaitOutcome(t, done, "the abandoned append")
+	clock.Advance(-2 * time.Minute)
+	pending.complete(nil)
+	w.drainWG.Wait()
+	recovered := logs.FilterMessageSnippet("recovered").All()
+	if len(recovered) != 1 {
+		t.Fatalf("logged %d recovery entries, want 1", len(recovered))
+	}
+	if got := recovered[0].ContextMap()["outage"]; got != time.Duration(0) {
+		t.Fatalf("recovery outage = %v, want 0", got)
+	}
+}
+
+// gatedProbeFactory wraps f so that the first factory call after arm blocks
+// until gate is closed, ignoring its context, and closes entered when it
+// starts. calls counts every factory call.
+type gatedProbeFactory struct {
+	f        *outageFactory
+	calls    atomic.Int32
+	blocking atomic.Bool
+	entered  chan struct{}
+	gate     chan struct{}
+}
+
+func newGatedProbeFactory(f *outageFactory) *gatedProbeFactory {
+	return &gatedProbeFactory{f: f, entered: make(chan struct{}), gate: make(chan struct{})}
+}
+
+func (g *gatedProbeFactory) arm() { g.blocking.Store(true) }
+
+func (g *gatedProbeFactory) create(ctx context.Context, opts ...managedwriter.WriterOption) (stream, error) {
+	g.calls.Add(1)
+	if g.blocking.CompareAndSwap(true, false) {
+		close(g.entered)
+		<-g.gate
+	}
+	return g.f.create(ctx, opts...)
+}
+
+// failStreamCreations runs n appends whose stream creations fail, so the
+// writer's failure streak reaches n.
+func failStreamCreations(t *testing.T, w *Writer, n int) {
+	t.Helper()
+	for i := range n {
+		if out := w.Append(context.Background(), [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("creation failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+}
+
+// A probe whose caller stops waiting for it still settles with the governor
+// when its factory call returns: its failure counts against the streak, and
+// once the longer cooldown that failure starts has passed, the next creation
+// probes the table.
+func TestWriterAbandonedProbeStillCountsAndMakesWay(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+	w := newOutageWriter(clock, f, 0)
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	failStreamCreations(t, w, 3)
+	clock.Advance(time.Second)
+	g.arm()
+	attemptCtx, cancelAttempt := context.WithCancel(ctx)
+	defer cancelAttempt()
+	done := make(chan AppendOutcome, 1)
+	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
+	waitClosed(t, g.entered, "the probe's stream creation")
+	cancelAttempt()
+	if out := awaitOutcome(t, done, "the abandoned append"); out.Verdict.Label != LabelCanceled {
+		t.Fatalf("append that stopped waiting for the probe: verdict %+v, want canceled", out.Verdict)
+	}
+
+	close(g.gate)
+	w.constructorWG.Wait()
+	if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
+		t.Fatalf("after the abandoned probe failed: verdict %+v (error %v), want a cooldown refusal", out.Verdict, out.Err)
+	}
+	if n := g.calls.Load(); n != 4 {
+		t.Fatalf("factory called %d times, want the 3 failed creations and the probe", n)
+	}
+
+	clock.Advance(2 * time.Second)
+	f.setCreateErr(nil)
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+		t.Fatalf("probe on the recovered table failed: %v", out.Err)
+	}
+	if n := g.calls.Load(); n != 5 {
+		t.Fatalf("factory called %d times, want 5", n)
+	}
+}
+
+// A probe its slot aborts, as a shared stream pool's retirement does, keeps
+// its claim until its factory call returns and then makes way for the next
+// creation.
+func TestWriterAbortedProbeMakesWayForTheNext(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+	w := newOutageWriter(clock, f, 0)
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	failStreamCreations(t, w, 3)
+	clock.Advance(time.Second)
+	f.setCreateErr(nil)
+	g.arm()
+	done := make(chan AppendOutcome, 1)
+	go func() { done <- w.Append(ctx, [][]byte{{1}}) }()
+	waitClosed(t, g.entered, "the probe's stream creation")
+
+	w.mu.Lock()
+	slot := w.slots[0]
+	w.mu.Unlock()
+	slot.mu.Lock()
+	slot.abortStreamCreationLocked(errStreamRetired)
+	slot.mu.Unlock()
+	if out := awaitOutcome(t, done, "the append waiting for the aborted probe"); !isRecreateRefusal(out.Verdict) {
+		t.Fatalf("append whose probe was aborted: verdict %+v (error %v), want a refusal to wait for the probe",
+			out.Verdict, out.Err)
+	}
+
+	close(g.gate)
+	w.constructorWG.Wait()
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+		t.Fatalf("creation after the aborted probe returned: %v", out.Err)
+	}
+	if n := g.calls.Load(); n != 5 {
+		t.Fatalf("factory called %d times, want the 3 failed creations, the aborted probe, and the next", n)
 	}
 }

@@ -5,62 +5,116 @@ package bigqueryexporter
 
 import (
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/exporter/exporterhelper"
+	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
-// The writer's retry horizon sits inside exporterhelper's retry budget, so
-// the attempt that finds an outage past it still has budget left to route
-// the batch to quarantine before the retry sender gives up on it.
+// The writer's retry horizon must leave exporterhelper's retry sender room
+// for the attempt that finds an outage past it. The sender gives up rather
+// than wait past its budget, and a jittered wait can reach the longest
+// backoff interval scaled by one plus the randomization factor, so the
+// horizon keeps that wait and two attempt timeouts in hand. A budget too
+// short for that margin still yields a horizon inside it.
 func TestWriterRetryHorizonFromRetryConfig(t *testing.T) {
+	retry := func(mutate func(*configretry.BackOffConfig)) configretry.BackOffConfig {
+		cfg := configretry.NewDefaultBackOffConfig()
+		cfg.MaxElapsedTime = 900 * time.Second
+		if mutate != nil {
+			mutate(&cfg)
+		}
+		return cfg
+	}
+	const attempt = 5 * time.Second
 	tests := map[string]struct {
-		cfg  configretry.BackOffConfig
-		want time.Duration
+		retry   configretry.BackOffConfig
+		timeout time.Duration
+		want    time.Duration
 	}{
-		"default budget keeps a 30s margin": {
-			configretry.BackOffConfig{Enabled: true, MaxElapsedTime: 900 * time.Second}, 870 * time.Second,
+		"default settings": {retry(nil), attempt, 845 * time.Second},
+		"longer max interval": {
+			retry(func(c *configretry.BackOffConfig) { c.MaxInterval = 120 * time.Second }), attempt, 710 * time.Second,
 		},
-		"budget just over a minute keeps the margin": {
-			configretry.BackOffConfig{Enabled: true, MaxElapsedTime: 61 * time.Second}, 31 * time.Second,
+		"initial interval above the max interval": {
+			retry(func(c *configretry.BackOffConfig) { c.InitialInterval = 60 * time.Second }), attempt, 800 * time.Second,
 		},
-		"one-minute budget is used whole": {
-			configretry.BackOffConfig{Enabled: true, MaxElapsedTime: 60 * time.Second}, 60 * time.Second,
+		"no jitter": {
+			retry(func(c *configretry.BackOffConfig) { c.RandomizationFactor = 0 }), attempt, 860 * time.Second,
 		},
-		"short budget is used whole": {
-			configretry.BackOffConfig{Enabled: true, MaxElapsedTime: 30 * time.Second}, 30 * time.Second,
+		"longer attempt timeout":   {retry(nil), 30 * time.Second, 795 * time.Second},
+		"negative attempt timeout": {retry(nil), -attempt, 855 * time.Second},
+		"negative randomization factor": {
+			retry(func(c *configretry.BackOffConfig) { c.RandomizationFactor = -0.5 }), attempt, 845 * time.Second,
 		},
-		"retries disabled have no horizon": {
-			configretry.BackOffConfig{Enabled: false, MaxElapsedTime: 900 * time.Second}, 0,
+		"negative intervals": {
+			retry(func(c *configretry.BackOffConfig) {
+				c.InitialInterval = -time.Second
+				c.MaxInterval = -time.Second
+			}), attempt, 890 * time.Second,
 		},
-		"unlimited budget has no horizon": {
-			configretry.BackOffConfig{Enabled: true, MaxElapsedTime: 0}, 0,
+		"budget one second over the margin": {
+			retry(func(c *configretry.BackOffConfig) { c.MaxElapsedTime = 56 * time.Second }), attempt, time.Second,
+		},
+		"budget equal to the margin": {
+			retry(func(c *configretry.BackOffConfig) { c.MaxElapsedTime = 55 * time.Second }), attempt, time.Nanosecond,
+		},
+		"budget under the margin": {
+			retry(func(c *configretry.BackOffConfig) { c.MaxElapsedTime = 30 * time.Second }), attempt, time.Nanosecond,
+		},
+		"retries disabled": {
+			retry(func(c *configretry.BackOffConfig) { c.Enabled = false }), attempt, 0,
+		},
+		"unlimited budget": {
+			retry(func(c *configretry.BackOffConfig) { c.MaxElapsedTime = 0 }), attempt, 0,
 		},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if got := writerRetryHorizon(tc.cfg); got != tc.want {
-				t.Fatalf("writerRetryHorizon(enabled=%v, max_elapsed_time=%v) = %v, want %v",
-					tc.cfg.Enabled, tc.cfg.MaxElapsedTime, got, tc.want)
+			got := writerRetryHorizon(tc.retry, tc.timeout)
+			if got != tc.want {
+				t.Fatalf("writerRetryHorizon(%+v, timeout=%v) = %v, want %v", tc.retry, tc.timeout, got, tc.want)
+			}
+			if tc.want > 0 && got >= tc.retry.MaxElapsedTime {
+				t.Fatalf("horizon %v is not inside the %v retry budget", got, tc.retry.MaxElapsedTime)
 			}
 		})
 	}
+	// The default horizon still rides out a ten-minute outage.
+	if got := writerRetryHorizon(retry(nil), attempt); got < 10*time.Minute {
+		t.Fatalf("default horizon %v is shorter than ten minutes", got)
+	}
 }
 
-// horizonClock is the virtual clock the exporter hands its writers in the
-// horizon test, so a fifteen-minute outage runs in milliseconds.
+// horizonClock is the virtual clock the exporter hands its writers in these
+// tests, so a fifteen-minute outage runs in milliseconds.
 type horizonClock struct {
 	mu  sync.Mutex
 	now time.Time
+}
+
+func newHorizonClock() *horizonClock {
+	return &horizonClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
 }
 
 func (c *horizonClock) Now() time.Time {
@@ -75,6 +129,95 @@ func (c *horizonClock) Advance(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// horizonConfig is a fake-backed configuration with quarantine enabled.
+func horizonConfig() *Config {
+	cfg := validConfig()
+	cfg.Location = "US"
+	cfg.AutoCreate.Dataset = true
+	cfg.AutoCreate.Tables = true
+	cfg.Quarantine.Enabled = true
+	return cfg
+}
+
+// startHorizonExporter starts a traces exporter whose writers run on clock.
+func startHorizonExporter(t *testing.T, cfg *Config, clock *horizonClock) *tracesExporter {
+	t.Helper()
+	settings := component.TelemetrySettings{
+		Logger:        zap.NewNop(),
+		MeterProvider: noop.NewMeterProvider(),
+		Resource:      pcommon.NewResource(),
+	}
+	exp, err := newTracesExporter(settings, cfg)
+	if err != nil {
+		t.Fatalf("newTracesExporter: %v", err)
+	}
+	exp.writerNow = clock.Now
+	if err := exp.start(context.Background(), nil); err != nil {
+		t.Fatalf("tracesExporter.start: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	return exp
+}
+
+// schemaMismatchFaults returns n in-band schema mismatches for the spans
+// table, each of which needs a fresh stream.
+func schemaMismatchFaults(n int) []bqfake.Fault {
+	faults := make([]bqfake.Fault, n)
+	for i := range faults {
+		faults[i] = bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans", Message: "schema mismatch: extra field"}
+	}
+	return faults
+}
+
+// End to end through the Collector's own retry sender: with a short retry
+// budget, a stream outage that never ends must reach the quarantine table on
+// an attempt the sender still makes, rather than the sender running out of
+// budget and dropping the batch with nothing recorded.
+func TestRetrySenderQuarantinesSustainedOutageBeforeBudgetRunsOut(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+
+	cfg := horizonConfig()
+	cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+	cfg.TimeoutSettings.Timeout = time.Second
+	cfg.BackOffConfig = configretry.BackOffConfig{
+		Enabled:             true,
+		InitialInterval:     100 * time.Millisecond,
+		RandomizationFactor: 0,
+		Multiplier:          1,
+		MaxInterval:         100 * time.Millisecond,
+		MaxElapsedTime:      3 * time.Second,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	ctx := context.Background()
+	exp, err := CreateTracesExporter(ctx, exportertest.NewNopSettings(component.MustNewType("bigquery")), cfg)
+	if err != nil {
+		t.Fatalf("CreateTracesExporter: %v", err)
+	}
+	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+	srv.EnqueueFault(schemaMismatchFaults(40)...)
+
+	const spans = 3
+	start := time.Now()
+	err = exp.ConsumeTraces(ctx, newTestTraces(spans))
+	elapsed := time.Since(start)
+	if !consumererror.IsPermanent(err) {
+		t.Fatalf("ConsumeTraces after %v: error = %v, want the permanent error of a quarantined batch", elapsed, err)
+	}
+	if horizon := writerRetryHorizon(cfg.BackOffConfig, cfg.TimeoutSettings.Timeout); elapsed < horizon {
+		t.Fatalf("batch failed permanently after %v, inside the %v horizon", elapsed, horizon)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != spans {
+		t.Fatalf("%d quarantine rows, want %d", n, spans)
+	}
+}
+
 // A schema mismatch that outlives the retry horizon must not exhaust
 // exporterhelper's retry budget and drop the batch unrecorded. Inside the
 // horizon the batch goes back for retry with nothing quarantined; the first
@@ -83,39 +226,17 @@ func TestPushQuarantinesRowsWhenStreamOutageOutlivesRetryHorizon(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	wireFakeHooks(t, srv)
 
-	cfg := validConfig()
-	cfg.Project = "my-project"
-	cfg.Dataset = "otel"
-	cfg.Location = "US"
-	cfg.AutoCreate.Dataset = true
-	cfg.AutoCreate.Tables = true
-	cfg.Quarantine.Enabled = true
-	horizon := writerRetryHorizon(cfg.BackOffConfig)
+	cfg := horizonConfig()
+	horizon := writerRetryHorizon(cfg.BackOffConfig, cfg.TimeoutSettings.Timeout)
 	if horizon <= 0 {
 		t.Fatalf("default retry configuration derives horizon %v, want a finite horizon", horizon)
 	}
-
-	settings := component.TelemetrySettings{
-		Logger:        zap.NewNop(),
-		MeterProvider: noop.NewMeterProvider(),
-		Resource:      pcommon.NewResource(),
-	}
-	tracesExp, err := newTracesExporter(settings, cfg)
-	if err != nil {
-		t.Fatalf("newTracesExporter: %v", err)
-	}
-	clock := &horizonClock{now: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
-	tracesExp.writerNow = clock.Now
+	clock := newHorizonClock()
+	tracesExp := startHorizonExporter(t, cfg, clock)
 	ctx := context.Background()
-	if err := tracesExp.start(ctx, nil); err != nil {
-		t.Fatalf("tracesExporter.start: %v", err)
-	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
 
 	const spans = 3
-	mismatch := bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans", Message: "schema mismatch: extra field"}
-	srv.EnqueueFault(mismatch, mismatch, mismatch)
-
+	srv.EnqueueFault(schemaMismatchFaults(3)...)
 	for _, step := range []struct {
 		name    string
 		advance time.Duration
@@ -134,11 +255,138 @@ func TestPushQuarantinesRowsWhenStreamOutageOutlivesRetryHorizon(t *testing.T) {
 	}
 
 	clock.Advance(time.Second)
-	err = tracesExp.pushTraceData(ctx, newTestTraces(spans))
+	err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
 	if !consumererror.IsPermanent(err) {
 		t.Fatalf("at the horizon: push error = %v, want a permanent error", err)
 	}
 	if n := srv.RowCount("otel_quarantine"); n != spans {
 		t.Fatalf("at the horizon: %d quarantine rows, want %d", n, spans)
+	}
+}
+
+// What a stream outage does to a batch follows the retry policy. With
+// retries disabled nothing would replay a retryable batch, so it is
+// quarantined from the first failure. With no budget limit the retry sender
+// never gives up, so the batch is never quarantined, however long the outage.
+func TestPushStreamOutageFollowsRetryPolicy(t *testing.T) {
+	const spans = 3
+
+	t.Run("retries disabled", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+		cfg := horizonConfig()
+		cfg.BackOffConfig = configretry.BackOffConfig{Enabled: false}
+		tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+		srv.EnqueueFault(schemaMismatchFaults(2)...)
+
+		for i := range 2 {
+			err := tracesExp.pushTraceData(context.Background(), newTestTraces(spans))
+			if !consumererror.IsPermanent(err) {
+				t.Fatalf("push %d: error = %v, want a permanent error", i+1, err)
+			}
+			if n, want := srv.RowCount("otel_quarantine"), spans*(i+1); n != want {
+				t.Fatalf("push %d: %d quarantine rows, want %d", i+1, n, want)
+			}
+		}
+	})
+
+	t.Run("unlimited budget", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+		cfg := horizonConfig()
+		cfg.BackOffConfig.MaxElapsedTime = 0
+		clock := newHorizonClock()
+		tracesExp := startHorizonExporter(t, cfg, clock)
+		srv.EnqueueFault(schemaMismatchFaults(2)...)
+
+		for i, advance := range []time.Duration{0, 2 * time.Hour} {
+			clock.Advance(advance)
+			err := tracesExp.pushTraceData(context.Background(), newTestTraces(spans))
+			if err == nil || consumererror.IsPermanent(err) {
+				t.Fatalf("push %d: error = %v, want a retryable error", i+1, err)
+			}
+		}
+		if n := srv.RowCount("otel_quarantine"); n != 0 {
+			t.Fatalf("%d quarantine rows, want none without a budget limit", n)
+		}
+	})
+}
+
+// failPreconditionOnAppends rewrites every acknowledgement on an AppendRows
+// stream that writes to table into a bare FailedPrecondition, an in-band
+// error that names no stream-scoped cause.
+func failPreconditionOnAppends(table string) grpc.StreamClientInterceptor {
+	marker := "/tables/" + table + "/"
+	return func(
+		ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+		streamer grpc.Streamer, opts ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil || !strings.HasSuffix(method, "/AppendRows") {
+			return cs, err
+		}
+		return &preconditionStream{ClientStream: cs, marker: marker}, nil
+	}
+}
+
+// preconditionStream marks itself once a request names the target table,
+// which only the first request on a connection has to, and from then on
+// fails every response it receives.
+type preconditionStream struct {
+	grpc.ClientStream
+	marker string
+	hit    atomic.Bool
+}
+
+func (s *preconditionStream) SendMsg(m any) error {
+	if req, ok := m.(*storagepb.AppendRowsRequest); ok && strings.Contains(req.GetWriteStream(), s.marker) {
+		s.hit.Store(true)
+	}
+	return s.ClientStream.SendMsg(m)
+}
+
+func (s *preconditionStream) RecvMsg(m any) error {
+	if err := s.ClientStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if resp, ok := m.(*storagepb.AppendRowsResponse); ok && s.hit.Load() && resp.GetError() == nil {
+		resp.Response = &storagepb.AppendRowsResponse_Error{
+			Error: status.New(codes.FailedPrecondition, "precondition failed").Proto(),
+		}
+	}
+	return nil
+}
+
+// A bare FailedPrecondition that the fresh stream hits too fails the batch
+// permanently, so its rows reach the quarantine table at once instead of
+// being retried against a precondition no new stream can satisfy.
+func TestPushQuarantinesRowsWhenFreshStreamFailsPreconditionAgain(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	interceptor := failPreconditionOnAppends("otel_spans")
+	newManagedWriterClient = func(ctx context.Context, projectID string, _ ...option.ClientOption) (*managedwriter.Client, error) {
+		opts := append([]option.ClientOption(nil), srv.WriteClientOptions()...)
+		opts = append(opts, option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(interceptor)))
+		return managedwriter.NewClient(ctx, projectID, opts...)
+	}
+	tracesExp := startHorizonExporter(t, horizonConfig(), newHorizonClock())
+	ctx := context.Background()
+
+	const spans = 3
+	err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
+	if err == nil || consumererror.IsPermanent(err) {
+		t.Fatalf("first precondition failure: error = %v, want a retryable error", err)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != 0 {
+		t.Fatalf("first precondition failure: %d quarantine rows, want none", n)
+	}
+	for i := range 2 {
+		err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
+		if !consumererror.IsPermanent(err) {
+			t.Fatalf("precondition failure %d on the fresh stream: error = %v, want a permanent error", i+1, err)
+		}
+		if n, want := srv.RowCount("otel_quarantine"), spans*(i+1); n != want {
+			t.Fatalf("precondition failure %d on the fresh stream: %d quarantine rows, want %d", i+1, n, want)
+		}
 	}
 }
