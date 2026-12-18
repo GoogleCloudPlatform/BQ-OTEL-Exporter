@@ -54,6 +54,8 @@ type endpointTLSPKI struct {
 	caPool        *x509.CertPool
 	caPEM         []byte
 	serverCert    tls.Certificate
+	sniServerCert tls.Certificate
+	sniHost       string
 	clientCert    tls.Certificate
 	clientCertPEM []byte
 	clientKeyPEM  []byte
@@ -90,7 +92,7 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 	caPool := x509.NewCertPool()
 	caPool.AddCert(caCert)
 
-	makeLeaf := func(serial int64, cn string, usage x509.ExtKeyUsage) (tls.Certificate, []byte, []byte) {
+	makeLeaf := func(serial int64, cn string, usage x509.ExtKeyUsage, ips []net.IP, dnsNames []string) (tls.Certificate, []byte, []byte) {
 		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatal(err)
@@ -102,8 +104,8 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 			NotAfter:     caTmpl.NotAfter,
 			KeyUsage:     x509.KeyUsageDigitalSignature,
 			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
-			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-			DNSNames:     []string{"localhost"},
+			IPAddresses:  ips,
+			DNSNames:     dnsNames,
 		}
 		der, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 		if err != nil {
@@ -122,9 +124,14 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 		return cert, certPEM, keyPEM
 	}
 
-	const clientCN = "bq-otel-mtls-client"
-	serverCert, _, _ := makeLeaf(2, "localhost", x509.ExtKeyUsageServerAuth)
-	clientCert, clientCertPEM, clientKeyPEM := makeLeaf(3, clientCN, x509.ExtKeyUsageClientAuth)
+	const (
+		clientCN = "bq-otel-mtls-client"
+		sniHost  = "custom-sni.internal"
+	)
+	loopbackIPs := []net.IP{net.ParseIP("127.0.0.1")}
+	serverCert, _, _ := makeLeaf(2, "localhost", x509.ExtKeyUsageServerAuth, loopbackIPs, []string{"localhost"})
+	clientCert, clientCertPEM, clientKeyPEM := makeLeaf(3, clientCN, x509.ExtKeyUsageClientAuth, loopbackIPs, []string{"localhost"})
+	sniServerCert, _, _ := makeLeaf(4, sniHost, x509.ExtKeyUsageServerAuth, nil, []string{sniHost})
 
 	dir := t.TempDir()
 	caFile := filepath.Join(dir, "ca.pem")
@@ -144,6 +151,8 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 		caPool:        caPool,
 		caPEM:         caPEM,
 		serverCert:    serverCert,
+		sniServerCert: sniServerCert,
+		sniHost:       sniHost,
 		clientCert:    clientCert,
 		clientCertPEM: clientCertPEM,
 		clientKeyPEM:  clientKeyPEM,
@@ -161,6 +170,7 @@ type tlsRecordingWriteServer struct {
 	peerCNs     []string
 	authHeaders []string
 	streamNames []string
+	tlsVersions []uint16
 }
 
 func (s *tlsRecordingWriteServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
@@ -171,10 +181,16 @@ func (s *tlsRecordingWriteServer) GetWriteStream(_ context.Context, req *storage
 }
 
 func (s *tlsRecordingWriteServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsServer) error {
-	var peerCN string
+	var (
+		peerCN     string
+		tlsVersion uint16
+	)
 	if p, ok := peer.FromContext(stream.Context()); ok {
-		if info, ok := p.AuthInfo.(grpccreds.TLSInfo); ok && len(info.State.PeerCertificates) > 0 {
-			peerCN = info.State.PeerCertificates[0].Subject.CommonName
+		if info, ok := p.AuthInfo.(grpccreds.TLSInfo); ok {
+			tlsVersion = info.State.Version
+			if len(info.State.PeerCertificates) > 0 {
+				peerCN = info.State.PeerCertificates[0].Subject.CommonName
+			}
 		}
 	}
 	var authHeader string
@@ -195,6 +211,7 @@ func (s *tlsRecordingWriteServer) AppendRows(stream storagepb.BigQueryWrite_Appe
 		s.appendCount++
 		s.peerCNs = append(s.peerCNs, peerCN)
 		s.authHeaders = append(s.authHeaders, authHeader)
+		s.tlsVersions = append(s.tlsVersions, tlsVersion)
 		if req.GetWriteStream() != "" {
 			s.streamNames = append(s.streamNames, req.GetWriteStream())
 		}
@@ -379,6 +396,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 
 		cfg := validConfig()
 		cfg.Endpoint.URL = addr
+		cfg.Endpoint.AdminURL = "https://127.0.0.1:19051"
 		cfg.Credentials.File = keyFile
 		cfg.Quarantine.Enabled = true
 		cfg.Write.ConnectionPoolSize = 1
@@ -485,6 +503,332 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 			t.Fatalf("plaintext AppendRows count = %d, want 1", gotCount)
 		}
 	})
+
+	// 5. server_name_override validates a server cert whose SAN only matches the override name
+	// across both BigQuery REST metadata (deterministic x509 hostname error) and Storage Write gRPC.
+	t.Run("server_name_override_matches_custom_san", func(t *testing.T) {
+		sniAddr, sniRec := startTLSWriteGRPCServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.sniServerCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		sniRESTSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+		}))
+		sniRESTSrv.EnableHTTP2 = true
+		sniRESTSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.sniServerCert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		sniRESTSrv.StartTLS()
+		t.Cleanup(sniRESTSrv.Close)
+
+		// Without server_name_override, dialing 127.0.0.1 fails hostname verification on REST and gRPC.
+		badCfg := validConfig()
+		badCfg.Endpoint.URL = sniAddr
+		badCfg.Endpoint.AdminURL = sniRESTSrv.URL
+		badCfg.Endpoint.WithoutAuthentication = true
+		badCfg.Write.ConnectionPoolSize = 1
+		badCfg.Write.EnableMultiplexing = false
+		badCfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{CAFile: pki.caFile},
+		}
+		if err := badCfg.Validate(); err != nil {
+			t.Fatalf("badCfg.Validate() error = %v", err)
+		}
+		badMetaExp := newTestSignalExporter(badCfg, badCfg.Traces.Table, schema.SpansTableSchema())
+		badMetaOpts, err := badMetaExp.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions(no SNI) error = %v", err)
+		}
+		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, append(badMetaOpts, option.WithoutAuthentication())...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin(no SNI) error = %v", err)
+		}
+		_, badRESTErr := badAdmin.DatasetMetadata(context.Background())
+		_ = badAdmin.Close()
+		assertTLSFailure(t, "DatasetMetadata() without server_name_override", badRESTErr)
+
+		badExp, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			badCfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := badExp.start(context.Background(), nil); err != nil {
+			t.Fatalf("start(no SNI) error = %v", err)
+		}
+		badCtx, badCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		badErr := badExp.pushTraceData(badCtx, newTestTraces(1))
+		badCancel()
+		_ = badExp.shutdown(context.Background())
+		if badErr == nil {
+			t.Fatal("pushTraceData() without server_name_override unexpectedly succeeded")
+		}
+		if !errors.Is(badErr, context.DeadlineExceeded) {
+			assertTLSFailure(t, "pushTraceData() without server_name_override", badErr)
+		}
+		sniRec.mu.Lock()
+		badCount := sniRec.appendCount
+		sniRec.mu.Unlock()
+		if badCount != 0 {
+			t.Fatalf("SNI negative AppendRows count = %d, want 0", badCount)
+		}
+
+		// With server_name_override matching the cert SAN, both REST metadata and gRPC AppendRows succeed.
+		okCfg := validConfig()
+		okCfg.Endpoint.URL = sniAddr
+		okCfg.Endpoint.AdminURL = sniRESTSrv.URL
+		okCfg.Endpoint.WithoutAuthentication = true
+		okCfg.Write.ConnectionPoolSize = 1
+		okCfg.Write.EnableMultiplexing = false
+		okCfg.Endpoint.TLS = configtls.ClientConfig{
+			Config:     configtls.Config{CAFile: pki.caFile},
+			ServerName: pki.sniHost,
+		}
+		if err := okCfg.Validate(); err != nil {
+			t.Fatalf("okCfg.Validate() error = %v", err)
+		}
+		okMetaExp := newTestSignalExporter(okCfg, okCfg.Traces.Table, schema.SpansTableSchema())
+		okMetaOpts, err := okMetaExp.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions(with SNI) error = %v", err)
+		}
+		okAdmin, err := newDestinationAdmin(context.Background(), okCfg.Project, okCfg.Dataset, append(okMetaOpts, option.WithoutAuthentication())...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin(with SNI) error = %v", err)
+		}
+		md, err := okAdmin.DatasetMetadata(context.Background())
+		_ = okAdmin.Close()
+		if err != nil || md == nil || md.Location != "US" {
+			t.Fatalf("DatasetMetadata(with server_name_override) = (%+v, %v), want Location US", md, err)
+		}
+
+		okExp, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			okCfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := okExp.start(context.Background(), nil); err != nil {
+			t.Fatalf("start(with SNI) error = %v", err)
+		}
+		defer func() { _ = okExp.shutdown(context.Background()) }()
+		okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer okCancel()
+		if err := okExp.pushTraceData(okCtx, newTestTraces(1)); err != nil {
+			t.Fatalf("pushTraceData() with server_name_override error = %v", err)
+		}
+		sniRec.mu.Lock()
+		gotCount := sniRec.appendCount
+		sniRec.mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("SNI AppendRows count = %d, want 1", gotCount)
+		}
+	})
+
+	// 6. min_version: "1.3" rejects a TLS 1.2-only server (REST + gRPC) and negotiates TLS 1.3 with a capable server.
+	t.Run("min_version_1_3_enforced", func(t *testing.T) {
+		tls12OnlyAddr, tls12Rec := startTLSWriteGRPCServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+		})
+		tls12RESTSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+		}))
+		tls12RESTSrv.EnableHTTP2 = true
+		tls12RESTSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS12,
+		}
+		tls12RESTSrv.StartTLS()
+		t.Cleanup(tls12RESTSrv.Close)
+
+		tls13Addr, tls13Rec := startTLSWriteGRPCServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS12,
+			MaxVersion:   tls.VersionTLS13,
+		})
+
+		badCfg := validConfig()
+		badCfg.Endpoint.URL = tls12OnlyAddr
+		badCfg.Endpoint.AdminURL = tls12RESTSrv.URL
+		badCfg.Endpoint.WithoutAuthentication = true
+		badCfg.Write.ConnectionPoolSize = 1
+		badCfg.Write.EnableMultiplexing = false
+		badCfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{
+				CAFile:     pki.caFile,
+				MinVersion: "1.3",
+			},
+		}
+		if err := badCfg.Validate(); err != nil {
+			t.Fatalf("badCfg.Validate() error = %v", err)
+		}
+		badMetaExp := newTestSignalExporter(badCfg, badCfg.Traces.Table, schema.SpansTableSchema())
+		badMetaOpts, err := badMetaExp.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions(TLS 1.2 server) error = %v", err)
+		}
+		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, append(badMetaOpts, option.WithoutAuthentication())...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin(TLS 1.2 server) error = %v", err)
+		}
+		_, badRESTErr := badAdmin.DatasetMetadata(context.Background())
+		_ = badAdmin.Close()
+		assertTLSFailure(t, "DatasetMetadata() against TLS 1.2-only server with min_version 1.3", badRESTErr)
+
+		badExp, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			badCfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := badExp.start(context.Background(), nil); err != nil {
+			t.Fatalf("start(TLS 1.2 server) error = %v", err)
+		}
+		badCtx, badCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		badErr := badExp.pushTraceData(badCtx, newTestTraces(1))
+		badCancel()
+		_ = badExp.shutdown(context.Background())
+		if badErr == nil {
+			t.Fatal("pushTraceData() against TLS 1.2-only server with min_version 1.3 unexpectedly succeeded")
+		}
+		if !errors.Is(badErr, context.DeadlineExceeded) {
+			assertTLSFailure(t, "pushTraceData() against TLS 1.2-only server with min_version 1.3", badErr)
+		}
+		tls12Rec.mu.Lock()
+		tls12Count := tls12Rec.appendCount
+		tls12Rec.mu.Unlock()
+		if tls12Count != 0 {
+			t.Fatalf("TLS 1.2-only AppendRows count = %d, want 0", tls12Count)
+		}
+
+		okCfg := validConfig()
+		okCfg.Endpoint.URL = tls13Addr
+		okCfg.Endpoint.WithoutAuthentication = true
+		okCfg.Write.ConnectionPoolSize = 1
+		okCfg.Write.EnableMultiplexing = false
+		okCfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{
+				CAFile:     pki.caFile,
+				MinVersion: "1.3",
+			},
+		}
+		if err := okCfg.Validate(); err != nil {
+			t.Fatalf("okCfg.Validate() error = %v", err)
+		}
+		okExp, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			okCfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := okExp.start(context.Background(), nil); err != nil {
+			t.Fatalf("start(TLS 1.3 server) error = %v", err)
+		}
+		defer func() { _ = okExp.shutdown(context.Background()) }()
+		okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer okCancel()
+		if err := okExp.pushTraceData(okCtx, newTestTraces(1)); err != nil {
+			t.Fatalf("pushTraceData() with min_version 1.3 error = %v", err)
+		}
+		tls13Rec.mu.Lock()
+		gotCount := tls13Rec.appendCount
+		gotVersions := append([]uint16(nil), tls13Rec.tlsVersions...)
+		tls13Rec.mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("TLS 1.3 AppendRows count = %d, want 1", gotCount)
+		}
+		if len(gotVersions) != 1 || gotVersions[0] != tls.VersionTLS13 {
+			t.Fatalf("negotiated TLS versions = %v, want [%#x]", gotVersions, tls.VersionTLS13)
+		}
+	})
+
+	// 7. loopback insecure_skip_verify: true succeeds against an untrusted self-signed server and logs WARN.
+	t.Run("loopback_insecure_skip_verify_succeeds", func(t *testing.T) {
+		selfSignedAddr, selfSignedRec := startTLSWriteGRPCServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		core, logs := observer.New(zap.WarnLevel)
+		cfg := validConfig()
+		cfg.Endpoint.URL = selfSignedAddr
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Write.ConnectionPoolSize = 1
+		cfg.Write.EnableMultiplexing = false
+		cfg.Endpoint.TLS.InsecureSkipVerify = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.New(core), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("start() error = %v", err)
+		}
+		defer func() { _ = e.shutdown(context.Background()) }()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := e.pushTraceData(ctx, newTestTraces(1)); err != nil {
+			t.Fatalf("pushTraceData() with loopback insecure_skip_verify error = %v", err)
+		}
+		selfSignedRec.mu.Lock()
+		gotCount := selfSignedRec.appendCount
+		selfSignedRec.mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("insecure_skip_verify AppendRows count = %d, want 1", gotCount)
+		}
+		var foundWarn bool
+		for _, entry := range logs.All() {
+			if entry.Level == zap.WarnLevel && strings.Contains(entry.Message, "endpoint.tls.insecure_skip_verify") {
+				foundWarn = true
+				break
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected WARN log mentioning endpoint.tls.insecure_skip_verify; got %+v", logs.All())
+		}
+	})
+}
+
+// trackActiveConnClose signals the returned channel only when a connection that
+// completed TLS and reached http.StateActive later transitions to
+// http.StateClosed. Failed TLS handshakes transition StateNew -> StateClosed
+// without ever reaching StateActive, so they cannot vacuously satisfy
+// waitForPoolClose.
+func trackActiveConnClose(srv *httptest.Server) <-chan struct{} {
+	var (
+		mu     sync.Mutex
+		active = make(map[net.Conn]struct{})
+		closed = make(chan struct{})
+		once   sync.Once
+	)
+	srv.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch state {
+		case http.StateActive:
+			active[c] = struct{}{}
+		case http.StateClosed:
+			if _, ok := active[c]; ok {
+				delete(active, c)
+				once.Do(func() { close(closed) })
+			}
+		}
+	}
+	return closed
 }
 
 func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
@@ -496,8 +840,6 @@ func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
 	var (
 		hits   atomic.Int32
 		peerCN atomic.Value
-		closed = make(chan struct{})
-		once   sync.Once
 	)
 	adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -514,11 +856,7 @@ func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS12,
 	}
-	adminSrv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			once.Do(func() { close(closed) })
-		}
-	}
+	closed := trackActiveConnClose(adminSrv)
 	adminSrv.StartTLS()
 	t.Cleanup(adminSrv.Close)
 
@@ -538,6 +876,7 @@ func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
 	// 2. With endpoint.tls CA + mTLS client cert, DatasetMetadata succeeds and Close() cleans up idle conns.
 	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 	cfg := validConfig()
+	cfg.Endpoint.URL = "127.0.0.1:19050"
 	cfg.Endpoint.AdminURL = adminSrv.URL
 	cfg.Endpoint.TLS = configtls.ClientConfig{
 		Config: configtls.Config{
@@ -572,6 +911,11 @@ func TestEndpointTLS_BigQueryRESTMetadataCustomCAAndMTLS(t *testing.T) {
 		_ = admin.Close()
 		t.Fatalf("DatasetMetadata() = %+v, want Location US", md)
 	}
+	select {
+	case <-closed:
+		t.Fatal("pooled REST TLS connection closed before admin.Close()")
+	default:
+	}
 	if err := admin.Close(); err != nil {
 		t.Fatalf("admin.Close() error = %v", err)
 	}
@@ -594,8 +938,6 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 	var (
 		hits   atomic.Int32
 		peerCN atomic.Value
-		closed = make(chan struct{})
-		once   sync.Once
 	)
 	gcsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/upload/storage/v1/b/tls-offload-bucket/o" {
@@ -617,11 +959,7 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS12,
 	}
-	gcsSrv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			once.Do(func() { close(closed) })
-		}
-	}
+	closed := trackActiveConnClose(gcsSrv)
 	gcsSrv.StartTLS()
 	t.Cleanup(gcsSrv.Close)
 
@@ -702,6 +1040,11 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 			_ = e.shutdown(context.Background())
 			t.Fatalf("pushTraceData() with mTLS offload error = %v", err)
 		}
+		select {
+		case <-closed:
+			t.Fatal("pooled GCS TLS connection closed before e.shutdown()")
+		default:
+		}
 		if err := e.shutdown(context.Background()); err != nil {
 			t.Fatalf("shutdown() error = %v", err)
 		}
@@ -752,7 +1095,7 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 					c.Endpoint.Insecure = true
 					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
 				},
-				wantErr: "insecure transport cannot be combined with explicit endpoint.tls settings",
+				wantErr: "endpoint.insecure cannot be combined with endpoint.tls settings",
 			},
 			{
 				name: "tls_insecure_plus_explicit_tls",
@@ -761,7 +1104,7 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 					c.Endpoint.TLS.Insecure = true
 					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
 				},
-				wantErr: "insecure transport cannot be combined with explicit endpoint.tls settings",
+				wantErr: "endpoint.tls.insecure cannot be combined with other endpoint.tls settings",
 			},
 			{
 				name: "tls_insecure_non_loopback_url",
@@ -776,12 +1119,13 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 				mutate: func(c *Config) {
 					c.Endpoint.TLS.Insecure = true
 				},
-				wantErr: "endpoint.tls.insecure is only allowed for a loopback endpoint",
+				wantErr: "endpoint.tls.insecure requires endpoint.url",
 			},
 			{
 				name: "insecure_skip_verify_non_loopback_url",
 				mutate: func(c *Config) {
 					c.Endpoint.URL = "bigquerystorage.example.com:443"
+					c.Endpoint.WithoutAuthentication = true
 					c.Endpoint.TLS.InsecureSkipVerify = true
 				},
 				wantErr: "endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint",
@@ -789,14 +1133,54 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 			{
 				name: "insecure_skip_verify_empty_url",
 				mutate: func(c *Config) {
+					c.Endpoint.WithoutAuthentication = true
 					c.Endpoint.TLS.InsecureSkipVerify = true
 				},
-				wantErr: "endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint",
+				wantErr: "endpoint.tls.insecure_skip_verify requires endpoint.url",
+			},
+			{
+				name: "insecure_skip_verify_non_loopback_admin_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.AdminURL = "https://bigquery.example.com"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed when endpoint.admin_url is a loopback address",
+			},
+			{
+				name: "insecure_skip_verify_missing_admin_url_when_authenticated",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify requires a loopback endpoint.admin_url or endpoint.without_authentication",
+			},
+			{
+				name: "insecure_skip_verify_non_loopback_storage_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.StorageURL = "https://storage.example.com"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify is only allowed when endpoint.storage_url is a loopback address",
+			},
+			{
+				name: "insecure_skip_verify_missing_storage_url_when_offload_enabled",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Offload.Enabled = true
+					c.Offload.Bucket = "my-bucket"
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.tls.insecure_skip_verify requires a loopback endpoint.storage_url when offload.enabled is set",
 			},
 			{
 				name: "insecure_skip_verify_with_ca_file",
 				mutate: func(c *Config) {
 					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
 					c.Endpoint.TLS.InsecureSkipVerify = true
 					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
 				},
@@ -865,10 +1249,14 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 // provider in a process singleton.
 func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 	if os.Getenv("BQ_TEST_ENDPOINT_TLS_AMBIENT_CERT") == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestEndpointTLS_AmbientClientCertPreserved$", "-test.v")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestEndpointTLS_AmbientClientCertPreserved$", "-test.v", "-test.timeout=25s")
 		cmd.Env = append(os.Environ(), "BQ_TEST_ENDPOINT_TLS_AMBIENT_CERT=1")
-		if output, err := cmd.CombinedOutput(); err != nil {
+		output, err := cmd.CombinedOutput()
+		if err != nil {
 			t.Fatalf("ambient cert subprocess failed: %v\n%s", err, output)
+		}
+		if !strings.Contains(string(output), "--- PASS: TestEndpointTLS_AmbientClientCertPreserved") {
+			t.Fatalf("ambient cert subprocess did not execute test:\n%s", output)
 		}
 		return
 	}

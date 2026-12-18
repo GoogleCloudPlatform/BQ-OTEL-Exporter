@@ -2403,6 +2403,30 @@ func TestValidateEndpointTLS(t *testing.T) {
 					c.Endpoint.TLS.InsecureSkipVerify = true
 				},
 			},
+			{
+				name: "mixed_endpoint_override_allowed_with_include_system_ca_certs_pool",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.TLS.CAFile = "/etc/ssl/certs/corp-ca.pem"
+					c.Endpoint.TLS.IncludeSystemCACertsPool = true
+				},
+			},
+			{
+				name: "private_ca_all_active_planes_overridden_without_offload",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.AdminURL = "https://bigquery.psc.internal"
+					c.Endpoint.TLS.CAFile = "/etc/ssl/certs/corp-ca.pem"
+				},
+			},
+			{
+				name: "server_name_override_with_all_active_planes_overridden",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.WithoutAuthentication = true
+					c.Endpoint.TLS.ServerName = "gateway.internal"
+				},
+			},
 		}
 		for _, tc := range validCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2602,6 +2626,59 @@ func TestValidateEndpointTLS(t *testing.T) {
 					c.Endpoint.TLS.CAPem = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----"
 				},
 				wantErr: "endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem",
+			},
+			{
+				name: "private_ca_with_url_override_missing_admin_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.admin_url",
+			},
+			{
+				name: "private_ca_with_admin_url_override_missing_url",
+				mutate: func(c *Config) {
+					c.Endpoint.AdminURL = "https://bigquery.psc.internal"
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.url",
+			},
+			{
+				name: "private_ca_with_overrides_missing_storage_url_when_offload_enabled",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.AdminURL = "https://bigquery.psc.internal"
+					c.Offload.Enabled = true
+					c.Offload.Bucket = "my-bucket"
+					c.Endpoint.TLS.CAPem = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----"
+				},
+				wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.storage_url when offload.enabled is set",
+			},
+			{
+				name: "server_name_override_without_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.ServerName = "gateway.internal"
+				},
+				wantErr: "endpoint.tls.server_name_override requires endpoint.url",
+			},
+			{
+				name: "server_name_override_missing_admin_url_with_auth",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.TLS.ServerName = "gateway.internal"
+				},
+				wantErr: "endpoint.tls.server_name_override requires endpoint.admin_url or endpoint.without_authentication",
+			},
+			{
+				name: "server_name_override_missing_storage_url_with_offload_enabled",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.AdminURL = "https://bigquery.psc.internal"
+					c.Offload.Enabled = true
+					c.Offload.Bucket = "my-bucket"
+					c.Endpoint.TLS.ServerName = "gateway.internal"
+				},
+				wantErr: "endpoint.tls.server_name_override requires endpoint.storage_url when offload.enabled is set",
 			},
 		}
 		for _, tc := range invalidCases {

@@ -204,6 +204,7 @@ func backfillConsumedScope(opts LoadCollectorConfigOptions, yamlRedactionEnabled
 				"url":                    {leaf: true},
 				"insecure":               {leaf: true},
 				"without_authentication": {leaf: true},
+				"tls":                    {leaf: true},
 			},
 		}
 	}
@@ -347,6 +348,9 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 	}
 	if err := confmap.NewFromStringMap(coerced).Unmarshal(expCfg); err != nil {
 		return nil, fmt.Errorf("decoding exporters.%s in -config %q: %s", selectedID, sourceName, sanitizeConfmapError(err))
+	}
+	if !opts.OverriddenFlags["bigquery-endpoint"] && expCfg.Endpoint.HasTLSConfig() {
+		return nil, fmt.Errorf("in -config %q: exporters.%s.endpoint.tls is set, which bq-otel-backfill does not support; pass -bigquery-endpoint to override the endpoint block", sourceName, selectedID)
 	}
 
 	return &LoadedCollectorConfig{

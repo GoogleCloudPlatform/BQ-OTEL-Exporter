@@ -562,10 +562,12 @@ exporters:
   Startup validation rejects disabling TLS, skipping TLS certificate verification,
   or disabling authentication for any non-loopback `endpoint.url`, rejects plain
   `http://` on non-loopback `endpoint.admin_url` or `endpoint.storage_url`,
-  rejects `insecure_skip_verify: true` combined with `ca_file`/`ca_pem` or
-  without loopback `endpoint.admin_url`/`endpoint.storage_url` targets, and
-  rejects combining `endpoint.without_authentication: true` with
-  `auto_create.dataset`, `auto_create.tables`, or `auto_create.search_indexes`.
+  rejects `insecure_skip_verify: true` combined with `ca_file`/`ca_pem`, without
+  a loopback `endpoint.admin_url` (unless `endpoint.without_authentication: true`),
+  or without a loopback `endpoint.storage_url` when `offload.enabled: true` (as
+  well as any non-loopback `endpoint.storage_url`), and rejects combining
+  `endpoint.without_authentication: true` with `auto_create.dataset`,
+  `auto_create.tables`, or `auto_create.search_indexes`.
   Custom `endpoint.tls` settings apply to Storage Write gRPC, BigQuery REST
   metadata, and HTTPS GCS offload connections; OAuth2 token endpoints retain
   system trust roots.

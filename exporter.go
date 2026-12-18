@@ -1011,24 +1011,10 @@ func (e *signalExporter) clientAgent() string {
 // The config is loaded once and cached across metadata, Storage Write, and
 // GCS offload clients.
 func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, error) {
-	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
-		if hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
-			return nil, errors.New("insecure transport cannot be combined with explicit endpoint.tls settings")
-		}
-		if e.cfg.Endpoint.TLS.Insecure && (e.cfg.Endpoint.URL == "" || !isLoopback(e.cfg.Endpoint.URL)) {
-			return nil, errors.New("endpoint.tls.insecure is only allowed for a loopback endpoint")
-		}
-		return nil, nil
+	if errs := validateEndpointTLS(e.cfg.Endpoint, e.cfg.Offload.Enabled); len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
-	if e.cfg.Endpoint.TLS.InsecureSkipVerify {
-		if e.cfg.Endpoint.TLS.CAFile != "" || e.cfg.Endpoint.TLS.CAPem != "" {
-			return nil, errors.New("endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem")
-		}
-		if e.cfg.Endpoint.URL == "" || !isLoopback(e.cfg.Endpoint.URL) {
-			return nil, errors.New("endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint")
-		}
-	}
-	if !hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
+	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure || !hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
 		return nil, nil
 	}
 	e.tlsMu.RLock()

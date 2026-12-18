@@ -192,6 +192,9 @@ func applyYAMLAuthAndEndpoint(exp *bigqueryexporter.Config, authFlags *cliauth.C
 
 	if !visited["bigquery-endpoint"] {
 		ep := exp.Endpoint
+		if ep.HasTLSConfig() {
+			return nil, errors.New("endpoint.tls is set, which bq-otel-backfill does not support; pass -bigquery-endpoint to override the endpoint block")
+		}
 		if (ep.Insecure || ep.WithoutAuthentication) && ep.URL == "" {
 			return nil, errors.New("endpoint.insecure and endpoint.without_authentication require endpoint.url")
 		}

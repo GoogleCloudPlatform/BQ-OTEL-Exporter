@@ -1030,59 +1030,7 @@ func (cfg *Config) validateEndpoint() []error {
 		}
 	}
 
-	if err := e.TLS.Validate(); err != nil {
-		errs = append(errs, fmt.Errorf("endpoint.tls: %w", err))
-	}
-	if e.TLS.ReloadInterval < 0 {
-		errs = append(errs, errors.New("endpoint.tls.reload_interval must not be negative"))
-	}
-	if e.Insecure && hasExplicitTLSSettings(e.TLS) {
-		errs = append(errs, errors.New("endpoint.insecure cannot be combined with endpoint.tls settings"))
-	}
-	if e.TLS.Insecure && hasExplicitTLSSettings(e.TLS) {
-		errs = append(errs, errors.New("endpoint.tls.insecure cannot be combined with other endpoint.tls settings"))
-	}
-	if e.TLS.Insecure {
-		if e.URL == "" {
-			errs = append(errs, errors.New("endpoint.tls.insecure requires endpoint.url"))
-		} else if normalizeEndpointURL(e.URL) != "" && !isLoopback(e.URL) {
-			errs = append(errs, errors.New("endpoint.tls.insecure is only allowed for a loopback endpoint"))
-		}
-		if e.AdminURL != "" {
-			if u, err := url.Parse(e.AdminURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
-				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.admin_url is a loopback address"))
-			}
-		}
-		if e.StorageURL != "" {
-			if u, err := url.Parse(e.StorageURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
-				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.storage_url is a loopback address"))
-			}
-		}
-	}
-	if e.TLS.InsecureSkipVerify {
-		if e.TLS.CAFile != "" || e.TLS.CAPem != "" {
-			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem"))
-		}
-		if e.URL == "" {
-			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires endpoint.url"))
-		} else if normalizeEndpointURL(e.URL) != "" && !isLoopback(e.URL) {
-			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint"))
-		}
-		if e.AdminURL != "" {
-			if u, err := url.Parse(e.AdminURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
-				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.admin_url is a loopback address"))
-			}
-		} else if !e.WithoutAuthentication {
-			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.admin_url or endpoint.without_authentication"))
-		}
-		if e.StorageURL != "" {
-			if u, err := url.Parse(e.StorageURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
-				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.storage_url is a loopback address"))
-			}
-		} else if cfg.Offload.Enabled {
-			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.storage_url when offload.enabled is set"))
-		}
-	}
+	errs = append(errs, validateEndpointTLS(e, cfg.Offload.Enabled)...)
 
 	if e.URL == "" {
 		if e.Insecure {
@@ -1107,6 +1055,105 @@ func (cfg *Config) validateEndpoint() []error {
 	}
 	if e.WithoutAuthentication && !isLoopback(e.URL) {
 		errs = append(errs, errors.New("endpoint.without_authentication is only allowed for a loopback endpoint"))
+	}
+	return errs
+}
+
+// HasTLSConfig reports whether e.TLS configures any non-default TLS option
+// (including Insecure or any explicit CA, client cert, version, cipher,
+// server_name_override, insecure_skip_verify, reload, or TPM setting).
+func (e EndpointConfig) HasTLSConfig() bool {
+	return e.TLS.Insecure || hasExplicitTLSSettings(e.TLS)
+}
+
+// validateEndpointTLS enforces all endpoint.tls validation, loopback-only,
+// and multi-plane scoping invariants. It is shared by Config.Validate() and
+// runtime startup (endpointTLSConfig) so programmatic callers bypassing
+// Validate() still fail closed.
+func validateEndpointTLS(e EndpointConfig, offloadEnabled bool) []error {
+	var errs []error
+	if err := e.TLS.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("endpoint.tls: %w", err))
+	}
+	if e.TLS.ReloadInterval < 0 {
+		errs = append(errs, errors.New("endpoint.tls.reload_interval must not be negative"))
+	}
+	if e.Insecure && hasExplicitTLSSettings(e.TLS) {
+		errs = append(errs, errors.New("endpoint.insecure cannot be combined with endpoint.tls settings"))
+	}
+	if e.TLS.Insecure && hasExplicitTLSSettings(e.TLS) {
+		errs = append(errs, errors.New("endpoint.tls.insecure cannot be combined with other endpoint.tls settings"))
+	}
+	if e.TLS.Insecure {
+		if e.URL == "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure requires endpoint.url"))
+		} else if normalizeEndpointURL(e.URL) == "" || !isLoopback(e.URL) {
+			errs = append(errs, errors.New("endpoint.tls.insecure is only allowed for a loopback endpoint"))
+		}
+		if e.AdminURL != "" {
+			if u, err := url.Parse(e.AdminURL); err != nil || u.Hostname() == "" || !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.admin_url is a loopback address"))
+			}
+		}
+		if e.StorageURL != "" {
+			if u, err := url.Parse(e.StorageURL); err != nil || u.Hostname() == "" || !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.storage_url is a loopback address"))
+			}
+		}
+	}
+	if e.TLS.InsecureSkipVerify {
+		if e.TLS.CAFile != "" || e.TLS.CAPem != "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify cannot be combined with endpoint.tls.ca_file or endpoint.tls.ca_pem"))
+		}
+		if e.URL == "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires endpoint.url"))
+		} else if normalizeEndpointURL(e.URL) == "" || !isLoopback(e.URL) {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed for a loopback endpoint"))
+		}
+		if e.AdminURL != "" {
+			if u, err := url.Parse(e.AdminURL); err != nil || u.Hostname() == "" || !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.admin_url is a loopback address"))
+			}
+		} else if !e.WithoutAuthentication {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.admin_url or endpoint.without_authentication"))
+		}
+		if e.StorageURL != "" {
+			if u, err := url.Parse(e.StorageURL); err != nil || u.Hostname() == "" || !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify is only allowed when endpoint.storage_url is a loopback address"))
+			}
+		} else if offloadEnabled {
+			errs = append(errs, errors.New("endpoint.tls.insecure_skip_verify requires a loopback endpoint.storage_url when offload.enabled is set"))
+		}
+	}
+
+	// endpoint.tls applies uniformly across Storage Write gRPC, BigQuery REST
+	// metadata, and HTTPS GCS offload. Prevent silent handshake or lazy-offload
+	// failures caused by mixing overridden private endpoints with default
+	// public *.googleapis.com endpoints under a single server_name_override or
+	// private-only CA bundle.
+	if e.TLS.ServerName != "" {
+		if normalizeEndpointURL(e.URL) == "" {
+			errs = append(errs, errors.New("endpoint.tls.server_name_override requires endpoint.url"))
+		}
+		if e.AdminURL == "" && !e.WithoutAuthentication {
+			errs = append(errs, errors.New("endpoint.tls.server_name_override requires endpoint.admin_url or endpoint.without_authentication"))
+		}
+		if e.StorageURL == "" && offloadEnabled {
+			errs = append(errs, errors.New("endpoint.tls.server_name_override requires endpoint.storage_url when offload.enabled is set"))
+		}
+	}
+	hasPrivateOnlyCA := (e.TLS.CAFile != "" || len(e.TLS.CAPem) > 0) && !e.TLS.IncludeSystemCACertsPool
+	hasAnyEndpointOverride := e.URL != "" || e.AdminURL != "" || e.StorageURL != ""
+	if hasPrivateOnlyCA && hasAnyEndpointOverride {
+		if normalizeEndpointURL(e.URL) == "" {
+			errs = append(errs, errors.New("endpoint.tls private CA with custom endpoint overrides requires endpoint.url (or set endpoint.tls.include_system_ca_certs_pool: true)"))
+		}
+		if e.AdminURL == "" && !e.WithoutAuthentication {
+			errs = append(errs, errors.New("endpoint.tls private CA with custom endpoint overrides requires endpoint.admin_url or endpoint.without_authentication (or set endpoint.tls.include_system_ca_certs_pool: true)"))
+		}
+		if e.StorageURL == "" && offloadEnabled {
+			errs = append(errs, errors.New("endpoint.tls private CA with custom endpoint overrides requires endpoint.storage_url when offload.enabled is set (or set endpoint.tls.include_system_ca_certs_pool: true)"))
+		}
 	}
 	return errs
 }
