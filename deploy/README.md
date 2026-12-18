@@ -155,7 +155,7 @@ the legacy workspace after the soak window never deletes them:
 - `policy_taxonomy_display_name` when `enable_column_level_security = true`
 - Keep `enable_background_reservation = false` if the legacy workspace already owns the project's single `BACKGROUND` reservation assignment (BigQuery permits only one `BACKGROUND` assignment per project and location; the same applies to `CONTINUOUS` assignments under `enable_continuous_queries`).
 - Keep `enable_github_wif = false` while the legacy workspace owns the project's shared CI Workload Identity Pool and CI service account, or override both `ci_workload_identity_pool_id` (for example `bq-otel-exporter-ci-v1`) and `ci_service_account_id` (for example `bq-otel-exporter-ci-v1`) when `enable_github_wif = true` (GCP retains deleted Workload Identity Pool IDs for 30 days, so destroying a colliding pool blocks reuse).
-- When `enable_cloud_monitoring_alerts = true` or `enable_cloud_monitoring_dashboard = true`, display names are automatically scoped with `(${var.dataset_id})`, so distinct `dataset_id` values keep alert policies and dashboards separate across side-by-side workspaces.
+- When `enable_cloud_monitoring_alerts = true` or `enable_cloud_monitoring_dashboard = true`, display names are automatically scoped with `(${var.dataset_id})`, though PromQL queries evaluate project-wide GMP Collector metrics (no `dataset_id` metric label), so enable them in only one workspace per project or metrics scope unless you intend duplicate alerts.
 
 **CMEK (`kms_key_name`) collision & single-owner handoff**: Those identifier overrides alone do **not** isolate CMEK access when both workspaces set the same `kms_key_name`. Because `google_kms_crypto_key_iam_member.bq_encryptor[0]` is keyed solely by `(crypto_key_id, role, member)` where `member` is the GCP project's single BigQuery encryption service agent (`bq-<project-number>@bigquery-encryption.iam.gserviceaccount.com`), both workspaces manage the same Cloud KMS IAM binding and `terraform destroy` on the legacy workspace can revoke decrypt/encrypt access needed by the new `v1` dataset. Use one of two safe patterns:
 
@@ -749,12 +749,13 @@ Key operational and compatibility behavior:
   apply).
 - **Terraform execution IAM permissions.** The identity running
   `terraform -chdir=deploy/terraform apply` needs BigQuery row-level security
-  management permissions on the dataset or tables (`bigquery.rowAccessPolicies.create`,
+  management permissions on the dataset or tables
+  (`bigquery.rowAccessPolicies.create`,
   `bigquery.rowAccessPolicies.update`, `bigquery.rowAccessPolicies.delete`,
   `bigquery.rowAccessPolicies.getIamPolicy`,
-  `bigquery.rowAccessPolicies.setIamPolicy`, and
-  `bigquery.rowAccessPolicies.list`, granted by `roles/bigquery.admin` or
-  `roles/bigquery.dataOwner`).
+  `bigquery.rowAccessPolicies.setIamPolicy`,
+  `bigquery.rowAccessPolicies.list`, and `bigquery.tables.getData`, granted by
+  `roles/bigquery.admin` or `roles/bigquery.dataOwner`).
 - **Implicit deny, admin anchor, and teardown/rename widening safety.** Once a
   table has at least one row access policy, BigQuery returns zero rows to any
   reader not covered by a policy on that table. Include a permanent admin
@@ -948,9 +949,16 @@ Prerequisites and operational notes:
   PromQL alert policies and dashboard query Collector Prometheus metrics
   scraped into Cloud Monitoring via Google Cloud Managed Service for Prometheus
   (for example GKE `PodMonitoring` scraping the Collector's `:8888/metrics`
-  endpoint). Alert conditions set `disable_metric_validation = true` so
+  endpoint). Queries use exact metric names with `or`-unions for
+  OpenTelemetry-to-Prometheus counter/histogram suffix compatibility (`_total`
+  and `_seconds_bucket` alongside bare names) because Cloud Monitoring PromQL
+  rejects regex metric-name selectors. Alert conditions set
+  `disable_metric_validation = true` so
   `terraform -chdir=deploy/terraform apply` succeeds before the first Collector
   scrape lands.
 - **Side-by-side workspace scoping.** Display names include `(${var.dataset_id})`
   so side-by-side Terraform workspaces in the same GCP project produce distinct
-  alert policy and dashboard titles.
+  alert policy and dashboard titles. Because Collector self-telemetry metrics do
+  not carry a `dataset_id` label, PromQL queries evaluate project-wide GMP
+  Collector metrics; enable alerts and dashboard in only one workspace per GCP
+  project or metrics scope unless you intentionally want duplicate policies.

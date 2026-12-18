@@ -127,7 +127,9 @@ run "alerts_only_plans_five_policies_and_no_dashboard" {
         length(policy.conditions) == 1 &&
         length(policy.conditions[0].condition_prometheus_query_language) == 1 &&
         policy.conditions[0].condition_prometheus_query_language[0].disable_metric_validation == true &&
-        length(trimspace(policy.conditions[0].condition_prometheus_query_language[0].query)) > 0
+        length(trimspace(policy.conditions[0].condition_prometheus_query_language[0].query)) > 0 &&
+        !strcontains(policy.conditions[0].condition_prometheus_query_language[0].query, "__name__=~") &&
+        !strcontains(policy.conditions[0].condition_prometheus_query_language[0].query, "__name__!~")
       ]) &&
       strcontains(google_monitoring_alert_policy.exporter["sending_queue_saturation"].conditions[0].condition_prometheus_query_language[0].query, "otelcol_exporter_queue_size") &&
       strcontains(google_monitoring_alert_policy.exporter["unquarantined_row_rejections"].conditions[0].condition_prometheus_query_language[0].query, "otelcol_exporter_bigquery_rejected_rows") &&
@@ -159,19 +161,26 @@ run "dashboard_only_plans_valid_dashboard_and_no_alerts" {
       length(jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json).mosaicLayout.tiles) == 8 &&
       alltrue([
         for tile in jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json).mosaicLayout.tiles :
-        tile.xPos >= 0 &&
-        tile.yPos >= 0 &&
+        try(tile.xPos, 0) >= 0 &&
+        try(tile.yPos, 0) >= 0 &&
+        (!contains(keys(tile), "xPos") || tile.xPos > 0) &&
+        (!contains(keys(tile), "yPos") || tile.yPos > 0) &&
         tile.width >= 1 &&
         tile.height >= 1 &&
-        tile.xPos + tile.width <= 12 &&
+        try(tile.xPos, 0) + tile.width <= 12 &&
         length(tile.widget.xyChart.dataSets) > 0 &&
         alltrue([
           for ds in tile.widget.xyChart.dataSets :
-          length(trimspace(ds.timeSeriesQuery.prometheusQuery)) > 0
+          length(trimspace(ds.timeSeriesQuery.prometheusQuery)) > 0 &&
+          !strcontains(ds.timeSeriesQuery.prometheusQuery, "__name__=~") &&
+          !strcontains(ds.timeSeriesQuery.prometheusQuery, "__name__!~") &&
+          strcontains(ds.legendTemplate, "$${labels.") &&
+          !strcontains(ds.legendTemplate, "$${metric.labels.")
         ])
-      ])
+      ]) &&
+      strcontains(jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json).mosaicLayout.tiles[2].widget.xyChart.dataSets[0].legendTemplate, "$${labels.instance}")
     )
-    error_message = "Enabling the dashboard alone must plan 1 Cloud Monitoring dashboard with valid 12-column mosaicLayout JSON and PromQL datasets, while planning 0 alert policies."
+    error_message = "Enabling the dashboard alone must plan 1 Cloud Monitoring dashboard with valid 12-column mosaicLayout JSON (omitting proto3 zero xPos/yPos), exact-metric PromQL datasets, and $${labels.*} legends, while planning 0 alert policies."
   }
 }
 

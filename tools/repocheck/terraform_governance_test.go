@@ -1251,6 +1251,7 @@ func TestDeployReadmeDocumentsRowAccessPolicies(t *testing.T) {
 		"time-travel",
 		"zero resource changes",
 		"bigquery.rowAccessPolicies",
+		"bigquery.tables.getData",
 		"terraform_data.row_access_policy_table",
 		"table_deletion_protection = true",
 	} {
@@ -1422,8 +1423,12 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 		t.Error(`monitoring.tf must not use nonexistent label reason="quota_exhausted" on exporter_bigquery_retries`)
 	}
 
-	// Verify every PromQL metric referenced in monitoring.tf exists in
-	// metadata.yaml or the upstream exporterhelper sending_queue allowlist.
+	// Verify every PromQL query in monitoring.tf uses exact metric names (no
+	// __name__=~ / __name__!~ regex selectors), references only real metrics
+	// from metadata.yaml or exporterhelper, uses $${labels.*} (never
+	// $${metric.labels.*}), includes $${labels.instance} on Sending queue
+	// utilization, and omits proto3 zero-value xPos = 0 / yPos = 0 coordinates
+	// across 8 non-overlapping 12-column mosaicLayout tiles.
 	var meta struct {
 		Telemetry struct {
 			Metrics map[string]any `yaml:"metrics"`
@@ -1445,46 +1450,75 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	for name := range meta.Telemetry.Metrics {
 		allowedMetrics["otelcol_"+strings.ReplaceAll(name, ".", "_")] = true
 	}
-	metricRefs := regexp.MustCompile(`__name__=~\\"(otelcol_[a-z0-9_]+)`).FindAllStringSubmatch(monitoring, -1)
-	if len(metricRefs) == 0 {
-		t.Fatal("monitoring.tf contains no __name__=~\"otelcol_...\" PromQL metric selectors")
+	for _, prob := range checkCloudMonitoringHCL(monitoring, allowedMetrics) {
+		t.Errorf("monitoring.tf: %s", prob)
 	}
-	for _, m := range metricRefs {
-		if !allowedMetrics[m[1]] {
-			t.Errorf("monitoring.tf references unknown metric %q not in metadata.yaml or exporterhelper allowlist", m[1])
+
+	// Negative mutation checks proving checkCloudMonitoringHCL rejects each
+	// Cloud Monitoring API / Terraform drift pitfall.
+	for _, mut := range []struct {
+		name   string
+		mutate func(string) string
+		want   string
+	}{
+		{
+			name: "regex metric selector __name__=~ rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_queue_size{", `{__name__=~\"otelcol_exporter_queue_size\", `, 1)
+			},
+			want: "__name__=~",
+		},
+		{
+			name: "regex metric selector __name__!~ rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_queue_size{", `{__name__!~\"foo\", `, 1)
+			},
+			want: "__name__!~",
+		},
+		{
+			name: "unknown metric name rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_bigquery_retries_total", "otelcol_exporter_bigquery_nonexistent_total", 1)
+			},
+			want: "unknown metric",
+		},
+		{
+			name: "invalid metric.labels legend rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "$${labels.signal}", "$${metric.labels.signal}", 1)
+			},
+			want: "metric.labels.",
+		},
+		{
+			name: "explicit zero xPos rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "width  = 6\n          height = 4", "xPos   = 0\n          width  = 6\n          height = 4", 1)
+			},
+			want: "xPos = 0",
+		},
+		{
+			name: "explicit zero yPos rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "xPos   = 6\n          width  = 6", "xPos   = 6\n          yPos   = 0\n          width  = 6", 1)
+			},
+			want: "yPos = 0",
+		},
+	} {
+		mutated := mut.mutate(monitoring)
+		if mutated == monitoring {
+			t.Fatalf("mutation %q did not change monitoring.tf", mut.name)
+		}
+		probs := checkCloudMonitoringHCL(mutated, allowedMetrics)
+		if !slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, mut.want) }) {
+			t.Errorf("mutation %q produced %q, want a diagnostic containing %q", mut.name, probs, mut.want)
 		}
 	}
 
-	// Verify dashboard mosaicLayout structure: 12 columns, 8 non-overlapping
-	// tiles within bounds, and valid plotType / scale enums.
 	if !regexp.MustCompile(`columns\s+=\s+12`).MatchString(monitoring) {
 		t.Error("monitoring.tf dashboard mosaicLayout must use columns = 12")
 	}
 	if !strings.Contains(monitoring, `displayName = "BigQuery OTel Exporter (${var.dataset_id})"`) {
 		t.Error("monitoring.tf dashboard displayName must include (${var.dataset_id}) for side-by-side workspaces")
-	}
-	tileRe := regexp.MustCompile(`(?s)\{\s*xPos\s*=\s*(\d+)\s*yPos\s*=\s*(\d+)\s*width\s*=\s*(\d+)\s*height\s*=\s*(\d+)`)
-	tileMatches := tileRe.FindAllStringSubmatch(monitoring, -1)
-	if len(tileMatches) != 8 {
-		t.Errorf("monitoring.tf dashboard defines %d tiles, want 8", len(tileMatches))
-	}
-	type rect struct{ x, y, w, h int }
-	var rects []rect
-	for _, m := range tileMatches {
-		x, _ := strconv.Atoi(m[1])
-		y, _ := strconv.Atoi(m[2])
-		w, _ := strconv.Atoi(m[3])
-		h, _ := strconv.Atoi(m[4])
-		if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > 12 {
-			t.Errorf("monitoring.tf dashboard tile (%d,%d,%d,%d) exceeds 12-column mosaicLayout bounds", x, y, w, h)
-		}
-		cur := rect{x, y, w, h}
-		for _, prev := range rects {
-			if cur.x < prev.x+prev.w && prev.x < cur.x+cur.w && cur.y < prev.y+prev.h && prev.y < cur.y+cur.h {
-				t.Errorf("monitoring.tf dashboard tiles %+v and %+v overlap", prev, cur)
-			}
-		}
-		rects = append(rects, cur)
 	}
 	for _, m := range regexp.MustCompile(`plotType\s+=\s+"([^"]+)"`).FindAllStringSubmatch(monitoring, -1) {
 		if !slices.Contains([]string{"LINE", "STACKED_AREA", "STACKED_BAR"}, m[1]) {
@@ -1515,7 +1549,7 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	}
 
 	// Verify cloud_monitoring.tftest.hcl covers defaults, opt-in alerts/dashboard,
-	// and notification channel validation rejections.
+	// PromQL/legend/zero-coord guards, and notification channel rejections.
 	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/cloud_monitoring.tftest.hcl")
 	for _, want := range []string{
 		"length(google_monitoring_alert_policy.exporter) == 0",
@@ -1525,6 +1559,13 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 		"expect_failures = [var.monitoring_notification_channels]",
 		"duplicate_notification_channels_rejected",
 		"jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json)",
+		`!strcontains(policy.conditions[0].condition_prometheus_query_language[0].query, "__name__=~")`,
+		`!strcontains(ds.timeSeriesQuery.prometheusQuery, "__name__=~")`,
+		`strcontains(ds.legendTemplate, "$${labels.")`,
+		`!strcontains(ds.legendTemplate, "$${metric.labels.")`,
+		`try(tile.xPos, 0)`,
+		`(!contains(keys(tile), "xPos") || tile.xPos > 0)`,
+		`"$${labels.instance}"`,
 		"output.cloud_monitoring_alert_policy_ids",
 		"output.cloud_monitoring_dashboard_id",
 	} {
@@ -1532,6 +1573,104 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 			t.Errorf("deploy/terraform/tests/cloud_monitoring.tftest.hcl does not cover %s", want)
 		}
 	}
+}
+
+// checkCloudMonitoringHCL validates monitoring.tf's PromQL metric selectors,
+// Cloud Monitoring legendTemplate syntax, and proto3-safe mosaicLayout tiles.
+func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) []string {
+	var probs []string
+	code := terraformCode(monitoring)
+
+	if strings.Contains(code, "__name__=~") {
+		probs = append(probs, "PromQL must not use __name__=~ regex metric-name selectors (rejected by Cloud Monitoring API)")
+	}
+	if strings.Contains(code, "__name__!~") {
+		probs = append(probs, "PromQL must not use __name__!~ regex metric-name selectors (rejected by Cloud Monitoring API)")
+	}
+
+	queryLines := regexp.MustCompile(`(?m)^\s*(?:query|prometheusQuery)\s*=\s*"(.*)"$`).FindAllStringSubmatch(code, -1)
+	if len(queryLines) == 0 {
+		probs = append(probs, "contains no PromQL query or prometheusQuery assignments")
+	}
+	metricRe := regexp.MustCompile(`\b(otelcol_[a-z0-9_]+)\b`)
+	metricCount := 0
+	for _, ql := range queryLines {
+		matches := metricRe.FindAllStringSubmatch(ql[1], -1)
+		if len(matches) == 0 {
+			probs = append(probs, fmt.Sprintf("PromQL query %q references no otelcol_* metric", ql[1]))
+			continue
+		}
+		for _, m := range matches {
+			metricCount++
+			base := m[1]
+			for _, suffix := range []string{"_seconds_bucket", "_bucket", "_total"} {
+				if trimmed, ok := strings.CutSuffix(base, suffix); ok {
+					base = trimmed
+					break
+				}
+			}
+			if !allowedMetrics[base] {
+				probs = append(probs, fmt.Sprintf("references unknown metric %q (base %q) not in metadata.yaml or exporterhelper allowlist", m[1], base))
+			}
+		}
+	}
+	if metricCount == 0 {
+		probs = append(probs, "contains no otelcol_* PromQL metric references")
+	}
+
+	if strings.Contains(code, "metric.labels.") {
+		probs = append(probs, "dashboard legendTemplate must use $${labels.*} (not $${metric.labels.*}, which evaluates empty in prometheusQuery charts)")
+	}
+	legends := regexp.MustCompile(`(?m)^\s*legendTemplate\s*=\s*"([^"]*)"$`).FindAllStringSubmatch(code, -1)
+	if len(legends) != 17 {
+		probs = append(probs, fmt.Sprintf("dashboard defines %d legendTemplate entries, want 17", len(legends)))
+	}
+	for _, l := range legends {
+		if !strings.Contains(l[1], "$${labels.") {
+			probs = append(probs, fmt.Sprintf("legendTemplate %q does not use $${labels.*}", l[1]))
+		}
+	}
+	queueTile := testsupport.FirstCapture(`(?s)title = "Sending queue utilization"(.*?)yAxis = \{`, code)
+	if !strings.Contains(queueTile, "$${labels.instance}") {
+		probs = append(probs, `Sending queue utilization legendTemplate must include $${labels.instance} to disambiguate replicas`)
+	}
+
+	if regexp.MustCompile(`(?m)^\s*xPos\s*=\s*0\b`).MatchString(code) {
+		probs = append(probs, "dashboard tile sets explicit xPos = 0 (omit proto3 zero coordinates to prevent Terraform plan drift)")
+	}
+	if regexp.MustCompile(`(?m)^\s*yPos\s*=\s*0\b`).MatchString(code) {
+		probs = append(probs, "dashboard tile sets explicit yPos = 0 (omit proto3 zero coordinates to prevent Terraform plan drift)")
+	}
+
+	tileRe := regexp.MustCompile(`(?s)\{\s*(?:xPos\s*=\s*(\d+)\s*)?(?:yPos\s*=\s*(\d+)\s*)?width\s*=\s*(\d+)\s*height\s*=\s*(\d+)\s*widget\s*=\s*\{`)
+	tileMatches := tileRe.FindAllStringSubmatch(code, -1)
+	if len(tileMatches) != 8 {
+		probs = append(probs, fmt.Sprintf("dashboard defines %d tiles, want 8", len(tileMatches)))
+	}
+	type rect struct{ x, y, w, h int }
+	var rects []rect
+	for _, m := range tileMatches {
+		x, y := 0, 0
+		if m[1] != "" {
+			x, _ = strconv.Atoi(m[1])
+		}
+		if m[2] != "" {
+			y, _ = strconv.Atoi(m[2])
+		}
+		w, _ := strconv.Atoi(m[3])
+		h, _ := strconv.Atoi(m[4])
+		if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > 12 {
+			probs = append(probs, fmt.Sprintf("dashboard tile (%d,%d,%d,%d) exceeds 12-column mosaicLayout bounds", x, y, w, h))
+		}
+		cur := rect{x, y, w, h}
+		for _, prev := range rects {
+			if cur.x < prev.x+prev.w && prev.x < cur.x+cur.w && cur.y < prev.y+prev.h && prev.y < cur.y+cur.h {
+				probs = append(probs, fmt.Sprintf("dashboard tiles %+v and %+v overlap", prev, cur))
+			}
+		}
+		rects = append(rects, cur)
+	}
+	return probs
 }
 
 // deploy/README.md documents opt-in Cloud Monitoring alert policies and
@@ -1569,6 +1708,8 @@ func TestDeployReadmeDocumentsCloudMonitoring(t *testing.T) {
 		"BigQueryExporterStreamRetirementChurn",
 		"BigQueryExporterQuotaExhaustedRetries",
 		"zero resource changes",
+		"project-wide GMP",
+		"one workspace",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the Cloud Monitoring Alerts and Dashboard section does not mention %s", want)

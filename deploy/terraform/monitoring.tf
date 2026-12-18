@@ -4,11 +4,12 @@
 #
 # Both features are off by default (enable_cloud_monitoring_alerts = false and
 # enable_cloud_monitoring_dashboard = false), creating zero resources and zero
-# Terraform plan diff on existing deployments. PromQL queries match
-# deploy/alerts/prometheus-rules.yaml and
-# dashboards/grafana/collector-self-telemetry.json, supporting both
-# OpenTelemetry-to-Prometheus suffix modes (with and without _total / _ratio /
-# _seconds).
+# Terraform plan diff on existing deployments. Cloud Monitoring PromQL rejects
+# {__name__=~"..."} regex metric-name selectors, so every query uses exact
+# metric names with `or`-unions for OpenTelemetry-to-Prometheus counter/histogram
+# suffix compatibility (_total and _seconds_bucket alongside bare names),
+# matching deploy/alerts/prometheus-rules.yaml and
+# dashboards/grafana/collector-self-telemetry.json.
 
 locals {
   cloud_monitoring_alert_policies = {
@@ -19,7 +20,7 @@ locals {
       condition_display_name = "Sending queue utilization > 80% for 5m"
       severity               = "WARNING"
       duration               = "300s"
-      query                  = "(max by (job, instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_size\", exporter=~\"bigquery(/.*)?\"}) / (max by (job, instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\", exporter=~\"bigquery(/.*)?\"}) > 0)) > 0.80"
+      query                  = "(max by (job, instance, exporter, data_type) (otelcol_exporter_queue_size{exporter=~\"bigquery(/.*)?\"}) / (max by (job, instance, exporter, data_type) (otelcol_exporter_queue_capacity{exporter=~\"bigquery(/.*)?\"}) > 0)) > 0.80"
       documentation          = "Collector `sending_queue` utilization for the BigQuery exporter has exceeded 80% for 5 minutes. Verify Storage Write API quota headroom, downstream append latency, and HPA replica capacity before the queue fills. Do not scale down StatefulSet replicas while `queue_size` is non-zero."
       runbook_url            = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/deploy/README.md#safe-autoscaling-hpa-persistent-queue-scale-down-and-metrics-adapter-rules"
     }
@@ -31,7 +32,7 @@ locals {
       condition_display_name = "Rejected rows > 0 without quarantine acknowledgements for 5m"
       severity               = "CRITICAL"
       duration               = "300s"
-      query                  = "(sum by (job, instance, reason) (rate({__name__=~\"otelcol_exporter_bigquery_rejected_rows(_total)?\"}[5m])) > 0) unless (sum by (job, instance, reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantined_rows(_total)?\"}[5m])) > 0)"
+      query                  = "((sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_rejected_rows_total[5m])) > 0) or (sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_rejected_rows[5m])) > 0)) unless ((sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_quarantined_rows_total[5m])) > 0) or (sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_quarantined_rows[5m])) > 0))"
       documentation          = "Collector has been permanently rejecting BigQuery rows for 5 minutes while acknowledging zero rows in `otel_quarantine` (for example, `quarantine.enabled` is false or quarantine writes are stalled). Enable `quarantine.enabled` or remediate the structural, size, or schema issue causing the rejections."
       runbook_url            = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
     }
@@ -43,7 +44,7 @@ locals {
       condition_display_name = "Quarantine table write failures > 0 for 1m"
       severity               = "CRITICAL"
       duration               = "60s"
-      query                  = "sum by (job, instance, reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?\"}[5m])) > 0"
+      query                  = "(sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_quarantine_failed_rows_total[5m])) > 0) or (sum by (job, instance, reason) (rate(otelcol_exporter_bigquery_quarantine_failed_rows[5m])) > 0)"
       documentation          = "Collector failed to persist rejected rows to `otel_quarantine`, resulting in permanent dead-letter data loss. Check `otel_quarantine` table existence, dataset IAM permissions, and `quarantine.timeout` / GCS offload settings."
       runbook_url            = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
     }
@@ -55,7 +56,7 @@ locals {
       condition_display_name = "Storage Write stream retirement rate > 0.05/s for 5m"
       severity               = "WARNING"
       duration               = "300s"
-      query                  = "sum by (job, instance) (rate({__name__=~\"otelcol_exporter_bigquery_stream_retirements(_total)?\"}[5m])) > 0.05"
+      query                  = "(sum by (job, instance) (rate(otelcol_exporter_bigquery_stream_retirements_total[5m])) > 0.05) or (sum by (job, instance) (rate(otelcol_exporter_bigquery_stream_retirements[5m])) > 0.05)"
       documentation          = "Collector has retired BigQuery Storage Write API stream generations at more than 0.05/s (>3/min) for 5 minutes. Inspect `timeouts_after_dispatch`, gRPC transport stability, and per-attempt `exporterhelper` timeout settings."
       runbook_url            = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/README.md#stream-recovery"
     }
@@ -67,7 +68,7 @@ locals {
       condition_display_name = "Storage Write API quota_exhausted retry rate > 0 for 5m"
       severity               = "WARNING"
       duration               = "300s"
-      query                  = "sum by (job, instance, class) (rate({__name__=~\"otelcol_exporter_bigquery_retries(_total)?\", class=\"quota_exhausted\"}[5m])) > 0"
+      query                  = "(sum by (job, instance, class) (rate(otelcol_exporter_bigquery_retries_total{class=\"quota_exhausted\"}[5m])) > 0) or (sum by (job, instance, class) (rate(otelcol_exporter_bigquery_retries{class=\"quota_exhausted\"}[5m])) > 0)"
       documentation          = "Collector has retried `AppendRows` due to `class=\"quota_exhausted\"` continuously for 5 minutes. Check destination-project Storage Write API throughput quota and client-project connection concurrency quota; do not scale out additional Collector writers against an exhausted project quota."
       runbook_url            = "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/load-testbench-and-sizing.md#high-volume-rate--storage-write-api-quota-reference"
     }
@@ -127,14 +128,14 @@ resource "google_monitoring_dashboard" "exporter" {
   count = var.enable_cloud_monitoring_dashboard ? 1 : 0
 
   project = var.project_id
+  # Omit proto3 zero-value xPos = 0 / yPos = 0 coordinates so Cloud Monitoring
+  # readback does not produce permanent dashboard_json plan diffs.
   dashboard_json = jsonencode({
     displayName = "BigQuery OTel Exporter (${var.dataset_id})"
     mosaicLayout = {
       columns = 12
       tiles = [
         {
-          xPos   = 0
-          yPos   = 0
           width  = 6
           height = 4
           widget = {
@@ -145,11 +146,11 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "$${metric.labels.signal}"
+                  legendTemplate = "$${labels.signal}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal) (rate({__name__=~\"otelcol_exporter_bigquery_acknowledged_rows(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows_total[5m]))) or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))"
                   }
                 }
               ]
@@ -162,7 +163,6 @@ resource "google_monitoring_dashboard" "exporter" {
         },
         {
           xPos   = 6
-          yPos   = 0
           width  = 6
           height = 4
           widget = {
@@ -173,27 +173,27 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "rejected $${metric.labels.reason}"
+                  legendTemplate = "rejected $${labels.reason}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (reason) (rate({__name__=~\"otelcol_exporter_bigquery_rejected_rows(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (reason) (rate(otelcol_exporter_bigquery_rejected_rows_total[5m]))) or (sum by (reason) (rate(otelcol_exporter_bigquery_rejected_rows[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "quarantined $${metric.labels.reason}"
+                  legendTemplate = "quarantined $${labels.reason}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantined_rows(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (reason) (rate(otelcol_exporter_bigquery_quarantined_rows_total[5m]))) or (sum by (reason) (rate(otelcol_exporter_bigquery_quarantined_rows[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "quarantine failed $${metric.labels.reason}"
+                  legendTemplate = "quarantine failed $${labels.reason}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (reason) (rate({__name__=~\"otelcol_exporter_bigquery_quarantine_failed_rows(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (reason) (rate(otelcol_exporter_bigquery_quarantine_failed_rows_total[5m]))) or (sum by (reason) (rate(otelcol_exporter_bigquery_quarantine_failed_rows[5m])))"
                   }
                 }
               ]
@@ -205,7 +205,6 @@ resource "google_monitoring_dashboard" "exporter" {
           }
         },
         {
-          xPos   = 0
           yPos   = 4
           width  = 6
           height = 4
@@ -217,11 +216,11 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "$${metric.labels.exporter} ($${metric.labels.data_type})"
+                  legendTemplate = "$${labels.instance} $${labels.exporter} ($${labels.data_type})"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "max by (job, instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_size\", exporter=~\"bigquery(/.*)?\"}) / (max by (job, instance, exporter, data_type) ({__name__=~\"otelcol_exporter_queue_capacity\", exporter=~\"bigquery(/.*)?\"}) > 0)"
+                    prometheusQuery = "max by (job, instance, exporter, data_type) (otelcol_exporter_queue_size{exporter=~\"bigquery(/.*)?\"}) / (max by (job, instance, exporter, data_type) (otelcol_exporter_queue_capacity{exporter=~\"bigquery(/.*)?\"}) > 0)"
                   }
                 }
               ]
@@ -245,27 +244,27 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "spans $${metric.labels.exporter}"
+                  legendTemplate = "spans $${labels.exporter}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_spans(_total)?\", exporter=~\"bigquery(/.*)?\"}[5m]))"
+                    prometheusQuery = "(sum by (exporter) (rate(otelcol_exporter_enqueue_failed_spans_total{exporter=~\"bigquery(/.*)?\"}[5m]))) or (sum by (exporter) (rate(otelcol_exporter_enqueue_failed_spans{exporter=~\"bigquery(/.*)?\"}[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "logs $${metric.labels.exporter}"
+                  legendTemplate = "logs $${labels.exporter}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_log_records(_total)?\", exporter=~\"bigquery(/.*)?\"}[5m]))"
+                    prometheusQuery = "(sum by (exporter) (rate(otelcol_exporter_enqueue_failed_log_records_total{exporter=~\"bigquery(/.*)?\"}[5m]))) or (sum by (exporter) (rate(otelcol_exporter_enqueue_failed_log_records{exporter=~\"bigquery(/.*)?\"}[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "metrics $${metric.labels.exporter}"
+                  legendTemplate = "metrics $${labels.exporter}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (exporter) (rate({__name__=~\"otelcol_exporter_enqueue_failed_metric_points(_total)?\", exporter=~\"bigquery(/.*)?\"}[5m]))"
+                    prometheusQuery = "(sum by (exporter) (rate(otelcol_exporter_enqueue_failed_metric_points_total{exporter=~\"bigquery(/.*)?\"}[5m]))) or (sum by (exporter) (rate(otelcol_exporter_enqueue_failed_metric_points{exporter=~\"bigquery(/.*)?\"}[5m])))"
                   }
                 }
               ]
@@ -277,7 +276,6 @@ resource "google_monitoring_dashboard" "exporter" {
           }
         },
         {
-          xPos   = 0
           yPos   = 8
           width  = 6
           height = 4
@@ -289,27 +287,27 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "p50 $${metric.labels.stream_role}"
+                  legendTemplate = "p50 $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "histogram_quantile(0.50, sum by (le, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_append_result_wait(_seconds)?_bucket\"}[5m])))"
+                    prometheusQuery = "(histogram_quantile(0.50, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_seconds_bucket[5m])))) or (histogram_quantile(0.50, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_bucket[5m]))))"
                   }
                 },
                 {
-                  legendTemplate = "p95 $${metric.labels.stream_role}"
+                  legendTemplate = "p95 $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "histogram_quantile(0.95, sum by (le, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_append_result_wait(_seconds)?_bucket\"}[5m])))"
+                    prometheusQuery = "(histogram_quantile(0.95, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_seconds_bucket[5m])))) or (histogram_quantile(0.95, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_bucket[5m]))))"
                   }
                 },
                 {
-                  legendTemplate = "p99 $${metric.labels.stream_role}"
+                  legendTemplate = "p99 $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "histogram_quantile(0.99, sum by (le, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_append_result_wait(_seconds)?_bucket\"}[5m])))"
+                    prometheusQuery = "(histogram_quantile(0.99, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_seconds_bucket[5m])))) or (histogram_quantile(0.99, sum by (le, stream_role) (rate(otelcol_exporter_bigquery_append_result_wait_bucket[5m]))))"
                   }
                 }
               ]
@@ -333,19 +331,19 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "in-flight $${metric.labels.signal} $${metric.labels.stream_role}"
+                  legendTemplate = "in-flight $${labels.signal} $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal, stream_role) ({__name__=~\"otelcol_exporter_bigquery_inflight_requests\"})"
+                    prometheusQuery = "sum by (signal, stream_role) (otelcol_exporter_bigquery_inflight_requests)"
                   }
                 },
                 {
-                  legendTemplate = "unresolved $${metric.labels.signal} $${metric.labels.stream_role}"
+                  legendTemplate = "unresolved $${labels.signal} $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal, stream_role) ({__name__=~\"otelcol_exporter_bigquery_unresolved_results\"})"
+                    prometheusQuery = "sum by (signal, stream_role) (otelcol_exporter_bigquery_unresolved_results)"
                   }
                 }
               ]
@@ -357,7 +355,6 @@ resource "google_monitoring_dashboard" "exporter" {
           }
         },
         {
-          xPos   = 0
           yPos   = 12
           width  = 6
           height = 4
@@ -369,11 +366,11 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "$${metric.labels.signal} $${metric.labels.class}"
+                  legendTemplate = "$${labels.signal} $${labels.class}"
                   plotType       = "STACKED_AREA"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal, class) (rate({__name__=~\"otelcol_exporter_bigquery_retries(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (signal, class) (rate(otelcol_exporter_bigquery_retries_total[5m]))) or (sum by (signal, class) (rate(otelcol_exporter_bigquery_retries[5m])))"
                   }
                 }
               ]
@@ -397,27 +394,27 @@ resource "google_monitoring_dashboard" "exporter" {
               }
               dataSets = [
                 {
-                  legendTemplate = "retirements $${metric.labels.signal} $${metric.labels.stream_role}"
+                  legendTemplate = "retirements $${labels.signal} $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_stream_retirements(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (signal, stream_role) (rate(otelcol_exporter_bigquery_stream_retirements_total[5m]))) or (sum by (signal, stream_role) (rate(otelcol_exporter_bigquery_stream_retirements[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "timeouts $${metric.labels.signal} $${metric.labels.stream_role}"
+                  legendTemplate = "timeouts $${labels.signal} $${labels.stream_role}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal, stream_role) (rate({__name__=~\"otelcol_exporter_bigquery_timeouts_after_dispatch(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (signal, stream_role) (rate(otelcol_exporter_bigquery_timeouts_after_dispatch_total[5m]))) or (sum by (signal, stream_role) (rate(otelcol_exporter_bigquery_timeouts_after_dispatch[5m])))"
                   }
                 },
                 {
-                  legendTemplate = "uncertain ack replays $${metric.labels.signal}"
+                  legendTemplate = "uncertain ack replays $${labels.signal}"
                   plotType       = "LINE"
                   targetAxis     = "Y1"
                   timeSeriesQuery = {
-                    prometheusQuery = "sum by (signal) (rate({__name__=~\"otelcol_exporter_bigquery_uncertain_ack_replays(_total)?\"}[5m]))"
+                    prometheusQuery = "(sum by (signal) (rate(otelcol_exporter_bigquery_uncertain_ack_replays_total[5m]))) or (sum by (signal) (rate(otelcol_exporter_bigquery_uncertain_ack_replays[5m])))"
                   }
                 }
               ]
