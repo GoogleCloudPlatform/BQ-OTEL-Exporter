@@ -389,7 +389,13 @@ sat in expired `00:00..01:59 UTC` raw hourly partitions under 1-day (`24h`)
 retention; keeping `DATE(window_start)` intact through `02:59 UTC` (plus DAG
 execution time) requires more than 26 hours of raw span retention (leave the
 default `spans_partition_expiration_days = 0` for no expiration, or set
-`spans_partition_expiration_days >= 2` if expiration is enabled).
+`spans_partition_expiration_days >= 2` if expiration is enabled). With the
+default `spans_partition_type = "HOUR"`, leaving
+`spans_partition_expiration_days = 0` triggers Terraform's
+`hourly_partition_limit` warning (BigQuery's 10,000-partition / ~416-day
+ceiling), so long-lived hourly tables should set
+`spans_partition_expiration_days` between `2` and `416` (or choose `DAY` at
+table creation for up to 10,000 daily partitions (~27 years)).
 Reaching past the earliest surviving raw hour deletes mart hours between
 `window_start` and that first surviving hour, and reaching a partly expired
 oldest day wipes sessions from that UTC date's expired earlier hours.
@@ -569,7 +575,9 @@ expired `00:00..01:59 UTC` partitions are dropped (keeping `DATE(window_start)`
 intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours
 of raw retention: leave the default `spans_partition_expiration_days = 0` for no
 expiration, or set `spans_partition_expiration_days >= 2` if expiration is
-enabled).
+enabled; on hourly `otel_spans`, keep expiration `<= 416` days or choose `DAY`
+at table creation for up to 10,000 daily partitions (~27 years) to satisfy
+Terraform's `hourly_partition_limit` check).
 
 Other structural changes follow BigQuery table rules rather than
 `--full-refresh` (incremental runs execute `DELETE` + `INSERT` within the

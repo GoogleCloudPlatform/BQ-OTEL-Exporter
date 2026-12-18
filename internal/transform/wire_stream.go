@@ -135,8 +135,6 @@ func StreamSpanRows(
 	sink SpanWireSink,
 ) (encoded [][]byte, keptIndex []int, rejects []Rejection, drops []QuarantineEntry) {
 	td = opts.Redactor.Traces(td)
-	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
-	defer releaseCache()
 	received := opts.now()
 	receiveMicros := received.UnixMicro()
 	receiveNano := received.UnixNano()
@@ -144,87 +142,231 @@ func StreamSpanRows(
 	encoded = make([][]byte, 0, spanCount)
 	keptIndex = make([]int, 0, spanCount)
 
+	emitSpan := func(idx int, rowSpan ptrace.Span, svc, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef) {
+		if opts.onEncodeRecord != nil {
+			opts.onEncodeRecord()
+		}
+		in := SpanWireInput{
+			Span:                rowSpan,
+			ReceiveTimeMicros:   receiveMicros,
+			ReceiveTimeUnixNano: receiveNano,
+			ServiceName:         svc,
+			ResourceWire:        rowResWire,
+			ResourceSchemaURL:   resSchemaURL,
+			ScopeWire:           rowScopeWire,
+			ScopeSchemaURL:      scopeSchemaURL,
+			Refs:                refs,
+		}
+		b, actualLen, oversized := sink.EncodeSpanWire(&in, maxRowBytes)
+		if oversized {
+			drops = append(drops, QuarantineEntry{
+				Rejection: Rejection{Index: idx, Reason: ReasonRowBytes, Limit: maxRowBytes, Actual: actualLen},
+			})
+			return
+		}
+		encoded = append(encoded, b)
+		keptIndex = append(keptIndex, idx)
+	}
+
+	if opts.PayloadOffloader == nil {
+		idx := -1
+		for _, rs := range td.ResourceSpans().All() {
+			resource := rs.Resource()
+			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
+			var resWire []byte
+			resEncoded := false
+			ensureRes := func() {
+				if !resEncoded {
+					resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
+					if opts.onEncodeResource != nil {
+						opts.onEncodeResource()
+					}
+					resEncoded = true
+				}
+			}
+			svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+			resSchemaURL := sanitize(rs.SchemaUrl())
+
+			for _, ss := range rs.ScopeSpans().All() {
+				scope := ss.Scope()
+				var scopeBad *Violation
+				if resBad == nil {
+					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
+				}
+				var scopeWire []byte
+				scopeEncoded := false
+				ensureScope := func() {
+					if !scopeEncoded {
+						scopeWire = sink.EncodeSpanScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+						if opts.onEncodeScope != nil {
+							opts.onEncodeScope()
+						}
+						scopeEncoded = true
+					}
+				}
+				scopeSchemaURL := sanitize(ss.SchemaUrl())
+
+				for _, span := range ss.Spans().All() {
+					idx++
+					if bad := checkSpanWithEnvelope(span, resBad, scopeBad, opts.Limits, true); bad != nil {
+						rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
+						continue
+					}
+					ensureRes()
+					ensureScope()
+					emitSpan(idx, span, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil)
+				}
+			}
+		}
+		return encoded, keptIndex, rejects, drops
+	}
+
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
+
+	if envOff, ok := opts.PayloadOffloader.(EnvelopePayloadOffloader); ok {
+		plan := buildEnvelopeSpanPlan(ctx, td, opts, envOff)
+		sGlobal := 0
+		idx := 0
+		for rIdx := 0; rIdx < td.ResourceSpans().Len(); rIdx++ {
+			rs := td.ResourceSpans().At(rIdx)
+			rawRes := rs.Resource()
+			rp := &plan.res[rIdx]
+			resSchemaURL := sanitize(rs.SchemaUrl())
+			var svc string
+			var resWire []byte
+			resEncoded := false
+			ensureRes := func() {
+				if !resEncoded {
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
+					resWire = sink.EncodeSpanResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
+					if opts.onEncodeResource != nil {
+						opts.onEncodeResource()
+					}
+					resEncoded = true
+				}
+			}
+
+			for sLocal := 0; sLocal < rs.ScopeSpans().Len(); sLocal++ {
+				ss := rs.ScopeSpans().At(sLocal)
+				sp := &plan.scopes[sGlobal]
+				scopeSchemaURL := sanitize(ss.SchemaUrl())
+				var scopeWire []byte
+				scopeEncoded := false
+				ensureScope := func() {
+					if !scopeEncoded {
+						scopeWire = sink.EncodeSpanScope(sanitize(sp.effScope.Name()), sanitize(sp.effScope.Version()), sp.effScope.Attributes(), sp.effScope.DroppedAttributesCount())
+						if opts.onEncodeScope != nil {
+							opts.onEncodeScope()
+						}
+						scopeEncoded = true
+					}
+				}
+
+				for cLocal := 0; cLocal < ss.Spans().Len(); cLocal++ {
+					span := ss.Spans().At(cLocal)
+					cp := &plan.children[idx]
+					curIdx := idx
+					idx++
+					rowSpan, refs, ok := resolveEnvelopeSpanChild(curIdx, span, rp, sp, cp, opts, &rejects)
+					if !ok {
+						continue
+					}
+					ensureRes()
+					ensureScope()
+					emitSpan(curIdx, rowSpan, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs)
+				}
+				sGlobal++
+			}
+		}
+		return encoded, keptIndex, rejects, drops
+	}
+
 	var pre []preOffloadedSpan
-	if opts.PayloadOffloader != nil && spanCount > 1 {
+	if spanCount > 1 {
 		if conc := offloadConcurrency(opts.PayloadOffloader); conc > 1 {
 			pre = preOffloadSpans(ctx, td, opts, conc)
 		}
 	}
 
-	eligChecker, hasEligChecker := opts.PayloadOffloader.(EligiblePayloadOffloader)
-	trackedOffloader, isTracked := opts.PayloadOffloader.(TrackedPayloadOffloader)
-
+	deps := newLegacyOffloadDeps(opts.PayloadOffloader)
 	idx := -1
 	for _, rs := range td.ResourceSpans().All() {
 		resource := rs.Resource()
-		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var resPreBad *Violation
+		if pre == nil {
+			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		}
 		var resWire []byte
-		if !resTooDeep {
-			resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
-			if opts.onEncodeResource != nil {
-				opts.onEncodeResource()
+		resEncoded := false
+		ensureRes := func() {
+			if !resEncoded {
+				resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
+				if opts.onEncodeResource != nil {
+					opts.onEncodeResource()
+				}
+				resEncoded = true
 			}
 		}
+		var resPostChecked bool
+		var resPostBad *Violation
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 		resSchemaURL := sanitize(rs.SchemaUrl())
 
 		for _, ss := range rs.ScopeSpans().All() {
 			scope := ss.Scope()
-			scopeName := sanitize(scope.Name())
-			scopeVer := sanitize(scope.Version())
-			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var scopePreBad *Violation
+			if pre == nil && resPreBad == nil {
+				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
+			}
 			var scopeWire []byte
-			if !scopeTooDeep {
-				scopeWire = sink.EncodeSpanScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
-				if opts.onEncodeScope != nil {
-					opts.onEncodeScope()
+			scopeEncoded := false
+			ensureScope := func() {
+				if !scopeEncoded {
+					scopeWire = sink.EncodeSpanScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					if opts.onEncodeScope != nil {
+						opts.onEncodeScope()
+					}
+					scopeEncoded = true
 				}
 			}
 			scopeSchemaURL := sanitize(ss.SchemaUrl())
+			envCache := legacyEnvCache{
+				resource:       resource,
+				scope:          scope,
+				resPreBad:      resPreBad,
+				scopePreBad:    scopePreBad,
+				resPostChecked: &resPostChecked,
+				resPostBad:     &resPostBad,
+			}
 
 			for _, span := range ss.Spans().All() {
 				idx++
-				prep := prepareSpan(ctx, idx, span, resource, scope, opts, pre, eligChecker, hasEligChecker, trackedOffloader, isTracked, &rejects)
+				prep := prepareSpan(ctx, idx, span, &envCache, opts, pre, deps, &rejects)
 				if !prep.ok {
 					continue
 				}
-				rowSpan, rowResWire, rowScopeWire := prep.span, resWire, scopeWire
+				var rowResWire []byte
 				if prep.resMutated {
 					rowResWire = sink.EncodeSpanResource(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
+				} else {
+					ensureRes()
+					rowResWire = resWire
 				}
+				var rowScopeWire []byte
 				if prep.scopeMutated {
 					rowScopeWire = sink.EncodeSpanScope(sanitize(prep.workScope.Name()), sanitize(prep.workScope.Version()), prep.workScope.Attributes(), prep.workScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
+				} else {
+					ensureScope()
+					rowScopeWire = scopeWire
 				}
-
-				if opts.onEncodeRecord != nil {
-					opts.onEncodeRecord()
-				}
-				in := SpanWireInput{
-					Span:                rowSpan,
-					ReceiveTimeMicros:   receiveMicros,
-					ReceiveTimeUnixNano: receiveNano,
-					ServiceName:         svc,
-					ResourceWire:        rowResWire,
-					ResourceSchemaURL:   resSchemaURL,
-					ScopeWire:           rowScopeWire,
-					ScopeSchemaURL:      scopeSchemaURL,
-					Refs:                prep.refs,
-				}
-				b, actualLen, oversized := sink.EncodeSpanWire(&in, maxRowBytes)
-				if oversized {
-					drops = append(drops, QuarantineEntry{
-						Rejection: Rejection{Index: idx, Reason: ReasonRowBytes, Limit: maxRowBytes, Actual: actualLen},
-					})
-					continue
-				}
-				encoded = append(encoded, b)
-				keptIndex = append(keptIndex, idx)
+				emitSpan(idx, prep.span, svc, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs)
 			}
 		}
 	}
@@ -245,8 +387,6 @@ func StreamLogRows(
 	sink LogWireSink,
 ) (encoded [][]byte, keptIndex []int, rejects []Rejection, drops []QuarantineEntry) {
 	ld = opts.Redactor.Logs(ld)
-	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
-	defer releaseCache()
 	received := opts.now()
 	receiveMicros := received.UnixMicro()
 	receiveNano := received.UnixNano()
@@ -257,40 +397,245 @@ func StreamLogRows(
 	v1Fingerprints := fingerprinterV1{}
 	var v1Hash hash.Hash
 
+	emitLog := func(idx int, origLR, rowLR plog.LogRecord, origin *logOrigin, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef) {
+		// Derive all dedup-view identity columns (service_name via origin.svc,
+		// log_name, insert_id) plus event_name from pre-offload origLR and
+		// pre-offload origin.rawRes / origin.rawScope, matching logRowV1 so GCS
+		// offload placeholders (including UTC-dated URIs when
+		// resource.attributes["service.name"] is offloaded) never alter logical
+		// record identity or break retry deduplication across UTC midnight.
+		resolvedInsertID := firstStringAttr(origLR.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
+		if resolvedInsertID == "" && opts.SynthesizeInsertID {
+			if v1Hash == nil {
+				v1Hash = sha256.New()
+			}
+			if !origin.hasV1Digest {
+				origin.v1Digest = hashOriginV1(v1Hash, origin.rawRes, origin.resSchemaURL, origin.rawScope, origin.scopeSchemaURL, opts.onSHA256)
+				origin.hasV1Digest = true
+			}
+			resolvedInsertID = v1Fingerprints.nextLogInsertID(v1Hash, origLR, origin.v1Digest, opts.onSHA256)
+		}
+
+		resolvedLogName := logName(origLR.Attributes(), origin.svc, opts.LogNameAttribute)
+		resolvedEventName := eventName(origLR)
+
+		partitionMicros := receiveMicros
+		source := schema.TimestampSourceExporter
+		switch {
+		case rowLR.Timestamp() != 0:
+			partitionMicros = micros(rowLR.Timestamp())
+			source = schema.TimestampSourceEvent
+		case rowLR.ObservedTimestamp() != 0:
+			partitionMicros = micros(rowLR.ObservedTimestamp())
+			source = schema.TimestampSourceObserved
+		}
+
+		if opts.onEncodeRecord != nil {
+			opts.onEncodeRecord()
+		}
+		in := LogWireInput{
+			Record:              rowLR,
+			TimestampMicros:     partitionMicros,
+			TimestampSource:     source,
+			ReceiveTimeMicros:   receiveMicros,
+			ReceiveTimeUnixNano: receiveNano,
+			EventName:           resolvedEventName,
+			ServiceName:         origin.svc,
+			ResourceWire:        rowResWire,
+			ResourceSchemaURL:   resSchemaURL,
+			ScopeWire:           rowScopeWire,
+			ScopeSchemaURL:      scopeSchemaURL,
+			Refs:                refs,
+			LogName:             resolvedLogName,
+			InsertID:            resolvedInsertID,
+		}
+		b, actualLen, oversized := sink.EncodeLogWire(&in, maxRowBytes)
+		if oversized {
+			drops = append(drops, QuarantineEntry{
+				Rejection: Rejection{Index: idx, Reason: ReasonRowBytes, Limit: maxRowBytes, Actual: actualLen},
+			})
+			return
+		}
+		encoded = append(encoded, b)
+		keptIndex = append(keptIndex, idx)
+	}
+
+	if opts.PayloadOffloader == nil {
+		idx := -1
+		for _, rl := range ld.ResourceLogs().All() {
+			resource := rl.Resource()
+			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
+			var resWire []byte
+			resEncoded := false
+			ensureRes := func() {
+				if !resEncoded {
+					resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
+					if opts.onEncodeResource != nil {
+						opts.onEncodeResource()
+					}
+					resEncoded = true
+				}
+			}
+			svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+			resSchemaURL := sanitize(rl.SchemaUrl())
+
+			for _, sl := range rl.ScopeLogs().All() {
+				scope := sl.Scope()
+				var scopeBad *Violation
+				if resBad == nil {
+					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
+				}
+				var scopeWire []byte
+				scopeEncoded := false
+				ensureScope := func() {
+					if !scopeEncoded {
+						scopeWire = sink.EncodeLogScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+						if opts.onEncodeScope != nil {
+							opts.onEncodeScope()
+						}
+						scopeEncoded = true
+					}
+				}
+				scopeSchemaURL := sanitize(sl.SchemaUrl())
+				origin := logOrigin{
+					resSchemaURL:   rl.SchemaUrl(),
+					scopeSchemaURL: sl.SchemaUrl(),
+					svc:            svc,
+					rawRes:         resource,
+					rawScope:       scope,
+				}
+
+				for _, lr := range sl.LogRecords().All() {
+					idx++
+					if bad := checkLogWithEnvelope(lr, resBad, scopeBad, opts.Limits, true); bad != nil {
+						rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
+						continue
+					}
+					ensureRes()
+					ensureScope()
+					emitLog(idx, lr, lr, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil)
+				}
+			}
+		}
+		return encoded, keptIndex, rejects, drops
+	}
+
+	ctx, releaseCache := WithScopedBatchUploadCache(opts.context())
+	defer releaseCache()
+
+	if envOff, ok := opts.PayloadOffloader.(EnvelopePayloadOffloader); ok {
+		plan := buildEnvelopeLogPlan(ctx, ld, opts, envOff)
+		sGlobal := 0
+		idx := 0
+		for rIdx := 0; rIdx < ld.ResourceLogs().Len(); rIdx++ {
+			rl := ld.ResourceLogs().At(rIdx)
+			rawRes := rl.Resource()
+			rp := &plan.res[rIdx]
+			resSchemaURL := sanitize(rl.SchemaUrl())
+			var svc string
+			var resWire []byte
+			resEncoded := false
+			ensureRes := func() {
+				if !resEncoded {
+					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
+					resWire = sink.EncodeLogResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
+					if opts.onEncodeResource != nil {
+						opts.onEncodeResource()
+					}
+					resEncoded = true
+				}
+			}
+
+			for sLocal := 0; sLocal < rl.ScopeLogs().Len(); sLocal++ {
+				sl := rl.ScopeLogs().At(sLocal)
+				rawScope := sl.Scope()
+				sp := &plan.scopes[sGlobal]
+				scopeSchemaURL := sanitize(sl.SchemaUrl())
+				var scopeWire []byte
+				scopeEncoded := false
+				origin := logOrigin{
+					resSchemaURL:   rl.SchemaUrl(),
+					scopeSchemaURL: sl.SchemaUrl(),
+					rawRes:         rawRes,
+					rawScope:       rawScope,
+				}
+				ensureScope := func() {
+					ensureRes()
+					if !scopeEncoded {
+						scopeWire = sink.EncodeLogScope(sanitize(sp.effScope.Name()), sanitize(sp.effScope.Version()), sp.effScope.Attributes(), sp.effScope.DroppedAttributesCount())
+						if opts.onEncodeScope != nil {
+							opts.onEncodeScope()
+						}
+						origin.svc = svc
+						scopeEncoded = true
+					}
+				}
+
+				for cLocal := 0; cLocal < sl.LogRecords().Len(); cLocal++ {
+					lr := sl.LogRecords().At(cLocal)
+					cp := &plan.children[idx]
+					curIdx := idx
+					idx++
+					rowLR, refs, ok := resolveEnvelopeLogChild(curIdx, lr, rp, sp, cp, opts, &rejects)
+					if !ok {
+						continue
+					}
+					ensureRes()
+					ensureScope()
+					emitLog(curIdx, lr, rowLR, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs)
+				}
+				sGlobal++
+			}
+		}
+		return encoded, keptIndex, rejects, drops
+	}
+
 	var pre []preOffloadedLog
-	if opts.PayloadOffloader != nil && logCount > 1 {
+	if logCount > 1 {
 		if conc := offloadConcurrency(opts.PayloadOffloader); conc > 1 {
 			pre = preOffloadLogs(ctx, ld, opts, conc)
 		}
 	}
 
-	eligChecker, hasEligChecker := opts.PayloadOffloader.(EligiblePayloadOffloader)
-	trackedOffloader, isTracked := opts.PayloadOffloader.(TrackedPayloadOffloader)
-
+	deps := newLegacyOffloadDeps(opts.PayloadOffloader)
 	idx := -1
 	for _, rl := range ld.ResourceLogs().All() {
 		resource := rl.Resource()
-		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		var resPreBad *Violation
+		if pre == nil {
+			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
+		}
 		var resWire []byte
-		if !resTooDeep {
-			resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
-			if opts.onEncodeResource != nil {
-				opts.onEncodeResource()
+		resEncoded := false
+		ensureRes := func() {
+			if !resEncoded {
+				resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
+				if opts.onEncodeResource != nil {
+					opts.onEncodeResource()
+				}
+				resEncoded = true
 			}
 		}
+		var resPostChecked bool
+		var resPostBad *Violation
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
 		resSchemaURL := sanitize(rl.SchemaUrl())
 
 		for _, sl := range rl.ScopeLogs().All() {
 			scope := sl.Scope()
-			scopeName := sanitize(scope.Name())
-			scopeVer := sanitize(scope.Version())
-			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
+			var scopePreBad *Violation
+			if pre == nil && resPreBad == nil {
+				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
+			}
 			var scopeWire []byte
-			if !scopeTooDeep {
-				scopeWire = sink.EncodeLogScope(scopeName, scopeVer, scope.Attributes(), scope.DroppedAttributesCount())
-				if opts.onEncodeScope != nil {
-					opts.onEncodeScope()
+			scopeEncoded := false
+			ensureScope := func() {
+				if !scopeEncoded {
+					scopeWire = sink.EncodeLogScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					if opts.onEncodeScope != nil {
+						opts.onEncodeScope()
+					}
+					scopeEncoded = true
 				}
 			}
 			scopeSchemaURL := sanitize(sl.SchemaUrl())
@@ -301,84 +646,42 @@ func StreamLogRows(
 				rawRes:         resource,
 				rawScope:       scope,
 			}
+			envCache := legacyEnvCache{
+				resource:       resource,
+				scope:          scope,
+				resPreBad:      resPreBad,
+				scopePreBad:    scopePreBad,
+				resPostChecked: &resPostChecked,
+				resPostBad:     &resPostBad,
+			}
 
 			for _, lr := range sl.LogRecords().All() {
 				idx++
-				prep := prepareLog(ctx, idx, lr, resource, scope, opts, pre, eligChecker, hasEligChecker, trackedOffloader, isTracked, &rejects)
+				prep := prepareLog(ctx, idx, lr, &envCache, opts, pre, deps, &rejects)
 				if !prep.ok {
 					continue
 				}
-				rowLR, rowResWire, rowScopeWire := prep.lr, resWire, scopeWire
+				var rowResWire []byte
 				if prep.resMutated {
 					rowResWire = sink.EncodeLogResource(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
+				} else {
+					ensureRes()
+					rowResWire = resWire
 				}
+				var rowScopeWire []byte
 				if prep.scopeMutated {
 					rowScopeWire = sink.EncodeLogScope(sanitize(prep.workScope.Name()), sanitize(prep.workScope.Version()), prep.workScope.Attributes(), prep.workScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
+				} else {
+					ensureScope()
+					rowScopeWire = scopeWire
 				}
-
-				// Derive identity columns (insert_id, log_name, event_name) from the
-				// pre-offload record lr rather than workLR/rowLR, matching logRowV1 so
-				// GCS offload placeholders do not alter logical record identity.
-				resolvedInsertID := firstStringAttr(lr.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
-				if resolvedInsertID == "" && opts.SynthesizeInsertID {
-					if v1Hash == nil {
-						v1Hash = sha256.New()
-					}
-					if !origin.hasV1Digest {
-						origin.v1Digest = hashOriginV1(v1Hash, origin.rawRes, origin.resSchemaURL, origin.rawScope, origin.scopeSchemaURL, opts.onSHA256)
-						origin.hasV1Digest = true
-					}
-					resolvedInsertID = v1Fingerprints.nextLogInsertID(v1Hash, lr, origin.v1Digest, opts.onSHA256)
-				}
-
-				resolvedLogName := logName(lr.Attributes(), origin.svc, opts.LogNameAttribute)
-				resolvedEventName := eventName(lr)
-
-				partitionMicros := receiveMicros
-				source := schema.TimestampSourceExporter
-				switch {
-				case rowLR.Timestamp() != 0:
-					partitionMicros = micros(rowLR.Timestamp())
-					source = schema.TimestampSourceEvent
-				case rowLR.ObservedTimestamp() != 0:
-					partitionMicros = micros(rowLR.ObservedTimestamp())
-					source = schema.TimestampSourceObserved
-				}
-
-				if opts.onEncodeRecord != nil {
-					opts.onEncodeRecord()
-				}
-				in := LogWireInput{
-					Record:              rowLR,
-					TimestampMicros:     partitionMicros,
-					TimestampSource:     source,
-					ReceiveTimeMicros:   receiveMicros,
-					ReceiveTimeUnixNano: receiveNano,
-					EventName:           resolvedEventName,
-					ServiceName:         origin.svc,
-					ResourceWire:        rowResWire,
-					ResourceSchemaURL:   resSchemaURL,
-					ScopeWire:           rowScopeWire,
-					ScopeSchemaURL:      scopeSchemaURL,
-					Refs:                prep.refs,
-					LogName:             resolvedLogName,
-					InsertID:            resolvedInsertID,
-				}
-				b, actualLen, oversized := sink.EncodeLogWire(&in, maxRowBytes)
-				if oversized {
-					drops = append(drops, QuarantineEntry{
-						Rejection: Rejection{Index: idx, Reason: ReasonRowBytes, Limit: maxRowBytes, Actual: actualLen},
-					})
-					continue
-				}
-				encoded = append(encoded, b)
-				keptIndex = append(keptIndex, idx)
+				emitLog(idx, lr, prep.lr, &origin, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs)
 			}
 		}
 	}
@@ -462,12 +765,16 @@ func StreamMetricRows(
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		resTooDeep := opts.Limits.exceedsMaxDepthMap(resource.Attributes())
+		resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 		var resWire []byte
-		if !resTooDeep {
-			resWire = sink.EncodeMetricResource(resource.Attributes(), resource.DroppedAttributesCount())
-			if opts.onEncodeResource != nil {
-				opts.onEncodeResource()
+		resEncoded := false
+		ensureRes := func() {
+			if !resEncoded {
+				resWire = sink.EncodeMetricResource(resource.Attributes(), resource.DroppedAttributesCount())
+				if opts.onEncodeResource != nil {
+					opts.onEncodeResource()
+				}
+				resEncoded = true
 			}
 		}
 		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
@@ -475,30 +782,35 @@ func StreamMetricRows(
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
-			scopeTooDeep := resTooDeep || opts.Limits.exceedsMaxDepthMap(scope.Attributes())
-			var scopeWire []byte
-			var originDigest [32]byte
-			if !scopeTooDeep {
-				scopeWire = sink.EncodeMetricScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
-				if opts.onEncodeScope != nil {
-					opts.onEncodeScope()
-				}
-				originDigest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
+			var scopeBad *Violation
+			if resBad == nil {
+				scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 			}
+			var scopeWire []byte
 			scopeSchemaURL := sanitize(sm.SchemaUrl())
 			origin := metricOrigin{
 				resSchemaURL:   rm.SchemaUrl(),
 				scopeSchemaURL: sm.SchemaUrl(),
 				svc:            svc,
-				v1Digest:       originDigest,
+			}
+			scopeEncoded := false
+			ensureOrigin := func() {
+				ensureRes()
+				if !scopeEncoded {
+					scopeWire = sink.EncodeMetricScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					if opts.onEncodeScope != nil {
+						opts.onEncodeScope()
+					}
+					origin.v1Digest = hashOriginV1(v1Hash, resource, rm.SchemaUrl(), scope, sm.SchemaUrl(), opts.onSHA256)
+					scopeEncoded = true
+				}
 			}
 
 			for _, m := range sm.Metrics().All() {
 				hasMeta := m.Metadata().Len() > 0
-				metaTooDeep := scopeTooDeep || opts.Limits.exceedsMaxDepthMap(m.Metadata())
-				var metaJSON []byte
-				if hasMeta && !metaTooDeep {
-					metaJSON = otlpjson.AppendPlainMap(nil, m.Metadata())
+				var metaBad *Violation
+				if resBad == nil && scopeBad == nil {
+					metaBad = checkEnvelopeMap(opts, m.Metadata(), "metric_metadata", true)
 				}
 				desc := metricDescriptor{
 					name:    sanitize(m.Name()),
@@ -510,16 +822,38 @@ func StreamMetricRows(
 					hasMeta: hasMeta,
 					rawMeta: m.Metadata(),
 				}
+				var topStrBad *Violation
+				if resBad == nil && scopeBad == nil && metaBad == nil {
+					topStrBad = checkMetricTopStrings(desc, opts.Limits)
+				}
+				envLim := metricEnvelopeLimits{
+					resBad:    resBad,
+					scopeBad:  scopeBad,
+					metaBad:   metaBad,
+					topStrBad: topStrBad,
+				}
+				var metaJSON []byte
+				metaEncoded := false
+				ensurePointReady := func() {
+					ensureOrigin()
+					if !metaEncoded {
+						if hasMeta {
+							metaJSON = otlpjson.AppendPlainMap(nil, m.Metadata())
+						}
+						metaEncoded = true
+					}
+				}
 
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					desc.metricType = MetricTypeGauge
 					for _, dp := range m.Gauge().DataPoints().All() {
 						idx++
-						if bad := checkNumberPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkNumberPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
 						}
+						ensurePointReady()
 						var in MetricWireInput
 						if !hasNoRecordedValue(dp.Flags()) {
 							switch dp.ValueType() {
@@ -545,10 +879,11 @@ func StreamMetricRows(
 					desc.monotonic = &monotonic
 					for _, dp := range m.Sum().DataPoints().All() {
 						idx++
-						if bad := checkNumberPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkNumberPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
 						}
+						ensurePointReady()
 						var in MetricWireInput
 						if !hasNoRecordedValue(dp.Flags()) {
 							switch dp.ValueType() {
@@ -572,10 +907,11 @@ func StreamMetricRows(
 					desc.temporality = temporalityName(m.Histogram().AggregationTemporality())
 					for _, dp := range m.Histogram().DataPoints().All() {
 						idx++
-						if bad := checkHistogramPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkHistogramPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
 						}
+						ensurePointReady()
 						var in MetricWireInput
 						if !hasNoRecordedValue(dp.Flags()) {
 							in.HasCount = true
@@ -605,10 +941,11 @@ func StreamMetricRows(
 					desc.temporality = temporalityName(m.ExponentialHistogram().AggregationTemporality())
 					for _, dp := range m.ExponentialHistogram().DataPoints().All() {
 						idx++
-						if bad := checkExpHistogramPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkExpHistogramPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
 						}
+						ensurePointReady()
 						var in MetricWireInput
 						if !hasNoRecordedValue(dp.Flags()) {
 							in.HasCount = true
@@ -641,10 +978,11 @@ func StreamMetricRows(
 					desc.metricType = MetricTypeSummary
 					for _, dp := range m.Summary().DataPoints().All() {
 						idx++
-						if bad := checkSummaryPoint(dp, desc, resource, scope, opts.Limits); bad != nil {
+						if bad := checkSummaryPoint(dp, desc, envLim, opts.Limits); bad != nil {
 							rejects = append(rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 							continue
 						}
+						ensurePointReady()
 						var in MetricWireInput
 						if !hasNoRecordedValue(dp.Flags()) {
 							in.HasCount = true

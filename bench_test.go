@@ -30,9 +30,12 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 )
 
 const benchBatchSize = 100
@@ -362,6 +365,133 @@ func BenchmarkConsumeMetrics(b *testing.B) {
 	if elapsed := b.Elapsed().Seconds(); elapsed > 0 {
 		b.ReportMetric(float64(gotRows)/elapsed, "rows/sec")
 	}
+}
+
+// benchRetryBatchSize is the batch size of the partial-retry benchmarks. One
+// record in a hundred is still ten records at this size.
+const benchRetryBatchSize = 1000
+
+// BenchmarkPartialRetryUnderRedaction_1Pct measures one push that ends in a
+// partial retryable failure while redaction is enabled. The service
+// acknowledges the first three quarters of the rows and fails the rest, so the
+// push redacts and encodes the batch, picks the acknowledged records that must
+// travel with the failed ones, and builds the retry payload.
+//
+// One record in a hundred holds a secret. This is the sparse case: redaction
+// has little to rewrite, and what the retry step adds to an acknowledged push
+// is mostly the work of finding the records to send again.
+func BenchmarkPartialRetryUnderRedaction_1Pct(b *testing.B) {
+	benchmarkPartialRetryUnderRedaction(b, 100)
+}
+
+// BenchmarkPartialRetryUnderRedaction_100Pct is
+// BenchmarkPartialRetryUnderRedaction_1Pct with a secret in every record, the
+// dense case in which redaction rewrites the whole batch.
+func BenchmarkPartialRetryUnderRedaction_100Pct(b *testing.B) {
+	benchmarkPartialRetryUnderRedaction(b, 1)
+}
+
+func benchmarkPartialRetryUnderRedaction(b *testing.B, secretEvery int) {
+	ctx := context.Background()
+	const (
+		acked   = benchRetryBatchSize * 3 / 4
+		retried = benchRetryBatchSize - acked
+	)
+	outcome := retryPeersOutcome([2]int{0, acked})
+
+	b.Run("logs", func(b *testing.B) {
+		le, app := newRetryPeersLogsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		ld := retryPeersBulkLogs(benchRetryBatchSize, secretEvery)
+		if got := pushRetryPeersLogs(b, le, ld).LogRecordCount(); got != retried {
+			b.Fatalf("warm-up retry payload holds %d records, want %d", got, retried)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := le.pushLogData(ctx, ld); err == nil {
+				b.Fatal("pushLogData = nil, want a retryable error")
+			}
+		}
+	})
+
+	b.Run("metrics", func(b *testing.B) {
+		me, app := newRetryPeersMetricsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		md := retryPeersBulkMetrics(benchRetryBatchSize, secretEvery)
+		if got := pushRetryPeersMetrics(b, me, md).DataPointCount(); got != retried {
+			b.Fatalf("warm-up retry payload holds %d points, want %d", got, retried)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := me.pushMetricsData(ctx, md); err == nil {
+				b.Fatal("pushMetricsData = nil, want a retryable error")
+			}
+		}
+	})
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_NoMatch measures per-op latency and
+// allocations for a fully acknowledged push while redaction is enabled and no
+// record matches any rule (Remembering returns in == out with no redacted copy;
+// see TestRedactionRememberingInFlightHeapReleasedAfterPush for live-heap
+// retention across Append).
+func BenchmarkCommonSuccessPathUnderRedaction_NoMatch(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 0)
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_1Pct measures a fully acknowledged
+// push while redaction is enabled and one record in a hundred holds a secret.
+func BenchmarkCommonSuccessPathUnderRedaction_1Pct(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 100)
+}
+
+// BenchmarkCommonSuccessPathUnderRedaction_100Pct measures a fully acknowledged
+// push while redaction is enabled and every record holds a secret.
+func BenchmarkCommonSuccessPathUnderRedaction_100Pct(b *testing.B) {
+	benchmarkCommonSuccessPathUnderRedaction(b, 1)
+}
+
+func benchmarkCommonSuccessPathUnderRedaction(b *testing.B, secretEvery int) {
+	ctx := context.Background()
+	outcome := bqi.AppendOutcome{AcknowledgedRows: benchRetryBatchSize}
+
+	b.Run("logs", func(b *testing.B) {
+		le, app := newRetryPeersLogsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		ld := retryPeersBulkLogs(benchRetryBatchSize, secretEvery)
+		if err := le.pushLogData(ctx, ld); err != nil {
+			b.Fatalf("warm-up pushLogData = %v, want nil", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := le.pushLogData(ctx, ld); err != nil {
+				b.Fatalf("pushLogData = %v, want nil", err)
+			}
+		}
+	})
+
+	b.Run("metrics", func(b *testing.B) {
+		me, app := newRetryPeersMetricsExporter(b, noop.NewMeterProvider(), true)
+		app.outcome = outcome
+		md := retryPeersBulkMetrics(benchRetryBatchSize, secretEvery)
+		if err := me.pushMetricsData(ctx, md); err != nil {
+			b.Fatalf("warm-up pushMetricsData = %v, want nil", err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := me.pushMetricsData(ctx, md); err != nil {
+				b.Fatalf("pushMetricsData = %v, want nil", err)
+			}
+		}
+	})
 }
 
 // TestBenchWriteServerCleanupJoinsServe checks the cleanup that
