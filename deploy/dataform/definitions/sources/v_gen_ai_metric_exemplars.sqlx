@@ -1,0 +1,15 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Declares the GenAI metric exemplars view as a Dataform source. It is read by
+ * the opt-in m_gen_ai_metric_exemplars mart when
+ * vars.enable_metric_exemplars_rollup is "true". See otel_sources.sqlx.
+ */
+config {
+  type: "declaration",
+  database: dataform.projectConfig.vars.source_project,
+  schema: dataform.projectConfig.vars.source_dataset,
+  name: "v_gen_ai_metric_exemplars",
+  description: "Unnested GenAI metric exemplars joined to span context (v_gen_ai_metric_exemplars)."
+}

@@ -1395,6 +1395,16 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			if serr != nil {
 				return fmt.Errorf("creating GCS payload offloader: %w", serr)
 			}
+			if e.cfg.Offload.KMSKeyName != "" {
+				setter, ok := store.(offload.KMSKeySetter)
+				if !ok {
+					if closer, ok := store.(io.Closer); ok {
+						_ = closer.Close()
+					}
+					return fmt.Errorf("offload.kms_key_name is configured, but offload blob store %T does not support CMEK", store)
+				}
+				setter.SetKMSKeyName(e.cfg.Offload.KMSKeyName)
+			}
 			e.offloader.SetStore(store)
 		}
 		startedFields = append(startedFields, zap.String("offload_bucket", e.cfg.Offload.Bucket))

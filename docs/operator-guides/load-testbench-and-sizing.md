@@ -187,7 +187,16 @@ non-empty, both scripts skip individual blank comma-separated entries (so
 `,logs,,` or `traces,,logs` passes config validation) and fail config parsing
 (`exit 2`) only on duplicate trimmed entries or when no usable signals remain;
 after the soak finishes, each remaining listed signal must still appear in the
-report's `results` (otherwise `check_soak_thresholds.sh` exits `1`). Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
+report's `results` (otherwise `check_soak_thresholds.sh` exits `1`). Setting
+`SOAK_REQUIRE_EXTENDED_METRICS=1` (with `SOAK_MAX_RSS_SLOPE_MIB_PER_HR` and
+`SOAK_MAX_RSS_DRIFT_PCT`, defaulting to `5.0`) additionally fails closed on
+post-warmup RSS slope/drift, non-leaking `fd_delta <= 0` and
+`goroutine_delta <= 0` (negative deltas from post-warmup idle connection
+reclamation pass while any positive leak fails), and
+`telemetry.unresolved_results == 0`. `SOAK_REQUIRE_GOROUTINE_DELTA` (`0` or `1`,
+defaulting to `SOAK_REQUIRE_EXTENDED_METRICS`) can be set to `0` when the
+Collector build omits a goroutine gauge on `/metrics`, while still failing
+closed if `goroutine_delta` is emitted and positive (`> 0`). Prebuilt `access-logs` worker slots use a 12-record pod/status cycle
 (`lcm(4 pods, 6 statuses) = 12` so small batch sizes down to `-batch-size=1`
 emit `503`/`ERROR` records and all 3 pod services), canonical `seq % 12`
 epoch restamping (preserving `(service_name, severity_number)` sequence alignment

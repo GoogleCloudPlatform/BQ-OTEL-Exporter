@@ -83,6 +83,14 @@ output "data_policy_id" {
   value       = var.enable_column_level_security ? google_bigquery_datapolicy_data_policy.sensitive_payload_mask[0].name : null
 }
 
+output "row_access_policy_ids" {
+  description = "Map of row_access_policies keys to their BigQuery row access policy resource IDs, or null when row_access_policies is empty"
+  value = length(var.row_access_policies) > 0 ? {
+    for k, policy in google_bigquery_row_access_policy.tenant :
+    k => policy.id
+  } : null
+}
+
 output "otel_alerts_table_id" {
   description = "Fully-qualified otel_alerts table ID, or null unless enable_continuous_queries is set"
   value       = var.enable_continuous_queries ? google_bigquery_table.otel_alerts[0].id : null
@@ -239,4 +247,17 @@ output "search_index_job_ids" {
 output "background_reservation_id" {
   description = "BigQuery BACKGROUND reservation resource ID for search index maintenance, or null unless enable_background_reservation is true"
   value       = var.enable_background_reservation ? google_bigquery_reservation.background_indexing[0].id : null
+}
+
+output "cloud_monitoring_alert_policy_ids" {
+  description = "Map of Cloud Monitoring alert policy keys to their resource IDs, or null unless enable_cloud_monitoring_alerts is true"
+  value = var.enable_cloud_monitoring_alerts ? {
+    for k, policy in google_monitoring_alert_policy.exporter :
+    k => policy.id
+  } : null
+}
+
+output "cloud_monitoring_dashboard_id" {
+  description = "Cloud Monitoring dashboard resource ID for BigQuery exporter self-telemetry, or null unless enable_cloud_monitoring_dashboard is true"
+  value       = var.enable_cloud_monitoring_dashboard ? google_monitoring_dashboard.exporter[0].id : null
 }

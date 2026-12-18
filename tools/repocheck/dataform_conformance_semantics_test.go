@@ -2992,8 +2992,12 @@ vars:
 	}
 	sim := newDfxSim(t, prePRFiles, nil)
 	traces := sim.byTag(dfxTag)
-	if slices.Contains(traces, dfxLogRollup) || slices.Contains(traces, dfxLogsRunWindow) {
-		t.Fatalf("--tags %s selected log actions %v", dfxTag, traces)
+	if slices.Contains(traces, dfxLogRollup) || slices.Contains(traces, dfxLogsRunWindow) ||
+		slices.Contains(traces, dfxMetricExemplarsMart) || slices.Contains(traces, dfxMetricExemplarsRunWindow) {
+		t.Fatalf("--tags %s selected opt-in actions %v", dfxTag, traces)
+	}
+	if !slices.Contains(traces, dfxToolUsageMart) {
+		t.Fatalf("--tags %s = %v, want %s included", dfxTag, traces, dfxToolUsageMart)
 	}
 	rec := sim.run(dfxAt(10), traces)
 	if len(rec.failed)+len(rec.skipped) != 0 || !sim.windows[dfxRunWindow].committed {
@@ -3001,8 +3005,9 @@ vars:
 	}
 	untaggedSim := newDfxSim(t, prePRFiles, nil)
 	untaggedRec := untaggedSim.run(dfxAt(10), untaggedSim.all())
-	if !slices.Contains(untaggedRec.skipped, dfxLogRollup) || !slices.Contains(untaggedRec.skipped, dfxLogsRunWindow) {
-		t.Fatalf("untagged run with pre-PR workflow_settings.yaml did not skip disabled log actions: %+v", untaggedRec)
+	if !slices.Contains(untaggedRec.skipped, dfxLogRollup) || !slices.Contains(untaggedRec.skipped, dfxLogsRunWindow) ||
+		!slices.Contains(untaggedRec.skipped, dfxMetricExemplarsMart) || !slices.Contains(untaggedRec.skipped, dfxMetricExemplarsRunWindow) {
+		t.Fatalf("untagged run with pre-PR workflow_settings.yaml did not skip disabled opt-in actions: %+v", untaggedRec)
 	}
 
 	// Negative check: stripping || "otel_logs" from otel_logs.sqlx fails compilation with pre-PR settings.

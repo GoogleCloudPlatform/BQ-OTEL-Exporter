@@ -71,8 +71,27 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.27.5'
+          go-version-file: go.mod
           cache: true
+
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Run staged contrib gates (PR 1, PR 2, PR 3)
         env:
@@ -108,8 +127,27 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.27.5'
+          go-version-file: go.mod
           cache: true
+
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Run staged contrib gates against pinned CONTRIB_SHA
         env:
@@ -149,8 +187,27 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version: '1.27.5'
+          go-version-file: go.mod
           cache: true
+
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Resolve floating opentelemetry-collector-contrib main SHA
         id: resolve-main

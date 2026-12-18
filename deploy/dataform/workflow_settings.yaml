@@ -24,9 +24,9 @@ vars:
   # (the project_id / dataset_id of deploy/terraform). They are only READ.
   source_project: YOUR_PROJECT_ID
   source_dataset: YOUR_DATASET_ID
-  # Optional ISO-8601 UTC timestamp override for stg_run_window and
-  # stg_logs_run_window; empty uses CURRENT_TIMESTAMP() captured once when the
-  # run window action runs.
+  # Optional ISO-8601 UTC timestamp override for stg_run_window,
+  # stg_metric_exemplars_run_window, and stg_logs_run_window; empty uses
+  # CURRENT_TIMESTAMP() captured once when the run window action runs.
   run_timestamp: ""
   # Name of the raw OTLP logs table in source_dataset (the exporter's
   # logs.table). Only m_otel_log_volume_rollup reads it.
@@ -35,3 +35,8 @@ vars:
   # stg_logs_run_window and m_otel_log_volume_rollup). Any other value disables
   # them, so a traces-only deployment without a logs table never runs them.
   enable_log_volume_rollup: "false"
+  # "true" enables the metric exemplars actions (tag otel_metric_marts:
+  # stg_metric_exemplars_run_window and m_gen_ai_metric_exemplars). Any other
+  # value disables them, so traces-only deployments and require_partition_filter
+  # datasets without v_gen_ai_metric_exemplars never run them.
+  enable_metric_exemplars_rollup: "false"

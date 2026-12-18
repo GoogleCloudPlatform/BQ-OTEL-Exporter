@@ -505,6 +505,66 @@ variable "masked_reader_members" {
   default     = []
 }
 
+# --- Row-level security (multi-tenant isolation) ---
+#
+# Off by default (empty map). governance.tf creates one
+# google_bigquery_row_access_policy per entry, producing zero resources and
+# zero Terraform plan diff when left empty.
+
+variable "row_access_policies" {
+  description = "Opt-in map of BigQuery row-level access policies for multi-tenant isolation on the managed base tables (otel_spans, otel_logs, otel_metrics, otel_quarantine). Leave empty (the default) to create no policies. Cannot target otel_spans or otel_logs while enable_continuous_queries is true."
+  type = map(object({
+    table            = string
+    policy_id        = string
+    filter_predicate = string
+    grantees         = list(string)
+  }))
+  default  = {}
+  nullable = false
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      contains(["otel_spans", "otel_logs", "otel_metrics", "otel_quarantine"], p.table)
+    ])
+    error_message = "Each row_access_policies entry table must be one of: otel_spans, otel_logs, otel_metrics, otel_quarantine."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      can(regex("^[A-Za-z][A-Za-z0-9_]{0,255}$", p.policy_id))
+    ])
+    error_message = "Each row_access_policies entry policy_id must start with a letter, contain only letters, digits, and underscores, and be 1 to 256 characters long."
+  }
+
+  validation {
+    condition = length(distinct([
+      for p in values(var.row_access_policies) : "${p.table}/${p.policy_id}"
+    ])) == length(var.row_access_policies)
+    error_message = "row_access_policies entries must not declare duplicate (table, policy_id) pairs."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      length(trimspace(p.filter_predicate)) > 0
+    ])
+    error_message = "Each row_access_policies entry filter_predicate must be non-empty."
+  }
+
+  validation {
+    condition = alltrue([
+      for p in values(var.row_access_policies) :
+      length(p.grantees) > 0 && alltrue([
+        for g in p.grantees :
+        length(trimspace(g)) > 0 && can(regex("^(?:(?:user|group|serviceAccount|domain):[^\\s]+|principal(?:Set)?://[^\\s]+|allAuthenticatedUsers|allUsers)$", g))
+      ])
+    ])
+    error_message = "Each row_access_policies entry must specify at least one valid BigQuery grantee (user:..., group:..., serviceAccount:..., domain:..., principal://..., principalSet://..., allAuthenticatedUsers, or allUsers) with no whitespace."
+  }
+}
+
 # --- Real-time alerting (Continuous Queries) ---
 #
 # Off by default. When enable_continuous_queries is set, main.tf provisions the
@@ -515,7 +575,7 @@ variable "masked_reader_members" {
 # deploy/continuous-queries/README.md for INSERT INTO and TUMBLE window variants.
 
 variable "enable_continuous_queries" {
-  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, Pub/Sub BigQuery subscription into otel_alerts, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, IAM, and Cloud Resource Manager APIs enabled, and cannot be combined with enable_column_level_security."
+  description = "Provision the opt-in Continuous Queries alerting infrastructure: the otel_alerts table, Pub/Sub alert topic, Pub/Sub BigQuery subscription into otel_alerts, service account, IAM bindings, and Enterprise CONTINUOUS slot reservation. Needs the BigQuery Reservation, Cloud Pub/Sub, IAM, and Cloud Resource Manager APIs enabled, and cannot be combined with enable_column_level_security or row_access_policies targeting otel_spans or otel_logs."
   type        = bool
   default     = false
 }
@@ -661,5 +721,46 @@ variable "looker_studio_template_dataset_id" {
   validation {
     condition     = can(regex("^[A-Za-z0-9_]*$", var.looker_studio_template_dataset_id))
     error_message = "looker_studio_template_dataset_id may contain only letters, digits, and underscores."
+  }
+}
+
+# --- Cloud Monitoring alerts and dashboard ---
+#
+# Off by default. monitoring.tf creates Cloud Monitoring PromQL alert policies
+# only when enable_cloud_monitoring_alerts is true, and a Cloud Monitoring
+# dashboard only when enable_cloud_monitoring_dashboard is true. Both evaluate
+# Managed Service for Prometheus (GMP)-scraped Collector self-telemetry.
+
+variable "enable_cloud_monitoring_alerts" {
+  description = "Provision five opt-in Cloud Monitoring PromQL alert policies for BigQuery exporter health (sending queue saturation, unquarantined row rejections, quarantine write failures, stream retirement churn, and quota_exhausted retries) on Managed Service for Prometheus (GMP)-scraped Collector metrics. Needs the Cloud Monitoring API (monitoring.googleapis.com) enabled."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "enable_cloud_monitoring_dashboard" {
+  description = "Provision an opt-in Cloud Monitoring dashboard visualizing Managed Service for Prometheus (GMP)-scraped BigQuery exporter delivery, quarantine, sending queue, append latency, retry, and stream lifecycle metrics. Needs the Cloud Monitoring API (monitoring.googleapis.com) enabled."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "monitoring_notification_channels" {
+  description = "Cloud Monitoring notification channel resource names (projects/<project>/notificationChannels/<channel_id>) attached to the opt-in alert policies when enable_cloud_monitoring_alerts is true."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for ch in var.monitoring_notification_channels :
+      can(regex("^projects/[^/\\s]+/notificationChannels/[^/\\s]+$", ch))
+    ])
+    error_message = "Each monitoring_notification_channels entry must match projects/<project>/notificationChannels/<channel_id> with no whitespace."
+  }
+
+  validation {
+    condition     = length(distinct(var.monitoring_notification_channels)) == length(var.monitoring_notification_channels)
+    error_message = "monitoring_notification_channels must not contain duplicate channel IDs."
   }
 }

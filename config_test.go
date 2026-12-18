@@ -122,6 +122,7 @@ func TestLoadConfig(t *testing.T) {
 					Bucket:         "my-otel-offload-bucket",
 					Prefix:         "otel",
 					Authorizer:     "my-project.us.otel-gcs",
+					KMSKeyName:     "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload",
 					MinBytes:       1048576,
 					MaxObjectBytes: 67108864,
 					MaxConcurrency: 4,
@@ -2211,6 +2212,123 @@ func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
 			assert.NotContains(t, err.Error(), "secret-cred-fifo")
 		case <-time.After(3 * time.Second):
 			t.Fatal("Config.Validate() blocked on named pipe credentials.file")
+		}
+	})
+}
+
+func TestValidateOffloadKMSKeyName(t *testing.T) {
+	const validKey = "projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/offload-key"
+
+	t.Run("valid_when_offload_enabled", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "my-offload-bucket"
+		cfg.Offload.KMSKeyName = validKey
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("valid_domain_prefixed_project", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "my-offload-bucket"
+		cfg.Offload.KMSKeyName = "projects/example.com:my-proj/locations/us-central1/keyRings/otel_ring/cryptoKeys/offload-key"
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("valid_when_offload_disabled_and_bucket_empty", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Offload.Enabled = false
+		cfg.Offload.Bucket = ""
+		cfg.Offload.KMSKeyName = validKey
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("empty_kms_key_name_allowed", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "my-offload-bucket"
+		cfg.Offload.KMSKeyName = ""
+		require.NoError(t, cfg.Validate())
+	})
+
+	invalidKeys := []struct {
+		name string
+		key  string
+	}{
+		{"missing_locations_and_keyRings", "projects/my-project/cryptoKeys/bad"},
+		{"bare_name", "bad-kms-key"},
+		{"crypto_key_version_suffix", validKey + "/cryptoKeyVersions/1"},
+		{"empty_project_segment", "projects//locations/us-central1/keyRings/otel-ring/cryptoKeys/offload-key"},
+		{"empty_location_segment", "projects/my-project/locations//keyRings/otel-ring/cryptoKeys/offload-key"},
+		{"empty_keyring_segment", "projects/my-project/locations/us-central1/keyRings//cryptoKeys/offload-key"},
+		{"empty_cryptokey_segment", "projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/"},
+		{"leading_space", " " + validKey},
+		{"trailing_space", validKey + " "},
+		{"trailing_newline", validKey + "\n"},
+		{"embedded_space", "projects/my project/locations/us-central1/keyRings/otel-ring/cryptoKeys/offload-key"},
+		{"unicode_nbsp", "projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/offload\u00a0key"},
+		{"nul_control_char", "projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/offload\x00key"},
+		{"ascii_control_char", "projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/offload\x1fkey"},
+		{"query_question_mark", validKey + "?alt=json"},
+		{"query_ampersand", validKey + "&uploadType=resumable"},
+		{"fragment_hash", validKey + "#frag"},
+	}
+
+	for _, enabled := range []bool{false, true} {
+		state := "disabled"
+		if enabled {
+			state = "enabled"
+		}
+		for _, tc := range invalidKeys {
+			t.Run(state+"/"+tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Offload.Enabled = enabled
+				if enabled {
+					cfg.Offload.Bucket = "my-offload-bucket"
+				}
+				cfg.Offload.KMSKeyName = tc.key
+				err := cfg.Validate()
+				want := fmt.Sprintf(
+					"offload.kms_key_name %q must match projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}",
+					tc.key,
+				)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), want)
+			})
+		}
+	}
+
+	t.Run("rejects_global_location_for_gcs_cmek", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			for _, loc := range []string{"global", "GLOBAL"} {
+				key := "projects/my-project/locations/" + loc + "/keyRings/otel-ring/cryptoKeys/offload-key"
+				cfg := validConfig()
+				cfg.Offload.Enabled = enabled
+				if enabled {
+					cfg.Offload.Bucket = "my-offload-bucket"
+				}
+				cfg.Offload.KMSKeyName = key
+				err := cfg.Validate()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "Cloud Storage CMEK does not support")
+				assert.Contains(t, err.Error(), "offload.kms_key_name")
+			}
+		}
+	})
+
+	t.Run("consistent_with_top_level_and_quarantine_kms_key_name", func(t *testing.T) {
+		for _, bad := range []string{
+			validKey + "?alt=json",
+			validKey + "\x00",
+			"projects/my-project/locations/us-central1/keyRings/otel-ring/cryptoKeys/k\u00a01",
+		} {
+			cfg := validConfig()
+			cfg.KMSKeyName = bad
+			cfg.Quarantine.KMSKeyName = bad
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("kms_key_name %q must match", bad))
+			assert.Contains(t, err.Error(), fmt.Sprintf("quarantine.kms_key_name %q must match", bad))
 		}
 	})
 }

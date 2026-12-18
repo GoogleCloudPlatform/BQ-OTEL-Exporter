@@ -226,12 +226,14 @@ func TestReleasePreflightAndResubmitExitGate(t *testing.T) {
 	t.Run("verify_ref_rejects_branch_or_mismatched_tag_before_publishing", func(t *testing.T) {
 		t.Parallel()
 		repoDir := t.TempDir()
+		gitEnv := append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 		runGit := func(args ...string) string {
 			t.Helper()
 			gitCtx, gitCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer gitCancel()
 			cmd := newBoundedCommand(gitCtx, "git", args...)
 			cmd.Dir = repoDir
+			cmd.Env = gitEnv
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)

@@ -39,6 +39,7 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 const (
@@ -2257,6 +2258,241 @@ func TestNewGCSStoreUniverseDomainResolution(t *testing.T) {
 		defer store.close()
 		if store.baseURL != defaultGCSEndpoint {
 			t.Errorf("baseURL = %q, want %q", store.baseURL, defaultGCSEndpoint)
+		}
+	})
+}
+
+func putNestedMapAttr(attrs pcommon.Map, key string, depth int, leaf string) {
+	// Depth 1 is a scalar attribute value; depth N wraps the scalar in N-1 nested maps.
+	if depth <= 1 {
+		attrs.PutStr(key, leaf)
+		return
+	}
+	cur := attrs.PutEmptyMap(key)
+	for i := 2; i < depth; i++ {
+		cur = cur.PutEmptyMap("n")
+	}
+	cur.PutStr("leaf", leaf)
+}
+
+func TestRunRedactionForwardsLimitsMaxNestingDepth(t *testing.T) {
+	const deepValue = "deep-preserved-value-18"
+	makeInputs := func(depth int) (ptrace.Traces, plog.Logs, pmetric.Metrics) {
+		td, spans := newSpans(1, "deep-parity", spanStart)
+		sAttrs := spans.At(0).Attributes()
+		sAttrs.PutStr("authorization", "Bearer secret-depth")
+		putNestedMapAttr(sAttrs, "nested", depth, deepValue)
+
+		ld, records := newLogs(1, "deep log body", logTime)
+		lAttrs := records.At(0).Attributes()
+		lAttrs.PutStr("authorization", "Bearer secret-depth")
+		putNestedMapAttr(lAttrs, "nested", depth, deepValue)
+
+		md, points := newMetrics(1, metricTime)
+		mAttrs := points.At(0).Attributes()
+		mAttrs.PutStr("authorization", "Bearer secret-depth")
+		putNestedMapAttr(mAttrs, "nested", depth, deepValue)
+		return td, ld, md
+	}
+
+	t.Run("max_nesting_depth 20 preserves depth-18 attribute and matches live exporter fingerprints", func(t *testing.T) {
+		ctx := context.Background()
+		liveSrv := bqfake.NewServer(t)
+		factory := bigqueryexporter.NewFactory()
+		expCfg := factory.CreateDefaultConfig().(*bigqueryexporter.Config)
+		expCfg.Project = testProject
+		expCfg.Dataset = testDataset
+		expCfg.Endpoint.URL = liveSrv.Addr()
+		expCfg.Endpoint.Insecure = true
+		expCfg.Endpoint.WithoutAuthentication = true
+		expCfg.BackOffConfig.Enabled = false
+		expCfg.Redaction.Enabled = true
+		expCfg.Limits.MaxNestingDepth = 20
+		if err := expCfg.Validate(); err != nil {
+			t.Fatalf("expCfg.Validate() = %v", err)
+		}
+
+		set := exportertest.NewNopSettings(factory.Type())
+		tracesExp, err := factory.CreateTraces(ctx, set, expCfg)
+		if err != nil {
+			t.Fatalf("CreateTraces: %v", err)
+		}
+		logsExp, err := factory.CreateLogs(ctx, set, expCfg)
+		if err != nil {
+			t.Fatalf("CreateLogs: %v", err)
+		}
+		metricsExp, err := factory.CreateMetrics(ctx, set, expCfg)
+		if err != nil {
+			t.Fatalf("CreateMetrics: %v", err)
+		}
+		if err := tracesExp.Start(ctx, componenttest.NewNopHost()); err != nil {
+			t.Fatalf("tracesExp.Start: %v", err)
+		}
+		if err := logsExp.Start(ctx, componenttest.NewNopHost()); err != nil {
+			_ = tracesExp.Shutdown(ctx)
+			t.Fatalf("logsExp.Start: %v", err)
+		}
+		if err := metricsExp.Start(ctx, componenttest.NewNopHost()); err != nil {
+			_ = tracesExp.Shutdown(ctx)
+			_ = logsExp.Shutdown(ctx)
+			t.Fatalf("metricsExp.Start: %v", err)
+		}
+
+		tdLive, ldLive, mdLive := makeInputs(18)
+		if err := tracesExp.ConsumeTraces(ctx, tdLive); err != nil {
+			_ = tracesExp.Shutdown(ctx)
+			_ = logsExp.Shutdown(ctx)
+			_ = metricsExp.Shutdown(ctx)
+			t.Fatalf("ConsumeTraces: %v", err)
+		}
+		if err := logsExp.ConsumeLogs(ctx, ldLive); err != nil {
+			_ = tracesExp.Shutdown(ctx)
+			_ = logsExp.Shutdown(ctx)
+			_ = metricsExp.Shutdown(ctx)
+			t.Fatalf("ConsumeLogs: %v", err)
+		}
+		if err := metricsExp.ConsumeMetrics(ctx, mdLive); err != nil {
+			_ = tracesExp.Shutdown(ctx)
+			_ = logsExp.Shutdown(ctx)
+			_ = metricsExp.Shutdown(ctx)
+			t.Fatalf("ConsumeMetrics: %v", err)
+		}
+		if err := tracesExp.Shutdown(ctx); err != nil {
+			_ = logsExp.Shutdown(ctx)
+			_ = metricsExp.Shutdown(ctx)
+			t.Fatalf("tracesExp.Shutdown: %v", err)
+		}
+		if err := logsExp.Shutdown(ctx); err != nil {
+			_ = metricsExp.Shutdown(ctx)
+			t.Fatalf("logsExp.Shutdown: %v", err)
+		}
+		if err := metricsExp.Shutdown(ctx); err != nil {
+			t.Fatalf("metricsExp.Shutdown: %v", err)
+		}
+
+		e := newTestEnv(t)
+		tdArchive, ldArchive, mdArchive := makeInputs(18)
+		e.gcs.put("exports/deep.jsonl", jsonl(tracesJSON(t, tdArchive), logsJSON(t, ldArchive), metricsJSON(t, mdArchive)))
+		lim := transform.DefaultLimits()
+		lim.MaxNestingDepth = 20
+		bfCfg := e.config()
+		bfCfg.Redact = true
+		bfCfg.Limits = &lim
+
+		rd, err := bfCfg.redactor()
+		if err != nil {
+			t.Fatalf("bfCfg.redactor(): %v", err)
+		}
+		if got := rd.MaxNestingDepth(); got != 20 {
+			t.Fatalf("redactor.MaxNestingDepth() = %d, want 20", got)
+		}
+
+		rep := mustRun(t, bfCfg)
+		if !rep.Complete() {
+			t.Fatalf("backfill Complete() = false: %+v", rep.Failures)
+		}
+
+		liveSpans := liveSrv.Rows(DefaultTracesTable)
+		bfSpans := e.bq.Rows(DefaultTracesTable)
+		if len(liveSpans) != 1 || len(bfSpans) != 1 {
+			t.Fatalf("spans rows: live=%d backfill=%d, want 1 each", len(liveSpans), len(bfSpans))
+		}
+		spanAttrs := fmt.Sprint(bfSpans[0]["attributes"])
+		if !strings.Contains(spanAttrs, deepValue) {
+			t.Errorf("depth-18 span attribute silently truncated/redacted: %s", spanAttrs)
+		}
+		if strings.Contains(spanAttrs, "Bearer secret-depth") {
+			t.Errorf("span authorization secret leaked: %s", spanAttrs)
+		}
+		for _, k := range []string{"receive_time", "receive_time_unix_nano"} {
+			delete(liveSpans[0], k)
+			delete(bfSpans[0], k)
+		}
+		if !reflect.DeepEqual(liveSpans[0], bfSpans[0]) {
+			t.Errorf("span row mismatch with live exporter:\nlive:     %+v\nbackfill: %+v", liveSpans[0], bfSpans[0])
+		}
+
+		liveLogs := liveSrv.Rows(DefaultLogsTable)
+		bfLogs := e.bq.Rows(DefaultLogsTable)
+		if len(liveLogs) != 1 || len(bfLogs) != 1 {
+			t.Fatalf("logs rows: live=%d backfill=%d, want 1 each", len(liveLogs), len(bfLogs))
+		}
+		logAttrs := fmt.Sprint(bfLogs[0]["attributes"])
+		if !strings.Contains(logAttrs, deepValue) {
+			t.Errorf("depth-18 log attribute silently truncated/redacted: %s", logAttrs)
+		}
+		if strings.Contains(logAttrs, "Bearer secret-depth") {
+			t.Errorf("log authorization secret leaked: %s", logAttrs)
+		}
+		liveFP := fmt.Sprint(liveLogs[0]["insert_id"])
+		bfFP := fmt.Sprint(bfLogs[0]["insert_id"])
+		if !strings.HasPrefix(liveFP, schema.InsertIDPrefixV1) || liveFP != bfFP {
+			t.Errorf("log insert_id fingerprint mismatch (breaks _dedup parity): live=%q backfill=%q", liveFP, bfFP)
+		}
+		for _, k := range []string{"receive_time", "receive_time_unix_nano"} {
+			delete(liveLogs[0], k)
+			delete(bfLogs[0], k)
+		}
+		if !reflect.DeepEqual(liveLogs[0], bfLogs[0]) {
+			t.Errorf("log row mismatch with live exporter:\nlive:     %+v\nbackfill: %+v", liveLogs[0], bfLogs[0])
+		}
+
+		liveMetrics := liveSrv.Rows(DefaultMetricsTable)
+		bfMetrics := e.bq.Rows(DefaultMetricsTable)
+		if len(liveMetrics) != 1 || len(bfMetrics) != 1 {
+			t.Fatalf("metrics rows: live=%d backfill=%d, want 1 each", len(liveMetrics), len(bfMetrics))
+		}
+		metricAttrs := fmt.Sprint(bfMetrics[0]["attributes"])
+		if !strings.Contains(metricAttrs, deepValue) {
+			t.Errorf("depth-18 metric attribute silently truncated/redacted: %s", metricAttrs)
+		}
+		if strings.Contains(metricAttrs, "Bearer secret-depth") {
+			t.Errorf("metric authorization secret leaked: %s", metricAttrs)
+		}
+		liveMetricFP := fmt.Sprint(liveMetrics[0]["point_fingerprint"])
+		bfMetricFP := fmt.Sprint(bfMetrics[0]["point_fingerprint"])
+		if liveMetricFP == "" || liveMetricFP != bfMetricFP {
+			t.Errorf("metric point_fingerprint mismatch (breaks _dedup parity): live=%q backfill=%q", liveMetricFP, bfMetricFP)
+		}
+		for _, k := range []string{"receive_time", "receive_time_unix_nano"} {
+			delete(liveMetrics[0], k)
+			delete(bfMetrics[0], k)
+		}
+		if !reflect.DeepEqual(liveMetrics[0], bfMetrics[0]) {
+			t.Errorf("metric row mismatch with live exporter:\nlive:     %+v\nbackfill: %+v", liveMetrics[0], bfMetrics[0])
+		}
+	})
+
+	t.Run("max_nesting_depth 6 rejects depth-7 and forwards tighter ceiling to redactor", func(t *testing.T) {
+		e := newTestEnv(t)
+		tdArchive, ldArchive, mdArchive := makeInputs(7)
+		e.gcs.put("exports/too-deep.jsonl", jsonl(tracesJSON(t, tdArchive), logsJSON(t, ldArchive), metricsJSON(t, mdArchive)))
+		lim := transform.DefaultLimits()
+		lim.MaxNestingDepth = 6
+		bfCfg := e.config()
+		bfCfg.Redact = true
+		bfCfg.Limits = &lim
+
+		rd, err := bfCfg.redactor()
+		if err != nil {
+			t.Fatalf("bfCfg.redactor(): %v", err)
+		}
+		if got := rd.MaxNestingDepth(); got != 6 {
+			t.Fatalf("redactor.MaxNestingDepth() = %d, want 6", got)
+		}
+
+		rep := mustRun(t, bfCfg)
+		if !rep.Complete() {
+			t.Fatalf("backfill Complete() = false: %+v", rep.Failures)
+		}
+		if got := len(e.bq.Rows(DefaultTracesTable)); got != 0 {
+			t.Errorf("expected depth-7 span rejected under max_nesting_depth=6, got %d rows", got)
+		}
+		if got := len(e.bq.Rows(DefaultLogsTable)); got != 0 {
+			t.Errorf("expected depth-7 log rejected under max_nesting_depth=6, got %d rows", got)
+		}
+		if got := len(e.bq.Rows(DefaultMetricsTable)); got != 0 {
+			t.Errorf("expected depth-7 metric rejected under max_nesting_depth=6, got %d rows", got)
 		}
 	})
 }
