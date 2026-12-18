@@ -24,6 +24,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
       - name: Run microbenchmarks
         run: |
           set -o pipefail
@@ -102,6 +120,24 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
       - name: Run ${{ matrix.target }}
         run: |
           F_TIME="5s"
