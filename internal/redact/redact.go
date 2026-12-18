@@ -21,6 +21,10 @@
 // one bounded copy rather than one per record. Resource and
 // InstrumentationScope attributes are shared by every record in their group,
 // so they are scanned and masked once per group, not once per record.
+//
+// The Redactor that Remembering returns keeps the batch that Logs or Metrics
+// returned, so the retry-peer step of the same attempt reuses that batch
+// through CloneLogs or CloneMetrics instead of redacting the input again.
 package redact // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 
 import (
@@ -28,6 +32,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -179,6 +184,40 @@ type Redactor struct {
 	logBody         bool
 	maxNestingDepth int
 	onRedact        func(matchType string, n int)
+	// memo is set only on a Redactor that Remembering returned.
+	memo *memo
+}
+
+// memo holds, for logs and for metrics, the latest batch a remembering
+// Redactor redacted.
+type memo struct {
+	logs    pass[plog.Logs]
+	metrics pass[pmetric.Metrics]
+}
+
+// pass is one call of Logs or Metrics: the batch it was given and the batch
+// it returned, which is the same batch when nothing matched.
+type pass[B comparable] struct {
+	mu      sync.Mutex
+	in, out B
+	done    bool
+}
+
+func (p *pass[B]) store(in, out B) {
+	p.mu.Lock()
+	p.in, p.out, p.done = in, out, true
+	p.mu.Unlock()
+}
+
+// load returns the batch stored for in, if in is the batch of the latest
+// call.
+func (p *pass[B]) load(in B) (out B, ok bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.done && p.in == in {
+		return p.out, true
+	}
+	return out, false
 }
 
 // CompilePatterns compiles RE2 value patterns, reporting the first invalid
@@ -381,35 +420,93 @@ func (r *Redactor) Traces(td ptrace.Traces) ptrace.Traces {
 // Logs returns ld unchanged when nothing in it matches, and otherwise a
 // depth-bounded redacted deep copy. The input is never mutated.
 func (r *Redactor) Logs(ld plog.Logs) plog.Logs {
-	if r.isNoOp() || !r.walkLogs(ld, false, nil) {
+	if r.isNoOp() {
 		return ld
 	}
-	out := plog.NewLogs()
-	var c counts
-	r.copyLogs(out, ld, &c)
-	r.report(c)
+	out := ld
+	if r.walkLogs(ld, false, nil) {
+		out = plog.NewLogs()
+		var c counts
+		r.copyLogs(out, ld, &c)
+		r.report(c)
+	}
+	if r.memo != nil {
+		r.memo.logs.store(ld, out)
+	}
 	return out
 }
 
 // Metrics returns md unchanged when nothing in it matches, and otherwise a
 // depth-bounded redacted deep copy. The input is never mutated.
 func (r *Redactor) Metrics(md pmetric.Metrics) pmetric.Metrics {
-	if r.isNoOp() || !r.walkMetrics(md, false, nil) {
+	if r.isNoOp() {
 		return md
 	}
-	out := pmetric.NewMetrics()
-	var c counts
-	r.copyMetrics(out, md, &c)
-	r.report(c)
+	out := md
+	if r.walkMetrics(md, false, nil) {
+		out = pmetric.NewMetrics()
+		var c counts
+		r.copyMetrics(out, md, &c)
+		r.report(c)
+	}
+	if r.memo != nil {
+		r.memo.metrics.store(md, out)
+	}
 	return out
 }
 
-// CloneLogs returns ld unchanged when nothing matches, and otherwise a
-// depth-bounded redacted copy without calling OnRedact. It is meant for
-// secondary passes such as retry-peer fingerprinting whose matches were
-// already counted by Logs.
+// Remembering returns a Redactor that works like r and also keeps the batch
+// that its latest Logs call and its latest Metrics call returned. CloneLogs
+// and CloneMetrics return that batch when they are given the same input, so
+// the retry-peer step reuses that batch instead of redacting the input again.
+//
+// Make one for each export attempt and drop it when the attempt ends. Two
+// things follow from keeping the batch:
+//
+//   - Live-heap retention: when at least one value matches redaction (or
+//     exceeds MaxNestingDepth), the memo retains the full step-0 redacted copy
+//     of the batch until the push returns, so for the duration of the single
+//     in-flight Storage Write Append call (including any in-call
+//     transport/stream wait). That scales with sending_queue.num_consumers
+//     concurrent in-flight pushes and counts against memory_limiter. When
+//     nothing in the batch matches redaction, Logs and Metrics return the
+//     input untouched (in == out), so no extra copy is held. Once the push
+//     returns and the remembering Redactor goes out of scope, all references
+//     become GC-eligible immediately, before exporterhelper's retry_on_failure
+//     backoff begins (which holds only the unredacted retry subset; the next
+//     attempt redacts that subset with a new remembering Redactor). New
+//     therefore returns a Redactor that does not remember: shared by every
+//     push, it would hold on to a batch long after the push had returned.
+//   - The batch shows the input as Logs or Metrics saw it. The input must
+//     not change between that call and CloneLogs or CloneMetrics.
+//
+// A nil or zero-value Redactor is returned as it is.
+func (r *Redactor) Remembering() *Redactor {
+	if r.isNoOp() {
+		return r
+	}
+	c := *r
+	c.memo = &memo{}
+	return &c
+}
+
+// CloneLogs returns what Logs returns for ld, without calling OnRedact: ld
+// itself when nothing matches, and otherwise a depth-bounded redacted copy.
+// It is meant for secondary passes such as retry-peer fingerprinting whose
+// matches were already counted by Logs. The result is for reading only.
+//
+// On a Redactor from Remembering whose latest Logs call was for ld, the
+// result is the batch that call returned, and ld is not looked at again.
 func (r *Redactor) CloneLogs(ld plog.Logs) plog.Logs {
-	if r.isNoOp() || !r.walkLogs(ld, false, nil) {
+	if r.isNoOp() {
+		return ld
+	}
+	if r.memo != nil {
+		if out, ok := r.memo.logs.load(ld); ok {
+			return out
+		}
+	}
+	if !r.walkLogs(ld, false, nil) {
 		return ld
 	}
 	out := plog.NewLogs()
@@ -419,7 +516,15 @@ func (r *Redactor) CloneLogs(ld plog.Logs) plog.Logs {
 
 // CloneMetrics is CloneLogs for metrics.
 func (r *Redactor) CloneMetrics(md pmetric.Metrics) pmetric.Metrics {
-	if r.isNoOp() || !r.walkMetrics(md, false, nil) {
+	if r.isNoOp() {
+		return md
+	}
+	if r.memo != nil {
+		if out, ok := r.memo.metrics.load(md); ok {
+			return out
+		}
+	}
+	if !r.walkMetrics(md, false, nil) {
 		return md
 	}
 	out := pmetric.NewMetrics()

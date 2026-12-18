@@ -5,8 +5,13 @@ package bigqueryexporter
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +19,10 @@ import (
 	"math"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
@@ -52,8 +62,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -62,6 +75,7 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
@@ -7328,3 +7342,1034 @@ func (c *stepDeadlineCtx) Deadline() (time.Time, bool) {
 }
 
 func (c *stepDeadlineCtx) Err() error { return nil }
+
+// lastAPIOption returns the last option in opts whose type is the named
+// google.golang.org/api/option type with the given kind, so a same-named type
+// from another package or a changed representation is never misread.
+func lastAPIOption(opts []option.ClientOption, name string, kind reflect.Kind) (reflect.Value, bool) {
+	var (
+		val   reflect.Value
+		found bool
+	)
+	for _, opt := range opts {
+		rt := reflect.TypeOf(opt)
+		if rt == nil || rt.PkgPath() != "google.golang.org/api/option" || rt.Name() != name || rt.Kind() != kind {
+			continue
+		}
+		val, found = reflect.ValueOf(opt), true
+	}
+	return val, found
+}
+
+func findEndpointOption(opts []option.ClientOption) (string, bool) {
+	v, ok := lastAPIOption(opts, "withEndpoint", reflect.String)
+	if !ok {
+		return "", false
+	}
+	return v.String(), true
+}
+
+func findGRPCConnectionPoolOption(opts []option.ClientOption) (int, bool) {
+	v, ok := lastAPIOption(opts, "withGRPCConnectionPool", reflect.Int)
+	if !ok {
+		return 0, false
+	}
+	return int(v.Int()), true
+}
+
+// unexportedBool reads the bool at path through the unexported struct fields
+// of v, following pointers and interfaces. It fails the test, instead of
+// panicking, when a dependency changes that layout.
+func unexportedBool(t *testing.T, v any, path ...string) bool {
+	t.Helper()
+	field := strings.Join(path, ".")
+	rv := reflect.ValueOf(v)
+	for _, name := range path {
+		for (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface) && !rv.IsNil() {
+			rv = rv.Elem()
+		}
+		if rv.Kind() != reflect.Struct {
+			t.Fatalf("reading %T.%s: no struct holds field %q", v, field, name)
+		}
+		if rv = rv.FieldByName(name); !rv.IsValid() {
+			t.Fatalf("reading %T.%s: missing field %q", v, field, name)
+		}
+	}
+	if rv.Kind() != reflect.Bool {
+		t.Fatalf("reading %T.%s: kind %s, want bool", v, field, rv.Kind())
+	}
+	return rv.Bool()
+}
+
+func TestQuarantineClientPoolSizeOne(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing-adc.json"))
+
+	for _, enableMultiplexing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enable_multiplexing=%v", enableMultiplexing), func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			origWriter := newManagedWriterClient
+			t.Cleanup(func() {
+				newDestinationAdmin = origAdmin
+				newManagedWriterClient = origWriter
+			})
+			newDestinationAdmin = func(
+				context.Context, string, string, ...option.ClientOption,
+			) (destinationAdmin, error) {
+				t.Error("no-auth loopback mode must not construct a metadata client")
+				return nil, errors.New("unexpected metadata client")
+			}
+
+			var capturedOpts [][]option.ClientOption
+			newManagedWriterClient = func(
+				ctx context.Context, project string, opts ...option.ClientOption,
+			) (*managedwriter.Client, error) {
+				copied := append([]option.ClientOption(nil), opts...)
+				capturedOpts = append(capturedOpts, copied)
+				return origWriter(ctx, project, opts...)
+			}
+
+			cfg := validConfig()
+			cfg.Endpoint.URL = "localhost:19050"
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			cfg.Quarantine.Enabled = true
+			cfg.Write.StreamPoolSize = 16
+			cfg.Write.ConnectionPoolSize = 16
+			cfg.Write.EnableMultiplexing = enableMultiplexing
+
+			e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+			if err := e.start(context.Background(), nil); err != nil {
+				t.Fatalf("start() failed: %v", err)
+			}
+			t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+
+			if len(capturedOpts) != 2 {
+				t.Fatalf("newManagedWriterClient calls = %d, want 2 (primary + quarantine)", len(capturedOpts))
+			}
+
+			primaryPool, ok := findGRPCConnectionPoolOption(capturedOpts[0])
+			if !ok || primaryPool != 16 {
+				t.Errorf("primary WithGRPCConnectionPool = (%d, %v), want (16, true)", primaryPool, ok)
+			}
+			quarantinePool, ok := findGRPCConnectionPoolOption(capturedOpts[1])
+			if !ok || quarantinePool != 1 {
+				t.Errorf("quarantine WithGRPCConnectionPool = (%d, %v), want (1, true)", quarantinePool, ok)
+			}
+
+			primaryClient, ok := e.client.(*managedwriter.Client)
+			if !ok {
+				t.Fatalf("primary client = %T, want *managedwriter.Client", e.client)
+			}
+			if unexportedBool(t, primaryClient, "cfg", "useMultiplex") {
+				t.Errorf("primary managedwriter.Client useMultiplex = true with StreamPoolSize=16, want false")
+			}
+
+			quarantineClient, ok := e.quarantineClient.(*managedwriter.Client)
+			if !ok {
+				t.Fatalf("quarantine client = %T, want *managedwriter.Client", e.quarantineClient)
+			}
+			quarantineUseMux := unexportedBool(t, quarantineClient, "cfg", "useMultiplex")
+			if quarantineUseMux != enableMultiplexing {
+				t.Errorf("quarantine managedwriter.Client useMultiplex = %v, want %v", quarantineUseMux, enableMultiplexing)
+			}
+
+			primaryWriter, ok := e.writer.(*bqi.Writer)
+			if !ok {
+				t.Fatalf("primary writer = %T, want *bqi.Writer", e.writer)
+			}
+			if unexportedBool(t, primaryWriter, "multiplexed") {
+				t.Errorf("primary Writer.multiplexed = true with StreamPoolSize=16, want false")
+			}
+
+			quarantineWriter, ok := e.quarantine.(*bqi.Writer)
+			if !ok {
+				t.Fatalf("quarantine writer = %T, want *bqi.Writer", e.quarantine)
+			}
+			quarantineWriterMux := unexportedBool(t, quarantineWriter, "multiplexed")
+			if quarantineWriterMux != enableMultiplexing {
+				t.Errorf("quarantine Writer.multiplexed = %v, want %v", quarantineWriterMux, enableMultiplexing)
+			}
+		})
+	}
+}
+
+// Start renders the Storage Write identity once: the quarantine client shares
+// the primary client's credentials and token pool, and sizes only its own
+// connection pool.
+func TestStartSharesWriterCredentialsWithQuarantineClient(t *testing.T) {
+	origAdmin, origWriter := newDestinationAdmin, newManagedWriterClient
+	t.Cleanup(func() { newDestinationAdmin, newManagedWriterClient = origAdmin, origWriter })
+	newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+		return &fakeDestinationAdmin{datasetMetadata: &bq.DatasetMetadata{}, tableMetadataErr: notFound()}, nil
+	}
+	var captured [][]option.ClientOption
+	newManagedWriterClient = func(_ context.Context, _ string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+		captured = append(captured, slices.Clone(opts))
+		return &managedwriter.Client{}, nil
+	}
+
+	cfg := validConfig()
+	cfg.Credentials.JSON = configopaque.String(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`)
+	cfg.AutoCreate.Tables = true
+	cfg.Quarantine.Enabled = true
+
+	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if err := e.start(context.Background(), nil); err != nil {
+		t.Fatalf("start() = %v", err)
+	}
+	// The stub clients never connected and cannot be closed.
+	e.client, e.quarantineClient = nil, nil
+	t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+
+	if len(captured) != 2 {
+		t.Fatalf("newManagedWriterClient calls = %d, want 2 (primary + quarantine)", len(captured))
+	}
+	primaryCreds, quarantineCreds := findAuthCredentialsOption(captured[0]), findAuthCredentialsOption(captured[1])
+	if primaryCreds == nil || primaryCreds != quarantineCreds {
+		t.Errorf("quarantine credentials = %p, want the primary credentials %p", quarantineCreds, primaryCreds)
+	}
+	if got := len(e.authCleanup); got != 1 {
+		t.Errorf("len(authCleanup) = %d after start(), want 1 (one shared writer token pool)", got)
+	}
+	if pool, ok := findGRPCConnectionPoolOption(captured[0]); !ok || pool != cfg.Write.ConnectionPoolSize {
+		t.Errorf("primary WithGRPCConnectionPool = (%d, %v), want (%d, true)", pool, ok, cfg.Write.ConnectionPoolSize)
+	}
+	if pool, ok := findGRPCConnectionPoolOption(captured[1]); !ok || pool != 1 {
+		t.Errorf("quarantine WithGRPCConnectionPool = (%d, %v), want (1, true)", pool, ok)
+	}
+}
+
+func TestOffloadClientOptionsWithoutAuthUniverseDomain(t *testing.T) {
+	t.Run("explicit_credentials_universe_domain", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Credentials.UniverseDomain = "apis-tpclp.goog"
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+		opts, err := e.offloadClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("offloadClientOptions() error = %v", err)
+		}
+		if got, ok := findUniverseDomainOption(opts); !ok || got != "apis-tpclp.goog" {
+			t.Fatalf("offloadClientOptions() universe_domain = (%q, %v), want (%q, true)", got, ok, "apis-tpclp.goog")
+		}
+		_, endpoint, cleanup, err := googlehttp.NewClient(
+			context.Background(),
+			[]string{scopeStorageReadWrite},
+			append([]option.ClientOption{
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN"),
+			}, opts...)...,
+		)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient() error = %v", err)
+		}
+		defer cleanup()
+		if endpoint != "https://storage.apis-tpclp.goog" {
+			t.Fatalf("resolved GCS endpoint = %q, want %q", endpoint, "https://storage.apis-tpclp.goog")
+		}
+	})
+
+	t.Run("env_google_cloud_universe_domain", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "env.universe.example")
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.WithoutAuthentication = true
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+		opts, err := e.offloadClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("offloadClientOptions() error = %v", err)
+		}
+		_, endpoint, cleanup, err := googlehttp.NewClient(
+			context.Background(),
+			[]string{scopeStorageReadWrite},
+			append([]option.ClientOption{
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN"),
+			}, opts...)...,
+		)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient() error = %v", err)
+		}
+		defer cleanup()
+		if endpoint != "https://storage.env.universe.example" {
+			t.Fatalf("resolved GCS endpoint = %q, want %q", endpoint, "https://storage.env.universe.example")
+		}
+	})
+
+	t.Run("invalid_env_universe_domain_rejected", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "https://bad.universe.example")
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.WithoutAuthentication = true
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+		if _, err := e.offloadClientOptions(context.Background()); err == nil {
+			t.Fatal("offloadClientOptions() = nil, want validation error for invalid GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+		}
+	})
+}
+
+func TestNormalizeStorageEndpointURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: ""},
+		{in: "https://storage.example.com", want: "https://storage.example.com"},
+		{in: "https://storage.example.com/", want: "https://storage.example.com"},
+		{in: "https://storage.apis-tpclp.goog/storage/v1", want: "https://storage.apis-tpclp.goog"},
+		{in: "https://storage.apis-tpclp.goog/storage/v1/", want: "https://storage.apis-tpclp.goog"},
+		{in: "http://127.0.0.1:4443/upload/storage/v1", want: "http://127.0.0.1:4443"},
+		{in: "http://127.0.0.1:4443/upload/storage/v1/", want: "http://127.0.0.1:4443"},
+		{in: "https://storage.example.com/proxy/storage/v1/", want: "https://storage.example.com/proxy"},
+		{in: "https://storage.example.com/proxy/upload/storage/v1/", want: "https://storage.example.com/proxy"},
+		{in: "http://[::1]:4443/upload/storage/v1/", want: "http://[::1]:4443"},
+		{in: " https://storage.example.com/storage/v1 ", want: "https://storage.example.com"},
+		// Only a whole trailing API root is removed, once.
+		{in: "https://storage.example.com/gcs//storage/v1//", want: "https://storage.example.com/gcs"},
+		{in: "https://storage.example.com/upload/storage/v1/storage/v1", want: "https://storage.example.com/upload/storage/v1"},
+		{in: "https://storage.example.com/mystorage/v1", want: "https://storage.example.com/mystorage/v1"},
+		// An escaped slash belongs to its path segment and is preserved.
+		{in: "https://storage.example.com/a%2Fb/storage/v1/", want: "https://storage.example.com/a%2Fb"},
+		{in: "https://storage.example.com/storage%2Fv1", want: "https://storage.example.com/storage%2Fv1"},
+		{in: "https://storage.example.com/a%2Fstorage/v1", want: "https://storage.example.com/a%2Fstorage/v1"},
+		{in: "https://storage.example.com/a%2F/", want: "https://storage.example.com/a%2F"},
+		// Validation rejects user info, queries, and fragments; normalization
+		// never forwards them to the offload client either.
+		{in: "https://storage.example.com/storage/v1/?alt=json", want: "https://storage.example.com"},
+		{in: "https://storage.example.com/proxy/storage/v1/?alt=json", want: "https://storage.example.com/proxy"},
+		{in: "https://user:pw@storage.example.com/storage/v1#frag", want: "https://storage.example.com"},
+	}
+	for _, tc := range cases {
+		if got := normalizeStorageEndpointURL(tc.in); got != tc.want {
+			t.Errorf("normalizeStorageEndpointURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestOffloadClientOptionsStorageURLAndUniverseDomain(t *testing.T) {
+	t.Run("authenticated_custom_storage_url_uploads_without_googleapis_fallback", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		var tokenHits atomic.Int32
+		tokenSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+			tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"access_token":"storage-url-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		t.Cleanup(tokenSrv.Close)
+
+		const wantPath = "/upload/storage/v1/b/bkt/o"
+		var (
+			gcsHits atomic.Int32
+			gotAuth atomic.Value
+		)
+		gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != wantPath {
+				stdhttp.NotFound(w, r)
+				return
+			}
+			gcsHits.Add(1)
+			gotAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"generation":"42","updated":"2026-12-16T00:00:00Z"}`)
+		}))
+		t.Cleanup(gcsSrv.Close)
+
+		subject := filepath.Join(t.TempDir(), "subject-token")
+		if err := os.WriteFile(subject, []byte("subject"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		credJSON := fmt.Sprintf(
+			`{"type":"external_account","audience":"aud","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+			tokenSrv.URL, subject,
+		)
+
+		cfg := validConfig()
+		cfg.Credentials.JSON = configopaque.String(credJSON)
+		cfg.Endpoint.StorageURL = gcsSrv.URL
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		opts, err := e.offloadClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("offloadClientOptions() error = %v", err)
+		}
+		if gotEP, ok := findEndpointOption(opts); !ok || gotEP != gcsSrv.URL {
+			t.Fatalf("offloadClientOptions() endpoint = (%q, %v), want (%q, true)", gotEP, ok, gcsSrv.URL)
+		}
+
+		store, err := offload.NewGCSBlobStore(context.Background(), opts...)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		gen, err := store.WriteObject(context.Background(), "bkt", "obj", "text/plain", []byte("payload"))
+		if err != nil {
+			t.Fatalf("WriteObject() error = %v", err)
+		}
+		if gen != "42" {
+			t.Fatalf("WriteObject() generation = %q, want %q", gen, "42")
+		}
+		if tokenHits.Load() != 1 || gcsHits.Load() != 1 {
+			t.Fatalf("tokenHits=%d gcsHits=%d, want 1/1", tokenHits.Load(), gcsHits.Load())
+		}
+		if authHdr, _ := gotAuth.Load().(string); authHdr != "Bearer storage-url-tok" {
+			t.Fatalf("GCS Authorization = %q, want %q", authHdr, "Bearer storage-url-tok")
+		}
+	})
+
+	t.Run("without_authentication_custom_storage_url_uploads_to_configured_endpoint", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		cases := []struct {
+			name         string
+			suffix       string
+			wantEPSuffix string
+			wantPath     string
+		}{
+			{
+				name:     "bare_host",
+				suffix:   "",
+				wantPath: "/upload/storage/v1/b/bkt/o",
+			},
+			{
+				name:     "storage_v1_root",
+				suffix:   "/storage/v1/",
+				wantPath: "/upload/storage/v1/b/bkt/o",
+			},
+			{
+				name:     "upload_storage_v1_root",
+				suffix:   "/upload/storage/v1/",
+				wantPath: "/upload/storage/v1/b/bkt/o",
+			},
+			{
+				name:         "proxy_storage_v1_root",
+				suffix:       "/proxy/storage/v1/",
+				wantEPSuffix: "/proxy",
+				wantPath:     "/proxy/upload/storage/v1/b/bkt/o",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var (
+					gcsHits atomic.Int32
+					gotAuth atomic.Value
+				)
+				gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+					if r.Method != stdhttp.MethodPost || r.URL.Path != tc.wantPath {
+						stdhttp.NotFound(w, r)
+						return
+					}
+					gcsHits.Add(1)
+					gotAuth.Store(r.Header.Get("Authorization"))
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, `{"generation":"7","updated":"2026-12-16T00:00:00Z"}`)
+				}))
+				t.Cleanup(gcsSrv.Close)
+
+				cfg := validConfig()
+				cfg.Endpoint.URL = "127.0.0.1:9050"
+				cfg.Endpoint.WithoutAuthentication = true
+				cfg.Endpoint.StorageURL = gcsSrv.URL + tc.suffix
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("cfg.Validate() error = %v", err)
+				}
+
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				opts, err := e.offloadClientOptions(context.Background())
+				if err != nil {
+					t.Fatalf("offloadClientOptions() error = %v", err)
+				}
+				wantEP := gcsSrv.URL + tc.wantEPSuffix
+				if gotEP, ok := findEndpointOption(opts); !ok || gotEP != wantEP {
+					t.Fatalf("offloadClientOptions() endpoint = (%q, %v), want (%q, true)", gotEP, ok, wantEP)
+				}
+
+				store, err := offload.NewGCSBlobStore(context.Background(), opts...)
+				if err != nil {
+					t.Fatalf("NewGCSBlobStore() error = %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				gen, err := store.WriteObject(context.Background(), "bkt", "obj", "text/plain", []byte("payload"))
+				if err != nil {
+					t.Fatalf("WriteObject() error = %v", err)
+				}
+				if gen != "7" || gcsHits.Load() != 1 {
+					t.Fatalf("gen=%q gcsHits=%d, want 7 / 1", gen, gcsHits.Load())
+				}
+				if authHdr, _ := gotAuth.Load().(string); authHdr != "" {
+					t.Fatalf("WithoutAuthentication Authorization = %q, want empty", authHdr)
+				}
+			})
+		}
+	})
+
+	t.Run("authenticated_custom_universe_domain_routes_gcs_without_googleapis_fallback", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		cfg := validConfig()
+		cfg.Credentials.UniverseDomain = "apis-tpclp.goog"
+		cfg.Credentials.JSON = configopaque.String(`{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok","universe_domain":"apis-tpclp.goog"}`)
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		opts, err := e.offloadClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("offloadClientOptions() error = %v", err)
+		}
+		if gotUD, ok := findUniverseDomainOption(opts); !ok || gotUD != "apis-tpclp.goog" {
+			t.Fatalf("offloadClientOptions() universe_domain = (%q, %v), want (%q, true)", gotUD, ok, "apis-tpclp.goog")
+		}
+		if _, hasEP := findEndpointOption(opts); hasEP {
+			t.Fatal("offloadClientOptions() unexpectedly added WithEndpoint when storage_url is empty")
+		}
+		_, endpoint, cleanup, err := googlehttp.NewClient(
+			context.Background(),
+			[]string{scopeStorageReadWrite},
+			append([]option.ClientOption{
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN"),
+			}, opts...)...,
+		)
+		if err != nil {
+			t.Fatalf("googlehttp.NewClient() error = %v", err)
+		}
+		defer cleanup()
+		if endpoint != "https://storage.apis-tpclp.goog" {
+			t.Fatalf("resolved GCS endpoint = %q, want %q", endpoint, "https://storage.apis-tpclp.goog")
+		}
+	})
+}
+
+func TestAuthenticationOptionsImpersonationNonLifetimeUniverseDomain(t *testing.T) {
+	t.Run("propagates_universe_domain_when_configured", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		orig := newImpersonatedTokenSource
+		t.Cleanup(func() { newImpersonatedTokenSource = orig })
+
+		var (
+			called  bool
+			gotCfg  impersonate.CredentialsConfig
+			gotOpts []option.ClientOption
+		)
+		newImpersonatedTokenSource = func(
+			_ context.Context, cfg impersonate.CredentialsConfig, opts ...option.ClientOption,
+		) (oauth2.TokenSource, error) {
+			called = true
+			gotCfg = cfg
+			gotOpts = append([]option.ClientOption(nil), opts...)
+			return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "stub"}), nil
+		}
+
+		cfg := validConfig()
+		cfg.Credentials.ImpersonateServiceAccount = "target@my-project.iam.gserviceaccount.com"
+		cfg.Credentials.ImpersonateDelegates = []string{"delegate@my-project.iam.gserviceaccount.com"}
+		cfg.Credentials.UniverseDomain = "custom.universe.example"
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if e.lifetimeCancel != nil {
+			t.Fatal("precondition failed: expected e.lifetimeCancel == nil outside Start")
+		}
+
+		opts, err := e.authenticationOptions(context.Background(), []string{scopeStorageReadWrite})
+		if err != nil {
+			t.Fatalf("authenticationOptions() error = %v", err)
+		}
+		if !called {
+			t.Fatal("expected newImpersonatedTokenSource to be called on non-lifetimeCancel path")
+		}
+		if gotCfg.TargetPrincipal != cfg.Credentials.ImpersonateServiceAccount {
+			t.Errorf("TargetPrincipal = %q, want %q", gotCfg.TargetPrincipal, cfg.Credentials.ImpersonateServiceAccount)
+		}
+		if !slices.Equal(gotCfg.Delegates, cfg.Credentials.ImpersonateDelegates) {
+			t.Errorf("Delegates = %v, want %v", gotCfg.Delegates, cfg.Credentials.ImpersonateDelegates)
+		}
+		if gotUD, ok := findUniverseDomainOption(gotOpts); !ok || gotUD != "custom.universe.example" {
+			t.Fatalf("impersonate opts universe_domain = (%q, %v), want (%q, true)", gotUD, ok, "custom.universe.example")
+		}
+		if gotUD, ok := findUniverseDomainOption(opts); !ok || gotUD != "custom.universe.example" {
+			t.Fatalf("returned opts universe_domain = (%q, %v), want (%q, true)", gotUD, ok, "custom.universe.example")
+		}
+	})
+
+	t.Run("omits_universe_domain_when_unset", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		orig := newImpersonatedTokenSource
+		t.Cleanup(func() { newImpersonatedTokenSource = orig })
+
+		var gotOpts []option.ClientOption
+		newImpersonatedTokenSource = func(
+			_ context.Context, _ impersonate.CredentialsConfig, opts ...option.ClientOption,
+		) (oauth2.TokenSource, error) {
+			gotOpts = append([]option.ClientOption(nil), opts...)
+			return oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "stub"}), nil
+		}
+
+		cfg := validConfig()
+		cfg.Credentials.ImpersonateServiceAccount = "target@my-project.iam.gserviceaccount.com"
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+
+		if _, err := e.authenticationOptions(context.Background(), []string{scopeStorageReadWrite}); err != nil {
+			t.Fatalf("authenticationOptions() error = %v", err)
+		}
+		if gotUD, ok := findUniverseDomainOption(gotOpts); ok {
+			t.Fatalf("impersonate opts unexpectedly contained WithUniverseDomain(%q)", gotUD)
+		}
+	})
+}
+
+// writeAmbientServiceAccountKey writes a service_account key that signs real
+// self-signed JWTs, declaring universeDomain or omitting universe_domain when
+// it is empty, and returns its path for GOOGLE_APPLICATION_CREDENTIALS or
+// credentials.file.
+func writeAmbientServiceAccountKey(t *testing.T, key *rsa.PrivateKey, universeDomain string) string {
+	t.Helper()
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey() = %v", err)
+	}
+	file := map[string]string{
+		"type":           "service_account",
+		"project_id":     "my-project",
+		"private_key_id": "ambient-key-id",
+		"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+		"client_email":   "ambient@my-project.iam.gserviceaccount.com",
+		"client_id":      "1234567890",
+		// Self-signed JWTs never contact the token endpoint.
+		"token_uri": "http://127.0.0.1:1/token",
+	}
+	if universeDomain != "" {
+		file["universe_domain"] = universeDomain
+	}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatalf("json.Marshal(service account key) = %v", err)
+	}
+	return writeCredentialsFile(t, string(data))
+}
+
+// recordingAPIServer answers every request with body and records how many
+// requests arrived and the latest Authorization header.
+type recordingAPIServer struct {
+	*httptest.Server
+	requests      atomic.Int32
+	authorization atomic.Value
+}
+
+func newRecordingAPIServer(t *testing.T, body string) *recordingAPIServer {
+	t.Helper()
+	s := &recordingAPIServer{}
+	s.Server = httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		s.requests.Add(1)
+		s.authorization.Store(r.Header.Get("Authorization"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *recordingAPIServer) lastAuthorization() string {
+	v, _ := s.authorization.Load().(string)
+	return v
+}
+
+func getAndDrain(client *stdhttp.Client, target string) error {
+	resp, err := client.Get(target)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
+// getThroughMetadataClient sends one GET to target through a client built from
+// the exporter's BigQuery metadata options.
+func getThroughMetadataClient(ctx context.Context, e *signalExporter, target string) error {
+	opts, err := e.metadataClientOptions(ctx)
+	if err != nil {
+		return err
+	}
+	client, base, err := newBigQueryHTTPClient(ctx, opts...)
+	if err != nil {
+		return err
+	}
+	defer base.CloseIdleConnections()
+	return getAndDrain(client, target)
+}
+
+// getThroughStorageWriteAuth sends one GET to target with the exporter's
+// Storage Write identity. The Storage Write client is gRPC. An HTTP transport
+// applies the same universe domain check to the same credential.
+func getThroughStorageWriteAuth(ctx context.Context, e *signalExporter, target string) error {
+	_, authOpts, err := e.writerConnection(ctx)
+	if err != nil {
+		return err
+	}
+	client, base, err := newBigQueryHTTPClient(ctx, append(authOpts, option.WithEndpoint(target))...)
+	if err != nil {
+		return err
+	}
+	defer base.CloseIdleConnections()
+	return getAndDrain(client, target)
+}
+
+// getThroughOffloadClient sends one GET to target through a client built from
+// the exporter's GCS offload options.
+func getThroughOffloadClient(ctx context.Context, e *signalExporter, target string) error {
+	opts, err := e.offloadClientOptions(ctx)
+	if err != nil {
+		return err
+	}
+	client, _, cleanup, err := googlehttp.NewClient(ctx, []string{scopeStorageReadWrite}, opts...)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	return getAndDrain(client, target)
+}
+
+// runningExporterClients lists the clients that a started exporter
+// authenticates with its own credentials.
+var runningExporterClients = []struct {
+	name string
+	get  func(context.Context, *signalExporter, string) error
+}{
+	{"metadata", getThroughMetadataClient},
+	{"storage_write", getThroughStorageWriteAuth},
+	{"offload", getThroughOffloadClient},
+}
+
+// TestRunningExporterAmbientADCKeepsCredentialUniverseDomain proves that a
+// started exporter never lets credentials.universe_domain replace the universe
+// domain that application default credentials declare. Ambient credentials
+// from another universe must fail closed before any request, and so any bearer
+// token, leaves the metadata, Storage Write, offload, or IAM Credentials client.
+func TestRunningExporterAmbientADCKeepsCredentialUniverseDomain(t *testing.T) {
+	const (
+		configuredUniverse = "apis-tpclp.goog"
+		universeMismatch   = "does not match the universe domain found in the credentials"
+	)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() = %v", err)
+	}
+	// runningExporter returns an exporter whose option builders take the path
+	// that Start uses, with application default credentials from a key that
+	// declares keyUniverse.
+	runningExporter := func(t *testing.T, keyUniverse, configured string, mutate func(*Config)) (*signalExporter, context.Context) {
+		t.Helper()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeAmbientServiceAccountKey(t, key, keyUniverse))
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		cfg := validConfig()
+		cfg.Credentials.UniverseDomain = configured
+		mutate(cfg)
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		lifetime, cancel := context.WithCancel(context.Background())
+		e.lifetimeCtx, e.lifetimeCancel = lifetime, cancel
+		t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+		return e, lifetime
+	}
+
+	for _, tc := range []struct {
+		name         string
+		keyUniverse  string // empty omits universe_domain, which means googleapis.com
+		configured   string
+		wantRejected bool
+	}{
+		{name: "default_universe_key_fails_closed", keyUniverse: "googleapis.com", configured: configuredUniverse, wantRejected: true},
+		{name: "key_without_universe_fails_closed", configured: configuredUniverse, wantRejected: true},
+		{name: "other_universe_key_fails_closed_in_default_universe", keyUniverse: configuredUniverse, configured: "googleapis.com", wantRejected: true},
+		{name: "configured_universe_key_succeeds", keyUniverse: configuredUniverse, configured: configuredUniverse},
+	} {
+		for _, c := range runningExporterClients {
+			t.Run(tc.name+"/"+c.name, func(t *testing.T) {
+				api := newRecordingAPIServer(t, "{}")
+				e, ctx := runningExporter(t, tc.keyUniverse, tc.configured, func(cfg *Config) {
+					cfg.Endpoint.AdminURL = api.URL
+					cfg.Endpoint.StorageURL = api.URL
+				})
+
+				err := c.get(ctx, e, api.URL)
+				if tc.wantRejected {
+					if n := api.requests.Load(); n != 0 {
+						t.Fatalf("API server received %d request(s) with Authorization %.24q (error %v); want none",
+							n, api.lastAuthorization(), err)
+					}
+					if err == nil || !strings.Contains(err.Error(), universeMismatch) {
+						t.Fatalf("error = %v, want a universe domain mismatch", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error = %v, want nil", err)
+				}
+				if n := api.requests.Load(); n != 1 {
+					t.Fatalf("API server received %d request(s), want 1", n)
+				}
+				// A service account key signs a self-signed JWT locally.
+				if token, ok := strings.CutPrefix(api.lastAuthorization(), "Bearer "); !ok || strings.Count(token, ".") != 2 {
+					t.Fatalf("Authorization = %.24q, want a self-signed JWT bearer token", api.lastAuthorization())
+				}
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		keyUniverse  string
+		wantRejected bool
+	}{
+		{name: "impersonation_source_from_default_universe_fails_closed", keyUniverse: "googleapis.com", wantRejected: true},
+		{name: "impersonation_source_from_configured_universe_succeeds", keyUniverse: configuredUniverse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iam := newRecordingAPIServer(t, fmt.Sprintf(`{"accessToken":"impersonated-token","expireTime":%q}`,
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339)))
+			iamEndpoint, err := url.Parse(iam.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orig := newBigQueryHTTPClient
+			t.Cleanup(func() { newBigQueryHTTPClient = orig })
+			newBigQueryHTTPClient = func(ctx context.Context, opts ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+				client, base, err := orig(ctx, opts...)
+				if err == nil {
+					// Route the IAM Credentials request, once it is
+					// authenticated, to the local server.
+					client.Transport = impersonationLoopbackTransport{base: client.Transport, endpoint: iamEndpoint}
+				}
+				return client, base, err
+			}
+			api := newRecordingAPIServer(t, "{}")
+			e, ctx := runningExporter(t, tc.keyUniverse, configuredUniverse, func(cfg *Config) {
+				cfg.Credentials.ImpersonateServiceAccount = "target@my-project.iam.gserviceaccount.com"
+				cfg.Endpoint.StorageURL = api.URL
+			})
+
+			err = getThroughOffloadClient(ctx, e, api.URL)
+			if tc.wantRejected {
+				if n := iam.requests.Load(); n != 0 {
+					t.Fatalf("IAM Credentials server received %d request(s) with Authorization %.24q (error %v); want none",
+						n, iam.lastAuthorization(), err)
+				}
+				if n := api.requests.Load(); n != 0 {
+					t.Fatalf("API server received %d request(s) with Authorization %.24q; want none", n, api.lastAuthorization())
+				}
+				if err == nil || !strings.Contains(err.Error(), universeMismatch) {
+					t.Fatalf("error = %v, want a universe domain mismatch", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("error = %v, want nil", err)
+			}
+			if iamN, apiN := iam.requests.Load(), api.requests.Load(); iamN != 1 || apiN != 1 {
+				t.Fatalf("IAM Credentials requests = %d, API requests = %d, want 1 and 1", iamN, apiN)
+			}
+			if got := api.lastAuthorization(); got != "Bearer impersonated-token" {
+				t.Fatalf("API Authorization = %.24q, want the impersonated token", got)
+			}
+		})
+	}
+}
+
+// TestRunningExporterExplicitKeyKeepsCredentialUniverseDomain proves that a
+// started exporter never lets credentials.universe_domain replace the universe
+// domain of a credentials.file or credentials.json key. A key that omits
+// universe_domain belongs to googleapis.com, so, as with application default
+// credentials, another configured universe domain must fail closed before any
+// request, and so any bearer token, leaves the metadata, Storage Write, or
+// offload client.
+func TestRunningExporterExplicitKeyKeepsCredentialUniverseDomain(t *testing.T) {
+	const configuredUniverse = "apis-tpclp.goog"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() = %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		keyUniverse string // empty omits universe_domain, which means googleapis.com
+		configured  string
+		wantErr     string // empty when the request must succeed
+	}{
+		{
+			name: "key_without_universe_fails_closed", configured: configuredUniverse,
+			wantErr: "does not match the universe domain found in the credentials",
+		},
+		{
+			name: "default_universe_key_fails_at_load", keyUniverse: "googleapis.com", configured: configuredUniverse,
+			wantErr: "conflicts with embedded universe_domain",
+		},
+		{name: "configured_universe_key_succeeds", keyUniverse: configuredUniverse, configured: configuredUniverse},
+		{name: "key_without_universe_succeeds_in_default_universe", configured: "googleapis.com"},
+	} {
+		for _, source := range []string{"credentials.file", "credentials.json"} {
+			for _, c := range runningExporterClients {
+				t.Run(tc.name+"/"+source+"/"+c.name, func(t *testing.T) {
+					// The explicit key must be the only credential available.
+					t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing-adc.json"))
+					t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+					t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+					api := newRecordingAPIServer(t, "{}")
+					keyFile := writeAmbientServiceAccountKey(t, key, tc.keyUniverse)
+					cfg := validConfig()
+					cfg.Credentials.UniverseDomain = tc.configured
+					cfg.Endpoint.AdminURL = api.URL
+					cfg.Endpoint.StorageURL = api.URL
+					if source == "credentials.file" {
+						cfg.Credentials.File = keyFile
+					} else {
+						data, err := os.ReadFile(keyFile)
+						if err != nil {
+							t.Fatal(err)
+						}
+						cfg.Credentials.JSON = configopaque.String(data)
+					}
+					e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+					ctx, cancel := context.WithCancel(context.Background())
+					e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
+					t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+
+					err := c.get(ctx, e, api.URL)
+					if tc.wantErr != "" {
+						if n := api.requests.Load(); n != 0 {
+							t.Fatalf("API server received %d request(s) with Authorization %.24q (error %v); want none",
+								n, api.lastAuthorization(), err)
+						}
+						if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("error = %v, want nil", err)
+					}
+					if n := api.requests.Load(); n != 1 {
+						t.Fatalf("API server received %d request(s), want 1", n)
+					}
+					// A service account key signs a self-signed JWT locally.
+					if token, ok := strings.CutPrefix(api.lastAuthorization(), "Bearer "); !ok || strings.Count(token, ".") != 2 {
+						t.Fatalf("Authorization = %.24q, want a self-signed JWT bearer token", api.lastAuthorization())
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestRunningCredentialsCheckConfiguredUniverseDomain proves that the
+// credentials a running exporter owns, for application default credentials
+// and for the source of credentials.impersonate_service_account, check
+// metadata server tokens against the client universe domain whenever a
+// universe domain is configured, and add no metadata server request otherwise.
+func TestRunningCredentialsCheckConfiguredUniverseDomain(t *testing.T) {
+	const configuredUniverse = "apis-tpclp.goog"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey() = %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		configured  string // credentials.universe_domain
+		env         string // GOOGLE_CLOUD_UNIVERSE_DOMAIN
+		impersonate bool
+		want        string // the client universe domain checked, or empty for none
+	}{
+		{name: "configured_universe", configured: configuredUniverse, want: configuredUniverse},
+		{name: "environment_universe", env: configuredUniverse, want: configuredUniverse},
+		{name: "configured_universe_over_environment", configured: configuredUniverse, env: "googleapis.com", want: configuredUniverse},
+		{name: "configured_default_universe", configured: "GOOGLEAPIS.COM", want: "googleapis.com"},
+		{name: "environment_default_universe", env: "GOOGLEAPIS.COM", want: "googleapis.com"},
+		{name: "unconfigured_universe", want: ""},
+		{name: "impersonation_source_configured_universe", configured: configuredUniverse, impersonate: true, want: configuredUniverse},
+		{name: "impersonation_source_environment_universe", env: configuredUniverse, impersonate: true, want: configuredUniverse},
+		{name: "impersonation_source_unconfigured_universe", impersonate: true, want: ""},
+	} {
+		for _, c := range []struct {
+			name  string
+			build func(context.Context, *signalExporter) error
+		}{
+			{"metadata", func(ctx context.Context, e *signalExporter) error {
+				_, err := e.metadataClientOptions(ctx)
+				return err
+			}},
+			{"storage_write", func(ctx context.Context, e *signalExporter) error {
+				_, _, err := e.writerConnection(ctx)
+				return err
+			}},
+			{"offload", func(ctx context.Context, e *signalExporter) error {
+				_, err := e.offloadClientOptions(ctx)
+				return err
+			}},
+		} {
+			t.Run(tc.name+"/"+c.name, func(t *testing.T) {
+				// Building the IAM Credentials client for impersonation loads
+				// the source credentials, so they must come from the client
+				// universe domain.
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeAmbientServiceAccountKey(t, key, tc.want))
+				t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.env)
+				t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+				var got []string
+				orig := newRunningCredentials
+				t.Cleanup(func() { newRunningCredentials = orig })
+				newRunningCredentials = func(
+					detect credentials.DetectOptions, data []byte, policy googlehttp.CredentialsPolicy, clientUniverse string,
+				) (*auth.Credentials, func(), error) {
+					got = append(got, clientUniverse)
+					return orig(detect, data, policy, clientUniverse)
+				}
+				cfg := validConfig()
+				cfg.Credentials.UniverseDomain = tc.configured
+				if tc.impersonate {
+					cfg.Credentials.ImpersonateServiceAccount = "target@my-project.iam.gserviceaccount.com"
+				}
+				e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				ctx, cancel := context.WithCancel(context.Background())
+				e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
+				t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+
+				if err := c.build(ctx, e); err != nil {
+					t.Fatalf("building %s client options: %v", c.name, err)
+				}
+				if want := []string{tc.want}; !slices.Equal(got, want) {
+					t.Fatalf("running credentials check client universe domains %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestWriterOptionsDoNotShareIdentityBackingArray proves that building the
+// quarantine writer options cannot overwrite the primary writer options, or
+// the identity both share, even when that identity has spare capacity.
+func TestWriterOptionsDoNotShareIdentityBackingArray(t *testing.T) {
+	cfg := validConfig()
+	cfg.Write.StreamPoolSize = 4
+	cfg.Write.ConnectionPoolSize = 4
+	// Without multiplexing both lists put their pool size at the same index.
+	cfg.Write.EnableMultiplexing = false
+	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	authOpts := make([]option.ClientOption, 1, 64)
+	authOpts[0] = option.WithQuotaProject("quota-project")
+
+	primary := e.primaryWriterOptions("localhost:19050", authOpts)
+	quarantine := e.quarantineWriterOptions("localhost:19050", authOpts)
+
+	if pool, ok := findGRPCConnectionPoolOption(primary); !ok || pool != 4 {
+		t.Errorf("primary WithGRPCConnectionPool = (%d, %v) after building the quarantine options, want (4, true)", pool, ok)
+	}
+	if pool, ok := findGRPCConnectionPoolOption(quarantine); !ok || pool != 1 {
+		t.Errorf("quarantine WithGRPCConnectionPool = (%d, %v), want (1, true)", pool, ok)
+	}
+	if slices.ContainsFunc(authOpts[1:cap(authOpts)], func(opt option.ClientOption) bool { return opt != nil }) {
+		t.Error("writer options were written into the spare capacity of the shared identity")
+	}
+}

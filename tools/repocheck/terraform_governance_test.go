@@ -506,15 +506,27 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		typ  string
 		def  string
 	}{
+		{"storage_billing_model", "string", "null"},
+		{"max_time_travel_hours", "number", "null"},
+		{"spans_partition_type", "string", `"HOUR"`},
 		{"logs_partition_type", "string", `"DAY"`},
+		{"table_deletion_protection", "bool", "true"},
 		{"spans_clustering", "list(string)", `["service_name", "trace_id", "name"]`},
 		{"logs_clustering", "list(string)", `["service_name", "trace_id", "severity_number"]`},
 		{"enable_search_indexes", "bool", "false"},
+		{"enable_spans_search_index", "bool", "true"},
+		{"enable_logs_search_index", "bool", "true"},
+		{"enable_metrics_search_index", "bool", "false"},
+		{"spans_search_index_columns", "list(string)", `["trace_id", "span_id"]`},
+		{"spans_search_index_analyzer", "string", `"NO_OP_ANALYZER"`},
 		{"logs_search_index_columns", "list(string)", `["trace_id", "span_id"]`},
 		{"logs_search_index_analyzer", "string", `"NO_OP_ANALYZER"`},
+		{"metrics_search_index_columns", "list(string)", `["ALL COLUMNS"]`},
+		{"metrics_search_index_analyzer", "string", `"NO_OP_ANALYZER"`},
 		{"search_index_job_wait_timeout_seconds", "number", "300"},
 		{"enable_background_reservation", "bool", "false"},
 		{"background_reservation_slots", "number", "50"},
+		{"background_reservation_autoscale_max_slots", "number", "0"},
 		{"background_reservation_edition", "string", `"ENTERPRISE"`},
 	} {
 		block := testsupport.TerraformBlock(vars, `variable "`+tc.name+`"`)
@@ -527,6 +539,100 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		}
 		if got := testsupport.TerraformAttribute(block, "default"); got != tc.def {
 			t.Errorf("variables.tf %s default = %q, want %q", tc.name, got, tc.def)
+		}
+	}
+
+	// Dataset storage billing model and time-travel retention default to null
+	// (nullable = true) so upgrades never overwrite out-of-band dataset settings,
+	// and max_time_travel_hours accepts only BigQuery-valid multiples of 24.
+	storageModelVar := testsupport.TerraformBlock(vars, `variable "storage_billing_model"`)
+	if got := testsupport.TerraformAttribute(storageModelVar, "nullable"); got != "true" {
+		t.Errorf("variables.tf storage_billing_model nullable = %q, want true", got)
+	}
+	for _, want := range []string{
+		`var.storage_billing_model == null ? true : contains(["LOGICAL", "PHYSICAL"], var.storage_billing_model)`,
+	} {
+		if !strings.Contains(storageModelVar, want) {
+			t.Errorf("variables.tf storage_billing_model validation missing %q:\n%s", want, storageModelVar)
+		}
+	}
+	timeTravelVar := testsupport.TerraformBlock(vars, `variable "max_time_travel_hours"`)
+	if got := testsupport.TerraformAttribute(timeTravelVar, "nullable"); got != "true" {
+		t.Errorf("variables.tf max_time_travel_hours nullable = %q, want true", got)
+	}
+	for _, want := range []string{
+		`var.max_time_travel_hours == null ? true : contains([48, 72, 96, 120, 144, 168], var.max_time_travel_hours)`,
+	} {
+		if !strings.Contains(timeTravelVar, want) {
+			t.Errorf("variables.tf max_time_travel_hours validation missing %q:\n%s", want, timeTravelVar)
+		}
+	}
+	datasetBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_dataset" "otel"`)
+	if got := testsupport.TerraformAttribute(datasetBlock, "storage_billing_model"); got != "var.storage_billing_model" {
+		t.Errorf("main.tf otel dataset storage_billing_model = %q, want var.storage_billing_model", got)
+	}
+	if got := testsupport.TerraformAttribute(datasetBlock, "max_time_travel_hours"); got != "var.max_time_travel_hours == null ? null : tostring(var.max_time_travel_hours)" {
+		t.Errorf("main.tf otel dataset max_time_travel_hours = %q, want null-safe ternary tostring(var.max_time_travel_hours)", got)
+	}
+
+	// Search index column allowlists in variables.tf must match schema.AllowedSearchIndexColumns
+	// and compare ALL COLUMNS via tolist(...) == tolist(["ALL COLUMNS"]) without [0] indexing
+	// (On Terraform < 1.12, HCL2 && does not short-circuit, so [0] crashes on []).
+	for _, sc := range []struct {
+		signal  string
+		varName string
+		allowed func() ([]string, error)
+	}{
+		{"spans", "spans_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.SpansTableSchema()) }},
+		{"logs", "logs_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.LogsTableSchema()) }},
+		{"metrics", "metrics_search_index_columns", func() ([]string, error) { return schema.AllowedSearchIndexColumns(schema.MetricsTableSchema()) }},
+	} {
+		wantCols, err := sc.allowed()
+		if err != nil {
+			t.Fatalf("AllowedSearchIndexColumns(%s): %v", sc.varName, err)
+		}
+		varBlock := testsupport.TerraformBlock(vars, `variable "`+sc.varName+`"`)
+		if strings.Contains(varBlock, "[0]") {
+			t.Errorf("variables.tf %s must not index [0] inside HCL2 validation (crashes on empty list []):\n%s", sc.varName, varBlock)
+		}
+		wantAllCols := `tolist(var.` + sc.varName + `) == tolist(["ALL COLUMNS"])`
+		if !strings.Contains(varBlock, wantAllCols) {
+			t.Errorf("variables.tf %s missing type-safe empty-list-safe check %q:\n%s", sc.varName, wantAllCols, varBlock)
+		}
+		if !strings.Contains(mainTF, wantAllCols) {
+			t.Errorf("main.tf missing type-safe ALL COLUMNS check %q for %s", wantAllCols, sc.signal)
+		}
+		rawList := testsupport.FirstCapture(`(?m)contains\(\[([^\]]+)\]`, varBlock)
+		var gotCols []string
+		for _, m := range regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(rawList, -1) {
+			gotCols = append(gotCols, m[1])
+		}
+		if !slices.Equal(gotCols, wantCols) {
+			t.Errorf("variables.tf %s allowlist = %q, want %q", sc.varName, gotCols, wantCols)
+		}
+	}
+
+	// Continuous Queries autoscaling billing floor and deploy/README.md upgrade/layout notes.
+	cqAutoVar := testsupport.TerraformBlock(vars, `variable "continuous_query_autoscale_max_slots"`)
+	if !strings.Contains(cqAutoVar, "50-slot") {
+		t.Errorf("variables.tf continuous_query_autoscale_max_slots description must clarify the 50-slot Enterprise autoscaling billing floor:\n%s", cqAutoVar)
+	}
+	cqReadme := testsupport.ReadRepoText(t, "deploy/continuous-queries/README.md")
+	if !strings.Contains(cqReadme, "50-slot") {
+		t.Errorf("deploy/continuous-queries/README.md must clarify the 50-slot Enterprise autoscaling billing floor")
+	}
+	deployReadme := testsupport.ReadRepoText(t, "deploy/README.md")
+	for _, want := range []string{
+		"| `storage_billing_model` | `null` |",
+		"| `max_time_travel_hours` | `null` |",
+		"48, 72, 96, 120, 144, 168",
+		"traces.partition_granularity: DAY",
+		"table_deletion_protection = true",
+		"enable_metrics_search_index = true",
+		"DROP SEARCH INDEX",
+	} {
+		if !strings.Contains(deployReadme, want) {
+			t.Errorf("deploy/README.md missing required FinOps/layout/upgrade documentation snippet %q", want)
 		}
 	}
 
@@ -544,6 +650,9 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 	}
 
 	spansBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "otel_spans"`)
+	if got := testsupport.TerraformAttribute(spansBlock, "type"); got != "var.spans_partition_type" {
+		t.Errorf("main.tf otel_spans time_partitioning.type = %q, want var.spans_partition_type", got)
+	}
 	if got := testsupport.TerraformAttribute(spansBlock, "clustering"); got != "var.spans_clustering" {
 		t.Errorf("main.tf otel_spans clustering = %q, want var.spans_clustering", got)
 	}
@@ -555,6 +664,50 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		t.Errorf("main.tf otel_logs clustering = %q, want var.logs_clustering", got)
 	}
 
+	for _, table := range []string{"otel_spans", "otel_logs", "otel_metrics", "otel_quarantine"} {
+		tblBlock := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+table+`"`)
+		if got := testsupport.TerraformAttribute(tblBlock, "deletion_protection"); got != "var.table_deletion_protection" {
+			t.Errorf("main.tf %s deletion_protection = %q, want var.table_deletion_protection", table, got)
+		}
+	}
+
+	hourlyCheck := testsupport.TerraformBlock(mainTF, `check "hourly_partition_limit"`)
+	if hourlyCheck == "" {
+		t.Error(`main.tf missing check "hourly_partition_limit"`)
+	} else {
+		for _, want := range []string{
+			`var.spans_partition_type != "HOUR"`,
+			`var.spans_partition_expiration_days > 0 && var.spans_partition_expiration_days <= 416`,
+			`var.logs_partition_type != "HOUR"`,
+			`var.logs_partition_expiration_days > 0 && var.logs_partition_expiration_days <= 416`,
+		} {
+			if !strings.Contains(hourlyCheck, want) {
+				t.Errorf("check hourly_partition_limit missing %q:\n%s", want, hourlyCheck)
+			}
+		}
+	}
+
+	bgSlotsVar := testsupport.TerraformBlock(vars, `variable "background_reservation_slots"`)
+	for _, want := range []string{
+		"var.background_reservation_slots >= 0",
+		"var.background_reservation_slots % 50 == 0",
+	} {
+		if !strings.Contains(bgSlotsVar, want) {
+			t.Errorf("background_reservation_slots validation missing %q:\n%s", want, bgSlotsVar)
+		}
+	}
+	bgRes := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_reservation" "background_indexing"`)
+	for _, want := range []string{
+		`dynamic "autoscale"`,
+		"for_each = var.background_reservation_autoscale_max_slots > 0 ? [1] : []",
+		"max_slots = var.background_reservation_autoscale_max_slots",
+		"var.background_reservation_slots > 0 || var.background_reservation_autoscale_max_slots > 0",
+	} {
+		if !strings.Contains(bgRes, want) {
+			t.Errorf("main.tf background_indexing reservation missing %q:\n%s", want, bgRes)
+		}
+	}
+
 	bgAssign := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_reservation_assignment" "background_indexing"`)
 	if got := testsupport.TerraformAttribute(bgAssign, "job_type"); got != `"BACKGROUND"` {
 		t.Errorf("main.tf background_indexing job_type = %q, want \"BACKGROUND\"", got)
@@ -564,8 +717,8 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 	}
 
 	logsIdxJob := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_job" "otel_logs_search_index"`)
-	if got := testsupport.TerraformAttribute(logsIdxJob, "count"); got != "var.enable_search_indexes ? 1 : 0" {
-		t.Errorf("main.tf otel_logs_search_index count = %q, want opt-in on enable_search_indexes", got)
+	if got := testsupport.TerraformAttribute(logsIdxJob, "count"); got != "local.effective_search_indexes.logs ? 1 : 0" {
+		t.Errorf("main.tf otel_logs_search_index count = %q, want local.effective_search_indexes.logs ? 1 : 0", got)
 	}
 	if got := testsupport.TerraformAttribute(logsIdxJob, "ignore_changes"); got != "[query, job_id]" {
 		t.Errorf("main.tf otel_logs_search_index ignore_changes = %q, want create-only [query, job_id]", got)
@@ -574,6 +727,15 @@ func TestTerraformLayoutSearchIndexesAndBackgroundReservation(t *testing.T) {
 		testsupport.TerraformBlock(outputs, `output "search_index_ddl"`) == "" ||
 		testsupport.TerraformBlock(outputs, `output "search_index_job_ids"`) == "" {
 		t.Error("outputs.tf must expose background_reservation_id, search_index_ddl, and search_index_job_ids")
+	}
+	for _, outName := range []string{"search_index_ddl", "search_index_job_ids"} {
+		outBlock := testsupport.TerraformBlock(outputs, `output "`+outName+`"`)
+		if strings.Contains(outBlock, "[0].job_id") {
+			t.Errorf("outputs.tf %s must not hardcode [0].job_id (breaks when per-signal toggles are false):\n%s", outName, outBlock)
+		}
+		if !strings.Contains(outBlock, "anytrue(values(local.effective_search_indexes))") {
+			t.Errorf("outputs.tf %s must gate on anytrue(values(local.effective_search_indexes)):\n%s", outName, outBlock)
+		}
 	}
 }
 
@@ -616,7 +778,7 @@ func TestTerraformSearchIndexJobsFailLoudlyRetryFreshAndFollowTheirTables(t *tes
 			continue
 		}
 		for _, attr := range []struct{ name, want string }{
-			{"count", "var.enable_search_indexes ? 1 : 0"},
+			{"count", "local.effective_search_indexes." + signal + " ? 1 : 0"},
 			{"query", "local.search_index_scripts." + signal},
 			{"use_legacy_sql", "false"},
 			{"create_disposition", `""`},
@@ -678,13 +840,13 @@ func TestTerraformSearchIndexJobsFailLoudlyRetryFreshAndFollowTheirTables(t *tes
 	if got := testsupport.TerraformAttribute(tables, "input"); got != "each.value" {
 		t.Errorf("terraform_data.search_index_table input = %q, want each.value, the creation time of the table", got)
 	}
-	jobs := testsupport.FirstCapture(`(?s)\n  search_index_jobs = var\.enable_search_indexes \? \{\n(.*?)\n  \} : \{\}\n`, mainTF)
+	jobs := testsupport.FirstCapture(`(?s)\n  search_index_jobs = merge\(\n(.*?)\n  \)\n`, mainTF)
 	for _, signal := range []string{"spans", "logs", "metrics"} {
-		if !regexp.MustCompile(`(?m)^\s+` + signal + `\s+= google_bigquery_table\.otel_` + signal + `\.creation_time$`).MatchString(tables) {
-			t.Errorf("terraform_data.search_index_table does not record the creation time of otel_%s:\n%s", signal, tables)
+		if !regexp.MustCompile(`(?m)^\s+local\.effective_search_indexes\.` + signal + ` \? \{ ` + signal + ` = google_bigquery_table\.otel_` + signal + `\.creation_time \} : \{\},$`).MatchString(tables) {
+			t.Errorf("terraform_data.search_index_table does not conditionally record the creation time of otel_%s:\n%s", signal, tables)
 		}
-		if !regexp.MustCompile(`(?m)^\s+` + signal + `\s+= google_bigquery_job\.otel_` + signal + `_search_index\[0\]$`).MatchString(jobs) {
-			t.Errorf("local.search_index_jobs does not hold otel_%s_search_index:\n%s", signal, jobs)
+		if !regexp.MustCompile(`(?m)^\s+local\.effective_search_indexes\.` + signal + ` \? \{ ` + signal + ` = google_bigquery_job\.otel_` + signal + `_search_index\[0\] \} : \{\},$`).MatchString(jobs) {
+			t.Errorf("local.search_index_jobs does not conditionally hold otel_%s_search_index:\n%s", signal, jobs)
 		}
 	}
 
@@ -732,8 +894,8 @@ func TestTerraformSearchIndexJobsFailLoudlyRetryFreshAndFollowTheirTables(t *tes
 	}
 
 	token := testsupport.TerraformBlock(mainTF, `data "google_client_config" "search_index_job_wait"`)
-	if got := testsupport.TerraformAttribute(token, "count"); got != "var.enable_search_indexes && var.search_index_job_wait_timeout_seconds > 0 ? 1 : 0" {
-		t.Errorf("data.google_client_config.search_index_job_wait count = %q, want it read only for a wait", got)
+	if got := testsupport.TerraformAttribute(token, "count"); got != "anytrue(values(local.effective_search_indexes)) && var.search_index_job_wait_timeout_seconds > 0 ? 1 : 0" {
+		t.Errorf("data.google_client_config.search_index_job_wait count = %q, want it read only when at least one search index job runs with a wait", got)
 	}
 	dependsOn := testsupport.FirstCapture(`(?s)\n  depends_on = \[\n(.*?)\n  \]`, token)
 	for _, signal := range []string{"spans", "logs", "metrics"} {
@@ -753,7 +915,19 @@ func TestTerraformSearchIndexJobsFailLoudlyRetryFreshAndFollowTheirTables(t *tes
 	if got := testsupport.TerraformAttribute(definitions, "condition"); got != "length(local.search_index_jobs_with_old_definition) == 0" {
 		t.Errorf("check search_index_definitions condition = %q, want no job with an old definition", got)
 	}
-	for _, want := range []string{"${join(\", \", local.search_index_jobs_with_old_definition)}", "DROP SEARCH INDEX", "terraform apply -replace", "logs_search_index_columns", "logs_search_index_analyzer"} {
+	for _, want := range []string{
+		"${join(\", \", local.search_index_jobs_with_old_definition)}",
+		"DROP SEARCH INDEX",
+		"terraform apply -replace",
+		"*_search_index_columns",
+		"*_search_index_analyzer",
+		"spans_search_index_columns",
+		"spans_search_index_analyzer",
+		"logs_search_index_columns",
+		"logs_search_index_analyzer",
+		"metrics_search_index_columns",
+		"metrics_search_index_analyzer",
+	} {
 		if !strings.Contains(testsupport.TerraformAttribute(definitions, "error_message"), want) {
 			t.Errorf("check search_index_definitions error_message does not contain %s:\n%s", want, definitions)
 		}

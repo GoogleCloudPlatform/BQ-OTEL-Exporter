@@ -179,9 +179,16 @@ CI runs gofmt, build, vet (with and without the `integration` build tag),
 untracked-file check on the generated files
 (`internal/metadata/generated_status.go` and `documentation.md`),
 golangci-lint, govulncheck and the unit tests on every pull request. The unit
-tests run twice: once normally, and once with
-`GOOGLE_API_USE_CLIENT_CERTIFICATE=true` to prove that they do not depend on the
-credential and mTLS environment of the machine they run on.
+tests run under `-race` in parallel jobs: `build (core)`, `build (testbench)`
+and `build (repocheck)` share the packages between them, and
+`build (client certificate)` runs the packages that build Google clients or
+credentials again with `GOOGLE_API_USE_CLIENT_CERTIFICATE=true` to prove that
+they do not depend on the credential and mTLS environment of the machine they
+run on. `build (core)` also fails when any of the 11 core library packages
+covers less than 80% of its statements; see
+[Core library test coverage for contrib review](docs/upstream/outreach-and-governance.md#core-library-test-coverage-for-contrib-review).
+The `build` check that pull requests need passes only when `build (checks)`
+and every test job succeed.
 
 No CI job runs the live-BigQuery integration tests, because they need real
 credentials and create billable resources. If a change touches the write path or
