@@ -445,12 +445,11 @@ func normalizeSQLClause(s string) string {
 
 // dedupTieOrderingProblems validates that both the "## Deduplication" and
 // "## What is not settled" sections of docs/schema-rationale.md document the
-// settled v1.0.0 *_dedup ORDER BY key contract (while leaving full ties
-// arbitrary) in exact parity with the ORDER BY clauses of
-// schema.SpansDedupViewQuery, schema.LogsDedupViewQuery, and
-// schema.MetricsDedupViewQuery, accurately describe wall-clock
-// receive_time_unix_nano semantics, and reserve the v1.1 (v0.5.0) is_truncated
-// leading tie-breaker.
+// settled v1.0.0 and v1.1.0 *_dedup ORDER BY key contracts (while leaving full
+// ties arbitrary) in exact parity with the ORDER BY clauses of
+// schema.{Spans,Logs,Metrics}DedupViewQuery and
+// schema.{Spans,Logs,Metrics}DedupViewQueryV1_1, and accurately describe
+// wall-clock receive_time_unix_nano semantics.
 func dedupTieOrderingProblems(schemaRationale string) []string {
 	doc := docsNormalizeEOL(schemaRationale)
 	normalizedDoc := strings.Join(strings.Fields(doc), " ")
@@ -478,6 +477,23 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 		wantOrderSnippets = append(wantOrderSnippets, fmt.Sprintf("`%s`: `ORDER BY %s`", view.name, wantOrderBy))
 	}
 
+	for _, view := range []struct {
+		name  string
+		query string
+	}{
+		{name: "otel_spans_dedup", query: schema.SpansDedupViewQueryV1_1},
+		{name: "otel_logs_dedup", query: schema.LogsDedupViewQueryV1_1},
+		{name: "otel_metrics_dedup", query: schema.MetricsDedupViewQueryV1_1},
+	} {
+		start, end, ok := dedupOrderByKeysSpan(view.query)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("internal/schema %s v1.1.0 query missing ORDER BY clause", view.name))
+			continue
+		}
+		wantOrderBy := normalizeSQLClause(view.query[start:end])
+		wantOrderSnippets = append(wantOrderSnippets, fmt.Sprintf("`%s` (`v1.1.0`): `ORDER BY %s`", view.name, wantOrderBy))
+	}
+
 	checkBullet := func(label, bullet string, extraRequired []string) {
 		norm := strings.Join(strings.Fields(bullet), " ")
 		for _, wantSnippet := range wantOrderSnippets {
@@ -489,7 +505,8 @@ func dedupTieOrderingProblems(schemaRationale string) []string {
 			"wall-clock `time.Now().UnixNano()`",
 			"payload-divergent",
 			"`COALESCE(is_truncated, FALSE) ASC`",
-			"`v1.1` (`v0.5.0`)",
+			"`v1.1.0`",
+			"`v0.5.0`",
 		}, extraRequired...) {
 			if !strings.Contains(norm, want) {
 				problems = append(problems, fmt.Sprintf("docs/schema-rationale.md %s missing %q", label, want))
@@ -1087,6 +1104,24 @@ func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
 					"is_truncated DESC")
 			},
 			wantSubs: "## What is not settled tie-ordering bullet missing \"`COALESCE(is_truncated, FALSE) ASC`\"",
+		},
+		{
+			name: "drifts_v1_1_spans_order_by_in_dedup_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## Deduplication\n",
+					"`otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`",
+					"`otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`",
+		},
+		{
+			name: "drifts_v1_1_logs_order_by_in_unsettled_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"`otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`",
+					"`otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`")
+			},
+			wantSubs: "## What is not settled tie-ordering bullet missing `otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`",
 		},
 		{
 			name: "reintroduces_false_monotonicity_claim",

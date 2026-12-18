@@ -513,8 +513,8 @@ func TestRunConformantDataset(t *testing.T) {
 			order = append(order, c.Category)
 		}
 	}
-	if !slices.Equal(order, allCategories) {
-		t.Errorf("categories appear in order %v, want %v", order, allCategories)
+	if !slices.Equal(order, defaultCategories) {
+		t.Errorf("categories appear in order %v, want %v", order, defaultCategories)
 	}
 	expectCheck(t, r, CategorySchema, "dataset", StatusPass, "dataset exists")
 	expectCheck(t, r, CategoryIAM, "bigquery.datasets.get", StatusPass)
