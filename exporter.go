@@ -75,6 +75,15 @@ var newBlobStore = func(ctx context.Context, opts ...option.ClientOption) (offlo
 	return offload.NewGCSBlobStore(ctx, opts...)
 }
 
+// newImpersonatedTokenSource builds the fallback impersonated token source
+// used when authenticationOptions is inspected outside Start.
+var newImpersonatedTokenSource = impersonate.CredentialsTokenSource
+
+// newRunningCredentials builds the credentials, and their token pool, that a
+// running exporter owns. Tests replace it to see which client universe domain
+// those credentials check.
+var newRunningCredentials = googlehttp.CredentialsForUniverse
+
 // rowAppender is the append surface the push paths depend on. Narrowing it to
 // an interface is what lets the FR6 subset logic be tested without a live
 // BigQuery client, which is the part most worth testing.
@@ -399,7 +408,9 @@ const defaultGoogleUniverseDomain = "googleapis.com"
 // GOOGLE_CLOUD_UNIVERSE_DOMAIN is set to a non-default universe (or canonical
 // "googleapis.com"), and the credential omits universe_domain, effective is left
 // empty so google.golang.org/api preserves GOOGLE_CLOUD_UNIVERSE_DOMAIN
-// fail-closed validation.
+// fail-closed validation. effective configures clients only: credentials keep
+// the universe_domain they declare (googleapis.com when they omit it), so a
+// credential from another universe fails closed.
 func resolveCredentialsUniverseDomain(cfgUniverse, jsonUniverse string) (effective, envU string, err error) {
 	cfgU, err := validateUniverseDomain("credentials.universe_domain", cfgUniverse)
 	if err != nil {
@@ -786,6 +797,15 @@ func (e *signalExporter) authenticationOptions(
 			clientUniverseDomain(effectiveUniverse, envUniverse), e.cfg.Credentials.STSAudience,
 		)
 	}
+	// The auth transports skip their universe domain check for metadata
+	// server tokens. When a universe domain is configured, the credentials
+	// that a running exporter owns compare it themselves.
+	checkedUniverse := func() string {
+		if e.cfg.Credentials.UniverseDomain == "" && envUniverse == "" {
+			return ""
+		}
+		return clientUniverseDomain(effectiveUniverse, envUniverse)
+	}
 	if err := validateSTSAudience("credentials.sts_audience", e.cfg.Credentials.STSAudience); err != nil {
 		return nil, err
 	}
@@ -827,11 +847,14 @@ func (e *signalExporter) authenticationOptions(
 
 	case e.cfg.Credentials.ImpersonateServiceAccount != "":
 		if e.lifetimeCancel != nil {
-			creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+			// Leave DetectOptions.UniverseDomain empty so the source credentials
+			// keep their declared universe_domain. The IAM Credentials client
+			// below then fails closed, before it sends a token, when that
+			// universe differs from the configured one.
+			creds, closeAuth, err := newRunningCredentials(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
-				UniverseDomain: effectiveUniverse,
-				STSAudience:    e.cfg.Credentials.STSAudience,
-			}, nil, policy())
+				STSAudience: e.cfg.Credentials.STSAudience,
+			}, nil, policy(), checkedUniverse())
 			if err != nil {
 				return nil, err
 			}
@@ -856,11 +879,15 @@ func (e *signalExporter) authenticationOptions(
 				e.cfg.Credentials.ImpersonateDelegates, scopes)))
 			break
 		}
-		ts, err := impersonate.CredentialsTokenSource(ctx, impersonate.CredentialsConfig{
+		var impOpts []option.ClientOption
+		if effectiveUniverse != "" {
+			impOpts = append(impOpts, option.WithUniverseDomain(effectiveUniverse))
+		}
+		ts, err := newImpersonatedTokenSource(ctx, impersonate.CredentialsConfig{
 			TargetPrincipal: e.cfg.Credentials.ImpersonateServiceAccount,
 			Delegates:       e.cfg.Credentials.ImpersonateDelegates,
 			Scopes:          scopes,
-		})
+		}, impOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("configuring impersonation of %s: %w",
 				e.cfg.Credentials.ImpersonateServiceAccount, err)
@@ -873,11 +900,16 @@ func (e *signalExporter) authenticationOptions(
 	// A running exporter owns the token pools too. Keep option inspection
 	// outside Start free of credential discovery and transport allocation.
 	if e.lifetimeCancel != nil && e.cfg.Credentials.ImpersonateServiceAccount == "" {
-		creds, closeAuth, err := googlehttp.CredentialsWithPolicy(credentials.DetectOptions{
+		// Leave DetectOptions.UniverseDomain empty so every credential keeps
+		// its declared universe_domain, including a credentials.file or
+		// credentials.json key that omits it and so belongs to googleapis.com.
+		// A credential from another universe then fails closed before it
+		// sends a token.
+		detect := credentials.DetectOptions{
 			Scopes: scopes, UseSelfSignedJWT: true,
-			UniverseDomain: effectiveUniverse,
-			STSAudience:    e.cfg.Credentials.STSAudience,
-		}, rawJSON, policy())
+			STSAudience: e.cfg.Credentials.STSAudience,
+		}
+		creds, closeAuth, err := newRunningCredentials(detect, rawJSON, policy(), checkedUniverse())
 		if err != nil {
 			return nil, err
 		}
@@ -1007,22 +1039,88 @@ func normalizeEndpointURL(raw string) string {
 	return strings.TrimSpace(trimmed)
 }
 
-func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.ClientOption, error) {
+// normalizeStorageEndpointURL canonicalizes an endpoint.storage_url value into
+// the origin-plus-prefix base URL expected by NewGCSBlobStore. Operators may
+// supply either a bare host URL (https://storage.<universe>) or a GCS JSON API
+// root ending in /storage/v1 or /upload/storage/v1; stripping that suffix here
+// avoids doubling the API path when NewGCSBlobStore appends
+// /upload/storage/v1/b/... and /storage/v1/b/.... Only the scheme, host, and
+// path are kept: validation rejects user info, queries, and fragments, and
+// none of them may reach the offload client.
+func normalizeStorageEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return strings.TrimRight(trimmed, "/")
+	}
+	// Compare escaped paths so an escaped slash (%2F) stays inside its
+	// segment and never matches an API root boundary.
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	for _, root := range []string{"/upload/storage/v1", "/storage/v1"} {
+		if prefix, ok := strings.CutSuffix(path, root); ok {
+			path = strings.TrimRight(prefix, "/")
+			break
+		}
+	}
+	origin := url.URL{Scheme: u.Scheme, Host: u.Host}
+	return origin.String() + path
+}
+
+// writerConnection renders the Storage Write endpoint target and identity.
+// Start renders them once so the primary and quarantine clients share one
+// credential and token pool.
+func (e *signalExporter) writerConnection(ctx context.Context) (string, []option.ClientOption, error) {
 	var target string
 	if rawURL := e.cfg.Endpoint.URL; rawURL != "" {
 		target = normalizeEndpointURL(rawURL)
 		if target == "" {
-			return nil, errors.New("endpoint.url must specify a non-empty target")
+			return "", nil, errors.New("endpoint.url must specify a non-empty target")
 		}
 	}
-	var opts []option.ClientOption
-	if !e.cfg.Endpoint.WithoutAuthentication {
-		var err error
-		opts, err = e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
-		if err != nil {
-			return nil, err
-		}
+	if e.cfg.Endpoint.WithoutAuthentication {
+		return target, nil, nil
 	}
+	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
+	if err != nil {
+		return "", nil, err
+	}
+	return target, authOpts, nil
+}
+
+func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.ClientOption, error) {
+	target, authOpts, err := e.writerConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return e.primaryWriterOptions(target, authOpts), nil
+}
+
+func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
+	// Each signalExporter creates its own managedwriter.Client for one table.
+	// Passing WithMultiplexing() when StreamPoolSize > 1 attaches all N
+	// default-stream slots onto a single shared multiConn (1 AppendRows stream),
+	// defeating stream-pool concurrency. Only enable multiplexing for a
+	// single-slot stream; when StreamPoolSize > 1, use dedicated per-stream
+	// connections and size the gRPC connection pool to at least StreamPoolSize.
+	connPool := e.cfg.Write.ConnectionPoolSize
+	if e.cfg.Write.StreamPoolSize > 1 && e.cfg.Write.StreamPoolSize > connPool {
+		connPool = e.cfg.Write.StreamPoolSize
+	}
+	return e.writerOptions(target, authOpts, connPool, e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1)
+}
+
+func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
+	// The quarantine writer opens strictly one stream slot, so right-size its
+	// gRPC connection pool to 1 and honor write.enable_multiplexing directly.
+	return e.writerOptions(target, authOpts, 1, e.cfg.Write.EnableMultiplexing)
+}
+
+func (e *signalExporter) writerOptions(
+	target string, authOpts []option.ClientOption, connPool int, enableMultiplexing bool,
+) []option.ClientOption {
+	// Copy the shared identity so the primary and quarantine option lists
+	// never share a backing array.
+	opts := slices.Clone(authOpts)
 	if target != "" {
 		opts = append(opts, option.WithEndpoint(target))
 		if e.cfg.Endpoint.Insecure {
@@ -1034,23 +1132,13 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 			opts = append(opts, option.WithoutAuthentication())
 		}
 	}
-	// Each signalExporter creates its own managedwriter.Client for one table.
-	// Passing WithMultiplexing() when StreamPoolSize > 1 attaches all N
-	// default-stream slots onto a single shared multiConn (1 AppendRows stream),
-	// defeating stream-pool concurrency. Only enable multiplexing for a
-	// single-slot stream; when StreamPoolSize > 1, use dedicated per-stream
-	// connections and size the gRPC connection pool to at least StreamPoolSize.
-	if e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1 {
+	if enableMultiplexing {
 		opts = append(opts, managedwriter.WithMultiplexing())
 	}
 	opts = append(opts,
 		managedwriter.WithDefaultInflightRequests(e.cfg.Write.MaxInflightRequests),
 		managedwriter.WithDefaultInflightBytes(e.cfg.Write.MaxInflightBytes),
 	)
-	connPool := e.cfg.Write.ConnectionPoolSize
-	if e.cfg.Write.StreamPoolSize > 1 && e.cfg.Write.StreamPoolSize > connPool {
-		connPool = e.cfg.Write.StreamPoolSize
-	}
 	if connPool > 0 {
 		opts = append(opts, option.WithGRPCConnectionPool(connPool))
 	}
@@ -1065,21 +1153,29 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 		opts = append(opts, option.WithGRPCDialOption(
 			grpc.WithDefaultCallOptions(grpc.UseCompressor(gzip.Name))))
 	}
-	opts = append(opts, option.WithUserAgent(e.clientAgent()))
-
-	return opts, nil
+	return append(opts, option.WithUserAgent(e.clientAgent()))
 }
 
 func (e *signalExporter) offloadClientOptions(ctx context.Context) ([]option.ClientOption, error) {
+	var opts []option.ClientOption
 	if e.cfg.Endpoint.WithoutAuthentication {
-		return []option.ClientOption{
-			option.WithoutAuthentication(),
-			option.WithUserAgent(e.clientAgent()),
-		}, nil
+		effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, option.WithoutAuthentication())
+		if effectiveUniverse != "" {
+			opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
+		}
+	} else {
+		var err error
+		opts, err = e.authenticationOptions(ctx, []string{scopeStorageReadWrite})
+		if err != nil {
+			return nil, err
+		}
 	}
-	opts, err := e.authenticationOptions(ctx, []string{scopeStorageReadWrite})
-	if err != nil {
-		return nil, err
+	if e.cfg.Endpoint.StorageURL != "" {
+		opts = append(opts, option.WithEndpoint(normalizeStorageEndpointURL(e.cfg.Endpoint.StorageURL)))
 	}
 	return append(opts, option.WithUserAgent(e.clientAgent())), nil
 }
@@ -1144,11 +1240,11 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		}
 	}
 
-	writerOpts, err := e.writerClientOptions(lifetimeCtx)
+	writerTarget, writerAuth, err := e.writerConnection(lifetimeCtx)
 	if err != nil {
 		return err
 	}
-	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, writerOpts...)
+	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
 	if err != nil {
 		return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
 	}
@@ -1213,13 +1309,16 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		// quarantine append that fails or stalls can never fail a signal
 		// append, and an idle quarantine stream never holds open a shared
 		// multiplexed connection when the signal writer retires its stream.
-		qClient, qClientErr := newManagedWriterClient(lifetimeCtx, e.cfg.Project, writerOpts...)
+		// It shares the signal client's credentials and token pool.
+		qClient, qClientErr := newManagedWriterClient(
+			lifetimeCtx, e.cfg.Project, e.quarantineWriterOptions(writerTarget, writerAuth)...)
 		if qClientErr != nil {
 			return fmt.Errorf("creating BigQuery quarantine Storage Write client: %w", qClientErr)
 		}
 		if qClient != nil {
 			e.quarantineClient = qClient
 		}
+		qMultiplexed := e.cfg.Write.EnableMultiplexing
 		quarantineWriter := bqi.NewWriter(lifetimeCtx, qClient, bqi.WriterOptions{
 			Project:             e.cfg.Project,
 			Dataset:             e.cfg.Dataset,
@@ -1231,7 +1330,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
 			TraceID:             e.clientAgent(),
 			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
-			Multiplexed:         &multiplexed,
+			Multiplexed:         &qMultiplexed,
 		})
 		e.writerMu.Lock()
 		e.quarantine = quarantineWriter
