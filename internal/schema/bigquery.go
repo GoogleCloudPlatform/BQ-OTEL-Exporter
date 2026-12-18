@@ -5,6 +5,7 @@ package schema
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -13,7 +14,6 @@ import (
 
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -122,12 +122,16 @@ func ValidatePartitionGranularity(granularity string) (bq.TimePartitioningType, 
 // the *_dedup QUALIFY window when the filter column appears in the window's
 // PARTITION BY clause.
 func AllowedClusteringColumns(in *storagepb.TableSchema) ([]string, error) {
-	switch {
-	case proto.Equal(in, SpansTableSchema()):
+	sig, _, ok := ClassifyTableSchema(in)
+	if !ok {
+		return nil, fmt.Errorf("schema is not a canonical trace, log, or metric contract")
+	}
+	switch sig {
+	case SignalSpans:
 		return slices.Clone(spansDedupClusteringColumns), nil
-	case proto.Equal(in, LogsTableSchema()):
+	case SignalLogs:
 		return slices.Clone(logsDedupClusteringColumns), nil
-	case proto.Equal(in, MetricsTableSchema()):
+	case SignalMetrics:
 		return slices.Clone(metricsDedupClusteringColumns), nil
 	default:
 		return nil, fmt.Errorf("schema is not a canonical trace, log, or metric contract")
@@ -180,13 +184,17 @@ func ValidateSignalClustering(in *storagepb.TableSchema, cols []string) error {
 // DefaultSearchIndexConfig returns the canonical default create-only search
 // index configuration for a signal schema.
 func DefaultSearchIndexConfig(in *storagepb.TableSchema) (SearchIndexConfig, error) {
-	switch {
-	case proto.Equal(in, SpansTableSchema()), proto.Equal(in, LogsTableSchema()):
+	sig, _, ok := ClassifyTableSchema(in)
+	if !ok {
+		return SearchIndexConfig{}, fmt.Errorf("schema is not a canonical trace, log, or metric contract")
+	}
+	switch sig {
+	case SignalSpans, SignalLogs:
 		return SearchIndexConfig{
 			Columns:  []string{"trace_id", "span_id"},
 			Analyzer: SearchAnalyzerNoOp,
 		}, nil
-	case proto.Equal(in, MetricsTableSchema()):
+	case SignalMetrics:
 		return SearchIndexConfig{
 			Columns:  []string{SearchAllColumns},
 			Analyzer: SearchAnalyzerNoOp,
@@ -352,22 +360,29 @@ func DestinationMetadataForContract(
 		Schema:                 bqs,
 		RequirePartitionFilter: opts.RequirePartitionFilter,
 	}
-	var queryTemplate string
-	switch {
-	case proto.Equal(in, SpansTableSchema()):
+	sig, inContract, ok := ClassifyTableSchema(in)
+	if !ok || sig == SignalQuarantine {
+		return nil, "", fmt.Errorf("schema is not a canonical trace, log, or metric contract")
+	}
+	if (c == ContractV1_1) != (inContract == ContractV1_1) {
+		return nil, "", fmt.Errorf("schema contract %s does not match input %s table schema (%s)", c, sig, inContract)
+	}
+	switch sig {
+	case SignalSpans:
 		md.TimePartitioning = &bq.TimePartitioning{Type: bq.HourPartitioningType, Field: "start_time"}
 		md.Clustering = &bq.Clustering{Fields: []string{"service_name", "trace_id", "name"}}
-		queryTemplate = SpansDedupViewQuery
-	case proto.Equal(in, LogsTableSchema()):
+	case SignalLogs:
 		md.TimePartitioning = &bq.TimePartitioning{Type: bq.DayPartitioningType, Field: "timestamp"}
 		md.Clustering = &bq.Clustering{Fields: []string{"service_name", "trace_id", "severity_number"}}
-		queryTemplate = LogsDedupViewQuery
-	case proto.Equal(in, MetricsTableSchema()):
+	case SignalMetrics:
 		md.TimePartitioning = &bq.TimePartitioning{Type: bq.DayPartitioningType, Field: "timestamp"}
 		md.Clustering = &bq.Clustering{Fields: []string{"service_name", "metric_name", "metric_type"}}
-		queryTemplate = MetricsDedupViewQuery
 	default:
 		return nil, "", fmt.Errorf("schema is not a canonical trace, log, or metric contract")
+	}
+	dedupQuery, err := DedupViewQueryForContract(c, sig, project, dataset, table)
+	if err != nil {
+		return nil, "", err
 	}
 	if granularity != "" {
 		md.TimePartitioning.Type = granularity
@@ -381,7 +396,7 @@ func DestinationMetadataForContract(
 	if err := applyGovernanceOptionsForContract(md, opts, c); err != nil {
 		return nil, "", err
 	}
-	return md, fmt.Sprintf(queryTemplate, project, dataset, table), nil
+	return md, dedupQuery, nil
 }
 
 // QuarantineDestinationMetadata builds the physical table metadata of the
@@ -1186,4 +1201,25 @@ func tableTargetFromMetadata(md *bq.TableMetadata, subject string) string {
 		return proj + ":" + rest
 	}
 	return trimmed
+}
+
+// PromoteSchemaLabelsUpdate computes the label map needed to promote an
+// existing v1.x table's otel_schema_* labels forward to c without downgrading
+// higher minor/patch versions or stripping customer labels. It returns
+// changed=false for unlabeled, malformed, non-default-variant, or non-1.x
+// tables so callers only issue label updates during valid in-place 1.x
+// promotions (such as 1.0.0 -> 1.1.0).
+func PromoteSchemaLabelsUpdate(existingLabels map[string]string, c Contract) (map[string]string, bool) {
+	maj, minVer, pat, variant, ok := c.VersionCoordinates()
+	if !ok || maj != 1 {
+		return maps.Clone(existingLabels), false
+	}
+	parsed, err := ParseSchemaLabels(existingLabels)
+	if err != nil || !parsed.Present || parsed.Major != maj || parsed.Variant != variant {
+		return maps.Clone(existingLabels), false
+	}
+	if parsed.Minor > minVer || (parsed.Minor == minVer && parsed.Patch >= pat) {
+		return maps.Clone(existingLabels), false
+	}
+	return mergeContractLabels(existingLabels, c), true
 }
