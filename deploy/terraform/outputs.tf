@@ -68,6 +68,16 @@ output "offload_bucket_iam" {
   value       = var.offload_bucket != ""
 }
 
+output "offload_bucket_name" {
+  description = "GCS offload bucket name (managed when create_offload_bucket is true, or existing offload_bucket when set), or null when offload_bucket is empty"
+  value       = var.offload_bucket != "" ? local.offload_bucket_name : null
+}
+
+output "offload_bucket_url" {
+  description = "GCS URL (gs://<bucket>) of the Terraform-managed offload bucket, or null unless create_offload_bucket is true"
+  value       = var.create_offload_bucket ? google_storage_bucket.offload[0].url : null
+}
+
 output "kms_key_name" {
   description = "Cloud KMS key used for CMEK encryption, or empty string when CMEK is not configured"
   value       = var.kms_key_name
