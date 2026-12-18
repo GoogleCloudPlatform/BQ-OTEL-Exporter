@@ -5,6 +5,7 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"gopkg.in/yaml.v3"
@@ -260,6 +263,133 @@ func TestMetricNamesMatchMetadataYAML(t *testing.T) {
 			t.Errorf("metric %q is emitted in code, but metadata.yaml does not declare %q under telemetry.metrics", name, key)
 		}
 	}
+}
+
+func TestNewDefaultSendingQueueConfig(t *testing.T) {
+	cfg := NewDefaultSendingQueueConfig()
+	if !cfg.HasValue() {
+		t.Fatal("NewDefaultSendingQueueConfig().HasValue() = false, want true")
+	}
+	queueCfg := cfg.Get()
+	if queueCfg == nil {
+		t.Fatal("NewDefaultSendingQueueConfig().Get() = nil, want non-nil")
+	}
+	if queueCfg.NumConsumers != 8 {
+		t.Errorf("NumConsumers = %d, want 8", queueCfg.NumConsumers)
+	}
+	if queueCfg.Batch.HasValue() {
+		t.Error("Batch.HasValue() = true, want false (configoptional.Default)")
+	}
+	if queueCfg.Batch.GetOrInsertDefault() == nil {
+		t.Fatal("Batch.GetOrInsertDefault() = nil, want non-nil")
+	}
+	if !queueCfg.Batch.HasValue() {
+		t.Error("Batch.HasValue() after GetOrInsertDefault = false, want true")
+	}
+}
+
+func TestNewTelemetryErrorPropagation(t *testing.T) {
+	sentinel := errors.New("boom")
+	instruments := []string{
+		nameAcknowledgedRows,
+		nameRejectedRows,
+		nameRetries,
+		nameUncertainAckReplays,
+		nameInflightRequests,
+		nameUnresolvedResults,
+		nameAppendResultWait,
+		nameTimeoutsAfterDispatch,
+		nameStreamRetirements,
+		nameQuarantinedRows,
+		nameQuarantineFailedRows,
+		nameAppendBytes,
+		nameOffloadedPayloads,
+		nameOffloadedBytes,
+		nameOffloadDedupHits,
+		nameOffloadErrors,
+		nameRedactedValues,
+		nameBackpressureLevel,
+		nameEffectiveRequestBytes,
+		nameBackpressureEvents,
+	}
+
+	for _, name := range instruments {
+		t.Run(name, func(t *testing.T) {
+			mp := &failingMeterProvider{
+				MeterProvider: noop.NewMeterProvider(),
+				failName:      name,
+				err:           sentinel,
+			}
+			tel, err := NewTelemetry(mp)
+			if err == nil {
+				t.Fatalf("NewTelemetry() error = nil, want error for %s", name)
+			}
+			if tel != nil {
+				t.Fatalf("NewTelemetry() telemetry = %#v, want nil on error", tel)
+			}
+			if !errors.Is(err, sentinel) {
+				t.Errorf("NewTelemetry() error = %v, want wrapped %v", err, sentinel)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("NewTelemetry() error = %q, want substring %q", err.Error(), name)
+			}
+		})
+	}
+}
+
+type failingMeterProvider struct {
+	noop.MeterProvider
+	failName string
+	err      error
+}
+
+func (p *failingMeterProvider) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	return &failingMeter{
+		Meter:    p.MeterProvider.Meter(name, opts...),
+		failName: p.failName,
+		err:      p.err,
+	}
+}
+
+type failingMeter struct {
+	metric.Meter
+	failName string
+	err      error
+}
+
+func (m *failingMeter) Int64Counter(name string, opts ...metric.Int64CounterOption) (metric.Int64Counter, error) {
+	if name == m.failName {
+		return nil, m.err
+	}
+	return m.Meter.Int64Counter(name, opts...)
+}
+
+func (m *failingMeter) Int64UpDownCounter(name string, opts ...metric.Int64UpDownCounterOption) (metric.Int64UpDownCounter, error) {
+	if name == m.failName {
+		return nil, m.err
+	}
+	return m.Meter.Int64UpDownCounter(name, opts...)
+}
+
+func (m *failingMeter) Float64Histogram(name string, opts ...metric.Float64HistogramOption) (metric.Float64Histogram, error) {
+	if name == m.failName {
+		return nil, m.err
+	}
+	return m.Meter.Float64Histogram(name, opts...)
+}
+
+func (m *failingMeter) Float64Gauge(name string, opts ...metric.Float64GaugeOption) (metric.Float64Gauge, error) {
+	if name == m.failName {
+		return nil, m.err
+	}
+	return m.Meter.Float64Gauge(name, opts...)
+}
+
+func (m *failingMeter) Int64Gauge(name string, opts ...metric.Int64GaugeOption) (metric.Int64Gauge, error) {
+	if name == m.failName {
+		return nil, m.err
+	}
+	return m.Meter.Int64Gauge(name, opts...)
 }
 
 func metricsByName(resourceMetrics metricdata.ResourceMetrics) map[string]metricdata.Metrics {

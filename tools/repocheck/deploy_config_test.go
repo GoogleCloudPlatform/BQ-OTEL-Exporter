@@ -1138,6 +1138,7 @@ var helmUnexposedExporterKeys = map[string]string{
 
 	"endpoint.url":                    "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.admin_url":              "custom and emulator endpoints are test configuration, not a deployment option",
+	"endpoint.storage_url":            "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.insecure":               "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.without_authentication": "custom and emulator endpoints are test configuration, not a deployment option",
 

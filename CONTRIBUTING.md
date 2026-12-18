@@ -57,6 +57,7 @@ destination.go                control-plane dataset, table, view, and search-ind
 indexmap.go                   row-position to original batch record-index mapping for retries
 writer_observer.go            telemetry recording hooks passed to internal/bigquery
 *_test.go                     component unit tests and exporter-to-CLI round trips
+generated_component_test.go   mdatagen-generated component lifecycle and factory tests
 generated_package_test.go     hand-maintained exception (unit/integration goleak options)
 integration_*_test.go         live BigQuery/GCS integration tests (//go:build integration)
 internal/
@@ -146,10 +147,9 @@ Boundary and module conventions:
 - **Intentional mdatagen exception.** `generated_package_test.go` is
   hand-maintained despite its standard `DO NOT EDIT` header because it chains
   unit-only and integration-only `goleak` options that `mdatagen` cannot
-  express. `make mdatagen` writes both `internal/metadata/generated_status.go` and
-  `documentation.md`, while `generated_component_test.go` and generated
-  telemetry code remain tracked as follow-ups rather than part of the layout
-  reorganization.
+  express. `make mdatagen` writes `internal/metadata/generated_status.go`,
+  `generated_component_test.go`, and `documentation.md`, while generated
+  telemetry code remains hand-maintained in `internal/metadata/telemetry.go`.
 
 All paths in this repository adhere to the component, shared, and repo-only
 layout conventions documented above.
@@ -179,9 +179,16 @@ CI runs gofmt, build, vet (with and without the `integration` build tag),
 untracked-file check on the generated files
 (`internal/metadata/generated_status.go` and `documentation.md`),
 golangci-lint, govulncheck and the unit tests on every pull request. The unit
-tests run twice: once normally, and once with
-`GOOGLE_API_USE_CLIENT_CERTIFICATE=true` to prove that they do not depend on the
-credential and mTLS environment of the machine they run on.
+tests run under `-race` in parallel jobs: `build (core)`, `build (testbench)`
+and `build (repocheck)` share the packages between them, and
+`build (client certificate)` runs the packages that build Google clients or
+credentials again with `GOOGLE_API_USE_CLIENT_CERTIFICATE=true` to prove that
+they do not depend on the credential and mTLS environment of the machine they
+run on. `build (core)` also fails when any of the 11 core library packages
+covers less than 80% of its statements; see
+[Core library test coverage for contrib review](docs/upstream/outreach-and-governance.md#core-library-test-coverage-for-contrib-review).
+The `build` check that pull requests need passes only when `build (checks)`
+and every test job succeed.
 
 No CI job runs the live-BigQuery integration tests, because they need real
 credentials and create billable resources. If a change touches the write path or
@@ -190,15 +197,15 @@ say so in the pull request.
 
 `make mdatagen` builds the `mdatagen` release that matches the Collector version
 pinned in the Makefile, validates `metadata.yaml` against its schema, and copies
-back two generated files: `internal/metadata/generated_status.go` (under the
-repository's license header) and `documentation.md` (derived from the
-`telemetry` section, committed as written). Only the Go telemetry code derived
-from `telemetry` is validated and then discarded, because
-`internal/metadata/telemetry.go` is hand-written. `generated_package_test.go` is
-not regenerated either: it carries goleak options that mdatagen cannot express.
-CI runs the target and fails on any resulting diff or uncommitted file, so keep
-the `telemetry` metrics (without the `otelcol_` prefix) and attributes in ASCII
-order and give every metric a `stability`.
+back three generated files: `internal/metadata/generated_status.go` and
+`generated_component_test.go` (under the repository's license header) and
+`documentation.md` (derived from the `telemetry` section, committed as written).
+Only the Go telemetry code derived from `telemetry` is validated and then
+discarded, because `internal/metadata/telemetry.go` is hand-written.
+`generated_package_test.go` is not regenerated either: it carries goleak options
+that mdatagen cannot express. CI runs the target and fails on any resulting diff
+or uncommitted file, so keep the `telemetry` metrics (without the `otelcol_`
+prefix) and attributes in ASCII order and give every metric a `stability`.
 
 New Go files start with the same two-line header as the rest of the repository:
 

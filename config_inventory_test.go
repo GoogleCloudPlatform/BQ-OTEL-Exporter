@@ -130,6 +130,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 
 	"endpoint.url":                    {Since: "v0.0.1", Stability: stabilityStable},
 	"endpoint.admin_url":              {Since: "v0.0.1", Stability: stabilityStable},
+	"endpoint.storage_url":            {Since: "v0.3.0", Stability: stabilityStable},
 	"endpoint.insecure":               {Since: "v0.0.1", Stability: stabilityStable},
 	"endpoint.without_authentication": {Since: "v0.0.1", Stability: stabilityStable},
 
