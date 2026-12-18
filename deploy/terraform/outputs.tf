@@ -248,3 +248,16 @@ output "background_reservation_id" {
   description = "BigQuery BACKGROUND reservation resource ID for search index maintenance, or null unless enable_background_reservation is true"
   value       = var.enable_background_reservation ? google_bigquery_reservation.background_indexing[0].id : null
 }
+
+output "cloud_monitoring_alert_policy_ids" {
+  description = "Map of Cloud Monitoring alert policy keys to their resource IDs, or null unless enable_cloud_monitoring_alerts is true"
+  value = var.enable_cloud_monitoring_alerts ? {
+    for k, policy in google_monitoring_alert_policy.exporter :
+    k => policy.id
+  } : null
+}
+
+output "cloud_monitoring_dashboard_id" {
+  description = "Cloud Monitoring dashboard resource ID for BigQuery exporter self-telemetry, or null unless enable_cloud_monitoring_dashboard is true"
+  value       = var.enable_cloud_monitoring_dashboard ? google_monitoring_dashboard.exporter[0].id : null
+}

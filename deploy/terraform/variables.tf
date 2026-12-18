@@ -519,7 +519,8 @@ variable "row_access_policies" {
     filter_predicate = string
     grantees         = list(string)
   }))
-  default = {}
+  default  = {}
+  nullable = false
 
   validation {
     condition = alltrue([
@@ -720,5 +721,46 @@ variable "looker_studio_template_dataset_id" {
   validation {
     condition     = can(regex("^[A-Za-z0-9_]*$", var.looker_studio_template_dataset_id))
     error_message = "looker_studio_template_dataset_id may contain only letters, digits, and underscores."
+  }
+}
+
+# --- Cloud Monitoring alerts and dashboard ---
+#
+# Off by default. monitoring.tf creates Cloud Monitoring PromQL alert policies
+# only when enable_cloud_monitoring_alerts is true, and a Cloud Monitoring
+# dashboard only when enable_cloud_monitoring_dashboard is true. Both evaluate
+# Managed Service for Prometheus (GMP)-scraped Collector self-telemetry.
+
+variable "enable_cloud_monitoring_alerts" {
+  description = "Provision five opt-in Cloud Monitoring PromQL alert policies for BigQuery exporter health (sending queue saturation, unquarantined row rejections, quarantine write failures, stream retirement churn, and quota_exhausted retries) on Managed Service for Prometheus (GMP)-scraped Collector metrics. Needs the Cloud Monitoring API (monitoring.googleapis.com) enabled."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "enable_cloud_monitoring_dashboard" {
+  description = "Provision an opt-in Cloud Monitoring dashboard visualizing Managed Service for Prometheus (GMP)-scraped BigQuery exporter delivery, quarantine, sending queue, append latency, retry, and stream lifecycle metrics. Needs the Cloud Monitoring API (monitoring.googleapis.com) enabled."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "monitoring_notification_channels" {
+  description = "Cloud Monitoring notification channel resource names (projects/<project>/notificationChannels/<channel_id>) attached to the opt-in alert policies when enable_cloud_monitoring_alerts is true."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for ch in var.monitoring_notification_channels :
+      can(regex("^projects/[^/\\s]+/notificationChannels/[^/\\s]+$", ch))
+    ])
+    error_message = "Each monitoring_notification_channels entry must match projects/<project>/notificationChannels/<channel_id> with no whitespace."
+  }
+
+  validation {
+    condition     = length(distinct(var.monitoring_notification_channels)) == length(var.monitoring_notification_channels)
+    error_message = "monitoring_notification_channels must not contain duplicate channel IDs."
   }
 }
