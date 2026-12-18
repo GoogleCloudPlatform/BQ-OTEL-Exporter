@@ -2,15 +2,16 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  *
- * Declares the exporter's deduplicated spans view (otel_spans_dedup) as a
- * Dataform source. It is read only by the opt-in OpenInference normalization
- * view stg_openinference_gen_ai_spans when
+ * Declares the exporter's deduplicated spans view (<spans.table>_dedup,
+ * default otel_spans_dedup) as a Dataform source via
+ * vars.otel_spans_dedup_view. It is read only by the opt-in OpenInference
+ * normalization view stg_openinference_gen_ai_spans when
  * vars.enable_openinference_normalization is "true". See otel_sources.sqlx.
  */
 config {
   type: "declaration",
   database: dataform.projectConfig.vars.source_project,
   schema: dataform.projectConfig.vars.source_dataset,
-  name: "otel_spans_dedup",
-  description: "Deduplicated raw OTLP spans view (otel_spans_dedup), read by opt-in stg_openinference_gen_ai_spans."
+  name: dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup",
+  description: "Deduplicated raw OTLP spans view (vars.otel_spans_dedup_view, default otel_spans_dedup), read by opt-in stg_openinference_gen_ai_spans."
 }

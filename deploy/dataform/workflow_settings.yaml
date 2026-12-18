@@ -31,6 +31,9 @@ vars:
   # Name of the raw OTLP logs table in source_dataset (the exporter's
   # logs.table). Only m_otel_log_volume_rollup reads it.
   otel_logs_table: otel_logs
+  # Name of the deduplicated spans view in source_dataset (<spans.table>_dedup,
+  # default otel_spans_dedup). Only opt-in stg_openinference_gen_ai_spans reads it.
+  otel_spans_dedup_view: otel_spans_dedup
   # "true" enables the log rollup actions (tag otel_log_marts:
   # stg_logs_run_window and m_otel_log_volume_rollup). Any other value disables
   # them, so a traces-only deployment without a logs table never runs them.

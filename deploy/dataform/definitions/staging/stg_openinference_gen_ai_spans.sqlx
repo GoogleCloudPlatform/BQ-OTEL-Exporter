@@ -130,7 +130,7 @@ SELECT
     NULLIF(TO_JSON_STRING(attributes['output.value']), 'null')
   ) AS output_value,
   JSON_VALUE(attributes, '$."error.type"') AS error_type
-FROM ${ref("otel_spans_dedup")}
+FROM ${ref(dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup")}
 WHERE JSON_VALUE(attributes, '$."gen_ai.operation.name"') IS NOT NULL
    OR JSON_VALUE(attributes, '$."gen_ai.system"') IS NOT NULL
    OR JSON_VALUE(attributes, '$."gen_ai.provider.name"') IS NOT NULL

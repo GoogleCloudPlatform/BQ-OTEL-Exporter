@@ -79,6 +79,7 @@ const (
 	dfxOpenInferenceView       = "stg_openinference_gen_ai_spans"
 	dfxSpansDedupSource        = "otel_spans_dedup"
 	dfxOpenInferenceToggleExpr = dfxVarExpr + `enable_openinference_normalization !== "true"`
+	dfxSpansDedupViewExpr      = dfxVarExpr + `otel_spans_dedup_view || "otel_spans_dedup"`
 	dfxStaging                 = "stg_spans_dedup"
 	dfxModelPricing            = "dim_gen_ai_model_pricing"
 	dfxModelCosts              = "m_gen_ai_model_costs_hourly"
@@ -205,7 +206,7 @@ func dfxWindowExprFor(window string) string {
 
 var dfxPlan = []dfxActionPlan{
 	{file: "sources/otel_sources.sqlx", name: dfxSpansView, typ: "declaration"},
-	{file: "sources/otel_spans_dedup.sqlx", name: dfxSpansDedupSource, typ: "declaration"},
+	{file: "sources/otel_spans_dedup.sqlx", name: dfxSpansDedupSource, typ: "declaration", nameExpr: dfxSpansDedupViewExpr},
 	{file: "sources/otel_logs.sqlx", name: dfxLogsSource, typ: "declaration", nameExpr: dfxLogsTableExpr},
 	{file: "sources/v_gen_ai_model_costs.sqlx", name: "v_gen_ai_model_costs", typ: "declaration"},
 	{file: "sources/v_gen_ai_sessions.sqlx", name: "v_gen_ai_sessions", typ: "declaration"},
@@ -409,6 +410,7 @@ func dfxValidateSettings(files dashFileSet) []string {
 		{"vars.source_dataset", s.Vars["source_dataset"], dfxDatasetPlaceholder},
 		{"vars.run_timestamp", s.Vars["run_timestamp"], ""},
 		{"vars.otel_logs_table", s.Vars["otel_logs_table"], dfxLogsSource},
+		{"vars.otel_spans_dedup_view", s.Vars["otel_spans_dedup_view"], dfxSpansDedupSource},
 		{"vars.enable_log_volume_rollup", s.Vars["enable_log_volume_rollup"], "false"},
 		{"vars.enable_metric_exemplars_rollup", s.Vars["enable_metric_exemplars_rollup"], "false"},
 		{"vars.enable_openinference_normalization", s.Vars["enable_openinference_normalization"], "false"},
@@ -4037,6 +4039,7 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"`llm.model_name`", "`llm.token_count.prompt`", "`llm.token_count.completion`", "`llm.token_count.total`",
 		"`llm.invocation_parameters`", "`openinference.span.kind`", "`input.value`", "`output.value`", "`tool.name`",
 		"never mutates raw `otel_spans` or `otel_logs`",
+		"mirror `v_gen_ai_spans` precedence",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
 		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
 		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
@@ -4525,6 +4528,10 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("tags: [\"otel_openinference\"]", "tags: [\"otel_marts\"]"), want: "stg_openinference_gen_ai_spans: tags are [otel_marts], want [otel_openinference]"},
 	{area: "actions", name: "openinference_always_enabled", file: dfxFOpenInferenceView,
 		edit: dfxDropLine("  disabled: "), want: "stg_openinference_gen_ai_spans: disabled is \"\", want dataform.projectConfig.vars.enable_openinference_normalization !== \"true\""},
+	{area: "actions", name: "spans_dedup_view_name_hardcoded", file: dfxFSpansDedupSrc,
+		edit: dashReplaceFirst(`name: dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup",`, `name: "otel_spans_dedup",`), want: `otel_spans_dedup: name is "", want the expression dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup"`},
+	{area: "actions", name: "openinference_reads_spans_dedup_by_literal_name", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst(`${ref(dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup")}`, `${ref("otel_spans_dedup")}`), want: `stg_openinference_gen_ai_spans: ref("otel_spans_dedup") names the declaration whose name is dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup"`},
 	{area: "marts", name: "openinference_outputs_status_message", file: dfxFOpenInferenceView,
 		edit: dashReplaceFirst("  status.code AS status_code,\n", "  status.code AS status_code,\n  status.message AS status_message,\n"), want: "stg_openinference_gen_ai_spans outputs status_message"},
 	{area: "marts", name: "openinference_reads_status_message_in_where", file: dfxFOpenInferenceView,

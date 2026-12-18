@@ -89,6 +89,7 @@ instead of re-reading the raw spans through the view chain on every run.
    | `vars.source_project`, `vars.source_dataset` | `project_id` and `dataset_id` of the exporter. Only read |
    | `vars.run_timestamp` | Optional ISO-8601 UTC timestamp override (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00`, with optional fractional seconds) for `stg_run_window`, `stg_metric_exemplars_run_window` and `stg_logs_run_window` (empty or omitted uses the run-start `CURRENT_TIMESTAMP()`; any non-empty value that does not match strict ISO-8601 UTC fails the `CAST`) |
    | `vars.otel_logs_table` | Name of the raw logs table in the exporter dataset (the exporter's `logs.table`, default `otel_logs` when unset or empty). Only the log rollup reads it |
+   | `vars.otel_spans_dedup_view` | Name of the deduplicated spans view in the exporter dataset (`<spans.table>_dedup`, default `otel_spans_dedup` when unset or empty). Only opt-in `stg_openinference_gen_ai_spans` reads it |
    | `vars.enable_log_volume_rollup` | `"true"` enables the log rollup actions (tag `otel_log_marts`); `"false"` (or omitting the variable) disables them, so a deployment without a logs table never runs them |
    | `vars.enable_metric_exemplars_rollup` | `"true"` enables the metric exemplars actions (tag `otel_metric_marts`); `"false"` (or omitting the variable) disables them, so traces-only deployments and `require_partition_filter` datasets without `v_gen_ai_metric_exemplars` never run them |
    | `vars.enable_openinference_normalization` | `"true"` enables the opt-in OpenInference attribute normalization view `stg_openinference_gen_ai_spans` (tag `otel_openinference`); `"false"` (or omitting the variable) disables it so default deployments never create it |
@@ -113,6 +114,7 @@ instead of re-reading the raw spans through the view chain on every run.
      source_dataset: otel
      run_timestamp: ""
      otel_logs_table: otel_logs
+     otel_spans_dedup_view: otel_spans_dedup
      enable_log_volume_rollup: "false"
      enable_metric_exemplars_rollup: "false"
      enable_openinference_normalization: "false"
@@ -317,16 +319,22 @@ rows:
   window (`stg_run_window`, `stg_logs_run_window`, or
   `stg_metric_exemplars_run_window`), and preserves direct `start_time`
   partition-filter pushdown.
-- **OTel `gen_ai.*` precedence.** Every normalized column applies `COALESCE`
-  with official OpenTelemetry `gen_ai.*` keys first and OpenInference keys as
-  fallbacks, matching `schema.OpenInferenceGenAISpansViewQuery`:
+- **OTel `gen_ai.*` precedence.** Normalized GenAI columns apply `COALESCE`
+  with official OpenTelemetry `gen_ai.*` keys ahead of OpenInference fallbacks,
+  while `adk_session_id` (`gcp.vertex.agent.session_id` -> `gen_ai.conversation.id`
+  -> `session.id`) and `adk_user_id` (`user.id` -> `gen_ai.user.id`) deliberately
+  mirror `v_gen_ai_spans` precedence, matching
+  `schema.OpenInferenceGenAISpansViewQuery`:
   - `gen_ai_operation_name`: `gen_ai.operation.name` over `openinference.span.kind` (`LLM` -> `chat`, `TOOL` -> `execute_tool`, `AGENT` -> `invoke_agent`, `EMBEDDING` -> `embeddings`)
   - `gen_ai_request_model` / `gen_ai_response_model`: `gen_ai.request.model` / `gen_ai.response.model` over `llm.model_name`
   - `gen_ai_usage_input_tokens` / `gen_ai_usage_output_tokens` / `gen_ai_usage_total_tokens`: `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` over `llm.token_count.prompt` / `llm.token_count.completion` / `llm.token_count.total`
   - `llm_invocation_parameters`: `llm.invocation_parameters` (string or JSON object)
   - `gen_ai_tool_name`: `gen_ai.tool.name` over `tool.name`
-  - `gen_ai_conversation_id` / `adk_session_id` / `adk_user_id`: `gen_ai.conversation.id` / `gcp.vertex.agent.session_id` over `session.id`, and `user.id` / `gen_ai.user.id`
+  - `gen_ai_conversation_id` / `adk_session_id` / `adk_user_id`: `gen_ai_conversation_id` orders `gen_ai.conversation.id` -> `gcp.vertex.agent.session_id` -> `session.id`; `adk_session_id` (`gcp.vertex.agent.session_id` -> `gen_ai.conversation.id` -> `session.id`) and `adk_user_id` (`user.id` -> `gen_ai.user.id`) mirror `v_gen_ai_spans`
   - `input_value` / `output_value`: `gen_ai.input.messages` / `gen_ai.output.messages` over `input.value` / `output.value`
+- **Configurable dedup view.** The declaration `otel_spans_dedup` takes its
+  name from `vars.otel_spans_dedup_view` (default `otel_spans_dedup`); set it
+  to `<spans.table>_dedup` when the exporter's `spans.table` is renamed.
 - **CLS-safe projection.** `stg_openinference_gen_ai_spans` omits
   `status.message` (`status_message`) and raw attribute/event/link bags so it
   stays safe when `enable_column_level_security` is enabled.

@@ -647,3 +647,45 @@ func TestDataformOptInUntaggedCompilationAndTagIsolation(t *testing.T) {
 		}
 	})
 }
+
+// TestDataformCustomSpansDedupViewName checks that vars.otel_spans_dedup_view
+// renames the otel_spans_dedup declaration and stg_openinference_gen_ai_spans
+// FROM reference, falls back to "otel_spans_dedup" when empty, and rejects
+// invalid BigQuery table/view identifiers.
+func TestDataformCustomSpansDedupViewName(t *testing.T) {
+	files := dashLoadFileSet(t)
+	for _, viewName := range []string{dfxSpansDedupSource, "my_spans_dedup", "otel_spans_v2_dedup"} {
+		t.Run(viewName, func(t *testing.T) {
+			pkg := dfxLoadWithVars(files, map[string]string{"otel_spans_dedup_view": viewName})
+			decl := pkg.byFile[dfxFSpansDedupSrc]
+			if decl == nil || decl.name != viewName || decl.cfg.nameExpr != dfxSpansDedupViewExpr {
+				t.Fatalf("spans dedup declaration = %+v, want name %s from %s", decl, viewName, dfxSpansDedupViewExpr)
+			}
+			oi := pkg.byName[dfxOpenInferenceView]
+			if refs := dfxRefs(oi); !dfxSameSet(refs, []string{viewName}) {
+				t.Errorf("%s reads %v, want [%s]", dfxOpenInferenceView, refs, viewName)
+			}
+			run, err := dfxRender(oi, true)
+			if err != nil {
+				t.Fatalf("render %s: %v", dfxOpenInferenceView, err)
+			}
+			q, err := dashParseSQL(run.body)
+			if err != nil {
+				t.Fatalf("parse %s: %v", dfxOpenInferenceView, err)
+			}
+			if got := dashJoin(q.branches[0].clauses["FROM"]); got != "ref."+viewName {
+				t.Errorf("%s reads FROM %s, want ref.%s", dfxOpenInferenceView, got, viewName)
+			}
+		})
+	}
+	emptyPkg := dfxLoadWithVars(files, map[string]string{"otel_spans_dedup_view": ""})
+	if decl := emptyPkg.byFile[dfxFSpansDedupSrc]; decl == nil || decl.name != dfxSpansDedupSource {
+		t.Fatalf("empty otel_spans_dedup_view declaration = %+v, want default %s", decl, dfxSpansDedupSource)
+	}
+	for _, bad := range []string{"a.b", "my spans", "x`; DROP TABLE y; --"} {
+		pkg := dfxLoadWithVars(files, map[string]string{"otel_spans_dedup_view": bad})
+		if _, err := dfxRender(pkg.byName[dfxOpenInferenceView], true); err == nil || !strings.Contains(err.Error(), "is not a table name") {
+			t.Errorf("otel_spans_dedup_view=%q: render error = %v, want table name error", bad, err)
+		}
+	}
+}
