@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -998,6 +999,9 @@ func TestTerraformRowAccessPoliciesContract(t *testing.T) {
 	if got := testsupport.TerraformAttribute(rlsVar, "default"); got != "{}" {
 		t.Errorf("row_access_policies default = %q, want {}", got)
 	}
+	if got := testsupport.TerraformAttribute(rlsVar, "nullable"); got != "false" {
+		t.Errorf("row_access_policies nullable = %q, want false", got)
+	}
 	for _, field := range []string{
 		"table            = string",
 		"policy_id        = string",
@@ -1246,6 +1250,9 @@ func TestDeployReadmeDocumentsRowAccessPolicies(t *testing.T) {
 		"ignore_read",
 		"time-travel",
 		"zero resource changes",
+		"bigquery.rowAccessPolicies",
+		"terraform_data.row_access_policy_table",
+		"table_deletion_protection = true",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the Row-Level Security (Multi-Tenant Isolation) section does not mention %s", want)
@@ -1255,5 +1262,316 @@ func TestDeployReadmeDocumentsRowAccessPolicies(t *testing.T) {
 	cqSection := testsupport.FirstCapture(`(?s)\n### Real-Time Alerting \(Continuous Queries\)\n(.*?)(?:\n##+ |\z)`, readme)
 	if !strings.Contains(cqSection, "`row_access_policies`") {
 		t.Error("the Real-Time Alerting (Continuous Queries) section does not cross-reference `row_access_policies`")
+	}
+
+	cqReadme := testsupport.ReadRepoText(t, "deploy/continuous-queries/README.md")
+	for _, want := range []string{"`row_access_policies`", "`otel_spans`", "`otel_logs`"} {
+		if !strings.Contains(cqReadme, want) {
+			t.Errorf("deploy/continuous-queries/README.md does not mention %s alongside Continuous Queries RLS incompatibility", want)
+		}
+	}
+}
+
+// Cloud Monitoring alert policies and dashboard are opt-in through
+// enable_cloud_monitoring_alerts and enable_cloud_monitoring_dashboard (both
+// default false so existing deployments see zero plan diff). monitoring.tf
+// defines 5 PromQL alert policies aligned with deploy/alerts/prometheus-rules.yaml
+// and metadata.yaml plus a 12-column mosaicLayout Cloud Monitoring dashboard,
+// outputs.tf exports null-when-disabled resource IDs, and
+// cloud_monitoring.tftest.hcl tests defaults, opt-in plans/applies, and
+// notification channel validation.
+func TestTerraformCloudMonitoringContract(t *testing.T) {
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	for _, tc := range []struct {
+		name string
+		typ  string
+		def  string
+	}{
+		{"enable_cloud_monitoring_alerts", "bool", "false"},
+		{"enable_cloud_monitoring_dashboard", "bool", "false"},
+		{"monitoring_notification_channels", "list(string)", "[]"},
+	} {
+		block := testsupport.TerraformBlock(vars, `variable "`+tc.name+`"`)
+		if block == "" {
+			t.Errorf("variables.tf declares no %s", tc.name)
+			continue
+		}
+		if got := testsupport.TerraformAttribute(block, "type"); got != tc.typ {
+			t.Errorf("variables.tf %s type = %q, want %q", tc.name, got, tc.typ)
+		}
+		if got := testsupport.TerraformAttribute(block, "default"); got != tc.def {
+			t.Errorf("variables.tf %s default = %q, want %q", tc.name, got, tc.def)
+		}
+		if got := testsupport.TerraformAttribute(block, "nullable"); got != "false" {
+			t.Errorf("variables.tf %s nullable = %q, want false", tc.name, got)
+		}
+	}
+
+	channelsVar := testsupport.TerraformBlock(vars, `variable "monitoring_notification_channels"`)
+	channelPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", ch\)\)`, channelsVar)
+	if channelPattern == "" {
+		t.Fatalf("monitoring_notification_channels has no regex validation on ch:\n%s", channelsVar)
+	}
+	channelRe, err := regexp.Compile(strings.ReplaceAll(channelPattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("monitoring_notification_channels regex %q failed to compile: %v", channelPattern, err)
+	}
+	for _, valid := range []string{
+		"projects/my-project/notificationChannels/1234567890",
+		"projects/123456789012/notificationChannels/abc-def_123",
+	} {
+		if !channelRe.MatchString(valid) {
+			t.Errorf("monitoring_notification_channels regex %q rejected valid channel %q", channelPattern, valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"   ",
+		"notificationChannels/12345",
+		"projects//notificationChannels/12345",
+		"projects/my-project/notificationChannels/",
+		"projects/my-project/notificationChannels/12345/extra",
+		" projects/my-project/notificationChannels/12345",
+		"projects/my project/notificationChannels/12345",
+		"projects/my-project/notificationChannels/12345 ",
+	} {
+		if channelRe.MatchString(invalid) {
+			t.Errorf("monitoring_notification_channels regex %q accepted invalid channel %q", channelPattern, invalid)
+		}
+	}
+	normalizedChannelsVar := strings.Join(strings.Fields(channelsVar), " ")
+	if !strings.Contains(normalizedChannelsVar, "length(distinct(var.monitoring_notification_channels)) == length(var.monitoring_notification_channels)") {
+		t.Errorf("monitoring_notification_channels validation must reject duplicate channels:\n%s", channelsVar)
+	}
+
+	// Verify monitoring.tf declares exactly the two opt-in resources gated on
+	// enable_cloud_monitoring_alerts and enable_cloud_monitoring_dashboard.
+	monitoring := testsupport.ReadRepoText(t, "deploy/terraform/monitoring.tf")
+	headers := regexp.MustCompile(`(?m)^(?:resource|data|module) "[^"]+"(?: "[^"]+")? \{$`).FindAllString(monitoring, -1)
+	wantHeaders := []string{
+		`resource "google_monitoring_alert_policy" "exporter" {`,
+		`resource "google_monitoring_dashboard" "exporter" {`,
+	}
+	if !slices.Equal(headers, wantHeaders) {
+		t.Errorf("monitoring.tf declares %q, want exactly %q", headers, wantHeaders)
+	}
+
+	alertResource := testsupport.TerraformBlock(monitoring, `resource "google_monitoring_alert_policy" "exporter"`)
+	for _, attr := range []struct{ name, want string }{
+		{"for_each", "var.enable_cloud_monitoring_alerts ? local.cloud_monitoring_alert_policies : {}"},
+		{"project", "var.project_id"},
+		{"combiner", `"OR"`},
+		{"enabled", "true"},
+		{"notification_channels", "var.monitoring_notification_channels"},
+		{"evaluation_interval", `"30s"`},
+		{"disable_metric_validation", "true"},
+	} {
+		if got := testsupport.TerraformAttribute(alertResource, attr.name); got != attr.want {
+			t.Errorf("google_monitoring_alert_policy.exporter %s = %q, want %q", attr.name, got, attr.want)
+		}
+	}
+	if got := testsupport.TerraformAttribute(alertResource, "display_name"); !strings.Contains(got, "${var.dataset_id}") {
+		t.Errorf("google_monitoring_alert_policy.exporter display_name = %q, want dataset_id scoping for side-by-side workspaces", got)
+	}
+
+	dashResource := testsupport.TerraformBlock(monitoring, `resource "google_monitoring_dashboard" "exporter"`)
+	for _, attr := range []struct{ name, want string }{
+		{"count", "var.enable_cloud_monitoring_dashboard ? 1 : 0"},
+		{"project", "var.project_id"},
+	} {
+		if got := testsupport.TerraformAttribute(dashResource, attr.name); got != attr.want {
+			t.Errorf("google_monitoring_dashboard.exporter %s = %q, want %q", attr.name, got, attr.want)
+		}
+	}
+
+	// Verify all 5 required alert policies exist in monitoring.tf and align with
+	// deploy/alerts/prometheus-rules.yaml and metadata.yaml metric/label names.
+	promRules := testsupport.ReadRepoText(t, "deploy/alerts/prometheus-rules.yaml")
+	alertRuleRe := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	for _, tc := range []struct {
+		key        string
+		alertRule  string
+		metricHint string
+	}{
+		{"sending_queue_saturation", "BigQueryExporterSendingQueueHighUtilization", "otelcol_exporter_queue_size"},
+		{"unquarantined_row_rejections", "BigQueryExporterUnquarantinedRowRejections", "otelcol_exporter_bigquery_rejected_rows"},
+		{"quarantine_write_failures", "BigQueryExporterQuarantineWriteFailures", "otelcol_exporter_bigquery_quarantine_failed_rows"},
+		{"stream_retirement_churn", "BigQueryExporterStreamRetirementChurn", "otelcol_exporter_bigquery_stream_retirements"},
+		{"quota_exhausted_retries", "BigQueryExporterQuotaExhaustedRetries", "otelcol_exporter_bigquery_retries"},
+	} {
+		if !strings.Contains(monitoring, tc.key+" = {") {
+			t.Errorf("monitoring.tf missing alert policy key %q", tc.key)
+		}
+		if !alertRuleRe.MatchString(tc.alertRule) {
+			t.Errorf("alert_rule %q is not a valid Prometheus identifier", tc.alertRule)
+		}
+		if !strings.Contains(monitoring, `alert_rule = "`+tc.alertRule+`"`) && !regexp.MustCompile(`alert_rule\s+=\s+"`+tc.alertRule+`"`).MatchString(monitoring) {
+			t.Errorf("monitoring.tf missing alert_rule %q", tc.alertRule)
+		}
+		if !strings.Contains(promRules, "alert: "+tc.alertRule) {
+			t.Errorf("deploy/alerts/prometheus-rules.yaml missing matching alert %q", tc.alertRule)
+		}
+		if !strings.Contains(monitoring, tc.metricHint) {
+			t.Errorf("monitoring.tf missing expected metric %q for %s", tc.metricHint, tc.key)
+		}
+	}
+	if !strings.Contains(monitoring, `class=\"quota_exhausted\"`) {
+		t.Error(`monitoring.tf quota_exhausted_retries must filter on class="quota_exhausted" (not reason="quota_exhausted")`)
+	}
+	if strings.Contains(monitoring, `reason=\"quota_exhausted\"`) {
+		t.Error(`monitoring.tf must not use nonexistent label reason="quota_exhausted" on exporter_bigquery_retries`)
+	}
+
+	// Verify every PromQL metric referenced in monitoring.tf exists in
+	// metadata.yaml or the upstream exporterhelper sending_queue allowlist.
+	var meta struct {
+		Telemetry struct {
+			Metrics map[string]any `yaml:"metrics"`
+		} `yaml:"telemetry"`
+	}
+	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, "metadata.yaml")), &meta); err != nil {
+		t.Fatalf("unmarshaling metadata.yaml: %v", err)
+	}
+	if len(meta.Telemetry.Metrics) == 0 {
+		t.Fatal("metadata.yaml declares no telemetry.metrics")
+	}
+	allowedMetrics := map[string]bool{
+		"otelcol_exporter_queue_size":                   true,
+		"otelcol_exporter_queue_capacity":               true,
+		"otelcol_exporter_enqueue_failed_spans":         true,
+		"otelcol_exporter_enqueue_failed_log_records":   true,
+		"otelcol_exporter_enqueue_failed_metric_points": true,
+	}
+	for name := range meta.Telemetry.Metrics {
+		allowedMetrics["otelcol_"+strings.ReplaceAll(name, ".", "_")] = true
+	}
+	metricRefs := regexp.MustCompile(`__name__=~\\"(otelcol_[a-z0-9_]+)`).FindAllStringSubmatch(monitoring, -1)
+	if len(metricRefs) == 0 {
+		t.Fatal("monitoring.tf contains no __name__=~\"otelcol_...\" PromQL metric selectors")
+	}
+	for _, m := range metricRefs {
+		if !allowedMetrics[m[1]] {
+			t.Errorf("monitoring.tf references unknown metric %q not in metadata.yaml or exporterhelper allowlist", m[1])
+		}
+	}
+
+	// Verify dashboard mosaicLayout structure: 12 columns, 8 non-overlapping
+	// tiles within bounds, and valid plotType / scale enums.
+	if !regexp.MustCompile(`columns\s+=\s+12`).MatchString(monitoring) {
+		t.Error("monitoring.tf dashboard mosaicLayout must use columns = 12")
+	}
+	if !strings.Contains(monitoring, `displayName = "BigQuery OTel Exporter (${var.dataset_id})"`) {
+		t.Error("monitoring.tf dashboard displayName must include (${var.dataset_id}) for side-by-side workspaces")
+	}
+	tileRe := regexp.MustCompile(`(?s)\{\s*xPos\s*=\s*(\d+)\s*yPos\s*=\s*(\d+)\s*width\s*=\s*(\d+)\s*height\s*=\s*(\d+)`)
+	tileMatches := tileRe.FindAllStringSubmatch(monitoring, -1)
+	if len(tileMatches) != 8 {
+		t.Errorf("monitoring.tf dashboard defines %d tiles, want 8", len(tileMatches))
+	}
+	type rect struct{ x, y, w, h int }
+	var rects []rect
+	for _, m := range tileMatches {
+		x, _ := strconv.Atoi(m[1])
+		y, _ := strconv.Atoi(m[2])
+		w, _ := strconv.Atoi(m[3])
+		h, _ := strconv.Atoi(m[4])
+		if w <= 0 || h <= 0 || x < 0 || y < 0 || x+w > 12 {
+			t.Errorf("monitoring.tf dashboard tile (%d,%d,%d,%d) exceeds 12-column mosaicLayout bounds", x, y, w, h)
+		}
+		cur := rect{x, y, w, h}
+		for _, prev := range rects {
+			if cur.x < prev.x+prev.w && prev.x < cur.x+cur.w && cur.y < prev.y+prev.h && prev.y < cur.y+cur.h {
+				t.Errorf("monitoring.tf dashboard tiles %+v and %+v overlap", prev, cur)
+			}
+		}
+		rects = append(rects, cur)
+	}
+	for _, m := range regexp.MustCompile(`plotType\s+=\s+"([^"]+)"`).FindAllStringSubmatch(monitoring, -1) {
+		if !slices.Contains([]string{"LINE", "STACKED_AREA", "STACKED_BAR"}, m[1]) {
+			t.Errorf("monitoring.tf dashboard uses unsupported plotType %q", m[1])
+		}
+	}
+	for _, m := range regexp.MustCompile(`scale\s+=\s+"([^"]+)"`).FindAllStringSubmatch(monitoring, -1) {
+		if !slices.Contains([]string{"LINEAR", "LOG10"}, m[1]) {
+			t.Errorf("monitoring.tf dashboard uses unsupported yAxis scale %q", m[1])
+		}
+	}
+
+	// Verify outputs.tf exports both opt-in outputs with null fallbacks.
+	outputs := testsupport.ReadRepoText(t, "deploy/terraform/outputs.tf")
+	alertsOut := testsupport.TerraformBlock(outputs, `output "cloud_monitoring_alert_policy_ids"`)
+	if alertsOut == "" {
+		t.Fatal(`outputs.tf does not declare output "cloud_monitoring_alert_policy_ids"`)
+	}
+	if !strings.Contains(strings.Join(strings.Fields(alertsOut), " "), "var.enable_cloud_monitoring_alerts ? { for k, policy in google_monitoring_alert_policy.exporter : k => policy.id } : null") {
+		t.Errorf("outputs.tf cloud_monitoring_alert_policy_ids does not gate on enable_cloud_monitoring_alerts with null fallback:\n%s", alertsOut)
+	}
+	dashOut := testsupport.TerraformBlock(outputs, `output "cloud_monitoring_dashboard_id"`)
+	if dashOut == "" {
+		t.Fatal(`outputs.tf does not declare output "cloud_monitoring_dashboard_id"`)
+	}
+	if got := testsupport.TerraformAttribute(dashOut, "value"); got != "var.enable_cloud_monitoring_dashboard ? google_monitoring_dashboard.exporter[0].id : null" {
+		t.Errorf("outputs.tf cloud_monitoring_dashboard_id value = %q, want null-fallback ternary on enable_cloud_monitoring_dashboard", got)
+	}
+
+	// Verify cloud_monitoring.tftest.hcl covers defaults, opt-in alerts/dashboard,
+	// and notification channel validation rejections.
+	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/cloud_monitoring.tftest.hcl")
+	for _, want := range []string{
+		"length(google_monitoring_alert_policy.exporter) == 0",
+		"length(google_monitoring_dashboard.exporter) == 0",
+		"output.cloud_monitoring_alert_policy_ids == null",
+		"output.cloud_monitoring_dashboard_id == null",
+		"expect_failures = [var.monitoring_notification_channels]",
+		"duplicate_notification_channels_rejected",
+		"jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json)",
+		"output.cloud_monitoring_alert_policy_ids",
+		"output.cloud_monitoring_dashboard_id",
+	} {
+		if !strings.Contains(tfTest, want) {
+			t.Errorf("deploy/terraform/tests/cloud_monitoring.tftest.hcl does not cover %s", want)
+		}
+	}
+}
+
+// deploy/README.md documents opt-in Cloud Monitoring alert policies and
+// dashboard: variables and defaults, outputs, monitoring.googleapis.com API,
+// Terraform IAM permissions, Managed Service for Prometheus scraping
+// prerequisite, and all 5 alert policies.
+func TestDeployReadmeDocumentsCloudMonitoring(t *testing.T) {
+	readme := testsupport.ReadRepoText(t, "deploy/README.md")
+	section := testsupport.FirstCapture(`(?s)\n### Cloud Monitoring Alerts and Dashboard\n(.*?)(?:\n##+ |\z)`, readme)
+	if section == "" {
+		t.Fatal("deploy/README.md has no Cloud Monitoring Alerts and Dashboard section")
+	}
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	for _, name := range []string{
+		"enable_cloud_monitoring_alerts",
+		"enable_cloud_monitoring_dashboard",
+		"monitoring_notification_channels",
+	} {
+		wantDefault := testsupport.TerraformAttribute(testsupport.TerraformBlock(vars, `variable "`+name+`"`), "default")
+		if got := testsupport.FirstCapture("(?m)^\\| `"+name+"` \\| `([^`]*)` \\|", section); wantDefault == "" || got != wantDefault {
+			t.Errorf("deploy/README.md gives %s default %q, want %q", name, got, wantDefault)
+		}
+	}
+	for _, want := range []string{
+		"terraform -chdir=deploy/terraform",
+		"`monitoring.googleapis.com`",
+		"`cloud_monitoring_alert_policy_ids`",
+		"`cloud_monitoring_dashboard_id`",
+		"Managed Service for Prometheus",
+		"roles/monitoring.alertPolicyEditor",
+		"roles/monitoring.dashboardEditor",
+		"BigQueryExporterSendingQueueHighUtilization",
+		"BigQueryExporterUnquarantinedRowRejections",
+		"BigQueryExporterQuarantineWriteFailures",
+		"BigQueryExporterStreamRetirementChurn",
+		"BigQueryExporterQuotaExhaustedRetries",
+		"zero resource changes",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the Cloud Monitoring Alerts and Dashboard section does not mention %s", want)
+		}
 	}
 }
