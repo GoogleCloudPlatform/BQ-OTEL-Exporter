@@ -56,6 +56,21 @@ if [[ "${SOAK_REQUIRE_EXTENDED_METRICS}" == "1" && "${SOAK_VERIFY_THRESHOLDS}" !
   exit 2
 fi
 
+if [[ "${SOAK_REQUIRE_GOROUTINE_DELTA+x}" == "x" ]]; then
+  case "${SOAK_REQUIRE_GOROUTINE_DELTA}" in
+    0|1)
+      ;;
+    *)
+      printf 'error: SOAK_REQUIRE_GOROUTINE_DELTA must be "0" or "1", got %q\n' "${SOAK_REQUIRE_GOROUTINE_DELTA}" >&2
+      exit 2
+      ;;
+  esac
+  if [[ "${SOAK_REQUIRE_GOROUTINE_DELTA}" == "1" && "${SOAK_VERIFY_THRESHOLDS}" != "1" ]]; then
+    printf 'error: SOAK_REQUIRE_GOROUTINE_DELTA=1 requires SOAK_VERIFY_THRESHOLDS=1 (got %q)\n' "${SOAK_VERIFY_THRESHOLDS}" >&2
+    exit 2
+  fi
+fi
+
 if [[ "${SOAK_VERIFY_THRESHOLDS}" == "1" ]]; then
   if [[ -z "${SOAK_JSON_OUT:-}" || -z "${SOAK_JSON_OUT//[[:space:]]/}" ]]; then
     printf 'error: SOAK_JSON_OUT must be set when SOAK_VERIFY_THRESHOLDS=1\n' >&2
