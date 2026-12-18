@@ -303,6 +303,9 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 			if s, ok := epMap["admin_url"].(string); ok {
 				rawEP.AdminURL = s
 			}
+			if s, ok := epMap["storage_url"].(string); ok {
+				rawEP.StorageURL = s
+			}
 			meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, diagredact.CollectEndpointURLSecrets(rawEP)...)
 			resolvedEPAny, resErr := resolveCollectorEnvYAMLValueWithOptions(epMap, exporterPath+".endpoint", lookupEnv, true)
 			if resErr != nil {
