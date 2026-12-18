@@ -198,6 +198,21 @@ SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
 `scripts/check_soak_thresholds.sh` at completion with
 `SOAK_REQUIRE_EXTENDED_METRICS=1` and `SOAK_REQUIRE_BQ_RECONCILIATION=1`.
 
+> **GCS offload volume, cost & bucket ramp note:** Running `-payload-bytes=8192 -unique-payloads`
+> at `-rate=5000` with `-offload-threshold-bytes=4096` uploads one unique 8 KiB
+> object per eligible span/log record (~1.3 billion objects / ~10 TiB per signal
+> over 72 hours, or ~2.6 billion objects / ~21 TiB across parallel `traces` and
+> `logs`), incurring significant GCS Class A operation and temporary storage
+> charges and requiring bucket write QPS ramp-up (GCS scales newly created
+> buckets gradually from ~1,000 writes/s). Before launching a live 72-hour run:
+> 1. Use a **dedicated soak bucket** and attach a **pre-launch 1-day object
+>    expiration lifecycle rule** (`age: 1` day) so objects expire automatically
+>    and never accumulate across retries.
+> 2. Warm up / ramp bucket write QPS before jumping straight to `5000` unique
+>    writes/s per signal, or omit `-unique-payloads` / raise
+>    `-offload-threshold-bytes` (or lower `-rate`) when certifying Write API
+>    stability at lower GCS Class A cost.
+
 ## Option B: Running on GKE (StatefulSet + Persistent `file_storage`)
 
 When certifying in GKE, run the Collector as a `StatefulSet` (or via the

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1878,6 +1879,9 @@ service:
 }
 
 func TestCollectorRollingRestartSIGTERMFlushCreditsUnobservedAcks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no SIGTERM graceful shutdown")
+	}
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_sigterm_flush")
 
 	binPath, err := os.Executable()
