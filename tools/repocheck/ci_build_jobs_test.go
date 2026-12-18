@@ -73,7 +73,9 @@ var (
 	// ciClientCertRacePackages build Google clients or credentials, so their
 	// tests run again with GOOGLE_API_USE_CLIENT_CERTIFICATE=true.
 	ciClientCertRacePackages = []string{
-		".", "./internal/bigquery", "./internal/cli/backfill",
+		".", "./cmd/bq-otel-backfill", "./cmd/bq-otel-testbench",
+		"./cmd/bq-otel-validate", "./cmd/bq-quarantine-replay",
+		"./cmd/healthcheck", "./internal/bigquery", "./internal/cli/backfill",
 		"./internal/cli/quarantinereplay", "./internal/cli/validate",
 		"./internal/cliauth", "./internal/googlehttp", "./internal/offload",
 	}
@@ -640,12 +642,15 @@ func ciScriptLines(run string) []string {
 	return lines
 }
 
-// ciRepoPackageDirs lists the packages that `go test ./...` would test from
-// root, as slash-separated directories relative to it ("" for the root
-// package). Like the go command, it skips testdata and vendor directories,
+// ciRepoPackageDirs lists the packages that `go test ./...` would test on
+// Linux from root, as slash-separated directories relative to it ("" for the
+// root package). Like the go command, it skips testdata and vendor directories,
 // directories whose names start with "." or "_", nested modules, and
 // directories whose Go files are all excluded by build constraints.
 func ciRepoPackageDirs(root string) ([]string, error) {
+	linuxCtx := build.Default
+	linuxCtx.GOOS = "linux"
+	linuxCtx.GOARCH = "amd64"
 	var dirs []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -672,7 +677,7 @@ func ciRepoPackageDirs(root string) ([]string, error) {
 				return err
 			}
 		}
-		if _, err := build.Default.ImportDir(p, 0); err != nil {
+		if _, err := linuxCtx.ImportDir(p, 0); err != nil {
 			var noGo *build.NoGoError
 			if errors.As(err, &noGo) {
 				return nil
@@ -1040,6 +1045,7 @@ func TestCIBuildShardJobs(t *testing.T) {
 		}), "ci.yml build-repocheck job missing plain race test step"},
 
 		// build-client-cert.
+		ciCase{"client_cert_drops_cmd", editRun(ciBuildClientCertJob, isBuildClientCertRaceStepNode, " ./cmd/...", ""), "ci.yml build-client-cert job missing client-certificate race test step"},
 		ciCase{"client_cert_drops_cliauth", editRun(ciBuildClientCertJob, isBuildClientCertRaceStepNode, " ./internal/cliauth/...", ""), "ci.yml build-client-cert job missing client-certificate race test step"},
 		ciCase{"client_cert_drops_root_package", editRun(ciBuildClientCertJob, isBuildClientCertRaceStepNode, "-timeout=25m . ", "-timeout=25m "), "ci.yml build-client-cert job missing client-certificate race test step"},
 		ciCase{"client_cert_env_false", onStep(ciBuildClientCertJob, isBuildClientCertRaceStepNode, func(t *testing.T, s *yaml.Node) {
@@ -1219,6 +1225,33 @@ func TestGoPackagePatternMatches(t *testing.T) {
 		if got := goPackagePatternMatches(tc.pattern, tc.dir); got != tc.want {
 			t.Errorf("goPackagePatternMatches(%q, %q) = %v, want %v", tc.pattern, tc.dir, got, tc.want)
 		}
+	}
+}
+
+func TestCIRepoPackageDirsUsesLinuxBuildContext(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod":             "module example.com/test\n\ngo 1.26.0\n",
+		"linuxonly/linux.go": "//go:build linux\n\npackage linuxonly\n",
+		"windowsonly/win.go": "//go:build windows\n\npackage windowsonly\n",
+	}
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs, err := ciRepoPackageDirs(root)
+	if err != nil {
+		t.Fatalf("ciRepoPackageDirs: %v", err)
+	}
+	slices.Sort(dirs)
+	want := []string{"linuxonly"}
+	if !slices.Equal(dirs, want) {
+		t.Fatalf("ciRepoPackageDirs() = %q, want %q", dirs, want)
 	}
 }
 
