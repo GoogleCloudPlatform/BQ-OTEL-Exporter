@@ -15,17 +15,33 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
+  # The build jobs below replace a single job that ran two sequential
+  # `go test -race -timeout=25m ./...` passes. Large contract packages exceed
+  # Go's default 10m per-package limit under -race: observed Linux CI timings
+  # were 12.0-23.9m (median ~15.4m) for the first race pass and 7.4-11.8m for
+  # the client-cert pass across 14 pre-#212 runs (Dec 1-2), 13.1-15.8m /
+  # 5.2-6.0m post-#212 (eb5c821), and 20.6m / 16.5m at 28ee1bd, where
+  # ./tools/repocheck alone took 15.7m of its 25m limit while it shared the
+  # runner with every other package. The race tests now run in parallel jobs:
+  #
+  #   build-core         every package that the next two jobs do not test,
+  #                      then the coverage floor on the core library packages
+  #   build-testbench    ./internal/cli/testbench
+  #   build-repocheck    ./tools/repocheck, with GNU Awk required
+  #   build-client-cert  the packages that build Google clients or
+  #                      credentials, with a client certificate advertised
+  #
+  # Between them, the test steps of build-core, build-testbench, and
+  # build-repocheck run every package exactly once, with the flags that
+  # `make test` uses; TestCIBuildRaceShardsCoverEveryPackage fails if a package
+  # is left out or tested twice. Every race job keeps -timeout=25m per package
+  # and a 35m job limit for setup and compilation. build-checks runs the
+  # formatting, generated-file, build, vet, and Helm checks. The build job runs
+  # last and is the status check that the ruleset for main requires.
+  build-checks:
+    name: build (checks)
     runs-on: ubuntu-latest
-    # Runs two sequential `go test -race ... -timeout=25m ./...` passes (plain
-    # with -cover, then with a client certificate advertised) plus setup,
-    # mdatagen, build, vet, and Helm validation. Large contract packages exceed
-    # Go's default 10m per-package limit under -race: observed Linux CI timings
-    # were 12.0-23.9m (median ~15.4m) for the first race pass and 7.4-11.8m for
-    # the client-cert pass across 14 pre-#212 runs (Dec 1-2), and 13.1-15.8m /
-    # 5.2-6.0m post-#212 (eb5c821). Keep -timeout=25m per package and 65m
-    # overall for both passes plus setup and Helm headroom.
-    timeout-minutes: 65
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # CI runs on the patched Go release that release.yml and example/Dockerfile
@@ -65,22 +81,6 @@ jobs:
         run: go vet ./...
       - name: Vet (integration build tag)
         run: go vet -tags=integration ./...
-      - name: Verify GNU Awk
-        run: gawk --version
-      - name: Test
-        # Require GNU Awk in this designated Linux CI run so gnu-only AWK
-        # parity cases fail closed instead of silently skipping.
-        env:
-          REPOCHECK_REQUIRE_GAWK: '1'
-        run: go test -race -cover -count=1 -timeout=25m ./...
-      - name: Test with a client certificate advertised in the environment
-        # The unit-test binaries clear this setting before they build any Google
-        # client, so a workstation or runner that exports it cannot change the
-        # result. A failure here means a test started depending on the ambient
-        # credential or mTLS environment.
-        env:
-          GOOGLE_API_USE_CLIENT_CERTIFICATE: 'true'
-        run: go test -race -count=1 -timeout=25m ./...
       - name: Validate Helm chart templates
         run: |
           set -euo pipefail
@@ -251,6 +251,118 @@ jobs:
             "$helm341_dir/helm-v3.4.1-linux-amd64.tar.gz" | sha256sum -c -
           tar -xzf "$helm341_dir/helm-v3.4.1-linux-amd64.tar.gz" -C "$helm341_dir" linux-amd64/helm
           validate_chart "$helm341_dir/linux-amd64/helm"
+
+  build-core:
+    name: build (core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Test
+        # The profile covers every package in this job; the next step reads
+        # the core library packages from it.
+        run: >-
+          go test -race -cover -count=1 -timeout=25m -coverprofile=core-coverage.out
+          . ./cmd/... ./example/... ./internal/bigquery/...
+          ./internal/cli/backfill/... ./internal/cli/quarantinereplay/...
+          ./internal/cli/validate/... ./internal/cliauth/...
+          ./internal/clientinfo/... ./internal/diag/...
+          ./internal/googlehttp/... ./internal/metadata/...
+          ./internal/offload/... ./internal/otlpjson/... ./internal/protoenc/...
+          ./internal/redact/... ./internal/schema/... ./internal/testfakes/...
+          ./internal/testsupport/... ./internal/transform/...
+          ./tools/internal/...
+      # The packages that make up the exporter library must each keep at
+      # least 80% statement coverage, so a change that adds untested code to
+      # one of them fails here. The per-package table is in the job summary.
+      - name: Enforce the coverage floor on the core library packages
+        run: >-
+          go run ./tools/internal/covercheck -min=80 -profile=core-coverage.out -summary="$GITHUB_STEP_SUMMARY"
+          . ./internal/bigquery ./internal/clientinfo ./internal/googlehttp
+          ./internal/metadata ./internal/offload ./internal/otlpjson
+          ./internal/protoenc ./internal/redact ./internal/schema
+          ./internal/transform
+
+  build-testbench:
+    name: build (testbench)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Test
+        run: go test -race -cover -count=1 -timeout=25m ./internal/cli/testbench/...
+
+  build-repocheck:
+    name: build (repocheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Verify GNU Awk
+        run: gawk --version
+      - name: Test
+        # Require GNU Awk in this designated Linux CI run so gnu-only AWK
+        # parity cases fail closed instead of silently skipping.
+        env:
+          REPOCHECK_REQUIRE_GAWK: '1'
+        run: go test -race -cover -count=1 -timeout=25m ./tools/repocheck/...
+
+  build-client-cert:
+    name: build (client certificate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: true
+      - name: Test with a client certificate advertised in the environment
+        # The unit-test binaries clear this setting before they build any Google
+        # client, so a workstation or runner that exports it cannot change the
+        # result. A failure here means a test started depending on the ambient
+        # credential or mTLS environment.
+        env:
+          GOOGLE_API_USE_CLIENT_CERTIFICATE: 'true'
+        # Only the packages whose code builds Google clients or credentials
+        # run again: the other test binaries build no Google client or set
+        # this to false as they start.
+        run: >-
+          go test -race -count=1 -timeout=25m . ./internal/bigquery/...
+          ./internal/cli/backfill/... ./internal/cli/quarantinereplay/...
+          ./internal/cli/validate/... ./internal/cliauth/...
+          ./internal/googlehttp/... ./internal/offload/...
+
+  # The ruleset for main requires this check. GitHub reports a required check
+  # whose job was skipped as passing, so the job runs even after a build job
+  # fails or is cancelled, and passes only when every build job succeeded.
+  build:
+    runs-on: ubuntu-latest
+    needs: [build-checks, build-core, build-testbench, build-repocheck, build-client-cert]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Require every build job to succeed
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS_JSON"
+          if ! jq -e 'length > 0 and all(.[]; .result == "success")' <<<"$NEEDS_JSON" >/dev/null; then
+            echo "::error::a build job did not succeed"
+            exit 1
+          fi
 
   lint:
     runs-on: ubuntu-latest
@@ -636,8 +748,8 @@ jobs:
           ocb --config=example/otelcol-builder.yaml
           go test -race -count=1 -timeout=12m -v -run '^TestCollector(Integration.*|MultiSignalPrebuiltCrossJoinParity|UniquePayloadsWarmupDisjointFromSteadyStateAndZeroTier2Hashes|RewritePreservesEscapedHealthCheckPathAndRealBinaryStarts|PacedTracesPreserveParentLinksAndBatchSizeOneCoversAllFrameworks|PipelineIdentityEffectAndSanitizeDiagnostics)$' ./internal/cli/testbench
 
-  # The build job runs on ubuntu-latest, which is the release platform. This
-  # job repeats a subset of build on macOS and Windows so a path separator or
+  # The build jobs run on ubuntu-latest, which is the release platform. This
+  # job repeats a subset of them on macOS and Windows so a path separator or
   # platform-specific breakage is caught before a release, not after. Docker
   # and Compose steps stay ubuntu-only; the cross-os job builds, vets, and
   # tests the Go packages that operators run on their workstations, and runs
