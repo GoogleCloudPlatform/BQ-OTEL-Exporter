@@ -1,0 +1,78 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Opt-in GenAI metric exemplars mart: v_gen_ai_metric_exemplars materialized
+ * into a table partitioned by DATE(metric_timestamp), clustered by
+ * service_name and metric_name, and refreshed incrementally over the lookback
+ * window anchored at stg_metric_exemplars_run_window.window_start.
+ *
+ * Independent of the trace marts: carries the tag otel_metric_marts (not
+ * otel_marts), commits its own run window after its DELETE + INSERT commits,
+ * and is disabled unless vars.enable_metric_exemplars_rollup is "true", so
+ * traces-only deployments and require_partition_filter datasets without
+ * v_gen_ai_metric_exemplars never fail otel_marts.
+ *
+ * Column-level security: leaves out the span free-text status message column of
+ * v_gen_ai_metric_exemplars because Dataform-created tables carry no BigQuery
+ * policy tags when enable_column_level_security is enabled on the exporter
+ * dataset.
+ */
+config {
+  type: "incremental",
+  tags: ["otel_metric_marts"],
+  disabled: dataform.projectConfig.vars.enable_metric_exemplars_rollup !== "true",
+  dependencies: ["stg_metric_exemplars_run_window"],
+  description: "Opt-in GenAI metric exemplars joined to span context, refreshed incrementally without policy-tagged span status text.",
+  bigquery: {
+    partitionBy: "DATE(metric_timestamp)",
+    clusterBy: ["service_name", "metric_name"]
+  }
+}
+
+pre_operations {
+  DECLARE window_start TIMESTAMP DEFAULT ${when(incremental(), `(SELECT rw.window_start FROM ${ref("stg_metric_exemplars_run_window")} AS rw)`, `TIMESTAMP('1970-01-01 00:00:00+00')`)}
+  ---
+  ${when(incremental(), `BEGIN TRANSACTION`)}
+  ---
+  ${when(incremental(), `DELETE FROM ${self()} WHERE metric_timestamp >= window_start`)}
+}
+
+SELECT
+  metric_timestamp,
+  service_name,
+  metric_name,
+  metric_unit,
+  metric_type,
+  gen_ai_operation_name,
+  gen_ai_system,
+  gen_ai_request_model,
+  gen_ai_response_model,
+  gen_ai_agent_name,
+  gen_ai_token_type,
+  gen_ai_token_modality,
+  metric_error_type,
+  exemplar_timestamp,
+  exemplar_value_double,
+  exemplar_value_int64,
+  trace_id,
+  span_id,
+  exemplar_filtered_attributes,
+  span_start_time,
+  span_end_time,
+  span_duration_nano,
+  span_duration_ms,
+  span_name,
+  span_status_code,
+  span_gen_ai_agent_name,
+  span_gen_ai_tool_name,
+  adk_session_id,
+  span_error_type
+FROM ${ref("v_gen_ai_metric_exemplars")}
+WHERE metric_timestamp >= window_start
+
+post_operations {
+  ${when(incremental(), `COMMIT TRANSACTION`)}
+  ---
+  UPDATE ${ref("stg_metric_exemplars_run_window")} SET is_committed = TRUE WHERE TRUE
+}
