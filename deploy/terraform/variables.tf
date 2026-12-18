@@ -208,7 +208,7 @@ variable "offload_bucket_kms_key_name" {
 }
 
 variable "offload_bucket_retention_days" {
-  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine)."
+  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine) + 1 to cover BigQuery's upper-UTC-boundary partition expiration and same-day content-addressed object reuse (future-dated/clock-skewed timestamps or cross-midnight quarantine retries can still exceed a fixed +1 day margin). Setting a positive value shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes objects while BigQuery rows still reference them (dangling ObjectRefs). Cloud Storage default soft-delete retention still retains and bills deleted objects unless soft_delete_policy is configured."
   type        = number
   default     = 0
   nullable    = false

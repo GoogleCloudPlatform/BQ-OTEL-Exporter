@@ -287,14 +287,14 @@ run "managed_bucket_google_managed_encryption_and_all_bounded_retention" {
       google_storage_bucket.offload[0].labels["environment"] == "production" &&
       length(google_storage_bucket.offload[0].encryption) == 0 &&
       length(google_storage_bucket.offload[0].lifecycle_rule) == 1 &&
-      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 90 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 91 &&
       one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete" &&
       length(google_storage_bucket_iam_member.otel_collector_offload_creator) == 1 &&
       length(google_storage_bucket_iam_member.otel_collector_offload_viewer) == 1 &&
       output.offload_bucket_iam == true &&
       output.offload_bucket_name == "my-otel-offload-bucket"
     )
-    error_message = "Managed offload bucket without CMEK must enforce UBLA and PAP, create zero GCS KMS data sources/IAM, inherit var.location, and align lifecycle Delete age to max(spans=90, logs=60, quarantine=30) == 90 while excluding metrics=365."
+    error_message = "Managed offload bucket without CMEK must enforce UBLA and PAP, create zero GCS KMS data sources/IAM, inherit var.location, and align lifecycle Delete age to max(spans=90, logs=60, quarantine=30) + 1 == 91 while excluding metrics=365."
   }
 }
 

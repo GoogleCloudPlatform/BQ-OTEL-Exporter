@@ -1,7 +1,7 @@
 # Opt-in managed GCS offload bucket provisioning for large-payload offloading.
 #
 # Off by default (create_offload_bucket = false), creating zero resources, zero
-# data sources, and zero Terraform plan diff on existing deployments. When
+# data sources, and zero offload resource changes on existing deployments. When
 # create_offload_bucket = true, provisions a hardened bucket with Uniform
 # Bucket-Level Access (UBLA), enforced Public Access Prevention, optional CMEK
 # with automatic GCS service-agent KMS IAM ordering, and partition-aligned
@@ -11,11 +11,17 @@ locals {
   # Resolves to the managed bucket resource when create_offload_bucket = true
   # (creating an implicit dependency so bucket IAM waits on bucket creation)
   # and to var.offload_bucket unchanged when create_offload_bucket = false
-  # (producing zero plan diff on existing deployments).
+  # (producing zero offload resource changes on existing deployments).
   offload_bucket_name = var.create_offload_bucket ? google_storage_bucket.offload[0].name : var.offload_bucket
 
   effective_offload_location     = var.offload_bucket_location != "" ? var.offload_bucket_location : var.location
   effective_offload_kms_key_name = var.offload_bucket_kms_key_name != "" ? var.offload_bucket_kms_key_name : var.kms_key_name
+  # Derive lifecycle deletion strictly from offload-referencing tables (spans,
+  # logs, quarantine; metrics never offload). Any 0 ("never expire") disables
+  # automatic deletion; otherwise add a + 1 day margin because BigQuery expires
+  # DAY/HOUR partitions from their upper UTC boundary while GCS counts age from
+  # object creation and the collector reuses content-addressed objects within
+  # the same UTC upload day.
   effective_offload_retention_days = (
     var.offload_bucket_retention_days > 0
     ? var.offload_bucket_retention_days
@@ -30,7 +36,7 @@ locals {
         var.spans_partition_expiration_days,
         var.logs_partition_expiration_days,
         var.quarantine_partition_expiration_days,
-      )
+      ) + 1
     )
   )
 }

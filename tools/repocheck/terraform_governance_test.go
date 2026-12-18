@@ -1554,6 +1554,13 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 			want: "not preserved by",
 		},
 		{
+			name: "escaped-quote prometheusQuery dropping label in post-quote or-branch by(...) rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "(sum by (exporter) (rate(otelcol_exporter_enqueue_failed_spans{", "(sum by (other) (rate(otelcol_exporter_enqueue_failed_spans{", 1)
+			},
+			want: "not preserved by",
+		},
+		{
 			name: "legend label dropped from one or-branch by(...) rejected",
 			mutate: func(s string) string {
 				return strings.Replace(s, ") or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", ") or (sum by (other) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", 1)
@@ -1898,6 +1905,7 @@ func TestDeployReadmeDocumentsCloudMonitoring(t *testing.T) {
 		"BigQueryExporterStreamRetirementChurn",
 		"BigQueryExporterQuotaExhaustedRetries",
 		"zero resource changes",
+		"documentation.content",
 		"project-wide GMP",
 		"one workspace",
 	} {
@@ -2157,6 +2165,27 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 			wantDiagnostic: "effective_offload_retention_days",
 		},
 		{
+			name: "missing + 1 UTC boundary margin on derived retention rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "        var.quarantine_partition_expiration_days,\n      ) + 1", "        var.quarantine_partition_expiration_days,\n      )", 1)
+			},
+			wantDiagnostic: "+ 1",
+		},
+		{
+			name: "accidental retention_policy block on managed offload bucket rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "  labels                      = var.labels\n", "  labels                      = var.labels\n\n  retention_policy {\n    retention_period = 86400\n  }\n", 1)
+			},
+			wantDiagnostic: "retention_policy",
+		},
+		{
+			name: "accidental versioning block on managed offload bucket rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "  labels                      = var.labels\n", "  labels                      = var.labels\n\n  versioning {\n    enabled = true\n  }\n", 1)
+			},
+			wantDiagnostic: "versioning",
+		},
+		{
 			name: "lifecycle_rule action changed from Delete rejected",
 			mutateOffload: func(s string) string {
 				return strings.Replace(s, `type = "Delete"`, `type = "AbortIncompleteMultipartUpload"`, 1)
@@ -2220,11 +2249,14 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		"output.offload_bucket_url == google_storage_bucket.offload[0].url",
 		`"NAM4"`,
 		`"principalSet://goog/public:all"`,
-		"metrics_partition_expiration_days    = 365",
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 91",
 	} {
 		if !strings.Contains(tfTest, want) {
 			t.Errorf("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover %s", want)
 		}
+	}
+	if !regexp.MustCompile(`metrics_partition_expiration_days\s*=\s*365`).MatchString(tfTest) {
+		t.Error("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover metrics_partition_expiration_days = 365 exclusion")
 	}
 }
 
@@ -2250,7 +2282,7 @@ func checkOffloadBucketHCL(offloadTF, mainTF, outputsTF string) []string {
 		`offload_bucket_name = var.create_offload_bucket ? google_storage_bucket.offload[0].name : var.offload_bucket`,
 		`effective_offload_location = var.offload_bucket_location != "" ? var.offload_bucket_location : var.location`,
 		`effective_offload_kms_key_name = var.offload_bucket_kms_key_name != "" ? var.offload_bucket_kms_key_name : var.kms_key_name`,
-		`effective_offload_retention_days = ( var.offload_bucket_retention_days > 0 ? var.offload_bucket_retention_days : ( min( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) == 0 ? 0 : max( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) ) )`,
+		`effective_offload_retention_days = ( var.offload_bucket_retention_days > 0 ? var.offload_bucket_retention_days : ( min( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) == 0 ? 0 : max( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) + 1 ) )`,
 	} {
 		if !strings.Contains(localsNorm, want) {
 			probs = append(probs, fmt.Sprintf("offload_bucket.tf locals missing %q", want))
@@ -2309,6 +2341,11 @@ func checkOffloadBucketHCL(offloadTF, mainTF, outputsTF string) []string {
 	} {
 		if !strings.Contains(bucketNorm, want) {
 			probs = append(probs, fmt.Sprintf("google_storage_bucket.offload missing %q", want))
+		}
+	}
+	for _, forbiddenBlock := range []string{"retention_policy", "versioning"} {
+		if regexp.MustCompile(`(?m)^\s*(?:dynamic\s+"` + forbiddenBlock + `"|` + forbiddenBlock + `)\s*\{`).MatchString(terraformCode(bucketRes)) {
+			probs = append(probs, fmt.Sprintf("google_storage_bucket.offload must not declare a %s block", forbiddenBlock))
 		}
 	}
 
@@ -2411,6 +2448,13 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"`quarantine_partition_expiration_days`",
 		"principalSet://goog/public:all",
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
+		"+ 1",
+		"matches_prefix",
+		"ForceNew",
+		"90 days",
+		"soft_delete_policy",
+		"dangling",
+		"key version rotation",
 		"zero resource changes",
 	} {
 		if !strings.Contains(section, want) {
