@@ -88,10 +88,11 @@ const scopeStorageReadWrite = "https://www.googleapis.com/auth/devstorage.read_w
 // still rides out a ten-minute outage. A budget too short to leave any gets
 // a 1ns horizon, so only the first failure of an outage is retried.
 //
-// With retries disabled exporterhelper makes a single attempt, and the
-// writer fails stream outages permanently from the start instead
-// (WriterOptions.RetryDisabled). With no elapsed-time limit the sender never
-// gives up. Neither has a horizon.
+// With retries disabled exporterhelper makes a single attempt. With
+// quarantine enabled the writer then fails stream outages permanently from
+// the start instead (WriterOptions.RetryDisabled); without it they stay
+// retryable, so whatever sent the batch can still retry it. With no
+// elapsed-time limit the sender never gives up. Neither has a horizon.
 func writerRetryHorizon(retry configretry.BackOffConfig, attemptTimeout time.Duration) time.Duration {
 	if !retry.Enabled || retry.MaxElapsedTime <= 0 {
 		return 0
@@ -1319,7 +1320,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
 	// Without quarantine a batch keeps its whole retry budget through a
 	// stream outage, because failing it permanently would only drop it
-	// sooner. The writer still paces stream recreation either way.
+	// sooner. For the same reason only a quarantining writer fails stream
+	// outages permanently when retries are disabled: without quarantine a
+	// permanent error would only tell whatever sent the batch not to retry
+	// it. The writer still paces stream recreation either way.
 	var retryHorizon time.Duration
 	if e.cfg.Quarantine.Enabled {
 		retryHorizon = writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout)
@@ -1340,7 +1344,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Multiplexed:         &multiplexed,
 		Logger:              e.logger,
 		RetryHorizon:        retryHorizon,
-		RetryDisabled:       !e.cfg.BackOffConfig.Enabled,
+		RetryDisabled:       !e.cfg.BackOffConfig.Enabled && e.cfg.Quarantine.Enabled,
 		QuarantineEnabled:   e.cfg.Quarantine.Enabled,
 		Now:                 e.writerNow,
 	})

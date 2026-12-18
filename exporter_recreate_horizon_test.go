@@ -15,6 +15,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
@@ -143,6 +144,13 @@ func horizonConfig() *Config {
 // startHorizonExporter starts a traces exporter whose writers run on clock.
 func startHorizonExporter(t *testing.T, cfg *Config, clock *horizonClock) *tracesExporter {
 	t.Helper()
+	return startHorizonExporterOnHost(t, cfg, clock, nil)
+}
+
+// startHorizonExporterOnHost is startHorizonExporter with a host that
+// receives the exporter's component status events.
+func startHorizonExporterOnHost(t *testing.T, cfg *Config, clock *horizonClock, host component.Host) *tracesExporter {
+	t.Helper()
 	settings := component.TelemetrySettings{
 		Logger:        zap.NewNop(),
 		MeterProvider: noop.NewMeterProvider(),
@@ -153,7 +161,7 @@ func startHorizonExporter(t *testing.T, cfg *Config, clock *horizonClock) *trace
 		t.Fatalf("newTracesExporter: %v", err)
 	}
 	exp.writerNow = clock.Now
-	if err := exp.start(context.Background(), nil); err != nil {
+	if err := exp.start(context.Background(), host); err != nil {
 		t.Fatalf("tracesExporter.start: %v", err)
 	}
 	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
@@ -357,6 +365,71 @@ func TestPushStreamOutageStaysRetryableWithoutQuarantine(t *testing.T) {
 	push("probe after the cooldown")
 	if _, after, _ := srv.Counts(); after-before != 2 {
 		t.Fatalf("%d appends reached the table, want the two probes", after-before)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != 0 {
+		t.Fatalf("%d quarantine rows, want none without quarantine", n)
+	}
+}
+
+// With retries and quarantine both disabled nothing keeps a batch that fails
+// permanently, and a permanent error would only tell the sender upstream not
+// to retry it. A stream outage therefore stays recoverable from its first
+// failure, while the writer still replaces the failed streams under the
+// usual cooldown, and the first batch after the table heals goes through.
+func TestPushStreamOutageStaysRecoverableWithRetriesAndQuarantineDisabled(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+
+	cfg := horizonConfig()
+	cfg.Quarantine.Enabled = false
+	cfg.BackOffConfig = configretry.BackOffConfig{Enabled: false}
+	// Without multiplexing each write stream has a connection of its own, so
+	// the server's connection count is the number of streams that appended.
+	cfg.Write.EnableMultiplexing = false
+	clock := newHorizonClock()
+	host := &fakeStatusHost{}
+	tracesExp := startHorizonExporterOnHost(t, cfg, clock, host)
+	ctx := context.Background()
+
+	const spans = 3
+	srv.EnqueueFault(schemaMismatchFaults(3)...)
+	started := len(host.events)
+	push := func(what string) {
+		t.Helper()
+		err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("%s: push error = %v, want a retryable error", what, err)
+		}
+	}
+	for i := range 3 {
+		push(fmt.Sprintf("outage failure %d", i+1))
+	}
+	// The third failure starts a one-second cooldown, which refuses the next
+	// batch before it reaches the table.
+	_, before, _ := srv.Counts()
+	push("batch during the cooldown")
+	if _, after, _ := srv.Counts(); after != before {
+		t.Fatalf("%d appends reached the table during the cooldown, want none", after-before)
+	}
+	outage := host.events[started:]
+	if len(outage) == 0 {
+		t.Fatal("the outage reported no component status")
+	}
+	for i, ev := range outage {
+		if ev.Status() != componentstatus.StatusRecoverableError {
+			t.Fatalf("status %d reported during the outage = %v, want a recoverable error", i+1, ev.Status())
+		}
+	}
+
+	clock.Advance(time.Second)
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(spans)); err != nil {
+		t.Fatalf("push after the cooldown on a healed table: %v", err)
+	}
+	if connections, _, _ := srv.Counts(); connections != 4 {
+		t.Fatalf("%d write streams appended, want the three that failed and their replacement", connections)
+	}
+	if n := srv.RowCount("otel_spans"); n != spans {
+		t.Fatalf("%d span rows, want the %d of the batch after the table healed", n, spans)
 	}
 	if n := srv.RowCount("otel_quarantine"); n != 0 {
 		t.Fatalf("%d quarantine rows, want none without quarantine", n)

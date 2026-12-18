@@ -9553,37 +9553,55 @@ func TestWriterRecreateProbeSerializesPoolCreations(t *testing.T) {
 	}
 }
 
-// With retries disabled nothing replays a retryable batch, so a failure that
-// needs a fresh stream is permanent from the start and the exporter can
-// quarantine its rows. The stream is still replaced, under the usual
-// cooldown, so the outage ends as soon as the table is back.
-func TestWriterRetryDisabledFailsStreamOutagesPermanently(t *testing.T) {
+// With retries disabled nothing replays a retryable batch. When the caller
+// quarantines, a failure that needs a fresh stream is therefore permanent
+// from the start, so the exporter can quarantine its rows. Without
+// quarantine a permanent failure would only tell the caller's upstream not
+// to retry a batch nothing keeps, so the outage stays retryable. Either way
+// the stream is still replaced, under the usual cooldown, so the outage ends
+// as soon as the table is back.
+func TestWriterRetryDisabledStreamOutageFollowsQuarantine(t *testing.T) {
+	t.Run("quarantine", func(t *testing.T) { testRetryDisabledStreamOutage(t, true) })
+	t.Run("no quarantine", func(t *testing.T) { testRetryDisabledStreamOutage(t, false) })
+}
+
+func testRetryDisabledStreamOutage(t *testing.T, quarantine bool) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
 	w := newOutageWriter(clock, f, 0)
 	w.opts.RetryDisabled = true
+	w.opts.QuarantineEnabled = quarantine
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
 	defer func() { _ = w.Close() }()
 	ctx := context.Background()
 
-	for i := range 3 {
+	// With quarantine every failure of the outage and every refused creation
+	// is permanent, and one warning per streak says so. Without it failures
+	// replace their stream and refusals send the batch back, unannounced.
+	failed, refused := isTerminal, isTerminal
+	wantFailed, wantRefused, warnings := "permanent without a stream recreation", "permanent", 1
+	if !quarantine {
+		failed = func(v Verdict) bool { return v.StreamRecreate }
+		refused = isRecreateRefusal
+		wantFailed, wantRefused, warnings = "a stream recreation", "a retryable refusal", 0
+	}
+	appendOutage := func(what string, check func(Verdict) bool, want string, creations int) {
+		t.Helper()
 		out := w.Append(ctx, [][]byte{{1}})
-		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
-			t.Fatalf("failure %d: verdict %+v, want permanent without a stream recreation", i+1, out.Verdict)
+		if !check(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("%s: verdict %+v, want %s", what, out.Verdict, want)
 		}
-		if n := len(f.creations()); n != i+1 {
-			t.Fatalf("failure %d: %d stream creations, want %d", i+1, n, i+1)
+		if n := len(f.creations()); n != creations {
+			t.Fatalf("%s: %d stream creations, want %d", what, n, creations)
 		}
 	}
-	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
-		t.Fatalf("refused during the cooldown: verdict %+v, want permanent", out.Verdict)
+	for i := range 3 {
+		appendOutage(fmt.Sprintf("failure %d", i+1), failed, wantFailed, i+1)
 	}
-	if n := len(f.creations()); n != 3 {
-		t.Fatalf("a refused batch reached stream creation: %d creations, want 3", n)
-	}
-	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != 1 {
-		t.Fatalf("logged %d retries-disabled warnings, want exactly one per streak", n)
+	appendOutage("refused during the cooldown", refused, wantRefused, 3)
+	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != warnings {
+		t.Fatalf("logged %d retries-disabled warnings, want %d per streak", n, warnings)
 	}
 
 	clock.Advance(time.Second)
@@ -9592,28 +9610,41 @@ func TestWriterRetryDisabledFailsStreamOutagesPermanently(t *testing.T) {
 		t.Fatalf("append after the cooldown on a healed table failed: %v", out.Err)
 	}
 	f.setAppendErr(tableNotFoundErr(t))
-	if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
-		t.Fatalf("first failure of a new outage: verdict %+v, want permanent", out.Verdict)
-	}
-	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != 2 {
-		t.Fatalf("logged %d retries-disabled warnings over two outages, want one each", n)
+	appendOutage("first failure of a new outage", failed, wantFailed, 4)
+	if n := logs.FilterMessageSnippet("retries are disabled").Len(); n != 2*warnings {
+		t.Fatalf("logged %d retries-disabled warnings over two outages, want %d", n, 2*warnings)
 	}
 }
 
-// With retries disabled nothing replays a retryable batch, so a bare
-// FailedPrecondition that fails the fresh stream too is permanent even
-// without quarantine. The writer still keeps the failing stream.
-func TestWriterRetryDisabledFailsExhaustedPreconditionPermanently(t *testing.T) {
+// With retries disabled nothing replays a retryable batch, so when the
+// caller quarantines, a bare FailedPrecondition is permanent from its first
+// failure. Without quarantine it gets its single fresh stream and then goes
+// back for retry, as with retries enabled, because a permanent failure would
+// only tell the caller's upstream not to retry a batch nothing keeps. The
+// writer keeps the failing fresh stream either way.
+func TestWriterRetryDisabledExhaustedPreconditionFollowsQuarantine(t *testing.T) {
+	forEachExhaustedPrecondition(t, testRetryDisabledExhaustedPrecondition)
+}
+
+func testRetryDisabledExhaustedPrecondition(t *testing.T, tc exhaustedPrecondition) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: status.Error(codes.FailedPrecondition, "precondition failed")}
 	w := newOutageWriter(clock, f, 0)
 	w.opts.RetryDisabled = true
+	w.opts.QuarantineEnabled = tc.quarantine
 	defer func() { _ = w.Close() }()
 	ctx := context.Background()
 
-	for i := range 3 {
-		if out := w.Append(ctx, [][]byte{{1}}); !isTerminal(out.Verdict) {
-			t.Fatalf("precondition failure %d: verdict %+v, want permanent", i+1, out.Verdict)
+	out := w.Append(ctx, [][]byte{{1}})
+	switch {
+	case tc.quarantine && !isTerminal(out.Verdict):
+		t.Fatalf("first precondition failure: verdict %+v, want permanent", out.Verdict)
+	case !tc.quarantine && (!out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate):
+		t.Fatalf("first precondition failure: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+	for i := range 2 {
+		if out := w.Append(ctx, [][]byte{{1}}); out.Verdict != tc.verdict {
+			t.Fatalf("precondition failure %d on the fresh stream: verdict %+v, want %+v", i+1, out.Verdict, tc.verdict)
 		}
 	}
 	if n := len(f.creations()); n != 2 {
@@ -9976,8 +10007,15 @@ func TestWriterExhaustedPreconditionProbeErrorStillWaitsACooldown(t *testing.T) 
 
 // A clean acknowledgement while a probe is still being created ends the
 // streak, so a probe that then fails with an error needing no fresh stream
-// restarts no cooldown, and the next creation goes ahead at once.
+// restarts no cooldown, and the next creation goes ahead at once. That holds
+// when a new streak has begun meanwhile too: the probe belongs to the streak
+// that ended, so it must not extend the cooldown of the new one.
 func TestWriterProbeCreationErrorAfterRecoveryStartsNoCooldown(t *testing.T) {
+	t.Run("writer healthy", func(t *testing.T) { testProbeCreationErrorAfterRecovery(t, false) })
+	t.Run("new streak", func(t *testing.T) { testProbeCreationErrorAfterRecovery(t, true) })
+}
+
+func testProbeCreationErrorAfterRecovery(t *testing.T, newStreak bool) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: status.Error(codes.FailedPrecondition, "precondition failed")}
 	w := newOutageWriter(clock, f, 0)
@@ -10008,6 +10046,16 @@ func TestWriterProbeCreationErrorAfterRecoveryStartsNoCooldown(t *testing.T) {
 	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
 		t.Fatalf("append on the kept stream after the precondition cleared failed: %v", out.Err)
 	}
+	if newStreak {
+		// The kept stream then fails for a missing table: the first failure
+		// of a new streak, which retires the stream and allows an immediate
+		// recreation.
+		f.setAppendErr(tableNotFoundErr(t))
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("first failure of a new streak: verdict %+v, want a stream recreation", out.Verdict)
+		}
+		f.setAppendErr(nil)
+	}
 
 	f.setCreateErr(status.Error(codes.Unavailable, "backend unavailable"))
 	g.release()
@@ -10019,7 +10067,7 @@ func TestWriterProbeCreationErrorAfterRecoveryStartsNoCooldown(t *testing.T) {
 
 	f.setCreateErr(nil)
 	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
-		t.Fatalf("creation after the streak ended: %v", out.Err)
+		t.Fatalf("creation after the probe failed: %v", out.Err)
 	}
 	if n := g.calls.Load(); n != 4 {
 		t.Fatalf("factory called %d times, want the 2 failed streams, the probe, and the next", n)
