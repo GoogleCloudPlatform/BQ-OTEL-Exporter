@@ -2,7 +2,8 @@
 
 Incremental BigQuery tables that sit on top of the exporter's companion views
 (`v_gen_ai_model_costs`, `v_gen_ai_sessions`, `v_mcp_tool_usage`,
-`v_gen_ai_agent_trajectory`). A view recomputes its result from the raw spans
+`v_gen_ai_tool_usage`, `v_gen_ai_agent_trajectory`, and opt-in
+`v_gen_ai_metric_exemplars`). A view recomputes its result from the raw spans
 every time a dashboard loads. A mart computes it once per run into a table that
 is partitioned by day and clustered by `service_name` and its main dimension,
 so a dashboard query reads a small, pruned table instead.
@@ -23,19 +24,28 @@ disabled unless `vars.enable_log_volume_rollup` is `"true"` (see
 [Log rollup](#log-rollup)), so a traces-only deployment
 (`dataform run --tags otel_marts`) never reads `otel_logs` and never waits on
 the log rollup.
+The metric exemplars actions `stg_metric_exemplars_run_window` and
+`m_gen_ai_metric_exemplars` carry the tag `otel_metric_marts`, have a run window
+of their own and are disabled unless `vars.enable_metric_exemplars_rollup` is
+`"true"` (see [Metric exemplars](#metric-exemplars)), so `otel_marts` never
+reads `v_gen_ai_metric_exemplars` on traces-only or `require_partition_filter`
+datasets.
 
 | Action | Type | Reads | Partition by | Cluster by |
 |:---|:---|:---|:---|:---|
-| `otel_logs`, `v_gen_ai_spans`, `v_gen_ai_model_costs`, `v_gen_ai_sessions`, `v_mcp_tool_usage` | declaration | the exporter tables and views (not written) | | |
+| `otel_logs`, `v_gen_ai_spans`, `v_gen_ai_model_costs`, `v_gen_ai_sessions`, `v_mcp_tool_usage`, `v_gen_ai_tool_usage`, `v_gen_ai_metric_exemplars` | declaration | the exporter tables and views (not written) | | |
 | `stg_run_window` | incremental | | | |
 | `stg_logs_run_window` | incremental | | | |
+| `stg_metric_exemplars_run_window` | incremental | | | |
 | `stg_spans_dedup` | incremental | `stg_run_window`, `v_gen_ai_spans` | `DATE(start_time)` | `service_name`, `trace_id` |
 | `dim_gen_ai_model_pricing` | table | | | |
 | `m_gen_ai_model_costs_hourly` | incremental | `stg_run_window`, `v_gen_ai_model_costs`, `dim_gen_ai_model_pricing` | `DATE(usage_hour)` | `service_name`, `model` |
 | `m_mcp_tool_usage_hourly` | incremental | `stg_run_window`, `v_mcp_tool_usage` | `DATE(usage_hour)` | `service_name`, `mcp_method_name` |
+| `m_gen_ai_tool_usage_hourly` | incremental | `stg_run_window`, `v_gen_ai_tool_usage` | `DATE(usage_hour)` | `service_name`, `gen_ai_tool_name` |
 | `m_gen_ai_sessions_daily` | incremental | `stg_run_window`, `v_gen_ai_sessions` | `session_start_date` | `service_name`, `agent_name` |
 | `m_gen_ai_agent_trajectory` | incremental | `stg_run_window`, `stg_spans_dedup` | `DATE(start_time)` | `service_name`, `trace_id` |
 | `m_otel_log_volume_rollup` | incremental | `stg_logs_run_window`, `otel_logs` | `DATE(usage_hour)` | `service_name`, `log_name`, `severity` |
+| `m_gen_ai_metric_exemplars` | incremental | `stg_metric_exemplars_run_window`, `v_gen_ai_metric_exemplars` | `DATE(metric_timestamp)` | `service_name`, `metric_name` |
 | `assert_no_orphan_tokens` | assertion | `stg_run_window`, `stg_spans_dedup`, `m_gen_ai_agent_trajectory` | | |
 | `assert_no_unhandled_cycles` | assertion | `stg_run_window`, `stg_spans_dedup`, `m_gen_ai_agent_trajectory` | | |
 
@@ -44,8 +54,10 @@ query can read either. `m_gen_ai_model_costs_hourly` appends four FinOps USD
 cost columns (`estimated_input_cost_usd`, `estimated_cached_input_cost_usd`,
 `estimated_output_cost_usd`, `estimated_total_cost_usd`) joined from
 `dim_gen_ai_model_pricing` (see [Model pricing and USD FinOps](#model-pricing-and-usd-finops)).
-The one column left out is `status_message` of the trajectory
-(see [Access and column-level security](#access-and-column-level-security)).
+The only view columns left out are `status_message` of the trajectory and
+`span_status_message` of the metric exemplars mart (`m_gen_ai_metric_exemplars`
+leaves out `span_status_message`; see
+[Access and column-level security](#access-and-column-level-security)).
 The definitions are in `definitions/`: `sources/` (the declarations),
 `staging/`, `dimensions/`, `marts/` and `assertions/`.
 
@@ -56,8 +68,9 @@ instead of re-reading the raw spans through the view chain on every run.
 ## Set up
 
 1. Create the exporter tables and companion views first (`deploy/terraform`, or
-   the collector's `auto_create` option). The trace marts read the four views
-   above; the log rollup reads the `otel_logs` table.
+   the collector's `auto_create` option). The trace marts read the five trace
+   views above; the opt-in metric exemplars mart reads
+   `v_gen_ai_metric_exemplars`; the log rollup reads the `otel_logs` table.
 2. Install the Dataform CLI (`npm install -g @dataform/cli`) or use a managed
    Dataform repository.
 3. Replace the placeholders in [`workflow_settings.yaml`](workflow_settings.yaml):
@@ -68,9 +81,10 @@ instead of re-reading the raw spans through the view chain on every run.
    | `defaultLocation` | Location of the marts datasets. It must equal the location of the exporter dataset: a query cannot read across locations |
    | `defaultDataset`, `defaultAssertionDataset` | Datasets for the marts and the assertion views. Dataform creates them when they do not exist |
    | `vars.source_project`, `vars.source_dataset` | `project_id` and `dataset_id` of the exporter. Only read |
-   | `vars.run_timestamp` | Optional ISO-8601 UTC timestamp override (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00`, with optional fractional seconds) for `stg_run_window` and `stg_logs_run_window` (empty or omitted uses the run-start `CURRENT_TIMESTAMP()`; any non-empty value that does not match strict ISO-8601 UTC fails the `CAST`) |
+   | `vars.run_timestamp` | Optional ISO-8601 UTC timestamp override (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS+00:00`, with optional fractional seconds) for `stg_run_window`, `stg_metric_exemplars_run_window` and `stg_logs_run_window` (empty or omitted uses the run-start `CURRENT_TIMESTAMP()`; any non-empty value that does not match strict ISO-8601 UTC fails the `CAST`) |
    | `vars.otel_logs_table` | Name of the raw logs table in the exporter dataset (the exporter's `logs.table`, default `otel_logs` when unset or empty). Only the log rollup reads it |
    | `vars.enable_log_volume_rollup` | `"true"` enables the log rollup actions (tag `otel_log_marts`); `"false"` (or omitting the variable) disables them, so a deployment without a logs table never runs them |
+   | `vars.enable_metric_exemplars_rollup` | `"true"` enables the metric exemplars actions (tag `otel_metric_marts`); `"false"` (or omitting the variable) disables them, so traces-only deployments and `require_partition_filter` datasets without `v_gen_ai_metric_exemplars` never run them |
 
    Always set `defaultProject` and `defaultLocation` in
    [`workflow_settings.yaml`](workflow_settings.yaml) before running (`--vars`
@@ -93,6 +107,7 @@ instead of re-reading the raw spans through the view chain on every run.
      run_timestamp: ""
      otel_logs_table: otel_logs
      enable_log_volume_rollup: "false"
+     enable_metric_exemplars_rollup: "false"
    ```
 4. Create `.df-credentials.json` with `dataform init-creds bigquery` and keep it
    out of version control (`.gitignore` in this directory lists it).
@@ -115,6 +130,9 @@ dataform run --tags otel_marts --full-refresh
 
 # Optional log rollup, on its own schedule (see "Log rollup").
 dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true
+
+# Optional metric exemplars mart, on its own schedule (see "Metric exemplars").
+dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true
 ```
 
 For an hourly schedule, run the same command from cron, Cloud Scheduler or a
@@ -145,14 +163,15 @@ invocation (or from `vars.run_timestamp` when set; on a full refresh, it seeds
 `window_start = 1970-01-01 00:00:00+00`) with `is_committed = FALSE`,
 and every incremental action and assertion reads `stg_run_window.window_start`
 so the whole DAG shares a single cutoff even if execution crosses an hour
-boundary. `m_gen_ai_agent_trajectory` depends on `stg_spans_dedup` and the three
+boundary. `m_gen_ai_agent_trajectory` depends on `stg_spans_dedup` and the four
 trace aggregate marts, acting as the commit barrier of the trace DAG: its
 `post_operations` commit the trajectory table, run
 `ASSERT NOT EXISTS` checks equivalent to `assert_no_unhandled_cycles` and
 `assert_no_orphan_tokens` over `start_time >= context_start`, and only then set
-`stg_run_window.is_committed = TRUE`. The log rollup is not part of this
-barrier: it has its own window, `stg_logs_run_window`, which only its own
-`post_operations` commit (see [Log rollup](#log-rollup)). If any staging action, mart, or assertion
+`stg_run_window.is_committed = TRUE`. The log rollup and metric exemplars mart
+are not part of this barrier: each has its own window (`stg_logs_run_window`
+and `stg_metric_exemplars_run_window`), which only its own `post_operations`
+commit (see [Log rollup](#log-rollup) and [Metric exemplars](#metric-exemplars)). If any staging action, mart, or assertion
 check fails (including on a full refresh), `stg_run_window.is_committed` remains
 `FALSE`; on the next incremental run, `stg_run_window` retains the uncommitted
 `prev_window_start` (including the `1970-01-01 00:00:00+00` epoch cutoff after a
@@ -167,10 +186,11 @@ refresh uses the Unix epoch as `window_start` and rebuilds everything.
 | Mart | What one run recomputes | Row is exact when |
 |:---|:---|:---|
 | `stg_spans_dedup` | spans with `start_time >= window_start` | the span reached the exporter table before the run |
-| `m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly` | hours with `usage_hour >= window_start` | all spans of the hour reached the exporter table before the run |
+| `m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_tool_usage_hourly` | hours with `usage_hour >= window_start` | all spans of the hour reached the exporter table before the run |
 | `m_gen_ai_sessions_daily` | UTC dates with `session_start_date >= DATE(window_start)` | all spans of the date reached the exporter table before the run |
 | `m_gen_ai_agent_trajectory` | every trace with a span at or after `window_start`, over the spans at or after `window_start - 24h` | the trace has no span before `window_start - 24h` (see below) |
 | `m_otel_log_volume_rollup` | non-GenAI hourly log rollups with `timestamp >= window_start` of `stg_logs_run_window` (`usage_hour >= window_start`) | all logs of the hour reached raw `otel_logs` before the run |
+| `m_gen_ai_metric_exemplars` | GenAI metric exemplars with `metric_timestamp >= window_start` of `stg_metric_exemplars_run_window` | all metric points and linked spans of the window reached the exporter tables before the run |
 
 ### When to run
 
@@ -189,8 +209,9 @@ whenever it is ingested less than `3h - g` after the end of its hour: 2 hours
 for hourly runs. A span ingested later is not reflected until the next full
 refresh. Choose `g` and the lookback so that the ingestion delay of your deployment
 plus `g` stays below 3 hours. To widen the lookback, change `INTERVAL 3 HOUR`
-in `stg_run_window` (which `stg_spans_dedup`, the four marts and the two
-assertions read) and in `stg_logs_run_window` (which `m_otel_log_volume_rollup` reads);
+in `stg_run_window` (which `stg_spans_dedup`, the five marts and the two
+assertions read), in `stg_metric_exemplars_run_window` (which
+`m_gen_ai_metric_exemplars` reads) and in `stg_logs_run_window` (which `m_otel_log_volume_rollup` reads);
 a conformance test fails when they differ.
 
 Run at least every 3 hours: the hours between the window of one run and the
@@ -241,6 +262,26 @@ optional and separate from the trace marts:
   Logging `LogSeverity` pair that `otel_logs_as_alllogs` reports (the same
   expression, resolved once per record), and `error_count` counts the records
   whose resolved severity is `ERROR`, `CRITICAL`, `ALERT` or `EMERGENCY`.
+
+### Metric exemplars
+
+`m_gen_ai_metric_exemplars` materializes `v_gen_ai_metric_exemplars` into a
+table partitioned by `DATE(metric_timestamp)` and clustered by `service_name`
+and `metric_name`, using a bounded `DELETE` + `INSERT` of its window in one
+transaction:
+
+- **Opt-in.** `stg_metric_exemplars_run_window` and `m_gen_ai_metric_exemplars`
+  carry the tag `otel_metric_marts` and are disabled unless
+  `vars.enable_metric_exemplars_rollup` is `"true"`
+  (`dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true`).
+  Traces-only deployments and `require_partition_filter` datasets without
+  `v_gen_ai_metric_exemplars` therefore never fail `otel_marts`.
+- **Own run window.** `stg_metric_exemplars_run_window` runs the same statements
+  as `stg_run_window` and is committed only by `m_gen_ai_metric_exemplars`'s
+  `post_operations` after its `DELETE` + `INSERT` commits.
+- **CLS-safe projection.** `m_gen_ai_metric_exemplars` leaves out
+  `span_status_message` so policy-tagged span status text is never copied into
+  an untagged Dataform table under `enable_column_level_security`.
 
 ### Lookback completeness bound
 
@@ -408,7 +449,8 @@ mart equals its view row for row, with three documented exceptions:
 - `m_gen_ai_sessions_daily.agent_name` and `.user_id` are `ANY_VALUE` picks of
   the view. They are arbitrary when a session reports more than one value, and
   the view itself can return a different value on two runs.
-- `m_gen_ai_agent_trajectory` has no `status_message`.
+- `m_gen_ai_agent_trajectory` has no `status_message`, and
+  `m_gen_ai_metric_exemplars` leaves out `span_status_message`.
 - `m_gen_ai_model_costs_hourly` appends `estimated_input_cost_usd`,
   `estimated_cached_input_cost_usd`, `estimated_output_cost_usd` and
   `estimated_total_cost_usd` from `dim_gen_ai_model_pricing`.
@@ -470,14 +512,17 @@ leaves out `v_gen_ai_logs`, `v_gen_ai_metric_exemplars` and
 `v_gen_ai_agent_trajectory` unless `allow_unprunable_views` is set, because a
 query over them cannot skip partitions. This package keeps working there:
 
-- `stg_spans_dedup` and the four aggregate marts put a time predicate on the
+- `stg_spans_dedup` and the five aggregate marts put a time predicate on the
   view or raw table that BigQuery can use to skip partitions, in the same `SELECT`
   as the deduplication window and before it (or directly on raw `otel_logs`
   for `m_otel_log_volume_rollup`).
 - `m_gen_ai_agent_trajectory` reads `stg_spans_dedup`, an ordinary table of this
   package, not the raw spans. It is therefore the only source of the trajectory
-  on such a dataset. The Looker Studio page for the metric exemplars has no
-  mart and is unavailable there.
+  on such a dataset.
+- `m_gen_ai_metric_exemplars` (`otel_metric_marts`, disabled unless
+  `vars.enable_metric_exemplars_rollup` is `"true"`) reads
+  `v_gen_ai_metric_exemplars`, so enable it only when `require_partition_filter`
+  is `false` or `allow_unprunable_views` is `true`.
 
 The marts datasets themselves are ordinary tables without a partition-filter
 requirement.
@@ -489,12 +534,14 @@ you would on the exporter dataset: they hold the same typed GenAI columns,
 including `adk_user_id` and `user_id`.
 
 With `enable_column_level_security`, the span column behind `status_message`
-sits behind a policy tag, and a table that Dataform creates carries no policy
-tag. The package therefore never stages or materializes `status_message`: the
-staging table and the trajectory mart leave it out, so running the trace marts
-(`otel_marts`) does not copy that text out of the protection and does not need
-a reader role on the policy tag. A dashboard query that selects it must read
-the view.
+(and `span_status_message` in `v_gen_ai_metric_exemplars`) sits behind a policy
+tag, and a table that Dataform creates carries no policy tag. The package
+therefore never stages or materializes `status_message`, and
+`m_gen_ai_metric_exemplars` leaves out `span_status_message`: the staging table,
+the trajectory mart and the metric exemplars mart leave those columns out, so
+running `otel_marts` or `otel_metric_marts` does not copy that text out of the
+protection and does not need a reader role on the span status policy tag. A
+dashboard query that selects either column must read the view.
 
 When the opt-in log rollup (`m_otel_log_volume_rollup`, tag `otel_log_marts`,
 `vars.enable_log_volume_rollup="true"`) is enabled on a dataset with
@@ -512,8 +559,8 @@ before the fallback `CASE` runs, so log rows without `severity_number` in
 
 Replace the view in the `FROM` clause of a dashboard query by the mart in the
 marts dataset. The view columns keep the same names and order except
-`status_message` (left out of `m_gen_ai_agent_trajectory` and not selected by
-the dashboard queries), and `m_gen_ai_model_costs_hourly` appends the four
+`status_message` (left out of `m_gen_ai_agent_trajectory`) and
+`span_status_message` (left out of `m_gen_ai_metric_exemplars`), and `m_gen_ai_model_costs_hourly` appends the four
 `estimated_*_cost_usd` columns (`estimated_input_cost_usd`,
 `estimated_cached_input_cost_usd`, `estimated_output_cost_usd`,
 `estimated_total_cost_usd`):
@@ -523,9 +570,12 @@ the dashboard queries), and `m_gen_ai_model_costs_hourly` appends the four
 | `v_gen_ai_model_costs` | `m_gen_ai_model_costs_hourly` |
 | `v_gen_ai_sessions` | `m_gen_ai_sessions_daily` |
 | `v_mcp_tool_usage` | `m_mcp_tool_usage_hourly` |
+| `v_gen_ai_tool_usage` | `m_gen_ai_tool_usage_hourly` |
 | `v_gen_ai_agent_trajectory` | `m_gen_ai_agent_trajectory` |
+| `v_gen_ai_metric_exemplars` | `m_gen_ai_metric_exemplars` |
 
-`v_gen_ai_tool_usage` and `v_gen_ai_metric_exemplars` have no mart.
+`m_gen_ai_metric_exemplars` is built only when `otel_metric_marts` is enabled
+with `vars.enable_metric_exemplars_rollup` set to `"true"`.
 
 ## Full refresh and retention
 
@@ -539,8 +589,9 @@ protecting a mart alone does not preserve expired history during
 `dataform run --tags otel_marts --full-refresh`: the shared `stg_run_window`
 action is unprotected, so a tagged full refresh rebuilds `stg_run_window` with
 `window_start = 1970-01-01 00:00:00+00`, causing `stg_spans_dedup` and the
-three trace aggregate marts (`m_gen_ai_model_costs_hourly`,
-`m_mcp_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row
+four trace aggregate marts (`m_gen_ai_model_costs_hourly`,
+`m_mcp_tool_usage_hourly`, `m_gen_ai_tool_usage_hourly`,
+`m_gen_ai_sessions_daily`) to delete every row
 (spans, hours, or UTC dates) since that cutoff and only re-insert rows still
 present in the raw source (and if the run fails before committing,
 `stg_run_window` retains the 1970 cutoff across retries until a run succeeds).
