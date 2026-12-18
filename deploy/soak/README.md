@@ -114,6 +114,8 @@ Supported rule kinds:
 - `collector_restart` — Controlled Collector rolling restart preserving the
   `file_storage` queue directory so `sending_queue` replays in-flight batches
   (requires `-mode=collector` and persistent `sending_queue.storage: file_storage`).
+  Graceful `SIGTERM` flush during `collector_restart` is POSIX-only (on Windows,
+  `stopCollectorProcess` terminates the subprocess via `Process.Kill()`).
 
 ## Option A: Running on GCE (Single Dedicated VM)
 
@@ -200,9 +202,10 @@ SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
 
 > **GCS offload volume, cost & bucket ramp note:** Running `-payload-bytes=8192 -unique-payloads`
 > at `-rate=5000` with `-offload-threshold-bytes=4096` uploads one unique 8 KiB
-> object per eligible span/log record (~1.3 billion objects / ~10 TiB per signal
-> over 72 hours, or ~2.6 billion objects / ~21 TiB across parallel `traces` and
-> `logs`), incurring significant GCS Class A operation and temporary storage
+> object per eligible span/log record (~1.3 billion objects / ~9.66 TiB
+> (~10.6 TB) per signal over 72 hours, or ~2.6 billion objects / ~19.3 TiB
+> (~21.2 TB) across parallel `traces` and `logs`), incurring significant GCS
+> Class A operation and temporary storage
 > charges and requiring bucket write QPS ramp-up (GCS scales newly created
 > buckets gradually from ~1,000 writes/s). Before launching a live 72-hour run:
 > 1. Use a **dedicated soak bucket** and attach a **pre-launch 1-day object
@@ -215,27 +218,45 @@ SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
 
 ## Option B: Running on GKE (StatefulSet + Persistent `file_storage`)
 
-When certifying in GKE, run the Collector as a `StatefulSet` (or via the
-repository Helm chart in [deploy/helm/otelcol-bq](../../deploy/helm/otelcol-bq))
-with a `PersistentVolumeClaim` mounted at `/var/lib/otelcol-bq/queue` for
-`extensions.file_storage` and `sending_queue.storage: file_storage`:
+When certifying in GKE, you can run either a cluster-level `StatefulSet` soak
+using the repository Helm chart in
+[deploy/helm/bigquery-otel-collector](../helm/bigquery-otel-collector)
+(with `persistentQueue.enabled=true` to render a `StatefulSet` with per-pod
+`volumeClaimTemplates` backing `extensions.file_storage` and
+`sending_queue.storage: file_storage`) or an automated `bq-otel-testbench`
+certification run inside a dedicated GKE soak pod:
 
-1. **Collector deployment:** Enable `file_storage` on a PVC-backed volume,
-   configure Workload Identity on the Collector Kubernetes ServiceAccount, and
-   expose Prometheus metrics on `:8888/metrics`.
+1. **Collector deployment (Helm `StatefulSet`):** Enable `persistentQueue.enabled=true`
+   for PVC-backed `file_storage`, configure Workload Identity Federation on the
+   Collector Kubernetes ServiceAccount, and expose Prometheus metrics on
+   `:8888/metrics`.
 2. **Rolling restarts & network faults:**
-   - Schedule periodic `kubectl rollout restart statefulset/otelcol-bq` every
-     6 hours (matching `collector_restart@6h`) to exercise `sending_queue`
+   - Schedule periodic `kubectl rollout restart statefulset/<release-name>`
+     every 6 hours (matching `collector_restart@6h`) to exercise `sending_queue`
      checkpointing and `file_storage` replay across pod restarts.
    - Inject periodic Write API/GCS 429/503 and TCP stream drops via an egress
      fault proxy or Envoy sidecar aligned to the `72h-ga` cadence; Workload
      Identity Federation naturally refreshes short-lived OAuth2 tokens (~1h).
-3. **Load driver & reconciliation:** Run `bq-otel-testbench` as a GKE Job
-   targeting the Collector OTLP gRPC Service (or run `scripts/run_collector_soak.sh`
-   inside a dedicated driver pod with `COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml`,
-   `-fault-schedule=72h-ga-live`, and `-reconcile-bq`),
-   capture the Collector Prometheus scrape to `SOAK_PROMETHEUS_METRICS_FILE`,
-   and verify the resulting JSON report:
+3. **Load driver & reconciliation:**
+   - **Cluster-level `StatefulSet` soak:** `bq-otel-testbench` does not target a
+     remote OTLP Service (`-mode=collector` manages a local `-collector-bin`
+     subprocess on loopback). To drive traffic against a GKE `StatefulSet`
+     Service, run a dedicated OTLP load generator (such as `telemetrygen`)
+     against the Collector Service and verify BigQuery table counts and
+     Collector Prometheus metrics (`otelcol_exporter_bigquery_unresolved_results == 0`).
+   - **Automated `bq-otel-testbench` certification pod:** Run
+     `scripts/run_collector_soak.sh` inside a dedicated GKE soak pod (with a
+     PVC mounted at `/var/lib/otelcol-bq/queue`, Workload Identity Federation
+     enabled, and the local Collector binary) setting
+     `COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml`,
+     `SOAK_TARGET=live`, `SOAK_FAULT_SCHEDULE=72h-ga-live`,
+     `SOAK_RECONCILE_BQ=1`, `SOAK_VERIFY_THRESHOLDS=1`, and
+     `SOAK_REQUIRE_EXTENDED_METRICS=1`. Always set `SOAK_RECONCILE_BQ=1`
+     (instead of passing `-reconcile-bq` as a trailing argument) so
+     `scripts/run_collector_soak.sh` automatically enforces
+     `SOAK_REQUIRE_BQ_RECONCILIATION=1`.
+   - To re-verify an archived JSON report alongside a captured Collector
+     Prometheus scrape (`SOAK_PROMETHEUS_METRICS_FILE`), run:
 
 ```bash
 SOAK_TARGET=live \
