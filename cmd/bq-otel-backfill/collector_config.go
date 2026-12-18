@@ -19,6 +19,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/backfill"
 )
 
 const (
@@ -53,6 +54,14 @@ type LoadCollectorConfigOptions struct {
 	// "bigquery-endpoint"). YAML keys overridden by those flags are skipped
 	// without expanding ${...} references or decoding their values.
 	OverriddenFlags map[string]bool
+	// DisableRedaction is true when the CLI explicitly disabled redaction
+	// (such as -redact=false), causing all YAML redaction.* keys to be skipped
+	// without expanding ${...} references or decoding their values.
+	DisableRedaction bool
+	// Signal selects the backfill signal ("traces", "logs", "metrics", or
+	// "auto"/""). When set to a single signal, unselected signal sections in
+	// YAML are skipped without expanding ${...} references.
+	Signal string
 }
 
 // consumedFieldScope describes which keys of a bigquery exporter YAML mapping
@@ -63,8 +72,26 @@ type consumedFieldScope struct {
 	children map[string]consumedFieldScope
 }
 
-func backfillConsumedScope(overridden map[string]bool) consumedFieldScope {
-	isSet := func(name string) bool { return overridden[name] }
+func signalSelected(signal, target string) bool {
+	return signal == "" || signal == backfill.SignalAuto || signal == target ||
+		(signal != backfill.SignalTraces && signal != backfill.SignalLogs && signal != backfill.SignalMetrics)
+}
+
+func cliRedactionEnabled(opts LoadCollectorConfigOptions) bool {
+	if opts.DisableRedaction {
+		return false
+	}
+	isSet := func(name string) bool { return opts.OverriddenFlags[name] }
+	return isSet("redact") ||
+		isSet("redact-keys") ||
+		isSet("redact-disable-default-keys") ||
+		isSet("redact-value-pattern") ||
+		isSet("redact-mask-replacement") ||
+		isSet("redact-log-body")
+}
+
+func backfillConsumedScope(opts LoadCollectorConfigOptions, yamlRedactionEnabled bool) consumedFieldScope {
+	isSet := func(name string) bool { return opts.OverriddenFlags[name] }
 
 	top := map[string]consumedFieldScope{}
 	if !isSet("project") {
@@ -74,7 +101,7 @@ func backfillConsumedScope(overridden map[string]bool) consumedFieldScope {
 		top["dataset"] = consumedFieldScope{leaf: true}
 	}
 
-	if !isSet("traces-table") {
+	if signalSelected(opts.Signal, backfill.SignalTraces) && !isSet("traces-table") {
 		top["traces"] = consumedFieldScope{
 			children: map[string]consumedFieldScope{
 				"table": {leaf: true},
@@ -82,21 +109,23 @@ func backfillConsumedScope(overridden map[string]bool) consumedFieldScope {
 		}
 	}
 
-	logsChildren := map[string]consumedFieldScope{
-		"synthesize_insert_id": {leaf: true},
+	if signalSelected(opts.Signal, backfill.SignalLogs) {
+		logsChildren := map[string]consumedFieldScope{
+			"synthesize_insert_id": {leaf: true},
+		}
+		if !isSet("logs-table") {
+			logsChildren["table"] = consumedFieldScope{leaf: true}
+		}
+		if !isSet("log-name-attribute") {
+			logsChildren["log_name_attribute"] = consumedFieldScope{leaf: true}
+		}
+		if !isSet("insert-id-attribute") {
+			logsChildren["insert_id_attribute"] = consumedFieldScope{leaf: true}
+		}
+		top["logs"] = consumedFieldScope{children: logsChildren}
 	}
-	if !isSet("logs-table") {
-		logsChildren["table"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("log-name-attribute") {
-		logsChildren["log_name_attribute"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("insert-id-attribute") {
-		logsChildren["insert_id_attribute"] = consumedFieldScope{leaf: true}
-	}
-	top["logs"] = consumedFieldScope{children: logsChildren}
 
-	if !isSet("metrics-table") {
+	if signalSelected(opts.Signal, backfill.SignalMetrics) && !isSet("metrics-table") {
 		top["metrics"] = consumedFieldScope{
 			children: map[string]consumedFieldScope{
 				"table": {leaf: true},
@@ -124,32 +153,32 @@ func backfillConsumedScope(overridden map[string]bool) consumedFieldScope {
 		},
 	}
 
-	redactChildren := map[string]consumedFieldScope{}
-	cliRedactOther := isSet("redact-keys") ||
-		isSet("redact-disable-default-keys") ||
-		isSet("redact-value-pattern") ||
-		isSet("redact-mask-replacement") ||
-		isSet("redact-log-body")
-	if !isSet("redact") && !cliRedactOther {
-		redactChildren["enabled"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("redact-keys") {
-		redactChildren["blocked_keys"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("redact-disable-default-keys") {
-		redactChildren["disable_default_keys"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("redact-value-pattern") {
-		redactChildren["blocked_value_patterns"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("redact-mask-replacement") {
-		redactChildren["mask_replacement"] = consumedFieldScope{leaf: true}
-	}
-	if !isSet("redact-log-body") {
-		redactChildren["redact_log_body"] = consumedFieldScope{leaf: true}
-	}
-	if len(redactChildren) > 0 {
-		top["redaction"] = consumedFieldScope{children: redactChildren}
+	if !opts.DisableRedaction {
+		cliEnabled := cliRedactionEnabled(opts)
+		redactChildren := map[string]consumedFieldScope{}
+		if !cliEnabled {
+			redactChildren["enabled"] = consumedFieldScope{leaf: true}
+		}
+		if cliEnabled || yamlRedactionEnabled {
+			if !isSet("redact-keys") {
+				redactChildren["blocked_keys"] = consumedFieldScope{leaf: true}
+			}
+			if !isSet("redact-disable-default-keys") {
+				redactChildren["disable_default_keys"] = consumedFieldScope{leaf: true}
+			}
+			if !isSet("redact-value-pattern") {
+				redactChildren["blocked_value_patterns"] = consumedFieldScope{leaf: true}
+			}
+			if !isSet("redact-mask-replacement") {
+				redactChildren["mask_replacement"] = consumedFieldScope{leaf: true}
+			}
+			if !isSet("redact-log-body") {
+				redactChildren["redact_log_body"] = consumedFieldScope{leaf: true}
+			}
+		}
+		if len(redactChildren) > 0 {
+			top["redaction"] = consumedFieldScope{children: redactChildren}
+		}
 	}
 
 	credsChildren := map[string]consumedFieldScope{
@@ -274,7 +303,7 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 	}
 
 	rootType := reflect.TypeFor[bigqueryexporter.Config]()
-	scope := backfillConsumedScope(opts.OverriddenFlags)
+	var scope consumedFieldScope
 
 	rawMap := map[string]any{}
 	if selectedNode != nil && (selectedNode.Kind != yaml.ScalarNode || selectedNode.Tag != "!!null") {
@@ -288,6 +317,11 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		if selectedNode.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
+		yamlRedactEnabled, err := resolveYAMLRedactionEnabled(selectedNode, selectedID, opts)
+		if err != nil {
+			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
+		}
+		scope = backfillConsumedScope(opts, yamlRedactEnabled)
 		budget := maxExpandedYAMLNodes
 		expanded, err := decodeAndExpandScopedNode(selectedNode, rootType, scope, selectedID, map[*yaml.Node]struct{}{}, &budget, true)
 		if err != nil {
@@ -298,6 +332,8 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
 		rawMap = m
+	} else {
+		scope = backfillConsumedScope(opts, false)
 	}
 
 	coercedAny, err := coerceExpandedForTypeScoped(rawMap, rootType, scope, selectedID)
@@ -421,6 +457,257 @@ func unwrapAlias(node *yaml.Node) (*yaml.Node, error) {
 	return cur, nil
 }
 
+type mappingEntry struct {
+	keyNode *yaml.Node
+	valNode *yaml.Node
+}
+
+// flattenMappingEntries resolves explicit keys and YAML 1.1 merge keys
+// (<<: *anchor / <<: [*a, *b]) in a MappingNode while rejecting duplicate
+// explicit keys and bounding alias cycles/expansion. Explicit keys take
+// precedence over merged keys, and earlier entries in a merge sequence take
+// precedence over later ones.
+func flattenMappingEntries(
+	m *yaml.Node,
+	fieldPath string,
+	activeAliases map[*yaml.Node]struct{},
+	nodeBudget *int,
+) ([]mappingEntry, error) {
+	explicitSeen := make(map[string]struct{}, len(m.Content)/2)
+	entries := make([]mappingEntry, 0, len(m.Content)/2)
+	var mergeNodes []*yaml.Node
+	sawMerge := false
+
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		kNode, vNode := m.Content[i], m.Content[i+1]
+		if kNode.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("%s: non-scalar mapping key at line %d", fieldPath, kNode.Line)
+		}
+		if kNode.Tag == "!!merge" {
+			if sawMerge {
+				return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, kNode.Value, kNode.Line)
+			}
+			sawMerge = true
+			mergeNodes = append(mergeNodes, vNode)
+			continue
+		}
+		key := kNode.Value
+		if _, dup := explicitSeen[key]; dup {
+			return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, key, kNode.Line)
+		}
+		explicitSeen[key] = struct{}{}
+		entries = append(entries, mappingEntry{keyNode: kNode, valNode: vNode})
+	}
+
+	if len(mergeNodes) == 0 {
+		return entries, nil
+	}
+
+	mergedSeen := make(map[string]struct{}, len(explicitSeen))
+	for k := range explicitSeen {
+		mergedSeen[k] = struct{}{}
+	}
+
+	var mergeTarget func(n *yaml.Node, allowSeq bool) error
+	mergeTarget = func(n *yaml.Node, allowSeq bool) error {
+		if n == nil {
+			return nil
+		}
+		if *nodeBudget <= 0 {
+			return fmt.Errorf("%s: YAML alias expansion exceeded maximum node limit (%d)", fieldPath, maxExpandedYAMLNodes)
+		}
+		*nodeBudget--
+
+		if n.Kind == yaml.AliasNode {
+			targetNode := n.Alias
+			if targetNode == nil {
+				return fmt.Errorf("%s: unresolved YAML alias at line %d", fieldPath, n.Line)
+			}
+			if _, cyclic := activeAliases[targetNode]; cyclic {
+				return fmt.Errorf("%s: circular YAML alias at line %d", fieldPath, n.Line)
+			}
+			activeAliases[targetNode] = struct{}{}
+			err := mergeTarget(targetNode, allowSeq)
+			delete(activeAliases, targetNode)
+			return err
+		}
+		if n.Anchor != "" {
+			if _, alreadyActive := activeAliases[n]; !alreadyActive {
+				activeAliases[n] = struct{}{}
+				defer delete(activeAliases, n)
+			}
+		}
+		switch n.Kind {
+		case yaml.MappingNode:
+			subEntries, err := flattenMappingEntries(n, fieldPath, activeAliases, nodeBudget)
+			if err != nil {
+				return err
+			}
+			for _, e := range subEntries {
+				if _, exists := mergedSeen[e.keyNode.Value]; exists {
+					continue
+				}
+				mergedSeen[e.keyNode.Value] = struct{}{}
+				entries = append(entries, e)
+			}
+			return nil
+		case yaml.SequenceNode:
+			if !allowSeq {
+				return fmt.Errorf("%s: YAML merge key sequence elements must be mappings at line %d", fieldPath, n.Line)
+			}
+			for _, elem := range n.Content {
+				if err := mergeTarget(elem, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		default:
+			return fmt.Errorf("%s: YAML merge key requires a mapping or sequence of mappings at line %d", fieldPath, n.Line)
+		}
+	}
+
+	for _, mn := range mergeNodes {
+		if err := mergeTarget(mn, true); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
+}
+
+// resolveDelimitedField resolves a key (including confmap "::"-delimited flat
+// paths such as "redaction::blocked_keys" or "sending_queue::queue_size")
+// against the target Go struct type and consumedFieldScope.
+func resolveDelimitedField(
+	target reflect.Type,
+	scope consumedFieldScope,
+	key string,
+) (consumed, known bool, leafType reflect.Type, leafScope consumedFieldScope) {
+	segments := strings.Split(key, confmap.KeyDelimiter)
+	curType := target
+	curScope := scope
+	for _, seg := range segments {
+		if seg == "" {
+			return false, false, nil, consumedFieldScope{}
+		}
+		for curType != nil && curType.Kind() == reflect.Pointer {
+			curType = curType.Elem()
+		}
+		if curScope.leaf {
+			if curType == nil {
+				continue
+			}
+			switch curType.Kind() {
+			case reflect.Struct:
+				ft, ok := structFieldTypes(curType)[seg]
+				if !ok {
+					return false, false, nil, consumedFieldScope{}
+				}
+				curType = ft
+			case reflect.Map:
+				curType = curType.Elem()
+			default:
+				return false, false, nil, consumedFieldScope{}
+			}
+			continue
+		}
+
+		knownFields := structFieldTypes(curType)
+		ft, isKnown := knownFields[seg]
+		childScope, isConsumed := curScope.children[seg]
+		if isConsumed {
+			curType = ft
+			curScope = childScope
+			continue
+		}
+		if isKnown {
+			return false, true, nil, consumedFieldScope{}
+		}
+		return false, false, nil, consumedFieldScope{}
+	}
+	return true, true, curType, curScope
+}
+
+// resolveYAMLRedactionEnabled evaluates only redaction.enabled (or
+// redaction::enabled) before sibling redaction.* keys are expanded, so a YAML
+// config with redaction.enabled: false (or omitted, defaulting to false) does
+// not eagerly expand unused sibling redaction.* keys.
+func resolveYAMLRedactionEnabled(selectedNode *yaml.Node, selectedID string, opts LoadCollectorConfigOptions) (bool, error) {
+	if opts.DisableRedaction || cliRedactionEnabled(opts) {
+		return false, nil
+	}
+	budget := maxExpandedYAMLNodes
+	activeAliases := map[*yaml.Node]struct{}{}
+	entries, err := flattenMappingEntries(selectedNode, selectedID, activeAliases, &budget)
+	if err != nil {
+		return false, err
+	}
+	anyEnabled := false
+	delimEnabledKey := "redaction" + confmap.KeyDelimiter + "enabled"
+	for _, entry := range entries {
+		switch entry.keyNode.Value {
+		case delimEnabledKey:
+			on, err := evalRedactionEnabledNode(entry.valNode, selectedID+".redaction.enabled", activeAliases, &budget)
+			if err != nil {
+				return false, err
+			}
+			if on {
+				anyEnabled = true
+			}
+		case "redaction":
+			valNode := entry.valNode
+			if valNode != nil && valNode.Kind == yaml.AliasNode {
+				unwrapped, uerr := unwrapAlias(valNode)
+				if uerr != nil {
+					return false, fmt.Errorf("%s.redaction: %w", selectedID, uerr)
+				}
+				valNode = unwrapped
+			}
+			if valNode == nil || (valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null") {
+				continue
+			}
+			if valNode.Kind != yaml.MappingNode {
+				// Whole-block ${env:...} scalar or type-mismatched node: let
+				// scoped decoding expand/decode the whole redaction node.
+				return true, nil
+			}
+			subEntries, err := flattenMappingEntries(valNode, selectedID+".redaction", activeAliases, &budget)
+			if err != nil {
+				return false, err
+			}
+			for _, sub := range subEntries {
+				if sub.keyNode.Value == "enabled" {
+					on, err := evalRedactionEnabledNode(sub.valNode, selectedID+".redaction.enabled", activeAliases, &budget)
+					if err != nil {
+						return false, err
+					}
+					if on {
+						anyEnabled = true
+					}
+				}
+			}
+		}
+	}
+	return anyEnabled, nil
+}
+
+func evalRedactionEnabledNode(
+	node *yaml.Node,
+	fieldPath string,
+	activeAliases map[*yaml.Node]struct{},
+	nodeBudget *int,
+) (bool, error) {
+	val, err := decodeAndExpandScopedNode(node, reflect.TypeFor[bool](), consumedFieldScope{leaf: true}, fieldPath, activeAliases, nodeBudget, true)
+	if err != nil {
+		return false, err
+	}
+	coerced, err := coerceExpandedForTypeScoped(val, reflect.TypeFor[bool](), consumedFieldScope{leaf: true}, fieldPath)
+	if err != nil {
+		return false, err
+	}
+	b, ok := coerced.(bool)
+	return ok && b, nil
+}
+
 func decodeAndExpandScopedNode(
 	node *yaml.Node,
 	target reflect.Type,
@@ -462,26 +749,18 @@ func decodeAndExpandScopedNode(
 	}
 	switch node.Kind {
 	case yaml.MappingNode:
-		out := make(map[string]any, len(node.Content)/2)
-		seen := make(map[string]struct{}, len(node.Content)/2)
-		var knownFields map[string]reflect.Type
-		if !scope.leaf {
-			knownFields = structFieldTypes(target)
+		entries, err := flattenMappingEntries(node, fieldPath, activeAliases, nodeBudget)
+		if err != nil {
+			return nil, err
 		}
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			kNode, vNode := node.Content[i], node.Content[i+1]
-			if kNode.Kind != yaml.ScalarNode {
-				return nil, fmt.Errorf("%s: non-scalar mapping key at line %d", fieldPath, kNode.Line)
-			}
-			key := kNode.Value
-			if _, dup := seen[key]; dup {
-				return nil, fmt.Errorf("%s: duplicate key %q at line %d", fieldPath, key, kNode.Line)
-			}
-			seen[key] = struct{}{}
+		out := make(map[string]any, len(entries))
+		for _, entry := range entries {
+			key := entry.keyNode.Value
+			vNode := entry.valNode
 			if !scope.leaf {
-				childScope, consumed := scope.children[key]
+				consumed, known, leafType, leafScope := resolveDelimitedField(target, scope, key)
 				if !consumed {
-					if _, known := knownFields[key]; known {
+					if known {
 						// Known bigquery exporter field that is either unused
 						// by bq-otel-backfill or overridden by an explicit CLI
 						// flag: skip without expanding ${...} or decoding.
@@ -493,7 +772,7 @@ func decodeAndExpandScopedNode(
 					out[key] = ""
 					continue
 				}
-				val, err := decodeAndExpandScopedNode(vNode, knownFields[key], childScope, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
+				val, err := decodeAndExpandScopedNode(vNode, leafType, leafScope, fieldPath+"."+key, activeAliases, nodeBudget, expandEnv)
 				if err != nil {
 					return nil, err
 				}
@@ -823,14 +1102,22 @@ func coerceExpandedForTypeScoped(val any, target reflect.Type, scope consumedFie
 		}
 		out := make(map[string]any, len(v))
 		for k, item := range v {
-			ft := fieldTypes[k]
-			if ft == nil {
-				ft = elemType
-			}
+			var ft reflect.Type
 			childScope := consumedFieldScope{leaf: true}
-			if !scope.leaf {
-				if cs, ok := scope.children[k]; ok {
-					childScope = cs
+			if strings.Contains(k, confmap.KeyDelimiter) {
+				if consumed, _, lt, ls := resolveDelimitedField(target, scope, k); consumed {
+					ft = lt
+					childScope = ls
+				}
+			} else {
+				ft = fieldTypes[k]
+				if ft == nil {
+					ft = elemType
+				}
+				if !scope.leaf {
+					if cs, ok := scope.children[k]; ok {
+						childScope = cs
+					}
 				}
 			}
 			coerced, err := coerceExpandedForTypeScoped(item, ft, childScope, fieldPath+"."+k)

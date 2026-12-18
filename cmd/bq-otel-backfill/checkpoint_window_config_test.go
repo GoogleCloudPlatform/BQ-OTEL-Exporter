@@ -1584,3 +1584,132 @@ exporters:
 		t.Errorf("stdout missing overridden destination:\n%s", stdout)
 	}
 }
+
+func TestCLIConfigRedactFalseAndSingleSignalAndDelimitedRedaction(t *testing.T) {
+	t.Run("CLI -redact=false alone skips unset YAML redaction.* keys", func(t *testing.T) {
+		unsetEnvForTest(t, "UNSET_RF_ENABLED", "UNSET_RF_KEYS", "UNSET_RF_PATS")
+		yamlPath := filepath.Join(t.TempDir(), "redact-false.yaml")
+		if err := os.WriteFile(yamlPath, []byte(`
+exporters:
+  bigquery:
+    project: cli-proj
+    dataset: cli_ds
+    redaction:
+      enabled: "${env:UNSET_RF_ENABLED}"
+      blocked_keys: "${env:UNSET_RF_KEYS}"
+      blocked_value_patterns: "${env:UNSET_RF_PATS}"
+      mask_replacement: "${file:/nonexistent/mask}"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e := startEnv(t)
+		e.gcs.put("exports/a.jsonl", jsonl(spansLine))
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+yamlPath,
+			"-redact=false",
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, want 0 (stderr=%q, stdout:\n%s)", code, stderr, stdout)
+		}
+	})
+
+	t.Run("single -signal=traces skips unset logs.* and metrics.* YAML keys", func(t *testing.T) {
+		unsetEnvForTest(t, "UNSET_SIG_LOGS_TBL", "UNSET_SIG_LOG_NAME", "UNSET_SIG_INSERT_ID", "UNSET_SIG_SYNTH", "UNSET_SIG_METRICS_TBL")
+		yamlPath := filepath.Join(t.TempDir(), "single-signal.yaml")
+		if err := os.WriteFile(yamlPath, []byte(`
+exporters:
+  bigquery:
+    project: cli-proj
+    dataset: cli_ds
+    traces:
+      table: custom_spans
+    logs:
+      table: "${env:UNSET_SIG_LOGS_TBL}"
+      log_name_attribute: "${env:UNSET_SIG_LOG_NAME}"
+      insert_id_attribute: "${env:UNSET_SIG_INSERT_ID}"
+      synthesize_insert_id: "${env:UNSET_SIG_SYNTH}"
+    metrics:
+      table: "${env:UNSET_SIG_METRICS_TBL}"
+`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e := startEnv(t)
+		e.gcs.put("exports/a.jsonl", jsonl(spansLine))
+		code, stdout, stderr := runCommand(t,
+			"-source-gcs-prefix="+testSource,
+			"-config="+yamlPath,
+			"-signal=traces",
+			"-dry-run",
+		)
+		if code != 0 {
+			t.Fatalf("exit=%d, want 0 (stderr=%q, stdout:\n%s)", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "custom_spans") {
+			t.Errorf("stdout missing custom_spans:\n%s", stdout)
+		}
+	})
+
+	t.Run("confmap ::-delimited redaction::blocked_keys redacts secrets end-to-end", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+		}{
+			{
+				name: "all delimited",
+				yaml: `
+exporters:
+  bigquery:
+    project: yaml-project
+    dataset: yaml_dataset
+    redaction::enabled: true
+    redaction::blocked_keys:
+      - x-session
+    redaction::mask_replacement: "<DELIM_E2E>"
+`,
+			},
+			{
+				name: "nested enabled with flat delimited blocked_keys",
+				yaml: `
+exporters:
+  bigquery:
+    project: yaml-project
+    dataset: yaml_dataset
+    redaction:
+      enabled: true
+    redaction::blocked_keys:
+      - x-session
+    redaction::mask_replacement: "<DELIM_E2E>"
+`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				yamlPath := filepath.Join(t.TempDir(), "delim-redact.yaml")
+				if err := os.WriteFile(yamlPath, []byte(tc.yaml), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				e := startEnv(t)
+				e.gcs.put("exports/a.jsonl", jsonl(spansLine))
+				code, stdout, stderr := runCommand(t,
+					"-source-gcs-prefix="+testSource,
+					"-config="+yamlPath,
+				)
+				if code != 0 {
+					t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+				}
+				rows := e.bq.Rows("otel_spans")
+				if len(rows) != 2 {
+					t.Fatalf("otel_spans rows = %d, want 2", len(rows))
+				}
+				attrsDump := strings.Join(column(rows, "attributes"), " ")
+				if strings.Contains(attrsDump, "session-cleartext") {
+					t.Errorf("cleartext x-session leaked when configured via redaction::blocked_keys: %s", attrsDump)
+				}
+				if !strings.Contains(attrsDump, "<DELIM_E2E>") {
+					t.Errorf("missing <DELIM_E2E> redaction marker: %s", attrsDump)
+				}
+			})
+		}
+	})
+}

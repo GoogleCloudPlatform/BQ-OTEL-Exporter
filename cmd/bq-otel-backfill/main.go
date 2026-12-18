@@ -159,9 +159,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		yamlExp    *bigqueryexporter.Config
 		yamlExtras *yamlAuthExtras
 	)
+	cliDisableRedact := visited["redact"] && !*redactEnabled
 	if *configPath != "" {
 		loaded, err := LoadCollectorConfigWithOptions(*configPath, *exporterID, LoadCollectorConfigOptions{
-			OverriddenFlags: visited,
+			OverriddenFlags:  visited,
+			DisableRedaction: cliDisableRedact,
+			Signal:           *signalName,
 		})
 		if err != nil {
 			return usage("%v", err)
@@ -196,15 +199,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if !visited["dataset"] {
 			effDataset = yamlExp.Dataset
 		}
-		if !visited["traces-table"] {
+		if signalSelected(*signalName, backfill.SignalTraces) && !visited["traces-table"] {
 			effTracesTable = yamlExp.Traces.Table
 			tracesTableSource = "traces.table"
 		}
-		if !visited["logs-table"] {
-			effLogsTable = yamlExp.Logs.Table
-			logsTableSource = "logs.table"
+		if signalSelected(*signalName, backfill.SignalLogs) {
+			if !visited["logs-table"] {
+				effLogsTable = yamlExp.Logs.Table
+				logsTableSource = "logs.table"
+			}
+			if !visited["log-name-attribute"] {
+				effLogNameAttribute = yamlExp.Logs.LogNameAttribute
+			}
+			if !visited["insert-id-attribute"] {
+				effInsertIDAttribute = yamlExp.Logs.InsertIDAttribute
+			}
+			synth := yamlExp.Logs.SynthesizeInsertID
+			effSynthesizeInsertID = &synth
 		}
-		if !visited["metrics-table"] {
+		if signalSelected(*signalName, backfill.SignalMetrics) && !visited["metrics-table"] {
 			effMetricsTable = yamlExp.Metrics.Table
 			metricsTableSource = "metrics.table"
 		}
@@ -212,14 +225,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			effStreamPoolSize = yamlExp.Write.StreamPoolSize
 			streamPoolSource = "write.stream_pool_size"
 		}
-		if !visited["log-name-attribute"] {
-			effLogNameAttribute = yamlExp.Logs.LogNameAttribute
-		}
-		if !visited["insert-id-attribute"] {
-			effInsertIDAttribute = yamlExp.Logs.InsertIDAttribute
-		}
-		synth := yamlExp.Logs.SynthesizeInsertID
-		effSynthesizeInsertID = &synth
 		lim := transform.Limits{
 			MaxAttributeCount:    yamlExp.Limits.MaxAttributeCount,
 			MaxEventCount:        yamlExp.Limits.MaxEventCount,
@@ -298,7 +303,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	effMaskReplacement := *redactMaskReplacement
 	effRedactLogBody := *redactLogBody
 	redactOn := *redactEnabled
-	if yamlExp != nil {
+	if yamlExp != nil && !cliDisableRedact {
 		if !visited["redact-keys"] {
 			effBlockedKeys = append([]string(nil), yamlExp.Redaction.BlockedKeys...)
 		}

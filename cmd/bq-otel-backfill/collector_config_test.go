@@ -286,6 +286,7 @@ exporters:
     project: my-proj
     dataset: my_ds
     redaction:
+      enabled: true
       blocked_keys: &x [a, *x]
 `
 	if _, err := LoadCollectorConfigReader(strings.NewReader(cyclicYAML), "cyclic.yaml", ""); err == nil {
@@ -301,6 +302,7 @@ exporters:
     project: my-proj
     dataset: my_ds
     redaction:
+      enabled: true
       blocked_keys:
         - &a0 ["k", "k", "k", "k", "k", "k", "k", "k", "k", "k"]
         - &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]
@@ -1176,25 +1178,25 @@ func TestLoadCollectorConfigWithOptionsScopedOverridesAndUnknownKeys(t *testing.
 			{
 				name:        "redaction.disable_default_keys",
 				flagName:    "redact-disable-default-keys",
-				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      disable_default_keys: \"${env:UNSET_OV_DISABLE_DEF}\"\n",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: true\n      disable_default_keys: \"${env:UNSET_OV_DISABLE_DEF}\"\n",
 				unsetVar:    "UNSET_OV_DISABLE_DEF",
 			},
 			{
 				name:        "redaction.blocked_value_patterns",
 				flagName:    "redact-value-pattern",
-				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      blocked_value_patterns: \"${env:UNSET_OV_VAL_PATS}\"\n",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: true\n      blocked_value_patterns: \"${env:UNSET_OV_VAL_PATS}\"\n",
 				unsetVar:    "UNSET_OV_VAL_PATS",
 			},
 			{
 				name:        "redaction.mask_replacement",
 				flagName:    "redact-mask-replacement",
-				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      mask_replacement: \"${env:UNSET_OV_MASK_REPL}\"\n",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: true\n      mask_replacement: \"${env:UNSET_OV_MASK_REPL}\"\n",
 				unsetVar:    "UNSET_OV_MASK_REPL",
 			},
 			{
 				name:        "redaction.redact_log_body",
 				flagName:    "redact-log-body",
-				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      redact_log_body: \"${env:UNSET_OV_LOG_BODY}\"\n",
+				yamlSnippet: "    project: my-proj\n    dataset: my_ds\n    redaction:\n      enabled: true\n      redact_log_body: \"${env:UNSET_OV_LOG_BODY}\"\n",
 				unsetVar:    "UNSET_OV_LOG_BODY",
 			},
 			{
@@ -1328,6 +1330,204 @@ exporters:
 		}
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("err leaked secret from unknown key: %q", err)
+		}
+	})
+}
+
+func TestLoadCollectorConfigDelimitedKeysAndRedactionEnabledFalseAndMergeKeys(t *testing.T) {
+	t.Run("confmap ::-delimited consumed keys decode and expand without silent wiping", func(t *testing.T) {
+		t.Setenv("TEST_DELIM_BLOCKED_KEYS", "[x-session, x-api-secret]")
+		t.Setenv("TEST_DELIM_VALUE_PATS", `["tok-[0-9]{4}"]`)
+		t.Setenv("TEST_DELIM_MASK", "<DELIM_MASK>")
+		t.Setenv("TEST_DELIM_LOG_NAME", "app.delim.log")
+		t.Setenv("TEST_DELIM_DEPTH", "22")
+		unsetEnvForTest(t, "UNSET_DELIM_QUEUE", "UNSET_DELIM_OFFLOAD")
+
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: delim-proj
+    dataset: delim_ds
+    redaction::enabled: true
+    redaction::blocked_keys: "${env:TEST_DELIM_BLOCKED_KEYS}"
+    redaction::blocked_value_patterns: "${env:TEST_DELIM_VALUE_PATS}"
+    redaction::mask_replacement: "${env:TEST_DELIM_MASK}"
+    logs::log_name_attribute: "${env:TEST_DELIM_LOG_NAME}"
+    limits::max_nesting_depth: "${env:TEST_DELIM_DEPTH}"
+    sending_queue::queue_size: "${env:UNSET_DELIM_QUEUE}"
+    offload::bucket: "${env:UNSET_DELIM_OFFLOAD}"
+    offload::authorizer: "${file:/nonexistent/delim-auth}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "delim.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader(delim): %v", err)
+		}
+		exp := loaded.Exporter
+		if !exp.Redaction.Enabled {
+			t.Errorf("redaction.enabled = false, want true")
+		}
+		if !slices.Equal(exp.Redaction.BlockedKeys, []string{"x-session", "x-api-secret"}) {
+			t.Errorf("redaction.blocked_keys = %q, want [x-session x-api-secret]", exp.Redaction.BlockedKeys)
+		}
+		if !slices.Equal(exp.Redaction.BlockedValuePatterns, []string{"tok-[0-9]{4}"}) {
+			t.Errorf("redaction.blocked_value_patterns = %q, want [tok-[0-9]{4}]", exp.Redaction.BlockedValuePatterns)
+		}
+		if exp.Redaction.MaskReplacement != "<DELIM_MASK>" {
+			t.Errorf("redaction.mask_replacement = %q, want <DELIM_MASK>", exp.Redaction.MaskReplacement)
+		}
+		if exp.Logs.LogNameAttribute != "app.delim.log" {
+			t.Errorf("logs.log_name_attribute = %q, want app.delim.log", exp.Logs.LogNameAttribute)
+		}
+		if exp.Limits.MaxNestingDepth != 22 {
+			t.Errorf("limits.max_nesting_depth = %d, want 22", exp.Limits.MaxNestingDepth)
+		}
+	})
+
+	t.Run("unknown ::-delimited typo key fails closed without expanding or leaking secret", func(t *testing.T) {
+		const secret = "DELIM_TYPO_SECRET_999"
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: delim-proj
+    dataset: delim_ds
+    redaction::enabled: true
+    redaction::bogus_key: "${file:/secret/` + secret + `}"
+`
+		_, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "delim-typo.yaml", "")
+		if err == nil {
+			t.Fatalf("expected error for unknown redaction::bogus_key")
+		}
+		if !strings.Contains(err.Error(), "bogus_key") {
+			t.Errorf("err = %q, want mention of bogus_key", err)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("err leaked secret from unknown ::-delimited key: %q", err)
+		}
+	})
+
+	t.Run("YAML redaction.enabled false skips sibling redaction keys with unset env", func(t *testing.T) {
+		unsetEnvForTest(t, "UNSET_REDACT_SIB_KEYS", "UNSET_REDACT_SIB_PATS", "UNSET_REDACT_SIB_MASK")
+		t.Setenv("TEST_REDACT_ENABLED_FALSE", "false")
+
+		cases := []struct {
+			name    string
+			cfgYAML string
+		}{
+			{
+				name: "literal enabled false",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      enabled: false
+      blocked_keys: "${env:UNSET_REDACT_SIB_KEYS}"
+      blocked_value_patterns: "${env:UNSET_REDACT_SIB_PATS}"
+      mask_replacement: "${env:UNSET_REDACT_SIB_MASK}"
+      redact_log_body: "${file:/nonexistent/log-body}"
+`,
+			},
+			{
+				name: "env enabled false",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction:
+      enabled: "${env:TEST_REDACT_ENABLED_FALSE}"
+      blocked_keys: "${env:UNSET_REDACT_SIB_KEYS}"
+`,
+			},
+			{
+				name: "delimited enabled false",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    redaction::enabled: false
+    redaction::blocked_keys: "${env:UNSET_REDACT_SIB_KEYS}"
+`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				loaded, err := LoadCollectorConfigReader(strings.NewReader(tc.cfgYAML), "redact-off.yaml", "")
+				if err != nil {
+					t.Fatalf("expected success when YAML redaction.enabled is false, got: %v", err)
+				}
+				if loaded.Exporter.Redaction.Enabled {
+					t.Errorf("redaction.enabled = true, want false")
+				}
+			})
+		}
+	})
+
+	t.Run("YAML 1.1 merge keys (<<: *anchor and <<: [*a, *b]) merge before scoping", func(t *testing.T) {
+		unsetEnvForTest(t, "UNSET_MERGED_LOC", "UNSET_MERGED_OFFLOAD")
+		cfgYAML := `
+x-base-a: &base_a
+  project: from-a
+  dataset: ds_from_a
+  location: "${env:UNSET_MERGED_LOC}"
+  traces:
+    table: spans_from_a
+x-base-b: &base_b
+  project: from-b
+  metrics:
+    table: metrics_from_b
+  offload:
+    bucket: "${env:UNSET_MERGED_OFFLOAD}"
+exporters:
+  bigquery:
+    <<: [*base_a, *base_b]
+    dataset: ds_explicit
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "merge.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader(merge): %v", err)
+		}
+		if loaded.Exporter.Project != "from-a" {
+			t.Errorf("project = %q, want from-a (first merge item wins)", loaded.Exporter.Project)
+		}
+		if loaded.Exporter.Dataset != "ds_explicit" {
+			t.Errorf("dataset = %q, want ds_explicit (explicit key wins)", loaded.Exporter.Dataset)
+		}
+		if loaded.Exporter.Traces.Table != "spans_from_a" || loaded.Exporter.Metrics.Table != "metrics_from_b" {
+			t.Errorf("tables = %q / %q", loaded.Exporter.Traces.Table, loaded.Exporter.Metrics.Table)
+		}
+	})
+
+	t.Run("whole-block env value scopes out unused and overridden sub-keys while rejecting typos", func(t *testing.T) {
+		t.Setenv("TEST_WRITE_BLOCK", "stream_pool_size: 6\nmax_request_bytes: not-an-int-unused\ncompression: unused")
+		cfgYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    write: "${env:TEST_WRITE_BLOCK}"
+`
+		loaded, err := LoadCollectorConfigReader(strings.NewReader(cfgYAML), "whole-block.yaml", "")
+		if err != nil {
+			t.Fatalf("LoadCollectorConfigReader(whole-block): %v", err)
+		}
+		if loaded.Exporter.Write.StreamPoolSize != 6 {
+			t.Errorf("write.stream_pool_size = %d, want 6", loaded.Exporter.Write.StreamPoolSize)
+		}
+
+		t.Setenv("TEST_WRITE_TYPO", "stream_pool_size: 4\nbogus_write_field: x")
+		typoYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    write: "${env:TEST_WRITE_TYPO}"
+`
+		if _, err := LoadCollectorConfigReader(strings.NewReader(typoYAML), "whole-block-typo.yaml", ""); err == nil || !strings.Contains(err.Error(), "bogus_write_field") {
+			t.Fatalf("expected bogus_write_field error, got %v", err)
 		}
 	})
 }
