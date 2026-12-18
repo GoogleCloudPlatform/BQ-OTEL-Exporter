@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"path"
 	"reflect"
@@ -3930,7 +3931,11 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"causing `stg_spans_dedup` and the four trace aggregate marts (`m_gen_ai_model_costs_hourly`, `m_mcp_tool_usage_hourly`, `m_gen_ai_tool_usage_hourly`, `m_gen_ai_sessions_daily`) to delete every row (spans, hours, or UTC dates) since that cutoff and only re-insert rows still present in the raw source",
 		"For `m_gen_ai_agent_trajectory`, its incremental `DELETE` is scoped to `touched_traces` still present in `stg_spans_dedup`, so fully expired traces absent from `stg_spans_dedup` are not deleted, while traces still in `stg_spans_dedup` are rewritten (dropping expired spans of straddling traces).",
 		"For the opt-in log rollup (disabled by default), running `dataform run --tags otel_log_marts --vars=enable_log_volume_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_logs_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts hours still present in raw `otel_logs`, even if `protected: true` is set.",
-		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"For the opt-in metric exemplars mart (disabled by default), running `dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh` likewise rebuilds the unprotected `stg_metric_exemplars_run_window` with `window_start = 1970-01-01 00:00:00+00`, so `m_gen_ai_metric_exemplars` deletes every row (`metric_timestamp >= window_start`) since that cutoff and only re-inserts exemplars still present in `otel_metrics` (joined to surviving `otel_spans`), even if `protected: true` is set.",
+		"Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted `--vars=run_timestamp=...` or widened-lookback re-run; see [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted `is_committed = FALSE` row from an earlier failed run or failed full refresh, and keep both the resulting `window_start` (after subtracting the lookback) and, for `otel_marts`, the entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily` fully inside raw retention",
+		"reads all retained `otel_spans` partitions on each run",
+		"Even when `allow_unprunable_views = true` (`auto_create.allow_unprunable_views: true`) creates `v_gen_ai_metric_exemplars`, BigQuery rejects every query over it while `otel_spans` enforces `require_partition_filter = true`.",
+		"Enable `vars.enable_metric_exemplars_rollup` only when `v_gen_ai_metric_exemplars` exists and `otel_spans` does not require a partition filter (`require_partition_filter = false`); when `otel_spans` enforces `require_partition_filter = true`, keep `vars.enable_metric_exemplars_rollup` at `\"false\"` and query `tvf_gen_ai_metric_exemplars` instead.",
 		"keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled",
 		"incremental runs execute `DELETE` + `INSERT` within the existing table definition without changing schema, clustering, or partitioning",
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
@@ -4038,6 +4043,14 @@ func dfxValidateDocs(files dashFileSet) []string {
 	} {
 		if strings.Contains(squashed, stale) {
 			p.addf("%s still claims tool usage or metric exemplars has no mart %q", dfxDoc, stale)
+		}
+	}
+	for _, stale := range []string{
+		"when `require_partition_filter` is `false` or `allow_unprunable_views` is `true`",
+		"or `allow_unprunable_views` is `true`",
+	} {
+		if strings.Contains(squashed, stale) {
+			p.addf("%s still implies allow_unprunable_views alone permits querying v_gen_ai_metric_exemplars under require_partition_filter %q", dfxDoc, stale)
 		}
 	}
 	if rwText, ok := files[dfxFRunWindow]; ok {
@@ -4870,7 +4883,15 @@ var dfxMutations = []dfxMutation{
 	{area: "docs", name: "full_refresh_ordinary_run_retention_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("Apply the raw retention check to every post-migration run (both that first ordinary incremental run and any targeted", "Apply the raw retention check to any targeted"), want: "lacks \"Apply the raw retention check to every post-migration run (both that first ordinary incremental run"},
 	{area: "docs", name: "full_refresh_logs_run_window_omitted", file: dfxDoc,
-		edit: dfxReplaceProse("verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted", "verify `stg_run_window` has no uncommitted"), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup) has no uncommitted"},
+		edit: dfxReplaceProse("verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted", "verify `stg_run_window` has no uncommitted"), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted"},
+	{area: "docs", name: "full_refresh_metric_exemplars_var_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("`dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh`", "`dataform run --tags otel_metric_marts --full-refresh`"), want: "lacks \"For the opt-in metric exemplars mart (disabled by default), running `dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh`"},
+	{area: "docs", name: "full_refresh_metric_exemplars_run_window_omitted", file: dfxDoc,
+		edit: dfxReplaceProse(", or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart", ""), want: "verify `stg_run_window` (or `stg_logs_run_window` for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in metric exemplars mart) has no uncommitted"},
+	{area: "docs", name: "metric_exemplars_scan_size_omitted", file: dfxDoc,
+		edit: dfxReplaceProse("reads all retained `otel_spans` partitions on each run", "prunes `otel_spans` partitions on each run"), want: "lacks \"reads all retained `otel_spans` partitions on each run\""},
+	{area: "docs", name: "metric_exemplars_allow_unprunable_or_reintroduced", file: dfxDoc,
+		edit: dfxReplaceProse("Enable `vars.enable_metric_exemplars_rollup` only when `v_gen_ai_metric_exemplars` exists and `otel_spans` does not require a partition filter (`require_partition_filter = false`);", "Enable `vars.enable_metric_exemplars_rollup` only when `require_partition_filter` is `false` or `allow_unprunable_views` is `true`;"), want: "still implies allow_unprunable_views alone permits querying v_gen_ai_metric_exemplars under require_partition_filter"},
 	{area: "docs", name: "full_refresh_ordinary_run_26h_example_omitted", file: dfxDoc,
 		edit: dfxReplaceProse("keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention: leave the default `spans_partition_expiration_days = 0` for no expiration, or set `spans_partition_expiration_days >= 2` if expiration is enabled", "keeping `DATE(window_start)` intact through `02:59 UTC` requires 24 hours of raw retention, or `spans_partition_expiration_days >= 1`"), want: "keeping `DATE(window_start)` intact through `02:59 UTC`, plus DAG execution time, requires more than 26 hours of raw retention"},
 	{area: "docs", name: "full_refresh_clustering_in_place_omitted", file: dfxDoc,
@@ -5417,32 +5438,107 @@ func TestDfxReaders(t *testing.T) {
 	})
 }
 
-// TestDfxPlanAgreesWithTheDashboards ties the plan of this file to the one of
-// the dashboards: every dashboard view-to-mart entry matches the Dataform plan,
-// every Dataform mart view exists in the exporter schema, and every declaration
-// stands for a view or raw source table of the exporter.
-func TestDfxPlanAgreesWithTheDashboards(t *testing.T) {
-	views := dashViewSQLs()
+// dfxUnmappedDashboardMarts is the closed allowlist of Dataform view-backed
+// marts that do not yet have shipped Looker Studio / Grafana template mappings
+// in dashMartForView. Every entry must exist in dfxPlan and self-retires as
+// soon as dashMartForView maps its view.
+var dfxUnmappedDashboardMarts = map[string]bool{
+	"m_gen_ai_tool_usage_hourly": true,
+	"m_gen_ai_metric_exemplars":  true,
+}
+
+func dfxPlanDashboardProblems(plan []dfxActionPlan, dashMarts map[string]string, views map[string]string, unmappedAllowlist map[string]bool) []string {
+	var p dashProblems
 	planMarts := map[string]string{}
-	for _, e := range dfxPlan {
+	seenMartNames := map[string]bool{}
+	for _, e := range plan {
 		if e.view != "" {
 			planMarts[e.view] = e.name
-			if dashMart, ok := dashMartForView[e.view]; ok && dashMart != e.name {
-				t.Errorf("the plan keeps the columns of %s in %s, the dashboards name %q", e.view, e.name, dashMart)
+			seenMartNames[e.name] = true
+			dashMart, inDash := dashMarts[e.view]
+			switch {
+			case inDash && unmappedAllowlist[e.name]:
+				p.addf("%s is now mapped by the dashboards (%s); remove it from dfxUnmappedDashboardMarts", e.name, e.view)
+			case inDash && dashMart != e.name:
+				p.addf("the plan keeps the columns of %s in %s, the dashboards name %q", e.view, e.name, dashMart)
+			case !inDash && !unmappedAllowlist[e.name]:
+				p.addf("%s keeps the columns of %s, which the dashboards do not map and is not in dfxUnmappedDashboardMarts", e.name, e.view)
 			}
 			if _, ok := views[e.view]; !ok {
-				t.Errorf("%s keeps the columns of %s, which is not a view of the exporter", e.name, e.view)
+				p.addf("%s keeps the columns of %s, which is not a view of the exporter", e.name, e.view)
 			}
 		}
 		_, isView := views[e.name]
 		isRawSource := e.name == "otel_logs"
 		if (isView || isRawSource) != (e.typ == "declaration") {
-			t.Errorf("%s is a %s action, and a view/source table of the exporter is %v", e.name, e.typ, isView || isRawSource)
+			p.addf("%s is a %s action, and a view/source table of the exporter is %v", e.name, e.typ, isView || isRawSource)
 		}
 	}
-	for view, dashMart := range dashMartForView {
+	for view, dashMart := range dashMarts {
 		if planMarts[view] != dashMart {
-			t.Errorf("the dashboards map %s to %s, the Dataform plan maps it to %q", view, dashMart, planMarts[view])
+			p.addf("the dashboards map %s to %s, the Dataform plan maps it to %q", view, dashMart, planMarts[view])
 		}
+	}
+	for mart := range unmappedAllowlist {
+		if !seenMartNames[mart] {
+			p.addf("dfxUnmappedDashboardMarts lists %s, which is not a view-backed mart in dfxPlan", mart)
+		}
+	}
+	return p
+}
+
+// TestDfxPlanAgreesWithTheDashboards ties the plan of this file to the one of
+// the dashboards: every dashboard view-to-mart entry matches the Dataform plan,
+// every Dataform view-backed mart is either mapped in dashMartForView or listed
+// in the closed dfxUnmappedDashboardMarts allowlist (which self-retires once
+// mapped), and every declaration stands for a view or raw source table of the
+// exporter.
+func TestDfxPlanAgreesWithTheDashboards(t *testing.T) {
+	views := dashViewSQLs()
+	if problems := dfxPlanDashboardProblems(dfxPlan, dashMartForView, views, dfxUnmappedDashboardMarts); len(problems) != 0 {
+		for _, msg := range problems {
+			t.Error(msg)
+		}
+	}
+
+	t.Run("rejects_unallowlisted_plan_mart_without_dashboard", func(t *testing.T) {
+		extraPlan := append(slices.Clone(dfxPlan), dfxActionPlan{
+			file: dfxDefs + "marts/m_gen_ai_spans_hourly.sqlx",
+			name: "m_gen_ai_spans_hourly",
+			typ:  "incremental",
+			view: "v_gen_ai_spans",
+		})
+		problems := dfxPlanDashboardProblems(extraPlan, dashMartForView, views, dfxUnmappedDashboardMarts)
+		want := "m_gen_ai_spans_hourly keeps the columns of v_gen_ai_spans, which the dashboards do not map and is not in dfxUnmappedDashboardMarts"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+
+	t.Run("retires_allowlist_entry_once_dashboard_maps_it", func(t *testing.T) {
+		mapped := maps.Clone(dashMartForView)
+		mapped["v_gen_ai_tool_usage"] = "m_gen_ai_tool_usage_hourly"
+		problems := dfxPlanDashboardProblems(dfxPlan, mapped, views, dfxUnmappedDashboardMarts)
+		want := "m_gen_ai_tool_usage_hourly is now mapped by the dashboards (v_gen_ai_tool_usage); remove it from dfxUnmappedDashboardMarts"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+
+	t.Run("rejects_stale_allowlist_entry_missing_from_plan", func(t *testing.T) {
+		staleAllowlist := maps.Clone(dfxUnmappedDashboardMarts)
+		staleAllowlist["m_retired_mart"] = true
+		problems := dfxPlanDashboardProblems(dfxPlan, dashMartForView, views, staleAllowlist)
+		want := "dfxUnmappedDashboardMarts lists m_retired_mart, which is not a view-backed mart in dfxPlan"
+		if !containsText(problems, want) {
+			t.Fatalf("expected %q, got %v", want, problems)
+		}
+	})
+}
+
+func TestDataformReadmeExemplarsPrerequisites(t *testing.T) {
+	files := dashLoadFileSet(t)
+	if problems := dfxValidateDocs(files); len(problems) != 0 {
+		t.Fatalf("deploy/dataform/README.md failed conformance:\n  %s", strings.Join(problems, "\n  "))
 	}
 }

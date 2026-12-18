@@ -274,11 +274,18 @@ transaction:
   carry the tag `otel_metric_marts` and are disabled unless
   `vars.enable_metric_exemplars_rollup` is `"true"`
   (`dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true`).
-  Traces-only deployments and `require_partition_filter` datasets without
-  `v_gen_ai_metric_exemplars` therefore never fail `otel_marts`.
+  Traces-only deployments and datasets where `otel_spans` enforces
+  `require_partition_filter` therefore never fail `otel_marts`.
 - **Own run window.** `stg_metric_exemplars_run_window` runs the same statements
   as `stg_run_window` and is committed only by `m_gen_ai_metric_exemplars`'s
   `post_operations` after its `DELETE` + `INSERT` commits.
+- **Scan size.** `m_gen_ai_metric_exemplars` filters `v_gen_ai_metric_exemplars`
+  on `metric_timestamp >= window_start` (pruning `otel_metrics` partitions to
+  the window), while the view joins `otel_spans_dedup` on `(trace_id, span_id)`
+  and a per-row `[-24h, +1h]` window without a constant `otel_spans.start_time`
+  filter and therefore reads all retained `otel_spans` partitions on each run
+  (bounded by `spans_partition_expiration_days`; for ad-hoc bounded span scans,
+  call `tvf_gen_ai_metric_exemplars`).
 - **CLS-safe projection.** `m_gen_ai_metric_exemplars` leaves out
   `span_status_message` so policy-tagged span status text is never copied into
   an untagged Dataform table under `enable_column_level_security`.
@@ -520,9 +527,17 @@ query over them cannot skip partitions. This package keeps working there:
   package, not the raw spans. It is therefore the only source of the trajectory
   on such a dataset.
 - `m_gen_ai_metric_exemplars` (`otel_metric_marts`, disabled unless
-  `vars.enable_metric_exemplars_rollup` is `"true"`) reads
-  `v_gen_ai_metric_exemplars`, so enable it only when `require_partition_filter`
-  is `false` or `allow_unprunable_views` is `true`.
+  `vars.enable_metric_exemplars_rollup` is `"true"`) queries
+  `v_gen_ai_metric_exemplars`, which joins `otel_spans` on a per-row time
+  window that BigQuery cannot statically prune. Even when
+  `allow_unprunable_views = true` (`auto_create.allow_unprunable_views: true`)
+  creates `v_gen_ai_metric_exemplars`, BigQuery rejects every query over it
+  while `otel_spans` enforces `require_partition_filter = true`. Enable
+  `vars.enable_metric_exemplars_rollup` only when `v_gen_ai_metric_exemplars`
+  exists and `otel_spans` does not require a partition filter
+  (`require_partition_filter = false`); when `otel_spans` enforces
+  `require_partition_filter = true`, keep `vars.enable_metric_exemplars_rollup`
+  at `"false"` and query `tvf_gen_ai_metric_exemplars` instead.
 
 The marts datasets themselves are ordinary tables without a partition-filter
 requirement.
@@ -605,6 +620,13 @@ likewise rebuilds the unprotected `stg_logs_run_window` with
 `window_start = 1970-01-01 00:00:00+00`, so `m_otel_log_volume_rollup` deletes
 every hour (`usage_hour >= window_start`) since that cutoff and only re-inserts
 hours still present in raw `otel_logs`, even if `protected: true` is set.
+For the opt-in metric exemplars mart (disabled by default), running
+`dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true --full-refresh`
+likewise rebuilds the unprotected `stg_metric_exemplars_run_window` with
+`window_start = 1970-01-01 00:00:00+00`, so `m_gen_ai_metric_exemplars` deletes
+every row (`metric_timestamp >= window_start`) since that cutoff and only
+re-inserts exemplars still present in `otel_metrics` (joined to surviving
+`otel_spans`), even if `protected: true` is set.
 For schema upgrades that must keep long-term expired history (or any
 `protected: true` table, which keeps its existing schema on `--full-refresh`),
 add nullable columns in place with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`
@@ -612,7 +634,8 @@ followed by a normal incremental run. Apply the raw retention check to every
 post-migration run (both that first ordinary incremental run and any targeted
 `--vars=run_timestamp=...` or widened-lookback re-run; see
 [When to run](#when-to-run)): verify `stg_run_window` (or `stg_logs_run_window`
-for the opt-in log rollup) has no uncommitted `is_committed = FALSE` row from an
+for the opt-in log rollup, or `stg_metric_exemplars_run_window` for the opt-in
+metric exemplars mart) has no uncommitted `is_committed = FALSE` row from an
 earlier failed run or failed full refresh, and keep both the resulting
 `window_start` (after subtracting the lookback) and, for `otel_marts`, the
 entire first UTC date `DATE(window_start)` deleted by `m_gen_ai_sessions_daily`
