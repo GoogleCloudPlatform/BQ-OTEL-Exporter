@@ -37,6 +37,7 @@ func (f *otlpHeaderFlag) Set(value string) error {
 // otlpFlagValues holds the flags that configure the -otlp-endpoint sink.
 type otlpFlagValues struct {
 	endpoint    string
+	protocol    string
 	headers     []string
 	caFile      string
 	insecure    bool
@@ -49,12 +50,21 @@ type otlpFlagValues struct {
 func (v otlpFlagValues) sinkOptions(set map[string]bool) (quarantinereplay.OTLPHTTPSinkOptions, error) {
 	var opts quarantinereplay.OTLPHTTPSinkOptions
 	if v.endpoint == "" {
-		for _, name := range []string{"otlp-header", "otlp-ca-file", "otlp-insecure", "otlp-compression"} {
+		for _, name := range []string{"otlp-protocol", "otlp-header", "otlp-ca-file", "otlp-insecure", "otlp-compression"} {
 			if set[name] {
 				return opts, fmt.Errorf("-%s needs -otlp-endpoint", name)
 			}
 		}
 		return opts, nil
+	}
+	protocol := v.protocol
+	if protocol == "" && !set["otlp-protocol"] {
+		protocol = quarantinereplay.OTLPProtocolHTTP
+	}
+	switch protocol {
+	case quarantinereplay.OTLPProtocolHTTP, quarantinereplay.OTLPProtocolGRPC:
+	default:
+		return opts, fmt.Errorf("invalid -otlp-protocol %q: want %q or %q", v.protocol, quarantinereplay.OTLPProtocolHTTP, quarantinereplay.OTLPProtocolGRPC)
 	}
 	switch v.compression {
 	case "", quarantinereplay.OTLPCompressionNone, quarantinereplay.OTLPCompressionGzip:
@@ -71,6 +81,11 @@ func (v otlpFlagValues) sinkOptions(set map[string]bool) (quarantinereplay.OTLPH
 	headers, err := quarantinereplay.ParseOTLPHeaders(v.headers, os.LookupEnv)
 	if err != nil {
 		return opts, fmt.Errorf("invalid -otlp-header: %w", err)
+	}
+	if protocol == quarantinereplay.OTLPProtocolGRPC {
+		if err := quarantinereplay.ValidateOTLPGRPCHeaders(headers); err != nil {
+			return opts, fmt.Errorf("invalid -otlp-header: %w", err)
+		}
 	}
 	opts.Headers = headers
 	if v.caFile != "" {
