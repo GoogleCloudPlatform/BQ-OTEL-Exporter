@@ -145,7 +145,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `offload.bucket` | `string` | `""` | v0.0.1 | stable | Destination bucket name without `gs://`; required when enabled. |
 | `offload.prefix` | `string` | `"otel-offload"` | v0.0.1 | stable | Object key prefix within the bucket. |
 | `offload.authorizer` | `string` | `""` | v0.0.1 | stable | BigQuery connection resource recorded in `ObjectRef.authorizer`. |
-| `offload.kms_key_name` | `string` | `""` | v0.4.0 | stable | Cloud KMS key (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) sent as `kmsKeyName` on GCS payload offload uploads; does not inherit top-level `kms_key_name`. |
+| `offload.kms_key_name` | `string` | `""` | v0.4.0 | stable | Cloud KMS key (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) sent as `kmsKeyName` on newly uploaded GCS payload offload objects; independent of top-level `kms_key_name`. Must reside in the bucket's location (`locations/global` is rejected), and the bucket project's Cloud Storage service agent (`service-<PROJECT_NUMBER>@gs-project-accounts.iam.gserviceaccount.com`) must hold `roles/cloudkms.cryptoKeyEncrypterDecrypter` on the key. Applies to new writes only: `HTTP 412` content-addressed dedup reuses a matching object from the same UTC day without checking its existing KMS key (enforce uniform encryption via a bucket default KMS key or org policy). |
 | `offload.min_bytes` | `int` | `262144` | v0.0.1 | stable | Smallest value offloaded (256 KiB); positive when enabled. |
 | `offload.max_object_bytes` | `int` | `67108864` | v0.0.1 | stable | Largest value eligible for offload (64 MiB). |
 | `offload.max_concurrency` | `int` | `8` | v0.0.1 | stable | Concurrent uploads within one offload batch; positive when enabled. |

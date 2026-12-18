@@ -1133,12 +1133,24 @@ func hasSpaceOrControl(s string) bool {
 	return false
 }
 
+func kmsKeyLocation(value string) string {
+	parts := strings.Split(value, "/")
+	if len(parts) != 8 {
+		return ""
+	}
+	return parts[3]
+}
+
 func (cfg *Config) validateOffload() []error {
 	var errs []error
 	o := cfg.Offload
 
 	if err := validateKMSKeyName("offload.kms_key_name", o.KMSKeyName); err != nil {
 		errs = append(errs, err)
+	} else if loc := kmsKeyLocation(o.KMSKeyName); strings.EqualFold(loc, "global") {
+		errs = append(errs, fmt.Errorf(
+			"offload.kms_key_name %q uses location %q, which Cloud Storage CMEK does not support; use a Cloud KMS key in the bucket's location",
+			o.KMSKeyName, loc))
 	}
 	if o.MinBytes < 0 {
 		errs = append(errs, errors.New("offload.min_bytes must not be negative"))

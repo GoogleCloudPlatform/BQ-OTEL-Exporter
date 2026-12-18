@@ -2298,6 +2298,24 @@ func TestValidateOffloadKMSKeyName(t *testing.T) {
 		}
 	}
 
+	t.Run("rejects_global_location_for_gcs_cmek", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			for _, loc := range []string{"global", "GLOBAL"} {
+				key := "projects/my-project/locations/" + loc + "/keyRings/otel-ring/cryptoKeys/offload-key"
+				cfg := validConfig()
+				cfg.Offload.Enabled = enabled
+				if enabled {
+					cfg.Offload.Bucket = "my-offload-bucket"
+				}
+				cfg.Offload.KMSKeyName = key
+				err := cfg.Validate()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "Cloud Storage CMEK does not support")
+				assert.Contains(t, err.Error(), "offload.kms_key_name")
+			}
+		}
+	})
+
 	t.Run("consistent_with_top_level_and_quarantine_kms_key_name", func(t *testing.T) {
 		for _, bad := range []string{
 			validKey + "?alt=json",

@@ -8501,6 +8501,9 @@ func TestStartWiresOffloadKMSKeyNameEndToEnd(t *testing.T) {
 		}
 
 		cfg := validConfig()
+		// Top-level kms_key_name applies to BigQuery resources only and must not
+		// be inherited into GCS payload offload uploads when offload.kms_key_name is unset.
+		cfg.KMSKeyName = "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/bq-only"
 		cfg.Endpoint.URL = "localhost:19050"
 		cfg.Endpoint.Insecure = true
 		cfg.Endpoint.WithoutAuthentication = true
@@ -8592,6 +8595,52 @@ func TestStartWiresOffloadKMSKeyNameEndToEnd(t *testing.T) {
 		}
 		if memStore.Count() != 1 {
 			t.Fatalf("memStore.Count() = %d, want 1", memStore.Count())
+		}
+	})
+
+	t.Run("fail_closed_when_blob_store_lacks_cmek_support", func(t *testing.T) {
+		origWriter := newManagedWriterClient
+		origBlob := newBlobStore
+		t.Cleanup(func() {
+			newManagedWriterClient = origWriter
+			newBlobStore = origBlob
+		})
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return nil, nil
+		}
+		newBlobStore = func(context.Context, ...option.ClientOption) (offload.BlobStore, error) {
+			return &funcBlobStore{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "cmek-fail-closed-bucket"
+		cfg.Offload.KMSKeyName = wantKey
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatalf("newTracesExporter() error = %v", err)
+		}
+		err = e.start(context.Background(), nil)
+		if err == nil {
+			t.Fatal("start() = nil, want fail-closed error when blob store does not implement KMSKeySetter")
+		}
+		if !strings.Contains(err.Error(), "does not support CMEK") {
+			t.Fatalf("start() error = %v, want substring %q", err, "does not support CMEK")
+		}
+		if strings.Contains(err.Error(), wantKey) {
+			t.Fatalf("start() error leaked KMS key name: %v", err)
+		}
+		if e.offloader.Store() != nil {
+			t.Fatal("e.offloader.Store() was attached despite CMEK fail-closed error")
 		}
 	})
 }

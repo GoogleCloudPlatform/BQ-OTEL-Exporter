@@ -6229,6 +6229,61 @@ func TestGCSBlobStoreKMSKeyName(t *testing.T) {
 		}
 	})
 
+	t.Run("set_kms_key_name_clear_to_empty_omits_param", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		var (
+			mu        sync.Mutex
+			seenKeys  []string
+			seenFlags []bool
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenFlags = append(seenFlags, r.URL.Query().Has("kmsKeyName"))
+			seenKeys = append(seenKeys, r.URL.Query().Get("kmsKeyName"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":"8","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStoreWithConfig(
+			t.Context(),
+			GCSBlobStoreConfig{KMSKeyName: wantKey},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStoreWithConfig() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		if _, err := store.WriteObject(t.Context(), bucket, object+"-1", "text/plain", []byte("one")); err != nil {
+			t.Fatalf("WriteObject(1) error = %v", err)
+		}
+		store.SetKMSKeyName("")
+		if store.KMSKeyName() != "" {
+			t.Fatalf("store.KMSKeyName() after clear = %q, want empty", store.KMSKeyName())
+		}
+		if _, err := store.WriteObject(t.Context(), bucket, object+"-2", "text/plain", []byte("two")); err != nil {
+			t.Fatalf("WriteObject(2) error = %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenFlags) != 2 {
+			t.Fatalf("upload count = %d, want 2", len(seenFlags))
+		}
+		if !seenFlags[0] || seenKeys[0] != wantKey {
+			t.Fatalf("first upload = (has=%v, key=%q), want (true, %q)", seenFlags[0], seenKeys[0], wantKey)
+		}
+		if seenFlags[1] {
+			t.Fatalf("second upload unexpectedly carried kmsKeyName=%q after SetKMSKeyName(\"\")", seenKeys[1])
+		}
+	})
+
 	t.Run("upload_error_does_not_leak_kms_key_name", func(t *testing.T) {
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
