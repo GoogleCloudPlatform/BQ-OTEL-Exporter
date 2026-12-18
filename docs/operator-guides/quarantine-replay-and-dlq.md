@@ -4,14 +4,14 @@ The `bq-quarantine-replay` CLI reads quarantined rows from the BigQuery
 `otel_quarantine` table (or a JSONL/JSON array file export), filters them by
 signal, error code, and time window, reconstructs OTLP traces, logs, and
 metrics, and writes replayed OTLP JSON envelopes to a file or sends them to an
-OTLP/HTTP receiver.
+OTLP/HTTP or OTLP/gRPC receiver.
 
 ## Flags
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-input` | string | `-` | Path to quarantine JSONL or JSON array file (`-` for stdin). |
-| `-output` | string | `-` | Path to write replayed OTLP JSONL (`-` for stdout; created with owner-only `0600` file mode and synced on checkpoint advances; without `-checkpoint-file`, non-empty regular single-link non-symlink files without special mode bits (`setuid`/`setgid`/`sticky`) on Linux and Windows stage the first non-empty write in a sibling `.bq-replay-tmp-*` temp file after verifying owner, group, mode, and ACL/SDDL parity (hard-link detection covers Unix `Nlink > 1` and Windows `NumberOfLinks > 1`), then replace the target inode on commit so a failing first write/sync discards the temp file without altering existing bytes while a later succeeding record can still replace the saved output; platforms without staged ACL verification such as macOS/BSD, empty targets, special mode bits, symlinks, hard links, owner/mode/ACL mismatches, read-only/bind-mounted targets, and uncatchable crashes such as `SIGKILL` fall back to or can truncate in place or leave a `.bq-replay-tmp-*` file). |
+| `-output` | string | `-` | Path to write replayed OTLP JSONL, writing one JSON envelope line per exported batch when `-batch-size > 1` (`-` for stdout; created with owner-only `0600` file mode and synced on checkpoint advances; without `-checkpoint-file`, non-empty regular single-link non-symlink files without special mode bits (`setuid`/`setgid`/`sticky`) on Linux and Windows stage the first non-empty write in a sibling `.bq-replay-tmp-*` temp file after verifying owner, group, mode, and ACL/SDDL parity (hard-link detection covers Unix `Nlink > 1` and Windows `NumberOfLinks > 1`), then replace the target inode on commit so a failing first write/sync discards the temp file without altering existing bytes while a later succeeding record can still replace the saved output; platforms without staged ACL verification such as macOS/BSD, empty targets, special mode bits, symlinks, hard links, owner/mode/ACL mismatches, read-only/bind-mounted targets, and uncatchable crashes such as `SIGKILL` fall back to or can truncate in place or leave a `.bq-replay-tmp-*` file). |
 | `-signal` | string | `""` | Optional comma-separated signal filter (`spans`, `logs`, `metrics`). |
 | `-error-code` | string | `""` | Optional comma-separated error_code filter (e.g. `OVERSIZE_ROW,ROW_ERROR`). |
 | `-since` | string | `""` | Optional inclusive lower bound on ingest_time (RFC3339). |
@@ -22,12 +22,14 @@ OTLP/HTTP receiver.
 | `-bq-dataset` | string | `""` | BigQuery dataset that holds the quarantine table (with `-bq-project`). |
 | `-bq-table` | string | `otel_quarantine` | BigQuery quarantine table (with `-bq-project` and `-bq-dataset`). |
 | `-bq-location` | string | `""` | BigQuery dataset and query job location (optional; auto-detected from dataset metadata when empty). |
-| `-otlp-endpoint` | string | `""` | Send replayed batches to this OTLP/HTTP receiver instead of `-output`, e.g. `http://localhost:4318`. The URL must not contain `user:password@`; send credentials with `-otlp-header`. |
-| `-otlp-header` | string (repeatable) | none | Extra HTTP header for every `-otlp-endpoint` request, as `Name=Value`; repeat the flag for more headers. `${NAME}` or `${env:NAME}` in the value is replaced with that environment variable, which keeps a credential out of the command line; an unset or empty variable is an error. Because a header can carry a credential, headers need an `https://` endpoint or a loopback host (`localhost`, `127.0.0.0/8`, or `::1`): `http://` to any other host is rejected, and over loopback `http://` the tool connects only to loopback addresses and uses no proxy. Header values are never printed. |
-| `-otlp-ca-file` | string | `""` | PEM bundle of CA certificates that verifies an `https://` `-otlp-endpoint` instead of the system roots. |
-| `-otlp-insecure` | bool | `false` | Skip TLS certificate verification for an `https://` `-otlp-endpoint`. Accepted only when the endpoint host is loopback (`localhost`, `127.0.0.0/8`, or `::1`); the tool then connects only to loopback addresses and uses no proxy. Cannot be combined with `-otlp-ca-file`. |
-| `-otlp-compression` | string | `""` | Compression of `-otlp-endpoint` request bodies: `gzip`, or `none` or empty for no compression. |
-| `-rate-limit` | float64 | `0` | Maximum records replayed per second (0 means no limit). |
+| `-otlp-endpoint` | string | `""` | Send replayed batches to this OTLP receiver instead of `-output`, e.g. `http://localhost:4318` for `-otlp-protocol=http` or `https://collector.example.com:4317` (or bare `host:port`, defaulting to port `4317` over TLS 1.2+) for `-otlp-protocol=grpc`. Plain `http://` with `-otlp-protocol=grpc` is permitted only on loopback hosts (`localhost`, `127.0.0.0/8`, or `::1`), and gRPC targets must not carry URL paths, queries, or fragments. The URL must not contain `user:password@`; send credentials with `-otlp-header`. |
+| `-otlp-protocol` | string | `http` | OTLP transport protocol for `-otlp-endpoint`: `http` (binary protobuf over HTTP) or `grpc` (OTLP/gRPC). Needs `-otlp-endpoint` when set explicitly; an explicit empty `-otlp-protocol=""` is rejected with exit status `2`. |
+| `-otlp-header` | string (repeatable) | none | Extra HTTP header (or outgoing gRPC metadata entry with `-otlp-protocol=grpc`) for every `-otlp-endpoint` request, as `Name=Value`; repeat the flag for more headers. `${NAME}` or `${env:NAME}` in the value is replaced with that environment variable, which keeps a credential out of the command line; an unset or empty variable is an error. With `-otlp-protocol=grpc`, header names must use ASCII `[0-9a-zA-Z_.-]` (sent as lowercase metadata; gRPC reserved headers, RFC 9113 HTTP/2 connection-specific headers such as `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, and `upgrade`, `-bin` binary headers, and non-ASCII values are rejected at startup). Because a header can carry a credential, headers need an `https://` (or TLS `host:port`) endpoint or a loopback host (`localhost`, `127.0.0.0/8`, or `::1`): `http://` to any other host is rejected, and over loopback `http://` the tool connects only to loopback addresses and uses no proxy. Header values are never printed. |
+| `-otlp-ca-file` | string | `""` | PEM bundle of CA certificates that verifies a TLS `-otlp-endpoint` (`https://` or gRPC `host:port`) instead of the system roots. |
+| `-otlp-insecure` | bool | `false` | Skip TLS certificate verification for a TLS `-otlp-endpoint`. Accepted only when the endpoint host is loopback (`localhost`, `127.0.0.0/8`, or `::1`); the tool then connects only to loopback addresses and uses no proxy. Cannot be combined with `-otlp-ca-file`. |
+| `-otlp-compression` | string | `""` | Compression of `-otlp-endpoint` requests: `gzip` (HTTP `Content-Encoding: gzip` or gRPC `gzip` compressor), or `none` or empty for no compression. |
+| `-batch-size` | int | `1` | Maximum contiguous same-signal records (`1`..`10000`) coalesced into one export batch (one OTLP request for `-otlp-endpoint`, or one JSONL envelope line for `-output`). Checkpoints advance monotonically only after a batch is acknowledged; on payload-level permanent rejections (`400`, `413`, gRPC `InvalidArgument` or `FailedPrecondition`, or `partial_success` with rejected items) or transport/proxy batch-size overflows (gRPC `ResourceExhausted` message-size overflow or L7 proxy HTTP `413` `Unknown`), multi-record batches recursively binary-bisect to deliver valid siblings while isolating poison-pill records. |
+| `-rate-limit` | float64 | `0` | Maximum records admitted per second (`0` means no limit). Uses a token bucket (`1` initial token, `max(1, rate)` burst capacity) as records enter the replay buffer; coalesced `-batch-size` flushes and recursive bisection or transport retries can therefore emit bursty wire requests without consuming extra tokens. |
 | `-checkpoint-file` | string | `""` | File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record. |
 | `-format` | string | `text` | Summary format: `text` (a line on stderr) or `json` (one JSON object on stdout with the counters of the text summary and, when a started replay or output finish fails, an `error` field; pre-replay setup errors such as input/output open or client auth failures write to stderr and exit 1 without JSON on stdout; needs `-output` set to a file, `-otlp-endpoint`, or `-dry-run`). |
 | `-credentials-file` | string | `""` | Path to a Google credentials JSON file (mutually exclusive with `-impersonate-service-account`). |
@@ -87,6 +89,67 @@ bq-quarantine-replay \
   -format=json \
   -checkpoint-file=/tmp/replay.ckpt
 ```
+
+### Batched OTLP/gRPC Replay and Poison-Pill Isolation
+
+For high-throughput recovery against an OpenTelemetry Collector OTLP/gRPC
+receiver, set `-otlp-protocol=grpc` and raise `-batch-size` to coalesce
+contiguous same-signal records into single `Export*ServiceRequest` calls:
+
+```bash
+bq-quarantine-replay \
+  -bq-project=my-project \
+  -bq-dataset=otel \
+  -otlp-endpoint=https://collector.example.com:4317 \
+  -otlp-protocol=grpc \
+  -batch-size=64 \
+  -otlp-header='Authorization=Bearer ${env:OTLP_TOKEN}' \
+  -otlp-ca-file=/etc/ssl/private-ca.pem \
+  -otlp-compression=gzip \
+  -format=json \
+  -checkpoint-file=/tmp/replay-grpc.ckpt
+```
+
+When `-batch-size` exceeds `1`:
+
+- **Coalescing and boundary flushes:** Up to `-batch-size` (`1`..`10000`)
+  contiguous matching records of the same canonical signal (`spans`, `logs`, or
+  `metrics`) are merged into a single export request (or a single OTLP JSONL
+  envelope line when writing to `-output`), flushing buffered records before
+  signal changes, filtered rows, decode errors, and end-of-input.
+- **Poison-pill and oversize-batch binary bisection:** Multi-record batches
+  recursively binary-bisect in left-to-right order on payload-level permanent
+  rejections and transport/proxy message-size overflows so valid sibling records
+  are delivered and checkpointed while only genuinely poison-pill single records
+  are counted in `failed_export`:
+
+  | Receiver response | Transport retry | Multi-record batch (`len > 1`) | Single record (`len == 1`) & `-checkpoint-file` |
+  |---|---|---|---|
+  | OTLP/HTTP `400`, OTLP/gRPC `InvalidArgument` or `FailedPrecondition`, or OTLP `partial_success` (`rejected_* > 0`) | None | Binary-bisects to isolate poison-pill record(s) | Permanent failure (`failed_export`); checkpoint advances past the poison record |
+  | OTLP/HTTP `413` | None | Binary-bisects (succeeds with `0` failed records once sub-batches fit) | Permanent failure (`failed_export`); checkpoint advances |
+  | OTLP/gRPC `ResourceExhausted` transport message-size overflow (without `RetryInfo` or `QuotaFailure` details), or OTLP/gRPC `Unknown` from an L7 proxy HTTP `413` (`unexpected HTTP status code received from server: 413`, without `RetryInfo` or `QuotaFailure` details) | None | Binary-bisects immediately without backoff | Non-permanent failure (`failed_export`); stops **without** advancing `-checkpoint-file` so raising receiver/proxy size limits can recover the record |
+  | OTLP/HTTP `429`, `502`, `503`, `504`, or network errors; OTLP/gRPC `Unavailable`, `DeadlineExceeded`, quota/throttling `ResourceExhausted` (including any `ResourceExhausted` carrying `RetryInfo` or `QuotaFailure`), `Internal`, `Aborted`, general `Unknown`, or server-side `Canceled` | Up to `5` attempts (`Retry-After` / `RetryInfo` or `500ms` exponential backoff) | Never bisected (whole batch counts in `failed_export`; stops **without** advancing `-checkpoint-file`) | Non-permanent failure (`failed_export`); stops **without** advancing `-checkpoint-file` |
+  | OTLP/HTTP `401`, `403`, and all other non-2xx/non-retried HTTP responses (e.g., `3xx` redirects, `404`, `408`, `422`, `500`, `501`, or malformed `2xx` responses); OTLP/gRPC `Unauthenticated`, `PermissionDenied`, `Unimplemented`, and all other non-retried gRPC codes (e.g., `NotFound`, `AlreadyExists`, `OutOfRange`, `DataLoss`) | None | Never bisected (whole batch counts in `failed_export`; stops **without** advancing `-checkpoint-file`) | Non-permanent failure (`failed_export`); stops **without** advancing `-checkpoint-file` |
+
+- **`partial_success` duplicate delivery trade-off:** Because OTLP
+  `partial_success` reports `rejected_*` counts without identifying which record
+  indices failed, bisecting a batch of `N` records after `partial_success`
+  re-sends already-accepted sibling records across bisect sub-slices — up to
+  `ceil(log2 N) + 1` deliveries for a sibling sharing a poison pill's half at
+  every depth (for example, up to `7` deliveries at `-batch-size=64`). For
+  non-idempotent signals such as logs and delta-temporality metrics, operators
+  whose receivers return `partial_success` and require `at-most-once` delivery
+  should keep `-batch-size=1`.
+- **Rate-limit interaction (`-rate-limit` with `-batch-size`):** `-rate-limit`
+  meters record admission into the replay buffer (`1` token per matched record,
+  starting with `1` token and holding up to `max(1, rate)` tokens after an idle
+  second) rather than wire RPCs. Coalesced batches emit as a single burst once
+  `-batch-size` records accumulate (or up to `1` second of buffered tokens flush
+  at once), and transport retries or recursive bisection sub-requests re-send
+  already-admitted records without consuming additional rate-limit tokens.
+- **Checkpoint monotonicity:** Checkpoints bind to the protocol-qualified sink
+  target (`otlp:` vs `otlp+grpc:`) and advance only after a batch or bisected
+  sub-slice is acknowledged.
 
 ### Resuming a Crashed Run
 
