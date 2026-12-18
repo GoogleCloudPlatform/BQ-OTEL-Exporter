@@ -49,13 +49,17 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/api/option"
 
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/backfill"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 // storageClientOptions and writeClientOptions return extra options for the
@@ -64,6 +68,9 @@ import (
 var (
 	storageClientOptions = func() []option.ClientOption { return nil }
 	writeClientOptions   = func() []option.ClientOption { return nil }
+
+	bqProjectPattern    = regexp.MustCompile(`^(?:[a-z0-9.-]+\.[a-z]{2,}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
+	bqIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 )
 
 func main() {
@@ -96,8 +103,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var valuePatterns patterns
 	var (
 		source                   = fs.String("source-gcs-prefix", "", "gs://bucket/prefix whose .jsonl and .jsonl.gz objects are appended; end it with / to select one folder (required)")
-		project                  = fs.String("project", "", "BigQuery project that holds -dataset (required)")
-		dataset                  = fs.String("dataset", "", "BigQuery dataset the exporter writes to (required)")
+		configPath               = fs.String("config", "", "Path to an OpenTelemetry Collector YAML config file (or /dev/stdin) whose bigquery exporter block supplies defaults; explicit CLI flags override YAML values")
+		exporterID               = fs.String("exporter", "", "BigQuery exporter component ID in -config (\"bigquery\" or \"bigquery/<name>\"); required when -config defines multiple bigquery exporters")
+		project                  = fs.String("project", "", "BigQuery project that holds -dataset (required unless supplied by -config)")
+		dataset                  = fs.String("dataset", "", "BigQuery dataset the exporter writes to (required unless supplied by -config)")
+		checkpointFile           = fs.String("checkpoint-file", "", "Path to an append-only JSONL object-completion ledger (mode 0600, 32 MiB cap) for resuming interrupted backfills; under -dry-run, an existing checkpoint is read without creating or modifying it")
+		startTimeRaw             = fs.String("start-time", "", "Inclusive lower record timestamp bound in RFC3339 / RFC3339Nano format (ts >= start-time); records with unset zero timestamps are excluded")
+		endTimeRaw               = fs.String("end-time", "", "Exclusive upper record timestamp bound in RFC3339 / RFC3339Nano format (ts < end-time); records with unset zero timestamps are excluded")
 		signalName               = fs.String("signal", backfill.SignalAuto, "Signal to append: traces, logs, metrics, or auto for every signal found")
 		batchSize                = fs.Int("batch-size", backfill.DefaultBatchSize, "Rows per append")
 		maxWorkers               = fs.Int("max-workers", backfill.DefaultMaxWorkers, "Objects read and appended at once")
@@ -134,7 +146,98 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		return usage("unexpected arguments %q", fs.Args())
 	}
-	if *source == "" || *project == "" || *dataset == "" {
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	if *exporterID != "" && *configPath == "" {
+		return usage("-exporter requires -config")
+	}
+
+	var (
+		yamlExp    *bigqueryexporter.Config
+		yamlExtras *yamlAuthExtras
+	)
+	cliDisableRedact := visited["redact"] && !*redactEnabled
+	if *configPath != "" {
+		loaded, err := LoadCollectorConfigWithOptions(*configPath, *exporterID, LoadCollectorConfigOptions{
+			OverriddenFlags:  visited,
+			DisableRedaction: cliDisableRedact,
+			Signal:           *signalName,
+		})
+		if err != nil {
+			return usage("%v", err)
+		}
+		yamlExp = loaded.Exporter
+		yamlExtras, err = applyYAMLAuthAndEndpoint(yamlExp, authFlags, visited)
+		if err != nil {
+			return usage("%v", err)
+		}
+	}
+
+	effProject := *project
+	effDataset := *dataset
+	effTracesTable := *tracesTable
+	effLogsTable := *logsTable
+	effMetricsTable := *metricsTable
+	effStreamPoolSize := *streamPoolSize
+	streamPoolSource := "-stream-pool-size"
+	tracesTableSource := "-traces-table"
+	logsTableSource := "-logs-table"
+	metricsTableSource := "-metrics-table"
+	effLogNameAttribute := *logNameAttribute
+	effInsertIDAttribute := *insertIDAttribute
+	var (
+		effLimits             *transform.Limits
+		effSynthesizeInsertID *bool
+	)
+	if yamlExp != nil {
+		if !visited["project"] {
+			effProject = yamlExp.Project
+		}
+		if !visited["dataset"] {
+			effDataset = yamlExp.Dataset
+		}
+		if signalSelected(*signalName, backfill.SignalTraces) && !visited["traces-table"] {
+			effTracesTable = yamlExp.Traces.Table
+			tracesTableSource = "traces.table"
+		}
+		if signalSelected(*signalName, backfill.SignalLogs) {
+			if !visited["logs-table"] {
+				effLogsTable = yamlExp.Logs.Table
+				logsTableSource = "logs.table"
+			}
+			if !visited["log-name-attribute"] {
+				effLogNameAttribute = yamlExp.Logs.LogNameAttribute
+			}
+			if !visited["insert-id-attribute"] {
+				effInsertIDAttribute = yamlExp.Logs.InsertIDAttribute
+			}
+			synth := yamlExp.Logs.SynthesizeInsertID
+			effSynthesizeInsertID = &synth
+		}
+		if signalSelected(*signalName, backfill.SignalMetrics) && !visited["metrics-table"] {
+			effMetricsTable = yamlExp.Metrics.Table
+			metricsTableSource = "metrics.table"
+		}
+		if !visited["stream-pool-size"] {
+			effStreamPoolSize = yamlExp.Write.StreamPoolSize
+			streamPoolSource = "write.stream_pool_size"
+		}
+		lim := transform.Limits{
+			MaxAttributeCount:    yamlExp.Limits.MaxAttributeCount,
+			MaxEventCount:        yamlExp.Limits.MaxEventCount,
+			MaxLinkCount:         yamlExp.Limits.MaxLinkCount,
+			MaxNestingDepth:      yamlExp.Limits.MaxNestingDepth,
+			MaxCollectionSize:    yamlExp.Limits.MaxCollectionSize,
+			MaxAttributeKeyBytes: yamlExp.Limits.MaxAttributeKeyBytes,
+			MaxValueBytes:        yamlExp.Limits.MaxValueBytes,
+		}
+		effLimits = &lim
+	}
+
+	if *source == "" || effProject == "" || effDataset == "" {
 		return usage("-source-gcs-prefix, -project, and -dataset are required")
 	}
 	if *format != "text" && *format != "json" {
@@ -151,8 +254,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return usage("invalid %s %d: want a positive number", n.name, n.value)
 		}
 	}
-	if *streamPoolSize < 1 || *streamPoolSize > backfill.MaxStreamPoolSize {
-		return usage("invalid -stream-pool-size %d: want between 1 and %d", *streamPoolSize, backfill.MaxStreamPoolSize)
+	if effStreamPoolSize < 1 || effStreamPoolSize > backfill.MaxStreamPoolSize {
+		return usage("invalid %s %d: want between 1 and %d", streamPoolSource, effStreamPoolSize, backfill.MaxStreamPoolSize)
+	}
+	for _, tbl := range []struct {
+		source string
+		value  string
+	}{
+		{tracesTableSource, effTracesTable},
+		{logsTableSource, effLogsTable},
+		{metricsTableSource, effMetricsTable},
+	} {
+		if tbl.value == "" {
+			return usage("invalid %s: must not be empty", tbl.source)
+		}
+	}
+	var startTime, endTime *time.Time
+	if *startTimeRaw != "" {
+		parsed, err := backfill.ParseTimeBound(*startTimeRaw)
+		if err != nil {
+			return usage("invalid -start-time %q: %v", *startTimeRaw, err)
+		}
+		startTime = &parsed
+	}
+	if *endTimeRaw != "" {
+		parsed, err := backfill.ParseTimeBound(*endTimeRaw)
+		if err != nil {
+			return usage("invalid -end-time %q: %v", *endTimeRaw, err)
+		}
+		endTime = &parsed
 	}
 	if err := authFlags.Validate(); err != nil {
 		return usage("%v", err)
@@ -160,52 +290,88 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := authFlags.ValidateBigQueryWriteEndpoint(); err != nil {
 		return usage("%v", err)
 	}
+
 	var keys []string
 	for _, k := range strings.Split(*redactKeys, ",") {
 		if k = strings.TrimSpace(k); k != "" {
 			keys = append(keys, k)
 		}
 	}
-	visited := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
+	effBlockedKeys := keys
+	effDisableDefaultKeys := *redactDisableDefaultKeys
+	effValuePatterns := []string(valuePatterns)
+	effMaskReplacement := *redactMaskReplacement
+	effRedactLogBody := *redactLogBody
 	redactOn := *redactEnabled
+	if yamlExp != nil && !cliDisableRedact {
+		if !visited["redact-keys"] {
+			effBlockedKeys = append([]string(nil), yamlExp.Redaction.BlockedKeys...)
+		}
+		if !visited["redact-disable-default-keys"] {
+			effDisableDefaultKeys = yamlExp.Redaction.DisableDefaultKeys
+		}
+		if !visited["redact-value-pattern"] {
+			effValuePatterns = append([]string(nil), yamlExp.Redaction.BlockedValuePatterns...)
+		}
+		if !visited["redact-mask-replacement"] {
+			effMaskReplacement = yamlExp.Redaction.MaskReplacement
+		}
+		if !visited["redact-log-body"] {
+			effRedactLogBody = yamlExp.Redaction.RedactLogBody
+		}
+	}
 	if !visited["redact"] {
-		redactOn = visited["redact-keys"] ||
+		cliRedactOther := visited["redact-keys"] ||
 			visited["redact-disable-default-keys"] ||
 			visited["redact-value-pattern"] ||
 			visited["redact-mask-replacement"] ||
 			visited["redact-log-body"]
+		switch {
+		case cliRedactOther:
+			redactOn = true
+		case yamlExp != nil:
+			redactOn = yamlExp.Redaction.Enabled
+		default:
+			redactOn = false
+		}
 	}
+
 	cfg := backfill.Config{
 		Source:               *source,
-		Project:              *project,
-		Dataset:              *dataset,
+		Project:              effProject,
+		Dataset:              effDataset,
 		Signal:               *signalName,
-		TracesTable:          *tracesTable,
-		LogsTable:            *logsTable,
-		MetricsTable:         *metricsTable,
+		TracesTable:          effTracesTable,
+		LogsTable:            effLogsTable,
+		MetricsTable:         effMetricsTable,
 		BatchSize:            *batchSize,
 		MaxWorkers:           *maxWorkers,
-		StreamPoolSize:       *streamPoolSize,
+		StreamPoolSize:       effStreamPoolSize,
 		DryRun:               *dryRun,
+		CheckpointFile:       *checkpointFile,
+		StartTime:            startTime,
+		EndTime:              endTime,
+		Limits:               effLimits,
+		SynthesizeInsertID:   effSynthesizeInsertID,
 		Redact:               redactOn,
-		BlockedKeys:          keys,
-		DisableDefaultKeys:   *redactDisableDefaultKeys,
-		BlockedValuePatterns: valuePatterns,
-		MaskReplacement:      *redactMaskReplacement,
-		RedactLogBody:        *redactLogBody,
-		LogNameAttribute:     *logNameAttribute,
-		InsertIDAttribute:    *insertIDAttribute,
+		BlockedKeys:          effBlockedKeys,
+		DisableDefaultKeys:   effDisableDefaultKeys,
+		BlockedValuePatterns: effValuePatterns,
+		MaskReplacement:      effMaskReplacement,
+		RedactLogBody:        effRedactLogBody,
+		LogNameAttribute:     effLogNameAttribute,
+		InsertIDAttribute:    effInsertIDAttribute,
 		MaxAttempts:          *maxAttempts,
 		MaxLineBytes:         *maxLineBytes,
 	}
 	if err := cfg.Validate(); err != nil {
 		return usage("%v", err)
 	}
+	if err := validateBigQueryIdentifiers(effProject, effDataset, effTracesTable, effLogsTable, effMetricsTable, tracesTableSource, logsTableSource, metricsTableSource); err != nil {
+		return usage("%v", err)
+	}
 
-	storageOpts, closeStorageAuth, err := authFlags.StorageOptions(ctx, nil, storageClientOptions()...)
+	storageOpts, closeStorageAuth, err := resolveStorageClientOptions(ctx, authFlags, yamlExtras, storageClientOptions()...)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
 		return 1
@@ -216,7 +382,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	// A dry run appends nothing, so it resolves no Storage Write API client
 	// options and loads no BigQuery credentials.
 	if !*dryRun {
-		writeOpts, closeWriteAuth, werr := authFlags.BigQueryWriteOptions(ctx, writeClientOptions()...)
+		writeOpts, closeWriteAuth, werr := resolveWriteClientOptions(ctx, authFlags, yamlExtras, writeClientOptions()...)
 		if werr != nil {
 			_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", werr)
 			return 1
@@ -249,6 +415,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	report, err := backfill.Run(ctx, cfg)
 	if report == nil {
 		// The run could not start, so there is nothing to report.
+		if errors.Is(err, backfill.ErrCheckpointMismatch) {
+			return usage("%v", err)
+		}
 		_, _ = fmt.Fprintf(stderr, "bq-otel-backfill: %v\n", err)
 		return 1
 	}
@@ -268,6 +437,43 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// validateBigQueryIdentifiers checks that project, dataset, and signal table
+// names are valid BigQuery identifiers and that the three signal tables do not
+// collide case-insensitively.
+func validateBigQueryIdentifiers(
+	project, dataset, tracesTable, logsTable, metricsTable string,
+	tracesSrc, logsSrc, metricsSrc string,
+) error {
+	if !bqProjectPattern.MatchString(project) {
+		return fmt.Errorf("invalid project %q: must be a valid GCP project ID", project)
+	}
+	if !bqIdentifierPattern.MatchString(dataset) {
+		return fmt.Errorf("invalid dataset %q: must match %s", dataset, bqIdentifierPattern.String())
+	}
+	tables := []struct {
+		src   string
+		value string
+	}{
+		{tracesSrc, tracesTable},
+		{logsSrc, logsTable},
+		{metricsSrc, metricsTable},
+	}
+	for _, t := range tables {
+		if !bqIdentifierPattern.MatchString(t.value) {
+			return fmt.Errorf("invalid %s %q: must match %s", t.src, t.value, bqIdentifierPattern.String())
+		}
+	}
+	seen := make(map[string]string, len(tables))
+	for _, t := range tables {
+		lower := strings.ToLower(t.value)
+		if prev, dup := seen[lower]; dup {
+			return fmt.Errorf("%s %q collides with %s (BigQuery table names are compared case-insensitively)", t.src, t.value, prev)
+		}
+		seen[lower] = t.src
+	}
+	return nil
 }
 
 // count formats n with noun, made plural unless n is 1.
