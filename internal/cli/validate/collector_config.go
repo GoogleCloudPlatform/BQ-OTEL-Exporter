@@ -293,6 +293,95 @@ func (s *ExporterSettings) QuarantineEnabled() (bool, error) {
 	return s.boolean("quarantine", "enabled")
 }
 
+// OffloadEnabled returns the exporter's offload.enabled, which is false unless
+// the block sets it.
+func (s *ExporterSettings) OffloadEnabled() (bool, error) {
+	return s.boolean("offload", "enabled")
+}
+
+// OffloadBucket returns the exporter's offload.bucket.
+func (s *ExporterSettings) OffloadBucket() (value string, ok bool, err error) {
+	return s.optional("offload", "bucket")
+}
+
+// KMSKeys returns the unique Cloud KMS key resource names configured across
+// the exporter's default kms_key_name, the checked signals' kms_key_name
+// overrides, and (when enabled) quarantine.kms_key_name. Unchecked signals and
+// disabled quarantine sections are not read.
+func (s *ExporterSettings) KMSKeys(signals []Signal, includeQuarantine bool) ([]string, error) {
+	paths := [][]string{{"kms_key_name"}}
+	for _, sig := range []Signal{SignalTraces, SignalLogs, SignalMetrics} {
+		if slices.Contains(signals, sig) {
+			paths = append(paths, []string{string(sig), "kms_key_name"})
+		}
+	}
+	if includeQuarantine {
+		paths = append(paths, []string{"quarantine", "kms_key_name"})
+	}
+	var keys []string
+	for _, path := range paths {
+		val, ok, err := s.optional(path...)
+		if err != nil {
+			return nil, err
+		}
+		if ok && !slices.Contains(keys, val) {
+			keys = append(keys, val)
+		}
+	}
+	return keys, nil
+}
+
+// AutoCreatePermissions returns the BigQuery IAM permissions required by the
+// exporter's enabled auto_create settings, or nil when none of
+// auto_create.dataset, auto_create.tables, auto_create.companion_views,
+// auto_create.search_indexes, or auto_create.companion_tvfs is true.
+func (s *ExporterSettings) AutoCreatePermissions() ([]string, error) {
+	dataset, err := s.boolean("auto_create", "dataset")
+	if err != nil {
+		return nil, err
+	}
+	tables, err := s.boolean("auto_create", "tables")
+	if err != nil {
+		return nil, err
+	}
+	views, err := s.boolean("auto_create", "companion_views")
+	if err != nil {
+		return nil, err
+	}
+	indexes, err := s.boolean("auto_create", "search_indexes")
+	if err != nil {
+		return nil, err
+	}
+	tvfs, err := s.boolean("auto_create", "companion_tvfs")
+	if err != nil {
+		return nil, err
+	}
+	var perms []string
+	addPerm := func(p string) {
+		if !slices.Contains(perms, p) {
+			perms = append(perms, p)
+		}
+	}
+	if dataset {
+		addPerm(permDatasetsCreate)
+	}
+	if tables || views || indexes || tvfs {
+		addPerm(permTablesCreate)
+		addPerm(permTablesUpdate)
+	}
+	if indexes {
+		addPerm(permTablesCreateIndex)
+		addPerm(permJobsCreate)
+	}
+	if tvfs {
+		addPerm(permJobsCreate)
+		addPerm(permRoutinesCreate)
+		addPerm(permRoutinesGet)
+		addPerm(permRoutinesUpdate)
+	}
+	return perms, nil
+}
+
 // QuotaProject returns the exporter's credentials.quota_project.
 func (s *ExporterSettings) QuotaProject() (value string, ok bool, err error) {
 	return s.optional("credentials", "quota_project")
@@ -404,6 +493,13 @@ func (s *ExporterSettings) WriteEndpoint() (string, error) {
 		return "http://" + target, nil
 	}
 	return "https://" + target, nil
+}
+
+// CheckEndpointAuthenticates refuses an exporter that sends no credentials
+// (endpoint.without_authentication). The validator always authenticates, so
+// it cannot reach Google Cloud APIs the way that exporter does.
+func (s *ExporterSettings) CheckEndpointAuthenticates() error {
+	return s.checkEndpointAuthenticates()
 }
 
 // checkEndpointAuthenticates refuses an exporter that sends no credentials

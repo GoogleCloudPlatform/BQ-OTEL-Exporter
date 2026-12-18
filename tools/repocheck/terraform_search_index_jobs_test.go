@@ -1290,10 +1290,18 @@ func (tf *terraformModule) run(args ...string) (string, error) {
 	return string(out), err
 }
 
-// searchIndexArgs are the arguments of a plan or apply of the search index
-// jobs: the module's required variable, the opt-in, and any more.
+// searchIndexArgs are the arguments of a plan or apply of all three search
+// index jobs: the module's required variable, bounded hourly span retention so
+// check.hourly_partition_limit stays quiet, the top-level opt-in, the metrics
+// search-index opt-in (off by default), and any extra args.
 func searchIndexArgs(command string, args ...string) []string {
-	return append([]string{command, "-input=false", "-no-color", "-var=project_id=" + fakeBigQueryProject, "-var=enable_search_indexes=true"}, args...)
+	return append([]string{
+		command, "-input=false", "-no-color",
+		"-var=project_id=" + fakeBigQueryProject,
+		"-var=spans_partition_expiration_days=90",
+		"-var=enable_search_indexes=true",
+		"-var=enable_metrics_search_index=true",
+	}, args...)
 }
 
 // searchIndexTargets limits a plan or apply to the search index jobs, their
@@ -1956,6 +1964,44 @@ func TestTerraformSearchIndexJobsOnFakeBigQuery(t *testing.T) {
 			if !strings.Contains(unwrapped(out), want) {
 				t.Errorf("the plan does not contain %q:\n%s", want, out)
 			}
+		}
+	})
+
+	t.Run("default enable_search_indexes skips metrics search index", func(t *testing.T) {
+		startOver()
+		defaultArgs := append([]string{
+			"apply", "-input=false", "-no-color", "-auto-approve",
+			"-var=project_id=" + fakeBigQueryProject,
+			"-var=spans_partition_expiration_days=90",
+			"-var=enable_search_indexes=true",
+		}, searchIndexTargets()...)
+		out, err := tf.run(defaultArgs...)
+		if err != nil {
+			t.Fatalf("terraform apply default search indexes: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "Apply complete!") {
+			t.Fatalf("terraform apply default search indexes did not report Apply complete!:\n%s", out)
+		}
+		submitted(t, 2)
+		if got := tf.instances("google_bigquery_job", "otel_metrics_search_index"); len(got) != 0 {
+			t.Errorf("otel_metrics_search_index instances = %v, want empty when enable_metrics_search_index defaults to false", got)
+		}
+		for _, signal := range []string{"spans", "logs"} {
+			if _, ok := tf.instances("google_bigquery_job", "otel_"+signal+"_search_index")["0"]; !ok {
+				t.Errorf("default enable_search_indexes missing otel_%s_search_index[0]", signal)
+			}
+		}
+		planOut, planErr := tf.run(
+			"plan", "-input=false", "-no-color", "-refresh=false",
+			"-var=project_id="+fakeBigQueryProject,
+			"-var=spans_partition_expiration_days=90",
+			"-var=enable_search_indexes=true",
+		)
+		if planErr != nil {
+			t.Fatalf("terraform plan default search indexes: %v\n%s", planErr, planOut)
+		}
+		if strings.Contains(planOut, "Check block assertion failed") {
+			t.Errorf("plan with default per-signal search index toggles unexpectedly warned:\n%s", planOut)
 		}
 	})
 

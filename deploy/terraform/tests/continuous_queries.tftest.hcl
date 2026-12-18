@@ -18,7 +18,8 @@ mock_provider "google" {
 }
 
 variables {
-  project_id = "test-project"
+  project_id                      = "test-project"
+  spans_partition_expiration_days = 90
 }
 
 run "disabled_creates_no_continuous_query_resources" {

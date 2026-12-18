@@ -5,6 +5,7 @@ package schema // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/intern
 
 import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"google.golang.org/protobuf/proto"
 )
 
 // The TableSchema values here are the canonical typed contracts. Table
@@ -30,6 +31,12 @@ func f(name string, t storagepb.TableFieldSchema_Type, m storagepb.TableFieldSch
 
 func record(name string, m storagepb.TableFieldSchema_Mode, fields ...*storagepb.TableFieldSchema) *storagepb.TableFieldSchema {
 	return &storagepb.TableFieldSchema{Name: name, Type: strc, Mode: m, Fields: fields}
+}
+
+func withIsTruncatedField(base *storagepb.TableSchema) *storagepb.TableSchema {
+	cloned := proto.Clone(base).(*storagepb.TableSchema)
+	cloned.Fields = append(cloned.Fields, f("is_truncated", bl, opt))
+	return cloned
 }
 
 // SpansTableSchema is the v1.0.0 span contract: 28 columns, grouped by family
@@ -267,9 +274,10 @@ func QuarantineTableSchema() *storagepb.TableSchema {
 // Signal values for the quarantine signal column, naming the table the
 // rejected record was bound for.
 const (
-	SignalSpans   = "spans"
-	SignalLogs    = "logs"
-	SignalMetrics = "metrics"
+	SignalSpans      = "spans"
+	SignalLogs       = "logs"
+	SignalMetrics    = "metrics"
+	SignalQuarantine = "quarantine"
 )
 
 // FieldNames lists the top-level column names of a schema, in order.

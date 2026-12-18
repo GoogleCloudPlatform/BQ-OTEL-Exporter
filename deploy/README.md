@@ -374,18 +374,26 @@ require a partition filter on queries:
 
 | Variable | Default | Applies to |
 |:---|:---|:---|
-| `spans_partition_expiration_days` | `0` | `otel_spans` (hourly partitions on `start_time`) |
+| `storage_billing_model` | `null` | `otel` dataset storage billing (`LOGICAL` or opt-in `PHYSICAL` compressed bytes; `null` leaves existing out-of-band settings untouched and uses BigQuery's `LOGICAL` default on new datasets) |
+| `max_time_travel_hours` | `null` | `otel` dataset time-travel retention window in whole 24-hour increments (`48, 72, 96, 120, 144, 168`; `null` leaves existing out-of-band settings untouched and uses BigQuery's `168`h default on new datasets) |
+| `spans_partition_type` | `"HOUR"` | `otel_spans` creation-time partitioning granularity (`HOUR` or `DAY`; pair `DAY` with collector `traces.partition_granularity: DAY`; modifying in place fails at `terraform apply` (BigQuery rejects the in-place change)—changing an existing table requires migrating data to a new table or a two-step replace when `table_deletion_protection = true`: first apply `table_deletion_protection = false` on its own, which unprotects all four base tables, then apply the partition change with `terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_spans`, which drops existing data, then restore `table_deletion_protection = true`) |
+| `spans_partition_expiration_days` | `0` | `otel_spans` (hourly or daily partitions on `start_time` via `spans_partition_type`, default `HOUR`) |
 | `logs_partition_expiration_days` | `0` | `otel_logs` (daily or hourly partitions on `timestamp` via `logs_partition_type`, default `DAY`) |
 | `metrics_partition_expiration_days` | `0` | `otel_metrics` (daily partitions on `timestamp`) |
 | `quarantine_partition_expiration_days` | `30` | `otel_quarantine` (daily partitions on `ingest_time`) |
 | `require_partition_filter` | `false` | All four tables (and `otel_alerts` when `enable_continuous_queries` is `true`) |
 | `allow_unprunable_views` | `false` | `v_gen_ai_logs`, `v_gen_ai_metric_exemplars`, and `v_gen_ai_agent_trajectory`: create them even with `require_partition_filter=true` |
-| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`) |
+| `logs_partition_type` | `"DAY"` | `otel_logs` creation-time partitioning granularity (`DAY` or `HOUR`; modifying in place fails at `terraform apply` (BigQuery rejects the in-place change)—changing an existing table requires migrating data to a new table or a two-step replace when `table_deletion_protection = true`: first apply `table_deletion_protection = false` on its own, which unprotects all four base tables, then apply the partition change with `terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_logs`, which drops existing data, then restore `table_deletion_protection = true`) |
+| `table_deletion_protection` | `true` | Deletion protection on base tables (`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`); while `table_deletion_protection = true`, Terraform refuses destroy and `-replace` operations |
 | `spans_clustering` | `["service_name", "trace_id", "name"]` | `otel_spans` clustering (1–4 columns from `otel_spans_dedup` window) |
 | `logs_clustering` | `["service_name", "trace_id", "severity_number"]` | `otel_logs` clustering (1–4 columns from `otel_logs_dedup` window) |
-| `enable_search_indexes` | `false` | Create-only `CREATE SEARCH INDEX IF NOT EXISTS` jobs (`logs_search_index_columns`, `logs_search_index_analyzer`) |
+| `enable_search_indexes` | `false` | Master switch for create-only `CREATE SEARCH INDEX IF NOT EXISTS` jobs (`enable_spans_search_index`, `enable_logs_search_index`, `enable_metrics_search_index`) |
+| `enable_spans_search_index` | `true` | Create the `otel_spans` search index when `enable_search_indexes=true` (`spans_search_index_columns`, `spans_search_index_analyzer`) |
+| `enable_logs_search_index` | `true` | Create the `otel_logs` search index when `enable_search_indexes=true` (`logs_search_index_columns`, `logs_search_index_analyzer`) |
+| `enable_metrics_search_index` | `false` | Opt-in search index on `otel_metrics` when `enable_search_indexes=true` (`metrics_search_index_columns`, `metrics_search_index_analyzer`) |
 | `search_index_job_wait_timeout_seconds` | `300` | Seconds `terraform apply` waits for each search index job to finish (`0` does not wait); see [Search Index Jobs](#search-index-jobs) |
-| `enable_background_reservation` | `false` | Enterprise/Enterprise Plus `BACKGROUND` reservation (`background_reservation_slots`, default `50`) for search index maintenance |
+| `enable_background_reservation` | `false` | Enterprise/Enterprise Plus `BACKGROUND` reservation (`background_reservation_slots`, default `50`, or `0` with `background_reservation_autoscale_max_slots > 0`) for search index maintenance |
+| `background_reservation_autoscale_max_slots` | `0` | Optional autoscaling ceiling (multiple of 50) added on top of `background_reservation_slots` for the `BACKGROUND` reservation |
 
 ```bash
 terraform -chdir=deploy/terraform apply \
@@ -400,15 +408,29 @@ expiration. This matches the collector's `partition_expiration_days` options
 for both the signal tables and the quarantine table (when explicitly configured
 to `0`; leaving `quarantine.partition_expiration_days` unset in the collector
 defaults to 30 days). BigQuery allows at most 10,000 partitions per table, which is
-about 416 days of hourly partitions. The module always partitions `otel_spans`
-by hour, and `otel_logs` too with `logs_partition_type = "HOUR"`, so with the
-default `0` such a table eventually reaches that limit; set
-`spans_partition_expiration_days` (and, for hourly logs,
-`logs_partition_expiration_days`) to 416 or less to stay under it. The module
-always partitions `otel_metrics` by day, but a table the collector creates
-with hourly partitions (the default for `otel_spans`, or
-`logs.partition_granularity: HOUR` / `metrics.partition_granularity: HOUR`)
-needs the same bound on that table's `partition_expiration_days`.
+about 416 days of hourly partitions. The module partitions `otel_spans` by hour
+by default (`spans_partition_type = "HOUR"`, or `"DAY"` at creation time—pair
+`spans_partition_type = "DAY"` with collector `traces.partition_granularity: DAY`
+so startup validation does not emit a layout-drift warning; partition
+granularity is creation-time only and modifying it in place fails at
+`terraform apply` (BigQuery rejects the in-place change), so changing an
+existing table requires either migrating data to a new table or a destructive
+replace: because `hashicorp/google` checks `deletion_protection` from prior
+state on delete, when `table_deletion_protection = true` first apply
+`table_deletion_protection = false` on its own (unprotecting all four base
+tables), then apply the partition change with
+`terraform -chdir=deploy/terraform apply -replace=google_bigquery_table.otel_spans`
+(which drops existing data), then restore `table_deletion_protection = true`), and
+`otel_logs` too with `logs_partition_type = "HOUR"`, so with the default `0`
+such a table eventually reaches that limit; `check "hourly_partition_limit"`
+warns on plan/apply whenever an hourly-partitioned table has expiration `0` or
+`> 416` days. Set `spans_partition_expiration_days` (and, for hourly logs,
+`logs_partition_expiration_days`) to 416 or less—or switch to `"DAY"`
+partitioning—to stay under the ceiling. The module always partitions
+`otel_metrics` by day, but a table the collector creates with hourly partitions
+(the default for `otel_spans`, or `logs.partition_granularity: HOUR` /
+`metrics.partition_granularity: HOUR`) needs the same bound on that table's
+`partition_expiration_days`.
 
 With `require_partition_filter=true`, BigQuery rejects a query over these
 tables, over `otel_alerts` (partitioned daily on `event_time`, when
@@ -441,8 +463,12 @@ spans without `mcp.method.name` group under `mcp_method_name IS NULL`).
 
 ### Search Index Jobs
 
-With `enable_search_indexes=true`, the module runs one BigQuery job per signal
-table. Each job runs a script that creates the table's search index only when
+With `enable_search_indexes=true`, the module runs one BigQuery job per enabled
+signal table (`enable_spans_search_index` default `true`,
+`enable_logs_search_index` default `true`, and `enable_metrics_search_index`
+default `false`, since metric queries typically filter on clustered
+`(service_name, metric_name, metric_type)` rather than full-text search). Each
+job runs a script that creates the table's search index only when
 `INFORMATION_SCHEMA.SEARCH_INDEXES` lists no index on the table. BigQuery
 allows a table one search index, so a table that already has one, under any
 name, keeps it, and the job succeeds without changing it. If the `CREATE SEARCH
@@ -450,6 +476,17 @@ INDEX` statement fails because another creator, such as a collector with
 `auto_create.search_indexes`, indexed the table first, the job succeeds as well;
 any other error fails the job.
 
+- **Upgrading existing `enable_search_indexes = true` deployments.**
+  Because `enable_metrics_search_index` defaults to `false`, upgrading an
+  existing `enable_search_indexes = true` deployment without overriding it
+  removes `google_bigquery_job.otel_metrics_search_index[0]` from Terraform
+  state and omits the `metrics` key from `search_index_ddl` and
+  `search_index_job_ids`, without dropping the underlying search index in
+  BigQuery (search index jobs are create-only). To keep existing state and
+  outputs unchanged, set `enable_metrics_search_index = true`. If you want to
+  turn off metrics search indexing and stop index storage and refresh billing
+  on `otel_metrics`, leave `enable_metrics_search_index = false` and manually
+  run `DROP SEARCH INDEX` on `otel_metrics` in BigQuery.
 - **The apply waits for each job.** The provider records a job as soon as
   BigQuery accepts it, so the module then waits, for up to
   `search_index_job_wait_timeout_seconds` (default `300`), until BigQuery
@@ -474,11 +511,13 @@ any other error fails the job.
   again. The module tells by the table's creation time, so updating a table
   in place (clustering, labels, partition expiration) leaves its job alone.
 - **A changed index definition is reported, not applied.** Changing
-  `logs_search_index_columns` or `logs_search_index_analyzer` after the logs
-  job has run plans no job change and leaves the existing index as it is.
+  `spans_search_index_columns`/`spans_search_index_analyzer`,
+  `logs_search_index_columns`/`logs_search_index_analyzer`, or
+  `metrics_search_index_columns`/`metrics_search_index_analyzer` after a job
+  has run plans no job change and leaves the existing index as it is.
   Every plan and apply then warns, through the `search_index_definitions`
   check, that the job ran with a different definition. To rebuild the index,
-  drop it with `DROP SEARCH INDEX` first, then retry the logs job with
+  drop it with `DROP SEARCH INDEX` first, then retry that signal's job with
   `-replace`. Replacing the job without dropping the index only ends the
   warning, because the job leaves an existing index alone. To keep the index,
   set the variables back.
@@ -641,6 +680,119 @@ collector that runs with `auto_create.tables` (see
 they are in the schema update that adds missing columns, and a restart against
 a table that already has every column sends no update.
 
+### Row-Level Security (Multi-Tenant Isolation)
+
+Set `row_access_policies` in the Terraform module to provision opt-in BigQuery
+row-level access policies on any of the four managed base tables
+(`otel_spans`, `otel_logs`, `otel_metrics`, `otel_quarantine`):
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `row_access_policies` | `{}` | Map of BigQuery row access policies (`table`, `policy_id`, `filter_predicate`, `grantees`) for multi-tenant isolation on `otel_spans`, `otel_logs`, `otel_metrics`, and `otel_quarantine` |
+
+Each entry takes:
+
+- `table`: logical base table name (`otel_spans`, `otel_logs`, `otel_metrics`,
+  or `otel_quarantine`; automatically resolves custom `spans_table`,
+  `logs_table`, `metrics_table`, and `quarantine_table` overrides).
+- `policy_id`: BigQuery row access policy ID (starts with a letter; letters,
+  digits, and underscores only; 1–256 characters; unique per `table`).
+- `filter_predicate`: non-empty BigQuery SQL boolean predicate (typically on
+  scalar columns such as `service_name`, since BigQuery row access policy
+  predicates cannot directly reference `JSON`-typed columns).
+- `grantees`: non-empty list of BigQuery IAM grantees (`user:...`, `group:...`,
+  `serviceAccount:...`, `domain:...`, `principal://...`, `principalSet://...`,
+  `allAuthenticatedUsers`, or `allUsers`).
+
+Requires `hashicorp/google >= 6.36.0` (where `google_bigquery_row_access_policy`
+was introduced). When upgrading an existing deployment with a pinned
+`.terraform.lock.hcl`, run `terraform -chdir=deploy/terraform init -upgrade`
+first.
+
+Put your tenant definitions in a `.tfvars` file (for example `rls.tfvars`):
+
+```hcl
+row_access_policies = {
+  spans_tenant_a = {
+    table            = "otel_spans"
+    policy_id        = "tenant_a_spans"
+    filter_predicate = "service_name = 'tenant-a-agent'"
+    grantees         = ["group:tenant-a@example.com"]
+  }
+  spans_admins = {
+    table            = "otel_spans"
+    policy_id        = "admins_all_spans"
+    filter_predicate = "TRUE"
+    grantees         = ["group:otel-admins@example.com"]
+  }
+}
+```
+
+Apply with:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var-file="rls.tfvars"
+```
+
+The `row_access_policy_ids` output maps each configured key to its BigQuery row
+access policy resource ID, and is `null` when `row_access_policies` is empty.
+
+Key operational and compatibility behavior:
+
+- **Default-off zero-resource-change upgrades.** Leaving
+  `row_access_policies = {}` (the default) creates zero row access policy or
+  helper resources and introduces zero resource changes on existing deployments
+  (only the new `row_access_policy_ids = null` output is recorded on the first
+  apply).
+- **Implicit deny, admin anchor, and teardown/rename widening safety.** Once a
+  table has at least one row access policy, BigQuery returns zero rows to any
+  reader not covered by a policy on that table. Include a permanent admin
+  anchor policy with `filter_predicate = "TRUE"` for platform administrators,
+  Dataform refresh identities, or `cmd/bq-quarantine-replay` operators that
+  need unfiltered reads. Collector ingestion via the Storage Write API appends
+  rows normally and does not require a row access policy grant. Note that the
+  Terraform provider deletes row access policies with `force=true`, so removing
+  or renaming a table's last policy silently drops row-level security and
+  widens access to all table readers: keep a permanent `TRUE` admin anchor
+  policy on each protected table, use Terraform `moved {}` blocks when renaming
+  `row_access_policies` map keys, and revoke table read access before deleting
+  the last policy.
+- **Input-only `grantees` (no out-of-band drift detection).** BigQuery's
+  `google_bigquery_row_access_policy` resource treats `grantees` as input-only
+  (`ignore_read`), so out-of-band `GRANT TO` edits made directly in BigQuery
+  are not detected by `terraform -chdir=deploy/terraform plan` drift checks;
+  manage policy membership exclusively through Terraform.
+- **Automatic re-application on base-table replacement.**
+  `terraform_data.row_access_policy_table` records each protected table's
+  `creation_time` so replacing or recreating a base table automatically
+  re-applies its configured row access policies.
+- **Time-travel and `APPENDS` window after drop.** BigQuery restricts
+  time-travel queries and `APPENDS` for the table's time-travel retention
+  window even after row access policies are dropped.
+- **Interaction with `_dedup` and companion views.** BigQuery enforces
+  base-table row access policies transparently when readers query ordinary
+  views such as `otel_spans_dedup`, `otel_logs_dedup`, `v_gen_ai_*`, `v_mcp_*`,
+  and `v_otel_*_redacted`. Readers still need read access to the underlying
+  tables unless views are published as authorized views in a separate dataset.
+- **Interaction with search indexes.** BigQuery continues to enforce each
+  caller's row access policies on query results (including `SEARCH()` queries);
+  keep predicates on scalar columns such as `service_name` and check BigQuery's
+  current search-index and row-level security compatibility limits before
+  combining both on the same table.
+- **Incompatibility with Continuous Queries (`enable_continuous_queries`).**
+  BigQuery Continuous Queries do not support tables with row-level access
+  policies. Terraform enforces a `lifecycle` precondition that rejects
+  `enable_continuous_queries = true` when any `row_access_policies` entry
+  targets `otel_spans` or `otel_logs` (policies on `otel_metrics` and
+  `otel_quarantine` remain allowed). This precondition guards module-managed
+  `enable_continuous_queries` only—out-of-band Continuous Query jobs are
+  outside Terraform's visibility, and `otel_logs` is blocked fail-closed
+  alongside `otel_spans` to guard custom log Continuous Queries.
+- **Compatibility with Column-Level Security.** Row-level security can be
+  combined with `enable_column_level_security = true` on the same deployment.
+
 ### Real-Time Alerting (Continuous Queries)
 
 [`deploy/continuous-queries/`](continuous-queries/README.md) ships three
@@ -661,9 +813,10 @@ than pruning historical partitions; `APPENDS` itself bounds scan volume by
 commit timestamp `_CHANGE_TIMESTAMP`, whereas `start_time` is the OTLP event
 timestamp preserved across late arrivals and `cmd/bq-quarantine-replay`, with a
 30-day default retention on `otel_quarantine`). BigQuery Continuous Queries do
-not support tables with column-level security policy tags, so Terraform enforces
-a precondition that `enable_column_level_security` is `false` when
-`enable_continuous_queries` is `true`.
+not support tables with column-level security policy tags or row-level access
+policies, so Terraform enforces preconditions that `enable_column_level_security`
+is `false` and no `row_access_policies` entry targets `otel_spans` or
+`otel_logs` when `enable_continuous_queries` is `true`.
 
 Set `enable_continuous_queries=true` in the Terraform module (with
 `service_account_id` at most 27 characters so `<service_account_id>-cq` fits
@@ -675,7 +828,8 @@ bindings, and Enterprise `CONTINUOUS` reservation assignment:
 | Variable | Default | Purpose |
 |:---|:---|:---|
 | `enable_continuous_queries` | `false` | Create `otel_alerts`, the Pub/Sub alert topic and BigQuery subscription, the Continuous Queries service account and IAM bindings, and the `CONTINUOUS` reservation assignment |
-| `continuous_query_slot_capacity` | `100` | Baseline slot capacity for the `CONTINUOUS` reservation (whole multiple of 50 from 50 to 500) |
+| `continuous_query_slot_capacity` | `100` | Baseline slot capacity for the `CONTINUOUS` reservation (whole multiple of 50 from 0 to 500; 0 allowed when `continuous_query_autoscale_max_slots > 0`) |
+| `continuous_query_autoscale_max_slots` | `0` | Optional autoscaling ceiling (multiple of 50 up to 500; baseline + autoscale max_slots <= 500) added on top of `continuous_query_slot_capacity` |
 | `continuous_query_edition` | `ENTERPRISE` | BigQuery edition for the `CONTINUOUS` reservation: `ENTERPRISE` or `ENTERPRISE_PLUS` |
 | `continuous_query_max_turn_input_tokens` | `100000` | Stateless per-span input token threshold rendered into `token_budget_burn.sql` |
 | `continuous_query_max_turn_output_tokens` | `32000` | Stateless per-span output token threshold rendered into `token_budget_burn.sql` |
@@ -699,13 +853,19 @@ Pub/Sub service agent has not yet been provisioned, run
 `gcloud beta services identity create --service=pubsub.googleapis.com --project=<project_id>`
 before `terraform apply`). Provisioning
 `continuous_query_slot_capacity = 100` creates 100 always-on baseline
-Enterprise slots; Terraform attaches a Pub/Sub BigQuery subscription
-(`otel_alerts_pubsub_subscription_id`) on `otel-alerts-<dataset_id>` (or the
-sanitized topic in `otel_alerts_pubsub_topic_id`) to populate `otel_alerts`
-automatically, and you can add extra pull/push subscriptions for external
-alert consumers. Terraform renders the SQL templates into
-`continuous_queries_rendered_sql` and prints ready-to-run stdin-piped
-`bq query --continuous=true` commands in `continuous_queries_bq_cli_commands`.
-See [`deploy/continuous-queries/README.md`](continuous-queries/README.md) for
-IAM roles, replay/watermark/150-day runtime limits, and downstream
-deduplication on `alert_id`.
+Enterprise slots; to use `0`-baseline autoscaling instead, set
+`continuous_query_slot_capacity = 0` and `continuous_query_autoscale_max_slots`
+to a positive multiple of 50 (at most `500`), noting that a running Continuous
+Query still uses ~1 active slot continuously when idle, which triggers BigQuery
+Enterprise autoscaling's 50-slot minimum billing increment (a 50-slot billing
+floor while the job is running, rather than scaling to zero billed slots). Terraform attaches a Pub/Sub
+BigQuery subscription (`otel_alerts_pubsub_subscription_id`) on
+`otel-alerts-<dataset_id>` (or the sanitized topic in
+`otel_alerts_pubsub_topic_id`) to populate `otel_alerts` automatically, and you
+can add extra pull/push subscriptions for external alert consumers. Terraform
+renders the SQL templates into `continuous_queries_rendered_sql` and prints
+ready-to-run stdin-piped `bq query --continuous=true` commands in
+`continuous_queries_bq_cli_commands`. See
+[`deploy/continuous-queries/README.md`](continuous-queries/README.md) for IAM
+roles, replay/watermark/150-day runtime limits, and downstream deduplication on
+`alert_id`.

@@ -83,6 +83,14 @@ output "data_policy_id" {
   value       = var.enable_column_level_security ? google_bigquery_datapolicy_data_policy.sensitive_payload_mask[0].name : null
 }
 
+output "row_access_policy_ids" {
+  description = "Map of row_access_policies keys to their BigQuery row access policy resource IDs, or null when row_access_policies is empty"
+  value = length(var.row_access_policies) > 0 ? {
+    for k, policy in google_bigquery_row_access_policy.tenant :
+    k => policy.id
+  } : null
+}
+
 output "otel_alerts_table_id" {
   description = "Fully-qualified otel_alerts table ID, or null unless enable_continuous_queries is set"
   value       = var.enable_continuous_queries ? google_bigquery_table.otel_alerts[0].id : null
@@ -220,16 +228,19 @@ output "looker_studio_create_url" {
 }
 
 output "search_index_ddl" {
-  description = "Create-only BigQuery search index DDL statements for the signal tables, which the search index jobs run only on a table without a search index, or null unless enable_search_indexes is true"
-  value       = var.enable_search_indexes ? local.search_index_ddl : null
+  description = "Create-only BigQuery search index DDL statements for the enabled signal tables, which the search index jobs run only on a table without a search index, or null when no search index is enabled"
+  value = anytrue(values(local.effective_search_indexes)) ? {
+    for signal, enabled in local.effective_search_indexes :
+    signal => local.search_index_ddl[signal]
+    if enabled
+  } : null
 }
 
 output "search_index_job_ids" {
-  description = "IDs of the BigQuery jobs that ran the search index scripts, to look them up in BigQuery job history, or null unless enable_search_indexes is true"
-  value = var.enable_search_indexes ? {
-    spans   = google_bigquery_job.otel_spans_search_index[0].job_id
-    logs    = google_bigquery_job.otel_logs_search_index[0].job_id
-    metrics = google_bigquery_job.otel_metrics_search_index[0].job_id
+  description = "IDs of the BigQuery jobs that ran the search index scripts for the enabled signal tables, to look them up in BigQuery job history, or null when no search index is enabled"
+  value = anytrue(values(local.effective_search_indexes)) ? {
+    for signal, job in local.search_index_jobs :
+    signal => job.job_id
   } : null
 }
 

@@ -15,6 +15,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
 func tightLimits() Limits {
@@ -1543,5 +1545,488 @@ func TestStructuralLimitsPrecedeTopLevelStringValueSize(t *testing.T) {
 				t.Fatalf("rows=%d rejects=%+v, want ReasonCollectionSize(summary_quantiles)", len(rows), rejects)
 			}
 		})
+	})
+}
+
+type limitsMetricCountingSink struct {
+	resCalls    atomic.Int64
+	scopeCalls  atomic.Int64
+	recordCalls atomic.Int64
+}
+
+func (s *limitsMetricCountingSink) EncodeMetricResource(_ pcommon.Map, _ uint32) []byte {
+	s.resCalls.Add(1)
+	return []byte("res")
+}
+
+func (s *limitsMetricCountingSink) EncodeMetricScope(_, _ string, _ pcommon.Map, _ uint32) []byte {
+	s.scopeCalls.Add(1)
+	return []byte("scope")
+}
+
+func (s *limitsMetricCountingSink) EncodeMetricWire(in *MetricWireInput, _ int) ([]byte, int, bool) {
+	s.recordCalls.Add(1)
+	return append([]byte{}, in.ResourceWire...), len(in.ResourceWire), false
+}
+
+func populateInvalidEnvelopeMap(m pcommon.Map, reason Reason, lim Limits) {
+	switch reason {
+	case ReasonAttributeCount:
+		for i := 0; i <= lim.MaxAttributeCount; i++ {
+			m.PutInt(strings.Repeat("k", i+1), int64(i))
+		}
+	case ReasonAttributeKeySize:
+		m.PutStr(strings.Repeat("k", lim.MaxAttributeKeyBytes+1), "ok")
+	case ReasonCollectionSize:
+		sl := m.PutEmptySlice("arr")
+		for i := 0; i <= lim.MaxCollectionSize; i++ {
+			sl.AppendEmpty().SetInt(int64(i))
+		}
+	case ReasonValueSize:
+		m.PutStr("big", strings.Repeat("v", lim.MaxValueBytes+1))
+	case ReasonNestingDepth:
+		cur := m
+		for d := 1; d <= lim.MaxNestingDepth; d++ {
+			cur = cur.PutEmptyMap("n")
+		}
+		cur.PutStr("leaf", "x")
+	}
+}
+
+func TestEnvelopeLimitsValidatedOnceBeforeEncodeAndHash(t *testing.T) {
+	const numRecords = 100
+	lim := Limits{
+		MaxAttributeCount:    3,
+		MaxEventCount:        4,
+		MaxLinkCount:         4,
+		MaxNestingDepth:      3,
+		MaxCollectionSize:    3,
+		MaxAttributeKeyBytes: 12,
+		MaxValueBytes:        20,
+	}
+
+	reasons := []Reason{
+		ReasonAttributeCount,
+		ReasonAttributeKeySize,
+		ReasonCollectionSize,
+		ReasonValueSize,
+		ReasonNestingDepth,
+	}
+
+	for _, target := range []struct {
+		fieldPath  string
+		wantChecks int64
+	}{
+		{fieldPath: "resource.attributes", wantChecks: 1},
+		{fieldPath: "instrumentation_scope.attributes", wantChecks: 2},
+	} {
+		for _, reason := range reasons {
+			t.Run("spans_"+target.fieldPath+"_"+string(reason), func(t *testing.T) {
+				td := ptrace.NewTraces()
+				rs := td.ResourceSpans().AppendEmpty()
+				rs.Resource().Attributes().PutStr("service.name", "svc")
+				ss := rs.ScopeSpans().AppendEmpty()
+				ss.Scope().SetName("tracer")
+				if target.fieldPath == "resource.attributes" {
+					rs.Resource().Attributes().Clear()
+					populateInvalidEnvelopeMap(rs.Resource().Attributes(), reason, lim)
+				} else {
+					populateInvalidEnvelopeMap(ss.Scope().Attributes(), reason, lim)
+				}
+				for i := range numRecords {
+					sp := validSpan(ss.Spans().AppendEmpty())
+					sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, byte(i + 1)})
+				}
+
+				for _, mode := range []string{"rows", "stream"} {
+					var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+					opts := Options{
+						Limits:                lim,
+						Now:                   testOpts().Now,
+						Contract:              schema.ContractV1Candidate,
+						SynthesizeInsertID:    true,
+						onEncodeResource:      func() { resEnc.Add(1) },
+						onEncodeScope:         func() { scopeEnc.Add(1) },
+						onEncodeRecord:        func() { recEnc.Add(1) },
+						onSHA256:              func() { shaCalls.Add(1) },
+						onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+					}
+					var rejects []Rejection
+					if mode == "rows" {
+						rows, rej := SpanRows(td, opts)
+						if len(rows) != 0 {
+							t.Fatalf("SpanRows len(rows) = %d, want 0", len(rows))
+						}
+						rejects = rej
+					} else {
+						sink := &stubCountingSink{}
+						enc, kept, rej, drops := StreamSpanRows(td, opts, 0, sink)
+						if len(enc) != 0 || len(kept) != 0 || len(drops) != 0 {
+							t.Fatalf("StreamSpanRows = (enc=%d, kept=%d, drops=%d), want all 0", len(enc), len(kept), len(drops))
+						}
+						if sink.resCalls.Load() != 0 || sink.scopeCalls.Load() != 0 || sink.recordCalls.Load() != 0 {
+							t.Fatalf("StreamSpanRows sink calls = (res=%d, scope=%d, rec=%d), want all 0",
+								sink.resCalls.Load(), sink.scopeCalls.Load(), sink.recordCalls.Load())
+						}
+						rejects = rej
+					}
+					if len(rejects) != numRecords {
+						t.Fatalf("%s len(rejects) = %d, want %d", mode, len(rejects), numRecords)
+					}
+					for i, r := range rejects {
+						if r.Index != i || r.Reason != reason || r.FieldPath != target.fieldPath {
+							t.Fatalf("%s rejects[%d] = %+v, want Index=%d Reason=%s FieldPath=%s",
+								mode, i, r, i, reason, target.fieldPath)
+						}
+					}
+					if resEnc.Load() != 0 || scopeEnc.Load() != 0 || recEnc.Load() != 0 || shaCalls.Load() != 0 {
+						t.Fatalf("%s hooks = (res=%d, scope=%d, rec=%d, sha=%d), want all 0",
+							mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), shaCalls.Load())
+					}
+					if envChecks.Load() != target.wantChecks {
+						t.Fatalf("%s onCheckEnvelopeLimits = %d, want %d (1 per evaluated envelope)",
+							mode, envChecks.Load(), target.wantChecks)
+					}
+				}
+			})
+
+			t.Run("logs_"+target.fieldPath+"_"+string(reason), func(t *testing.T) {
+				ld := plog.NewLogs()
+				rl := ld.ResourceLogs().AppendEmpty()
+				rl.Resource().Attributes().PutStr("service.name", "svc")
+				sl := rl.ScopeLogs().AppendEmpty()
+				sl.Scope().SetName("logger")
+				if target.fieldPath == "resource.attributes" {
+					rl.Resource().Attributes().Clear()
+					populateInvalidEnvelopeMap(rl.Resource().Attributes(), reason, lim)
+				} else {
+					populateInvalidEnvelopeMap(sl.Scope().Attributes(), reason, lim)
+				}
+				for i := range numRecords {
+					lr := sl.LogRecords().AppendEmpty()
+					lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+					lr.Body().SetStr("ok")
+				}
+
+				for _, mode := range []string{"rows", "stream"} {
+					var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+					opts := Options{
+						Limits:                lim,
+						Now:                   testOpts().Now,
+						Contract:              schema.ContractV1Candidate,
+						SynthesizeInsertID:    true,
+						onEncodeResource:      func() { resEnc.Add(1) },
+						onEncodeScope:         func() { scopeEnc.Add(1) },
+						onEncodeRecord:        func() { recEnc.Add(1) },
+						onSHA256:              func() { shaCalls.Add(1) },
+						onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+					}
+					var rejects []Rejection
+					if mode == "rows" {
+						rows, rej := LogRows(ld, opts)
+						if len(rows) != 0 {
+							t.Fatalf("LogRows len(rows) = %d, want 0", len(rows))
+						}
+						rejects = rej
+					} else {
+						sink := &stubCountingSink{}
+						enc, kept, rej, drops := StreamLogRows(ld, opts, 0, sink)
+						if len(enc) != 0 || len(kept) != 0 || len(drops) != 0 {
+							t.Fatalf("StreamLogRows = (enc=%d, kept=%d, drops=%d), want all 0", len(enc), len(kept), len(drops))
+						}
+						if sink.resCalls.Load() != 0 || sink.scopeCalls.Load() != 0 || sink.recordCalls.Load() != 0 {
+							t.Fatalf("StreamLogRows sink calls = (res=%d, scope=%d, rec=%d), want all 0",
+								sink.resCalls.Load(), sink.scopeCalls.Load(), sink.recordCalls.Load())
+						}
+						rejects = rej
+					}
+					if len(rejects) != numRecords {
+						t.Fatalf("%s len(rejects) = %d, want %d", mode, len(rejects), numRecords)
+					}
+					for i, r := range rejects {
+						if r.Index != i || r.Reason != reason || r.FieldPath != target.fieldPath {
+							t.Fatalf("%s rejects[%d] = %+v, want Index=%d Reason=%s FieldPath=%s",
+								mode, i, r, i, reason, target.fieldPath)
+						}
+					}
+					if resEnc.Load() != 0 || scopeEnc.Load() != 0 || recEnc.Load() != 0 || shaCalls.Load() != 0 {
+						t.Fatalf("%s hooks = (res=%d, scope=%d, rec=%d, sha=%d), want all 0",
+							mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), shaCalls.Load())
+					}
+					if envChecks.Load() != target.wantChecks {
+						t.Fatalf("%s onCheckEnvelopeLimits = %d, want %d (1 per evaluated envelope)",
+							mode, envChecks.Load(), target.wantChecks)
+					}
+				}
+			})
+		}
+	}
+
+	for _, target := range []struct {
+		fieldPath  string
+		wantChecks int64
+	}{
+		{fieldPath: "resource.attributes", wantChecks: 1},
+		{fieldPath: "instrumentation_scope.attributes", wantChecks: 2},
+		{fieldPath: "metric_metadata", wantChecks: 3},
+	} {
+		for _, reason := range reasons {
+			t.Run("metrics_"+target.fieldPath+"_"+string(reason), func(t *testing.T) {
+				md := pmetric.NewMetrics()
+				rm := md.ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("service.name", "svc")
+				sm := rm.ScopeMetrics().AppendEmpty()
+				sm.Scope().SetName("meter")
+				m := sm.Metrics().AppendEmpty()
+				m.SetName("req.count")
+				switch target.fieldPath {
+				case "resource.attributes":
+					rm.Resource().Attributes().Clear()
+					populateInvalidEnvelopeMap(rm.Resource().Attributes(), reason, lim)
+				case "instrumentation_scope.attributes":
+					populateInvalidEnvelopeMap(sm.Scope().Attributes(), reason, lim)
+				case "metric_metadata":
+					populateInvalidEnvelopeMap(m.Metadata(), reason, lim)
+				}
+				dps := m.SetEmptyGauge().DataPoints()
+				for i := range numRecords {
+					dp := dps.AppendEmpty()
+					dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+					dp.SetIntValue(int64(i))
+				}
+
+				for _, mode := range []string{"rows", "stream"} {
+					var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+					opts := Options{
+						Limits:                lim,
+						Now:                   testOpts().Now,
+						Contract:              schema.ContractV1Candidate,
+						onEncodeResource:      func() { resEnc.Add(1) },
+						onEncodeScope:         func() { scopeEnc.Add(1) },
+						onEncodeRecord:        func() { recEnc.Add(1) },
+						onSHA256:              func() { shaCalls.Add(1) },
+						onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+					}
+					var rejects []Rejection
+					if mode == "rows" {
+						rows, rej := MetricRows(md, opts)
+						if len(rows) != 0 {
+							t.Fatalf("MetricRows len(rows) = %d, want 0", len(rows))
+						}
+						rejects = rej
+					} else {
+						sink := &limitsMetricCountingSink{}
+						enc, kept, rej, drops := StreamMetricRows(md, opts, 0, sink)
+						if len(enc) != 0 || len(kept) != 0 || len(drops) != 0 {
+							t.Fatalf("StreamMetricRows = (enc=%d, kept=%d, drops=%d), want all 0", len(enc), len(kept), len(drops))
+						}
+						if sink.resCalls.Load() != 0 || sink.scopeCalls.Load() != 0 || sink.recordCalls.Load() != 0 {
+							t.Fatalf("StreamMetricRows sink calls = (res=%d, scope=%d, rec=%d), want all 0",
+								sink.resCalls.Load(), sink.scopeCalls.Load(), sink.recordCalls.Load())
+						}
+						rejects = rej
+					}
+					if len(rejects) != numRecords {
+						t.Fatalf("%s len(rejects) = %d, want %d", mode, len(rejects), numRecords)
+					}
+					for i, r := range rejects {
+						if r.Index != i || r.Reason != reason || r.FieldPath != target.fieldPath {
+							t.Fatalf("%s rejects[%d] = %+v, want Index=%d Reason=%s FieldPath=%s",
+								mode, i, r, i, reason, target.fieldPath)
+						}
+					}
+					if resEnc.Load() != 0 || scopeEnc.Load() != 0 || recEnc.Load() != 0 || shaCalls.Load() != 0 {
+						t.Fatalf("%s hooks = (res=%d, scope=%d, rec=%d, sha=%d), want all 0",
+							mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), shaCalls.Load())
+					}
+					if envChecks.Load() != target.wantChecks {
+						t.Fatalf("%s onCheckEnvelopeLimits = %d, want %d (1 per evaluated envelope)",
+							mode, envChecks.Load(), target.wantChecks)
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("metric_top_strings_cached_per_metric_skip_encode_and_hash", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("meter")
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("ok")
+		m.SetDescription(strings.Repeat("d", lim.MaxValueBytes+1))
+		dps := m.SetEmptyGauge().DataPoints()
+		for i := range numRecords {
+			dp := dps.AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
+			dp.SetIntValue(int64(i))
+		}
+
+		for _, mode := range []string{"rows", "stream"} {
+			var resEnc, scopeEnc, recEnc, shaCalls, envChecks atomic.Int64
+			opts := Options{
+				Limits:                lim,
+				Now:                   testOpts().Now,
+				Contract:              schema.ContractV1Candidate,
+				onEncodeResource:      func() { resEnc.Add(1) },
+				onEncodeScope:         func() { scopeEnc.Add(1) },
+				onEncodeRecord:        func() { recEnc.Add(1) },
+				onSHA256:              func() { shaCalls.Add(1) },
+				onCheckEnvelopeLimits: func() { envChecks.Add(1) },
+			}
+			var rejects []Rejection
+			if mode == "rows" {
+				rows, rej := MetricRows(md, opts)
+				if len(rows) != 0 {
+					t.Fatalf("MetricRows len(rows) = %d, want 0", len(rows))
+				}
+				rejects = rej
+			} else {
+				sink := &limitsMetricCountingSink{}
+				enc, kept, rej, drops := StreamMetricRows(md, opts, 0, sink)
+				if len(enc) != 0 || len(kept) != 0 || len(drops) != 0 {
+					t.Fatalf("StreamMetricRows = (enc=%d, kept=%d, drops=%d), want all 0", len(enc), len(kept), len(drops))
+				}
+				rejects = rej
+			}
+			if len(rejects) != numRecords || rejects[0].Reason != ReasonValueSize || rejects[0].FieldPath != "metric_description" {
+				t.Fatalf("%s rejects = %+v, want %d ReasonValueSize(metric_description)", mode, rejects, numRecords)
+			}
+			if resEnc.Load() != 0 || scopeEnc.Load() != 0 || recEnc.Load() != 0 || shaCalls.Load() != 0 {
+				t.Fatalf("%s hooks = (res=%d, scope=%d, rec=%d, sha=%d), want all 0",
+					mode, resEnc.Load(), scopeEnc.Load(), recEnc.Load(), shaCalls.Load())
+			}
+			if envChecks.Load() != 3 {
+				t.Fatalf("%s onCheckEnvelopeLimits = %d, want 3", mode, envChecks.Load())
+			}
+		}
+	})
+}
+
+func TestEnvelopeLimitsPreservesChildContractPrecedence(t *testing.T) {
+	lim := tightLimits()
+
+	t.Run("spans_child_contract_wins_over_invalid_resource_and_scope", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		populateInvalidEnvelopeMap(rs.Resource().Attributes(), ReasonAttributeCount, lim)
+		ss := rs.ScopeSpans().AppendEmpty()
+		populateInvalidEnvelopeMap(ss.Scope().Attributes(), ReasonAttributeKeySize, lim)
+
+		// Child 0: missing trace_id (contract error must beat resource.attributes).
+		sp0 := ss.Spans().AppendEmpty()
+		sp0.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+		sp0.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp0.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+
+		// Child 1: missing end_time (contract error must beat resource.attributes).
+		sp1 := validSpan(ss.Spans().AppendEmpty())
+		sp1.SetEndTimestamp(0)
+
+		// Child 2: valid span contract -> falls through to cached resource.attributes violation.
+		validSpan(ss.Spans().AppendEmpty())
+
+		opts := Options{Limits: lim, Now: testOpts().Now}
+		rows, rejects := SpanRows(td, opts)
+		if len(rows) != 0 || len(rejects) != 3 {
+			t.Fatalf("SpanRows = (rows=%d, rejects=%+v), want 0 rows and 3 rejects", len(rows), rejects)
+		}
+		if rejects[0].Reason != ReasonInvalidID || rejects[0].FieldPath != "trace_id" {
+			t.Fatalf("rejects[0] = %+v, want ReasonInvalidID(trace_id)", rejects[0])
+		}
+		if rejects[1].Reason != ReasonMissingTimestamp || rejects[1].FieldPath != "end_time" {
+			t.Fatalf("rejects[1] = %+v, want ReasonMissingTimestamp(end_time)", rejects[1])
+		}
+		if rejects[2].Reason != ReasonAttributeCount || rejects[2].FieldPath != "resource.attributes" {
+			t.Fatalf("rejects[2] = %+v, want ReasonAttributeCount(resource.attributes)", rejects[2])
+		}
+
+		sink := &stubCountingSink{}
+		_, _, sRejects, _ := StreamSpanRows(td, opts, 0, sink)
+		if len(sRejects) != 3 || sRejects[0] != rejects[0] || sRejects[1] != rejects[1] || sRejects[2] != rejects[2] {
+			t.Fatalf("StreamSpanRows rejects = %+v, want %+v", sRejects, rejects)
+		}
+	})
+
+	t.Run("logs_child_contract_wins_over_invalid_resource_and_scope", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		populateInvalidEnvelopeMap(rl.Resource().Attributes(), ReasonAttributeCount, lim)
+		sl := rl.ScopeLogs().AppendEmpty()
+		populateInvalidEnvelopeMap(sl.Scope().Attributes(), ReasonAttributeKeySize, lim)
+
+		// Child 0: overflowing time_unix_nano (contract error must beat resource.attributes).
+		lr0 := sl.LogRecords().AppendEmpty()
+		lr0.SetTimestamp(pcommon.Timestamp(uint64(math.MaxInt64) + 1))
+
+		// Child 1: valid log contract -> falls through to cached resource.attributes violation.
+		lr1 := sl.LogRecords().AppendEmpty()
+		lr1.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr1.Body().SetStr("ok")
+
+		opts := Options{Limits: lim, Now: testOpts().Now}
+		rows, rejects := LogRows(ld, opts)
+		if len(rows) != 0 || len(rejects) != 2 {
+			t.Fatalf("LogRows = (rows=%d, rejects=%+v), want 0 rows and 2 rejects", len(rows), rejects)
+		}
+		if rejects[0].Reason != ReasonTimestampOverflow || rejects[0].FieldPath != "time_unix_nano" {
+			t.Fatalf("rejects[0] = %+v, want ReasonTimestampOverflow(time_unix_nano)", rejects[0])
+		}
+		if rejects[1].Reason != ReasonAttributeCount || rejects[1].FieldPath != "resource.attributes" {
+			t.Fatalf("rejects[1] = %+v, want ReasonAttributeCount(resource.attributes)", rejects[1])
+		}
+
+		sink := &stubCountingSink{}
+		_, _, sRejects, _ := StreamLogRows(ld, opts, 0, sink)
+		if len(sRejects) != 2 || sRejects[0] != rejects[0] || sRejects[1] != rejects[1] {
+			t.Fatalf("StreamLogRows rejects = %+v, want %+v", sRejects, rejects)
+		}
+	})
+
+	t.Run("metrics_child_contract_wins_over_invalid_envelopes", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		populateInvalidEnvelopeMap(rm.Resource().Attributes(), ReasonAttributeCount, lim)
+		sm := rm.ScopeMetrics().AppendEmpty()
+		populateInvalidEnvelopeMap(sm.Scope().Attributes(), ReasonAttributeKeySize, lim)
+
+		// Metric 0: empty metric_name -> ReasonInvalidID(metric_name).
+		m0 := sm.Metrics().AppendEmpty()
+		populateInvalidEnvelopeMap(m0.Metadata(), ReasonValueSize, lim)
+		dp0 := m0.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp0.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+
+		// Metric 1: valid metric_name, point 0 has timestamp==0 -> ReasonInvalidTimestamp(timestamp);
+		// point 1 has valid timestamp -> ReasonAttributeCount(resource.attributes).
+		m1 := sm.Metrics().AppendEmpty()
+		m1.SetName("valid")
+		dps := m1.SetEmptyGauge().DataPoints()
+		dps.AppendEmpty().SetIntValue(1) // timestamp == 0
+		dp2 := dps.AppendEmpty()
+		dp2.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp2.SetIntValue(2)
+
+		opts := Options{Limits: lim, Now: testOpts().Now}
+		rows, rejects := MetricRows(md, opts)
+		if len(rows) != 0 || len(rejects) != 3 {
+			t.Fatalf("MetricRows = (rows=%d, rejects=%+v), want 0 rows and 3 rejects", len(rows), rejects)
+		}
+		if rejects[0].Reason != ReasonInvalidID || rejects[0].FieldPath != "metric_name" {
+			t.Fatalf("rejects[0] = %+v, want ReasonInvalidID(metric_name)", rejects[0])
+		}
+		if rejects[1].Reason != ReasonMissingTimestamp || rejects[1].FieldPath != "timestamp" {
+			t.Fatalf("rejects[1] = %+v, want ReasonMissingTimestamp(timestamp)", rejects[1])
+		}
+		if rejects[2].Reason != ReasonAttributeCount || rejects[2].FieldPath != "resource.attributes" {
+			t.Fatalf("rejects[2] = %+v, want ReasonAttributeCount(resource.attributes)", rejects[2])
+		}
+
+		sink := &limitsMetricCountingSink{}
+		_, _, sRejects, _ := StreamMetricRows(md, opts, 0, sink)
+		if len(sRejects) != 3 || sRejects[0] != rejects[0] || sRejects[1] != rejects[1] || sRejects[2] != rejects[2] {
+			t.Fatalf("StreamMetricRows rejects = %+v, want %+v", sRejects, rejects)
+		}
 	})
 }

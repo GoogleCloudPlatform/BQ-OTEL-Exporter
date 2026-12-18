@@ -526,3 +526,35 @@ complete these three follow-up steps in order:
    [`docs/otel-registry-entry.yaml`](../otel-registry-entry.yaml) with the
    published `opentelemetry-collector-contrib` module version and submit the
    entry PR to `open-telemetry/opentelemetry.io`.
+
+## Core library test coverage for contrib review
+
+The staged contrib README shows a codecov badge for `exporter_bigquery`. That
+badge measures only the wrapper package in the contrib repository, whose
+create functions delegate to this library's factory. It does not measure the
+exporter logic. That logic is measured in this repository's CI, and contrib
+reviewers can check the figures there.
+
+The `build (core)` job in
+[`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs the unit
+tests of the library packages under `-race` with
+`-coverprofile=core-coverage.out`. Its next step runs
+[`tools/internal/covercheck`](../../tools/internal/covercheck), which fails the
+job when any of these 11 core packages covers less than 80% of its statements:
+`.` (the exporter package), `internal/bigquery`, `internal/clientinfo`,
+`internal/googlehttp`, `internal/metadata`, `internal/offload`,
+`internal/otlpjson`, `internal/protoenc`, `internal/redact`, `internal/schema`
+and `internal/transform`. A package's figure counts the statements in its own
+non-test files that its own tests run, which is the figure `go test -cover`
+prints for it. A package that is missing from the profile also fails the job.
+The required `build` check passes only when `build (core)` passes, so a pull
+request that takes a core package below the floor cannot merge.
+`TestCIBuildShardJobs` in `tools/repocheck` keeps the floor at 80% or higher
+and keeps all 11 packages in the step.
+
+To read the figures, open the summary page of a CI run on `main`. Under
+`build (core)`, a table has one row per core package, with its percentage, its
+covered and total statements, and the result. To reproduce them, run the
+commands of the job's `Test` and
+`Enforce the coverage floor on the core library packages` steps from the
+repository root.
