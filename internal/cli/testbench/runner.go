@@ -435,6 +435,9 @@ func (c *RunnerConfig) Normalize() error {
 		if sched.HasKind(FaultKindCollectorRestart) && c.Mode != ModeCollector {
 			return errors.New("fault_schedule rule collector_restart is supported only when mode is \"collector\"")
 		}
+		if sched.HasKind(FaultKindCredRefresh) && c.Mode != ModeBQFake {
+			return errors.New("fault_schedule rule cred_refresh is supported only when mode is \"bqfake\" (live GCP ADC/WIF rotates OAuth2 tokens automatically; external Collector processes cannot have synthetic credentials injected in-process)")
+		}
 		if isLiveSinkConfig(*c) {
 			for _, k := range []FaultEventKind{
 				FaultKindWrite429, FaultKindWrite503, FaultKindStreamDrop,
@@ -454,6 +457,10 @@ func (c *RunnerConfig) Normalize() error {
 			}
 		}
 		c.FaultSchedule = sched.Raw
+	}
+	if c.ReconcileBQ && c.TargetRate > 0 && c.Duration > 0 && float64(c.TargetRate)*c.Duration.Seconds() >= float64(warmupSeqOffset) {
+		return fmt.Errorf("reconcile_bq estimated steady-state volume (%.0f rows = rate %d/s * %s) reaches or exceeds the per-signal warmup sequence boundary (%d); lower -rate or shorten -duration per signal",
+			float64(c.TargetRate)*c.Duration.Seconds(), c.TargetRate, c.Duration, warmupSeqOffset)
 	}
 	if c.CollectorAllowLive && c.Mode != ModeCollector {
 		return errors.New("collector_allow_live is valid only when mode is \"collector\"")
@@ -1300,6 +1307,7 @@ type SignalResult struct {
 	ObservedUncertainCommitRows   int64                    `json:"observed_uncertain_commit_rows,omitempty"`
 	ObservedDelayedAckFaults      int64                    `json:"observed_delayed_ack_faults,omitempty"`
 	UnexplainedReplayRows         int64                    `json:"unexplained_replay_rows,omitempty"`
+	RestartUnobservedAcks         int64                    `json:"restart_unobserved_acks,omitempty"`
 	AchievedRowsPerSec            float64                  `json:"achieved_rows_per_sec"`
 	WireMBPerSec                  float64                  `json:"wire_mb_per_sec"`
 	BytesPerRow                   float64                  `json:"bytes_per_row"`
@@ -1457,7 +1465,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 }
 
 func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, firstConsumeErr error) error {
-	if res.Latency.Samples == 0 || res.BatchesSucceeded == 0 || res.RecordsSubmitted == 0 || res.Telemetry.AcknowledgedRows == 0 || ((res.Mode == ModeCollector || res.Mode == ModeBQFake) && res.DeliveredRows == 0) {
+	if res.RestartUnobservedAcks < 0 {
+		return fmt.Errorf("benchmark signal %s has invalid restart_unobserved_acks=%d", sig, res.RestartUnobservedAcks)
+	}
+	if res.Latency.Samples == 0 || res.BatchesSucceeded == 0 || res.RecordsSubmitted == 0 || (res.Telemetry.AcknowledgedRows+res.RestartUnobservedAcks) == 0 || ((res.Mode == ModeCollector || res.Mode == ModeBQFake) && res.DeliveredRows == 0) {
 		sigErr := fmt.Errorf("benchmark signal %s acknowledged 0 rows or completed 0 batches (samples=%d, batches_attempted=%d, batches_succeeded=%d, batches_failed=%d, submitted=%d, rejected=%d, acked=%d, delivered=%d)",
 			sig, res.Latency.Samples, res.BatchesAttempted, res.BatchesSucceeded, res.BatchesFailed, res.RecordsSubmitted, res.Telemetry.RejectedRows, res.Telemetry.AcknowledgedRows, res.DeliveredRows)
 		if firstConsumeErr != nil {
@@ -1476,9 +1487,13 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 	}
 	if !cfg.AllowPartialFailures {
 		faultSimConfigured := cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0 || strings.TrimSpace(cfg.FaultSchedule) != ""
-		var schedReplayEvents int64
+		var (
+			schedReplayEvents int64
+			restartsCompleted int64
+		)
 		if res.FaultScheduleSummary != nil {
-			schedReplayEvents = res.FaultScheduleSummary.RestartsCompleted +
+			restartsCompleted = res.FaultScheduleSummary.RestartsCompleted
+			schedReplayEvents = restartsCompleted +
 				res.FaultScheduleSummary.InjectedByKind[string(FaultKindStreamDrop)] +
 				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite429)] +
 				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite503)]
@@ -1498,10 +1513,16 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 				}
 			}
 		}
+		restartAckVerified := restartsCompleted > 0 &&
+			res.RestartUnobservedAcks > 0 &&
+			(res.UniqueDeliveryVerified || liveBQRecVerified) &&
+			res.Telemetry.AcknowledgedRows+res.RestartUnobservedAcks == res.RecordsSubmitted
 		replayAllowed := (faultSimConfigured && res.UniqueDeliveryVerified && observedFaultOrRetry) ||
 			(liveBQRecVerified && observedFaultOrRetry)
 		ackMismatch := res.Telemetry.AcknowledgedRows != res.RecordsSubmitted
-		if replayAllowed {
+		if res.RestartUnobservedAcks > 0 {
+			ackMismatch = !restartAckVerified
+		} else if replayAllowed {
 			ackMismatch = res.Telemetry.AcknowledgedRows < res.RecordsSubmitted ||
 				res.Telemetry.AcknowledgedRows > res.DeliveredRows+res.Telemetry.ReplayedRows
 		}
@@ -2918,6 +2939,28 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		fakeAddr = fakeSrv.Addr()
 	}
 
+	var (
+		faultSched *FaultSchedule
+		err        error
+	)
+	if strings.TrimSpace(cfg.FaultSchedule) != "" {
+		faultSched, err = ParseFaultSchedule(cfg.FaultSchedule)
+		if err != nil {
+			return SignalResult{}, nil, fmt.Errorf("parsing fault_schedule: %w", err)
+		}
+	}
+
+	var credSource *rotatingOAuthTokenSource
+	if fakeSrv != nil && faultSched != nil && faultSched.HasKind(FaultKindCredRefresh) {
+		credSource = newRotatingOAuthTokenSource(nil)
+		authProxy, proxyErr := startBQFakeAuthProxy(fakeAddr, credSource)
+		if proxyErr != nil {
+			return SignalResult{}, nil, proxyErr
+		}
+		defer authProxy.Close()
+		fakeAddr = authProxy.Addr()
+	}
+
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	defer func() { _ = mp.Shutdown(context.Background()) }()
@@ -2925,14 +2968,6 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	expCfg, err := buildExporterConfig(cfg, signal, fakeAddr)
 	if err != nil {
 		return SignalResult{}, nil, err
-	}
-
-	var faultSched *FaultSchedule
-	if strings.TrimSpace(cfg.FaultSchedule) != "" {
-		faultSched, err = ParseFaultSchedule(cfg.FaultSchedule)
-		if err != nil {
-			return SignalResult{}, nil, fmt.Errorf("parsing fault_schedule: %w", err)
-		}
 	}
 
 	// Optional local-directory content-addressed payload offloader and generator
@@ -3653,9 +3688,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			faultPhaseCtx, cancelFaultPhase = context.WithCancel(signalCtx)
 		}
 		defer cancelFaultPhase()
-		credSource := newBQFakeRotatingTokenSource(fakeSrv)
-		cb := faultScheduleCallbacks{
-			onCredRefresh: credSource.Rotate,
+		cb := faultScheduleCallbacks{}
+		if credSource != nil {
+			cb.onCredRefresh = credSource.Rotate
 		}
 		if fakeSrv != nil {
 			cb.onWrite429 = func(context.Context) (bool, error) {
@@ -3693,11 +3728,16 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			}
 		}
 		if faultBlobStore != nil {
+			// GCS faults are recorded only when actually consumed by WriteObject
+			// (synced via faultRunner.SetObservedInjected after runWorkers), not
+			// when merely queued.
 			cb.onGCS429 = func(context.Context) (bool, error) {
-				return faultBlobStore.EnqueueHTTPFault(http.StatusTooManyRequests), nil
+				faultBlobStore.EnqueueHTTPFault(http.StatusTooManyRequests)
+				return false, nil
 			}
 			cb.onGCS503 = func(context.Context) (bool, error) {
-				return faultBlobStore.EnqueueHTTPFault(http.StatusServiceUnavailable), nil
+				faultBlobStore.EnqueueHTTPFault(http.StatusServiceUnavailable)
+				return false, nil
 			}
 		}
 		faultRunner = newFaultScheduleRunner(faultSched, cb)
@@ -3720,6 +3760,15 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	}
 	if faultBlobStore != nil {
 		faultBlobStore.ClearPending()
+		if faultRunner != nil && faultSched != nil {
+			c429, c503 := faultBlobStore.ConsumedCounts()
+			if faultSched.HasKind(FaultKindGCS429) {
+				faultRunner.SetObservedInjected(FaultKindGCS429, c429)
+			}
+			if faultSched.HasKind(FaultKindGCS503) {
+				faultRunner.SetObservedInjected(FaultKindGCS503, c503)
+			}
+		}
 	}
 	if panicErr != nil {
 		_ = shutdownExporter()
@@ -3931,7 +3980,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 					WindowEnd:               winEnd,
 					UnresolvedResults:       telem.UnresolvedResults,
 				},
-			}, startWall.UTC().Add(-5*time.Minute), time.Now().UTC().Add(5*time.Minute))
+			}, startWall.UTC(), time.Now().UTC().Add(5*time.Minute))
 			if recErr != nil {
 				bqRec = &BQReconciliationSummary{
 					Enabled:   true,
@@ -3944,6 +3993,10 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			} else {
 				bqRec = recSum
 			}
+		}
+		if bqRec != nil && sampleTracker.HasWarmupCollision() {
+			bqRec.Passed = false
+			bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
 		}
 	}
 

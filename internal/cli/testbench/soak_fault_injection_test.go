@@ -87,6 +87,9 @@ func TestParseFaultScheduleValidation(t *testing.T) {
 		{name: "duration_gt_interval", spec: "write_429@10s:15s"},
 		{name: "duplicate_kind", spec: "write_429@10s,write_429@20s"},
 		{name: "extra_colon", spec: "write_429@10s:2s:1s"},
+		{name: "discrete_duration_restart", spec: "collector_restart@1m:10s"},
+		{name: "discrete_duration_cred_refresh", spec: "cred_refresh@1m:10s"},
+		{name: "discrete_duration_stream_drop", spec: "stream_drop@1m:10s"},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -130,6 +133,15 @@ func TestFaultScheduleNormalizeModeValidation(t *testing.T) {
 		t.Fatalf("ModeBQFake with OffloadDir and smoke preset Normalize() err = %v", err)
 	}
 
+	bqFake72hGA := RunnerConfig{
+		Mode:          ModeBQFake,
+		OffloadDir:    t.TempDir(),
+		FaultSchedule: "72h-ga",
+	}
+	if err := bqFake72hGA.Normalize(); err != nil {
+		t.Fatalf("ModeBQFake with OffloadDir and 72h-ga preset Normalize() err = %v", err)
+	}
+
 	collectorGCS := RunnerConfig{
 		Mode:            ModeCollector,
 		CollectorBin:    os.Args[0],
@@ -140,7 +152,27 @@ func TestFaultScheduleNormalizeModeValidation(t *testing.T) {
 		t.Fatalf("ModeCollector with gcs_503 Normalize() err = %v, want gcs error", err)
 	}
 
-	for _, kind := range []string{"write_429@1s", "write_503@1s", "stream_drop@1s", "gcs_429@1s", "gcs_503@1s", "72h-ga"} {
+	// cred_refresh is supported only in ModeBQFake (not ModeCollector or ModeLive).
+	collectorCredRefresh := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		FaultSchedule:   "cred_refresh@1s",
+	}
+	if err := collectorCredRefresh.Normalize(); err == nil || !strings.Contains(err.Error(), "cred_refresh") {
+		t.Fatalf("ModeCollector with cred_refresh Normalize() err = %v, want cred_refresh error", err)
+	}
+	liveDirectCredRefresh := RunnerConfig{
+		Mode:          ModeLive,
+		ProjectID:     "my-proj",
+		DatasetID:     "my_ds",
+		FaultSchedule: "cred_refresh@1s",
+	}
+	if err := liveDirectCredRefresh.Normalize(); err == nil || !strings.Contains(err.Error(), "cred_refresh") {
+		t.Fatalf("ModeLive with cred_refresh Normalize() err = %v, want cred_refresh error", err)
+	}
+
+	for _, kind := range []string{"write_429@1s", "write_503@1s", "stream_drop@1s", "gcs_429@1s", "gcs_503@1s", "cred_refresh@1s", "72h-ga"} {
 		liveCfg := RunnerConfig{
 			Mode:               ModeCollector,
 			CollectorBin:       os.Args[0],
@@ -153,6 +185,17 @@ func TestFaultScheduleNormalizeModeValidation(t *testing.T) {
 		if err := liveCfg.Normalize(); err == nil {
 			t.Fatalf("live collector with %q Normalize() = nil, want error", kind)
 		}
+	}
+
+	// Estimated steady-state volume crossing warmupSeqOffset (2.8e9) must fail closed when ReconcileBQ is enabled.
+	overflowSeqCfg := RunnerConfig{
+		Mode:        ModeBQFake,
+		TargetRate:  11000,
+		Duration:    72 * time.Hour,
+		ReconcileBQ: true,
+	}
+	if err := overflowSeqCfg.Normalize(); err == nil || !strings.Contains(err.Error(), "warmup sequence boundary") {
+		t.Fatalf("ReconcileBQ exceeding warmupSeqOffset Normalize() err = %v, want warmup sequence boundary error", err)
 	}
 
 	liveValid := RunnerConfig{
@@ -299,13 +342,19 @@ func TestFaultSchedulerDeterministicVirtualClock(t *testing.T) {
 		if runner.IsActive(FaultKindWrite429, start.Add(145*time.Millisecond)) {
 			t.Fatal("expected write_429 window to have ended by +145ms")
 		}
-		// Continuation tick inside the open window fires again.
+		// Continuation tick inside the open window re-arms the hook but counts
+		// the sustained window activation ONCE in scheduled/injected summaries.
 		runner.AdvanceTo(t.Context(), start, start.Add(120*time.Millisecond))
 		if wCount.Load() < 2 {
 			t.Fatalf("expected >= 2 ticks inside active Duration window, got %d", wCount.Load())
 		}
 		if len(runner.ActiveKinds(start.Add(120*time.Millisecond))) != 1 {
 			t.Fatalf("ActiveKinds at +120ms = %v, want [write_429]", runner.ActiveKinds(start.Add(120*time.Millisecond)))
+		}
+		sum := runner.Summary()
+		if sum.ScheduledByKind["write_429"] != 1 || sum.InjectedByKind["write_429"] != 1 {
+			t.Fatalf("sustained Duration window counted %d scheduled / %d injected, want 1 / 1",
+				sum.ScheduledByKind["write_429"], sum.InjectedByKind["write_429"])
 		}
 	})
 }
@@ -317,15 +366,16 @@ func TestBQFakeFaultScheduleAndOffloadRecovery(t *testing.T) {
 	cfg := RunnerConfig{
 		Mode:                  ModeBQFake,
 		Signals:               []string{"traces", "logs", "metrics"},
-		Duration:              350 * time.Millisecond,
+		Duration:              500 * time.Millisecond,
 		BatchSize:             16,
-		Workers:               1,
+		Workers:               2,
 		StreamPoolSize:        1,
 		ConnectionPoolSize:    1,
 		PayloadBytes:          512,
+		UniquePayloads:        true,
 		OffloadDir:            t.TempDir(),
 		OffloadThresholdBytes: 128,
-		FaultSchedule:         "write_429@60ms,write_503@90ms,gcs_429@70ms,gcs_503@110ms,stream_drop@80ms,cred_refresh@50ms",
+		FaultSchedule:         "write_429@80ms,write_503@130ms,gcs_429@35ms,gcs_503@65ms,stream_drop@110ms,cred_refresh@50ms",
 		ReconcileBQ:           true,
 		CallTimeout:           10 * time.Second,
 	}
@@ -347,6 +397,21 @@ func TestBQFakeFaultScheduleAndOffloadRecovery(t *testing.T) {
 		}
 		if res.FaultScheduleSummary != nil && res.FaultScheduleSummary.CredentialRefreshes == 0 {
 			t.Errorf("signal %s expected CredentialRefreshes > 0, got %+v", res.Signal, res.FaultScheduleSummary)
+		}
+		if res.Signal == "traces" || res.Signal == "logs" {
+			if res.Telemetry.OffloadedPayloads == 0 {
+				t.Errorf("signal %s expected OffloadedPayloads > 0 when PayloadBytes=512 > OffloadThresholdBytes=128", res.Signal)
+			}
+			gcsConsumed := res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS429)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS503)]
+			if gcsConsumed == 0 {
+				t.Errorf("signal %s expected real consumed gcs_429/gcs_503 faults > 0, got %+v", res.Signal, res.FaultScheduleSummary.InjectedByKind)
+			}
+		} else if res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS429)] != 0 ||
+			res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS503)] != 0 {
+			// Metrics do not offload locally, so queued GCS faults are never consumed
+			// and must be reported as 0 (never fabricated from enqueued ticks).
+			t.Errorf("signal %s reported unconsumed GCS faults: %+v", res.Signal, res.FaultScheduleSummary.InjectedByKind)
 		}
 		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
 			t.Errorf("signal %s expected passed BQReconciliation, got %+v", res.Signal, res.BQReconciliation)
@@ -456,10 +521,16 @@ func TestBQFakeReconciliationDetectsCorruptedPayloadAndTracksAuthRotation(t *tes
 			res.BQReconciliation.MatchedChecksumCount, res.BQReconciliation.SampledChecksumCount)
 	}
 
-	// Verify real oauth2.TokenSource rotation delivered >= 2 distinct tokens.
+	// Verify real gRPC incoming authorization metadata delivered >= 2 distinct
+	// rotated bearer tokens on AppendRows RPCs (no in-process RecordAuthToken cheat).
 	tokens := fakeSrv.ObservedAuthTokens()
 	if len(tokens) < 2 {
-		t.Fatalf("ObservedAuthTokens() = %v, want >= 2 distinct rotated tokens", tokens)
+		t.Fatalf("ObservedAuthTokens() = %v, want >= 2 distinct rotated tokens received over gRPC metadata", tokens)
+	}
+	for _, tok := range tokens {
+		if !strings.HasPrefix(tok, "Bearer soak-token-gen-") {
+			t.Fatalf("unexpected gRPC authorization metadata token %q, want prefix %q", tok, "Bearer soak-token-gen-")
+		}
 	}
 }
 
@@ -555,6 +626,23 @@ func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
 		qSQL := buildQuarantineRowCountSQL("p", "d", "otel_quarantine")
 		if !strings.Contains(qSQL, "AND signal = @signal") {
 			t.Errorf("quarantine SQL missing signal filter:\n%s", qSQL)
+		}
+	})
+
+	t.Run("golden_vector_go_sql_sha256_parity", func(t *testing.T) {
+		// Verify Go payload checksum helpers produce the exact SHA-256 hex of
+		// the SQL CONCAT(...) expressions, including empty strings and UTF-8.
+		wantSpan := sha256HexForTest("0102030405060708090a0b0c0d0e0f10|0102030405060708|chat.completion/α|")
+		if got := tracePayloadChecksum("0102030405060708090a0b0c0d0e0f10", "0102030405060708", "chat.completion/α", ""); got != wantSpan {
+			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpan)
+		}
+		wantLog := sha256HexForTest("|ins-42|svc-β|17")
+		if got := logPayloadChecksum("", "ins-42", "svc-β", 17); got != wantLog {
+			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLog)
+		}
+		wantMetric := sha256HexForTest("gen_ai.tokens|HISTOGRAM|svc-γ|fp1:abc")
+		if got := metricPayloadChecksum("gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc"); got != wantMetric {
+			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetric)
 		}
 	})
 }
@@ -795,7 +883,7 @@ service:
 		BatchSize:       8,
 		Duration:        600 * time.Millisecond,
 		CallTimeout:     10 * time.Second,
-		FaultSchedule:   "write_429@120ms,stream_drop@160ms,cred_refresh@140ms,collector_restart@220ms",
+		FaultSchedule:   "write_429@120ms,stream_drop@160ms,collector_restart@220ms",
 		ReconcileBQ:     true,
 	}
 	if err := cfg.Normalize(); err != nil {
@@ -814,9 +902,6 @@ service:
 	}
 	if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
 		t.Fatalf("expected RestartsCompleted >= 1, got %+v", res.FaultScheduleSummary)
-	}
-	if res.FaultScheduleSummary.CredentialRefreshes < 1 {
-		t.Fatalf("expected CredentialRefreshes >= 1, got %+v", res.FaultScheduleSummary)
 	}
 	if res.DeliveredRows != res.RecordsSubmitted || res.MissingRows != 0 {
 		t.Fatalf("lossless mismatch after rolling restart: submitted=%d delivered=%d missing=%d",
@@ -1319,6 +1404,192 @@ func TestReconcileBQEndToEndMockREST(t *testing.T) {
 			t.Fatal("expected error for unsafe SQL project identifier")
 		}
 	})
+
+	t.Run("zero_samples_with_positive_expected_fails_closed", func(t *testing.T) {
+		srv := newMockBQServer(t, baseState())
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		inputs := baseInputs()[:1]
+		inputs[0].Samples = nil
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("reconcileBigQueryREST unexpected error: %v", err)
+		}
+		if summary.Passed {
+			t.Fatalf("expected Passed=false when expectedDedup > 0 and Samples is empty, got %+v", summary)
+		}
+		if !strings.Contains(strings.Join(summary.Failures, "; "), "sampled payload checksums missing") {
+			t.Fatalf("failures = %v, want sampled payload checksums missing", summary.Failures)
+		}
+	})
+}
+
+func TestCollectorReconcileBQFailsClosedWhenPipelineUnreconcilable(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "collector-unreconcilable.yaml")
+	// An attributes processor mutating the identity key logging.googleapis.com/insertId
+	// marks pipelineAltersIdentityKeys=true, so canReconcile=false.
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+processors:
+  attributes/mutate_id:
+    actions:
+      - key: logging.googleapis.com/insertId
+        action: upsert
+        value: overwritten-id
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [attributes/mutate_id]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       4,
+		Duration:        200 * time.Millisecond,
+		WarmupDuration:  500 * time.Millisecond,
+		ReconcileBQ:     true,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+	if hardErr == nil || !strings.Contains(hardErr.Error(), "-reconcile-bq requires deterministic") {
+		t.Fatalf("expected fail-closed -reconcile-bq error before warmup, got %v", hardErr)
+	}
+}
+
+func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testing.T) {
+	t.Parallel()
+
+	makeMetricsServer := func(t *testing.T, fn func() (acked, queueSize, inflight int64)) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			acked, qSize, inflight := fn()
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprintf(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} %d\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\",data_type=\"logs\"} %d\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\"} %d\n",
+				acked, qSize, inflight,
+			)
+		}))
+	}
+
+	t.Run("duplicate_pre_restart_acks_do_not_exit_drain_before_post_restart_batch", func(t *testing.T) {
+		var scrapeCount atomic.Int64
+		// Simulate new Collector acknowledging its post-restart batch (100 rows)
+		// only after 4 scrapes (200ms). Because preRestartSubmitted=500 and
+		// carriedTelem.AcknowledgedRows=650 (150 duplicate replays), capping
+		// carriedUniqueBound at preRestartSubmitted=500 gives drainExpectedSubmitted=100,
+		// so drain MUST wait for all 100 post-restart rows instead of exiting at 0.
+		srv := makeMetricsServer(t, func() (int64, int64, int64) {
+			n := scrapeCount.Add(1)
+			if n < 4 {
+				return 0, 0, 0 // sitting in batch processor
+			}
+			return 100, 0, 0
+		})
+		defer srv.Close()
+
+		preRestartSubmitted := int64(500)
+		steadySubmitted := int64(600)
+		carriedAcked := int64(650) // inflated by pre-restart duplicate replays
+		carriedUniqueBound := min(carriedAcked, preRestartSubmitted)
+		postRestartSubmitted := max(int64(0), steadySubmitted-preRestartSubmitted)
+		drainExpected := max(postRestartSubmitted, steadySubmitted-carriedUniqueBound)
+		if drainExpected != 100 {
+			t.Fatalf("drainExpected = %d, want 100", drainExpected)
+		}
+
+		sample, _, err := drainCollectorPipelineWithOptions(
+			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
+			collectorMetricsSample{}, drainExpected, 5*time.Second, nil, nil, nil, 0, nil,
+			collectorBatchWaitConfig{batchProcTimeout: 100 * time.Millisecond},
+			collectorDrainOptions{minQuiesce: 100 * time.Millisecond},
+		)
+		if err != nil {
+			t.Fatalf("drainCollectorPipelineWithOptions error = %v", err)
+		}
+		if sample.Telemetry.AcknowledgedRows != 100 {
+			t.Fatalf("drained AcknowledgedRows = %d, want 100 (exited prematurely before post-restart batch)", sample.Telemetry.AcknowledgedRows)
+		}
+	})
+
+	t.Run("live_sigterm_flush_after_presample_drains_cleanly_for_bq_reconcile", func(t *testing.T) {
+		// Simulate old Collector flushing 50 rows during SIGTERM after preSample
+		// (so carriedAcked=450, preRestartSubmitted=500, postRestartSubmitted=100,
+		// drainExpected=150). New Collector only receives and acks the 100 post-restart
+		// rows, then stays idle. With allowIdleAfterMinAccounted=true (live -reconcile-bq),
+		// drain completes cleanly after idleQuiesce instead of timing out.
+		srv := makeMetricsServer(t, func() (int64, int64, int64) {
+			return 100, 0, 0
+		})
+		defer srv.Close()
+
+		sample, _, err := drainCollectorPipelineWithOptions(
+			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
+			collectorMetricsSample{}, 150, 5*time.Second, nil, nil, nil, 0, nil,
+			collectorBatchWaitConfig{},
+			collectorDrainOptions{
+				minQuiesce:                 100 * time.Millisecond,
+				allowIdleAfterMinAccounted: true,
+				minIdleAccounted:           100,
+				idleQuiesce:                150 * time.Millisecond,
+			},
+		)
+		if err != nil {
+			t.Fatalf("expected live SIGTERM-flush idle drain to succeed, got %v", err)
+		}
+		if sample.Telemetry.AcknowledgedRows != 100 {
+			t.Fatalf("sample.Telemetry.AcknowledgedRows = %d, want 100", sample.Telemetry.AcknowledgedRows)
+		}
+	})
 }
 
 func TestCheckSignalResultLosslessLiveVerifiedReplay(t *testing.T) {
@@ -1373,6 +1644,33 @@ func TestCheckSignalResultLosslessLiveVerifiedReplay(t *testing.T) {
 	resNoRec.BQReconciliation = nil
 	if err := checkSignalResultLossless(cfg, "logs", resNoRec, nil); err == nil {
 		t.Fatal("expected unverified live replay without BQReconciliation to fail lossless check")
+	}
+
+	// Verified SIGTERM flush unobserved acks pass when restarts > 0, live
+	// BQReconciliation proves 100% completeness, and acked + unobserved == submitted.
+	resRestartUnobs := res
+	resRestartUnobs.Telemetry.AcknowledgedRows = 4750
+	resRestartUnobs.Telemetry.ReplayedRows = 0
+	resRestartUnobs.RestartUnobservedAcks = 250
+	resRestartUnobs.FaultScheduleSummary = &FaultScheduleSummary{
+		Schedule:          "72h-ga-live",
+		RestartsCompleted: 1,
+		TotalInjected:     1,
+	}
+	if err := checkSignalResultLossless(cfg, "logs", resRestartUnobs, nil); err != nil {
+		t.Fatalf("verified restart_unobserved_acks failed lossless check: %v", err)
+	}
+
+	// Unverified restart_unobserved_acks (no restarts or missing BQReconciliation) must fail closed.
+	resNoRestart := resRestartUnobs
+	resNoRestart.FaultScheduleSummary = nil
+	if err := checkSignalResultLossless(cfg, "logs", resNoRestart, nil); err == nil {
+		t.Fatal("expected restart_unobserved_acks without RestartsCompleted to fail closed")
+	}
+	resBadSum := resRestartUnobs
+	resBadSum.RestartUnobservedAcks = 249
+	if err := checkSignalResultLossless(cfg, "logs", resBadSum, nil); err == nil {
+		t.Fatal("expected mismatched acked + restart_unobserved_acks != submitted to fail closed")
 	}
 }
 

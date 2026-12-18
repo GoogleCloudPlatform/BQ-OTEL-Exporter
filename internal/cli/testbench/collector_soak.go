@@ -1819,6 +1819,21 @@ func drainCollectorPipelineWithUnique(
 	)
 }
 
+type collectorDrainOptions struct {
+	// minQuiesce enforces a minimum idle-quiesce duration after reaching
+	// expectedSubmitted with QueueSize==0 && InflightRequests==0 (used after
+	// rolling restarts so post-restart batch-processor buffers always flush).
+	minQuiesce time.Duration
+	// allowIdleAfterMinAccounted permits drain to complete cleanly when
+	// accounted >= minIdleAccounted and the pipeline stays completely idle for
+	// idleQuiesce (used in live -reconcile-bq mode after rolling restarts where
+	// the terminated Collector may have flushed rows during SIGTERM after its
+	// pre-restart metrics scrape).
+	allowIdleAfterMinAccounted bool
+	minIdleAccounted           int64
+	idleQuiesce                time.Duration
+}
+
 func drainCollectorPipelineWithBatchWait(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -1833,6 +1848,28 @@ func drainCollectorPipelineWithBatchWait(
 	uniqueAckedFn func() int64,
 	waitCfg collectorBatchWaitConfig,
 ) (collectorMetricsSample, time.Duration, error) {
+	return drainCollectorPipelineWithOptions(
+		ctx, httpClient, metricsAddr, signal, exporterID,
+		baseline, expectedSubmitted, timeout, doneCh, waitErr, diag,
+		uniqueAckedBefore, uniqueAckedFn, waitCfg, collectorDrainOptions{},
+	)
+}
+
+func drainCollectorPipelineWithOptions(
+	ctx context.Context,
+	httpClient *http.Client,
+	metricsAddr, signal, exporterID string,
+	baseline collectorMetricsSample,
+	expectedSubmitted int64,
+	timeout time.Duration,
+	doneCh <-chan struct{},
+	waitErr *error,
+	diag diagredact.DiagSource,
+	uniqueAckedBefore int64,
+	uniqueAckedFn func() int64,
+	waitCfg collectorBatchWaitConfig,
+	drainOpts collectorDrainOptions,
+) (collectorMetricsSample, time.Duration, error) {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -1840,6 +1877,8 @@ func drainCollectorPipelineWithBatchWait(
 	var (
 		lastSample     collectorMetricsSample
 		stableTicks    int
+		quiesceStart   time.Time
+		idleDrainStart time.Time
 		lastScrape     error
 		hasPrevSample  bool
 		prevAccounted  int64
@@ -1863,6 +1902,7 @@ func drainCollectorPipelineWithBatchWait(
 			lastScrape = nil
 			deltaTelem, deltaSendFailed := diffCollectorTelemetry(baseline, cur)
 			accounted := computeAccounted(cur, deltaTelem, deltaSendFailed)
+			accountedUnchanged := hasPrevSample && accounted == prevAccounted
 			if !hasPrevSample {
 				hasPrevSample = true
 				prevAccounted = accounted
@@ -1885,16 +1925,37 @@ func drainCollectorPipelineWithBatchWait(
 				prevAccounted = accounted
 			}
 			if accounted >= expectedSubmitted && cur.QueueSize <= 0 && cur.InflightRequests <= 0 {
-				stableTicks++
-				if stableTicks >= 2 || (expectedSubmitted == 0 && stableTicks >= 1) {
+				if quiesceStart.IsZero() || !accountedUnchanged {
+					quiesceStart = now
+					stableTicks = 1
+				} else {
+					stableTicks++
+				}
+				quiesced := drainOpts.minQuiesce <= 0 || now.Sub(quiesceStart) >= drainOpts.minQuiesce
+				if quiesced && (stableTicks >= 2 || (expectedSubmitted == 0 && drainOpts.minQuiesce <= 0 && stableTicks >= 1)) {
 					return cur, idleBatchWait, nil
 				}
 			} else {
 				stableTicks = 0
+				quiesceStart = time.Time{}
+			}
+			if drainOpts.allowIdleAfterMinAccounted &&
+				accounted >= drainOpts.minIdleAccounted &&
+				cur.QueueSize <= 0 &&
+				cur.InflightRequests <= 0 {
+				if idleDrainStart.IsZero() || !accountedUnchanged {
+					idleDrainStart = now
+				} else if now.Sub(idleDrainStart) >= drainOpts.idleQuiesce {
+					return cur, idleBatchWait, nil
+				}
+			} else {
+				idleDrainStart = time.Time{}
 			}
 		} else {
 			lastScrape = scrapeErr
 			stableTicks = 0
+			quiesceStart = time.Time{}
+			idleDrainStart = time.Time{}
 		}
 
 		if time.Now().After(deadline) {
@@ -2098,37 +2159,78 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 }
 
 type collectorRuntimeHandle struct {
-	mu                   sync.RWMutex
-	inflightMu           sync.Mutex
-	inflightCond         *sync.Cond
-	inflightRPCs         int
-	proc                 *startedCollectorProcess
-	conn                 *grpc.ClientConn
-	tracesClient         ptraceotlp.GRPCClient
-	logsClient           plogotlp.GRPCClient
-	metricsClient        pmetricotlp.GRPCClient
-	baseMetrics          collectorMetricsSample
-	carriedTelem         TelemetrySnapshot
-	carriedSendFailed    int64
-	carriedEnqueueFailed int64
-	carriedCPUSeconds    float64
-	cpuBeforeSec         float64
-	cpuBeforeOK          bool
-	cpuUnavailable       bool
-	restarting           atomic.Bool
-	resumeCh             chan struct{}
-	unexpectedExitCh     chan struct{}
-	unexpectedOnce       sync.Once
-	swapCh               chan struct{}
-	stopWatchCh          chan struct{}
-	stopOnce             sync.Once
-	watchWg              sync.WaitGroup
-	pid                  atomic.Int64
-	launchSpec           collectorLaunchSpec
-	procCtx              context.Context
-	metricsHTTP          *http.Client
-	signal               string
-	exporterID           string
+	mu                         sync.RWMutex
+	inflightMu                 sync.Mutex
+	inflightCond               *sync.Cond
+	inflightRPCs               int
+	proc                       *startedCollectorProcess
+	conn                       *grpc.ClientConn
+	tracesClient               ptraceotlp.GRPCClient
+	logsClient                 plogotlp.GRPCClient
+	metricsClient              pmetricotlp.GRPCClient
+	baseMetrics                collectorMetricsSample
+	carriedTelem               TelemetrySnapshot
+	carriedSendFailed          int64
+	carriedEnqueueFailed       int64
+	carriedCPUSeconds          float64
+	cpuBeforeSec               float64
+	cpuBeforeOK                bool
+	cpuUnavailable             bool
+	restarting                 atomic.Bool
+	resumeCh                   chan struct{}
+	unexpectedExitCh           chan struct{}
+	unexpectedOnce             sync.Once
+	swapCh                     chan struct{}
+	stopWatchCh                chan struct{}
+	stopOnce                   sync.Once
+	watchWg                    sync.WaitGroup
+	pid                        atomic.Int64
+	launchSpec                 collectorLaunchSpec
+	procCtx                    context.Context
+	metricsHTTP                *http.Client
+	signal                     string
+	exporterID                 string
+	batchWaitCfg               collectorBatchWaitConfig
+	fakeSrv                    *bqfake.Server
+	targetTableKey             string
+	restartsCompleted          int64
+	postRestartUniqueBefore    int64
+	hasPostRestartSinkBaseline bool
+	totalSubmitted             atomic.Int64
+	preRestartSubmitted        int64
+	postRestartBatches         atomic.Int64
+}
+
+type collectorDrainSnapshot struct {
+	proc                       *startedCollectorProcess
+	baseMetrics                collectorMetricsSample
+	carriedTelem               TelemetrySnapshot
+	carriedSendFailed          int64
+	carriedEnqueueFailed       int64
+	restartsCompleted          int64
+	preRestartSubmitted        int64
+	postRestartBatches         int64
+	postRestartUniqueBefore    int64
+	hasPostRestartSinkBaseline bool
+}
+
+func (h *collectorRuntimeHandle) ConfigureDrainContext(waitCfg collectorBatchWaitConfig, fakeSrv *bqfake.Server, targetTableKey string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.batchWaitCfg = waitCfg
+	h.fakeSrv = fakeSrv
+	h.targetTableKey = targetTableKey
+	h.mu.Unlock()
+}
+
+func (h *collectorRuntimeHandle) RecordAccepted(records int64) {
+	if h == nil || records <= 0 {
+		return
+	}
+	h.totalSubmitted.Add(records)
+	h.postRestartBatches.Add(1)
 }
 
 func newCollectorRuntimeHandle(
@@ -2377,24 +2479,52 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		return err
 	}
 
-	// Wait briefly for in-flight BigQuery appends on the old Collector to
-	// settle before scraping its final metrics snapshot.
+	// Wait briefly for in-flight BigQuery appends, queue items, and pending
+	// batch-processor buffers on the old Collector to settle before scraping its
+	// final metrics snapshot. Bounded so fault-held queues still restart and
+	// replay via file_storage.
+	h.mu.RLock()
+	waitCfg := h.batchWaitCfg
+	fakeSrv := h.fakeSrv
+	targetTableKey := h.targetTableKey
+	h.mu.RUnlock()
+	quiesceBudget := min(2*time.Second, max(250*time.Millisecond, waitCfg.batchProcTimeout+waitCfg.queueBatchFlushTimeout+250*time.Millisecond))
 	var (
-		preSample collectorMetricsSample
-		scrapeErr error
+		preSample    collectorMetricsSample
+		scrapeErr    error
+		prevAcked    int64
+		hasPrevAcked bool
+		idleTicks    int
 	)
-	scrapeDeadline := time.Now().Add(200 * time.Millisecond)
+	scrapeDeadline := time.Now().Add(quiesceBudget)
 	for {
 		scrapeCtx, cancelScrape := context.WithTimeout(context.Background(), 2*time.Second)
 		preSample, scrapeErr = scrapeCollectorMetrics(scrapeCtx, h.metricsHTTP, oldProc.metricsAddr, h.signal, h.exporterID)
 		cancelScrape()
-		if scrapeErr != nil || preSample.InflightRequests == 0 || !time.Now().Before(scrapeDeadline) {
+		if scrapeErr != nil {
+			break
+		}
+		if preSample.InflightRequests <= 0 && preSample.QueueSize <= 0 {
+			if hasPrevAcked && preSample.Telemetry.AcknowledgedRows == prevAcked {
+				idleTicks++
+			} else {
+				idleTicks = 1
+			}
+			if idleTicks >= 2 {
+				break
+			}
+		} else {
+			idleTicks = 0
+		}
+		hasPrevAcked = true
+		prevAcked = preSample.Telemetry.AcknowledgedRows
+		if !time.Now().Before(scrapeDeadline) {
 			break
 		}
 		select {
 		case <-h.procCtx.Done():
 			return h.procCtx.Err()
-		case <-time.After(15 * time.Millisecond):
+		case <-time.After(25 * time.Millisecond):
 		}
 	}
 	if scrapeErr != nil {
@@ -2414,6 +2544,15 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	if oldProc.tempCfg != "" {
 		_ = os.Remove(oldProc.tempCfg)
 		oldProc.tempCfg = ""
+	}
+	submittedAtBoundary := h.totalSubmitted.Load()
+	var (
+		uniqueAtBoundary int64
+		hasSinkBoundary  bool
+	)
+	if fakeSrv != nil && targetTableKey != "" {
+		uniqueAtBoundary = fakeSrv.TableStatsSnapshotForTable(targetTableKey).UniqueAckedRows
+		hasSinkBoundary = true
 	}
 	if err := h.procCtx.Err(); err != nil {
 		return err
@@ -2435,6 +2574,13 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.carriedTelem = addTelemetrySnapshot(h.carriedTelem, deltaTelem)
 	h.carriedSendFailed += deltaSF
 	h.carriedEnqueueFailed += deltaEF
+	h.restartsCompleted++
+	h.preRestartSubmitted = submittedAtBoundary
+	h.postRestartBatches.Store(0)
+	if hasSinkBoundary {
+		h.postRestartUniqueBefore = uniqueAtBoundary
+		h.hasPostRestartSinkBaseline = true
+	}
 	if oldCPUBeforeOK && cpuOK {
 		h.carriedCPUSeconds += max(0.0, cpuNow-oldCPUBefore)
 	} else {
@@ -2461,16 +2607,21 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	return nil
 }
 
-func (h *collectorRuntimeHandle) SnapshotForDrain() (
-	proc *startedCollectorProcess,
-	base collectorMetricsSample,
-	carriedTelem TelemetrySnapshot,
-	carriedSendFailed int64,
-	carriedEnqueueFailed int64,
-) {
+func (h *collectorRuntimeHandle) SnapshotForDrain() collectorDrainSnapshot {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return h.proc, h.baseMetrics, h.carriedTelem, h.carriedSendFailed, h.carriedEnqueueFailed
+	return collectorDrainSnapshot{
+		proc:                       h.proc,
+		baseMetrics:                h.baseMetrics,
+		carriedTelem:               h.carriedTelem,
+		carriedSendFailed:          h.carriedSendFailed,
+		carriedEnqueueFailed:       h.carriedEnqueueFailed,
+		restartsCompleted:          h.restartsCompleted,
+		preRestartSubmitted:        h.preRestartSubmitted,
+		postRestartBatches:         h.postRestartBatches.Load(),
+		postRestartUniqueBefore:    h.postRestartUniqueBefore,
+		hasPostRestartSinkBaseline: h.hasPostRestartSinkBaseline,
+	}
 }
 
 func (h *collectorRuntimeHandle) ComputeCPUDelta() (float64, bool) {
@@ -2883,6 +3034,9 @@ func runCollectorWorkerPhasePreparedWithOptions(
 				}
 				batchesSucceeded.Add(1)
 				recordsSubmitted.Add(accepted)
+				if runtimeHandle != nil {
+					runtimeHandle.RecordAccepted(accepted)
+				}
 			}
 		}(workerID)
 	}
@@ -3200,6 +3354,12 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	needsDerivedTag := (signal == "logs" && meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID) || signal == "metrics"
 	canPredictDerivedTag := redactorOK && (!meta.pipelineModifiesNonIdentityAttrs || meta.canSimulateNonIdentityAttrs)
 	canReconcile := !meta.pipelineAltersIdentityKeys && redactorOK && (!needsDerivedTag || canPredictDerivedTag)
+	if cfg.ReconcileBQ && !canReconcile {
+		return SignalResult{}, nil, fmt.Errorf(
+			"-reconcile-bq requires deterministic row-key and payload-checksum prediction for signal %q, which is unavailable with the current Collector processor/redaction pipeline",
+			signal,
+		)
+	}
 	var attrOps []collectorAttrOp
 	if canReconcile {
 		attrOps = meta.nonIdentityAttrOps
@@ -3414,6 +3574,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	}
 	if faultSched != nil && faultSched.HasKind(FaultKindCollectorRestart) {
 		runtimeHandle = newCollectorRuntimeHandle(ctx, started, conn, baseMetrics, launchSpec, metricsClientHTTP, signal, meta.activeExporterID)
+		runtimeHandle.ConfigureDrainContext(batchWaitCfg, fakeSrv, targetTableKey)
 	}
 	activePID := func() int {
 		if runtimeHandle != nil {
@@ -3502,10 +3663,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			faultPhaseCtx, cancelFaultPhase = context.WithCancel(phaseRunCtx)
 		}
 		defer cancelFaultPhase()
-		credSource := newBQFakeRotatingTokenSource(fakeSrv)
-		cb := faultScheduleCallbacks{
-			onCredRefresh: credSource.Rotate,
-		}
+		cb := faultScheduleCallbacks{}
 		if fakeSrv != nil {
 			cb.onWrite429 = func(context.Context) (bool, error) {
 				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
@@ -3582,12 +3740,41 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		carriedTelem         TelemetrySnapshot
 		carriedSendFailed    int64
 		carriedEnqueueFailed int64
+		drainSnap            collectorDrainSnapshot
 	)
 	if runtimeHandle != nil {
-		activeProc, activeBaseMetrics, carriedTelem, carriedSendFailed, carriedEnqueueFailed = runtimeHandle.SnapshotForDrain()
+		drainSnap = runtimeHandle.SnapshotForDrain()
+		activeProc = drainSnap.proc
+		activeBaseMetrics = drainSnap.baseMetrics
+		carriedTelem = drainSnap.carriedTelem
+		carriedSendFailed = drainSnap.carriedSendFailed
+		carriedEnqueueFailed = drainSnap.carriedEnqueueFailed
 	}
-	drainExpectedSubmitted := max(int64(0), steadyStats.recordsSubmitted-carriedTelem.AcknowledgedRows)
-	drainSinkAckedBefore := sinkAckedBefore + carriedTelem.AcknowledgedRows
+	drainExpectedSubmitted := steadyStats.recordsSubmitted
+	drainSinkAckedBefore := sinkAckedBefore
+	var drainOpts collectorDrainOptions
+	if drainSnap.restartsCompleted > 0 {
+		if fakeSrv != nil && drainSnap.hasPostRestartSinkBaseline {
+			preRestartUnique := max(int64(0), drainSnap.postRestartUniqueBefore-sinkAckedBefore)
+			drainExpectedSubmitted = max(int64(0), steadyStats.recordsSubmitted-preRestartUnique)
+			drainSinkAckedBefore = drainSnap.postRestartUniqueBefore
+		} else {
+			// Cap pre-restart acknowledged credit by preRestartSubmitted so
+			// duplicate replays on the old Collector never subtract from rows
+			// submitted after the rolling restart.
+			carriedUniqueBound := min(carriedTelem.AcknowledgedRows, drainSnap.preRestartSubmitted)
+			postRestartSubmitted := max(int64(0), steadyStats.recordsSubmitted-drainSnap.preRestartSubmitted)
+			drainExpectedSubmitted = max(postRestartSubmitted, steadyStats.recordsSubmitted-carriedUniqueBound)
+			if cfg.ReconcileBQ {
+				drainOpts.allowIdleAfterMinAccounted = true
+				drainOpts.minIdleAccounted = postRestartSubmitted
+				drainOpts.idleQuiesce = max(2*time.Second, 2*(batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout))
+			}
+		}
+		if drainSnap.postRestartBatches > 0 || drainExpectedSubmitted == 0 {
+			drainOpts.minQuiesce = max(100*time.Millisecond, batchWaitCfg.batchProcTimeout+batchWaitCfg.queueBatchFlushTimeout)
+		}
+	}
 
 	var (
 		afterMetrics  collectorMetricsSample
@@ -3607,10 +3794,10 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		}
 		mCancel()
 	default:
-		afterMetrics, idleBatchWait, drainErr = drainCollectorPipelineWithBatchWait(
+		afterMetrics, idleBatchWait, drainErr = drainCollectorPipelineWithOptions(
 			ctx, metricsClientHTTP, activeProc.metricsAddr, signal, meta.activeExporterID,
 			activeBaseMetrics, drainExpectedSubmitted, drainTimeout, activeProc.doneCh, activeProc.cmdWaitErr, activeProc.diag,
-			drainSinkAckedBefore, sinkAckedFn, batchWaitCfg,
+			drainSinkAckedBefore, sinkAckedFn, batchWaitCfg, drainOpts,
 		)
 	}
 	phaseElapsed := phaseEnd.Sub(startWall)
@@ -3860,7 +4047,15 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		fdDelta = intPtr(fdAfter - fdBefore)
 	}
 
-	var bqRec *BQReconciliationSummary
+	var (
+		bqRec                 *BQReconciliationSummary
+		restartUnobservedAcks int64
+	)
+	if drainSnap.restartsCompleted > 0 && fakeSrv != nil && uniqueDeliveryVerified &&
+		deliveredRows == steadyStats.recordsSubmitted && missingRows == 0 && unexpectedRows == 0 &&
+		ackedRows < steadyStats.recordsSubmitted {
+		restartUnobservedAcks = steadyStats.recordsSubmitted - ackedRows
+	}
 	if cfg.ReconcileBQ {
 		if fakeSrv != nil {
 			quarantineAfterSnap := fakeSrv.TableStatsSnapshotForTable(quarantineTableKey)
@@ -3877,7 +4072,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		} else {
 			epCopy := meta.effectiveEndpoint
 			credsCopy := meta.effectiveCredentials
-			winStart := startWall.UTC().Add(-5 * time.Minute)
+			winStart := startWall.UTC()
 			winEnd := time.Now().UTC().Add(5 * time.Minute)
 			if minTS, maxTS, ok := sampleTracker.EventTimeBounds(); ok {
 				winStart = minTS.Add(-time.Second)
@@ -3900,7 +4095,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 					CollectorEndpoint:       &epCopy,
 					CollectorCredentials:    &credsCopy,
 				},
-			}, startWall.UTC().Add(-5*time.Minute), time.Now().UTC().Add(5*time.Minute))
+			}, startWall.UTC(), time.Now().UTC().Add(5*time.Minute))
 			if recErr != nil {
 				bqRec = &BQReconciliationSummary{
 					Enabled:   true,
@@ -3913,6 +4108,18 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			} else {
 				bqRec = recSum
 			}
+			if drainSnap.restartsCompleted > 0 && bqRec != nil && bqRec.Passed && ackedRows < steadyStats.recordsSubmitted {
+				restartUnobservedAcks = steadyStats.recordsSubmitted - ackedRows
+				deliveredRows = steadyStats.recordsSubmitted
+				rowsPerSec = float64(deliveredRows) / elapsedSec
+				if !cpuUnavailable && rowsPerSec > 0 {
+					cpuCoresPer10k = cpuCoresUsed / (rowsPerSec / 10000.0)
+				}
+			}
+		}
+		if bqRec != nil && sampleTracker.HasWarmupCollision() {
+			bqRec.Passed = false
+			bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
 		}
 	}
 
@@ -3943,6 +4150,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		ObservedUncertainCommitRows:   observedUncertainCommitRows,
 		ObservedDelayedAckFaults:      observedDelayedAckFaults,
 		UnexplainedReplayRows:         unexplainedReplayRows,
+		RestartUnobservedAcks:         restartUnobservedAcks,
 		AchievedRowsPerSec:            round2(rowsPerSec),
 		WireMBPerSec:                  round2(wireMBPerSec),
 		BytesPerRow:                   round2(bytesPerRow),

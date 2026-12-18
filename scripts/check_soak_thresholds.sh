@@ -625,11 +625,33 @@ def main() -> int:
             )
 
             acked = telem.get("acknowledged_rows")
+            restart_unobs = res.get("restart_unobserved_acks", 0)
+            valid_restart_unobs = is_exact_int(restart_unobs) and restart_unobs >= 0
+            if not valid_restart_unobs:
+                failures.append(
+                    f"{sig}: invalid restart_unobserved_acks={restart_unobs!r}, want non-negative integer"
+                )
+                restart_unobs = 0
+            restart_ack_verified = (
+                sched_restarts > 0
+                and restart_unobs > 0
+                and (live_bq_rec_verified or (unique_verified is True))
+                and is_exact_int(acked)
+                and acked >= 0
+                and is_exact_int(submitted)
+                and submitted > 0
+                and (acked + restart_unobs == submitted)
+            )
+            if restart_unobs > 0 and not restart_ack_verified:
+                failures.append(
+                    f"{sig}: unverified restart_unobserved_acks={restart_unobs!r} (requires restarts_completed>0, verified sink/bq_reconciliation, and acknowledged_rows + restart_unobserved_acks == records_submitted)"
+                )
             if not is_exact_int(acked) or acked < 0:
                 failures.append(f"{sig}: invalid telemetry.acknowledged_rows={acked!r}, want non-negative integer")
             elif is_exact_int(submitted) and submitted > 0:
                 if acked < submitted:
-                    failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
+                    if not restart_ack_verified:
+                        failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} < records_submitted={submitted}")
                 elif not replay_allowed and acked != submitted:
                     failures.append(f"{sig}: telemetry.acknowledged_rows={acked!r} != records_submitted={submitted}")
                 elif replay_allowed and is_exact_int(delivered) and valid_replayed and acked > delivered + replayed_rows:

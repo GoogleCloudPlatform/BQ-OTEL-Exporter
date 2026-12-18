@@ -59,6 +59,11 @@ succeed:
       directory: /var/lib/otelcol-bq/queue
       compaction:
         on_rebound: true
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 127.0.0.1:4317
   exporters:
     bigquery:
       project: ${env:BQ_PROJECT}
@@ -72,6 +77,16 @@ succeed:
         enabled: true
   service:
     extensions: [health_check, file_storage]
+    pipelines:
+      traces:
+        receivers: [otlp]
+        exporters: [bigquery]
+      logs:
+        receivers: [otlp]
+        exporters: [bigquery]
+      metrics:
+        receivers: [otlp]
+        exporters: [bigquery]
   ```
 - See [Load Testbench and Sizing Runbook](../../docs/operator-guides/load-testbench-and-sizing.md)
   for full flag semantics and sizing guidance.
@@ -83,10 +98,10 @@ a comma-separated list of `<kind>@<interval>[:<duration>]` rules:
 
 | Preset | Rules | Intended Use |
 |--------|-------|--------------|
-| `72h-ga` | `write_429@30m:2m,write_503@1h:1m,gcs_429@45m:1m,gcs_503@2h:1m,stream_drop@20m,cred_refresh@50m,collector_restart@6h` | Full 72-hour GA fault-cadence reference (combine `72h-ga-live` with an egress fault proxy for Write API/GCS faults) |
-| `72h-ga-live` | `cred_refresh@50m,collector_restart@6h` | Live `-mode=collector -collector-allow-live` in-process schedule (no fake-only Write/GCS hooks) |
-| `smoke` | `write_429@80ms,write_503@110ms,gcs_429@90ms,gcs_503@130ms,stream_drop@100ms,cred_refresh@70ms` | Offline `bqfake` multi-signal fault + local offload (`-offload-dir`) verification |
-| `collector-smoke` | `write_429@120ms,write_503@180ms,stream_drop@160ms,cred_refresh@140ms,collector_restart@220ms` | Offline Collector rolling-restart & `file_storage` replay verification |
+| `72h-ga` | `write_429@30m,write_503@1h,stream_drop@2h,gcs_429@4h,gcs_503@4h,cred_refresh@50m` | Offline `-mode=bqfake -offload-dir=...` 72-hour fault-cadence schedule (all in-process Write API, GCS offload, stream drop, and gRPC bearer token rotation hooks) |
+| `72h-ga-live` | `collector_restart@6h` | Live `-mode=collector -collector-allow-live` in-process schedule (GCP ADC/WIF naturally rotates OAuth2 tokens every ~1h; pair with an external egress fault proxy for live Write API/GCS faults) |
+| `smoke` | `write_429@80ms,write_503@110ms,gcs_429@90ms,gcs_503@130ms,stream_drop@100ms,cred_refresh@70ms` | Fast offline `-mode=bqfake -offload-dir=...` multi-signal fault, offload, and gRPC token-rotation verification |
+| `collector-smoke` | `write_429@120ms,write_503@180ms,stream_drop@160ms,collector_restart@220ms` | Offline `-mode=collector` rolling-restart & `file_storage` replay verification against `bqfake` |
 
 Supported rule kinds:
 
@@ -95,7 +110,7 @@ Supported rule kinds:
 - `gcs_429` — GCS offload HTTP 429 throttle (`-mode=bqfake -offload-dir` only; use an egress proxy in live mode).
 - `gcs_503` — GCS offload HTTP 503 transient error (`-mode=bqfake -offload-dir` only; use an egress proxy in live mode).
 - `stream_drop` — Abrupt bidirectional `AppendRows` stream disconnect (`bqfake` only; use an egress proxy in live mode).
-- `cred_refresh` — Credential rotation / OAuth token refresh trigger.
+- `cred_refresh` — Deterministic gRPC bearer token rotation (`-mode=bqfake` only via loopback auth proxy; live GCE/GKE runs exercise natural ~1h GCP ADC/WIF OAuth2 token rotation instead).
 - `collector_restart` — Controlled Collector rolling restart preserving the
   `file_storage` queue directory so `sending_queue` replays in-flight batches
   (requires `-mode=collector` and persistent `sending_queue.storage: file_storage`).
@@ -104,41 +119,67 @@ Supported rule kinds:
 
 Provision a dedicated `c3-standard-8` (or `n2-standard-8`) GCE VM with a
 persistent SSD mounted at `/var/lib/otelcol-bq/queue` for `file_storage` and
-attached service account credentials.
+attached service account credentials (ADC rotates OAuth2 tokens automatically
+every ~1h on live runs).
 
-> **Wall-clock note:** `bq-otel-testbench` executes signals listed in
-> `SOAK_SIGNALS` sequentially. Setting `SOAK_SIGNALS="traces,logs,metrics"`
-> with `SOAK_DURATION="24h"` runs a combined **72-hour** multi-signal soak
-> (`24h` per signal + warmup/drain). To run **72 hours per signal
-> concurrently**, launch three single-signal invocations (`traces`, `logs`,
-> `metrics`) in parallel with `SOAK_DURATION="72h"` and separate
-> `SOAK_JSON_OUT` paths and queue directories.
+> **Wall-clock & continuous-soak note:** `bq-otel-testbench` executes signals
+> listed in `SOAK_SIGNALS` sequentially. For a true **72-hour continuous
+> multi-signal certification**, launch three single-signal invocations
+> (`traces`, `logs`, `metrics`) in parallel with `SOAK_DURATION="72h"` and
+> dedicated `file_storage` queue directories and `SOAK_JSON_OUT` files (primary
+> recipe below). An optional lower-cost sequential alternative (`24h` per signal
+> = `72h` combined wall clock) is also provided.
 
 ```bash
 # 1. Build the Collector binary once on the GCE VM
 go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 \
   --config=example/otelcol-builder.yaml
 
-# 2. Launch the 72-hour combined multi-signal soak (24h x 3 signals) with
-#    persistent file_storage rolling restarts + BigQuery reconciliation
-#    inside tmux/screen so SSH disconnects do not interrupt the driver.
+# 2. Primary recipe: 72-hour continuous parallel multi-signal soak (traces,
+#    logs, and metrics concurrently for 72h each) inside tmux/screen.
 #    For live Write API/GCS 429/503 and stream-drop injection, route Collector
 #    egress through a fault proxy aligned to the 72h-ga cadence.
 export BQ_PROJECT="your-gcp-project-id"
 export BQ_LOCATION="US"
-export COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml"
 export SOAK_TARGET="live"
 export SOAK_EPHEMERAL_DATASET="1"
-export SOAK_SIGNALS="traces,logs,metrics"
 export SOAK_WORKLOAD_PROFILE="genai-mixed"
-export SOAK_DURATION="24h"
+export SOAK_DURATION="72h"
 export SOAK_FAULT_SCHEDULE="72h-ga-live"
 export SOAK_RECONCILE_BQ="1"
 export SOAK_VERIFY_THRESHOLDS="1"
 export SOAK_REQUIRE_EXTENDED_METRICS="1"
-export SOAK_JSON_OUT="/var/tmp/soak-72h-gce-report.json"
 export REBUILD_COLLECTOR="0"
 
+for sig in traces logs metrics; do
+  mkdir -p "/var/lib/otelcol-bq/queue-${sig}"
+  sed "s|/var/lib/otelcol-bq/queue|/var/lib/otelcol-bq/queue-${sig}|g" \
+    /etc/otelcol-bq/soak-persistent-queue.yaml > "/tmp/soak-${sig}.yaml"
+  (
+    COLLECTOR_CONFIG="/tmp/soak-${sig}.yaml" \
+    SOAK_SIGNALS="${sig}" \
+    SOAK_JSON_OUT="/var/tmp/soak-72h-gce-${sig}.json" \
+    ./scripts/run_collector_soak.sh \
+      -rate=5000 \
+      -batch-size=500 \
+      -workers=4 \
+      -stream-pool-size=8 \
+      -connection-pool-size=8 \
+      -offload-gcs-bucket="your-soak-offload-bucket" \
+      -offload-threshold-bytes=4096
+  ) &
+done
+wait
+```
+
+Optional sequential single-process variant (`24h` per signal, `72h` combined
+wall clock):
+
+```bash
+COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml" \
+SOAK_SIGNALS="traces,logs,metrics" \
+SOAK_DURATION="24h" \
+SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
 ./scripts/run_collector_soak.sh \
   -rate=5000 \
   -batch-size=500 \
@@ -168,8 +209,8 @@ with a `PersistentVolumeClaim` mounted at `/var/lib/otelcol-bq/queue` for
      6 hours (matching `collector_restart@6h`) to exercise `sending_queue`
      checkpointing and `file_storage` replay across pod restarts.
    - Inject periodic Write API/GCS 429/503 and TCP stream drops via an egress
-     fault proxy or Envoy sidecar aligned to the `72h-ga` cadence, and use
-     short-lived Workload Identity tokens (`cred_refresh@50m`).
+     fault proxy or Envoy sidecar aligned to the `72h-ga` cadence; Workload
+     Identity Federation naturally refreshes short-lived OAuth2 tokens (~1h).
 3. **Load driver & reconciliation:** Run `bq-otel-testbench` as a GKE Job
    targeting the Collector OTLP gRPC Service (or run `scripts/run_collector_soak.sh`
    inside a dedicated driver pod with `COLLECTOR_CONFIG=/etc/otelcol-bq/soak-persistent-queue.yaml`,
@@ -189,15 +230,20 @@ SOAK_PROMETHEUS_METRICS_FILE=/var/tmp/collector-final-metrics.prom \
 ## Offline Pre-Flight Dry Run (`bqfake`)
 
 Before spending GCP quota on a 72-hour run, validate the full harness,
-fault-injection scheduler, rolling restart replay, and reconciliation gates
-offline in seconds:
+fault-injection scheduler, gRPC bearer token rotation, GCS offload faults,
+rolling restart replay, and reconciliation gates offline in seconds:
 
 ```bash
-# In-process multi-signal fault + offload + reconciliation smoke test
+# In-process multi-signal fault + offload + gRPC cred_refresh + reconciliation smoke test
+# (-unique-payloads -offload-threshold-bytes=256 -payload-bytes=1024 guarantees
+# continuous non-deduplicated offloads and consumed gcs_429/gcs_503 faults)
 go run ./cmd/bq-otel-testbench \
   -mode=bqfake \
   -signals=traces,logs,metrics \
+  -unique-payloads \
   -offload-dir=/tmp/bq-soak-offload-smoke \
+  -offload-threshold-bytes=256 \
+  -payload-bytes=1024 \
   -fault-schedule=smoke \
   -reconcile-bq \
   -duration=5s
@@ -218,8 +264,8 @@ SOAK_JSON_OUT=/tmp/soak-collector-smoke.json \
 
 ## Certification Report Template (`docs/benchmarks/v1.0.0-soak-certification.md`)
 
-After a passing 72-hour run, record the sanitized summary (no credentials,
-tokens, or internal-only hostnames) in
+After passing both the offline fault matrix and the live 72-hour run, record
+the sanitized summary (no credentials, tokens, or internal-only hostnames) in
 `docs/benchmarks/v1.0.0-soak-certification.md` using the template below:
 
 ```markdown
@@ -228,11 +274,18 @@ tokens, or internal-only hostnames) in
 - **Date (UTC):** YYYY-MM-DD to YYYY-MM-DD
 - **Commit SHA:** `<git-sha>`
 - **Environment:** GCE (`c3-standard-8`, `us-central1`) / GKE (`1.31`, Autopilot/Standard)
-- **Fault Schedule:** `72h-ga`
+- **Live Schedule:** `72h-ga-live` (`collector_restart@6h` + native GCP ADC/WIF ~1h OAuth2 rotation + optional egress fault proxy)
 - **Signals:** `traces,logs,metrics`
 - **Duration:** `72h` steady-state (+ warmup discard)
 
-## Summary Metrics
+## Part 1: Offline Fault Matrix Verification (`bqfake` / `collector-smoke`)
+
+| Scenario | Preset | Faults Exercised & Recovered | Checksums Matched | Status |
+|---|---|---|---|---|
+| In-process multi-signal + offload | `smoke` | `write_429=N, write_503=N, gcs_429=N, gcs_503=N, stream_drop=N, cred_refresh=N` | `96 / 96` | PASS |
+| Collector rolling restart + `file_storage` | `collector-smoke` | `write_429=N, write_503=N, stream_drop=N, collector_restart=N` | `32 / 32` | PASS |
+
+## Part 2: Live 72-Hour GCE/GKE Soak Summary Metrics
 
 | Signal | Admitted Rows | Dedup View Observed | Quarantined (Exp/Obs) | Checksums Matched | Achieved Rows/s | P99 Latency (ms) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -250,7 +303,7 @@ tokens, or internal-only hostnames) in
 | File Descriptor Delta (`fd_delta`) | `<= 0` | `0` | PASS |
 | Goroutine Delta (`goroutine_delta`) | `<= 0` | `0` | PASS |
 | Unresolved Write API Results (`unresolved_results`) | `== 0` | `0` | PASS |
-| Faults Injected & Recovered | `100%` | `write_429=N, write_503=N, gcs_429=N, gcs_503=N, stream_drop=N, cred_refresh=N, collector_restart=N` | PASS |
+| Rolling Restarts & Egress Faults Recovered | `100%` | `collector_restart=N` (plus egress proxy counts if configured; ~72 native ADC/WIF OAuth2 refreshes) | PASS |
 ```
 
 ## Teardown & Cost-Control Checklist

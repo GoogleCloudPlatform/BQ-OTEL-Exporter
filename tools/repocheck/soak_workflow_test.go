@@ -3750,7 +3750,7 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 				"collector_allow_live": true,
 				"soak":                 true,
 				"duration":             int64(72 * time.Hour),
-				"fault_schedule":       "72h-ga",
+				"fault_schedule":       "72h-ga-live",
 				"reconcile_bq":         true,
 				"signals":              []string{"traces", "logs", "metrics"},
 			}
@@ -3842,6 +3842,35 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		firstTelem["retries"] = 3
 		if stdout, stderr, err := runCheck(t, replayReport, env); err != nil {
 			t.Fatalf("verified live replay with bq_reconciliation failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+
+		// Live rolling restart SIGTERM flush unobserved acks pass ONLY when
+		// restarts_completed > 0, bq_reconciliation verifies 100% completeness,
+		// and acknowledged_rows + restart_unobserved_acks == records_submitted.
+		restartUnobsReport := baseLiveReport(goodRec)
+		ruResults := restartUnobsReport["results"].([]any)
+		ruFirst := ruResults[0].(map[string]any)
+		ruFirst["restart_unobserved_acks"] = 250
+		ruFirst["fault_schedule_summary"] = map[string]any{
+			"schedule":           "72h-ga-live",
+			"restarts_completed": 1,
+			"total_injected":     1,
+		}
+		ruTelem := ruFirst["telemetry"].(map[string]any)
+		ruTelem["acknowledged_rows"] = 49750
+		if stdout, stderr, err := runCheck(t, restartUnobsReport, env); err != nil {
+			t.Fatalf("verified restart_unobserved_acks failed: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+		}
+
+		// Unverified restart_unobserved_acks (no restarts_completed) must fail closed.
+		unverifiedRestartReport := baseLiveReport(goodRec)
+		urResults := unverifiedRestartReport["results"].([]any)
+		urFirst := urResults[0].(map[string]any)
+		urFirst["restart_unobserved_acks"] = 250
+		urTelem := urFirst["telemetry"].(map[string]any)
+		urTelem["acknowledged_rows"] = 49750
+		if _, stderr, err := runCheck(t, unverifiedRestartReport, env); err == nil || !strings.Contains(stderr, "restart_unobserved_acks") {
+			t.Fatalf("unverified restart_unobserved_acks expected failure, got err=%v stderr=%q", err, stderr)
 		}
 
 		// Zero sampled checksums must fail closed.

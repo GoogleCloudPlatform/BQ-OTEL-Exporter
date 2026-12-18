@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -15,10 +17,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
-	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
 // FaultEventKind identifies a deterministic fault category supported by
@@ -56,10 +62,10 @@ var validFaultEventKinds = map[FaultEventKind]struct{}{
 }
 
 var faultSchedulePresets = map[string]string{
-	"72h-ga":          "write_429@30m:2m,write_503@1h:1m,gcs_429@45m:1m,gcs_503@2h:1m,stream_drop@20m,cred_refresh@50m,collector_restart@6h",
-	"72h-ga-live":     "cred_refresh@50m,collector_restart@6h",
+	"72h-ga":          "write_429@30m,write_503@1h,stream_drop@2h,gcs_429@4h,gcs_503@4h,cred_refresh@50m",
+	"72h-ga-live":     "collector_restart@6h",
 	"smoke":           "write_429@80ms,write_503@110ms,gcs_429@90ms,gcs_503@130ms,stream_drop@100ms,cred_refresh@70ms",
-	"collector-smoke": "write_429@120ms,write_503@180ms,stream_drop@160ms,cred_refresh@140ms,collector_restart@220ms",
+	"collector-smoke": "write_429@120ms,write_503@180ms,stream_drop@160ms,collector_restart@220ms",
 }
 
 // FaultSchedulePresets returns a copy of the built-in -fault-schedule preset
@@ -168,6 +174,12 @@ func ParseFaultSchedule(spec string) (*FaultSchedule, error) {
 			if dur >= interval {
 				return nil, fmt.Errorf("invalid fault_schedule entry %q: duration (%s) must be less than interval (%s)", part, dur, interval)
 			}
+			if dur > 0 {
+				switch kind {
+				case FaultKindCollectorRestart, FaultKindCredRefresh, FaultKindStreamDrop:
+					return nil, fmt.Errorf("invalid fault_schedule entry %q: duration is not supported for discrete fault kind %q", part, kind)
+				}
+			}
 		}
 		rules = append(rules, FaultScheduleRule{
 			Kind:     kind,
@@ -225,6 +237,7 @@ type faultScheduleRunner struct {
 	initialized       bool
 	nextFire          []time.Time
 	activeUntil       []time.Time
+	windowCounted     []bool
 	injected          map[FaultEventKind]int64
 	scheduled         map[FaultEventKind]int64
 	restartsCompleted int64
@@ -250,6 +263,7 @@ func (r *faultScheduleRunner) ensureInitLocked(start time.Time) {
 	}
 	r.nextFire = make([]time.Time, len(r.sched.Rules))
 	r.activeUntil = make([]time.Time, len(r.sched.Rules))
+	r.windowCounted = make([]bool, len(r.sched.Rules))
 	for i, rule := range r.sched.Rules {
 		r.nextFire[i] = start.Add(rule.Interval)
 	}
@@ -313,9 +327,10 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 		return
 	}
 	type dueEvent struct {
-		ruleIdx int
-		kind    FaultEventKind
-		at      time.Time
+		ruleIdx        int
+		kind           FaultEventKind
+		at             time.Time
+		isContinuation bool
 	}
 
 	r.mu.Lock()
@@ -330,6 +345,7 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 			steps := now.Sub(due)/rule.Interval + 1
 			lastFire := due.Add((steps - 1) * rule.Interval)
 			r.nextFire[i] = due.Add(steps * rule.Interval)
+			r.windowCounted[i] = false
 			if rule.Duration > 0 {
 				r.activeUntil[i] = lastFire.Add(rule.Duration)
 			} else {
@@ -343,12 +359,13 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 			})
 		} else if rule.Duration > 0 && !r.activeUntil[i].IsZero() && now.Before(r.activeUntil[i]) {
 			// Window is still active: emit a continuation tick so sustained
-			// Duration faults keep re-arming until activeUntil elapses.
-			r.scheduled[rule.Kind]++
+			// Duration faults keep re-arming until activeUntil elapses without
+			// inflating per-window scheduled/injected counts.
 			events = append(events, dueEvent{
-				ruleIdx: i,
-				kind:    rule.Kind,
-				at:      now,
+				ruleIdx:        i,
+				kind:           rule.Kind,
+				at:             now,
+				isContinuation: true,
 			})
 		}
 	}
@@ -368,11 +385,11 @@ func (r *faultScheduleRunner) AdvanceTo(ctx context.Context, start, now time.Tim
 		if ctx.Err() != nil {
 			return
 		}
-		r.fireEvent(ctx, ev.kind)
+		r.fireEvent(ctx, ev.ruleIdx, ev.kind, ev.isContinuation)
 	}
 }
 
-func (r *faultScheduleRunner) fireEvent(ctx context.Context, kind FaultEventKind) {
+func (r *faultScheduleRunner) fireEvent(ctx context.Context, ruleIdx int, kind FaultEventKind, _ bool) {
 	fn := r.callbacks.handlerFor(kind)
 	if fn == nil {
 		r.mu.Lock()
@@ -397,14 +414,37 @@ func (r *faultScheduleRunner) fireEvent(ctx context.Context, kind FaultEventKind
 		return
 	}
 	r.mu.Lock()
-	r.injected[kind]++
-	if kind == FaultKindCollectorRestart {
-		r.restartsCompleted++
-	}
-	if kind == FaultKindCredRefresh {
-		r.credRefreshes++
+	if ruleIdx >= 0 && ruleIdx < len(r.sched.Rules) && r.sched.Rules[ruleIdx].Duration > 0 {
+		if !r.windowCounted[ruleIdx] {
+			r.windowCounted[ruleIdx] = true
+			r.injected[kind]++
+		}
+	} else {
+		r.injected[kind]++
+		if kind == FaultKindCollectorRestart {
+			r.restartsCompleted++
+		}
+		if kind == FaultKindCredRefresh {
+			r.credRefreshes++
+		}
 	}
 	r.mu.Unlock()
+}
+
+// SetObservedInjected overrides the reported injected count for kind with an
+// exact downstream-observed count (for example, GCS HTTP faults actually
+// consumed by WriteObject calls rather than queued ticks).
+func (r *faultScheduleRunner) SetObservedInjected(kind FaultEventKind, count int64) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if count <= 0 {
+		delete(r.injected, kind)
+		return
+	}
+	r.injected[kind] = count
 }
 
 // Start launches a background goroutine that drives r against wall-clock time
@@ -552,6 +592,15 @@ func (s *faultingBlobStore) ClearPending() {
 	s.mu.Unlock()
 }
 
+// ConsumedCounts returns the exact counts of HTTP 429 and HTTP 503 faults
+// actually delivered to WriteObject callers.
+func (s *faultingBlobStore) ConsumedCounts() (c429, c503 int64) {
+	if s == nil {
+		return 0, 0
+	}
+	return s.injected429.Load(), s.injected503.Load()
+}
+
 func (s *faultingBlobStore) WriteObject(ctx context.Context, bucket, object, contentType string, data []byte) (string, error) {
 	s.mu.Lock()
 	var code int
@@ -674,23 +723,278 @@ func (s *rotatingOAuthTokenSource) Generation() int64 {
 	return s.generation
 }
 
-func newBQFakeRotatingTokenSource(fakeSrv *bqfake.Server) *rotatingOAuthTokenSource {
-	var onRotate func(tok *oauth2.Token) error
-	if fakeSrv != nil {
-		onRotate = func(tok *oauth2.Token) error {
-			if tok != nil && tok.AccessToken != "" {
-				fakeSrv.RecordAuthToken("Bearer " + tok.AccessToken)
-			}
-			return nil
-		}
-	}
-	ts := newRotatingOAuthTokenSource(onRotate)
-	if fakeSrv != nil {
-		if initTok, err := ts.Token(); err == nil && initTok != nil && initTok.AccessToken != "" {
-			fakeSrv.RecordAuthToken("Bearer " + initTok.AccessToken)
-		}
-	}
-	return ts
+// rotatingPerRPCCreds attaches the current rotatingOAuthTokenSource bearer
+// token as gRPC authorization metadata over loopback insecure transport.
+type rotatingPerRPCCreds struct {
+	ts *rotatingOAuthTokenSource
 }
 
-var _ oauth2.TokenSource = (*rotatingOAuthTokenSource)(nil)
+func (c *rotatingPerRPCCreds) GetRequestMetadata(_ context.Context, _ ...string) (map[string]string, error) {
+	tok, err := c.ts.Token()
+	if err != nil {
+		return nil, err
+	}
+	tokenType := strings.TrimSpace(tok.TokenType)
+	if tokenType == "" {
+		tokenType = "Bearer"
+	}
+	return map[string]string{
+		"authorization": tokenType + " " + tok.AccessToken,
+	}, nil
+}
+
+func (*rotatingPerRPCCreds) RequireTransportSecurity() bool { return false }
+
+var (
+	_ oauth2.TokenSource            = (*rotatingOAuthTokenSource)(nil)
+	_ credentials.PerRPCCredentials = (*rotatingPerRPCCreds)(nil)
+)
+
+// bqfakeAuthProxy is a loopback BigQueryWrite gRPC proxy placed between the
+// exporter and bqfake when cred_refresh is scheduled in ModeBQFake. Every
+// upstream RPC carries a real gRPC authorization metadata header from
+// credSource; whenever credSource.Rotate() increments the generation, active
+// AppendRows streams gracefully drain pending responses, close the old
+// upstream stream, and open a fresh upstream stream carrying the new bearer
+// token on the wire.
+type bqfakeAuthProxy struct {
+	storagepb.UnimplementedBigQueryWriteServer
+	credSource *rotatingOAuthTokenSource
+	lis        net.Listener
+	srv        *grpc.Server
+	conn       *grpc.ClientConn
+	client     storagepb.BigQueryWriteClient
+}
+
+func startBQFakeAuthProxy(targetAddr string, credSource *rotatingOAuthTokenSource) (*bqfakeAuthProxy, error) {
+	const maxMsgBytes = 64 * 1024 * 1024
+	conn, err := grpc.NewClient(
+		targetAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithPerRPCCredentials(&rotatingPerRPCCreds{ts: credSource}),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(maxMsgBytes),
+			grpc.MaxCallSendMsgSize(maxMsgBytes),
+		),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("dialing bqfake auth proxy upstream %s: %w", targetAddr, err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("listening bqfake auth proxy: %w", err)
+	}
+	srv := grpc.NewServer(
+		grpc.MaxRecvMsgSize(maxMsgBytes),
+		grpc.MaxSendMsgSize(maxMsgBytes),
+	)
+	p := &bqfakeAuthProxy{
+		credSource: credSource,
+		lis:        lis,
+		srv:        srv,
+		conn:       conn,
+		client:     storagepb.NewBigQueryWriteClient(conn),
+	}
+	storagepb.RegisterBigQueryWriteServer(srv, p)
+	go func() { _ = srv.Serve(lis) }()
+	return p, nil
+}
+
+func (p *bqfakeAuthProxy) Addr() string {
+	return p.lis.Addr().String()
+}
+
+func (p *bqfakeAuthProxy) Close() {
+	if p == nil {
+		return
+	}
+	p.srv.Stop()
+	_ = p.conn.Close()
+	_ = p.lis.Close()
+}
+
+func (p *bqfakeAuthProxy) CreateWriteStream(ctx context.Context, req *storagepb.CreateWriteStreamRequest) (*storagepb.WriteStream, error) {
+	return p.client.CreateWriteStream(ctx, req)
+}
+
+func (p *bqfakeAuthProxy) GetWriteStream(ctx context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
+	return p.client.GetWriteStream(ctx, req)
+}
+
+func (p *bqfakeAuthProxy) BatchCommitWriteStreams(ctx context.Context, req *storagepb.BatchCommitWriteStreamsRequest) (*storagepb.BatchCommitWriteStreamsResponse, error) {
+	return p.client.BatchCommitWriteStreams(ctx, req)
+}
+
+func (p *bqfakeAuthProxy) FinalizeWriteStream(ctx context.Context, req *storagepb.FinalizeWriteStreamRequest) (*storagepb.FinalizeWriteStreamResponse, error) {
+	return p.client.FinalizeWriteStream(ctx, req)
+}
+
+func (p *bqfakeAuthProxy) FlushRows(ctx context.Context, req *storagepb.FlushRowsRequest) (*storagepb.FlushRowsResponse, error) {
+	return p.client.FlushRows(ctx, req)
+}
+
+func (p *bqfakeAuthProxy) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	type recvResult struct {
+		req *storagepb.AppendRowsRequest
+		err error
+	}
+	recvCh := make(chan recvResult, 1)
+	stopRecv := make(chan struct{})
+	defer close(stopRecv)
+	go func() {
+		for {
+			req, err := srv.Recv()
+			select {
+			case recvCh <- recvResult{req: req, err: err}:
+			case <-stopRecv:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var (
+		initialWriteStream string
+		initialSchema      *storagepb.ProtoSchema
+		upstream           storagepb.BigQueryWrite_AppendRowsClient
+		upstreamGen        int64
+		upstreamDone       chan error
+		upstreamCancel     context.CancelFunc
+	)
+
+	closeUpstream := func(graceful bool) error {
+		if upstream == nil {
+			return nil
+		}
+		if graceful {
+			_ = upstream.CloseSend()
+		} else {
+			upstreamCancel()
+		}
+		var upErr error
+		select {
+		case upErr = <-upstreamDone:
+		case <-srv.Context().Done():
+			upstreamCancel()
+			upErr = <-upstreamDone
+		}
+		upstreamCancel()
+		upstream = nil
+		upstreamDone = nil
+		return upErr
+	}
+	defer func() {
+		_ = closeUpstream(false)
+	}()
+
+	openUpstream := func(gen int64) error {
+		upCtx, cancel := context.WithCancel(srv.Context())
+		up, err := p.client.AppendRows(upCtx)
+		if err != nil {
+			cancel()
+			return err
+		}
+		done := make(chan error, 1)
+		go func() {
+			for {
+				resp, rErr := up.Recv()
+				if rErr != nil {
+					if errors.Is(rErr, io.EOF) {
+						done <- nil
+					} else {
+						done <- rErr
+					}
+					return
+				}
+				if sErr := srv.Send(resp); sErr != nil {
+					done <- sErr
+					return
+				}
+			}
+		}()
+		upstream = up
+		upstreamGen = gen
+		upstreamDone = done
+		upstreamCancel = cancel
+		return nil
+	}
+
+	for {
+		var rr recvResult
+		if upstream == nil {
+			select {
+			case <-srv.Context().Done():
+				return srv.Context().Err()
+			case rr = <-recvCh:
+			}
+		} else {
+			select {
+			case <-srv.Context().Done():
+				return srv.Context().Err()
+			case upErr := <-upstreamDone:
+				upstreamCancel()
+				upstream = nil
+				upstreamDone = nil
+				if upErr != nil {
+					return upErr
+				}
+				return io.EOF
+			case rr = <-recvCh:
+			}
+		}
+
+		if rr.err != nil {
+			if errors.Is(rr.err, io.EOF) {
+				return closeUpstream(true)
+			}
+			_ = closeUpstream(false)
+			return rr.err
+		}
+
+		req := rr.req
+		if ws := req.GetWriteStream(); ws != "" {
+			initialWriteStream = ws
+		}
+		if pr := req.GetProtoRows(); pr != nil && pr.GetWriterSchema() != nil {
+			initialSchema = proto.Clone(pr.GetWriterSchema()).(*storagepb.ProtoSchema)
+		}
+
+		curGen := p.credSource.Generation()
+		openedFresh := false
+		if upstream == nil || curGen != upstreamGen {
+			if upstream != nil {
+				if upErr := closeUpstream(true); upErr != nil {
+					return upErr
+				}
+			}
+			if err := openUpstream(curGen); err != nil {
+				return err
+			}
+			openedFresh = true
+		}
+
+		reqToSend := req
+		if openedFresh && (req.GetWriteStream() == "" || (req.GetProtoRows() != nil && req.GetProtoRows().GetWriterSchema() == nil)) {
+			cloned, ok := proto.Clone(req).(*storagepb.AppendRowsRequest)
+			if ok {
+				if cloned.GetWriteStream() == "" && initialWriteStream != "" {
+					cloned.WriteStream = initialWriteStream
+				}
+				if pr := cloned.GetProtoRows(); pr != nil && pr.GetWriterSchema() == nil && initialSchema != nil {
+					pr.WriterSchema = proto.Clone(initialSchema).(*storagepb.ProtoSchema)
+				}
+				reqToSend = cloned
+			}
+		}
+
+		if err := upstream.Send(reqToSend); err != nil {
+			if upErr := closeUpstream(false); upErr != nil {
+				return upErr
+			}
+			return err
+		}
+	}
+}

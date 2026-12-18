@@ -90,19 +90,20 @@ type pendingSampleSlot struct {
 }
 
 type reconcileSampleTracker struct {
-	mu             sync.Mutex
-	signal         string
-	targetTableKey string
-	max            int
-	seenCount      int64
-	rng            *mathrand.Rand
-	samples        []reconcileSample
-	sampleKeys     map[string]int    // key -> index in samples
-	inflightKeys   map[string]int    // key -> active pending refcount
-	observed       map[string]string // key -> checksum computed from bqfake committed row
-	hasEventBounds bool
-	minEventTime   time.Time
-	maxEventTime   time.Time
+	mu              sync.Mutex
+	signal          string
+	targetTableKey  string
+	max             int
+	seenCount       int64
+	rng             *mathrand.Rand
+	samples         []reconcileSample
+	sampleKeys      map[string]int    // key -> index in samples
+	inflightKeys    map[string]int    // key -> active pending refcount
+	observed        map[string]string // key -> checksum computed from bqfake committed row
+	hasEventBounds  bool
+	minEventTime    time.Time
+	maxEventTime    time.Time
+	warmupCollision bool
 }
 
 func newReconcileSampleTrackerForSignal(signal, targetTableKey string, maxSamples int) *reconcileSampleTracker {
@@ -113,7 +114,7 @@ func newReconcileSampleTrackerForSignal(signal, targetTableKey string, maxSample
 		signal:         signal,
 		targetTableKey: targetTableKey,
 		max:            maxSamples,
-		rng:            mathrand.New(mathrand.NewPCG(0x62716f74656c3461, 0x337265636f6e6369)),
+		rng:            mathrand.New(mathrand.NewPCG(0x62716f74656c736f, 0x616b7265636f6e63)),
 		samples:        make([]reconcileSample, 0, maxSamples),
 		sampleKeys:     make(map[string]int, maxSamples),
 		inflightKeys:   make(map[string]int),
@@ -127,6 +128,9 @@ func (t *reconcileSampleTracker) RecordEventTime(ts time.Time) {
 	}
 	u := ts.UTC()
 	t.mu.Lock()
+	if u.UnixMicro()%100 != 0 {
+		t.warmupCollision = true
+	}
 	if !t.hasEventBounds {
 		t.hasEventBounds = true
 		t.minEventTime = u
@@ -140,6 +144,15 @@ func (t *reconcileSampleTracker) RecordEventTime(ts time.Time) {
 		}
 	}
 	t.mu.Unlock()
+}
+
+func (t *reconcileSampleTracker) HasWarmupCollision() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.warmupCollision
 }
 
 func (t *reconcileSampleTracker) EventTimeBounds() (minTS, maxTS time.Time, ok bool) {
@@ -1046,6 +1059,9 @@ func reconcileBigQueryREST(ctx context.Context, cfg RunnerConfig, inputs []bqRec
 			}
 			summary.SampledChecksumCount += len(in.Samples)
 			summary.MatchedChecksumCount += matched
+		} else if expectedDedup > 0 {
+			tblRec.Passed = false
+			summary.Failures = append(summary.Failures, fmt.Sprintf("%s sampled payload checksums missing: expected_rows=%d, samples=0", dedupView, expectedDedup))
 		}
 
 		// Query otel_quarantine filtered by AND signal = @signal so sequential

@@ -2514,10 +2514,10 @@ func (s *Server) SetOnRowCommitted(fn func(table string, msg protoreflect.Messag
 	s.onRowCommitted = fn
 }
 
-// RecordAuthToken records an observed bearer/OAuth token (for credential
-// rotation verification in soak tests). Duplicate consecutive or already-seen
-// tokens are deduplicated while preserving first-seen order.
-func (s *Server) RecordAuthToken(token string) {
+// recordObservedAuthToken records an observed bearer/OAuth token received via
+// incoming gRPC authorization metadata on AppendRows RPCs. Duplicate tokens are
+// deduplicated while preserving first-seen order.
+func (s *Server) recordObservedAuthToken(token string) {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
 		return
@@ -2535,7 +2535,7 @@ func (s *Server) RecordAuthToken(token string) {
 }
 
 // ObservedAuthTokens returns a copy of all distinct auth tokens observed via
-// incoming gRPC authorization headers or RecordAuthToken.
+// incoming gRPC authorization metadata on AppendRows RPCs.
 func (s *Server) ObservedAuthTokens() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2961,7 +2961,7 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		if md, ok := metadata.FromIncomingContext(srv.Context()); ok {
 			for _, hdr := range md.Get("authorization") {
 				if tok := strings.TrimSpace(hdr); tok != "" {
-					s.RecordAuthToken(tok)
+					s.recordObservedAuthToken(tok)
 				}
 			}
 		}
