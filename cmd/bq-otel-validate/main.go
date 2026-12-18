@@ -8,8 +8,12 @@
 // filter (which finds require_partition_filter conflicts), the identity
 // running the command has bigquery.datasets.get, bigquery.tables.get, and
 // bigquery.tables.updateData, and the Storage Write API gRPC endpoint is
-// reachable. Every failed check comes with a remediation. The command never
-// writes to BigQuery: the view checks are dry runs, which process no data.
+// reachable. Opt-in probes (-offload-bucket, -kms-key, -auto-create, or
+// -checks=offload,cmek,auto-create) also verify GCS offload bucket permissions,
+// Cloud KMS encryption bindings for the BigQuery service agent, and BigQuery
+// auto-create permissions. Every failed check comes with a remediation. The
+// command never writes to BigQuery or Cloud Storage: the view checks are dry
+// runs, which process no data.
 //
 // The permission checks test the identity running the command, so run it as
 // the collector's identity, for example after
@@ -38,6 +42,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,12 +55,15 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
-// bigQueryClientOptions and writeClientOptions return extra options for the
-// BigQuery REST client and the Storage Write API client. Tests point them at
-// fake servers.
+// Client option seams for the BigQuery REST, Storage Write, Cloud Storage,
+// Cloud KMS, and Cloud Resource Manager clients. Tests point them at fake
+// servers.
 var (
-	bigQueryClientOptions = func() []option.ClientOption { return nil }
-	writeClientOptions    = func() []option.ClientOption { return nil }
+	bigQueryClientOptions        = func() []option.ClientOption { return nil }
+	writeClientOptions           = func() []option.ClientOption { return nil }
+	storageClientOptions         = func() []option.ClientOption { return nil }
+	kmsClientOptions             = func() []option.ClientOption { return nil }
+	resourceManagerClientOptions = func() []option.ClientOption { return nil }
 )
 
 func main() {
@@ -175,6 +183,9 @@ func (d *exporterDefaults) endpoints(flagValue string, needsREST, needsWrite boo
 	if d == nil || d.explicit["bigquery-endpoint"] {
 		return flagValue, flagValue, nil
 	}
+	if err := d.exporter.CheckEndpointAuthenticates(); err != nil {
+		return "", "", d.fail(err, "-bigquery-endpoint")
+	}
 	if needsREST {
 		if rest, err = d.exporter.RESTEndpoint(); err != nil {
 			return "", "", d.fail(err, "-bigquery-endpoint")
@@ -191,6 +202,111 @@ func (d *exporterDefaults) endpoints(flagValue string, needsREST, needsWrite boo
 	return rest, write, nil
 }
 
+// serviceAuthOptions builds shared authentication, quota-project, and
+// universe-domain options for a non-BigQuery Google Cloud REST service
+// (such as Cloud KMS or Cloud Resource Manager) without inheriting
+// -bigquery-endpoint or -storage-endpoint.
+func serviceAuthOptions(
+	ctx context.Context,
+	authFlags *cliauth.Config,
+	scopes []string,
+	defaultHost string,
+	extraOpts ...option.ClientOption,
+) ([]option.ClientOption, func(), error) {
+	svcAuth := *authFlags
+	svcAuth.BigQueryEndpoint = ""
+	svcAuth.StorageEndpoint = ""
+	opts, cleanup, err := svcAuth.StorageOptions(ctx, scopes, extraOpts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Rewrite any universe-derived default storage endpoint added by cliauth
+	// before extraOpts to target defaultHost instead.
+	authOptCount := len(opts) - len(extraOpts)
+	const storagePrefix = "https://storage."
+	for i := 0; i < authOptCount; i++ {
+		rt := reflect.TypeOf(opts[i])
+		if rt != nil && rt.Name() == "withEndpoint" && rt.Kind() == reflect.String {
+			ep := reflect.ValueOf(opts[i]).String()
+			if strings.HasPrefix(ep, storagePrefix) {
+				opts[i] = option.WithEndpoint("https://" + defaultHost + "." + strings.TrimPrefix(ep, storagePrefix))
+			}
+		}
+	}
+	return opts, cleanup, nil
+}
+
+// optInDefaults populates -offload-bucket, -kms-key, and -auto-create from the
+// Collector config when they were not passed on the command line and are not
+// excluded by an explicit -checks flag.
+func (d *exporterDefaults) optInDefaults(
+	signals []validate.Signal,
+	quarantine bool,
+	explicitChecks bool,
+	selected []validate.Category,
+) (autoCreatePerms []string, err error) {
+	wantOffload := !explicitChecks || slices.Contains(selected, validate.CategoryOffload)
+	wantCMEK := !explicitChecks || slices.Contains(selected, validate.CategoryCMEK)
+	wantAutoCreate := !explicitChecks || slices.Contains(selected, validate.CategoryAutoCreate)
+
+	if wantOffload && !d.explicit["offload-bucket"] {
+		if !explicitChecks {
+			enabled, rErr := d.exporter.OffloadEnabled()
+			if rErr != nil {
+				return nil, d.fail(rErr, "-offload-bucket")
+			}
+			if enabled {
+				bucket, ok, bErr := d.exporter.OffloadBucket()
+				if bErr != nil {
+					return nil, d.fail(bErr, "-offload-bucket")
+				}
+				if !ok {
+					return nil, d.fail(
+						fmt.Errorf("exporters::%s::offload::bucket is empty while offload.enabled is set", d.exporter.ID()),
+						"-offload-bucket",
+					)
+				}
+				if err := d.set("offload-bucket", func() (string, bool, error) { return bucket, true, nil }); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			if err := d.set("offload-bucket", d.exporter.OffloadBucket); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if wantCMEK && !d.explicit["kms-key"] {
+		keys, kErr := d.exporter.KMSKeys(signals, quarantine)
+		if kErr != nil {
+			return nil, d.fail(kErr, "-kms-key")
+		}
+		if len(keys) > 0 {
+			joined := strings.Join(keys, ",")
+			if err := d.set("kms-key", func() (string, bool, error) { return joined, true, nil }); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if wantAutoCreate && !d.explicit["auto-create"] {
+		perms, aErr := d.exporter.AutoCreatePermissions()
+		if aErr != nil {
+			return nil, d.fail(aErr, "-auto-create")
+		}
+		if len(perms) > 0 {
+			autoCreatePerms = perms
+			if !explicitChecks {
+				if err := d.set("auto-create", func() (string, bool, error) { return "true", true, nil }); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return autoCreatePerms, nil
+}
+
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("bq-otel-validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -204,12 +320,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		logsTable       = fs.String("logs-table", validate.DefaultLogsTable, "Log table (the exporter's logs.table)")
 		metricsTable    = fs.String("metrics-table", validate.DefaultMetricsTable, "Metric table (the exporter's metrics.table)")
 		quarantineTable = fs.String("quarantine-table", validate.DefaultQuarantineTable, "Quarantine table (the exporter's quarantine.table)")
-		checks          = fs.String("checks", "schema,views,iam,storage-write", "Comma-separated checks to run: schema, views, iam, storage-write")
+		checks          = fs.String("checks", "schema,views,iam,storage-write", "Comma-separated checks to run: schema, views, iam, storage-write, plus opt-in offload, cmek, auto-create")
+		offloadBucket   = fs.String("offload-bucket", "", "GCS bucket name for the opt-in offload IAM check (enables offload check when -checks is unset; with -config, defaults to offload.bucket when offload.enabled is true)")
+		kmsKey          = fs.String("kms-key", "", "Comma-separated Cloud KMS crypto key resource name(s) (projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}) for the opt-in cmek IAM check (enables cmek check when -checks is unset; with -config, defaults to configured kms_key_name fields)")
+		autoCreate      = fs.Bool("auto-create", false, "Run the opt-in auto-create IAM check (project, table, and dataset auto-create permissions; enables auto-create check when -checks is unset; with -config, defaults to true when any auto_create.* setting is enabled)")
 		format          = fs.String("format", "text", "Report format: text or json")
 		timeout         = fs.Duration("timeout", 5*time.Minute, "Time limit for the whole run")
 		probeTimeout    = fs.Duration("probe-timeout", validate.DefaultProbeTimeout, "Time limit for the Storage Write API reachability probe")
 		location        = fs.String("location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
-		configPath      = fs.String("config", "", "Collector configuration YAML file; the project, dataset, table names, quarantine.enabled, credentials, and endpoints of its bigquery exporter become the defaults of the matching flags, and a flag set on the command line wins")
+		configPath      = fs.String("config", "", "Collector configuration YAML file; the project, dataset, table names, quarantine.enabled, offload, KMS keys, auto_create, credentials, and endpoints of its bigquery exporter become the defaults of the matching flags, and a flag set on the command line wins")
 		exporterID      = fs.String("exporter", "", "Component ID of the exporter that -config reads, bigquery or bigquery/<name>; needed when the file defines more than one bigquery exporter")
 	)
 	authFlags := cliauth.RegisterFlags(fs)
@@ -220,6 +339,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	var defaults *exporterDefaults // nil without -config
 	usage := func(format string, a ...any) int {
 		_, _ = fmt.Fprintf(stderr, "bq-otel-validate: "+format+"\n", a...)
@@ -245,8 +366,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return usage("-config %q: %v", *configPath, err)
 		}
-		defaults = &exporterDefaults{fs: fs, explicit: map[string]bool{}, exporter: exporter, path: *configPath}
-		fs.Visit(func(f *flag.Flag) { defaults.explicit[f.Name] = true })
+		defaults = &exporterDefaults{fs: fs, explicit: explicit, exporter: exporter, path: *configPath}
 		if err := defaults.destination(); err != nil {
 			return usage("%v", err)
 		}
@@ -263,23 +383,55 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return usage("invalid -signals: %v", err)
 	}
-	cats, err := validate.ParseCategories(*checks)
-	if err != nil {
-		return usage("invalid -checks: %v", err)
+	explicitChecks := explicit["checks"]
+	var cats []validate.Category
+	if explicitChecks {
+		cats, err = validate.ParseCategories(*checks)
+		if err != nil {
+			return usage("invalid -checks: %v", err)
+		}
+	}
+	var autoCreatePerms []string
+	if defaults != nil {
+		if err := defaults.tablesAndCredentials(sigs, quarantine); err != nil {
+			return usage("%v", err)
+		}
+		autoCreatePerms, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)
+		if err != nil {
+			return usage("%v", err)
+		}
+	}
+	var kmsKeys []string
+	if strings.TrimSpace(*kmsKey) != "" {
+		kmsKeys, err = validate.ParseKMSKeys(*kmsKey)
+		if err != nil {
+			return invalidValue(err)
+		}
+	}
+	if !explicitChecks {
+		cats = validate.DefaultCategories()
+		if strings.TrimSpace(*offloadBucket) != "" {
+			cats = append(cats, validate.CategoryOffload)
+		}
+		if len(kmsKeys) > 0 {
+			cats = append(cats, validate.CategoryCMEK)
+		}
+		if *autoCreate {
+			cats = append(cats, validate.CategoryAutoCreate)
+		}
 	}
 	needsREST := slices.Contains(cats, validate.CategorySchema) ||
 		slices.Contains(cats, validate.CategoryViews) ||
 		slices.Contains(cats, validate.CategoryIAM)
 	needsWrite := slices.Contains(cats, validate.CategoryStorageWrite)
-	if defaults != nil {
-		if err := defaults.tablesAndCredentials(sigs, quarantine); err != nil {
-			return usage("%v", err)
-		}
-	}
+	needsOffload := slices.Contains(cats, validate.CategoryOffload)
+	needsCMEK := slices.Contains(cats, validate.CategoryCMEK)
+	needsAutoCreate := slices.Contains(cats, validate.CategoryAutoCreate)
+	needsBQREST := needsREST || needsCMEK || needsAutoCreate
 	// The REST checks and the Storage Write probe each get a copy of the
 	// credential flags, because with -config their endpoints can differ.
 	restAuth, writeAuth := *authFlags, *authFlags
-	restAuth.BigQueryEndpoint, writeAuth.BigQueryEndpoint, err = defaults.endpoints(authFlags.BigQueryEndpoint, needsREST, needsWrite)
+	restAuth.BigQueryEndpoint, writeAuth.BigQueryEndpoint, err = defaults.endpoints(authFlags.BigQueryEndpoint, needsBQREST, needsWrite)
 	if err != nil {
 		return usage("%v", err)
 	}
@@ -298,17 +450,21 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return usage("invalid -probe-timeout %v: want a positive duration", *probeTimeout)
 	}
 	cfg := validate.Config{
-		Project:         *project,
-		Dataset:         *dataset,
-		Signals:         sigs,
-		SkipQuarantine:  !*quarantine,
-		TracesTable:     *tracesTable,
-		LogsTable:       *logsTable,
-		MetricsTable:    *metricsTable,
-		QuarantineTable: *quarantineTable,
-		Checks:          cats,
-		ProbeTimeout:    *probeTimeout,
-		Location:        *location,
+		Project:               *project,
+		Dataset:               *dataset,
+		Signals:               sigs,
+		SkipQuarantine:        !*quarantine,
+		TracesTable:           *tracesTable,
+		LogsTable:             *logsTable,
+		MetricsTable:          *metricsTable,
+		QuarantineTable:       *quarantineTable,
+		Checks:                cats,
+		OffloadBucket:         *offloadBucket,
+		KMSKeys:               kmsKeys,
+		AutoCreate:            *autoCreate,
+		AutoCreatePermissions: autoCreatePerms,
+		ProbeTimeout:          *probeTimeout,
+		Location:              *location,
 	}
 	if err := cfg.Validate(); err != nil {
 		return invalidValue(err)
@@ -322,7 +478,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 
-	if needsREST {
+	if needsBQREST {
 		bqOpts, closeBQAuth, err := restAuth.BigQueryRESTOptions(ctx, bigQueryClientOptions()...)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
@@ -340,6 +496,36 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		defer closeWriteAuth()
 		cfg.WriteClientOptions = writeOpts
+	}
+
+	if needsOffload {
+		storageOpts, closeStorageAuth, err := restAuth.StorageOptions(ctx, []string{validate.StorageScope}, storageClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+			return 1
+		}
+		defer closeStorageAuth()
+		cfg.StorageClientOptions = storageOpts
+	}
+
+	if needsCMEK {
+		kmsOpts, closeKMSAuth, err := serviceAuthOptions(ctx, &restAuth, []string{validate.CloudKMSScope}, "cloudkms", kmsClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+			return 1
+		}
+		defer closeKMSAuth()
+		cfg.KMSClientOptions = kmsOpts
+	}
+
+	if needsAutoCreate {
+		crmOpts, closeCRMAuth, err := serviceAuthOptions(ctx, &restAuth, []string{validate.CloudPlatformReadOnlyScope}, "cloudresourcemanager", resourceManagerClientOptions()...)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "bq-otel-validate: %v\n", err)
+			return 1
+		}
+		defer closeCRMAuth()
+		cfg.ResourceManagerClientOptions = crmOpts
 	}
 
 	report, err := validate.Run(ctx, cfg)

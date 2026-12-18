@@ -7,8 +7,8 @@
 // and replays them into a configurable Sink.
 //
 // Rows can also be read straight from the table (ReplayBigQuery) and
-// replayed to an OTLP/HTTP receiver (OTLPHTTPSink). A RateLimiter paces a
-// run, and a CheckpointConfig makes it resumable after a crash.
+// replayed to an OTLP/HTTP or OTLP/gRPC receiver (OTLPHTTPSink, OTLPGRPCSink).
+// A RateLimiter paces a run, and a CheckpointConfig makes it resumable after a crash.
 package quarantinereplay // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/quarantinereplay"
 
 import (
@@ -47,6 +47,12 @@ import (
 )
 
 const (
+	// DefaultBatchSize is the default number of contiguous same-signal records
+	// coalesced into a single Sink export call.
+	DefaultBatchSize = 1
+	// MaxBatchSize is the maximum supported BatchSize.
+	MaxBatchSize = 10000
+
 	defaultGCSEndpoint      = "https://storage.googleapis.com"
 	gcsReadOnlyScope        = "https://www.googleapis.com/auth/devstorage.read_only"
 	maxJSONLLineBytes       = 64 * 1024 * 1024
@@ -267,6 +273,9 @@ type Options struct {
 	// Checkpoint, when non-nil, makes the run resumable after a crash. See
 	// CheckpointConfig.
 	Checkpoint *CheckpointConfig
+	// BatchSize bounds how many contiguous matching records of the same signal
+	// are coalesced into a single Sink export call. Zero means 1.
+	BatchSize int
 }
 
 // Summary counts the outcome of a Replay run.
@@ -324,6 +333,9 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 				return rp.sum, rp.stop(err)
 			}
 		}
+		if err := rp.flush(); err != nil {
+			return rp.sum, rp.stop(err)
+		}
 		return rp.sum, errors.Join(rp.errs...)
 	}
 
@@ -342,6 +354,9 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		dec.UseNumber()
 		var rec Record
 		if err := dec.Decode(&rec); err != nil {
+			if ferr := rp.flush(); ferr != nil {
+				return rp.sum, rp.stop(ferr)
+			}
 			return rp.sum, fmt.Errorf("decoding quarantine JSONL record %d: %w", recordIdx, err)
 		}
 		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
@@ -350,18 +365,35 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		recordIdx++
 	}
 	if err := scanner.Err(); err != nil {
+		if ferr := rp.flush(); ferr != nil {
+			return rp.sum, rp.stop(ferr)
+		}
 		return rp.sum, fmt.Errorf("reading quarantine JSONL input: %w", err)
+	}
+	if err := rp.flush(); err != nil {
+		return rp.sum, rp.stop(err)
 	}
 
 	return rp.sum, errors.Join(rp.errs...)
 }
 
-// replayer replays one record at a time and keeps the run's counts, errors,
-// and checkpoint.
+type pendingRecord struct {
+	index   int
+	pos     recordPosition
+	signal  string
+	traces  ptrace.Traces
+	logs    plog.Logs
+	metrics pmetric.Metrics
+}
+
+// replayer replays records (coalescing up to batchSize contiguous same-signal
+// records per export) and keeps the run's counts, errors, and checkpoint.
 type replayer struct {
 	ctx               context.Context
 	sink              Sink
 	opts              Options
+	batchSize         int
+	batch             []pendingRecord
 	cp                *checkpointer
 	sum               Summary
 	errs              []error
@@ -371,7 +403,20 @@ type replayer struct {
 }
 
 func newReplayer(ctx context.Context, sink Sink, opts Options, kind string) (*replayer, error) {
-	rp := &replayer{ctx: ctx, sink: sink, opts: opts}
+	batchSize := opts.BatchSize
+	if batchSize == 0 {
+		batchSize = DefaultBatchSize
+	}
+	if batchSize < 1 || batchSize > MaxBatchSize {
+		return nil, fmt.Errorf("batch size must be between 1 and %d, got %d", MaxBatchSize, opts.BatchSize)
+	}
+	rp := &replayer{
+		ctx:       ctx,
+		sink:      sink,
+		opts:      opts,
+		batchSize: batchSize,
+		batch:     make([]pendingRecord, 0, min(batchSize, 64)),
+	}
 	if opts.Checkpoint != nil {
 		cp, err := openCheckpoint(*opts.Checkpoint, kind, opts.Filter, sink)
 		if err != nil {
@@ -434,30 +479,315 @@ func (p recordPosition) after(c bigQueryCursor) bool {
 	return true
 }
 
-// process replays rec, the record numbered i at pos. A non-nil error means
-// the run must stop; failures of rec itself are counted and collected in
-// rp.errs instead.
+// process replays or buffers rec, the record numbered i at pos. A non-nil
+// error means the run must stop; permanent failures of individual records are
+// counted and collected in rp.errs instead.
 func (rp *replayer) process(i int, pos recordPosition, rec Record) error {
 	if rp.cp != nil && rp.cp.handled(pos) {
+		if err := rp.flush(); err != nil {
+			return err
+		}
 		rp.sum.SkippedCheckpointed++
 		return nil
 	}
-	retry, err := rp.replayRecord(i, rec)
-	if err != nil {
+
+	f := rp.opts.Filter
+	if !f.matchesSignalAndErrorCode(rec) {
+		if err := rp.flush(); err != nil {
+			return err
+		}
+		rp.sum.TotalRead++
+		rp.sum.SkippedFiltered++
+		return rp.advanceOne(pos)
+	}
+	if !f.Since.IsZero() || !f.Until.IsZero() {
+		ts, ok := rec.ParsedIngestTime()
+		if !ok {
+			if err := rp.flush(); err != nil {
+				return err
+			}
+			rp.sum.TotalRead++
+			rp.sum.FailedUnmarshal++
+			rp.errs = append(rp.errs, fmt.Errorf("record %d: unparseable ingest_time %v", i, rec.IngestTime))
+			return rp.advanceOne(pos)
+		}
+		if (!f.Since.IsZero() && ts.Before(f.Since)) ||
+			(!f.Until.IsZero() && ts.After(f.Until)) {
+			if err := rp.flush(); err != nil {
+				return err
+			}
+			rp.sum.TotalRead++
+			rp.sum.SkippedFiltered++
+			return rp.advanceOne(pos)
+		}
+	}
+
+	payload, ok, fetchErr := resolvePayload(rp.ctx, rec, rp.opts.ObjectFetcher)
+	if fetchErr != nil {
+		if err := rp.flush(); err != nil {
+			return err
+		}
+		rp.failUnmarshal(fmt.Errorf("record %d: fetching payload_ref: %w", i, fetchErr))
+		if !isPermanent(fetchErr) {
+			return rp.stopRetryableRecord(i)
+		}
+		return rp.advanceOne(pos)
+	}
+	if !ok {
+		if err := rp.flush(); err != nil {
+			return err
+		}
+		rp.countMatched()
+		rp.sum.SkippedNoPayload++
+		return rp.advanceOne(pos)
+	}
+
+	canon := CanonicalSignal(rec.Signal)
+	item := pendingRecord{
+		index:  i,
+		pos:    pos,
+		signal: canon,
+	}
+	switch canon {
+	case schema.SignalSpans:
+		td, uerr := rp.traceUnmarshaler.UnmarshalTraces(payload)
+		if uerr != nil {
+			if err := rp.flush(); err != nil {
+				return err
+			}
+			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling traces: %w", i, uerr))
+			return rp.advanceOne(pos)
+		}
+		item.traces = td
+
+	case schema.SignalLogs:
+		ld, uerr := rp.logUnmarshaler.UnmarshalLogs(payload)
+		if uerr != nil {
+			if err := rp.flush(); err != nil {
+				return err
+			}
+			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling logs: %w", i, uerr))
+			return rp.advanceOne(pos)
+		}
+		item.logs = ld
+
+	case schema.SignalMetrics:
+		md, uerr := rp.metricUnmarshaler.UnmarshalMetrics(payload)
+		if uerr != nil {
+			if err := rp.flush(); err != nil {
+				return err
+			}
+			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling metrics: %w", i, uerr))
+			return rp.advanceOne(pos)
+		}
+		item.metrics = md
+
+	default:
+		if err := rp.flush(); err != nil {
+			return err
+		}
+		rp.failUnmarshal(fmt.Errorf("record %d: unsupported signal %q", i, rec.Signal))
+		return rp.advanceOne(pos)
+	}
+
+	if len(rp.batch) > 0 && rp.batch[0].signal != canon {
+		if err := rp.flush(); err != nil {
+			return err
+		}
+	}
+	if rp.opts.RateLimiter != nil {
+		if err := rp.opts.RateLimiter.Wait(rp.ctx); err != nil {
+			return err
+		}
+	}
+	rp.batch = append(rp.batch, item)
+	if len(rp.batch) >= rp.batchSize {
+		return rp.flush()
+	}
+	return nil
+}
+
+func (rp *replayer) advanceOne(pos recordPosition) error {
+	if rp.cp == nil {
+		return nil
+	}
+	return rp.cp.advance(pos)
+}
+
+func (rp *replayer) stopRetryableRecord(index int) error {
+	if err := rp.ctx.Err(); err != nil {
 		return err
 	}
 	if rp.cp == nil {
 		return nil
 	}
-	if retry {
-		// Moving past the record would lose it, so stop here and leave
-		// it for the next run.
+	return fmt.Errorf("record %d: replay stopped at a failure that may be transient; rerun with checkpoint %q to retry from this record", index, rp.cp.path)
+}
+
+// flush exports and checkpoints any buffered pending records, resetting
+// rp.batch before invoking deliverSlice.
+func (rp *replayer) flush() error {
+	if len(rp.batch) == 0 {
+		return nil
+	}
+	items := rp.batch
+	rp.batch = rp.batch[:0]
+	return rp.deliverSlice(items)
+}
+
+// deliverSlice exports items as one coalesced OTLP batch. When a multi-record
+// batch fails with a PermanentError (such as HTTP 400/413, gRPC
+// InvalidArgument/FailedPrecondition, or OTLP partial_success with rejected
+// items) or a splittable batch-size overflow (gRPC ResourceExhausted message
+// size exceeded), deliverSlice recursively binary-bisects items in
+// left-to-right order so valid sibling records are delivered and checkpointed
+// monotonically while only genuinely poison-pill single records are counted in
+// FailedExport. Auth and transient/quota errors are never bisected and never
+// advance the checkpoint.
+func (rp *replayer) deliverSlice(items []pendingRecord) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if err := rp.ctx.Err(); err != nil {
+		return err
+	}
+	eerr := rp.exportPending(items)
+	if eerr == nil {
+		n := len(items)
+		rp.sum.TotalRead += n
+		rp.sum.Matched += n
+		switch items[0].signal {
+		case schema.SignalSpans:
+			rp.sum.ReplayedSpans += n
+		case schema.SignalLogs:
+			rp.sum.ReplayedLogs += n
+		case schema.SignalMetrics:
+			rp.sum.ReplayedMetrics += n
+		}
+		if rp.cp != nil {
+			positions := make([]recordPosition, n)
+			for i := range items {
+				positions[i] = items[i].pos
+			}
+			return rp.cp.advanceBatch(positions)
+		}
+		return nil
+	}
+	if err := rp.ctx.Err(); err != nil {
+		return err
+	}
+
+	if len(items) > 1 && (isPermanent(eerr) || isSplittableBatch(eerr)) {
+		mid := len(items) / 2
+		if err := rp.deliverSlice(items[:mid]); err != nil {
+			return err
+		}
 		if err := rp.ctx.Err(); err != nil {
 			return err
 		}
-		return fmt.Errorf("record %d: replay stopped at a failure that may be transient; rerun with checkpoint %q to retry from this record", i, rp.cp.path)
+		return rp.deliverSlice(items[mid:])
 	}
-	return rp.cp.advance(pos)
+
+	n := len(items)
+	rp.sum.TotalRead += n
+	rp.sum.Matched += n
+	rp.sum.FailedExport += n
+	noun := signalExportNoun(items[0].signal)
+	if n == 1 {
+		rp.errs = append(rp.errs, fmt.Errorf("record %d: exporting %s: %w", items[0].index, noun, eerr))
+	} else {
+		rp.errs = append(rp.errs, fmt.Errorf("records %d..%d: exporting %s batch (%d records): %w", items[0].index, items[n-1].index, noun, n, eerr))
+	}
+	if isPermanent(eerr) {
+		return rp.advanceOne(items[0].pos)
+	}
+	return rp.stopRetryableRecord(items[0].index)
+}
+
+func (rp *replayer) exportPending(items []pendingRecord) error {
+	switch items[0].signal {
+	case schema.SignalSpans:
+		return rp.sink.ExportTraces(rp.ctx, coalesceTraces(items))
+	case schema.SignalLogs:
+		return rp.sink.ExportLogs(rp.ctx, coalesceLogs(items))
+	case schema.SignalMetrics:
+		return rp.sink.ExportMetrics(rp.ctx, coalesceMetrics(items))
+	default:
+		return &PermanentError{Err: fmt.Errorf("unsupported signal %q", items[0].signal)}
+	}
+}
+
+func signalExportNoun(canon string) string {
+	switch canon {
+	case schema.SignalSpans:
+		return "traces"
+	case schema.SignalLogs:
+		return "logs"
+	case schema.SignalMetrics:
+		return "metrics"
+	default:
+		return canon
+	}
+}
+
+func coalesceTraces(items []pendingRecord) ptrace.Traces {
+	if len(items) == 1 {
+		return items[0].traces
+	}
+	out := ptrace.NewTraces()
+	dst := out.ResourceSpans()
+	total := 0
+	for i := range items {
+		total += items[i].traces.ResourceSpans().Len()
+	}
+	dst.EnsureCapacity(total)
+	for i := range items {
+		src := items[i].traces.ResourceSpans()
+		for j := range src.Len() {
+			src.At(j).CopyTo(dst.AppendEmpty())
+		}
+	}
+	return out
+}
+
+func coalesceLogs(items []pendingRecord) plog.Logs {
+	if len(items) == 1 {
+		return items[0].logs
+	}
+	out := plog.NewLogs()
+	dst := out.ResourceLogs()
+	total := 0
+	for i := range items {
+		total += items[i].logs.ResourceLogs().Len()
+	}
+	dst.EnsureCapacity(total)
+	for i := range items {
+		src := items[i].logs.ResourceLogs()
+		for j := range src.Len() {
+			src.At(j).CopyTo(dst.AppendEmpty())
+		}
+	}
+	return out
+}
+
+func coalesceMetrics(items []pendingRecord) pmetric.Metrics {
+	if len(items) == 1 {
+		return items[0].metrics
+	}
+	out := pmetric.NewMetrics()
+	dst := out.ResourceMetrics()
+	total := 0
+	for i := range items {
+		total += items[i].metrics.ResourceMetrics().Len()
+	}
+	dst.EnsureCapacity(total)
+	for i := range items {
+		src := items[i].metrics.ResourceMetrics()
+		for j := range src.Len() {
+			src.At(j).CopyTo(dst.AppendEmpty())
+		}
+	}
+	return out
 }
 
 // stop is what a run returns when process stops it: a context error alone,
@@ -468,99 +798,6 @@ func (rp *replayer) stop(err error) error {
 		return err
 	}
 	return errors.Join(append(rp.errs, err)...)
-}
-
-// replayRecord counts rec in rp.sum and, when it passes the filters and
-// decodes, hands it to the sink. retry reports a failure that a later
-// attempt could fix: a payload_ref that could not be fetched or a batch the
-// sink did not take, unless the error is a PermanentError. A non-nil err
-// means the run stopped before rec could be replayed; rec is then not
-// counted at all.
-func (rp *replayer) replayRecord(i int, rec Record) (retry bool, err error) {
-	f := rp.opts.Filter
-	if !f.matchesSignalAndErrorCode(rec) {
-		rp.sum.TotalRead++
-		rp.sum.SkippedFiltered++
-		return false, nil
-	}
-	if !f.Since.IsZero() || !f.Until.IsZero() {
-		ts, ok := rec.ParsedIngestTime()
-		if !ok {
-			rp.sum.TotalRead++
-			rp.sum.FailedUnmarshal++
-			rp.errs = append(rp.errs, fmt.Errorf("record %d: unparseable ingest_time %v", i, rec.IngestTime))
-			return false, nil
-		}
-		if (!f.Since.IsZero() && ts.Before(f.Since)) ||
-			(!f.Until.IsZero() && ts.After(f.Until)) {
-			rp.sum.TotalRead++
-			rp.sum.SkippedFiltered++
-			return false, nil
-		}
-	}
-
-	payload, ok, fetchErr := resolvePayload(rp.ctx, rec, rp.opts.ObjectFetcher)
-	if fetchErr != nil {
-		rp.failUnmarshal(fmt.Errorf("record %d: fetching payload_ref: %w", i, fetchErr))
-		return !isPermanent(fetchErr), nil
-	}
-	if !ok {
-		rp.countMatched()
-		rp.sum.SkippedNoPayload++
-		return false, nil
-	}
-
-	var (
-		export   func() error
-		replayed *int
-		noun     string
-	)
-	switch CanonicalSignal(rec.Signal) {
-	case schema.SignalSpans:
-		td, uerr := rp.traceUnmarshaler.UnmarshalTraces(payload)
-		if uerr != nil {
-			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling traces: %w", i, uerr))
-			return false, nil
-		}
-		export = func() error { return rp.sink.ExportTraces(rp.ctx, td) }
-		replayed, noun = &rp.sum.ReplayedSpans, "traces"
-
-	case schema.SignalLogs:
-		ld, uerr := rp.logUnmarshaler.UnmarshalLogs(payload)
-		if uerr != nil {
-			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling logs: %w", i, uerr))
-			return false, nil
-		}
-		export = func() error { return rp.sink.ExportLogs(rp.ctx, ld) }
-		replayed, noun = &rp.sum.ReplayedLogs, "logs"
-
-	case schema.SignalMetrics:
-		md, uerr := rp.metricUnmarshaler.UnmarshalMetrics(payload)
-		if uerr != nil {
-			rp.failUnmarshal(fmt.Errorf("record %d: unmarshaling metrics: %w", i, uerr))
-			return false, nil
-		}
-		export = func() error { return rp.sink.ExportMetrics(rp.ctx, md) }
-		replayed, noun = &rp.sum.ReplayedMetrics, "metrics"
-
-	default:
-		rp.failUnmarshal(fmt.Errorf("record %d: unsupported signal %q", i, rec.Signal))
-		return false, nil
-	}
-
-	if rp.opts.RateLimiter != nil {
-		if err := rp.opts.RateLimiter.Wait(rp.ctx); err != nil {
-			return false, err
-		}
-	}
-	rp.countMatched()
-	if eerr := export(); eerr != nil {
-		rp.sum.FailedExport++
-		rp.errs = append(rp.errs, fmt.Errorf("record %d: exporting %s: %w", i, noun, eerr))
-		return !isPermanent(eerr), nil
-	}
-	*replayed++
-	return false, nil
 }
 
 // countMatched counts a record that passed the filters.
@@ -1110,6 +1347,15 @@ func (c *checkpointer) handled(pos recordPosition) bool {
 
 // advance records the record at pos as handled and saves the checkpoint.
 func (c *checkpointer) advance(pos recordPosition) error {
+	return c.advanceBatch([]recordPosition{pos})
+}
+
+// advanceBatch records positions (in monotonic source order) as handled and
+// saves the checkpoint atomically once at the end of the slice.
+func (c *checkpointer) advanceBatch(positions []recordPosition) error {
+	if len(positions) == 0 {
+		return nil
+	}
 	prevState := c.state
 	if c.state.Cursor != nil {
 		cursorCopy := *c.state.Cursor
@@ -1141,50 +1387,52 @@ func (c *checkpointer) advance(pos recordPosition) error {
 		}
 	}()
 
-	if c.state.Kind == checkpointKindBigQuery {
-		if !c.hasGroup || c.groupIngest != pos.ingestMicros || c.groupFP != pos.fingerprint || pos.ordinal == 0 {
-			c.hasGroup = true
-			c.groupIngest = pos.ingestMicros
-			c.groupFP = pos.fingerprint
-			c.groupKeys = nil
-		}
-		c.groupKeys = append(c.groupKeys, pos.canonicalKey)
-		if c.state.Cursor == nil || pos.after(*c.state.Cursor) {
-			var grpCnt int
-			var pfx, grpSHA string
-			if pos.canonicalKey != "" {
-				grpCnt = pos.groupSize
-				if grpCnt <= int(pos.ordinal) {
-					grpCnt = int(pos.ordinal) + 1
+	for _, pos := range positions {
+		if c.state.Kind == checkpointKindBigQuery {
+			if !c.hasGroup || c.groupIngest != pos.ingestMicros || c.groupFP != pos.fingerprint || pos.ordinal == 0 {
+				c.hasGroup = true
+				c.groupIngest = pos.ingestMicros
+				c.groupFP = pos.fingerprint
+				c.groupKeys = nil
+			}
+			c.groupKeys = append(c.groupKeys, pos.canonicalKey)
+			if c.state.Cursor == nil || pos.after(*c.state.Cursor) {
+				var grpCnt int
+				var pfx, grpSHA string
+				if pos.canonicalKey != "" {
+					grpCnt = pos.groupSize
+					if grpCnt <= int(pos.ordinal) {
+						grpCnt = int(pos.ordinal) + 1
+					}
+					if len(c.groupKeys) == int(pos.ordinal)+1 {
+						pfx = prefixDigest(c.groupKeys)
+					} else {
+						pfx = pos.prefixSHA256
+					}
+					if pfx == "" {
+						pfx = prefixDigest(c.groupKeys)
+					}
+					grpSHA = pos.groupSHA256
+					if grpSHA == "" {
+						grpSHA = pfx
+					}
 				}
-				if len(c.groupKeys) == int(pos.ordinal)+1 {
-					pfx = prefixDigest(c.groupKeys)
-				} else {
-					pfx = pos.prefixSHA256
-				}
-				if pfx == "" {
-					pfx = prefixDigest(c.groupKeys)
-				}
-				grpSHA = pos.groupSHA256
-				if grpSHA == "" {
-					grpSHA = pfx
+				c.state.Cursor = &bigQueryCursor{
+					IngestTimeMicros:   pos.ingestMicros,
+					RowFingerprint:     pos.fingerprint,
+					DuplicateOrdinal:   pos.ordinal,
+					CursorOrderVersion: cursorOrderVersionCanonical,
+					CanonicalRowKey:    pos.canonicalKey,
+					GroupCount:         grpCnt,
+					PrefixSHA256:       pfx,
+					GroupSHA256:        grpSHA,
 				}
 			}
-			c.state.Cursor = &bigQueryCursor{
-				IngestTimeMicros:   pos.ingestMicros,
-				RowFingerprint:     pos.fingerprint,
-				DuplicateOrdinal:   pos.ordinal,
-				CursorOrderVersion: cursorOrderVersionCanonical,
-				CanonicalRowKey:    pos.canonicalKey,
-				GroupCount:         grpCnt,
-				PrefixSHA256:       pfx,
-				GroupSHA256:        grpSHA,
-			}
+		} else if pos.index >= c.state.Next {
+			c.state.Next = pos.index + 1
 		}
-	} else if pos.index >= c.state.Next {
-		c.state.Next = pos.index + 1
+		c.state.Handled++
 	}
-	c.state.Handled++
 	if err := syncSink(c.sink); err != nil {
 		return fmt.Errorf("flushing replay output before updating checkpoint %q: %w", c.path, err)
 	}

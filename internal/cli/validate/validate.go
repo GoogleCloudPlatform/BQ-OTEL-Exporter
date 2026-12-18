@@ -17,8 +17,21 @@
 //   - storage_write: the Storage Write API gRPC endpoint answers a
 //     GetWriteStream call for a table's _default stream.
 //
+// Opt-in categories (enabled only when requested via -checks, CLI flags, or
+// matching -config settings) perform non-destructive testIamPermissions probes:
+//
+//   - offload: storage.objects.create and storage.objects.get on the GCS
+//     offload bucket;
+//   - cmek: verifies the BigQuery encryption service agent holds
+//     roles/cloudkms.cryptoKeyEncrypterDecrypter on each configured Cloud KMS
+//     key;
+//   - auto_create: verifies project-level create/job permissions via Cloud
+//     Resource Manager, table-level update/index permissions via BigQuery
+//     tables.testIamPermissions, and warns when dataset-scoped creation
+//     bindings cannot be observed at the project level.
+//
 // Every failed check carries a remediation. Dry runs process no data, and no
-// check writes to BigQuery.
+// check writes to BigQuery or Cloud Storage.
 package validate
 
 import (
@@ -28,7 +41,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -84,9 +96,16 @@ const (
 	CategoryViews        Category = "views"
 	CategoryIAM          Category = "iam"
 	CategoryStorageWrite Category = "storage_write"
+	CategoryOffload      Category = "offload"
+	CategoryCMEK         Category = "cmek"
+	CategoryAutoCreate   Category = "auto_create"
 )
 
-var allCategories = []Category{CategorySchema, CategoryViews, CategoryIAM, CategoryStorageWrite}
+var (
+	defaultCategories = []Category{CategorySchema, CategoryViews, CategoryIAM, CategoryStorageWrite}
+	optInCategories   = []Category{CategoryOffload, CategoryCMEK, CategoryAutoCreate}
+	allCategories     = append(slices.Clone(defaultCategories), optInCategories...)
+)
 
 // Status is the outcome of one check. Only StatusFail makes a report
 // non-conforming.
@@ -137,14 +156,40 @@ type Config struct {
 	LogsTable       string
 	MetricsTable    string
 	QuarantineTable string
-	// Checks lists the categories to run. Empty means all of them.
+	// Checks lists the categories to run. Empty runs the default categories
+	// (schema, views, iam, storage_write) plus any opt-in category implied by
+	// OffloadBucket, KMSKeys, or AutoCreate.
 	Checks []Category
+	// OffloadBucket names the GCS bucket checked by the opt-in offload IAM
+	// probe. Setting it enables CategoryOffload when Checks is empty.
+	OffloadBucket string
+	// KMSKeys lists Cloud KMS crypto key resource names checked by the opt-in
+	// cmek IAM probe. Setting it enables CategoryCMEK when Checks is empty.
+	KMSKeys []string
+	// AutoCreate enables the opt-in auto_create IAM probe when Checks is empty.
+	AutoCreate bool
+	// AutoCreatePermissions overrides the BigQuery permissions checked by
+	// CategoryAutoCreate (for example, the subset implied by -config
+	// auto_create.* settings). Empty probes the default set for -auto-create.
+	AutoCreatePermissions []string
 	// ClientOptions configure the BigQuery REST client. With none, it uses
 	// Application Default Credentials.
 	ClientOptions []option.ClientOption
 	// WriteClientOptions configure the Storage Write API client. Nil means
 	// Application Default Credentials and the default endpoint.
 	WriteClientOptions []option.ClientOption
+	// StorageClientOptions configure the Cloud Storage HTTP client used by
+	// CategoryOffload. Nil means Application Default Credentials and the
+	// default endpoint.
+	StorageClientOptions []option.ClientOption
+	// KMSClientOptions configure the Cloud KMS HTTP client used by
+	// CategoryCMEK. Nil means Application Default Credentials and the default
+	// endpoint.
+	KMSClientOptions []option.ClientOption
+	// ResourceManagerClientOptions configure the Cloud Resource Manager HTTP
+	// client used by CategoryAutoCreate. Nil means Application Default
+	// Credentials and the default endpoint.
+	ResourceManagerClientOptions []option.ClientOption
 	// ProbeTimeout bounds the Storage Write API probe. Zero means
 	// DefaultProbeTimeout.
 	ProbeTimeout time.Duration
@@ -214,7 +259,8 @@ func ParseSignals(s string) ([]Signal, error) {
 }
 
 // ParseCategories parses a comma-separated list of check categories.
-// "storage-write" is accepted for CategoryStorageWrite.
+// Hyphenated spellings ("storage-write", "auto-create") are canonicalized to
+// their underscored Category constants.
 func ParseCategories(s string) ([]Category, error) {
 	var out []Category
 	for _, part := range strings.Split(s, ",") {
@@ -224,7 +270,7 @@ func ParseCategories(s string) ([]Category, error) {
 		}
 		cat := Category(strings.ReplaceAll(part, "-", "_"))
 		if !slices.Contains(allCategories, cat) {
-			return nil, fmt.Errorf("unknown check %q: want schema, views, iam, or storage-write", part)
+			return nil, fmt.Errorf("unknown check %q: want schema, views, iam, storage-write, offload, cmek, or auto-create", part)
 		}
 		if !slices.Contains(out, cat) {
 			out = append(out, cat)
@@ -313,29 +359,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	var client *bq.Client
 	if cfg.needsRESTClient() {
-		ua := clientinfo.Agent(clientinfo.ValidateToken, "")
-		httpOpts := make([]option.ClientOption, 0, len(cfg.ClientOptions)+1)
-		httpOpts = append(httpOpts, option.WithUserAgent(ua))
-		httpOpts = append(httpOpts, cfg.ClientOptions...)
-		hc, endpoint, cleanup, err := googlehttp.NewClient(ctx, []string{bigqueryapi.BigqueryScope}, httpOpts...)
+		var closeClient func()
+		var err error
+		client, closeClient, err = newValidatorBQClient(ctx, cfg.Project, cfg.ClientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("creating BigQuery HTTP client: %w", err)
+			return nil, err
 		}
-		defer cleanup()
-		opts := []option.ClientOption{option.WithHTTPClient(hc)}
-		if endpoint != "" {
-			opts = append(opts, option.WithEndpoint(endpoint))
-		}
-		for _, opt := range httpOpts {
-			if rt := reflect.TypeOf(opt); rt != nil && rt.Name() == "withUniverseDomain" {
-				opts = append(opts, opt)
-			}
-		}
-		client, err = newBigQueryClient(ctx, cfg.Project, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("creating BigQuery client: %w", err)
-		}
-		defer func() { _ = client.Close() }()
+		defer closeClient()
 	}
 
 	v := &validator{
@@ -389,13 +419,59 @@ func (c *Config) normalize() error {
 	if err := c.checkDistinctTableNames(); err != nil {
 		return err
 	}
+	c.OffloadBucket = strings.TrimSpace(c.OffloadBucket)
+	if len(c.KMSKeys) > 0 {
+		deduped := make([]string, 0, len(c.KMSKeys))
+		for _, raw := range c.KMSKeys {
+			key := strings.TrimSpace(raw)
+			if err := validateKMSKey(key); err != nil {
+				return err
+			}
+			if !slices.Contains(deduped, key) {
+				deduped = append(deduped, key)
+			}
+		}
+		c.KMSKeys = deduped
+	}
 	if len(c.Checks) == 0 {
-		c.Checks = slices.Clone(allCategories)
+		c.Checks = slices.Clone(defaultCategories)
+		if c.OffloadBucket != "" {
+			c.Checks = append(c.Checks, CategoryOffload)
+		}
+		if len(c.KMSKeys) > 0 {
+			c.Checks = append(c.Checks, CategoryCMEK)
+		}
+		if c.AutoCreate {
+			c.Checks = append(c.Checks, CategoryAutoCreate)
+		}
 	}
 	for _, cat := range c.Checks {
 		if !slices.Contains(allCategories, cat) {
 			return fmt.Errorf("unknown check category %q", cat)
 		}
+	}
+	if c.OffloadBucket != "" {
+		if err := validateGCSBucket(c.OffloadBucket); err != nil {
+			return err
+		}
+	} else if slices.Contains(c.Checks, CategoryOffload) {
+		return errors.New("offload check requires -offload-bucket or offload.bucket in -config")
+	}
+	if slices.Contains(c.Checks, CategoryCMEK) && len(c.KMSKeys) == 0 {
+		return errors.New("cmek check requires -kms-key or kms_key_name in -config")
+	}
+	if len(c.AutoCreatePermissions) > 0 {
+		deduped := make([]string, 0, len(c.AutoCreatePermissions))
+		for _, perm := range c.AutoCreatePermissions {
+			p := strings.TrimSpace(perm)
+			if !iamPermissionPattern.MatchString(p) {
+				return fmt.Errorf("invalid IAM permission %q", perm)
+			}
+			if !slices.Contains(deduped, p) {
+				deduped = append(deduped, p)
+			}
+		}
+		c.AutoCreatePermissions = deduped
 	}
 	if c.ProbeTimeout < 0 {
 		return fmt.Errorf("probe timeout must not be negative, got %v", c.ProbeTimeout)
@@ -448,11 +524,14 @@ func (c *Config) checkDistinctTableNames() error {
 }
 
 type validator struct {
-	cfg      Config
-	client   *bq.Client
-	location string
-	tables   []*tableSpec
-	checks   map[Category][]Check
+	cfg             Config
+	client          *bq.Client
+	location        string
+	tables          []*tableSpec
+	checks          map[Category][]Check
+	datasetChecked  bool
+	datasetExists   bool
+	datasetNotFound bool
 }
 
 func mustDestinationMetadata(s *storagepb.TableSchema, project, dataset, table string) *bq.TableMetadata {
@@ -573,17 +652,28 @@ func (v *validator) run(ctx context.Context) {
 	if v.enabled(CategoryStorageWrite) {
 		v.checkStorageWrite(ctx)
 	}
+	if v.enabled(CategoryOffload) {
+		v.checkOffload(ctx)
+	}
+	if v.enabled(CategoryCMEK) {
+		v.checkCMEK(ctx)
+	}
+	if v.enabled(CategoryAutoCreate) {
+		v.checkAutoCreate(ctx)
+	}
 }
 
 // checkDataset reads the dataset's metadata and reports whether the table,
 // view, and permission checks can go on. A missing dataset fails the report
 // whenever any REST check category (schema, views, or iam) runs.
 func (v *validator) checkDataset(ctx context.Context) bool {
+	v.datasetChecked = true
 	id := v.cfg.Project + "." + v.cfg.Dataset
 	md, err := v.client.Dataset(v.cfg.Dataset).Metadata(ctx)
 	e := describe(err)
 	switch {
 	case err == nil:
+		v.datasetExists = true
 		if v.location == "" && md != nil {
 			v.location = strings.TrimSpace(md.Location)
 		}
@@ -596,6 +686,7 @@ func (v *validator) checkDataset(ctx context.Context) bool {
 		}
 		return true
 	case e.code == http.StatusNotFound:
+		v.datasetNotFound = true
 		v.add(Check{Category: CategorySchema, Name: "dataset", Resource: id, Status: StatusFail,
 			Detail:      "dataset not found: " + e.message,
 			Remediation: v.createDatasetRemediation()})
