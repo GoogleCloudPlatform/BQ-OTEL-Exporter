@@ -1250,7 +1250,7 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 | `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by signal and retry classification. |
 | `otelcol_exporter_bigquery_stream_retirements` | `Counter (int)` | `{retirement}` | `{signal, stream_role}` | Unsafe stream generations retired for recovery. |
 | `otelcol_exporter_bigquery_timeouts_after_dispatch` | `Counter (int)` | `{timeout}` | `{signal, stream_role}` | Export attempts whose context ended after dispatch began. |
-| `otelcol_exporter_bigquery_transform_duration` | `Histogram (double)` | `s` | `{signal}` | Pre-append transform, redaction, offload, and encoding duration, in seconds (`LevelDetailed`). |
+| `otelcol_exporter_bigquery_transform_duration` | `Histogram (double)` | `s` | `{signal}` | Pre-append transform, redaction, offload, and encoding duration, in seconds (classified in the `LevelDetailed` tier). |
 | `otelcol_exporter_bigquery_uncertain_ack_replays` | `Counter (int)` | `{replay}` | `{signal}` | Write chunks returned for caller replay after uncertain stream teardown. |
 | `otelcol_exporter_bigquery_unresolved_results` | `UpDownCounter (int)` | `{result}` | `{signal, stream_role}` | Results still being drained after their original attempt ended. |
 
@@ -1264,10 +1264,10 @@ clean shutdown. When `write.backpressure.enabled` is `true`,
 queue drops indicates “accepted by the collector, not yet confirmed by
 BigQuery.”
 
-**Telemetry levels (`service.telemetry.metrics.level`).** Instruments are
-grouped into three `configtelemetry.Level` tiers in
-`internal/metadata/metadata_levels.go` (`LevelNone` suppresses all exporter
-metrics): `LevelBasic` covers core delivery SLIs (`acknowledged_rows`,
+**Telemetry levels (`service.telemetry.metrics.level`).** Exporter
+self-telemetry instruments are classified into three `configtelemetry.Level`
+tiers in `internal/metadata/metadata_levels.go` (`LevelNone` suppresses all
+exporter metrics): `LevelBasic` covers core delivery SLIs (`acknowledged_rows`,
 `append_bytes`, `append_result_wait`, `inflight_requests`, `rejected_rows`,
 `retries`, `unresolved_results`); `LevelNormal` adds operational SLIs
 (`backpressure_events`, `backpressure_level`, `offload_errors`,
@@ -1275,11 +1275,48 @@ metrics): `LevelBasic` covers core delivery SLIs (`acknowledged_rows`,
 `quarantined_rows`, `redacted_values`, `stream_retirements`,
 `timeouts_after_dispatch`, `uncertain_ack_replays`); and `LevelDetailed` adds
 diagnostic instruments (`effective_request_bytes`, `offload_dedup_hits`,
-`transform_duration`). In OpenTelemetry Collector v1.x,
-`component.TelemetrySettings` no longer exposes `MetricsLevel`; the Collector
-enforces `service.telemetry.metrics.level` via SDK metric views on
-`MeterProvider`. Embedded callers can apply the same tiers with
-`metadata.NewTelemetryWithLevel(mp, level)` or `metadata.TelemetryViews(level)`.
+`transform_duration`).
+
+In OpenTelemetry Collector v1.x (`service` v0.166.0),
+`component.TelemetrySettings` no longer exposes `MetricsLevel`: setting
+`service.telemetry.metrics.level: none` swaps in a no-op `MeterProvider` and
+suppresses every exporter metric, whereas `basic`, `normal`, and `detailed`
+only filter core Collector/helper scopes in the Collector's default views so
+every exporter metric is emitted unless views are configured. Operators who
+want to drop the `LevelDetailed` diagnostics (or `LevelNormal` metrics) in a
+stock Collector can add drop views under `service.telemetry.metrics.views`
+(Collector requires `service.telemetry.metrics.level: detailed` when
+configuring custom `views`):
+
+```yaml
+service:
+  telemetry:
+    metrics:
+      level: detailed
+      views:
+        - selector:
+            meter_name: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+            instrument_name: otelcol_exporter_bigquery_transform_duration
+          stream:
+            aggregation:
+              drop: {}
+        - selector:
+            meter_name: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+            instrument_name: otelcol_exporter_bigquery_offload_dedup_hits
+          stream:
+            aggregation:
+              drop: {}
+        - selector:
+            meter_name: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+            instrument_name: otelcol_exporter_bigquery_effective_request_bytes
+          stream:
+            aggregation:
+              drop: {}
+```
+
+Embedded Go callers constructing an `sdkmetric.MeterProvider` can enforce any
+tier directly with `sdkmetric.WithView(bigqueryexporter.TelemetryViews(level)...)`,
+which scopes drop views strictly to this exporter's meter.
 
 <a id="stream-recovery-and-diagnostics"></a>
 

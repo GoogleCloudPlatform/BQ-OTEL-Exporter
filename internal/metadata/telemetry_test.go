@@ -438,7 +438,12 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 			t.Errorf("MetricLevel(%q) = %v, want %v", name, got, lvl)
 		}
 		wantStability := "beta"
-		if name == nameTransformDuration {
+		switch name {
+		case nameBackpressureEvents,
+			nameBackpressureLevel,
+			nameEffectiveRequestBytes,
+			nameOffloadDedupHits,
+			nameTransformDuration:
 			wantStability = "development"
 		}
 		if meta.Stability != wantStability {

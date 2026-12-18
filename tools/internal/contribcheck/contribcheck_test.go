@@ -345,9 +345,17 @@ func TestStagedTrees(t *testing.T) {
 	if !reflect.DeepEqual(got, stagedPaths) {
 		t.Fatalf("staged files = %v; want %v", got, stagedPaths)
 	}
+	rootMeta, err := os.ReadFile(filepath.Join("..", "..", "..", "metadata.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range expects {
 		t.Run("pr"+strconv.Itoa(e.pr), func(t *testing.T) {
-			problems, err := CheckTree(writeStaged(t, stagedTree(t, files, e.pr)), e.want)
+			want := e.want
+			if !want.SkipLifecycle {
+				want.RootMetadata = rootMeta
+			}
+			problems, err := CheckTree(writeStaged(t, stagedTree(t, files, e.pr)), want)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -398,6 +406,7 @@ func TestCheckPromotion(t *testing.T) {
 	}{
 		{"display name changes", before, replaceOnce(t, after, "display_name: BigQuery Exporter\n", "display_name: BigQuery\n"), []string{otherKeys}},
 		{"codeowners change", before, replaceOnce(t, after, "schan1031]", "example-owner]"), []string{otherKeys}},
+		{"telemetry metric changes", before, replaceOnce(t, after, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), []string{otherKeys}},
 		{"compared with pull request 1", stagedTree(t, files, 1)["metadata.yaml"], after, []string{otherKeys}},
 		{"stays in development", before, replaceOnce(t, after, "    alpha: [traces, logs, metrics]\n", "    development: [traces, logs, metrics]\n"), []string{"after: status.stability level development; want alpha"}},
 		{"one signal promoted", before, replaceOnce(t, after, "    alpha: [traces, logs, metrics]\n", "    alpha: [traces]\n    development: [logs, metrics]\n"), []string{"after: status.stability declares 2 levels"}},
@@ -587,21 +596,61 @@ func TestCheckTreeMutations(t *testing.T) {
 }
 
 func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
+	rootMeta, err := os.ReadFile(filepath.Join("..", "..", "..", "metadata.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropSection := func(section string) mutation {
+		return func(t *testing.T, tree map[string][]byte) {
+			t.Helper()
+			src := string(tree["metadata.yaml"])
+			marker := "\n" + section + ":\n"
+			start := strings.Index(src, marker)
+			if start < 0 {
+				t.Fatalf("metadata.yaml does not contain %q", marker)
+			}
+			rest := src[start+len(marker):]
+			end := len(src)
+			for off := 0; off < len(rest); {
+				nl := strings.IndexByte(rest[off:], '\n')
+				var line string
+				if nl < 0 {
+					line = rest[off:]
+				} else {
+					line = rest[off : off+nl]
+				}
+				if line != "" && line[0] != ' ' && line[0] != '#' {
+					end = start + len(marker) + off
+					break
+				}
+				if nl < 0 {
+					break
+				}
+				off += nl + 1
+			}
+			tree["metadata.yaml"] = []byte(src[:start] + "\n" + src[end:])
+		}
+	}
 	tests := []struct {
-		name    string
-		mutate  mutation
-		wantSub string
+		name      string
+		mutate    mutation
+		wantCheck string
+		wantSub   string
+		withRoot  bool
 	}{
-		{"unchanged", nil, ""},
-		{"skip_lifecycle enabled", edit("metadata.yaml", "tests:\n", "tests:\n  skip_lifecycle: true\n"), "tests.skip_lifecycle true; want false"},
-		{"non-loopback endpoint url", edit("metadata.yaml", "url: 127.0.0.1:1\n", "url: bigquery.googleapis.com:443\n"), "tests.config.endpoint.url"},
-		{"endpoint insecure false", edit("metadata.yaml", "insecure: true\n", "insecure: false\n"), "tests.config.endpoint.insecure"},
-		{"endpoint without_authentication false", edit("metadata.yaml", "without_authentication: true\n", "without_authentication: false\n"), "tests.config.endpoint.without_authentication"},
-		{"retry_on_failure enabled true", edit("metadata.yaml", "retry_on_failure:\n      enabled: false\n", "retry_on_failure:\n      enabled: true\n"), "tests.config.retry_on_failure.enabled"},
-		{"retry_on_failure omitted", edit("metadata.yaml", "    retry_on_failure:\n      enabled: false\n", ""), "tests.config.retry_on_failure is not declared"},
-		{"timeout exceeds 5s", edit("metadata.yaml", "timeout: 500ms\n", "timeout: 30s\n"), "tests.config.timeout"},
-		{"managedwriter goleak ignore replaced", edit("metadata.yaml", managedWriterGetStream, "example.com/other.func"), "tests.goleak.ignore.any"},
-		{"managedwriter goleak ignore omitted", edit("metadata.yaml", "      any:\n        # managedwriter cancels a connection's previous context after a fixed\n        # 20 s grace period, including on first open; the goroutine exits on its own.\n        - \"cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1\"\n", ""), "tests.goleak.ignore.any"},
+		{"unchanged", nil, "", "", true},
+		{"skip_lifecycle enabled", edit("metadata.yaml", "tests:\n", "tests:\n  skip_lifecycle: true\n"), "metadata", "tests.skip_lifecycle true; want false", false},
+		{"non-loopback endpoint url", edit("metadata.yaml", "url: 127.0.0.1:1\n", "url: bigquery.googleapis.com:443\n"), "metadata", "tests.config.endpoint.url", false},
+		{"endpoint insecure false", edit("metadata.yaml", "insecure: true\n", "insecure: false\n"), "metadata", "tests.config.endpoint.insecure", false},
+		{"endpoint without_authentication false", edit("metadata.yaml", "without_authentication: true\n", "without_authentication: false\n"), "metadata", "tests.config.endpoint.without_authentication", false},
+		{"retry_on_failure enabled true", edit("metadata.yaml", "retry_on_failure:\n      enabled: false\n", "retry_on_failure:\n      enabled: true\n"), "metadata", "tests.config.retry_on_failure.enabled", false},
+		{"retry_on_failure omitted", edit("metadata.yaml", "    retry_on_failure:\n      enabled: false\n", ""), "metadata", "tests.config.retry_on_failure is not declared", false},
+		{"timeout exceeds 5s", edit("metadata.yaml", "timeout: 500ms\n", "timeout: 30s\n"), "metadata", "tests.config.timeout", false},
+		{"managedwriter goleak ignore replaced", edit("metadata.yaml", managedWriterGetStream, "example.com/other.func"), "metadata", "tests.goleak.ignore.any", false},
+		{"managedwriter goleak ignore omitted", edit("metadata.yaml", "      any:\n        # managedwriter cancels a connection's previous context after a fixed\n        # 20 s grace period, including on first open; the goroutine exits on its own.\n        - \"cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1\"\n", ""), "metadata", "tests.goleak.ignore.any", false},
+		{"telemetry section omitted", dropSection("telemetry"), "metadata", "telemetry.metrics is not declared", false},
+		{"attributes section omitted", dropSection("attributes"), "metadata", "attributes section is not declared", false},
+		{"telemetry parity drift against root metadata", edit("metadata.yaml", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), "telemetry", "telemetry section differs from root metadata.yaml", true},
 	}
 	files := stagedFiles(t)
 	for _, tt := range tests {
@@ -610,7 +659,11 @@ func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(t, tree)
 			}
-			problems, err := CheckTree(writeStaged(t, tree), expects[1].want)
+			want := expects[1].want
+			if tt.withRoot {
+				want.RootMetadata = rootMeta
+			}
+			problems, err := CheckTree(writeStaged(t, tree), want)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -622,12 +675,12 @@ func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
 			}
 			found := false
 			for _, p := range problems {
-				if p.Path == "metadata.yaml" && p.Check == "metadata" && strings.Contains(p.Msg, tt.wantSub) {
+				if p.Path == "metadata.yaml" && p.Check == tt.wantCheck && strings.Contains(p.Msg, tt.wantSub) {
 					found = true
 				}
 			}
 			if !found {
-				t.Errorf("CheckTree = %q; want metadata problem containing %q", problems, tt.wantSub)
+				t.Errorf("CheckTree = %q; want %s problem containing %q", problems, tt.wantCheck, tt.wantSub)
 			}
 		})
 	}

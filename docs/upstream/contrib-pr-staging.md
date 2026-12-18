@@ -41,6 +41,10 @@ before filing.
    `contribcheck.PendingCodeowners` lists the placeholders that remain.
 5. The collector module versions in the staged `go.mod` files are aligned with
    the checkout (see [Risks](#risks)).
+6. Before opening pull request 2, re-pin the staged wrapper `go.mod` to the
+   `v0.4.0`+ library release tag so the wrapped module emits every instrument
+   declared in the synced `telemetry:` block below (including
+   `exporter_bigquery_transform_duration`, added after `v0.2.0`).
 
 ## Design of the wrapper
 
@@ -846,7 +850,9 @@ func TestCreateExporters(t *testing.T) {
 
 `tests.skip_shutdown` and `tests.skip_lifecycle` are removed, and `tests.config`
 points at an offline loopback endpoint with authentication and retries disabled,
-so mdatagen generates the full `TestComponentLifecycle` test:
+so mdatagen generates the full `TestComponentLifecycle` test. Before filing pull
+request 2, re-pin the wrapper `go.mod` to the `v0.4.0`+ library release tag so
+runtime metric emission matches the synced `telemetry:` block below:
 
 <!-- contribcheck:file pr=2 path=exporter/bigqueryexporter/metadata.yaml -->
 ```yaml
@@ -935,7 +941,7 @@ telemetry:
 
     exporter_bigquery_backpressure_events:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Count of adaptive AIMD backpressure step-down and recovery transitions,
         by signal, destination table, and trigger.
@@ -947,7 +953,7 @@ telemetry:
 
     exporter_bigquery_backpressure_level:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means
         the writer is at its configured ceiling and 1 means effective request
@@ -959,7 +965,7 @@ telemetry:
 
     exporter_bigquery_effective_request_bytes:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Current effective per-request byte split threshold controlled by
         adaptive AIMD backpressure.
@@ -982,7 +988,7 @@ telemetry:
 
     exporter_bigquery_offload_dedup_hits:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Payload offload requests satisfied from the intra-batch coalescing
         cache or cross-batch generation LRU cache without a GCS upload, by

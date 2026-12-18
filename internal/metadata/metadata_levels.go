@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"go.opentelemetry.io/collector/config/configtelemetry"
+	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
@@ -68,17 +69,20 @@ func MetricLevels() map[string]configtelemetry.Level {
 }
 
 func shouldEmit(name string, level configtelemetry.Level) bool {
-	return level != configtelemetry.LevelNone && level >= MetricLevel(name)
+	return level >= MetricLevel(name)
 }
 
-// TelemetryViews returns OpenTelemetry Go SDK metric views that enforce the
-// exporter's configtelemetry.Level tiers on an sdkmetric.MeterProvider.
+// TelemetryViews returns OpenTelemetry Go SDK metric views that drop exporter
+// instruments above level, scoped strictly to ScopeName so unrelated meters on
+// the same MeterProvider are unaffected.
 //
 // In OpenTelemetry Collector v1.x, component.TelemetrySettings no longer
-// carries a MetricsLevel field; the Collector service applies
-// service.telemetry.metrics.level via SDK views on MeterProvider. Callers
-// embedding the exporter with an sdkmetric.MeterProvider can pass these views
-// to sdkmetric.WithView to obtain identical tier filtering.
+// carries a MetricsLevel field: service.telemetry.metrics.level: none replaces
+// MeterProvider with a no-op provider (suppressing all exporter metrics), while
+// basic, normal, and detailed emit all 21 exporter instruments unless views are
+// configured. Callers embedding the exporter with an sdkmetric.MeterProvider
+// can pass bigqueryexporter.TelemetryViews(level) to sdkmetric.WithView to
+// enforce the exporter's tier classification.
 func TelemetryViews(level configtelemetry.Level) []sdkmetric.View {
 	names := slices.Sorted(maps.Keys(metricLevels))
 	var views []sdkmetric.View
@@ -87,7 +91,10 @@ func TelemetryViews(level configtelemetry.Level) []sdkmetric.View {
 			continue
 		}
 		views = append(views, sdkmetric.NewView(
-			sdkmetric.Instrument{Name: name},
+			sdkmetric.Instrument{
+				Name:  name,
+				Scope: instrumentation.Scope{Name: ScopeName},
+			},
 			sdkmetric.Stream{Aggregation: sdkmetric.AggregationDrop{}},
 		))
 	}

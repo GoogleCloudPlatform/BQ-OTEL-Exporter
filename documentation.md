@@ -80,7 +80,7 @@ Count of adaptive AIMD backpressure step-down and recovery transitions, by signa
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {event} | Sum | Int | true | Beta |
+| {event} | Sum | Int | true | Development |
 
 #### Attributes
 
@@ -96,7 +96,7 @@ Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means the writer
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| 1 | Gauge | Double | Beta |
+| 1 | Gauge | Double | Development |
 
 #### Attributes
 
@@ -111,7 +111,7 @@ Current effective per-request byte split threshold controlled by adaptive AIMD b
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| By | Gauge | Int | Beta |
+| By | Gauge | Int | Development |
 
 #### Attributes
 
@@ -141,7 +141,7 @@ Payload offload requests satisfied from the intra-batch coalescing cache or cros
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {hit} | Sum | Int | true | Beta |
+| {hit} | Sum | Int | true | Development |
 
 #### Attributes
 

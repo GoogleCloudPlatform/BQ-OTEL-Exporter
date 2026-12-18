@@ -295,6 +295,10 @@ type Expect struct {
 	SkipLifecycle bool
 	// SkipShutdown is tests.skip_shutdown.
 	SkipShutdown bool
+	// RootMetadata, when non-empty and !SkipLifecycle, requires metadata.yaml's
+	// telemetry and attributes sections to match the repository's root
+	// metadata.yaml via CheckTelemetryParity.
+	RootMetadata []byte
 }
 
 // Problem is one failed check.
@@ -714,6 +718,9 @@ func (c *checker) metadata(want Expect) {
 	}
 	for _, msg := range metadataProblems(m, want) {
 		c.report("metadata", "metadata.yaml", "%s", msg)
+	}
+	if !want.SkipLifecycle && len(want.RootMetadata) > 0 {
+		c.problems = append(c.problems, CheckTelemetryParity(body, want.RootMetadata)...)
 	}
 }
 

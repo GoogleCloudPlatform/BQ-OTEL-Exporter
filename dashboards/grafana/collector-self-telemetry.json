@@ -1093,7 +1093,7 @@
           "refId": "C"
         }
       ],
-      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (emitted at detailed telemetry level). Buckets end at 5 s.",
+      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (classified in the exporter's detailed tier; emitted unless dropped by metric views or level: none). Buckets end at 5 s.",
       "id": 26,
       "gridPos": {
         "h": 8,

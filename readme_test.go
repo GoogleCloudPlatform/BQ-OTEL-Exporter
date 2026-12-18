@@ -2921,8 +2921,8 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| {hit} | Sum | Int | true | Beta |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |\n",
-					"| {hit} | Sum | Int | true | Beta |\n",
+					"| {hit} | Sum | Int | true | Development |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |\n",
+					"| {hit} | Sum | Int | true | Development |\n",
 					1,
 				)
 			},
@@ -2945,8 +2945,8 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| {hit} | Sum | Int | true | Beta |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| signal |",
-					"| {hit} | Sum | Int | true | Beta |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| kind |",
+					"| {hit} | Sum | Int | true | Development |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| signal |",
+					"| {hit} | Sum | Int | true | Development |\n\n#### Attributes\n\n| Name | Description | Values | Semantic Convention |\n| ---- | ----------- | ------ | ------------------- |\n| kind |",
 					1,
 				)
 			},
@@ -4464,5 +4464,79 @@ func TestReadmeCoreTypeAndUnresolvedCompositeLit(t *testing.T) {
 	const wantSub = "whose destination type cannot be resolved"
 	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, wantSub) }) {
 		t.Fatalf("expected fail-closed problem containing %q, got %v", wantSub, problems)
+	}
+}
+
+func TestReadmeTelemetryLevelTiersMatchMetadata(t *testing.T) {
+	raw, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme := testsupport.NormalizeEOL(string(raw))
+
+	const prefix = "otelcol_exporter_bigquery_"
+	tierRE := regexp.MustCompile("`(LevelBasic|LevelNormal|LevelDetailed)`[^()]*\\(([^)]+)\\)")
+	codeRE := regexp.MustCompile("`([a-z0-9_]+)`")
+
+	check := func(doc string) []string {
+		const anchor = "**Telemetry levels (`service.telemetry.metrics.level`).**"
+		start := strings.Index(doc, anchor)
+		if start < 0 {
+			return []string{"missing Telemetry levels paragraph"}
+		}
+		para := doc[start:]
+		if end := strings.Index(para, "\n\n"); end >= 0 {
+			para = para[:end]
+		}
+
+		wantByLevel := make(map[string][]string)
+		for full, lvl := range metadata.MetricLevels() {
+			short, ok := strings.CutPrefix(full, prefix)
+			if !ok {
+				return []string{fmt.Sprintf("unexpected metric prefix on %q", full)}
+			}
+			var key string
+			switch lvl {
+			case configtelemetry.LevelBasic:
+				key = "LevelBasic"
+			case configtelemetry.LevelNormal:
+				key = "LevelNormal"
+			case configtelemetry.LevelDetailed:
+				key = "LevelDetailed"
+			default:
+				return []string{fmt.Sprintf("unexpected level %v for %q", lvl, full)}
+			}
+			wantByLevel[key] = append(wantByLevel[key], short)
+		}
+		for k := range wantByLevel {
+			slices.Sort(wantByLevel[k])
+		}
+
+		gotByLevel := make(map[string][]string)
+		for _, m := range tierRE.FindAllStringSubmatch(para, -1) {
+			lvlKey := m[1]
+			for _, cm := range codeRE.FindAllStringSubmatch(m[2], -1) {
+				gotByLevel[lvlKey] = append(gotByLevel[lvlKey], cm[1])
+			}
+		}
+
+		var problems []string
+		for _, lvlKey := range []string{"LevelBasic", "LevelNormal", "LevelDetailed"} {
+			got := gotByLevel[lvlKey]
+			slices.Sort(got)
+			if !slices.Equal(got, wantByLevel[lvlKey]) {
+				problems = append(problems, fmt.Sprintf("%s mismatch: README=%v metadata=%v", lvlKey, got, wantByLevel[lvlKey]))
+			}
+		}
+		return problems
+	}
+
+	if problems := check(readme); len(problems) != 0 {
+		t.Fatalf("README telemetry level tiers drifted from metadata.MetricLevels(): %v", problems)
+	}
+	// Prove drift fails.
+	mutated := strings.Replace(readme, "`transform_duration`", "`transform_duration_stale`", 1)
+	if problems := check(mutated); len(problems) == 0 {
+		t.Fatal("mutated LevelDetailed tier list unexpectedly passed")
 	}
 }

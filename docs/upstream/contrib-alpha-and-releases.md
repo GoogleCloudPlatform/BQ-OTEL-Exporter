@@ -24,6 +24,8 @@ This page stages the last two steps of the donation:
    staged `metadata.yaml` returns nothing. Today it returns `<sponsor>`.
    `TestPendingCodeowners` pins that list, so the test changes when the
    sponsor is confirmed.
+4. The contrib wrapper `go.mod` has been re-pinned to the `v0.4.0`+ library
+   release tag matching the synced `telemetry:` block in `metadata.yaml`.
 
 ## Pull request 3
 
@@ -135,7 +137,7 @@ telemetry:
 
     exporter_bigquery_backpressure_events:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Count of adaptive AIMD backpressure step-down and recovery transitions,
         by signal, destination table, and trigger.
@@ -147,7 +149,7 @@ telemetry:
 
     exporter_bigquery_backpressure_level:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means
         the writer is at its configured ceiling and 1 means effective request
@@ -159,7 +161,7 @@ telemetry:
 
     exporter_bigquery_effective_request_bytes:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Current effective per-request byte split threshold controlled by
         adaptive AIMD backpressure.
@@ -182,7 +184,7 @@ telemetry:
 
     exporter_bigquery_offload_dedup_hits:
       enabled: true
-      stability: beta
+      stability: development
       description: >-
         Payload offload requests satisfied from the intra-batch coalescing
         cache or cross-batch generation LRU cache without a GCS upload, by

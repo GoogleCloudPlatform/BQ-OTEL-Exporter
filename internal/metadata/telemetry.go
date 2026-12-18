@@ -139,16 +139,18 @@ const (
 )
 
 // NewTelemetry builds the full instrument set on mp. In OpenTelemetry
-// Collector v1.x, service.telemetry.metrics.level is enforced via SDK metric
-// views on MeterProvider (see TelemetryViews); callers who want explicit
+// Collector v1.x, service.telemetry.metrics.level: none suppresses all exporter
+// metrics via a no-op MeterProvider, while basic, normal, and detailed emit all
+// exporter instruments unless filtered by SDK views (see
+// bigqueryexporter.TelemetryViews and TelemetryViews). Callers who want
 // construction-time filtering can call NewTelemetryWithLevel directly.
 func NewTelemetry(mp metric.MeterProvider) (*Telemetry, error) {
 	return NewTelemetryWithLevel(mp, configtelemetry.LevelDetailed)
 }
 
-// NewTelemetryWithLevel builds the instrument set, wiring instruments below
-// level to mp and suppressed instruments to a no-op meter so recording methods
-// remain branch-free and safe at every configtelemetry.Level.
+// NewTelemetryWithLevel builds the instrument set, wiring instruments at or
+// below level to mp and suppressed instruments to a no-op meter so recording
+// methods remain branch-free and safe at every configtelemetry.Level.
 func NewTelemetryWithLevel(mp metric.MeterProvider, level configtelemetry.Level) (*Telemetry, error) {
 	if mp == nil {
 		mp = noop.NewMeterProvider()

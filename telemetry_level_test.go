@@ -73,9 +73,9 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 	)
 
 	levels := []struct {
-		level         configtelemetry.Level
-		wantBasic     bool
-		wantDetailed  bool
+		level        configtelemetry.Level
+		wantBasic    bool
+		wantDetailed bool
 	}{
 		{level: configtelemetry.LevelNone, wantBasic: false, wantDetailed: false},
 		{level: configtelemetry.LevelBasic, wantBasic: true, wantDetailed: false},
@@ -191,55 +191,122 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 }
 
 func TestExporterTransformDurationExcludesAppendRPCWait(t *testing.T) {
-	reader := sdkmetric.NewManualReader()
-	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
-
-	set := component.TelemetrySettings{
-		Logger:        zap.NewNop(),
-		MeterProvider: mp,
-	}
-	exp, err := newTracesExporter(set, validConfig())
-	if err != nil {
-		t.Fatal(err)
-	}
-	enc, err := protoenc.New(schema.SpansTableSchema())
-	if err != nil {
-		t.Fatal(err)
-	}
-	exp.enc = enc
-
 	const simulatedRPCWait = 80 * time.Millisecond
-	obs := newWriterObserver(exp.tel, schema.SignalSpans, metadata.StreamRolePrimary)
-	exp.writer = &fakeAppender{
-		appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
-			start := time.Now()
-			time.Sleep(simulatedRPCWait)
-			obs.RecordAppendResultWait(ctx, time.Since(start))
-			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+
+	signals := []struct {
+		name string
+		run  func(t *testing.T, set component.TelemetrySettings, cfg *Config)
+	}{
+		{
+			name: schema.SignalSpans,
+			run: func(t *testing.T, set component.TelemetrySettings, cfg *Config) {
+				exp, err := newTracesExporter(set, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				enc, err := protoenc.New(schema.SpansTableSchema())
+				if err != nil {
+					t.Fatal(err)
+				}
+				exp.enc = enc
+				obs := newWriterObserver(exp.tel, schema.SignalSpans, metadata.StreamRolePrimary)
+				exp.writer = &fakeAppender{
+					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+						start := time.Now()
+						time.Sleep(simulatedRPCWait)
+						obs.RecordAppendResultWait(ctx, time.Since(start))
+						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+					},
+				}
+				if err := exp.pushTraceData(context.Background(), newTestTraces(3)); err != nil {
+					t.Fatalf("pushTraceData: %v", err)
+				}
+			},
+		},
+		{
+			name: schema.SignalLogs,
+			run: func(t *testing.T, set component.TelemetrySettings, cfg *Config) {
+				exp, err := newLogsExporter(set, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				enc, err := protoenc.New(schema.LogsTableSchema())
+				if err != nil {
+					t.Fatal(err)
+				}
+				exp.enc = enc
+				obs := newWriterObserver(exp.tel, schema.SignalLogs, metadata.StreamRolePrimary)
+				exp.writer = &fakeAppender{
+					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+						start := time.Now()
+						time.Sleep(simulatedRPCWait)
+						obs.RecordAppendResultWait(ctx, time.Since(start))
+						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+					},
+				}
+				if err := exp.pushLogData(context.Background(), newSimpleTestLogs(3)); err != nil {
+					t.Fatalf("pushLogData: %v", err)
+				}
+			},
+		},
+		{
+			name: schema.SignalMetrics,
+			run: func(t *testing.T, set component.TelemetrySettings, cfg *Config) {
+				exp, err := newMetricsExporter(set, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				enc, err := protoenc.New(schema.MetricsTableSchema())
+				if err != nil {
+					t.Fatal(err)
+				}
+				exp.enc = enc
+				obs := newWriterObserver(exp.tel, schema.SignalMetrics, metadata.StreamRolePrimary)
+				exp.writer = &fakeAppender{
+					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+						start := time.Now()
+						time.Sleep(simulatedRPCWait)
+						obs.RecordAppendResultWait(ctx, time.Since(start))
+						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+					},
+				}
+				if err := exp.pushMetricsData(context.Background(), newSimpleTestMetrics(3)); err != nil {
+					t.Fatalf("pushMetricsData: %v", err)
+				}
+			},
 		},
 	}
 
-	if err := exp.pushTraceData(context.Background(), newTestTraces(3)); err != nil {
-		t.Fatalf("pushTraceData: %v", err)
-	}
+	for _, sig := range signals {
+		t.Run(sig.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
 
-	got := collectMetricsByName(t, reader)
-	txHist, ok := got["otelcol_exporter_bigquery_transform_duration"].Data.(metricdata.Histogram[float64])
-	if !ok || len(txHist.DataPoints) != 1 {
-		t.Fatalf("transform_duration missing or malformed: %#v", got["otelcol_exporter_bigquery_transform_duration"])
-	}
-	waitHist, ok := got["otelcol_exporter_bigquery_append_result_wait"].Data.(metricdata.Histogram[float64])
-	if !ok || len(waitHist.DataPoints) != 1 {
-		t.Fatalf("append_result_wait missing or malformed: %#v", got["otelcol_exporter_bigquery_append_result_wait"])
-	}
-	txSum := txHist.DataPoints[0].Sum
-	waitSum := waitHist.DataPoints[0].Sum
-	if waitSum < 0.06 {
-		t.Errorf("append_result_wait sum = %v s, want >= 0.06 s", waitSum)
-	}
-	if txSum >= waitSum {
-		t.Errorf("transform_duration (%v s) must exclude AppendRows RPC wait (%v s)", txSum, waitSum)
+			set := component.TelemetrySettings{
+				Logger:        zap.NewNop(),
+				MeterProvider: mp,
+			}
+			sig.run(t, set, validConfig())
+
+			got := collectMetricsByName(t, reader)
+			txHist, ok := got["otelcol_exporter_bigquery_transform_duration"].Data.(metricdata.Histogram[float64])
+			if !ok || len(txHist.DataPoints) != 1 {
+				t.Fatalf("transform_duration missing or malformed: %#v", got["otelcol_exporter_bigquery_transform_duration"])
+			}
+			waitHist, ok := got["otelcol_exporter_bigquery_append_result_wait"].Data.(metricdata.Histogram[float64])
+			if !ok || len(waitHist.DataPoints) != 1 {
+				t.Fatalf("append_result_wait missing or malformed: %#v", got["otelcol_exporter_bigquery_append_result_wait"])
+			}
+			txSum := txHist.DataPoints[0].Sum
+			waitSum := waitHist.DataPoints[0].Sum
+			if waitSum < 0.06 {
+				t.Errorf("append_result_wait sum = %v s, want >= 0.06 s", waitSum)
+			}
+			if txSum >= waitSum {
+				t.Errorf("transform_duration (%v s) must exclude AppendRows RPC wait (%v s)", txSum, waitSum)
+			}
+		})
 	}
 }
 
