@@ -5,14 +5,18 @@ package googlehttp
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +33,7 @@ import (
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
+	"go.uber.org/goleak"
 	"google.golang.org/api/option"
 	"google.golang.org/api/option/internaloption"
 )
@@ -1322,4 +1327,309 @@ func TestCredentialsForUniverseChecksMetadataServerCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+type testPKI struct {
+	caPool     *x509.CertPool
+	serverCert tls.Certificate
+	clientCert tls.Certificate
+	clientCN   string
+}
+
+func newTestPKI(t *testing.T) testPKI {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "googlehttp-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	makeLeaf := func(serial int64, cn string, usage x509.ExtKeyUsage) tls.Certificate {
+		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    caTmpl.NotBefore,
+			NotAfter:     caTmpl.NotAfter,
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{usage},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			DNSNames:     []string{"localhost"},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := tls.X509KeyPair(
+			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+			pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert
+	}
+
+	const clientCN = "googlehttp-test-client"
+	return testPKI{
+		caPool:     caPool,
+		serverCert: makeLeaf(2, "localhost", x509.ExtKeyUsageServerAuth),
+		clientCert: makeLeaf(3, clientCN, x509.ExtKeyUsageClientAuth),
+		clientCN:   clientCN,
+	}
+}
+
+func TestWithTLSConfig(t *testing.T) {
+	pki := newTestPKI(t)
+
+	startMTLSServer := func(t *testing.T, clientAuth tls.ClientAuthType) (*httptest.Server, *lifecycleConnections, *atomic.Value) {
+		t.Helper()
+		conns := &lifecycleConnections{done: make(chan struct{})}
+		var peerCN atomic.Value
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				peerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.EnableHTTP2 = true
+		srv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   clientAuth,
+			MinVersion:   tls.VersionTLS12,
+		}
+		srv.Config.ConnState = conns.state
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+		return srv, conns, &peerCN
+	}
+
+	t.Run("custom_ca_and_mtls_with_cleanup_and_goleak", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		rejectSrv, _, _ := startMTLSServer(t, tls.RequireAndVerifyClientCert)
+
+		// Without WithTLSConfig, the self-signed CA is rejected.
+		plainClient, _, plainCleanup, err := NewClient(
+			context.Background(), nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(rejectSrv.URL),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(without TLS) error = %v", err)
+		}
+		resp, reqErr := plainClient.Get(rejectSrv.URL)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		plainCleanup()
+		if reqErr == nil {
+			t.Fatal("GET without WithTLSConfig unexpectedly succeeded against self-signed mTLS server")
+		}
+
+		// Use a fresh connection-tracked server so conn open/close counts reflect
+		// strictly the mTLS client's keep-alive pool.
+		srv, conns, peerCN := startMTLSServer(t, tls.RequireAndVerifyClientCert)
+		baseline := goleak.IgnoreCurrent()
+
+		// With WithTLSConfig, custom CA + client cert succeeds, and mutating
+		// the caller's tls.Config afterwards has no effect (defensive clone).
+		callerTLS := &tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		tlsOpt := WithTLSConfig(callerTLS)
+		callerTLS.RootCAs = x509.NewCertPool()
+		callerTLS.Certificates = nil
+
+		client, endpoint, cleanup, err := NewClient(
+			context.Background(), nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			tlsOpt,
+		)
+		if err != nil {
+			t.Fatalf("NewClient(WithTLSConfig) error = %v", err)
+		}
+		if endpoint != srv.URL {
+			cleanup()
+			t.Fatalf("endpoint = %q, want %q", endpoint, srv.URL)
+		}
+		resp, err = client.Get(srv.URL)
+		if err != nil {
+			cleanup()
+			t.Fatalf("GET with WithTLSConfig error = %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+			cleanup()
+			t.Fatalf("server observed client CN = %q, want %q", gotCN, pki.clientCN)
+		}
+		cleanup()
+		waitConnClosed(t, "mTLS API pool", conns)
+		goleak.VerifyNone(t, baseline)
+	})
+
+	t.Run("nil_tls_config_is_noop", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		srv, got := startRecordingAPIServer(t)
+		client, _, cleanup, err := NewClient(
+			context.Background(), nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			WithTLSConfig(nil),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(WithTLSConfig(nil)) error = %v", err)
+		}
+		defer cleanup()
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if got.count.Load() != 1 {
+			t.Fatalf("server hits = %d, want 1", got.count.Load())
+		}
+	})
+
+	t.Run("rejects_combining_with_http_client", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		_, _, _, err := NewClient(
+			context.Background(), nil,
+			option.WithHTTPClient(&http.Client{}),
+			WithTLSConfig(&tls.Config{RootCAs: pki.caPool, MinVersion: tls.VersionTLS12}),
+		)
+		if err == nil || !strings.Contains(err.Error(), "WithHTTPClient") {
+			t.Fatalf("NewClient(WithHTTPClient + WithTLSConfig) error = %v, want conflict error", err)
+		}
+	})
+
+	t.Run("preserves_universe_domain_fail_closed", func(t *testing.T) {
+		const configuredUniverse = "apis-tpclp.goog"
+		srv, _, _ := startMTLSServer(t, tls.NoClientCert)
+		lookups := stubMetadataServerADC(t, "googleapis.com", nil)
+
+		client, _, cleanup, err := NewClient(
+			context.Background(),
+			[]string{"https://www.googleapis.com/auth/devstorage.read_write"},
+			option.WithEndpoint(srv.URL),
+			option.WithUniverseDomain(configuredUniverse),
+			WithTLSConfig(&tls.Config{RootCAs: pki.caPool, MinVersion: tls.VersionTLS12}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient() error = %v", err)
+		}
+		defer cleanup()
+		resp, reqErr := client.Get(srv.URL)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if reqErr == nil || !strings.Contains(reqErr.Error(), "does not match the universe domain found in the credentials") {
+			t.Fatalf("GET error = %v, want universe domain mismatch", reqErr)
+		}
+		if lookups.Load() != 1 {
+			t.Fatalf("universe domain lookups = %d, want 1", lookups.Load())
+		}
+	})
+
+	t.Run("client_cert_precedence_with_client_cert_source", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+		// CA-only WithTLSConfig preserves ClientCertSource callback.
+		var sourceCalls atomic.Int32
+		srv, _, peerCN := startMTLSServer(t, tls.RequireAndVerifyClientCert)
+		client, _, cleanup, err := NewClient(
+			context.Background(), nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			option.WithClientCertSource(func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				sourceCalls.Add(1)
+				return &pki.clientCert, nil
+			}),
+			WithTLSConfig(&tls.Config{RootCAs: pki.caPool, MinVersion: tls.VersionTLS12}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(CA-only + ClientCertSource) error = %v", err)
+		}
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			cleanup()
+			t.Fatalf("GET(CA-only + ClientCertSource) error = %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		cleanup()
+		if sourceCalls.Load() != 1 {
+			t.Fatalf("ClientCertSource calls = %d, want 1", sourceCalls.Load())
+		}
+		if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+			t.Fatalf("server observed client CN = %q, want %q", gotCN, pki.clientCN)
+		}
+
+		// Explicit WithTLSConfig GetClientCertificate takes precedence over ClientCertSource.
+		var explicitCalls atomic.Int32
+		sourceCalls.Store(0)
+		client2, _, cleanup2, err := NewClient(
+			context.Background(), nil,
+			option.WithoutAuthentication(),
+			option.WithEndpoint(srv.URL),
+			option.WithClientCertSource(func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				sourceCalls.Add(1)
+				return nil, errors.New("ambient source should not be called")
+			}),
+			WithTLSConfig(&tls.Config{
+				RootCAs:    pki.caPool,
+				MinVersion: tls.VersionTLS12,
+				GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					explicitCalls.Add(1)
+					return &pki.clientCert, nil
+				},
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewClient(explicit mTLS + ClientCertSource) error = %v", err)
+		}
+		resp2, err := client2.Get(srv.URL)
+		if err != nil {
+			cleanup2()
+			t.Fatalf("GET(explicit mTLS) error = %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp2.Body)
+		_ = resp2.Body.Close()
+		cleanup2()
+		if explicitCalls.Load() != 1 || sourceCalls.Load() != 0 {
+			t.Fatalf("calls explicit=%d source=%d, want 1 and 0", explicitCalls.Load(), sourceCalls.Load())
+		}
+	})
 }

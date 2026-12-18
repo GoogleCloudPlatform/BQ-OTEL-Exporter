@@ -6203,9 +6203,9 @@ func TestGCSBlobStoreKMSKeyName(t *testing.T) {
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
 
-		var gotHasKMS bool
+		var gotHasKMS atomic.Bool
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotHasKMS = r.URL.Query().Has("kmsKeyName")
+			gotHasKMS.Store(r.URL.Query().Has("kmsKeyName"))
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"generation":"7","updated":"2026-12-17T00:00:00Z"}`)
 		}))
@@ -6224,8 +6224,65 @@ func TestGCSBlobStoreKMSKeyName(t *testing.T) {
 		if _, err := store.WriteObject(t.Context(), bucket, object, "text/plain", []byte("plain")); err != nil {
 			t.Fatalf("WriteObject() error = %v", err)
 		}
-		if gotHasKMS {
+		if gotHasKMS.Load() {
 			t.Fatal("upload unexpectedly carried kmsKeyName when unset")
+		}
+	})
+
+	t.Run("concurrent_set_kms_key_name_and_write_object_race_free", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+		const keyA = "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload-a"
+		const keyB = "projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/offload-b"
+
+		var badKey atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			k := r.URL.Query().Get("kmsKeyName")
+			if k != "" && k != keyA && k != keyB {
+				badKey.Store(k)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"generation":"9","updated":"2026-12-17T00:00:00Z"}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		store, err := NewGCSBlobStoreWithConfig(
+			t.Context(),
+			GCSBlobStoreConfig{KMSKeyName: keyA},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStoreWithConfig() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 32)
+		keys := []string{"", keyA, keyB}
+		for g := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range 12 {
+					store.SetKMSKeyName(keys[(id+i)%len(keys)])
+					_ = store.KMSKeyName()
+					if _, werr := store.WriteObject(t.Context(), bucket, fmt.Sprintf("%s-%d-%d", object, id, i), "text/plain", []byte("race-check")); werr != nil {
+						errCh <- werr
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for werr := range errCh {
+			t.Fatalf("concurrent WriteObject() error = %v", werr)
+		}
+		if got, ok := badKey.Load().(string); ok {
+			t.Fatalf("observed unexpected kmsKeyName = %q", got)
 		}
 	})
 

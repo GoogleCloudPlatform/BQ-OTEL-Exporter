@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
 
@@ -146,6 +147,12 @@ func TestLoadConfig(t *testing.T) {
 				cfg.Endpoint = EndpointConfig{
 					AdminURL:   "https://bigquery.googleapis.com",
 					StorageURL: "https://storage.googleapis.com",
+					TLS: configtls.ClientConfig{
+						Config: configtls.Config{
+							MinVersion:               "1.2",
+							IncludeSystemCACertsPool: true,
+						},
+					},
 				}
 				cfg.AutoCreate = AutoCreateConfig{
 					Dataset:              true,
@@ -2330,5 +2337,244 @@ func TestValidateOffloadKMSKeyName(t *testing.T) {
 			assert.Contains(t, err.Error(), fmt.Sprintf("kms_key_name %q must match", bad))
 			assert.Contains(t, err.Error(), fmt.Sprintf("quarantine.kms_key_name %q must match", bad))
 		}
+	})
+}
+
+func TestValidateEndpointTLS(t *testing.T) {
+	t.Run("valid_custom_ca_and_mtls_settings", func(t *testing.T) {
+		validCases := []struct {
+			name   string
+			mutate func(*Config)
+		}{
+			{
+				name: "ca_file_only_without_custom_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.CAFile = "/etc/ssl/certs/corp-ca.pem"
+				},
+			},
+			{
+				name: "ca_pem_and_mtls_client_pair",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.psc.internal:443"
+					c.Endpoint.AdminURL = "https://bigquery.psc.internal"
+					c.Endpoint.StorageURL = "https://storage.psc.internal"
+					c.Endpoint.TLS.CAPem = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----"
+					c.Endpoint.TLS.CertFile = "/etc/ssl/certs/client.pem"
+					c.Endpoint.TLS.KeyFile = "/etc/ssl/private/client.key"
+					c.Endpoint.TLS.ServerName = "bigquerystorage.googleapis.com"
+					c.Endpoint.TLS.MinVersion = "1.2"
+					c.Endpoint.TLS.MaxVersion = "1.3"
+					c.Endpoint.TLS.ReloadInterval = 5 * time.Minute
+				},
+			},
+			{
+				name: "tls_insecure_on_loopback_endpoints",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.AdminURL = "http://127.0.0.1:9051"
+					c.Endpoint.StorageURL = "http://localhost:9052"
+					c.Endpoint.TLS.Insecure = true
+				},
+			},
+			{
+				name: "both_insecure_and_tls_insecure_on_loopback",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "localhost:9050"
+					c.Endpoint.Insecure = true
+					c.Endpoint.TLS.Insecure = true
+				},
+			},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				require.NoError(t, cfg.Validate())
+			})
+		}
+	})
+
+	t.Run("rejects_insecure_and_invalid_tls_combinations", func(t *testing.T) {
+		invalidCases := []struct {
+			name    string
+			mutate  func(*Config)
+			wantErr string
+		}{
+			{
+				name: "tls_insecure_without_endpoint_url",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure requires endpoint.url",
+			},
+			{
+				name: "tls_insecure_on_non_loopback_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "bigquerystorage.example.com:443"
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure is only allowed for a loopback endpoint",
+			},
+			{
+				name: "tls_insecure_with_non_loopback_admin_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.AdminURL = "https://bigquery.example.com"
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure is only allowed when endpoint.admin_url is a loopback address",
+			},
+			{
+				name: "tls_insecure_with_non_loopback_storage_url",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.StorageURL = "https://storage.example.com"
+					c.Endpoint.TLS.Insecure = true
+				},
+				wantErr: "endpoint.tls.insecure is only allowed when endpoint.storage_url is a loopback address",
+			},
+			{
+				name: "endpoint_insecure_conflicts_with_ca_file",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.Insecure = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.insecure cannot be combined with endpoint.tls settings",
+			},
+			{
+				name: "endpoint_insecure_conflicts_with_client_cert_key",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.Insecure = true
+					c.Endpoint.TLS.CertFile = "/etc/ssl/client.pem"
+					c.Endpoint.TLS.KeyFile = "/etc/ssl/client.key"
+				},
+				wantErr: "endpoint.insecure cannot be combined with endpoint.tls settings",
+			},
+			{
+				name: "endpoint_insecure_conflicts_with_insecure_skip_verify",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.Insecure = true
+					c.Endpoint.TLS.InsecureSkipVerify = true
+				},
+				wantErr: "endpoint.insecure cannot be combined with endpoint.tls settings",
+			},
+			{
+				name: "tls_insecure_conflicts_with_ca_file",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.Insecure = true
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+				},
+				wantErr: "endpoint.tls.insecure cannot be combined with other endpoint.tls settings",
+			},
+			{
+				name: "tls_insecure_conflicts_with_server_name",
+				mutate: func(c *Config) {
+					c.Endpoint.URL = "127.0.0.1:9050"
+					c.Endpoint.TLS.Insecure = true
+					c.Endpoint.TLS.ServerName = "override.internal"
+				},
+				wantErr: "endpoint.tls.insecure cannot be combined with other endpoint.tls settings",
+			},
+			{
+				name: "ca_file_and_ca_pem_both_set",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.CAFile = "/etc/ssl/ca.pem"
+					c.Endpoint.TLS.CAPem = "pem"
+				},
+				wantErr: "endpoint.tls:",
+			},
+			{
+				name: "cert_without_key",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.CertFile = "/etc/ssl/client.pem"
+				},
+				wantErr: "endpoint.tls:",
+			},
+			{
+				name: "min_version_greater_than_max_version",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.MinVersion = "1.3"
+					c.Endpoint.TLS.MaxVersion = "1.2"
+				},
+				wantErr: "endpoint.tls:",
+			},
+			{
+				name: "negative_reload_interval",
+				mutate: func(c *Config) {
+					c.Endpoint.TLS.ReloadInterval = -time.Second
+				},
+				wantErr: "endpoint.tls.reload_interval must not be negative",
+			},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				tc.mutate(cfg)
+				err := cfg.Validate()
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestHasExplicitTLSSettingsCoversAllClientConfigFields(t *testing.T) {
+	assert.False(t, hasExplicitTLSSettings(configtls.NewDefaultClientConfig()))
+	assert.False(t, hasExplicitTLSSettings(configtls.ClientConfig{Insecure: true}))
+
+	// Walk every exported leaf field of configtls.ClientConfig (except Insecure)
+	// and verify setting it to a non-zero value makes hasExplicitTLSSettings
+	// return true, so upstream configtls field additions cannot escape detection.
+	var walk func(path string, v reflect.Value, check func() bool)
+	walk = func(path string, v reflect.Value, check func() bool) {
+		st := v.Type()
+		for i := range st.NumField() {
+			f := st.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			fv := v.Field(i)
+			name := f.Name
+			if path != "" {
+				name = path + "." + name
+			}
+			if name == "Insecure" {
+				continue
+			}
+			if fv.Kind() == reflect.Struct {
+				walk(name, fv, check)
+				continue
+			}
+			t.Run(name, func(t *testing.T) {
+				orig := reflect.New(fv.Type()).Elem()
+				orig.Set(fv)
+				defer fv.Set(orig)
+
+				switch fv.Kind() {
+				case reflect.Bool:
+					fv.SetBool(true)
+				case reflect.String:
+					fv.SetString("non-empty")
+				case reflect.Int64:
+					fv.SetInt(1)
+				case reflect.Slice:
+					s := reflect.MakeSlice(fv.Type(), 1, 1)
+					s.Index(0).SetString("item")
+					fv.Set(s)
+				default:
+					t.Fatalf("unsupported configtls field kind %s for %s", fv.Kind(), name)
+				}
+				assert.Truef(t, check(), "hasExplicitTLSSettings() returned false when %s was set", name)
+			})
+		}
+	}
+
+	var cfg configtls.ClientConfig
+	walk("", reflect.ValueOf(&cfg).Elem(), func() bool {
+		return hasExplicitTLSSettings(cfg)
 	})
 }

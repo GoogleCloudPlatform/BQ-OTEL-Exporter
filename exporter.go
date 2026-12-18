@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -38,6 +39,7 @@ import (
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	grpccreds "google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/keepalive"
@@ -119,6 +121,8 @@ type signalExporter struct {
 	lifetimeCtx    context.Context
 	lifetimeCancel context.CancelFunc
 	authCleanup    []func()
+	tlsMu          sync.RWMutex
+	tlsConfig      *tls.Config
 	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
 	tvfRetryDelay func(int) time.Duration
 
@@ -1001,10 +1005,56 @@ func (e *signalExporter) clientAgent() string {
 	return clientinfo.Agent(writeAPITraceID, e.buildVersion)
 }
 
+// endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets
+// explicit TLS options, or (nil, nil) when endpoint.tls is unset or insecure.
+// The config is loaded once and cached across metadata, Storage Write, and
+// GCS offload clients.
+func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, error) {
+	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
+		if hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
+			return nil, errors.New("insecure transport cannot be combined with explicit endpoint.tls settings")
+		}
+		return nil, nil
+	}
+	if !hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
+		return nil, nil
+	}
+	e.tlsMu.RLock()
+	cached := e.tlsConfig
+	e.tlsMu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	e.tlsMu.Lock()
+	defer e.tlsMu.Unlock()
+	if e.tlsConfig != nil {
+		return e.tlsConfig, nil
+	}
+	tlsCfg, err := e.cfg.Endpoint.TLS.LoadTLSConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("loading endpoint.tls config: %w", err)
+	}
+	e.tlsConfig = tlsCfg
+	return e.tlsConfig, nil
+}
+
+func (e *signalExporter) cachedTLSConfig() *tls.Config {
+	e.tlsMu.RLock()
+	defer e.tlsMu.RUnlock()
+	return e.tlsConfig
+}
+
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
 	opts, err := e.authenticationOptions(ctx, e.metadataScopes())
 	if err != nil {
 		return nil, err
+	}
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		opts = append(opts, googlehttp.WithTLSConfig(tlsCfg))
 	}
 	if e.cfg.Endpoint.AdminURL != "" {
 		opts = append(opts, option.WithEndpoint(e.cfg.Endpoint.AdminURL))
@@ -1077,6 +1127,9 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 			return "", nil, errors.New("endpoint.url must specify a non-empty target")
 		}
 	}
+	if _, err := e.endpointTLSConfig(ctx); err != nil {
+		return "", nil, err
+	}
 	if e.cfg.Endpoint.WithoutAuthentication {
 		return target, nil, nil
 	}
@@ -1123,13 +1176,19 @@ func (e *signalExporter) writerOptions(
 	opts := slices.Clone(authOpts)
 	if target != "" {
 		opts = append(opts, option.WithEndpoint(target))
-		if e.cfg.Endpoint.Insecure {
+		if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
 			// Validation has already confirmed this is a loopback endpoint.
 			opts = append(opts, option.WithGRPCDialOption(
 				grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
 		if e.cfg.Endpoint.WithoutAuthentication {
 			opts = append(opts, option.WithoutAuthentication())
+		}
+	}
+	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
+		if tlsCfg := e.cachedTLSConfig(); tlsCfg != nil {
+			opts = append(opts, option.WithGRPCDialOption(
+				grpc.WithTransportCredentials(grpccreds.NewTLS(tlsCfg.Clone()))))
 		}
 	}
 	if enableMultiplexing {
@@ -1174,6 +1233,13 @@ func (e *signalExporter) offloadClientOptions(ctx context.Context) ([]option.Cli
 			return nil, err
 		}
 	}
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		opts = append(opts, googlehttp.WithTLSConfig(tlsCfg))
+	}
 	if e.cfg.Endpoint.StorageURL != "" {
 		opts = append(opts, option.WithEndpoint(normalizeStorageEndpointURL(e.cfg.Endpoint.StorageURL)))
 	}
@@ -1200,6 +1266,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			err = errors.Join(err, e.shutdownStatus(context.Background(), false))
 		}
 	}()
+
+	if _, err = e.endpointTLSConfig(ctx); err != nil {
+		return err
+	}
 
 	if !e.cfg.Endpoint.WithoutAuthentication {
 		clientCtx, clientCancel := context.WithTimeout(ctx, e.cfg.TimeoutSettings.Timeout)
@@ -1482,6 +1552,9 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 		e.authCleanup[i]()
 	}
 	e.authCleanup = nil
+	e.tlsMu.Lock()
+	e.tlsConfig = nil
+	e.tlsMu.Unlock()
 	if report {
 		componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusStopped))
 	}

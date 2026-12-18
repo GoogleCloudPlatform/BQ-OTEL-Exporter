@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configoptional"
 	"go.opentelemetry.io/collector/config/configretry"
+	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"golang.org/x/oauth2/google"
 
@@ -291,6 +292,10 @@ type EndpointConfig struct {
 	// WithoutAuthentication sends no credentials. Refused unless the
 	// endpoint is a loopback address.
 	WithoutAuthentication bool `mapstructure:"without_authentication"`
+	// TLS configures custom root CAs, mTLS client certificates, server name
+	// overrides, and TLS version/cipher constraints for Storage Write gRPC,
+	// BigQuery REST metadata, and HTTPS GCS offload connections.
+	TLS configtls.ClientConfig `mapstructure:"tls"`
 }
 
 // AutoCreateConfig controls creation of the destination dataset, tables,
@@ -1025,6 +1030,36 @@ func (cfg *Config) validateEndpoint() []error {
 		}
 	}
 
+	if err := e.TLS.Validate(); err != nil {
+		errs = append(errs, fmt.Errorf("endpoint.tls: %w", err))
+	}
+	if e.TLS.ReloadInterval < 0 {
+		errs = append(errs, errors.New("endpoint.tls.reload_interval must not be negative"))
+	}
+	if e.Insecure && hasExplicitTLSSettings(e.TLS) {
+		errs = append(errs, errors.New("endpoint.insecure cannot be combined with endpoint.tls settings"))
+	}
+	if e.TLS.Insecure && hasExplicitTLSSettings(e.TLS) {
+		errs = append(errs, errors.New("endpoint.tls.insecure cannot be combined with other endpoint.tls settings"))
+	}
+	if e.TLS.Insecure {
+		if e.URL == "" {
+			errs = append(errs, errors.New("endpoint.tls.insecure requires endpoint.url"))
+		} else if normalizeEndpointURL(e.URL) != "" && !isLoopback(e.URL) {
+			errs = append(errs, errors.New("endpoint.tls.insecure is only allowed for a loopback endpoint"))
+		}
+		if e.AdminURL != "" {
+			if u, err := url.Parse(e.AdminURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.admin_url is a loopback address"))
+			}
+		}
+		if e.StorageURL != "" {
+			if u, err := url.Parse(e.StorageURL); err == nil && u.Hostname() != "" && !isLoopbackHost(u.Hostname()) {
+				errs = append(errs, errors.New("endpoint.tls.insecure is only allowed when endpoint.storage_url is a loopback address"))
+			}
+		}
+	}
+
 	if e.URL == "" {
 		if e.Insecure {
 			errs = append(errs, errors.New("endpoint.insecure requires endpoint.url"))
@@ -1050,6 +1085,33 @@ func (cfg *Config) validateEndpoint() []error {
 		errs = append(errs, errors.New("endpoint.without_authentication is only allowed for a loopback endpoint"))
 	}
 	return errs
+}
+
+// hasExplicitTLSSettings reports whether t sets any TLS option other than
+// Insecure. Keeping every exported field of configtls.ClientConfig enumerated
+// here (and pinned by reflection tests) prevents contradictory insecure+TLS
+// combinations and preserves default transport TLS behavior when endpoint.tls
+// is unset.
+func hasExplicitTLSSettings(t configtls.ClientConfig) bool {
+	return t.InsecureSkipVerify ||
+		t.ServerName != "" ||
+		t.CAFile != "" ||
+		t.CAPem != "" ||
+		t.CertFile != "" ||
+		t.CertPem != "" ||
+		t.KeyFile != "" ||
+		t.KeyPem != "" ||
+		len(t.CipherSuites) > 0 ||
+		t.IncludeInsecureCipherSuites ||
+		len(t.CurvePreferences) > 0 ||
+		t.IncludeSystemCACertsPool ||
+		t.MinVersion != "" ||
+		t.MaxVersion != "" ||
+		t.ReloadInterval != 0 ||
+		t.TPMConfig.Enabled ||
+		t.TPMConfig.Path != "" ||
+		t.TPMConfig.Auth != "" ||
+		t.TPMConfig.OwnerAuth != ""
 }
 
 func (cfg *Config) validateQuarantine() []error {
