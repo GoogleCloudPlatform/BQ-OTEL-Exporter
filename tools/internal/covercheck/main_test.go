@@ -226,7 +226,8 @@ func TestRunAppendsMarkdownSummary(t *testing.T) {
 		"| --- | ---: | ---: | ---: | --- |\n"+
 		"| `.` | 80.00% | 4 | 5 | ok |\n"+
 		"| `./internal/a` | 75.00% | 3 | 4 | below floor |\n"+
-		"| `./internal/gone` | - | 0 | 0 | missing from profile |\n\n",
+		"| `./internal/gone` | - | 0 | 0 | missing from profile |\n"+
+		"| **Aggregate** | **77.78%** | **7** | **9** | **2 of 3 failed** |\n\n",
 		string(got))
 
 	created := filepath.Join(dir, "created.md")
@@ -234,11 +235,58 @@ func TestRunAppendsMarkdownSummary(t *testing.T) {
 	assert.Equal(t, exitOK, code, stderr)
 	got, err = os.ReadFile(created)
 	require.NoError(t, err)
-	assert.Contains(t, string(got), "| `.` | 80.00% | 4 | 5 | ok |")
+	assert.Contains(t, string(got), "| `.` | 80.00% | 4 | 5 | ok |\n| **Aggregate** | **80.00%** | **4** | **5** | **ok** |")
 
 	code, _, stderr = runCheck(t, mixedProfile, "-summary="+filepath.Join(dir, "missing-dir", "summary.md"), ".")
 	assert.Equal(t, exitUsage, code)
 	assert.Contains(t, stderr, "covercheck: writing summary:")
+}
+
+func TestRunReportsAggregateCoverage(t *testing.T) {
+	t.Run("weighted aggregate across passing packages", func(t *testing.T) {
+		profile := `mode: atomic
+example.com/m/root.go:1.1,10.2 85 1
+example.com/m/root.go:11.1,20.2 15 0
+example.com/m/internal/a/a.go:1.1,10.2 80 1
+example.com/m/internal/a/a.go:11.1,20.2 20 0
+`
+		summary := filepath.Join(t.TempDir(), "summary.md")
+		code, stdout, stderr := runCheck(t, profile, "-summary="+summary, ".", "./internal/a")
+		assert.Equal(t, exitOK, code, stderr)
+		assert.Empty(t, stderr)
+		assert.Regexp(t, `(?m)^AGGREGATE\s+82\.50%\s+165\s+200\s+ok$`, stdout)
+		got, err := os.ReadFile(summary)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "| **Aggregate** | **82.50%** | **165** | **200** | **ok** |")
+	})
+
+	t.Run("high aggregate does not mask per-package floor failure", func(t *testing.T) {
+		profile := `mode: atomic
+example.com/m/root.go:1.1,10.2 95 1
+example.com/m/root.go:11.1,20.2 5 0
+example.com/m/internal/a/a.go:1.1,10.2 3 1
+example.com/m/internal/a/a.go:11.1,20.2 1 0
+`
+		summary := filepath.Join(t.TempDir(), "summary.md")
+		code, stdout, stderr := runCheck(t, profile, "-summary="+summary, ".", "./internal/a")
+		assert.Equal(t, exitBelowFloor, code)
+		assert.Contains(t, stderr, "covercheck: ./internal/a covers 75.00% of its statements (3 of 4), below the 80.00% floor")
+		assert.Regexp(t, `(?m)^AGGREGATE\s+94\.23%\s+98\s+104\s+1 of 2 failed$`, stdout)
+		got, err := os.ReadFile(summary)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "| **Aggregate** | **94.23%** | **98** | **104** | **1 of 2 failed** |")
+	})
+
+	t.Run("zero statements across all packages formats dash", func(t *testing.T) {
+		profile := "mode: atomic\nexample.com/m/internal/empty/empty.go:1.1,1.2 0 0\n"
+		summary := filepath.Join(t.TempDir(), "summary.md")
+		code, stdout, _ := runCheck(t, profile, "-summary="+summary, "./internal/empty", "./internal/gone")
+		assert.Equal(t, exitBelowFloor, code)
+		assert.Regexp(t, `(?m)^AGGREGATE\s+-\s+0\s+0\s+2 of 2 failed$`, stdout)
+		got, err := os.ReadFile(summary)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "| **Aggregate** | **-** | **0** | **0** | **2 of 2 failed** |")
+	})
 }
 
 func TestReadModulePath(t *testing.T) {
