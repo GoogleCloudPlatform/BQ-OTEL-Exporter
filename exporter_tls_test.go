@@ -201,11 +201,11 @@ type tlsRecordingWriteServer struct {
 	handshakeErrs   atomic.Int64
 	remoteAlertErrs atomic.Int64
 	mu              sync.Mutex
-	appendCount   int
-	peerCNs       []string
-	authHeaders   []string
-	streamNames   []string
-	tlsVersions   []uint16
+	appendCount     int
+	peerCNs         []string
+	authHeaders     []string
+	streamNames     []string
+	tlsVersions     []uint16
 }
 
 func (s *tlsRecordingWriteServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
