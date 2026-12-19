@@ -315,19 +315,23 @@ Three companion views join `otel_spans_dedup` on a per-row correlation window
   `s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)`.
   In addition to the core GenAI span/log correlation columns, `v_gen_ai_logs`
   and `tvf_gen_ai_logs` append GenAI SemConv `v1.40+` columns at the tail of
-  the projection (preserving all pre-existing column indices):
-  `gen_ai_usage_cache_read_input_tokens` (`gen_ai.usage.cache_read.input_tokens`
-  with pre-`v1.40` `gen_ai.usage.cache_read_input_tokens` fallback),
-  `gen_ai_usage_cache_creation_input_tokens`
-  (`gen_ai.usage.cache_creation.input_tokens` with pre-`v1.40`
-  `gen_ai.usage.cache_creation_input_tokens` fallback), `gen_ai_tool_call_id`,
-  and `gen_ai_tool_name` coalesce log attributes first and fall back to the
-  correlated span; log-event payloads and evaluation attributes
-  (`gen_ai_input_messages`, `gen_ai_output_messages`,
+  the projection (preserving all pre-existing column indices) and include
+  standalone evaluation logs carrying `gen_ai.evaluation.name` in the `WHERE`
+  filter: `gen_ai_tool_call_id` and `gen_ai_tool_name` coalesce log attributes
+  first and fall back to the correlated span; log-event token measures,
+  payloads, and evaluation attributes
+  (`gen_ai_usage_cache_read_input_tokens` reading
+  `gen_ai.usage.cache_read.input_tokens` with pre-`v1.40`
+  `gen_ai.usage.cache_read_input_tokens` fallback,
+  `gen_ai_usage_cache_creation_input_tokens` reading
+  `gen_ai.usage.cache_creation.input_tokens` with pre-`v1.40`
+  `gen_ai.usage.cache_creation_input_tokens` fallback,
+  `gen_ai_input_messages`, `gen_ai_output_messages`,
   `gen_ai_system_instructions`, `gen_ai_evaluation_name`, and
-  `gen_ai_evaluation_score`, reading `gen_ai.evaluation.score.value` with
+  `gen_ai_evaluation_score` reading `gen_ai.evaluation.score.value` with
   `gen_ai.evaluation.score` fallback) read `l.attributes` only so span-level
-  payloads or scores do not bleed onto unrelated sibling log records.
+  cache usage, payloads, or scores never fan out or bleed onto unrelated
+  sibling log records.
 - `v_gen_ai_metric_exemplars`: joins `v_gen_ai_metrics m` to
   `otel_spans_dedup s` on
   `s.start_time BETWEEN TIMESTAMP_SUB(m.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(m.timestamp, INTERVAL 1 HOUR)`.

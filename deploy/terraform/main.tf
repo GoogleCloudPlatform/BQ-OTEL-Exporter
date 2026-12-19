@@ -17,6 +17,16 @@ locals {
     otel_schema_patch   = "0"
     otel_schema_variant = "default"
   }
+  effective_otel_schema_labels = (
+    var.schema_version == "1.1.0"
+    ? merge(local.otel_schema_labels, { otel_schema_minor = "1" })
+    : local.otel_schema_labels
+  )
+  v1_1_is_truncated_field = (
+    var.schema_version == "1.1.0"
+    ? [{ name = "is_truncated", type = "BOOL", mode = "NULLABLE" }]
+    : []
+  )
   resource_fields = [
     { name = "attributes", type = "JSON", mode = "NULLABLE" },
     { name = "dropped_attributes_count", type = "INT64", mode = "NULLABLE" },
@@ -112,9 +122,9 @@ resource "google_bigquery_table" "otel_spans" {
     }
   }
 
-  labels = merge(var.labels, local.otel_schema_labels)
+  labels = merge(var.labels, local.effective_otel_schema_labels)
 
-  schema = jsonencode([
+  schema = jsonencode(concat([
     { name = "start_time", type = "TIMESTAMP", mode = "REQUIRED" },
     { name = "start_time_unix_nano", type = "INT64", mode = "REQUIRED" },
     { name = "end_time", type = "TIMESTAMP", mode = "REQUIRED" },
@@ -175,7 +185,7 @@ resource "google_bigquery_table" "otel_spans" {
     },
     { name = "dropped_links_count", type = "INT64", mode = "NULLABLE" },
     { name = "object_refs", type = "RECORD", mode = "REPEATED", fields = local.object_ref_fields },
-  ])
+  ], local.v1_1_is_truncated_field))
 
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
 }
@@ -206,9 +216,9 @@ resource "google_bigquery_table" "otel_logs" {
     }
   }
 
-  labels = merge(var.labels, local.otel_schema_labels)
+  labels = merge(var.labels, local.effective_otel_schema_labels)
 
-  schema = jsonencode([
+  schema = jsonencode(concat([
     { name = "timestamp", type = "TIMESTAMP", mode = "REQUIRED" },
     { name = "timestamp_source", type = "STRING", mode = "REQUIRED" },
     { name = "time_unix_nano", type = "INT64", mode = "REQUIRED" },
@@ -233,7 +243,7 @@ resource "google_bigquery_table" "otel_logs" {
     { name = "object_refs", type = "RECORD", mode = "REPEATED", fields = local.object_ref_fields },
     { name = "log_name", type = "STRING", mode = "REQUIRED" },
     { name = "insert_id", type = "STRING", mode = "NULLABLE" },
-  ])
+  ], local.v1_1_is_truncated_field))
 
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
 }
@@ -264,9 +274,9 @@ resource "google_bigquery_table" "otel_metrics" {
     }
   }
 
-  labels = merge(var.labels, local.otel_schema_labels)
+  labels = merge(var.labels, local.effective_otel_schema_labels)
 
-  schema = jsonencode([
+  schema = jsonencode(concat([
     { name = "timestamp", type = "TIMESTAMP", mode = "REQUIRED" },
     { name = "time_unix_nano", type = "INT64", mode = "REQUIRED" },
     { name = "start_time", type = "TIMESTAMP", mode = "NULLABLE" },
@@ -341,7 +351,7 @@ resource "google_bigquery_table" "otel_metrics" {
     { name = "instrumentation_scope", type = "RECORD", mode = "NULLABLE", fields = local.instrumentation_scope_fields },
     { name = "scope_schema_url", type = "STRING", mode = "NULLABLE" },
     { name = "point_fingerprint", type = "STRING", mode = "REQUIRED" },
-  ])
+  ], local.v1_1_is_truncated_field))
 
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
 }
@@ -373,7 +383,7 @@ resource "google_bigquery_table" "otel_quarantine" {
     }
   }
 
-  labels = merge(var.labels, local.otel_schema_labels)
+  labels = merge(var.labels, local.effective_otel_schema_labels)
 
   schema = jsonencode([
     { name = "ingest_time", type = "TIMESTAMP", mode = "REQUIRED" },
@@ -879,15 +889,11 @@ resource "google_bigquery_table" "v_gen_ai_logs" {
         JSON_VALUE(l.attributes, '$."error.type"') AS error_type,
         COALESCE(
           LAX_INT64(l.attributes['gen_ai.usage.cache_read.input_tokens']),
-          LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens']),
-          LAX_INT64(s.attributes['gen_ai.usage.cache_read.input_tokens']),
-          LAX_INT64(s.attributes['gen_ai.usage.cache_read_input_tokens'])
+          LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens'])
         ) AS gen_ai_usage_cache_read_input_tokens,
         COALESCE(
           LAX_INT64(l.attributes['gen_ai.usage.cache_creation.input_tokens']),
-          LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens']),
-          LAX_INT64(s.attributes['gen_ai.usage.cache_creation.input_tokens']),
-          LAX_INT64(s.attributes['gen_ai.usage.cache_creation_input_tokens'])
+          LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens'])
         ) AS gen_ai_usage_cache_creation_input_tokens,
         COALESCE(
           JSON_VALUE(l.attributes, '$."gen_ai.input.messages"'),
@@ -918,6 +924,7 @@ resource "google_bigquery_table" "v_gen_ai_logs" {
          OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
          OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
          OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+         OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
     EOT
   }
 }
@@ -2103,15 +2110,11 @@ resource "google_bigquery_routine" "tvf_gen_ai_logs" {
       JSON_VALUE(l.attributes, '$."error.type"') AS error_type,
       COALESCE(
         LAX_INT64(l.attributes['gen_ai.usage.cache_read.input_tokens']),
-        LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens']),
-        LAX_INT64(s.attributes['gen_ai.usage.cache_read.input_tokens']),
-        LAX_INT64(s.attributes['gen_ai.usage.cache_read_input_tokens'])
+        LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens'])
       ) AS gen_ai_usage_cache_read_input_tokens,
       COALESCE(
         LAX_INT64(l.attributes['gen_ai.usage.cache_creation.input_tokens']),
-        LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens']),
-        LAX_INT64(s.attributes['gen_ai.usage.cache_creation.input_tokens']),
-        LAX_INT64(s.attributes['gen_ai.usage.cache_creation_input_tokens'])
+        LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens'])
       ) AS gen_ai_usage_cache_creation_input_tokens,
       COALESCE(
         JSON_VALUE(l.attributes, '$."gen_ai.input.messages"'),
@@ -2150,6 +2153,7 @@ resource "google_bigquery_routine" "tvf_gen_ai_logs" {
         OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
         OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
         OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+        OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
       )
   EOT
 }

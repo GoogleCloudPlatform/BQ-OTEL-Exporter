@@ -44,6 +44,18 @@ variable "quarantine_table" {
   default     = "otel_quarantine"
 }
 
+variable "schema_version" {
+  description = "BigQuery table schema contract version provisioned by this module (\"1.0.0\" default, or \"1.1.0\" opt-in additive minor bump appending nullable is_truncated BOOL to otel_spans, otel_logs, and otel_metrics and setting otel_schema_minor = \"1\" on all four base tables while leaving otel_quarantine at 11 columns)."
+  type        = string
+  default     = "1.0.0"
+  nullable    = false
+
+  validation {
+    condition     = contains(["1.0.0", "1.1.0"], var.schema_version)
+    error_message = "schema_version must be \"1.0.0\" or \"1.1.0\"."
+  }
+}
+
 variable "service_account_id" {
   description = "Service account ID for the collector (6 to 30 characters; at most 27 when enable_continuous_queries is true so -cq fits within 30). Deployments sharing a GCP project side by side must each pass a distinct ID (for example \"otel-collector-v1\")."
   type        = string

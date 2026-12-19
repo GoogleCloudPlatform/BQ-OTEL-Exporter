@@ -282,8 +282,6 @@ var logChains = []attrChain{
 	{alias: "adk_invocation_id", keys: []string{"gcp.vertex.agent.invocation_id"}},
 	{alias: "adk_event_id", keys: []string{"gcp.vertex.agent.event_id"}},
 	{alias: "adk_user_id", keys: []string{"user.id", "gen_ai.user.id"}},
-	{alias: "gen_ai_usage_cache_read_input_tokens", keys: []string{"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"}, asInt: true},
-	{alias: "gen_ai_usage_cache_creation_input_tokens", keys: []string{"gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens"}, asInt: true},
 	{alias: "gen_ai_tool_call_id", keys: []string{"gen_ai.tool.call.id"}},
 	{alias: "gen_ai_tool_name", keys: []string{"gen_ai.tool.name"}},
 }
@@ -292,6 +290,8 @@ var logChains = []attrChain{
 // without falling back to the joined span's attributes.
 var logOnlyChains = []attrChain{
 	{alias: "error_type", keys: []string{"error.type"}},
+	{alias: "gen_ai_usage_cache_read_input_tokens", keys: []string{"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"}, asInt: true},
+	{alias: "gen_ai_usage_cache_creation_input_tokens", keys: []string{"gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens"}, asInt: true},
 	{alias: "gen_ai_input_messages", keys: []string{"gen_ai.input.messages"}, asJSONOrString: true},
 	{alias: "gen_ai_output_messages", keys: []string{"gen_ai.output.messages"}, asJSONOrString: true},
 	{alias: "gen_ai_system_instructions", keys: []string{"gen_ai.system_instructions"}, asJSONOrString: true},
@@ -979,7 +979,8 @@ func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[strin
 		_, hasSystem := la.jsonValue("gen_ai.system")
 		_, hasProvider := la.jsonValue("gen_ai.provider.name")
 		_, hasInvocation := la.jsonValue("gcp.vertex.agent.invocation_id")
-		if (!hasEvent || !sqlLike(genAILogEventPattern, event)) && !hasSystem && !hasProvider && !hasInvocation {
+		_, hasEvaluation := la.jsonValue("gen_ai.evaluation.name")
+		if (!hasEvent || !sqlLike(genAILogEventPattern, event)) && !hasSystem && !hasProvider && !hasInvocation && !hasEvaluation {
 			continue
 		}
 
@@ -1367,7 +1368,8 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 		"WHERE " + eventName + " LIKE '" + genAILogEventPattern + "'" +
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL" +
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL" +
-			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL",
+			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL" +
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL",
 	}
 	for _, c := range logOnlyChains {
 		logFragments = append(logFragments, c.sql("l."))
@@ -1377,8 +1379,15 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 	}
 	requireSQL(t, "v_gen_ai_logs", render(schema.GenAILogsViewQuery, confProject, confDataset, confLogs, confSpans), logFragments...)
 
-	tvfLogFragments := make([]string, 0, len(logOnlyChains)+len(logChains)+1)
-	tvfLogFragments = append(tvfLogFragments, eventName+" AS event_name")
+	tvfLogFragments := make([]string, 0, len(logOnlyChains)+len(logChains)+2)
+	tvfLogFragments = append(tvfLogFragments,
+		eventName+" AS event_name",
+		eventName+" LIKE '"+genAILogEventPattern+"'"+
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL"+
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL"+
+			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL"+
+			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.evaluation.name\"') IS NOT NULL",
+	)
 	for _, c := range logOnlyChains {
 		tvfLogFragments = append(tvfLogFragments, c.sql("l."))
 	}
@@ -2499,19 +2508,19 @@ func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T)
 			trace: traceHex(1), id: spanHex(1), name: "chat gemini-2.5-pro",
 			start: t0, end: t0.Add(time.Second),
 			attrs: map[string]any{
-				"gen_ai.operation.name":                     "chat",
-				"gen_ai.provider.name":                      "gcp.vertex_ai",
-				"gen_ai.usage.cache_read.input_tokens":      int64(320),
-				"gen_ai.usage.cache_read_input_tokens":      int64(999),
-				"gen_ai.usage.cache_creation.input_tokens":  int64(64),
-				"gen_ai.usage.cache_creation_input_tokens":  int64(888),
-				"gen_ai.tool.call.id":                       "span-call-1",
-				"gen_ai.tool.name":                          "span_search_tool",
-				"gen_ai.input.messages":                     "span-prompt-must-not-bleed",
-				"gen_ai.output.messages":                    "span-output-must-not-bleed",
-				"gen_ai.system_instructions":                "span-sys-must-not-bleed",
-				"gen_ai.evaluation.name":                    "span_eval_must_not_bleed",
-				"gen_ai.evaluation.score.value":             float64(0.11),
+				"gen_ai.operation.name":                    "chat",
+				"gen_ai.provider.name":                     "gcp.vertex_ai",
+				"gen_ai.usage.cache_read.input_tokens":     int64(320),
+				"gen_ai.usage.cache_read_input_tokens":     int64(999),
+				"gen_ai.usage.cache_creation.input_tokens": int64(64),
+				"gen_ai.usage.cache_creation_input_tokens": int64(888),
+				"gen_ai.tool.call.id":                      "span-call-1",
+				"gen_ai.tool.name":                         "span_search_tool",
+				"gen_ai.input.messages":                    "span-prompt-must-not-bleed",
+				"gen_ai.output.messages":                   "span-output-must-not-bleed",
+				"gen_ai.system_instructions":               "span-sys-must-not-bleed",
+				"gen_ai.evaluation.name":                   "span_eval_must_not_bleed",
+				"gen_ai.evaluation.score.value":            float64(0.11),
 			},
 		},
 		specSpan{
@@ -2533,45 +2542,61 @@ func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T)
 			trace: traceHex(1), span: spanHex(1), at: t0.Add(100 * time.Millisecond),
 			event: "gen_ai.client.inference.operation.details",
 			attrs: map[string]any{
-				"case":                                      "v140_primary",
-				"gen_ai.usage.cache_read.input_tokens":      int64(512),
-				"gen_ai.usage.cache_read_input_tokens":      int64(111),
-				"gen_ai.usage.cache_creation.input_tokens":  int64(48),
-				"gen_ai.usage.cache_creation_input_tokens":  int64(222),
-				"gen_ai.input.messages":                     `[{"role":"user","parts":[{"type":"text","content":"hi"}]}]`,
-				"gen_ai.output.messages":                    `[{"role":"assistant","parts":[{"type":"text","content":"hello"}]}]`,
-				"gen_ai.system_instructions":                `[{"type":"text","content":"be concise"}]`,
-				"gen_ai.tool.call.id":                       "log-call-1",
-				"gen_ai.tool.name":                          "log_weather_tool",
-				"gen_ai.evaluation.name":                    "faithfulness",
-				"gen_ai.evaluation.score.value":             float64(0.95),
-				"gen_ai.evaluation.score":                   float64(0.25),
+				"case":                                     "v140_primary",
+				"gen_ai.usage.cache_read.input_tokens":     int64(512),
+				"gen_ai.usage.cache_read_input_tokens":     int64(111),
+				"gen_ai.usage.cache_creation.input_tokens": int64(48),
+				"gen_ai.usage.cache_creation_input_tokens": int64(222),
+				"gen_ai.input.messages":                    `[{"role":"user","parts":[{"type":"text","content":"hi"}]}]`,
+				"gen_ai.output.messages":                   `[{"role":"assistant","parts":[{"type":"text","content":"hello"}]}]`,
+				"gen_ai.system_instructions":               `[{"type":"text","content":"be concise"}]`,
+				"gen_ai.tool.call.id":                      "log-call-1",
+				"gen_ai.tool.name":                         "log_weather_tool",
+				"gen_ai.evaluation.name":                   "faithfulness",
+				"gen_ai.evaluation.score.value":            float64(0.95),
+				"gen_ai.evaluation.score":                  float64(0.25),
 			},
 		},
-		// Log 2: inherits cache tokens & tool identity from span 1; messages,
-		// system_instructions, and evaluation stay log-only (never bleed from span 1).
+		// Log 2: inherits tool identity from span 1; cache token measures,
+		// messages, system_instructions, and evaluation stay log-only (never
+		// fan out or bleed from span 1 onto sibling logs).
 		specLog{
 			trace: traceHex(1), span: spanHex(1), at: t0.Add(200 * time.Millisecond),
 			event: "gen_ai.evaluation.result",
 			attrs: map[string]any{
-				"case":                    "span_fallback_and_legacy_eval",
+				"case":                    "span_tool_fallback_no_cache_bleed",
 				"gen_ai.evaluation.name":  "relevance",
 				"gen_ai.evaluation.score": float64(0.875),
 			},
 		},
-		// Log 3: inherits legacy pre-v1.40 cache keys from span 2; no eval/messages.
+		// Log 3: pre-v1.40 cache keys on the log record itself resolve via
+		// log-only fallback (independent of span 2's cache attributes).
 		specLog{
 			trace: traceHex(2), span: spanHex(2), at: t0.Add(300 * time.Millisecond),
 			event: "gen_ai.choice",
 			attrs: map[string]any{
-				"case": "legacy_span_cache_fallback",
+				"case":                                 "legacy_log_cache_fallback",
+				"gen_ai.usage.cache_read_input_tokens": int64(77),
+				"gen_ai.usage.cache_creation_input_tokens": int64(19),
+			},
+		},
+		// Log 4: standalone evaluation log with custom non-gen_ai event_name
+		// and no gen_ai.system/gen_ai.provider.name/invocation_id must still
+		// pass the WHERE filter via gen_ai.evaluation.name.
+		specLog{
+			trace: traceHex(2), span: spanHex(2), at: t0.Add(400 * time.Millisecond),
+			event: "app.eval.recorded",
+			attrs: map[string]any{
+				"case":                          "standalone_eval_log",
+				"gen_ai.evaluation.name":        "hallucination",
+				"gen_ai.evaluation.score.value": float64(0.92),
 			},
 		},
 	))
 
 	rows := genAILogsView(t, rig.srv.Rows(confLogs), rig.srv.Rows(confSpans))
-	if len(rows) != 3 {
-		t.Fatalf("v_gen_ai_logs rows = %d, want 3", len(rows))
+	if len(rows) != 4 {
+		t.Fatalf("v_gen_ai_logs rows = %d, want 4", len(rows))
 	}
 	byCase := func(name string) map[string]any {
 		t.Helper()
@@ -2596,9 +2621,9 @@ func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T)
 		"gen_ai_evaluation_score":                  float64(0.95),
 	})
 
-	requireCols(t, "span_fallback_and_legacy_eval", byCase("span_fallback_and_legacy_eval"), map[string]any{
-		"gen_ai_usage_cache_read_input_tokens":     int64(320),
-		"gen_ai_usage_cache_creation_input_tokens": int64(64),
+	requireCols(t, "span_tool_fallback_no_cache_bleed", byCase("span_tool_fallback_no_cache_bleed"), map[string]any{
+		"gen_ai_usage_cache_read_input_tokens":     nil,
+		"gen_ai_usage_cache_creation_input_tokens": nil,
 		"gen_ai_input_messages":                    nil,
 		"gen_ai_output_messages":                   nil,
 		"gen_ai_system_instructions":               nil,
@@ -2608,9 +2633,9 @@ func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T)
 		"gen_ai_evaluation_score":                  float64(0.875),
 	})
 
-	requireCols(t, "legacy_span_cache_fallback", byCase("legacy_span_cache_fallback"), map[string]any{
-		"gen_ai_usage_cache_read_input_tokens":     int64(150),
-		"gen_ai_usage_cache_creation_input_tokens": int64(25),
+	requireCols(t, "legacy_log_cache_fallback", byCase("legacy_log_cache_fallback"), map[string]any{
+		"gen_ai_usage_cache_read_input_tokens":     int64(77),
+		"gen_ai_usage_cache_creation_input_tokens": int64(19),
 		"gen_ai_input_messages":                    nil,
 		"gen_ai_output_messages":                   nil,
 		"gen_ai_system_instructions":               nil,
@@ -2620,18 +2645,26 @@ func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T)
 		"gen_ai_evaluation_score":                  nil,
 	})
 
+	requireCols(t, "standalone_eval_log", byCase("standalone_eval_log"), map[string]any{
+		"event_name":                               "app.eval.recorded",
+		"gen_ai_usage_cache_read_input_tokens":     nil,
+		"gen_ai_usage_cache_creation_input_tokens": nil,
+		"gen_ai_evaluation_name":                   "hallucination",
+		"gen_ai_evaluation_score":                  float64(0.92),
+	})
+
 	// Structured OTLP array/object JSON attributes (and explicit JSON null) for
 	// gen_ai.input.messages, gen_ai.output.messages, gen_ai.system_instructions.
 	rawStructured := []map[string]any{
 		{
-			"timestamp":     t0.UnixMicro(),
+			"timestamp":      t0.UnixMicro(),
 			"time_unix_nano": t0.UnixNano(),
-			"receive_time":  t0.UnixMicro(),
-			"service_name":  "v140-agent",
-			"log_name":      "otel",
-			"insert_id":     "structured-1",
-			"event_name":    "gen_ai.client.inference.operation.details",
-			"attributes":    `{"gen_ai.input.messages":[{"role":"user"}],"gen_ai.output.messages":{"role":"assistant"},"gen_ai.system_instructions":null}`,
+			"receive_time":   t0.UnixMicro(),
+			"service_name":   "v140-agent",
+			"log_name":       "otel",
+			"insert_id":      "structured-1",
+			"event_name":     "gen_ai.client.inference.operation.details",
+			"attributes":     `{"gen_ai.input.messages":[{"role":"user"}],"gen_ai.output.messages":{"role":"assistant"},"gen_ai.system_instructions":null}`,
 		},
 	}
 	structuredRows := genAILogsView(t, rawStructured, nil)

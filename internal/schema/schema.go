@@ -920,15 +920,11 @@ SELECT
   JSON_VALUE(l.attributes, '$."error.type"') AS error_type,
   COALESCE(
     LAX_INT64(l.attributes['gen_ai.usage.cache_read.input_tokens']),
-    LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_read.input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_read_input_tokens'])
+    LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens'])
   ) AS gen_ai_usage_cache_read_input_tokens,
   COALESCE(
     LAX_INT64(l.attributes['gen_ai.usage.cache_creation.input_tokens']),
-    LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_creation.input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_creation_input_tokens'])
+    LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens'])
   ) AS gen_ai_usage_cache_creation_input_tokens,
   COALESCE(
     JSON_VALUE(l.attributes, '$."gen_ai.input.messages"'),
@@ -959,6 +955,7 @@ WHERE COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name
    OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
    OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
    OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+   OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
 `
 
 // GenAIMetricsViewDDL creates v_gen_ai_metrics: the metric points whose name
@@ -1486,7 +1483,8 @@ CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + GenAIAgentTrajectoryViewName + "`" 
 // so a chat or tool span without an agent attribute adds nothing to it.
 //
 // is_token_leaf marks spans that have at least one uncovered non-null token
-// family (input, output, or reasoning; an explicit 0 counts) after aggregating
+// family (input, output, reasoning, cache_read, or cache_creation; an explicit
+// 0 counts) after aggregating
 // per-family coverage across all emitted trajectory descendants up to 32
 // parent hops (topo_emitted -> topo_ancestors -> topo_cov, including across
 // tokenless intermediate spans and across parent/child links that straddle the

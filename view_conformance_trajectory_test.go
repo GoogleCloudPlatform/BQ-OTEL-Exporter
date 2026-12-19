@@ -2409,7 +2409,7 @@ func TestTrajectoryViewCacheTokenCoverageAndPartialOverlap(t *testing.T) {
 		"gen_ai_usage_cache_creation_input_tokens": int64(40),
 	})
 	requireCols(t, "s3 cache-only leaf", onlyRow(t, "s3", viewRows, "span_id", "s3"), map[string]any{
-		"is_token_leaf":                            true,
+		"is_token_leaf": true,
 		"gen_ai_usage_cache_creation_input_tokens": int64(75),
 	})
 

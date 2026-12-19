@@ -82,15 +82,11 @@ SELECT
   JSON_VALUE(l.attributes, '$."error.type"') AS error_type,
   COALESCE(
     LAX_INT64(l.attributes['gen_ai.usage.cache_read.input_tokens']),
-    LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_read.input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_read_input_tokens'])
+    LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens'])
   ) AS gen_ai_usage_cache_read_input_tokens,
   COALESCE(
     LAX_INT64(l.attributes['gen_ai.usage.cache_creation.input_tokens']),
-    LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_creation.input_tokens']),
-    LAX_INT64(s.attributes['gen_ai.usage.cache_creation_input_tokens'])
+    LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens'])
   ) AS gen_ai_usage_cache_creation_input_tokens,
   COALESCE(
     JSON_VALUE(l.attributes, '$."gen_ai.input.messages"'),
@@ -129,6 +125,7 @@ WHERE l.timestamp >= start_ts
     OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
     OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
     OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+    OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
   )
 `
 

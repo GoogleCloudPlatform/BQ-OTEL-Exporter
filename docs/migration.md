@@ -225,6 +225,20 @@ bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-pr
 bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'
 ```
 
+**Terraform-managed deployments (`schema_version = "1.1.0"`):** If Terraform
+manages the tables (`deploy/terraform/`), set `-var="schema_version=1.1.0"`
+(default `"1.0.0"`, zero diff until opted in) to perform steps 1 and 2 in place
+without schema or label drift and with zero column-level security policy-tag
+loss (`otel_spans`, `otel_logs`, and `otel_metrics` append nullable
+`is_truncated BOOL`; `otel_quarantine` stays at 11 columns; all four base
+tables advance `otel_schema_minor` to `"1"`):
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var="schema_version=1.1.0"
+```
+
 **3. Refresh `*_dedup` views after `is_truncated` exists**
 
 After `is_truncated` has been added to `otel_spans`, `otel_logs`, and

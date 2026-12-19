@@ -36,7 +36,12 @@ Both `deploy/terraform/` and the release-aligned deployment manifests
 (`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.2.0"`,
 `values.yaml` `image.tag: "0.2.0"`, and `deploy/cloudrun/service.yaml`
 `:0.2.0`) target the **`v1.0.0`** BigQuery table contract (`otel_schema_*`
-labels `1.0.0/default`). If upgrading from a historical `0.1.0` (`v0alpha2`)
+labels `1.0.0/default`) by default (`schema_version = "1.0.0"` in Terraform;
+set `-var="schema_version=1.1.0"` to opt into the additive `v1.1.0` contract
+appending nullable `is_truncated BOOL` to `otel_spans`, `otel_logs`, and
+`otel_metrics` and advancing `otel_schema_minor = "1"` on all four base tables
+per [`docs/migration.md#v100--v110`](../docs/migration.md#v100--v110)). If
+upgrading from a historical `0.1.0` (`v0alpha2`)
 deployment, follow [`docs/migration.md#v0alpha2--v100`](../docs/migration.md#v0alpha2--v100)
 before pointing collectors at `v1.0.0` tables.
 

@@ -755,8 +755,6 @@ func TestGenAILogsViewAlignsWithGenAISpansView(t *testing.T) {
 		"gen_ai_agent_name",
 		"adk_session_id",
 		"adk_user_id",
-		"gen_ai_usage_cache_read_input_tokens",
-		"gen_ai_usage_cache_creation_input_tokens",
 		"gen_ai_tool_call_id",
 		"gen_ai_tool_name",
 	} {
@@ -783,14 +781,10 @@ func TestGenAILogsViewPromotesV140CacheMessageToolAndEvaluationColumns(t *testin
 		"gen_ai_usage_cache_read_input_tokens": {
 			"l:gen_ai.usage.cache_read.input_tokens",
 			"l:gen_ai.usage.cache_read_input_tokens",
-			"s:gen_ai.usage.cache_read.input_tokens",
-			"s:gen_ai.usage.cache_read_input_tokens",
 		},
 		"gen_ai_usage_cache_creation_input_tokens": {
 			"l:gen_ai.usage.cache_creation.input_tokens",
 			"l:gen_ai.usage.cache_creation_input_tokens",
-			"s:gen_ai.usage.cache_creation.input_tokens",
-			"s:gen_ai.usage.cache_creation_input_tokens",
 		},
 		"gen_ai_input_messages":      {"l:gen_ai.input.messages", "l:gen_ai.input.messages"},
 		"gen_ai_output_messages":     {"l:gen_ai.output.messages", "l:gen_ai.output.messages"},
@@ -808,6 +802,9 @@ func TestGenAILogsViewPromotesV140CacheMessageToolAndEvaluationColumns(t *testin
 		if !strings.Contains(logs[col], "LAX_INT64(") {
 			t.Errorf("v_gen_ai_logs.%s = %q, want LAX_INT64(...)", col, logs[col])
 		}
+		if strings.Contains(logs[col], "s.attributes") {
+			t.Errorf("v_gen_ai_logs.%s must read l.attributes only to avoid span-to-log usage fan-out, got %q", col, logs[col])
+		}
 	}
 	for _, col := range []string{"gen_ai_input_messages", "gen_ai_output_messages", "gen_ai_system_instructions"} {
 		if !strings.Contains(logs[col], "NULLIF(TO_JSON_STRING(") {
@@ -816,6 +813,15 @@ func TestGenAILogsViewPromotesV140CacheMessageToolAndEvaluationColumns(t *testin
 	}
 	if !strings.Contains(logs["gen_ai_evaluation_score"], "LAX_FLOAT64(") {
 		t.Errorf("v_gen_ai_logs.gen_ai_evaluation_score = %q, want LAX_FLOAT64(...)", logs["gen_ai_evaluation_score"])
+	}
+	wantEvalFilter := `OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL`
+	for name, sqlText := range map[string]string{
+		"v_gen_ai_logs":   fmt.Sprintf(GenAILogsViewQuery, "proj", "ds", "logs", "spans"),
+		"tvf_gen_ai_logs": fmt.Sprintf(GenAILogsTVFQuery, "proj", "ds", "logs", "spans"),
+	} {
+		if !strings.Contains(sqlText, wantEvalFilter) {
+			t.Errorf("%s WHERE clause must include standalone evaluation filter %q", name, wantEvalFilter)
+		}
 	}
 }
 
