@@ -313,6 +313,21 @@ Three companion views join `otel_spans_dedup` on a per-row correlation window
 
 - `v_gen_ai_logs`: joins `otel_logs_dedup l` to `otel_spans_dedup s` on
   `s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)`.
+  In addition to the core GenAI span/log correlation columns, `v_gen_ai_logs`
+  and `tvf_gen_ai_logs` append GenAI SemConv `v1.40+` columns at the tail of
+  the projection (preserving all pre-existing column indices):
+  `gen_ai_usage_cache_read_input_tokens` (`gen_ai.usage.cache_read.input_tokens`
+  with pre-`v1.40` `gen_ai.usage.cache_read_input_tokens` fallback),
+  `gen_ai_usage_cache_creation_input_tokens`
+  (`gen_ai.usage.cache_creation.input_tokens` with pre-`v1.40`
+  `gen_ai.usage.cache_creation_input_tokens` fallback), `gen_ai_tool_call_id`,
+  and `gen_ai_tool_name` coalesce log attributes first and fall back to the
+  correlated span; log-event payloads and evaluation attributes
+  (`gen_ai_input_messages`, `gen_ai_output_messages`,
+  `gen_ai_system_instructions`, `gen_ai_evaluation_name`, and
+  `gen_ai_evaluation_score`, reading `gen_ai.evaluation.score.value` with
+  `gen_ai.evaluation.score` fallback) read `l.attributes` only so span-level
+  payloads or scores do not bleed onto unrelated sibling log records.
 - `v_gen_ai_metric_exemplars`: joins `v_gen_ai_metrics m` to
   `otel_spans_dedup s` on
   `s.start_time BETWEEN TIMESTAMP_SUB(m.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(m.timestamp, INTERVAL 1 HOUR)`.
@@ -322,7 +337,14 @@ Three companion views join `otel_spans_dedup` on a per-row correlation window
   `topo_emitted` -> `topo_ancestors` -> `topo_cov` -> `resolved_topology` ->
   `trajectory`) using a `[-24h, +1h]` parent/child window, emitted tree depth
   capped at `16` (cycles without an out-of-window break reach `depth = 17` and
-  are excluded), and 1..32-hop emitted-ancestor `is_token_leaf` resolution.
+  are excluded), and 1..32-hop emitted-ancestor `is_token_leaf` resolution
+  across all five token families (`gen_ai_usage_input_tokens`,
+  `gen_ai_usage_output_tokens`, `gen_ai_usage_reasoning_tokens`,
+  `gen_ai_usage_cache_read_input_tokens`, and
+  `gen_ai_usage_cache_creation_input_tokens`, mirrored in
+  `tvf_gen_ai_agent_trajectory` and Dataform `m_gen_ai_agent_trajectory.sqlx`
+  so `SUM(gen_ai_usage_*_tokens) WHERE is_token_leaf = TRUE` neither
+  double-counts nor drops cache tokens).
 
 When `require_partition_filter = true` is enabled on `otel_spans`, BigQuery's
 static partition-filter validator cannot push an outer `WHERE` predicate

@@ -917,7 +917,38 @@ SELECT
   l.attributes,
   l.resource,
   l.instrumentation_scope,
-  JSON_VALUE(l.attributes, '$."error.type"') AS error_type
+  JSON_VALUE(l.attributes, '$."error.type"') AS error_type,
+  COALESCE(
+    LAX_INT64(l.attributes['gen_ai.usage.cache_read.input_tokens']),
+    LAX_INT64(l.attributes['gen_ai.usage.cache_read_input_tokens']),
+    LAX_INT64(s.attributes['gen_ai.usage.cache_read.input_tokens']),
+    LAX_INT64(s.attributes['gen_ai.usage.cache_read_input_tokens'])
+  ) AS gen_ai_usage_cache_read_input_tokens,
+  COALESCE(
+    LAX_INT64(l.attributes['gen_ai.usage.cache_creation.input_tokens']),
+    LAX_INT64(l.attributes['gen_ai.usage.cache_creation_input_tokens']),
+    LAX_INT64(s.attributes['gen_ai.usage.cache_creation.input_tokens']),
+    LAX_INT64(s.attributes['gen_ai.usage.cache_creation_input_tokens'])
+  ) AS gen_ai_usage_cache_creation_input_tokens,
+  COALESCE(
+    JSON_VALUE(l.attributes, '$."gen_ai.input.messages"'),
+    NULLIF(TO_JSON_STRING(l.attributes['gen_ai.input.messages']), 'null')
+  ) AS gen_ai_input_messages,
+  COALESCE(
+    JSON_VALUE(l.attributes, '$."gen_ai.output.messages"'),
+    NULLIF(TO_JSON_STRING(l.attributes['gen_ai.output.messages']), 'null')
+  ) AS gen_ai_output_messages,
+  COALESCE(
+    JSON_VALUE(l.attributes, '$."gen_ai.system_instructions"'),
+    NULLIF(TO_JSON_STRING(l.attributes['gen_ai.system_instructions']), 'null')
+  ) AS gen_ai_system_instructions,
+  COALESCE(JSON_VALUE(l.attributes, '$."gen_ai.tool.call.id"'), JSON_VALUE(s.attributes, '$."gen_ai.tool.call.id"')) AS gen_ai_tool_call_id,
+  COALESCE(JSON_VALUE(l.attributes, '$."gen_ai.tool.name"'), JSON_VALUE(s.attributes, '$."gen_ai.tool.name"')) AS gen_ai_tool_name,
+  JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') AS gen_ai_evaluation_name,
+  COALESCE(
+    LAX_FLOAT64(l.attributes['gen_ai.evaluation.score.value']),
+    LAX_FLOAT64(l.attributes['gen_ai.evaluation.score'])
+  ) AS gen_ai_evaluation_score
 FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` l
 LEFT JOIN ` + "`%[1]s.%[2]s.%[4]s_dedup`" + ` s
   ON l.trace_id = s.trace_id
@@ -1521,7 +1552,9 @@ WITH
         JSON_VALUE(attributes, '$."gen_ai.agent.name"'),
         JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'),
         IF(gen_ai_operation_name IN ('invoke_agent', 'create_agent'), gen_ai_agent_name, NULL)
-      ) AS agent_path_name
+      ) AS agent_path_name,
+      gen_ai_usage_cache_read_input_tokens,
+      gen_ai_usage_cache_creation_input_tokens
     FROM ` + "`%[1]s.%[2]s." + GenAISpansViewName + "`" + `
     QUALIFY ROW_NUMBER() OVER (
       PARTITION BY trace_id, service_name, span_id
@@ -1544,7 +1577,9 @@ WITH
           agent_path_name,
           (gen_ai_usage_input_tokens IS NOT NULL) AS has_in,
           (gen_ai_usage_output_tokens IS NOT NULL) AS has_out,
-          (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas
+          (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas,
+          (gen_ai_usage_cache_read_input_tokens IS NOT NULL) AS has_cache_read,
+          (gen_ai_usage_cache_creation_input_tokens IS NOT NULL) AS has_cache_creation
         )
         ORDER BY start_time ASC, span_id ASC
       ) AS topo_nodes
@@ -1748,13 +1783,15 @@ WITH
           anc_idx,
           LOGICAL_OR(d_node.has_in) AS has_input,
           LOGICAL_OR(d_node.has_out) AS has_output,
-          LOGICAL_OR(d_node.has_reas) AS has_reasoning
+          LOGICAL_OR(d_node.has_reas) AS has_reasoning,
+          LOGICAL_OR(d_node.has_cache_read) AS has_cache_read,
+          LOGICAL_OR(d_node.has_cache_creation) AS has_cache_creation
         FROM UNNEST(g.emitted_ancs) AS d_anc
           WITH OFFSET AS d_idx
         INNER JOIN UNNEST([g.topo_nodes[OFFSET(d_idx)]]) AS d_node ON TRUE
         INNER JOIN UNNEST(d_anc.anc_idxs) AS anc_idx
         INNER JOIN UNNEST([g.topo_nodes[OFFSET(anc_idx)]]) AS a_node ON TRUE
-        WHERE (d_node.has_in OR d_node.has_out OR d_node.has_reas)
+        WHERE (d_node.has_in OR d_node.has_out OR d_node.has_reas OR d_node.has_cache_read OR d_node.has_cache_creation)
           AND (
             d_idx NOT IN UNNEST(g.emitted_ancs[OFFSET(anc_idx)].anc_idxs)
             OR d_node.start_time > a_node.start_time
@@ -1843,7 +1880,9 @@ WITH
       ) AS leaf_parent_span_id,
       COALESCE(cov.has_input, FALSE) AS cov_has_input,
       COALESCE(cov.has_output, FALSE) AS cov_has_output,
-      COALESCE(cov.has_reasoning, FALSE) AS cov_has_reasoning
+      COALESCE(cov.has_reasoning, FALSE) AS cov_has_reasoning,
+      COALESCE(cov.has_cache_read, FALSE) AS cov_has_cache_read,
+      COALESCE(cov.has_cache_creation, FALSE) AS cov_has_cache_creation
     FROM topo_cov AS g
     INNER JOIN UNNEST(g.topo_nodes) AS n
       WITH OFFSET AS n_idx
@@ -1885,6 +1924,8 @@ WITH
       s.adk_invocation_id,
       s.adk_user_id,
       s.error_type,
+      s.gen_ai_usage_cache_read_input_tokens,
+      s.gen_ai_usage_cache_creation_input_tokens,
       r.depth,
       r.root_span_id,
       r.nearest_agent_span_id,
@@ -1894,7 +1935,9 @@ WITH
       r.leaf_parent_span_id,
       r.cov_has_input,
       r.cov_has_output,
-      r.cov_has_reasoning
+      r.cov_has_reasoning,
+      r.cov_has_cache_read,
+      r.cov_has_cache_creation
     FROM resolved_topology AS r
     INNER JOIN spans AS s
       ON s.trace_id = r.trace_id
@@ -1931,6 +1974,8 @@ SELECT
     AND (
       (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE))
       OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE))
+      OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE))
+      OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE))
     ),
     CAST(NULL AS INT64),
     t.gen_ai_usage_input_tokens
@@ -1940,6 +1985,8 @@ SELECT
     AND (
       (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE))
       OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE))
+      OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE))
+      OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE))
     ),
     CAST(NULL AS INT64),
     t.gen_ai_usage_output_tokens
@@ -1949,6 +1996,8 @@ SELECT
     AND (
       (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE))
       OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE))
+      OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE))
+      OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE))
     ),
     CAST(NULL AS INT64),
     t.gen_ai_usage_reasoning_tokens
@@ -1972,7 +2021,31 @@ SELECT
     (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE))
     OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE))
     OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE))
-  ) AS is_token_leaf
+    OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE))
+    OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE))
+  ) AS is_token_leaf,
+  IF(
+    COALESCE(token_leaf_check.has_cache_read, FALSE)
+    AND (
+      (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE))
+      OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE))
+      OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE))
+      OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE))
+    ),
+    CAST(NULL AS INT64),
+    t.gen_ai_usage_cache_read_input_tokens
+  ) AS gen_ai_usage_cache_read_input_tokens,
+  IF(
+    COALESCE(token_leaf_check.has_cache_creation, FALSE)
+    AND (
+      (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE))
+      OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE))
+      OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE))
+      OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE))
+    ),
+    CAST(NULL AS INT64),
+    t.gen_ai_usage_cache_creation_input_tokens
+  ) AS gen_ai_usage_cache_creation_input_tokens
 FROM trajectory AS t
 LEFT JOIN UNNEST([STRUCT(t.leaf_parent_span_id AS span_id)]) AS leaf_check
   ON leaf_check.span_id IS NOT NULL
@@ -1980,7 +2053,9 @@ LEFT JOIN UNNEST([
   STRUCT(
     t.cov_has_input AS has_input,
     t.cov_has_output AS has_output,
-    t.cov_has_reasoning AS has_reasoning
+    t.cov_has_reasoning AS has_reasoning,
+    t.cov_has_cache_read AS has_cache_read,
+    t.cov_has_cache_creation AS has_cache_creation
   )
 ]) AS token_leaf_check
   ON TRUE

@@ -122,13 +122,14 @@ type attrStep struct {
 // the first non-NULL of steps (when set) or of keys followed by resourceKeys,
 // then of the fallback column.
 type attrChain struct {
-	alias        string
-	keys         []string
-	resourceKeys []string   // keys read from resource.attributes after attributes
-	steps        []attrStep // interleaved attributes / resource.attributes order when set
-	asInt        bool       // LAX_INT64(attributes['key']) rather than JSON_VALUE(attributes, '$."key"')
-	asFloat      bool       // LAX_FLOAT64(attributes['key']) rather than JSON_VALUE(attributes, '$."key"')
-	fallback     string     // a column of the row that ends the COALESCE
+	alias          string
+	keys           []string
+	resourceKeys   []string   // keys read from resource.attributes after attributes
+	steps          []attrStep // interleaved attributes / resource.attributes order when set
+	asInt          bool       // LAX_INT64(attributes['key']) rather than JSON_VALUE(attributes, '$."key"')
+	asFloat        bool       // LAX_FLOAT64(attributes['key']) rather than JSON_VALUE(attributes, '$."key"')
+	asJSONOrString bool       // COALESCE(JSON_VALUE(attributes, '$."key"'), NULLIF(TO_JSON_STRING(attributes['key']), 'null'))
+	fallback       string     // a column of the row that ends the COALESCE
 }
 
 // sql renders the select item the view is expected to hold for the chain over
@@ -156,6 +157,11 @@ func (c attrChain) sql(srcs ...string) string {
 					els = append(els, fmt.Sprintf("LAX_INT64(%sattributes['%s'])", src, k))
 				case c.asFloat:
 					els = append(els, fmt.Sprintf("LAX_FLOAT64(%sattributes['%s'])", src, k))
+				case c.asJSONOrString:
+					els = append(els,
+						fmt.Sprintf("JSON_VALUE(%sattributes, '$.\"%s\"')", src, k),
+						fmt.Sprintf("NULLIF(TO_JSON_STRING(%sattributes['%s']), 'null')", src, k),
+					)
 				default:
 					els = append(els, fmt.Sprintf("JSON_VALUE(%sattributes, '$.\"%s\"')", src, k))
 				}
@@ -209,6 +215,10 @@ func (c attrChain) eval(row map[string]any, srcs ...attrs) any {
 			case c.asFloat:
 				if f, ok := src.laxFloat64(k); ok {
 					return f
+				}
+			case c.asJSONOrString:
+				if s, ok := src.jsonValueOrString(k); ok {
+					return s
 				}
 			default:
 				if v, ok := src.jsonValue(k); ok {
@@ -272,11 +282,22 @@ var logChains = []attrChain{
 	{alias: "adk_invocation_id", keys: []string{"gcp.vertex.agent.invocation_id"}},
 	{alias: "adk_event_id", keys: []string{"gcp.vertex.agent.event_id"}},
 	{alias: "adk_user_id", keys: []string{"user.id", "gen_ai.user.id"}},
+	{alias: "gen_ai_usage_cache_read_input_tokens", keys: []string{"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"}, asInt: true},
+	{alias: "gen_ai_usage_cache_creation_input_tokens", keys: []string{"gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.cache_creation_input_tokens"}, asInt: true},
+	{alias: "gen_ai_tool_call_id", keys: []string{"gen_ai.tool.call.id"}},
+	{alias: "gen_ai_tool_name", keys: []string{"gen_ai.tool.name"}},
 }
 
-// logOnlyErrorChain reads error.type from the log record's own attributes
+// logOnlyChains read attributes strictly from the log record's own attributes
 // without falling back to the joined span's attributes.
-var logOnlyErrorChain = attrChain{alias: "error_type", keys: []string{"error.type"}}
+var logOnlyChains = []attrChain{
+	{alias: "error_type", keys: []string{"error.type"}},
+	{alias: "gen_ai_input_messages", keys: []string{"gen_ai.input.messages"}, asJSONOrString: true},
+	{alias: "gen_ai_output_messages", keys: []string{"gen_ai.output.messages"}, asJSONOrString: true},
+	{alias: "gen_ai_system_instructions", keys: []string{"gen_ai.system_instructions"}, asJSONOrString: true},
+	{alias: "gen_ai_evaluation_name", keys: []string{"gen_ai.evaluation.name"}},
+	{alias: "gen_ai_evaluation_score", keys: []string{"gen_ai.evaluation.score.value", "gen_ai.evaluation.score"}, asFloat: true},
+}
 
 // metricChains are the GenAI attributes v_gen_ai_metrics promotes.
 var metricChains = []attrChain{
@@ -361,6 +382,25 @@ func (a attrs) jsonValue(key string) (string, bool) {
 		return strconv.FormatBool(v), true
 	}
 	return "", false
+}
+
+// jsonValueOrString models COALESCE(JSON_VALUE(attributes, '$."key"'),
+// NULLIF(TO_JSON_STRING(attributes['key']), 'null')): scalar values return as
+// unquoted strings, structured JSON arrays/objects return as compact JSON
+// strings, and missing keys or JSON null return false (SQL NULL).
+func (a attrs) jsonValueOrString(key string) (string, bool) {
+	if s, ok := a.jsonValue(key); ok {
+		return s, true
+	}
+	v, exists := a[key]
+	if !exists || v == nil {
+		return "", false
+	}
+	raw, err := json.Marshal(v)
+	if err != nil || string(raw) == "null" {
+		return "", false
+	}
+	return string(raw), true
 }
 
 // laxInt64 is LAX_INT64(attributes['key']) for the whole numbers the tests feed
@@ -966,8 +1006,10 @@ func genAILogsView(t testing.TB, rawLogs, rawSpans []map[string]any) []map[strin
 					row[c.alias] = v
 				}
 			}
-			if v := logOnlyErrorChain.eval(l, la); v != nil {
-				row[logOnlyErrorChain.alias] = v
+			for _, c := range logOnlyChains {
+				if v := c.eval(l, la); v != nil {
+					row[c.alias] = v
+				}
 			}
 			out = append(out, row)
 		}
@@ -1326,12 +1368,24 @@ func TestViewModelMatchesViewSQL(t *testing.T) {
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.system\"') IS NOT NULL" +
 			" OR JSON_VALUE(l.attributes, '$.\"gen_ai.provider.name\"') IS NOT NULL" +
 			" OR JSON_VALUE(l.attributes, '$.\"gcp.vertex.agent.invocation_id\"') IS NOT NULL",
-		logOnlyErrorChain.sql("l."),
+	}
+	for _, c := range logOnlyChains {
+		logFragments = append(logFragments, c.sql("l."))
 	}
 	for _, c := range logChains {
 		logFragments = append(logFragments, c.sql("l.", "s."))
 	}
 	requireSQL(t, "v_gen_ai_logs", render(schema.GenAILogsViewQuery, confProject, confDataset, confLogs, confSpans), logFragments...)
+
+	tvfLogFragments := make([]string, 0, len(logOnlyChains)+len(logChains)+1)
+	tvfLogFragments = append(tvfLogFragments, eventName+" AS event_name")
+	for _, c := range logOnlyChains {
+		tvfLogFragments = append(tvfLogFragments, c.sql("l."))
+	}
+	for _, c := range logChains {
+		tvfLogFragments = append(tvfLogFragments, c.sql("l.", "s."))
+	}
+	requireSQL(t, "tvf_gen_ai_logs", render(schema.GenAILogsTVFQuery, confProject, confDataset, confLogs, confSpans), tvfLogFragments...)
 
 	metricFragments := []string{
 		"FROM `" + confProject + "." + confDataset + "." + confMetrics + "_dedup`",
@@ -2434,6 +2488,161 @@ func TestLogsViewJoinIsBoundedAndNullSafe(t *testing.T) {
 			"adk_user_id":           e.user,
 		})
 	}
+}
+
+func TestGenAILogsViewV140CacheMessagesToolAndEvaluationProjection(t *testing.T) {
+	rig := newConformanceRig(t)
+	t0 := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC)
+
+	rig.pushTraces(t, buildTraces(t, "v140-agent",
+		specSpan{
+			trace: traceHex(1), id: spanHex(1), name: "chat gemini-2.5-pro",
+			start: t0, end: t0.Add(time.Second),
+			attrs: map[string]any{
+				"gen_ai.operation.name":                     "chat",
+				"gen_ai.provider.name":                      "gcp.vertex_ai",
+				"gen_ai.usage.cache_read.input_tokens":      int64(320),
+				"gen_ai.usage.cache_read_input_tokens":      int64(999),
+				"gen_ai.usage.cache_creation.input_tokens":  int64(64),
+				"gen_ai.usage.cache_creation_input_tokens":  int64(888),
+				"gen_ai.tool.call.id":                       "span-call-1",
+				"gen_ai.tool.name":                          "span_search_tool",
+				"gen_ai.input.messages":                     "span-prompt-must-not-bleed",
+				"gen_ai.output.messages":                    "span-output-must-not-bleed",
+				"gen_ai.system_instructions":                "span-sys-must-not-bleed",
+				"gen_ai.evaluation.name":                    "span_eval_must_not_bleed",
+				"gen_ai.evaluation.score.value":             float64(0.11),
+			},
+		},
+		specSpan{
+			trace: traceHex(2), id: spanHex(2), name: "chat legacy-cache",
+			start: t0, end: t0.Add(time.Second),
+			attrs: map[string]any{
+				"gen_ai.operation.name":                    "chat",
+				"gen_ai.provider.name":                     "anthropic",
+				"gen_ai.usage.cache_read_input_tokens":     int64(150),
+				"gen_ai.usage.cache_creation_input_tokens": int64(25),
+			},
+		},
+	))
+
+	rig.pushLogs(t, buildLogs(t, "v140-agent",
+		// Log 1: v1.40 primary overrides pre-v1.40 fallback & span, carries
+		// stringified messages/system instructions and evaluation.score.value.
+		specLog{
+			trace: traceHex(1), span: spanHex(1), at: t0.Add(100 * time.Millisecond),
+			event: "gen_ai.client.inference.operation.details",
+			attrs: map[string]any{
+				"case":                                      "v140_primary",
+				"gen_ai.usage.cache_read.input_tokens":      int64(512),
+				"gen_ai.usage.cache_read_input_tokens":      int64(111),
+				"gen_ai.usage.cache_creation.input_tokens":  int64(48),
+				"gen_ai.usage.cache_creation_input_tokens":  int64(222),
+				"gen_ai.input.messages":                     `[{"role":"user","parts":[{"type":"text","content":"hi"}]}]`,
+				"gen_ai.output.messages":                    `[{"role":"assistant","parts":[{"type":"text","content":"hello"}]}]`,
+				"gen_ai.system_instructions":                `[{"type":"text","content":"be concise"}]`,
+				"gen_ai.tool.call.id":                       "log-call-1",
+				"gen_ai.tool.name":                          "log_weather_tool",
+				"gen_ai.evaluation.name":                    "faithfulness",
+				"gen_ai.evaluation.score.value":             float64(0.95),
+				"gen_ai.evaluation.score":                   float64(0.25),
+			},
+		},
+		// Log 2: inherits cache tokens & tool identity from span 1; messages,
+		// system_instructions, and evaluation stay log-only (never bleed from span 1).
+		specLog{
+			trace: traceHex(1), span: spanHex(1), at: t0.Add(200 * time.Millisecond),
+			event: "gen_ai.evaluation.result",
+			attrs: map[string]any{
+				"case":                    "span_fallback_and_legacy_eval",
+				"gen_ai.evaluation.name":  "relevance",
+				"gen_ai.evaluation.score": float64(0.875),
+			},
+		},
+		// Log 3: inherits legacy pre-v1.40 cache keys from span 2; no eval/messages.
+		specLog{
+			trace: traceHex(2), span: spanHex(2), at: t0.Add(300 * time.Millisecond),
+			event: "gen_ai.choice",
+			attrs: map[string]any{
+				"case": "legacy_span_cache_fallback",
+			},
+		},
+	))
+
+	rows := genAILogsView(t, rig.srv.Rows(confLogs), rig.srv.Rows(confSpans))
+	if len(rows) != 3 {
+		t.Fatalf("v_gen_ai_logs rows = %d, want 3", len(rows))
+	}
+	byCase := func(name string) map[string]any {
+		t.Helper()
+		for _, r := range rows {
+			if c, _ := parseAttrs(t, r).jsonValue("case"); c == name {
+				return r
+			}
+		}
+		t.Fatalf("missing row for case %q", name)
+		return nil
+	}
+
+	requireCols(t, "v140_primary", byCase("v140_primary"), map[string]any{
+		"gen_ai_usage_cache_read_input_tokens":     int64(512),
+		"gen_ai_usage_cache_creation_input_tokens": int64(48),
+		"gen_ai_input_messages":                    `[{"role":"user","parts":[{"type":"text","content":"hi"}]}]`,
+		"gen_ai_output_messages":                   `[{"role":"assistant","parts":[{"type":"text","content":"hello"}]}]`,
+		"gen_ai_system_instructions":               `[{"type":"text","content":"be concise"}]`,
+		"gen_ai_tool_call_id":                      "log-call-1",
+		"gen_ai_tool_name":                         "log_weather_tool",
+		"gen_ai_evaluation_name":                   "faithfulness",
+		"gen_ai_evaluation_score":                  float64(0.95),
+	})
+
+	requireCols(t, "span_fallback_and_legacy_eval", byCase("span_fallback_and_legacy_eval"), map[string]any{
+		"gen_ai_usage_cache_read_input_tokens":     int64(320),
+		"gen_ai_usage_cache_creation_input_tokens": int64(64),
+		"gen_ai_input_messages":                    nil,
+		"gen_ai_output_messages":                   nil,
+		"gen_ai_system_instructions":               nil,
+		"gen_ai_tool_call_id":                      "span-call-1",
+		"gen_ai_tool_name":                         "span_search_tool",
+		"gen_ai_evaluation_name":                   "relevance",
+		"gen_ai_evaluation_score":                  float64(0.875),
+	})
+
+	requireCols(t, "legacy_span_cache_fallback", byCase("legacy_span_cache_fallback"), map[string]any{
+		"gen_ai_usage_cache_read_input_tokens":     int64(150),
+		"gen_ai_usage_cache_creation_input_tokens": int64(25),
+		"gen_ai_input_messages":                    nil,
+		"gen_ai_output_messages":                   nil,
+		"gen_ai_system_instructions":               nil,
+		"gen_ai_tool_call_id":                      nil,
+		"gen_ai_tool_name":                         nil,
+		"gen_ai_evaluation_name":                   nil,
+		"gen_ai_evaluation_score":                  nil,
+	})
+
+	// Structured OTLP array/object JSON attributes (and explicit JSON null) for
+	// gen_ai.input.messages, gen_ai.output.messages, gen_ai.system_instructions.
+	rawStructured := []map[string]any{
+		{
+			"timestamp":     t0.UnixMicro(),
+			"time_unix_nano": t0.UnixNano(),
+			"receive_time":  t0.UnixMicro(),
+			"service_name":  "v140-agent",
+			"log_name":      "otel",
+			"insert_id":     "structured-1",
+			"event_name":    "gen_ai.client.inference.operation.details",
+			"attributes":    `{"gen_ai.input.messages":[{"role":"user"}],"gen_ai.output.messages":{"role":"assistant"},"gen_ai.system_instructions":null}`,
+		},
+	}
+	structuredRows := genAILogsView(t, rawStructured, nil)
+	if len(structuredRows) != 1 {
+		t.Fatalf("structuredRows = %d, want 1", len(structuredRows))
+	}
+	requireCols(t, "structured_json_messages", structuredRows[0], map[string]any{
+		"gen_ai_input_messages":      `[{"role":"user"}]`,
+		"gen_ai_output_messages":     `{"role":"assistant"}`,
+		"gen_ai_system_instructions": nil,
+	})
 }
 
 // Every GenAI log record of a framework is enriched with the operation, the

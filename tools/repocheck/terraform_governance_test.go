@@ -2250,6 +2250,8 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		`"NAM4"`,
 		`"principalSet://goog/public:all"`,
 		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 91",
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 121",
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 181",
 	} {
 		if !strings.Contains(tfTest, want) {
 			t.Errorf("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover %s", want)
@@ -2448,6 +2450,8 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"`quarantine_partition_expiration_days`",
 		"principalSet://goog/public:all",
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
+		"terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'",
+		"non-authoritative",
 		"+ 1",
 		"matches_prefix",
 		"ForceNew",
@@ -2465,5 +2469,44 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 	sideBySide := testsupport.FirstCapture(`(?s)\n### Side-by-Side Workspaces in One GCP Project\n(.*?)(?:\n##+ |\z)`, readme)
 	if !strings.Contains(sideBySide, "google_kms_crypto_key_iam_member.offload_gcs_cmek[0]") {
 		t.Error("the Side-by-Side Workspaces section does not mention google_kms_crypto_key_iam_member.offload_gcs_cmek[0] alongside bq_encryptor[0]")
+	}
+}
+
+// TestTerraformSchemaV1_1NoopContract verifies that
+// deploy/terraform/tests/schema_v1_1_noop.tftest.hcl exists and asserts v1.0.0
+// baseline layout, additive v1.0 -> v1.1 is_truncated schema parity with zero
+// CLS policy-tag loss across all sensitive columns, a zero-diff no-op re-plan,
+// and GenAI v1.40+ cache/message/tool/evaluation projections in companion views
+// and bounded-window TVFs.
+func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
+	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/schema_v1_1_noop.tftest.hcl")
+	for _, want := range []string{
+		`mock_provider "google"`,
+		`mock_resource "google_data_catalog_taxonomy"`,
+		`mock_resource "google_data_catalog_policy_tag"`,
+		"enable_column_level_security = true",
+		"google_bigquery_table.otel_spans.schema",
+		"google_bigquery_table.otel_logs.schema",
+		"google_bigquery_table.otel_metrics.schema",
+		"google_bigquery_table.otel_quarantine.schema",
+		`name = "is_truncated"`,
+		`type = "BOOL"`,
+		`mode = "NULLABLE"`,
+		"policyTags",
+		"output.policy_tag_id",
+		"otel_schema_minor",
+		"gen_ai_usage_cache_read_input_tokens",
+		"gen_ai_usage_cache_creation_input_tokens",
+		"gen_ai_input_messages",
+		"gen_ai_output_messages",
+		"gen_ai_system_instructions",
+		"gen_ai_tool_call_id",
+		"gen_ai_tool_name",
+		"gen_ai_evaluation_name",
+		"gen_ai_evaluation_score",
+	} {
+		if !strings.Contains(tfTest, want) {
+			t.Errorf("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl does not cover %s", want)
+		}
 	}
 }
