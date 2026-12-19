@@ -575,12 +575,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          LATEST_V1_TAG="$(git tag -l 'v1.*' --sort=-v:refname | head -n 1)"
+          LATEST_V1_TAG="$(git -c versionsort.suffix=- tag -l 'v1.*' --sort=-v:refname | LC_ALL=C awk '/^v1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found = 1 }')"
           if [[ -n "${LATEST_V1_TAG}" ]]; then
-            echo "Enforcing apidiff against latest v1.* tag: ${LATEST_V1_TAG}"
+            echo "Enforcing apidiff against latest canonical v1.* tag: ${LATEST_V1_TAG}"
             ./scripts/check_apidiff.sh --baseline "${LATEST_V1_TAG}"
           else
-            echo "No v1.* tag found yet; validating apidiff invocation against HEAD."
+            echo "No canonical v1.MINOR.PATCH tag found yet; validating apidiff invocation against HEAD."
             ./scripts/check_apidiff.sh --baseline HEAD
           fi
 

@@ -124,8 +124,10 @@ for required_cmd in git tar mktemp; do
   fi
 done
 
-# Isolate repository discovery and baseline git operations from ambient hook/worktree variables.
-unset GIT_DIR GIT_WORK_TREE
+# Isolate repository discovery, baseline git operations, and Go tool invocations
+# from ambient hook/worktree/workspace overrides.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES
+export GOWORK=off
 
 if ! git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
   printf 'ERROR: %q is not a git repository\n' "${REPO_ROOT}" >&2
@@ -198,7 +200,7 @@ run_apidiff() {
   if [[ -n "${APIDIFF_BIN:-}" ]]; then
     "${APIDIFF_BIN}" "$@"
   else
-    GOWORK=off go run "${APIDIFF_TOOL}" "$@"
+    go run "${APIDIFF_TOOL}" "$@"
   fi
 }
 

@@ -490,11 +490,13 @@ func TestAPIDiffScript(t *testing.T) {
 			!strings.Contains(text, `go run "${APIDIFF_TOOL}"`) {
 			t.Errorf("%s must invoke go run \"${APIDIFF_TOOL}\" with ${APIDIFF_MODULE_PATH}@${APIDIFF_VERSION}", apidiffScriptRelPath)
 		}
-		if !strings.Contains(text, `GOWORK=off go run "${APIDIFF_TOOL}"`) {
-			t.Errorf("%s must set GOWORK=off when invoking go run \"${APIDIFF_TOOL}\"", apidiffScriptRelPath)
+		if !strings.Contains(text, `export GOWORK=off`) {
+			t.Errorf("%s must export GOWORK=off at top level so both go run and APIDIFF_BIN ignore ambient go.work", apidiffScriptRelPath)
 		}
-		if !strings.Contains(text, "unset GIT_DIR GIT_WORK_TREE") {
-			t.Errorf("%s must unset GIT_DIR GIT_WORK_TREE before git operations", apidiffScriptRelPath)
+		for _, gitVar := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+			if !strings.Contains(text, gitVar) {
+				t.Errorf("%s must unset %s before git operations", apidiffScriptRelPath, gitVar)
+			}
 		}
 		if !strings.Contains(text, "ERROR: apidiff -incompatible failed with exit code") {
 			t.Errorf("%s must preserve diagnostics and report explicit exit error when apidiff -incompatible fails under set -e", apidiffScriptRelPath)
@@ -885,6 +887,48 @@ exit 0
 		for i, line := range lines {
 			if line != "off" {
 				t.Errorf("invocation %d GOWORK = %q, want \"off\"", i+1, line)
+			}
+		}
+	})
+
+	t.Run("gowork_off_isolates_apidiff_bin", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell APIDIFF_BIN wrapper test skipped on Windows")
+		}
+		scratch := initScratchAPIDiffRepo(t)
+		observedGowork := filepath.Join(t.TempDir(), "observed_bin_gowork.txt")
+		wrapperBin := filepath.Join(t.TempDir(), "apidiff-bin-gowork-check")
+		wrapperScript := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			"printf '%s\\n' \"${GOWORK:-UNSET}\" >> " + posixSingleQuote(observedGowork) + "\n" +
+			"if [[ \"${GOWORK:-}\" != \"off\" ]]; then\n" +
+			"  printf 'apidiff_bin: ambient GOWORK leaked (%s)\\n' \"${GOWORK:-UNSET}\" >&2\n" +
+			"  exit 1\n" +
+			"fi\n" +
+			"exec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
+		if err := os.WriteFile(wrapperBin, []byte(wrapperScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		env := cleanBashEnv(
+			"GOPROXY=off",
+			"APIDIFF_BIN="+wrapperBin,
+			"GOWORK="+filepath.Join(t.TempDir(), "nonexistent.work"),
+		)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("ambient GOWORK broke APIDIFF_BIN check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		rawObs, err := os.ReadFile(observedGowork)
+		if err != nil {
+			t.Fatalf("read observed GOWORK log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawObs)), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 APIDIFF_BIN invocations, got %d (%q)", len(lines), lines)
+		}
+		for i, line := range lines {
+			if line != "off" {
+				t.Errorf("APIDIFF_BIN invocation %d GOWORK = %q, want \"off\"", i+1, line)
 			}
 		}
 	})

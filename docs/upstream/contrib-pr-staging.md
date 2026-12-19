@@ -1474,9 +1474,9 @@ and the generated tests.
   `checkapi` v0.30.0 (author-reported 2026-10-25 scratch run, outside CI)
   failed with `cannot find the config struct` because a type alias is not a
   struct declared directly in the contrib package.
-  - **Maintainer-aligned strategy:** Keep `type Config = bqotel.Config` as the
-    default so upstream Collector `TimeoutSettings`
-    (`exporterhelper.TimeoutConfig`), `QueueSettings`
+  - **Proposed strategy for upstream maintainer review:** Keep
+    `type Config = bqotel.Config` as the default so upstream Collector
+    `TimeoutSettings` (`exporterhelper.TimeoutConfig`), `QueueSettings`
     (`configoptional.Optional[exporterhelper.QueueBatchConfig]`), and
     `BackOffConfig` (`configretry.BackOffConfig`) pass straight through without
     duplicating validation, defaults, or `mapstructure` tags. Ask contrib
@@ -1487,8 +1487,9 @@ and the generated tests.
     embedding with `mapstructure:",squash"` broke mdatagen's generated
     `sending_queue` default check (`exporter default config must define sending_queue`).
     If reviewers require a local struct declaration in contrib, define an
-    explicit non-squashed struct or explicit `confmap.Unmarshaler` delegation
-    paired with explicit `sending_queue` wiring.
+    explicit non-squashed struct (noting that nesting fields under a subkey
+    changes the component YAML configuration shape) or explicit
+    `confmap.Unmarshaler` delegation paired with explicit `sending_queue` wiring.
 - **Collector module versions.** The staged `go.mod` files require the
   collector modules at the versions this library uses (v1.72.0 and v0.166.0).
   Contrib modules at the pinned commit (`e70e729ba`) require pseudo-versions, for

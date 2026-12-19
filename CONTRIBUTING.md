@@ -284,12 +284,17 @@ contrib release version.
 
 The `apidiff` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs
 [`./scripts/check_apidiff.sh`](scripts/check_apidiff.sh) on every push to
-`main` and every pull request. Once a `v1.*` SemVer tag exists, CI blocks any
-incompatible change (`apidiff -incompatible`) to exported symbols in the root
-package (`package bigqueryexporter`) relative to the latest `v1.*` tag; while
-the module is still pre-`v1.0.0`, CI runs `--baseline HEAD` so the pinned tool
-build and invocation stay continuously verified without blocking planned `0.x`
-API stabilization. Subpackages (`internal/...`, `cmd/...`, `tools/...`) are
+`main` and every pull request. Once a canonical stable `v1.MINOR.PATCH` SemVer
+tag exists (excluding prereleases such as `-rc.*` and build metadata via
+`versionsort.suffix=-` plus exact `v1.MINOR.PATCH` filtering), the `apidiff`
+job in `.github/workflows/ci.yml` fails on any incompatible change
+(`apidiff -incompatible`) to exported symbols in the root package
+(`package bigqueryexporter`) relative to the latest stable `v1.MINOR.PATCH` tag;
+while the module is still pre-`v1.0.0`, CI runs `--baseline HEAD` so the
+pinned tool build and invocation stay continuously verified without blocking
+planned `0.x` API stabilization. At the `v1.0.0` release cut, add `apidiff` as
+a required status check in the `main` branch ruleset so incompatible changes are
+blocked from merging. Subpackages (`internal/...`, `cmd/...`, `tools/...`) are
 excluded from this compatibility check.
 
 #### Root-package exported symbol audit
@@ -306,30 +311,34 @@ package variables):
   `CredentialsConfig`, `EndpointConfig`, `KeepaliveConfig`, `LimitsConfig`,
   `LogsConfig`, `OffloadConfig`, `QuarantineConfig`, `RedactionConfig`,
   `SearchIndexConfig`, `SignalConfig`, and `WriteConfig`.
-  `(*Config).ValidateForContract` accepts an internal contract type whose
-  package lives under `internal/schema`, so Go compiler visibility scopes that
-  parameter to callers inside this module rather than external importers.
+  `(*Config).ValidateForContract` accepts an `internal/schema.Contract`
+  parameter whose underlying type is `int`, so external callers could pass
+  untyped integer constants; internal contract values are outside `v1.x`
+  compatibility guarantees, are not tracked by `apidiff`, and may be
+  unexported prior to `v1.0.0`.
 
-#### Upstream 0.x Collector pass-through boundary
+#### Upstream Collector pass-through boundary
 
 Starting in `v1.x`, this library establishes an explicit pass-through boundary
 for configuration and telemetry-filter types imported from OpenTelemetry
-Collector `0.x` modules:
+Collector `0.x` modules and `1.x` modules:
 
-- **`Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`, `0.x`)**:
-  Re-exported directly from `go.opentelemetry.io/collector/exporter/exporterhelper`
-  with `mapstructure:",squash"` so top-level `timeout` YAML configuration and
-  `exporterhelper` wiring stay zero-translation.
-- **`Config.QueueSettings` (`configoptional.Optional[exporterhelper.QueueBatchConfig]`, `0.x` inner type)**:
-  Wraps `exporterhelper.QueueBatchConfig` (`0.x`) inside `configoptional.Optional`
-  (`1.x`) for native Collector `sending_queue` and persistent storage semantics.
-- **`Config.BackOffConfig` (`configretry.BackOffConfig`, `1.x`)**:
-  Re-exported from `go.opentelemetry.io/collector/config/configretry` (`1.x`) for
-  native Collector `retry_on_failure` configuration.
-- **`TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`, `0.x`)**:
-  Passes `go.opentelemetry.io/collector/config/configtelemetry.Level` through
-  from `configtelemetry` (`0.x`) to filter OpenTelemetry Go SDK self-telemetry
-  views (`[]sdkmetric.View`).
+- **OpenTelemetry Collector `0.x` modules (unstable upstream APIs passed through):**
+  - **`Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`)**:
+    Re-exported directly from `go.opentelemetry.io/collector/exporter/exporterhelper`
+    (`0.x`) with `mapstructure:",squash"` so top-level `timeout` YAML
+    configuration and `exporterhelper` wiring stay zero-translation.
+  - **`Config.QueueSettings` (`configoptional.Optional[exporterhelper.QueueBatchConfig]`)**:
+    Wraps `exporterhelper.QueueBatchConfig` (`0.x`) inside `configoptional.Optional`
+    (`1.x`) for native Collector `sending_queue` and persistent storage semantics.
+  - **`TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`)**:
+    Passes `go.opentelemetry.io/collector/config/configtelemetry.Level` through
+    from `configtelemetry` (`0.x`) to filter OpenTelemetry Go SDK self-telemetry
+    views (`[]sdkmetric.View`).
+- **OpenTelemetry Collector `1.x` modules (stable upstream APIs passed through):**
+  - **`Config.BackOffConfig` (`configretry.BackOffConfig`)**:
+    Re-exported from `go.opentelemetry.io/collector/config/configretry` (`1.x`)
+    for native Collector `retry_on_failure` configuration.
 
 Google-authored exported symbols and field signatures remain backward-compatible
 across `v1.x` minor releases under `./scripts/check_apidiff.sh`. Breaking
@@ -338,8 +347,8 @@ signature or field changes inside upstream `0.x` Collector pass-through types
 `configtelemetry.Level`) occur only on explicit, coordinated dependency upgrades
 rather than breaking-wrapper churn inside this module. For downstream
 `opentelemetry-collector-contrib` alignment, the wrapper aliases
-`type Config = bqotel.Config` and follows the maintainer-aligned `checkapi`
-strategy documented in
+`type Config = bqotel.Config` and documents a proposed `checkapi` strategy for
+upstream maintainer review in
 [`docs/upstream/contrib-pr-staging.md`](docs/upstream/contrib-pr-staging.md).
 
 ## Security and conduct
