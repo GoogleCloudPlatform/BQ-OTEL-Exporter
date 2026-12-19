@@ -1141,6 +1141,7 @@ var helmUnexposedExporterKeys = map[string]string{
 	"endpoint.storage_url":            "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.insecure":               "custom and emulator endpoints are test configuration, not a deployment option",
 	"endpoint.without_authentication": "custom and emulator endpoints are test configuration, not a deployment option",
+	"endpoint.tls":                    "requires a v0.4.0+ Collector image; Helm exposes it once Chart.yaml appVersion advances to 0.4.0",
 
 	"write.max_request_bytes":                  "Storage Write API tuning keeps the exporter defaults",
 	"write.max_row_bytes":                      "Storage Write API tuning keeps the exporter defaults",

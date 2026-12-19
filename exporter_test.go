@@ -8608,8 +8608,15 @@ func TestStartWiresOffloadKMSKeyNameEndToEnd(t *testing.T) {
 		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
 			return nil, nil
 		}
+		var closed atomic.Bool
+		closingStore := &closingFuncBlobStore{
+			closeFn: func() error {
+				closed.Store(true)
+				return nil
+			},
+		}
 		newBlobStore = func(context.Context, ...option.ClientOption) (offload.BlobStore, error) {
-			return &funcBlobStore{}, nil
+			return closingStore, nil
 		}
 
 		cfg := validConfig()
@@ -8639,8 +8646,23 @@ func TestStartWiresOffloadKMSKeyNameEndToEnd(t *testing.T) {
 		if strings.Contains(err.Error(), wantKey) {
 			t.Fatalf("start() error leaked KMS key name: %v", err)
 		}
+		if !closed.Load() {
+			t.Fatal("Close() was not called on io.Closer blob store after CMEK fail-closed error")
+		}
 		if e.offloader.Store() != nil {
 			t.Fatal("e.offloader.Store() was attached despite CMEK fail-closed error")
 		}
 	})
+}
+
+type closingFuncBlobStore struct {
+	funcBlobStore
+	closeFn func() error
+}
+
+func (s *closingFuncBlobStore) Close() error {
+	if s.closeFn != nil {
+		return s.closeFn()
+	}
+	return nil
 }

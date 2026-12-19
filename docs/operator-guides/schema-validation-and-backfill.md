@@ -84,7 +84,7 @@ wins, and the setting it replaces is not read at all.
 | `credentials.quota_project` | `-quota-project` |
 | `credentials.universe_domain` | `-universe-domain` |
 | `endpoint.admin_url` | `-bigquery-endpoint` for the `schema`, `views`, and `iam` checks (requires an explicit trailing-slash path such as `/bigquery/v2/`) |
-| `endpoint.url` and `endpoint.insecure` | `-bigquery-endpoint` for the `storage-write` check |
+| `endpoint.url` and `endpoint.insecure` | `-bigquery-endpoint` for the `storage-write` check (`endpoint.tls` fails closed unless `-bigquery-endpoint` overrides the `endpoint` block) |
 
 When the exporter block sets `project` and `dataset`, `-config` is the only
 flag the run needs. The flags still override single settings. This run checks
@@ -126,9 +126,10 @@ bq-otel-validate \
   an explicit trailing-slash path (such as `/bigquery/v2/`) so
   `bq-otel-validate` checks the exact URL the exporter calls instead of
   rewriting an empty or `/` path. `-bigquery-endpoint` replaces the whole
-  `endpoint` block. Unless it is set, `endpoint.without_authentication` stops
-  the run, and so does a gRPC resolver scheme in `endpoint.url` (such as
-  `dns:///`) when the `storage-write` check runs.
+  `endpoint` block. Unless it is set, `endpoint.without_authentication` and
+  custom `endpoint.tls` settings stop the run fail-closed (without expanding
+  `${...}` references under `endpoint.tls`), and so does a gRPC resolver scheme
+  in `endpoint.url` (such as `dns:///`) when the `storage-write` check runs.
 - **Trusted input**: use `-config` only with a configuration you trust, as you
   would to start a Collector. Its `credentials` and `endpoint` settings choose
   the credentials the command loads and the hosts that receive its access
@@ -383,10 +384,11 @@ When any time bound (`-start-time` or `-end-time`) is set:
 
 Pass `-config` (and `-exporter` when the Collector config defines multiple
 `bigquery` exporters) to inherit `project`, `dataset`, signal table names,
-`credentials.*`, `endpoint.*`, `logs.*` (including `synthesize_insert_id`),
-`redaction.*`, `limits.*`, and `write.stream_pool_size` directly from your
-deployment's Collector config. Any explicit CLI flag overrides the value from
-YAML. `${...}` references are expanded only on keys consumed by
+`credentials.*`, `endpoint.*` (`endpoint.tls` fails closed unless
+`-bigquery-endpoint` overrides the `endpoint` block), `logs.*` (including
+`synthesize_insert_id`), `redaction.*`, `limits.*`, and `write.stream_pool_size`
+directly from your deployment's Collector config. Any explicit CLI flag overrides
+the value from YAML. `${...}` references are expanded only on keys consumed by
 `bq-otel-backfill` that are not overridden by CLI flags, so unused Collector
 settings (such as `location`, `offload.*`, `quarantine.*`, or `sending_queue.*`)
 and CLI-overridden fields do not require environment variables to be set:
