@@ -124,6 +124,9 @@ for required_cmd in git tar mktemp; do
   fi
 done
 
+# Isolate repository discovery and baseline git operations from ambient hook/worktree variables.
+unset GIT_DIR GIT_WORK_TREE
+
 if ! git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
   printf 'ERROR: %q is not a git repository\n' "${REPO_ROOT}" >&2
   exit 2
@@ -195,7 +198,7 @@ run_apidiff() {
   if [[ -n "${APIDIFF_BIN:-}" ]]; then
     "${APIDIFF_BIN}" "$@"
   else
-    go run "${APIDIFF_TOOL}" "$@"
+    GOWORK=off go run "${APIDIFF_TOOL}" "$@"
   fi
 }
 
@@ -214,7 +217,22 @@ if [[ ! -s "${OLD_EXPORT}" || ! -s "${NEW_EXPORT}" ]]; then
   exit 1
 fi
 
-INCOMPAT_OUT="$(run_apidiff -incompatible "${OLD_EXPORT}" "${NEW_EXPORT}")"
+INCOMPAT_STDERR="${TMP_DIR}/incompat.stderr"
+INCOMPAT_STATUS=0
+INCOMPAT_OUT="$(run_apidiff -incompatible "${OLD_EXPORT}" "${NEW_EXPORT}" 2>"${INCOMPAT_STDERR}")" || INCOMPAT_STATUS=$?
+if [[ "${INCOMPAT_STATUS}" -ne 0 ]]; then
+  if [[ -s "${INCOMPAT_STDERR}" ]]; then
+    cat "${INCOMPAT_STDERR}" >&2
+  fi
+  if [[ -n "${INCOMPAT_OUT//[[:space:]]/}" ]]; then
+    printf '%s\n' "${INCOMPAT_OUT}" >&2
+  fi
+  printf 'ERROR: apidiff -incompatible failed with exit code %d\n' "${INCOMPAT_STATUS}" >&2
+  exit "${INCOMPAT_STATUS}"
+fi
+if [[ -s "${INCOMPAT_STDERR}" ]]; then
+  cat "${INCOMPAT_STDERR}" >&2
+fi
 TRIMMED_INCOMPAT="${INCOMPAT_OUT//[[:space:]]/}"
 if [[ -n "${TRIMMED_INCOMPAT}" ]]; then
   {
