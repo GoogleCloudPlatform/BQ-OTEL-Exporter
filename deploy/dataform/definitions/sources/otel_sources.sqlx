@@ -7,11 +7,13 @@
  * the project and dataset named by the source_project and source_dataset
  * variables of workflow_settings.yaml; Dataform only reads it.
  *
- * Dataform allows one action per .sqlx file, so the three aggregate views the
- * marts read are declared next to this file: v_gen_ai_model_costs.sqlx,
- * v_gen_ai_sessions.sqlx and v_mcp_tool_usage.sqlx. Every mart and the staging
- * table reference these sources through ref(), which keeps the dependency
- * graph and the lineage explicit.
+ * Dataform allows one action per .sqlx file, so the four trace aggregate views
+ * the marts read are declared next to this file: v_gen_ai_model_costs.sqlx,
+ * v_gen_ai_sessions.sqlx, v_mcp_tool_usage.sqlx, and v_gen_ai_tool_usage.sqlx,
+ * alongside the opt-in sources otel_logs.sqlx, v_gen_ai_metric_exemplars.sqlx,
+ * and otel_spans_dedup.sqlx. Every mart, staging table, and opt-in view
+ * references these sources through ref(), which keeps the dependency graph and
+ * the lineage explicit.
  */
 config {
   type: "declaration",

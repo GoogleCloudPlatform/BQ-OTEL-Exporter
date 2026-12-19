@@ -3108,6 +3108,12 @@ func TestDataformV1SchemaFreezeAndTVFContract(t *testing.T) {
 		if action.cfg.typ != "table" && action.cfg.typ != "view" {
 			continue
 		}
+		if name == dfxOpenInferenceView {
+			// Opt-in read-time normalization view over otel_spans_dedup:
+			// intentionally has no incremental run window so callers push
+			// start_time partition filters directly to the raw table.
+			continue
+		}
 		if !strings.HasPrefix(name, "m_") && !strings.HasPrefix(name, "stg_") {
 			continue
 		}
