@@ -198,8 +198,9 @@ func (p endpointTLSPKI) issueClientCertPEM(t *testing.T, serial int64, cn string
 
 type tlsRecordingWriteServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
-	handshakeErrs atomic.Int64
-	mu            sync.Mutex
+	handshakeErrs   atomic.Int64
+	remoteAlertErrs atomic.Int64
+	mu              sync.Mutex
 	appendCount   int
 	peerCNs       []string
 	authHeaders   []string
@@ -300,13 +301,21 @@ func errorTreeMatchesTLS(err error) bool {
 
 type countingServerCreds struct {
 	grpccreds.TransportCredentials
-	handshakeErrs *atomic.Int64
+	handshakeErrs   *atomic.Int64
+	remoteAlertErrs *atomic.Int64
+}
+
+func isRemoteTLSAlertErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "remote error: tls:")
 }
 
 func (c *countingServerCreds) ServerHandshake(rawConn net.Conn) (net.Conn, grpccreds.AuthInfo, error) {
 	conn, info, err := c.TransportCredentials.ServerHandshake(rawConn)
 	if err != nil {
 		c.handshakeErrs.Add(1)
+		if c.remoteAlertErrs != nil && isRemoteTLSAlertErr(err) {
+			c.remoteAlertErrs.Add(1)
+		}
 	}
 	return conn, info, err
 }
@@ -315,6 +324,7 @@ func (c *countingServerCreds) Clone() grpccreds.TransportCredentials {
 	return &countingServerCreds{
 		TransportCredentials: c.TransportCredentials.Clone(),
 		handshakeErrs:        c.handshakeErrs,
+		remoteAlertErrs:      c.remoteAlertErrs,
 	}
 }
 
@@ -322,6 +332,19 @@ func waitForHandshakeErr(rec *tlsRecordingWriteServer, maxWait time.Duration) bo
 	deadline := time.Now().Add(maxWait)
 	for {
 		if rec.handshakeErrs.Load() > 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitForRemoteTLSAlert(rec *tlsRecordingWriteServer, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if rec.remoteAlertErrs.Load() > 0 {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -343,6 +366,7 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 		srvOpts = append(srvOpts, grpc.Creds(&countingServerCreds{
 			TransportCredentials: grpccreds.NewTLS(tlsCfg),
 			handshakeErrs:        &rec.handshakeErrs,
+			remoteAlertErrs:      &rec.remoteAlertErrs,
 		}))
 	}
 	gs := grpc.NewServer(srvOpts...)
@@ -371,6 +395,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 	// 1. Without endpoint.tls, dialing the self-signed mTLS gRPC server fails.
 	t.Run("fails_without_endpoint_tls", func(t *testing.T) {
 		rec.handshakeErrs.Store(0)
+		rec.remoteAlertErrs.Store(0)
 		cfg := validConfig()
 		cfg.Endpoint.URL = addr
 		cfg.Endpoint.WithoutAuthentication = true
@@ -398,9 +423,10 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		}
 		// On macOS/Windows, managedwriter retries the OS trust verifier rejection
 		// until ctx expires with context.DeadlineExceeded. Accept DeadlineExceeded
-		// only when the server observed at least one TLS handshake error so an
-		// unrelated timeout cannot satisfy this check.
-		if !errors.Is(pushErr, context.DeadlineExceeded) || !waitForHandshakeErr(rec, 250*time.Millisecond) {
+		// only when the server observed a client TLS alert ("remote error: tls:"),
+		// so missing-client-cert (InsecureSkipVerify), plaintext gRPC, or unrelated
+		// timeouts cannot satisfy this check.
+		if !errors.Is(pushErr, context.DeadlineExceeded) || !waitForRemoteTLSAlert(rec, 250*time.Millisecond) {
 			assertTLSFailure(t, "gRPC pushTraceData() without endpoint.tls", pushErr)
 		}
 		rec.mu.Lock()
@@ -673,7 +699,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if badErr == nil {
 			t.Fatal("pushTraceData() without server_name_override unexpectedly succeeded")
 		}
-		if !errors.Is(badErr, context.DeadlineExceeded) || !waitForHandshakeErr(sniRec, 250*time.Millisecond) {
+		if !errors.Is(badErr, context.DeadlineExceeded) || !waitForRemoteTLSAlert(sniRec, 250*time.Millisecond) {
 			assertTLSFailure(t, "pushTraceData() without server_name_override", badErr)
 		}
 		sniRec.mu.Lock()
@@ -1604,6 +1630,49 @@ func TestEndpointTLS_SanitizedCertificateVerificationError(t *testing.T) {
 
 	if errorTreeMatchesTLS(&wrappedMsgError{msg: "HTTP request failed", cause: errors.New("connection refused")}) {
 		t.Fatal("errorTreeMatchesTLS() matched unrelated non-TLS error")
+	}
+}
+
+type stubErrServerCreds struct {
+	grpccreds.TransportCredentials
+	err error
+}
+
+func (s *stubErrServerCreds) ServerHandshake(net.Conn) (net.Conn, grpccreds.AuthInfo, error) {
+	return nil, nil, s.err
+}
+
+func (s *stubErrServerCreds) Clone() grpccreds.TransportCredentials {
+	return &stubErrServerCreds{err: s.err}
+}
+
+// TestEndpointTLS_CountingServerCredsRemoteAlerts verifies that
+// countingServerCreds distinguishes client-sent TLS alerts ("remote error: tls:")
+// from server-side missing-client-cert and plaintext handshake failures.
+func TestEndpointTLS_CountingServerCredsRemoteAlerts(t *testing.T) {
+	var rec tlsRecordingWriteServer
+	runHandshake := func(err error) {
+		creds := (&countingServerCreds{
+			TransportCredentials: &stubErrServerCreds{err: err},
+			handshakeErrs:        &rec.handshakeErrs,
+			remoteAlertErrs:      &rec.remoteAlertErrs,
+		}).Clone()
+		_, _, _ = creds.ServerHandshake(nil)
+	}
+
+	runHandshake(errors.New("tls: client didn't provide a certificate"))
+	if gotH, gotR := rec.handshakeErrs.Load(), rec.remoteAlertErrs.Load(); gotH != 1 || gotR != 0 {
+		t.Fatalf("missing-client-cert counts = (handshake=%d, remoteAlert=%d), want (1, 0)", gotH, gotR)
+	}
+
+	runHandshake(errors.New("tls: first record does not look like a TLS handshake"))
+	if gotH, gotR := rec.handshakeErrs.Load(), rec.remoteAlertErrs.Load(); gotH != 2 || gotR != 0 {
+		t.Fatalf("plaintext counts = (handshake=%d, remoteAlert=%d), want (2, 0)", gotH, gotR)
+	}
+
+	runHandshake(errors.New("remote error: tls: bad certificate"))
+	if gotH, gotR := rec.handshakeErrs.Load(), rec.remoteAlertErrs.Load(); gotH != 3 || gotR != 1 {
+		t.Fatalf("remote-alert counts = (handshake=%d, remoteAlert=%d), want (3, 1)", gotH, gotR)
 	}
 }
 

@@ -610,9 +610,10 @@ func sanitizeTransportCause(err error) error {
 			return err
 		}
 		// Preserve *tls.CertificateVerificationError (including OS-verifier
-		// untyped x509 errors on macOS/Windows) with a fixed safe outer message
-		// so cert subjects, DNS names, or request URLs never leak in logs while
-		// callers can still match *tls.CertificateVerificationError via errors.As.
+		// untyped x509 errors on macOS/Windows) behind a fixed outer Error()
+		// string ("TLS certificate verification failed") so default log strings
+		// omit cert subjects, DNS names, and request URLs while Unwrap() still
+		// exposes *tls.CertificateVerificationError for errors.As callers.
 		if certErr, ok := err.(*tls.CertificateVerificationError); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			if certErr == nil {
 				return errors.New("TLS certificate verification failed")

@@ -1634,6 +1634,29 @@ exporters:
       tls: *pod_tls
 `,
 			},
+			{
+				name: "delimited_tls_mapping_block",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls:
+      ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+`,
+			},
+			{
+				name: "yaml_alias_under_delimited_tls",
+				cfgYAML: `
+x-tls: &pod_tls
+  ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls: *pod_tls
+`,
+			},
 		}
 		for _, tc := range rejected {
 			t.Run(tc.name, func(t *testing.T) {
