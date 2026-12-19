@@ -2780,14 +2780,14 @@ resource "google_project_iam_member" "otel_collector_jobs" {
 
 resource "google_storage_bucket_iam_member" "otel_collector_offload_creator" {
   count  = var.offload_bucket == "" ? 0 : 1
-  bucket = var.offload_bucket
+  bucket = local.offload_bucket_name
   role   = "roles/storage.objectCreator"
   member = "serviceAccount:${google_service_account.otel_collector.email}"
 }
 
 resource "google_storage_bucket_iam_member" "otel_collector_offload_viewer" {
   count  = var.offload_bucket == "" ? 0 : 1
-  bucket = var.offload_bucket
+  bucket = local.offload_bucket_name
   role   = "roles/storage.objectViewer"
   member = "serviceAccount:${google_service_account.otel_collector.email}"
 }

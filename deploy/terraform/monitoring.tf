@@ -115,7 +115,7 @@ resource "google_monitoring_alert_policy" "exporter" {
   documentation {
     mime_type = "text/markdown"
     subject   = "${each.value.display_name} (${var.dataset_id})"
-    content   = each.value.documentation
+    content   = "${each.value.documentation}\n\nRunbook: ${each.value.runbook_url}"
 
     links {
       display_name = "Runbook"
