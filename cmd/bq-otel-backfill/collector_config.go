@@ -318,6 +318,11 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		if selectedNode.Kind != yaml.MappingNode {
 			return nil, fmt.Errorf("in -config %q: exporters.%s must be a mapping", sourceName, selectedID)
 		}
+		if !opts.OverriddenFlags["bigquery-endpoint"] {
+			if err := checkRawEndpointTLS(selectedNode, selectedID); err != nil {
+				return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
+			}
+		}
 		yamlRedactEnabled, err := resolveYAMLRedactionEnabled(selectedNode, selectedID, opts)
 		if err != nil {
 			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
@@ -629,6 +634,135 @@ func resolveDelimitedField(
 		return false, false, nil, consumedFieldScope{}
 	}
 	return true, true, curType, curScope
+}
+
+// checkRawEndpointTLS inspects the raw YAML of the selected bigquery exporter
+// block (including confmap "::"-delimited keys, YAML aliases, and merge keys)
+// for any configured endpoint.tls setting BEFORE ${env:...} expansion. This
+// ensures configs referencing unset pod-only environment variables or external
+// providers inside endpoint.tls still fail closed with the clear
+// unsupported-endpoint.tls error without dereferencing or echoing inline PEM
+// secrets.
+func checkRawEndpointTLS(selectedNode *yaml.Node, selectedID string) error {
+	budget := maxExpandedYAMLNodes
+	activeAliases := map[*yaml.Node]struct{}{}
+	entries, err := flattenMappingEntries(selectedNode, selectedID, activeAliases, &budget)
+	if err != nil {
+		return err
+	}
+	tlsErr := func() error {
+		return fmt.Errorf("exporters.%s.endpoint.tls is set, which bq-otel-backfill does not support; pass -bigquery-endpoint to override the endpoint block", selectedID)
+	}
+	delimTLS := "endpoint" + confmap.KeyDelimiter + "tls"
+	delimTLSPrefix := delimTLS + confmap.KeyDelimiter
+	subTLSPrefix := "tls" + confmap.KeyDelimiter
+
+	checkTLSBlock := func(vNode *yaml.Node, fieldPath string) error {
+		rawVal, err := decodeAndExpandScopedNode(vNode, nil, consumedFieldScope{leaf: true}, fieldPath, activeAliases, &budget, false)
+		if err != nil {
+			return err
+		}
+		if rawVal == nil {
+			return nil
+		}
+		mapping, ok := rawVal.(map[string]any)
+		if !ok || hasConfiguredTLSValue(mapping) {
+			return tlsErr()
+		}
+		return nil
+	}
+	checkTLSLeaf := func(vNode *yaml.Node, fieldPath string) error {
+		rawVal, err := decodeAndExpandScopedNode(vNode, nil, consumedFieldScope{leaf: true}, fieldPath, activeAliases, &budget, false)
+		if err != nil {
+			return err
+		}
+		if hasConfiguredTLSValue(rawVal) {
+			return tlsErr()
+		}
+		return nil
+	}
+
+	for _, entry := range entries {
+		key := entry.keyNode.Value
+		switch {
+		case key == delimTLS:
+			if err := checkTLSBlock(entry.valNode, selectedID+".endpoint.tls"); err != nil {
+				return err
+			}
+		case strings.HasPrefix(key, delimTLSPrefix):
+			if err := checkTLSLeaf(entry.valNode, selectedID+"."+key); err != nil {
+				return err
+			}
+		case key == "endpoint":
+			valNode := entry.valNode
+			if valNode != nil && valNode.Kind == yaml.AliasNode {
+				unwrapped, uerr := unwrapAlias(valNode)
+				if uerr != nil {
+					return fmt.Errorf("%s.endpoint: %w", selectedID, uerr)
+				}
+				valNode = unwrapped
+			}
+			if valNode == nil || valNode.Kind != yaml.MappingNode {
+				continue
+			}
+			subEntries, err := flattenMappingEntries(valNode, selectedID+".endpoint", activeAliases, &budget)
+			if err != nil {
+				return err
+			}
+			for _, sub := range subEntries {
+				subKey := sub.keyNode.Value
+				switch {
+				case subKey == "tls":
+					if err := checkTLSBlock(sub.valNode, selectedID+".endpoint.tls"); err != nil {
+						return err
+					}
+				case strings.HasPrefix(subKey, subTLSPrefix):
+					if err := checkTLSLeaf(sub.valNode, selectedID+".endpoint."+subKey); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// hasConfiguredTLSValue reports whether a raw YAML value under endpoint.tls
+// specifies any non-zero / non-default TLS setting (without expanding ${...}).
+func hasConfiguredTLSValue(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return val
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	case uint64:
+		return val != 0
+	case float64:
+		return val != 0
+	case string:
+		if val == "" {
+			return false
+		}
+		if d, err := time.ParseDuration(val); err == nil && d == 0 {
+			return false
+		}
+		return true
+	case []any:
+		return len(val) > 0
+	case map[string]any:
+		for _, child := range val {
+			if hasConfiguredTLSValue(child) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 // resolveYAMLRedactionEnabled evaluates only redaction.enabled (or

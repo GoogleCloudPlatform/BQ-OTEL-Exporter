@@ -46,11 +46,14 @@ import (
 	"google.golang.org/grpc/peer"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
 type endpointTLSPKI struct {
+	caCert        *x509.Certificate
+	caKey         *ecdsa.PrivateKey
 	caPool        *x509.CertPool
 	caPEM         []byte
 	serverCert    tls.Certificate
@@ -148,6 +151,8 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 	}
 
 	return endpointTLSPKI{
+		caCert:        caCert,
+		caKey:         caKey,
 		caPool:        caPool,
 		caPEM:         caPEM,
 		serverCert:    serverCert,
@@ -163,14 +168,43 @@ func newEndpointTLSPKI(t *testing.T) endpointTLSPKI {
 	}
 }
 
+func (p endpointTLSPKI) issueClientCertPEM(t *testing.T, serial int64, cn string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    p.caCert.NotBefore,
+		NotAfter:     p.caCert.NotAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leafTmpl, p.caCert, &leafKey.PublicKey, p.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
 type tlsRecordingWriteServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
-	mu          sync.Mutex
-	appendCount int
-	peerCNs     []string
-	authHeaders []string
-	streamNames []string
-	tlsVersions []uint16
+	handshakeErrs atomic.Int64
+	mu            sync.Mutex
+	appendCount   int
+	peerCNs       []string
+	authHeaders   []string
+	streamNames   []string
+	tlsVersions   []uint16
 }
 
 func (s *tlsRecordingWriteServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
@@ -232,17 +266,69 @@ func assertTLSFailure(t *testing.T, contextLabel string, err error) {
 		t.Fatalf("%s unexpectedly succeeded against untrusted self-signed mTLS server", contextLabel)
 	}
 	var (
-		unknownAuth x509.UnknownAuthorityError
-		certInvalid x509.CertificateInvalidError
-		hostErr     x509.HostnameError
-		alertErr    tls.AlertError
+		certVerifyErr *tls.CertificateVerificationError
+		unknownAuth   x509.UnknownAuthorityError
+		certInvalid   x509.CertificateInvalidError
+		hostErr       x509.HostnameError
+		alertErr      tls.AlertError
 	)
-	lower := strings.ToLower(err.Error())
-	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) || errors.As(err, &alertErr) ||
-		strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate") || strings.Contains(lower, "tls:") {
+	if errors.As(err, &certVerifyErr) || errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) || errors.As(err, &alertErr) || errorTreeMatchesTLS(err) {
 		return
 	}
 	t.Fatalf("%s error = %v, want TLS/x509 verification failure", contextLabel, err)
+}
+
+func errorTreeMatchesTLS(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate") || strings.Contains(lower, "tls:") {
+		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range multi.Unwrap() {
+			if errorTreeMatchesTLS(child) {
+				return true
+			}
+		}
+		return false
+	}
+	return errorTreeMatchesTLS(errors.Unwrap(err))
+}
+
+type countingServerCreds struct {
+	grpccreds.TransportCredentials
+	handshakeErrs *atomic.Int64
+}
+
+func (c *countingServerCreds) ServerHandshake(rawConn net.Conn) (net.Conn, grpccreds.AuthInfo, error) {
+	conn, info, err := c.TransportCredentials.ServerHandshake(rawConn)
+	if err != nil {
+		c.handshakeErrs.Add(1)
+	}
+	return conn, info, err
+}
+
+func (c *countingServerCreds) Clone() grpccreds.TransportCredentials {
+	return &countingServerCreds{
+		TransportCredentials: c.TransportCredentials.Clone(),
+		handshakeErrs:        c.handshakeErrs,
+	}
+}
+
+func waitForHandshakeErr(rec *tlsRecordingWriteServer, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if rec.handshakeErrs.Load() > 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsRecordingWriteServer) {
@@ -251,12 +337,15 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 	if err != nil {
 		t.Fatal(err)
 	}
+	rec := &tlsRecordingWriteServer{}
 	var srvOpts []grpc.ServerOption
 	if tlsCfg != nil {
-		srvOpts = append(srvOpts, grpc.Creds(grpccreds.NewTLS(tlsCfg)))
+		srvOpts = append(srvOpts, grpc.Creds(&countingServerCreds{
+			TransportCredentials: grpccreds.NewTLS(tlsCfg),
+			handshakeErrs:        &rec.handshakeErrs,
+		}))
 	}
 	gs := grpc.NewServer(srvOpts...)
-	rec := &tlsRecordingWriteServer{}
 	storagepb.RegisterBigQueryWriteServer(gs, rec)
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(func() {
@@ -281,6 +370,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 
 	// 1. Without endpoint.tls, dialing the self-signed mTLS gRPC server fails.
 	t.Run("fails_without_endpoint_tls", func(t *testing.T) {
+		rec.handshakeErrs.Store(0)
 		cfg := validConfig()
 		cfg.Endpoint.URL = addr
 		cfg.Endpoint.WithoutAuthentication = true
@@ -297,11 +387,28 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := e.start(context.Background(), nil); err != nil {
 			t.Fatalf("start() error = %v", err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		assertTLSFailure(t, "gRPC pushTraceData() without endpoint.tls", e.pushTraceData(ctx, newTestTraces(1)))
+		pushErr := e.pushTraceData(ctx, newTestTraces(1))
+		cancel()
+		_ = e.shutdown(context.Background())
+
+		if pushErr == nil {
+			t.Fatal("gRPC pushTraceData() without endpoint.tls unexpectedly succeeded")
+		}
+		// On macOS/Windows, managedwriter retries the OS trust verifier rejection
+		// until ctx expires with context.DeadlineExceeded. Accept DeadlineExceeded
+		// only when the server observed at least one TLS handshake error so an
+		// unrelated timeout cannot satisfy this check.
+		if !errors.Is(pushErr, context.DeadlineExceeded) || !waitForHandshakeErr(rec, 250*time.Millisecond) {
+			assertTLSFailure(t, "gRPC pushTraceData() without endpoint.tls", pushErr)
+		}
+		rec.mu.Lock()
+		gotCount := rec.appendCount
+		rec.mu.Unlock()
+		if gotCount != 0 {
+			t.Fatalf("gRPC negative AppendRows count = %d, want 0", gotCount)
+		}
 	})
 
 	// 2. With endpoint.tls custom CA + mTLS cert/key (file + PEM), AppendRows succeeds.
@@ -566,7 +673,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if badErr == nil {
 			t.Fatal("pushTraceData() without server_name_override unexpectedly succeeded")
 		}
-		if !errors.Is(badErr, context.DeadlineExceeded) {
+		if !errors.Is(badErr, context.DeadlineExceeded) || !waitForHandshakeErr(sniRec, 250*time.Millisecond) {
 			assertTLSFailure(t, "pushTraceData() without server_name_override", badErr)
 		}
 		sniRec.mu.Lock()
@@ -700,7 +807,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if badErr == nil {
 			t.Fatal("pushTraceData() against TLS 1.2-only server with min_version 1.3 unexpectedly succeeded")
 		}
-		if !errors.Is(badErr, context.DeadlineExceeded) {
+		if !errors.Is(badErr, context.DeadlineExceeded) || !waitForHandshakeErr(tls12Rec, 250*time.Millisecond) {
 			assertTLSFailure(t, "pushTraceData() against TLS 1.2-only server with min_version 1.3", badErr)
 		}
 		tls12Rec.mu.Lock()
@@ -1244,9 +1351,9 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 
 // TestEndpointTLS_AmbientClientCertPreserved verifies that CA-only endpoint.tls
 // preserves ambient GOOGLE_API_USE_CLIENT_CERTIFICATE / GOOGLE_API_CERTIFICATE_CONFIG
-// client certificates across BOTH BigQuery REST metadata and Storage Write gRPC.
-// Runs in a subprocess because the auth library caches the default certificate
-// provider in a process singleton.
+// client certificates across BigQuery REST metadata, Storage Write gRPC, and
+// HTTPS GCS offload. Runs in a subprocess because the auth library caches the
+// default certificate provider in a process singleton.
 func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 	if os.Getenv("BQ_TEST_ENDPOINT_TLS_AMBIENT_CERT") == "" {
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestEndpointTLS_AmbientClientCertPreserved$", "-test.v", "-test.timeout=25s")
@@ -1313,11 +1420,46 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 		MinVersion:   tls.VersionTLS12,
 	})
 
-	// Configure CA-only endpoint.tls (NO cert_file/key_file).
+	// 3. HTTPS GCS offload server requiring mTLS client cert.
+	var (
+		gcsHits       atomic.Int32
+		gcsPeerCN     atomic.Value
+		gcsAuthHeader atomic.Value
+	)
+	gcsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/upload/storage/v1/b/ambient-tls-offload-bucket/o" {
+			http.NotFound(w, r)
+			return
+		}
+		gcsHits.Add(1)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			gcsPeerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		gcsAuthHeader.Store(r.Header.Get("Authorization"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"generation":"88","updated":"2026-12-19T00:00:00Z"}`)
+	}))
+	gcsSrv.EnableHTTP2 = true
+	gcsSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	gcsSrv.StartTLS()
+	t.Cleanup(gcsSrv.Close)
+
+	// Configure CA-only endpoint.tls (NO cert_file/key_file) across all 3 planes.
 	cfg := validConfig()
 	cfg.Credentials.File = keyFile
 	cfg.Endpoint.URL = grpcAddr
 	cfg.Endpoint.AdminURL = adminSrv.URL
+	cfg.Endpoint.StorageURL = gcsSrv.URL
+	cfg.Offload.Enabled = true
+	cfg.Offload.Bucket = "ambient-tls-offload-bucket"
+	cfg.Offload.MinBytes = 64
+	cfg.Offload.MaxObjectBytes = 1024 * 1024
 	cfg.Write.ConnectionPoolSize = 1
 	cfg.Write.EnableMultiplexing = false
 	cfg.Endpoint.TLS = configtls.ClientConfig{
@@ -1366,7 +1508,7 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 		t.Fatalf("BigQuery REST observed peer CN = %q, want %q", gotCN, pki.clientCN)
 	}
 
-	// Verify Storage Write gRPC preserves ambient client cert with CA-only endpoint.tls.
+	// Verify Storage Write gRPC and HTTPS GCS offload preserve ambient client cert with CA-only endpoint.tls.
 	origAdmin := newDestinationAdmin
 	t.Cleanup(func() { newDestinationAdmin = origAdmin })
 	newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
@@ -1381,8 +1523,19 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := e.pushTraceData(ctx, newTestTraces(1)); err != nil {
+	td := newTestTraces(1)
+	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("a", 256))
+	if err := e.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("pushTraceData() with CA-only endpoint.tls + ambient cert error = %v", err)
+	}
+	if gcsHits.Load() != 1 {
+		t.Fatalf("HTTPS GCS offload hits = %d, want 1", gcsHits.Load())
+	}
+	if gotCN, _ := gcsPeerCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("HTTPS GCS offload observed peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+	if gotAuth, _ := gcsAuthHeader.Load().(string); !strings.HasPrefix(gotAuth, "Bearer ") {
+		t.Fatalf("HTTPS GCS offload Authorization = %q, want Bearer JWT", gotAuth)
 	}
 	grpcRec.mu.Lock()
 	gotCount := grpcRec.appendCount
@@ -1393,5 +1546,166 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 	}
 	if len(gotCNs) != 1 || gotCNs[0] != pki.clientCN {
 		t.Fatalf("gRPC observed peer CNs = %v, want [%q]", gotCNs, pki.clientCN)
+	}
+}
+
+type wrappedMsgError struct {
+	msg   string
+	cause error
+}
+
+func (e *wrappedMsgError) Error() string { return e.msg }
+func (e *wrappedMsgError) Unwrap() error { return e.cause }
+
+// TestEndpointTLS_SanitizedCertificateVerificationError simulates macOS/Windows
+// OS trust verifiers returning an untyped x509 error wrapped in
+// *tls.CertificateVerificationError through GCSBlobStore's sanitizeTransportCause
+// and verifies assertTLSFailure detects it while keeping secret URLs redacted.
+func TestEndpointTLS_SanitizedCertificateVerificationError(t *testing.T) {
+	const secretEndpoint = "https://secret-user:secret-pass@storage.internal.test"
+	untypedOSErr := errors.New("OS trust verifier rejected self-signed cert")
+	certErr := &tls.CertificateVerificationError{Err: untypedOSErr}
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return nil, certErr
+		}),
+	}
+	store, err := offload.NewGCSBlobStore(
+		context.Background(),
+		option.WithEndpoint(secretEndpoint),
+		option.WithHTTPClient(httpClient),
+	)
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	_, uploadErr := store.WriteObjectWithMetadata(context.Background(), "my-bucket", "my-obj", "text/plain", []byte("payload"))
+	assertTLSFailure(t, "GCS upload with untyped OS CertificateVerificationError", uploadErr)
+
+	var gotCertErr *tls.CertificateVerificationError
+	if !errors.As(uploadErr, &gotCertErr) || gotCertErr != certErr {
+		t.Fatalf("errors.As(uploadErr, *tls.CertificateVerificationError) = (%v, %v), want %v", gotCertErr != nil, gotCertErr, certErr)
+	}
+	for _, secret := range []string{"secret-user", "secret-pass", "storage.internal.test", "my-bucket", "my-obj"} {
+		if strings.Contains(uploadErr.Error(), secret) {
+			t.Fatalf("uploadErr %q leaked %q", uploadErr.Error(), secret)
+		}
+	}
+
+	// Also verify assertTLSFailure walks errors.Unwrap chains when the outer
+	// message is generic ("HTTP request failed") and the leaf carries x509 text.
+	wrappedX509 := &wrappedMsgError{
+		msg:   "HTTP request failed",
+		cause: errors.New("x509: certificate is not trusted"),
+	}
+	assertTLSFailure(t, "wrapped untyped x509 error", wrappedX509)
+
+	if errorTreeMatchesTLS(&wrappedMsgError{msg: "HTTP request failed", cause: errors.New("connection refused")}) {
+		t.Fatal("errorTreeMatchesTLS() matched unrelated non-TLS error")
+	}
+}
+
+// TestEndpointTLS_ClientCertReloadInterval verifies that endpoint.tls
+// reload_interval lazily reloads rotated client cert/key files on subsequent
+// TLS handshakes while reusing the exporter's cached *tls.Config.
+func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
+	pki := newEndpointTLSPKI(t)
+	const (
+		cnV1 = "bq-otel-mtls-client-v1"
+		cnV2 = "bq-otel-mtls-client-v2"
+	)
+	certV1, keyV1 := pki.issueClientCertPEM(t, 10, cnV1)
+	certV2, keyV2 := pki.issueClientCertPEM(t, 11, cnV2)
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "rot-client.pem")
+	keyPath := filepath.Join(dir, "rot-client.key")
+	if err := os.WriteFile(certPath, certV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyV1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var peerCN atomic.Value
+	adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			peerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+	}))
+	adminSrv.EnableHTTP2 = true
+	adminSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	adminSrv.StartTLS()
+	t.Cleanup(adminSrv.Close)
+
+	cfg := validConfig()
+	cfg.Endpoint.URL = "127.0.0.1:19050"
+	cfg.Endpoint.AdminURL = adminSrv.URL
+	cfg.Endpoint.TLS = configtls.ClientConfig{
+		Config: configtls.Config{
+			CAFile:         pki.caFile,
+			CertFile:       certPath,
+			KeyFile:        keyPath,
+			ReloadInterval: 100 * time.Millisecond,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate() error = %v", err)
+	}
+
+	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	callMetadata := func(t *testing.T) string {
+		t.Helper()
+		metaOpts, err := e.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions() error = %v", err)
+		}
+		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, append(metaOpts, option.WithoutAuthentication())...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin() error = %v", err)
+		}
+		defer func() { _ = admin.Close() }()
+		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+			t.Fatalf("DatasetMetadata() error = %v", err)
+		}
+		got, _ := peerCN.Load().(string)
+		return got
+	}
+
+	if got := callMetadata(t); got != cnV1 {
+		t.Fatalf("initial handshake peer CN = %q, want %q", got, cnV1)
+	}
+
+	// Rotate client certificate and key on disk and wait past reload_interval.
+	if err := os.WriteFile(certPath, certV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyV2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotV2 string
+	for range 10 {
+		time.Sleep(120 * time.Millisecond)
+		gotV2 = callMetadata(t)
+		if gotV2 == cnV2 {
+			break
+		}
+	}
+	if gotV2 != cnV2 {
+		t.Fatalf("post-rotation handshake peer CN = %q, want %q after reload_interval", gotV2, cnV2)
 	}
 }

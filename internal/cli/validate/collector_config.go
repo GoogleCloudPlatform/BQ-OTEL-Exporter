@@ -519,21 +519,47 @@ func (s *ExporterSettings) checkEndpointAuthenticates() error {
 }
 
 // checkEndpointTLS refuses an exporter that configures endpoint.tls (including
-// endpoint.tls.insecure or any custom CA, client certificate, version, cipher,
-// server_name_override, insecure_skip_verify, reload_interval, or TPM option).
-// It inspects the raw YAML value without expanding ${...} references so inline
-// PEM secrets are never dereferenced or echoed.
+// endpoint.tls.insecure, Collector "::"-delimited keys such as
+// endpoint::tls::ca_file or endpoint -> tls::ca_file, or any custom CA, client
+// certificate, version, cipher, server_name_override, insecure_skip_verify,
+// reload_interval, or TPM option). It inspects the raw YAML value without
+// expanding ${...} references so inline PEM secrets are never dereferenced or
+// echoed.
 func (s *ExporterSettings) checkEndpointTLS() error {
+	tlsErr := func() error {
+		return fmt.Errorf("%s is set, which bq-otel-validate does not support; pass -bigquery-endpoint to override the endpoint block", s.keyName("endpoint", "tls"))
+	}
 	v, err := s.raw("endpoint", "tls")
-	if err != nil || v == nil {
+	if err != nil {
 		return err
 	}
-	mapping, ok := v.(map[string]any)
-	if !ok {
-		return fmt.Errorf("%s is set, which bq-otel-validate does not support; pass -bigquery-endpoint to override the endpoint block", s.keyName("endpoint", "tls"))
+	if v != nil {
+		mapping, ok := v.(map[string]any)
+		if !ok || hasConfiguredTLSValue(mapping) {
+			return tlsErr()
+		}
 	}
-	if hasConfiguredTLSValue(mapping) {
-		return fmt.Errorf("%s is set, which bq-otel-validate does not support; pass -bigquery-endpoint to override the endpoint block", s.keyName("endpoint", "tls"))
+	if ep, ok := s.block["endpoint"].(map[string]any); ok {
+		for k, val := range ep {
+			if strings.HasPrefix(k, "tls::") && hasConfiguredTLSValue(val) {
+				return tlsErr()
+			}
+		}
+	}
+	for k, val := range s.block {
+		switch {
+		case k == "endpoint::tls":
+			if val != nil {
+				mapping, ok := val.(map[string]any)
+				if !ok || hasConfiguredTLSValue(mapping) {
+					return tlsErr()
+				}
+			}
+		case strings.HasPrefix(k, "endpoint::tls::"):
+			if hasConfiguredTLSValue(val) {
+				return tlsErr()
+			}
+		}
 	}
 	return nil
 }

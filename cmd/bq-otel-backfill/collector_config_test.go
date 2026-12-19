@@ -1573,12 +1573,76 @@ exporters:
     endpoint::tls::ca_file: /etc/ssl/private-ca.pem
 `,
 			},
+			{
+				name: "unset_pod_env_var_in_nested_tls",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: psc.example.internal:443
+      tls:
+        ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+        key_pem: "${env:BQ_BACKFILL_UNSET_POD_TLS_KEY}"
+`,
+			},
+			{
+				name: "unset_pod_env_var_in_delimited_tls",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls::ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+`,
+			},
+			{
+				name: "delimited_nested_under_endpoint_with_unset_env",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: psc.example.internal:443
+      tls::key_pem: "${env:BQ_BACKFILL_UNSET_POD_TLS_KEY}"
+`,
+			},
+			{
+				name: "external_provider_ref_in_tls_not_expanded",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      tls:
+        ca_file: "${file:/run/secrets/private-ca.pem}"
+`,
+			},
+			{
+				name: "yaml_alias_tls_with_unset_env",
+				cfgYAML: `
+x-tls: &pod_tls
+  ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      tls: *pod_tls
+`,
+			},
 		}
 		for _, tc := range rejected {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := LoadCollectorConfigReader(strings.NewReader(tc.cfgYAML), "tls.yaml", "")
 				if err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
 					t.Fatalf("LoadCollectorConfigReader() error = %v, want endpoint.tls fail-closed error", err)
+				}
+				if strings.Contains(err.Error(), "BQ_BACKFILL_UNSET_POD") || strings.Contains(err.Error(), "unsupported config provider") {
+					t.Fatalf("LoadCollectorConfigReader() expanded endpoint.tls before rejecting: %v", err)
 				}
 				// When -bigquery-endpoint overrides the whole endpoint block, endpoint.tls is ignored.
 				loaded, err := LoadCollectorConfigReaderWithOptions(
@@ -1595,6 +1659,26 @@ exporters:
 				}
 			})
 		}
+
+		// Set secret env var referenced by endpoint.tls is never read or echoed.
+		t.Run("secret_env_in_tls_not_leaked", func(t *testing.T) {
+			const secretMarker = "BACKFILL_TLS_SECRET_PEM_MATERIAL"
+			t.Setenv("BQ_BACKFILL_TLS_SECRET", secretMarker)
+			secretYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls::key_pem: "${env:BQ_BACKFILL_TLS_SECRET}"
+`
+			_, err := LoadCollectorConfigReader(strings.NewReader(secretYAML), "tls-secret.yaml", "")
+			if err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
+				t.Fatalf("LoadCollectorConfigReader() error = %v, want endpoint.tls fail-closed error", err)
+			}
+			if strings.Contains(err.Error(), secretMarker) {
+				t.Fatalf("LoadCollectorConfigReader() leaked secret env value in error: %v", err)
+			}
+		})
 
 		// Empty / zero-default endpoint.tls is accepted.
 		zeroYAML := `

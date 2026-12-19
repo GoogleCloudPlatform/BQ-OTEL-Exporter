@@ -569,8 +569,18 @@ exporters:
   `endpoint.without_authentication: true` with `auto_create.dataset`,
   `auto_create.tables`, or `auto_create.search_indexes`.
   Custom `endpoint.tls` settings apply to Storage Write gRPC, BigQuery REST
-  metadata, and HTTPS GCS offload connections; OAuth2 token endpoints retain
-  system trust roots.
+  metadata, and HTTPS GCS offload connections (OAuth2 token endpoints retain
+  system trust roots). Setting `insecure: true` under `endpoint.tls` disables
+  TLS on Storage Write only (matching `endpoint.insecure`; `endpoint.admin_url`
+  and `endpoint.storage_url` follow their own `http://`/`https://` schemes). A
+  private-only CA (`ca_file`/`ca_pem` without `include_system_ca_certs_pool:
+  true`) with no endpoint overrides applies to the default public endpoints,
+  whereas setting `include_system_ca_certs_pool: true` adds the custom CA
+  alongside system roots on non-overridden planes as well. Explicit
+  `endpoint.tls` client certificates take precedence over ambient
+  `GOOGLE_API_USE_CLIENT_CERTIFICATE`, and `reload_interval` lazily reloads
+  client cert/key files on handshake so long-lived gRPC connections pick up
+  rotated client certificates on reconnect.
 - **Do not mix `auto_create.tables: true` with Terraform-managed production tables.**
   `auto_create.*` is intended for local development and quickstarts. In
   production, manage datasets, tables, views, CMEK, and search indexes in

@@ -1289,6 +1289,22 @@ exporters:
           enabled: false
 `,
 		},
+		{
+			name: "delimited_null_and_empty_tls",
+			yaml: "exporters:\n  bigquery:\n    endpoint::tls: {}\n",
+		},
+		{
+			name: "delimited_zero_defaults",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::insecure: false
+    endpoint::tls::ca_file: ""
+    endpoint::tls::reload_interval: 0s
+    endpoint:
+      tls::insecure_skip_verify: false
+`,
+		},
 	}
 	for _, tc := range allowed {
 		t.Run("allowed/"+tc.name, func(t *testing.T) {
@@ -1372,6 +1388,50 @@ exporters:
   bigquery:
     endpoint:
       tls: "${env:BQ_VALIDATE_TLS_BLOCK}"
+`,
+		},
+		{
+			name: "delimited_top_level_ca_file",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+		{
+			name:      "delimited_top_level_key_pem_env_not_expanded_or_leaked",
+			noLeakStr: "SUPER_SECRET_DELIMITED_KEY",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::key_pem: "${env:BQ_VALIDATE_UNSET_TLS_SECRET}"
+`,
+		},
+		{
+			name: "delimited_top_level_block",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls:
+      ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+		{
+			name: "delimited_top_level_non_mapping",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls: "${env:BQ_VALIDATE_TLS_BLOCK}"
+`,
+		},
+		{
+			name: "delimited_nested_under_endpoint",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      url: psc.example.internal:443
+      tls::ca_file: /etc/ssl/private-ca.pem
 `,
 		},
 	}

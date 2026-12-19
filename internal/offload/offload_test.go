@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -5759,6 +5760,48 @@ func TestRedactURLErrorEdgeCases(t *testing.T) {
 		assertRedacted(t, res)
 		if !errors.Is(res, inner) {
 			t.Errorf("errors.Is(res, inner) = false for %v", res)
+		}
+	})
+
+	t.Run("tls_certificate_verification_error_preserved_with_redacted_message", func(t *testing.T) {
+		// Simulate macOS/Windows OS trust verifier returning an untyped error
+		// wrapped in *tls.CertificateVerificationError inside *url.Error.
+		untypedOS := errors.New("OS verifier rejected cert for " + secretURL)
+		certErr := &tls.CertificateVerificationError{Err: untypedOS}
+		wrapped := &url.Error{Op: "Post", URL: secretURL, Err: certErr}
+
+		res := redactTransportError(wrapped)
+		assertRedacted(t, res)
+		if res.Error() != "TLS certificate verification failed" {
+			t.Errorf("res.Error() = %q, want %q", res.Error(), "TLS certificate verification failed")
+		}
+		var gotCertErr *tls.CertificateVerificationError
+		if !errors.As(res, &gotCertErr) || gotCertErr != certErr {
+			t.Errorf("errors.As(res, *tls.CertificateVerificationError) = (%v, %v), want %v", gotCertErr != nil, gotCertErr, certErr)
+		}
+		if !errors.Is(res, untypedOS) {
+			t.Errorf("errors.Is(res, untypedOS) = false for %v", res)
+		}
+		if code, perm := ClassifyOffloadError(res); code != "unknown" || perm {
+			t.Errorf("ClassifyOffloadError(certErr) = (%q, %v), want (unknown, false)", code, perm)
+		}
+
+		// Typed-nil *tls.CertificateVerificationError must not panic and must redact safely.
+		var typedNilCert *tls.CertificateVerificationError
+		resNil := redactTransportError(typedNilCert)
+		assertRedacted(t, resNil)
+		if resNil.Error() != "TLS certificate verification failed" {
+			t.Errorf("resNil.Error() = %q, want %q", resNil.Error(), "TLS certificate verification failed")
+		}
+
+		// Nested *url.Error inside *tls.CertificateVerificationError must still be stripped.
+		nested := &tls.CertificateVerificationError{
+			Err: &url.Error{Op: "Get", URL: secretURL, Err: context.DeadlineExceeded},
+		}
+		resNested := redactTransportError(nested)
+		assertRedacted(t, resNested)
+		if !errors.Is(resNested, context.DeadlineExceeded) {
+			t.Errorf("errors.Is(resNested, context.DeadlineExceeded) = false for %v", resNested)
 		}
 	})
 
