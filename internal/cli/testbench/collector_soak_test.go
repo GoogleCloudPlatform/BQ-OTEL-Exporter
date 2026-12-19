@@ -2115,7 +2115,6 @@ func runFakeCollectorHelperMain(mode string) {
 			}
 		}
 		go func() { _ = hcSrv.Serve(hcLis) }()
-		_ = mLis
 		metricsLis = mLis
 	} else if metricsAddr != "" {
 		var mErr error
@@ -2154,12 +2153,13 @@ func runFakeCollectorHelperMain(mode string) {
 	}
 	realGoroutines := os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_GOROUTINES") == "1"
 	var (
-		hasGenGoroutines      bool
-		genGoroutinesStart    int
-		genGoroutinesAfterAck int
-		hasGenUnresolved      bool
-		genUnresolvedOmitAll  bool
-		genUnresolvedVal      int64
+		hasGenGoroutines                bool
+		genGoroutinesStart              int
+		genGoroutinesAfterAck           int
+		hasGenUnresolved                bool
+		genUnresolvedOmitAll            bool
+		genUnresolvedDispatchWithoutRow bool
+		genUnresolvedVal                int64
 	)
 	if rawSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GOROUTINES_BY_GEN")); rawSpec != "" {
 		parts := strings.Split(rawSpec, ",")
@@ -2188,6 +2188,8 @@ func runFakeCollectorHelperMain(mode string) {
 		case "":
 		case "no_exporter_series":
 			genUnresolvedOmitAll = true
+		case "dispatch_without_unresolved":
+			genUnresolvedDispatchWithoutRow = true
 		default:
 			if v, pErr := strconv.ParseInt(entry, 10, 64); pErr == nil {
 				hasGenUnresolved = true
@@ -2240,6 +2242,19 @@ func runFakeCollectorHelperMain(mode string) {
 					"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
 						"otelcol_exporter_queue_size{exporter=%q} 0\n"+
 						"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
+					activeExpID, helper.enqueueFailed.Load(),
+					activeExpID,
+					extraMetrics,
+				)
+				return
+			}
+			if genUnresolvedDispatchWithoutRow {
+				_, _ = fmt.Fprintf(w,
+					"%s"+
+						"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
+						"otelcol_exporter_queue_size{exporter=%q} 0\n"+
+						"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
+					appendBytesLine,
 					activeExpID, helper.enqueueFailed.Load(),
 					activeExpID,
 					extraMetrics,

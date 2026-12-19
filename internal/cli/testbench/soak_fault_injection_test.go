@@ -3557,25 +3557,77 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 			t.Fatalf("gen0 idle -> gen1 0: u2=%v val=%v, want false/0", u2, c2.UnresolvedResults)
 		}
 	})
+
+	t.Run("batch_buffered_no_exporter_dispatch", func(t *testing.T) {
+		// Gen 0 active & reports 0 -> Gen 1 accepted OTLP batches buffered in
+		// the batch processor with zero exporter dispatch (scrapeOK=true,
+		// isCollectorGenerationIdle=true, UnresolvedResults=nil) -> Gen 2 active
+		// & reports 0: must preserve 0 (never latch unavailable).
+		c1, u1 := mergeRollingRestartTelemetry(
+			TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			false, false, false,
+		)
+		bufGenIdle := isCollectorGenerationIdle(true, TelemetrySnapshot{}, 0, 0, collectorMetricsSample{})
+		if !bufGenIdle {
+			t.Fatal("expected valid scrape with zero exporter dispatch to be treated as exporter-idle")
+		}
+		c2, u2 := mergeRollingRestartTelemetry(c1, TelemetrySnapshot{}, true, bufGenIdle, u1)
+		if u2 || c2.UnresolvedResults == nil || *c2.UnresolvedResults != 0 {
+			t.Fatalf("after buffered Gen 1: u2=%v val=%v, want false/0", u2, c2.UnresolvedResults)
+		}
+		c3, u3 := mergeRollingRestartTelemetry(
+			c2, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			true, false, u2,
+		)
+		if u3 || c3.UnresolvedResults == nil || *c3.UnresolvedResults != 0 {
+			t.Fatalf("after Gen 2: u3=%v val=%v, want false/0", u3, c3.UnresolvedResults)
+		}
+
+		// Fail-closed invariant: when NO generation in the run ever exposes
+		// unresolved_results (even if every generation had zero exporter dispatch),
+		// final UnresolvedResults stays nil.
+		n1, nu1 := mergeRollingRestartTelemetry(TelemetrySnapshot{}, TelemetrySnapshot{}, false, true, false)
+		n2, nu2 := mergeRollingRestartTelemetry(n1, TelemetrySnapshot{}, true, true, nu1)
+		if nu2 || n2.UnresolvedResults != nil {
+			t.Fatalf("all-nil run: nu2=%v val=%v, want false/nil", nu2, n2.UnresolvedResults)
+		}
+	})
+
+	t.Run("idle_intermediate_generation", func(t *testing.T) {
+		// Gen 0 active 0 -> Gen 1 idle nil -> Gen 2 active 0 -> final 0.
+		c1, u1 := mergeRollingRestartTelemetry(
+			TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			false, false, false,
+		)
+		c2, u2 := mergeRollingRestartTelemetry(c1, TelemetrySnapshot{}, true, true, u1)
+		if u2 || c2.UnresolvedResults == nil || *c2.UnresolvedResults != 0 {
+			t.Fatalf("after idle Gen 1: u2=%v val=%v, want false/0", u2, c2.UnresolvedResults)
+		}
+		c3, u3 := mergeRollingRestartTelemetry(
+			c2, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			true, false, u2,
+		)
+		if u3 || c3.UnresolvedResults == nil || *c3.UnresolvedResults != 0 {
+			t.Fatalf("after Gen 2: u3=%v val=%v, want false/0", u3, c3.UnresolvedResults)
+		}
+	})
 }
 
 func TestIsCollectorGenerationIdlePredicate(t *testing.T) {
 	t.Parallel()
 
-	if !isCollectorGenerationIdle(true, 0, TelemetrySnapshot{}, 0, 0, collectorMetricsSample{}) {
+	if !isCollectorGenerationIdle(true, TelemetrySnapshot{}, 0, 0, collectorMetricsSample{}) {
 		t.Fatal("expected completely idle generation with valid scrape to return true")
 	}
 	nonIdleCases := []struct {
 		name          string
 		scrapeOK      bool
-		batchesForGen int64
 		telem         TelemetrySnapshot
 		sendFailed    int64
 		enqueueFailed int64
 		sample        collectorMetricsSample
 	}{
 		{name: "failed_scrape", scrapeOK: false},
-		{name: "post_restart_batches", scrapeOK: true, batchesForGen: 1},
 		{name: "acknowledged_rows", scrapeOK: true, telem: TelemetrySnapshot{AcknowledgedRows: 1}},
 		{name: "rejected_rows", scrapeOK: true, telem: TelemetrySnapshot{RejectedRows: 1}},
 		{name: "quarantined_rows", scrapeOK: true, telem: TelemetrySnapshot{QuarantinedRows: 1}},
@@ -3589,7 +3641,7 @@ func TestIsCollectorGenerationIdlePredicate(t *testing.T) {
 	}
 	for _, tc := range nonIdleCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if isCollectorGenerationIdle(tc.scrapeOK, tc.batchesForGen, tc.telem, tc.sendFailed, tc.enqueueFailed, tc.sample) {
+			if isCollectorGenerationIdle(tc.scrapeOK, tc.telem, tc.sendFailed, tc.enqueueFailed, tc.sample) {
 				t.Fatalf("isCollectorGenerationIdle(%s) = true, want false", tc.name)
 			}
 			// Verify non-idle generation omitting UnresolvedResults fails closed to nil.
@@ -3977,8 +4029,37 @@ service:
 	})
 
 	t.Run("two_restarts_active_intermediate_omission_fails_closed_even_when_final_reports_zero", func(t *testing.T) {
-		// Gen 0 reports 0; Gen 1 receives traffic yet omits exporter series (nil);
-		// Gen 2 reports 0. Sticky unresolvedUnavailable must keep UnresolvedResults == nil.
+		// Gen 0 reports 0; Gen 1 shows exporter dispatch evidence (append_bytes > 0)
+		// yet omits unresolved_results (nil); Gen 2 reports 0. Sticky
+		// unresolvedUnavailable must keep UnresolvedResults == nil.
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {20, 20}, {20, 20}},
+			"40:40,40:40,40:40",
+			"0,dispatch_without_unresolved,0",
+			200,
+			4500*time.Millisecond,
+			"collector_restart@1800ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Telemetry.UnresolvedResults != nil {
+			t.Fatalf("UnresolvedResults = %d, want <nil> when intermediate dispatching generation omitted unresolved_results", *res.Telemetry.UnresolvedResults)
+		}
+		if res.BQReconciliation == nil || res.BQReconciliation.UnresolvedResults != nil {
+			t.Fatalf("BQReconciliation = %+v, want non-nil summary with UnresolvedResults=<nil> so strict threshold gates fail closed", res.BQReconciliation)
+		}
+	})
+
+	t.Run("two_restarts_zero_dispatch_intermediate_omission_preserves_zero", func(t *testing.T) {
+		// Gen 0 reports 0; Gen 1 has a valid scrape with zero exporter dispatch
+		// series (modeling a generation whose batch processor had not dispatched
+		// before restart, or an idle intermediate generation); Gen 2 reports 0.
+		// Final UnresolvedResults must remain 0 rather than latching nil.
 		res, err := runRestartCase(
 			t,
 			[][2]int{{20, 20}, {20, 20}, {20, 20}},
@@ -3994,11 +4075,11 @@ service:
 		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
 			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
 		}
-		if res.Telemetry.UnresolvedResults != nil {
-			t.Fatalf("UnresolvedResults = %d, want <nil> when intermediate active generation omitted exporter series", *res.Telemetry.UnresolvedResults)
+		if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 0 {
+			t.Fatalf("UnresolvedResults = %s, want 0 when intermediate generation had zero exporter dispatch", fmtInt64Ptr(res.Telemetry.UnresolvedResults))
 		}
-		if res.BQReconciliation == nil || res.BQReconciliation.UnresolvedResults != nil {
-			t.Fatalf("BQReconciliation = %+v, want non-nil summary with UnresolvedResults=<nil> so strict threshold gates fail closed", res.BQReconciliation)
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed || res.BQReconciliation.UnresolvedResults == nil || *res.BQReconciliation.UnresolvedResults != 0 {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true with UnresolvedResults=0", res.BQReconciliation)
 		}
 	})
 }
@@ -4207,6 +4288,55 @@ service:
 		}
 		t.Logf("idle replacement: restarts=%d fd_delta=%d goroutine_delta=%d",
 			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta)
+	})
+
+	t.Run("rapid_220ms_rolling_restarts_with_lazy_backend_sockets", func(t *testing.T) {
+		// Exercises collector-smoke's rapid @220ms restart cadence with the
+		// production formula settle (55ms) so Restart() and SnapshotForDrain()
+		// must gracefully finish active warm re-baselines rather than canceling
+		// them mid-settle after lazy backend sockets open.
+		res, err := runRealProcCase(t, 300*time.Millisecond, 0, 3*time.Second, 200, "collector_restart@220ms", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("rapid @220ms Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("rapid @220ms Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true", res.BQReconciliation)
+		}
+		t.Logf("rapid @220ms: restarts=%d fd_delta=%d goroutine_delta=%d bq_passed=%v",
+			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta, res.BQReconciliation.Passed)
+	})
+
+	t.Run("late_final_restart_near_duration_boundary", func(t *testing.T) {
+		// collector_restart@2400ms across 5s lands the 2nd restart at 4.8s
+		// (inside the 300ms warm settle window before Duration ends), proving
+		// SnapshotForDrain() completes the active replacement's warm baseline.
+		res, err := runRealProcCase(t, 300*time.Millisecond, 0, 5*time.Second, 160, "collector_restart@2400ms", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("late final restart Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("late final restart Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true", res.BQReconciliation)
+		}
+		t.Logf("late final restart: restarts=%d fd_delta=%d goroutine_delta=%d bq_passed=%v",
+			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta, res.BQReconciliation.Passed)
 	})
 
 	t.Run("genuine_post_warmup_fd_leak_on_restarted_pid_still_caught", func(t *testing.T) {

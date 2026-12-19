@@ -2238,19 +2238,21 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 }
 
 // isCollectorGenerationIdle reports whether a Collector process generation
-// had a valid final metrics scrape, accepted zero OTLP batches, and performed
-// zero exporter or queue activity (including file_storage replay, retries,
-// bytes appended, send/enqueue failures, or residual queue/inflight items).
+// had a valid metrics scrape and zero BigQuery exporter or sending-queue
+// dispatch activity (acknowledged, rejected, quarantined, or replayed rows,
+// retries, append bytes, send/enqueue failures, or residual queue/inflight
+// items). OTLP batches buffered in the Collector's batch processor without
+// dispatching to the BigQuery exporter never trigger synchronous exporter
+// instruments; their true exporter unresolved_results count is 0 rather than a
+// missing metric.
 func isCollectorGenerationIdle(
 	scrapeOK bool,
-	batchesForGen int64,
 	telem TelemetrySnapshot,
 	sendFailed int64,
 	enqueueFailed int64,
 	sample collectorMetricsSample,
 ) bool {
 	return scrapeOK &&
-		batchesForGen == 0 &&
 		telem.AcknowledgedRows == 0 &&
 		telem.RejectedRows == 0 &&
 		telem.QuarantinedRows == 0 &&
@@ -2329,6 +2331,7 @@ type collectorRuntimeHandle struct {
 	warmRebaselineSettle       time.Duration
 	pendingWarmGen             uint64
 	warmCancel                 context.CancelFunc
+	stopIdleCh                 chan struct{}
 	warmWg                     sync.WaitGroup
 	trafficCh                  chan struct{}
 	finalized                  bool
@@ -2393,24 +2396,66 @@ func (h *collectorRuntimeHandle) ConfigureWarmRebaselineSettle(settle time.Durat
 	h.mu.Unlock()
 }
 
-func (h *collectorRuntimeHandle) stopWarmRebaseline() {
+// abortWarmRebaseline hard-cancels any pending post-restart warm re-baseline
+// goroutine and waits for it to exit. Used during shutdown and Close().
+func (h *collectorRuntimeHandle) abortWarmRebaseline() {
 	if h == nil {
 		return
 	}
 	h.mu.Lock()
 	cancel := h.warmCancel
+	stopIdle := h.stopIdleCh
 	h.warmCancel = nil
+	h.stopIdleCh = nil
 	h.pendingWarmGen = 0
 	h.mu.Unlock()
+	if stopIdle != nil {
+		close(stopIdle)
+	}
 	if cancel != nil {
 		cancel()
 	}
 	h.warmWg.Wait()
 }
 
+// finishWarmRebaseline gracefully completes any in-flight warm re-baseline for
+// an active replacement generation while letting idle replacements exit
+// immediately via stopIdleCh. It cancels immediately only when h.procCtx is
+// already cancelled, and waits for h.warmWg so no background /metrics scrapes
+// overlap subsequent FD or telemetry reads.
+func (h *collectorRuntimeHandle) finishWarmRebaseline() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	stopIdle := h.stopIdleCh
+	h.stopIdleCh = nil
+	cancel := h.warmCancel
+	procCancelled := h.procCtx != nil && h.procCtx.Err() != nil
+	h.mu.Unlock()
+	if stopIdle != nil {
+		close(stopIdle)
+	}
+	if procCancelled && cancel != nil {
+		cancel()
+	}
+	h.warmWg.Wait()
+	h.mu.Lock()
+	if h.warmCancel != nil {
+		cancel = h.warmCancel
+		h.warmCancel = nil
+	}
+	h.pendingWarmGen = 0
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (h *collectorRuntimeHandle) runWarmRebaseline(
 	warmCtx context.Context,
 	warmCancel context.CancelFunc,
+	stopIdleCh <-chan struct{},
 	targetGen uint64,
 	targetPID int,
 	metricsAddr string,
@@ -2425,8 +2470,8 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	// Step 1: Wait until the replacement Collector handles its first export
 	// (either a new post-restart OTLP batch via trafficCh/postRestartBatches or
 	// a persisted sending_queue.storage replay observed via /metrics). Idle
-	// replacements never trigger this loop and retain their eager-connected
-	// startup baseline.
+	// replacements exit immediately when stopIdleCh closes and retain their
+	// eager-connected startup baseline.
 	hasExporterActivity := func(s collectorMetricsSample) bool {
 		return s.Telemetry.AcknowledgedRows > 0 ||
 			s.Telemetry.AppendBytesTotal > 0 ||
@@ -2446,6 +2491,14 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 			case <-warmCtx.Done():
 				return
 			case <-doneCh:
+				return
+			case <-stopIdleCh:
+				if h.postRestartBatches.Load() > 0 {
+					break waitActivity
+				}
+				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasExporterActivity(s) {
+					break waitActivity
+				}
 				return
 			case <-h.trafficCh:
 				if h.postRestartBatches.Load() > 0 {
@@ -2488,6 +2541,11 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		if warmCtx.Err() != nil {
 			return
 		}
+		select {
+		case <-doneCh:
+			return
+		default:
+		}
 		sample, sErr = scrapeCollectorMetricsWithRetry(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID, 2)
 		if warmCtx.Err() != nil {
 			return
@@ -2512,6 +2570,11 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	if warmCtx.Err() != nil {
 		return
 	}
+	select {
+	case <-doneCh:
+		return
+	default:
+	}
 	fdCount, fdOK := readFDs(targetPID)
 	if warmCtx.Err() != nil {
 		return
@@ -2519,15 +2582,22 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 
 	// Step 4: One-shot refresh of ONLY per-PID FD and goroutine baselines
 	// (leaving h.baseMetrics at zero so cumulative row accounting is untouched).
+	// Do not reject h.restarting.Load() here because Restart() awaits
+	// finishWarmRebaseline() before reading oldFDBefore/oldGoroutinesBefore and
+	// before advancing h.generation.
 	h.mu.Lock()
-	if h.generation == targetGen && !h.restarting.Load() && h.pendingWarmGen == targetGen && !h.finalized {
-		if fdOK {
-			h.fdBefore = fdCount
-			h.fdBeforeOK = true
-		}
-		if sErr == nil && sample.HasGoroutines {
-			h.goroutinesBefore = sample.Goroutines
-			h.goroutinesBeforeOK = true
+	if h.generation == targetGen && h.pendingWarmGen == targetGen && !h.finalized {
+		select {
+		case <-doneCh:
+		default:
+			if fdOK {
+				h.fdBefore = fdCount
+				h.fdBeforeOK = true
+			}
+			if sErr == nil && sample.HasGoroutines {
+				h.goroutinesBefore = sample.Goroutines
+				h.goroutinesBeforeOK = true
+			}
 		}
 		h.pendingWarmGen = 0
 	}
@@ -2660,6 +2730,10 @@ func (h *collectorRuntimeHandle) Close() {
 	if h == nil {
 		return
 	}
+	h.mu.Lock()
+	h.finalized = true
+	h.mu.Unlock()
+	h.abortWarmRebaseline()
 	h.stopOnce.Do(func() {
 		close(h.stopWatchCh)
 		h.watchWg.Wait()
@@ -2804,24 +2878,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	if readFDs == nil {
 		readFDs = readPIDOpenFDs
 	}
-	warmCancel := h.warmCancel
-	h.warmCancel = nil
-	h.pendingWarmGen = 0
 	h.mu.Unlock()
-
-	if warmCancel != nil {
-		warmCancel()
-	}
-	h.warmWg.Wait()
-
-	h.mu.RLock()
-	oldCPUBefore := h.cpuBeforeSec
-	oldCPUBeforeOK := h.cpuBeforeOK
-	oldFDBefore := h.fdBefore
-	oldFDBeforeOK := h.fdBeforeOK
-	oldGoroutinesBefore := h.goroutinesBefore
-	oldGoroutinesBeforeOK := h.goroutinesBeforeOK
-	h.mu.RUnlock()
 
 	oldTerminated := false
 	restarted := false
@@ -2854,6 +2911,15 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	// mid-RPC disconnects.
 	h.waitInflightRPCs(h.procCtx, 500*time.Millisecond)
 	if err := h.procCtx.Err(); err != nil {
+		h.abortWarmRebaseline()
+		return err
+	}
+
+	// Complete any in-flight warm re-baseline for an active outgoing generation
+	// (idle generations exit immediately) before reading its FD/goroutine
+	// baselines or scraping preSample / fdNow.
+	h.finishWarmRebaseline()
+	if err := h.procCtx.Err(); err != nil {
 		return err
 	}
 
@@ -2862,6 +2928,12 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	// final metrics snapshot. Bounded so fault-held queues still restart and
 	// replay via file_storage.
 	h.mu.RLock()
+	oldCPUBefore := h.cpuBeforeSec
+	oldCPUBeforeOK := h.cpuBeforeOK
+	oldFDBefore := h.fdBefore
+	oldFDBeforeOK := h.fdBeforeOK
+	oldGoroutinesBefore := h.goroutinesBefore
+	oldGoroutinesBeforeOK := h.goroutinesBeforeOK
 	waitCfg := h.batchWaitCfg
 	fakeSrv := h.fakeSrv
 	targetTableKey := h.targetTableKey
@@ -2975,11 +3047,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.mu.Lock()
 	deltaTelem, deltaSF := diffCollectorTelemetry(oldBase, preSample)
 	deltaEF := max(int64(0), preSample.EnqueueFailed-oldBase.EnqueueFailed)
-	prevBatches := h.postRestartBatches.Load()
-	if h.restartsCompleted == 0 && submittedAtBoundary > 0 && prevBatches == 0 {
-		prevBatches = submittedAtBoundary
-	}
-	prevIdle := isCollectorGenerationIdle(true, prevBatches, deltaTelem, deltaSF, deltaEF, preSample)
+	prevIdle := isCollectorGenerationIdle(true, deltaTelem, deltaSF, deltaEF, preSample)
 	h.carriedTelem, h.unresolvedUnavailable = mergeRollingRestartTelemetry(
 		h.carriedTelem, deltaTelem, h.restartsCompleted > 0, prevIdle, h.unresolvedUnavailable,
 	)
@@ -3031,6 +3099,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		startWarm   bool
 		warmCtx     context.Context
 		newWarmCanc context.CancelFunc
+		stopIdle    chan struct{}
 		warmSettle  time.Duration
 		warmWaitCfg collectorBatchWaitConfig
 	)
@@ -3042,7 +3111,9 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 			}
 		}
 		warmCtx, newWarmCanc = context.WithCancel(h.procCtx)
+		stopIdle = make(chan struct{})
 		h.warmCancel = newWarmCanc
+		h.stopIdleCh = stopIdle
 		h.pendingWarmGen = newGen
 		warmSettle = h.warmRebaselineSettle
 		warmWaitCfg = h.batchWaitCfg
@@ -3053,7 +3124,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.mu.Unlock()
 
 	if startWarm {
-		go h.runWarmRebaseline(warmCtx, newWarmCanc, newGen, newProc.cmd.Process.Pid, newProc.metricsAddr, newProc.doneCh, warmSettle, warmWaitCfg, readFDs)
+		go h.runWarmRebaseline(warmCtx, newWarmCanc, stopIdle, newGen, newProc.cmd.Process.Pid, newProc.metricsAddr, newProc.doneCh, warmSettle, warmWaitCfg, readFDs)
 	}
 
 	select {
@@ -3064,7 +3135,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 }
 
 func (h *collectorRuntimeHandle) SnapshotForDrain() collectorDrainSnapshot {
-	h.stopWarmRebaseline()
+	h.finishWarmRebaseline()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return collectorDrainSnapshot{
@@ -3208,7 +3279,7 @@ func (h *collectorRuntimeHandle) FinalizeActiveShutdown(ctxErr error) error {
 	h.mu.Lock()
 	h.finalized = true
 	h.mu.Unlock()
-	h.stopWarmRebaseline()
+	h.abortWarmRebaseline()
 	h.stopOnce.Do(func() {
 		close(h.stopWatchCh)
 		h.watchWg.Wait()
@@ -3861,8 +3932,19 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	metricsAddr := started.metricsAddr
 	terminateCollector := started.terminate
 
-	metricsClientHTTP := &http.Client{Timeout: 2 * time.Second}
-	defer metricsClientHTTP.CloseIdleConnections()
+	var metricsTransport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		metricsTransport = base.Clone()
+	} else {
+		metricsTransport = &http.Transport{}
+	}
+	metricsTransport.MaxConnsPerHost = 1
+	metricsTransport.MaxIdleConnsPerHost = 1
+	metricsClientHTTP := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: metricsTransport,
+	}
+	defer metricsTransport.CloseIdleConnections()
 
 	conn, err := dialCollectorOTLPClient(otlpAddr)
 	if err != nil {
@@ -4182,7 +4264,6 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			for _, rule := range faultSched.Rules {
 				if rule.Kind == FaultKindCollectorRestart && rule.Interval > 0 {
 					warmSettle = min(warmSettle, max(50*time.Millisecond, rule.Interval/4))
-					break
 				}
 			}
 		}
@@ -4490,14 +4571,9 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	if !finalScrapeOK && (curTelem.UnresolvedResults == nil || *curTelem.UnresolvedResults <= 0) {
 		curTelem.UnresolvedResults = nil
 	}
-	curBatches := drainSnap.postRestartBatches
-	if drainSnap.restartsCompleted == 0 {
-		curBatches = steadyStats.batchesAttempted
-	}
-	curIdleAfterRestart := drainSnap.restartsCompleted > 0 &&
-		isCollectorGenerationIdle(finalScrapeOK, curBatches, curTelem, curSendFailed, curEnqueueFailed, afterMetrics)
+	curIdle := isCollectorGenerationIdle(finalScrapeOK, curTelem, curSendFailed, curEnqueueFailed, afterMetrics)
 	telem, _ := mergeRollingRestartTelemetry(
-		carriedTelem, curTelem, drainSnap.restartsCompleted > 0, curIdleAfterRestart, drainSnap.unresolvedUnavailable,
+		carriedTelem, curTelem, drainSnap.restartsCompleted > 0, curIdle, drainSnap.unresolvedUnavailable,
 	)
 	deltaSendFailed := carriedSendFailed + curSendFailed
 	deltaEnqueueFailed := carriedEnqueueFailed + curEnqueueFailed
