@@ -3439,7 +3439,10 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 	t.Run("positive_pre_restart_leak_survives_zero_post_restart_scrape", func(t *testing.T) {
 		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(2)}
 		b := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
-		got := mergeRollingRestartTelemetry(a, b, true, false)
+		got, unavail := mergeRollingRestartTelemetry(a, b, true, false, false)
+		if unavail {
+			t.Fatalf("unavail = true, want false")
+		}
 		if got.UnresolvedResults == nil || *got.UnresolvedResults != 2 {
 			t.Fatalf("UnresolvedResults = %v, want 2", got.UnresolvedResults)
 		}
@@ -3448,7 +3451,10 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 	t.Run("positive_pre_restart_leak_survives_nil_post_restart_scrape", func(t *testing.T) {
 		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(2)}
 		b := TelemetrySnapshot{UnresolvedResults: nil}
-		got := mergeRollingRestartTelemetry(a, b, true, false)
+		got, unavail := mergeRollingRestartTelemetry(a, b, true, false, false)
+		if !unavail {
+			t.Fatalf("unavail = false, want true when non-idle generation omits metric")
+		}
 		if got.UnresolvedResults == nil || *got.UnresolvedResults != 2 {
 			t.Fatalf("UnresolvedResults = %v, want 2", got.UnresolvedResults)
 		}
@@ -3457,7 +3463,10 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 	t.Run("zero_pre_restart_carries_forward_on_idle_final_restart", func(t *testing.T) {
 		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
 		b := TelemetrySnapshot{UnresolvedResults: nil}
-		got := mergeRollingRestartTelemetry(a, b, true, true)
+		got, unavail := mergeRollingRestartTelemetry(a, b, true, true, false)
+		if unavail {
+			t.Fatalf("unavail = true, want false for idle final restart")
+		}
 		if got.UnresolvedResults == nil || *got.UnresolvedResults != 0 {
 			t.Fatalf("UnresolvedResults = %v, want 0 for idle final restart", got.UnresolvedResults)
 		}
@@ -3466,9 +3475,187 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 	t.Run("zero_pre_restart_with_missing_active_post_restart_scrape_stays_nil", func(t *testing.T) {
 		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
 		b := TelemetrySnapshot{UnresolvedResults: nil, AcknowledgedRows: 10}
-		got := mergeRollingRestartTelemetry(a, b, true, false)
+		got, unavail := mergeRollingRestartTelemetry(a, b, true, false, false)
+		if !unavail {
+			t.Fatalf("unavail = false, want true")
+		}
 		if got.UnresolvedResults != nil {
 			t.Fatalf("UnresolvedResults = %d, want nil when active post-restart Collector omits metric", *got.UnresolvedResults)
+		}
+	})
+
+	t.Run("single_restart_active_omit_then_zero_fails_closed_nil", func(t *testing.T) {
+		// Gen 0 active & omits UnresolvedResults -> Restart #1 latches unavail=true.
+		carried, unavail := mergeRollingRestartTelemetry(
+			TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: nil},
+			false, false, false,
+		)
+		if !unavail || carried.UnresolvedResults != nil {
+			t.Fatalf("after Restart #1: unavail=%v unresolved=%v, want true/nil", unavail, carried.UnresolvedResults)
+		}
+		// Gen 1 active & reports 0 -> sticky unavail forces nil (never heals back to 0).
+		final, finalUnavail := mergeRollingRestartTelemetry(
+			carried, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			true, false, unavail,
+		)
+		if !finalUnavail || final.UnresolvedResults != nil {
+			t.Fatalf("after Gen 1: unavail=%v unresolved=%v, want true/nil", finalUnavail, final.UnresolvedResults)
+		}
+	})
+
+	t.Run("two_restarts_zero_then_active_omit_then_zero_fails_closed_nil", func(t *testing.T) {
+		// Gen 0 reports 0.
+		c1, u1 := mergeRollingRestartTelemetry(
+			TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			false, false, false,
+		)
+		if u1 || c1.UnresolvedResults == nil || *c1.UnresolvedResults != 0 {
+			t.Fatalf("step 1: u1=%v val=%v, want false/0", u1, c1.UnresolvedResults)
+		}
+		// Gen 1 active & omits UnresolvedResults -> latches unavail=true, drops 0 to nil.
+		c2, u2 := mergeRollingRestartTelemetry(
+			c1, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: nil},
+			true, false, u1,
+		)
+		if !u2 || c2.UnresolvedResults != nil {
+			t.Fatalf("step 2: u2=%v val=%v, want true/nil", u2, c2.UnresolvedResults)
+		}
+		// Gen 2 active & reports 0 -> sticky unavail keeps nil!
+		c3, u3 := mergeRollingRestartTelemetry(
+			c2, TelemetrySnapshot{AcknowledgedRows: 8, UnresolvedResults: int64Ptr(0)},
+			true, false, u2,
+		)
+		if !u3 || c3.UnresolvedResults != nil {
+			t.Fatalf("step 3: u3=%v val=%v, want true/nil", u3, c3.UnresolvedResults)
+		}
+	})
+
+	t.Run("two_restarts_positive_leak_never_masked_by_omit_or_zero", func(t *testing.T) {
+		// omit -> 5 -> 0 must preserve 5.
+		c1, u1 := mergeRollingRestartTelemetry(TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 4}, false, false, false)
+		c2, u2 := mergeRollingRestartTelemetry(c1, TelemetrySnapshot{AcknowledgedRows: 4, UnresolvedResults: int64Ptr(5)}, true, false, u1)
+		c3, u3 := mergeRollingRestartTelemetry(c2, TelemetrySnapshot{AcknowledgedRows: 4, UnresolvedResults: int64Ptr(0)}, true, false, u2)
+		if !u3 || c3.UnresolvedResults == nil || *c3.UnresolvedResults != 5 {
+			t.Fatalf("omit->5->0: u3=%v val=%v, want true/5", u3, c3.UnresolvedResults)
+		}
+		// 5 -> omit -> 0 must also preserve 5.
+		d1, du1 := mergeRollingRestartTelemetry(TelemetrySnapshot{}, TelemetrySnapshot{AcknowledgedRows: 4, UnresolvedResults: int64Ptr(5)}, false, false, false)
+		d2, du2 := mergeRollingRestartTelemetry(d1, TelemetrySnapshot{AcknowledgedRows: 4}, true, false, du1)
+		d3, du3 := mergeRollingRestartTelemetry(d2, TelemetrySnapshot{AcknowledgedRows: 4, UnresolvedResults: int64Ptr(0)}, true, false, du2)
+		if !du3 || d3.UnresolvedResults == nil || *d3.UnresolvedResults != 5 {
+			t.Fatalf("5->omit->0: du3=%v val=%v, want true/5", du3, d3.UnresolvedResults)
+		}
+	})
+
+	t.Run("gen0_genuinely_idle_before_first_restart_does_not_latch_unavail", func(t *testing.T) {
+		c1, u1 := mergeRollingRestartTelemetry(TelemetrySnapshot{}, TelemetrySnapshot{}, false, true, false)
+		if u1 || c1.UnresolvedResults != nil {
+			t.Fatalf("gen0 idle: u1=%v val=%v, want false/nil", u1, c1.UnresolvedResults)
+		}
+		c2, u2 := mergeRollingRestartTelemetry(c1, TelemetrySnapshot{AcknowledgedRows: 4, UnresolvedResults: int64Ptr(0)}, true, false, u1)
+		if u2 || c2.UnresolvedResults == nil || *c2.UnresolvedResults != 0 {
+			t.Fatalf("gen0 idle -> gen1 0: u2=%v val=%v, want false/0", u2, c2.UnresolvedResults)
+		}
+	})
+}
+
+func TestIsCollectorGenerationIdlePredicate(t *testing.T) {
+	t.Parallel()
+
+	if !isCollectorGenerationIdle(true, 0, TelemetrySnapshot{}, 0, 0, collectorMetricsSample{}) {
+		t.Fatal("expected completely idle generation with valid scrape to return true")
+	}
+	nonIdleCases := []struct {
+		name          string
+		scrapeOK      bool
+		batchesForGen int64
+		telem         TelemetrySnapshot
+		sendFailed    int64
+		enqueueFailed int64
+		sample        collectorMetricsSample
+	}{
+		{name: "failed_scrape", scrapeOK: false},
+		{name: "post_restart_batches", scrapeOK: true, batchesForGen: 1},
+		{name: "acknowledged_rows", scrapeOK: true, telem: TelemetrySnapshot{AcknowledgedRows: 1}},
+		{name: "rejected_rows", scrapeOK: true, telem: TelemetrySnapshot{RejectedRows: 1}},
+		{name: "quarantined_rows", scrapeOK: true, telem: TelemetrySnapshot{QuarantinedRows: 1}},
+		{name: "replayed_rows", scrapeOK: true, telem: TelemetrySnapshot{ReplayedRows: 1}},
+		{name: "retries", scrapeOK: true, telem: TelemetrySnapshot{Retries: 1}},
+		{name: "append_bytes", scrapeOK: true, telem: TelemetrySnapshot{AppendBytesTotal: 128}},
+		{name: "send_failed", scrapeOK: true, sendFailed: 1},
+		{name: "enqueue_failed", scrapeOK: true, enqueueFailed: 1},
+		{name: "queue_size", scrapeOK: true, sample: collectorMetricsSample{QueueSize: 1}},
+		{name: "inflight_requests", scrapeOK: true, sample: collectorMetricsSample{InflightRequests: 1}},
+	}
+	for _, tc := range nonIdleCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if isCollectorGenerationIdle(tc.scrapeOK, tc.batchesForGen, tc.telem, tc.sendFailed, tc.enqueueFailed, tc.sample) {
+				t.Fatalf("isCollectorGenerationIdle(%s) = true, want false", tc.name)
+			}
+			// Verify non-idle generation omitting UnresolvedResults fails closed to nil.
+			got, unavail := mergeRollingRestartTelemetry(
+				TelemetrySnapshot{UnresolvedResults: int64Ptr(0)},
+				tc.telem,
+				true,
+				false,
+				false,
+			)
+			if !unavail || got.UnresolvedResults != nil {
+				t.Fatalf("non-idle %s omitting metric: unavail=%v unresolved=%v, want true/nil", tc.name, unavail, got.UnresolvedResults)
+			}
+		})
+	}
+}
+
+func TestCollectorRuntimeHandlePerPIDAccountingGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive_carried_delta_not_masked_by_negative_current_pid_delta", func(t *testing.T) {
+		h := &collectorRuntimeHandle{
+			carriedFDDelta:        6,
+			fdBefore:              30,
+			fdBeforeOK:            true,
+			carriedGoroutineDelta: 8,
+			goroutinesBefore:      50,
+			goroutinesBeforeOK:    true,
+		}
+		if d, ok := h.ComputeFDDelta(20, true); !ok || d != 6 {
+			t.Fatalf("ComputeFDDelta(20) = (%d, %v), want (6, true)", d, ok)
+		}
+		if d, ok := h.ComputeGoroutineDelta(35, true); !ok || d != 8 {
+			t.Fatalf("ComputeGoroutineDelta(35) = (%d, %v), want (8, true)", d, ok)
+		}
+	})
+
+	t.Run("unavailable_latches_force_fail_closed_even_when_current_probe_succeeds", func(t *testing.T) {
+		h := &collectorRuntimeHandle{
+			fdBefore:              20,
+			fdBeforeOK:            true,
+			fdUnavailable:         true,
+			goroutinesBefore:      40,
+			goroutinesBeforeOK:    true,
+			goroutinesUnavailable: true,
+		}
+		if d, ok := h.ComputeFDDelta(20, true); ok {
+			t.Fatalf("ComputeFDDelta with fdUnavailable=true returned (%d, true), want (0, false)", d)
+		}
+		if d, ok := h.ComputeGoroutineDelta(40, true); ok {
+			t.Fatalf("ComputeGoroutineDelta with goroutinesUnavailable=true returned (%d, true), want (0, false)", d)
+		}
+	})
+
+	t.Run("zero_carried_delta_preserves_negative_current_pid_delta", func(t *testing.T) {
+		h := &collectorRuntimeHandle{
+			fdBefore:           30,
+			fdBeforeOK:         true,
+			goroutinesBefore:   50,
+			goroutinesBeforeOK: true,
+		}
+		if d, ok := h.ComputeFDDelta(24, true); !ok || d != -6 {
+			t.Fatalf("ComputeFDDelta(24) = (%d, %v), want (-6, true)", d, ok)
+		}
+		if d, ok := h.ComputeGoroutineDelta(45, true); !ok || d != -5 {
+			t.Fatalf("ComputeGoroutineDelta(45) = (%d, %v), want (-5, true)", d, ok)
 		}
 	})
 }
@@ -3740,5 +3927,303 @@ service:
 		if res.Memory.GoroutineDelta != nil {
 			t.Fatalf("Memory.GoroutineDelta = %s, want <nil> when replacement PID omits go_goroutines", fmtIntPtr(res.Memory.GoroutineDelta))
 		}
+	})
+
+	t.Run("failed_old_pid_fd_and_goroutine_probes_at_restart_latch_nil", func(t *testing.T) {
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, -1}, {18, 18}},
+			"omit,40:40",
+			"0,0",
+			40,
+			1500*time.Millisecond,
+			"collector_restart@220ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.Memory.FDDelta != nil {
+			t.Fatalf("Memory.FDDelta = %s, want <nil> when old PID FD probe fails at restart boundary", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta != nil {
+			t.Fatalf("Memory.GoroutineDelta = %s, want <nil> when old PID goroutine probe is omitted", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+	})
+
+	t.Run("negative_deltas_on_other_pids_never_cancel_positive_leak_across_two_restarts", func(t *testing.T) {
+		// Gen 0: 20->14 (-6, not carried); Gen 1: 18->28 (+10, carried); Gen 2: 30->22 (-8, clamped to 0).
+		// Wait: use 1800ms restart interval over 4500ms so all 3 generations run cleanly with traffic.
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 14}, {18, 28}, {30, 22}},
+			"40:34,40:50,50:42",
+			"0,0,0",
+			200,
+			4500*time.Millisecond,
+			"collector_restart@1800ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 10 {
+			t.Fatalf("Memory.FDDelta = %s, want +10 (negative PID deltas must neither offset carried nor future leaks)", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta != 10 {
+			t.Fatalf("Memory.GoroutineDelta = %s, want +10 (negative PID deltas must neither offset carried nor future leaks)", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+	})
+
+	t.Run("two_restarts_active_intermediate_omission_fails_closed_even_when_final_reports_zero", func(t *testing.T) {
+		// Gen 0 reports 0; Gen 1 receives traffic yet omits exporter series (nil);
+		// Gen 2 reports 0. Sticky unresolvedUnavailable must keep UnresolvedResults == nil.
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {20, 20}, {20, 20}},
+			"40:40,40:40,40:40",
+			"0,no_exporter_series,0",
+			200,
+			4500*time.Millisecond,
+			"collector_restart@1800ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Telemetry.UnresolvedResults != nil {
+			t.Fatalf("UnresolvedResults = %d, want <nil> when intermediate active generation omitted exporter series", *res.Telemetry.UnresolvedResults)
+		}
+		if res.BQReconciliation == nil || res.BQReconciliation.UnresolvedResults != nil {
+			t.Fatalf("BQReconciliation = %+v, want non-nil summary with UnresolvedResults=<nil> so strict threshold gates fail closed", res.BQReconciliation)
+		}
+	})
+}
+
+func TestCollectorRollingRestartRealProcFDAndGoroutineBaseline(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("real /proc/<pid>/fd rolling-restart baseline probe requires Linux")
+	}
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Persistent TCP backend listener simulating a lazily initialized BigQuery
+	// Write API / GCS offload connection pool inside each Collector process.
+	var lc net.ListenConfig
+	backendLis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen lazy backend: %v", err)
+	}
+	var (
+		backendConnsMu sync.Mutex
+		backendConns   []net.Conn
+		backendWg      sync.WaitGroup
+	)
+	backendWg.Add(1)
+	go func() {
+		defer backendWg.Done()
+		for {
+			c, aErr := backendLis.Accept()
+			if aErr != nil {
+				return
+			}
+			backendConnsMu.Lock()
+			backendConns = append(backendConns, c)
+			backendConnsMu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = backendLis.Close()
+		backendConnsMu.Lock()
+		for _, c := range backendConns {
+			_ = c.Close()
+		}
+		backendConnsMu.Unlock()
+		backendWg.Wait()
+	})
+
+	runRealProcCase := func(
+		t *testing.T,
+		warmup time.Duration,
+		warmSettle time.Duration,
+		duration time.Duration,
+		targetRate int,
+		faultSchedule string,
+		leakSpec string,
+	) (SignalResult, error) {
+		t.Helper()
+		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
+		genFile := filepath.Join(t.TempDir(), "gen.txt")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_REAL_GOROUTINES", "1")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_LAZY_BACKEND_ADDR", backendLis.Addr().String())
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_LEAK_FD_ON_GEN", leakSpec)
+
+		queueDir := t.TempDir()
+		cfgPath := filepath.Join(t.TempDir(), "collector-real-proc.yaml")
+		collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+		if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    binPath,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			TargetRate:      targetRate,
+			WarmupDuration:  warmup,
+			Duration:        duration,
+			CallTimeout:     10 * time.Second,
+			FaultSchedule:   faultSchedule,
+			ReconcileBQ:     true,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+		var rssTick atomic.Int64
+		baseTime := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+		probes := collectorProcessSampler{
+			now: func() time.Time {
+				return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
+			},
+			// Keep RSS steady to isolate real Linux /proc/<pid>/fd and real
+			// runtime.NumGoroutine() from -race test-binary RSS jitter over short runs.
+			readMemMB: func(int) (float64, float64, bool) {
+				rssTick.Add(1)
+				return 128.0, 128.0, true
+			},
+			readFDs:               readPIDOpenFDs,
+			postRestartWarmSettle: warmSettle,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		res, _, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+		return res, hardErr
+	}
+
+	fmtIntPtr := func(p *int) string {
+		if p == nil {
+			return "<nil>"
+		}
+		return fmt.Sprintf("%d", *p)
+	}
+
+	t.Run("no_restart_control", func(t *testing.T) {
+		res, err := runRealProcCase(t, 200*time.Millisecond, 0, 500*time.Millisecond, 80, "", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("control Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("control Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		t.Logf("control: fd_delta=%d goroutine_delta=%d", *res.Memory.FDDelta, *res.Memory.GoroutineDelta)
+	})
+
+	t.Run("three_healthy_rolling_restarts_with_lazy_backend_sockets", func(t *testing.T) {
+		// 1800ms interval across 7100ms triggers 3 restarts with >= 400ms of active
+		// traffic on every generation (including Gen 3) even under -race, allowing
+		// the 100ms post-restart warm re-baseline to absorb lazy backend sockets.
+		res, err := runRealProcCase(t, 250*time.Millisecond, 100*time.Millisecond, 7100*time.Millisecond, 160, "collector_restart@1800ms", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 3 {
+			t.Fatalf("expected >= 3 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("3-restart Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("3-restart Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true", res.BQReconciliation)
+		}
+		t.Logf("3-restart: restarts=%d fd_delta=%d goroutine_delta=%d bq_passed=%v",
+			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta, res.BQReconciliation.Passed)
+	})
+
+	t.Run("idle_replacement_after_restart_reports_non_positive_deltas", func(t *testing.T) {
+		// Budget of 8 rows (2 batches at t=0ms and t=100ms) exhausts before
+		// collector_restart@180ms fires, leaving PID 2 idle; eager Connect +
+		// metrics scrape before FD read must keep fd_delta <= 0 and goroutine_delta <= 0.
+		res, err := runRealProcCase(t, 200*time.Millisecond, 100*time.Millisecond, 200*time.Millisecond, 40, "collector_restart@180ms", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected >= 1 restart, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("idle replacement Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("idle replacement Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		t.Logf("idle replacement: restarts=%d fd_delta=%d goroutine_delta=%d",
+			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta)
+	})
+
+	t.Run("genuine_post_warmup_fd_leak_on_restarted_pid_still_caught", func(t *testing.T) {
+		// 2500ms interval across 4900ms triggers strictly 1 restart (accounting
+		// for ~1s -race child restart overhead), leaving >1s of active Gen 1
+		// traffic so the 80ms warm re-baseline completes cleanly before Gen 1
+		// opens 3 leaked pipe pairs (6 FDs) at 400ms after first export.
+		res, err := runRealProcCase(t, 200*time.Millisecond, 80*time.Millisecond, 4900*time.Millisecond, 160, "collector_restart@2500ms", "1:400:3")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected >= 1 restart, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta < 6 {
+			t.Fatalf("leaking replacement Memory.FDDelta = %s, want >= 6 (3 leaked pipe pairs)", fmtIntPtr(res.Memory.FDDelta))
+		}
+		t.Logf("post-warmup leak caught: restarts=%d fd_delta=%d", res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta)
 	})
 }

@@ -106,7 +106,23 @@ fi
 
 _extra_reconcile_bq=0
 if [[ $# -gt 0 ]]; then
+  _skip_next_arg=0
   for _arg in "$@"; do
+    if [[ "${_skip_next_arg}" == "1" ]]; then
+      _skip_next_arg=0
+      continue
+    fi
+    case "${_arg}" in
+      --)
+        break
+        ;;
+      -*)
+        ;;
+      *)
+        # Go's flag package stops flag parsing at the first positional argument.
+        break
+        ;;
+    esac
     if [[ -n "${SOAK_FAULT_SCHEDULE}" ]]; then
       case "${_arg}" in
         -fault-schedule|--fault-schedule|-fault-schedule=*|--fault-schedule=*)
@@ -143,6 +159,22 @@ if [[ $# -gt 0 ]]; then
           ;;
       esac
     fi
+    case "${_arg}" in
+      -mode|--mode|-collector-bin|--collector-bin|-collector-config|--collector-config|\
+      -signals|--signals|-workload-profile|--workload-profile|-resource-attrs|--resource-attrs|\
+      -rate|--rate|-duration|--duration|-max-procs|--max-procs|\
+      -cpuprofile|--cpuprofile|-memprofile|--memprofile|\
+      -batch-size|--batch-size|-workers|--workers|\
+      -stream-pool-size|--stream-pool-size|-stream-pool-sweep|--stream-pool-sweep|\
+      -connection-pool-size|--connection-pool-size|-max-inflight-requests|--max-inflight-requests|\
+      -max-request-bytes|--max-request-bytes|-compression|--compression|-payload-bytes|--payload-bytes|\
+      -offload-dir|--offload-dir|-offload-gcs-bucket|--offload-gcs-bucket|-offload-threshold-bytes|--offload-threshold-bytes|\
+      -simulate-ack-delay|--simulate-ack-delay|-simulate-throttle-every|--simulate-throttle-every|\
+      -fault-schedule|--fault-schedule|-call-timeout|--call-timeout|\
+      -project|--project|-dataset|--dataset|-location|--location|-format|--format|-json-out|--json-out)
+        _skip_next_arg=1
+        ;;
+    esac
   done
 fi
 

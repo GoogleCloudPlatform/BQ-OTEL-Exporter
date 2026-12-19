@@ -1381,6 +1381,16 @@ type fakeCollectorHelperServer struct {
 	steadyWarmupReplayed bool
 	pendingSigtermMu     sync.Mutex
 	pendingSigtermRows   [][]byte
+	lazyBackendAddr      string
+	lazyBackendOnce      sync.Once
+	lazyBackendMu        sync.Mutex
+	lazyBackendConn      net.Conn
+	leakFDTargetAfter    time.Duration
+	leakFDCount          int
+	firstExportAtMu      sync.Mutex
+	firstExportAt        time.Time
+	leakFDOnce           sync.Once
+	leakedFiles          []*os.File
 }
 
 func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Context, rawPayload string) error {
@@ -1537,6 +1547,33 @@ func (s *fakeCollectorHelperServer) appendRowsToBQFake(ctx context.Context, ids 
 }
 
 func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	if s.lazyBackendAddr != "" {
+		s.lazyBackendOnce.Do(func() {
+			var d net.Dialer
+			if c, err := d.DialContext(ctx, "tcp", s.lazyBackendAddr); err == nil {
+				s.lazyBackendMu.Lock()
+				s.lazyBackendConn = c
+				s.lazyBackendMu.Unlock()
+			}
+		})
+	}
+	if s.leakFDCount > 0 {
+		s.firstExportAtMu.Lock()
+		if s.firstExportAt.IsZero() {
+			s.firstExportAt = time.Now()
+		}
+		elapsed := time.Since(s.firstExportAt)
+		s.firstExportAtMu.Unlock()
+		if elapsed >= s.leakFDTargetAfter {
+			s.leakFDOnce.Do(func() {
+				for range s.leakFDCount {
+					if r, w, err := os.Pipe(); err == nil {
+						s.leakedFiles = append(s.leakedFiles, r, w)
+					}
+				}
+			})
+		}
+	}
 	n := req.Logs().LogRecordCount()
 	seq := s.batchSeq.Add(1)
 	resp := plogotlp.NewExportResponse()
@@ -2032,6 +2069,7 @@ func runFakeCollectorHelperMain(mode string) {
 	go func() { _ = grpcSrv.Serve(otlpLis) }()
 
 	var hcLis net.Listener
+	var metricsLis net.Listener
 	if hcEndpoint != "" {
 		var simulatedRealHold net.Listener
 		if holdAttempt, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_LISTEN_COLLIDE_ATTEMPT")); holdAttempt > 0 && attemptNum == holdAttempt {
@@ -2057,7 +2095,39 @@ func runFakeCollectorHelperMain(mode string) {
 			w.WriteHeader(http.StatusOK)
 		})
 		hcSrv := &http.Server{Handler: hcMux, ReadHeaderTimeout: 2 * time.Second}
+		// Bind metrics listener before starting hcSrv or incrementing
+		// GO_WANT_FAKE_COLLECTOR_GENERATION_FILE so loopback port-bind retries
+		// cannot skip a generation index or advertise readiness early.
+		var mLis net.Listener
+		if metricsAddr != "" {
+			var mErr error
+			mLis, mErr = net.Listen("tcp", metricsAddr)
+			if mErr != nil {
+				_ = otlpLis.Close()
+				if hcLis != nil {
+					_ = hcLis.Close()
+				}
+				if recordCollideAttempt != nil {
+					recordCollideAttempt(listenOutcome(mErr))
+				}
+				_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
+				os.Exit(2)
+			}
+		}
 		go func() { _ = hcSrv.Serve(hcLis) }()
+		_ = mLis
+		metricsLis = mLis
+	} else if metricsAddr != "" {
+		var mErr error
+		metricsLis, mErr = net.Listen("tcp", metricsAddr)
+		if mErr != nil {
+			_ = otlpLis.Close()
+			if recordCollideAttempt != nil {
+				recordCollideAttempt(listenOutcome(mErr))
+			}
+			_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
+			os.Exit(2)
+		}
 	}
 
 	fakeGen := 0
@@ -2069,6 +2139,20 @@ func runFakeCollectorHelperMain(mode string) {
 		}
 		_ = os.WriteFile(genFile, []byte(strconv.Itoa(fakeGen+1)), 0o600)
 	}
+	helper.lazyBackendAddr = strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_LAZY_BACKEND_ADDR"))
+	if leakSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_LEAK_FD_ON_GEN")); leakSpec != "" {
+		parts := strings.Split(leakSpec, ":")
+		if len(parts) == 3 {
+			targetGen, gErr := strconv.Atoi(strings.TrimSpace(parts[0]))
+			afterMs, aErr := strconv.Atoi(strings.TrimSpace(parts[1]))
+			count, cErr := strconv.Atoi(strings.TrimSpace(parts[2]))
+			if gErr == nil && aErr == nil && cErr == nil && fakeGen == targetGen && count > 0 {
+				helper.leakFDTargetAfter = time.Duration(afterMs) * time.Millisecond
+				helper.leakFDCount = count
+			}
+		}
+	}
+	realGoroutines := os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_GOROUTINES") == "1"
 	var (
 		hasGenGoroutines      bool
 		genGoroutinesStart    int
@@ -2112,19 +2196,8 @@ func runFakeCollectorHelperMain(mode string) {
 		}
 	}
 
-	if metricsAddr != "" {
-		mLis, mErr := net.Listen("tcp", metricsAddr)
-		if mErr != nil {
-			_ = otlpLis.Close()
-			if hcLis != nil {
-				_ = hcLis.Close()
-			}
-			if recordCollideAttempt != nil {
-				recordCollideAttempt(listenOutcome(mErr))
-			}
-			_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
-			os.Exit(2)
-		}
+	if metricsLis != nil {
+		mLis := metricsLis
 		mMux := http.NewServeMux()
 		mMux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 			acked := helper.ackedRows.Load()
@@ -2147,7 +2220,9 @@ func runFakeCollectorHelperMain(mode string) {
 					rssBytes, goroutines,
 				)
 			}
-			if hasGenGoroutines {
+			if realGoroutines {
+				extraMetrics += fmt.Sprintf("go_goroutines %d\n", runtime.NumGoroutine())
+			} else if hasGenGoroutines {
 				gVal := genGoroutinesStart
 				if acked > 0 {
 					gVal = genGoroutinesAfterAck
@@ -2228,6 +2303,14 @@ func runFakeCollectorHelperMain(mode string) {
 		}
 	}
 	grpcSrv.Stop()
+	helper.lazyBackendMu.Lock()
+	if helper.lazyBackendConn != nil {
+		_ = helper.lazyBackendConn.Close()
+	}
+	helper.lazyBackendMu.Unlock()
+	for _, f := range helper.leakedFiles {
+		_ = f.Close()
+	}
 	if mode == "exit_error_on_sigterm" || mode == "drain_stall_exit_error_on_sigterm" {
 		_, _ = os.Stderr.WriteString("post-drain fatal exit\n")
 		os.Exit(3)

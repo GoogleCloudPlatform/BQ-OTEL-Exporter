@@ -3736,12 +3736,19 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		}
 
 		// Last-flag-wins parity with Go flag.Bool: -reconcile-bq=true followed by -reconcile-bq=false
-		// (or =0 / =F / =False / =FALSE) must reset _extra_reconcile_bq=0 and fail fast.
+		// (or =0 / =f / =F / =False / =FALSE) must reset _extra_reconcile_bq=0 and fail fast.
+		// Arguments after "--", after a positional argument, or consumed as a value-taking flag's
+		// argument must NOT be parsed as -reconcile-bq.
 		for _, flagPair := range [][]string{
 			{"-reconcile-bq=true", "-reconcile-bq=false"},
 			{"-reconcile-bq", "-reconcile-bq=0"},
 			{"--reconcile-bq=True", "--reconcile-bq=FALSE"},
 			{"-reconcile-bq=T", "-reconcile-bq=f"},
+			{"-reconcile-bq=1", "-reconcile-bq=F"},
+			{"-reconcile-bq=TRUE", "-reconcile-bq=False"},
+			{"--", "-reconcile-bq=true"},
+			{"positional-arg", "-reconcile-bq=true"},
+			{"-fault-schedule", "-reconcile-bq"},
 		} {
 			args := append([]string{scriptPath}, flagPair...)
 			cmdDisable := newBoundedBashCommand(t.Context(), args...)
@@ -3759,10 +3766,13 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 
 		// Go strconv.ParseBool true casing after an earlier false flag re-enables _extra_reconcile_bq=1
 		// so the SOAK_REQUIRE_BQ_RECONCILIATION preflight passes and reaches the SOAK_JSON_OUT check.
+		// Likewise, a -reconcile-bq=false after "--" must NOT disable an earlier -reconcile-bq=true.
 		for _, flagPair := range [][]string{
 			{"-reconcile-bq=false", "-reconcile-bq=TRUE"},
 			{"--reconcile-bq=0", "--reconcile-bq=True"},
 			{"-reconcile-bq=False", "-reconcile-bq=t"},
+			{"-reconcile-bq=F", "-reconcile-bq=T"},
+			{"-reconcile-bq=true", "--", "-reconcile-bq=false"},
 		} {
 			args := append([]string{scriptPath}, flagPair...)
 			cmdEnable := newBoundedBashCommand(t.Context(), args...)

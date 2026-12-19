@@ -35,6 +35,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"gopkg.in/yaml.v3"
 
@@ -153,9 +154,10 @@ type collectorMetricsSample struct {
 }
 
 type collectorProcessSampler struct {
-	now       func() time.Time
-	readMemMB func(pid int) (vmRSSMB, vmHWMMB float64, ok bool)
-	readFDs   func(pid int) (int, bool)
+	now                   func() time.Time
+	readMemMB             func(pid int) (vmRSSMB, vmHWMMB float64, ok bool)
+	readFDs               func(pid int) (int, bool)
+	postRestartWarmSettle time.Duration
 }
 
 // rssTracker computes post-warmup RSS start/end, OLS linear-regression slope
@@ -1137,6 +1139,65 @@ func dialCollectorOTLPClient(otlpAddr string) (*grpc.ClientConn, error) {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(math.MaxInt32)),
 	)
+}
+
+// connectCollectorOTLPClient eagerly establishes the persistent OTLP gRPC
+// HTTP/2 connection before FD and goroutine baselines are sampled so the
+// harness's own client socket and server transport goroutines are not miscounted
+// as post-restart leaks. Best-effort with a bounded timeout.
+func connectCollectorOTLPClient(ctx context.Context, conn *grpc.ClientConn, timeout time.Duration) {
+	if conn == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	conn.Connect()
+	for {
+		state := conn.GetState()
+		if state == connectivity.Ready || state == connectivity.Shutdown {
+			return
+		}
+		if !conn.WaitForStateChange(waitCtx, state) {
+			return
+		}
+	}
+}
+
+func scrapeCollectorMetricsWithRetry(
+	ctx context.Context,
+	httpClient *http.Client,
+	metricsAddr, signal, exporterID string,
+	maxAttempts int,
+) (collectorMetricsSample, error) {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	var (
+		sample collectorMetricsSample
+		err    error
+	)
+	for attempt := range maxAttempts {
+		if ctx.Err() != nil {
+			return collectorMetricsSample{}, ctx.Err()
+		}
+		sample, err = scrapeCollectorMetrics(ctx, httpClient, metricsAddr, signal, exporterID)
+		if err == nil {
+			return sample, nil
+		}
+		if attempt < maxAttempts-1 {
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return collectorMetricsSample{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return sample, err
 }
 
 func newCollectorBatchBuilder(cfg RunnerConfig, signal string) (func(int) (collectorPreparedBatch, error), error) {
@@ -2176,20 +2237,64 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 	return out
 }
 
+// isCollectorGenerationIdle reports whether a Collector process generation
+// had a valid final metrics scrape, accepted zero OTLP batches, and performed
+// zero exporter or queue activity (including file_storage replay, retries,
+// bytes appended, send/enqueue failures, or residual queue/inflight items).
+func isCollectorGenerationIdle(
+	scrapeOK bool,
+	batchesForGen int64,
+	telem TelemetrySnapshot,
+	sendFailed int64,
+	enqueueFailed int64,
+	sample collectorMetricsSample,
+) bool {
+	return scrapeOK &&
+		batchesForGen == 0 &&
+		telem.AcknowledgedRows == 0 &&
+		telem.RejectedRows == 0 &&
+		telem.QuarantinedRows == 0 &&
+		telem.ReplayedRows == 0 &&
+		telem.Retries == 0 &&
+		telem.AppendBytesTotal == 0 &&
+		sendFailed == 0 &&
+		enqueueFailed == 0 &&
+		sample.QueueSize <= 0 &&
+		sample.InflightRequests <= 0
+}
+
 // mergeRollingRestartTelemetry combines pre-restart carried telemetry with the
-// active Collector's telemetry. Positive pre-restart UnresolvedResults leaks
-// are always preserved via addTelemetrySnapshot. When the replacement
-// Collector handled zero exporter activity (idle final restart) and therefore
-// never created an exporter metric series (current.UnresolvedResults == nil),
-// a pre-restart 0 reading is carried forward; if the replacement Collector did
-// handle batches yet omitted the metric series, nil is preserved so strict
-// gates fail closed.
-func mergeRollingRestartTelemetry(carried, current TelemetrySnapshot, restarted, currentIdle bool) TelemetrySnapshot {
+// current Collector generation's telemetry while maintaining a sticky
+// unresolvedUnavailable latch across arbitrary restart chains:
+//   - Positive UnresolvedResults leaks (> 0) are always preserved via
+//     addTelemetrySnapshot (max across all generations) and are never masked by
+//     a subsequent 0 or nil scrape.
+//   - If any non-idle generation omits UnresolvedResults (nil) or fails its
+//     final scrape, unresolvedUnavailable latches true so a later clean 0
+//     reading cannot overwrite the missing observation; unless a positive leak
+//     was observed on another generation, UnresolvedResults stays nil (fail
+//     closed).
+//   - When a replacement Collector generation is genuinely idle (currentIdle)
+//     and therefore emits no exporter metric series (current.UnresolvedResults
+//     == nil) while unresolvedUnavailable is false, a pre-restart 0 reading is
+//     carried forward.
+func mergeRollingRestartTelemetry(
+	carried, current TelemetrySnapshot,
+	restarted, currentIdle, unresolvedUnavailable bool,
+) (TelemetrySnapshot, bool) {
 	out := addTelemetrySnapshot(carried, current)
+	nextUnavail := unresolvedUnavailable || (!currentIdle && current.UnresolvedResults == nil)
+	if out.UnresolvedResults != nil && *out.UnresolvedResults > 0 {
+		return out, nextUnavail
+	}
+	if nextUnavail {
+		out.UnresolvedResults = nil
+		return out, true
+	}
 	if out.UnresolvedResults == nil && restarted && currentIdle && carried.UnresolvedResults != nil {
 		out.UnresolvedResults = int64Ptr(*carried.UnresolvedResults)
 	}
-	return out
+	return out, false
 }
 
 type collectorRuntimeHandle struct {
@@ -2204,6 +2309,7 @@ type collectorRuntimeHandle struct {
 	metricsClient              pmetricotlp.GRPCClient
 	baseMetrics                collectorMetricsSample
 	carriedTelem               TelemetrySnapshot
+	unresolvedUnavailable      bool
 	carriedSendFailed          int64
 	carriedEnqueueFailed       int64
 	carriedCPUSeconds          float64
@@ -2219,6 +2325,13 @@ type collectorRuntimeHandle struct {
 	goroutinesBefore           int
 	goroutinesBeforeOK         bool
 	goroutinesUnavailable      bool
+	generation                 uint64
+	warmRebaselineSettle       time.Duration
+	pendingWarmGen             uint64
+	warmCancel                 context.CancelFunc
+	warmWg                     sync.WaitGroup
+	trafficCh                  chan struct{}
+	finalized                  bool
 	restarting                 atomic.Bool
 	resumeCh                   chan struct{}
 	unexpectedExitCh           chan struct{}
@@ -2249,6 +2362,7 @@ type collectorDrainSnapshot struct {
 	proc                       *startedCollectorProcess
 	baseMetrics                collectorMetricsSample
 	carriedTelem               TelemetrySnapshot
+	unresolvedUnavailable      bool
 	carriedSendFailed          int64
 	carriedEnqueueFailed       int64
 	restartsCompleted          int64
@@ -2270,12 +2384,168 @@ func (h *collectorRuntimeHandle) ConfigureDrainContext(waitCfg collectorBatchWai
 	h.mu.Unlock()
 }
 
+func (h *collectorRuntimeHandle) ConfigureWarmRebaselineSettle(settle time.Duration) {
+	if h == nil || settle <= 0 {
+		return
+	}
+	h.mu.Lock()
+	h.warmRebaselineSettle = settle
+	h.mu.Unlock()
+}
+
+func (h *collectorRuntimeHandle) stopWarmRebaseline() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	cancel := h.warmCancel
+	h.warmCancel = nil
+	h.pendingWarmGen = 0
+	h.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	h.warmWg.Wait()
+}
+
+func (h *collectorRuntimeHandle) runWarmRebaseline(
+	warmCtx context.Context,
+	warmCancel context.CancelFunc,
+	targetGen uint64,
+	targetPID int,
+	metricsAddr string,
+	doneCh <-chan struct{},
+	settle time.Duration,
+	waitCfg collectorBatchWaitConfig,
+	readFDs func(pid int) (int, bool),
+) {
+	defer h.warmWg.Done()
+	defer warmCancel()
+
+	// Step 1: Wait until the replacement Collector handles its first export
+	// (either a new post-restart OTLP batch via trafficCh/postRestartBatches or
+	// a persisted sending_queue.storage replay observed via /metrics). Idle
+	// replacements never trigger this loop and retain their eager-connected
+	// startup baseline.
+	hasExporterActivity := func(s collectorMetricsSample) bool {
+		return s.Telemetry.AcknowledgedRows > 0 ||
+			s.Telemetry.AppendBytesTotal > 0 ||
+			s.Telemetry.RejectedRows > 0 ||
+			s.Telemetry.QuarantinedRows > 0 ||
+			s.Telemetry.ReplayedRows > 0
+	}
+	if h.postRestartBatches.Load() == 0 {
+		pollTicker := time.NewTicker(100 * time.Millisecond)
+		defer pollTicker.Stop()
+	waitActivity:
+		for {
+			if h.postRestartBatches.Load() > 0 {
+				break waitActivity
+			}
+			select {
+			case <-warmCtx.Done():
+				return
+			case <-doneCh:
+				return
+			case <-h.trafficCh:
+				if h.postRestartBatches.Load() > 0 {
+					break waitActivity
+				}
+			case <-pollTicker.C:
+				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasExporterActivity(s) {
+					break waitActivity
+				}
+			}
+		}
+	}
+
+	// Step 2: Allow a bounded settle window for lazy backend connection/stream
+	// pools (BigQuery Storage Write managedwriter, GCS offload HTTP keep-alive)
+	// to initialize after first traffic.
+	if settle > 0 {
+		timer := time.NewTimer(settle)
+		select {
+		case <-warmCtx.Done():
+			timer.Stop()
+			return
+		case <-doneCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
+	// Step 3: Ensure at least one backend export has completed (in case the
+	// batch processor buffered the first post-restart batch past settle),
+	// bounded so fault-stalled pipelines still exit promptly.
+	exportWaitBudget := min(2*time.Second, max(500*time.Millisecond, waitCfg.batchProcTimeout+waitCfg.queueBatchFlushTimeout+500*time.Millisecond))
+	exportDeadline := time.Now().Add(exportWaitBudget)
+	var (
+		sample collectorMetricsSample
+		sErr   error
+	)
+	for {
+		if warmCtx.Err() != nil {
+			return
+		}
+		sample, sErr = scrapeCollectorMetricsWithRetry(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID, 2)
+		if warmCtx.Err() != nil {
+			return
+		}
+		if sErr == nil && hasExporterActivity(sample) {
+			break
+		}
+		if !time.Now().Before(exportDeadline) {
+			break
+		}
+		waitTimer := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-warmCtx.Done():
+			waitTimer.Stop()
+			return
+		case <-doneCh:
+			waitTimer.Stop()
+			return
+		case <-waitTimer.C:
+		}
+	}
+	if warmCtx.Err() != nil {
+		return
+	}
+	fdCount, fdOK := readFDs(targetPID)
+	if warmCtx.Err() != nil {
+		return
+	}
+
+	// Step 4: One-shot refresh of ONLY per-PID FD and goroutine baselines
+	// (leaving h.baseMetrics at zero so cumulative row accounting is untouched).
+	h.mu.Lock()
+	if h.generation == targetGen && !h.restarting.Load() && h.pendingWarmGen == targetGen && !h.finalized {
+		if fdOK {
+			h.fdBefore = fdCount
+			h.fdBeforeOK = true
+		}
+		if sErr == nil && sample.HasGoroutines {
+			h.goroutinesBefore = sample.Goroutines
+			h.goroutinesBeforeOK = true
+		}
+		h.pendingWarmGen = 0
+	}
+	h.mu.Unlock()
+}
+
 func (h *collectorRuntimeHandle) RecordAccepted(records int64) {
 	if h == nil || records <= 0 {
 		return
 	}
 	h.totalSubmitted.Add(records)
 	h.postRestartBatches.Add(1)
+	if h.trafficCh != nil {
+		select {
+		case h.trafficCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func newCollectorRuntimeHandle(
@@ -2326,6 +2596,7 @@ func newCollectorRuntimeHandleWithProbes(
 		unexpectedExitCh:   make(chan struct{}),
 		swapCh:             make(chan struct{}, 1),
 		stopWatchCh:        make(chan struct{}),
+		trafficCh:          make(chan struct{}, 1),
 		launchSpec:         launchSpec,
 		metricsHTTP:        metricsHTTP,
 		signal:             signal,
@@ -2529,17 +2800,28 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	oldConn := h.conn
 	oldBase := h.baseMetrics
 	oldPID := int(h.pid.Load())
+	readFDs := h.readFDs
+	if readFDs == nil {
+		readFDs = readPIDOpenFDs
+	}
+	warmCancel := h.warmCancel
+	h.warmCancel = nil
+	h.pendingWarmGen = 0
+	h.mu.Unlock()
+
+	if warmCancel != nil {
+		warmCancel()
+	}
+	h.warmWg.Wait()
+
+	h.mu.RLock()
 	oldCPUBefore := h.cpuBeforeSec
 	oldCPUBeforeOK := h.cpuBeforeOK
 	oldFDBefore := h.fdBefore
 	oldFDBeforeOK := h.fdBeforeOK
 	oldGoroutinesBefore := h.goroutinesBefore
 	oldGoroutinesBeforeOK := h.goroutinesBeforeOK
-	readFDs := h.readFDs
-	if readFDs == nil {
-		readFDs = readPIDOpenFDs
-	}
-	h.mu.Unlock()
+	h.mu.RUnlock()
 
 	oldTerminated := false
 	restarted := false
@@ -2665,27 +2947,47 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		newProc.cleanup()
 		return fmt.Errorf("dialing restarted collector OTLP gRPC %s: %w", newProc.otlpAddr, err)
 	}
-	newFDBefore, newFDBeforeOK := readFDs(newProc.cmd.Process.Pid)
+	// Establish the OTLP HTTP/2 connection and warm the persistent /metrics
+	// HTTP/1.1 keep-alive connection, then pause briefly so server-side HTTP/2
+	// transport goroutines settle BEFORE recording newGoroutinesBefore and
+	// newFDBefore.
+	connectCollectorOTLPClient(h.procCtx, newConn, 2*time.Second)
+	_, _ = scrapeCollectorMetricsWithRetry(h.procCtx, h.metricsHTTP, newProc.metricsAddr, h.signal, h.exporterID, 3)
+	settleTimer := time.NewTimer(25 * time.Millisecond)
+	select {
+	case <-h.procCtx.Done():
+		settleTimer.Stop()
+		_ = newConn.Close()
+		newProc.cleanup()
+		return h.procCtx.Err()
+	case <-settleTimer.C:
+	}
 	var (
 		newGoroutinesBefore   int
 		newGoroutinesBeforeOK bool
 	)
-	initScrapeCtx, cancelInitScrape := context.WithTimeout(context.Background(), 2*time.Second)
-	if initSample, initErr := scrapeCollectorMetrics(initScrapeCtx, h.metricsHTTP, newProc.metricsAddr, h.signal, h.exporterID); initErr == nil && initSample.HasGoroutines {
+	if initSample, initErr := scrapeCollectorMetricsWithRetry(h.procCtx, h.metricsHTTP, newProc.metricsAddr, h.signal, h.exporterID, 3); initErr == nil && initSample.HasGoroutines {
 		newGoroutinesBefore = initSample.Goroutines
 		newGoroutinesBeforeOK = true
 	}
-	cancelInitScrape()
+	newFDBefore, newFDBeforeOK := readFDs(newProc.cmd.Process.Pid)
 
 	h.mu.Lock()
 	deltaTelem, deltaSF := diffCollectorTelemetry(oldBase, preSample)
 	deltaEF := max(int64(0), preSample.EnqueueFailed-oldBase.EnqueueFailed)
-	prevIdle := h.restartsCompleted > 0 && h.postRestartBatches.Load() == 0 &&
-		deltaTelem.AcknowledgedRows == 0 && deltaTelem.RejectedRows == 0 && deltaTelem.QuarantinedRows == 0
-	h.carriedTelem = mergeRollingRestartTelemetry(h.carriedTelem, deltaTelem, h.restartsCompleted > 0, prevIdle)
+	prevBatches := h.postRestartBatches.Load()
+	if h.restartsCompleted == 0 && submittedAtBoundary > 0 && prevBatches == 0 {
+		prevBatches = submittedAtBoundary
+	}
+	prevIdle := isCollectorGenerationIdle(true, prevBatches, deltaTelem, deltaSF, deltaEF, preSample)
+	h.carriedTelem, h.unresolvedUnavailable = mergeRollingRestartTelemetry(
+		h.carriedTelem, deltaTelem, h.restartsCompleted > 0, prevIdle, h.unresolvedUnavailable,
+	)
 	h.carriedSendFailed += deltaSF
 	h.carriedEnqueueFailed += deltaEF
 	h.restartsCompleted++
+	h.generation++
+	newGen := h.generation
 	h.preRestartSubmitted = submittedAtBoundary
 	h.carriedUniqueBound = min(h.carriedUniqueBound+deltaTelem.AcknowledgedRows, submittedAtBoundary)
 	h.postRestartBatches.Store(0)
@@ -2725,8 +3027,34 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.cpuBeforeSec, h.cpuBeforeOK = readPIDCPUSeconds(newProc.cmd.Process.Pid)
 	h.fdBefore, h.fdBeforeOK = newFDBefore, newFDBeforeOK
 	h.goroutinesBefore, h.goroutinesBeforeOK = newGoroutinesBefore, newGoroutinesBeforeOK
+	var (
+		startWarm   bool
+		warmCtx     context.Context
+		newWarmCanc context.CancelFunc
+		warmSettle  time.Duration
+		warmWaitCfg collectorBatchWaitConfig
+	)
+	if h.warmRebaselineSettle > 0 && !h.finalized {
+		if h.trafficCh != nil {
+			select {
+			case <-h.trafficCh:
+			default:
+			}
+		}
+		warmCtx, newWarmCanc = context.WithCancel(h.procCtx)
+		h.warmCancel = newWarmCanc
+		h.pendingWarmGen = newGen
+		warmSettle = h.warmRebaselineSettle
+		warmWaitCfg = h.batchWaitCfg
+		h.warmWg.Add(1)
+		startWarm = true
+	}
 	restarted = true
 	h.mu.Unlock()
+
+	if startWarm {
+		go h.runWarmRebaseline(warmCtx, newWarmCanc, newGen, newProc.cmd.Process.Pid, newProc.metricsAddr, newProc.doneCh, warmSettle, warmWaitCfg, readFDs)
+	}
 
 	select {
 	case h.swapCh <- struct{}{}:
@@ -2736,12 +3064,14 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 }
 
 func (h *collectorRuntimeHandle) SnapshotForDrain() collectorDrainSnapshot {
+	h.stopWarmRebaseline()
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return collectorDrainSnapshot{
 		proc:                       h.proc,
 		baseMetrics:                h.baseMetrics,
 		carriedTelem:               h.carriedTelem,
+		unresolvedUnavailable:      h.unresolvedUnavailable,
 		carriedSendFailed:          h.carriedSendFailed,
 		carriedEnqueueFailed:       h.carriedEnqueueFailed,
 		restartsCompleted:          h.restartsCompleted,
@@ -2875,6 +3205,10 @@ func (h *collectorRuntimeHandle) ComputeGoroutineDelta(after int, afterOK bool) 
 }
 
 func (h *collectorRuntimeHandle) FinalizeActiveShutdown(ctxErr error) error {
+	h.mu.Lock()
+	h.finalized = true
+	h.mu.Unlock()
+	h.stopWarmRebaseline()
 	h.stopOnce.Do(func() {
 		close(h.stopWatchCh)
 		h.watchWg.Wait()
@@ -3539,6 +3873,9 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			_ = conn.Close()
 		}
 	}()
+	if cfg.WarmupDuration <= 0 {
+		connectCollectorOTLPClient(ctx, conn, 2*time.Second)
+	}
 
 	tracesClient := ptraceotlp.NewGRPCClient(conn)
 	logsClient := plogotlp.NewGRPCClient(conn)
@@ -3837,6 +4174,21 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	if faultSched != nil && faultSched.HasKind(FaultKindCollectorRestart) {
 		runtimeHandle = newCollectorRuntimeHandleWithProbes(ctx, started, conn, baseMetrics, launchSpec, metricsClientHTTP, signal, meta.activeExporterID, probes.readFDs)
 		runtimeHandle.ConfigureDrainContext(batchWaitCfg, fakeSrv, targetTableKey)
+		var warmSettle time.Duration
+		if probes.postRestartWarmSettle > 0 {
+			warmSettle = probes.postRestartWarmSettle
+		} else if cfg.WarmupDuration > 0 {
+			warmSettle = min(cfg.WarmupDuration, 2*time.Second)
+			for _, rule := range faultSched.Rules {
+				if rule.Kind == FaultKindCollectorRestart && rule.Interval > 0 {
+					warmSettle = min(warmSettle, max(50*time.Millisecond, rule.Interval/4))
+					break
+				}
+			}
+		}
+		if warmSettle > 0 {
+			runtimeHandle.ConfigureWarmRebaselineSettle(warmSettle)
+		}
 	}
 	activePID := func() int {
 		if runtimeHandle != nil {
@@ -4031,17 +4383,20 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		afterMetrics  collectorMetricsSample
 		idleBatchWait time.Duration
 		drainErr      error
+		finalScrapeOK = true
 	)
 	switch {
 	case activeProc == nil:
 		afterMetrics = activeBaseMetrics
 		drainErr = errors.New("collector process unavailable after failed rolling restart")
+		finalScrapeOK = false
 	case preSaturated:
-		mCtx, mCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		mCtx, mCancel := context.WithTimeout(ctx, 2*time.Second)
 		if mSample, mErr := scrapeCollectorMetrics(mCtx, metricsClientHTTP, activeProc.metricsAddr, signal, meta.activeExporterID); mErr == nil {
 			afterMetrics = mSample
 		} else {
 			afterMetrics = activeBaseMetrics
+			finalScrapeOK = false
 		}
 		mCancel()
 	default:
@@ -4050,6 +4405,9 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 			activeBaseMetrics, drainExpectedSubmitted, drainTimeout, activeProc.doneCh, activeProc.cmdWaitErr, activeProc.diag,
 			drainSinkAckedBefore, sinkAckedFn, batchWaitCfg, drainOpts,
 		)
+		if drainErr != nil {
+			finalScrapeOK = false
+		}
 	}
 	phaseElapsed := phaseEnd.Sub(startWall)
 	totalElapsed := time.Since(startWall)
@@ -4128,14 +4486,21 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	}
 
 	curTelem, curSendFailed := diffCollectorTelemetry(activeBaseMetrics, afterMetrics)
+	curEnqueueFailed := max(int64(0), afterMetrics.EnqueueFailed-activeBaseMetrics.EnqueueFailed)
+	if !finalScrapeOK && (curTelem.UnresolvedResults == nil || *curTelem.UnresolvedResults <= 0) {
+		curTelem.UnresolvedResults = nil
+	}
+	curBatches := drainSnap.postRestartBatches
+	if drainSnap.restartsCompleted == 0 {
+		curBatches = steadyStats.batchesAttempted
+	}
 	curIdleAfterRestart := drainSnap.restartsCompleted > 0 &&
-		drainSnap.postRestartBatches == 0 &&
-		curTelem.AcknowledgedRows == 0 &&
-		curTelem.RejectedRows == 0 &&
-		curTelem.QuarantinedRows == 0
-	telem := mergeRollingRestartTelemetry(carriedTelem, curTelem, drainSnap.restartsCompleted > 0, curIdleAfterRestart)
+		isCollectorGenerationIdle(finalScrapeOK, curBatches, curTelem, curSendFailed, curEnqueueFailed, afterMetrics)
+	telem, _ := mergeRollingRestartTelemetry(
+		carriedTelem, curTelem, drainSnap.restartsCompleted > 0, curIdleAfterRestart, drainSnap.unresolvedUnavailable,
+	)
 	deltaSendFailed := carriedSendFailed + curSendFailed
-	deltaEnqueueFailed := carriedEnqueueFailed + max(int64(0), afterMetrics.EnqueueFailed-activeBaseMetrics.EnqueueFailed)
+	deltaEnqueueFailed := carriedEnqueueFailed + curEnqueueFailed
 	if steadyStats.rejectedRecords > telem.RejectedRows {
 		telem.RejectedRows = steadyStats.rejectedRecords
 	}
