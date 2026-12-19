@@ -295,6 +295,10 @@ type Expect struct {
 	SkipLifecycle bool
 	// SkipShutdown is tests.skip_shutdown.
 	SkipShutdown bool
+	// RootMetadata, when non-empty and !SkipLifecycle, requires metadata.yaml's
+	// telemetry and attributes sections to match the repository's root
+	// metadata.yaml via CheckTelemetryParity.
+	RootMetadata []byte
 }
 
 // Problem is one failed check.
@@ -715,6 +719,9 @@ func (c *checker) metadata(want Expect) {
 	for _, msg := range metadataProblems(m, want) {
 		c.report("metadata", "metadata.yaml", "%s", msg)
 	}
+	if !want.SkipLifecycle && len(want.RootMetadata) > 0 {
+		c.problems = append(c.problems, CheckTelemetryParity(body, want.RootMetadata)...)
+	}
 }
 
 func (c *checker) testdata() {
@@ -736,11 +743,48 @@ func (c *checker) testdata() {
 // the staged trees use. Decoding rejects any other key, so a key that is
 // added to the drafts must be added here too.
 type metadataFile struct {
-	Type         string        `yaml:"type"`
-	DisplayName  string        `yaml:"display_name"`
-	Status       statusSection `yaml:"status"`
-	SendingQueue *sendingQueue `yaml:"sending_queue"`
-	Tests        testsSection  `yaml:"tests"`
+	Type         string                   `yaml:"type"`
+	DisplayName  string                   `yaml:"display_name"`
+	Status       statusSection            `yaml:"status"`
+	SendingQueue *sendingQueue            `yaml:"sending_queue"`
+	Tests        testsSection             `yaml:"tests"`
+	Telemetry    *telemetrySection        `yaml:"telemetry"`
+	Attributes   map[string]attributeSpec `yaml:"attributes"`
+}
+
+type telemetrySection struct {
+	Metrics map[string]metricSpec `yaml:"metrics"`
+}
+
+type metricSpec struct {
+	Enabled     bool           `yaml:"enabled"`
+	Stability   string         `yaml:"stability"`
+	Description string         `yaml:"description"`
+	Unit        string         `yaml:"unit"`
+	Sum         *sumSpec       `yaml:"sum"`
+	Gauge       *gaugeSpec     `yaml:"gauge"`
+	Histogram   *histogramSpec `yaml:"histogram"`
+	Attributes  []string       `yaml:"attributes"`
+}
+
+type sumSpec struct {
+	ValueType string `yaml:"value_type"`
+	Monotonic bool   `yaml:"monotonic"`
+}
+
+type gaugeSpec struct {
+	ValueType string `yaml:"value_type"`
+}
+
+type histogramSpec struct {
+	ValueType        string    `yaml:"value_type"`
+	BucketBoundaries []float64 `yaml:"bucket_boundaries"`
+}
+
+type attributeSpec struct {
+	Description string   `yaml:"description"`
+	Type        string   `yaml:"type"`
+	Enum        []string `yaml:"enum"`
 }
 
 type statusSection struct {
@@ -843,6 +887,12 @@ func metadataProblems(m metadataFile, want Expect) []string {
 		out = append(out, offlineLifecycleConfigProblems(m.Tests.Config)...)
 		if !slices.Contains(m.Tests.Goleak.Ignore.Any, managedWriterGetStream) {
 			add("tests.goleak.ignore.any does not list %q", managedWriterGetStream)
+		}
+		if m.Telemetry == nil || len(m.Telemetry.Metrics) == 0 {
+			add("telemetry.metrics is not declared")
+		}
+		if len(m.Attributes) == 0 {
+			add("attributes section is not declared")
 		}
 	}
 	if !slices.Contains(m.Tests.Goleak.Ignore.Top, opencensusWorker) {
@@ -1033,6 +1083,37 @@ func CheckPromotion(before, after []byte) []Problem {
 	b.Status.Distributions, a.Status.Distributions = nil, nil
 	if !reflect.DeepEqual(a, b) {
 		report("changes keys other than status.stability and status.distributions")
+	}
+	sortProblems(problems)
+	return problems
+}
+
+// CheckTelemetryParity verifies that a staged contrib metadata.yaml declares
+// telemetry and attributes sections identical to the repository's root
+// metadata.yaml.
+func CheckTelemetryParity(stagedYAML, rootYAML []byte) []Problem {
+	const file = "metadata.yaml"
+	staged, err := decodeMetadata(stagedYAML)
+	if err != nil {
+		return []Problem{{Check: "telemetry", Path: file, Msg: "staged: " + err.Error()}}
+	}
+	root, err := decodeMetadata(rootYAML)
+	if err != nil {
+		return []Problem{{Check: "telemetry", Path: file, Msg: "root: " + err.Error()}}
+	}
+	var problems []Problem
+	report := func(format string, args ...any) {
+		problems = append(problems, Problem{Check: "telemetry", Path: file, Msg: fmt.Sprintf(format, args...)})
+	}
+	if staged.Telemetry == nil || len(staged.Telemetry.Metrics) == 0 {
+		report("telemetry section is missing")
+	} else if !reflect.DeepEqual(staged.Telemetry, root.Telemetry) {
+		report("telemetry section differs from root metadata.yaml")
+	}
+	if len(staged.Attributes) == 0 {
+		report("attributes section is missing")
+	} else if !reflect.DeepEqual(staged.Attributes, root.Attributes) {
+		report("attributes section differs from root metadata.yaml")
 	}
 	sortProblems(problems)
 	return problems
