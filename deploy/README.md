@@ -155,6 +155,7 @@ the legacy workspace after the soak window never deletes them:
 - `policy_taxonomy_display_name` when `enable_column_level_security = true`
 - Keep `enable_background_reservation = false` if the legacy workspace already owns the project's single `BACKGROUND` reservation assignment (BigQuery permits only one `BACKGROUND` assignment per project and location; the same applies to `CONTINUOUS` assignments under `enable_continuous_queries`).
 - Keep `enable_github_wif = false` while the legacy workspace owns the project's shared CI Workload Identity Pool and CI service account, or override both `ci_workload_identity_pool_id` (for example `bq-otel-exporter-ci-v1`) and `ci_service_account_id` (for example `bq-otel-exporter-ci-v1`) when `enable_github_wif = true` (GCP retains deleted Workload Identity Pool IDs for 30 days, so destroying a colliding pool blocks reuse).
+- When `enable_cloud_monitoring_alerts = true` or `enable_cloud_monitoring_dashboard = true`, display names are automatically scoped with `(${var.dataset_id})`, though PromQL queries evaluate project-wide GMP Collector metrics (no `dataset_id` metric label), so enable them in only one workspace per project or metrics scope unless you intend duplicate alerts.
 
 **CMEK (`kms_key_name`) collision & single-owner handoff**: Those identifier overrides alone do **not** isolate CMEK access when both workspaces set the same `kms_key_name`. Because `google_kms_crypto_key_iam_member.bq_encryptor[0]` is keyed solely by `(crypto_key_id, role, member)` where `member` is the GCP project's single BigQuery encryption service agent (`bq-<project-number>@bigquery-encryption.iam.gserviceaccount.com`), both workspaces manage the same Cloud KMS IAM binding and `terraform destroy` on the legacy workspace can revoke decrypt/encrypt access needed by the new `v1` dataset. Use one of two safe patterns:
 
@@ -746,6 +747,15 @@ Key operational and compatibility behavior:
   helper resources and introduces zero resource changes on existing deployments
   (only the new `row_access_policy_ids = null` output is recorded on the first
   apply).
+- **Terraform execution IAM permissions.** The identity running
+  `terraform -chdir=deploy/terraform apply` needs BigQuery row-level security
+  management permissions on the dataset or tables
+  (`bigquery.rowAccessPolicies.create`,
+  `bigquery.rowAccessPolicies.update`, `bigquery.rowAccessPolicies.delete`,
+  `bigquery.rowAccessPolicies.getIamPolicy`,
+  `bigquery.rowAccessPolicies.setIamPolicy`,
+  `bigquery.rowAccessPolicies.list`, and `bigquery.tables.getData`, granted by
+  `roles/bigquery.admin` or `roles/bigquery.dataOwner`).
 - **Implicit deny, admin anchor, and teardown/rename widening safety.** Once a
   table has at least one row access policy, BigQuery returns zero rows to any
   reader not covered by a policy on that table. Include a permanent admin
@@ -756,18 +766,26 @@ Key operational and compatibility behavior:
   Terraform provider deletes row access policies with `force=true`, so removing
   or renaming a table's last policy silently drops row-level security and
   widens access to all table readers: keep a permanent `TRUE` admin anchor
-  policy on each protected table, use Terraform `moved {}` blocks when renaming
-  `row_access_policies` map keys, and revoke table read access before deleting
-  the last policy.
+  policy on each protected table, use Terraform `moved {}` blocks for **both**
+  `google_bigquery_row_access_policy.tenant["<old>"]` and
+  `terraform_data.row_access_policy_table["<old>"]` when renaming
+  `row_access_policies` map keys (omitting the tracker triggers policy
+  replacement), and revoke table read access before deleting the last policy.
 - **Input-only `grantees` (no out-of-band drift detection).** BigQuery's
   `google_bigquery_row_access_policy` resource treats `grantees` as input-only
   (`ignore_read`), so out-of-band `GRANT TO` edits made directly in BigQuery
   are not detected by `terraform -chdir=deploy/terraform plan` drift checks;
   manage policy membership exclusively through Terraform.
-- **Automatic re-application on base-table replacement.**
+- **Automatic re-application and `table_deletion_protection` ordering.**
   `terraform_data.row_access_policy_table` records each protected table's
   `creation_time` so replacing or recreating a base table automatically
-  re-applies its configured row access policies.
+  re-applies its configured row access policies. Note that while
+  `table_deletion_protection = true` (the default), attempting to replace or
+  destroy a base table fails on the protected table **only after** Terraform
+  deletes its dependent row access policies with `force=true`. Follow the
+  two-step unprotect procedure before replacing a protected table, or revert the
+  change and re-run `terraform -chdir=deploy/terraform apply` immediately if a
+  protected apply aborts so row access policies are restored.
 - **Time-travel and `APPENDS` window after drop.** BigQuery restricts
   time-travel queries and `APPENDS` for the table's time-travel retention
   window even after row access policies are dropped.
@@ -869,3 +887,78 @@ ready-to-run stdin-piped `bq query --continuous=true` commands in
 [`deploy/continuous-queries/README.md`](continuous-queries/README.md) for IAM
 roles, replay/watermark/150-day runtime limits, and downstream deduplication on
 `alert_id`.
+
+### Cloud Monitoring Alerts and Dashboard
+
+Set `enable_cloud_monitoring_alerts = true` and/or
+`enable_cloud_monitoring_dashboard = true` in the Terraform module to provision
+opt-in Google Cloud Monitoring PromQL alert policies and a self-telemetry
+dashboard for the BigQuery exporter:
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `enable_cloud_monitoring_alerts` | `false` | Provision 5 PromQL `google_monitoring_alert_policy` resources covering queue saturation, unquarantined row rejections, quarantine write failures, stream retirement churn, and `quota_exhausted` retries |
+| `enable_cloud_monitoring_dashboard` | `false` | Provision a `google_monitoring_dashboard` visualizing Collector delivery, quarantine, sending queue, append latency, retries, and stream lifecycle metrics |
+| `monitoring_notification_channels` | `[]` | Notification channel resource names (`projects/<project>/notificationChannels/<channel_id>`) attached to the alert policies when `enable_cloud_monitoring_alerts = true` |
+
+Apply with:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var="enable_cloud_monitoring_alerts=true" \
+  -var="enable_cloud_monitoring_dashboard=true" \
+  -var='monitoring_notification_channels=["projects/my-project/notificationChannels/1234567890"]'
+```
+
+Outputs:
+
+- `cloud_monitoring_alert_policy_ids`: map of policy keys
+  (`sending_queue_saturation`, `unquarantined_row_rejections`,
+  `quarantine_write_failures`, `stream_retirement_churn`,
+  `quota_exhausted_retries`) to their Cloud Monitoring alert policy resource
+  IDs, or `null` when `enable_cloud_monitoring_alerts = false`.
+- `cloud_monitoring_dashboard_id`: Cloud Monitoring dashboard resource ID, or
+  `null` when `enable_cloud_monitoring_dashboard = false`.
+
+Alert policies provisioned when `enable_cloud_monitoring_alerts = true` (aligned
+with [`deploy/alerts/prometheus-rules.yaml`](alerts/prometheus-rules.yaml)):
+
+| Policy key | Alert rule | Condition |
+|:---|:---|:---|
+| `sending_queue_saturation` | `BigQueryExporterSendingQueueHighUtilization` | `sending_queue` utilization (`otelcol_exporter_queue_size / otelcol_exporter_queue_capacity`) > 80% for 5m (`WARNING`) |
+| `unquarantined_row_rejections` | `BigQueryExporterUnquarantinedRowRejections` | `otelcol_exporter_bigquery_rejected_rows` rate > 0 with zero `otelcol_exporter_bigquery_quarantined_rows` rate for 5m (`CRITICAL`) |
+| `quarantine_write_failures` | `BigQueryExporterQuarantineWriteFailures` | `otelcol_exporter_bigquery_quarantine_failed_rows` rate > 0 for 1m (`CRITICAL`) |
+| `stream_retirement_churn` | `BigQueryExporterStreamRetirementChurn` | `otelcol_exporter_bigquery_stream_retirements` rate > 0.05/s for 5m (`WARNING`) |
+| `quota_exhausted_retries` | `BigQueryExporterQuotaExhaustedRetries` | `otelcol_exporter_bigquery_retries{class="quota_exhausted"}` rate > 0 for 5m (`WARNING`) |
+
+Prerequisites and operational notes:
+
+- **Default-off zero-resource-change upgrades.** Leaving both flags at their
+  default `false` creates zero Cloud Monitoring resources and introduces zero resource changes
+  on existing deployments (only the new `null` outputs are recorded on the first
+  apply).
+- **API and Terraform execution IAM permissions.** Enable
+  `monitoring.googleapis.com` in the target project. The identity running
+  `terraform -chdir=deploy/terraform apply` needs
+  `roles/monitoring.alertPolicyEditor` (when
+  `enable_cloud_monitoring_alerts = true`) and
+  `roles/monitoring.dashboardEditor` (when
+  `enable_cloud_monitoring_dashboard = true`), or `roles/monitoring.editor`.
+- **Managed Service for Prometheus (GMP) scraping prerequisite.** Both the
+  PromQL alert policies and dashboard query Collector Prometheus metrics
+  scraped into Cloud Monitoring via Google Cloud Managed Service for Prometheus
+  (for example GKE `PodMonitoring` scraping the Collector's `:8888/metrics`
+  endpoint). Queries use exact metric names with `or`-unions for
+  OpenTelemetry-to-Prometheus counter/histogram suffix compatibility (`_total`
+  and `_seconds_bucket` alongside bare names) because Cloud Monitoring PromQL
+  rejects regex metric-name selectors. Alert conditions set
+  `disable_metric_validation = true` so
+  `terraform -chdir=deploy/terraform apply` succeeds before the first Collector
+  scrape lands.
+- **Side-by-side workspace scoping.** Display names include `(${var.dataset_id})`
+  so side-by-side Terraform workspaces in the same GCP project produce distinct
+  alert policy and dashboard titles. Because Collector self-telemetry metrics do
+  not carry a `dataset_id` label, PromQL queries evaluate project-wide GMP
+  Collector metrics; enable alerts and dashboard in only one workspace per GCP
+  project or metrics scope unless you intentionally want duplicate policies.

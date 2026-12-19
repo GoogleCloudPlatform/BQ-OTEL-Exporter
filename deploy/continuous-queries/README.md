@@ -50,11 +50,12 @@ aggregate or rate-limit alerts.
   retention). A relative `CURRENT_TIMESTAMP()` filter on `start_time` would be
   evaluated once at Continuous Query start and silently omit replayed or
   late-arriving spans.
-- **Column-level security incompatibility**: BigQuery Continuous Queries do not
-  support tables with column-level security policy tags or row-level security.
-  `tool_error_rate_alert.sql` omits `status.message`, and `deploy/terraform`
-  rejects `enable_continuous_queries = true` when
-  `enable_column_level_security = true`.
+- **Column- and row-level security incompatibility**: BigQuery Continuous
+  Queries do not support tables with column-level security policy tags or
+  row-level access policies. `tool_error_rate_alert.sql` omits
+  `status.message`, and `deploy/terraform` rejects
+  `enable_continuous_queries = true` when `enable_column_level_security = true`
+  or when any `row_access_policies` entry targets `otel_spans` or `otel_logs`.
 
 ## Delivery, Replay, and Runtime Limits
 
