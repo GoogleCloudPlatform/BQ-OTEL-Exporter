@@ -524,25 +524,47 @@ func TestPushQuarantinesRowsWhenFreshStreamFailsPreconditionAgain(t *testing.T) 
 
 // Without quarantine a bare FailedPrecondition that the fresh stream hits
 // too goes back for retry instead of being dropped, so a precondition that
-// clears within the batch's retry budget loses no data. The writer still
-// keeps the fresh stream rather than rebuilding streams for every attempt.
+// clears within the batch's retry budget loses no data. With retries
+// disabled a permanent error would only tell the sender upstream not to
+// retry the batch, so the failure stays recoverable there too. The writer
+// still keeps the fresh stream rather than rebuilding streams for every
+// attempt.
 func TestPushKeepsPreconditionRetryableWithoutQuarantine(t *testing.T) {
+	t.Run("retries enabled", func(t *testing.T) { testPreconditionRetryableWithoutQuarantine(t, true) })
+	t.Run("retries disabled", func(t *testing.T) { testPreconditionRetryableWithoutQuarantine(t, false) })
+}
+
+func testPreconditionRetryableWithoutQuarantine(t *testing.T, retries bool) {
 	srv := bqfake.NewServer(t)
 	wireFakeHooks(t, srv)
 	wirePreconditionFailures(srv)
 	cfg := horizonConfig()
 	cfg.Quarantine.Enabled = false
+	if !retries {
+		cfg.BackOffConfig = configretry.BackOffConfig{Enabled: false}
+	}
 	// Without multiplexing each write stream has a connection of its own, so
 	// the server's connection count is the number of streams that appended.
 	cfg.Write.EnableMultiplexing = false
-	tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+	host := &fakeStatusHost{}
+	tracesExp := startHorizonExporterOnHost(t, cfg, newHorizonClock(), host)
 	ctx := context.Background()
 
 	const spans = 3
+	started := len(host.events)
 	for i := range 3 {
 		err := tracesExp.pushTraceData(ctx, newTestTraces(spans))
 		if err == nil || consumererror.IsPermanent(err) {
 			t.Fatalf("precondition failure %d: error = %v, want a retryable error", i+1, err)
+		}
+	}
+	failures := host.events[started:]
+	if len(failures) == 0 {
+		t.Fatal("the precondition failures reported no component status")
+	}
+	for i, ev := range failures {
+		if ev.Status() != componentstatus.StatusRecoverableError {
+			t.Fatalf("status %d reported for the precondition failures = %v, want a recoverable error", i+1, ev.Status())
 		}
 	}
 	if connections, _, _ := srv.Counts(); connections != 2 {
@@ -550,5 +572,78 @@ func TestPushKeepsPreconditionRetryableWithoutQuarantine(t *testing.T) {
 	}
 	if n := srv.RowCount("otel_quarantine"); n != 0 {
 		t.Fatalf("%d quarantine rows, want none without quarantine", n)
+	}
+}
+
+// pipelinedOutageConfig is horizonConfig with retries disabled, so a stream
+// outage fails a batch permanently from its first failure, and with requests
+// so small that each span goes out in one of its own. Without multiplexing
+// each write stream has a connection of its own, so the server's connection
+// count is the number of streams that appended.
+func pipelinedOutageConfig() *Config {
+	cfg := horizonConfig()
+	cfg.BackOffConfig = configretry.BackOffConfig{Enabled: false}
+	cfg.Write.MaxRequestBytes = 384
+	cfg.Write.MaxRowBytes = 384
+	cfg.Write.EnableMultiplexing = false
+	return cfg
+}
+
+// A batch split into several requests reaches the quarantine table whole
+// when a stream outage fails it permanently. A request still in flight when
+// another's failure dooms the stream is answered before the stream is
+// retired, instead of being cut off: an uncertain request would send the
+// batch back for a retry that never comes, and nothing would be quarantined.
+func TestPushQuarantinesPipelinedBatchWhenRetriesDisabled(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	tracesExp := startHorizonExporter(t, pipelinedOutageConfig(), newHorizonClock())
+
+	const spans = 3
+	mismatch := bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans", Message: "schema mismatch: extra field"}
+	// The second request is still unanswered when the first one's failure
+	// arrives, and is acknowledged once its delay has passed.
+	srv.EnqueueFault(mismatch, bqfake.Fault{Mode: bqfake.FaultDelayedAck, Table: "otel_spans", Delay: 300 * time.Millisecond}, mismatch)
+	connectionsBefore, _, _ := srv.Counts()
+	err := tracesExp.pushTraceData(context.Background(), newTestTraces(spans))
+	if !consumererror.IsPermanent(err) {
+		t.Fatalf("push error = %v, want the permanent error of a quarantined batch", err)
+	}
+	if n := srv.RowCount("otel_spans"); n != 1 {
+		t.Fatalf("%d span rows, want the one the delayed request delivered", n)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != spans-1 {
+		t.Fatalf("%d quarantine rows, want the %d rows of the failed requests", n, spans-1)
+	}
+	if connections, _, _ := srv.Counts(); connections-connectionsBefore != 2 {
+		t.Fatalf("%d write streams appended, want the spans stream and the quarantine stream",
+			connections-connectionsBefore)
+	}
+}
+
+// One request at a time, the first failure of a stream outage used to let
+// the rest of a split batch go out, each request on a fresh stream. The
+// batch now stops once its stream is retired: one spans stream fails, and
+// every row of the batch reaches the quarantine table.
+func TestPushStopsSerialBatchAtStreamOutageWhenRetriesDisabled(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	cfg := pipelinedOutageConfig()
+	cfg.Write.MaxInflightRequests = 1
+	tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+
+	const spans = 3
+	srv.EnqueueFault(schemaMismatchFaults(spans)...)
+	connectionsBefore, _, _ := srv.Counts()
+	err := tracesExp.pushTraceData(context.Background(), newTestTraces(spans))
+	if !consumererror.IsPermanent(err) {
+		t.Fatalf("push error = %v, want the permanent error of a quarantined batch", err)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != spans {
+		t.Fatalf("%d quarantine rows, want all %d", n, spans)
+	}
+	if connections, _, _ := srv.Counts(); connections-connectionsBefore != 2 {
+		t.Fatalf("%d write streams appended, want the spans stream that failed and the quarantine stream",
+			connections-connectionsBefore)
 	}
 }

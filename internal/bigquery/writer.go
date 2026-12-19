@@ -257,8 +257,10 @@ type Writer struct {
 	consecutiveRecreateFailures int
 	recreateNotBefore           time.Time
 	recreateOutageSince         time.Time
-	// recreateEpoch advances with every counted failure. Each stream
-	// generation records the epoch at which its creation was admitted.
+	// recreateEpoch advances with every counted failure, and when an
+	// uncounted generic FailedPrecondition claims the streak's single fresh
+	// stream. Each stream generation records the epoch at which its creation
+	// was admitted.
 	recreateEpoch uint64
 	// recreateLabel is the label of the streak's latest counted failure,
 	// which refused creations report.
@@ -992,6 +994,21 @@ func (w *Writer) retireStream(slot *streamSlot, gen *streamGeneration) {
 	w.retireSharedMultiplexedPool(slots, slot, gen)
 }
 
+// retirementTearsDown reports whether retiring gen now would cut off one of
+// the requests in inflight. A shared multiplexed pool of more than one slot
+// retires every slot's stream together.
+func (w *Writer) retirementTearsDown(gen *streamGeneration, inflight []pendingAppend, slots int) bool {
+	if w.multiplexed && slots > 1 {
+		return len(inflight) > 0
+	}
+	for _, p := range inflight {
+		if p.gen == gen {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *Writer) waitGenerationUnresolved(
 	ctx context.Context, deadline time.Time, gen *streamGeneration,
 ) bool {
@@ -1576,31 +1593,24 @@ func (w *Writer) classifyFailure(
 	return verdict, attemptEnded, siblingTeardown, shouldRetire
 }
 
-// classifyAndRetire classifies the failure of a request whose AppendRows call
-// was made but left no result to track, and retires the generation when the
-// verdict requires it.
+// classifyDispatchFailure classifies the failure of a request whose
+// AppendRows call was made but left no result to track, and reports whether
+// the verdict requires retiring the generation.
 //
 // A shutdown here is uncertain, unlike one before AppendRows: Writer.Close
 // cancels the lifecycle context and closes the stream without waiting for a
 // call that is already inside AppendRows, so managedwriter can return the
 // closed stream's io.EOF or the canceled context, or report success on a
 // generation Close has retired, for a request the service already received.
-func (w *Writer) classifyAndRetire(
+func (w *Writer) classifyDispatchFailure(
 	ctx context.Context, err error, slot *streamSlot, gen *streamGeneration, req requestSlice,
-) (Verdict, bool, bool) {
+) (Verdict, bool, bool, bool) {
 	verdict, attemptEnded, siblingTeardown, shouldRetire := w.classifyFailure(ctx, err, slot, gen, req, false)
 	if !attemptEnded && verdict.Class == Retryable && verdict.Label == LabelShutdown {
 		verdict.Class = Uncertain
 		shouldRetire = true
 	}
-	if shouldRetire {
-		w.retireStream(slot, gen)
-		w.waitGenerationTeardown(ctx, gen)
-	}
-	if attemptEnded {
-		w.observeTimeoutAfterDispatch()
-	}
-	return verdict, attemptEnded, siblingTeardown
+	return verdict, attemptEnded, siblingTeardown, shouldRetire
 }
 
 // deliveryRank orders verdicts by what a batch still owes its rows:
@@ -1719,9 +1729,11 @@ func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) Verd
 //     way for the next as soon as its factory call returns. One that fails
 //     with an error needing no fresh stream does not count, but restarts
 //     the current cooldown, so such errors reach the factory at most once
-//     per cooldown. A probe admitted before the streak's latest counted
-//     failure, even in an earlier streak, restarts nothing: that failure
-//     started a cooldown of its own.
+//     per cooldown. A probe admitted before the streak's latest epoch
+//     advance (see Writer.recreateEpoch), even in an earlier streak,
+//     restarts nothing: whatever advanced the epoch is newer news of the
+//     outage, and the streak's latest counted failure already set the
+//     cooldown.
 //   - Requests that fail together on one stream generation count once: a
 //     failure counts only on a stream whose creation was admitted after the
 //     streak's latest counted failure. A failed creation counts like a
@@ -1735,7 +1747,11 @@ func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) Verd
 //     Without quarantine they stay retryable, because a permanent error
 //     would only tell whatever sent the batch not to retry it. Either way
 //     one creation per cooldown still goes ahead, so a recovered table ends
-//     the streak.
+//     the streak. A Permanent failure ends its batch's dispatch, and the
+//     stream is retired only once the batch's requests already sent on it
+//     are answered: one cut off by the retirement would come back
+//     uncertain and send the batch back for a replay instead of to the
+//     quarantine table.
 //   - A FailedPrecondition that names no stream-scoped cause
 //     (Verdict.SingleRecreate) gets one fresh stream per streak. When a
 //     stream created since then fails the same way, a fresh one would fail
@@ -2013,8 +2029,10 @@ func (w *Writer) governRecreateLocked(v Verdict, genEpoch uint64, now time.Time)
 // the next. A probe that fails otherwise while the streak lasts does not
 // count, but restarts the cooldown if it has passed, so the next probe waits
 // the streak's current step. A probe admitted before the streak's latest
-// counted failure, even in an earlier streak, restarts nothing: that failure
-// started a cooldown of its own. It returns the verdict for a non-nil err.
+// epoch advance, even in an earlier streak, restarts nothing: whatever
+// advanced the epoch is newer news of the outage, and the streak's latest
+// counted failure already set the cooldown. It returns the verdict for a
+// non-nil err.
 func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdict {
 	var v Verdict
 	if err != nil {
@@ -2513,9 +2531,61 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	}
 	// Once the batch must be replayed anyway, dispatching more of it would
 	// only send those rows twice. Until then, a permanent rejection of one
-	// request does not keep the others from being sent.
+	// request does not keep the others from being sent, unless it retired
+	// their stream (see stopDispatch).
 	replayOwed := func() bool {
 		return out.Err != nil && (out.Verdict.Class != Permanent || out.Verdict.StreamRecreate)
+	}
+	// stopDispatch ends the batch's dispatch once a request's failure
+	// requires retiring its stream: the rest would go out on a stream known
+	// to fail, or on a fresh one whose failure would count against the
+	// streak again. A batch that fails permanently has its unsent rows
+	// quarantined with the rest.
+	stopDispatch := false
+	// doomed records the streams on which one of the batch's requests drew
+	// a terminal verdict: a stream outage the stream recreation governor
+	// failed permanently. deferred records the retirements that wait until
+	// the batch's requests already sent on a stream are answered.
+	type doomedStream struct {
+		gen *streamGeneration
+		v   Verdict
+	}
+	type retirement struct {
+		slot *streamSlot
+		gen  *streamGeneration
+	}
+	var (
+		doomed   []doomedStream
+		deferred []retirement
+	)
+	// doomedVerdict returns the terminal verdict an answer drew on gen, if
+	// any.
+	doomedVerdict := func(gen *streamGeneration) (Verdict, bool) {
+		for _, d := range doomed {
+			if d.gen == gen {
+				return d.v, true
+			}
+		}
+		return Verdict{}, false
+	}
+	// retire retires the stream a request of the batch failed on, and
+	// reports whether it did so at once. A terminal verdict waits while the
+	// batch has requests in flight that the retirement would cut off: each
+	// would come back uncertain, which outranks the permanent verdict and
+	// sends the batch back for a replay instead of to the quarantine table.
+	retire := func(slot *streamSlot, gen *streamGeneration, v Verdict) bool {
+		stopDispatch = true
+		if v.Class != Permanent || v.StreamRecreate || !w.retirementTearsDown(gen, inflight, len(slots)) {
+			w.retireStream(slot, gen)
+			return true
+		}
+		for _, r := range deferred {
+			if r.gen == gen {
+				return false
+			}
+		}
+		deferred = append(deferred, retirement{slot: slot, gen: gen})
+		return false
 	}
 	drainOne := func(p pendingAppend) {
 		p.pollReady(w.now)
@@ -2549,13 +2619,26 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 				return
 			}
 			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyFailure(ctx, rerr, p.slot, p.gen, p.req, true)
+			if siblingTeardown {
+				// A stream answers its requests in the order they were sent,
+				// so a request still unanswered when another of the batch drew
+				// a terminal verdict there went out after that one and would
+				// have drawn the same answer. Another caller retiring the
+				// stream meanwhile leaves it no less doomed.
+				if doomedV, ok := doomedVerdict(p.gen); ok {
+					v = doomedV
+				}
+			}
 			if attemptEnded {
 				w.trackResult(p.slot, p.gen, p.reqBytes, p.res, p.dispatched)
 			} else {
 				w.finishResult(p.slot, p.gen, p.reqBytes, elapsed)
 			}
 			if shouldRetire {
-				w.retireStream(p.slot, p.gen)
+				if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
+					doomed = append(doomed, doomedStream{gen: p.gen, v: v})
+				}
+				retire(p.slot, p.gen, v)
 			}
 			if attemptEnded {
 				w.observeTimeoutAfterDispatch()
@@ -2595,7 +2678,7 @@ dispatch:
 			kicked *streamSlot
 		)
 		for {
-			if replayOwed() {
+			if stopDispatch || replayOwed() {
 				break dispatch
 			}
 			w.releaseRetiredSlotGens(slots, slotGens)
@@ -2683,7 +2766,15 @@ dispatch:
 			// ambiguous, and this generation cannot safely be reused. Retire
 			// the stream before releasing the dispatch slot and byte budget so
 			// teardown completes before a sibling slot can reuse those bytes.
-			v, attemptEnded, siblingTeardown := w.classifyAndRetire(ctx, aerr, slot, gen, req)
+			// A terminal verdict instead waits while the batch has requests
+			// in flight on the stream (see retire).
+			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyDispatchFailure(ctx, aerr, slot, gen, req)
+			if shouldRetire && retire(slot, gen, v) {
+				w.waitGenerationTeardown(ctx, gen)
+			}
+			if attemptEnded {
+				w.observeTimeoutAfterDispatch()
+			}
 			w.releaseDispatchSlot(slot, gen, reqBytes)
 			w.recordFailureFeedback(v, attemptEnded, siblingTeardown, w.now().Sub(dispatched))
 			fail(v, aerr)
@@ -2704,6 +2795,13 @@ dispatch:
 		var p pendingAppend
 		p, inflight = popNextReadyOrWait(ctx, inflight, w.now)
 		drainOne(p)
+	}
+	// The batch no longer waits on any request it sent, so the retirements
+	// that waited for them go ahead.
+	for _, r := range deferred {
+		if !w.isRetired(r.slot, r.gen) {
+			w.retireStream(r.slot, r.gen)
+		}
 	}
 	return out
 }

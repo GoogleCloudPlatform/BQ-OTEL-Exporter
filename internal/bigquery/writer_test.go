@@ -5921,11 +5921,11 @@ func TestShutdownDuringAppendRowsIsUncertain(t *testing.T) {
 		w := &Writer{lifetimeCtx: context.Background(), closed: true}
 		slot := &streamSlot{}
 		gen := &streamGeneration{slot: slot, retired: true}
-		v, attemptEnded, siblingTeardown := w.classifyAndRetire(
+		v, attemptEnded, siblingTeardown, shouldRetire := w.classifyDispatchFailure(
 			context.Background(), errStreamRetired, slot, gen, requestSlice{rows: [][]byte{{1}}})
-		if v.Class != Uncertain || v.Label != LabelShutdown || attemptEnded || siblingTeardown {
-			t.Fatalf("classifyAndRetire = %+v (attemptEnded=%v siblingTeardown=%v), want Class=Uncertain Label=%s from the writer's own shutdown",
-				v, attemptEnded, siblingTeardown, LabelShutdown)
+		if v.Class != Uncertain || v.Label != LabelShutdown || attemptEnded || siblingTeardown || !shouldRetire {
+			t.Fatalf("classifyDispatchFailure = %+v (attemptEnded=%v siblingTeardown=%v shouldRetire=%v), want Class=Uncertain Label=%s from the writer's own shutdown, retiring the stream",
+				v, attemptEnded, siblingTeardown, shouldRetire, LabelShutdown)
 		}
 	})
 }
@@ -10071,5 +10071,368 @@ func testProbeCreationErrorAfterRecovery(t *testing.T, newStreak bool) {
 	}
 	if n := g.calls.Load(); n != 4 {
 		t.Fatalf("factory called %d times, want the 2 failed streams, the probe, and the next", n)
+	}
+}
+
+// --- pipelined batches in a stream outage ---
+
+// pipelinedOutageFactory opens streams whose requests are answered, in the
+// order they were sent, with the next scripted error, or with fallback once
+// the script runs out. A request still unanswered when its stream closes
+// gets the cancellation managedwriter reports for one cut off by the close
+// instead. dispatchErrs fails the AppendRows call itself for the request
+// sent at the same index.
+type pipelinedOutageFactory struct {
+	mu           sync.Mutex
+	script       []error
+	fallback     error
+	dispatchErrs map[int]error
+	created      int
+	appended     int
+}
+
+func (f *pipelinedOutageFactory) create(context.Context, ...managedwriter.WriterOption) (stream, error) {
+	f.mu.Lock()
+	f.created++
+	f.mu.Unlock()
+	var closed atomic.Bool
+	return &funcStream{
+		appendFn: func(context.Context, [][]byte) (appendResult, error) {
+			f.mu.Lock()
+			i := f.appended
+			f.appended++
+			err, dispatchErr := f.fallback, f.dispatchErrs[i]
+			if i < len(f.script) {
+				err = f.script[i]
+			}
+			f.mu.Unlock()
+			if dispatchErr != nil {
+				return nil, dispatchErr
+			}
+			return &callbackAppendResult{getFn: func(context.Context) (int64, error) {
+				if closed.Load() {
+					return 0, status.Error(codes.Canceled, "stream closed")
+				}
+				return 0, err
+			}}, nil
+		},
+		closeFn: func() error {
+			closed.Store(true)
+			return nil
+		},
+	}, nil
+}
+
+// counts returns how many streams the factory opened and how many requests
+// were sent on them.
+func (f *pipelinedOutageFactory) counts() (created, appended int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.created, f.appended
+}
+
+// newPipelinedOutageWriter returns a writer with one stream slot that sends
+// every row as a request of its own, with up to inflight requests awaiting
+// their answers at once.
+func newPipelinedOutageWriter(clock *recreateClock, f *pipelinedOutageFactory, inflight int) *Writer {
+	return &Writer{
+		opts: WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     1,
+			MaxInflightRequests: inflight,
+			Now:                 clock.Now,
+		},
+		factory: f.create,
+	}
+}
+
+// With retries disabled and quarantine on, a stream outage fails a batch
+// permanently, so the exporter quarantines its rows. When the batch went
+// out as several requests, the answer that dooms the stream must not cut
+// the others off: a request torn down by the stream's retirement is
+// uncertain, which outranks the permanent verdict and sends the batch back
+// for a retry that never comes. The stream is retired once the batch's
+// requests on it are answered, and the rest of the batch is not sent.
+func TestWriterRetryDisabledPipelinedOutageStaysPermanent(t *testing.T) {
+	for name, tc := range sustainedOutageErrors(t) {
+		t.Run(name, func(t *testing.T) {
+			f := &pipelinedOutageFactory{fallback: tc.err}
+			w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
+			w.opts.RetryDisabled = true
+			w.opts.QuarantineEnabled = true
+			defer func() { _ = w.Close() }()
+
+			out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}})
+			if !isTerminal(out.Verdict) || out.Verdict.Label != tc.label {
+				t.Fatalf("verdict %+v, want permanent with label %s", out.Verdict, tc.label)
+			}
+			if out.AcknowledgedRows != 0 {
+				t.Fatalf("%d rows acknowledged, want none", out.AcknowledgedRows)
+			}
+			if created, appended := f.counts(); created != 1 || appended != 3 {
+				t.Fatalf("%d streams opened and %d requests sent, want one stream carrying all 3", created, appended)
+			}
+			if w.hasCurrentStream() {
+				t.Fatal("the failed stream was never retired")
+			}
+		})
+	}
+
+	// A request whose AppendRows call fails at once dooms the stream too.
+	// The requests sent before it are still answered on the stream, and none
+	// is sent after it.
+	t.Run("failure at dispatch", func(t *testing.T) {
+		notFound := tableNotFoundErr(t)
+		f := &pipelinedOutageFactory{fallback: notFound, dispatchErrs: map[int]error{2: notFound}}
+		w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
+		w.opts.RetryDisabled = true
+		w.opts.QuarantineEnabled = true
+		defer func() { _ = w.Close() }()
+
+		out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}, {4}, {5}})
+		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("verdict %+v, want permanent with label %s", out.Verdict, LabelInvalidStream)
+		}
+		if created, appended := f.counts(); created != 1 || appended != 3 {
+			t.Fatalf("%d streams opened and %d requests sent, want one stream and no request after the failed one",
+				created, appended)
+		}
+		if w.hasCurrentStream() {
+			t.Fatal("the failed stream was never retired")
+		}
+	})
+
+	// A request answered after the one that doomed the stream can still be
+	// acknowledged. Its rows are delivered, and the stream is retired all
+	// the same once the batch's last answer is in.
+	t.Run("later request acknowledged", func(t *testing.T) {
+		f := &pipelinedOutageFactory{script: []error{tableNotFoundErr(t), nil}}
+		w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
+		w.opts.RetryDisabled = true
+		w.opts.QuarantineEnabled = true
+		defer func() { _ = w.Close() }()
+
+		out := w.Append(context.Background(), [][]byte{{1}, {2}})
+		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Fatalf("verdict %+v, want permanent with label %s", out.Verdict, LabelInvalidStream)
+		}
+		if out.AcknowledgedRows != 1 {
+			t.Fatalf("%d rows acknowledged, want the later request's one", out.AcknowledgedRows)
+		}
+		if w.hasCurrentStream() {
+			t.Fatal("the failed stream was never retired")
+		}
+	})
+}
+
+// Retiring a stream cuts off the requests in flight on it, and in a shared
+// multiplexed pool of several slots, those in flight on any slot.
+func TestWriterRetirementTearsDownFollowsPoolSharing(t *testing.T) {
+	gen, other := &streamGeneration{}, &streamGeneration{}
+	onOther := []pendingAppend{{gen: other}}
+	for _, tc := range []struct {
+		name        string
+		multiplexed bool
+		slots       int
+		inflight    []pendingAppend
+		want        bool
+	}{
+		{name: "nothing in flight", slots: 1},
+		{name: "request on the stream", slots: 2, inflight: []pendingAppend{{gen: other}, {gen: gen}}, want: true},
+		{name: "dedicated streams, request on another", slots: 2, inflight: onOther},
+		{name: "one multiplexed slot, request on another", multiplexed: true, slots: 1, inflight: onOther},
+		{name: "shared multiplexed pool, request on another", multiplexed: true, slots: 2, inflight: onOther, want: true},
+		{name: "shared multiplexed pool, nothing in flight", multiplexed: true, slots: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &Writer{multiplexed: tc.multiplexed}
+			if got := w.retirementTearsDown(gen, tc.inflight, tc.slots); got != tc.want {
+				t.Fatalf("retirementTearsDown = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// One request at a time, a permanent verdict used to let the rest of the
+// batch go out, each request on a fresh stream, so a single batch spent the
+// streak's immediate recreations. Retiring the stream now ends the batch's
+// dispatch, so the outage counts once and the next batch still recreates
+// its stream at once.
+func TestWriterRetryDisabledSerialOutageStopsDispatch(t *testing.T) {
+	f := &pipelinedOutageFactory{fallback: tableNotFoundErr(t)}
+	w := newPipelinedOutageWriter(newRecreateClock(), f, 1)
+	w.opts.RetryDisabled = true
+	w.opts.QuarantineEnabled = true
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	out := w.Append(ctx, [][]byte{{1}, {2}, {3}})
+	if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+		t.Fatalf("verdict %+v, want permanent with label %s", out.Verdict, LabelInvalidStream)
+	}
+	if created, appended := f.counts(); created != 1 || appended != 1 {
+		t.Fatalf("%d streams opened and %d requests sent, want one of each", created, appended)
+	}
+	if out := w.Append(ctx, [][]byte{{4}}); !isTerminal(out.Verdict) {
+		t.Fatalf("next batch: verdict %+v, want permanent", out.Verdict)
+	}
+	if created, appended := f.counts(); created != 2 || appended != 2 {
+		t.Fatalf("next batch: %d streams opened and %d requests sent, want an immediate recreation carrying it",
+			created, appended)
+	}
+}
+
+// Past the retry horizon a stream outage fails batches permanently. A probe
+// that finds the table still gone fails the whole pipelined batch it
+// carries the same way, instead of leaving uncertain the requests that
+// retiring the probe's stream would cut off.
+func TestWriterRetryHorizonPipelinedProbeStaysPermanent(t *testing.T) {
+	clock := newRecreateClock()
+	f := &pipelinedOutageFactory{fallback: tableNotFoundErr(t)}
+	w := newPipelinedOutageWriter(clock, f, 4)
+	w.opts.RetryHorizon = 10 * time.Second
+	w.opts.QuarantineEnabled = true
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	for i := range 3 {
+		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
+			t.Fatalf("failure %d: verdict %+v, want a stream recreation", i+1, out.Verdict)
+		}
+	}
+	clock.Advance(10 * time.Second)
+	out := w.Append(ctx, [][]byte{{1}, {2}, {3}})
+	if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+		t.Fatalf("probe at the horizon: verdict %+v, want permanent with label %s", out.Verdict, LabelInvalidStream)
+	}
+	if created, appended := f.counts(); created != 4 || appended != 6 {
+		t.Fatalf("%d streams opened and %d requests sent, want the probe's stream to carry the whole batch",
+			created, appended)
+	}
+}
+
+// While a retry remains, a stream recreation sends the batch back for a
+// replay whatever its other requests would have drawn. The stream is retired
+// at once instead of being kept open for their answers, and the requests it
+// cuts off count as possibly applied, as before: only a terminal verdict
+// waits for the batch's answers and stands in for the requests cut off.
+func TestWriterRetryablePipelinedOutageRetiresStreamAtOnce(t *testing.T) {
+	f := &pipelinedOutageFactory{fallback: tableNotFoundErr(t)}
+	w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
+	w.opts.QuarantineEnabled = true
+	defer func() { _ = w.Close() }()
+
+	out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}})
+	if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("verdict %+v, want the uncertain verdict of the requests the retirement cut off", out.Verdict)
+	}
+	if created, appended := f.counts(); created != 1 || appended != 3 {
+		t.Fatalf("%d streams opened and %d requests sent, want one stream carrying all 3", created, appended)
+	}
+}
+
+// A request that is genuinely uncertain keeps its batch uncertain, even when
+// another request of the batch found the stream doomed: a deadline the
+// service reports, or a connection that drops by itself, says nothing about
+// whether the service applied the request's rows.
+func TestWriterPipelinedOutageKeepsGenuineUncertainty(t *testing.T) {
+	for name, uncertain := range map[string]error{
+		"deadline exceeded":  status.Error(codes.DeadlineExceeded, "deadline exceeded"),
+		"connection dropped": io.EOF,
+	} {
+		t.Run(name, func(t *testing.T) {
+			notFound := tableNotFoundErr(t)
+			f := &pipelinedOutageFactory{script: []error{notFound, uncertain, notFound}}
+			w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
+			w.opts.RetryDisabled = true
+			w.opts.QuarantineEnabled = true
+			defer func() { _ = w.Close() }()
+
+			if out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}}); out.Verdict.Class != Uncertain {
+				t.Fatalf("verdict %+v, want uncertain", out.Verdict)
+			}
+		})
+	}
+}
+
+// Another caller whose own request fails on the stream can retire it while
+// a batch still has requests in flight there. Those requests went out on
+// the same connection after the one whose answer doomed the stream, so they
+// would have drawn the same answer: the batch stays permanent rather than
+// uncertain.
+func TestWriterConcurrentRetirementKeepsPipelinedOutagePermanent(t *testing.T) {
+	notFound := tableNotFoundErr(t)
+	var (
+		creations           atomic.Int32
+		doomedRead, closed  = make(chan struct{}), make(chan struct{})
+		readOnce, closeOnce sync.Once
+	)
+	// awaitOr returns err once ch closes, or an uncertain failure if it
+	// never does.
+	awaitOr := func(ch <-chan struct{}, err error) error {
+		select {
+		case <-ch:
+			return err
+		case <-time.After(10 * time.Second):
+			return status.Error(codes.DeadlineExceeded, "the test's stream never progressed")
+		}
+	}
+	s := &funcStream{
+		appendFn: func(_ context.Context, rows [][]byte) (appendResult, error) {
+			var get func() error
+			switch rows[0][0] {
+			case 'a':
+				// The batch's first request dooms the stream.
+				get = func() error {
+					readOnce.Do(func() { close(doomedRead) })
+					return notFound
+				}
+			case 'b':
+				// The other caller's request is answered after it.
+				get = func() error { return awaitOr(doomedRead, notFound) }
+			default:
+				// The batch's later requests end only when the stream closes.
+				get = func() error { return awaitOr(closed, status.Error(codes.Canceled, "stream closed")) }
+			}
+			return &callbackAppendResult{getFn: func(context.Context) (int64, error) { return 0, get() }}, nil
+		},
+		closeFn: func() error {
+			closeOnce.Do(func() { close(closed) })
+			return nil
+		},
+	}
+	w := &Writer{
+		opts: WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     1,
+			MaxInflightRequests: 8,
+			RetryDisabled:       true,
+			QuarantineEnabled:   true,
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			creations.Add(1)
+			return s, nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	batch, other := make(chan AppendOutcome, 1), make(chan AppendOutcome, 1)
+	go func() { batch <- w.Append(ctx, [][]byte{{'a'}, {'x'}, {'x'}}) }()
+	go func() { other <- w.Append(ctx, [][]byte{{'b'}}) }()
+	for _, c := range []struct {
+		what string
+		ch   <-chan AppendOutcome
+	}{{"the pipelined batch", batch}, {"the other caller's batch", other}} {
+		if out := awaitOutcome(t, c.ch, c.what); !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+			t.Errorf("%s: verdict %+v, want permanent with label %s", c.what, out.Verdict, LabelInvalidStream)
+		}
+	}
+	if n := creations.Load(); n != 1 {
+		t.Fatalf("%d streams opened, want the one both callers shared", n)
 	}
 }
