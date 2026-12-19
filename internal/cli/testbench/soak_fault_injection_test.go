@@ -1,0 +1,3308 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package testbench
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"cloud.google.com/go/bigquery/storage/managedwriter/adapt"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	bigqueryapi "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/dynamicpb"
+
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
+)
+
+func TestParseFaultScheduleValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_disabled", func(t *testing.T) {
+		sched, err := ParseFaultSchedule("")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule(\"\") error = %v", err)
+		}
+		if sched != nil {
+			t.Fatalf("ParseFaultSchedule(\"\") = %+v, want nil", sched)
+		}
+	})
+
+	t.Run("presets", func(t *testing.T) {
+		for preset := range FaultSchedulePresets() {
+			sched, err := ParseFaultSchedule(preset)
+			if err != nil {
+				t.Fatalf("ParseFaultSchedule(%q) error = %v", preset, err)
+			}
+			if sched == nil || len(sched.Rules) == 0 {
+				t.Fatalf("ParseFaultSchedule(%q) returned empty schedule", preset)
+			}
+		}
+	})
+
+	t.Run("explicit_all_kinds_with_optional_duration", func(t *testing.T) {
+		spec := "write_429@30s:5s, write_503@1m:10s, gcs_429@45s:5s, gcs_503@2m, stream_drop@20s, cred_refresh@50s, collector_restart@5m"
+		sched, err := ParseFaultSchedule(spec)
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule() error = %v", err)
+		}
+		if len(sched.Rules) != 7 {
+			t.Fatalf("len(Rules) = %d, want 7", len(sched.Rules))
+		}
+		if sched.Rules[0].Kind != FaultKindWrite429 || sched.Rules[0].Interval != 30*time.Second || sched.Rules[0].Duration != 5*time.Second {
+			t.Fatalf("rule[0] = %+v, want write_429@30s:5s", sched.Rules[0])
+		}
+		if sched.Rules[6].Kind != FaultKindCollectorRestart || sched.Rules[6].Interval != 5*time.Minute || sched.Rules[6].Duration != 0 {
+			t.Fatalf("rule[6] = %+v, want collector_restart@5m", sched.Rules[6])
+		}
+	})
+
+	invalidCases := []struct {
+		name string
+		spec string
+	}{
+		{name: "unknown_kind", spec: "disk_full@10s"},
+		{name: "missing_interval", spec: "write_429"},
+		{name: "empty_entry", spec: "write_429@10s,"},
+		{name: "zero_interval", spec: "write_429@0s"},
+		{name: "negative_interval", spec: "write_429@-5s"},
+		{name: "negative_duration", spec: "write_429@10s:-1s"},
+		{name: "duration_ge_interval", spec: "write_429@10s:10s"},
+		{name: "duration_gt_interval", spec: "write_429@10s:15s"},
+		{name: "duplicate_kind", spec: "write_429@10s,write_429@20s"},
+		{name: "extra_colon", spec: "write_429@10s:2s:1s"},
+		{name: "discrete_duration_restart", spec: "collector_restart@1m:10s"},
+		{name: "discrete_duration_cred_refresh", spec: "cred_refresh@1m:10s"},
+		{name: "discrete_duration_stream_drop", spec: "stream_drop@1m:10s"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseFaultSchedule(tc.spec); err == nil {
+				t.Fatalf("ParseFaultSchedule(%q) succeeded, want error", tc.spec)
+			}
+		})
+	}
+}
+
+func TestFaultScheduleNormalizeModeValidation(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+	if err := os.WriteFile(cfgPath, []byte("receivers: {}\nexporters: {}\nservice: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bqFakeRestart := RunnerConfig{
+		Mode:          ModeBQFake,
+		FaultSchedule: "collector_restart@1s",
+	}
+	if err := bqFakeRestart.Normalize(); err == nil || !strings.Contains(err.Error(), "collector_restart") {
+		t.Fatalf("ModeBQFake with collector_restart Normalize() err = %v, want collector_restart mode error", err)
+	}
+
+	bqFakeGCSNoOffload := RunnerConfig{
+		Mode:          ModeBQFake,
+		FaultSchedule: "gcs_429@1s",
+	}
+	if err := bqFakeGCSNoOffload.Normalize(); err == nil || !strings.Contains(err.Error(), "offload-dir") {
+		t.Fatalf("ModeBQFake with gcs_429 and empty OffloadDir Normalize() err = %v, want offload-dir error", err)
+	}
+
+	bqFakeGCSWithOffload := RunnerConfig{
+		Mode:          ModeBQFake,
+		OffloadDir:    t.TempDir(),
+		FaultSchedule: "smoke",
+	}
+	if err := bqFakeGCSWithOffload.Normalize(); err != nil {
+		t.Fatalf("ModeBQFake with OffloadDir and smoke preset Normalize() err = %v", err)
+	}
+
+	bqFake72hGA := RunnerConfig{
+		Mode:          ModeBQFake,
+		OffloadDir:    t.TempDir(),
+		FaultSchedule: "72h-ga",
+	}
+	if err := bqFake72hGA.Normalize(); err != nil {
+		t.Fatalf("ModeBQFake with OffloadDir and 72h-ga preset Normalize() err = %v", err)
+	}
+
+	collectorGCS := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		FaultSchedule:   "gcs_503@1s",
+	}
+	if err := collectorGCS.Normalize(); err == nil || !strings.Contains(err.Error(), "gcs_429 and gcs_503") {
+		t.Fatalf("ModeCollector with gcs_503 Normalize() err = %v, want gcs error", err)
+	}
+
+	// cred_refresh is supported only in ModeBQFake (not ModeCollector or ModeLive).
+	collectorCredRefresh := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		FaultSchedule:   "cred_refresh@1s",
+	}
+	if err := collectorCredRefresh.Normalize(); err == nil || !strings.Contains(err.Error(), "cred_refresh") {
+		t.Fatalf("ModeCollector with cred_refresh Normalize() err = %v, want cred_refresh error", err)
+	}
+	liveDirectCredRefresh := RunnerConfig{
+		Mode:          ModeLive,
+		ProjectID:     "my-proj",
+		DatasetID:     "my_ds",
+		FaultSchedule: "cred_refresh@1s",
+	}
+	if err := liveDirectCredRefresh.Normalize(); err == nil || !strings.Contains(err.Error(), "cred_refresh") {
+		t.Fatalf("ModeLive with cred_refresh Normalize() err = %v, want cred_refresh error", err)
+	}
+
+	for _, kind := range []string{"write_429@1s", "write_503@1s", "stream_drop@1s", "gcs_429@1s", "gcs_503@1s", "cred_refresh@1s", "72h-ga"} {
+		liveCfg := RunnerConfig{
+			Mode:               ModeCollector,
+			CollectorBin:       os.Args[0],
+			CollectorConfig:    cfgPath,
+			CollectorAllowLive: true,
+			ProjectID:          "my-proj",
+			DatasetID:          "my_ds",
+			FaultSchedule:      kind,
+		}
+		if err := liveCfg.Normalize(); err == nil {
+			t.Fatalf("live collector with %q Normalize() = nil, want error", kind)
+		}
+	}
+
+	// Estimated steady-state volume crossing warmupSeqOffset (2.8e9) must fail closed when ReconcileBQ is enabled.
+	overflowSeqCfg := RunnerConfig{
+		Mode:        ModeBQFake,
+		TargetRate:  11000,
+		Duration:    72 * time.Hour,
+		ReconcileBQ: true,
+	}
+	if err := overflowSeqCfg.Normalize(); err == nil || !strings.Contains(err.Error(), "warmup sequence boundary") {
+		t.Fatalf("ReconcileBQ exceeding warmupSeqOffset Normalize() err = %v, want warmup sequence boundary error", err)
+	}
+
+	liveMissingReconcile := RunnerConfig{
+		Mode:               ModeCollector,
+		CollectorBin:       os.Args[0],
+		CollectorConfig:    cfgPath,
+		CollectorAllowLive: true,
+		ProjectID:          "my-proj",
+		DatasetID:          "my_ds",
+		FaultSchedule:      "72h-ga-live",
+		ReconcileBQ:        false,
+	}
+	if err := liveMissingReconcile.Normalize(); err == nil || !strings.Contains(err.Error(), "requires -reconcile-bq") {
+		t.Fatalf("live collector with collector_restart and ReconcileBQ=false Normalize() err = %v, want requires -reconcile-bq", err)
+	}
+
+	liveValid := RunnerConfig{
+		Mode:               ModeCollector,
+		CollectorBin:       os.Args[0],
+		CollectorConfig:    cfgPath,
+		CollectorAllowLive: true,
+		ProjectID:          "my-proj",
+		DatasetID:          "my_ds",
+		FaultSchedule:      "72h-ga-live",
+		ReconcileBQ:        true,
+	}
+	if err := liveValid.Normalize(); err != nil {
+		t.Fatalf("live collector with 72h-ga-live Normalize() err = %v", err)
+	}
+
+	badSched := RunnerConfig{
+		Mode:          ModeBQFake,
+		FaultSchedule: "bogus_fault@1s",
+	}
+	if err := badSched.Normalize(); err == nil {
+		t.Fatal("invalid FaultSchedule Normalize() = nil, want error")
+	}
+
+	validCollector := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		FaultSchedule:   "collector-smoke",
+		ReconcileBQ:     true,
+	}
+	if err := validCollector.Normalize(); err != nil {
+		t.Fatalf("valid collector config Normalize() error = %v", err)
+	}
+}
+
+func TestFaultSchedulerDeterministicVirtualClock(t *testing.T) {
+	t.Parallel()
+
+	t.Run("exact_per_tick_schedule_and_applied_gating", func(t *testing.T) {
+		sched, err := ParseFaultSchedule("write_429@100ms,write_503@150ms,gcs_429@200ms,gcs_503@250ms,stream_drop@120ms,cred_refresh@180ms,collector_restart@300ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+
+		var (
+			mu         sync.Mutex
+			events     []FaultEventKind
+			skipFirstW atomic.Bool
+		)
+		skipFirstW.Store(true)
+		record := func(kind FaultEventKind) faultHandler {
+			return func(context.Context) (bool, error) {
+				if kind == FaultKindWrite429 && skipFirstW.Swap(false) {
+					return false, nil // unapplied tick must not increment counters
+				}
+				mu.Lock()
+				events = append(events, kind)
+				mu.Unlock()
+				return true, nil
+			}
+		}
+
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onWrite429:         record(FaultKindWrite429),
+			onWrite503:         record(FaultKindWrite503),
+			onGCS429:           record(FaultKindGCS429),
+			onGCS503:           record(FaultKindGCS503),
+			onStreamDrop:       record(FaultKindStreamDrop),
+			onCredRefresh:      record(FaultKindCredRefresh),
+			onCollectorRestart: record(FaultKindCollectorRestart),
+		})
+
+		start := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		// Advance in fine 10ms steps so every scheduled interval fires distinctly.
+		for ms := 10; ms <= 350; ms += 10 {
+			runner.AdvanceTo(t.Context(), start, start.Add(time.Duration(ms)*time.Millisecond))
+		}
+
+		summary := runner.Summary()
+		if summary == nil {
+			t.Fatal("runner.Summary() = nil, want populated summary")
+		}
+		wantCounts := map[FaultEventKind]int64{
+			FaultKindWrite429:         2, // 100ms skipped (applied=false), 200ms & 300ms applied
+			FaultKindWrite503:         2, // 150ms, 300ms
+			FaultKindGCS429:           1, // 200ms
+			FaultKindGCS503:           1, // 250ms
+			FaultKindStreamDrop:       2, // 120ms, 240ms
+			FaultKindCredRefresh:      1, // 180ms
+			FaultKindCollectorRestart: 1, // 300ms
+		}
+		for kind, want := range wantCounts {
+			if got := summary.InjectedByKind[string(kind)]; got != want {
+				t.Errorf("InjectedByKind[%q] = %d, want %d (all=%+v)", kind, got, want, summary.InjectedByKind)
+			}
+		}
+		if summary.RestartsCompleted != 1 || summary.CredentialRefreshes != 1 || summary.TotalInjected != 10 {
+			t.Errorf("summary = %+v, want restarts=1 cred=1 total=10", summary)
+		}
+	})
+
+	t.Run("missed_intervals_coalesce_on_long_pause", func(t *testing.T) {
+		sched, err := ParseFaultSchedule("write_429@100ms,collector_restart@200ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		var wCount, rCount atomic.Int64
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onWrite429: func(context.Context) (bool, error) {
+				wCount.Add(1)
+				return true, nil
+			},
+			onCollectorRestart: func(context.Context) (bool, error) {
+				rCount.Add(1)
+				return true, nil
+			},
+		})
+		start := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		// Single 1s jump across 10 write_429 and 5 restart intervals must coalesce to 1 each.
+		runner.AdvanceTo(t.Context(), start, start.Add(time.Second))
+		if wCount.Load() != 1 || rCount.Load() != 1 {
+			t.Fatalf("coalesced counts write_429=%d restart=%d, want 1/1", wCount.Load(), rCount.Load())
+		}
+	})
+
+	t.Run("duration_window_stays_active_and_fires_continuation", func(t *testing.T) {
+		sched, err := ParseFaultSchedule("write_429@100ms:40ms")
+		if err != nil {
+			t.Fatalf("ParseFaultSchedule: %v", err)
+		}
+		var wCount atomic.Int64
+		runner := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+			onWrite429: func(context.Context) (bool, error) {
+				wCount.Add(1)
+				return true, nil
+			},
+		})
+		start := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		runner.AdvanceTo(t.Context(), start, start.Add(100*time.Millisecond))
+		if !runner.IsActive(FaultKindWrite429, start.Add(120*time.Millisecond)) {
+			t.Fatal("expected write_429 window to be active at +120ms")
+		}
+		if runner.IsActive(FaultKindWrite429, start.Add(145*time.Millisecond)) {
+			t.Fatal("expected write_429 window to have ended by +145ms")
+		}
+		// Continuation tick inside the open window re-arms the hook but counts
+		// the sustained window activation ONCE in scheduled/injected summaries.
+		runner.AdvanceTo(t.Context(), start, start.Add(120*time.Millisecond))
+		if wCount.Load() < 2 {
+			t.Fatalf("expected >= 2 ticks inside active Duration window, got %d", wCount.Load())
+		}
+		if len(runner.ActiveKinds(start.Add(120*time.Millisecond))) != 1 {
+			t.Fatalf("ActiveKinds at +120ms = %v, want [write_429]", runner.ActiveKinds(start.Add(120*time.Millisecond)))
+		}
+		sum := runner.Summary()
+		if sum.ScheduledByKind["write_429"] != 1 || sum.InjectedByKind["write_429"] != 1 {
+			t.Fatalf("sustained Duration window counted %d scheduled / %d injected, want 1 / 1",
+				sum.ScheduledByKind["write_429"], sum.InjectedByKind["write_429"])
+		}
+	})
+}
+
+func TestBQFakeFaultScheduleAndOffloadRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	cfg := RunnerConfig{
+		Mode:                  ModeBQFake,
+		Signals:               []string{"traces", "logs", "metrics"},
+		Duration:              500 * time.Millisecond,
+		BatchSize:             16,
+		Workers:               2,
+		StreamPoolSize:        1,
+		ConnectionPoolSize:    1,
+		PayloadBytes:          512,
+		UniquePayloads:        true,
+		OffloadDir:            t.TempDir(),
+		OffloadThresholdBytes: 128,
+		FaultSchedule:         "write_429@80ms,write_503@130ms,gcs_429@35ms,gcs_503@65ms,stream_drop@110ms,cred_refresh@50ms",
+		ReconcileBQ:           true,
+		CallTimeout:           10 * time.Second,
+	}
+
+	report, err := Run(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(report.Results) != 3 {
+		t.Fatalf("len(report.Results) = %d, want 3", len(report.Results))
+	}
+	for _, res := range report.Results {
+		if res.DeliveredRows != res.RecordsSubmitted || res.MissingRows != 0 {
+			t.Errorf("signal %s lossless mismatch: submitted=%d delivered=%d missing=%d",
+				res.Signal, res.RecordsSubmitted, res.DeliveredRows, res.MissingRows)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.TotalInjected == 0 {
+			t.Errorf("signal %s expected non-zero FaultScheduleSummary, got %+v", res.Signal, res.FaultScheduleSummary)
+		}
+		if res.FaultScheduleSummary != nil && res.FaultScheduleSummary.CredentialRefreshes == 0 {
+			t.Errorf("signal %s expected CredentialRefreshes > 0, got %+v", res.Signal, res.FaultScheduleSummary)
+		}
+		if res.Signal == "traces" || res.Signal == "logs" {
+			if res.Telemetry.OffloadedPayloads == 0 {
+				t.Errorf("signal %s expected OffloadedPayloads > 0 when PayloadBytes=512 > OffloadThresholdBytes=128", res.Signal)
+			}
+			gcsConsumed := res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS429)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS503)]
+			if gcsConsumed == 0 {
+				t.Errorf("signal %s expected real consumed gcs_429/gcs_503 faults > 0, got %+v", res.Signal, res.FaultScheduleSummary.InjectedByKind)
+			}
+		} else if res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS429)] != 0 ||
+			res.FaultScheduleSummary.InjectedByKind[string(FaultKindGCS503)] != 0 {
+			// Metrics do not offload locally, so queued GCS faults are never consumed
+			// and must be reported as 0 (never fabricated from enqueued ticks).
+			t.Errorf("signal %s reported unconsumed GCS faults: %+v", res.Signal, res.FaultScheduleSummary.InjectedByKind)
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Errorf("signal %s expected passed BQReconciliation, got %+v", res.Signal, res.BQReconciliation)
+		}
+		if res.BQReconciliation != nil && (res.BQReconciliation.SampledChecksumCount == 0 ||
+			res.BQReconciliation.MatchedChecksumCount != res.BQReconciliation.SampledChecksumCount) {
+			t.Errorf("signal %s checksums = %d/%d, want >0 and equal",
+				res.Signal, res.BQReconciliation.MatchedChecksumCount, res.BQReconciliation.SampledChecksumCount)
+		}
+	}
+	if report.BQReconciliation == nil || !report.BQReconciliation.Passed {
+		t.Fatalf("aggregate report.BQReconciliation = %+v, want Passed=true", report.BQReconciliation)
+	}
+	wantTables := map[string]bool{
+		"otel_spans_dedup":   false,
+		"otel_logs_dedup":    false,
+		"otel_metrics_dedup": false,
+		"otel_quarantine":    false,
+	}
+	for _, tbl := range report.BQReconciliation.Tables {
+		if _, ok := wantTables[tbl.Table]; ok {
+			wantTables[tbl.Table] = true
+		}
+	}
+	for name, seen := range wantTables {
+		if !seen {
+			t.Errorf("aggregate BQReconciliation missing table %q (tables=%+v)", name, report.BQReconciliation.Tables)
+		}
+	}
+}
+
+func TestBQFakeReconciliationDetectsCorruptedPayloadAndTracksAuthRotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	fakeSrv, err := bqfake.New()
+	if err != nil {
+		t.Fatalf("bqfake.New(): %v", err)
+	}
+	defer func() { _ = fakeSrv.Close() }()
+	fakeSrv.SetDiscardRows(true)
+
+	logEnc, err := protoenc.New(schema.LogsTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New(LogsTableSchema): %v", err)
+	}
+	var serviceNameFieldNum protowire.Number
+	for _, f := range logEnc.Descriptor().GetField() {
+		if f.GetName() == "service_name" {
+			serviceNameFieldNum = protowire.Number(f.GetNumber())
+			break
+		}
+	}
+	if serviceNameFieldNum == 0 {
+		t.Fatal("LogsTableSchema descriptor missing service_name field")
+	}
+
+	// Mutate service_name on every committed row in bqfake so the real committed
+	// payload checksum diverges from the pre-commit expected sample checksum while
+	// keeping insert_id intact.
+	var mutated atomic.Int64
+	fakeSrv.SetBeforeCommitHook(func(_ string, serialized [][]byte) [][]byte {
+		out := make([][]byte, len(serialized))
+		for i, raw := range serialized {
+			tampered := make([]byte, len(raw), len(raw)+32)
+			copy(tampered, raw)
+			tampered = protowire.AppendTag(tampered, serviceNameFieldNum, protowire.BytesType)
+			tampered = protowire.AppendString(tampered, "tampered-service-name")
+			out[i] = tampered
+			mutated.Add(1)
+		}
+		return out
+	})
+
+	cfg := RunnerConfig{
+		Mode:               ModeBQFake,
+		Signals:            []string{"logs"},
+		Duration:           250 * time.Millisecond,
+		BatchSize:          8,
+		Workers:            1,
+		StreamPoolSize:     1,
+		ConnectionPoolSize: 1,
+		Redaction:          true,
+		FaultSchedule:      "cred_refresh@50ms",
+		ReconcileBQ:        true,
+		CallTimeout:        10 * time.Second,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	res, _, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+	if hardErr != nil {
+		t.Fatalf("runSingleSignalWithFake hardErr = %v", hardErr)
+	}
+	if mutated.Load() == 0 {
+		t.Fatal("expected SetBeforeCommitHook to mutate at least one row")
+	}
+	if res.BQReconciliation == nil {
+		t.Fatal("expected non-nil BQReconciliation")
+	}
+	if res.BQReconciliation.Passed {
+		t.Fatalf("expected BQReconciliation to FAIL on corrupted committed payload, got %+v", res.BQReconciliation)
+	}
+	if res.BQReconciliation.SampledChecksumCount == 0 || res.BQReconciliation.MatchedChecksumCount >= res.BQReconciliation.SampledChecksumCount {
+		t.Fatalf("expected matched < sampled on tampered rows, got %d/%d",
+			res.BQReconciliation.MatchedChecksumCount, res.BQReconciliation.SampledChecksumCount)
+	}
+
+	// Verify real gRPC incoming authorization metadata delivered >= 2 distinct
+	// rotated bearer tokens on AppendRows RPCs (no in-process RecordAuthToken cheat).
+	tokens := fakeSrv.ObservedAuthTokens()
+	if len(tokens) < 2 {
+		t.Fatalf("ObservedAuthTokens() = %v, want >= 2 distinct rotated tokens received over gRPC metadata", tokens)
+	}
+	for _, tok := range tokens {
+		if !strings.HasPrefix(tok, "Bearer soak-token-gen-") {
+			t.Fatalf("unexpected gRPC authorization metadata token %q, want prefix %q", tok, "Bearer soak-token-gen-")
+		}
+	}
+}
+
+func TestReconcileSampleTrackerReservoirAndPostRedaction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("algorithm_r_samples_across_later_batches", func(t *testing.T) {
+		tracker := newReconcileSampleTrackerForSignal("traces", "", 8)
+		for b := range 40 {
+			for j := range 10 {
+				tracker.Add(reconcileSample{
+					Signal:   "traces",
+					Key:      fmt.Sprintf("b%02d-item%02d", b, j),
+					Checksum: sha256HexForTest(fmt.Sprintf("b%02d-item%02d", b, j)),
+				})
+			}
+		}
+		samples := tracker.Samples()
+		if len(samples) != 8 {
+			t.Fatalf("len(samples) = %d, want 8", len(samples))
+		}
+		fromLaterBatch := 0
+		for _, s := range samples {
+			if !strings.HasPrefix(s.Key, "b00-") {
+				fromLaterBatch++
+			}
+		}
+		if fromLaterBatch == 0 {
+			t.Fatalf("expected Algorithm R reservoir to retain samples past batch 0, got %+v", samples)
+		}
+	})
+
+	t.Run("post_redaction_and_attr_ops_checksum_matches", func(t *testing.T) {
+		red, err := redact.New(redact.Config{
+			BlockedKeys:          redact.DefaultBlockedKeys(),
+			BlockedValuePatterns: blockedSecretPatterns,
+			MaskReplacement:      redact.DefaultMaskReplacement,
+			RedactLogBody:        true,
+		})
+		if err != nil {
+			t.Fatalf("redact.New: %v", err)
+		}
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "orig-svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC)))
+		lr.SetSeverityNumber(plog.SeverityNumberInfo)
+		lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/app")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-1")
+		lr.Body().SetStr("secret token Bearer sk-1234567890abcdefghijklmnop")
+
+		opts := logKeyRecordOptions{
+			synthesizeInsertID: true,
+			redactor:           red,
+			attrOps: []collectorAttrOp{
+				{scope: "resource", kind: "upsert_literal", key: "service.name", value: "rewritten-svc"},
+			},
+		}
+		tracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+		pending := prepareReconcileLogSamples(tracker, ld, opts)
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1", len(samples))
+		}
+		redactedBodyJSON, err := json.Marshal("secret token " + redact.DefaultMaskReplacement)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		unredactedBodyJSON, err := json.Marshal("secret token Bearer sk-1234567890abcdefghijklmnop")
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		want := logPayloadChecksum(
+			"projects/p/logs/app", "ins-1", "rewritten-svc",
+			int64(plog.SeverityNumberInfo), "", "", "", "",
+			time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC).UnixNano(),
+			canonicalLogBodyDigest(string(redactedBodyJSON)),
+		)
+		unredactedWant := logPayloadChecksum(
+			"projects/p/logs/app", "ins-1", "rewritten-svc",
+			int64(plog.SeverityNumberInfo), "", "", "", "",
+			time.Date(2026, 12, 18, 1, 0, 0, 0, time.UTC).UnixNano(),
+			canonicalLogBodyDigest(string(unredactedBodyJSON)),
+		)
+		if samples[0].Checksum == unredactedWant {
+			t.Fatalf("checksum matched unredacted secret body; redaction did not run before checksumming")
+		}
+		if samples[0].Checksum != want {
+			t.Fatalf("post-attrOps/redaction checksum = %q, want %q", samples[0].Checksum, want)
+		}
+	})
+
+	t.Run("sql_checksum_and_warmup_filter_formula_parity", func(t *testing.T) {
+		for _, tc := range []struct {
+			signal    string
+			table     string
+			wantPart  string
+			wantSnips []string
+		}{
+			{
+				signal:   "traces",
+				table:    "otel_spans_dedup",
+				wantPart: "MOD(UNIX_MICROS(start_time), 100) = 0",
+				wantSnips: []string{
+					"COALESCE(trace_id, ''), '|', COALESCE(span_id, ''), '|', COALESCE(parent_span_id, ''), '|'",
+					"COALESCE(status.message, '')",
+					"CAST(COALESCE(duration_nano, 0) AS STRING)",
+				},
+			},
+			{
+				signal:   "logs",
+				table:    "otel_logs_dedup",
+				wantPart: "MOD(UNIX_MICROS(timestamp), 100) = 0",
+				wantSnips: []string{
+					"COALESCE(severity_text, ''), '|', COALESCE(event_name, ''), '|'",
+					"COALESCE(time_unix_nano, 0)",
+					"WHEN JSON_TYPE(body) = 'string' THEN CONCAT('str:',",
+					"WHEN JSON_TYPE(body) = 'object' AND JSON_TYPE(body.content) = 'string' THEN CONCAT('obj:',",
+					"ELSE CONCAT('json:', TO_HEX(SHA256(TO_JSON_STRING(body))))",
+					"r'" + offloadedBodyDigestPattern.String() + "'",
+				},
+			},
+			{
+				signal:   "metrics",
+				table:    "otel_metrics_dedup",
+				wantPart: "MOD(UNIX_MICROS(timestamp), 100) = 0",
+				wantSnips: []string{
+					"COALESCE(metric_name, ''), '|', COALESCE(metric_type, ''), '|', COALESCE(service_name, ''), '|', COALESCE(point_fingerprint, ''), '|'",
+					"CAST(COALESCE(value_int64, 0) AS STRING)",
+					"FORMAT('%.6f', IF(value_double = 0, 0.0, value_double))",
+					"FORMAT('%.6f', IF(sum = 0, 0.0, sum))",
+				},
+			},
+		} {
+			countSQL := buildDedupRowCountSQL("p", "d", tc.table, tc.signal)
+			if !strings.Contains(countSQL, tc.wantPart) {
+				t.Errorf("%s count SQL missing warmup exclusion %q:\n%s", tc.signal, tc.wantPart, countSQL)
+			}
+			chkSQL := buildDedupSampleChecksumsSQL("p", "d", tc.table, tc.signal)
+			if !strings.Contains(chkSQL, tc.wantPart) {
+				t.Errorf("%s checksum SQL missing warmup exclusion %q:\n%s", tc.signal, tc.wantPart, chkSQL)
+			}
+			for _, snip := range tc.wantSnips {
+				if !strings.Contains(chkSQL, snip) {
+					t.Errorf("%s checksum SQL missing expected formula snippet %q:\n%s", tc.signal, snip, chkSQL)
+				}
+			}
+		}
+		qSQL := buildQuarantineRowCountSQL("p", "d", "otel_quarantine")
+		if !strings.Contains(qSQL, "AND signal = @signal") {
+			t.Errorf("quarantine SQL missing signal filter:\n%s", qSQL)
+		}
+	})
+
+	t.Run("golden_vector_go_sql_sha256_parity", func(t *testing.T) {
+		// Verify Go payload checksum helpers produce the exact SHA-256 hex of
+		// the SQL CONCAT(...) expressions across all identity and non-identity
+		// payload fields, including empty strings, UTF-8, float64 canonicalization,
+		// and inline vs offloaded log bodies.
+		wantSpan := sha256HexForTest(
+			"0102030405060708090a0b0c0d0e0f10|0102030405060708|a1a2a3a4a5a6a7a8|chat.completion/α||2|2|rate-limited|1000|1500|500",
+		)
+		if got := tracePayloadChecksum(
+			"0102030405060708090a0b0c0d0e0f10", "0102030405060708", "a1a2a3a4a5a6a7a8",
+			"chat.completion/α", "", 2, 2, "rate-limited", 1000, 1500, 500,
+		); got != wantSpan {
+			t.Errorf("tracePayloadChecksum = %q, want %q", got, wantSpan)
+		}
+
+		// Verify literal preimage parity for string, GenAI object, and fallback JSON
+		// log body digests (without calling canonicalLogBodyDigest on both sides).
+		wantStrDigest := "str:" + sha256HexForTest("hello-β")
+		if got := canonicalLogBodyDigest(`"hello-β"`); got != wantStrDigest {
+			t.Errorf("canonicalLogBodyDigest(string) = %q, want %q", got, wantStrDigest)
+		}
+		wantObjDigest := "obj:" + sha256HexForTest("assistant|gemini-2.5|"+sha256HexForTest("hello-β"))
+		if got := canonicalLogBodyDigest(`{"role":"assistant","model":"gemini-2.5","content":"hello-β"}`); got != wantObjDigest {
+			t.Errorf("canonicalLogBodyDigest(object) = %q, want %q", got, wantObjDigest)
+		}
+		wantJSONDigest := "json:" + sha256HexForTest(`[1,2,3]`)
+		if got := canonicalLogBodyDigest(`[1,2,3]`); got != wantJSONDigest {
+			t.Errorf("canonicalLogBodyDigest(array) = %q, want %q", got, wantJSONDigest)
+		}
+
+		wantLog := sha256HexForTest(
+			"|ins-42|svc-β|17|ERROR|gen_ai.choice|0102030405060708090a0b0c0d0e0f10|0102030405060708|1700000000000000000|" + wantStrDigest,
+		)
+		if got := logPayloadChecksum(
+			"", "ins-42", "svc-β", 17, "ERROR", "gen_ai.choice",
+			"0102030405060708090a0b0c0d0e0f10", "0102030405060708",
+			1700000000000000000, canonicalLogBodyDigest(`"hello-β"`),
+		); got != wantLog {
+			t.Errorf("logPayloadChecksum = %q, want %q", got, wantLog)
+		}
+
+		wantMetric := sha256HexForTest(
+			"gen_ai.tokens|HISTOGRAM|svc-γ|fp1:abc|1700000000000000000|1699999999000000000|DOUBLE|0|0.000000|42|123.456789",
+		)
+		if got := metricPayloadChecksum(
+			"gen_ai.tokens", "HISTOGRAM", "svc-γ", "fp1:abc",
+			1700000000000000000, 1699999999000000000,
+			"DOUBLE", 0, formatCanonicalFloat64(math.Copysign(0, -1), true),
+			42, formatCanonicalFloat64(123.456789, true),
+		); got != wantMetric {
+			t.Errorf("metricPayloadChecksum = %q, want %q", got, wantMetric)
+		}
+	})
+}
+
+func TestCollectorRestartPreflightRequiresFileStorage(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "collector-no-filestorage.yaml")
+	noStorageYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(noStorageYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		FaultSchedule:   "collector_restart@200ms",
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	_, err := validateCollectorPreflightConfigWithMeta(cfg, "logs")
+	if err == nil || !strings.Contains(err.Error(), "sending_queue.storage") {
+		t.Fatalf("expected preflight failure requiring sending_queue.storage, got err=%v", err)
+	}
+}
+
+func TestCollectorRuntimeHandleRestartFailureUnblocksUnexpectedExitCh(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origQueueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-restart-fail.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + origQueueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeSrv, err := bqfake.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fakeSrv.Close() }()
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		ProjectID:       "bench-project",
+		DatasetID:       "otel_bench",
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	spec := collectorLaunchSpec{
+		collectorBin:    binPath,
+		collectorBinArg: binPath,
+		rawYAML:         []byte(collectorYAML),
+		cfg:             cfg,
+		signal:          "logs",
+		useBQFake:       true,
+		fakeSrv:         fakeSrv,
+		reuseStorageDir: origQueueDir,
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	started, err := startCollectorWithLoopbackRetry(ctx, spec)
+	if err != nil {
+		t.Fatalf("initial collector start failed: %v", err)
+	}
+	conn, err := dialCollectorOTLPClient(started.otlpAddr)
+	if err != nil {
+		started.cleanup()
+		t.Fatalf("dialCollectorOTLPClient: %v", err)
+	}
+	metricsHTTP := &http.Client{Timeout: 2 * time.Second}
+	defer metricsHTTP.CloseIdleConnections()
+	baseMetrics, err := scrapeCollectorMetrics(ctx, metricsHTTP, started.metricsAddr, "logs", started.meta.activeExporterID)
+	if err != nil {
+		_ = conn.Close()
+		started.cleanup()
+		t.Fatalf("scrapeCollectorMetrics: %v", err)
+	}
+
+	// Corrupt the launchSpec binary so the replacement collector fails to start
+	// after oldProc.terminate().
+	brokenSpec := spec
+	brokenSpec.collectorBin = filepath.Join(t.TempDir(), "nonexistent-collector-bin")
+	brokenSpec.collectorBinArg = brokenSpec.collectorBin
+	handle := newCollectorRuntimeHandle(ctx, started, conn, baseMetrics, brokenSpec, metricsHTTP, "logs", started.meta.activeExporterID)
+	defer handle.Close()
+
+	if err := handle.Restart(ctx); err == nil {
+		t.Fatal("expected Restart() with missing CollectorBin to fail")
+	}
+	select {
+	case <-handle.UnexpectedExitCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("UnexpectedExitCh() did not close after failed Restart() — workers would hang")
+	}
+	if handle.CurrentConn() != nil {
+		t.Fatal("expected CurrentConn() == nil after failed Restart()")
+	}
+}
+
+func TestCollectorRollingRestartReplaysSendingQueueStorage(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origQueueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-restart.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + origQueueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var rssTick atomic.Int64
+	baseTime := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	probes := collectorProcessSampler{
+		now: func() time.Time {
+			return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
+		},
+		readMemMB: func(int) (float64, float64, bool) {
+			rssTick.Add(1)
+			return 128.0, 128.0, true
+		},
+		readFDs: func(int) (int, bool) { return 20, true },
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       8,
+		Duration:        600 * time.Millisecond,
+		CallTimeout:     10 * time.Second,
+		FaultSchedule:   "write_429@120ms,stream_drop@160ms,collector_restart@220ms",
+		ReconcileBQ:     true,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if hardErr != nil {
+		t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v (soft=%v)", hardErr, softErr)
+	}
+	if sigErr := checkSignalResultLossless(cfg, "logs", res, softErr); sigErr != nil {
+		t.Fatalf("checkSignalResultLossless failed: %v (res=%+v)", sigErr, res)
+	}
+	if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+		t.Fatalf("expected RestartsCompleted >= 1, got %+v", res.FaultScheduleSummary)
+	}
+	if res.DeliveredRows != res.RecordsSubmitted || res.MissingRows != 0 {
+		t.Fatalf("lossless mismatch after rolling restart: submitted=%d delivered=%d missing=%d",
+			res.RecordsSubmitted, res.DeliveredRows, res.MissingRows)
+	}
+	if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+		t.Fatalf("expected passed BQReconciliation after rolling restart, got %+v", res.BQReconciliation)
+	}
+	if res.BQReconciliation.SampledChecksumCount == 0 ||
+		res.BQReconciliation.MatchedChecksumCount != res.BQReconciliation.SampledChecksumCount {
+		t.Fatalf("expected real checksum matches after restart, got %d/%d",
+			res.BQReconciliation.MatchedChecksumCount, res.BQReconciliation.SampledChecksumCount)
+	}
+}
+
+func sha256HexForTest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestReconcileBQEndToEndMockREST(t *testing.T) {
+	t.Parallel()
+
+	spanSample := reconcileSample{
+		Signal:   "traces",
+		Key:      "trace-1|span-1",
+		Checksum: sha256HexForTest("trace-1|span-1|chat.completion|svc-a"),
+	}
+	logSample := reconcileSample{
+		Signal:   "logs",
+		Key:      "insert-log-1",
+		Checksum: sha256HexForTest("projects/p/logs/app|insert-log-1|svc-a|9"),
+	}
+	metricSample := reconcileSample{
+		Signal:   "metrics",
+		Key:      "fp-metric-1",
+		Checksum: sha256HexForTest("gen_ai.client.token.usage|SUM|svc-a|fp-metric-1"),
+	}
+
+	type capturedQuery struct {
+		SQL    string
+		Params map[string]string
+	}
+	type mockState struct {
+		counts           map[string]int64
+		quarantineBySig  map[string]int64
+		quarantineNotFnd bool
+		checksums        map[string]map[string]string // table -> key -> checksum
+		blockWait        bool
+		cancelCalled     *atomic.Bool
+		captured         *[]capturedQuery
+		mu               *sync.Mutex
+	}
+
+	newMockBQServer := func(t *testing.T, state mockState) *httptest.Server {
+		t.Helper()
+		var (
+			jobsMu sync.Mutex
+			jobs   = make(map[string]capturedQuery)
+			seq    atomic.Int64
+		)
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel") {
+				if state.cancelCalled != nil {
+					state.cancelCalled.Store(true)
+				}
+				_ = json.NewEncoder(w).Encode(bigqueryapi.JobCancelResponse{
+					Job: &bigqueryapi.Job{
+						JobReference: &bigqueryapi.JobReference{ProjectId: "my-proj", JobId: "reconcile-job-1", Location: "US"},
+						Status:       &bigqueryapi.JobStatus{State: "DONE"},
+					},
+				})
+				return
+			}
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/jobs") {
+				var job bigqueryapi.Job
+				if err := json.NewDecoder(r.Body).Decode(&job); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				cq := capturedQuery{Params: make(map[string]string)}
+				if job.Configuration != nil && job.Configuration.Query != nil {
+					cq.SQL = job.Configuration.Query.Query
+					for _, p := range job.Configuration.Query.QueryParameters {
+						if p != nil && p.ParameterValue != nil {
+							cq.Params[p.Name] = p.ParameterValue.Value
+						}
+					}
+				}
+				if state.captured != nil && state.mu != nil {
+					state.mu.Lock()
+					*state.captured = append(*state.captured, cq)
+					state.mu.Unlock()
+				}
+				if state.quarantineNotFnd && strings.Contains(cq.SQL, "otel_quarantine") {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]any{
+							"code":    404,
+							"message": "Not found: Table my-proj:my_ds.otel_quarantine",
+						},
+					})
+					return
+				}
+				jobID := fmt.Sprintf("reconcile-job-%d", seq.Add(1))
+				jobsMu.Lock()
+				jobs[jobID] = cq
+				jobsMu.Unlock()
+				jobState := "DONE"
+				if state.blockWait {
+					jobState = "RUNNING"
+				}
+				_ = json.NewEncoder(w).Encode(bigqueryapi.Job{
+					JobReference:  &bigqueryapi.JobReference{ProjectId: "my-proj", JobId: jobID, Location: "US"},
+					Status:        &bigqueryapi.JobStatus{State: jobState},
+					Configuration: &bigqueryapi.JobConfiguration{Query: &bigqueryapi.JobConfigurationQuery{Query: cq.SQL}},
+				})
+				return
+			}
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/") {
+				parts := strings.Split(r.URL.Path, "/")
+				jobID := parts[len(parts)-1]
+				jobState := "DONE"
+				if state.blockWait {
+					jobState = "RUNNING"
+				}
+				_ = json.NewEncoder(w).Encode(bigqueryapi.Job{
+					JobReference: &bigqueryapi.JobReference{ProjectId: "my-proj", JobId: jobID, Location: "US"},
+					Status:       &bigqueryapi.JobStatus{State: jobState},
+				})
+				return
+			}
+			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/queries/") {
+				if state.blockWait {
+					_ = json.NewEncoder(w).Encode(bigqueryapi.GetQueryResultsResponse{
+						JobComplete: false,
+					})
+					return
+				}
+				parts := strings.Split(r.URL.Path, "/")
+				jobID := parts[len(parts)-1]
+				jobsMu.Lock()
+				cq := jobs[jobID]
+				jobsMu.Unlock()
+				schema, rows := evalMockReconcileSQL(cq.SQL, cq.Params, state.counts, state.quarantineBySig, state.checksums)
+				_ = json.NewEncoder(w).Encode(bigqueryapi.GetQueryResultsResponse{
+					JobComplete: true,
+					TotalRows:   uint64(len(rows)),
+					Schema:      schema,
+					Rows:        rows,
+				})
+				return
+			}
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+		}))
+	}
+
+	baseState := func() mockState {
+		return mockState{
+			counts: map[string]int64{
+				"otel_spans_dedup":   100,
+				"otel_logs_dedup":    198, // 200 admitted - 2 quarantined
+				"otel_metrics_dedup": 300,
+			},
+			quarantineBySig: map[string]int64{
+				"spans":   0,
+				"logs":    2,
+				"metrics": 0,
+			},
+			checksums: map[string]map[string]string{
+				"otel_spans_dedup":   {spanSample.Key: spanSample.Checksum},
+				"otel_logs_dedup":    {logSample.Key: logSample.Checksum},
+				"otel_metrics_dedup": {metricSample.Key: metricSample.Checksum},
+			},
+		}
+	}
+
+	windowStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	windowEnd := windowStart.Add(2 * time.Hour) // intentionally outruns wall clock for high-rate test
+
+	baseInputs := func() []bqReconcileSignalInput {
+		drift := 1.25
+		zero := int64(0)
+		return []bqReconcileSignalInput{
+			{
+				Signal:                  "traces",
+				Table:                   "otel_spans",
+				QuarantineEnabled:       true,
+				ExpectedAdmittedRows:    100,
+				ExpectedQuarantinedRows: 0,
+				Samples:                 []reconcileSample{spanSample},
+				WindowStart:             windowStart,
+				WindowEnd:               windowEnd,
+				RSSDriftPct:             &drift,
+				UnresolvedResults:       &zero,
+			},
+			{
+				Signal:                  "logs",
+				Table:                   "otel_logs",
+				QuarantineEnabled:       true,
+				ExpectedAdmittedRows:    200,
+				ExpectedQuarantinedRows: 2,
+				Samples:                 []reconcileSample{logSample},
+				WindowStart:             windowStart,
+				WindowEnd:               windowEnd,
+				RSSDriftPct:             &drift,
+				UnresolvedResults:       &zero,
+			},
+			{
+				Signal:                  "metrics",
+				Table:                   "otel_metrics",
+				QuarantineEnabled:       true,
+				ExpectedAdmittedRows:    300,
+				ExpectedQuarantinedRows: 0,
+				Samples:                 []reconcileSample{metricSample},
+				WindowStart:             windowStart,
+				WindowEnd:               windowEnd,
+				RSSDriftPct:             &drift,
+				UnresolvedResults:       &zero,
+			},
+		}
+	}
+
+	t.Run("all_tables_and_checksums_pass_with_sql_assertions", func(t *testing.T) {
+		var (
+			captured []capturedQuery
+			mu       sync.Mutex
+		)
+		st := baseState()
+		st.captured = &captured
+		st.mu = &mu
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, baseInputs(), windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("reconcileBigQueryREST() error = %v", err)
+		}
+		if !summary.Passed || len(summary.Failures) != 0 {
+			t.Fatalf("summary = %+v, want Passed=true with 0 failures", summary)
+		}
+		if summary.Source != "bigquery" {
+			t.Fatalf("summary.Source = %q, want \"bigquery\"", summary.Source)
+		}
+		if summary.ObservedDedupRows != 598 || summary.ObservedQuarantinedRows != 2 {
+			t.Fatalf("counts dedup=%d quarantine=%d, want 598/2 (sum=600)", summary.ObservedDedupRows, summary.ObservedQuarantinedRows)
+		}
+		if summary.SampledChecksumCount != 3 || summary.MatchedChecksumCount != 3 {
+			t.Fatalf("checksums %d/%d, want 3/3", summary.MatchedChecksumCount, summary.SampledChecksumCount)
+		}
+		if summary.UnresolvedResults == nil || *summary.UnresolvedResults != 0 {
+			t.Fatalf("UnresolvedResults = %v, want *0", summary.UnresolvedResults)
+		}
+		// Assert SQL parameters and filters (warmup exclusion + signal filter on quarantine).
+		var sawWarmupFilter, sawQuarantineSignal int
+		for _, cq := range captured {
+			if strings.Contains(cq.SQL, "_dedup`") {
+				if !strings.Contains(cq.SQL, "MOD(UNIX_MICROS(") {
+					t.Errorf("dedup SQL missing warmup exclusion:\n%s", cq.SQL)
+				} else {
+					sawWarmupFilter++
+				}
+				if cq.Params["window_start"] == "" || cq.Params["window_end"] == "" {
+					t.Errorf("dedup SQL missing @window_start/@window_end params: %+v", cq.Params)
+				}
+			}
+			if strings.Contains(cq.SQL, "otel_quarantine") {
+				if !strings.Contains(cq.SQL, "AND signal = @signal") || cq.Params["signal"] == "" {
+					t.Errorf("quarantine SQL missing signal filter/param: sql=%s params=%+v", cq.SQL, cq.Params)
+				} else {
+					sawQuarantineSignal++
+				}
+			}
+		}
+		if sawWarmupFilter < 6 || sawQuarantineSignal != 3 {
+			t.Fatalf("SQL assertion counts: dedupWarmup=%d (want >=6), quarantineSignal=%d (want 3)", sawWarmupFilter, sawQuarantineSignal)
+		}
+	})
+
+	t.Run("quarantine_disabled_tolerates_404_while_enabled_fails_closed", func(t *testing.T) {
+		st := baseState()
+		st.counts["otel_logs_dedup"] = 200
+		st.quarantineNotFnd = true
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		inputs := baseInputs()
+		inputs[1].ExpectedQuarantinedRows = 0
+		for i := range inputs {
+			inputs[i].QuarantineEnabled = false
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("quarantine disabled 404 returned err = %v", err)
+		}
+		if !summary.Passed {
+			t.Fatalf("quarantine disabled 404 summary.Passed = false: %+v", summary)
+		}
+
+		// When QuarantineEnabled is true, 404 must fail closed.
+		inputs[0].QuarantineEnabled = true
+		if _, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd); err == nil {
+			t.Fatal("expected error when QuarantineEnabled=true and otel_quarantine returns 404")
+		}
+	})
+
+	t.Run("row_count_mismatch_fails", func(t *testing.T) {
+		st := baseState()
+		st.counts["otel_spans_dedup"] = 99
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, baseInputs(), windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if summary.Passed || len(summary.Failures) == 0 {
+			t.Fatalf("expected failure on row count mismatch, got %+v", summary)
+		}
+	})
+
+	t.Run("checksum_mismatch_fails", func(t *testing.T) {
+		st := baseState()
+		st.checksums["otel_logs_dedup"][logSample.Key] = sha256HexForTest("corrupted-payload")
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, baseInputs(), windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if summary.Passed || summary.MatchedChecksumCount != 2 {
+			t.Fatalf("expected checksum mismatch failure, got %+v", summary)
+		}
+	})
+
+	t.Run("quarantine_count_mismatch_fails", func(t *testing.T) {
+		st := baseState()
+		st.quarantineBySig["logs"] = 1
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, baseInputs(), windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if summary.Passed {
+			t.Fatalf("expected failure on quarantine mismatch, got %+v", summary)
+		}
+	})
+
+	t.Run("rss_drift_and_unresolved_results_fail", func(t *testing.T) {
+		srv := newMockBQServer(t, baseState())
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		inputs := baseInputs()
+		highDrift := 5.25
+		unresolved := int64(2)
+		inputs[0].RSSDriftPct = &highDrift
+		inputs[1].UnresolvedResults = &unresolved
+
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if summary.Passed {
+			t.Fatalf("expected failure on rss_drift >= 5%% and unresolved_results > 0, got %+v", summary)
+		}
+		joined := strings.Join(summary.Failures, "; ")
+		if !strings.Contains(joined, "rss_drift_pct") || !strings.Contains(joined, "unresolved_results") {
+			t.Fatalf("failures = %q, want rss_drift_pct and unresolved_results", joined)
+		}
+	})
+
+	t.Run("nil_unresolved_results_preserved_as_nil", func(t *testing.T) {
+		srv := newMockBQServer(t, baseState())
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		inputs := baseInputs()
+		for i := range inputs {
+			inputs[i].UnresolvedResults = nil
+		}
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("reconcileBigQueryREST: %v", err)
+		}
+		if summary.UnresolvedResults != nil {
+			t.Fatalf("UnresolvedResults = %v, want nil when unchecked", *summary.UnresolvedResults)
+		}
+	})
+
+	t.Run("context_cancel_invokes_bigquery_job_cancel", func(t *testing.T) {
+		var cancelCalled atomic.Bool
+		st := baseState()
+		st.blockWait = true
+		st.cancelCalled = &cancelCalled
+		srv := newMockBQServer(t, st)
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		qCtx, qCancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
+		defer qCancel()
+		_, err := reconcileBigQueryREST(qCtx, cfg, baseInputs()[:1], windowStart, windowEnd)
+		if err == nil {
+			t.Fatal("expected context deadline error when query stays RUNNING")
+		}
+		if !cancelCalled.Load() {
+			t.Fatal("expected BigQuery job.Cancel endpoint to be invoked on context cancellation")
+		}
+	})
+
+	t.Run("unsafe_sql_identifier_rejected", func(t *testing.T) {
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "proj`; DROP TABLE x; --",
+			DatasetID: "my_ds",
+			Location:  "US",
+		}
+		if _, err := reconcileBigQueryREST(t.Context(), cfg, baseInputs(), windowStart, windowEnd); err == nil {
+			t.Fatal("expected error for unsafe SQL project identifier")
+		}
+	})
+
+	t.Run("zero_samples_with_positive_expected_fails_closed", func(t *testing.T) {
+		srv := newMockBQServer(t, baseState())
+		defer srv.Close()
+
+		cfg := RunnerConfig{
+			Mode:      ModeLive,
+			ProjectID: "my-proj",
+			DatasetID: "my_ds",
+			Location:  "US",
+			ClientOptions: []option.ClientOption{
+				option.WithEndpoint(srv.URL + "/bigquery/v2/"),
+				option.WithoutAuthentication(),
+			},
+		}
+		inputs := baseInputs()[:1]
+		inputs[0].Samples = nil
+		summary, err := reconcileBigQueryREST(t.Context(), cfg, inputs, windowStart, windowEnd)
+		if err != nil {
+			t.Fatalf("reconcileBigQueryREST unexpected error: %v", err)
+		}
+		if summary.Passed {
+			t.Fatalf("expected Passed=false when expectedDedup > 0 and Samples is empty, got %+v", summary)
+		}
+		if !strings.Contains(strings.Join(summary.Failures, "; "), "sampled payload checksums missing") {
+			t.Fatalf("failures = %v, want sampled payload checksums missing", summary.Failures)
+		}
+	})
+}
+
+func TestCollectorReconcileBQFailsClosedWhenPipelineUnreconcilable(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "collector-unreconcilable.yaml")
+	// An attributes processor mutating the identity key logging.googleapis.com/insertId
+	// marks pipelineAltersIdentityKeys=true, so canReconcile=false.
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+processors:
+  attributes/mutate_id:
+    actions:
+      - key: logging.googleapis.com/insertId
+        action: upsert
+        value: overwritten-id
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [attributes/mutate_id]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       4,
+		Duration:        200 * time.Millisecond,
+		WarmupDuration:  500 * time.Millisecond,
+		ReconcileBQ:     true,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, _, hardErr := runCollectorSingleSignal(ctx, cfg, "logs")
+	if hardErr == nil || !strings.Contains(hardErr.Error(), "-reconcile-bq requires deterministic") {
+		t.Fatalf("expected fail-closed -reconcile-bq error before warmup, got %v", hardErr)
+	}
+}
+
+func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testing.T) {
+	t.Parallel()
+
+	makeMetricsServer := func(t *testing.T, fn func() (acked, queueSize, inflight int64)) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			acked, qSize, inflight := fn()
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprintf(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} %d\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\",data_type=\"logs\"} %d\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\"} %d\n",
+				acked, qSize, inflight,
+			)
+		}))
+	}
+
+	t.Run("duplicate_pre_restart_acks_do_not_exit_drain_before_post_restart_batch", func(t *testing.T) {
+		var scrapeCount atomic.Int64
+		// Simulate new Collector acknowledging its post-restart batch (100 rows)
+		// only after 4 scrapes (200ms). Because preRestartSubmitted=500 and
+		// carriedTelem.AcknowledgedRows=650 (150 duplicate replays), production
+		// buildCollectorDrainPlan caps carriedUniqueBound at 500 -> drainExpected=100,
+		// so drain MUST wait for all 100 post-restart rows instead of exiting at 0.
+		srv := makeMetricsServer(t, func() (int64, int64, int64) {
+			n := scrapeCount.Add(1)
+			if n < 4 {
+				return 0, 0, 0 // sitting in batch processor
+			}
+			return 100, 0, 0
+		})
+		defer srv.Close()
+
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   1,
+			preRestartSubmitted: 500,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 650},
+			carriedUniqueBound:  500,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, drainOpts := buildCollectorDrainPlan(
+			drainSnap, false, 600, 0,
+			collectorBatchWaitConfig{batchProcTimeout: 100 * time.Millisecond},
+			false,
+		)
+		if drainExpected != 100 {
+			t.Fatalf("buildCollectorDrainPlan drainExpected = %d, want 100", drainExpected)
+		}
+		if drainOpts.minQuiesce < 100*time.Millisecond {
+			t.Fatalf("buildCollectorDrainPlan minQuiesce = %s, want >= 100ms", drainOpts.minQuiesce)
+		}
+
+		sample, _, err := drainCollectorPipelineWithOptions(
+			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
+			collectorMetricsSample{}, drainExpected, 5*time.Second, nil, nil, nil, 0, nil,
+			collectorBatchWaitConfig{batchProcTimeout: 100 * time.Millisecond},
+			drainOpts,
+		)
+		if err != nil {
+			t.Fatalf("drainCollectorPipelineWithOptions error = %v", err)
+		}
+		if sample.Telemetry.AcknowledgedRows != 100 {
+			t.Fatalf("drained AcknowledgedRows = %d, want 100 (exited prematurely before post-restart batch)", sample.Telemetry.AcknowledgedRows)
+		}
+	})
+
+	t.Run("multi_restart_per_restart_clamped_bound_prevents_replay_masking", func(t *testing.T) {
+		// Restart #1 had 100 submitted and 150 acked (clamped to 100).
+		// Restart #2 had 200 total submitted and 50 delta acked (clamped to min(100+50, 200)=150, NOT min(150+50, 200)=200).
+		// Total steadySubmitted=250 -> postRestartSubmitted=50, drainExpected=max(50, 250-150)=100.
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   2,
+			preRestartSubmitted: 200,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 200},
+			carriedUniqueBound:  150,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, _ := buildCollectorDrainPlan(drainSnap, false, 250, 0, collectorBatchWaitConfig{}, false)
+		if drainExpected != 100 {
+			t.Fatalf("multi-restart drainExpected = %d, want 100", drainExpected)
+		}
+	})
+
+	t.Run("live_sigterm_flush_after_presample_drains_cleanly_for_bq_reconcile", func(t *testing.T) {
+		// Simulate old Collector flushing 50 rows during SIGTERM after preSample
+		// (so carriedAcked=450, preRestartSubmitted=500, postRestartSubmitted=100,
+		// drainExpected=150). Production buildCollectorDrainPlan sets
+		// allowIdleAfterMinAccounted=true and minIdleAccounted=100 so drain
+		// completes cleanly after idleQuiesce instead of timing out.
+		srv := makeMetricsServer(t, func() (int64, int64, int64) {
+			return 100, 0, 0
+		})
+		defer srv.Close()
+
+		drainSnap := collectorDrainSnapshot{
+			restartsCompleted:   1,
+			preRestartSubmitted: 500,
+			carriedTelem:        TelemetrySnapshot{AcknowledgedRows: 450},
+			carriedUniqueBound:  450,
+			postRestartBatches:  1,
+		}
+		drainExpected, _, drainOpts := buildCollectorDrainPlan(
+			drainSnap, false, 600, 0,
+			collectorBatchWaitConfig{},
+			true,
+		)
+		if drainExpected != 150 {
+			t.Fatalf("buildCollectorDrainPlan drainExpected = %d, want 150", drainExpected)
+		}
+		if !drainOpts.allowIdleAfterMinAccounted || drainOpts.minIdleAccounted != 100 || drainOpts.idleQuiesce < 2*time.Second {
+			t.Fatalf("unexpected live -reconcile-bq drainOpts = %+v", drainOpts)
+		}
+		// Shorten idleQuiesce only after asserting production helper configured it >= 2s.
+		drainOpts.idleQuiesce = 150 * time.Millisecond
+
+		sample, _, err := drainCollectorPipelineWithOptions(
+			t.Context(), srv.Client(), strings.TrimPrefix(srv.URL, "http://"), "logs", "bigquery",
+			collectorMetricsSample{}, drainExpected, 5*time.Second, nil, nil, nil, 0, nil,
+			collectorBatchWaitConfig{},
+			drainOpts,
+		)
+		if err != nil {
+			t.Fatalf("expected live SIGTERM-flush idle drain to succeed, got %v", err)
+		}
+		if sample.Telemetry.AcknowledgedRows != 100 {
+			t.Fatalf("sample.Telemetry.AcknowledgedRows = %d, want 100", sample.Telemetry.AcknowledgedRows)
+		}
+
+		// Exercise production applyCollectorLiveReconcileRUA: passing live
+		// reconciliation credits RestartUnobservedAcks=50 and deliveredRows=600,
+		// whereas a failed reconciliation (e.g., warmup collision) refuses credit.
+		passedRec := &BQReconciliationSummary{Enabled: true, Passed: true, Source: "bigquery"}
+		rua, delivered, rps, cpuPer10k := applyCollectorLiveReconcileRUA(1, 600, 550, passedRec, 550, 2.0, 0.3, false)
+		if rua != 50 || delivered != 600 || rps != 300.0 || cpuPer10k <= 0 {
+			t.Fatalf("applyCollectorLiveReconcileRUA(passed) = (rua=%d, delivered=%d, rps=%.2f, cpu=%.4f), want (50, 600, 300.0, >0)",
+				rua, delivered, rps, cpuPer10k)
+		}
+		failedRec := &BQReconciliationSummary{Enabled: true, Passed: false, Source: "bigquery", Failures: []string{"warmup collision"}}
+		ruaFail, deliveredFail, rpsFail, _ := applyCollectorLiveReconcileRUA(1, 600, 550, failedRec, 550, 2.0, 0.3, false)
+		if ruaFail != 0 || deliveredFail != 550 || rpsFail != 275.0 {
+			t.Fatalf("applyCollectorLiveReconcileRUA(failed) = (rua=%d, delivered=%d, rps=%.2f), want (0, 550, 275.0)",
+				ruaFail, deliveredFail, rpsFail)
+		}
+	})
+}
+
+func TestFaultingBlobStoreClassifiesOffloadErrors(t *testing.T) {
+	t.Parallel()
+
+	base := &localDirBlobStore{rootDir: t.TempDir()}
+	store := newFaultingBlobStore(base)
+	store.EnqueueHTTPFault(http.StatusTooManyRequests)
+	store.EnqueueHTTPFault(http.StatusServiceUnavailable)
+
+	_, err429 := store.WriteObject(t.Context(), "b", "obj1", "text/plain", []byte("payload"))
+	if err429 == nil {
+		t.Fatal("expected HTTP 429 error from WriteObject")
+	}
+	if cls, perm := offload.ClassifyOffloadError(err429); cls != "http_429" || perm {
+		t.Fatalf("ClassifyOffloadError(429) = (%q, %v), want (\"http_429\", false)", cls, perm)
+	}
+	_, err503 := store.WriteObject(t.Context(), "b", "obj2", "text/plain", []byte("payload"))
+	if err503 == nil {
+		t.Fatal("expected HTTP 503 error from WriteObject")
+	}
+	if cls, perm := offload.ClassifyOffloadError(err503); cls != "http_5xx" || perm {
+		t.Fatalf("ClassifyOffloadError(503) = (%q, %v), want (\"http_5xx\", false)", cls, perm)
+	}
+	if _, errOK := store.WriteObject(t.Context(), "b", "obj3", "text/plain", []byte("payload")); errOK != nil {
+		t.Fatalf("WriteObject after faults drained failed: %v", errOK)
+	}
+	c429, c503 := store.ConsumedCounts()
+	if c429 != 1 || c503 != 1 {
+		t.Fatalf("ConsumedCounts() = (%d, %d), want (1, 1)", c429, c503)
+	}
+}
+
+func TestCollectorConfigRewriteResolvesQuarantineEnvVars(t *testing.T) {
+	t.Setenv("TEST_Q_ENABLED", "true")
+	t.Setenv("TEST_Q_TABLE", "custom_quarantine_tbl")
+
+	rawYAML := []byte(`extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: proj
+    dataset: ds
+    quarantine:
+      enabled: ${env:TEST_Q_ENABLED}
+      table: ${env:TEST_Q_TABLE}
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+	cfg := RunnerConfig{
+		Mode:      ModeCollector,
+		ProjectID: "bench-project",
+		DatasetID: "otel_bench",
+	}
+	_, meta, err := rewriteCollectorLoopbackConfig(
+		rawYAML, cfg, "logs",
+		collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:14317",
+			healthAddr:  "127.0.0.1:13133",
+			metricsHost: "127.0.0.1",
+			metricsPort: 18888,
+			useBQFake:   true,
+			fakeGRPCURL: "127.0.0.1:19000",
+			fakeRESTURL: "http://127.0.0.1:19001",
+		},
+	)
+	if err != nil {
+		t.Fatalf("rewriteCollectorLoopbackConfig() err = %v", err)
+	}
+	if !meta.effectiveQuarantineEnabled {
+		t.Fatal("effectiveQuarantineEnabled = false, want true")
+	}
+	if meta.effectiveQuarantineTable != "custom_quarantine_tbl" {
+		t.Fatalf("effectiveQuarantineTable = %q, want custom_quarantine_tbl", meta.effectiveQuarantineTable)
+	}
+}
+
+func TestCollectorRuntimeHandleWatchSurvivesRestartAndDetectsSubsequentCrash(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-watch-restart.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawYAML, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		ProjectID:       "bench-project",
+		DatasetID:       "otel_bench",
+	}
+	fakeSrv, err := bqfake.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fakeSrv.Close() }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	spec := collectorLaunchSpec{
+		collectorBin:    binPath,
+		collectorBinArg: binPath,
+		rawYAML:         rawYAML,
+		cfg:             cfg,
+		signal:          "logs",
+		useBQFake:       true,
+		fakeSrv:         fakeSrv,
+		reuseStorageDir: queueDir,
+	}
+	started, err := startCollectorWithLoopbackRetry(ctx, spec)
+	if err != nil {
+		t.Fatalf("startCollectorWithLoopbackRetry() err = %v", err)
+	}
+	conn, err := dialCollectorOTLPClient(started.otlpAddr)
+	if err != nil {
+		started.cleanup()
+		t.Fatalf("dialCollectorOTLPClient() err = %v", err)
+	}
+	metricsHTTP := &http.Client{Timeout: 2 * time.Second}
+	handle := newCollectorRuntimeHandle(ctx, started, conn, collectorMetricsSample{}, spec, metricsHTTP, "logs", started.meta.activeExporterID)
+	defer handle.Close()
+
+	// Restart 3 times back-to-back to exercise any race between oldProc.doneCh,
+	// swapCh, and restarting.Store(false).
+	for i := range 3 {
+		if err := handle.Restart(ctx); err != nil {
+			t.Fatalf("Restart #%d err = %v", i+1, err)
+		}
+		select {
+		case <-handle.UnexpectedExitCh():
+			t.Fatalf("UnexpectedExitCh closed spuriously after Restart #%d", i+1)
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+
+	// Now kill the replacement Collector unexpectedly and confirm watchChildExits
+	// is still alive and detects the unexpected crash promptly.
+	handle.mu.RLock()
+	activeProc := handle.proc
+	handle.mu.RUnlock()
+	if activeProc == nil || activeProc.cmd == nil || activeProc.cmd.Process == nil {
+		t.Fatal("expected live replacement collector process after Restart")
+	}
+	if err := activeProc.cmd.Process.Kill(); err != nil {
+		t.Fatalf("killing replacement collector: %v", err)
+	}
+	select {
+	case <-handle.UnexpectedExitCh():
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnexpectedExitCh did not close after replacement collector crashed")
+	}
+}
+
+func TestCollectorRollingRestartSIGTERMFlushCreditsUnobservedAcks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no SIGTERM graceful shutdown")
+	}
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_sigterm_flush")
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	queueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-sigterm-flush.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var rssTick atomic.Int64
+	baseTime := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	probes := collectorProcessSampler{
+		now: func() time.Time {
+			return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
+		},
+		readMemMB: func(int) (float64, float64, bool) {
+			rssTick.Add(1)
+			return 128.0, 128.0, true
+		},
+		readFDs: func(int) (int, bool) { return 20, true },
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       8,
+		Duration:        600 * time.Millisecond,
+		CallTimeout:     10 * time.Second,
+		FaultSchedule:   "collector_restart@220ms",
+		ReconcileBQ:     true,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if hardErr != nil {
+		t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v (soft=%v)", hardErr, softErr)
+	}
+	if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+		t.Fatalf("expected RestartsCompleted >= 1, got %+v", res.FaultScheduleSummary)
+	}
+	if !res.UniqueDeliveryVerified || res.DeliveredRows != res.RecordsSubmitted || res.MissingRows != 0 {
+		t.Fatalf("expected unique verified lossless delivery, got verified=%v delivered=%d submitted=%d missing=%d",
+			res.UniqueDeliveryVerified, res.DeliveredRows, res.RecordsSubmitted, res.MissingRows)
+	}
+	if res.Telemetry.AcknowledgedRows >= res.RecordsSubmitted {
+		t.Fatalf("expected SIGTERM-flushed rows to be unobserved in pre-terminate scrape (acked=%d, submitted=%d)",
+			res.Telemetry.AcknowledgedRows, res.RecordsSubmitted)
+	}
+	wantUnobs := res.RecordsSubmitted - res.Telemetry.AcknowledgedRows
+	if res.RestartUnobservedAcks != wantUnobs || res.RestartUnobservedAcks <= 0 {
+		t.Fatalf("RestartUnobservedAcks = %d, want %d (> 0)", res.RestartUnobservedAcks, wantUnobs)
+	}
+	if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+		t.Fatalf("expected passed BQReconciliation, got %+v", res.BQReconciliation)
+	}
+	if sigErr := checkSignalResultLossless(cfg, "logs", res, softErr); sigErr != nil {
+		t.Fatalf("checkSignalResultLossless failed for SIGTERM-flushed rows: %v (res=%+v)", sigErr, res)
+	}
+}
+
+func TestCollectorWorkerRestartRetryNeverCreditsUnexportedBatch(t *testing.T) {
+	t.Parallel()
+
+	// Construct a runtime handle whose OTLP connection is nil (unavailable after
+	// failed restart) and verify the worker retry loop never exits with
+	// rpcErr == nil / credits an unexported batch as succeeded.
+	handle := &collectorRuntimeHandle{
+		unexpectedExitCh: make(chan struct{}),
+		swapCh:           make(chan struct{}, 1),
+		stopWatchCh:      make(chan struct{}),
+	}
+	handle.inflightCond = sync.NewCond(&handle.inflightMu)
+
+	cfg := RunnerConfig{
+		Mode:        ModeCollector,
+		Signals:     []string{"logs"},
+		Workers:     1,
+		BatchSize:   4,
+		Duration:    50 * time.Millisecond,
+		CallTimeout: time.Second,
+		maxBatches:  1,
+	}
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc-retry-test")
+	lrs := rl.ScopeLogs().AppendEmpty().LogRecords()
+	for i := range cfg.BatchSize {
+		lr := lrs.AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(DefaultBaseTime.Add(time.Duration(i) * 100 * time.Microsecond)))
+		lr.Body().SetStr("retry-guard-record")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", fmt.Sprintf("retry-ins-%d", i))
+	}
+	slot := collectorPreparedBatch{
+		logsReq:     plogotlp.NewExportRequestFromLogs(ld),
+		sourceBytes: logsSourceContentBytes(ld),
+		otlpBytes:   128,
+		recordCount: int64(cfg.BatchSize),
+	}
+	samples := newReconcileSampleTrackerForSignal("logs", "", 8)
+	submitted := bqfake.NewSubmittedKeySet()
+
+	stats := runCollectorWorkerPhasePreparedWithOptions(
+		t.Context(),
+		cfg,
+		"logs",
+		cfg.Duration,
+		1,
+		nil,
+		1,
+		0,
+		func(int) (collectorPreparedBatch, error) { return slot, nil },
+		nil, nil, nil,
+		nil,
+		nil,
+		submitted,
+		traceKeyRecordOptions{},
+		logKeyRecordOptions{synthesizeInsertID: true},
+		metricKeyRecordOptions{},
+		handle,
+		samples,
+		nil,
+		"",
+	)
+	if stats.batchesSucceeded != 0 || stats.recordsSubmitted != 0 {
+		t.Fatalf("unexported batch was credited: batchesSucceeded=%d recordsSubmitted=%d", stats.batchesSucceeded, stats.recordsSubmitted)
+	}
+	if stats.batchesFailed == 0 || stats.firstErr == nil {
+		t.Fatalf("expected non-zero batchesFailed and non-nil firstErr when conn is nil, got failed=%d err=%v", stats.batchesFailed, stats.firstErr)
+	}
+	if got := samples.Samples(); len(got) != 0 {
+		t.Fatalf("unexported batch committed %d samples, want 0", len(got))
+	}
+}
+
+func TestCheckSignalResultLosslessLiveVerifiedReplay(t *testing.T) {
+	t.Parallel()
+
+	cfg := RunnerConfig{
+		Mode:               ModeCollector,
+		CollectorAllowLive: true,
+		ReconcileBQ:        true,
+		FaultSchedule:      "72h-ga-live",
+	}
+	res := SignalResult{
+		Signal:           "logs",
+		Mode:             ModeCollector,
+		BatchSize:        500,
+		Workers:          2,
+		BatchesAttempted: 10,
+		BatchesSucceeded: 10,
+		RecordsSubmitted: 5000,
+		DeliveredRows:    5000,
+		Latency:          LatencySummary{Samples: 10},
+		Telemetry: TelemetrySnapshot{
+			AcknowledgedRows: 5500,
+			ReplayedRows:     500,
+			Retries:          2,
+		},
+		BQReconciliation: &BQReconciliationSummary{
+			Enabled:              true,
+			Passed:               true,
+			Source:               "bigquery",
+			SampledChecksumCount: 32,
+			MatchedChecksumCount: 32,
+			Tables: []BQTableReconciliation{
+				{
+					Signal:           "logs",
+					Table:            "otel_logs_dedup",
+					ExpectedRows:     5000,
+					ObservedRows:     5000,
+					SampledChecksums: 32,
+					MatchedChecksums: 32,
+					Passed:           true,
+				},
+			},
+		},
+	}
+	if err := checkSignalResultLossless(cfg, "logs", res, nil); err != nil {
+		t.Fatalf("verified live replay failed lossless check: %v", err)
+	}
+
+	// Without passing BQReconciliation, live replay must still fail closed.
+	resNoRec := res
+	resNoRec.BQReconciliation = nil
+	if err := checkSignalResultLossless(cfg, "logs", resNoRec, nil); err == nil {
+		t.Fatal("expected unverified live replay without BQReconciliation to fail lossless check")
+	}
+
+	// Verified SIGTERM flush unobserved acks pass when restarts > 0, live
+	// BQReconciliation proves 100% completeness, and acked + unobserved == submitted.
+	resRestartUnobs := res
+	resRestartUnobs.Telemetry.AcknowledgedRows = 4750
+	resRestartUnobs.Telemetry.ReplayedRows = 0
+	resRestartUnobs.RestartUnobservedAcks = 250
+	resRestartUnobs.FaultScheduleSummary = &FaultScheduleSummary{
+		Schedule:          "72h-ga-live",
+		RestartsCompleted: 1,
+		TotalInjected:     1,
+	}
+	if err := checkSignalResultLossless(cfg, "logs", resRestartUnobs, nil); err != nil {
+		t.Fatalf("verified restart_unobserved_acks failed lossless check: %v", err)
+	}
+
+	// Unverified restart_unobserved_acks (no restarts or missing BQReconciliation) must fail closed.
+	resNoRestart := resRestartUnobs
+	resNoRestart.FaultScheduleSummary = nil
+	if err := checkSignalResultLossless(cfg, "logs", resNoRestart, nil); err == nil {
+		t.Fatal("expected restart_unobserved_acks without RestartsCompleted to fail closed")
+	}
+	resBadSum := resRestartUnobs
+	resBadSum.RestartUnobservedAcks = 249
+	if err := checkSignalResultLossless(cfg, "logs", resBadSum, nil); err == nil {
+		t.Fatal("expected mismatched acked + restart_unobserved_acks != submitted to fail closed")
+	}
+}
+
+func evalMockReconcileSQL(q string, params map[string]string, counts, quarantineBySig map[string]int64, checksums map[string]map[string]string) (*bigqueryapi.TableSchema, []*bigqueryapi.TableRow) {
+	if strings.Contains(q, "otel_quarantine") {
+		schema := &bigqueryapi.TableSchema{
+			Fields: []*bigqueryapi.TableFieldSchema{{Name: "row_count", Type: "INTEGER"}},
+		}
+		cnt := quarantineBySig[params["signal"]]
+		rows := []*bigqueryapi.TableRow{{F: []*bigqueryapi.TableCell{{V: fmt.Sprintf("%d", cnt)}}}}
+		return schema, rows
+	}
+	var target string
+	for tbl := range counts {
+		if strings.Contains(q, "."+tbl+"`") {
+			target = tbl
+			break
+		}
+	}
+	if strings.Contains(q, "AS row_count") {
+		schema := &bigqueryapi.TableSchema{
+			Fields: []*bigqueryapi.TableFieldSchema{{Name: "row_count", Type: "INTEGER"}},
+		}
+		rows := []*bigqueryapi.TableRow{{F: []*bigqueryapi.TableCell{{V: fmt.Sprintf("%d", counts[target])}}}}
+		return schema, rows
+	}
+	schema := &bigqueryapi.TableSchema{
+		Fields: []*bigqueryapi.TableFieldSchema{
+			{Name: "sample_key", Type: "STRING"},
+			{Name: "payload_checksum", Type: "STRING"},
+		},
+	}
+	var rows []*bigqueryapi.TableRow
+	for k, v := range checksums[target] {
+		rows = append(rows, &bigqueryapi.TableRow{
+			F: []*bigqueryapi.TableCell{{V: k}, {V: v}},
+		})
+	}
+	return schema, rows
+}
+
+func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
+	t.Parallel()
+
+	unresA := int64(2)
+	carried := TelemetrySnapshot{
+		AcknowledgedRows:    100,
+		RedactedByMatchType: map[string]int64{"api_key": 3},
+		BackpressureEvents:  map[string]int64{"throttle": 1},
+		UnresolvedResults:   &unresA,
+	}
+	unresB := int64(4)
+	cur := TelemetrySnapshot{
+		AcknowledgedRows:    50,
+		RedactedByMatchType: map[string]int64{"api_key": 2, "email": 5},
+		BackpressureEvents:  map[string]int64{"throttle": 2, "shed": 1},
+		UnresolvedResults:   &unresB,
+	}
+
+	first := addTelemetrySnapshot(carried, cur)
+	second := addTelemetrySnapshot(carried, cur)
+
+	if carried.RedactedByMatchType["api_key"] != 3 || len(carried.RedactedByMatchType) != 1 {
+		t.Fatalf("carried.RedactedByMatchType mutated in place: %v", carried.RedactedByMatchType)
+	}
+	if carried.BackpressureEvents["throttle"] != 1 || len(carried.BackpressureEvents) != 1 {
+		t.Fatalf("carried.BackpressureEvents mutated in place: %v", carried.BackpressureEvents)
+	}
+	if first.RedactedByMatchType["api_key"] != 5 || first.RedactedByMatchType["email"] != 5 {
+		t.Fatalf("first.RedactedByMatchType = %v, want api_key=5 email=5", first.RedactedByMatchType)
+	}
+	if second.RedactedByMatchType["api_key"] != 5 || second.BackpressureEvents["throttle"] != 3 {
+		t.Fatalf("repeated addTelemetrySnapshot double-counted carried maps: %+v", second)
+	}
+	*first.UnresolvedResults = 99
+	if *carried.UnresolvedResults != 2 {
+		t.Fatalf("mutating output UnresolvedResults mutated carried: got %d, want 2", *carried.UnresolvedResults)
+	}
+	if *cur.UnresolvedResults != 4 {
+		t.Fatalf("mutating output UnresolvedResults mutated cur: got %d, want 4", *cur.UnresolvedResults)
+	}
+
+	// Missing post-restart UnresolvedResults scrape (b.UnresolvedResults == nil)
+	// must NOT inherit stale pre-restart carried.UnresolvedResults (fail closed).
+	curMissingUnres := cur
+	curMissingUnres.UnresolvedResults = nil
+	afterMissingScrape := addTelemetrySnapshot(carried, curMissingUnres)
+	if afterMissingScrape.UnresolvedResults != nil {
+		t.Fatalf("addTelemetrySnapshot inherited stale pre-restart UnresolvedResults = %d, want nil", *afterMissingScrape.UnresolvedResults)
+	}
+
+	// Verify concurrent readers of carried alongside addTelemetrySnapshot are race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				snap := addTelemetrySnapshot(carried, cur)
+				_ = snap.RedactedByMatchType["api_key"]
+				_ = carried.RedactedByMatchType["api_key"]
+				_ = carried.BackpressureEvents["throttle"]
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
+	t.Parallel()
+
+	dummyConn, err := grpc.NewClient("passthrough:///127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = dummyConn.Close() }()
+
+	h := &collectorRuntimeHandle{conn: dummyConn}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
+	if conn, _, _, _ := h.beginRPC(); conn == nil {
+		t.Fatal("beginRPC() returned nil conn")
+	}
+
+	// Non-positive timeout must return immediately without blocking.
+	startZero := time.Now()
+	h.waitInflightRPCs(t.Context(), 0)
+	h.waitInflightRPCs(t.Context(), -time.Millisecond)
+	if elapsed := time.Since(startZero); elapsed > time.Second {
+		t.Fatalf("waitInflightRPCs(<=0) blocked for %v", elapsed)
+	}
+
+	// Tiny (1ns) and short (100us) timeouts repeated 20x with an inflight RPC
+	// must never deadlock even when AfterFunc fires before Cond.Wait is entered.
+	for _, timeout := range []time.Duration{time.Nanosecond, 100 * time.Microsecond} {
+		for i := range 20 {
+			start := time.Now()
+			h.waitInflightRPCs(t.Context(), timeout)
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("timeout=%v iter %d: waitInflightRPCs blocked for %v (possible timer race)", timeout, i, elapsed)
+			}
+		}
+	}
+
+	// Completing the inflight RPC wakes waitInflightRPCs promptly well before the timeout.
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		h.endRPC()
+	}()
+	startDrain := time.Now()
+	h.waitInflightRPCs(t.Context(), 5*time.Second)
+	if elapsed := time.Since(startDrain); elapsed > 2*time.Second {
+		t.Fatalf("waitInflightRPCs did not wake promptly after endRPC (elapsed %v)", elapsed)
+	}
+	h.inflightMu.Lock()
+	rem := h.inflightRPCs
+	h.inflightMu.Unlock()
+	if rem != 0 {
+		t.Fatalf("inflightRPCs = %d after endRPC, want 0", rem)
+	}
+}
+
+func TestReconcileChecksumsDetectNonIdentityPayloadTamperingAndOffloadParity(t *testing.T) {
+	t.Parallel()
+
+	encodeDynamicRow := func(t *testing.T, ts *storagepb.TableSchema, row transform.Row) protoreflect.Message {
+		t.Helper()
+		enc, err := protoenc.New(ts)
+		if err != nil {
+			t.Fatalf("protoenc.New: %v", err)
+		}
+		raw, err := enc.Encode(row)
+		if err != nil {
+			t.Fatalf("enc.Encode: %v", err)
+		}
+		md, err := adapt.StorageSchemaToProto2Descriptor(ts, "root")
+		if err != nil {
+			t.Fatalf("StorageSchemaToProto2Descriptor: %v", err)
+		}
+		msg := dynamicpb.NewMessage(md.(protoreflect.MessageDescriptor))
+		if err := proto.Unmarshal(raw, msg); err != nil {
+			t.Fatalf("proto.Unmarshal: %v", err)
+		}
+		return msg
+	}
+
+	t.Run("traces_detects_status_and_timestamp_tampering", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-t")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		traceID := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		spanID := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+		parentID := [8]byte{8, 7, 6, 5, 4, 3, 2, 1}
+		startT := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+		endT := startT.Add(25 * time.Millisecond)
+		sp.SetTraceID(pcommon.TraceID(traceID))
+		sp.SetSpanID(pcommon.SpanID(spanID))
+		sp.SetParentSpanID(pcommon.SpanID(parentID))
+		sp.SetName("llm.invoke")
+		sp.SetKind(ptrace.SpanKindClient)
+		sp.Status().SetCode(ptrace.StatusCodeError)
+		sp.Status().SetMessage("upstream 503")
+		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(startT))
+		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(endT))
+
+		tracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		pending := prepareReconcileTraceSamples(tracker, td, traceKeyRecordOptions{})
+		tracker.CommitPending(pending)
+
+		baseRow := transform.Row{
+			"trace_id":               traceIDToHex(sp.TraceID()),
+			"span_id":                spanIDToHex(sp.SpanID()),
+			"parent_span_id":         spanIDToHex(sp.ParentSpanID()),
+			"name":                   "llm.invoke",
+			"service_name":           "svc-t",
+			"kind":                   int64(ptrace.SpanKindClient),
+			"status":                 transform.Row{"code": int64(ptrace.StatusCodeError), "message": "upstream 503"},
+			"start_time":             startT.UnixMicro(),
+			"start_time_unix_nano":   startT.UnixNano(),
+			"end_time":               endT.UnixMicro(),
+			"end_time_unix_nano":     endT.UnixNano(),
+			"receive_time":           endT.UnixMicro(),
+			"receive_time_unix_nano": endT.UnixNano(),
+			"duration_nano":          int64(25 * time.Millisecond),
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), baseRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("untampered span matched = %d, want 1", matched)
+		}
+
+		tamperedStatus := transform.Row{}
+		for k, v := range baseRow {
+			tamperedStatus[k] = v
+		}
+		tamperedStatus["status"] = transform.Row{"code": int64(ptrace.StatusCodeError), "message": "tampered-msg"}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), tamperedStatus))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered status.message was NOT caught (matched=%d)", matched)
+		}
+
+		tamperedEnd := transform.Row{}
+		for k, v := range baseRow {
+			tamperedEnd[k] = v
+		}
+		tamperedEnd["end_time_unix_nano"] = endT.Add(time.Millisecond).UnixNano()
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.SpansTableSchema(), tamperedEnd))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered end_time_unix_nano was NOT caught (matched=%d)", matched)
+		}
+	})
+
+	t.Run("logs_detects_body_and_severity_tampering_and_matches_offloaded_uri", func(t *testing.T) {
+		ts := time.Date(2026, 12, 18, 2, 5, 0, 0, time.UTC)
+		largeContent := strings.Repeat("prompt-token-", 64)
+		contentSHA := sha256HexForTest(largeContent)
+		offloadedURI := fmt.Sprintf("<offloaded:gs://bench-bucket/otel/logs/2026-12-18/%s.txt>", contentSHA)
+
+		// Plain string body inline vs offloaded parity.
+		if inline, off := canonicalLogBodyDigest(fmt.Sprintf("%q", largeContent)), canonicalLogBodyDigest(fmt.Sprintf("%q", offloadedURI)); inline != off {
+			t.Fatalf("plain string body digest mismatch inline=%q offloaded=%q", inline, off)
+		}
+
+		// GenAI map body inline vs offloaded content parity.
+		inlineMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": largeContent})
+		offloadedMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": offloadedURI})
+		if inline, off := canonicalLogBodyDigest(string(inlineMapJSON)), canonicalLogBodyDigest(string(offloadedMapJSON)); inline != off {
+			t.Fatalf("GenAI map body digest mismatch inline=%q offloaded=%q", inline, off)
+		}
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-l")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		lr.SetSeverityNumber(plog.SeverityNumberWarn)
+		lr.SetSeverityText("WARN")
+		lr.SetEventName("gen_ai.choice")
+		lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/genai")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-offload-1")
+		bm := lr.Body().SetEmptyMap()
+		bm.PutStr("role", "assistant")
+		bm.PutStr("model", "gemini-2.5-pro")
+		bm.PutStr("content", largeContent)
+
+		tracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+		pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{synthesizeInsertID: true})
+		tracker.CommitPending(pending)
+
+		// Offloaded committed row must match the pre-export inline sample checksum.
+		offloadedRow := transform.Row{
+			"timestamp":               ts.UnixMicro(),
+			"timestamp_source":        "time_unix_nano",
+			"time_unix_nano":          ts.UnixNano(),
+			"observed_time_unix_nano": ts.UnixNano(),
+			"receive_time":            ts.UnixMicro(),
+			"receive_time_unix_nano":  ts.UnixNano(),
+			"log_name":                "projects/p/logs/genai",
+			"insert_id":               "ins-offload-1",
+			"service_name":            "svc-l",
+			"severity_number":         int64(plog.SeverityNumberWarn),
+			"severity_text":           "WARN",
+			"event_name":              "gen_ai.choice",
+			"body":                    string(offloadedMapJSON),
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), offloadedRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("offloaded GenAI log body matched = %d, want 1", matched)
+		}
+
+		// Tampering body.content must be caught even with identical identity keys.
+		tamperedMapJSON, _ := json.Marshal(map[string]any{"role": "assistant", "model": "gemini-2.5-pro", "content": largeContent + "X"})
+		tamperedBody := transform.Row{}
+		for k, v := range offloadedRow {
+			tamperedBody[k] = v
+		}
+		tamperedBody["body"] = string(tamperedMapJSON)
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), tamperedBody))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered log body.content was NOT caught (matched=%d)", matched)
+		}
+
+		// Tampering severity_text must be caught.
+		tamperedSev := transform.Row{}
+		for k, v := range offloadedRow {
+			tamperedSev[k] = v
+		}
+		tamperedSev["severity_text"] = "INFO"
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.LogsTableSchema(), tamperedSev))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered severity_text was NOT caught (matched=%d)", matched)
+		}
+	})
+
+	t.Run("metrics_detects_value_double_count_and_sum_tampering", func(t *testing.T) {
+		ts := time.Date(2026, 12, 18, 2, 10, 0, 0, time.UTC)
+		startTS := ts.Add(-time.Minute)
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc-m")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("gen_ai.latency_ms")
+		hdp := m.SetEmptyHistogram().DataPoints().AppendEmpty()
+		hdp.SetStartTimestamp(pcommon.NewTimestampFromTime(startTS))
+		hdp.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		hdp.SetCount(10)
+		hdp.SetSum(42.5)
+		hdp.Attributes().PutStr("model", "gemini")
+
+		tracker := newReconcileSampleTrackerForSignal("metrics", "", 4)
+		pending := prepareReconcileMetricSamples(tracker, md, metricKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1", len(samples))
+		}
+
+		baseRow := transform.Row{
+			"timestamp":              ts.UnixMicro(),
+			"time_unix_nano":         ts.UnixNano(),
+			"start_time_unix_nano":   startTS.UnixNano(),
+			"receive_time":           ts.UnixMicro(),
+			"receive_time_unix_nano": ts.UnixNano(),
+			"metric_name":            "gen_ai.latency_ms",
+			"metric_type":            "HISTOGRAM",
+			"service_name":           "svc-m",
+			"point_fingerprint":      samples[0].Key,
+			"count":                  int64(10),
+			"sum":                    42.5,
+		}
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), baseRow))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 1 {
+			t.Fatalf("untampered metric matched = %d, want 1", matched)
+		}
+
+		tamperedSum := transform.Row{}
+		for k, v := range baseRow {
+			tamperedSum[k] = v
+		}
+		tamperedSum["sum"] = 99.25
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), tamperedSum))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered metric sum was NOT caught (matched=%d)", matched)
+		}
+
+		tamperedCount := transform.Row{}
+		for k, v := range baseRow {
+			tamperedCount[k] = v
+		}
+		tamperedCount["count"] = int64(11)
+		tracker.ObserveCommittedRow("", encodeDynamicRow(t, schema.MetricsTableSchema(), tamperedCount))
+		if _, matched := tracker.VerifyObservedChecksums(); matched != 0 {
+			t.Fatalf("tampered metric count was NOT caught (matched=%d)", matched)
+		}
+	})
+}
+
+func TestPreflightQuarantineDefaultAndInvalidFaultSchedule(t *testing.T) {
+	t.Parallel()
+
+	cfgPath := filepath.Join(t.TempDir(), "collector-quarantine-default.yaml")
+	yamlBody := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    quarantine:
+      enabled: true
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	meta, err := validateCollectorPreflightConfigWithMeta(cfg, "logs")
+	if err != nil {
+		t.Fatalf("validateCollectorPreflightConfigWithMeta valid config error = %v", err)
+	}
+	if !meta.effectiveQuarantineEnabled || meta.effectiveQuarantineTable != "otel_quarantine" {
+		t.Fatalf("meta quarantine = (enabled=%v, table=%q), want (true, %q)",
+			meta.effectiveQuarantineEnabled, meta.effectiveQuarantineTable, "otel_quarantine")
+	}
+
+	badCfg := cfg
+	badCfg.FaultSchedule = "bogus_fault@10s"
+	if _, err := validateCollectorPreflightConfigWithMeta(badCfg, "logs"); err == nil || !strings.Contains(err.Error(), "invalid fault_schedule") {
+		t.Fatalf("expected invalid fault_schedule error, got %v", err)
+	}
+}
+
+func TestRecordTracesEventBoundsIgnoresZeroTimestamp(t *testing.T) {
+	t.Parallel()
+
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	spZero := ss.Spans().AppendEmpty()
+	spZero.SetStartTimestamp(0)
+
+	validTS := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	spValid := ss.Spans().AppendEmpty()
+	spValid.SetStartTimestamp(pcommon.NewTimestampFromTime(validTS))
+
+	tracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+	recordTracesEventBounds(tracker, td)
+	minT, maxT, ok := tracker.EventTimeBounds()
+	if !ok {
+		t.Fatal("EventTimeBounds() ok = false, want true")
+	}
+	if !minT.Equal(validTS) || !maxT.Equal(validTS) {
+		t.Fatalf("EventTimeBounds() = [%v, %v], want [%v, %v] (zero timestamp must not poison min)",
+			minT, maxT, validTS, validTS)
+	}
+}
+
+func TestFaultScheduleRunnerAdvanceToRespectsCancellation(t *testing.T) {
+	t.Parallel()
+
+	sched, err := ParseFaultSchedule("write_429@1s:500ms, write_503@1s:500ms")
+	if err != nil {
+		t.Fatalf("ParseFaultSchedule: %v", err)
+	}
+	start := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+
+	// 1. Pre-canceled context must fire zero rules and record zero scheduled counts.
+	canceledCtx, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	var preFired atomic.Int64
+	rPre := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) { preFired.Add(1); return true, nil },
+		onWrite503: func(context.Context) (bool, error) { preFired.Add(1); return true, nil },
+	})
+	rPre.AdvanceTo(canceledCtx, start, start.Add(2*time.Second))
+	if preFired.Load() != 0 {
+		t.Fatalf("pre-canceled AdvanceTo fired %d callbacks, want 0", preFired.Load())
+	}
+	if sum := rPre.Summary(); len(sum.ScheduledByKind) != 0 {
+		t.Fatalf("pre-canceled AdvanceTo recorded ScheduledByKind = %v, want empty", sum.ScheduledByKind)
+	}
+
+	// 2. Canceling ctx inside the first due rule must prevent the second due rule
+	// from advancing nextFire/activeUntil or inflating ScheduledByKind.
+	midCtx, cancelMid := context.WithCancel(t.Context())
+	var fired429, fired503 atomic.Int64
+	rMid := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) {
+			fired429.Add(1)
+			cancelMid()
+			return true, nil
+		},
+		onWrite503: func(context.Context) (bool, error) {
+			fired503.Add(1)
+			return true, nil
+		},
+	})
+	rMid.AdvanceTo(midCtx, start, start.Add(2*time.Second))
+	if fired429.Load() != 1 || fired503.Load() != 0 {
+		t.Fatalf("mid-cancel fired (429=%d, 503=%d), want (1, 0)", fired429.Load(), fired503.Load())
+	}
+	sum := rMid.Summary()
+	if sum.ScheduledByKind[string(FaultKindWrite429)] != 1 {
+		t.Fatalf("ScheduledByKind[write_429] = %d, want 1", sum.ScheduledByKind[string(FaultKindWrite429)])
+	}
+	if sum.ScheduledByKind[string(FaultKindWrite503)] != 0 {
+		t.Fatalf("ScheduledByKind[write_503] = %d, want 0 (unfired rule must not be counted)", sum.ScheduledByKind[string(FaultKindWrite503)])
+	}
+	rMid.mu.Lock()
+	active503 := rMid.activeUntil[1]
+	rMid.mu.Unlock()
+	if !active503.IsZero() {
+		t.Fatalf("unfired write_503 activeUntil = %v, want zero", active503)
+	}
+}
+
+type cleanEOFWriteServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+}
+
+func (*cleanEOFWriteServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	if _, err := srv.Recv(); err != nil {
+		return err
+	}
+	// Close the stream cleanly with status OK without an error.
+	return nil
+}
+
+func TestBQFakeAuthProxyCleanUpstreamEOFReturnsOKNotUnknown(t *testing.T) {
+	t.Parallel()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	upSrv := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(upSrv, &cleanEOFWriteServer{})
+	go func() { _ = upSrv.Serve(lis) }()
+	defer func() {
+		upSrv.Stop()
+		_ = lis.Close()
+	}()
+
+	proxy, err := startBQFakeAuthProxy(lis.Addr().String(), newRotatingOAuthTokenSource(nil))
+	if err != nil {
+		t.Fatalf("startBQFakeAuthProxy: %v", err)
+	}
+	defer proxy.Close()
+
+	conn, err := grpc.NewClient(proxy.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := storagepb.NewBigQueryWriteClient(conn)
+	stream, err := client.AppendRows(t.Context())
+	if err != nil {
+		t.Fatalf("AppendRows: %v", err)
+	}
+	if err := stream.Send(&storagepb.AppendRowsRequest{WriteStream: "projects/p/datasets/d/tables/t/_default"}); err != nil {
+		t.Fatalf("stream.Send: %v", err)
+	}
+	_, recvErr := stream.Recv()
+	if !errors.Is(recvErr, io.EOF) {
+		t.Fatalf("stream.Recv() err = %v (code=%v), want io.EOF (clean OK)", recvErr, status.Code(recvErr))
+	}
+	if st, isStatus := status.FromError(recvErr); isStatus && st.Code() != codes.OK {
+		t.Fatalf("stream.Recv() returned gRPC status error %v, want clean io.EOF", st)
+	}
+}
+
+func TestPrepareReconcileSamplesMixedValidAndQuarantinedBatches(t *testing.T) {
+	t.Parallel()
+
+	baseTS := time.Date(2026, 12, 18, 5, 0, 0, 0, time.UTC)
+
+	t.Run("traces_excludes_quarantined_spans_and_samples_valid_spans", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-mixed-t")
+		ss := rs.ScopeSpans().AppendEmpty()
+
+		// Span 0: invalid (empty TraceID + zero StartTimestamp) -> quarantined.
+		badSpan := ss.Spans().AppendEmpty()
+		badSpan.SetName("bad-span")
+
+		// Span 1: valid -> admitted.
+		goodSpan := ss.Spans().AppendEmpty()
+		goodSpan.SetTraceID(pcommon.TraceID([16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}))
+		goodSpan.SetSpanID(pcommon.SpanID([8]byte{1, 2, 3, 4, 5, 6, 7, 8}))
+		goodSpan.SetName("good-span")
+		goodSpan.SetKind(ptrace.SpanKindServer)
+		goodSpan.SetStartTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		goodSpan.SetEndTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(10 * time.Millisecond)))
+
+		tracker := newReconcileSampleTrackerForSignal("traces", "", 8)
+		pending := prepareReconcileTraceSamples(tracker, td, traceKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (only valid span)", len(samples))
+		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined span must not advance seenCount)", tracker.seenCount)
+		}
+		wantKey := traceIDToHex(goodSpan.TraceID()) + "|" + spanIDToHex(goodSpan.SpanID())
+		if samples[0].Key != wantKey {
+			t.Fatalf("sampled trace key = %q, want %q", samples[0].Key, wantKey)
+		}
+	})
+
+	t.Run("logs_retains_valid_records_when_batch_contains_quarantined_record", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-mixed-l")
+		sl := rl.ScopeLogs().AppendEmpty()
+
+		// Record 0: oversized body (> 256 KiB without offload) -> rejected/quarantined.
+		badLog := sl.LogRecords().AppendEmpty()
+		badLog.SetTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		badLog.Attributes().PutStr("gcp.log_name", "projects/p/logs/mixed")
+		badLog.Attributes().PutStr("logging.googleapis.com/insertId", "bad-ins")
+		badLog.Body().SetStr(strings.Repeat("x", 300*1024))
+
+		// Record 1: valid -> admitted.
+		goodLog := sl.LogRecords().AppendEmpty()
+		goodLog.SetTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(100 * time.Microsecond)))
+		goodLog.SetSeverityNumber(plog.SeverityNumberInfo)
+		goodLog.SetSeverityText("INFO")
+		goodLog.Attributes().PutStr("gcp.log_name", "projects/p/logs/mixed")
+		goodLog.Attributes().PutStr("logging.googleapis.com/insertId", "good-ins")
+		goodLog.Body().SetStr("admitted-body")
+
+		tracker := newReconcileSampleTrackerForSignal("logs", "", 8)
+		pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{synthesizeInsertID: true})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (valid log must not be dropped when sibling is quarantined)", len(samples))
+		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined log must not advance seenCount)", tracker.seenCount)
+		}
+		if samples[0].Key != "good-ins" {
+			t.Fatalf("sampled log key = %q, want %q", samples[0].Key, "good-ins")
+		}
+	})
+
+	t.Run("metrics_retains_valid_datapoints_when_batch_contains_quarantined_datapoint", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc-mixed-m")
+		sm := rm.ScopeMetrics().AppendEmpty()
+
+		// Metric 0: invalid empty name -> rejected/quarantined.
+		badM := sm.Metrics().AppendEmpty()
+		badM.SetName("")
+		badDP := badM.SetEmptyGauge().DataPoints().AppendEmpty()
+		badDP.SetTimestamp(pcommon.NewTimestampFromTime(baseTS))
+		badDP.SetDoubleValue(1.0)
+
+		// Metric 1: valid -> admitted.
+		goodM := sm.Metrics().AppendEmpty()
+		goodM.SetName("valid.gauge")
+		goodDP := goodM.SetEmptyGauge().DataPoints().AppendEmpty()
+		goodDP.SetTimestamp(pcommon.NewTimestampFromTime(baseTS.Add(100 * time.Microsecond)))
+		goodDP.SetDoubleValue(7.25)
+
+		tracker := newReconcileSampleTrackerForSignal("metrics", "", 8)
+		pending := prepareReconcileMetricSamples(tracker, md, metricKeyRecordOptions{})
+		tracker.CommitPending(pending)
+		samples := tracker.Samples()
+		if len(samples) != 1 {
+			t.Fatalf("len(samples) = %d, want 1 (valid metric must not be dropped when sibling is quarantined)", len(samples))
+		}
+		if tracker.seenCount != 1 {
+			t.Fatalf("tracker.seenCount = %d, want 1 (quarantined metric must not advance seenCount)", tracker.seenCount)
+		}
+		if samples[0].Key == "" {
+			t.Fatal("sampled metric key is empty")
+		}
+	})
+}
+
+func TestPrepareReconcileSamplesCollectorModeLargePayloadOffload(t *testing.T) {
+	t.Parallel()
+
+	ts := time.Date(2026, 12, 18, 5, 30, 0, 0, time.UTC)
+	largeBody := strings.Repeat("large-genai-prompt-", 20000) // ~380 KiB > 256 KiB DefaultLimits.MaxValueBytes
+	if len(largeBody) <= 256*1024 {
+		t.Fatalf("largeBody len = %d, want > 256 KiB", len(largeBody))
+	}
+
+	ld := plog.NewLogs()
+	rl := ld.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("service.name", "svc-offload-collector")
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+	lr.SetSeverityNumber(plog.SeverityNumberInfo)
+	lr.SetSeverityText("INFO")
+	lr.Attributes().PutStr("gcp.log_name", "projects/p/logs/offload")
+	lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-large-1")
+	bm := lr.Body().SetEmptyMap()
+	bm.PutStr("role", "assistant")
+	bm.PutStr("model", "gemini-2.5-pro")
+	bm.PutStr("content", largeBody)
+
+	offCfg := bigqueryexporter.OffloadConfig{
+		Enabled:        true,
+		Bucket:         "soak-offload-bucket",
+		Prefix:         "otel-offload",
+		MinBytes:       4096,
+		MaxObjectBytes: 64 * 1024 * 1024,
+	}
+	digestOff := newDigestOnlyPayloadOffloader(offCfg)
+	if digestOff == nil {
+		t.Fatal("newDigestOnlyPayloadOffloader returned nil for enabled offload config")
+	}
+
+	tracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+	pending := prepareReconcileLogSamples(tracker, ld, logKeyRecordOptions{
+		synthesizeInsertID: true,
+		limits:             transformLimitsFromExporterConfig(bigqueryexporter.LimitsConfig{}),
+		payloadOffloader:   digestOff,
+	})
+	tracker.CommitPending(pending)
+	samples := tracker.Samples()
+	if len(samples) != 1 {
+		t.Fatalf("len(samples) = %d, want 1 (>256 KiB body must be admitted via digest-only offloader)", len(samples))
+	}
+
+	// Verify caller's OTLP batch was NOT mutated by digest-only offload prediction.
+	if gotContent, ok := lr.Body().Map().Get("content"); !ok || gotContent.Str() != largeBody {
+		t.Fatalf("prepareReconcileLogSamples mutated caller's plog.Logs body content")
+	}
+
+	// Verify checksum matches the exact offloaded SHA-256 digest that BigQuery SQL computes.
+	wantDigest := "obj:" + sha256HexForTest("assistant|gemini-2.5-pro|"+sha256HexForTest(largeBody))
+	wantChecksum := logPayloadChecksum(
+		"projects/p/logs/offload", "ins-large-1", "svc-offload-collector",
+		int64(plog.SeverityNumberInfo), "INFO", "", "", "",
+		ts.UnixNano(), wantDigest,
+	)
+	if samples[0].Checksum != wantChecksum {
+		t.Fatalf("offloaded large log checksum = %q, want %q", samples[0].Checksum, wantChecksum)
+	}
+}
+
+func TestCanonicalLogBodyDigestNullAndNonStringContentMatchesGoogleSQL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "null_content", body: `{"role":"assistant","content":null}`},
+		{name: "numeric_content", body: `{"role":"assistant","content":42}`},
+		{name: "bool_content", body: `{"role":"assistant","content":true}`},
+		{name: "array_content", body: `{"role":"assistant","content":["a","b"]}`},
+		{name: "object_content", body: `{"role":"assistant","content":{"nested":"x"}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := canonicalLogBodyDigest(tc.body)
+			want := "json:" + sha256HexForTest(tc.body)
+			if got != want {
+				t.Fatalf("canonicalLogBodyDigest(%s) = %q, want %q (must take fallback json: branch matching GoogleSQL JSON_TYPE(body.content) = 'string')", tc.body, got, want)
+			}
+		})
+	}
+}
+
+func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T) {
+	t.Parallel()
+
+	sched, err := ParseFaultSchedule("write_429@1s")
+	if err != nil {
+		t.Fatalf("ParseFaultSchedule: %v", err)
+	}
+	start := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	var fired atomic.Int64
+	r := newFaultScheduleRunner(sched, faultScheduleCallbacks{
+		onWrite429: func(context.Context) (bool, error) {
+			time.Sleep(5 * time.Millisecond)
+			fired.Add(1)
+			return true, nil
+		},
+	})
+
+	startCh := make(chan struct{})
+	var ready sync.WaitGroup
+	var wg sync.WaitGroup
+	const workers = 8
+	ready.Add(workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-startCh
+			r.AdvanceTo(t.Context(), start, start.Add(1500*time.Millisecond))
+		}()
+	}
+	ready.Wait()
+	close(startCh)
+	wg.Wait()
+
+	if got := fired.Load(); got != 1 {
+		t.Fatalf("concurrent AdvanceTo fired write_429 %d times, want exactly 1", got)
+	}
+	if sum := r.Summary(); sum.ScheduledByKind[string(FaultKindWrite429)] != 1 {
+		t.Fatalf("ScheduledByKind[write_429] = %d, want 1", sum.ScheduledByKind[string(FaultKindWrite429)])
+	}
+}
+
+func TestRewriteCollectorLoopbackConfigPopulatesEffectiveLimitsAndOffload(t *testing.T) {
+	baseYAML := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+
+	t.Run("live_cli_offload_override_enables_digest_offloader_for_logs_and_traces", func(t *testing.T) {
+		cfg := RunnerConfig{
+			ProjectID:             "bench-project",
+			DatasetID:             "otel_bench",
+			Location:              "US",
+			CollectorAllowLive:    true,
+			OffloadGCSBucket:      "soak-bucket",
+			OffloadThresholdBytes: 4096,
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   false,
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(baseYAML, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if !meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = false, want true")
+		}
+		if meta.effectiveOffloadConfig.Bucket != "soak-bucket" {
+			t.Fatalf("meta.effectiveOffloadConfig.Bucket = %q, want %q", meta.effectiveOffloadConfig.Bucket, "soak-bucket")
+		}
+		if meta.effectiveOffloadConfig.MinBytes != 4096 {
+			t.Fatalf("meta.effectiveOffloadConfig.MinBytes = %d, want 4096", meta.effectiveOffloadConfig.MinBytes)
+		}
+		digestOff := newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig)
+		if digestOff == nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned nil for CLI-enabled offload config")
+		}
+		limits := transformLimitsFromExporterConfig(meta.effectiveLimits)
+
+		ts := time.Date(2026, 12, 18, 7, 0, 0, 0, time.UTC)
+		largePayload := strings.Repeat("large-genai-payload-", 20000) // ~400 KiB > 256 KiB MaxValueBytes
+
+		// Verify large log body checksum parity via meta's digest offloader.
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc-cli-offload")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(ts))
+		lr.SetSeverityNumber(plog.SeverityNumberInfo)
+		lr.SetSeverityText("INFO")
+		lr.Attributes().PutStr("gcp.log_name", "projects/bench-project/logs/soak")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "ins-cli-1")
+		lr.Body().SetStr(largePayload)
+
+		logTracker := newReconcileSampleTrackerForSignal("logs", "", 4)
+		logPending := prepareReconcileLogSamples(logTracker, ld, logKeyRecordOptions{
+			synthesizeInsertID: true,
+			limits:             limits,
+			payloadOffloader:   digestOff,
+		})
+		logTracker.CommitPending(logPending)
+		logSamples := logTracker.Samples()
+		if len(logSamples) != 1 {
+			t.Fatalf("len(logSamples) = %d, want 1", len(logSamples))
+		}
+		wantLogChecksum := logPayloadChecksum(
+			"projects/bench-project/logs/soak", "ins-cli-1", "svc-cli-offload",
+			int64(plog.SeverityNumberInfo), "INFO", "", "", "",
+			ts.UnixNano(), "str:"+sha256HexForTest(largePayload),
+		)
+		if logSamples[0].Checksum != wantLogChecksum {
+			t.Fatalf("large log checksum = %q, want %q", logSamples[0].Checksum, wantLogChecksum)
+		}
+
+		// Verify large trace span attribute is admitted and checksummed via meta's digest offloader.
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc-cli-offload")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		traceID := pcommon.TraceID([16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 3, 4, 5, 6, 7, 8})
+		spanID := pcommon.SpanID([8]byte{8, 7, 6, 5, 4, 3, 2, 1})
+		sp.SetTraceID(traceID)
+		sp.SetSpanID(spanID)
+		sp.SetName("large-genai-span")
+		sp.SetKind(ptrace.SpanKindServer)
+		sp.SetStartTimestamp(pcommon.NewTimestampFromTime(ts))
+		sp.SetEndTimestamp(pcommon.NewTimestampFromTime(ts.Add(25 * time.Millisecond)))
+		sp.Attributes().PutStr("gen_ai.prompt", largePayload)
+
+		// Without digestOff, the >256 KiB attribute would cause the span to be quarantined.
+		noOffTracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		noOffPending := prepareReconcileTraceSamples(noOffTracker, td, traceKeyRecordOptions{limits: limits})
+		noOffTracker.CommitPending(noOffPending)
+		if got := len(noOffTracker.Samples()); got != 0 {
+			t.Fatalf("without digestOff, oversized trace samples = %d, want 0 (quarantined)", got)
+		}
+
+		traceTracker := newReconcileSampleTrackerForSignal("traces", "", 4)
+		tracePending := prepareReconcileTraceSamples(traceTracker, td, traceKeyRecordOptions{
+			limits:           limits,
+			payloadOffloader: digestOff,
+		})
+		traceTracker.CommitPending(tracePending)
+		traceSamples := traceTracker.Samples()
+		if len(traceSamples) != 1 {
+			t.Fatalf("len(traceSamples) = %d, want 1 (oversized trace span admitted via digest offloader)", len(traceSamples))
+		}
+		wantTraceChecksum := tracePayloadChecksum(
+			traceIDToHex(traceID), spanIDToHex(spanID), "", "large-genai-span", "svc-cli-offload",
+			int64(ptrace.SpanKindServer), 0, "",
+			ts.UnixNano(), ts.Add(25*time.Millisecond).UnixNano(), int64(25*time.Millisecond),
+		)
+		if traceSamples[0].Checksum != wantTraceChecksum {
+			t.Fatalf("large trace checksum = %q, want %q", traceSamples[0].Checksum, wantTraceChecksum)
+		}
+	})
+
+	t.Run("live_yaml_env_offload_and_limits_resolved_into_meta", func(t *testing.T) {
+		t.Setenv("SOAK_BUCKET", "env-resolved-soak-bucket")
+		yamlWithEnv := []byte(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+    limits:
+      max_value_bytes: 128
+    offload:
+      enabled: true
+      bucket: "${SOAK_BUCKET}"
+      prefix: "custom/pfx"
+      min_bytes: 2048
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`)
+		cfg := RunnerConfig{
+			ProjectID:          "bench-project",
+			DatasetID:          "otel_bench",
+			Location:           "US",
+			CollectorAllowLive: true,
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   false,
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(yamlWithEnv, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if !meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = false, want true")
+		}
+		if meta.effectiveOffloadConfig.Bucket != "env-resolved-soak-bucket" {
+			t.Fatalf("meta.effectiveOffloadConfig.Bucket = %q, want %q", meta.effectiveOffloadConfig.Bucket, "env-resolved-soak-bucket")
+		}
+		if meta.effectiveOffloadConfig.Prefix != "custom/pfx" {
+			t.Fatalf("meta.effectiveOffloadConfig.Prefix = %q, want %q", meta.effectiveOffloadConfig.Prefix, "custom/pfx")
+		}
+		if meta.effectiveOffloadConfig.MinBytes != 2048 {
+			t.Fatalf("meta.effectiveOffloadConfig.MinBytes = %d, want 2048", meta.effectiveOffloadConfig.MinBytes)
+		}
+		if meta.effectiveLimits.MaxValueBytes != 128 {
+			t.Fatalf("meta.effectiveLimits.MaxValueBytes = %d, want 128", meta.effectiveLimits.MaxValueBytes)
+		}
+		if newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig) == nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned nil for YAML env-resolved offload config")
+		}
+	})
+
+	t.Run("bqfake_mode_disables_effective_offload", func(t *testing.T) {
+		cfg := RunnerConfig{
+			ProjectID: "bench-project",
+			DatasetID: "otel_bench",
+			Location:  "US",
+		}
+		ep := collectorEndpointOverride{
+			otlpAddr:    "127.0.0.1:4317",
+			healthAddr:  "127.0.0.1:13133",
+			storageRoot: t.TempDir(),
+			useBQFake:   true,
+			fakeGRPCURL: "127.0.0.1:50051",
+			fakeRESTURL: "http://127.0.0.1:8080",
+		}
+		_, meta, err := rewriteCollectorLoopbackConfig(baseYAML, cfg, "logs", ep)
+		if err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+		}
+		if meta.effectiveOffloadConfig.Enabled {
+			t.Fatalf("meta.effectiveOffloadConfig.Enabled = true in bqfake mode, want false")
+		}
+		if newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig) != nil {
+			t.Fatal("newDigestOnlyPayloadOffloader returned non-nil in bqfake mode, want nil")
+		}
+	})
+}
