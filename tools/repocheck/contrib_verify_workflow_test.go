@@ -603,8 +603,9 @@ func TestVerifyGoToolchainScriptBehavior(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX bash script test runs on Unix")
 	}
+	require.Contains(t, wantVerifyGoToolchainLines, `got="$(GOTOOLCHAIN=local go version)"`)
 	script := strings.Join(wantVerifyGoToolchainLines, "\n")
-	runScript := func(t *testing.T, goModContent, fakeGoVersionOut string) ([]byte, error) {
+	runScript := func(t *testing.T, goModContent, fakeGoVersionOut string, extraEnv ...string) ([]byte, error) {
 		t.Helper()
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goModContent), 0o600); err != nil {
@@ -614,7 +615,7 @@ func TestVerifyGoToolchainScriptBehavior(t *testing.T) {
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		fakeGo := "#!/bin/sh\necho " + "'" + fakeGoVersionOut + "'\n"
+		fakeGo := "#!/bin/sh\nif [ \"${GOTOOLCHAIN:-}\" != \"local\" ]; then\n  echo 'go version go1.99.0-ambient linux/amd64'\n  exit 0\nfi\necho " + "'" + fakeGoVersionOut + "'\n"
 		if err := os.WriteFile(filepath.Join(binDir, "go"), []byte(fakeGo), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -622,7 +623,8 @@ func TestVerifyGoToolchainScriptBehavior(t *testing.T) {
 		defer cancel()
 		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", script)
 		cmd.Dir = dir
-		cmd.Env = cleanBashEnv("PATH=" + binDir + ":/usr/bin:/bin")
+		env := append([]string{"PATH=" + binDir + ":/usr/bin:/bin"}, extraEnv...)
+		cmd.Env = cleanBashEnv(env...)
 		out, err := cmd.CombinedOutput()
 		failIfBoundedCommandTimedOut(ctx, t, "Verify Go toolchain script", err, out)
 		return out, err
@@ -630,6 +632,12 @@ func TestVerifyGoToolchainScriptBehavior(t *testing.T) {
 
 	t.Run("accepts matching go.mod toolchain", func(t *testing.T) {
 		out, err := runScript(t, "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\n", "go version go1.27.5 linux/amd64")
+		require.NoError(t, err, string(out))
+		assert.Contains(t, string(out), "go version go1.27.5 linux/amd64")
+	})
+
+	t.Run("pins GOTOOLCHAIN=local even when ambient GOTOOLCHAIN is set", func(t *testing.T) {
+		out, err := runScript(t, "module example.com/test\n\ngo 1.26.0\n\ntoolchain go1.27.5\n", "go version go1.27.5 linux/amd64", "GOTOOLCHAIN=go1.26.0")
 		require.NoError(t, err, string(out))
 		assert.Contains(t, string(out), "go version go1.27.5 linux/amd64")
 	})
@@ -1517,6 +1525,102 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 				})
 			},
 			wantErr: `verify-go step sets conditional if "false"`,
+		},
+		{
+			name: "Verify Go toolchain step sets non-GOTOOLCHAIN env",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						nameNode, ok := contribYAMLMapValue(step, "name")
+						if !ok || nameNode.Value != verifyGoToolchainStepName {
+							continue
+						}
+						envNode := &yaml.Node{
+							Kind: yaml.MappingNode,
+							Content: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "CI_DEBUG"},
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "1"},
+							},
+						}
+						step.Content = append(step.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "env"},
+							envNode,
+						)
+						return
+					}
+					t.Fatal("missing Verify Go toolchain step")
+				})
+			},
+			wantErr: `verify-go step sets env map[CI_DEBUG:1], want empty`,
+		},
+		{
+			name: "setup-go sets unexpected with key check-latest",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						uses, ok := contribYAMLMapValue(step, "uses")
+						if !ok || !strings.HasPrefix(uses.Value, "actions/setup-go@") {
+							continue
+						}
+						withNode, ok := contribYAMLMapValue(step, "with")
+						require.True(t, ok)
+						withNode.Content = append(withNode.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "check-latest"},
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"},
+						)
+						return
+					}
+					t.Fatal("missing actions/setup-go step")
+				})
+			},
+			wantErr: `setup-go sets unexpected with key "check-latest"`,
+		},
+		{
+			name: "setup-go sets non-GOTOOLCHAIN env",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					for _, step := range steps.Content {
+						uses, ok := contribYAMLMapValue(step, "uses")
+						if !ok || !strings.HasPrefix(uses.Value, "actions/setup-go@") {
+							continue
+						}
+						envNode := &yaml.Node{
+							Kind: yaml.MappingNode,
+							Content: []*yaml.Node{
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "CI_DEBUG"},
+								{Kind: yaml.ScalarNode, Tag: "!!str", Value: "1"},
+							},
+						}
+						step.Content = append(step.Content,
+							&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "env"},
+							envNode,
+						)
+						return
+					}
+					t.Fatal("missing actions/setup-go step")
+				})
+			},
+			wantErr: `setup-go step sets env map[CI_DEBUG:1], want empty`,
+		},
+		{
+			name: "Verify Go toolchain step is not adjacent to setup-go",
+			mutate: func(s string) string {
+				return mutateContribVerifyJobSteps(t, s, "verify-contrib-gates", func(t *testing.T, steps *yaml.Node) {
+					verifyIdx, scriptIdx := -1, -1
+					for i, step := range steps.Content {
+						if nameNode, ok := contribYAMLMapValue(step, "name"); ok && nameNode.Value == verifyGoToolchainStepName {
+							verifyIdx = i
+						}
+						if runNode, ok := contribYAMLMapValue(step, "run"); ok && strings.Contains(runNode.Value, "verify_contrib_gates.sh") {
+							scriptIdx = i
+						}
+					}
+					require.GreaterOrEqual(t, verifyIdx, 0)
+					require.GreaterOrEqual(t, scriptIdx, 0)
+					steps.Content[verifyIdx], steps.Content[scriptIdx] = steps.Content[scriptIdx], steps.Content[verifyIdx]
+				})
+			},
+			wantErr: `Verify Go toolchain must immediately follow actions/setup-go`,
 		},
 	}
 

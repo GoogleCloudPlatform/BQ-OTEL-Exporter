@@ -135,7 +135,7 @@ variable "kms_key_name" {
 }
 
 variable "labels" {
-  description = "Labels applied to the BigQuery dataset and all provisioned tables and views for cost allocation and governance."
+  description = "Labels applied to the BigQuery dataset, all provisioned tables and views, and (when create_offload_bucket is true) the managed GCS offload bucket for cost allocation and governance."
   type        = map(string)
   default     = {}
 
@@ -151,9 +151,100 @@ variable "labels" {
 }
 
 variable "offload_bucket" {
-  description = "GCS bucket name for optional large-payload offloading. When set, grants the collector service account objectCreator and objectViewer on the bucket. The bucket must already exist."
+  description = "GCS bucket name for optional large-payload offloading. When set, grants the collector service account objectCreator and objectViewer on the bucket. By default (create_offload_bucket = false) the bucket must already exist; set create_offload_bucket = true to have this module provision and harden the bucket."
   type        = string
   default     = ""
+  nullable    = false
+
+  validation {
+    condition = var.offload_bucket == "" ? true : (
+      can(regex("^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$", var.offload_bucket)) &&
+      !strcontains(var.offload_bucket, "..")
+    )
+    error_message = "offload_bucket must be empty or a valid bare GCS bucket name (3 to 222 lowercase letters, digits, dots, hyphens, or underscores, starting and ending with a letter or digit, without gs://, slashes, or consecutive dots)."
+  }
+}
+
+variable "create_offload_bucket" {
+  description = "Provision and harden the GCS bucket named by offload_bucket instead of referencing an existing bucket. Enforces uniform_bucket_level_access = true, public_access_prevention = \"enforced\", optional CMEK encryption with GCS service-agent KMS IAM, and partition-aligned lifecycle deletion. Requires offload_bucket to be non-empty when true."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "offload_bucket_location" {
+  description = "Optional Google Cloud Storage location for the managed offload bucket when create_offload_bucket is true (multi-region such as US or EU, dual-region such as NAM4, EUR4, or ASIA1, or region such as us-central1). Leave empty (default) to inherit var.location so the bucket is co-located with the BigQuery dataset."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.offload_bucket_location == "" ? true : can(regex("^[A-Za-z]{2,20}[0-9]*(-[A-Za-z0-9]+)*$", var.offload_bucket_location))
+    error_message = "offload_bucket_location must be empty or a valid Google Cloud Storage location (e.g. US, EU, NAM4, EUR4, ASIA1, us-central1)."
+  }
+}
+
+variable "offload_bucket_kms_key_name" {
+  description = "Optional Cloud KMS key resource name for CMEK encryption of the managed offload bucket when create_offload_bucket is true. Leave empty (default) to inherit var.kms_key_name (or Google-managed encryption when var.kms_key_name is also empty). Cloud Storage CMEK does not support locations/global; the key must be in the bucket's location."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition = var.offload_bucket_kms_key_name == "" ? true : can(regex(
+      "^projects/[^/\\s]+/locations/[^/\\s]+/keyRings/[^/\\s]+/cryptoKeys/[^/\\s]+$",
+      var.offload_bucket_kms_key_name
+    ))
+    error_message = "offload_bucket_kms_key_name must be empty or a full Cloud KMS key resource name (projects/<project>/locations/<location>/keyRings/<keyRing>/cryptoKeys/<key>)."
+  }
+
+  validation {
+    condition = var.offload_bucket_kms_key_name == "" ? true : !can(regex(
+      "(?i)^projects/[^/\\s]+/locations/global/keyRings/",
+      var.offload_bucket_kms_key_name
+    ))
+    error_message = "offload_bucket_kms_key_name cannot use locations/global (Cloud Storage CMEK requires a key in the bucket's location)."
+  }
+}
+
+variable "offload_bucket_retention_days" {
+  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine) + 1 to cover BigQuery's upper-UTC-boundary partition expiration and same-day content-addressed object reuse (future-dated/clock-skewed timestamps or cross-midnight quarantine retries can still exceed a fixed +1 day margin). Setting a positive value shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes objects while BigQuery rows still reference them (dangling ObjectRefs). Cloud Storage default soft-delete retention still retains and bills deleted objects unless soft_delete_policy is configured."
+  type        = number
+  default     = 0
+  nullable    = false
+
+  validation {
+    condition     = var.offload_bucket_retention_days >= 0 && floor(var.offload_bucket_retention_days) == var.offload_bucket_retention_days
+    error_message = "offload_bucket_retention_days must be a whole number of days, 0 or more."
+  }
+}
+
+variable "offload_bucket_force_destroy" {
+  description = "Allow terraform destroy to delete the managed offload bucket even when it still contains objects. Defaults to false to protect offloaded telemetry payloads from accidental deletion; set to true only in ephemeral or test environments."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "offload_object_reader_members" {
+  description = "Optional non-public IAM principals (for example group:otel-analysts@example.com or serviceAccount:bq-connection@...) granted roles/storage.objectViewer on the offload bucket (for BigQuery ObjectRef / object-table readers). Public principals (allUsers, allAuthenticatedUsers, principalSet://goog/public:all) are rejected. Requires offload_bucket to be non-empty when set."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for m in var.offload_object_reader_members :
+      can(regex("^(?:(?:user|group|serviceAccount|domain):[^\\s]+|principal(?:Set)?://[^\\s]+)$", m)) &&
+      !can(regex("(?i)^principalSet://goog/public:", m))
+    ])
+    error_message = "Each offload_object_reader_members entry must be a valid non-public IAM principal (user:..., group:..., serviceAccount:..., domain:..., principal://..., or principalSet://...) with no whitespace; public principals (allUsers, allAuthenticatedUsers, principalSet://goog/public:all) are not allowed."
+  }
+
+  validation {
+    condition     = length(distinct(var.offload_object_reader_members)) == length(var.offload_object_reader_members)
+    error_message = "offload_object_reader_members must not contain duplicate principals."
+  }
 }
 
 variable "max_staleness" {
