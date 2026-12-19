@@ -5,8 +5,10 @@ package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Expor
 
 import (
 	"context"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/config/configtelemetry"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
@@ -22,10 +24,14 @@ type tracesExporter struct {
 }
 
 func newTracesExporter(set component.TelemetrySettings, cfg *Config) (*tracesExporter, error) {
+	return newTracesExporterWithLevel(set, cfg, configtelemetry.LevelDetailed)
+}
+
+func newTracesExporterWithLevel(set component.TelemetrySettings, cfg *Config, level configtelemetry.Level) (*tracesExporter, error) {
 	if cfg == nil {
 		return nil, errUnexpectedConfigType
 	}
-	tel, err := metadata.NewTelemetry(set.MeterProvider)
+	tel, err := metadata.NewTelemetryWithLevel(set.MeterProvider, level)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +68,7 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 		offloadFailures = append(offloadFailures, offloadFailure{index: index, err: err})
 	}
 
+	transformStart := time.Now()
 	var (
 		encoded   [][]byte
 		spanIndex []int
@@ -89,6 +96,7 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 			spanIndex[i] = rowToSpan[ri]
 		}
 	}
+	e.tel.RecordTransformDuration(ctx, schema.SignalSpans, time.Since(transformStart))
 
 	decision := e.appendEncoded(ctx, encoded, spanIndex, opID)
 	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)

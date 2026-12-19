@@ -14,11 +14,12 @@
 // which is the figure go test -cover prints for it. A block that appears more
 // than once in the profile counts once, as covered if any entry executed it.
 //
-// covercheck prints one row per package. It exits with status 1 when a
-// package is below the floor, has no statements, or is missing from the
-// profile, and with status 2 on a usage, profile, or I/O error. When -summary
-// names a file, such as $GITHUB_STEP_SUMMARY, the same rows are appended to it
-// as a Markdown table, whether or not the check passes.
+// covercheck prints one row per package plus an aggregate row across all
+// requested packages. It exits with status 1 when a package is below the
+// floor, has no statements, or is missing from the profile, and with status 2
+// on a usage, profile, or I/O error. When -summary names a file, such as
+// $GITHUB_STEP_SUMMARY, the same rows (including the aggregate row) are
+// appended to it as a Markdown table, whether or not the check passes.
 package main
 
 import (
@@ -101,11 +102,15 @@ type result struct {
 	status status
 }
 
-func (r result) percent() string {
-	if r.cov.total == 0 {
+func (c coverage) percent() string {
+	if c.total == 0 {
 		return "-"
 	}
-	return fmt.Sprintf("%.2f%%", 100*float64(r.cov.covered)/float64(r.cov.total))
+	return fmt.Sprintf("%.2f%%", 100*float64(c.covered)/float64(c.total))
+}
+
+func (r result) percent() string {
+	return r.cov.percent()
 }
 
 // errReported marks a flag error that the flag package already printed.
@@ -380,12 +385,30 @@ func evaluate(opts options, modulePath string, byPkg map[string]coverage) []resu
 	return results
 }
 
+func aggregateCoverage(results []result) (coverage, string) {
+	var total coverage
+	failed := 0
+	for _, r := range results {
+		total.covered += r.cov.covered
+		total.total += r.cov.total
+		if r.status != statusOK {
+			failed++
+		}
+	}
+	if failed == 0 {
+		return total, statusOK.String()
+	}
+	return total, fmt.Sprintf("%d of %d failed", failed, len(results))
+}
+
 func writeTable(w io.Writer, results []result) error {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "PACKAGE\tCOVERAGE\tCOVERED\tSTATEMENTS\tSTATUS")
 	for _, r := range results {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\n", r.pkg, r.percent(), r.cov.covered, r.cov.total, r.status)
 	}
+	agg, aggStatus := aggregateCoverage(results)
+	_, _ = fmt.Fprintf(tw, "AGGREGATE\t%s\t%d\t%d\t%s\n", agg.percent(), agg.covered, agg.total, aggStatus)
 	return tw.Flush()
 }
 
@@ -397,6 +420,8 @@ func appendSummary(name string, minPercent float64, results []result) (err error
 	for _, r := range results {
 		fmt.Fprintf(&b, "| `%s` | %s | %d | %d | %s |\n", r.pkg, r.percent(), r.cov.covered, r.cov.total, r.status)
 	}
+	agg, aggStatus := aggregateCoverage(results)
+	fmt.Fprintf(&b, "| **Aggregate** | **%s** | **%d** | **%d** | **%s** |\n", agg.percent(), agg.covered, agg.total, aggStatus)
 	b.WriteString("\n")
 
 	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)

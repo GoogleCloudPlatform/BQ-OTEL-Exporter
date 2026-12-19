@@ -61,7 +61,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -289,7 +289,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -299,6 +299,7 @@ jobs:
               ;;
           esac
       - name: Test
+        id: test-core
         # The profile covers every package in this job; the next step reads
         # the core library packages from it.
         run: >-
@@ -314,7 +315,8 @@ jobs:
           ./tools/internal/...
       # The packages that make up the exporter library must each keep at
       # least 80% statement coverage, so a change that adds untested code to
-      # one of them fails here. The per-package table is in the job summary.
+      # one of them fails here. The per-package and aggregate table is in the
+      # job summary.
       - name: Enforce the coverage floor on the core library packages
         run: >-
           go run ./tools/internal/covercheck -min=80 -profile=core-coverage.out -summary="$GITHUB_STEP_SUMMARY"
@@ -322,6 +324,14 @@ jobs:
           ./internal/metadata ./internal/offload ./internal/otlpjson
           ./internal/protoenc ./internal/redact ./internal/schema
           ./internal/transform
+      - name: Upload core coverage profile
+        if: ${{ !cancelled() && steps.test-core.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-coverage-profile
+          path: core-coverage.out
+          retention-days: 30
+          if-no-files-found: error
 
   build-testbench:
     name: build (testbench)
@@ -342,7 +352,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -373,7 +383,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -410,7 +420,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -472,7 +482,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -514,7 +524,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -587,7 +597,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -851,7 +861,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -938,7 +948,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
