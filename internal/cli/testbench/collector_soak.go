@@ -2122,9 +2122,12 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 	out := a
 	out.RedactedByMatchType = maps.Clone(a.RedactedByMatchType)
 	out.BackpressureEvents = maps.Clone(a.BackpressureEvents)
-	// UnresolvedResults is an instantaneous gauge from the active Collector
-	// process; never inherit a stale pre-restart reading when the latest
-	// scrape omits or fails to report it.
+	// UnresolvedResults is an instantaneous gauge per Collector process.
+	// Preserve the worst (maximum) reading across rolling restarts so a
+	// pre-restart leak (> 0) is never masked by a clean replacement process or
+	// missing scrape. When the latest scrape omits the gauge and no positive
+	// pre-restart leak was observed, leave nil so callers distinguish an idle
+	// final restart from a broken post-restart scrape.
 	out.UnresolvedResults = nil
 	out.AcknowledgedRows += b.AcknowledgedRows
 	out.RejectedRows += b.RejectedRows
@@ -2162,8 +2165,29 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 		}
 		out.BackpressureEvents[k] += v
 	}
-	if b.UnresolvedResults != nil {
+	switch {
+	case a.UnresolvedResults != nil && b.UnresolvedResults != nil:
+		out.UnresolvedResults = int64Ptr(max(*a.UnresolvedResults, *b.UnresolvedResults))
+	case b.UnresolvedResults != nil:
 		out.UnresolvedResults = int64Ptr(*b.UnresolvedResults)
+	case a.UnresolvedResults != nil && *a.UnresolvedResults > 0:
+		out.UnresolvedResults = int64Ptr(*a.UnresolvedResults)
+	}
+	return out
+}
+
+// mergeRollingRestartTelemetry combines pre-restart carried telemetry with the
+// active Collector's telemetry. Positive pre-restart UnresolvedResults leaks
+// are always preserved via addTelemetrySnapshot. When the replacement
+// Collector handled zero exporter activity (idle final restart) and therefore
+// never created an exporter metric series (current.UnresolvedResults == nil),
+// a pre-restart 0 reading is carried forward; if the replacement Collector did
+// handle batches yet omitted the metric series, nil is preserved so strict
+// gates fail closed.
+func mergeRollingRestartTelemetry(carried, current TelemetrySnapshot, restarted, currentIdle bool) TelemetrySnapshot {
+	out := addTelemetrySnapshot(carried, current)
+	if out.UnresolvedResults == nil && restarted && currentIdle && carried.UnresolvedResults != nil {
+		out.UnresolvedResults = int64Ptr(*carried.UnresolvedResults)
 	}
 	return out
 }
@@ -2186,6 +2210,15 @@ type collectorRuntimeHandle struct {
 	cpuBeforeSec               float64
 	cpuBeforeOK                bool
 	cpuUnavailable             bool
+	readFDs                    func(pid int) (int, bool)
+	carriedFDDelta             int
+	fdBefore                   int
+	fdBeforeOK                 bool
+	fdUnavailable              bool
+	carriedGoroutineDelta      int
+	goroutinesBefore           int
+	goroutinesBeforeOK         bool
+	goroutinesUnavailable      bool
 	restarting                 atomic.Bool
 	resumeCh                   chan struct{}
 	unexpectedExitCh           chan struct{}
@@ -2254,25 +2287,49 @@ func newCollectorRuntimeHandle(
 	metricsHTTP *http.Client,
 	signal, exporterID string,
 ) *collectorRuntimeHandle {
+	return newCollectorRuntimeHandleWithProbes(
+		procCtx, proc, conn, baseMetrics, launchSpec, metricsHTTP, signal, exporterID, readPIDOpenFDs,
+	)
+}
+
+func newCollectorRuntimeHandleWithProbes(
+	procCtx context.Context,
+	proc *startedCollectorProcess,
+	conn *grpc.ClientConn,
+	baseMetrics collectorMetricsSample,
+	launchSpec collectorLaunchSpec,
+	metricsHTTP *http.Client,
+	signal, exporterID string,
+	readFDs func(pid int) (int, bool),
+) *collectorRuntimeHandle {
 	launchSpec.beforeStart = nil
+	if readFDs == nil {
+		readFDs = readPIDOpenFDs
+	}
 	cpuSec, cpuOK := readPIDCPUSeconds(proc.cmd.Process.Pid)
+	fdCount, fdOK := readFDs(proc.cmd.Process.Pid)
 	h := &collectorRuntimeHandle{
-		procCtx:          procCtx,
-		proc:             proc,
-		conn:             conn,
-		tracesClient:     ptraceotlp.NewGRPCClient(conn),
-		logsClient:       plogotlp.NewGRPCClient(conn),
-		metricsClient:    pmetricotlp.NewGRPCClient(conn),
-		baseMetrics:      baseMetrics,
-		cpuBeforeSec:     cpuSec,
-		cpuBeforeOK:      cpuOK,
-		unexpectedExitCh: make(chan struct{}),
-		swapCh:           make(chan struct{}, 1),
-		stopWatchCh:      make(chan struct{}),
-		launchSpec:       launchSpec,
-		metricsHTTP:      metricsHTTP,
-		signal:           signal,
-		exporterID:       exporterID,
+		procCtx:            procCtx,
+		proc:               proc,
+		conn:               conn,
+		tracesClient:       ptraceotlp.NewGRPCClient(conn),
+		logsClient:         plogotlp.NewGRPCClient(conn),
+		metricsClient:      pmetricotlp.NewGRPCClient(conn),
+		baseMetrics:        baseMetrics,
+		cpuBeforeSec:       cpuSec,
+		cpuBeforeOK:        cpuOK,
+		readFDs:            readFDs,
+		fdBefore:           fdCount,
+		fdBeforeOK:         fdOK,
+		goroutinesBefore:   baseMetrics.Goroutines,
+		goroutinesBeforeOK: baseMetrics.HasGoroutines,
+		unexpectedExitCh:   make(chan struct{}),
+		swapCh:             make(chan struct{}, 1),
+		stopWatchCh:        make(chan struct{}),
+		launchSpec:         launchSpec,
+		metricsHTTP:        metricsHTTP,
+		signal:             signal,
+		exporterID:         exporterID,
 	}
 	h.inflightCond = sync.NewCond(&h.inflightMu)
 	h.pid.Store(int64(proc.cmd.Process.Pid))
@@ -2474,6 +2531,14 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	oldPID := int(h.pid.Load())
 	oldCPUBefore := h.cpuBeforeSec
 	oldCPUBeforeOK := h.cpuBeforeOK
+	oldFDBefore := h.fdBefore
+	oldFDBeforeOK := h.fdBeforeOK
+	oldGoroutinesBefore := h.goroutinesBefore
+	oldGoroutinesBeforeOK := h.goroutinesBeforeOK
+	readFDs := h.readFDs
+	if readFDs == nil {
+		readFDs = readPIDOpenFDs
+	}
 	h.mu.Unlock()
 
 	oldTerminated := false
@@ -2563,6 +2628,7 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	}
 
 	cpuNow, cpuOK := readPIDCPUSeconds(oldPID)
+	fdNow, fdOK := readFDs(oldPID)
 
 	// Once the old process is being replaced, bind the replacement lifetime to
 	// h.procCtx (not the fault-phase context) so the restarted collector survives
@@ -2599,11 +2665,24 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		newProc.cleanup()
 		return fmt.Errorf("dialing restarted collector OTLP gRPC %s: %w", newProc.otlpAddr, err)
 	}
+	newFDBefore, newFDBeforeOK := readFDs(newProc.cmd.Process.Pid)
+	var (
+		newGoroutinesBefore   int
+		newGoroutinesBeforeOK bool
+	)
+	initScrapeCtx, cancelInitScrape := context.WithTimeout(context.Background(), 2*time.Second)
+	if initSample, initErr := scrapeCollectorMetrics(initScrapeCtx, h.metricsHTTP, newProc.metricsAddr, h.signal, h.exporterID); initErr == nil && initSample.HasGoroutines {
+		newGoroutinesBefore = initSample.Goroutines
+		newGoroutinesBeforeOK = true
+	}
+	cancelInitScrape()
 
 	h.mu.Lock()
 	deltaTelem, deltaSF := diffCollectorTelemetry(oldBase, preSample)
 	deltaEF := max(int64(0), preSample.EnqueueFailed-oldBase.EnqueueFailed)
-	h.carriedTelem = addTelemetrySnapshot(h.carriedTelem, deltaTelem)
+	prevIdle := h.restartsCompleted > 0 && h.postRestartBatches.Load() == 0 &&
+		deltaTelem.AcknowledgedRows == 0 && deltaTelem.RejectedRows == 0 && deltaTelem.QuarantinedRows == 0
+	h.carriedTelem = mergeRollingRestartTelemetry(h.carriedTelem, deltaTelem, h.restartsCompleted > 0, prevIdle)
 	h.carriedSendFailed += deltaSF
 	h.carriedEnqueueFailed += deltaEF
 	h.restartsCompleted++
@@ -2619,6 +2698,20 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	} else {
 		h.cpuUnavailable = true
 	}
+	if oldFDBeforeOK && fdOK {
+		if d := fdNow - oldFDBefore; d > 0 {
+			h.carriedFDDelta += d
+		}
+	} else {
+		h.fdUnavailable = true
+	}
+	if oldGoroutinesBeforeOK && preSample.HasGoroutines {
+		if d := preSample.Goroutines - oldGoroutinesBefore; d > 0 {
+			h.carriedGoroutineDelta += d
+		}
+	} else {
+		h.goroutinesUnavailable = true
+	}
 	h.proc = newProc
 	h.conn = newConn
 	h.tracesClient = ptraceotlp.NewGRPCClient(newConn)
@@ -2630,6 +2723,8 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 	h.baseMetrics = collectorMetricsSample{}
 	h.pid.Store(int64(newProc.cmd.Process.Pid))
 	h.cpuBeforeSec, h.cpuBeforeOK = readPIDCPUSeconds(newProc.cmd.Process.Pid)
+	h.fdBefore, h.fdBeforeOK = newFDBefore, newFDBeforeOK
+	h.goroutinesBefore, h.goroutinesBeforeOK = newGoroutinesBefore, newGoroutinesBeforeOK
 	restarted = true
 	h.mu.Unlock()
 
@@ -2743,6 +2838,40 @@ func (h *collectorRuntimeHandle) ComputeCPUDelta() (float64, bool) {
 		return 0, true
 	}
 	return carried + max(0.0, afterSec-beforeSec), false
+}
+
+func (h *collectorRuntimeHandle) ComputeFDDelta(after int, afterOK bool) (int, bool) {
+	h.mu.RLock()
+	carried := h.carriedFDDelta
+	unavail := h.fdUnavailable
+	before := h.fdBefore
+	beforeOK := h.fdBeforeOK
+	h.mu.RUnlock()
+	if unavail || !beforeOK || !afterOK {
+		return 0, false
+	}
+	curDelta := after - before
+	if carried > 0 {
+		return carried + max(0, curDelta), true
+	}
+	return curDelta, true
+}
+
+func (h *collectorRuntimeHandle) ComputeGoroutineDelta(after int, afterOK bool) (int, bool) {
+	h.mu.RLock()
+	carried := h.carriedGoroutineDelta
+	unavail := h.goroutinesUnavailable
+	before := h.goroutinesBefore
+	beforeOK := h.goroutinesBeforeOK
+	h.mu.RUnlock()
+	if unavail || !beforeOK || !afterOK {
+		return 0, false
+	}
+	curDelta := after - before
+	if carried > 0 {
+		return carried + max(0, curDelta), true
+	}
+	return curDelta, true
 }
 
 func (h *collectorRuntimeHandle) FinalizeActiveShutdown(ctxErr error) error {
@@ -3097,7 +3226,7 @@ func runCollectorWorkerPhasePreparedWithOptions(
 
 				if !exported || rpcErr != nil {
 					phaseSamples.DiscardPending(pendingSamples)
-					if ctx.Err() != nil || phaseCtx.Err() != nil {
+					if ctx.Err() != nil {
 						return
 					}
 					if rpcErr == nil {
@@ -3706,7 +3835,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		}
 	}
 	if faultSched != nil && faultSched.HasKind(FaultKindCollectorRestart) {
-		runtimeHandle = newCollectorRuntimeHandle(ctx, started, conn, baseMetrics, launchSpec, metricsClientHTTP, signal, meta.activeExporterID)
+		runtimeHandle = newCollectorRuntimeHandleWithProbes(ctx, started, conn, baseMetrics, launchSpec, metricsClientHTTP, signal, meta.activeExporterID, probes.readFDs)
 		runtimeHandle.ConfigureDrainContext(batchWaitCfg, fakeSrv, targetTableKey)
 	}
 	activePID := func() int {
@@ -3716,7 +3845,13 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		return pid
 	}
 	cpuBeforeSec, cpuBeforeOK := readPIDCPUSeconds(activePID())
-	fdBefore, fdBeforeOK := probes.readFDs(activePID())
+	var (
+		fdBefore   int
+		fdBeforeOK bool
+	)
+	if runtimeHandle == nil {
+		fdBefore, fdBeforeOK = probes.readFDs(activePID())
+	}
 
 	var (
 		memMu        sync.Mutex
@@ -3993,7 +4128,12 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	}
 
 	curTelem, curSendFailed := diffCollectorTelemetry(activeBaseMetrics, afterMetrics)
-	telem := addTelemetrySnapshot(carriedTelem, curTelem)
+	curIdleAfterRestart := drainSnap.restartsCompleted > 0 &&
+		drainSnap.postRestartBatches == 0 &&
+		curTelem.AcknowledgedRows == 0 &&
+		curTelem.RejectedRows == 0 &&
+		curTelem.QuarantinedRows == 0
+	telem := mergeRollingRestartTelemetry(carriedTelem, curTelem, drainSnap.restartsCompleted > 0, curIdleAfterRestart)
 	deltaSendFailed := carriedSendFailed + curSendFailed
 	deltaEnqueueFailed := carriedEnqueueFailed + max(int64(0), afterMetrics.EnqueueFailed-activeBaseMetrics.EnqueueFailed)
 	if steadyStats.rejectedRecords > telem.RejectedRows {
@@ -4155,12 +4295,24 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	var collectorGoroutines int
 	if afterMetrics.HasGoroutines {
 		collectorGoroutines = afterMetrics.Goroutines
-		if emitExtendedMemMetrics && baseMetrics.HasGoroutines {
-			goroutineDelta = intPtr(afterMetrics.Goroutines - baseMetrics.Goroutines)
+		if emitExtendedMemMetrics {
+			if runtimeHandle != nil {
+				if d, ok := runtimeHandle.ComputeGoroutineDelta(afterMetrics.Goroutines, true); ok {
+					goroutineDelta = intPtr(d)
+				}
+			} else if baseMetrics.HasGoroutines {
+				goroutineDelta = intPtr(afterMetrics.Goroutines - baseMetrics.Goroutines)
+			}
 		}
 	}
-	if emitExtendedMemMetrics && fdBeforeOK && fdAfterOK {
-		fdDelta = intPtr(fdAfter - fdBefore)
+	if emitExtendedMemMetrics {
+		if runtimeHandle != nil {
+			if d, ok := runtimeHandle.ComputeFDDelta(fdAfter, fdAfterOK); ok {
+				fdDelta = intPtr(d)
+			}
+		} else if fdBeforeOK && fdAfterOK {
+			fdDelta = intPtr(fdAfter - fdBefore)
+		}
 	}
 
 	var (

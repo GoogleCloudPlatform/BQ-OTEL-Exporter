@@ -3734,6 +3734,49 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		if !errors.As(errReq, &exitErrReq) || exitErrReq.ExitCode() != 2 || !strings.Contains(string(outReq), "SOAK_REQUIRE_BQ_RECONCILIATION=1") {
 			t.Fatalf("SOAK_REQUIRE_BQ_RECONCILIATION=1 without SOAK_RECONCILE_BQ=1 err=%v out=%s, want exit 2", errReq, string(outReq))
 		}
+
+		// Last-flag-wins parity with Go flag.Bool: -reconcile-bq=true followed by -reconcile-bq=false
+		// (or =0 / =F / =False / =FALSE) must reset _extra_reconcile_bq=0 and fail fast.
+		for _, flagPair := range [][]string{
+			{"-reconcile-bq=true", "-reconcile-bq=false"},
+			{"-reconcile-bq", "-reconcile-bq=0"},
+			{"--reconcile-bq=True", "--reconcile-bq=FALSE"},
+			{"-reconcile-bq=T", "-reconcile-bq=f"},
+		} {
+			args := append([]string{scriptPath}, flagPair...)
+			cmdDisable := newBoundedBashCommand(t.Context(), args...)
+			cmdDisable.Env = append(os.Environ(),
+				"SOAK_VERIFY_THRESHOLDS=1",
+				"SOAK_JSON_OUT="+filepath.Join(t.TempDir(), "soak.json"),
+				"SOAK_REQUIRE_BQ_RECONCILIATION=1",
+			)
+			outDis, errDis := cmdDisable.CombinedOutput()
+			var exitErrDis *exec.ExitError
+			if !errors.As(errDis, &exitErrDis) || exitErrDis.ExitCode() != 2 || !strings.Contains(string(outDis), "SOAK_REQUIRE_BQ_RECONCILIATION=1") {
+				t.Fatalf("flags %v expected SOAK_REQUIRE_BQ_RECONCILIATION fail-fast exit 2, got err=%v out=%s", flagPair, errDis, string(outDis))
+			}
+		}
+
+		// Go strconv.ParseBool true casing after an earlier false flag re-enables _extra_reconcile_bq=1
+		// so the SOAK_REQUIRE_BQ_RECONCILIATION preflight passes and reaches the SOAK_JSON_OUT check.
+		for _, flagPair := range [][]string{
+			{"-reconcile-bq=false", "-reconcile-bq=TRUE"},
+			{"--reconcile-bq=0", "--reconcile-bq=True"},
+			{"-reconcile-bq=False", "-reconcile-bq=t"},
+		} {
+			args := append([]string{scriptPath}, flagPair...)
+			cmdEnable := newBoundedBashCommand(t.Context(), args...)
+			cmdEnable.Env = append(os.Environ(),
+				"SOAK_VERIFY_THRESHOLDS=1",
+				"SOAK_JSON_OUT=",
+				"SOAK_REQUIRE_BQ_RECONCILIATION=1",
+			)
+			outEn, errEn := cmdEnable.CombinedOutput()
+			var exitErrEn *exec.ExitError
+			if !errors.As(errEn, &exitErrEn) || exitErrEn.ExitCode() != 2 || !strings.Contains(string(outEn), "SOAK_JSON_OUT must be set") {
+				t.Fatalf("flags %v expected SOAK_REQUIRE_BQ_RECONCILIATION to pass and reach SOAK_JSON_OUT exit 2, got err=%v out=%s", flagPair, errEn, string(outEn))
+			}
+		}
 	})
 
 	t.Run("check_soak_thresholds_bq_reconciliation_gate", func(t *testing.T) {

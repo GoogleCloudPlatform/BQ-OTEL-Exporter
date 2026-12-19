@@ -124,8 +124,22 @@ if [[ $# -gt 0 ]]; then
       esac
     else
       case "${_arg}" in
-        -reconcile-bq|--reconcile-bq|-reconcile-bq=true|--reconcile-bq=true|-reconcile-bq=1|--reconcile-bq=1)
+        -reconcile-bq|--reconcile-bq|\
+        -reconcile-bq=1|--reconcile-bq=1|\
+        -reconcile-bq=t|--reconcile-bq=t|\
+        -reconcile-bq=T|--reconcile-bq=T|\
+        -reconcile-bq=true|--reconcile-bq=true|\
+        -reconcile-bq=TRUE|--reconcile-bq=TRUE|\
+        -reconcile-bq=True|--reconcile-bq=True)
           _extra_reconcile_bq=1
+          ;;
+        -reconcile-bq=0|--reconcile-bq=0|\
+        -reconcile-bq=f|--reconcile-bq=f|\
+        -reconcile-bq=F|--reconcile-bq=F|\
+        -reconcile-bq=false|--reconcile-bq=false|\
+        -reconcile-bq=FALSE|--reconcile-bq=FALSE|\
+        -reconcile-bq=False|--reconcile-bq=False)
+          _extra_reconcile_bq=0
           ;;
       esac
     fi

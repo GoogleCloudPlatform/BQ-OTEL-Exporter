@@ -2060,6 +2060,58 @@ func runFakeCollectorHelperMain(mode string) {
 		go func() { _ = hcSrv.Serve(hcLis) }()
 	}
 
+	fakeGen := 0
+	if genFile := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE")); genFile != "" {
+		if rawGen, rErr := os.ReadFile(genFile); rErr == nil {
+			if n, pErr := strconv.Atoi(strings.TrimSpace(string(rawGen))); pErr == nil && n >= 0 {
+				fakeGen = n
+			}
+		}
+		_ = os.WriteFile(genFile, []byte(strconv.Itoa(fakeGen+1)), 0o600)
+	}
+	var (
+		hasGenGoroutines      bool
+		genGoroutinesStart    int
+		genGoroutinesAfterAck int
+		hasGenUnresolved      bool
+		genUnresolvedOmitAll  bool
+		genUnresolvedVal      int64
+	)
+	if rawSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GOROUTINES_BY_GEN")); rawSpec != "" {
+		parts := strings.Split(rawSpec, ",")
+		idx := min(fakeGen, len(parts)-1)
+		entry := strings.TrimSpace(parts[idx])
+		if entry != "" && entry != "omit" {
+			pair := strings.SplitN(entry, ":", 2)
+			if startN, pErr := strconv.Atoi(strings.TrimSpace(pair[0])); pErr == nil {
+				afterN := startN
+				if len(pair) == 2 {
+					if v, pErr2 := strconv.Atoi(strings.TrimSpace(pair[1])); pErr2 == nil {
+						afterN = v
+					}
+				}
+				hasGenGoroutines = true
+				genGoroutinesStart = startN
+				genGoroutinesAfterAck = afterN
+			}
+		}
+	}
+	if rawSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_UNRESOLVED_BY_GEN")); rawSpec != "" {
+		parts := strings.Split(rawSpec, ",")
+		idx := min(fakeGen, len(parts)-1)
+		entry := strings.TrimSpace(parts[idx])
+		switch entry {
+		case "":
+		case "no_exporter_series":
+			genUnresolvedOmitAll = true
+		default:
+			if v, pErr := strconv.ParseInt(entry, 10, 64); pErr == nil {
+				hasGenUnresolved = true
+				genUnresolvedVal = v
+			}
+		}
+	}
+
 	if metricsAddr != "" {
 		mLis, mErr := net.Listen("tcp", metricsAddr)
 		if mErr != nil {
@@ -2094,6 +2146,30 @@ func runFakeCollectorHelperMain(mode string) {
 						"go_goroutines %d\n",
 					rssBytes, goroutines,
 				)
+			}
+			if hasGenGoroutines {
+				gVal := genGoroutinesStart
+				if acked > 0 {
+					gVal = genGoroutinesAfterAck
+				}
+				extraMetrics += fmt.Sprintf("go_goroutines %d\n", gVal)
+			}
+			if hasGenUnresolved {
+				extraMetrics += fmt.Sprintf(
+					"otelcol_exporter_bigquery_unresolved_results{exporter=%q,signal=\"logs\"} %d\n",
+					activeExpID, genUnresolvedVal,
+				)
+			}
+			if genUnresolvedOmitAll {
+				_, _ = fmt.Fprintf(w,
+					"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
+						"otelcol_exporter_queue_size{exporter=%q} 0\n"+
+						"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
+					activeExpID, helper.enqueueFailed.Load(),
+					activeExpID,
+					extraMetrics,
+				)
+				return
 			}
 			_, _ = fmt.Fprintf(w,
 				"otelcol_exporter_bigquery_acknowledged_rows{exporter=%q,signal=\"logs\"} %d\n"+

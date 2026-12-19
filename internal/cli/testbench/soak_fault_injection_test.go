@@ -2329,13 +2329,31 @@ func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
 		t.Fatalf("mutating output UnresolvedResults mutated cur: got %d, want 4", *cur.UnresolvedResults)
 	}
 
-	// Missing post-restart UnresolvedResults scrape (b.UnresolvedResults == nil)
-	// must NOT inherit stale pre-restart carried.UnresolvedResults (fail closed).
+	// Positive pre-restart UnresolvedResults leak (> 0) must be preserved across
+	// a missing post-restart scrape (b.UnresolvedResults == nil) without aliasing,
+	// whereas a healthy pre-restart 0 must stay nil so active-post-restart missing
+	// scrapes fail closed.
 	curMissingUnres := cur
 	curMissingUnres.UnresolvedResults = nil
 	afterMissingScrape := addTelemetrySnapshot(carried, curMissingUnres)
-	if afterMissingScrape.UnresolvedResults != nil {
-		t.Fatalf("addTelemetrySnapshot inherited stale pre-restart UnresolvedResults = %d, want nil", *afterMissingScrape.UnresolvedResults)
+	if afterMissingScrape.UnresolvedResults == nil || *afterMissingScrape.UnresolvedResults != 2 {
+		t.Fatalf("addTelemetrySnapshot dropped positive pre-restart UnresolvedResults: got %v, want 2", afterMissingScrape.UnresolvedResults)
+	}
+	*afterMissingScrape.UnresolvedResults = 77
+	if *carried.UnresolvedResults != 2 {
+		t.Fatalf("mutating preserved positive UnresolvedResults mutated carried: got %d, want 2", *carried.UnresolvedResults)
+	}
+	carriedZero := carried
+	carriedZero.UnresolvedResults = int64Ptr(0)
+	afterZeroMissingScrape := addTelemetrySnapshot(carriedZero, curMissingUnres)
+	if afterZeroMissingScrape.UnresolvedResults != nil {
+		t.Fatalf("addTelemetrySnapshot inherited stale pre-restart 0 UnresolvedResults = %d, want nil", *afterZeroMissingScrape.UnresolvedResults)
+	}
+	curZero := cur
+	curZero.UnresolvedResults = int64Ptr(0)
+	afterLeakThenZero := addTelemetrySnapshot(carried, curZero)
+	if afterLeakThenZero.UnresolvedResults == nil || *afterLeakThenZero.UnresolvedResults != 2 {
+		t.Fatalf("addTelemetrySnapshot(2, 0) UnresolvedResults = %v, want 2", afterLeakThenZero.UnresolvedResults)
 	}
 
 	// Verify concurrent readers of carried alongside addTelemetrySnapshot are race-free.
@@ -3303,6 +3321,424 @@ service:
 		}
 		if newDigestOnlyPayloadOffloader(meta.effectiveOffloadConfig) != nil {
 			t.Fatal("newDigestOnlyPayloadOffloader returned non-nil in bqfake mode, want nil")
+		}
+	})
+}
+
+type fakeLogsOTLPClient struct {
+	plogotlp.GRPCClient
+	exportFn func(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error)
+}
+
+func (f fakeLogsOTLPClient) Export(ctx context.Context, req plogotlp.ExportRequest, _ ...grpc.CallOption) (plogotlp.ExportResponse, error) {
+	return f.exportFn(ctx, req)
+}
+
+func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *testing.T) {
+	t.Parallel()
+
+	makeBatch := func(n int) (collectorPreparedBatch, error) {
+		ld := plog.NewLogs()
+		sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
+		for range n {
+			lr := sl.LogRecords().AppendEmpty()
+			lr.Body().SetStr("duration-boundary-test")
+		}
+		return collectorPreparedBatch{
+			logsReq:     plogotlp.NewExportRequestFromLogs(ld),
+			recordCount: int64(n),
+		}, nil
+	}
+
+	t.Run("inflight_rpc_failure_after_duration_boundary_recorded", func(t *testing.T) {
+		t.Parallel()
+		const phaseDur = 40 * time.Millisecond
+		var calls atomic.Int64
+		wantErr := status.Error(codes.Internal, "injected post-deadline OTLP failure")
+		logsCli := fakeLogsOTLPClient{
+			exportFn: func(ctx context.Context, _ plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+				calls.Add(1)
+				// Hold the RPC open past the phase deadline so phaseCtx expires while outer ctx stays live.
+				timer := time.NewTimer(phaseDur + 40*time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-ctx.Done():
+					return plogotlp.NewExportResponse(), ctx.Err()
+				case <-timer.C:
+					return plogotlp.NewExportResponse(), wantErr
+				}
+			},
+		}
+		cfg := RunnerConfig{
+			Workers:     1,
+			BatchSize:   4,
+			CallTimeout: 5 * time.Second,
+		}
+		var seq atomic.Uint64
+		stats := runCollectorWorkerPhasePreparedWithOptions(
+			t.Context(), cfg, "logs", phaseDur, 0,
+			nil, 0, 0,
+			makeBatch, nil, logsCli, nil, nil, &seq,
+			nil, traceKeyRecordOptions{}, logKeyRecordOptions{}, metricKeyRecordOptions{},
+			nil, nil, nil, "",
+		)
+		if calls.Load() != 1 {
+			t.Fatalf("OTLP Export calls = %d, want 1", calls.Load())
+		}
+		if stats.batchesFailed < 1 {
+			t.Fatalf("batchesFailed = %d, want >= 1 for in-flight RPC error after phase deadline", stats.batchesFailed)
+		}
+		if stats.firstErr == nil || !strings.Contains(stats.firstErr.Error(), "injected post-deadline OTLP failure") {
+			t.Fatalf("firstErr = %v, want injected post-deadline OTLP failure", stats.firstErr)
+		}
+	})
+
+	t.Run("unexpected_child_exit_records_failure_and_exits_worker", func(t *testing.T) {
+		t.Parallel()
+		childDoneCh := make(chan struct{})
+		var calls atomic.Int64
+		var closeOnce sync.Once
+		logsCli := fakeLogsOTLPClient{
+			exportFn: func(ctx context.Context, _ plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+				calls.Add(1)
+				// Simulate unexpected Collector crash mid-RPC: childDoneCh closes, which
+				// cancels both phaseCtx and rpcParentCtx.
+				closeOnce.Do(func() { close(childDoneCh) })
+				<-ctx.Done()
+				return plogotlp.NewExportResponse(), status.Error(codes.Unavailable, "collector exited unexpectedly")
+			},
+		}
+		cfg := RunnerConfig{
+			Workers:     1,
+			BatchSize:   4,
+			CallTimeout: 5 * time.Second,
+		}
+		var seq atomic.Uint64
+		stats := runCollectorWorkerPhasePreparedWithOptions(
+			t.Context(), cfg, "logs", 5*time.Second, 0,
+			nil, 0, 0,
+			makeBatch, nil, logsCli, nil, childDoneCh, &seq,
+			nil, traceKeyRecordOptions{}, logKeyRecordOptions{}, metricKeyRecordOptions{},
+			nil, nil, nil, "",
+		)
+		if calls.Load() != 1 {
+			t.Fatalf("OTLP Export calls = %d, want 1 (worker must exit on childDoneCh)", calls.Load())
+		}
+		if stats.batchesFailed != 1 {
+			t.Fatalf("batchesFailed = %d, want 1 after unexpected child exit", stats.batchesFailed)
+		}
+		if stats.firstErr == nil || !strings.Contains(stats.firstErr.Error(), "collector exited unexpectedly") {
+			t.Fatalf("firstErr = %v, want collector exited unexpectedly", stats.firstErr)
+		}
+	})
+}
+
+func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive_pre_restart_leak_survives_zero_post_restart_scrape", func(t *testing.T) {
+		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(2)}
+		b := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
+		got := mergeRollingRestartTelemetry(a, b, true, false)
+		if got.UnresolvedResults == nil || *got.UnresolvedResults != 2 {
+			t.Fatalf("UnresolvedResults = %v, want 2", got.UnresolvedResults)
+		}
+	})
+
+	t.Run("positive_pre_restart_leak_survives_nil_post_restart_scrape", func(t *testing.T) {
+		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(2)}
+		b := TelemetrySnapshot{UnresolvedResults: nil}
+		got := mergeRollingRestartTelemetry(a, b, true, false)
+		if got.UnresolvedResults == nil || *got.UnresolvedResults != 2 {
+			t.Fatalf("UnresolvedResults = %v, want 2", got.UnresolvedResults)
+		}
+	})
+
+	t.Run("zero_pre_restart_carries_forward_on_idle_final_restart", func(t *testing.T) {
+		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
+		b := TelemetrySnapshot{UnresolvedResults: nil}
+		got := mergeRollingRestartTelemetry(a, b, true, true)
+		if got.UnresolvedResults == nil || *got.UnresolvedResults != 0 {
+			t.Fatalf("UnresolvedResults = %v, want 0 for idle final restart", got.UnresolvedResults)
+		}
+	})
+
+	t.Run("zero_pre_restart_with_missing_active_post_restart_scrape_stays_nil", func(t *testing.T) {
+		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
+		b := TelemetrySnapshot{UnresolvedResults: nil, AcknowledgedRows: 10}
+		got := mergeRollingRestartTelemetry(a, b, true, false)
+		if got.UnresolvedResults != nil {
+			t.Fatalf("UnresolvedResults = %d, want nil when active post-restart Collector omits metric", *got.UnresolvedResults)
+		}
+	})
+}
+
+func TestCollectorRollingRestartPerPIDFDGoroutineAndUnresolvedAccounting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no SIGTERM graceful shutdown")
+	}
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runRestartCase := func(
+		t *testing.T,
+		fdByGen [][2]int,
+		goroutinesSpec string,
+		unresolvedSpec string,
+		targetRate int,
+		duration time.Duration,
+		faultSchedule string,
+	) (SignalResult, error) {
+		t.Helper()
+		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
+		genFile := filepath.Join(t.TempDir(), "gen.txt")
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_GOROUTINES_BY_GEN", goroutinesSpec)
+		t.Setenv("GO_WANT_FAKE_COLLECTOR_UNRESOLVED_BY_GEN", unresolvedSpec)
+
+		queueDir := t.TempDir()
+		cfgPath := filepath.Join(t.TempDir(), "collector-restart-probes.yaml")
+		collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+		if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			fdMu       sync.Mutex
+			pidToGen   = make(map[int]int)
+			pidCallCnt = make(map[int]int)
+			nextGen    int
+			rssTick    atomic.Int64
+			baseTime   = time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+		)
+		probes := collectorProcessSampler{
+			now: func() time.Time {
+				return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
+			},
+			readMemMB: func(int) (float64, float64, bool) {
+				rssTick.Add(1)
+				return 128.0, 128.0, true
+			},
+			readFDs: func(pid int) (int, bool) {
+				fdMu.Lock()
+				defer fdMu.Unlock()
+				gen, ok := pidToGen[pid]
+				if !ok {
+					gen = nextGen
+					nextGen++
+					pidToGen[pid] = gen
+				}
+				callIdx := pidCallCnt[pid]
+				pidCallCnt[pid] = callIdx + 1
+				specIdx := min(gen, len(fdByGen)-1)
+				val := fdByGen[specIdx][1]
+				if callIdx == 0 {
+					val = fdByGen[specIdx][0]
+				}
+				if val < 0 {
+					return 0, false
+				}
+				return val, true
+			},
+		}
+
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    binPath,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       4,
+			TargetRate:      targetRate,
+			Duration:        duration,
+			CallTimeout:     10 * time.Second,
+			FaultSchedule:   faultSchedule,
+			ReconcileBQ:     true,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		res, _, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+		return res, hardErr
+	}
+
+	fmtIntPtr := func(p *int) string {
+		if p == nil {
+			return "<nil>"
+		}
+		return fmt.Sprintf("%d", *p)
+	}
+	fmtInt64Ptr := func(p *int64) string {
+		if p == nil {
+			return "<nil>"
+		}
+		return fmt.Sprintf("%d", *p)
+	}
+
+	t.Run("healthy_pid_shift_reports_zero_fd_and_goroutine_deltas", func(t *testing.T) {
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {35, 35}},
+			"40:40,75:75",
+			"0,0",
+			40,
+			1500*time.Millisecond,
+			"collector_restart@220ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected collector_restart to fire, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 0 {
+			t.Fatalf("Memory.FDDelta = %s, want 0 across healthy PID baseline shift (20->20, 35->35)", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta != 0 {
+			t.Fatalf("Memory.GoroutineDelta = %s, want 0 across healthy PID baseline shift (40->40, 75->75)", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 0 {
+			t.Fatalf("UnresolvedResults = %s, want 0", fmtInt64Ptr(res.Telemetry.UnresolvedResults))
+		}
+	})
+
+	t.Run("pre_restart_fd_goroutine_and_unresolved_leaks_preserved_across_healthy_replacement", func(t *testing.T) {
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 30}, {18, 18}},
+			"40:50,25:25",
+			"2,0",
+			40,
+			1500*time.Millisecond,
+			"collector_restart@220ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 10 {
+			t.Fatalf("Memory.FDDelta = %s, want +10 (pre-restart PID 1 leak must not be masked by lower PID 2 count)", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta != 10 {
+			t.Fatalf("Memory.GoroutineDelta = %s, want +10 (pre-restart PID 1 leak must not be masked by lower PID 2 count)", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 2 {
+			t.Fatalf("UnresolvedResults = %s, want 2 (pre-restart leak must not be overwritten by replacement 0)", fmtInt64Ptr(res.Telemetry.UnresolvedResults))
+		}
+		if res.BQReconciliation == nil || res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation.Passed = %v, want false when UnresolvedResults == 2", res.BQReconciliation)
+		}
+	})
+
+	t.Run("post_restart_fd_and_goroutine_leaks_detected_on_replacement_pid", func(t *testing.T) {
+		// Interval 2000ms < 3900ms < 2*2000ms guarantees exactly 1 restart with
+		// ample post-restart runway for PID 2 to process OTLP batches even under -race.
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {15, 25}},
+			"40:40,30:40",
+			"0,0",
+			200,
+			3900*time.Millisecond,
+			"collector_restart@2000ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 10 {
+			t.Fatalf("Memory.FDDelta = %s, want +10 (post-restart PID 2 leak must be detected; restarts=%d submitted=%d acked=%d goroutines=%d)",
+				fmtIntPtr(res.Memory.FDDelta), res.FaultScheduleSummary.RestartsCompleted, res.RecordsSubmitted, res.Telemetry.AcknowledgedRows, res.Memory.Goroutines)
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta != 10 {
+			t.Fatalf("Memory.GoroutineDelta = %s, want +10 (post-restart PID 2 leak must be detected; restarts=%d submitted=%d acked=%d goroutines=%d)",
+				fmtIntPtr(res.Memory.GoroutineDelta), res.FaultScheduleSummary.RestartsCompleted, res.RecordsSubmitted, res.Telemetry.AcknowledgedRows, res.Memory.Goroutines)
+		}
+	})
+
+	t.Run("idle_final_restart_omitting_exporter_series_carries_forward_zero_unresolved", func(t *testing.T) {
+		// TargetRate=40 over 200ms yields a total budget of 8 rows (two 4-row
+		// batches at t=0ms and t=100ms). The worker exhausts its budget and waits
+		// on phaseCtx.Done() well before collector_restart@180ms fires, so PID 2
+		// is guaranteed to receive 0 post-restart batches and omit exporter
+		// metric series while pre-restart UnresolvedResults==0 is preserved.
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {30, 30}},
+			"40:40,55:55",
+			"0,no_exporter_series",
+			40,
+			200*time.Millisecond,
+			"collector_restart@180ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected collector_restart to fire, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 0 {
+			t.Fatalf("UnresolvedResults = %s, want 0 carried forward across idle final restart", fmtInt64Ptr(res.Telemetry.UnresolvedResults))
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true on idle final restart", res.BQReconciliation)
+		}
+	})
+
+	t.Run("missing_probe_on_replacement_pid_leaves_deltas_nil", func(t *testing.T) {
+		res, err := runRestartCase(
+			t,
+			[][2]int{{20, 20}, {-1, -1}},
+			"40:40,omit",
+			"0,0",
+			40,
+			1500*time.Millisecond,
+			"collector_restart@220ms",
+		)
+		if err != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.Memory.FDDelta != nil {
+			t.Fatalf("Memory.FDDelta = %s, want <nil> when replacement PID FD probe fails", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta != nil {
+			t.Fatalf("Memory.GoroutineDelta = %s, want <nil> when replacement PID omits go_goroutines", fmtIntPtr(res.Memory.GoroutineDelta))
 		}
 	})
 }
