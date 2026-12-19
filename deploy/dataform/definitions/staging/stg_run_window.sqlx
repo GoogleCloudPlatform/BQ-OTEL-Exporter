@@ -22,11 +22,11 @@ config {
 -- with window_start = TIMESTAMP('1970-01-01 00:00:00+00') and
 -- is_committed = FALSE. Even if a downstream table sets protected: true (taking
 -- its incremental path instead of dropping and recreating the table),
--- stg_spans_dedup and the three trace aggregate marts
+-- stg_spans_dedup and the four trace aggregate marts
 -- (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly,
--- m_gen_ai_sessions_daily) read that 1970 cutoff, delete every row (spans,
--- hours, or UTC dates) since 1970-01-01, and only re-insert rows still present
--- in the raw source. For m_gen_ai_agent_trajectory, its incremental DELETE is
+-- m_gen_ai_tool_usage_hourly, m_gen_ai_sessions_daily) read that 1970 cutoff,
+-- delete every row (spans, hours, or UTC dates) since 1970-01-01, and only
+-- re-insert rows still present in the raw source. For m_gen_ai_agent_trajectory, its incremental DELETE is
 -- scoped to touched_traces still present in stg_spans_dedup, so fully expired
 -- traces absent from stg_spans_dedup are not deleted, while traces still in
 -- stg_spans_dedup are rewritten (dropping expired spans of straddling traces).

@@ -83,7 +83,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -139,7 +139,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;
@@ -199,7 +199,7 @@ jobs:
             echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
             exit 1
           fi
-          got="$(go version)"
+          got="$(GOTOOLCHAIN=local go version)"
           printf '%s\n' "${got}"
           case "${got}" in
             "go version ${want} "*|"go version ${want}") ;;

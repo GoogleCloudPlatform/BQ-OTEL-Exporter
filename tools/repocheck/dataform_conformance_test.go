@@ -72,12 +72,20 @@ const (
 	dfxMetricExemplarsMart       = "m_gen_ai_metric_exemplars"
 	dfxMetricExemplarsSource     = "v_gen_ai_metric_exemplars"
 	dfxMetricExemplarsToggleExpr = dfxVarExpr + `enable_metric_exemplars_rollup !== "true"`
-	dfxStaging                   = "stg_spans_dedup"
-	dfxModelPricing              = "dim_gen_ai_model_pricing"
-	dfxModelCosts                = "m_gen_ai_model_costs_hourly"
-	dfxTraj                      = "m_gen_ai_agent_trajectory"
-	dfxTrajView                  = "v_gen_ai_agent_trajectory"
-	dfxSpansView                 = "v_gen_ai_spans"
+
+	// Opt-in OpenInference attribute normalization view: its own tag and
+	// disabled toggle reading otel_spans_dedup without mutating raw tables.
+	dfxOpenInferenceTag        = "otel_openinference"
+	dfxOpenInferenceView       = "stg_openinference_gen_ai_spans"
+	dfxSpansDedupSource        = "otel_spans_dedup"
+	dfxOpenInferenceToggleExpr = dfxVarExpr + `enable_openinference_normalization !== "true"`
+	dfxSpansDedupViewExpr      = dfxVarExpr + `otel_spans_dedup_view || "otel_spans_dedup"`
+	dfxStaging                 = "stg_spans_dedup"
+	dfxModelPricing            = "dim_gen_ai_model_pricing"
+	dfxModelCosts              = "m_gen_ai_model_costs_hourly"
+	dfxTraj                    = "m_gen_ai_agent_trajectory"
+	dfxTrajView                = "v_gen_ai_agent_trajectory"
+	dfxSpansView               = "v_gen_ai_spans"
 
 	// dfxSharedWindowExpr is the incremental window_start expression that every
 	// staging table, mart and assertion reads from stg_run_window.
@@ -198,6 +206,7 @@ func dfxWindowExprFor(window string) string {
 
 var dfxPlan = []dfxActionPlan{
 	{file: "sources/otel_sources.sqlx", name: dfxSpansView, typ: "declaration"},
+	{file: "sources/otel_spans_dedup.sqlx", name: dfxSpansDedupSource, typ: "declaration", nameExpr: dfxSpansDedupViewExpr},
 	{file: "sources/otel_logs.sqlx", name: dfxLogsSource, typ: "declaration", nameExpr: dfxLogsTableExpr},
 	{file: "sources/v_gen_ai_model_costs.sqlx", name: "v_gen_ai_model_costs", typ: "declaration"},
 	{file: "sources/v_gen_ai_sessions.sqlx", name: "v_gen_ai_sessions", typ: "declaration"},
@@ -211,6 +220,10 @@ var dfxPlan = []dfxActionPlan{
 		file: "staging/stg_spans_dedup.sqlx", name: dfxStaging, typ: "incremental",
 		reads: []string{dfxRunWindow, dfxSpansView}, deps: []string{dfxRunWindow},
 		partitionBy: "DATE(start_time)", clusterBy: []string{"service_name", "trace_id"}, prune: "START_TIME >= WINDOW_START",
+	},
+	{
+		file: "staging/stg_openinference_gen_ai_spans.sqlx", name: dfxOpenInferenceView, typ: "view",
+		reads: []string{dfxSpansDedupSource}, tag: dfxOpenInferenceTag, disabled: dfxOpenInferenceToggleExpr,
 	},
 	{
 		file: "dimensions/dim_gen_ai_model_pricing.sqlx", name: dfxModelPricing, typ: "table",
@@ -397,8 +410,10 @@ func dfxValidateSettings(files dashFileSet) []string {
 		{"vars.source_dataset", s.Vars["source_dataset"], dfxDatasetPlaceholder},
 		{"vars.run_timestamp", s.Vars["run_timestamp"], ""},
 		{"vars.otel_logs_table", s.Vars["otel_logs_table"], dfxLogsSource},
+		{"vars.otel_spans_dedup_view", s.Vars["otel_spans_dedup_view"], dfxSpansDedupSource},
 		{"vars.enable_log_volume_rollup", s.Vars["enable_log_volume_rollup"], "false"},
 		{"vars.enable_metric_exemplars_rollup", s.Vars["enable_metric_exemplars_rollup"], "false"},
+		{"vars.enable_openinference_normalization", s.Vars["enable_openinference_normalization"], "false"},
 	} {
 		if f.got != f.want {
 			p.addf("workflow_settings.yaml: %s is %q, want the placeholder %s", f.name, f.got, f.want)
@@ -960,6 +975,7 @@ type dfxConfig struct {
 var dfxConfigKeys = map[string][]string{
 	"declaration": {"type", "database", "schema", "name", "description"},
 	"table":       {"type", "tags", "description"},
+	"view":        {"type", "tags", "disabled", "description"},
 	"incremental": {"type", "tags", "disabled", "dependencies", "description", "bigquery"},
 	"assertion":   {"type", "tags", "dependencies", "description"},
 }
@@ -1023,7 +1039,7 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 	}
 	allowed, known := dfxConfigKeys[typ]
 	if !known {
-		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, incremental, assertion)", typ)}
+		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, view, incremental, assertion)", typ)}
 	}
 	for _, key := range dashSortedKeys(obj) {
 		if !slices.Contains(allowed, key) {
@@ -2103,29 +2119,33 @@ func dfxValidateRefresh(files dashFileSet) []string {
 			p.addf("%s: an incremental run: %v", a.name, err)
 			continue
 		}
-		if e.typ == "table" {
+		if e.typ == "table" || e.typ == "view" {
 			full, err := dfxRender(a, false)
 			if err != nil {
 				p.addf("%s: a full refresh: %v", a.name, err)
 				continue
 			}
 			if len(inc.pre) != 0 || len(full.pre) != 0 {
-				p.addf("%s: a table action has no pre_operations, got %v", a.name, dfxKinds(inc.pre))
+				p.addf("%s: a %s action has no pre_operations, got %v", a.name, e.typ, dfxKinds(inc.pre))
 			}
 			if len(inc.post) != 0 || len(full.post) != 0 {
-				p.addf("%s: a table action has no post_operations, got %v", a.name, dfxKinds(inc.post))
+				p.addf("%s: a %s action has no post_operations, got %v", a.name, e.typ, dfxKinds(inc.post))
 			}
 			if inc.body != full.body {
 				p.addf("%s: incremental and full-refresh bodies differ", a.name)
 			}
+			label := "static dimension table"
+			if e.typ == "view" {
+				label = "view action"
+			}
 			if toks, err := dashTokenize(inc.body); err == nil {
 				joined := dashJoin(toks)
 				if strings.Contains(joined, "CURRENT_TIMESTAMP") {
-					p.addf("%s: static dimension table must not call CURRENT_TIMESTAMP()", a.name)
+					p.addf("%s: %s must not call CURRENT_TIMESTAMP()", a.name, label)
 				}
 				for _, w := range []string{dfxRunWindow, dfxLogsRunWindow, dfxMetricExemplarsRunWindow} {
 					if strings.Contains(joined, "ref."+w) {
-						p.addf("%s: static dimension table must not read %s", a.name, w)
+						p.addf("%s: %s must not read %s", a.name, label, w)
 					}
 				}
 			}
@@ -3187,8 +3207,113 @@ func dfxCheckTrajectory(pkg *dfxPackage, a *dfxAction, run *dfxRun, body, view *
 	return append(p, dfxCheckTrajectoryBody(a, body, rowCols)...)
 }
 
-// dfxValidateMarts checks the staging table, the three aggregate marts and the
-// trajectory mart against the views they stand in for.
+// dfxOpenInferenceExtraFuncs lists GoogleSQL functions used by the opt-in
+// OpenInference normalization view beyond the dashboard function set.
+var dfxOpenInferenceExtraFuncs = map[string]bool{
+	"LAX_INT64":      true,
+	"LAX_FLOAT64":    true,
+	"TO_JSON_STRING": true,
+}
+
+// dfxCheckOpenInference validates stg_openinference_gen_ai_spans.sqlx: single
+// plain SELECT from ref("otel_spans_dedup") with no JOIN/GROUP BY, exact
+// SELECT/WHERE parity with schema.OpenInferenceGenAISpansViewQuery, no
+// status.message access, and every identifier resolved against SpansTableSchema.
+func dfxCheckOpenInference(a *dfxAction, q *dashQuery) []string {
+	if len(q.ctes) != 0 || len(q.branches) != 1 {
+		return []string{a.name + ": the query is not a single SELECT without WITH tables"}
+	}
+	b := q.branches[0]
+	var p dashProblems
+	if got, wantFrom := dashJoin(b.clauses["FROM"]), "ref."+dfxSpansDedupSource; got != wantFrom {
+		p.addf("%s: FROM is %q, want %q", a.name, got, wantFrom)
+	}
+	for _, clause := range []string{"GROUP BY", "HAVING", "QUALIFY", "ORDER BY", "LIMIT"} {
+		if _, ok := b.clauses[clause]; ok {
+			p.addf("%s: the query has a %s clause; the OpenInference view must stay single-table and partition-prunable", a.name, clause)
+		}
+	}
+	if strings.Contains(dashJoin(b.toks), "STATUS . MESSAGE") {
+		p.addf("%s: the query references status.message, which sits behind a policy tag under enable_column_level_security", a.name)
+	}
+
+	wantSQL, err := schema.OpenInferenceGenAISpansViewQuery("p", "d", "otel_spans")
+	if err != nil {
+		return append(p, fmt.Sprintf("%s: schema.OpenInferenceGenAISpansViewQuery: %v", a.name, err))
+	}
+	wantQ, err := dashParseSQL(wantSQL)
+	if err != nil {
+		return append(p, fmt.Sprintf("%s: parse OpenInferenceGenAISpansViewQuery: %v", a.name, err))
+	}
+	wantB := wantQ.branches[0]
+
+	gotCols, err := q.columns(0)
+	if err != nil {
+		p.addf("%s: columns: %v", a.name, err)
+	}
+	wantCols, err := wantQ.columns(0)
+	if err != nil {
+		return append(p, fmt.Sprintf("%s: want columns: %v", a.name, err))
+	}
+	if d := dfxDiffColumns(gotCols, wantCols); d != "" {
+		p.addf("%s: columns differ from OpenInferenceGenAISpansViewQuery: %s", a.name, d)
+	}
+	if len(b.items) == len(wantB.items) {
+		for i := range b.items {
+			gotExpr := dashJoin(b.items[i].toks)
+			wantExpr := dashJoin(wantB.items[i].toks)
+			if gotExpr != wantExpr {
+				p.addf("%s: select item %d (%s) differs from OpenInferenceGenAISpansViewQuery:\n  got:  %s\n  want: %s", a.name, i+1, wantB.items[i].name, gotExpr, wantExpr)
+			}
+		}
+	}
+	if gotWhere, wantWhere := dashJoin(b.clauses["WHERE"]), dashJoin(wantB.clauses["WHERE"]); gotWhere != wantWhere {
+		p.addf("%s: WHERE differs from OpenInferenceGenAISpansViewQuery:\n  got:  %s\n  want: %s", a.name, gotWhere, wantWhere)
+	}
+
+	spanCols := dashSet(schema.FieldNames(schema.SpansTableSchema()))
+	checkToks := func(where string, toks []dashTok) {
+		inTypeSpec := dashTypeSpecMask(toks)
+		intervalParts, _ := dashScanIntervals(toks)
+		for i, t := range toks {
+			if t.kind != dashWord || dashIsSyntaxKeywordAt(toks, i, inTypeSpec, intervalParts, nil) {
+				continue
+			}
+			if i+1 < len(toks) && toks[i+1].is("(") {
+				if !dashAllowedSQLFuncs[t.up] && !dfxOpenInferenceExtraFuncs[t.up] {
+					p.addf("%s: %s: unknown function %s", a.name, where, t.text)
+				}
+				continue
+			}
+			if i > 0 && toks[i-1].kind == dashWord && toks[i-1].up == "AS" {
+				continue
+			}
+			if i > 0 && toks[i-1].is(".") {
+				if i >= 2 && toks[i-2].kind == dashWord && strings.EqualFold(toks[i-2].text, "status") && !strings.EqualFold(t.text, "code") {
+					p.addf("%s: %s: status.%s is not allowed in the CLS-safe OpenInference view", a.name, where, t.text)
+				}
+				continue
+			}
+			if !spanCols[t.text] {
+				p.addf("%s: %s: unknown identifier %s", a.name, where, t.text)
+			}
+		}
+	}
+	for n, it := range b.items {
+		label := it.name
+		if label == "" {
+			label = fmt.Sprintf("#%d", n+1)
+		}
+		checkToks("select item "+label, it.body)
+	}
+	if whereToks, ok := b.clauses["WHERE"]; ok {
+		checkToks("WHERE", whereToks)
+	}
+	return p
+}
+
+// dfxValidateMarts checks the staging table, the aggregate marts, the opt-in
+// views, and the trajectory mart against the views they stand in for.
 func dfxValidateMarts(files dashFileSet) []string {
 	pkg := dfxLoad(files)
 	view, err := dfxTrajectoryView()
@@ -3206,7 +3331,7 @@ func dfxValidateMarts(files dashFileSet) []string {
 	}
 	for _, e := range dfxPlan {
 		a := pkg.byFile[dfxDefs+e.file]
-		if a == nil || (e.typ != "incremental" && e.typ != "table") || dfxIsRunWindow(e.name) {
+		if a == nil || (e.typ != "incremental" && e.typ != "table" && e.typ != "view") || dfxIsRunWindow(e.name) {
 			continue
 		}
 		run, err := dfxRender(a, true)
@@ -3228,6 +3353,8 @@ func dfxValidateMarts(files dashFileSet) []string {
 			p = append(p, dfxCheckModelCosts(a, e, q)...)
 		case dfxStaging:
 			p = append(p, dfxCheckStaging(a, e, q, view, spansCols)...)
+		case dfxOpenInferenceView:
+			p = append(p, dfxCheckOpenInference(a, q)...)
 		case dfxTraj:
 			p = append(p, dfxCheckTrajectory(pkg, a, run, q, view, stagingCols)...)
 		case dfxLogRollup:
@@ -3904,8 +4031,15 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"All trace actions except the declarations carry the tag `" + dfxTag + "`.",
 		"The log rollup actions `" + dfxLogsRunWindow + "` and `" + dfxLogRollup + "` carry the tag `" + dfxLogTag + "` instead",
 		"The metric exemplars actions `" + dfxMetricExemplarsRunWindow + "` and `" + dfxMetricExemplarsMart + "` carry the tag `" + dfxMetricTag + "`",
+		"The opt-in OpenInference normalization view `" + dfxOpenInferenceView + "` carries the tag `" + dfxOpenInferenceTag + "`",
 		"dataform run --tags " + dfxLogTag, "--vars=enable_log_volume_rollup=true",
 		"dataform run --tags " + dfxMetricTag, "--vars=enable_metric_exemplars_rollup=true",
+		"dataform run --tags " + dfxOpenInferenceTag, "--vars=enable_openinference_normalization=true",
+		"### OpenInference normalization",
+		"`llm.model_name`", "`llm.token_count.prompt`", "`llm.token_count.completion`", "`llm.token_count.total`",
+		"`llm.invocation_parameters`", "`openinference.span.kind`", "`input.value`", "`output.value`", "`tool.name`",
+		"never mutates raw `otel_spans` or `otel_logs`",
+		"mirror `v_gen_ai_spans` precedence",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
 		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
 		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
@@ -4054,11 +4188,27 @@ func dfxValidateDocs(files dashFileSet) []string {
 		}
 	}
 	if rwText, ok := files[dfxFRunWindow]; ok {
-		dashNeedles(&p, dfxFRunWindow, dfxSquashSQLComments(rwText),
+		rwComments := dfxSquashSQLComments(rwText)
+		dashNeedles(&p, dfxFRunWindow, rwComments,
 			"stg_run_window is unprotected, so `dataform run --tags otel_marts --full-refresh` rebuilds it with window_start = TIMESTAMP('1970-01-01 00:00:00+00')",
-			"stg_spans_dedup and the three trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_sessions_daily) read that 1970 cutoff, delete every row (spans, hours, or UTC dates) since 1970-01-01, and only re-insert rows still present in the raw source.",
+			"stg_spans_dedup and the four trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_tool_usage_hourly, m_gen_ai_sessions_daily) read that 1970 cutoff, delete every row (spans, hours, or UTC dates) since 1970-01-01, and only re-insert rows still present in the raw source.",
 			"For m_gen_ai_agent_trajectory, its incremental DELETE is scoped to touched_traces still present in stg_spans_dedup, so fully expired traces absent from stg_spans_dedup are not deleted, while traces still in stg_spans_dedup are rewritten (dropping expired spans of straddling traces).",
 		)
+		if strings.Contains(rwComments, "three trace aggregate marts") {
+			p.addf("%s still contains stale \"three trace aggregate marts\" wording", dfxFRunWindow)
+		}
+	}
+	if srcText, ok := files[dfxFSources]; ok {
+		srcComments := dfxSquashSQLComments(srcText)
+		dashNeedles(&p, dfxFSources, srcComments,
+			"four trace aggregate views",
+			"v_gen_ai_tool_usage.sqlx",
+			"v_gen_ai_metric_exemplars.sqlx",
+			"otel_spans_dedup.sqlx",
+		)
+		if strings.Contains(srcComments, "three aggregate views") {
+			p.addf("%s still contains stale \"three aggregate views\" wording", dfxFSources)
+		}
 	}
 	if mcText, ok := files[dfxFCosts]; ok {
 		mcComments := dfxSquashSQLComments(mcText)
@@ -4261,9 +4411,11 @@ const (
 	dfxFSettings                 = dfxDir + "workflow_settings.yaml"
 	dfxFIgnore                   = dfxDir + ".gitignore"
 	dfxFSources                  = dfxDefs + "sources/otel_sources.sqlx"
+	dfxFSpansDedupSrc            = dfxDefs + "sources/otel_spans_dedup.sqlx"
 	dfxFLogsSrc                  = dfxDefs + "sources/otel_logs.sqlx"
 	dfxFRunWindow                = dfxDefs + "staging/stg_run_window.sqlx"
 	dfxFStaging                  = dfxDefs + "staging/stg_spans_dedup.sqlx"
+	dfxFOpenInferenceView        = dfxDefs + "staging/stg_openinference_gen_ai_spans.sqlx"
 	dfxFPricing                  = dfxDefs + "dimensions/dim_gen_ai_model_pricing.sqlx"
 	dfxFCosts                    = dfxDefs + "marts/m_gen_ai_model_costs_hourly.sqlx"
 	dfxFTools                    = dfxDefs + "marts/m_mcp_tool_usage_hourly.sqlx"
@@ -4310,6 +4462,8 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("enable_log_volume_rollup: \"false\"", "enable_log_volume_rollup: \"true\""), want: "vars.enable_log_volume_rollup is \"true\", want the placeholder false"},
 	{area: "settings", name: "metric_exemplars_enabled_by_default", file: dfxFSettings,
 		edit: dashReplaceFirst("enable_metric_exemplars_rollup: \"false\"", "enable_metric_exemplars_rollup: \"true\""), want: "vars.enable_metric_exemplars_rollup is \"true\", want the placeholder false"},
+	{area: "settings", name: "openinference_enabled_by_default", file: dfxFSettings,
+		edit: dashReplaceFirst("enable_openinference_normalization: \"false\"", "enable_openinference_normalization: \"true\""), want: "vars.enable_openinference_normalization is \"true\", want the placeholder false"},
 	{area: "settings", name: "core_version_2x", file: dfxFSettings,
 		edit: dashReplaceFirst("dataformCoreVersion: 3.1.2", "dataformCoreVersion: 2.9.0"), want: `dataformCoreVersion is "2.9.0", want a pinned 3.x.y release`},
 	{area: "settings", name: "core_version_floating", file: dfxFSettings,
@@ -4341,7 +4495,7 @@ var dfxMutations = []dfxMutation{
 	{area: "actions", name: "unknown_config_key", file: dfxFCosts,
 		edit: dashReplaceFirst("type: \"incremental\",", "type: \"incremental\",\n  uniqueKey: [\"usage_hour\"],"), want: "config key uniqueKey is not one the package sets on a incremental action"},
 	{area: "actions", name: "unknown_config_type", file: dfxFCosts,
-		edit: dashReplaceFirst("type: \"incremental\"", "type: \"view\""), want: `the config type "view" is not one the package uses`},
+		edit: dashReplaceFirst("type: \"incremental\"", "type: \"bogus\""), want: `the config type "bogus" is not one the package uses`},
 	{area: "actions", name: "description_missing", file: dfxFCosts,
 		edit: dfxDropLine("description: \"Hourly GenAI call"), want: "m_gen_ai_model_costs_hourly: the config has no description"},
 	{area: "actions", name: "config_block_missing", file: dfxFStaging,
@@ -4370,6 +4524,30 @@ var dfxMutations = []dfxMutation{
 		edit: dfxDropLine("  disabled: "), want: "m_gen_ai_metric_exemplars: disabled is \"\", want dataform.projectConfig.vars.enable_metric_exemplars_rollup !== \"true\""},
 	{area: "actions", name: "metric_exemplars_run_window_always_enabled", file: dfxFMetricExemplarsRunWindow,
 		edit: dfxDropLine("  disabled: "), want: "stg_metric_exemplars_run_window: disabled is \"\", want"},
+	{area: "actions", name: "openinference_tagged_otel_marts", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst("tags: [\"otel_openinference\"]", "tags: [\"otel_marts\"]"), want: "stg_openinference_gen_ai_spans: tags are [otel_marts], want [otel_openinference]"},
+	{area: "actions", name: "openinference_always_enabled", file: dfxFOpenInferenceView,
+		edit: dfxDropLine("  disabled: "), want: "stg_openinference_gen_ai_spans: disabled is \"\", want dataform.projectConfig.vars.enable_openinference_normalization !== \"true\""},
+	{area: "actions", name: "spans_dedup_view_name_hardcoded", file: dfxFSpansDedupSrc,
+		edit: dashReplaceFirst(`name: dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup",`, `name: "otel_spans_dedup",`), want: `otel_spans_dedup: name is "", want the expression dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup"`},
+	{area: "actions", name: "openinference_reads_spans_dedup_by_literal_name", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst(`${ref(dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup")}`, `${ref("otel_spans_dedup")}`), want: `stg_openinference_gen_ai_spans: ref("otel_spans_dedup") names the declaration whose name is dataform.projectConfig.vars.otel_spans_dedup_view || "otel_spans_dedup"`},
+	{area: "marts", name: "openinference_outputs_status_message", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst("  status.code AS status_code,\n", "  status.code AS status_code,\n  status.message AS status_message,\n"), want: "stg_openinference_gen_ai_spans outputs status_message"},
+	{area: "marts", name: "openinference_reads_status_message_in_where", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst("  JSON_VALUE(attributes, '$.\"error.type\"') AS error_type", "  COALESCE(JSON_VALUE(attributes, '$.\"error.type\"'), status.message) AS error_type"), want: "references status.message"},
+	{area: "marts", name: "openinference_outputs_raw_attributes_bag", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst("  JSON_VALUE(attributes, '$.\"error.type\"') AS error_type", "  JSON_VALUE(attributes, '$.\"error.type\"') AS error_type,\n  attributes"), want: "stg_openinference_gen_ai_spans outputs attributes"},
+	{area: "marts", name: "openinference_swaps_precedence_parity", file: dfxFOpenInferenceView,
+		edit: dashReplaceFirst("    JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"'),\n    JSON_VALUE(attributes, '$.\"tool.name\"')", "    JSON_VALUE(attributes, '$.\"tool.name\"'),\n    JSON_VALUE(attributes, '$.\"gen_ai.tool.name\"')"), want: "differs from OpenInferenceGenAISpansViewQuery"},
+	{area: "docs", name: "openinference_tag_undocumented", file: dfxDoc,
+		edit: dashReplaceFirst("carries the tag `otel_openinference`", "carries the tag `otel_marts`"), want: "carries the tag `otel_openinference`"},
+	{area: "docs", name: "openinference_action_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `stg_openinference_gen_ai_spans` | view"), want: "the action table has no row for stg_openinference_gen_ai_spans"},
+	{area: "docs", name: "run_window_stale_three_marts_reintroduced", file: dfxFRunWindow,
+		edit: dfxReplaceProse("four trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_tool_usage_hourly, m_gen_ai_sessions_daily)", "three trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_sessions_daily)"), want: "still contains stale \"three trace aggregate marts\" wording"},
+	{area: "docs", name: "sources_stale_three_views_reintroduced", file: dfxFSources,
+		edit: dfxReplaceProse("four trace aggregate views", "three aggregate views"), want: "still contains stale \"three aggregate views\" wording"},
 	{area: "actions", name: "log_rollup_reads_trace_run_window", file: dfxFLogRollup,
 		edit: dashReplaceAll("${ref(\"stg_logs_run_window\")}", "${ref(\"stg_run_window\")}"), want: "m_otel_log_volume_rollup: reads [otel_logs stg_run_window] through ref()"},
 	{area: "actions", name: "log_rollup_tagged_otel_marts", file: dfxFLogRollup,
@@ -5326,7 +5504,7 @@ func TestDfxReaders(t *testing.T) {
 			{"a pre_operations block that is not closed", "config {\n  type: \"assertion\"\n}\npre_operations {\n  SELECT 1\n", "the pre_operations block is not closed"},
 			{"a config block that cannot be read", "config {\n  type: \"assertion\" tags: []\n}\nSELECT 1\n", "the config block: expected ',' after key type"},
 			{"a config without a type", "config {\n  description: \"d\"\n}\nSELECT 1\n", "the config block has no type"},
-			{"a type the package does not use", "config {\n  type: \"view\"\n}\nSELECT 1\n", `the config type "view" is not one the package uses`},
+			{"a type the package does not use", "config {\n  type: \"bogus\"\n}\nSELECT 1\n", `the config type "bogus" is not one the package uses`},
 			{"a key the type does not take", "config {\n  type: \"assertion\",\n  partitionBy: \"x\"\n}\nSELECT 1\n", "config key partitionBy is not one the package sets on a assertion action"},
 			{"a tag that is not a list", "config {\n  type: \"assertion\",\n  tags: \"otel_marts\"\n}\nSELECT 1\n", "config key tags is not a list of strings"},
 			{"a description that is not a string", "config {\n  type: \"assertion\",\n  description: [\"x\"]\n}\nSELECT 1\n", "config key description is not a string"},
@@ -5469,7 +5647,7 @@ func dfxPlanDashboardProblems(plan []dfxActionPlan, dashMarts map[string]string,
 			}
 		}
 		_, isView := views[e.name]
-		isRawSource := e.name == "otel_logs"
+		isRawSource := e.name == dfxLogsSource || e.name == dfxSpansDedupSource
 		if (isView || isRawSource) != (e.typ == "declaration") {
 			p.addf("%s is a %s action, and a view/source table of the exporter is %v", e.name, e.typ, isView || isRawSource)
 		}
@@ -5540,5 +5718,32 @@ func TestDataformReadmeExemplarsPrerequisites(t *testing.T) {
 	files := dashLoadFileSet(t)
 	if problems := dfxValidateDocs(files); len(problems) != 0 {
 		t.Fatalf("deploy/dataform/README.md failed conformance:\n  %s", strings.Join(problems, "\n  "))
+	}
+}
+
+// TestDataformOpenInferenceParity verifies that the Dataform opt-in view
+// stg_openinference_gen_ai_spans.sqlx stays in exact SELECT/WHERE parity with
+// schema.OpenInferenceGenAISpansViewQuery, reads otel_spans_dedup without
+// mutating raw tables, and preserves OTel gen_ai.* precedence over OpenInference.
+func TestDataformOpenInferenceParity(t *testing.T) {
+	files := dashLoadFileSet(t)
+	pkg := dfxLoad(files)
+	a := pkg.byName[dfxOpenInferenceView]
+	if a == nil {
+		t.Fatalf("package has no action %s", dfxOpenInferenceView)
+	}
+	run, err := dfxRender(a, true)
+	if err != nil {
+		t.Fatalf("render %s: %v", dfxOpenInferenceView, err)
+	}
+	q, err := dashParseSQL(run.body)
+	if err != nil {
+		t.Fatalf("parse %s: %v", dfxOpenInferenceView, err)
+	}
+	if problems := dfxCheckOpenInference(a, q); len(problems) != 0 {
+		t.Fatalf("%s parity failed:\n  %s", dfxOpenInferenceView, strings.Join(problems, "\n  "))
+	}
+	if problems := dfxCheckProtected(a, run, q); len(problems) != 0 {
+		t.Fatalf("%s CLS check failed:\n  %s", dfxOpenInferenceView, strings.Join(problems, "\n  "))
 	}
 }

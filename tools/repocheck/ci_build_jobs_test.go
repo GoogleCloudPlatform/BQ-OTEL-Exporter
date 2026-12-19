@@ -48,6 +48,9 @@ const (
 	// ciCoverageSummaryArg is the only quoted word and the only expansion the
 	// coverage step may contain.
 	ciCoverageSummaryArg = `-summary="$GITHUB_STEP_SUMMARY"`
+
+	ciCoverageArtifactName      = "core-coverage-profile"
+	ciCoverageArtifactRetention = 30
 )
 
 var (
@@ -410,7 +413,64 @@ func checkCIBuildCoreSteps(steps []ciWorkflowStep, idx int, inv goTestInvocation
 	if idx+1 >= len(steps) {
 		return fmt.Errorf("ci.yml build-core job must run go run %s in the step right after its race test step", ciCoverageCheckPackage)
 	}
-	return checkCICoverageStep(steps[idx+1], inv.coverProfile)
+	if err := checkCICoverageStep(steps[idx+1], inv.coverProfile); err != nil {
+		return err
+	}
+	return checkCICoverageUploadStep(steps, idx, inv.coverProfile)
+}
+
+// checkCICoverageUploadStep requires the step immediately after covercheck in
+// build-core to upload the coverage profile artifact via a SHA-pinned
+// actions/upload-artifact step whenever the core race test step succeeded (even
+// if covercheck fails the floor), with 30-day retention and if-no-files-found:
+// error.
+func checkCICoverageUploadStep(steps []ciWorkflowStep, raceIdx int, coverProfile string) error {
+	const label = "ci.yml build-core coverage upload step"
+	testStepID := strings.TrimSpace(steps[raceIdx].ID)
+	if testStepID == "" {
+		return fmt.Errorf("ci.yml build-core plain race step must set id so %s can gate on its outcome", label)
+	}
+	if raceIdx+2 >= len(steps) {
+		return fmt.Errorf("%s missing after covercheck step", label)
+	}
+	step := steps[raceIdx+2]
+	uses := strings.TrimSpace(step.Uses)
+	if !strings.HasPrefix(uses, "actions/upload-artifact@") {
+		return fmt.Errorf("%s must use actions/upload-artifact right after covercheck, got uses=%q (%q)", label, step.Uses, step.Name)
+	}
+	if !uploadArtifactPinnedRE.MatchString(uses) {
+		return fmt.Errorf("%s uses %q, want full 40-char SHA pin", label, step.Uses)
+	}
+	if continueOnErrorSet(step.ContinueOnError) {
+		return fmt.Errorf("%s sets continue-on-error: %v", label, step.ContinueOnError)
+	}
+	normIf, ok := normalizeWorkflowCondition(step.If)
+	if !ok {
+		return fmt.Errorf("%s if = %v, want !cancelled() && steps.%s.outcome == 'success'", label, step.If, testStepID)
+	}
+	compactIf := strings.ReplaceAll(normIf, " ", "")
+	wantA := "!cancelled()&&steps." + testStepID + ".outcome=='success'"
+	wantB := "steps." + testStepID + ".outcome=='success'&&!cancelled()"
+	if compactIf != wantA && compactIf != wantB {
+		return fmt.Errorf("%s if = %q, want !cancelled() && steps.%s.outcome == 'success'", label, normIf, testStepID)
+	}
+	name, ok := step.With["name"].(string)
+	if !ok || strings.TrimSpace(name) != ciCoverageArtifactName {
+		return fmt.Errorf("%s with.name = %v, want %q", label, step.With["name"], ciCoverageArtifactName)
+	}
+	uploadPath, ok := step.With["path"].(string)
+	if !ok || strings.TrimSpace(uploadPath) != coverProfile {
+		return fmt.Errorf("%s with.path = %v, want %q, the core race step's -coverprofile", label, step.With["path"], coverProfile)
+	}
+	retention, ok := step.With["retention-days"].(int)
+	if !ok || retention != ciCoverageArtifactRetention {
+		return fmt.Errorf("%s with.retention-days = %v (%T), want integer %d", label, step.With["retention-days"], step.With["retention-days"], ciCoverageArtifactRetention)
+	}
+	ifNoFiles, ok := step.With["if-no-files-found"].(string)
+	if !ok || strings.TrimSpace(ifNoFiles) != "error" {
+		return fmt.Errorf("%s with.if-no-files-found = %v, want \"error\"", label, step.With["if-no-files-found"])
+	}
+	return nil
 }
 
 // ciSingleCommandWords splits run into words when it is one simple command
@@ -1030,6 +1090,54 @@ func TestCIBuildShardJobs(t *testing.T) {
 		ciCase{"coverage_flag_after_package", editRun(ciBuildCoreJob, isCICoverageStepNode, " ./internal/transform", " ./internal/transform -min=1"), `ci.yml build-core coverage step: package argument "-min=1" is not`},
 		ciCase{"coverage_repeated_package", editRun(ciBuildCoreJob, isCICoverageStepNode, " ./internal/transform", " ./internal/transform ./internal/schema"), "ci.yml build-core coverage step repeats package ./internal/schema"},
 
+		// build-core coverage profile artifact upload.
+		ciCase{"core_test_missing_id", onStep(ciBuildCoreJob, isBuildCoreRaceStepNode, func(_ *testing.T, s *yaml.Node) {
+			yamlDeleteMapKey(s, "id")
+		}), "ci.yml build-core plain race step must set id"},
+		ciCase{"coverage_upload_missing", onJob(ciBuildCoreJob, func(t *testing.T, n *yaml.Node) {
+			steps, _, idx := yamlFindJobStep(t, n, ciBuildCoreJob, isUploadArtifactStepNode)
+			steps.Content = slices.Delete(steps.Content, idx, idx+1)
+		}), "ci.yml build-core coverage upload step missing after covercheck step"},
+		ciCase{"coverage_upload_not_adjacent", onJob(ciBuildCoreJob, func(t *testing.T, n *yaml.Node) {
+			steps, _, idx := yamlFindJobStep(t, n, ciBuildCoreJob, isUploadArtifactStepNode)
+			steps.Content = slices.Insert(steps.Content, idx, yamlRunStep("Between", "echo between"))
+		}), "ci.yml build-core coverage upload step must use actions/upload-artifact right after covercheck"},
+		ciCase{"coverage_upload_floating_tag", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			yamlSetMapScalarChecked(t, s, "uses", "!!str", "actions/upload-artifact@v7")
+		}), "ci.yml build-core coverage upload step uses"},
+		ciCase{"coverage_upload_missing_if", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(_ *testing.T, s *yaml.Node) {
+			yamlDeleteMapKey(s, "if")
+		}), "ci.yml build-core coverage upload step if = <nil>, want !cancelled()"},
+		ciCase{"coverage_upload_always_if", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			yamlSetMapScalarChecked(t, s, "if", "!!str", "always()")
+		}), "ci.yml build-core coverage upload step if = \"always()\", want !cancelled()"},
+		ciCase{"coverage_upload_wrong_step_id", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			yamlSetMapScalarChecked(t, s, "if", "!!str", "${{ !cancelled() && steps.other.outcome == 'success' }}")
+		}), "ci.yml build-core coverage upload step if ="},
+		ciCase{"coverage_upload_continue_on_error", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			yamlSetMapScalarChecked(t, s, "continue-on-error", "!!bool", "true")
+		}), "ci.yml build-core coverage upload step sets continue-on-error"},
+		ciCase{"coverage_upload_wrong_name", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			with := yamlMustMapValue(t, s, "with")
+			yamlSetMapScalarChecked(t, with, "name", "!!str", "other-coverage")
+		}), `ci.yml build-core coverage upload step with.name = other-coverage, want "core-coverage-profile"`},
+		ciCase{"coverage_upload_path_mismatch", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			with := yamlMustMapValue(t, s, "with")
+			yamlSetMapScalarChecked(t, with, "path", "!!str", "other.out")
+		}), `ci.yml build-core coverage upload step with.path = other.out, want "core-coverage.out"`},
+		ciCase{"coverage_upload_retention_wrong", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			with := yamlMustMapValue(t, s, "with")
+			yamlSetMapScalarChecked(t, with, "retention-days", "!!int", "7")
+		}), "ci.yml build-core coverage upload step with.retention-days = 7 (int), want integer 30"},
+		ciCase{"coverage_upload_retention_string", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			with := yamlMustMapValue(t, s, "with")
+			yamlSetMapScalarChecked(t, with, "retention-days", "!!str", "30")
+		}), "ci.yml build-core coverage upload step with.retention-days = 30 (string), want integer 30"},
+		ciCase{"coverage_upload_if_no_files_warn", onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			with := yamlMustMapValue(t, s, "with")
+			yamlSetMapScalarChecked(t, with, "if-no-files-found", "!!str", "warn")
+		}), `ci.yml build-core coverage upload step with.if-no-files-found = warn, want "error"`},
+
 		// build-testbench.
 		ciCase{"testbench_drops_cover", editRun(ciBuildTestbenchJob, isBuildTestbenchRaceStepNode, "-race -cover ", "-race "), "ci.yml build-testbench job missing plain race test step"},
 		ciCase{"testbench_tests_other_package", editRun(ciBuildTestbenchJob, isBuildTestbenchRaceStepNode, "./internal/cli/testbench/...", "./internal/cli/validate/..."), "ci.yml build-testbench job missing plain race test step"},
@@ -1093,6 +1201,9 @@ func TestCIBuildShardJobs(t *testing.T) {
 			run := yamlMustMapValue(t, s, "run")
 			run.Style = yaml.LiteralStyle
 			run.Value = coverageRun(t) + "\n"
+		})},
+		{name: "coverage_upload_if_without_braces", ci: onStep(ciBuildCoreJob, isUploadArtifactStepNode, func(t *testing.T, s *yaml.Node) {
+			yamlSetMapScalarChecked(t, s, "if", "!!str", "!cancelled() && steps.test-core.outcome == 'success'")
 		})},
 		{name: "testbench_package_without_wildcard", ci: editRun(ciBuildTestbenchJob, isBuildTestbenchRaceStepNode, "./internal/cli/testbench/...", "./internal/cli/testbench")},
 		{name: "client_cert_whole_repository", ci: setRun(ciBuildClientCertJob, isBuildClientCertRaceStepNode, "go test -race -count=1 -timeout=25m ./...")},
