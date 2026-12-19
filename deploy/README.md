@@ -157,14 +157,16 @@ the legacy workspace after the soak window never deletes them:
 - Keep `enable_github_wif = false` while the legacy workspace owns the project's shared CI Workload Identity Pool and CI service account, or override both `ci_workload_identity_pool_id` (for example `bq-otel-exporter-ci-v1`) and `ci_service_account_id` (for example `bq-otel-exporter-ci-v1`) when `enable_github_wif = true` (GCP retains deleted Workload Identity Pool IDs for 30 days, so destroying a colliding pool blocks reuse).
 - When `enable_cloud_monitoring_alerts = true` or `enable_cloud_monitoring_dashboard = true`, display names are automatically scoped with `(${var.dataset_id})`, though PromQL queries evaluate project-wide GMP Collector metrics (no `dataset_id` metric label), so enable them in only one workspace per project or metrics scope unless you intend duplicate alerts.
 
-**CMEK (`kms_key_name`) collision & single-owner handoff**: Those identifier overrides alone do **not** isolate CMEK access when both workspaces set the same `kms_key_name`. Because `google_kms_crypto_key_iam_member.bq_encryptor[0]` is keyed solely by `(crypto_key_id, role, member)` where `member` is the GCP project's single BigQuery encryption service agent (`bq-<project-number>@bigquery-encryption.iam.gserviceaccount.com`), both workspaces manage the same Cloud KMS IAM binding and `terraform destroy` on the legacy workspace can revoke decrypt/encrypt access needed by the new `v1` dataset. Use one of two safe patterns:
+**CMEK (`kms_key_name` / `offload_bucket_kms_key_name`) collision & single-owner handoff**: Those identifier overrides alone do **not** isolate CMEK access when both workspaces set the same KMS key. Because `google_kms_crypto_key_iam_member.bq_encryptor[0]` (keyed on the GCP project's single BigQuery encryption service agent `bq-<project-number>@bigquery-encryption.iam.gserviceaccount.com`) and, when `create_offload_bucket = true`, `google_kms_crypto_key_iam_member.offload_gcs_cmek[0]` (keyed on the project's single Cloud Storage service agent) are each keyed solely by `(crypto_key_id, role, member)`, both workspaces manage the same Cloud KMS IAM bindings and `terraform destroy` on the legacy workspace can revoke decrypt/encrypt access needed by the new `v1` dataset or offload bucket. Use one of two safe patterns:
 
-1. **Separate `kms_key_name` (recommended)**: Pass a distinct Cloud KMS key for the new workspace (in the dataset's location) so each workspace owns an independent `google_kms_crypto_key_iam_member.bq_encryptor[0]` grant and legacy teardown never touches the `v1` key's IAM.
-2. **Shared `kms_key_name` (single-owner handoff)**: If both workspaces intentionally share one `kms_key_name`, treat `google_kms_crypto_key_iam_member.bq_encryptor[0]` as single-owner: before running `terraform destroy` on the legacy workspace, detach the grant from legacy state and confirm (or import) ownership in the `v1` workspace (or manage the KMS IAM binding outside both workspaces):
+1. **Separate KMS keys (recommended)**: Pass a distinct Cloud KMS key for the new workspace (in the dataset/bucket location) so each workspace owns independent `google_kms_crypto_key_iam_member.bq_encryptor[0]` and `google_kms_crypto_key_iam_member.offload_gcs_cmek[0]` grants and legacy teardown never touches the `v1` key's IAM.
+2. **Shared KMS key (single-owner handoff)**: If both workspaces intentionally share one KMS key, treat `google_kms_crypto_key_iam_member.bq_encryptor[0]` (and `google_kms_crypto_key_iam_member.offload_gcs_cmek[0]` when `create_offload_bucket = true`) as single-owner: before running `terraform destroy` on the legacy workspace, detach the grants from legacy state and confirm (or import) ownership in the `v1` workspace (or manage the KMS IAM bindings outside both workspaces):
 
 ```bash
 # After selecting the legacy workspace (for example: terraform -chdir=deploy/terraform workspace select <legacy-workspace>):
 terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.bq_encryptor[0]'
+# Also if the legacy workspace enabled create_offload_bucket = true with the shared KMS key:
+terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'
 ```
 
 ## Persistent Queue
@@ -557,8 +559,24 @@ terraform -chdir=deploy/terraform apply \
 ### GCS Offload IAM
 
 Set `offload_bucket` in the Terraform module to grant the collector service
-account `roles/storage.objectCreator` and `roles/storage.objectViewer` on the
-bucket so the collector can upload large payloads and verify them:
+account least-privilege `roles/storage.objectCreator` and
+`roles/storage.objectViewer` on the bucket so the collector can upload large
+payloads and verify them. By default (`create_offload_bucket = false`),
+Terraform references an existing bucket with zero resource changes on upgrade.
+Set `create_offload_bucket = true` to have this module provision and harden the
+bucket in `deploy/terraform/offload_bucket.tf`:
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `offload_bucket` | `""` | Bare GCS bucket name (no `gs://` or `/`) for large-payload offloading; required when `create_offload_bucket = true` or `offload_object_reader_members` is non-empty |
+| `create_offload_bucket` | `false` | Provision and harden `google_storage_bucket.offload` (`uniform_bucket_level_access = true`, `public_access_prevention = "enforced"`) instead of referencing an existing bucket |
+| `offload_bucket_location` | `""` | GCS location for the managed bucket (multi-regions such as `US`/`EU`, dual-regions such as `NAM4`/`EUR4`/`ASIA1`, or regions such as `us-central1`; defaults to `var.location` so objects stay co-located with the BigQuery dataset) |
+| `offload_bucket_kms_key_name` | `""` | Cloud KMS key for managed bucket CMEK (defaults to `var.kms_key_name`, or Google-managed encryption when both are empty; `locations/global` is rejected) |
+| `offload_bucket_retention_days` | `0` | Managed bucket lifecycle `Delete` age in whole days (`0` derives retention safely from offload-referencing tables `spans`, `logs`, and `quarantine`—excluding `metrics`: no lifecycle rule is created if any of those three is `0`/indefinite; otherwise `max(spans, logs, quarantine) + 1`) |
+| `offload_bucket_force_destroy` | `false` | Allow `terraform destroy` to delete non-empty managed buckets (keep `false` in production; set `true` only in ephemeral environments) |
+| `offload_object_reader_members` | `[]` | Non-public IAM principals granted `roles/storage.objectViewer` on the offload bucket (for BigQuery `ObjectRef` / BigLake object-table readers; `allUsers`, `allAuthenticatedUsers`, and `principalSet://goog/public:all` are rejected) |
+
+Existing bucket (IAM only, zero bucket creation):
 
 ```bash
 terraform -chdir=deploy/terraform apply \
@@ -566,8 +584,35 @@ terraform -chdir=deploy/terraform apply \
   -var="offload_bucket=my-otel-offload-bucket"
 ```
 
-The bucket must already exist. Configure a GCS lifecycle policy to manage
-retention of offloaded objects.
+Managed hardened bucket with CMEK and reader bindings:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var="location=us-central1" \
+  -var="offload_bucket=my-otel-offload-bucket" \
+  -var="create_offload_bucket=true" \
+  -var="kms_key_name=projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/bq" \
+  -var='offload_object_reader_members=["group:otel-analysts@example.com"]'
+```
+
+Outputs:
+
+- `offload_bucket_iam`: `true` when `offload_bucket` is non-empty (`roles/storage.objectCreator` + `roles/storage.objectViewer` granted to the collector service account).
+- `offload_bucket_name`: effective offload bucket name (managed or existing), or `null` when `offload_bucket` is empty.
+- `offload_bucket_url`: `gs://<bucket>` URL of the Terraform-managed bucket, or `null` unless `create_offload_bucket = true`.
+
+Operational notes:
+
+- **Default-off zero-resource-change upgrades.** Keeping `create_offload_bucket = false` creates zero buckets, zero `google_storage_project_service_account` data sources, and zero resource changes on existing `offload_bucket` deployments (`otel_collector_offload_creator` and `otel_collector_offload_viewer` keep their state addresses unchanged).
+- **Hardening & CMEK.** Managed buckets always set `uniform_bucket_level_access = true` and `public_access_prevention = "enforced"`. When an effective CMEK key (`offload_bucket_kms_key_name` or inherited `kms_key_name`) is set, Terraform resolves `data.google_storage_project_service_account.gcs_account` and grants the GCS service agent `roles/cloudkms.cryptoKeyEncrypterDecrypter` (`google_kms_crypto_key_iam_member.offload_gcs_cmek`) before bucket creation. Cloud Storage CMEK rejects `locations/global`; use a key in the bucket's location—if `offload_bucket_location` differs from the BigQuery dataset's `kms_key_name` location, override `offload_bucket_kms_key_name` to a key in the bucket's location. Prefer Cloud KMS key version rotation on the same key rather than switching `offload_bucket_kms_key_name` to a different key resource: changing the key resource replaces `google_kms_crypto_key_iam_member.offload_gcs_cmek`, which can revoke decrypt access to existing objects encrypted under the old key.
+- **Partition-aligned lifecycle retention.** When `offload_bucket_retention_days = 0`, Terraform derives bucket deletion strictly from the offload-referencing tables (`spans_partition_expiration_days`, `logs_partition_expiration_days`, `quarantine_partition_expiration_days`; `metrics_partition_expiration_days` is excluded because metrics never offload). If **any** of those three tables is `0` (indefinite retention, including module defaults where spans and logs are `0` while `quarantine_partition_expiration_days` is `30`), Terraform creates **no** lifecycle `Delete` rule so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the `Delete` rule age equals `max(spans, logs, quarantine) + 1`. The `+ 1` day margin accounts for BigQuery computing `DAY`/`HOUR` partition expiration from the partition's upper UTC boundary while Cloud Storage measures `age` from object creation and the collector reuses one content-addressed object per UTC upload day (future-dated/clock-skewed telemetry timestamps or cross-midnight quarantine retries can still exceed a fixed `+ 1` day margin, so raise `offload_bucket_retention_days` explicitly if your workload needs extra headroom). Warning: setting a positive `offload_bucket_retention_days` shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes GCS objects while BigQuery rows still reference them (dangling `ObjectRef`s). Note also that Cloud Storage default soft-delete retention still retains and bills deleted objects unless `soft_delete_policy` is configured.
+- **Adopting an existing bucket (dedicated buckets only).** To keep managing an existing bucket out of band (IAM-only), leave `create_offload_bucket = false`. To bring an existing bucket under Terraform management without recreating it, set `create_offload_bucket = true`, run `terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]' <bucket-name>`, and carefully review `terraform -chdir=deploy/terraform plan` before applying:
+  1. **Dedicated bucket only:** the managed `Delete` lifecycle rule has no `matches_prefix` filter and applies bucket-wide; importing a shared bucket will delete unrelated objects older than `age` days.
+  2. **Overwritten rules and labels:** Terraform replaces existing bucket lifecycle rules and labels with the module's configuration.
+  3. **Location mismatch forces replacement (`ForceNew`):** if the imported bucket's location does not match `offload_bucket_location` (or inherited `location`), Terraform plans bucket replacement (destroy and recreate).
+  4. **UBLA and PAP enforcement:** enabling `uniform_bucket_level_access = true` and `public_access_prevention = "enforced"` can break existing legacy-ACL or public readers, and Uniform Bucket-Level Access becomes irreversible after 90 days.
+- **API & IAM prerequisites.** Enable `storage.googleapis.com` (and `cloudkms.googleapis.com` for CMEK) in the target project; the Terraform execution identity needs `roles/storage.admin` on the project (or bucket creation + IAM admin) and `roles/cloudkms.admin` on the KMS key when CMEK is enabled.
 
 ### Metrics Pipeline
 
@@ -937,7 +982,9 @@ Prerequisites and operational notes:
 - **Default-off zero-resource-change upgrades.** Leaving both flags at their
   default `false` creates zero Cloud Monitoring resources and introduces zero resource changes
   on existing deployments (only the new `null` outputs are recorded on the first
-  apply).
+  apply). Existing deployments with `enable_cloud_monitoring_alerts = true` see
+  an in-place `documentation.content` update appending the `Runbook:` URL so
+  notification channels that omit `documentation.links` still show the runbook.
 - **API and Terraform execution IAM permissions.** Enable
   `monitoring.googleapis.com` in the target project. The identity running
   `terraform -chdir=deploy/terraform apply` needs

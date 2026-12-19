@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/config/configtelemetry"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
@@ -61,14 +63,15 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4194304)
 	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 0) // ignored
 	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordTransformDuration(ctx, "spans", 25*time.Millisecond)
 
 	var resourceMetrics metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &resourceMetrics); err != nil {
 		t.Fatal(err)
 	}
 	metrics := metricsByName(resourceMetrics)
-	if len(metrics) != 20 {
-		t.Fatalf("collected %d metrics, want 20: %v", len(metrics), metricNames(metrics))
+	if len(metrics) != 21 {
+		t.Fatalf("collected %d metrics, want 21: %v", len(metrics), metricNames(metrics))
 	}
 
 	assertIntSum(t, metrics[nameAcknowledgedRows], 5, []attribute.KeyValue{
@@ -178,6 +181,20 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	if !reflect.DeepEqual(point.Bounds, wantBounds) {
 		t.Fatalf("append-result wait bounds = %v, want %v", point.Bounds, wantBounds)
 	}
+
+	txHist, ok := metrics[nameTransformDuration].Data.(metricdata.Histogram[float64])
+	if !ok || len(txHist.DataPoints) != 1 {
+		t.Fatalf("transform duration data = %#v, want one float64 histogram point", metrics[nameTransformDuration].Data)
+	}
+	txPoint := txHist.DataPoints[0]
+	wantTxAttrs := attribute.NewSet(attribute.String(AttrSignal, "spans"))
+	if txPoint.Count != 1 || txPoint.Sum != 0.025 || !txPoint.Attributes.Equals(&wantTxAttrs) {
+		t.Fatalf("transform duration point = %#v, want count=1 sum=0.025 attrs=%v", txPoint, wantTxAttrs.ToSlice())
+	}
+	wantTxBounds := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5}
+	if !reflect.DeepEqual(txPoint.Bounds, wantTxBounds) {
+		t.Fatalf("transform duration bounds = %v, want %v", txPoint.Bounds, wantTxBounds)
+	}
 }
 
 // A nil Telemetry must be inert rather than panic: a metrics failure should
@@ -205,6 +222,167 @@ func TestNilTelemetryIsSafe(_ *testing.T) {
 	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5)
 	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 1024)
 	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordTransformDuration(ctx, "spans", time.Millisecond)
+}
+
+func recordAllInstruments(ctx context.Context, tel *Telemetry) {
+	tel.RecordAcknowledged(ctx, "spans", 5)
+	tel.RecordRejected(ctx, "spans", "row_error", 2)
+	tel.RecordRetry(ctx, "spans", "unavailable")
+	tel.RecordUncertainAckReplay(ctx, "spans")
+	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 1)
+	tel.RecordUnresolvedResults(ctx, "spans", StreamRoleQuarantine, 1)
+	tel.RecordAppendResultWait(ctx, "spans", StreamRolePrimary, 100*time.Millisecond)
+	tel.RecordTimeoutAfterDispatch(ctx, "logs", StreamRolePrimary)
+	tel.RecordStreamRetirement(ctx, "metrics", StreamRoleQuarantine)
+	tel.RecordQuarantined(ctx, "spans", "row_error", 1)
+	tel.RecordQuarantineFailed(ctx, "logs", "serialization", 1)
+	tel.RecordAppendBytes(ctx, "spans", 1024)
+	tel.RecordOffloadedPayloads(ctx, "spans", 1)
+	tel.RecordOffloadedBytes(ctx, "spans", 2048)
+	tel.RecordOffloadDedupHit(ctx, "spans", 1)
+	tel.RecordOffloadError(ctx, "spans", "unavailable", 1)
+	tel.RecordRedactedValues(ctx, "spans", "key", 1)
+	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.25)
+	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4096)
+	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordTransformDuration(ctx, "spans", 5*time.Millisecond)
+}
+
+func expectedNamesAtLevel(level configtelemetry.Level) []string {
+	if level == configtelemetry.LevelNone {
+		return nil
+	}
+	levels := MetricLevels()
+	var want []string
+	for name, minLevel := range levels {
+		if level >= minLevel {
+			want = append(want, name)
+		}
+	}
+	slices.Sort(want)
+	return want
+}
+
+func TestTelemetryMetricsLevelGating(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		level     configtelemetry.Level
+		wantCount int
+		mustHave  []string
+		mustDrop  []string
+	}{
+		{
+			name:      "LevelNone emits no instruments",
+			level:     configtelemetry.LevelNone,
+			wantCount: 0,
+			mustDrop:  []string{nameAcknowledgedRows, nameAppendResultWait, nameTransformDuration, nameOffloadDedupHits, nameEffectiveRequestBytes},
+		},
+		{
+			name:      "LevelBasic emits core delivery SLIs only",
+			level:     configtelemetry.LevelBasic,
+			wantCount: 7,
+			mustHave:  []string{nameAcknowledgedRows, nameRejectedRows, nameRetries, nameAppendResultWait, nameInflightRequests, nameUnresolvedResults, nameAppendBytes},
+			mustDrop:  []string{nameQuarantinedRows, nameBackpressureLevel, nameOffloadDedupHits, nameEffectiveRequestBytes, nameTransformDuration},
+		},
+		{
+			name:      "LevelNormal emits core and operational SLIs without detailed diagnostics",
+			level:     configtelemetry.LevelNormal,
+			wantCount: 18,
+			mustHave:  []string{nameAcknowledgedRows, nameQuarantinedRows, nameBackpressureLevel, nameBackpressureEvents, nameOffloadedPayloads, nameRedactedValues},
+			mustDrop:  []string{nameOffloadDedupHits, nameEffectiveRequestBytes, nameTransformDuration},
+		},
+		{
+			name:      "LevelDetailed emits all 21 instruments including diagnostics",
+			level:     configtelemetry.LevelDetailed,
+			wantCount: 21,
+			mustHave:  []string{nameAcknowledgedRows, nameOffloadDedupHits, nameEffectiveRequestBytes, nameTransformDuration},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() {
+				if err := provider.Shutdown(ctx); err != nil {
+					t.Errorf("shutdown meter provider: %v", err)
+				}
+			})
+
+			tel, err := NewTelemetryWithLevel(provider, tc.level)
+			if err != nil {
+				t.Fatalf("NewTelemetryWithLevel(%v): %v", tc.level, err)
+			}
+			recordAllInstruments(ctx, tel)
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(ctx, &rm); err != nil {
+				t.Fatal(err)
+			}
+			gotMap := metricsByName(rm)
+			got := metricNames(gotMap)
+			slices.Sort(got)
+			want := expectedNamesAtLevel(tc.level)
+			if len(got) != tc.wantCount {
+				t.Fatalf("collected %d metrics, want %d: got=%v", len(got), tc.wantCount, got)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("collected metrics = %v, want %v", got, want)
+			}
+			for _, name := range tc.mustHave {
+				if _, ok := gotMap[name]; !ok {
+					t.Errorf("expected metric %q to be emitted at %v", name, tc.level)
+				}
+			}
+			for _, name := range tc.mustDrop {
+				if _, ok := gotMap[name]; ok {
+					t.Errorf("expected metric %q to be suppressed at %v", name, tc.level)
+				}
+			}
+		})
+	}
+}
+
+func TestTelemetryViewsMatchLevels(t *testing.T) {
+	ctx := context.Background()
+	for _, level := range []configtelemetry.Level{
+		configtelemetry.LevelNone,
+		configtelemetry.LevelBasic,
+		configtelemetry.LevelNormal,
+		configtelemetry.LevelDetailed,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			provider := sdkmetric.NewMeterProvider(
+				sdkmetric.WithReader(reader),
+				sdkmetric.WithView(TelemetryViews(level)...),
+			)
+			t.Cleanup(func() {
+				if err := provider.Shutdown(ctx); err != nil {
+					t.Errorf("shutdown meter provider: %v", err)
+				}
+			})
+
+			tel, err := NewTelemetry(provider)
+			if err != nil {
+				t.Fatalf("NewTelemetry: %v", err)
+			}
+			recordAllInstruments(ctx, tel)
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(ctx, &rm); err != nil {
+				t.Fatal(err)
+			}
+			got := metricNames(metricsByName(rm))
+			slices.Sort(got)
+			want := expectedNamesAtLevel(level)
+			if !slices.Equal(got, want) {
+				t.Fatalf("TelemetryViews(%v) emitted %v, want %v", level, got, want)
+			}
+		})
+	}
 }
 
 // The instrument names in code must match the ones metadata.yaml documents.
@@ -217,14 +395,17 @@ func TestNilTelemetryIsSafe(_ *testing.T) {
 // lookup is exact: a key that kept the prefix would be documented as
 // otelcol_otelcol_..., and an instrument without it would not be the metric
 // that metadata.yaml declares.
-func TestMetricNamesMatchMetadataYAML(t *testing.T) {
+func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "metadata.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var doc struct {
 		Telemetry struct {
-			Metrics map[string]any `yaml:"metrics"`
+			Metrics map[string]struct {
+				Stability string `yaml:"stability"`
+				Unit      string `yaml:"unit"`
+			} `yaml:"metrics"`
 		} `yaml:"telemetry"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -232,35 +413,50 @@ func TestMetricNamesMatchMetadataYAML(t *testing.T) {
 	}
 	const mdatagenPrefix = "otelcol_"
 
-	for _, name := range []string{
-		nameAcknowledgedRows,
-		nameRejectedRows,
-		nameRetries,
-		nameUncertainAckReplays,
-		nameInflightRequests,
-		nameUnresolvedResults,
-		nameAppendResultWait,
-		nameTimeoutsAfterDispatch,
-		nameStreamRetirements,
-		nameQuarantinedRows,
-		nameQuarantineFailedRows,
-		nameAppendBytes,
-		nameOffloadedPayloads,
-		nameOffloadedBytes,
-		nameOffloadDedupHits,
-		nameOffloadErrors,
-		nameRedactedValues,
-		nameBackpressureLevel,
-		nameEffectiveRequestBytes,
-		nameBackpressureEvents,
-	} {
+	levels := MetricLevels()
+	if len(levels) != len(doc.Telemetry.Metrics) {
+		t.Fatalf("MetricLevels() declares %d metrics, metadata.yaml declares %d", len(levels), len(doc.Telemetry.Metrics))
+	}
+
+	for name, lvl := range levels {
 		key, ok := strings.CutPrefix(name, mdatagenPrefix)
 		if !ok {
 			t.Errorf("metric %q is emitted without the %s prefix that mdatagen gives every metric of metadata.yaml", name, mdatagenPrefix)
 			continue
 		}
-		if _, declared := doc.Telemetry.Metrics[key]; !declared {
-			t.Errorf("metric %q is emitted in code, but metadata.yaml does not declare %q under telemetry.metrics", name, key)
+		meta, declared := doc.Telemetry.Metrics[key]
+		if !declared {
+			t.Errorf("metric %q is in MetricLevels(), but metadata.yaml does not declare %q under telemetry.metrics", name, key)
+			continue
+		}
+		switch lvl {
+		case configtelemetry.LevelBasic, configtelemetry.LevelNormal, configtelemetry.LevelDetailed:
+		default:
+			t.Errorf("metric %q has unexpected minimum level %v", name, lvl)
+		}
+		if got := MetricLevel(name); got != lvl {
+			t.Errorf("MetricLevel(%q) = %v, want %v", name, got, lvl)
+		}
+		wantStability := "beta"
+		switch name {
+		case nameBackpressureEvents,
+			nameBackpressureLevel,
+			nameEffectiveRequestBytes,
+			nameOffloadDedupHits,
+			nameTransformDuration:
+			wantStability = "development"
+		}
+		if meta.Stability != wantStability {
+			t.Errorf("metadata.yaml metric %q has stability %q, want %q", key, meta.Stability, wantStability)
+		}
+		if meta.Unit == "" {
+			t.Errorf("metadata.yaml metric %q declares empty UCUM unit", key)
+		}
+	}
+	for key := range doc.Telemetry.Metrics {
+		full := mdatagenPrefix + key
+		if _, ok := levels[full]; !ok {
+			t.Errorf("metadata.yaml declares %q, but MetricLevels() omits %q", key, full)
 		}
 	}
 }
@@ -311,6 +507,7 @@ func TestNewTelemetryErrorPropagation(t *testing.T) {
 		nameBackpressureLevel,
 		nameEffectiveRequestBytes,
 		nameBackpressureEvents,
+		nameTransformDuration,
 	}
 
 	for _, name := range instruments {
@@ -335,6 +532,21 @@ func TestNewTelemetryErrorPropagation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("suppressed detailed instrument ignores real meter error at LevelNormal", func(t *testing.T) {
+		mp := &failingMeterProvider{
+			MeterProvider: noop.NewMeterProvider(),
+			failName:      nameTransformDuration,
+			err:           sentinel,
+		}
+		tel, err := NewTelemetryWithLevel(mp, configtelemetry.LevelNormal)
+		if err != nil {
+			t.Fatalf("NewTelemetryWithLevel(LevelNormal) unexpectedly failed on suppressed instrument: %v", err)
+		}
+		if tel == nil {
+			t.Fatal("NewTelemetryWithLevel(LevelNormal) returned nil telemetry")
+		}
+	})
 }
 
 type failingMeterProvider struct {

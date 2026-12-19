@@ -1374,6 +1374,9 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	if got := testsupport.TerraformAttribute(alertResource, "display_name"); !strings.Contains(got, "${var.dataset_id}") {
 		t.Errorf("google_monitoring_alert_policy.exporter display_name = %q, want dataset_id scoping for side-by-side workspaces", got)
 	}
+	if got := testsupport.TerraformAttribute(alertResource, "content"); !strings.Contains(got, "${each.value.runbook_url}") {
+		t.Errorf("google_monitoring_alert_policy.exporter documentation.content = %q, want runbook_url included for channels that ignore documentation.links", got)
+	}
 
 	dashResource := testsupport.TerraformBlock(monitoring, `resource "google_monitoring_dashboard" "exporter"`)
 	for _, attr := range []struct{ name, want string }{
@@ -1424,14 +1427,23 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	}
 
 	// Verify every PromQL query in monitoring.tf uses exact metric names (no
-	// __name__=~ / __name__!~ regex selectors), references only real metrics
-	// from metadata.yaml or exporterhelper, uses $${labels.*} (never
-	// $${metric.labels.*}), includes $${labels.instance} on Sending queue
-	// utilization, and omits proto3 zero-value xPos = 0 / yPos = 0 coordinates
-	// across 8 non-overlapping 12-column mosaicLayout tiles.
+	// __name__ regex selectors, including whitespace or quoted variants),
+	// references only real metrics from metadata.yaml or exporterhelper with
+	// valid instrument-kind Prometheus suffixes, uses $${labels.*} (never
+	// $${metric.labels.*}) matching every by(...) clause of its query, includes
+	// $${labels.instance} on Sending queue utilization, and omits proto3
+	// zero-value xPos = 0 / yPos = 0 coordinates across 8 non-overlapping
+	// 12-column mosaicLayout tiles.
 	var meta struct {
 		Telemetry struct {
-			Metrics map[string]any `yaml:"metrics"`
+			Metrics map[string]struct {
+				Unit string `yaml:"unit"`
+				Sum  *struct {
+					Monotonic bool `yaml:"monotonic"`
+				} `yaml:"sum"`
+				Gauge     any `yaml:"gauge"`
+				Histogram any `yaml:"histogram"`
+			} `yaml:"metrics"`
 		} `yaml:"telemetry"`
 	}
 	if err := yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, "metadata.yaml")), &meta); err != nil {
@@ -1440,15 +1452,25 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	if len(meta.Telemetry.Metrics) == 0 {
 		t.Fatal("metadata.yaml declares no telemetry.metrics")
 	}
-	allowedMetrics := map[string]bool{
-		"otelcol_exporter_queue_size":                   true,
-		"otelcol_exporter_queue_capacity":               true,
-		"otelcol_exporter_enqueue_failed_spans":         true,
-		"otelcol_exporter_enqueue_failed_log_records":   true,
-		"otelcol_exporter_enqueue_failed_metric_points": true,
+	allowedMetrics := map[string]monitoringMetricSpec{
+		"otelcol_exporter_queue_size":                   {kind: "gauge"},
+		"otelcol_exporter_queue_capacity":               {kind: "gauge"},
+		"otelcol_exporter_enqueue_failed_spans":         {kind: "counter"},
+		"otelcol_exporter_enqueue_failed_log_records":   {kind: "counter"},
+		"otelcol_exporter_enqueue_failed_metric_points": {kind: "counter"},
 	}
-	for name := range meta.Telemetry.Metrics {
-		allowedMetrics["otelcol_"+strings.ReplaceAll(name, ".", "_")] = true
+	for name, spec := range meta.Telemetry.Metrics {
+		kind := "gauge"
+		switch {
+		case spec.Histogram != nil:
+			kind = "histogram"
+		case spec.Sum != nil && spec.Sum.Monotonic:
+			kind = "counter"
+		}
+		allowedMetrics["otelcol_"+strings.ReplaceAll(name, ".", "_")] = monitoringMetricSpec{
+			kind: kind,
+			unit: spec.Unit,
+		}
 	}
 	for _, prob := range checkCloudMonitoringHCL(monitoring, allowedMetrics) {
 		t.Errorf("monitoring.tf: %s", prob)
@@ -1466,14 +1488,28 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(s, "otelcol_exporter_queue_size{", `{__name__=~\"otelcol_exporter_queue_size\", `, 1)
 			},
-			want: "__name__=~",
+			want: "__name__",
 		},
 		{
 			name: "regex metric selector __name__!~ rejected",
 			mutate: func(s string) string {
 				return strings.Replace(s, "otelcol_exporter_queue_size{", `{__name__!~\"foo\", `, 1)
 			},
-			want: "__name__!~",
+			want: "__name__",
+		},
+		{
+			name: "whitespace regex metric selector __name__ =~ rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_queue_size{", `{__name__ =~ \"otelcol_exporter_queue_size\", `, 1)
+			},
+			want: "__name__",
+		},
+		{
+			name: "quoted regex metric selector __name__ rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_queue_size{", `{\"__name__\"=~\"otelcol_exporter_queue_size\", `, 1)
+			},
+			want: "__name__",
 		},
 		{
 			name: "unknown metric name rejected",
@@ -1483,11 +1519,60 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 			want: "unknown metric",
 		},
 		{
+			name: "counter suffix _total on non-monotonic gauge rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_bigquery_inflight_requests", "otelcol_exporter_bigquery_inflight_requests_total", 1)
+			},
+			want: "non-counter",
+		},
+		{
+			name: "histogram suffix _seconds_bucket on counter rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "otelcol_exporter_bigquery_retries_total", "otelcol_exporter_bigquery_retries_seconds_bucket", 1)
+			},
+			want: "histogram suffix",
+		},
+		{
 			name: "invalid metric.labels legend rejected",
 			mutate: func(s string) string {
 				return strings.Replace(s, "$${labels.signal}", "$${metric.labels.signal}", 1)
 			},
 			want: "metric.labels.",
+		},
+		{
+			name: "legend label missing from by(...) rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, `legendTemplate = "$${labels.signal}"`, `legendTemplate = "$${labels.signal} $${labels.missing_label}"`, 1)
+			},
+			want: "not preserved by",
+		},
+		{
+			name: "legend label missing from escaped-quote prometheusQuery rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, `legendTemplate = "spans $${labels.exporter}"`, `legendTemplate = "spans $${labels.exporter} $${labels.missing_label}"`, 1)
+			},
+			want: "not preserved by",
+		},
+		{
+			name: "escaped-quote prometheusQuery dropping label in post-quote or-branch by(...) rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "(sum by (exporter) (rate(otelcol_exporter_enqueue_failed_spans{", "(sum by (other) (rate(otelcol_exporter_enqueue_failed_spans{", 1)
+			},
+			want: "not preserved by",
+		},
+		{
+			name: "legend label dropped from one or-branch by(...) rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, ") or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", ") or (sum by (other) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", 1)
+			},
+			want: "not preserved by",
+		},
+		{
+			name: "multi-branch or query dropping by(...) on branch 2 rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, ") or (sum by (signal) (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", ") or (sum (rate(otelcol_exporter_bigquery_acknowledged_rows[5m])))", 1)
+			},
+			want: "has no by(...) grouping clause",
 		},
 		{
 			name: "explicit zero xPos rejected",
@@ -1502,6 +1587,20 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 				return strings.Replace(s, "xPos   = 6\n          width  = 6", "xPos   = 6\n          yPos   = 0\n          width  = 6", 1)
 			},
 			want: "yPos = 0",
+		},
+		{
+			name: "overlapping dashboard tiles rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "xPos   = 6\n          width  = 6\n          height = 4", "xPos   = 4\n          width  = 6\n          height = 4", 1)
+			},
+			want: "overlap",
+		},
+		{
+			name: "tile exceeding 12-column mosaicLayout bounds rejected",
+			mutate: func(s string) string {
+				return strings.Replace(s, "xPos   = 6\n          width  = 6\n          height = 4", "xPos   = 6\n          width  = 7\n          height = 4", 1)
+			},
+			want: "exceeds 12-column mosaicLayout bounds",
 		},
 	} {
 		mutated := mut.mutate(monitoring)
@@ -1564,7 +1663,8 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 		`strcontains(ds.legendTemplate, "$${labels.")`,
 		`!strcontains(ds.legendTemplate, "$${metric.labels.")`,
 		`try(tile.xPos, 0)`,
-		`(!contains(keys(tile), "xPos") || tile.xPos > 0)`,
+		`try(tile.xPos, 1) > 0`,
+		`try(tile.yPos, 1) > 0`,
 		`"$${labels.instance}"`,
 		"output.cloud_monitoring_alert_policy_ids",
 		"output.cloud_monitoring_dashboard_id",
@@ -1575,20 +1675,24 @@ func TestTerraformCloudMonitoringContract(t *testing.T) {
 	}
 }
 
+type monitoringMetricSpec struct {
+	kind string // "counter", "gauge", or "histogram"
+	unit string
+}
+
 // checkCloudMonitoringHCL validates monitoring.tf's PromQL metric selectors,
-// Cloud Monitoring legendTemplate syntax, and proto3-safe mosaicLayout tiles.
-func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) []string {
+// instrument-kind suffixes, Cloud Monitoring legendTemplate vs by(...) label
+// preservation, and proto3-safe mosaicLayout tiles.
+func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]monitoringMetricSpec) []string {
 	var probs []string
 	code := terraformCode(monitoring)
 
-	if strings.Contains(code, "__name__=~") {
-		probs = append(probs, "PromQL must not use __name__=~ regex metric-name selectors (rejected by Cloud Monitoring API)")
-	}
-	if strings.Contains(code, "__name__!~") {
-		probs = append(probs, "PromQL must not use __name__!~ regex metric-name selectors (rejected by Cloud Monitoring API)")
+	nameRegexSelectorRe := regexp.MustCompile(`(?:\\?"?__name__\\?"?)\s*[=!]~`)
+	if loc := nameRegexSelectorRe.FindString(code); loc != "" {
+		probs = append(probs, fmt.Sprintf("PromQL must not use __name__ regex metric-name selectors (%q is rejected by Cloud Monitoring API)", loc))
 	}
 
-	queryLines := regexp.MustCompile(`(?m)^\s*(?:query|prometheusQuery)\s*=\s*"(.*)"$`).FindAllStringSubmatch(code, -1)
+	queryLines := regexp.MustCompile(`(?m)^\s*(?:query|prometheusQuery)\s*=\s*"((?:[^"\\]|\\.)*)"$`).FindAllStringSubmatch(code, -1)
 	if len(queryLines) == 0 {
 		probs = append(probs, "contains no PromQL query or prometheusQuery assignments")
 	}
@@ -1603,14 +1707,36 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) 
 		for _, m := range matches {
 			metricCount++
 			base := m[1]
-			for _, suffix := range []string{"_seconds_bucket", "_bucket", "_total"} {
-				if trimmed, ok := strings.CutSuffix(base, suffix); ok {
+			suffix := ""
+			for _, candidate := range []string{"_seconds_bucket", "_bucket", "_total"} {
+				if trimmed, ok := strings.CutSuffix(base, candidate); ok {
 					base = trimmed
+					suffix = candidate
 					break
 				}
 			}
-			if !allowedMetrics[base] {
+			spec, ok := allowedMetrics[base]
+			if !ok {
 				probs = append(probs, fmt.Sprintf("references unknown metric %q (base %q) not in metadata.yaml or exporterhelper allowlist", m[1], base))
+				continue
+			}
+			switch suffix {
+			case "_total":
+				if spec.kind != "counter" {
+					probs = append(probs, fmt.Sprintf("metric %q uses counter suffix _total on non-counter (%s) metric %q", m[1], spec.kind, base))
+				}
+			case "_seconds_bucket":
+				if spec.kind != "histogram" || spec.unit != "s" {
+					probs = append(probs, fmt.Sprintf("metric %q uses histogram suffix _seconds_bucket on %s (unit=%q) metric %q", m[1], spec.kind, spec.unit, base))
+				}
+			case "_bucket":
+				if spec.kind != "histogram" {
+					probs = append(probs, fmt.Sprintf("metric %q uses histogram suffix _bucket on non-histogram (%s) metric %q", m[1], spec.kind, base))
+				}
+			case "":
+				if spec.kind == "histogram" {
+					probs = append(probs, fmt.Sprintf("metric %q uses bare name on histogram metric %q (use _seconds_bucket/_bucket)", m[1], base))
+				}
 			}
 		}
 	}
@@ -1621,7 +1747,7 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) 
 	if strings.Contains(code, "metric.labels.") {
 		probs = append(probs, "dashboard legendTemplate must use $${labels.*} (not $${metric.labels.*}, which evaluates empty in prometheusQuery charts)")
 	}
-	legends := regexp.MustCompile(`(?m)^\s*legendTemplate\s*=\s*"([^"]*)"$`).FindAllStringSubmatch(code, -1)
+	legends := regexp.MustCompile(`(?m)^\s*legendTemplate\s*=\s*"((?:[^"\\]|\\.)*)"$`).FindAllStringSubmatch(code, -1)
 	if len(legends) != 17 {
 		probs = append(probs, fmt.Sprintf("dashboard defines %d legendTemplate entries, want 17", len(legends)))
 	}
@@ -1630,6 +1756,40 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) 
 			probs = append(probs, fmt.Sprintf("legendTemplate %q does not use $${labels.*}", l[1]))
 		}
 	}
+	// Cross-check every dashboard dataset's $${labels.<name>} references against
+	// every top-level `or` union branch and every by (...) grouping clause in
+	// its paired prometheusQuery (handling escaped quotes inside HCL strings).
+	datasetRe := regexp.MustCompile(`(?s)legendTemplate\s*=\s*"((?:[^"\\]|\\.)*)".*?prometheusQuery\s*=\s*"((?:[^"\\]|\\.)*)"`)
+	legendLabelRe := regexp.MustCompile(`\$\$\{labels\.([a-zA-Z0-9_]+)\}`)
+	byClauseRe := regexp.MustCompile(`\bby\s*\(([^)]+)\)`)
+	datasets := datasetRe.FindAllStringSubmatch(code, -1)
+	if len(datasets) != len(legends) {
+		probs = append(probs, fmt.Sprintf("matched %d dashboard legendTemplate/prometheusQuery pairs, want %d", len(datasets), len(legends)))
+	}
+	for _, ds := range datasets {
+		legend, query := ds[1], ds[2]
+		branches := splitTopLevelPromQLOr(query)
+		for _, branch := range branches {
+			byClauses := byClauseRe.FindAllStringSubmatch(branch, -1)
+			if len(byClauses) == 0 {
+				probs = append(probs, fmt.Sprintf("dashboard prometheusQuery branch %q has no by(...) grouping clause for legendTemplate %q", strings.TrimSpace(branch), legend))
+				continue
+			}
+			for _, lm := range legendLabelRe.FindAllStringSubmatch(legend, -1) {
+				label := lm[1]
+				for _, bc := range byClauses {
+					var groupLabels []string
+					for _, part := range strings.Split(bc[1], ",") {
+						groupLabels = append(groupLabels, strings.TrimSpace(part))
+					}
+					if !slices.Contains(groupLabels, label) {
+						probs = append(probs, fmt.Sprintf("legendTemplate %q references $${labels.%s}, which is not preserved by grouping clause by (%s) in %q", legend, label, strings.TrimSpace(bc[1]), strings.TrimSpace(branch)))
+					}
+				}
+			}
+		}
+	}
+
 	queueTile := testsupport.FirstCapture(`(?s)title = "Sending queue utilization"(.*?)yAxis = \{`, code)
 	if !strings.Contains(queueTile, "$${labels.instance}") {
 		probs = append(probs, `Sending queue utilization legendTemplate must include $${labels.instance} to disambiguate replicas`)
@@ -1673,6 +1833,43 @@ func checkCloudMonitoringHCL(monitoring string, allowedMetrics map[string]bool) 
 	return probs
 }
 
+// splitTopLevelPromQLOr splits an HCL-encoded PromQL query on top-level ` or `
+// union operators (depth 0 outside parentheses/braces and escaped quotes).
+func splitTopLevelPromQLOr(query string) []string {
+	var branches []string
+	depth := 0
+	inQuote := false
+	start := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] == '\\' && i+1 < len(query) {
+			if query[i+1] == '"' {
+				inQuote = !inQuote
+			}
+			i++
+			continue
+		}
+		if inQuote {
+			continue
+		}
+		switch query[i] {
+		case '(', '{', '[':
+			depth++
+		case ')', '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ' ':
+			if depth == 0 && i+4 <= len(query) && strings.EqualFold(query[i:i+4], " or ") {
+				branches = append(branches, query[start:i])
+				start = i + 4
+				i += 3
+			}
+		}
+	}
+	branches = append(branches, query[start:])
+	return branches
+}
+
 // deploy/README.md documents opt-in Cloud Monitoring alert policies and
 // dashboard: variables and defaults, outputs, monitoring.googleapis.com API,
 // Terraform IAM permissions, Managed Service for Prometheus scraping
@@ -1708,11 +1905,565 @@ func TestDeployReadmeDocumentsCloudMonitoring(t *testing.T) {
 		"BigQueryExporterStreamRetirementChurn",
 		"BigQueryExporterQuotaExhaustedRetries",
 		"zero resource changes",
+		"documentation.content",
 		"project-wide GMP",
 		"one workspace",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the Cloud Monitoring Alerts and Dashboard section does not mention %s", want)
 		}
+	}
+}
+
+// Opt-in managed GCS offload bucket provisioning is gated on
+// var.create_offload_bucket (default false so existing offload_bucket users see
+// zero state address changes and zero plan diff). offload_bucket.tf introduces
+// local.offload_bucket_name, enforces UBLA and public_access_prevention =
+// "enforced", wires optional CMEK + GCS project service agent KMS IAM gated by
+// count, configures partition-aligned lifecycle Delete retention, grants
+// least-privilege roles/storage.objectViewer to optional object readers, and
+// rejects create_offload_bucket = true with an empty offload_bucket or a
+// locations/global CMEK key.
+func TestTerraformOffloadBucketContract(t *testing.T) {
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	for _, tc := range []struct {
+		name string
+		typ  string
+		def  string
+	}{
+		{"offload_bucket", "string", `""`},
+		{"create_offload_bucket", "bool", "false"},
+		{"offload_bucket_location", "string", `""`},
+		{"offload_bucket_kms_key_name", "string", `""`},
+		{"offload_bucket_retention_days", "number", "0"},
+		{"offload_bucket_force_destroy", "bool", "false"},
+		{"offload_object_reader_members", "list(string)", "[]"},
+	} {
+		block := testsupport.TerraformBlock(vars, `variable "`+tc.name+`"`)
+		if block == "" {
+			t.Errorf("variables.tf declares no %s", tc.name)
+			continue
+		}
+		if got := testsupport.TerraformAttribute(block, "type"); got != tc.typ {
+			t.Errorf("variables.tf %s type = %q, want %q", tc.name, got, tc.typ)
+		}
+		if got := testsupport.TerraformAttribute(block, "default"); got != tc.def {
+			t.Errorf("variables.tf %s default = %q, want %q", tc.name, got, tc.def)
+		}
+		if got := testsupport.TerraformAttribute(block, "nullable"); got != "false" {
+			t.Errorf("variables.tf %s nullable = %q, want false", tc.name, got)
+		}
+	}
+
+	// Verify offload_bucket regex rejects gs://, slashes, uppercase, whitespace, and short names.
+	bucketVar := testsupport.TerraformBlock(vars, `variable "offload_bucket"`)
+	bucketPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", var\.offload_bucket\)\)`, bucketVar)
+	if bucketPattern == "" {
+		t.Fatalf("offload_bucket has no regex validation:\n%s", bucketVar)
+	}
+	bucketRe, err := regexp.Compile(strings.ReplaceAll(bucketPattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_bucket regex %q failed to compile: %v", bucketPattern, err)
+	}
+	if !strings.Contains(bucketVar, `!strcontains(var.offload_bucket, "..")`) {
+		t.Errorf("offload_bucket validation must reject consecutive dots (..):\n%s", bucketVar)
+	}
+	for _, valid := range []string{"a-b", "my-otel-offload-bucket", "bucket.with_dots-123"} {
+		if !bucketRe.MatchString(valid) {
+			t.Errorf("offload_bucket regex %q rejected valid bucket %q", bucketPattern, valid)
+		}
+	}
+	for _, invalid := range []string{"ab", "gs://my-bucket", "my-bucket/prefix", "My-Bucket", " my-bucket", "my-bucket ", "-leading", "trailing-"} {
+		if bucketRe.MatchString(invalid) {
+			t.Errorf("offload_bucket regex %q accepted invalid bucket %q", bucketPattern, invalid)
+		}
+	}
+
+	// Verify offload_bucket_location regex accepts multi-regions, regions, and GCS dual-regions.
+	locVar := testsupport.TerraformBlock(vars, `variable "offload_bucket_location"`)
+	locPattern := testsupport.FirstCapture(`can\(regex\("([^"]+)", var\.offload_bucket_location\)\)`, locVar)
+	if locPattern == "" {
+		t.Fatalf("offload_bucket_location has no regex validation:\n%s", locVar)
+	}
+	locRe, err := regexp.Compile(strings.ReplaceAll(locPattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_bucket_location regex %q failed to compile: %v", locPattern, err)
+	}
+	for _, valid := range []string{"US", "EU", "NAM4", "EUR4", "ASIA1", "EUR5", "EUR7", "EUR8", "us-central1", "europe-west4"} {
+		if !locRe.MatchString(valid) {
+			t.Errorf("offload_bucket_location regex %q rejected valid location %q", locPattern, valid)
+		}
+	}
+	for _, invalid := range []string{"123", "us central1", "us/central1", "-us"} {
+		if locRe.MatchString(invalid) {
+			t.Errorf("offload_bucket_location regex %q accepted invalid location %q", locPattern, invalid)
+		}
+	}
+
+	// Verify offload_bucket_kms_key_name format and locations/global ban.
+	kmsVar := testsupport.TerraformBlock(vars, `variable "offload_bucket_kms_key_name"`)
+	kmsPatterns := regexp.MustCompile(`can\(regex\(\s*"([^"]+)",\s*var\.offload_bucket_kms_key_name`).FindAllStringSubmatch(kmsVar, -1)
+	if len(kmsPatterns) < 2 {
+		t.Fatalf("offload_bucket_kms_key_name must have both full resource-name regex and locations/global rejection regex:\n%s", kmsVar)
+	}
+	kmsFormatRe, err := regexp.Compile(strings.ReplaceAll(kmsPatterns[0][1], `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_bucket_kms_key_name format regex failed to compile: %v", err)
+	}
+	kmsGlobalRe, err := regexp.Compile(strings.ReplaceAll(kmsPatterns[1][1], `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_bucket_kms_key_name global regex failed to compile: %v", err)
+	}
+	if !kmsFormatRe.MatchString("projects/my-proj/locations/us-central1/keyRings/otel/cryptoKeys/offload") {
+		t.Error("offload_bucket_kms_key_name format regex rejected valid regional key")
+	}
+	if kmsFormatRe.MatchString("projects/my-proj/locations/us-central1/keyRings/otel") {
+		t.Error("offload_bucket_kms_key_name format regex accepted incomplete key path")
+	}
+	for _, globalKey := range []string{
+		"projects/my-proj/locations/global/keyRings/otel/cryptoKeys/offload",
+		"projects/my-proj/locations/GLOBAL/keyRings/otel/cryptoKeys/offload",
+		"projects/my-proj/locations/Global/keyRings/otel/cryptoKeys/offload",
+	} {
+		if !kmsGlobalRe.MatchString(globalKey) {
+			t.Errorf("offload_bucket_kms_key_name global regex failed to match %q", globalKey)
+		}
+	}
+	if kmsGlobalRe.MatchString("projects/my-proj/locations/us-central1/keyRings/otel/cryptoKeys/offload") {
+		t.Error("offload_bucket_kms_key_name global regex matched regional key")
+	}
+
+	// Verify offload_bucket_retention_days non-negative whole-number validation.
+	retVar := testsupport.TerraformBlock(vars, `variable "offload_bucket_retention_days"`)
+	if !strings.Contains(retVar, "var.offload_bucket_retention_days >= 0 && floor(var.offload_bucket_retention_days) == var.offload_bucket_retention_days") {
+		t.Errorf("offload_bucket_retention_days validation must enforce non-negative whole days:\n%s", retVar)
+	}
+
+	// Verify offload_object_reader_members IAM member regex (non-public only,
+	// including banning principalSet://goog/public:all) and distinctness.
+	readersVar := testsupport.TerraformBlock(vars, `variable "offload_object_reader_members"`)
+	readerPatterns := regexp.MustCompile(`can\(regex\("([^"]+)", m\)\)`).FindAllStringSubmatch(readersVar, -1)
+	if len(readerPatterns) < 2 {
+		t.Fatalf("offload_object_reader_members must have both IAM member format regex and public principalSet rejection regex:\n%s", readersVar)
+	}
+	readerPattern := readerPatterns[0][1]
+	readerRe, err := regexp.Compile(strings.ReplaceAll(readerPattern, `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_object_reader_members regex %q failed to compile: %v", readerPattern, err)
+	}
+	publicPrincipalSetRe, err := regexp.Compile(strings.ReplaceAll(readerPatterns[1][1], `\\`, `\`))
+	if err != nil {
+		t.Fatalf("offload_object_reader_members public principalSet regex %q failed to compile: %v", readerPatterns[1][1], err)
+	}
+	for _, valid := range []string{
+		"user:alice@example.com",
+		"group:otel-readers@example.com",
+		"serviceAccount:bq-conn@my-project.iam.gserviceaccount.com",
+		"domain:example.com",
+		"principal://iam.googleapis.com/locations/global/workforcePools/pool/subject/alice",
+		"principalSet://iam.googleapis.com/locations/global/workforcePools/pool/group/team-a",
+	} {
+		if !readerRe.MatchString(valid) || publicPrincipalSetRe.MatchString(valid) {
+			t.Errorf("offload_object_reader_members validation rejected valid member %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"   ",
+		"allUsers",
+		"allAuthenticatedUsers",
+		"principalSet://goog/public:all",
+		"principalSet://goog/public:ALL",
+		"alice@example.com",
+		"user:",
+		" user:alice@example.com",
+		"user:alice@example.com ",
+	} {
+		if readerRe.MatchString(invalid) && !publicPrincipalSetRe.MatchString(invalid) {
+			t.Errorf("offload_object_reader_members validation accepted invalid or public member %q", invalid)
+		}
+	}
+	if !strings.Contains(strings.Join(strings.Fields(readersVar), " "), "length(distinct(var.offload_object_reader_members)) == length(var.offload_object_reader_members)") {
+		t.Errorf("offload_object_reader_members validation must reject duplicates:\n%s", readersVar)
+	}
+	labelsVar := testsupport.TerraformBlock(vars, `variable "labels"`)
+	if !strings.Contains(labelsVar, "create_offload_bucket") {
+		t.Errorf("variables.tf labels description should note labels also apply to the managed GCS offload bucket when create_offload_bucket is true:\n%s", labelsVar)
+	}
+
+	// Verify offload_bucket.tf, main.tf, and outputs.tf invariants.
+	offloadTF := testsupport.ReadRepoText(t, "deploy/terraform/offload_bucket.tf")
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	outputsTF := testsupport.ReadRepoText(t, "deploy/terraform/outputs.tf")
+	for _, prob := range checkOffloadBucketHCL(offloadTF, mainTF, outputsTF) {
+		t.Errorf("offload bucket HCL: %s", prob)
+	}
+
+	// Negative mutation tests proving checkOffloadBucketHCL rejects every
+	// security, CMEK race, zero-diff, and lifecycle regression.
+	for _, mut := range []struct {
+		name           string
+		mutateOffload  func(string) string
+		mutateMain     func(string) string
+		mutateOutputs  func(string) string
+		wantDiagnostic string
+	}{
+		{
+			name: "uniform_bucket_level_access disabled rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "uniform_bucket_level_access = true", "uniform_bucket_level_access = false", 1)
+			},
+			wantDiagnostic: "uniform_bucket_level_access",
+		},
+		{
+			name: "public_access_prevention weakened rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, `public_access_prevention    = "enforced"`, `public_access_prevention    = "inherited"`, 1)
+			},
+			wantDiagnostic: "public_access_prevention",
+		},
+		{
+			name: "ungated gcs service account data source rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, `count = var.create_offload_bucket && local.effective_offload_kms_key_name != "" ? 1 : 0`, `count = 1`, 1)
+			},
+			wantDiagnostic: "gcs_account count",
+		},
+		{
+			name: "missing depends_on offload_gcs_cmek rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "depends_on = [google_kms_crypto_key_iam_member.offload_gcs_cmek]", "depends_on = []", 1)
+			},
+			wantDiagnostic: "offload_gcs_cmek",
+		},
+		{
+			name: "main.tf collector IAM bypassing local.offload_bucket_name rejected",
+			mutateMain: func(s string) string {
+				return strings.Replace(s, "bucket = local.offload_bucket_name", "bucket = var.offload_bucket", 1)
+			},
+			wantDiagnostic: "local.offload_bucket_name",
+		},
+		{
+			name: "missing empty offload_bucket precondition rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, `condition     = var.offload_bucket != ""`, `condition     = true`, 1)
+			},
+			wantDiagnostic: `var.offload_bucket !=`,
+		},
+		{
+			name: "missing locations/global KMS precondition rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, `locations/global/keyRings/`, `locations/never/keyRings/`, 1)
+			},
+			wantDiagnostic: "locations/global",
+		},
+		{
+			name: "bare max(...) without min(...) == 0 retention guard rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "min(\n        var.spans_partition_expiration_days,\n        var.logs_partition_expiration_days,\n        var.quarantine_partition_expiration_days,\n      ) == 0\n      ? 0\n      : max(", "max(", 1)
+			},
+			wantDiagnostic: "effective_offload_retention_days",
+		},
+		{
+			name: "missing + 1 UTC boundary margin on derived retention rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "        var.quarantine_partition_expiration_days,\n      ) + 1", "        var.quarantine_partition_expiration_days,\n      )", 1)
+			},
+			wantDiagnostic: "+ 1",
+		},
+		{
+			name: "accidental retention_policy block on managed offload bucket rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "  labels                      = var.labels\n", "  labels                      = var.labels\n\n  retention_policy {\n    retention_period = 86400\n  }\n", 1)
+			},
+			wantDiagnostic: "retention_policy",
+		},
+		{
+			name: "accidental versioning block on managed offload bucket rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, "  labels                      = var.labels\n", "  labels                      = var.labels\n\n  versioning {\n    enabled = true\n  }\n", 1)
+			},
+			wantDiagnostic: "versioning",
+		},
+		{
+			name: "lifecycle_rule action changed from Delete rejected",
+			mutateOffload: func(s string) string {
+				return strings.Replace(s, `type = "Delete"`, `type = "AbortIncompleteMultipartUpload"`, 1)
+			},
+			wantDiagnostic: `google_storage_bucket.offload type =`,
+		},
+		{
+			name: "offload_bucket_url output missing null fallback rejected",
+			mutateOutputs: func(s string) string {
+				return strings.Replace(s, "var.create_offload_bucket ? google_storage_bucket.offload[0].url : null", "google_storage_bucket.offload[0].url", 1)
+			},
+			wantDiagnostic: "offload_bucket_url",
+		},
+	} {
+		o, m, out := offloadTF, mainTF, outputsTF
+		if mut.mutateOffload != nil {
+			o = mut.mutateOffload(o)
+		}
+		if mut.mutateMain != nil {
+			m = mut.mutateMain(m)
+		}
+		if mut.mutateOutputs != nil {
+			out = mut.mutateOutputs(out)
+		}
+		if o == offloadTF && m == mainTF && out == outputsTF {
+			t.Fatalf("mutation %q made no change", mut.name)
+		}
+		probs := checkOffloadBucketHCL(o, m, out)
+		if !slices.ContainsFunc(probs, func(p string) bool { return strings.Contains(p, mut.wantDiagnostic) }) {
+			t.Errorf("mutation %q produced %q, want diagnostic containing %q", mut.name, probs, mut.wantDiagnostic)
+		}
+	}
+
+	// Verify offload_bucket.tftest.hcl covers defaults, existing bucket zero-diff,
+	// hardened managed bucket, CMEK inheritance/override, lifecycle retention,
+	// reader bindings, and validation/precondition rejections.
+	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/offload_bucket.tftest.hcl")
+	for _, want := range []string{
+		`mock_data "google_storage_project_service_account"`,
+		"length(google_storage_bucket.offload) == 0",
+		"length(data.google_storage_project_service_account.gcs_account) == 0",
+		"length(google_kms_crypto_key_iam_member.offload_gcs_cmek) == 0",
+		"output.offload_bucket_name == null",
+		"output.offload_bucket_url == null",
+		"output.offload_bucket_iam == false",
+		"expect_failures = [google_storage_bucket.offload]",
+		"expect_failures = [var.offload_bucket]",
+		"expect_failures = [var.offload_bucket_kms_key_name]",
+		"expect_failures = [var.offload_object_reader_members]",
+		"expect_failures = [google_storage_bucket_iam_member.offload_object_reader]",
+		"google_storage_bucket.offload[0].uniform_bucket_level_access == true",
+		`google_storage_bucket.offload[0].public_access_prevention == "enforced"`,
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age",
+		`one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete"`,
+		"length(google_storage_bucket.offload[0].lifecycle_rule) == 0",
+		"google_storage_bucket.offload[0].encryption[0].default_kms_key_name",
+		"google_kms_crypto_key_iam_member.offload_gcs_cmek[0]",
+		"google_storage_bucket_iam_member.otel_collector_offload_creator[0]",
+		"google_storage_bucket_iam_member.otel_collector_offload_viewer[0]",
+		"google_storage_bucket_iam_member.offload_object_reader",
+		"output.offload_bucket_url == google_storage_bucket.offload[0].url",
+		`"NAM4"`,
+		`"principalSet://goog/public:all"`,
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 91",
+	} {
+		if !strings.Contains(tfTest, want) {
+			t.Errorf("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover %s", want)
+		}
+	}
+	if !regexp.MustCompile(`metrics_partition_expiration_days\s*=\s*365`).MatchString(tfTest) {
+		t.Error("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover metrics_partition_expiration_days = 365 exclusion")
+	}
+}
+
+// checkOffloadBucketHCL verifies offload_bucket.tf, main.tf's collector bucket
+// IAM wiring, and outputs.tf's offload bucket outputs.
+func checkOffloadBucketHCL(offloadTF, mainTF, outputsTF string) []string {
+	var probs []string
+	code := terraformCode(offloadTF)
+
+	headers := regexp.MustCompile(`(?m)^(?:resource|data|module) "[^"]+"(?: "[^"]+")? \{$`).FindAllString(offloadTF, -1)
+	wantHeaders := []string{
+		`data "google_storage_project_service_account" "gcs_account" {`,
+		`resource "google_kms_crypto_key_iam_member" "offload_gcs_cmek" {`,
+		`resource "google_storage_bucket" "offload" {`,
+		`resource "google_storage_bucket_iam_member" "offload_object_reader" {`,
+	}
+	if !slices.Equal(headers, wantHeaders) {
+		probs = append(probs, fmt.Sprintf("offload_bucket.tf declares %q, want exactly %q", headers, wantHeaders))
+	}
+
+	localsNorm := strings.Join(strings.Fields(terraformCode(testsupport.TerraformBlock(offloadTF, "locals"))), " ")
+	for _, want := range []string{
+		`offload_bucket_name = var.create_offload_bucket ? google_storage_bucket.offload[0].name : var.offload_bucket`,
+		`effective_offload_location = var.offload_bucket_location != "" ? var.offload_bucket_location : var.location`,
+		`effective_offload_kms_key_name = var.offload_bucket_kms_key_name != "" ? var.offload_bucket_kms_key_name : var.kms_key_name`,
+		`effective_offload_retention_days = ( var.offload_bucket_retention_days > 0 ? var.offload_bucket_retention_days : ( min( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) == 0 ? 0 : max( var.spans_partition_expiration_days, var.logs_partition_expiration_days, var.quarantine_partition_expiration_days, ) + 1 ) )`,
+	} {
+		if !strings.Contains(localsNorm, want) {
+			probs = append(probs, fmt.Sprintf("offload_bucket.tf locals missing %q", want))
+		}
+	}
+	if strings.Contains(localsNorm, "metrics_partition_expiration_days") {
+		probs = append(probs, "offload_bucket.tf effective_offload_retention_days must exclude metrics_partition_expiration_days (metrics never offload)")
+	}
+
+	cmekGate := `var.create_offload_bucket && local.effective_offload_kms_key_name != "" ? 1 : 0`
+	gcsData := testsupport.TerraformBlock(offloadTF, `data "google_storage_project_service_account" "gcs_account"`)
+	if got := testsupport.TerraformAttribute(gcsData, "count"); got != cmekGate {
+		probs = append(probs, fmt.Sprintf("data.google_storage_project_service_account.gcs_account count = %q, want %q", got, cmekGate))
+	}
+	if got := testsupport.TerraformAttribute(gcsData, "project"); got != "var.project_id" {
+		probs = append(probs, fmt.Sprintf("data.google_storage_project_service_account.gcs_account project = %q, want var.project_id", got))
+	}
+
+	kmsIAM := testsupport.TerraformBlock(offloadTF, `resource "google_kms_crypto_key_iam_member" "offload_gcs_cmek"`)
+	for _, attr := range []struct{ name, want string }{
+		{"count", cmekGate},
+		{"crypto_key_id", "local.effective_offload_kms_key_name"},
+		{"role", `"roles/cloudkms.cryptoKeyEncrypterDecrypter"`},
+		{"member", `"serviceAccount:${data.google_storage_project_service_account.gcs_account[0].email_address}"`},
+	} {
+		if got := testsupport.TerraformAttribute(kmsIAM, attr.name); got != attr.want {
+			probs = append(probs, fmt.Sprintf("google_kms_crypto_key_iam_member.offload_gcs_cmek %s = %q, want %q", attr.name, got, attr.want))
+		}
+	}
+
+	bucketRes := testsupport.TerraformBlock(offloadTF, `resource "google_storage_bucket" "offload"`)
+	for _, attr := range []struct{ name, want string }{
+		{"count", "var.create_offload_bucket ? 1 : 0"},
+		{"project", "var.project_id"},
+		{"name", "var.offload_bucket"},
+		{"location", "local.effective_offload_location"},
+		{"force_destroy", "var.offload_bucket_force_destroy"},
+		{"uniform_bucket_level_access", "true"},
+		{"public_access_prevention", `"enforced"`},
+		{"labels", "var.labels"},
+		{"default_kms_key_name", "local.effective_offload_kms_key_name"},
+		{"age", "local.effective_offload_retention_days"},
+		{"type", `"Delete"`},
+		{"depends_on", "[google_kms_crypto_key_iam_member.offload_gcs_cmek]"},
+	} {
+		if got := testsupport.TerraformAttribute(bucketRes, attr.name); got != attr.want {
+			probs = append(probs, fmt.Sprintf("google_storage_bucket.offload %s = %q, want %q", attr.name, got, attr.want))
+		}
+	}
+	bucketNorm := strings.Join(strings.Fields(terraformCode(bucketRes)), " ")
+	for _, want := range []string{
+		`dynamic "encryption" { for_each = local.effective_offload_kms_key_name == "" ? [] : [1]`,
+		`dynamic "lifecycle_rule" { for_each = local.effective_offload_retention_days > 0 ? [1] : []`,
+		`condition = var.offload_bucket != ""`,
+		`condition = local.effective_offload_kms_key_name == "" || !can(regex("(?i)^projects/[^/\\s]+/locations/global/keyRings/", local.effective_offload_kms_key_name))`,
+	} {
+		if !strings.Contains(bucketNorm, want) {
+			probs = append(probs, fmt.Sprintf("google_storage_bucket.offload missing %q", want))
+		}
+	}
+	for _, forbiddenBlock := range []string{"retention_policy", "versioning"} {
+		if regexp.MustCompile(`(?m)^\s*(?:dynamic\s+"` + forbiddenBlock + `"|` + forbiddenBlock + `)\s*\{`).MatchString(terraformCode(bucketRes)) {
+			probs = append(probs, fmt.Sprintf("google_storage_bucket.offload must not declare a %s block", forbiddenBlock))
+		}
+	}
+
+	readerRes := testsupport.TerraformBlock(offloadTF, `resource "google_storage_bucket_iam_member" "offload_object_reader"`)
+	for _, attr := range []struct{ name, want string }{
+		{"for_each", "toset(var.offload_object_reader_members)"},
+		{"bucket", "local.offload_bucket_name"},
+		{"role", `"roles/storage.objectViewer"`},
+		{"member", "each.value"},
+		{"condition", `var.offload_bucket != ""`},
+	} {
+		if got := testsupport.TerraformAttribute(readerRes, attr.name); got != attr.want {
+			probs = append(probs, fmt.Sprintf("google_storage_bucket_iam_member.offload_object_reader %s = %q, want %q", attr.name, got, attr.want))
+		}
+	}
+
+	if strings.Contains(code, "allUsers") || strings.Contains(code, "allAuthenticatedUsers") {
+		probs = append(probs, "offload_bucket.tf must never reference public principals allUsers/allAuthenticatedUsers")
+	}
+
+	// Verify main.tf collector offload IAM resources point at local.offload_bucket_name
+	// with unchanged resource addresses and least-privilege roles.
+	for _, tc := range []struct{ name, role string }{
+		{"otel_collector_offload_creator", `"roles/storage.objectCreator"`},
+		{"otel_collector_offload_viewer", `"roles/storage.objectViewer"`},
+	} {
+		block := testsupport.TerraformBlock(mainTF, `resource "google_storage_bucket_iam_member" "`+tc.name+`"`)
+		if block == "" {
+			probs = append(probs, fmt.Sprintf("main.tf missing google_storage_bucket_iam_member.%s", tc.name))
+			continue
+		}
+		for _, attr := range []struct{ name, want string }{
+			{"count", `var.offload_bucket == "" ? 0 : 1`},
+			{"bucket", "local.offload_bucket_name"},
+			{"role", tc.role},
+			{"member", `"serviceAccount:${google_service_account.otel_collector.email}"`},
+		} {
+			if got := testsupport.TerraformAttribute(block, attr.name); got != attr.want {
+				probs = append(probs, fmt.Sprintf("main.tf %s %s = %q, want %q", tc.name, attr.name, got, attr.want))
+			}
+		}
+	}
+
+	// Verify outputs.tf preserves offload_bucket_iam and adds null-safe name/url outputs.
+	for _, tc := range []struct{ name, want string }{
+		{"offload_bucket_iam", `var.offload_bucket != ""`},
+		{"offload_bucket_name", `var.offload_bucket != "" ? local.offload_bucket_name : null`},
+		{"offload_bucket_url", "var.create_offload_bucket ? google_storage_bucket.offload[0].url : null"},
+	} {
+		outBlock := testsupport.TerraformBlock(outputsTF, `output "`+tc.name+`"`)
+		if outBlock == "" {
+			probs = append(probs, fmt.Sprintf("outputs.tf missing output %q", tc.name))
+			continue
+		}
+		if got := testsupport.TerraformAttribute(outBlock, "value"); got != tc.want {
+			probs = append(probs, fmt.Sprintf("outputs.tf %s value = %q, want %q", tc.name, got, tc.want))
+		}
+	}
+	return probs
+}
+
+// deploy/README.md documents opt-in managed GCS offload bucket provisioning and
+// IAM under the existing "GCS Offload IAM" section (preserving runbook anchors):
+// variables and defaults, outputs, UBLA/PAP hardening, CMEK + locations/global
+// restriction, partition-aligned lifecycle retention, reader members, and zero
+// resource changes when create_offload_bucket = false.
+func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
+	readme := testsupport.ReadRepoText(t, "deploy/README.md")
+	section := testsupport.FirstCapture(`(?s)\n### GCS Offload IAM\n(.*?)(?:\n##+ |\z)`, readme)
+	if section == "" {
+		t.Fatal("deploy/README.md has no GCS Offload IAM section")
+	}
+	vars := testsupport.ReadRepoText(t, "deploy/terraform/variables.tf")
+	for _, name := range []string{
+		"offload_bucket",
+		"create_offload_bucket",
+		"offload_bucket_location",
+		"offload_bucket_kms_key_name",
+		"offload_bucket_retention_days",
+		"offload_bucket_force_destroy",
+		"offload_object_reader_members",
+	} {
+		wantDefault := testsupport.TerraformAttribute(testsupport.TerraformBlock(vars, `variable "`+name+`"`), "default")
+		if got := testsupport.FirstCapture("(?m)^\\| `"+name+"` \\| `([^`]*)` \\|", section); wantDefault == "" || got != wantDefault {
+			t.Errorf("deploy/README.md gives %s default %q, want %q", name, got, wantDefault)
+		}
+	}
+	for _, want := range []string{
+		"terraform -chdir=deploy/terraform",
+		`-var="create_offload_bucket=true"`,
+		"`uniform_bucket_level_access = true`",
+		"`public_access_prevention = \"enforced\"`",
+		"`locations/global`",
+		"`roles/cloudkms.cryptoKeyEncrypterDecrypter`",
+		"`roles/storage.objectCreator`",
+		"`roles/storage.objectViewer`",
+		"`offload_bucket_name`",
+		"`offload_bucket_url`",
+		"`offload_bucket_iam`",
+		"`quarantine_partition_expiration_days`",
+		"principalSet://goog/public:all",
+		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
+		"+ 1",
+		"matches_prefix",
+		"ForceNew",
+		"90 days",
+		"soft_delete_policy",
+		"dangling",
+		"key version rotation",
+		"zero resource changes",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the GCS Offload IAM section does not mention %s", want)
+		}
+	}
+
+	sideBySide := testsupport.FirstCapture(`(?s)\n### Side-by-Side Workspaces in One GCP Project\n(.*?)(?:\n##+ |\z)`, readme)
+	if !strings.Contains(sideBySide, "google_kms_crypto_key_iam_member.offload_gcs_cmek[0]") {
+		t.Error("the Side-by-Side Workspaces section does not mention google_kms_crypto_key_iam_member.offload_gcs_cmek[0] alongside bq_encryptor[0]")
 	}
 }

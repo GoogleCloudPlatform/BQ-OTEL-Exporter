@@ -367,6 +367,22 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
 		},
 		{
+			name: "release.yml adds extra setup-go step with go-version-file",
+			path: releaseWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "release", func(t *testing.T, jobNode *yaml.Node) {
+					steps := yamlMustMapValue(t, jobNode, "steps")
+					withNode := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(withNode, "go-version-file", "!!str", "go.mod")
+					extra := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(extra, "uses", "!!str", "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0")
+					yamlSetMapValue(extra, "with", withNode)
+					steps.Content = append(steps.Content, extra)
+				})
+			},
+			wantErr: releaseWorkflow + ` job "release" has an actions/setup-go step with go-version-file "go.mod"`,
+		},
+		{
 			name:    "release.yml drops its setup-go step",
 			path:    releaseWorkflow,
 			mutate:  dropSetupGo("release"),
@@ -469,6 +485,85 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 			wantErr: benchFuzz + ` job "fuzz" must run unconditional Verify Go toolchain`,
 		},
 		{
+			name: "testbench-parity.yml sets step GOTOOLCHAIN=go1.27.5 on setup-go",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateWorkflowSetupGoStep(t, s, "testbench-parity", func(t *testing.T, step *yaml.Node) {
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "go1.27.5")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" sets GOTOOLCHAIN="go1.27.5" with go-version-file`,
+		},
+		{
+			name: "testbench-parity.yml sets continue-on-error on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" must run unconditional Verify Go toolchain`,
+		},
+		{
+			name: "testbench-parity.yml sets shell sh on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "shell", "!!str", "sh")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step shell = "sh", want bash`,
+		},
+		{
+			name: "testbench-parity.yml sets env GOTOOLCHAIN on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "go1.27.5")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml sets non-GOTOOLCHAIN env on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetEnvVarChecked(t, step, "CI_DEBUG", "1")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml sets working-directory on Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", isVerifyGoStepNode)
+					yamlSetMapScalarChecked(t, step, "working-directory", "!!str", "tools")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step cannot set working-directory or env`,
+		},
+		{
+			name: "testbench-parity.yml inserts step between setup-go and Verify Go toolchain",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					steps, _, idx := yamlFindJobStep(t, jobNode, "testbench-parity", isSetupGoStepNode)
+					interloper := &yaml.Node{Kind: yaml.MappingNode}
+					yamlSetMapScalar(interloper, "name", "!!str", "Interloper")
+					yamlSetMapScalar(interloper, "run", "!!str", "echo ok")
+					steps.Content = slices.Insert(steps.Content, idx+1, interloper)
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" must run unconditional Verify Go toolchain immediately after actions/setup-go`,
+		},
+		{
 			name: "ci.yml build-checks sets GOTOOLCHAIN=auto",
 			path: ciWorkflow,
 			mutate: func(t *testing.T, s string) string {
@@ -477,6 +572,106 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 				})
 			},
 			wantErr: ciWorkflow + ` job "build-checks" sets GOTOOLCHAIN="auto" with go-version-file`,
+		},
+		{
+			name: "ci.yml build-core sets step env GOTOOLCHAIN on non-setup-go Test step",
+			path: ciWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, ciBuildCoreJob, func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, ciBuildCoreJob, isBuildCoreRaceStepNode)
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "local")
+				})
+			},
+			wantErr: ciWorkflow + ` job "build-core" step "Test" sets GOTOOLCHAIN="local"`,
+		},
+		{
+			name: "bench-fuzz.yml bench sets lowercase step env gotoolchain on Run microbenchmarks step",
+			path: benchFuzz,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "bench", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "bench", func(n *yaml.Node) bool {
+						name, ok := yamlMapLookup(n, "name")
+						return ok && name != nil && strings.TrimSpace(name.Value) == "Run microbenchmarks"
+					})
+					yamlSetEnvVarChecked(t, step, "gotoolchain", "go1.26.0")
+				})
+			},
+			wantErr: benchFuzz + ` job "bench" step "Run microbenchmarks" sets GOTOOLCHAIN="go1.26.0"`,
+		},
+		{
+			name: "testbench-parity.yml sets step env GOTOOLCHAIN on Run non-race testbench suite step",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "testbench-parity", func(t *testing.T, jobNode *yaml.Node) {
+					_, step, _ := yamlFindJobStep(t, jobNode, "testbench-parity", func(n *yaml.Node) bool {
+						name, ok := yamlMapLookup(n, "name")
+						return ok && name != nil && strings.TrimSpace(name.Value) == "Run non-race testbench suite"
+					})
+					yamlSetEnvVarChecked(t, step, "GOTOOLCHAIN", "auto")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" step "Run non-race testbench suite" sets GOTOOLCHAIN="auto"`,
+		},
+		{
+			name: "testbench-parity.yml sets workflow defaults.run.working-directory",
+			path: testbenchParity,
+			mutate: func(t *testing.T, s string) string {
+				return mutateWorkflowRootYAML(t, s, func(t *testing.T, root *yaml.Node) {
+					yamlSetJobDefaultRunScalarChecked(t, root, "working-directory", "!!str", "tools")
+				})
+			},
+			wantErr: testbenchParity + ` job "testbench-parity" Verify Go toolchain step inherits non-root workflow defaults.run.working-directory "tools"`,
+		},
+		{
+			name: "ci.yml sets workflow defaults.run.working-directory",
+			path: ciWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateWorkflowRootYAML(t, s, func(t *testing.T, root *yaml.Node) {
+					yamlSetJobDefaultRunScalarChecked(t, root, "working-directory", "!!str", "example")
+				})
+			},
+			wantErr: ciWorkflow + ` job "build-core" Verify Go toolchain step inherits non-root workflow defaults.run.working-directory "example"`,
+		},
+		{
+			name: "bench-fuzz.yml sets job defaults.run.working-directory on bench",
+			path: benchFuzz,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "bench", func(t *testing.T, jobNode *yaml.Node) {
+					yamlSetJobDefaultRunScalarChecked(t, jobNode, "working-directory", "!!str", "tools")
+				})
+			},
+			wantErr: benchFuzz + ` job "bench" Verify Go toolchain step inherits non-root job defaults.run.working-directory "tools"`,
+		},
+		{
+			name: "contrib-verify.yml sets job defaults.run.working-directory on verify-contrib-gates",
+			path: contribVerify,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "verify-contrib-gates", func(t *testing.T, jobNode *yaml.Node) {
+					yamlSetJobDefaultRunScalarChecked(t, jobNode, "working-directory", "!!str", "tools")
+				})
+			},
+			wantErr: contribVerify + ` job "verify-contrib-gates" Verify Go toolchain step inherits non-root job defaults.run.working-directory "tools"`,
+		},
+		{
+			name: "ci.yml sets step env GOTOOLCHAIN on unnamed checkout step",
+			path: ciWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, ciBuildCoreJob, func(t *testing.T, jobNode *yaml.Node) {
+					steps := yamlMustMapValue(t, jobNode, "steps")
+					yamlSetEnvVarChecked(t, steps.Content[0], "GOTOOLCHAIN", "local")
+				})
+			},
+			wantErr: ciWorkflow + ` job "build-core" step "step[0]" sets GOTOOLCHAIN="local"`,
+		},
+		{
+			name: "ci.yml non-Go job sets job env GOTOOLCHAIN",
+			path: ciWorkflow,
+			mutate: func(t *testing.T, s string) string {
+				return mutateCIJobYAML(t, s, "terraform", func(t *testing.T, jobNode *yaml.Node) {
+					yamlSetEnvVarChecked(t, jobNode, "GOTOOLCHAIN", "local")
+				})
+			},
+			wantErr: ciWorkflow + ` job "terraform" sets GOTOOLCHAIN="local"`,
 		},
 		{
 			name:    "live-integration.yml reads another go.mod",
@@ -582,6 +777,16 @@ func TestCheckWorkflowGoPinsRejectsLaggingSetups(t *testing.T) {
 		workflows[liveIntegration] = useGoVersionFile("live-integration", "./go.mod")(t, base[liveIntegration])
 		if problems := checkWorkflowGoPins(workflows, want); len(problems) != 0 {
 			t.Fatalf("live-integration.yml with ./go.mod reported problems = %q, want none", problems)
+		}
+	})
+
+	t.Run("root defaults.run.working-directory is accepted on Verify Go toolchain jobs", func(t *testing.T) {
+		workflows := maps.Clone(base)
+		workflows[testbenchParity] = mutateWorkflowRootYAML(t, base[testbenchParity], func(t *testing.T, root *yaml.Node) {
+			yamlSetJobDefaultRunScalarChecked(t, root, "working-directory", "!!str", ".")
+		})
+		if problems := checkWorkflowGoPins(workflows, want); len(problems) != 0 {
+			t.Fatalf("root defaults.run.working-directory reported problems = %q, want none", problems)
 		}
 	})
 
@@ -5862,7 +6067,7 @@ var wantVerifyGoToolchainLines = []string{
 	`echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2`,
 	`exit 1`,
 	`fi`,
-	`got="$(go version)"`,
+	`got="$(GOTOOLCHAIN=local go version)"`,
 	`printf '%s\n' "${got}"`,
 	`case "${got}" in`,
 	`"go version ${want} "*|"go version ${want}") ;;`,
@@ -6985,6 +7190,11 @@ var goPinnedWorkflowJobs = []struct {
 // goVersionFileWorkflowJobs lists CI workflow jobs that must select Go from the
 // repository root go.mod via go-version-file: go.mod (no hardcoded go-version
 // and no GOTOOLCHAIN override) and immediately verify `go version` against go.mod.
+// Conditional live workflows (collector-soak.yml and live-integration.yml)
+// gate actions/setup-go behind `if: steps.check-config.outputs.configured == 'true'`
+// so unconfigured scheduled runs skip Go setup; they are verified by the
+// fallback checkWorkflowGoPins branch rather than requiring an unconditional
+// Verify Go toolchain step here.
 var goVersionFileWorkflowJobs = []struct {
 	path string
 	jobs []string
@@ -7033,10 +7243,14 @@ type setupGoStep struct {
 }
 
 type workflowGoJobInfo struct {
-	name               string
-	steps              []crossOSMatrixStep
-	setupSteps         []setupGoStep
-	hasUnconditionalGo bool
+	name                      string
+	workflowDefaultWorkingDir string
+	jobDefaultWorkingDir      string
+	workflowEnv               map[string]any
+	jobEnv                    map[string]any
+	steps                     []crossOSMatrixStep
+	setupSteps                []setupGoStep
+	hasUnconditionalGo        bool
 }
 
 // effectiveEnvValue resolves key across GitHub Actions env layers ordered from
@@ -7118,10 +7332,12 @@ func stringAnyMap(m map[string]string) map[string]any {
 // by job name.
 func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 	var workflow struct {
-		Env  map[string]any `yaml:"env"`
-		Jobs map[string]struct {
-			Env   map[string]any      `yaml:"env"`
-			Steps []crossOSMatrixStep `yaml:"steps"`
+		Defaults crossOSMatrixRunDefaults `yaml:"defaults"`
+		Env      map[string]any           `yaml:"env"`
+		Jobs     map[string]struct {
+			Defaults crossOSMatrixRunDefaults `yaml:"defaults"`
+			Env      map[string]any           `yaml:"env"`
+			Steps    []crossOSMatrixStep      `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal([]byte(raw), &workflow); err != nil {
@@ -7131,8 +7347,12 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 	for _, name := range slices.Sorted(maps.Keys(workflow.Jobs)) {
 		job := workflow.Jobs[name]
 		info := workflowGoJobInfo{
-			name:  name,
-			steps: job.Steps,
+			name:                      name,
+			workflowDefaultWorkingDir: workflow.Defaults.Run.WorkingDirectory,
+			jobDefaultWorkingDir:      job.Defaults.Run.WorkingDirectory,
+			workflowEnv:               workflow.Env,
+			jobEnv:                    job.Env,
+			steps:                     job.Steps,
 		}
 		for i, step := range job.Steps {
 			var ifCond string
@@ -7172,8 +7392,10 @@ func workflowGoJobs(raw string) ([]workflowGoJobInfo, error) {
 //   - Workflows in goPinnedWorkflowJobs must pin go-version to want and must not
 //     use go-version-file.
 //   - Workflows in goVersionFileWorkflowJobs must use go-version-file: go.mod
-//     with no GOTOOLCHAIN override, and every listed job must run an
-//     unconditional Verify Go toolchain step immediately after actions/setup-go.
+//     with no GOTOOLCHAIN env override at workflow, job, or step scope, and
+//     every listed job must run an unconditional Verify Go toolchain step
+//     immediately after actions/setup-go without inheriting a non-root
+//     workflow or job defaults.run.working-directory.
 //   - Any remaining workflow may either pin go-version to want or use
 //     go-version-file: go.mod without a non-auto GOTOOLCHAIN override, and must
 //     not rely solely on a conditional actions/setup-go step when running Go
@@ -7246,6 +7468,12 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 					default:
 						if step.ifCond == "" {
 							versionFileJobs[jobKey] = true
+							if !isRootWorkingDirectory(job.workflowDefaultWorkingDir) {
+								problems = append(problems, fmt.Sprintf("%s job %q %s step inherits non-root workflow defaults.run.working-directory %q", wfPath, job.name, verifyGoToolchainStepName, job.workflowDefaultWorkingDir))
+							}
+							if !isRootWorkingDirectory(job.jobDefaultWorkingDir) {
+								problems = append(problems, fmt.Sprintf("%s job %q %s step inherits non-root job defaults.run.working-directory %q", wfPath, job.name, verifyGoToolchainStepName, job.jobDefaultWorkingDir))
+							}
 							if step.idx+1 >= len(job.steps) {
 								problems = append(problems, fmt.Sprintf("%s job %q must run unconditional %s immediately after actions/setup-go", wfPath, job.name, verifyGoToolchainStepName))
 							} else if verifyErr := verifyGoToolchainStepError(job.steps[step.idx+1], wfPath, job.name); verifyErr != nil {
@@ -7268,6 +7496,25 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 					problems = append(problems, fmt.Sprintf("%s job %q has an actions/setup-go step with neither go-version: %q nor go-version-file: go.mod", wfPath, step.job, want))
 				case step.gotoolchain != "" && step.gotoolchain != "auto":
 					problems = append(problems, fmt.Sprintf("%s job %q sets GOTOOLCHAIN=%q with go-version-file %q, so actions/setup-go may not select toolchain %q; pin go-version: %q instead", wfPath, step.job, step.gotoolchain, step.goVersionFile, want, want))
+				}
+			}
+			if mustUseGoVersionFile[wfPath] {
+				if len(job.setupSteps) == 0 {
+					if tc, ok := effectiveEnvValue("GOTOOLCHAIN", job.workflowEnv, job.jobEnv); ok {
+						problems = append(problems, fmt.Sprintf("%s job %q sets GOTOOLCHAIN=%q; remove GOTOOLCHAIN override so go.mod toolchain %q is enforced directly", wfPath, job.name, tc, want))
+					}
+				}
+				for i, step := range job.steps {
+					if strings.HasPrefix(step.Uses, "actions/setup-go@") {
+						continue
+					}
+					if tc, ok := effectiveEnvValue("GOTOOLCHAIN", stringAnyMap(step.Env)); ok {
+						stepLabel := strings.TrimSpace(step.Name)
+						if stepLabel == "" {
+							stepLabel = fmt.Sprintf("step[%d]", i)
+						}
+						problems = append(problems, fmt.Sprintf("%s job %q step %q sets GOTOOLCHAIN=%q; remove GOTOOLCHAIN override so go.mod toolchain %q is enforced directly", wfPath, job.name, stepLabel, tc, want))
+					}
 				}
 			}
 			if !mustPinJob[jobKey] && !mustUseGoVersionFileJob[jobKey] && len(job.setupSteps) > 0 && !hasUnconditionalSetup && job.hasUnconditionalGo {
@@ -32917,8 +33164,10 @@ func isRootWorkingDirectory(dir string) bool {
 }
 
 type ciWorkflowStep struct {
+	ID               string            `yaml:"id"`
 	Name             string            `yaml:"name"`
 	Uses             string            `yaml:"uses"`
+	With             map[string]any    `yaml:"with"`
 	If               any               `yaml:"if"`
 	ContinueOnError  any               `yaml:"continue-on-error"`
 	Shell            string            `yaml:"shell"`

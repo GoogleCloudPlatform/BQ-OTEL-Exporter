@@ -163,8 +163,8 @@ run "dashboard_only_plans_valid_dashboard_and_no_alerts" {
         for tile in jsondecode(google_monitoring_dashboard.exporter[0].dashboard_json).mosaicLayout.tiles :
         try(tile.xPos, 0) >= 0 &&
         try(tile.yPos, 0) >= 0 &&
-        (!contains(keys(tile), "xPos") || tile.xPos > 0) &&
-        (!contains(keys(tile), "yPos") || tile.yPos > 0) &&
+        try(tile.xPos, 1) > 0 &&
+        try(tile.yPos, 1) > 0 &&
         tile.width >= 1 &&
         tile.height >= 1 &&
         try(tile.xPos, 0) + tile.width <= 12 &&
