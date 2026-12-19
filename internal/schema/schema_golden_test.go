@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -2442,16 +2443,52 @@ func TestV0Alpha3CandidateGoldenMatchesV1PhysicalLayout(t *testing.T) {
 		t.Fatalf("normalized v0alpha3 candidate is not compatible with v1.0.0:\n  - %s", strings.Join(diffs, "\n  - "))
 	}
 
-	rawCand, err := json.Marshal(cand)
+	// Physical table layouts (fields, types, modes, partitioning, clustering,
+	// search indexes, and normalized labels) and v1.0.0 dedup views must remain
+	// byte-for-byte identical to the frozen v0alpha3 candidate snapshot.
+	rawCandTables, err := json.Marshal(cand.Tables)
 	if err != nil {
-		t.Fatalf("marshal normalized candidate: %v", err)
+		t.Fatalf("marshal normalized candidate tables: %v", err)
 	}
-	rawV1, err := json.Marshal(v1)
+	rawV1Tables, err := json.Marshal(v1.Tables)
 	if err != nil {
-		t.Fatalf("marshal v1: %v", err)
+		t.Fatalf("marshal v1 tables: %v", err)
 	}
-	if !bytes.Equal(rawCand, rawV1) {
-		t.Fatalf("normalized v0alpha3 candidate JSON differs from v1.0.0 golden JSON")
+	if !bytes.Equal(rawCandTables, rawV1Tables) {
+		t.Fatalf("normalized v0alpha3 candidate physical tables differ from v1.0.0 golden tables")
+	}
+	if !maps.Equal(cand.DedupViewDigests, v1.DedupViewDigests) {
+		t.Fatalf("v0alpha3 candidate dedup_view_digests differ from v1.0.0 golden:\n  cand=%v\n  v1=%v", cand.DedupViewDigests, v1.DedupViewDigests)
+	}
+	if !slices.Equal(cand.CompanionViews, v1.CompanionViews) {
+		t.Fatalf("v0alpha3 candidate companion_views = %v, want %v", cand.CompanionViews, v1.CompanionViews)
+	}
+	if !slices.Equal(cand.CompanionTVFs, v1.CompanionTVFs) {
+		t.Fatalf("v0alpha3 candidate companion_tvfs = %v, want %v", cand.CompanionTVFs, v1.CompanionTVFs)
+	}
+
+	// Companion views and TVFs may only evolve additively within v1.0.0; verify
+	// that every view/TVF outside the additive GenAI v1.40+ log/trajectory
+	// evolutions keeps its exact v0alpha3 digest.
+	additiveViewUpdates := map[string]bool{
+		GenAILogsViewName:            true,
+		GenAIAgentTrajectoryViewName: true,
+	}
+	for name, candDigest := range cand.CompanionViewDigests {
+		v1Digest := v1.CompanionViewDigests[name]
+		if !additiveViewUpdates[name] && candDigest != v1Digest {
+			t.Errorf("unchanged companion view %q digest drifted from v0alpha3 candidate (%s != %s)", name, v1Digest, candDigest)
+		}
+	}
+	additiveTVFUpdates := map[string]bool{
+		GenAILogsTVFName:            true,
+		GenAIAgentTrajectoryTVFName: true,
+	}
+	for name, candDigest := range cand.CompanionTVFDigests {
+		v1Digest := v1.CompanionTVFDigests[name]
+		if !additiveTVFUpdates[name] && candDigest != v1Digest {
+			t.Errorf("unchanged companion TVF %q digest drifted from v0alpha3 candidate (%s != %s)", name, v1Digest, candDigest)
+		}
 	}
 }
 

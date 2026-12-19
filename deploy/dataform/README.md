@@ -703,6 +703,32 @@ enabled; on hourly `otel_spans`, keep expiration `<= 416` days or choose `DAY`
 at table creation for up to 10,000 daily partitions (~27 years) to satisfy
 Terraform's `hourly_partition_limit` check).
 
+**Upgrading `m_gen_ai_agent_trajectory` for cache-token columns.** Because an
+incremental run executes `DELETE` + `INSERT` without altering existing table
+schemas, existing deployments upgrading to include
+`gen_ai_usage_cache_read_input_tokens` and
+`gen_ai_usage_cache_creation_input_tokens` must either run
+`dataform run --tags otel_marts --full-refresh` once (for unprotected
+deployments that do not need to preserve expired history), or add the two
+nullable `INT64` columns in place to both `stg_spans_dedup` and
+`m_gen_ai_agent_trajectory` before the next scheduled incremental run
+(preserving expired history and required for `protected: true` tables):
+
+```sql
+ALTER TABLE `<project>.<dataset>.stg_spans_dedup`
+  ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_read_input_tokens INT64,
+  ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_creation_input_tokens INT64;
+
+ALTER TABLE `<project>.<dataset>.m_gen_ai_agent_trajectory`
+  ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_read_input_tokens INT64,
+  ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_creation_input_tokens INT64;
+```
+
+Before that first post-upgrade incremental run, apply the same raw-retention
+check above: confirm `stg_run_window` has no uncommitted `is_committed = FALSE`
+row and keep `window_start` and `DATE(window_start)` inside raw span retention
+(historical rows keep `NULL` cache-token counts until recomputed).
+
 Other structural changes follow BigQuery table rules rather than
 `--full-refresh` (incremental runs execute `DELETE` + `INSERT` within the
 existing table definition without changing schema, clustering, or

@@ -5,6 +5,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	bq "cloud.google.com/go/bigquery"
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -491,15 +493,37 @@ func TestTerraformOtelSchemaLabelsContract(t *testing.T) {
 		t.Errorf("variables.tf variable \"labels\" validation must cap custom labels at 60; got:\n%s", labelsBlock)
 	}
 
+	schemaVerBlock := testsupport.TerraformBlock(vars, `variable "schema_version"`)
+	if schemaVerBlock == "" {
+		t.Fatal(`variables.tf declares no variable "schema_version"`)
+	}
+	for _, attr := range []struct{ name, want string }{
+		{"type", "string"},
+		{"default", `"1.0.0"`},
+		{"nullable", "false"},
+	} {
+		if got := testsupport.TerraformAttribute(schemaVerBlock, attr.name); got != attr.want {
+			t.Errorf(`variables.tf variable "schema_version" %s = %q, want %q`, attr.name, got, attr.want)
+		}
+	}
+	if !strings.Contains(schemaVerBlock, `contains(["1.0.0", "1.1.0"], var.schema_version)`) {
+		t.Errorf(`variables.tf variable "schema_version" validation must allow exactly ["1.0.0", "1.1.0"]; got:\n%s`, schemaVerBlock)
+	}
+
 	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
 	for _, want := range []string{
 		`otel_schema_major   = "1"`,
 		`otel_schema_minor   = "0"`,
 		`otel_schema_patch   = "0"`,
 		`otel_schema_variant = "default"`,
+		`effective_otel_schema_labels =`,
+		`var.schema_version == "1.1.0"`,
+		`merge(local.otel_schema_labels, { otel_schema_minor = "1" })`,
+		`v1_1_is_truncated_field =`,
+		`[{ name = "is_truncated", type = "BOOL", mode = "NULLABLE" }]`,
 	} {
 		if !strings.Contains(mainTF, want) {
-			t.Errorf("deploy/terraform/main.tf missing %s in local.otel_schema_labels", want)
+			t.Errorf("deploy/terraform/main.tf missing %s", want)
 		}
 	}
 
@@ -509,8 +533,8 @@ func TestTerraformOtelSchemaLabelsContract(t *testing.T) {
 			t.Errorf("main.tf missing table resource %s", table)
 			continue
 		}
-		if got := testsupport.TerraformAttribute(block, "labels"); got != "merge(var.labels, local.otel_schema_labels)" {
-			t.Errorf("main.tf %s labels = %q, want %q", table, got, "merge(var.labels, local.otel_schema_labels)")
+		if got := testsupport.TerraformAttribute(block, "labels"); got != "merge(var.labels, local.effective_otel_schema_labels)" {
+			t.Errorf("main.tf %s labels = %q, want %q", table, got, "merge(var.labels, local.effective_otel_schema_labels)")
 		}
 		for _, legacy := range []string{`"payload_refs"`, `"attributes_schema"`, `"metric_metadata_schema"`, `"filtered_attributes_schema"`, `"record_fingerprint"`, `"schema_version"`} {
 			if strings.Contains(block, legacy) {
@@ -2250,6 +2274,8 @@ func TestTerraformOffloadBucketContract(t *testing.T) {
 		`"NAM4"`,
 		`"principalSet://goog/public:all"`,
 		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 91",
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 121",
+		"one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 181",
 	} {
 		if !strings.Contains(tfTest, want) {
 			t.Errorf("deploy/terraform/tests/offload_bucket.tftest.hcl does not cover %s", want)
@@ -2448,6 +2474,8 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"`quarantine_partition_expiration_days`",
 		"principalSet://goog/public:all",
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
+		"terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'",
+		"non-authoritative",
 		"+ 1",
 		"matches_prefix",
 		"ForceNew",
@@ -2465,5 +2493,167 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 	sideBySide := testsupport.FirstCapture(`(?s)\n### Side-by-Side Workspaces in One GCP Project\n(.*?)(?:\n##+ |\z)`, readme)
 	if !strings.Contains(sideBySide, "google_kms_crypto_key_iam_member.offload_gcs_cmek[0]") {
 		t.Error("the Side-by-Side Workspaces section does not mention google_kms_crypto_key_iam_member.offload_gcs_cmek[0] alongside bq_encryptor[0]")
+	}
+}
+
+// TestTerraformSchemaV1_1NoopContract verifies that:
+//  1. deploy/terraform/main.tf under schema_version = "1.0.0" and "1.1.0"
+//     matches schema.*TableSchemaForContract(ContractV1/ContractV1_1) and
+//     internal/schema/testdata/v1.1.0_golden.json column-for-column.
+//  2. deploy/terraform/tests/schema_v1_1_noop.tftest.hcl exercises genuine
+//     stateful schema_version = "1.0.0" -> "1.1.0" upgrades with CLS enabled,
+//     idempotent v1.1.0 re-plan, invalid schema_version rejection, and GenAI
+//     v1.40+ log/trajectory view and TVF projections (without tautological
+//     test-side schema concatenation).
+func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+
+	type tfTopCol struct {
+		name, typ, mode string
+	}
+	extractTopCols := func(table string, v11 bool) []tfTopCol {
+		t.Helper()
+		block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+table+`"`)
+		if block == "" {
+			t.Fatalf("main.tf missing table resource %s", table)
+		}
+		var cols []tfTopCol
+		inlineColRE := regexp.MustCompile(`^    (?:merge\()?\{ name = "(\w+)", type = "(\w+)", mode = "(\w+)"`)
+		recNameRE := regexp.MustCompile(`^      name = "(\w+)"$`)
+		recTypeRE := regexp.MustCompile(`^      type = "(\w+)"$`)
+		recModeRE := regexp.MustCompile(`^      mode = "(\w+)"$`)
+		lines := strings.Split(block, "\n")
+		for i := 0; i < len(lines); i++ {
+			line := lines[i]
+			if m := inlineColRE.FindStringSubmatch(line); m != nil {
+				cols = append(cols, tfTopCol{name: m[1], typ: m[2], mode: m[3]})
+				continue
+			}
+			if line == "    {" && i+3 < len(lines) {
+				nm := recNameRE.FindStringSubmatch(lines[i+1])
+				tm := recTypeRE.FindStringSubmatch(lines[i+2])
+				mm := recModeRE.FindStringSubmatch(lines[i+3])
+				if nm != nil && tm != nil && mm != nil {
+					cols = append(cols, tfTopCol{name: nm[1], typ: tm[1], mode: mm[1]})
+				}
+			}
+		}
+		hasV11Concat := strings.Contains(block, "], local.v1_1_is_truncated_field))")
+		if v11 && hasV11Concat {
+			cols = append(cols, tfTopCol{name: "is_truncated", typ: "BOOL", mode: "NULLABLE"})
+		}
+		return cols
+	}
+	normType := func(t string) string {
+		switch t {
+		case "STRUCT":
+			return "RECORD"
+		case "DOUBLE":
+			return "FLOAT64"
+		default:
+			return t
+		}
+	}
+	protoTopCols := func(ts *storagepb.TableSchema) []tfTopCol {
+		out := make([]tfTopCol, 0, len(ts.GetFields()))
+		for _, f := range ts.GetFields() {
+			out = append(out, tfTopCol{
+				name: f.GetName(),
+				typ:  normType(f.GetType().String()),
+				mode: f.GetMode().String(),
+			})
+		}
+		return out
+	}
+
+	// Verify v1.0.0 and v1.1.0 Terraform table schemas against Go contracts.
+	for _, tc := range []struct {
+		table   string
+		forVer  func(schema.Contract) *storagepb.TableSchema
+		wantV11 bool
+	}{
+		{"otel_spans", schema.SpansTableSchemaForContract, true},
+		{"otel_logs", schema.LogsTableSchemaForContract, true},
+		{"otel_metrics", schema.MetricsTableSchemaForContract, true},
+		{"otel_quarantine", schema.QuarantineTableSchemaForContract, false},
+	} {
+		gotV10 := extractTopCols(tc.table, false)
+		wantV10 := protoTopCols(tc.forVer(schema.ContractV1))
+		if !slices.Equal(gotV10, wantV10) {
+			t.Errorf("main.tf %s (schema_version=1.0.0) columns = %v, want %v", tc.table, gotV10, wantV10)
+		}
+		gotV11 := extractTopCols(tc.table, true)
+		wantV11 := protoTopCols(tc.forVer(schema.ContractV1_1))
+		if !slices.Equal(gotV11, wantV11) {
+			t.Errorf("main.tf %s (schema_version=1.1.0) columns = %v, want %v", tc.table, gotV11, wantV11)
+		}
+		if has := slices.ContainsFunc(gotV11, func(c tfTopCol) bool { return c.name == "is_truncated" }); has != tc.wantV11 {
+			t.Errorf("main.tf %s (schema_version=1.1.0) has is_truncated = %v, want %v", tc.table, has, tc.wantV11)
+		}
+	}
+
+	// Verify v1.1.0 Terraform table schemas against v1.1.0_golden.json.
+	var goldenV11 struct {
+		Tables []struct {
+			Name   string `json:"name"`
+			Fields []struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+				Mode string `json:"mode"`
+			} `json:"fields"`
+		} `json:"tables"`
+	}
+	if err := json.Unmarshal([]byte(testsupport.ReadRepoText(t, "internal/schema/testdata/v1.1.0_golden.json")), &goldenV11); err != nil {
+		t.Fatalf("unmarshal v1.1.0_golden.json: %v", err)
+	}
+	for _, tbl := range goldenV11.Tables {
+		want := make([]tfTopCol, 0, len(tbl.Fields))
+		for _, f := range tbl.Fields {
+			want = append(want, tfTopCol{name: f.Name, typ: normType(f.Type), mode: f.Mode})
+		}
+		if got := extractTopCols(tbl.Name, true); !slices.Equal(got, want) {
+			t.Errorf("main.tf %s (schema_version=1.1.0) drifted from v1.1.0_golden.json:\ngot:  %v\nwant: %v", tbl.Name, got, want)
+		}
+	}
+
+	tfTest := testsupport.ReadRepoText(t, "deploy/terraform/tests/schema_v1_1_noop.tftest.hcl")
+	if strings.Contains(tfTest, "concat(") {
+		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert module-rendered schema_version = \"1.1.0\" schemas rather than test-side concat(...)")
+	}
+	for _, want := range []string{
+		`mock_provider "google"`,
+		`mock_resource "google_data_catalog_taxonomy"`,
+		`mock_resource "google_data_catalog_policy_tag"`,
+		`run "cls_v1_0_baseline_apply"`,
+		`run "cls_v1_0_to_v1_1_additive_upgrade_apply"`,
+		`run "cls_v1_1_noop_replan"`,
+		`schema_version               = "1.0.0"`,
+		`schema_version               = "1.1.0"`,
+		`expect_failures = [var.schema_version]`,
+		"enable_column_level_security = true",
+		"google_bigquery_table.otel_spans.schema",
+		"google_bigquery_table.otel_logs.schema",
+		"google_bigquery_table.otel_metrics.schema",
+		"google_bigquery_table.otel_quarantine.schema",
+		`"is_truncated"`,
+		`"BOOL"`,
+		`"NULLABLE"`,
+		"policyTags",
+		"output.policy_tag_id",
+		`labels["otel_schema_minor"] == "1"`,
+		"gen_ai_usage_cache_read_input_tokens",
+		"gen_ai_usage_cache_creation_input_tokens",
+		"gen_ai_input_messages",
+		"gen_ai_output_messages",
+		"gen_ai_system_instructions",
+		"gen_ai_tool_call_id",
+		"gen_ai_tool_name",
+		"gen_ai_evaluation_name",
+		"gen_ai_evaluation_score",
+		"gen_ai.evaluation.name",
+	} {
+		if !strings.Contains(tfTest, want) {
+			t.Errorf("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl does not cover %s", want)
+		}
 	}
 }
