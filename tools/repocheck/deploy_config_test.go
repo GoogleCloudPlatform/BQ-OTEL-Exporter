@@ -499,6 +499,13 @@ var helmFuncs = template.FuncMap{
 	"upper":      strings.ToUpper,
 	"trim":       strings.TrimSpace,
 	"regexMatch": regexp.MatchString,
+	"regexReplaceAll": func(pattern, s, repl string) (string, error) {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return "", err
+		}
+		return re.ReplaceAllString(s, repl), nil
+	},
 	"dict": func(kv ...any) map[string]any {
 		m := make(map[string]any, len(kv)/2)
 		for i := 0; i+1 < len(kv); i += 2 {
@@ -3509,6 +3516,46 @@ func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) 
 				wantErr: "absolute directory path",
 			},
 			{
+				name:    "mountPath with .. segment rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/var/../etc/otel"},
+				wantErr: "'.' or '..'",
+			},
+			{
+				name:    "mountPath with . segment rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/etc/./otel"},
+				wantErr: "'.' or '..'",
+			},
+			{
+				name:    "mountPath ending in /. rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/foo/."},
+				wantErr: "'.' or '..'",
+			},
+			{
+				name:    "mountPath ending in /.. rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/foo/.."},
+				wantErr: "'.' or '..'",
+			},
+			{
+				name:    "mountPath with leading repeated slashes rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "//etc/otel"},
+				wantErr: "absolute directory path",
+			},
+			{
+				name:    "mountPath with interior repeated slashes rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/var//lib"},
+				wantErr: "absolute directory path",
+			},
+			{
+				name:    "mountPath with trailing slash rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/var/run/secrets/"},
+				wantErr: "absolute directory path",
+			},
+			{
+				name:    "relative mountPath rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "var/run/secrets"},
+				wantErr: "absolute directory path",
+			},
+			{
 				name:    "whitespace-only impersonateServiceAccount rejected",
 				creds:   map[string]any{"secretName": "s", "impersonateServiceAccount": "   "},
 				wantErr: "whitespace-only",
@@ -3640,6 +3687,27 @@ func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) 
 			if mountPaths["tls-client"] != "/etc/otel-tls/client" || !mountReadOnly["tls-client"] {
 				t.Errorf("persistentQueue=%v: tls-client volumeMount = (path=%q, readOnly=%v), want (/etc/otel-tls/client, true)", pqEnabled, mountPaths["tls-client"], mountReadOnly["tls-client"])
 			}
+			volumes, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "volumes").([]any)
+			secretVolumes := map[string]map[string]any{}
+			for _, v := range volumes {
+				vm, _ := v.(map[string]any)
+				if name, _ := vm["name"].(string); name != "" {
+					if sec, ok := vm["secret"].(map[string]any); ok {
+						secretVolumes[name] = sec
+					}
+				}
+			}
+			wantTLSCAItems := []any{map[string]any{"key": "ca.crt", "path": "ca.crt"}}
+			if sec := secretVolumes["tls-ca"]; sec == nil || sec["secretName"] != "corp-ca-secret" || !reflect.DeepEqual(sec["items"], wantTLSCAItems) {
+				t.Errorf("persistentQueue=%v: tls-ca Secret volume = %#v, want secretName=corp-ca-secret items=%#v", pqEnabled, sec, wantTLSCAItems)
+			}
+			wantTLSClientItems := []any{
+				map[string]any{"key": "tls.crt", "path": "tls.crt"},
+				map[string]any{"key": "tls.key", "path": "tls.key"},
+			}
+			if sec := secretVolumes["tls-client"]; sec == nil || sec["secretName"] != "corp-mtls-secret" || !reflect.DeepEqual(sec["items"], wantTLSClientItems) {
+				t.Errorf("persistentQueue=%v: tls-client Secret volume = %#v, want secretName=corp-mtls-secret items=%#v", pqEnabled, sec, wantTLSClientItems)
+			}
 		}
 	})
 
@@ -3663,6 +3731,16 @@ func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) 
 				name:    "certFile without keyFile",
 				tls:     map[string]any{"certFile": "/etc/client.crt"},
 				wantErr: "must be set together",
+			},
+			{
+				name:    "keyFile without certFile",
+				tls:     map[string]any{"keyFile": "/etc/client.key"},
+				wantErr: "must be set together",
+			},
+			{
+				name:    "clientSecretName and keyFile both set",
+				tls:     map[string]any{"clientSecretName": "mtls", "keyFile": "/etc/client.key"},
+				wantErr: "endpoint.tls.clientSecretName",
 			},
 			{
 				name:    "caMountPath under /etc/otel rejected",
@@ -3723,6 +3801,30 @@ func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) 
 				},
 				wantErr: "must not collide or overlap",
 			},
+			{
+				name: "trailing slash persistentQueue.mountPath equals credentials mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/var/lib/otel/queue/"},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/var/lib/otel/queue"},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
+			{
+				name: "trailing slash persistentQueue.mountPath is ancestor of credentials mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/var/lib/otel/queue/"},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/var/lib/otel/queue/creds"},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
+			{
+				name: "trailing slash persistentQueue.mountPath nested under tls-ca mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/var/lib/otel/queue/"},
+					"endpoint":        map[string]any{"tls": map[string]any{"caSecretName": "ca", "caMountPath": "/var/lib/otel"}},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				values := helmValues(t, tc.overrides)
@@ -3731,6 +3833,269 @@ func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) 
 				}
 			})
 		}
+
+		// Single-character root directories (/a and /a/b) and non-overlapping
+		// sibling paths with trailing slashes on persistentQueue.mountPath are valid.
+		for _, tc := range []struct {
+			name      string
+			overrides map[string]any
+			wantFile  string
+		}{
+			{
+				name: "single-char root dir /a for secret mount and /b for persistentQueue",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/b"},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/a"},
+				},
+				wantFile: "/a/credentials.json",
+			},
+			{
+				name: "single-char nested dir /a/b for secret mount and trailing-slash sibling persistentQueue",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/var/lib/otel/queue/"},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/a/b"},
+				},
+				wantFile: "/a/b/credentials.json",
+			},
+			{
+				name: "trailing-slash persistentQueue does not collide with sibling directory",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": "/var/lib/otel/queue/"},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/var/lib/otel/queue2"},
+				},
+				wantFile: "/var/lib/otel/queue2/credentials.json",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				values := helmValues(t, tc.overrides)
+				doc := helmCollectorConfigWithValues(t, values)
+				cfg := decodeExporterConfig(t, tc.name, exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+				if cfg.Credentials.File != tc.wantFile {
+					t.Errorf("credentials.file = %q, want %q", cfg.Credentials.File, tc.wantFile)
+				}
+				if _, err := renderHelmTemplateWithValuesErr(t, "deployment.yaml", values); err != nil {
+					t.Errorf("deployment.yaml unexpectedly failed: %v", err)
+				}
+			})
+		}
+
+		// Invalid persistentQueue.mountPath values fail closed in both configmap.yaml and deployment.yaml.
+		for _, tc := range []struct {
+			name      string
+			mountPath string
+			wantErr   string
+		}{
+			{name: "root /", mountPath: "/", wantErr: "absolute directory path"},
+			{name: "relative path", mountPath: "var/lib/otel/queue", wantErr: "absolute directory path"},
+			{name: "leading repeated slashes", mountPath: "//var/lib/otel/queue", wantErr: "absolute directory path"},
+			{name: "interior repeated slashes", mountPath: "/var//lib/otel/queue", wantErr: "absolute directory path"},
+			{name: "trailing repeated slashes", mountPath: "/var/lib/otel/queue//", wantErr: "absolute directory path"},
+			{name: "dotdot segment", mountPath: "/var/../etc/otel", wantErr: "'.' or '..'"},
+			{name: "dot segment", mountPath: "/etc/./otel", wantErr: "'.' or '..'"},
+			{name: "trailing dot segment", mountPath: "/foo/.", wantErr: "'.' or '..'"},
+			{name: "trailing dotdot segment", mountPath: "/foo/..", wantErr: "'.' or '..'"},
+			{name: "exact /etc/otel", mountPath: "/etc/otel", wantErr: "/etc/otel"},
+			{name: "trailing slash /etc/otel/", mountPath: "/etc/otel/", wantErr: "/etc/otel"},
+			{name: "parent /etc/", mountPath: "/etc/", wantErr: "/etc/otel"},
+			{name: "child /etc/otel/queue", mountPath: "/etc/otel/queue", wantErr: "/etc/otel"},
+		} {
+			t.Run("persistentQueue.mountPath "+tc.name, func(t *testing.T) {
+				values := helmValues(t, map[string]any{
+					"persistentQueue": map[string]any{"enabled": true, "mountPath": tc.mountPath},
+				})
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("%s err = %v, want error containing %q", tmpl, err, tc.wantErr)
+					}
+				}
+			})
+		}
+
+		// Render-time guards matching Config.Validate() for autoCreateCompanionTVFs and endpoint.tls URL scoping.
+		t.Run("autoCreateCompanionTVFs requires autoCreateTables", func(t *testing.T) {
+			for _, tablesVal := range []any{false, "false", nil} {
+				values := helmValues(t, map[string]any{
+					"bigquery": map[string]any{
+						"autoCreateTables":        tablesVal,
+						"autoCreateCompanionTVFs": true,
+					},
+				})
+				if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", values); err == nil || !strings.Contains(err.Error(), "bigquery.autoCreateCompanionTVFs requires bigquery.autoCreateTables") {
+					t.Errorf("autoCreateTables=%#v: configmap.yaml err = %v, want autoCreateTables guard", tablesVal, err)
+				}
+			}
+			for _, tablesVal := range []any{true, "true"} {
+				values := helmValues(t, map[string]any{
+					"bigquery": map[string]any{
+						"autoCreateTables":        tablesVal,
+						"autoCreateCompanionTVFs": true,
+					},
+				})
+				doc := helmCollectorConfigWithValues(t, values)
+				cfg := decodeExporterConfig(t, "autoCreateCompanionTVFs positive", exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+				if !cfg.AutoCreate.Tables || !cfg.AutoCreate.CompanionTVFs {
+					t.Errorf("autoCreateTables=%#v: decoded auto_create = %+v, want both true", tablesVal, cfg.AutoCreate)
+				}
+			}
+		})
+
+		t.Run("endpoint.tls serverNameOverride and private CA multi-plane guards match Config.Validate", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				overrides map[string]any
+				wantErr   string
+			}{
+				{
+					name: "serverNameOverride without endpoint.url",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"serverNameOverride": "psc.internal"},
+						},
+					},
+					wantErr: "endpoint.tls.serverNameOverride requires endpoint.url",
+				},
+				{
+					name: "serverNameOverride with scheme-only endpoint.url",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"url":      "https://",
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"serverNameOverride": "psc.internal"},
+						},
+					},
+					wantErr: "endpoint.tls.serverNameOverride requires endpoint.url",
+				},
+				{
+					name: "serverNameOverride without endpoint.adminURL even with includeSystemCACertsPool",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"url": "bigquerystorage.psc.internal:443",
+							"tls": map[string]any{
+								"serverNameOverride":       "psc.internal",
+								"includeSystemCACertsPool": true,
+							},
+						},
+					},
+					wantErr: "endpoint.tls.serverNameOverride requires endpoint.adminURL",
+				},
+				{
+					name: "serverNameOverride with offload.enabled without endpoint.storageURL",
+					overrides: map[string]any{
+						"offload": map[string]any{"enabled": true, "bucket": "bkt"},
+						"endpoint": map[string]any{
+							"url":      "bigquerystorage.psc.internal:443",
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"serverNameOverride": "psc.internal"},
+						},
+					},
+					wantErr: "endpoint.tls.serverNameOverride requires endpoint.storageURL when offload.enabled is true",
+				},
+				{
+					name: "private-only CA with endpoint.url only missing adminURL",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"url": "bigquerystorage.psc.internal:443",
+							"tls": map[string]any{"caSecretName": "corp-ca"},
+						},
+					},
+					wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.adminURL",
+				},
+				{
+					name: "private-only CA file with endpoint.adminURL only missing url",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"caFile": "/etc/ssl/corp-ca.crt"},
+						},
+					},
+					wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.url",
+				},
+				{
+					name: "private-only CA with endpoint.storageURL only missing url",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"storageURL": "https://storage.psc.internal",
+							"tls":        map[string]any{"caSecretName": "corp-ca"},
+						},
+					},
+					wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.url",
+				},
+				{
+					name: "private-only CA with offload.enabled missing storageURL",
+					overrides: map[string]any{
+						"offload": map[string]any{"enabled": true, "bucket": "bkt"},
+						"endpoint": map[string]any{
+							"url":      "bigquerystorage.psc.internal:443",
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"caSecretName": "corp-ca"},
+						},
+					},
+					wantErr: "endpoint.tls private CA with custom endpoint overrides requires endpoint.storageURL when offload.enabled is true",
+				},
+			} {
+				t.Run("reject "+tc.name, func(t *testing.T) {
+					values := helmValues(t, tc.overrides)
+					if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("configmap.yaml err = %v, want error containing %q", err, tc.wantErr)
+					}
+				})
+			}
+
+			// Positive cases: must render cleanly AND pass Config.Validate() with zero false positives.
+			for _, tc := range []struct {
+				name      string
+				overrides map[string]any
+			}{
+				{
+					name: "private-only CA with no endpoint overrides (default public endpoints)",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"tls": map[string]any{"caSecretName": "corp-proxy-ca"},
+						},
+					},
+				},
+				{
+					name: "private CA with includeSystemCACertsPool=true and partial endpoint override + offload",
+					overrides: map[string]any{
+						"offload": map[string]any{"enabled": true, "bucket": "bkt"},
+						"endpoint": map[string]any{
+							"url": "bigquerystorage.psc.internal:443",
+							"tls": map[string]any{
+								"caSecretName":             "corp-ca",
+								"includeSystemCACertsPool": true,
+							},
+						},
+					},
+				},
+				{
+					name: "private-only CA with url + adminURL and offload disabled",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"url":      "bigquerystorage.psc.internal:443",
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"caFile": "/etc/ssl/corp-ca.crt"},
+						},
+					},
+				},
+				{
+					name: "serverNameOverride with url + adminURL and offload disabled",
+					overrides: map[string]any{
+						"endpoint": map[string]any{
+							"url":      "bigquerystorage.psc.internal:443",
+							"adminURL": "https://bigquery.psc.internal",
+							"tls":      map[string]any{"serverNameOverride": "psc.internal"},
+						},
+					},
+				},
+			} {
+				t.Run("accept "+tc.name, func(t *testing.T) {
+					values := helmValues(t, tc.overrides)
+					doc := helmCollectorConfigWithValues(t, values)
+					decodeExporterConfig(t, tc.name, exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+				})
+			}
+		})
 
 		// Strict boolFlag parsing for autoCreateCompanionTVFs and write.backpressure.enabled.
 		strFalseDoc := helmCollectorConfig(t, map[string]any{
@@ -3988,10 +4353,36 @@ func TestHelmHighAvailabilityPDBNetworkPolicyAndTopologySpread(t *testing.T) {
 		if len(ingress) != 2 {
 			t.Fatalf("networkpolicy spec.ingress rules = %d, want 2 (OTLP + health; metrics disabled): %#v", len(ingress), ingress)
 		}
+		otlpRule, _ := ingress[0].(map[string]any)
+		wantOTLPPorts := []any{
+			map[string]any{"protocol": "TCP", "port": 14317},
+			map[string]any{"protocol": "TCP", "port": 14318},
+		}
+		if !reflect.DeepEqual(otlpRule["ports"], wantOTLPPorts) {
+			t.Errorf("networkpolicy OTLP ingress ports = %#v, want %#v", otlpRule["ports"], wantOTLPPorts)
+		}
+		wantIngressFrom := []any{
+			map[string]any{"namespaceSelector": map[string]any{"matchLabels": map[string]any{"env": "prod"}}},
+		}
+		if !reflect.DeepEqual(otlpRule["from"], wantIngressFrom) {
+			t.Errorf("networkpolicy OTLP ingress from = %#v, want %#v", otlpRule["from"], wantIngressFrom)
+		}
+		healthRule, _ := ingress[1].(map[string]any)
+		wantHealthPorts := []any{
+			map[string]any{"protocol": "TCP", "port": 13134},
+		}
+		if !reflect.DeepEqual(healthRule["ports"], wantHealthPorts) {
+			t.Errorf("networkpolicy health ingress ports = %#v, want %#v", healthRule["ports"], wantHealthPorts)
+		}
 		egress, _ := testsupport.YAMLPath(doc, "spec", "egress").([]any)
 		// DNS + HTTPS/443 + 2 GKE metadata server rules (default allowMetadataServer=true) + 1 additionalEgress = 5 rules.
 		if len(egress) != 5 {
 			t.Fatalf("networkpolicy spec.egress rules = %d, want 5 (DNS + 443 + 2 metadata server rules + additionalEgress): %#v", len(egress), egress)
+		}
+		extraEgress, _ := egress[4].(map[string]any)
+		wantExtraPorts := []any{map[string]any{"protocol": "TCP", "port": 8443}}
+		if !reflect.DeepEqual(extraEgress["ports"], wantExtraPorts) {
+			t.Errorf("networkpolicy additionalEgress ports = %#v, want %#v", extraEgress["ports"], wantExtraPorts)
 		}
 		hasMetadataRule := func(rules []any, wantCIDR string, wantPort int) bool {
 			for _, r := range rules {
@@ -4018,11 +4409,22 @@ func TestHelmHighAvailabilityPDBNetworkPolicyAndTopologySpread(t *testing.T) {
 			}
 			return false
 		}
-		if !hasMetadataRule(egress, "169.254.169.254/32", 80) || !hasMetadataRule(egress, "169.254.169.252/32", 988) {
-			t.Errorf("default networkpolicy egress missing GKE metadata server rules (169.254.169.254/32:80 TCP and 169.254.169.252/32:988 TCP): %#v", egress)
+		wantMetadataEndpoints := []struct {
+			cidr string
+			port int
+		}{
+			{"169.254.169.254/32", 80},
+			{"169.254.169.254/32", 8080},
+			{"169.254.169.252/32", 988},
+			{"169.254.169.252/32", 987},
+		}
+		for _, ep := range wantMetadataEndpoints {
+			if !hasMetadataRule(egress, ep.cidr, ep.port) {
+				t.Errorf("default networkpolicy egress missing GKE metadata server rule (%s:%d TCP): %#v", ep.cidr, ep.port, egress)
+			}
 		}
 
-		// allowMetadataServer: false omits both GKE metadata server egress rules.
+		// allowMetadataServer: false omits all GKE metadata server egress rules.
 		noMetaValues := helmValues(t, map[string]any{
 			"networkPolicy": map[string]any{
 				"enabled":             true,
@@ -4034,8 +4436,10 @@ func TestHelmHighAvailabilityPDBNetworkPolicyAndTopologySpread(t *testing.T) {
 		if len(noMetaEgress) != 2 {
 			t.Fatalf("allowMetadataServer=false spec.egress rules = %d, want 2 (DNS + 443): %#v", len(noMetaEgress), noMetaEgress)
 		}
-		if hasMetadataRule(noMetaEgress, "169.254.169.254/32", 80) || hasMetadataRule(noMetaEgress, "169.254.169.252/32", 988) {
-			t.Errorf("allowMetadataServer=false unexpectedly rendered metadata server rules: %#v", noMetaEgress)
+		for _, ep := range wantMetadataEndpoints {
+			if hasMetadataRule(noMetaEgress, ep.cidr, ep.port) {
+				t.Errorf("allowMetadataServer=false unexpectedly rendered metadata server rule (%s:%d TCP): %#v", ep.cidr, ep.port, noMetaEgress)
+			}
 		}
 
 		// Missing or null allowMetadataServer (e.g. helm upgrade --reuse-values) defaults safely to true.
@@ -4051,8 +4455,13 @@ func TestHelmHighAvailabilityPDBNetworkPolicyAndTopologySpread(t *testing.T) {
 				tc.edit(t, v)
 				d := testsupport.ParseYAMLMap(t, tc.name+" networkpolicy.yaml", renderHelmTemplateWithValues(t, "networkpolicy.yaml", v))
 				eg, _ := testsupport.YAMLPath(d, "spec", "egress").([]any)
-				if len(eg) != 4 || !hasMetadataRule(eg, "169.254.169.254/32", 80) || !hasMetadataRule(eg, "169.254.169.252/32", 988) {
-					t.Errorf("%s: spec.egress = %#v, want 4 rules including both GKE metadata server endpoints", tc.name, eg)
+				if len(eg) != 4 {
+					t.Fatalf("%s: spec.egress len = %d, want 4: %#v", tc.name, len(eg), eg)
+				}
+				for _, ep := range wantMetadataEndpoints {
+					if !hasMetadataRule(eg, ep.cidr, ep.port) {
+						t.Errorf("%s: spec.egress missing GKE metadata server endpoint (%s:%d TCP): %#v", tc.name, ep.cidr, ep.port, eg)
+					}
 				}
 			})
 		}
