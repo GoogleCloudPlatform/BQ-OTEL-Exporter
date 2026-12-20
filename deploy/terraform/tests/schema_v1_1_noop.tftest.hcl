@@ -77,20 +77,20 @@ run "v1_0_baseline_and_genai_v1_40_views_plan" {
       google_bigquery_table.otel_quarantine.labels["otel_schema_minor"] == "0" &&
       output.policy_tag_id == null &&
       output.data_policy_id == null &&
-      try(one([
+      !contains(keys(one([
         for sf in one([
           for f in jsondecode(google_bigquery_table.otel_spans.schema) : f if f.name == "status"
         ]).fields : sf if sf.name == "message"
-      ]).policyTags, null) == null &&
-      try(one([
+      ])), "policyTags") &&
+      !contains(keys(one([
         for f in jsondecode(google_bigquery_table.otel_logs.schema) : f if f.name == "severity_text"
-      ]).policyTags, null) == null &&
-      try(one([
+      ])), "policyTags") &&
+      !contains(keys(one([
         for f in jsondecode(google_bigquery_table.otel_quarantine.schema) : f if f.name == "error_message"
-      ]).policyTags, null) == null &&
-      try(one([
+      ])), "policyTags") &&
+      !contains(keys(one([
         for f in jsondecode(google_bigquery_table.otel_quarantine.schema) : f if f.name == "raw_payload"
-      ]).policyTags, null) == null
+      ])), "policyTags")
     )
     error_message = "Default v1.0.0 plan must provision 28/24/37/11 table schemas without is_truncated, stamp otel_schema_minor = \"0\", and attach zero CLS policy tags including nested otel_spans.status.message."
   }
@@ -177,7 +177,7 @@ run "cls_v1_0_baseline_apply" {
       one([
         for f in jsondecode(google_bigquery_table.otel_quarantine.schema) : f if f.name == "raw_payload"
       ]).policyTags.names == [output.policy_tag_id] &&
-      alltrue([for f in jsondecode(google_bigquery_table.otel_metrics.schema) : try(f.policyTags, null) == null])
+      alltrue([for f in jsondecode(google_bigquery_table.otel_metrics.schema) : !contains(keys(f), "policyTags")])
     )
     error_message = "Applying schema_version = \"1.0.0\" with enable_column_level_security = true must provision 28/24/37/11 schemas with otel_schema_minor = \"0\" and attach policyTags.names = [output.policy_tag_id] to all four sensitive STRING columns without tagging otel_metrics."
   }
