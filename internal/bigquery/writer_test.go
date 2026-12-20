@@ -10564,8 +10564,8 @@ func TestWriterRoutesBatchToKeptStreamWhileProbeIsCreated(t *testing.T) {
 	w.opts.QuarantineEnabled = true
 	g := newGatedProbeFactory(f)
 	w.factory = g.create
-	defer func() { _ = w.Close() }()
-	defer g.release()
+	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(g.release)
 	ctx := context.Background()
 	kept := exhaustPreconditionPool(t, w, f)
 
@@ -10573,7 +10573,18 @@ func TestWriterRoutesBatchToKeptStreamWhileProbeIsCreated(t *testing.T) {
 	g.arm()
 	w.nextSlot.Store(uint64(kept.index + 1))
 	probe := make(chan AppendOutcome, 1)
+	probeJoined := false
 	go func() { probe <- w.Append(ctx, [][]byte{{1}}) }()
+	t.Cleanup(func() {
+		g.release()
+		if !probeJoined {
+			select {
+			case <-probe:
+			case <-time.After(10 * time.Second):
+				t.Error("probe goroutine did not finish during cleanup")
+			}
+		}
+	})
 	waitClosed(t, g.entered, "the probe's stream creation")
 
 	if out := w.Append(ctx, [][]byte{{2}}); out.Err != nil {
@@ -10584,6 +10595,7 @@ func TestWriterRoutesBatchToKeptStreamWhileProbeIsCreated(t *testing.T) {
 		t.Fatalf("%d stream creations started, want the original, the fresh one and the probe", n)
 	}
 	g.release()
+	probeJoined = true
 	if out := awaitOutcome(t, probe, "the probe"); out.Err != nil {
 		t.Fatalf("probe: %v, want its append acknowledged once its stream exists", out.Err)
 	}
@@ -10600,8 +10612,8 @@ func TestWriterChoosesSlotWithoutStreamWhenNoneIsLive(t *testing.T) {
 	w.opts.StreamPoolSize = 4
 	g := newGatedProbeFactory(f)
 	w.factory = g.create
-	defer func() { _ = w.Close() }()
-	defer g.release()
+	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(g.release)
 
 	failStreamCreations(t, w, 3)
 	// A refusal comes back at once. The deadline only keeps a batch that
@@ -10610,7 +10622,8 @@ func TestWriterChoosesSlotWithoutStreamWhenNoneIsLive(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
+		var refusal *recreateRefusal
+		if out := w.Append(ctx, [][]byte{{1}}); !errors.As(out.Err, &refusal) || !isRecreateRefusal(out.Verdict) {
 			t.Fatalf("%s: verdict %+v (error %v), want a retryable refusal", what, out.Verdict, out.Err)
 		}
 	}
@@ -10622,15 +10635,27 @@ func TestWriterChoosesSlotWithoutStreamWhenNoneIsLive(t *testing.T) {
 	f.setCreateErr(nil)
 	g.arm()
 	probe := make(chan AppendOutcome, 1)
+	probeJoined := false
 	go func() { probe <- w.Append(context.Background(), [][]byte{{1}}) }()
+	t.Cleanup(func() {
+		g.release()
+		if !probeJoined {
+			select {
+			case <-probe:
+			case <-time.After(10 * time.Second):
+				t.Error("probe goroutine did not finish during cleanup")
+			}
+		}
+	})
 	waitClosed(t, g.entered, "the probe's stream creation")
-	for i := range 3 {
+	for i := range 4 {
 		refused(fmt.Sprintf("append %d while the probe is created", i+1))
 	}
 	if n := g.calls.Load(); n != 4 {
 		t.Fatalf("%d stream creations started, want the 3 that failed and the probe", n)
 	}
 	g.release()
+	probeJoined = true
 	if out := awaitOutcome(t, probe, "the probe"); out.Err != nil {
 		t.Fatalf("probe: %v, want its append acknowledged once its stream exists", out.Err)
 	}
@@ -10663,18 +10688,18 @@ func TestWriterWaitsForKeptStreamWhileCreationIsRefused(t *testing.T) {
 	})
 
 	// The second batch's scan starts at a slot without a stream.
+	waiting := make(chan struct{})
+	waitOnce := sync.OnceFunc(func() { close(waiting) })
+	w.onSlotWait = waitOnce
 	second := make(chan AppendOutcome, 1)
 	go func() { second <- w.Append(ctx, [][]byte{{2}}) }()
-	awaitCondition(t, "the second batch to wait for the kept stream's window", func() bool {
-		select {
-		case out := <-second:
-			t.Fatalf("second batch finished while the kept stream was busy: verdict %+v (error %v)", out.Verdict, out.Err)
-		default:
-		}
-		kept.mu.Lock()
-		defer kept.mu.Unlock()
-		return kept.ms != nil && kept.ms.slotSignal != nil
-	})
+	select {
+	case <-waiting:
+	case out := <-second:
+		t.Fatalf("second batch finished while the kept stream was busy: verdict %+v (error %v)", out.Verdict, out.Err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the second batch to wait for the kept stream's window")
+	}
 	release()
 	for _, c := range []struct {
 		what string
@@ -10810,6 +10835,8 @@ func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
 			[]func() *streamSlot{coldTestSlot, liveTestSlot}, 0, none, 0},
 		{"probe after an exhausted precondition", governorExhaustedProbe,
 			[]func() *streamSlot{coldTestSlot, liveTestSlot}, 0, none, 1},
+		{"probe in flight without a live stream skips the probing slot", governorProbing,
+			[]func() *streamSlot{creatingTestSlot, coldTestSlot}, 0, none, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -10826,7 +10853,7 @@ func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
 			if got := w.selectSlot(slots, tc.start, waitOn); got != slots[tc.want] {
 				t.Errorf("selectSlot chose slot %d, want slot %d", got.index, tc.want)
 			}
-			if _, refusal, _ := w.admitStreamCreation(); (refusal != nil) != tc.state.refused {
+			if _, refusal := w.admitStreamCreation(); (refusal != nil) != tc.state.refused {
 				t.Errorf("admitStreamCreation refusal = %v, want refused = %t", refusal, tc.state.refused)
 			}
 		})
@@ -10840,22 +10867,21 @@ func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
 func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 	t.Run("refused with a live stream", func(t *testing.T) {
 		w := newSelectionWriter(governorCooling)
+		waiting := make(chan struct{})
+		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
 		kept := busyTestSlot()
 		slots := []*streamSlot{coldTestSlot(), kept}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		done := make(chan error, 1)
 		go func() { done <- w.waitForAnySlotOrBytes(ctx, slots, 0) }()
-		awaitCondition(t, "the caller to wait for the live stream's window", func() bool {
-			select {
-			case err := <-done:
-				t.Fatalf("returned %v while the only live stream's window was full", err)
-			default:
-			}
-			kept.mu.Lock()
-			defer kept.mu.Unlock()
-			return kept.ms.slotSignal != nil
-		})
+		select {
+		case <-waiting:
+		case err := <-done:
+			t.Fatalf("returned %v while the only live stream's window was full", err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the caller to wait for the live stream's window")
+		}
 		kept.mu.Lock()
 		kept.ms.dispatched = 0
 		w.notifySlotChangeLocked(kept.ms)
@@ -10867,6 +10893,34 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 			}
 		case <-time.After(10 * time.Second):
 			t.Fatal("still waiting after the live stream's window opened")
+		}
+	})
+	t.Run("wall clock wakes when cooldown expires", func(t *testing.T) {
+		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1}}
+		governorState{consecutive: 3, cooldown: 25 * time.Millisecond, refused: true}.apply(w, time.Now())
+		waiting := make(chan struct{})
+		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
+		slots := []*streamSlot{coldTestSlot(), busyTestSlot()}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- w.waitForAnySlotOrBytes(ctx, slots, 0) }()
+		select {
+		case <-waiting:
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("returned %v before cooldown expired", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for waitForAnySlotOrBytes to park")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("returned %v after cooldown expired, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("did not wake when wall-clock cooldown expired")
 		}
 	})
 	for _, tc := range []struct {
@@ -10977,4 +11031,368 @@ func TestWriterPipelinedOutageDoomsOnlyItsOwnStream(t *testing.T) {
 	if out := awaitOutcome(t, batch, "the batch"); out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
 		t.Fatalf("verdict %+v, want uncertain with label %s", out.Verdict, LabelUncertainAck)
 	}
+}
+
+// Two concurrent callers scanning distinct cold slots right as a recreation
+// cooldown expires both see creationsRefused() == false in selectSlot. When
+// one wins the streak's single probe and the other receives a recreateRefusal
+// from acquireSlotStream, the loser must reselect and route onto the kept live
+// stream without permanently failing or logging a spurious refusal warning.
+func TestWriterConcurrentProbeRaceReroutesToKeptStream(t *testing.T) {
+	runOnce := func(t *testing.T, busyKept bool) {
+		t.Helper()
+		clock := newRecreateClock()
+		f := &outageFactory{clock: clock}
+		core, logs := observer.New(zap.WarnLevel)
+		w := newOutageWriter(clock, f, 0)
+		w.opts.StreamPoolSize = 4
+		w.opts.QuarantineEnabled = true
+		w.opts.Logger = zap.New(core)
+		g := newGatedProbeFactory(f)
+		w.factory = g.create
+		t.Cleanup(func() { _ = w.Close() })
+		t.Cleanup(g.release)
+
+		ctx := context.Background()
+		kept := exhaustPreconditionPool(t, w, f)
+		preRaceWarns := logs.Len()
+
+		var (
+			busyResult  *controlledResult
+			busyDone    chan AppendOutcome
+			releaseBusy func()
+		)
+		if busyKept {
+			busyResult = newControlledResult()
+			// Complete the busy request with a transient non-retiring error so
+			// kept's window frees up while the failure streak stays active and
+			// the probe is still in flight.
+			releaseBusy = sync.OnceFunc(func() { busyResult.complete(status.Error(codes.Unavailable, "transient")) })
+			t.Cleanup(releaseBusy)
+			f.setNext(busyResult)
+			w.nextSlot.Store(uint64(kept.index))
+			busyDone = make(chan AppendOutcome, 1)
+			go func() { busyDone <- w.Append(ctx, [][]byte{{9}}) }()
+			t.Cleanup(func() {
+				releaseBusy()
+				if busyDone != nil {
+					<-busyDone
+				}
+			})
+			awaitCondition(t, "kept stream to hold an in-flight request", func() bool {
+				kept.mu.Lock()
+				defer kept.mu.Unlock()
+				return kept.ms != nil && kept.ms.dispatched == 1
+			})
+		}
+
+		// Cooldown expires so selectSlot observes creationsRefused() == false
+		// for both concurrent callers scanning distinct cold slots.
+		clock.Advance(streamRecreateCooldownBase)
+		g.arm()
+		w.nextSlot.Store(uint64(kept.index + 1))
+
+		// Deterministic barrier: hold both callers after selectSlot picks cold
+		// slots, let caller 1 acquire the probe and enter the factory, then
+		// release caller 2 into acquireSlotStream to receive the refusal.
+		var (
+			hookMu         sync.Mutex
+			pickedCold     int
+			bothPickedCold = make(chan struct{})
+			releaseLoser   = make(chan struct{})
+			waitingOnKept  = make(chan struct{})
+			waitOnce       = sync.OnceFunc(func() { close(waitingOnKept) })
+		)
+		w.onSlotWait = waitOnce
+		w.beforeAcquireSlotStream = func(slot *streamSlot) {
+			if slot == kept {
+				return
+			}
+			hookMu.Lock()
+			pickedCold++
+			order := pickedCold
+			if pickedCold == 2 {
+				close(bothPickedCold)
+			}
+			hookMu.Unlock()
+			switch order {
+			case 1:
+				<-bothPickedCold
+			case 2:
+				<-bothPickedCold
+				<-releaseLoser
+			}
+		}
+
+		outcomes := make(chan AppendOutcome, 2)
+		go func() { outcomes <- w.Append(ctx, [][]byte{{1}}) }()
+		go func() { outcomes <- w.Append(ctx, [][]byte{{2}}) }()
+		joinedCount := 0
+		t.Cleanup(func() {
+			g.release()
+			if releaseBusy != nil {
+				releaseBusy()
+			}
+			select {
+			case <-bothPickedCold:
+			default:
+				hookMu.Lock()
+				if pickedCold < 2 {
+					close(bothPickedCold)
+					pickedCold = 2
+				}
+				hookMu.Unlock()
+			}
+			select {
+			case <-releaseLoser:
+			default:
+				close(releaseLoser)
+			}
+			for joinedCount < 2 {
+				<-outcomes
+				joinedCount++
+			}
+		})
+
+		waitClosed(t, bothPickedCold, "both callers to select distinct cold slots")
+		waitClosed(t, g.entered, "first caller to acquire the single probe")
+		close(releaseLoser)
+
+		if busyKept {
+			select {
+			case <-waitingOnKept:
+			case out := <-outcomes:
+				joinedCount++
+				t.Fatalf("second caller exited while kept stream was busy: err=%v verdict=%+v", out.Err, out.Verdict)
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for rerouted second caller to park on busy kept stream")
+			}
+			releaseBusy()
+			outBusy := awaitOutcome(t, busyDone, "busy kept stream request")
+			busyDone = nil
+			if outBusy.Verdict.Class != Retryable || outBusy.Verdict.StreamRecreate {
+				t.Fatalf("busy kept stream request: verdict %+v (err %v), want transient non-retiring error", outBusy.Verdict, outBusy.Err)
+			}
+		}
+
+		out2 := awaitOutcome(t, outcomes, "rerouted caller")
+		joinedCount++
+		if out2.Err != nil || out2.AcknowledgedRows != 1 {
+			t.Fatalf("rerouted caller: ack=%d err=%v verdict=%+v, want clean ack on kept stream",
+				out2.AcknowledgedRows, out2.Err, out2.Verdict)
+		}
+		if g.calls.Load() != 3 {
+			t.Fatalf("factory calls = %d, want 3 (initial, fresh, single probe)", g.calls.Load())
+		}
+		if logs.Len() != preRaceWarns {
+			t.Fatalf("spurious governor warnings logged on internally rerouted refusal: got %d new warnings (%v), want 0",
+				logs.Len()-preRaceWarns, logs.All()[preRaceWarns:])
+		}
+
+		g.release()
+		out1 := awaitOutcome(t, outcomes, "probe caller")
+		joinedCount++
+		if out1.Err != nil || out1.AcknowledgedRows != 1 {
+			t.Fatalf("probe caller: ack=%d err=%v verdict=%+v, want clean ack once probe finishes",
+				out1.AcknowledgedRows, out1.Err, out1.Verdict)
+		}
+	}
+
+	t.Run("free kept stream", func(t *testing.T) {
+		for range 200 {
+			runOnce(t, false)
+		}
+	})
+	t.Run("busy kept stream", func(t *testing.T) {
+		runOnce(t, true)
+	})
+	t.Run("concurrent failure starts cooldown between select and acquire", func(t *testing.T) {
+		clock := newRecreateClock()
+		f := &outageFactory{clock: clock}
+		core, logs := observer.New(zap.WarnLevel)
+		w := newOutageWriter(clock, f, 0)
+		w.opts.StreamPoolSize = 4
+		w.opts.QuarantineEnabled = true
+		w.opts.RetryDisabled = true
+		w.opts.Logger = zap.New(core)
+		t.Cleanup(func() { _ = w.Close() })
+		ctx := context.Background()
+
+		// Warm slots 0 and 1 so two live streams exist while slots 2 and 3 stay cold.
+		for i := range 2 {
+			if out := w.Append(ctx, [][]byte{{byte(i)}}); out.Err != nil {
+				t.Fatalf("warm-up %d failed: %v", i, out.Err)
+			}
+		}
+		// Seed a 2-failure streak whose next failure enters cooldown.
+		governorState{consecutive: immediateStreamRecreates}.apply(w, clock.Now())
+
+		coldSelected := make(chan struct{})
+		resumeCold := make(chan struct{})
+		coldHookOnce := sync.Once{}
+		w.beforeAcquireSlotStream = func(slot *streamSlot) {
+			if slot.index >= 2 {
+				coldHookOnce.Do(func() {
+					close(coldSelected)
+					<-resumeCold
+				})
+			}
+		}
+		// Caller A scans from cold slot 2 while creationsRefused() is still false.
+		w.nextSlot.Store(2)
+		callerA := make(chan AppendOutcome, 1)
+		go func() { callerA <- w.Append(ctx, [][]byte{{42}}) }()
+		callerAJoined := false
+		t.Cleanup(func() {
+			select {
+			case <-resumeCold:
+			default:
+				close(resumeCold)
+			}
+			if !callerAJoined {
+				<-callerA
+			}
+		})
+		waitClosed(t, coldSelected, "caller A to select cold slot before cooldown")
+
+		// Concurrent failure on slot 1 triggers the 3rd failure, starting a 1s
+		// cooldown while slot 0 remains live.
+		f.setAppendErr(tableNotFoundErr(t))
+		w.nextSlot.Store(1)
+		if out := w.Append(ctx, [][]byte{{99}}); !isTerminal(out.Verdict) {
+			t.Fatalf("slot 1 failure: verdict %+v (err %v), want terminal failure", out.Verdict, out.Err)
+		}
+		f.setAppendErr(nil)
+		preResumeWarns := logs.Len()
+
+		// Resume Caller A into acquireSlotStream on cold slot 2: it gets a
+		// Permanent refusal, sees slot 0 is live, and reroutes cleanly.
+		close(resumeCold)
+		outA := awaitOutcome(t, callerA, "caller A")
+		callerAJoined = true
+		if outA.Err != nil || outA.AcknowledgedRows != 1 {
+			t.Fatalf("caller A: ack=%d err=%v verdict=%+v, want clean ack on live slot 0",
+				outA.AcknowledgedRows, outA.Err, outA.Verdict)
+		}
+		if logs.Len() != preResumeWarns {
+			t.Fatalf("spurious warnings logged on reroute: got %d new warnings, want 0", logs.Len()-preResumeWarns)
+		}
+	})
+}
+
+// A refusal suppressed because another slot held a live stream must not consume
+// the one-per-streak/cooldown warning dedup flag: if all live streams later
+// disappear and a subsequent batch genuinely terminates on that refusal, the
+// warning is still logged once.
+func TestWriterReroutedRefusalPreservesWarningForLaterTerminalRefusal(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock}
+	core, logs := observer.New(zap.WarnLevel)
+	w := newOutageWriter(clock, f, 10*time.Second)
+	w.opts.StreamPoolSize = 4
+	w.opts.QuarantineEnabled = true
+	w.opts.Logger = zap.New(core)
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(g.release)
+
+	ctx := context.Background()
+	kept := exhaustPreconditionPool(t, w, f)
+
+	// Advance past RetryHorizon so the next refused creation sees horizonExpiredLocked.
+	clock.Advance(15 * time.Second)
+	g.arm()
+	w.nextSlot.Store(uint64(kept.index + 1))
+
+	var (
+		hookMu         sync.Mutex
+		pickedCold     int
+		bothPickedCold = make(chan struct{})
+		releaseLoser   = make(chan struct{})
+	)
+	w.beforeAcquireSlotStream = func(slot *streamSlot) {
+		if slot == kept {
+			return
+		}
+		hookMu.Lock()
+		pickedCold++
+		order := pickedCold
+		if pickedCold == 2 {
+			close(bothPickedCold)
+		}
+		hookMu.Unlock()
+		switch order {
+		case 1:
+			<-bothPickedCold
+		case 2:
+			<-bothPickedCold
+			<-releaseLoser
+		}
+	}
+
+	// Hold the kept stream's append so it does NOT clear the streak via clean ack
+	// before we verify the reroute suppressed the horizon warning.
+	keptRes := newControlledResult()
+	completeKept := sync.OnceFunc(func() { keptRes.complete(status.Error(codes.Canceled, "retired")) })
+	f.setNext(keptRes)
+	f.setCreateErr(tableNotFoundErr(t))
+
+	outcomes := make(chan AppendOutcome, 2)
+	go func() { outcomes <- w.Append(ctx, [][]byte{{1}}) }()
+	go func() { outcomes <- w.Append(ctx, [][]byte{{2}}) }()
+	t.Cleanup(func() {
+		g.release()
+		completeKept()
+		select {
+		case <-bothPickedCold:
+		default:
+			hookMu.Lock()
+			if pickedCold < 2 {
+				close(bothPickedCold)
+				pickedCold = 2
+			}
+			hookMu.Unlock()
+		}
+		select {
+		case <-releaseLoser:
+		default:
+			close(releaseLoser)
+		}
+		<-outcomes
+		<-outcomes
+	})
+
+	waitClosed(t, bothPickedCold, "both callers to pick cold slots")
+	waitClosed(t, g.entered, "probe to start")
+	close(releaseLoser)
+
+	// Second caller reroutes onto kept and dispatches keptRes.
+	awaitCondition(t, "rerouted caller to dispatch on kept stream", func() bool {
+		kept.mu.Lock()
+		defer kept.mu.Unlock()
+		return kept.ms != nil && kept.ms.dispatched == 1
+	})
+	if n := logs.FilterMessageSnippet("outlived the retry horizon").Len(); n != 0 {
+		t.Fatalf("horizon warning logged on rerouted refusal (%d), want 0", n)
+	}
+
+	// Retire the kept stream so no live stream remains while probe is still held.
+	kept.mu.Lock()
+	keptGen := kept.ms
+	kept.mu.Unlock()
+	w.retireStream(kept, keptGen)
+	completeKept()
+
+	// Now no live stream exists while the probe is still in flight and the
+	// horizon is expired: a third batch genuinely terminates with the horizon
+	// refusal and MUST emit the retry horizon warning once.
+	out3 := w.Append(ctx, [][]byte{{3}})
+	if !isTerminal(out3.Verdict) {
+		t.Fatalf("third caller without live stream: verdict %+v (err %v), want permanent horizon refusal", out3.Verdict, out3.Err)
+	}
+	if n := logs.FilterMessageSnippet("outlived the retry horizon").Len(); n != 1 {
+		t.Fatalf("horizon warnings after terminal refusal = %d, want 1", n)
+	}
+	g.release()
 }

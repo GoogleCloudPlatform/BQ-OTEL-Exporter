@@ -122,8 +122,10 @@ retryable/uncertain errors) so retries are never multiplied across layers.
   `retry_on_failure.max_elapsed_time` (`900s` default) expires. A bare
   `FailedPrecondition`, without a stream error such as `STREAM_FINALIZED`,
   gets one fresh stream per outage: if that stream fails the same way, the
-  writer keeps it instead of opening more, and with quarantine enabled the
-  batch is quarantined at once.
+  writer keeps it instead of opening more. With `quarantine.enabled` set to
+  `true`, the batch is quarantined at once; with quarantine disabled, retries
+  continue on that kept stream until `retry_on_failure.max_elapsed_time`
+  (`900s` default) expires and drops the batch.
 - **Remediation:**
   1. Confirm the table still exists and Terraform `deletion_protection` is
      enabled in production.
