@@ -164,6 +164,7 @@ bigquery/full:
     max_collection_size: 4096
     max_value_bytes: 262144
     max_attribute_key_bytes: 4096
+    on_oversize: reject
   sending_queue:
     enabled: true
     num_consumers: 10

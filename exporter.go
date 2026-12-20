@@ -46,7 +46,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/protobuf/proto"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
@@ -382,14 +381,11 @@ func (e *signalExporter) signalName() string {
 // signalForSchema names the signal an exporter instance serves for the
 // closed signal label on self-telemetry.
 func signalForSchema(s *storagepb.TableSchema) string {
-	switch {
-	case proto.Equal(s, schema.LogsTableSchema()):
-		return schema.SignalLogs
-	case proto.Equal(s, schema.MetricsTableSchema()):
-		return schema.SignalMetrics
-	default:
-		return schema.SignalSpans
+	sig, _, ok := schema.ClassifyTableSchema(s)
+	if ok && (sig == schema.SignalLogs || sig == schema.SignalMetrics || sig == schema.SignalSpans) {
+		return sig
 	}
+	return schema.SignalSpans
 }
 
 // exporterInstance labels quarantine rows with the service.instance.id of the

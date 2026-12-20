@@ -35,7 +35,7 @@ func newMetricsExporterWithLevel(set component.TelemetrySettings, cfg *Config, l
 	if err != nil {
 		return nil, err
 	}
-	se := newSignalExporter(set, cfg, cfg.Metrics.Table, schema.MetricsTableSchema())
+	se := newSignalExporter(set, cfg, cfg.Metrics.Table, schema.MetricsTableSchemaForContract(cfg.tableContract()))
 	se.tel = tel
 	return &metricsExporter{se}, nil
 }
@@ -129,6 +129,6 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 		// twice, and the unredacted retry payload is left alone.
 		mdForPeers = opts.Redactor.CloneMetrics(md)
 	}
-	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts.Contract)
+	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetricsWithMaxDepth(md, retry, e.opts.Limits.MaxNestingDepth))
 }

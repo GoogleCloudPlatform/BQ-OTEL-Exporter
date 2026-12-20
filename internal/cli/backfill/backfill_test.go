@@ -2851,3 +2851,77 @@ func TestRunRedactionForwardsLimitsMaxNestingDepth(t *testing.T) {
 		}
 	})
 }
+
+func TestRunLimitsOnOversizeTruncateParity(t *testing.T) {
+	e := newTestEnv(t)
+	for _, tbl := range []struct {
+		name string
+		ts   *storagepb.TableSchema
+	}{
+		{DefaultTracesTable, schema.SpansTableSchemaForContract(schema.ContractV1_1)},
+		{DefaultLogsTable, schema.LogsTableSchemaForContract(schema.ContractV1_1)},
+		{DefaultMetricsTable, schema.MetricsTableSchemaForContract(schema.ContractV1_1)},
+	} {
+		if err := e.bq.SeedTable(testProject, testDataset, tbl.name, tbl.ts); err != nil {
+			t.Fatalf("SeedTable(%s): %v", tbl.name, err)
+		}
+	}
+
+	oversize := "éééééééééé" // 20 bytes (10 x 2-byte UTF-8 runes)
+
+	td, spans := newSpans(1, "trunc-span", spanStart)
+	spans.At(0).Attributes().PutStr("oversize.attr", oversize)
+
+	ld, records := newLogs(1, "short", logTime)
+	records.At(0).Body().SetStr(oversize)
+
+	md, points := newMetrics(1, metricTime)
+	points.At(0).Attributes().PutStr("oversize.attr", oversize)
+
+	e.gcs.put("exports/oversize.jsonl", jsonl(tracesJSON(t, td), logsJSON(t, ld), metricsJSON(t, md)))
+
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 5 // fits 2 runes = 4 bytes ("éé") without splitting a 2-byte rune
+	lim.OnOversize = transform.OnOversizeTruncate
+
+	bfCfg := e.config()
+	bfCfg.Limits = &lim
+
+	rep := mustRun(t, bfCfg)
+	if !rep.Complete() {
+		t.Fatalf("backfill Complete() = false: %+v", rep.Failures)
+	}
+
+	spanRows := e.bq.Rows(DefaultTracesTable)
+	if len(spanRows) != 1 {
+		t.Fatalf("spans rows = %d, want 1", len(spanRows))
+	}
+	if got, _ := spanRows[0]["is_truncated"].(bool); !got {
+		t.Errorf("span is_truncated = %v, want true", spanRows[0]["is_truncated"])
+	}
+	if attrs := fmt.Sprint(spanRows[0]["attributes"]); !strings.Contains(attrs, "éé") || strings.Contains(attrs, "ééé") {
+		t.Errorf("span attributes = %s, want truncated to 2 runes (éé)", attrs)
+	}
+
+	logRows := e.bq.Rows(DefaultLogsTable)
+	if len(logRows) != 1 {
+		t.Fatalf("logs rows = %d, want 1", len(logRows))
+	}
+	if got, _ := logRows[0]["is_truncated"].(bool); !got {
+		t.Errorf("log is_truncated = %v, want true", logRows[0]["is_truncated"])
+	}
+	if body := fmt.Sprint(logRows[0]["body"]); body != `"éé"` {
+		t.Errorf("log body = %q, want %q", body, `"éé"`)
+	}
+
+	metricRows := e.bq.Rows(DefaultMetricsTable)
+	if len(metricRows) != 1 {
+		t.Fatalf("metrics rows = %d, want 1", len(metricRows))
+	}
+	if got, _ := metricRows[0]["is_truncated"].(bool); !got {
+		t.Errorf("metric is_truncated = %v, want true", metricRows[0]["is_truncated"])
+	}
+	if attrs := fmt.Sprint(metricRows[0]["attributes"]); !strings.Contains(attrs, "éé") || strings.Contains(attrs, "ééé") {
+		t.Errorf("metric attributes = %s, want truncated to 2 runes (éé)", attrs)
+	}
+}

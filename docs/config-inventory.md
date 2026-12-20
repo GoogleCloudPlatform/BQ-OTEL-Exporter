@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **114 keys**: 105 stable and **9 experimental**. Keys
+The exporter declares **115 keys**: 105 stable and **10 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -54,7 +54,7 @@ history before tagging is in `git log -S` over `config.go`.
     locked under the `N+2` release and six months deprecation protection in
     [`docs/migration.md`](migration.md#configuration-keys).
     A key added in `v0.5.0` or later may also start as `experimental`, as
-    `redaction.hmac_key`, `redaction.hmac_key_id`, and
+    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`, and
     `redaction.pseudonymize_keys` do: its default, bounds, or output format
     may change in any release, with a `CHANGELOG.md` entry, until it is
     marked `stable`.
@@ -148,6 +148,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `limits.max_collection_size` | `int` | `4096` | v0.0.1 | stable | Maximum entries in a nested map or slice (attributes or structured log body), or in repeated metric histogram (`explicit_bounds`, `bucket_counts`, where a well-formed explicit histogram accepts up to `max_collection_size - 1` bounds), exponential histogram (`exp_positive.bucket_counts`, `exp_negative.bucket_counts`), and summary (`summary_quantiles`) slices. |
 | `limits.max_attribute_key_bytes` | `int` | `1024` | v0.0.1 | stable | Longest attribute key accepted, in bytes. |
 | `limits.max_value_bytes` | `int` | `262144` | v0.0.1 | stable | Longest string or bytes value (256 KiB) in attributes, log bodies, top-level span `name`, `status.message`, and `events.name`, or metric `metric_name`, `metric_description`, and `metric_unit`; attribute and log body bounds apply after any eligible payload offload, while top-level span and metric strings are always checked inline. |
+| `limits.on_oversize` | `string` | `"reject"` | v0.5.0 | experimental | Action when a string or bytes value exceeds `limits.max_value_bytes` after any eligible payload offload: `"reject"` (default, keeps the `v1.0.0` table contract and rejects oversized records with `VALUE_SIZE`) or `"truncate"` (selects the additive `v1.1.0` contract with `is_truncated BOOL`, trims oversized strings at UTF-8 rune boundaries and bytes at `limits.max_value_bytes`, and marks affected rows `is_truncated = true`; structural count/depth limits and required contract fields still reject). |
 | `quarantine.enabled` | `bool` | `false` | v0.0.1 | stable | Writes permanently rejected records to the dead-letter table instead of only counting them. |
 | `quarantine.table` | `string` | `"otel_quarantine"` | v0.0.1 | stable | Quarantine table ID in the dataset; must be non-empty when enabled. |
 | `quarantine.partition_expiration_days` | `int` | `30` | v0.0.1 | stable | Partition expiry for the auto-created quarantine table. |

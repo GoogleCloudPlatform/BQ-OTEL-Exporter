@@ -53,6 +53,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/validate"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
 // Client option seams for the BigQuery REST, Storage Write, Cloud Storage,
@@ -391,7 +392,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return usage("invalid -checks: %v", err)
 		}
 	}
-	var autoCreatePerms []string
+	var (
+		autoCreatePerms []string
+		targetContract  = schema.DefaultContract
+	)
 	if defaults != nil {
 		if err := defaults.tablesAndCredentials(sigs, quarantine); err != nil {
 			return usage("%v", err)
@@ -399,6 +403,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		autoCreatePerms, err = defaults.optInDefaults(sigs, *quarantine, explicitChecks, cats)
 		if err != nil {
 			return usage("%v", err)
+		}
+		onOversize, ok, err := defaults.exporter.LimitsOnOversize()
+		if err != nil {
+			return usage("-config %q: %v", *configPath, err)
+		}
+		if ok && onOversize == "truncate" {
+			targetContract = schema.ContractV1_1
 		}
 	}
 	var kmsKeys []string
@@ -465,6 +476,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		AutoCreatePermissions: autoCreatePerms,
 		ProbeTimeout:          *probeTimeout,
 		Location:              *location,
+		Contract:              targetContract,
 	}
 	if err := cfg.Validate(); err != nil {
 		return invalidValue(err)

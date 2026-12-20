@@ -25,7 +25,6 @@ import (
 	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
@@ -315,8 +314,12 @@ func mustParseDurationOrZero(raw string) time.Duration {
 }
 
 func (e *signalExporter) destinationOptions() schema.DestinationOptions {
-	switch {
-	case proto.Equal(e.schema, schema.SpansTableSchema()):
+	sig, _, ok := schema.ClassifyTableSchema(e.schema)
+	if !ok {
+		return schema.DestinationOptions{}
+	}
+	switch sig {
+	case schema.SignalSpans:
 		return schema.DestinationOptions{
 			PartitionExpirationDays: e.cfg.Traces.PartitionExpirationDays,
 			PartitionGranularity:    bq.TimePartitioningType(e.cfg.Traces.PartitionGranularity),
@@ -326,7 +329,7 @@ func (e *signalExporter) destinationOptions() schema.DestinationOptions {
 			Labels:                  e.effectiveLabels(e.cfg.Traces.Labels),
 			MaxStaleness:            mustParseDurationOrZero(e.cfg.Traces.MaxStaleness),
 		}
-	case proto.Equal(e.schema, schema.LogsTableSchema()):
+	case schema.SignalLogs:
 		return schema.DestinationOptions{
 			PartitionExpirationDays: e.cfg.Logs.PartitionExpirationDays,
 			PartitionGranularity:    bq.TimePartitioningType(e.cfg.Logs.PartitionGranularity),
@@ -336,7 +339,7 @@ func (e *signalExporter) destinationOptions() schema.DestinationOptions {
 			Labels:                  e.effectiveLabels(e.cfg.Logs.Labels),
 			MaxStaleness:            mustParseDurationOrZero(e.cfg.Logs.MaxStaleness),
 		}
-	case proto.Equal(e.schema, schema.MetricsTableSchema()):
+	case schema.SignalMetrics:
 		return schema.DestinationOptions{
 			PartitionExpirationDays: e.cfg.Metrics.PartitionExpirationDays,
 			PartitionGranularity:    bq.TimePartitioningType(e.cfg.Metrics.PartitionGranularity),
@@ -443,10 +446,21 @@ func (e *signalExporter) reconcileTableSchema(
 	want *storagepb.TableSchema,
 	subject string,
 ) (*bq.TableMetadata, error) {
+	return e.reconcileTableSchemaForContract(ctx, admin, table, md, want, schema.ContractForSchema(want), subject)
+}
+
+func (e *signalExporter) reconcileTableSchemaForContract(
+	ctx context.Context,
+	admin destinationAdmin,
+	table string,
+	md *bq.TableMetadata,
+	want *storagepb.TableSchema,
+	contract schema.Contract,
+	subject string,
+) (*bq.TableMetadata, error) {
 	if md == nil {
 		return nil, nil
 	}
-	contract := schema.ContractForSchema(want)
 	for attempt := range 2 {
 		if _, labelErr := schema.ValidateTableLabels(contract, md, subject); labelErr != nil {
 			return nil, labelErr
@@ -458,30 +472,51 @@ func (e *signalExporter) reconcileTableSchema(
 				return md, nil
 			}
 		}
-		merged, changed, err := schema.ReconcileAdditiveSchema(md.Schema, want)
+		merged, schemaChanged, err := schema.ReconcileAdditiveSchema(md.Schema, want)
 		if err != nil {
 			e.logger.Warn("additive schema reconciliation skipped due to incompatible existing schema",
 				zap.String("table", table), zap.Error(err))
 			return md, nil
 		}
-		if !changed {
+		promotedLabels, labelsChanged := schema.PromoteSchemaLabelsUpdate(md.Labels, contract)
+		if !schemaChanged && !labelsChanged {
 			return md, nil
 		}
-		haveMerged, err := schema.FromBigQuery(merged)
+		targetSchema := md.Schema
+		if schemaChanged {
+			targetSchema = merged
+		}
+		haveTarget, err := schema.FromBigQuery(targetSchema)
 		if err != nil {
 			e.logger.Warn("additive schema reconciliation skipped due to incompatible existing schema",
 				zap.String("table", table), zap.Error(err))
 			return md, nil
 		}
-		if diffs := schema.CompatibilityDifferences(want, haveMerged); len(diffs) > 0 {
+		if diffs := schema.CompatibilityDifferences(want, haveTarget); len(diffs) > 0 {
 			e.logger.Warn("additive schema reconciliation skipped due to incompatible existing schema",
 				zap.String("table", table), zap.Strings("differences", diffs))
 			return md, nil
 		}
-		err = admin.UpdateTable(ctx, table, bq.TableMetadataToUpdate{Schema: merged}, md.ETag)
+		var update bq.TableMetadataToUpdate
+		if schemaChanged {
+			update.Schema = merged
+		}
+		if labelsChanged {
+			for k, v := range promotedLabels {
+				if md.Labels[k] != v {
+					update.SetLabel(k, v)
+				}
+			}
+		}
+		err = admin.UpdateTable(ctx, table, update, md.ETag)
 		if err == nil {
 			updated := *md
-			updated.Schema = merged
+			if schemaChanged {
+				updated.Schema = merged
+			}
+			if labelsChanged {
+				updated.Labels = promotedLabels
+			}
 			return &updated, nil
 		}
 		if attempt == 0 && isPreconditionFailed(err) {
@@ -501,13 +536,17 @@ func (e *signalExporter) reconcileTableSchema(
 }
 
 func (e *signalExporter) createSearchIndex(ctx context.Context, admin destinationAdmin) error {
+	sig, _, ok := schema.ClassifyTableSchema(e.schema)
+	if !ok {
+		return nil
+	}
 	var siCfg schema.SearchIndexConfig
-	switch {
-	case proto.Equal(e.schema, schema.SpansTableSchema()):
+	switch sig {
+	case schema.SignalSpans:
 		siCfg = e.cfg.Traces.SearchIndex.toSchema()
-	case proto.Equal(e.schema, schema.LogsTableSchema()):
+	case schema.SignalLogs:
 		siCfg = e.cfg.Logs.SearchIndex.toSchema()
-	case proto.Equal(e.schema, schema.MetricsTableSchema()):
+	case schema.SignalMetrics:
 		siCfg = e.cfg.Metrics.SearchIndex.toSchema()
 	default:
 		return nil
@@ -736,8 +775,11 @@ func (e *signalExporter) createDedupView(
 func (e *signalExporter) createCompanionViews(
 	ctx context.Context, admin destinationAdmin, effectiveTableMD *bq.TableMetadata, known map[string]viewProbe,
 ) error {
-	contract := schema.ContractForSchema(e.schema)
-	if proto.Equal(e.schema, schema.MetricsTableSchema()) {
+	sig, contract, ok := schema.ClassifyTableSchema(e.schema)
+	if !ok {
+		return nil
+	}
+	if sig == schema.SignalMetrics {
 		views := schema.MetricsCompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, e.table)
 		order := slices.Sorted(maps.Keys(views))
 		preserved, err := e.ensureCompanionViews(ctx, admin,
@@ -761,7 +803,7 @@ func (e *signalExporter) createCompanionViews(
 			[]string{schema.GenAIMetricExemplarsViewName}, exemplarViews, e.destinationOptions().Labels, preserved, known)
 		return err
 	}
-	isSpans := proto.Equal(e.schema, schema.SpansTableSchema())
+	isSpans := sig == schema.SignalSpans
 	spansTable, logsTable := e.table, e.cfg.Logs.Table
 	if !isSpans {
 		spansTable, logsTable = e.cfg.Traces.Table, e.table
@@ -859,10 +901,13 @@ func (e *signalExporter) createCompanionViews(
 func (e *signalExporter) createCompanionTVFs(
 	ctx context.Context, admin destinationAdmin, knownViews map[string]viewProbe,
 ) error {
-	contract := schema.ContractForSchema(e.schema)
-	isSpans := proto.Equal(e.schema, schema.SpansTableSchema())
-	isLogs := proto.Equal(e.schema, schema.LogsTableSchema())
-	isMetrics := proto.Equal(e.schema, schema.MetricsTableSchema())
+	sig, contract, ok := schema.ClassifyTableSchema(e.schema)
+	if !ok {
+		return nil
+	}
+	isSpans := sig == schema.SignalSpans
+	isLogs := sig == schema.SignalLogs
+	isMetrics := sig == schema.SignalMetrics
 	if !isSpans && !isLogs && !isMetrics {
 		return nil
 	}
@@ -1345,12 +1390,12 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 	switch {
 	case err == nil:
 		if e.cfg.AutoCreate.Tables {
-			md, err = e.reconcileTableSchema(ctx, admin, table, md, want, subject)
+			md, err = e.reconcileTableSchemaForContract(ctx, admin, table, md, want, contract, subject)
 			if err != nil {
 				return err
 			}
 		}
-		return e.validateSchemaLabelsAndStructure(md, want, subject)
+		return e.validateSchemaLabelsAndStructureForContract(md, want, contract, subject)
 	case isContextError(err):
 		return fmt.Errorf("reading %s metadata: %w", subject, err)
 	case isNotFound(err):
@@ -1385,7 +1430,7 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 		if readErr != nil {
 			return fmt.Errorf("validating concurrently created %s: %w", subject, readErr)
 		}
-		return e.validateSchemaLabelsAndStructure(winner, want, subject)
+		return e.validateSchemaLabelsAndStructureForContract(winner, want, contract, subject)
 	}
 	return nil
 }
@@ -1482,7 +1527,13 @@ func formatTimePartitioning(tp *bq.TimePartitioning) (string, string) {
 func (e *signalExporter) validateSchemaLabelsAndStructure(
 	md *bq.TableMetadata, want *storagepb.TableSchema, subject string,
 ) error {
-	warnings, err := schema.ValidateTableLabelsAndStructure(schema.ContractForSchema(want), want, md, subject)
+	return e.validateSchemaLabelsAndStructureForContract(md, want, schema.ContractForSchema(want), subject)
+}
+
+func (e *signalExporter) validateSchemaLabelsAndStructureForContract(
+	md *bq.TableMetadata, want *storagepb.TableSchema, contract schema.Contract, subject string,
+) error {
+	warnings, err := schema.ValidateTableLabelsAndStructure(contract, want, md, subject)
 	if err != nil {
 		return err
 	}

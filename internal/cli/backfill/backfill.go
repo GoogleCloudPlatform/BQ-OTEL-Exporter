@@ -469,14 +469,25 @@ func (c *Config) table(signal string) string {
 }
 
 func tableSchema(signal string) (*storagepb.TableSchema, string) {
+	return tableSchemaForContract(signal, schema.ContractV1)
+}
+
+func tableSchemaForContract(signal string, contract schema.Contract) (*storagepb.TableSchema, string) {
 	switch signal {
 	case SignalTraces:
-		return schema.SpansTableSchema(), schema.SignalSpans
+		return schema.SpansTableSchemaForContract(contract), schema.SignalSpans
 	case SignalLogs:
-		return schema.LogsTableSchema(), schema.SignalLogs
+		return schema.LogsTableSchemaForContract(contract), schema.SignalLogs
 	default:
-		return schema.MetricsTableSchema(), schema.SignalMetrics
+		return schema.MetricsTableSchemaForContract(contract), schema.SignalMetrics
 	}
+}
+
+func (c *Config) tableContract() schema.Contract {
+	if c != nil && c.Limits != nil && c.Limits.OnOversize == transform.OnOversizeTruncate {
+		return schema.ContractV1_1
+	}
+	return schema.ContractV1
 }
 
 func recordUnit(signal string) string {
@@ -860,8 +871,8 @@ func writeClientOptions(poolSize int, opts []option.ClientOption) []option.Clien
 // rowEncoder returns the encoder for the rows of signal's table and the
 // table schema's signal label. Real and dry runs both encode with it, so a
 // dry run measures exactly the rows a real run sends.
-func rowEncoder(signal string) (*protoenc.Encoder, string, error) {
-	ts, label := tableSchema(signal)
+func rowEncoder(signal string, contract schema.Contract) (*protoenc.Encoder, string, error) {
+	ts, label := tableSchemaForContract(signal, contract)
 	enc, err := protoenc.New(ts)
 	if err != nil {
 		return nil, "", fmt.Errorf("building the %s row encoder: %w", signal, err)
@@ -874,8 +885,9 @@ func rowEncoder(signal string) (*protoenc.Encoder, string, error) {
 // Storage Write API client, so a dry run has nothing to append with.
 func dryRunSinks(cfg Config) (map[string]*sink, error) {
 	sinks := map[string]*sink{}
+	contract := cfg.tableContract()
 	for _, signal := range cfg.signals() {
-		enc, _, err := rowEncoder(signal)
+		enc, _, err := rowEncoder(signal, contract)
 		if err != nil {
 			return nil, err
 		}
@@ -920,8 +932,9 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 		cancel()
 		closeCreds()
 	}
+	contract := cfg.tableContract()
 	for _, signal := range cfg.signals() {
-		enc, label, err := rowEncoder(signal)
+		enc, label, err := rowEncoder(signal, contract)
 		if err != nil {
 			closeAll()
 			return nil, nil, err

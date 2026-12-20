@@ -915,3 +915,102 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigLimitsOnOversizeSelectsContractV1_1(t *testing.T) {
+	write := bqfake.NewServer(t)
+	rest := newConformantFakeBigQuery(t, write)
+	srv := httptest.NewServer(rest)
+	defer srv.Close()
+
+	origBQ := bigQueryClientOptions
+	origWrite := writeClientOptions
+	bigQueryClientOptions = func() []option.ClientOption {
+		return []option.ClientOption{option.WithEndpoint(srv.URL + "/bigquery/v2/"), option.WithoutAuthentication()}
+	}
+	writeClientOptions = func() []option.ClientOption {
+		return write.WriteClientOptions()
+	}
+	t.Cleanup(func() {
+		bigQueryClientOptions = origBQ
+		writeClientOptions = origWrite
+	})
+
+	cfgFile := filepath.Join(t.TempDir(), "collector.yaml")
+	yamlBody := fmt.Sprintf(`
+exporters:
+  bigquery:
+    project: %s
+    dataset: %s
+    limits:
+      on_oversize: truncate
+`, testProject, testDataset)
+	if err := os.WriteFile(cfgFile, []byte(yamlBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Against v1.0.0 tables (missing is_truncated), -config with limits.on_oversize: truncate must fail preflight.
+	code, stdout, stderr := runCommand(t, "-config="+cfgFile, "-checks=schema", "-format=json")
+	if code != 1 {
+		t.Fatalf("v1.0.0 tables: exit=%d, want 1; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var rep struct {
+		SchemaVersion string `json:"schema_version"`
+		Conforms      bool   `json:"conforms"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\nstdout=%s", err, stdout)
+	}
+	if rep.Conforms || rep.SchemaVersion != schema.VersionV1_1 {
+		t.Fatalf("v1.0.0 tables: conforms=%v schema_version=%q, want false / %q", rep.Conforms, rep.SchemaVersion, schema.VersionV1_1)
+	}
+	if !strings.Contains(stdout, "is_truncated") {
+		t.Errorf("report missing is_truncated diagnostic: %s", stdout)
+	}
+
+	// Upgrade fake tables to v1.1.0 and verify preflight passes with v1.1.0.
+	for id, ts := range map[string]*storagepb.TableSchema{
+		"otel_spans":      schema.SpansTableSchemaForContract(schema.ContractV1_1),
+		"otel_logs":       schema.LogsTableSchemaForContract(schema.ContractV1_1),
+		"otel_metrics":    schema.MetricsTableSchemaForContract(schema.ContractV1_1),
+		"otel_quarantine": schema.QuarantineTableSchemaForContract(schema.ContractV1_1),
+	} {
+		if err := write.SeedTable(testProject, testDataset, id, ts); err != nil {
+			t.Fatal(err)
+		}
+		tbl, ok := write.Table(testProject, testDataset, id)
+		if !ok {
+			t.Fatalf("missing table %s", id)
+		}
+		md, _, err := schema.DestinationMetadataForContract(schema.ContractV1_1, ts, testProject, testDataset, id, schema.DestinationOptions{})
+		if id == "otel_quarantine" {
+			md, err = schema.QuarantineDestinationMetadataForContract(schema.ContractV1_1, schema.DestinationOptions{
+				PartitionExpirationDays: schema.DefaultQuarantinePartitionExpirationDays,
+			})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md.TimePartitioning != nil {
+			tbl.TimePartitioning = &bigqueryapi.TimePartitioning{
+				Type:  string(md.TimePartitioning.Type),
+				Field: md.TimePartitioning.Field,
+			}
+		}
+		if md.Clustering != nil {
+			tbl.Clustering = &bigqueryapi.Clustering{Fields: md.Clustering.Fields}
+		}
+		tbl.Labels = md.Labels
+		rest.objects[id] = tbl
+	}
+
+	code, stdout, stderr = runCommand(t, "-config="+cfgFile, "-checks=schema", "-format=json")
+	if code != 0 {
+		t.Fatalf("v1.1.0 tables: exit=%d, want 0; stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\nstdout=%s", err, stdout)
+	}
+	if !rep.Conforms || rep.SchemaVersion != schema.VersionV1_1 {
+		t.Fatalf("v1.1.0 tables: conforms=%v schema_version=%q, want true / %q", rep.Conforms, rep.SchemaVersion, schema.VersionV1_1)
+	}
+}

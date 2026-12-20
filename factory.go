@@ -145,6 +145,7 @@ func createDefaultConfig() component.Config {
 			MaxCollectionSize:    limits.MaxCollectionSize,
 			MaxAttributeKeyBytes: limits.MaxAttributeKeyBytes,
 			MaxValueBytes:        limits.MaxValueBytes,
+			OnOversize:           limits.OnOversize,
 		},
 		Quarantine: QuarantineConfig{
 			Table:                   defaultQuarantineTable,

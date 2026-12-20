@@ -1661,3 +1661,198 @@ func TestEncodeMetricWireExemplarValueTypes(t *testing.T) {
 		}
 	})
 }
+
+func TestContractV1_1WireEncodingAndParity(t *testing.T) {
+	t.Run("spans", func(t *testing.T) {
+		encV1, err := New(schema.SpansTableSchemaForContract(schema.ContractV1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encV11, err := New(schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !encV1.SupportsStreaming(schema.SignalSpans) || !encV11.SupportsStreaming(schema.SignalSpans) {
+			t.Fatalf("SupportsStreaming v1=%v v1.1=%v, want both true", encV1.SupportsStreaming(schema.SignalSpans), encV11.SupportsStreaming(schema.SignalSpans))
+		}
+
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "checkout")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4})
+		sp.SetSpanID(pcommon.SpanID{5, 6, 7, 8})
+		sp.SetName("op")
+		sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_001_000_000_000))
+		sp.Attributes().PutStr("big", strings.Repeat("a", 30))
+
+		o := opts()
+		o.Limits.MaxValueBytes = 10
+		o.Limits.OnOversize = transform.OnOversizeTruncate
+		rows, rejects := transform.SpanRows(td, o)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("SpanRows rejects=%+v len=%d", rejects, len(rows))
+		}
+		streamedV11, _, sRej, sDrops := transform.StreamSpanRows(td, o, 0, encV11)
+		if len(sRej) != 0 || len(sDrops) != 0 || len(streamedV11) != 1 {
+			t.Fatalf("StreamSpanRows rej=%+v drops=%+v len=%d", sRej, sDrops, len(streamedV11))
+		}
+
+		planBytes, err := encV11.Encode(rows[0])
+		if err != nil {
+			t.Fatalf("encV11.Encode: %v", err)
+		}
+		wireBytes := streamedV11[0]
+		dynBytes, err := encV11.encodeDynamicPB(rows[0])
+		if err != nil {
+			t.Fatalf("encV11.encodeDynamicPB: %v", err)
+		}
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{{"plan", planBytes}, {"wire", wireBytes}, {"dyn", dynBytes}} {
+			msg := dynamicpb.NewMessage(encV11.md)
+			if err := proto.Unmarshal(tc.raw, msg); err != nil {
+				t.Fatalf("%s unmarshal: %v", tc.name, err)
+			}
+			fd := encV11.md.Fields().ByName("is_truncated")
+			if fd == nil || !msg.Has(fd) || !msg.Get(fd).Bool() {
+				t.Errorf("%s: is_truncated has=%v val=%v, want true", tc.name, fd != nil && msg.Has(fd), fd != nil && msg.Get(fd).Bool())
+			}
+		}
+
+		// ContractV1 encoder must never emit is_truncated and keeps byte-for-byte identity on untruncated spans.
+		oBig := opts()
+		oBig.Limits.MaxValueBytes = 256
+		oBig.Limits.OnOversize = transform.OnOversizeTruncate
+		v1Stream, _, _, _ := transform.StreamSpanRows(td, oBig, 0, encV1)
+		v11Stream, _, _, _ := transform.StreamSpanRows(td, oBig, 0, encV11)
+		if len(v1Stream) != 1 || len(v11Stream) != 1 || string(v1Stream[0]) != string(v11Stream[0]) {
+			t.Errorf("untruncated wire bytes differ between ContractV1 and ContractV1_1")
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		encV11, err := New(schema.LogsTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !encV11.SupportsStreaming(schema.SignalLogs) {
+			t.Fatal("logs ContractV1_1 SupportsStreaming = false, want true")
+		}
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "svc")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr(strings.Repeat("b", 30))
+
+		o := opts()
+		o.SynthesizeInsertID = true
+		o.Limits.MaxValueBytes = 10
+		o.Limits.OnOversize = transform.OnOversizeTruncate
+		rows, rejects := transform.LogRows(ld, o)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("LogRows rejects=%+v len=%d", rejects, len(rows))
+		}
+		streamedV11, _, sRej, sDrops := transform.StreamLogRows(ld, o, 0, encV11)
+		if len(sRej) != 0 || len(sDrops) != 0 || len(streamedV11) != 1 {
+			t.Fatalf("StreamLogRows rej=%+v drops=%+v len=%d", sRej, sDrops, len(streamedV11))
+		}
+		planBytes, err := encV11.Encode(rows[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		wireBytes := streamedV11[0]
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{{"plan", planBytes}, {"wire", wireBytes}} {
+			msg := dynamicpb.NewMessage(encV11.md)
+			if err := proto.Unmarshal(tc.raw, msg); err != nil {
+				t.Fatalf("%s unmarshal: %v", tc.name, err)
+			}
+			fd := encV11.md.Fields().ByName("is_truncated")
+			if fd == nil || !msg.Has(fd) || !msg.Get(fd).Bool() {
+				t.Errorf("%s: is_truncated not set true", tc.name)
+			}
+		}
+
+		encV1, err := New(schema.LogsTableSchemaForContract(schema.ContractV1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oBig := opts()
+		oBig.SynthesizeInsertID = true
+		oBig.Limits.MaxValueBytes = 256
+		oBig.Limits.OnOversize = transform.OnOversizeTruncate
+		v1Stream, _, _, _ := transform.StreamLogRows(ld, oBig, 0, encV1)
+		v11Stream, _, _, _ := transform.StreamLogRows(ld, oBig, 0, encV11)
+		if len(v1Stream) != 1 || len(v11Stream) != 1 || string(v1Stream[0]) != string(v11Stream[0]) {
+			t.Errorf("untruncated log wire bytes differ between ContractV1 and ContractV1_1")
+		}
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		encV11, err := New(schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !encV11.SupportsStreaming(schema.SignalMetrics) {
+			t.Fatal("metrics ContractV1_1 SupportsStreaming = false, want true")
+		}
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "svc")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("m.lat")
+		m.SetDescription(strings.Repeat("d", 30))
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		dp.SetIntValue(7)
+
+		o := opts()
+		o.Limits.MaxValueBytes = 10
+		o.Limits.OnOversize = transform.OnOversizeTruncate
+		rows, rejects := transform.MetricRows(md, o)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("MetricRows rejects=%+v len=%d", rejects, len(rows))
+		}
+		streamedV11, _, sRej, sDrops := transform.StreamMetricRows(md, o, 0, encV11)
+		if len(sRej) != 0 || len(sDrops) != 0 || len(streamedV11) != 1 {
+			t.Fatalf("StreamMetricRows rej=%+v drops=%+v len=%d", sRej, sDrops, len(streamedV11))
+		}
+		planBytes, err := encV11.Encode(rows[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		wireBytes := streamedV11[0]
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{{"plan", planBytes}, {"wire", wireBytes}} {
+			msg := dynamicpb.NewMessage(encV11.md)
+			if err := proto.Unmarshal(tc.raw, msg); err != nil {
+				t.Fatalf("%s unmarshal: %v", tc.name, err)
+			}
+			fd := encV11.md.Fields().ByName("is_truncated")
+			if fd == nil || !msg.Has(fd) || !msg.Get(fd).Bool() {
+				t.Errorf("%s: is_truncated not set true", tc.name)
+			}
+		}
+
+		encV1, err := New(schema.MetricsTableSchemaForContract(schema.ContractV1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oBig := opts()
+		oBig.Limits.MaxValueBytes = 256
+		oBig.Limits.OnOversize = transform.OnOversizeTruncate
+		v1Stream, _, _, _ := transform.StreamMetricRows(md, oBig, 0, encV1)
+		v11Stream, _, _, _ := transform.StreamMetricRows(md, oBig, 0, encV11)
+		if len(v1Stream) != 1 || len(v11Stream) != 1 || string(v1Stream[0]) != string(v11Stream[0]) {
+			t.Errorf("untruncated metric wire bytes differ between ContractV1 and ContractV1_1")
+		}
+	})
+}

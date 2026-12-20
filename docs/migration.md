@@ -39,18 +39,18 @@ their *names* follow the same `deprecatedConfigKeys` deprecation path as stable
 keys (startup `WARN` in release N, continued acceptance in release N+1, and
 removal no earlier than release N+2 and six months after release N).
 
-In particular, only the six AIMD backpressure keys
+In the pre-freeze beta inventory, only the six AIMD backpressure keys
 (`write.backpressure.enabled`, `write.backpressure.min_request_bytes`,
 `write.backpressure.min_inflight_requests`, `write.backpressure.decrease_factor`,
 `write.backpressure.recovery_interval`, and
 `write.backpressure.latency_threshold`) remain classified as `experimental`:
 their defaults or bounds may be retuned in any release (recorded in
 `CHANGELOG.md`) as Storage Write API congestion telemetry matures, while their
-key names remain locked under `deprecatedConfigKeys` until at least release N+2
+key names remain protected by `deprecatedConfigKeys` until at least release N+2
 and six months after deprecation.
 
 Keys added in `v0.5.0` or later may also start as `experimental`, as
-`redaction.hmac_key`, `redaction.hmac_key_id`, and
+`limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`, and
 `redaction.pseudonymize_keys` do: their defaults, bounds, or output format
 may change in any release (recorded in `CHANGELOG.md`) until they are marked
 `stable`, and their names follow the same deprecation path.
@@ -172,7 +172,7 @@ donated, the first contrib release) that writes it.
 | `v0alpha2` | v0.0.1 | initial tagged contract | legacy pre-v1 layout with `*_schema` sidecars, per-row `schema_version`, `record_fingerprint`, and 7-field `payload_refs` |
 | `v0alpha3` | unreleased (`v1.0.0-candidate`) | breaking alpha cutover (`otel_schema_*` labels `0.3.0/default`) | See [`v0alpha3` → `v1.0.0`](#v0alpha3--v100) below. |
 | `v1.0.0` | v0.2.0 | frozen v1 schema contract (`otel_schema_*` labels `1.0.0/default`) | Zero-rewrite label promotion from `v0alpha3`; full cutover from `v0alpha2` via [`v0alpha2` → `v1.0.0`](#v0alpha2--v100). |
-| `v1.1.0` | v0.5.0 (staged) | additive minor bump (`otel_schema_*` labels `1.1.0/default`, `is_truncated BOOL`) | Zero-rewrite additive upgrade via [`v1.0.0` → `v1.1.0`](#v100--v110); `v1.0.0` remains the active default until truncate-and-flag is enabled. |
+| `v1.1.0` | v0.5.0 (opt-in) | additive minor bump (`otel_schema_*` labels `1.1.0/default`, `is_truncated BOOL`) | Zero-rewrite additive upgrade via [`v1.0.0` → `v1.1.0`](#v100--v110); `v1.0.0` remains the active default until `limits.on_oversize: truncate` is enabled. |
 
 ### Upgrading across a schema version change
 
@@ -199,9 +199,9 @@ table layout until you migrate or drop them.
 #### `v1.0.0` → `v1.1.0`
 
 `v1.1.0` (`1.1.0/default`) is an additive, backward-compatible `v1.x` minor
-schema update (`0` row rewrites) staged for `v0.5.0` truncate-and-flag support.
-`v1.0.0` remains the active default contract (`DefaultContract`) when
-oversize truncation is not enabled.
+schema update (`0` row rewrites) enabled when `limits.on_oversize: truncate` is
+configured. `v1.0.0` remains the active default contract (`DefaultContract`)
+when `limits.on_oversize` is `"reject"` (the default).
 
 **Prerequisite (`0.3.x` label promotion)**
 
@@ -224,10 +224,14 @@ ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN IF NOT EXISTS is_trunca
 
 Appending a `NULLABLE` column in BigQuery via `ALTER TABLE` above rewrites `0`
 existing rows, is idempotent across re-runs, and preserves all column-level
-security policy tags and existing column casing. Automated exporter-driven
-additive reconciliation for `is_truncated` lands with the upcoming
-`limits.on_oversize: truncate` follow-up and is not yet active on default
-`v1.0.0` (`ContractV1`) writers.
+security policy tags and existing column casing. When `limits.on_oversize: truncate`
+is configured alongside `auto_create.tables: true`, exporter startup performs
+this additive column append, promotes `otel_schema_minor` (`0` → `1`) in the
+same metadata update while preserving custom labels and policy tags, and
+refreshes the `*_dedup` views to `v1.1.0` SQL automatically; when table
+auto-creation is disabled, startup fails fast with a pointer to this section
+until `is_truncated` is added. Default `limits.on_oversize: reject` (`ContractV1`)
+writers never alter `v1.0.0` tables.
 
 **2. Promote `otel_schema_minor` table labels (`0` → `1`)**
 
@@ -245,11 +249,13 @@ bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-pr
 
 **Terraform-managed deployments (`schema_version = "1.1.0"`):** If Terraform
 manages the tables (`deploy/terraform/`), set `-var="schema_version=1.1.0"`
-(default `"1.0.0"`, zero diff until opted in) to perform steps 1 and 2 in place
-without schema or label drift and with zero column-level security policy-tag
-loss (`otel_spans`, `otel_logs`, and `otel_metrics` append nullable
+(default `"1.0.0"`, zero diff until opted in) to perform steps 1, 2, and 3 in
+place without schema or label drift and with zero column-level security
+policy-tag loss (`otel_spans`, `otel_logs`, and `otel_metrics` append nullable
 `is_truncated BOOL`; `otel_quarantine` stays at 11 columns; all four base
-tables advance `otel_schema_minor` to `"1"`):
+tables advance `otel_schema_minor` to `"1"`; and `otel_spans_dedup`,
+`otel_logs_dedup`, and `otel_metrics_dedup` update in place after the base
+tables gain `is_truncated`):
 
 ```bash
 terraform -chdir=deploy/terraform apply \
@@ -275,12 +281,16 @@ apply the `v1.1.0` deduplication view SQL to a `v1.0.0` table before adding
 ahead of truncated `TRUE` duplicates), and `v1.1.0` writers admit `1.0.0`-labeled
 tables with a non-fatal startup notice once `is_truncated` is present.
 
-Note on `auto_create.tables: true`: a `v1.0.0` collector started with
-`auto_create.tables: true` reconciles `*_dedup` views back to `v1.0.0` SQL on
-startup (`ensureView`). In a mixed `v1.0.0`/`v1.1.0` fleet, keep
-`auto_create.tables: false` during view cutover or recreate the `v1.1.0`
-deduplication views once all writers are upgraded (reverting a view to `v1.0.0`
-SQL has zero data-loss impact while `is_truncated` is unused).
+Note on `auto_create.tables: true`: each collector reconciles `*_dedup` views
+to its own active schema contract on startup (`ensureView`), so in a mixed
+fleet running both `v1.0.0` (`limits.on_oversize: reject`) and `v1.1.0`
+(`limits.on_oversize: truncate`) writers, restarting a collector with
+`auto_create.tables: true` rewrites `*_dedup` views to that writer's contract.
+Keep `auto_create.tables: false` during mixed-fleet view cutover or recreate
+the `v1.1.0` deduplication views once all writers use `v1.1.0` (reverting a
+view to `v1.0.0` SQL has zero data-loss impact, though it temporarily drops
+the `COALESCE(is_truncated, FALSE) ASC` tie-breaker until `v1.1.0` views are
+restored).
 
 #### `v0alpha3` → `v1.0.0`
 

@@ -198,9 +198,9 @@ type Config struct {
 	// location from the dataset's metadata when available.
 	Location string
 
-	// contract selects the schema contract validated against BigQuery. Zero
-	// defaults to ContractV1Candidate.
-	contract schema.Contract
+	// Contract selects the schema contract validated against BigQuery. Zero
+	// defaults to ContractV1 (1.0.0).
+	Contract schema.Contract
 }
 
 // Check is the outcome of one preflight check.
@@ -566,7 +566,7 @@ func mustQuarantineDestinationMetadataForContract(c schema.Contract) *bq.TableMe
 }
 
 func (v *validator) tableSpecs() []*tableSpec {
-	c := v.cfg.contract
+	c := v.cfg.Contract
 	var out []*tableSpec
 	if v.signal(SignalTraces) {
 		want := schema.SpansTableSchemaForContract(c)
@@ -1253,7 +1253,7 @@ func (v *validator) report() *Report {
 	r := &Report{
 		Project:       v.cfg.Project,
 		Dataset:       v.cfg.Dataset,
-		SchemaVersion: v.cfg.contract.String(),
+		SchemaVersion: v.cfg.Contract.String(),
 		Checks:        []Check{},
 	}
 	for _, cat := range allCategories {

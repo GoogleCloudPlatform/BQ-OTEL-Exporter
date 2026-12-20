@@ -1886,7 +1886,7 @@ func TestRunContractV1CandidateLabels(t *testing.T) {
 	v1Cfg := func(f *fakeBigQuery) Config {
 		cfg := f.config()
 		cfg.Checks = []Category{CategorySchema}
-		cfg.contract = schema.ContractV1
+		cfg.Contract = schema.ContractV1
 		return cfg
 	}
 
@@ -2319,4 +2319,66 @@ func TestRunForwardsUniverseDomainWithExplicitEndpoint(t *testing.T) {
 	if gotUniverse != wantUniverse {
 		t.Errorf("forwarded withUniverseDomain = %q, want %q", gotUniverse, wantUniverse)
 	}
+}
+
+func TestRunContractV1_1Validation(t *testing.T) {
+	t.Run("fails on unmigrated v1.0.0 tables missing is_truncated", func(t *testing.T) {
+		f := newFake(t)
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+		if r.Conforms {
+			t.Fatalf("expected Conforms=false on v1.0.0 tables under ContractV1_1:\n%s", listChecks(r))
+		}
+		if r.SchemaVersion != schema.VersionV1_1 {
+			t.Errorf("SchemaVersion = %q, want %q", r.SchemaVersion, schema.VersionV1_1)
+		}
+		expectCheck(t, r, CategorySchema, "traces table", StatusFail, "is_truncated")
+		expectCheck(t, r, CategorySchema, "logs table", StatusFail, "is_truncated")
+		expectCheck(t, r, CategorySchema, "metrics table", StatusFail, "is_truncated")
+	})
+
+	t.Run("rejects unpromoted 0.3.x labels under ContractV1_1", func(t *testing.T) {
+		f := newFake(t)
+		f.addTable(DefaultTracesTable, schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultLogsTable, schema.LogsTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultMetricsTable, schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+		f.edit(func() {
+			f.objects[DefaultTracesTable].Labels = maps.Clone(schema.ContractLabels(schema.ContractV0Alpha3Candidate))
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Signals = []Signal{SignalTraces}
+		cfg.SkipQuarantine = true
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+		if r.Conforms {
+			t.Fatalf("expected Conforms=false on 0.3.x table under ContractV1_1:\n%s", listChecks(r))
+		}
+	})
+
+	t.Run("passes on migrated v1.1.0 tables", func(t *testing.T) {
+		f := newFake(t)
+		f.addTable(DefaultTracesTable, schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultLogsTable, schema.LogsTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultMetricsTable, schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultQuarantineTable, schema.QuarantineTableSchemaForContract(schema.ContractV1_1))
+		v11Labels := schema.ContractLabels(schema.ContractV1_1)
+		f.edit(func() {
+			for _, id := range []string{DefaultTracesTable, DefaultLogsTable, DefaultMetricsTable, DefaultQuarantineTable} {
+				f.objects[id].Labels = maps.Clone(v11Labels)
+			}
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+		if !r.Conforms || r.Summary.Warn != 0 {
+			t.Fatalf("expected Conforms=true Warn=0 on v1.1.0 tables, got Conforms=%v Summary=%+v:\n%s", r.Conforms, r.Summary, listChecks(r))
+		}
+		if r.SchemaVersion != schema.VersionV1_1 {
+			t.Errorf("SchemaVersion = %q, want %q", r.SchemaVersion, schema.VersionV1_1)
+		}
+	})
 }

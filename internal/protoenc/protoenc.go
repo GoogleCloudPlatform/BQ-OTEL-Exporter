@@ -34,11 +34,12 @@ type fieldSpec struct {
 
 // Encoder serializes rows against one table schema.
 type Encoder struct {
-	md         protoreflect.MessageDescriptor
-	normalized *descriptorpb.DescriptorProto
-	fields     map[string]fieldSpec
-	plan       *wireMsgPlan
-	kind       canonicalTableKind
+	md             protoreflect.MessageDescriptor
+	normalized     *descriptorpb.DescriptorProto
+	fields         map[string]fieldSpec
+	plan           *wireMsgPlan
+	kind           canonicalTableKind
+	hasIsTruncated bool
 }
 
 // New builds an encoder for the given table schema.
@@ -60,12 +61,14 @@ func New(ts *storagepb.TableSchema) (*Encoder, error) {
 		return nil, fmt.Errorf("normalizing proto descriptor: %w", err)
 	}
 
+	kind, hasIsTruncated := detectCanonicalTableKind(ts)
 	return &Encoder{
-		md:         msgDesc,
-		normalized: normalized,
-		fields:     indexFields(msgDesc),
-		plan:       compileWirePlan(msgDesc),
-		kind:       detectCanonicalTableKind(ts),
+		md:             msgDesc,
+		normalized:     normalized,
+		fields:         indexFields(msgDesc),
+		plan:           compileWirePlan(msgDesc),
+		kind:           kind,
+		hasIsTruncated: hasIsTruncated,
 	}, nil
 }
 

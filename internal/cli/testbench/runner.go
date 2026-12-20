@@ -1129,6 +1129,16 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 								describeResourceOwner(curTable),
 							)
 						}
+						if prev.spec.contract != tblSpec.contract {
+							return fmt.Errorf(
+								"conflicting schema contract (%s vs %s) on shared BigQuery table %q between %s and %s",
+								prev.spec.contract,
+								tblSpec.contract,
+								tblSpec.table,
+								describeResourceOwner(prev),
+								describeResourceOwner(curTable),
+							)
+						}
 						if diffOpt, conflict := diffDestinationOptions(tblSpec.signal, prev.spec.destOpts, tblSpec.destOpts); conflict {
 							return fmt.Errorf(
 								"conflicting %s on shared BigQuery table %q between %s and %s",
@@ -1162,6 +1172,16 @@ func validateRunConfig(ctx context.Context, cfg *RunnerConfig, poolSizes []int) 
 							if prev.spec.signal != tblSpec.signal || prev.baseTable != tblSpec.table {
 								return fmt.Errorf(
 									"conflicting BigQuery deduplication view %q shared by %s and %s",
+									viewName,
+									describeResourceOwner(prev),
+									describeResourceOwner(curView),
+								)
+							}
+							if prev.spec.contract != tblSpec.contract {
+								return fmt.Errorf(
+									"conflicting schema contract (%s vs %s) on shared BigQuery deduplication view %q between %s and %s",
+									prev.spec.contract,
+									tblSpec.contract,
 									viewName,
 									describeResourceOwner(prev),
 									describeResourceOwner(curView),
@@ -2619,10 +2639,10 @@ func ensureEphemeralDatasetTables(ctx context.Context, projectID, datasetID stri
 			mdErr    error
 		)
 		if spec.signal == "quarantine" {
-			md, mdErr = schema.QuarantineDestinationMetadataForContract(schema.DefaultContract, spec.destOpts)
+			md, mdErr = schema.QuarantineDestinationMetadataForContract(spec.contract, spec.destOpts)
 		} else {
 			md, dedupSQL, mdErr = schema.DestinationMetadataWithOptions(
-				signalTableSchema(spec.signal), projectID, datasetID, spec.table, spec.destOpts,
+				signalTableSchemaForContract(spec.signal, spec.contract), projectID, datasetID, spec.table, spec.destOpts,
 			)
 		}
 		if mdErr != nil {
@@ -4408,6 +4428,13 @@ func spanIDToHex(id pcommon.SpanID) string {
 	return hex.EncodeToString(id[:])
 }
 
+func truncateKeyStr(s string, lim *transform.Limits) string {
+	if lim != nil {
+		return lim.TruncateString(s)
+	}
+	return sanitizeOTELStr(s)
+}
+
 func recordDispatchedTracesKeys(k *bqfake.SubmittedKeySet, td ptrace.Traces, opts traceKeyRecordOptions) {
 	if k == nil {
 		return
@@ -4419,7 +4446,7 @@ func recordDispatchedTracesKeys(k *bqfake.SubmittedKeySet, td ptrace.Traces, opt
 		td = opts.redactor.Traces(td)
 	}
 	for _, rs := range td.ResourceSpans().All() {
-		svc := sanitizeOTELStr(stringMapAttr(rs.Resource().Attributes(), "service.name"))
+		svc := truncateKeyStr(stringMapAttr(rs.Resource().Attributes(), "service.name"), opts.limits)
 		for _, ss := range rs.ScopeSpans().All() {
 			for _, sp := range ss.Spans().All() {
 				k.RecordSpan(
@@ -4427,7 +4454,7 @@ func recordDispatchedTracesKeys(k *bqfake.SubmittedKeySet, td ptrace.Traces, opt
 					svc,
 					traceIDToHex(sp.TraceID()),
 					spanIDToHex(sp.SpanID()),
-					sanitizeOTELStr(sp.Name()),
+					truncateKeyStr(sp.Name(), opts.limits),
 				)
 			}
 		}
@@ -4444,16 +4471,22 @@ func recordDispatchedLogsKeys(k *bqfake.SubmittedKeySet, ld plog.Logs, opts logK
 	if opts.redactor != nil {
 		ld = opts.redactor.Logs(ld)
 	}
+	var lim transform.Limits
+	if opts.limits != nil {
+		lim = *opts.limits
+	}
 	var resolvedIDs []string
 	if opts.synthesizeInsertID && opts.predictDerivedTag {
 		resolvedIDs = transform.ResolveLogInsertIDs(ld, transform.Options{
 			InsertIDAttribute:  opts.insertIDAttr,
 			SynthesizeInsertID: true,
+			Limits:             lim,
 		})
 	}
 	idx := 0
 	for _, rs := range ld.ResourceLogs().All() {
-		svc := sanitizeOTELStr(stringMapAttr(rs.Resource().Attributes(), "service.name"))
+		rawSvc := sanitizeOTELStr(stringMapAttr(rs.Resource().Attributes(), "service.name"))
+		svc := truncateKeyStr(rawSvc, opts.limits)
 		for _, ss := range rs.ScopeLogs().All() {
 			for _, lr := range ss.LogRecords().All() {
 				tsNano := int64(lr.Timestamp())
@@ -4461,12 +4494,22 @@ func recordDispatchedLogsKeys(k *bqfake.SubmittedKeySet, ld plog.Logs, opts logK
 					tsNano = int64(lr.ObservedTimestamp())
 				}
 				attrs := lr.Attributes()
-				logName := firstNonEmptyStringAttr(attrs, opts.logNameAttr, benchLogNameAttrs)
+				rawLogName := firstNonEmptyStringAttr(attrs, opts.logNameAttr, benchLogNameAttrs)
+				if rawLogName == "" {
+					rawLogName = rawSvc
+				}
+				if rawLogName == "" {
+					rawLogName = "default"
+				}
+				logName := truncateKeyStr(rawLogName, opts.limits)
+				if logName == "" {
+					logName = "default"
+				}
 				var insertID string
 				if idx < len(resolvedIDs) {
 					insertID = resolvedIDs[idx]
 				} else {
-					insertID = firstNonEmptyStringAttr(attrs, opts.insertIDAttr, benchInsertIDAttrs)
+					insertID = truncateKeyStr(firstNonEmptyStringAttr(attrs, opts.insertIDAttr, benchInsertIDAttrs), opts.limits)
 				}
 				idx++
 				k.RecordLog(
@@ -4494,9 +4537,13 @@ func recordDispatchedMetricsKeys(k *bqfake.SubmittedKeySet, md pmetric.Metrics, 
 	if opts.redactor != nil {
 		md = opts.redactor.Metrics(md)
 	}
+	var lim transform.Limits
+	if opts.limits != nil {
+		lim = *opts.limits
+	}
 	var fps []string
 	if opts.predictDerivedTag {
-		fps = transform.ResolveMetricPointFingerprints(md, transform.Options{})
+		fps = transform.ResolveMetricPointFingerprints(md, transform.Options{Limits: lim})
 	}
 	idx := 0
 	nextFP := func() string {
@@ -4509,10 +4556,10 @@ func recordDispatchedMetricsKeys(k *bqfake.SubmittedKeySet, md pmetric.Metrics, 
 		return ""
 	}
 	for _, rm := range md.ResourceMetrics().All() {
-		svc := sanitizeOTELStr(stringMapAttr(rm.Resource().Attributes(), "service.name"))
+		svc := truncateKeyStr(stringMapAttr(rm.Resource().Attributes(), "service.name"), opts.limits)
 		for _, sm := range rm.ScopeMetrics().All() {
 			for _, m := range sm.Metrics().All() {
-				mName := sanitizeOTELStr(m.Name())
+				mName := truncateKeyStr(m.Name(), opts.limits)
 				switch m.Type() {
 				case pmetric.MetricTypeGauge:
 					for _, dp := range m.Gauge().DataPoints().All() {

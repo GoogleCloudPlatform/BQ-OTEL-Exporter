@@ -55,17 +55,20 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 		resource := rm.Resource()
 		resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 		var res encodedBag
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				res = encodeBag(resource.Attributes(), resource.DroppedAttributesCount())
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				res = encodeBag(effRes.Attributes(), effRes.DroppedAttributesCount())
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
 				resEncoded = true
 			}
 		}
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
@@ -78,15 +81,18 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 				scopeSchemaURL: sm.SchemaUrl(),
 				svc:            svc,
 			}
+			var scopeTrunc bool
 			scopeEncoded := false
 			ensureOrigin := func() {
 				ensureRes()
 				if !scopeEncoded {
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
 					origin.res = res
 					origin.scope = encodedScope{
-						name:    sanitize(scope.Name()),
-						version: sanitize(scope.Version()),
-						bag:     encodeBag(scope.Attributes(), scope.DroppedAttributesCount()),
+						name:    sanitize(effScope.Name()),
+						version: sanitize(effScope.Version()),
+						bag:     encodeBag(effScope.Attributes(), effScope.DroppedAttributesCount()),
 					}
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
@@ -101,12 +107,15 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 				if resBad == nil && scopeBad == nil {
 					metaBad = checkEnvelopeMap(opts, m.Metadata(), "metric_metadata", true)
 				}
+				metricName, nameTrunc := truncateResolvedString(sanitize(m.Name()), opts.Limits)
+				metricDesc, descTrunc := truncateResolvedString(sanitize(m.Description()), opts.Limits)
+				metricUnit, unitTrunc := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
 				desc := metricDescriptor{
-					name:    sanitize(m.Name()),
+					name:    metricName,
 					rawName: m.Name(),
-					desc:    sanitize(m.Description()),
+					desc:    metricDesc,
 					rawDesc: m.Description(),
-					unit:    sanitize(m.Unit()),
+					unit:    metricUnit,
 					rawUnit: m.Unit(),
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
@@ -121,13 +130,19 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 					metaBad:   metaBad,
 					topStrBad: topStrBad,
 				}
+				var metaTrunc bool
 				metaEncoded := false
 				ensurePointReady := func() {
 					ensureOrigin()
 					if !metaEncoded {
-						desc.meta = otlpjson.EncodePlainMap(m.Metadata())
+						effMeta, cut := truncateMap(m.Metadata(), opts.Limits)
+						metaTrunc = cut
+						desc.meta = otlpjson.EncodePlainMap(effMeta)
 						metaEncoded = true
 					}
+				}
+				envelopeTrunc := func() bool {
+					return resTrunc || svcTrunc || scopeTrunc || metaTrunc || nameTrunc || descTrunc || unitTrunc
 				}
 
 				switch m.Type() {
@@ -143,7 +158,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeRecord != nil {
 							opts.onEncodeRecord()
 						}
-						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
+						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received, opts.Limits, envelopeTrunc()))
 					}
 
 				case pmetric.MetricTypeSum:
@@ -161,7 +176,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeRecord != nil {
 							opts.onEncodeRecord()
 						}
-						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
+						rows = append(rows, numberPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received, opts.Limits, envelopeTrunc()))
 					}
 
 				case pmetric.MetricTypeHistogram:
@@ -177,7 +192,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeRecord != nil {
 							opts.onEncodeRecord()
 						}
-						rows = append(rows, histogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
+						rows = append(rows, histogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received, opts.Limits, envelopeTrunc()))
 					}
 
 				case pmetric.MetricTypeExponentialHistogram:
@@ -193,7 +208,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeRecord != nil {
 							opts.onEncodeRecord()
 						}
-						rows = append(rows, expHistogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
+						rows = append(rows, expHistogramPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received, opts.Limits, envelopeTrunc()))
 					}
 
 				case pmetric.MetricTypeSummary:
@@ -208,7 +223,7 @@ func MetricRows(md pmetric.Metrics, opts Options) ([]Row, []Rejection) {
 						if opts.onEncodeRecord != nil {
 							opts.onEncodeRecord()
 						}
-						rows = append(rows, summaryPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received))
+						rows = append(rows, summaryPointRowV1(dp, desc, origin, v1Fingerprints, v1Hash, received, opts.Limits, envelopeTrunc()))
 					}
 				}
 			}
@@ -258,6 +273,16 @@ func hasNoRecordedValue(flags pmetric.DataPointFlags) bool {
 }
 
 func checkMetricTopStrings(desc metricDescriptor, l Limits) *Violation {
+	if l.truncateOversize() {
+		// Never fabricate an empty required metric_name if MaxValueBytes is
+		// smaller than the leading UTF-8 rune of a non-empty metric name
+		// (including invalid UTF-8 bytes replaced by 3-byte U+FFFD).
+		if desc.rawName != "" && desc.name == "" {
+			actual := max(len(desc.rawName), len(sanitize(desc.rawName)))
+			return &Violation{ReasonValueSize, "metric_name", l.MaxValueBytes, actual}
+		}
+		return nil
+	}
 	if bad := l.checkStringBytes(desc.rawName, "metric_name"); bad != nil {
 		return bad
 	}
@@ -428,7 +453,7 @@ func expBucketsRow(b pmetric.ExponentialHistogramDataPointBuckets) Row {
 // PreserveMetricOrdinalPeers widens the metric data points to retry so that
 // retrying them reproduces the point_fingerprints they had in the original batch.
 func PreserveMetricOrdinalPeers(md pmetric.Metrics, candidateIndices, retryableIndices []int) []int {
-	return PreserveMetricOrdinalPeersForContract(md, candidateIndices, retryableIndices, schema.ContractV1Candidate)
+	return PreserveMetricOrdinalPeersForContract(md, candidateIndices, retryableIndices, Options{Contract: schema.ContractV1Candidate})
 }
 
 // ResolveMetricPointFingerprints computes the point_fingerprint for every data
@@ -458,7 +483,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
 		resTooDeep := depthLimits.exceedsMaxDepthMap(resource.Attributes())
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
@@ -482,9 +507,11 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 
 			for _, m := range sm.Metrics().All() {
 				metaTooDeep := scopeTooDeep || depthLimits.exceedsMaxDepthMap(m.Metadata())
+				metricName, _ := truncateResolvedString(sanitize(m.Name()), opts.Limits)
+				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
 				desc := metricDescriptor{
-					name:    sanitize(m.Name()),
-					unit:    sanitize(m.Unit()),
+					name:    metricName,
+					unit:    metricUnit,
 					rawMeta: m.Metadata(),
 				}
 				appendFP := func(
@@ -751,11 +778,16 @@ func baseMetricRowV1(
 	writeValue func(hash.Hash),
 	fingerprints fingerprinterV1,
 	h hash.Hash,
+	limits Limits,
+	envTruncated bool,
 ) Row {
 	fp := fingerprints.nextMetricFingerprint(func(ordinal int) [32]byte {
 		return hashMetricPointV1(h, ts, startTS, flags, attrs, exemplars, desc, origin, writeValue, ordinal)
 	})
-	exRows := encodeExemplarsV1(exemplars)
+	effAttrs, attrsTrunc := truncateMap(attrs, limits)
+	effExemplars, exTrunc := truncateExemplars(exemplars, limits)
+	isTruncated := envTruncated || attrsTrunc || exTrunc
+	exRows := encodeExemplarsV1(effExemplars)
 
 	r := Row{
 		"timestamp":              micros(ts),
@@ -765,7 +797,7 @@ func baseMetricRowV1(
 		"metric_name":            desc.name,
 		"metric_type":            desc.metricType,
 		"flags":                  int64(flags),
-		"attributes":             otlpjson.EncodePlainMap(attrs),
+		"attributes":             otlpjson.EncodePlainMap(effAttrs),
 		"resource":               origin.res.rowForContract(schema.ContractV1Candidate),
 		"instrumentation_scope":  origin.scope.rowForContract(schema.ContractV1Candidate),
 		"point_fingerprint":      fp,
@@ -789,6 +821,9 @@ func baseMetricRowV1(
 	if len(exRows) > 0 {
 		r["exemplars"] = exRows
 	}
+	if isTruncated {
+		r["is_truncated"] = true
+	}
 	return r
 }
 
@@ -799,10 +834,12 @@ func numberPointRowV1(
 	fingerprints fingerprinterV1,
 	h hash.Hash,
 	received time.Time,
+	limits Limits,
+	envTruncated bool,
 ) Row {
 	r := baseMetricRowV1(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, received, func(hh hash.Hash) {
 		writeHashNumberValueV1(hh, dp)
-	}, fingerprints, h)
+	}, fingerprints, h, limits, envTruncated)
 	if !hasNoRecordedValue(dp.Flags()) {
 		switch dp.ValueType() {
 		case pmetric.NumberDataPointValueTypeDouble:
@@ -823,10 +860,12 @@ func histogramPointRowV1(
 	fingerprints fingerprinterV1,
 	h hash.Hash,
 	received time.Time,
+	limits Limits,
+	envTruncated bool,
 ) Row {
 	r := baseMetricRowV1(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, received, func(hh hash.Hash) {
 		writeHashHistogramValueV1(hh, dp)
-	}, fingerprints, h)
+	}, fingerprints, h, limits, envTruncated)
 	if !hasNoRecordedValue(dp.Flags()) {
 		r["count"] = int64(dp.Count())
 		if dp.HasSum() {
@@ -857,10 +896,12 @@ func expHistogramPointRowV1(
 	fingerprints fingerprinterV1,
 	h hash.Hash,
 	received time.Time,
+	limits Limits,
+	envTruncated bool,
 ) Row {
 	r := baseMetricRowV1(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, origin, received, func(hh hash.Hash) {
 		writeHashExpHistogramValueV1(hh, dp)
-	}, fingerprints, h)
+	}, fingerprints, h, limits, envTruncated)
 	if !hasNoRecordedValue(dp.Flags()) {
 		r["count"] = int64(dp.Count())
 		if dp.HasSum() {
@@ -892,10 +933,12 @@ func summaryPointRowV1(
 	fingerprints fingerprinterV1,
 	h hash.Hash,
 	received time.Time,
+	limits Limits,
+	envTruncated bool,
 ) Row {
 	r := baseMetricRowV1(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, origin, received, func(hh hash.Hash) {
 		writeHashSummaryValueV1(hh, dp)
-	}, fingerprints, h)
+	}, fingerprints, h, limits, envTruncated)
 	if !hasNoRecordedValue(dp.Flags()) {
 		r["count"] = int64(dp.Count())
 		r["sum"] = dp.Sum()
@@ -918,7 +961,7 @@ func summaryPointRowV1(
 func PreserveMetricOrdinalPeersForContract(
 	md pmetric.Metrics,
 	candidateIndices, retryableIndices []int,
-	_ schema.Contract,
+	opts Options,
 ) []int {
 	if len(retryableIndices) == 0 {
 		return nil
@@ -951,7 +994,7 @@ func PreserveMetricOrdinalPeersForContract(
 	idx := -1
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, _ := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 		for _, sm := range rm.ScopeMetrics().All() {
 			scope := sm.Scope()
@@ -968,11 +1011,14 @@ func PreserveMetricOrdinalPeersForContract(
 			}
 
 			for _, m := range sm.Metrics().All() {
+				metricName, _ := truncateResolvedString(sanitize(m.Name()), opts.Limits)
+				metricDesc, _ := truncateResolvedString(sanitize(m.Description()), opts.Limits)
+				metricUnit, _ := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
 				desc := metricDescriptor{
-					name:    sanitize(m.Name()),
+					name:    metricName,
 					rawName: m.Name(),
-					desc:    sanitize(m.Description()),
-					unit:    sanitize(m.Unit()),
+					desc:    metricDesc,
+					unit:    metricUnit,
 					hasMeta: m.Metadata().Len() > 0,
 					rawMeta: m.Metadata(),
 				}

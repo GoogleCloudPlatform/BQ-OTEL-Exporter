@@ -21,8 +21,11 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
@@ -33,9 +36,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 type fakeDestinationAdmin struct {
@@ -6015,5 +6021,312 @@ func TestTracesExporterMixedCaseTableLiveAppend(t *testing.T) {
 	if !ok || len(refs) != 1 || refs[0]["uri"] != "gs://test-bucket/spans/prompt-001.json" {
 		t.Fatalf("srv.Rows(%q)[0][object_refs] = %#v, want 1 ref with gs://test-bucket/spans/prompt-001.json",
 			cfg.Traces.Table, rows[0]["object_refs"])
+	}
+}
+
+func TestLimitsOnOversizeSchemaReconciliationAndEndToEnd(t *testing.T) {
+	ctx := t.Context()
+	v1SpansBQ, err := schema.ToBigQuery(schema.SpansTableSchemaForContract(schema.ContractV1))
+	if err != nil {
+		t.Fatalf("ToBigQuery(v1 spans): %v", err)
+	}
+
+	t.Run("on_oversize reject with auto_create false passes v1.0.0 with zero UpdateTable", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = false
+		cfg.Limits.OnOversize = "reject"
+
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{Location: "US"},
+			tableMetadata: &bq.TableMetadata{
+				Schema: v1SpansBQ,
+				Labels: schema.ContractLabels(schema.ContractV1),
+				ETag:   "etag-v1",
+			},
+		}
+		exp := &signalExporter{
+			cfg:    cfg,
+			table:  cfg.Traces.Table,
+			schema: schema.SpansTableSchemaForContract(cfg.tableContract()),
+			logger: zap.NewNop(),
+		}
+		if err := exp.prepareDestination(ctx, admin); err != nil {
+			t.Fatalf("prepareDestination() err = %v, want nil", err)
+		}
+		if len(admin.updates) != 0 {
+			t.Fatalf("expected 0 UpdateTable calls, got %d", len(admin.updates))
+		}
+	})
+
+	t.Run("on_oversize truncate with auto_create false fails fast referencing v100--v110 migration guide", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = false
+		cfg.Limits.OnOversize = "truncate"
+
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{Location: "US"},
+			tableMetadata: &bq.TableMetadata{
+				Schema: v1SpansBQ,
+				Labels: schema.ContractLabels(schema.ContractV1),
+				ETag:   "etag-v1",
+			},
+		}
+		exp := &signalExporter{
+			cfg:    cfg,
+			table:  cfg.Traces.Table,
+			schema: schema.SpansTableSchemaForContract(cfg.tableContract()),
+			logger: zap.NewNop(),
+		}
+		err := exp.prepareDestination(ctx, admin)
+		if err == nil {
+			t.Fatal("prepareDestination() = nil, want error for missing is_truncated")
+		}
+		if !strings.Contains(err.Error(), "docs/migration.md#v100--v110") {
+			t.Errorf("error = %q, want reference to docs/migration.md#v100--v110", err.Error())
+		}
+		if len(admin.updates) != 0 {
+			t.Fatalf("expected 0 UpdateTable calls, got %d", len(admin.updates))
+		}
+	})
+
+	t.Run("on_oversize truncate rejects 0.3.x table immediately", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.Limits.OnOversize = "truncate"
+
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{Location: "US"},
+			tableMetadata: &bq.TableMetadata{
+				Schema: v1SpansBQ,
+				Labels: map[string]string{
+					schema.LabelSchemaMajor:   "0",
+					schema.LabelSchemaMinor:   "3",
+					schema.LabelSchemaPatch:   "0",
+					schema.LabelSchemaVariant: schema.SchemaVariantDefault,
+				},
+				ETag: "etag-03",
+			},
+		}
+		exp := &signalExporter{
+			cfg:    cfg,
+			table:  cfg.Traces.Table,
+			schema: schema.SpansTableSchemaForContract(cfg.tableContract()),
+			logger: zap.NewNop(),
+		}
+		err := exp.prepareDestination(ctx, admin)
+		if err == nil {
+			t.Fatal("prepareDestination() = nil, want rejection for 0.3.x table")
+		}
+		if len(admin.updates) != 0 {
+			t.Fatalf("expected 0 UpdateTable calls on 0.3.x table, got %d", len(admin.updates))
+		}
+	})
+
+	t.Run("on_oversize truncate with auto_create true promotes v1.0.0 to v1.1.0, preserves labels & policy tags, refreshes dedup view, and writes truncated rows", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = false
+		cfg.AutoCreate.CompanionTVFs = false
+		cfg.AutoCreate.SearchIndexes = false
+		cfg.Limits.MaxValueBytes = 12
+		cfg.Limits.OnOversize = "truncate"
+
+		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin: %v", err)
+		}
+		t.Cleanup(func() { _ = admin.Close() })
+
+		srv.SeedDataset(cfg.Project, cfg.Dataset, "US")
+		v1Meta, v1DedupQuery, err := schema.DestinationMetadataForContract(
+			schema.ContractV1,
+			schema.SpansTableSchemaForContract(schema.ContractV1),
+			cfg.Project,
+			cfg.Dataset,
+			cfg.Traces.Table,
+			schema.DestinationOptions{},
+		)
+		if err != nil {
+			t.Fatalf("DestinationMetadataForContract(v1): %v", err)
+		}
+		v1Meta.Schema[0].PolicyTags = &bq.PolicyTagList{Names: []string{"projects/p/locations/us/taxonomies/1/policyTags/2"}}
+		v1Meta.Labels["team"] = "observability"
+
+		if err := admin.CreateTable(ctx, cfg.Traces.Table, v1Meta); err != nil {
+			t.Fatalf("CreateTable(v1 spans): %v", err)
+		}
+		dedupViewName := cfg.Traces.Table + "_dedup"
+		if err := admin.CreateTable(ctx, dedupViewName, &bq.TableMetadata{
+			ViewQuery: v1DedupQuery,
+			Labels:    schema.ContractLabels(schema.ContractV1),
+		}); err != nil {
+			t.Fatalf("CreateTable(v1 dedup view): %v", err)
+		}
+
+		settings := component.TelemetrySettings{
+			Logger:        zap.NewNop(),
+			MeterProvider: noop.NewMeterProvider(),
+			Resource:      pcommon.NewResource(),
+		}
+		tracesExp, err := newTracesExporter(settings, cfg)
+		if err != nil {
+			t.Fatalf("newTracesExporter: %v", err)
+		}
+		if err := tracesExp.start(ctx, nil); err != nil {
+			t.Fatalf("tracesExp.start: %v", err)
+		}
+		t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+
+		// Table must now have is_truncated, promoted otel_schema_minor=1, preserved customer label & policy tag.
+		upgraded, err := admin.TableMetadata(ctx, cfg.Traces.Table)
+		if err != nil {
+			t.Fatalf("TableMetadata(upgraded): %v", err)
+		}
+		if upgraded.Labels[schema.LabelSchemaMinor] != "1" {
+			t.Errorf("otel_schema_minor = %q, want 1", upgraded.Labels[schema.LabelSchemaMinor])
+		}
+		if upgraded.Labels["team"] != "observability" {
+			t.Errorf("customer label team = %q, want observability", upgraded.Labels["team"])
+		}
+		if upgraded.Schema[0].PolicyTags == nil || len(upgraded.Schema[0].PolicyTags.Names) != 1 {
+			t.Errorf("policy tag on first field was lost: %+v", upgraded.Schema[0].PolicyTags)
+		}
+		var foundIsTruncated bool
+		for _, f := range upgraded.Schema {
+			if f.Name == "is_truncated" && f.Type == bq.BooleanFieldType {
+				foundIsTruncated = true
+			}
+		}
+		if !foundIsTruncated {
+			t.Errorf("is_truncated BOOL column missing after reconciliation")
+		}
+
+		// Dedup view must now be v1.1 with COALESCE(is_truncated, FALSE) ASC.
+		viewMD, err := admin.TableMetadata(ctx, dedupViewName)
+		if err != nil {
+			t.Fatalf("TableMetadata(dedup view): %v", err)
+		}
+		if !strings.Contains(viewMD.ViewQuery, "COALESCE(is_truncated, FALSE) ASC") {
+			t.Errorf("dedup view query not refreshed to v1.1:\n%s", viewMD.ViewQuery)
+		}
+
+		// Push 2 spans: one truncated, one clean.
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "svc")
+		ss := rs.ScopeSpans().AppendEmpty()
+		start := time.Date(2026, 8, 12, 15, 0, 0, 0, time.UTC)
+
+		sp1 := ss.Spans().AppendEmpty()
+		sp1.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp1.SetSpanID(pcommon.SpanID{1, 1, 1, 1, 1, 1, 1, 1})
+		sp1.SetName("trunc-span")
+		sp1.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+		sp1.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Millisecond)))
+		sp1.Attributes().PutStr("big", "hello-😀😀😀")
+
+		sp2 := ss.Spans().AppendEmpty()
+		sp2.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp2.SetSpanID(pcommon.SpanID{2, 2, 2, 2, 2, 2, 2, 2})
+		sp2.SetName("clean-span")
+		sp2.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+		sp2.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Millisecond)))
+		sp2.Attributes().PutStr("ok", "short")
+
+		if err := tracesExp.pushTraceData(ctx, td); err != nil {
+			t.Fatalf("pushTraceData: %v", err)
+		}
+		if err := tracesExp.shutdown(ctx); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+
+		rows := srv.Rows(cfg.Traces.Table)
+		if len(rows) != 2 {
+			t.Fatalf("len(rows) = %d, want 2", len(rows))
+		}
+		byName := map[string]map[string]any{}
+		for _, r := range rows {
+			byName[fmt.Sprint(r["name"])] = r
+		}
+		if got, _ := byName["trunc-span"]["is_truncated"].(bool); !got {
+			t.Errorf("trunc-span is_truncated = %#v, want true", byName["trunc-span"]["is_truncated"])
+		}
+		if got, exists := byName["clean-span"]["is_truncated"]; exists && got != false {
+			t.Errorf("clean-span is_truncated = %#v, want unset/false", got)
+		}
+	})
+}
+
+func TestMetricsPartialRetryPreservesTruncatedPrefixPeers(t *testing.T) {
+	cfg := validConfig()
+	cfg.Limits.MaxValueBytes = 12
+	cfg.Limits.OnOversize = transform.OnOversizeTruncate
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate(): %v", err)
+	}
+
+	me, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	if err != nil {
+		t.Fatalf("newMetricsExporter: %v", err)
+	}
+	me.enc, err = protoenc.New(schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+	if err != nil {
+		t.Fatalf("protoenc.New: %v", err)
+	}
+
+	// Two distinct oversize metrics that collide to the same 12-byte prefix
+	// under limits.on_oversize: truncate, so attempt 1 assigns ordinal 0 and 1.
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("service.name", "checkout-service-oversize")
+	sm := rm.ScopeMetrics().AppendEmpty()
+	ts := pcommon.Timestamp(1_700_000_000_000_000_000)
+	for _, suffix := range []string{"alpha", "beta"} {
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("http.server.request.duration." + suffix)
+		m.SetUnit("milliseconds." + suffix)
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(ts)
+		dp.SetIntValue(42)
+	}
+
+	// Attempt 1: row 0 acknowledged, row 1 transiently fails.
+	tempErr := status.Error(codes.Unavailable, "partial retry failure")
+	app1 := &fakeAppender{
+		outcome: bqi.AppendOutcome{
+			AcknowledgedRows: 1,
+			AckedRanges:      [][2]int{{0, 1}},
+			Verdict:          bqi.Classify(tempErr),
+			Err:              tempErr,
+		},
+	}
+	me.writer = app1
+
+	pushErr := me.pushMetricsData(context.Background(), md)
+	var mdErr consumererror.Metrics
+	if !errors.As(pushErr, &mdErr) {
+		t.Fatalf("expected consumererror.Metrics, got %v", pushErr)
+	}
+	retryMD := mdErr.Data()
+	if got := retryMD.DataPointCount(); got != 2 {
+		t.Fatalf("retry payload DataPointCount() = %d, want 2 (ordinal peer must travel along to avoid ordinal-0 collision)", got)
+	}
+
+	// Verify attempt 1 and retry attempt 2 produce the exact same two distinct fingerprints.
+	opts := me.opts
+	rows1, rej1 := transform.MetricRows(md, opts)
+	rows2, rej2 := transform.MetricRows(retryMD, opts)
+	if len(rej1) != 0 || len(rej2) != 0 || len(rows1) != 2 || len(rows2) != 2 {
+		t.Fatalf("MetricRows rej1=%+v rej2=%+v len1=%d len2=%d", rej1, rej2, len(rows1), len(rows2))
+	}
+	fp1a, fp1b := rows1[0]["point_fingerprint"].(string), rows1[1]["point_fingerprint"].(string)
+	fp2a, fp2b := rows2[0]["point_fingerprint"].(string), rows2[1]["point_fingerprint"].(string)
+	if fp1a == fp1b {
+		t.Fatalf("attempt 1 fingerprints collided: %q", fp1a)
+	}
+	if fp2a != fp1a || fp2b != fp1b {
+		t.Fatalf("retry fingerprints (%q, %q) != attempt 1 (%q, %q)", fp2a, fp2b, fp1a, fp1b)
 	}
 }

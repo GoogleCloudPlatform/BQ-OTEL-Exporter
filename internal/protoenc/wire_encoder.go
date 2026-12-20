@@ -19,7 +19,6 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/otlpjson"
@@ -67,16 +66,21 @@ func releaseScratch(s *encScratch) {
 	}
 }
 
-func detectCanonicalTableKind(ts *storagepb.TableSchema) canonicalTableKind {
-	switch {
-	case proto.Equal(ts, schema.SpansTableSchema()):
-		return tableSpans
-	case proto.Equal(ts, schema.LogsTableSchema()):
-		return tableLogs
-	case proto.Equal(ts, schema.MetricsTableSchema()):
-		return tableMetrics
+func detectCanonicalTableKind(ts *storagepb.TableSchema) (canonicalTableKind, bool) {
+	sig, contract, ok := schema.ClassifyTableSchema(ts)
+	if !ok {
+		return tableCustom, false
+	}
+	hasIsTruncated := contract == schema.ContractV1_1
+	switch sig {
+	case schema.SignalSpans:
+		return tableSpans, hasIsTruncated
+	case schema.SignalLogs:
+		return tableLogs, hasIsTruncated
+	case schema.SignalMetrics:
+		return tableMetrics, hasIsTruncated
 	default:
-		return tableCustom
+		return tableCustom, false
 	}
 }
 
@@ -558,12 +562,10 @@ func encodeScopeField(fieldNum protowire.Number, name, version string, attrs pco
 
 // EncodeSpanWire serializes one otel_spans row directly to protobuf wire bytes.
 func (e *Encoder) EncodeSpanWire(in *transform.SpanWireInput, maxRowBytes int) ([]byte, int, bool) {
-	return EncodeSpanWire(in, maxRowBytes)
+	return encodeSpanWire(in, maxRowBytes, e != nil && e.hasIsTruncated)
 }
 
-// EncodeSpanWire serializes one otel_spans row directly to protobuf wire bytes
-// using pooled buffers and pre-encoded Resource/InstrumentationScope bytes.
-func EncodeSpanWire(in *transform.SpanWireInput, maxRowBytes int) ([]byte, int, bool) {
+func encodeSpanWire(in *transform.SpanWireInput, maxRowBytes int, includeIsTruncated bool) ([]byte, int, bool) {
 	s := acquireScratch()
 	defer releaseScratch(s)
 	span := in.Span
@@ -681,6 +683,9 @@ func EncodeSpanWire(in *transform.SpanWireInput, maxRowBytes int) ([]byte, int, 
 	for i := range in.Refs {
 		buf = appendObjectRefField(buf, 28, in.Refs[i].ObjectRef)
 	}
+	if includeIsTruncated && in.IsTruncated {
+		buf = appendVarintField(buf, 29, protowire.EncodeBool(true))
+	}
 
 	s.row = buf
 	return finishPooledRow(buf, maxRowBytes)
@@ -688,12 +693,10 @@ func EncodeSpanWire(in *transform.SpanWireInput, maxRowBytes int) ([]byte, int, 
 
 // EncodeLogWire serializes one otel_logs row directly to protobuf wire bytes.
 func (e *Encoder) EncodeLogWire(in *transform.LogWireInput, maxRowBytes int) ([]byte, int, bool) {
-	return EncodeLogWire(in, maxRowBytes)
+	return encodeLogWire(in, maxRowBytes, e != nil && e.hasIsTruncated)
 }
 
-// EncodeLogWire serializes one otel_logs row directly to protobuf wire bytes
-// using pooled buffers and pre-encoded Resource/InstrumentationScope bytes.
-func EncodeLogWire(in *transform.LogWireInput, maxRowBytes int) ([]byte, int, bool) {
+func encodeLogWire(in *transform.LogWireInput, maxRowBytes int, includeIsTruncated bool) ([]byte, int, bool) {
 	s := acquireScratch()
 	defer releaseScratch(s)
 	lr := in.Record
@@ -753,6 +756,9 @@ func EncodeLogWire(in *transform.LogWireInput, maxRowBytes int) ([]byte, int, bo
 	if in.InsertID != "" {
 		buf = appendStringField(buf, 24, in.InsertID)
 	}
+	if includeIsTruncated && in.IsTruncated {
+		buf = appendVarintField(buf, 25, protowire.EncodeBool(true))
+	}
 
 	s.row = buf
 	return finishPooledRow(buf, maxRowBytes)
@@ -760,12 +766,10 @@ func EncodeLogWire(in *transform.LogWireInput, maxRowBytes int) ([]byte, int, bo
 
 // EncodeMetricWire serializes one otel_metrics row directly to protobuf wire bytes.
 func (e *Encoder) EncodeMetricWire(in *transform.MetricWireInput, maxRowBytes int) ([]byte, int, bool) {
-	return EncodeMetricWire(in, maxRowBytes)
+	return encodeMetricWire(in, maxRowBytes, e != nil && e.hasIsTruncated)
 }
 
-// EncodeMetricWire serializes one otel_metrics row directly to protobuf wire bytes
-// using pooled buffers and pre-encoded Resource/InstrumentationScope bytes.
-func EncodeMetricWire(in *transform.MetricWireInput, maxRowBytes int) ([]byte, int, bool) {
+func encodeMetricWire(in *transform.MetricWireInput, maxRowBytes int, includeIsTruncated bool) ([]byte, int, bool) {
 	s := acquireScratch()
 	defer releaseScratch(s)
 
@@ -928,6 +932,9 @@ func EncodeMetricWire(in *transform.MetricWireInput, maxRowBytes int) ([]byte, i
 		buf = appendStringField(buf, 36, in.ScopeSchemaURL)
 	}
 	buf = appendStringField(buf, 37, in.PointFingerprint)
+	if includeIsTruncated && in.IsTruncated {
+		buf = appendVarintField(buf, 38, protowire.EncodeBool(true))
+	}
 
 	s.row = buf
 	return finishPooledRow(buf, maxRowBytes)

@@ -150,6 +150,7 @@ func backfillConsumedScope(opts LoadCollectorConfigOptions, yamlRedactionEnabled
 			"max_collection_size":     {leaf: true},
 			"max_attribute_key_bytes": {leaf: true},
 			"max_value_bytes":         {leaf: true},
+			"on_oversize":             {leaf: true},
 		},
 	}
 

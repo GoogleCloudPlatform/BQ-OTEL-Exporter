@@ -39,8 +39,10 @@ Both `deploy/terraform/` and the release-aligned deployment manifests
 labels `1.0.0/default`) by default (`schema_version = "1.0.0"` in Terraform;
 set `-var="schema_version=1.1.0"` to opt into the additive `v1.1.0` contract
 appending nullable `is_truncated BOOL` to `otel_spans`, `otel_logs`, and
-`otel_metrics` and advancing `otel_schema_minor = "1"` on all four base tables
-per [`docs/migration.md#v100--v110`](../docs/migration.md#v100--v110)). If
+`otel_metrics`, advancing `otel_schema_minor = "1"` on all four base tables,
+and updating the three `*_dedup` views (`otel_spans_dedup`, `otel_logs_dedup`,
+and `otel_metrics_dedup`) in place per
+[`docs/migration.md#v100--v110`](../docs/migration.md#v100--v110)). If
 upgrading from a historical `0.1.0` (`v0alpha2`)
 deployment, follow [`docs/migration.md#v0alpha2--v100`](../docs/migration.md#v0alpha2--v100)
 before pointing collectors at `v1.0.0` tables.
