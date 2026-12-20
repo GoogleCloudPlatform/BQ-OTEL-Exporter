@@ -1001,9 +1001,9 @@ func credentialsFileOptionAndData(
 
 func (e *signalExporter) clientAgent() string {
 	if v := clientinfo.ModuleVersion(); v != "" {
-		return clientinfo.Agent(writeAPITraceID, v)
+		return clientinfo.AgentWithUserAgent(writeAPITraceID, v, e.cfg.UserAgent)
 	}
-	return clientinfo.Agent(writeAPITraceID, e.buildVersion)
+	return clientinfo.AgentWithUserAgent(writeAPITraceID, e.buildVersion, e.cfg.UserAgent)
 }
 
 // endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets

@@ -514,3 +514,142 @@ func TestOffloadClientAttribution_UserAgent(t *testing.T) {
 		}
 	})
 }
+
+func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
+	const suffix = "my-platform/1.2.3 (team-a)"
+	const wantPrimary = "otel-bigqueryexporter/0.4.0"
+	const wantCombined = wantPrimary + " " + suffix
+
+	assertOrderedAgent := func(t *testing.T, got, label string) {
+		t.Helper()
+		idx := strings.Index(got, wantCombined)
+		if idx < 0 {
+			t.Errorf("%s = %q, want substring %q preserving primary attribution before suffix", label, got, wantCombined)
+		}
+	}
+
+	t.Run("storage write grpc user-agent and trace_id preserve primary attribution first", func(t *testing.T) {
+		addr, capture := startCaptureWriteServer(t)
+		cfg := createDefaultConfig().(*Config)
+		cfg.Project = "attr-proj"
+		cfg.Dataset = "otel"
+		cfg.UserAgent = suffix
+		cfg.Endpoint.URL = addr
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.BackOffConfig.Enabled = false
+		cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+		cfg.Quarantine.Enabled = true
+		cfg.Write.MaxRowBytes = 1024
+
+		set := exportertest.NewNopSettings(component.MustNewType("bigquery"))
+		set.BuildInfo.Version = "v0.4.0"
+
+		exp, err := CreateTracesExporter(context.Background(), set, cfg)
+		if err != nil {
+			t.Fatalf("CreateTracesExporter: %v", err)
+		}
+		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+
+		td := makeMinimalTraceBatch()
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("oversized", strings.Repeat("x", 4096))
+		if err := exp.ConsumeTraces(context.Background(), td); err != nil {
+			t.Fatalf("ConsumeTraces: %v", err)
+		}
+
+		wantTraceID := testsupport.ExpectedManagedWriterTraceID(t, wantCombined)
+		capture.mu.Lock()
+		defer capture.mu.Unlock()
+		if len(capture.getStreamUserAgents) == 0 {
+			t.Fatal("expected GetWriteStream call")
+		}
+		assertOrderedAgent(t, capture.getStreamUserAgents[0], "GetWriteStream user-agent")
+		var sawQuarantineTraceID bool
+		for _, a := range capture.appends {
+			assertOrderedAgent(t, a.userAgent, "AppendRows user-agent")
+			if a.traceID != "" {
+				if a.traceID != wantTraceID {
+					t.Errorf("AppendRows(stream=%q) trace_id = %q, want %q", a.stream, a.traceID, wantTraceID)
+				}
+				if strings.Contains(a.stream, "/tables/otel_quarantine/") {
+					sawQuarantineTraceID = true
+				}
+			}
+		}
+		if !sawQuarantineTraceID {
+			t.Errorf("expected quarantine AppendRows trace_id = %q", wantTraceID)
+		}
+	})
+
+	t.Run("bigquery rest user-agent appends suffix after primary token", func(t *testing.T) {
+		var gotUAs []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotUAs = append(gotUAs, r.Header.Get("User-Agent"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"attr-proj","datasetId":"otel"},"location":"US"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg := createDefaultConfig().(*Config)
+		cfg.Project = "attr-proj"
+		cfg.Dataset = "otel"
+		cfg.UserAgent = suffix
+		cfg.Endpoint.AdminURL = srv.URL
+		se := newSignalExporter(componentTelemetryForTest(), cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		se.buildVersion = "v0.4.0"
+
+		metaOpts, err := se.metadataClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("metadataClientOptions: %v", err)
+		}
+		admin, err := newDestinationAdmin(context.Background(), "attr-proj", "otel", append(metaOpts, option.WithoutAuthentication())...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin: %v", err)
+		}
+		t.Cleanup(func() { _ = admin.Close() })
+
+		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+			t.Fatalf("DatasetMetadata: %v", err)
+		}
+		if len(gotUAs) == 0 {
+			t.Fatal("expected REST request")
+		}
+		assertOrderedAgent(t, gotUAs[0], "REST User-Agent")
+	})
+
+	t.Run("gcs offload user-agent appends suffix after primary token", func(t *testing.T) {
+		var gotUA string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotUA = r.Header.Get("User-Agent")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"generation":"1","updated":"2026-12-08T00:00:00Z"}`))
+		}))
+		t.Cleanup(srv.Close)
+
+		cfg := createDefaultConfig().(*Config)
+		cfg.Project = "attr-proj"
+		cfg.Dataset = "otel"
+		cfg.UserAgent = suffix
+		cfg.Endpoint.WithoutAuthentication = true
+		se := newSignalExporter(componentTelemetryForTest(), cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		se.buildVersion = "v0.4.0"
+
+		opts, err := se.offloadClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("offloadClientOptions: %v", err)
+		}
+		store, err := offload.NewGCSBlobStore(context.Background(), append(opts, option.WithEndpoint(srv.URL))...)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		if _, err := store.WriteObject(context.Background(), "bkt", "obj", "text/plain", []byte("payload")); err != nil {
+			t.Fatalf("WriteObject: %v", err)
+		}
+		assertOrderedAgent(t, gotUA, "GCS offload User-Agent")
+	})
+}

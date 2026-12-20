@@ -7,12 +7,19 @@
 package clientinfo // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 
 import (
+	"errors"
+	"fmt"
 	"runtime/debug"
 	"strings"
 	"sync"
 )
 
 const (
+	// MaxUserAgentBytes caps the optional user_agent suffix length so
+	// outbound HTTP/gRPC User-Agent headers and Storage Write API trace_id
+	// values stay compact and bounded.
+	MaxUserAgentBytes = 128
+
 	// ModulePath is the Go module path used to look up the stamped module
 	// version from Go build info when no explicit collector BuildInfo version
 	// is supplied.
@@ -119,6 +126,137 @@ func Agent(token, version string) string {
 		return token
 	}
 	return token + "/" + v
+}
+
+// AgentWithUserAgent returns Agent(token, version) with suffix appended as
+// "<primary> <suffix>" when suffix is non-empty and valid per ValidateUserAgent.
+// Primary attribution is always preserved first.
+func AgentWithUserAgent(token, version, suffix string) string {
+	base := Agent(token, version)
+	if suffix == "" || ValidateUserAgent(suffix) != nil {
+		return base
+	}
+	return base + " " + suffix
+}
+
+// ValidateUserAgent validates an optional User-Agent product/comment suffix.
+//
+// Empty strings are accepted (default unset). Non-empty values must be at most
+// MaxUserAgentBytes (128) bytes of printable ASCII (0x20..0x7E, rejecting CR,
+// LF, NUL, tabs, control bytes, DEL, and non-ASCII), have no leading or
+// trailing whitespace, and conform to the RFC 9110 §10.1.5 / §5.6.5 suffix
+// grammar restricted to single ASCII space separators:
+//
+//	suffix  = item *( SP item )
+//	item    = product / comment
+//	product = token [ "/" token ]
+//	comment = "(" *( ctext / quoted-pair / comment ) ")"
+//
+// where token is 1*tchar (!#$%&'*+-.^_`|~ / DIGIT / ALPHA), ctext allows
+// printable ASCII other than '(', ')', and '\', and quoted-pair allows '\'
+// followed by printable ASCII (0x20..0x7E).
+func ValidateUserAgent(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > MaxUserAgentBytes {
+		return fmt.Errorf("must be at most %d bytes (got %d)", MaxUserAgentBytes, len(raw))
+	}
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b < 0x20 || b >= 0x7f {
+			return fmt.Errorf("contains non-printable or non-ASCII byte 0x%02x at offset %d", b, i)
+		}
+	}
+	if raw[0] == ' ' || raw[len(raw)-1] == ' ' {
+		return errors.New("must not have leading or trailing whitespace")
+	}
+
+	i := 0
+	for i < len(raw) {
+		var err error
+		if raw[i] == '(' {
+			i, err = scanUserAgentComment(raw, i)
+		} else {
+			i, err = scanUserAgentProduct(raw, i)
+		}
+		if err != nil {
+			return err
+		}
+		if i == len(raw) {
+			return nil
+		}
+		if raw[i] != ' ' {
+			return fmt.Errorf("expected single space separator at offset %d, got %q", i, raw[i])
+		}
+		i++
+		if i == len(raw) || raw[i] == ' ' {
+			return fmt.Errorf("invalid consecutive or trailing space at offset %d", i-1)
+		}
+	}
+	return nil
+}
+
+func scanUserAgentProduct(s string, start int) (int, error) {
+	i := start
+	for i < len(s) && isTChar(s[i]) {
+		i++
+	}
+	if i == start {
+		return 0, fmt.Errorf("expected RFC 9110 product token at offset %d", start)
+	}
+	if i < len(s) && s[i] == '/' {
+		i++
+		verStart := i
+		for i < len(s) && isTChar(s[i]) {
+			i++
+		}
+		if i == verStart {
+			return 0, fmt.Errorf("expected product version token after '/' at offset %d", verStart)
+		}
+	}
+	return i, nil
+}
+
+func scanUserAgentComment(s string, start int) (int, error) {
+	depth := 0
+	i := start
+	for i < len(s) {
+		b := s[i]
+		switch b {
+		case '(':
+			depth++
+			i++
+		case ')':
+			depth--
+			i++
+			if depth == 0 {
+				return i, nil
+			}
+		case '\\':
+			i++
+			if i >= len(s) {
+				return 0, fmt.Errorf("dangling escape inside comment at offset %d", i-1)
+			}
+			// Quoted-pair already verified in 0x20..0x7E by caller.
+			i++
+		default:
+			// Printable ASCII verified by caller; '(', ')', '\' handled above.
+			i++
+		}
+	}
+	return 0, errors.New("unclosed RFC 9110 comment")
+}
+
+func isTChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 // JobLabels returns a fresh BigQuery job labels map tagging the given
