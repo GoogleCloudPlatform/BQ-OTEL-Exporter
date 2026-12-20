@@ -208,6 +208,9 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.pseudonymize_keys`   | —                     | Experimental. Attribute keys whose entire value is replaced by a keyed HMAC-SHA256 pseudonym, so equal values still group and join. Case-insensitive; `*` is a wildcard. Requires `redaction.hmac_key`. See [Pseudonymization](#pseudonymization). |
 | `redaction.hmac_key`            | —                     | Experimental. Secret key for `redaction.pseudonymize_keys`: at least 16 bytes, no NUL bytes, and no leading or trailing whitespace. Masked in configuration dumps; inject it with `${env:...}`. |
 | `redaction.hmac_key_id`         | —                     | Experimental. Optional label (1 to 32 ASCII letters, digits, `_`, or `-`) written into every pseudonym, so a key rotation is visible in the data. |
+| `redaction.parse_json_strings`  | `false`               | Experimental. Parse bounded JSON object and array strings (such as serialized tool-call arguments or JSON log bodies) so `redaction.blocked_keys`, `redaction.pseudonymize_keys`, and `redaction.blocked_value_patterns` apply inside them while emitting valid JSON. See [JSON-string scrubbing](#json-string-scrubbing). |
+| `redaction.max_json_parse_bytes` | `65536`              | Experimental. Maximum length in bytes of a JSON string parsed when `redaction.parse_json_strings` is `true` (`1`..`1048576`; `0` uses the default `65536`). Longer strings fall back to `redaction.blocked_value_patterns` on the raw string. |
+| `redaction.max_json_parse_depth` | `16`                 | Experimental. Maximum container nesting depth parsed inside a JSON string when `redaction.parse_json_strings` is `true` (`1`..`64`; `0` uses the default `16`). Deeper strings fall back to `redaction.blocked_value_patterns` on the raw string. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
 | `credentials.impersonate_service_account` | —           | Target principal for service-account impersonation, using ambient ADC as the source. |
@@ -448,6 +451,41 @@ exporters:
 - **Backfill.** `bq-otel-backfill` has no flags for these keys and
   pseudonymizes only when `-config` sets them; see
   [Backfill with Pseudonymization](docs/operator-guides/schema-validation-and-backfill.md#backfill-with-pseudonymization).
+
+#### JSON-string scrubbing
+
+`redaction.parse_json_strings`, `redaction.max_json_parse_bytes`, and
+`redaction.max_json_parse_depth` are experimental: their defaults and bounds
+may change in any release. When `redaction.parse_json_strings` is `true`, string
+values whose trimmed form starts and ends with `{...}` or `[...]` and stay
+within `redaction.max_json_parse_bytes` (`0` = default `65536`, max `1048576`)
+and `redaction.max_json_parse_depth` (`0` = default `16`, max `64`) are parsed
+as RFC 8259 JSON so `redaction.blocked_keys`, `redaction.pseudonymize_keys`, and
+`redaction.blocked_value_patterns` apply inside the JSON structure (including
+double-encoded nested JSON strings within the remaining depth budget):
+
+```yaml
+exporters:
+  bigquery:
+    redaction:
+      enabled: true
+      parse_json_strings: true
+      max_json_parse_bytes: 65536
+      max_json_parse_depth: 16
+```
+
+- **Valid JSON output.** Rewritten JSON strings remain valid JSON with original
+  formatting, key order, and 64-bit integer lexemes preserved wherever tokens
+  are unmodified. Malformed, oversized, or over-depth strings fall back to
+  `redaction.blocked_value_patterns` on the raw string.
+- **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
+  `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
+  keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,
+  and exact unescaped configured key names intact. Malformed, oversized, or
+  over-depth strings fall back to whole-string `redaction.blocked_value_patterns`
+  scrubbing.
+- **Backfill and Helm.** `bq-otel-backfill` has no CLI flags for these keys and
+  reads them from `-config` YAML; the Helm chart does not expose them yet.
 
 <a id="getting-started"></a>
 

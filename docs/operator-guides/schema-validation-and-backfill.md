@@ -366,6 +366,11 @@ matching YAML settings. Do not set `redaction.pseudonymize_keys` when the
 source already holds pseudonyms, such as replayed quarantine records:
 pseudonymization is not idempotent.
 
+`bq-otel-backfill` likewise has no CLI flags for `redaction.parse_json_strings`,
+`redaction.max_json_parse_bytes`, or `redaction.max_json_parse_depth`; set them
+in the `-config` YAML `bigquery` exporter `redaction:` block when you want
+backfilled JSON strings scrubbed with the same bounds as the live Collector.
+
 ### Backfill with Custom Log Name and Insert ID
 
 ```bash

@@ -50,10 +50,12 @@ key names remain protected by `deprecatedConfigKeys` until at least release N+2
 and six months after deprecation.
 
 Keys added in `v0.5.0` or later may also start as `experimental`, as
-`limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`, and
-`redaction.pseudonymize_keys` do: their defaults, bounds, or output format
-may change in any release (recorded in `CHANGELOG.md`) until they are marked
-`stable`, and their names follow the same deprecation path.
+`limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
+`redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
+`redaction.max_json_parse_bytes`, and `redaction.max_json_parse_depth` do: their
+defaults, bounds, or output format may change in any release (recorded in
+`CHANGELOG.md`) until they are marked `stable`, and their names follow the same
+deprecation path.
 
 The release that deprecates a key is a tagged release of this repository
 while the component lives here, and a contrib release

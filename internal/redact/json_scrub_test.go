@@ -2251,10 +2251,10 @@ func TestJSONScrubResidualPerformanceBudget(t *testing.T) {
 				t.Fatalf("residual pattern still present")
 			}
 			limit := tc.maxTime
-			if raceDetectorEnabled {
+			if raceEnabled {
 				limit *= 15
 			}
-			t.Logf("%s: payload=%dB, vals=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), vals, elapsed, limit, raceDetectorEnabled)
+			t.Logf("%s: payload=%dB, vals=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), vals, elapsed, limit, raceEnabled)
 			if elapsed > limit {
 				t.Fatalf("%s took %v (> %v)", tc.name, elapsed, limit)
 			}
@@ -2505,10 +2505,10 @@ func TestJSONScrubDeepNestingPerformanceBudget(t *testing.T) {
 				t.Fatal("leaked tok12345")
 			}
 			limit := tc.maxTime
-			if raceDetectorEnabled {
+			if raceEnabled {
 				limit *= 15
 			}
-			t.Logf("%s: payload=%dB, depth=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), tc.depth, elapsed, limit, raceDetectorEnabled)
+			t.Logf("%s: payload=%dB, depth=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), tc.depth, elapsed, limit, raceEnabled)
 			if elapsed > limit {
 				t.Fatalf("%s took %v (> %v)", tc.name, elapsed, limit)
 			}
@@ -3126,5 +3126,515 @@ func TestJSONScrubEscapeHeavyFragmentDifferential(t *testing.T) {
 			t.Fatalf("case %d: COW (%q, %d,%d) != in-place (%q, %d,%d) for %s",
 				i, gotCOW.Str(), cs.cowKeys, cs.cowVals, onVal.Str(), inKeys, inVals, payload)
 		}
+	}
+}
+
+func TestJSONScrubEscapedMemberOriginalMatchBeforePartialEdit(t *testing.T) {
+	t.Run("escaped slash URL member pattern still fires after narrower host pattern edits leaf", func(t *testing.T) {
+		cfg := Config{
+			BlockedValuePatterns: []string{
+				`"url"\s*:\s*"https?://[^"]+"`,
+				`https?://[^/\s"]+`,
+			},
+			ParseJSONStrings: true,
+		}
+		input := `{"url":"https:\/\/accounts.example.org\/reset\/DEMO-RESET-001"}`
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatalf("invalid JSON: %s", got.Str())
+		}
+		if got.Str() != `{"[REDACTED]":"[REDACTED]"}` {
+			t.Fatalf("got %s, want {\"[REDACTED]\":\"[REDACTED]\"}", got.Str())
+		}
+		if inKeys != 0 || inVals != 1 {
+			t.Fatalf("counts = (%d, %d), want (0, 1)", inKeys, inVals)
+		}
+
+		// Verify COW Traces() parity.
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+			t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+		}
+	})
+
+	t.Run("unicode-escaped angle-bracket email member pattern fires after narrower pattern edits leaf", func(t *testing.T) {
+		input := `{"from":"Alice Smith \u003calice@example.org\u003e"}`
+		for _, tc := range []struct {
+			name string
+			pats []string
+		}{
+			{
+				name: "email pattern plus member angle-bracket pattern",
+				pats: []string{`[a-z0-9._%+-]+@[a-z0-9.-]+`, `"from"\s*:\s*"[^"]*<[^>]+>"`},
+			},
+			{
+				name: "name prefix pattern plus anchored member angle-bracket pattern",
+				pats: []string{`Alice Smith`, `"from"\s*:\s*"Alice[^"]*<[^>]+>"`},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{
+					BlockedValuePatterns: tc.pats,
+					ParseJSONStrings:     true,
+				}
+				r := mustNew(t, cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", input)
+				inKeys, inVals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatalf("invalid JSON: %s", got.Str())
+				}
+				if got.Str() != `{"[REDACTED]":"[REDACTED]"}` {
+					t.Fatalf("got %s, want {\"[REDACTED]\":\"[REDACTED]\"}", got.Str())
+				}
+				if inKeys != 0 || inVals != 1 {
+					t.Fatalf("counts = (%d, %d), want (0, 1)", inKeys, inVals)
+				}
+
+				var cowKeys, cowVals int
+				cfgCOW := cfg
+				cfgCOW.OnRedact = func(mt string, n int) {
+					if mt == MatchKey {
+						cowKeys += n
+					} else {
+						cowVals += n
+					}
+				}
+				rCOW := mustNew(t, cfgCOW)
+				td := ptrace.NewTraces()
+				td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+				tdOut := rCOW.Traces(td)
+				gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+				if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+					t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+				}
+			})
+		}
+	})
+
+	t.Run("narrow host pattern alone does not over-mask escaped URL tail", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedValuePatterns: []string{`https?://[^/\s"]+`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"url":"https:\/\/accounts.example.org\/reset\/DEMO-RESET-001"}`)
+		keys, vals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		want := `{"url":"[REDACTED]/reset/DEMO-RESET-001"}`
+		if got.Str() != want {
+			t.Fatalf("got %s, want %s", got.Str(), want)
+		}
+		if keys != 0 || vals != 1 {
+			t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
+		}
+	})
+}
+
+func TestJSONScrubEscapedMemberKeyOnlyMatchPreservesValue(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "64-bit integer value preserved when pattern matches escaped key and colon only",
+			input: `{"user_\u0031\u0032\u0033":9223372036854775807}`,
+			want:  `{"[REDACTED]":9223372036854775807}`,
+		},
+		{
+			name:  "nested object value preserved when pattern matches escaped key and colon only",
+			input: `{"user_\u0031\u0032\u0033":{"ok":1}}`,
+			want:  `{"[REDACTED]":{"ok":1}}`,
+		},
+		{
+			name:  "string value preserved when pattern matches escaped key and colon only",
+			input: `{"user_\u0031\u0032\u0033":"safe-val"}`,
+			want:  `{"[REDACTED]":"safe-val"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				BlockedValuePatterns: []string{`"user_[0-9]+"\s*:`},
+				ParseJSONStrings:     true,
+			}
+			r := mustNew(t, cfg)
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			inKeys, inVals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatalf("invalid JSON: %s", got.Str())
+			}
+			if got.Str() != tc.want {
+				t.Fatalf("got %s, want %s", got.Str(), tc.want)
+			}
+			if inKeys != 0 || inVals != 1 {
+				t.Fatalf("counts = (%d, %d), want (0, 1)", inKeys, inVals)
+			}
+
+			var cowKeys, cowVals int
+			cfgCOW := cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+			td := ptrace.NewTraces()
+			td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+			tdOut := rCOW.Traces(td)
+			gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+			if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+			}
+		})
+	}
+}
+
+func TestJSONScrubDuplicateKeyPseudonymFirstEntryParity(t *testing.T) {
+	cfg := Config{
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+		PseudonymizeKeys: []string{"profile"},
+		ParseJSONStrings: true,
+	}
+	r := mustNew(t, cfg)
+
+	// Reference pdata map with dup="first" vs dup="second".
+	mFirst := pcommon.NewMap()
+	mFirst.PutEmptyMap("profile").PutStr("dup", "first")
+	r.RedactMap(mFirst)
+	wantFirst, _ := mFirst.Get("profile")
+
+	mSecond := pcommon.NewMap()
+	mSecond.PutEmptyMap("profile").PutStr("dup", "second")
+	r.RedactMap(mSecond)
+	wantSecond, _ := mSecond.Get("profile")
+	if wantFirst.Str() == wantSecond.Str() {
+		t.Fatal("reference digests unexpectedly equal")
+	}
+
+	mJSON := pcommon.NewMap()
+	mJSON.PutStr("p", `{"profile":{"dup":"first","dup":"second"}}`)
+	keys, vals := r.RedactMap(mJSON)
+	if keys != 1 || vals != 0 {
+		t.Fatalf("counts = (%d, %d), want (1, 0)", keys, vals)
+	}
+	got, _ := mJSON.Get("p")
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(got.Str()), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, got.Str())
+	}
+	if parsed["profile"] != wantFirst.Str() {
+		t.Fatalf("duplicate-key JSON digest = %q, want first-entry pdata digest %q (second=%q)",
+			parsed["profile"], wantFirst.Str(), wantSecond.Str())
+	}
+
+	// Verify first-entry wins even when the first duplicate value is JSON null.
+	mNullFirst := pcommon.NewMap()
+	mNullFirst.PutEmptyMap("profile").PutEmpty("dup")
+	r.RedactMap(mNullFirst)
+	wantNull, _ := mNullFirst.Get("profile")
+
+	mJSONNull := pcommon.NewMap()
+	mJSONNull.PutStr("p", `{"profile":{"dup":null,"dup":"second"}}`)
+	r.RedactMap(mJSONNull)
+	gotNull, _ := mJSONNull.Get("p")
+	parsed = nil
+	if err := json.Unmarshal([]byte(gotNull.Str()), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, gotNull.Str())
+	}
+	if parsed["profile"] != wantNull.Str() {
+		t.Fatalf("null-first duplicate-key digest = %q, want %q", parsed["profile"], wantNull.Str())
+	}
+}
+
+func TestJSONScrubDryRunKeyOnlyRawMatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		pattern string
+		input   string
+		want    string
+	}{
+		{
+			name:    "escaped slash URL key raw match only",
+			pattern: `https:\\/\\/secret\.example\\/\S+`,
+			input:   `{"https:\/\/secret.example\/abc": 1}`,
+			want:    `{"[REDACTED]": 1}`,
+		},
+		{
+			name:    "unicode escape fragment key raw match only",
+			pattern: `a\\u00`,
+			input:   `{"payloa\u0064": false, "note": ""}`,
+			want:    `{"[REDACTED]": false, "note": ""}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cowKeys, cowVals int
+			cfg := Config{
+				BlockedValuePatterns: []string{tc.pattern},
+				ParseJSONStrings:     true,
+			}
+			rInPlace := mustNew(t, cfg)
+			cfgCOW := cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+
+			makeLogs := func() plog.Logs {
+				ld := plog.NewLogs()
+				lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				lr.Attributes().PutStr("payload", tc.input)
+				return ld
+			}
+
+			ldInPlace := makeLogs()
+			inKeys, inVals := rInPlace.RedactLogs(ldInPlace)
+			gotInPlace, _ := ldInPlace.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("payload")
+			if !json.Valid([]byte(gotInPlace.Str())) {
+				t.Fatalf("in-place invalid JSON: %s", gotInPlace.Str())
+			}
+			if gotInPlace.Str() != tc.want {
+				t.Fatalf("RedactLogs got %s, want %s", gotInPlace.Str(), tc.want)
+			}
+			if inKeys != 0 || inVals != 1 {
+				t.Fatalf("RedactLogs counts = (%d, %d), want (0, 1)", inKeys, inVals)
+			}
+
+			ldCOW := makeLogs()
+			ldOut := rCOW.Logs(ldCOW)
+			if ldOut == ldCOW {
+				t.Fatalf("Logs() dry-run missed key-only raw match and returned uncloned input for %s", tc.input)
+			}
+			origAfter, _ := ldCOW.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("payload")
+			if origAfter.Str() != tc.input {
+				t.Fatalf("Logs() mutated caller input: got %s, want %s", origAfter.Str(), tc.input)
+			}
+			gotCOW, _ := ldOut.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("payload")
+			if gotCOW.Str() != gotInPlace.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("Logs() (%q, %d,%d) != RedactLogs() (%q, %d,%d)",
+					gotCOW.Str(), cowKeys, cowVals, gotInPlace.Str(), inKeys, inVals)
+			}
+		})
+	}
+}
+
+func TestJSONScrubEscapedContainerMemberMasksKeyOnly(t *testing.T) {
+	// checkEscapedMember uses an O(1) empty container stub ("[]" / "{}") so
+	// escaped-key member checks stay strictly O(N) at arbitrary nesting depth.
+	// When an escaped key + container-stub pattern matches only via decoded key
+	// escaping (never matching raw text under parse_json_strings: false), it
+	// masks the escaped key while leaving container children intact (Pass A
+	// still scrubs children independently).
+	input := `{"\u0063ards":["4111-secret","4222-secret"]}`
+	pattern := `"cards"\s*:\s*\[[^\]]*\]`
+
+	rOff := mustNew(t, Config{
+		BlockedValuePatterns: []string{pattern},
+		ParseJSONStrings:     false,
+	})
+	mOff := pcommon.NewMap()
+	mOff.PutStr("p", input)
+	offKeys, offVals := rOff.RedactMap(mOff)
+	gotOff, _ := mOff.Get("p")
+	if gotOff.Str() != input || offKeys != 0 || offVals != 0 {
+		t.Fatalf("parse_json_strings=false unexpectedly modified input: got=%s counts=(%d,%d)", gotOff.Str(), offKeys, offVals)
+	}
+
+	cfg := Config{
+		BlockedValuePatterns: []string{pattern},
+		ParseJSONStrings:     true,
+	}
+	rOn := mustNew(t, cfg)
+	mOn := pcommon.NewMap()
+	mOn.PutStr("p", input)
+	inKeys, inVals := rOn.RedactMap(mOn)
+	gotOn, _ := mOn.Get("p")
+	want := `{"[REDACTED]":["4111-secret","4222-secret"]}`
+	if !json.Valid([]byte(gotOn.Str())) {
+		t.Fatalf("invalid JSON: %s", gotOn.Str())
+	}
+	if gotOn.Str() != want {
+		t.Fatalf("got %s, want %s", gotOn.Str(), want)
+	}
+	if inKeys != 0 || inVals != 1 {
+		t.Fatalf("counts = (%d, %d), want (0, 1)", inKeys, inVals)
+	}
+
+	var cowKeys, cowVals int
+	cfgCOW := cfg
+	cfgCOW.OnRedact = func(mt string, n int) {
+		if mt == MatchKey {
+			cowKeys += n
+		} else {
+			cowVals += n
+		}
+	}
+	rCOW := mustNew(t, cfgCOW)
+	td := ptrace.NewTraces()
+	td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+	tdOut := rCOW.Traces(td)
+	gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+	if gotCOW.Str() != gotOn.Str() || cowKeys != inKeys || cowVals != inVals {
+		t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, gotOn.Str(), inKeys, inVals)
+	}
+
+	// Independent child value patterns still scrub matching container elements
+	// while checkEscapedMember masks the escaped key.
+	rChild := mustNew(t, Config{
+		BlockedValuePatterns: []string{pattern, `4111-secret`},
+		ParseJSONStrings:     true,
+	})
+	mChild := pcommon.NewMap()
+	mChild.PutStr("p", input)
+	cKeys, cVals := rChild.RedactMap(mChild)
+	gotChild, _ := mChild.Get("p")
+	wantChild := `{"[REDACTED]":["[REDACTED]","4222-secret"]}`
+	if gotChild.Str() != wantChild || cKeys != 0 || cVals != 2 {
+		t.Fatalf("child pattern: got=(%s, %d,%d), want=(%s, 0,2)", gotChild.Str(), cKeys, cVals, wantChild)
+	}
+}
+
+func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
+	buildEscapedTokens := func(maxBodyBytes int) (string, int) {
+		var b strings.Builder
+		b.Grow(maxBodyBytes)
+		n := 0
+		for i := 0; ; i++ {
+			var tok string
+			if i > 0 {
+				tok = fmt.Sprintf(`\nXYZW%08d`, i)
+			} else {
+				tok = fmt.Sprintf(`XYZW%08d`, i)
+			}
+			if b.Len()+len(tok) > maxBodyBytes {
+				break
+			}
+			b.WriteString(tok)
+			n++
+		}
+		return b.String(), n
+	}
+
+	cases := []struct {
+		name      string
+		sizeBytes int
+		maxTime   time.Duration
+		build     func(sizeBytes int) (payload string, tokenCount int)
+		checkKey  bool
+	}{
+		{
+			name:      "64 KiB newline-separated escaped leaf",
+			sizeBytes: DefaultMaxJSONParseBytes,
+			maxTime:   100 * time.Millisecond,
+			build: func(sizeBytes int) (string, int) {
+				body, n := buildEscapedTokens(sizeBytes - len(`{"note":""}`))
+				return `{"note":"` + body + `"}`, n
+			},
+		},
+		{
+			name:      "1 MiB newline-separated escaped leaf",
+			sizeBytes: MaxAllowedJSONParseBytes,
+			maxTime:   time.Second,
+			build: func(sizeBytes int) (string, int) {
+				body, n := buildEscapedTokens(sizeBytes - len(`{"note":""}`))
+				return `{"note":"` + body + `"}`, n
+			},
+		},
+		{
+			name:      "1 MiB escaped leaf with spaced separator",
+			sizeBytes: MaxAllowedJSONParseBytes,
+			maxTime:   time.Second,
+			build: func(sizeBytes int) (string, int) {
+				body, n := buildEscapedTokens(sizeBytes - len(`{"note": ""}`))
+				return `{"note": "` + body + `"}`, n
+			},
+		},
+		{
+			name:      "1 MiB escaped key",
+			sizeBytes: MaxAllowedJSONParseBytes,
+			maxTime:   time.Second,
+			build: func(sizeBytes int) (string, int) {
+				body, n := buildEscapedTokens(sizeBytes - len(`{"":"ok"}`))
+				return `{"` + body + `":"ok"}`, n
+			},
+			checkKey: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustNew(t, Config{
+				BlockedValuePatterns: []string{`XYZW\d{8}`},
+				ParseJSONStrings:     true,
+				MaxJSONParseBytes:    tc.sizeBytes,
+			})
+			payload, tokenCount := tc.build(tc.sizeBytes)
+			if len(payload) > tc.sizeBytes {
+				t.Fatalf("payload %dB exceeds %dB", len(payload), tc.sizeBytes)
+			}
+
+			m := pcommon.NewMap()
+			m.PutStr("p", payload)
+			start := time.Now()
+			keys, vals := r.RedactMap(m)
+			elapsed := time.Since(start)
+
+			if keys != 0 || vals != 1 {
+				t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
+			}
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatal("invalid JSON output")
+			}
+			if strings.Contains(got.Str(), "XYZW") {
+				t.Fatal("leaked XYZW token")
+			}
+			if !strings.Contains(got.Str(), `\n`) {
+				t.Fatal("escaped leaf/key was over-masked instead of preserving partial Pass A edits")
+			}
+			if tc.checkKey && !strings.HasSuffix(got.Str(), `:"ok"}`) {
+				t.Fatal("escaped key test altered unmodified value")
+			}
+
+			limit := tc.maxTime
+			if raceEnabled {
+				limit *= 15
+			}
+			t.Logf("%s: payload=%dB, tokens=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), tokenCount, elapsed, limit, raceEnabled)
+			if elapsed > limit {
+				t.Fatalf("%s took %v (> %v)", tc.name, elapsed, limit)
+			}
+		})
 	}
 }
