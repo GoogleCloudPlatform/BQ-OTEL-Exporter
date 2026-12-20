@@ -2475,6 +2475,8 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"principalSet://goog/public:all",
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
 		"terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'",
+		"terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'",
+		"terraform -chdir=deploy/terraform plan",
 		"non-authoritative",
 		"+ 1",
 		"matches_prefix",
@@ -2511,6 +2513,16 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 	type tfTopCol struct {
 		name, typ, mode string
 	}
+	v11FieldBlock := testsupport.FirstCapture(`(?s)v1_1_is_truncated_field\s*=\s*\((.*?)\n  \)`, mainTF)
+	if v11FieldBlock == "" {
+		t.Fatal("main.tf missing local.v1_1_is_truncated_field")
+	}
+	v11FieldMatch := regexp.MustCompile(`\{\s*name\s*=\s*"(\w+)",\s*type\s*=\s*"(\w+)",\s*mode\s*=\s*"(\w+)"\s*\}`).FindStringSubmatch(v11FieldBlock)
+	if v11FieldMatch == nil {
+		t.Fatalf("main.tf local.v1_1_is_truncated_field missing field definition:\n%s", v11FieldBlock)
+	}
+	v11FieldCol := tfTopCol{name: v11FieldMatch[1], typ: v11FieldMatch[2], mode: v11FieldMatch[3]}
+
 	extractTopCols := func(table string, v11 bool) []tfTopCol {
 		t.Helper()
 		block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+table+`"`)
@@ -2540,7 +2552,7 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 		}
 		hasV11Concat := strings.Contains(block, "], local.v1_1_is_truncated_field))")
 		if v11 && hasV11Concat {
-			cols = append(cols, tfTopCol{name: "is_truncated", typ: "BOOL", mode: "NULLABLE"})
+			cols = append(cols, v11FieldCol)
 		}
 		return cols
 	}
@@ -2620,7 +2632,11 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 	if strings.Contains(tfTest, "concat(") {
 		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert module-rendered schema_version = \"1.1.0\" schemas rather than test-side concat(...)")
 	}
+	if regexp.MustCompile(`(?s)try\([^)]*policyTags`).MatchString(tfTest) {
+		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert policyTags omission directly via !contains(keys(...), \"policyTags\") rather than try(..., null)")
+	}
 	for _, want := range []string{
+		`!contains(keys(`,
 		`mock_provider "google"`,
 		`mock_resource "google_data_catalog_taxonomy"`,
 		`mock_resource "google_data_catalog_policy_tag"`,

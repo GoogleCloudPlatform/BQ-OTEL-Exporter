@@ -609,7 +609,7 @@ Outputs:
 
 Operational notes:
 
-- **Default-off zero-resource-change upgrades (and opting back out safely).** Keeping `create_offload_bucket = false` creates zero buckets, zero `google_storage_project_service_account` data sources, and zero resource changes on existing `offload_bucket` deployments (`otel_collector_offload_creator` and `otel_collector_offload_viewer` keep their state addresses unchanged). If you later switch an already-managed bucket back to out-of-band management (`create_offload_bucket = false`), detach it from Terraform state first (`terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'`) so Terraform does not plan bucket deletion.
+- **Default-off zero-resource-change upgrades (and opting back out safely).** Keeping `create_offload_bucket = false` creates zero buckets, zero `google_storage_project_service_account` data sources, and zero resource changes on existing `offload_bucket` deployments (`otel_collector_offload_creator` and `otel_collector_offload_viewer` keep their state addresses unchanged). If you later switch an already-managed bucket back to out-of-band management (`create_offload_bucket = false`), detach the bucket from Terraform state first (`terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'`) so Terraform does not plan bucket deletion. If CMEK was enabled on that managed bucket, also detach its KMS IAM binding (`terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'`) so Terraform does not revoke `roles/cloudkms.cryptoKeyEncrypterDecrypter` from the Cloud Storage service agent and break reads/writes of encrypted objects; verify `terraform -chdir=deploy/terraform plan` shows zero unexpected destroys before applying.
 - **Hardening & CMEK.** Managed buckets always set `uniform_bucket_level_access = true` and `public_access_prevention = "enforced"`. When an effective CMEK key (`offload_bucket_kms_key_name` or inherited `kms_key_name`) is set, Terraform resolves `data.google_storage_project_service_account.gcs_account` and grants the GCS service agent `roles/cloudkms.cryptoKeyEncrypterDecrypter` (`google_kms_crypto_key_iam_member.offload_gcs_cmek`) before bucket creation. Cloud Storage CMEK rejects `locations/global`; use a key in the bucket's location—if `offload_bucket_location` differs from the BigQuery dataset's `kms_key_name` location, override `offload_bucket_kms_key_name` to a key in the bucket's location. Prefer Cloud KMS key version rotation on the same key rather than switching `offload_bucket_kms_key_name` to a different key resource: changing the key resource replaces `google_kms_crypto_key_iam_member.offload_gcs_cmek`, which can revoke decrypt access to existing objects encrypted under the old key.
 - **Partition-aligned lifecycle retention.** When `offload_bucket_retention_days = 0`, Terraform derives bucket deletion strictly from the offload-referencing tables (`spans_partition_expiration_days`, `logs_partition_expiration_days`, `quarantine_partition_expiration_days`; `metrics_partition_expiration_days` is excluded because metrics never offload). If **any** of those three tables is `0` (indefinite retention, including module defaults where spans and logs are `0` while `quarantine_partition_expiration_days` is `30`), Terraform creates **no** lifecycle `Delete` rule so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the `Delete` rule age equals `max(spans, logs, quarantine) + 1`. The `+ 1` day margin accounts for BigQuery computing `DAY`/`HOUR` partition expiration from the partition's upper UTC boundary while Cloud Storage measures `age` from object creation and the collector reuses one content-addressed object per UTC upload day (future-dated/clock-skewed telemetry timestamps or cross-midnight quarantine retries can still exceed a fixed `+ 1` day margin, so raise `offload_bucket_retention_days` explicitly if your workload needs extra headroom). Warning: setting a positive `offload_bucket_retention_days` shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes GCS objects while BigQuery rows still reference them (dangling `ObjectRef`s). Note also that `soft_delete_policy` is left unset (using Cloud Storage's default 7-day soft-delete retention), so deleted objects remain retained and billed during the soft-delete window unless `soft_delete_policy` is configured out of band.
 - **Adopting an existing bucket (dedicated buckets only).** To keep managing an existing bucket out of band (IAM-only), leave `create_offload_bucket = false`. To bring an existing bucket under Terraform management without recreating it, set `create_offload_bucket = true`, run `terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]' <bucket-name>`, and carefully review `terraform -chdir=deploy/terraform plan` before applying:
@@ -1014,3 +1014,41 @@ Prerequisites and operational notes:
   not carry a `dataset_id` label, PromQL queries evaluate project-wide GMP
   Collector metrics; enable alerts and dashboard in only one workspace per GCP
   project or metrics scope unless you intentionally want duplicate policies.
+
+### Agent Trajectory Property Graph (GQL)
+
+Set `enable_property_graph_ddl = true` in the Terraform module to render
+BigQuery Property Graph DDL (`CREATE OR REPLACE PROPERTY GRAPH ... otel_agent_trajectory_graph`)
+and sample multi-hop `GRAPH_TABLE(...)` GQL query templates targeting the
+Dataform marts dataset (where `deploy/dataform/definitions/graph/` defines
+`v_graph_agent_nodes`, `v_graph_invocation_edges`, and
+`otel_agent_trajectory_graph` under `--tags otel_graph --vars=enable_property_graph=true`):
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `enable_property_graph_ddl` | `false` | Render `property_graph_ddl` and `property_graph_sample_queries` outputs; creates zero Terraform resources and produces zero plan diff when `false` |
+| `property_graph_marts_dataset_id` | `otel_marts` | BigQuery dataset ID hosting the Dataform marts and opt-in graph views (`v_graph_agent_nodes`, `v_graph_invocation_edges`) |
+
+Apply and inspect the rendered DDL or sample queries:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var="enable_property_graph_ddl=true"
+
+terraform -chdir=deploy/terraform output -raw property_graph_ddl | \
+  bq query --project_id=my-project --location=US --use_legacy_sql=false
+
+terraform -chdir=deploy/terraform output -json property_graph_sample_queries | \
+  jq -r '.multi_hop_agent_delegation_paths'
+```
+
+Outputs:
+
+- `property_graph_ddl`: rendered `CREATE OR REPLACE PROPERTY GRAPH` DDL for
+  `otel_agent_trajectory_graph` with explicit CLS-safe `PROPERTIES (...)` lists
+  over `v_graph_agent_nodes` and `v_graph_invocation_edges`, or `null` when
+  `enable_property_graph_ddl = false`.
+- `property_graph_sample_queries`: map of ready-to-run `GRAPH_TABLE(...)` GQL
+  queries (`multi_hop_agent_delegation_paths`, `agent_to_failing_tool_paths`,
+  and `top_agent_tool_fanout`), or `null` when `enable_property_graph_ddl = false`.

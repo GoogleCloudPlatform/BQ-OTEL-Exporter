@@ -35,6 +35,11 @@ carries the tag `otel_openinference` and is disabled unless
 `vars.enable_openinference_normalization` is `"true"` (see
 [OpenInference normalization](#openinference-normalization)), so default runs
 never create or query it and raw `otel_spans` rows are never mutated.
+The opt-in BigQuery Property Graph actions `v_graph_agent_nodes`,
+`v_graph_invocation_edges`, and `otel_agent_trajectory_graph` carry the tag
+`otel_graph` and are disabled unless `vars.enable_property_graph` is `"true"`
+(see [Agent Trajectory Property Graph (GQL)](#agent-trajectory-property-graph-gql)),
+so default runs never create the graph views or execute `CREATE OR REPLACE PROPERTY GRAPH`.
 
 | Action | Type | Reads | Partition by | Cluster by |
 |:---|:---|:---|:---|:---|
@@ -52,6 +57,9 @@ never create or query it and raw `otel_spans` rows are never mutated.
 | `m_gen_ai_agent_trajectory` | incremental | `stg_run_window`, `stg_spans_dedup` | `DATE(start_time)` | `service_name`, `trace_id` |
 | `m_otel_log_volume_rollup` | incremental | `stg_logs_run_window`, `otel_logs` | `DATE(usage_hour)` | `service_name`, `log_name`, `severity` |
 | `m_gen_ai_metric_exemplars` | incremental | `stg_metric_exemplars_run_window`, `v_gen_ai_metric_exemplars` | `DATE(metric_timestamp)` | `service_name`, `metric_name` |
+| `v_graph_agent_nodes` | view | `m_gen_ai_agent_trajectory` | | |
+| `v_graph_invocation_edges` | view | `m_gen_ai_agent_trajectory` | | |
+| `otel_agent_trajectory_graph` | operations | `v_graph_agent_nodes`, `v_graph_invocation_edges` | | |
 | `assert_no_orphan_tokens` | assertion | `stg_run_window`, `stg_spans_dedup`, `m_gen_ai_agent_trajectory` | | |
 | `assert_no_unhandled_cycles` | assertion | `stg_run_window`, `stg_spans_dedup`, `m_gen_ai_agent_trajectory` | | |
 
@@ -65,7 +73,7 @@ The only view columns left out are `status_message` of the trajectory and
 leaves out `span_status_message`; see
 [Access and column-level security](#access-and-column-level-security)).
 The definitions are in `definitions/`: `sources/` (the declarations),
-`staging/`, `dimensions/`, `marts/` and `assertions/`.
+`staging/`, `dimensions/`, `marts/`, `graph/` and `assertions/`.
 
 `stg_spans_dedup` holds one canonical row per GenAI span (the typed columns
 only, never the attribute, event or link bags). The trajectory mart reads it
@@ -93,6 +101,7 @@ instead of re-reading the raw spans through the view chain on every run.
    | `vars.enable_log_volume_rollup` | `"true"` enables the log rollup actions (tag `otel_log_marts`); `"false"` (or omitting the variable) disables them, so a deployment without a logs table never runs them |
    | `vars.enable_metric_exemplars_rollup` | `"true"` enables the metric exemplars actions (tag `otel_metric_marts`); `"false"` (or omitting the variable) disables them, so traces-only deployments and `require_partition_filter` datasets without `v_gen_ai_metric_exemplars` never run them |
    | `vars.enable_openinference_normalization` | `"true"` enables the opt-in OpenInference attribute normalization view `stg_openinference_gen_ai_spans` (tag `otel_openinference`); `"false"` (or omitting the variable) disables it so default deployments never create it |
+   | `vars.enable_property_graph` | `"true"` enables the opt-in BigQuery Property Graph views and DDL operation (`v_graph_agent_nodes`, `v_graph_invocation_edges`, and `otel_agent_trajectory_graph`, tag `otel_graph`); `"false"` (or omitting the variable) disables them so default deployments never create them |
 
    Always set `defaultProject` and `defaultLocation` in
    [`workflow_settings.yaml`](workflow_settings.yaml) before running (`--vars`
@@ -118,6 +127,7 @@ instead of re-reading the raw spans through the view chain on every run.
      enable_log_volume_rollup: "false"
      enable_metric_exemplars_rollup: "false"
      enable_openinference_normalization: "false"
+     enable_property_graph: "false"
    ```
 4. Create `.df-credentials.json` with `dataform init-creds bigquery` and keep it
    out of version control (`.gitignore` in this directory lists it).
@@ -146,6 +156,9 @@ dataform run --tags otel_metric_marts --vars=enable_metric_exemplars_rollup=true
 
 # Optional OpenInference normalization view (see "OpenInference normalization").
 dataform run --tags otel_openinference --vars=enable_openinference_normalization=true
+
+# Optional BigQuery Property Graph views and GQL DDL (see "Agent Trajectory Property Graph (GQL)").
+dataform run --tags otel_graph --vars=enable_property_graph=true
 ```
 
 For an hourly schedule, run the same command from cron, Cloud Scheduler or a
@@ -325,7 +338,7 @@ rows:
   -> `session.id`) and `adk_user_id` (`user.id` -> `gen_ai.user.id`) deliberately
   mirror `v_gen_ai_spans` precedence, matching
   `schema.OpenInferenceGenAISpansViewQuery`:
-  - `gen_ai_operation_name`: `gen_ai.operation.name` over `openinference.span.kind` (`LLM` -> `chat`, `TOOL` -> `execute_tool`, `AGENT` -> `invoke_agent`, `EMBEDDING` -> `embeddings`)
+  - `gen_ai_operation_name`: `gen_ai.operation.name` over `openinference.span.kind` (`LLM` -> `chat`, `TOOL` -> `execute_tool`, `AGENT` -> `invoke_agent`, `EMBEDDING` -> `embeddings`; any other non-empty `openinference.span.kind` value passes through as-is, trimmed and lowercased)
   - `gen_ai_request_model` / `gen_ai_response_model`: `gen_ai.request.model` / `gen_ai.response.model` over `llm.model_name`
   - `gen_ai_usage_input_tokens` / `gen_ai_usage_output_tokens` / `gen_ai_usage_total_tokens`: `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` over `llm.token_count.prompt` / `llm.token_count.completion` / `llm.token_count.total`
   - `llm_invocation_parameters`: `llm.invocation_parameters` (string or JSON object)
@@ -336,9 +349,67 @@ rows:
   name from `vars.otel_spans_dedup_view` (default `otel_spans_dedup`); set it
   to `<traces.table>_dedup` when the exporter's `traces.table` (or Terraform
   `spans_table`) is renamed.
-- **CLS-safe projection.** `stg_openinference_gen_ai_spans` omits
-  `status.message` (`status_message`) and raw attribute/event/link bags so it
-  stays safe when `enable_column_level_security` is enabled.
+- **CLS-safe projection and payload governance.** `stg_openinference_gen_ai_spans`
+  omits `status.message` (`status_message`) and raw attribute/event/link bags
+  so it stays safe when `enable_column_level_security` is enabled. Because
+  `input_value`, `output_value`, and `llm_invocation_parameters` project prompt
+  and completion payloads from untagged JSON `attributes`, treat them as
+  sensitive payloads: `stg_openinference_gen_ai_spans` is an invoker-rights
+  view, so readers still require BigQuery read access on the underlying
+  `otel_spans_dedup` view/table (or publish an authorized view in a separate
+  dataset for least-privilege access).
+
+### Agent Trajectory Property Graph (GQL)
+
+`v_graph_agent_nodes`, `v_graph_invocation_edges`, and
+`otel_agent_trajectory_graph` (`definitions/graph/`) expose an opt-in BigQuery
+Property Graph over `m_gen_ai_agent_trajectory` for multi-hop GQL
+(`GRAPH_TABLE(...)`) trajectory queries across agent delegations and tool calls:
+
+- **Opt-in and isolated.** All three actions carry the tag `otel_graph` and are
+  disabled unless `vars.enable_property_graph` is `"true"`
+  (`dataform run --tags otel_graph --vars=enable_property_graph=true`, after
+  `otel_marts` has materialized `m_gen_ai_agent_trajectory`). Default
+  `dataform run --tags otel_marts` runs never create or touch them.
+- **Node and edge model.** `v_graph_agent_nodes` projects distinct
+  `TrajectoryNode` rows keyed by `node_id` (`agent:<service>:<name>` and
+  `tool:<service>:<name>`) with leaf-safe token sums (`is_token_leaf`).
+  `v_graph_invocation_edges` projects directed `InvocationEdge` rows keyed by
+  `edge_id` for both agent-to-tool invocations (`edge_type = 'agent_tool'`) and
+  agent-to-agent delegations (`edge_type = 'agent_delegation'`).
+  `otel_agent_trajectory_graph` (`type: "operations"`, `hasOutput: true`) runs
+  `CREATE OR REPLACE PROPERTY GRAPH` with explicit `PROPERTIES (...)` lists
+  (aligned with `deploy/terraform/property_graph.tf`).
+- **CLS-safe projection.** Both views read only `m_gen_ai_agent_trajectory` and
+  omit `status_message` and raw attribute/event/link bags.
+
+Sample multi-hop GQL query finding delegation chains from a root agent to
+failing tool invocations (replace project and dataset):
+
+```sql
+SELECT
+  root_agent,
+  target_tool,
+  service_name,
+  COUNT(*) AS failing_paths,
+  AVG(delegation_hops + 1) AS avg_hops
+FROM GRAPH_TABLE(
+  `my-project.otel_marts.otel_agent_trajectory_graph`
+  MATCH (src:TrajectoryNode)-[d:InvocationEdge WHERE d.edge_type = 'agent_delegation']->{0,4}(caller:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool' AND (call.status_code = 2 OR call.error_type IS NOT NULL)]->(dst:TrajectoryNode)
+  WHERE src.node_type = 'agent'
+    AND caller.node_type = 'agent'
+    AND dst.node_type = 'tool'
+  COLUMNS (
+    src.node_name AS root_agent,
+    dst.node_name AS target_tool,
+    src.service_name AS service_name,
+    ARRAY_LENGTH(d) AS delegation_hops
+  )
+)
+GROUP BY root_agent, target_tool, service_name
+ORDER BY failing_paths DESC
+LIMIT 20;
+```
 
 ### Lookback completeness bound
 

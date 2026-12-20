@@ -80,12 +80,20 @@ const (
 	dfxSpansDedupSource        = "otel_spans_dedup"
 	dfxOpenInferenceToggleExpr = dfxVarExpr + `enable_openinference_normalization !== "true"`
 	dfxSpansDedupViewExpr      = dfxVarExpr + `otel_spans_dedup_view || "otel_spans_dedup"`
-	dfxStaging                 = "stg_spans_dedup"
-	dfxModelPricing            = "dim_gen_ai_model_pricing"
-	dfxModelCosts              = "m_gen_ai_model_costs_hourly"
-	dfxTraj                    = "m_gen_ai_agent_trajectory"
-	dfxTrajView                = "v_gen_ai_agent_trajectory"
-	dfxSpansView               = "v_gen_ai_spans"
+
+	// Opt-in BigQuery Property Graph views and DDL operation: their own tag and
+	// disabled toggle projecting m_gen_ai_agent_trajectory for GQL traversals.
+	dfxGraphTag        = "otel_graph"
+	dfxGraphNodesView  = "v_graph_agent_nodes"
+	dfxGraphEdgesView  = "v_graph_invocation_edges"
+	dfxGraphAction     = "otel_agent_trajectory_graph"
+	dfxGraphToggleExpr = dfxVarExpr + `enable_property_graph !== "true"`
+	dfxStaging         = "stg_spans_dedup"
+	dfxModelPricing    = "dim_gen_ai_model_pricing"
+	dfxModelCosts      = "m_gen_ai_model_costs_hourly"
+	dfxTraj            = "m_gen_ai_agent_trajectory"
+	dfxTrajView        = "v_gen_ai_agent_trajectory"
+	dfxSpansView       = "v_gen_ai_spans"
 
 	// dfxSharedWindowExpr is the incremental window_start expression that every
 	// staging table, mart and assertion reads from stg_run_window.
@@ -272,6 +280,18 @@ var dfxPlan = []dfxActionPlan{
 		tag: dfxMetricTag, window: dfxMetricExemplarsRunWindow, disabled: dfxMetricExemplarsToggleExpr,
 	},
 	{
+		file: "graph/v_graph_agent_nodes.sqlx", name: dfxGraphNodesView, typ: "view",
+		reads: []string{dfxTraj}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
+		file: "graph/v_graph_invocation_edges.sqlx", name: dfxGraphEdgesView, typ: "view",
+		reads: []string{dfxTraj}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
+		file: "graph/otel_agent_trajectory_graph.sqlx", name: dfxGraphAction, typ: "operations",
+		reads: []string{dfxGraphNodesView, dfxGraphEdgesView}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
 		file: "assertions/assert_no_orphan_tokens.sqlx", name: "assert_no_orphan_tokens", typ: "assertion",
 		reads: []string{dfxRunWindow, dfxStaging, dfxTraj}, deps: []string{dfxRunWindow},
 	},
@@ -414,6 +434,7 @@ func dfxValidateSettings(files dashFileSet) []string {
 		{"vars.enable_log_volume_rollup", s.Vars["enable_log_volume_rollup"], "false"},
 		{"vars.enable_metric_exemplars_rollup", s.Vars["enable_metric_exemplars_rollup"], "false"},
 		{"vars.enable_openinference_normalization", s.Vars["enable_openinference_normalization"], "false"},
+		{"vars.enable_property_graph", s.Vars["enable_property_graph"], "false"},
 	} {
 		if f.got != f.want {
 			p.addf("workflow_settings.yaml: %s is %q, want the placeholder %s", f.name, f.got, f.want)
@@ -964,6 +985,7 @@ type dfxConfig struct {
 	database, schema       string // the bare expressions of a declaration
 	nameExpr               string // the bare expression of a declaration's name, such as a variable
 	disabled               string // the bare expression of the disabled key
+	hasOutput              bool   // whether an operations action sets hasOutput: true
 	tags, deps             []string
 	partitionBy            string
 	clusterBy              []string
@@ -976,6 +998,7 @@ var dfxConfigKeys = map[string][]string{
 	"declaration": {"type", "database", "schema", "name", "description"},
 	"table":       {"type", "tags", "description"},
 	"view":        {"type", "tags", "disabled", "description"},
+	"operations":  {"type", "hasOutput", "tags", "disabled", "dependencies", "description"},
 	"incremental": {"type", "tags", "disabled", "dependencies", "description", "bigquery"},
 	"assertion":   {"type", "tags", "dependencies", "description"},
 }
@@ -1039,7 +1062,7 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 	}
 	allowed, known := dfxConfigKeys[typ]
 	if !known {
-		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, view, incremental, assertion)", typ)}
+		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, view, operations, incremental, assertion)", typ)}
 	}
 	for _, key := range dashSortedKeys(obj) {
 		if !slices.Contains(allowed, key) {
@@ -1057,6 +1080,16 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 		cfg.name = f.str("name")
 	}
 	cfg.disabled = f.expr("disabled")
+	if v, ok := obj["hasOutput"]; ok {
+		switch e, isExpr := v.(dfxExpr); {
+		case isExpr && string(e) == "true":
+			cfg.hasOutput = true
+		case isExpr && string(e) == "false":
+			cfg.hasOutput = false
+		default:
+			probs = append(probs, "config key hasOutput must be a boolean literal (true or false)")
+		}
+	}
 	cfg.description = f.str("description")
 	cfg.database = f.expr("database")
 	cfg.schema = f.expr("schema")
@@ -2119,7 +2152,7 @@ func dfxValidateRefresh(files dashFileSet) []string {
 			p.addf("%s: an incremental run: %v", a.name, err)
 			continue
 		}
-		if e.typ == "table" || e.typ == "view" {
+		if e.typ == "table" || e.typ == "view" || e.typ == "operations" {
 			full, err := dfxRender(a, false)
 			if err != nil {
 				p.addf("%s: a full refresh: %v", a.name, err)
@@ -2135,8 +2168,11 @@ func dfxValidateRefresh(files dashFileSet) []string {
 				p.addf("%s: incremental and full-refresh bodies differ", a.name)
 			}
 			label := "static dimension table"
-			if e.typ == "view" {
+			switch e.typ {
+			case "view":
 				label = "view action"
+			case "operations":
+				label = "operations action"
 			}
 			if toks, err := dashTokenize(inc.body); err == nil {
 				joined := dashJoin(toks)
@@ -3329,6 +3365,10 @@ func dfxValidateMarts(files dashFileSet) []string {
 	if err != nil {
 		p.addf("%v", err)
 	}
+	trajCols, err := dfxMartColumns(files, dfxTraj)
+	if err != nil {
+		p.addf("%v", err)
+	}
 	for _, e := range dfxPlan {
 		a := pkg.byFile[dfxDefs+e.file]
 		if a == nil || (e.typ != "incremental" && e.typ != "table" && e.typ != "view") || dfxIsRunWindow(e.name) {
@@ -3355,6 +3395,10 @@ func dfxValidateMarts(files dashFileSet) []string {
 			p = append(p, dfxCheckStaging(a, e, q, view, spansCols)...)
 		case dfxOpenInferenceView:
 			p = append(p, dfxCheckOpenInference(a, q)...)
+		case dfxGraphNodesView, dfxGraphEdgesView:
+			for _, msg := range dfxResolve(q, map[string][]string{"ref." + dfxTraj: trajCols}) {
+				p.addf("%s: %s", a.name, msg)
+			}
 		case dfxTraj:
 			p = append(p, dfxCheckTrajectory(pkg, a, run, q, view, stagingCols)...)
 		case dfxLogRollup:
@@ -4038,16 +4082,21 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"The log rollup actions `" + dfxLogsRunWindow + "` and `" + dfxLogRollup + "` carry the tag `" + dfxLogTag + "` instead",
 		"The metric exemplars actions `" + dfxMetricExemplarsRunWindow + "` and `" + dfxMetricExemplarsMart + "` carry the tag `" + dfxMetricTag + "`",
 		"The opt-in OpenInference normalization view `" + dfxOpenInferenceView + "` carries the tag `" + dfxOpenInferenceTag + "`",
+		"The opt-in BigQuery Property Graph actions `" + dfxGraphNodesView + "`, `" + dfxGraphEdgesView + "`, and `" + dfxGraphAction + "` carry the tag `" + dfxGraphTag + "`",
 		"dataform run --tags " + dfxLogTag, "--vars=enable_log_volume_rollup=true",
 		"dataform run --tags " + dfxMetricTag, "--vars=enable_metric_exemplars_rollup=true",
 		"dataform run --tags " + dfxOpenInferenceTag, "--vars=enable_openinference_normalization=true",
+		"dataform run --tags " + dfxGraphTag, "--vars=enable_property_graph=true",
 		"### OpenInference normalization",
+		"### Agent Trajectory Property Graph (GQL)",
+		"passes through as-is",
+		"invoker-rights view",
 		"`llm.model_name`", "`llm.token_count.prompt`", "`llm.token_count.completion`", "`llm.token_count.total`",
 		"`llm.invocation_parameters`", "`openinference.span.kind`", "`input.value`", "`output.value`", "`tool.name`",
 		"never mutates raw `otel_spans` or `otel_logs`",
 		"mirror `v_gen_ai_spans` precedence",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
-		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
+		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/`, `graph/` and `assertions/`.",
 		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
 		"`input_usd_per_1m_tokens`", "`cached_input_usd_per_1m_tokens`", "`output_usd_per_1m_tokens`",
 		"`input_tokens_include_cached`", "`effective_from`",
@@ -4439,6 +4488,9 @@ const (
 	dfxFMetricExemplarsSrc       = dfxDefs + "sources/v_gen_ai_metric_exemplars.sqlx"
 	dfxFMetricExemplarsRunWindow = dfxDefs + "staging/stg_metric_exemplars_run_window.sqlx"
 	dfxFMetricExemplarsMart      = dfxDefs + "marts/m_gen_ai_metric_exemplars.sqlx"
+	dfxFGraphNodes               = dfxDefs + "graph/v_graph_agent_nodes.sqlx"
+	dfxFGraphEdges               = dfxDefs + "graph/v_graph_invocation_edges.sqlx"
+	dfxFGraphDDL                 = dfxDefs + "graph/otel_agent_trajectory_graph.sqlx"
 	dfxFOrphans                  = dfxDefs + "assertions/assert_no_orphan_tokens.sqlx"
 	dfxFCycles                   = dfxDefs + "assertions/assert_no_unhandled_cycles.sqlx"
 	dfxFTerra                    = dfxVariables
@@ -4475,6 +4527,8 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("enable_metric_exemplars_rollup: \"false\"", "enable_metric_exemplars_rollup: \"true\""), want: "vars.enable_metric_exemplars_rollup is \"true\", want the placeholder false"},
 	{area: "settings", name: "openinference_enabled_by_default", file: dfxFSettings,
 		edit: dashReplaceFirst("enable_openinference_normalization: \"false\"", "enable_openinference_normalization: \"true\""), want: "vars.enable_openinference_normalization is \"true\", want the placeholder false"},
+	{area: "settings", name: "property_graph_enabled_by_default", file: dfxFSettings,
+		edit: dashReplaceFirst("enable_property_graph: \"false\"", "enable_property_graph: \"true\""), want: "vars.enable_property_graph is \"true\", want the placeholder false"},
 	{area: "settings", name: "core_version_2x", file: dfxFSettings,
 		edit: dashReplaceFirst("dataformCoreVersion: 3.1.2", "dataformCoreVersion: 2.9.0"), want: `dataformCoreVersion is "2.9.0", want a pinned 3.x.y release`},
 	{area: "settings", name: "core_version_floating", file: dfxFSettings,
@@ -4555,6 +4609,12 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("carries the tag `otel_openinference`", "carries the tag `otel_marts`"), want: "carries the tag `otel_openinference`"},
 	{area: "docs", name: "openinference_action_row_missing", file: dfxDoc,
 		edit: dfxDropLine("| `stg_openinference_gen_ai_spans` | view"), want: "the action table has no row for stg_openinference_gen_ai_spans"},
+	{area: "actions", name: "property_graph_tagged_otel_marts", file: dfxFGraphDDL,
+		edit: dashReplaceFirst("tags: [\"otel_graph\"]", "tags: [\"otel_marts\"]"), want: "otel_agent_trajectory_graph: tags are [otel_marts], want [otel_graph]"},
+	{area: "actions", name: "property_graph_always_enabled", file: dfxFGraphNodes,
+		edit: dfxDropLine("  disabled: "), want: "v_graph_agent_nodes: disabled is \"\", want dataform.projectConfig.vars.enable_property_graph !== \"true\""},
+	{area: "docs", name: "property_graph_action_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `otel_agent_trajectory_graph` | operations"), want: "the action table has no row for otel_agent_trajectory_graph"},
 	{area: "docs", name: "run_window_stale_three_marts_reintroduced", file: dfxFRunWindow,
 		edit: dfxReplaceProse("four trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_tool_usage_hourly, m_gen_ai_sessions_daily)", "three trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_sessions_daily)"), want: "still contains stale \"three trace aggregate marts\" wording"},
 	{area: "docs", name: "sources_stale_three_views_reintroduced", file: dfxFSources,

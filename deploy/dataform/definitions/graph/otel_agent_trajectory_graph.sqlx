@@ -1,0 +1,75 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Opt-in BigQuery Property Graph DDL: defines otel_agent_trajectory_graph over
+ * v_graph_agent_nodes and v_graph_invocation_edges so operators can run
+ * multi-hop GQL GRAPH_TABLE(...) traversals over agent delegations and tool
+ * invocations without mutating raw OTLP tables.
+ *
+ * Keep NODE TABLES, EDGE TABLES, labels, keys, and explicit CLS-safe
+ * PROPERTIES lists in parity with deploy/terraform/property_graph.tf.
+ */
+config {
+  type: "operations",
+  hasOutput: true,
+  tags: ["otel_graph"],
+  disabled: dataform.projectConfig.vars.enable_property_graph !== "true",
+  description: "Opt-in BigQuery Property Graph DDL defining otel_agent_trajectory_graph over v_graph_agent_nodes and v_graph_invocation_edges for multi-hop GQL trajectory analysis."
+}
+
+CREATE OR REPLACE PROPERTY GRAPH ${self()}
+  NODE TABLES (
+    ${ref("v_graph_agent_nodes")} AS TrajectoryNode
+      KEY (node_id)
+      LABEL TrajectoryNode
+      PROPERTIES (
+        node_id,
+        node_type,
+        service_name,
+        node_name,
+        agent_id,
+        agent_version,
+        span_count,
+        error_count,
+        avg_duration_ms,
+        total_input_tokens,
+        total_output_tokens,
+        total_reasoning_tokens,
+        first_seen_time,
+        last_seen_time
+      )
+  )
+  EDGE TABLES (
+    ${ref("v_graph_invocation_edges")} AS InvocationEdge
+      KEY (edge_id)
+      SOURCE KEY (source_node_id) REFERENCES TrajectoryNode (node_id)
+      DESTINATION KEY (destination_node_id) REFERENCES TrajectoryNode (node_id)
+      LABEL InvocationEdge
+      PROPERTIES (
+        edge_id,
+        edge_type,
+        trace_id,
+        span_id,
+        parent_span_id,
+        service_name,
+        source_node_id,
+        source_node_name,
+        destination_node_id,
+        destination_node_name,
+        start_time,
+        duration_ms,
+        status_code,
+        error_type,
+        gen_ai_operation_name,
+        gen_ai_request_model,
+        gen_ai_usage_input_tokens,
+        gen_ai_usage_output_tokens,
+        gen_ai_usage_reasoning_tokens,
+        adk_session_id,
+        adk_invocation_id,
+        depth,
+        step_index,
+        is_token_leaf
+      )
+  );

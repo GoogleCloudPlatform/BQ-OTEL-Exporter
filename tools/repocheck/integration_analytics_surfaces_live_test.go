@@ -71,6 +71,9 @@ func TestLiveAnalyticsDataformAndDashboardsBigQuery(t *testing.T) {
 	t.Run("DataformFullRefreshAndIncrementalDAG", func(t *testing.T) {
 		env.verifyDataformDAGAndAssertions(ctx, t, exps)
 	})
+	t.Run("PropertyGraphDryRunAndGQLQueries", func(t *testing.T) {
+		env.verifyPropertyGraphDryRunAndQueries(ctx, t)
+	})
 	t.Run("LookerStudioQueriesExecuteAndMatchMarts", func(t *testing.T) {
 		env.verifyLookerStudioSurfaces(ctx, t, exps)
 	})
@@ -895,6 +898,7 @@ type dataformWorkflowSettings struct {
 var dataformLiveVarOverrides = map[string]string{
 	"enable_log_volume_rollup":       "true",
 	"enable_metric_exemplars_rollup": "true",
+	"enable_property_graph":          "true",
 }
 
 var (
@@ -1300,7 +1304,12 @@ func compileActionScript(t *testing.T, act dataformAction, byName map[string]dat
 
 	mainSQL := strings.TrimRight(strings.TrimSpace(renderDataformTemplate(t, act.mainQuery, act, byName, isInc, "")), " \t\r\n;")
 	selfFQN := fmt.Sprintf("`%s.%s.%s`", act.database, act.schema, act.name)
-	if !isInc {
+	switch {
+	case act.actionType == "view":
+		stmts = append(stmts, fmt.Sprintf("CREATE OR REPLACE VIEW %s AS\n%s\n;", selfFQN, mainSQL))
+	case act.actionType == "operations":
+		stmts = append(stmts, mainSQL+"\n;")
+	case !isInc:
 		var hdr strings.Builder
 		hdr.WriteString("CREATE OR REPLACE TABLE ")
 		hdr.WriteString(selfFQN)
@@ -1316,7 +1325,7 @@ func compileActionScript(t *testing.T, act dataformAction, byName map[string]dat
 		hdr.WriteString(mainSQL)
 		hdr.WriteString("\n;")
 		stmts = append(stmts, hdr.String())
-	} else {
+	default:
 		stmts = append(stmts, fmt.Sprintf("INSERT INTO %s\n%s\n;", selfFQN, mainSQL))
 	}
 
@@ -1400,6 +1409,71 @@ func (e *analyticsLiveEnv) ensureMartsPopulated(ctx context.Context, t *testing.
 	e.runDataformModelsPass(ctx, t, ordered, byName, false)
 	e.assertZeroDataformViolations(ctx, t, byName)
 	e.martsPopulated = true
+}
+
+func (e *analyticsLiveEnv) mustDryRunSQL(ctx context.Context, t *testing.T, label, sql string) {
+	t.Helper()
+	q := e.admin.Query(sql)
+	q.Location = e.location
+	q.DryRun = true
+	job, err := q.Run(ctx)
+	if err != nil {
+		t.Fatalf("%s dry-run failed: %v\nSQL:\n%s", label, err, sql)
+	}
+	if st := job.LastStatus(); st != nil && st.Err() != nil {
+		t.Fatalf("%s dry-run status error: %v\nSQL:\n%s", label, st.Err(), sql)
+	}
+}
+
+func (e *analyticsLiveEnv) verifyPropertyGraphDryRunAndQueries(ctx context.Context, t *testing.T) {
+	t.Helper()
+	e.ensureMartsPopulated(ctx, t)
+
+	_, byName := loadDataformActions(t, e.project, e.srcDataset, e.project, e.martDataset)
+	for _, viewName := range []string{pgNodesViewName, pgEdgesViewName} {
+		act, ok := byName[viewName]
+		if !ok {
+			t.Fatalf("missing Dataform property graph view action %s", viewName)
+		}
+		if act.disabled {
+			t.Fatalf("Dataform property graph view action %s is disabled even with enable_property_graph=true", viewName)
+		}
+		script := compileActionScript(t, act, byName, false)
+		e.mustDryRunSQL(ctx, t, "dry-run "+viewName, script)
+		e.mustExecSQL(ctx, t, "create "+viewName, script)
+	}
+
+	graphAct, ok := byName[pgGraphName]
+	if !ok {
+		t.Fatalf("missing Dataform property graph operations action %s", pgGraphName)
+	}
+	dfDDL := compileActionScript(t, graphAct, byName, false)
+	e.mustDryRunSQL(ctx, t, "dry-run Dataform "+pgGraphName, dfDDL)
+	e.mustExecSQL(ctx, t, "create Dataform "+pgGraphName, dfDDL)
+
+	// Dry-run Terraform's rendered property_graph_ddl and sample GQL queries
+	// against the live ephemeral dataset and execute them to verify multi-hop
+	// delegation and agent-tool traversal over Batch 1 traces.
+	tfRaw := testsupport.ReadRepoText(t, pgTerraformFile)
+	tfDDL, err := pgExtractTFPropertyGraphDDL(tfRaw)
+	if err != nil {
+		t.Fatalf("extract Terraform property_graph_ddl: %v", err)
+	}
+	tfDDL = strings.ReplaceAll(tfDDL, "test-project.otel_marts.", fmt.Sprintf("%s.%s.", e.project, e.martDataset))
+	e.mustDryRunSQL(ctx, t, "dry-run Terraform "+pgGraphName, tfDDL)
+
+	sampleQueries, err := pgExtractTFSampleQueries(tfRaw)
+	if err != nil {
+		t.Fatalf("extract Terraform property_graph_sample_queries: %v", err)
+	}
+	for _, name := range dashSortedKeys(sampleQueries) {
+		qSQL := strings.ReplaceAll(sampleQueries[name], "test-project.otel_marts.", fmt.Sprintf("%s.%s.", e.project, e.martDataset))
+		e.mustDryRunSQL(ctx, t, "dry-run GQL "+name, qSQL)
+		rows, _ := e.mustQueryRows(ctx, t, "exec GQL "+name, qSQL)
+		if len(rows) < 1 {
+			t.Fatalf("GQL sample query %s returned 0 rows against live seeded multi-agent traces, want >= 1", name)
+		}
+	}
 }
 
 func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t *testing.T, exps analyticsLiveExporters) {
