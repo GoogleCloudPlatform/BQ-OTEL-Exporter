@@ -705,18 +705,29 @@ func noClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 // WithoutAmbientClientCert is set without raw credential detection options, an
 // empty-certificate ClientCertSource suppresses ambient discovery without
 // sending a client certificate or violating crypto/tls's non-nil contract.
+// When opts targets a non-default universe domain without an explicit endpoint
+// override, it also pins a resolved endpoint so cloud.google.com/go/auth's
+// non-GDU mTLS guard does not reject the transport options before endpoint
+// selection runs.
 func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option.ClientOption {
 	certSrc := explicitClientCertSource(opts)
-	if certSrc != nil {
-		if hasCredentialDetectOption(opts) {
-			return opts
+	if certSrc == nil && hasWithoutAmbientClientCert(opts) {
+		certSrc = noClientCertSource
+	}
+	if certSrc == nil || hasCredentialDetectOption(opts) {
+		return opts
+	}
+	out := append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(certSrc))
+	if universe := configuredUniverseDomain(opts); universe != "" && universe != "googleapis.com" {
+		endpoint, resolvedDefault := inspectEndpointDialSettings(opts)
+		if endpoint == "" {
+			if resolvedDefault == "" {
+				resolvedDefault = "https://" + universe
+			}
+			out = append(out, option.WithEndpoint(resolvedDefault))
 		}
-		return append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(certSrc))
 	}
-	if hasWithoutAmbientClientCert(opts) && !hasCredentialDetectOption(opts) {
-		return append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(noClientCertSource))
-	}
-	return opts
+	return out
 }
 
 // configureAPICertificate resolves the provider before auth middleware wraps the
