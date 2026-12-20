@@ -10846,9 +10846,9 @@ func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
 				slots[i] = slot()
 				slots[i].index = i
 			}
-			var waitOn *streamSlot
+			var waitOn *streamCreation
 			if tc.waitOn != none {
-				waitOn = slots[tc.waitOn]
+				waitOn = slots[tc.waitOn].creation
 			}
 			if got := w.selectSlot(slots, tc.start, waitOn); got != slots[tc.want] {
 				t.Errorf("selectSlot chose slot %d, want slot %d", got.index, tc.want)
@@ -10858,6 +10858,15 @@ func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
 			}
 		})
 	}
+	t.Run("stale waitOn creation on same slot does not outrank busy live stream", func(t *testing.T) {
+		w := newSelectionWriter(governorProbing)
+		slots := []*streamSlot{busyTestSlot(), creatingTestSlot()}
+		slots[0].index, slots[1].index = 0, 1
+		staleCreation := &streamCreation{done: make(chan struct{})}
+		if got := w.selectSlot(slots, 1, staleCreation); got != slots[0] {
+			t.Errorf("selectSlot with stale waitOn creation chose slot %d, want busy live slot 0", got.index)
+		}
+	})
 }
 
 // waitForAnySlotOrBytes returns at once for a slot without a stream only
@@ -10897,7 +10906,7 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 	})
 	t.Run("wall clock wakes when cooldown expires", func(t *testing.T) {
 		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1}}
-		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
+		governorState{consecutive: 3, cooldown: 500 * time.Millisecond, refused: true}.apply(w, time.Now())
 		waiting := make(chan struct{})
 		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
 		slots := []*streamSlot{coldTestSlot(), busyTestSlot()}
@@ -10929,7 +10938,7 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 			MaxInflightRequests: 1,
 			Backpressure:        NewBackpressureController(BackpressureOptions{MaxInflightRequests: 1}),
 		}}
-		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
+		governorState{consecutive: 3, cooldown: 500 * time.Millisecond, refused: true}.apply(w, time.Now())
 		waiting := make(chan struct{})
 		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
 		slots := []*streamSlot{coldTestSlot(), busyTestSlot()}
@@ -10955,7 +10964,7 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 	})
 	t.Run("wall clock wakes when cooldown expires with >8 wait signals", func(t *testing.T) {
 		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1}}
-		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
+		governorState{consecutive: 3, cooldown: 500 * time.Millisecond, refused: true}.apply(w, time.Now())
 		waiting := make(chan struct{})
 		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
 		// 1 cold slot (1 signal) + 5 busy live slots (10 signals) = 11 wait
@@ -11826,6 +11835,127 @@ func TestWriterRerouteClearsKickedSlotPin(t *testing.T) {
 	if outA.Err != nil || outA.AcknowledgedRows != 2 {
 		t.Fatalf("callerA: ack=%d err=%v verdict=%+v, want 2 acked rows",
 			outA.AcknowledgedRows, outA.Err, outA.Verdict)
+	}
+	clearHungProbe()
+}
+
+// When a multi-request batch kicks a creation on slot 1 while req0 is in flight
+// on slot 0, and that creation ends and another caller starts a different probe
+// creation on slot 1 before req0 finishes, Append's kicked pin must only match
+// the creation it kicked — not the unrelated replacement creation on slot 1.
+func TestWriterKickedPinIgnoresReplacedCreationOnSameSlot(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 2
+	w.opts.MaxInflightRequests = 1
+	w.opts.MaxRequestBytes = 1
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(g.release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// Warm slot 0; leave slot 1 cold.
+	w.nextSlot.Store(0)
+	if out := w.Append(ctx, [][]byte{{0}}); out.Err != nil {
+		t.Fatalf("warm-up failed: %v", out.Err)
+	}
+	w.mu.Lock()
+	slot1 := w.slots[1]
+	w.mu.Unlock()
+
+	req0Res := newControlledResult()
+	completeReq0 := sync.OnceFunc(func() { req0Res.complete(nil) })
+	f.setNext(req0Res)
+	f.setCreateErr(status.Error(codes.Unavailable, "transient create error"))
+	g.arm()
+
+	var slot1Acquires atomic.Int32
+	reselectedSlot1 := make(chan struct{})
+	var reselectedOnce sync.Once
+	w.beforeAcquireSlotStream = func(slot *streamSlot) {
+		if slot == slot1 && slot1Acquires.Add(1) == 2 {
+			reselectedOnce.Do(func() { close(reselectedSlot1) })
+		}
+	}
+
+	callerA := make(chan AppendOutcome, 1)
+	w.nextSlot.Store(0)
+	go func() { callerA <- w.Append(ctx, [][]byte{{1}, {2}}) }()
+
+	hungProbeDone := make(chan struct{})
+	hungInstalled := false
+	clearHungProbe := sync.OnceFunc(func() {
+		if !hungInstalled {
+			return
+		}
+		slot1.mu.Lock()
+		if slot1.creation != nil && slot1.creation.done == hungProbeDone {
+			slot1.creation.completed = true
+			slot1.creation.aborted.Store(true)
+			slot1.creation = nil
+			slot1.activeGenerations--
+			close(hungProbeDone)
+			slot1.notifyGenerationChangeLocked()
+		}
+		slot1.mu.Unlock()
+		w.recreateMu.Lock()
+		w.recreateProbeInFlight = false
+		w.recreateMu.Unlock()
+	})
+	callerAJoined := false
+	t.Cleanup(func() {
+		g.release()
+		completeReq0()
+		clearHungProbe()
+		if !callerAJoined {
+			<-callerA
+		}
+	})
+
+	// req0 is in flight on slot 0 and req1 has kicked slot 1's first creation.
+	waitClosed(t, g.entered, "slot 1 kicked creation to start")
+	g.release()
+	awaitCondition(t, "slot 1 first creation to finish", func() bool {
+		slot1.mu.Lock()
+		defer slot1.mu.Unlock()
+		return slot1.creation == nil && slot1.ms == nil
+	})
+
+	// Before req0 drains, start a governor cooldown and install an unrelated
+	// hung probe creation on slot 1.
+	governorState{consecutive: 3, cooldown: time.Hour, refused: true}.apply(w, clock.Now())
+	w.recreateMu.Lock()
+	w.recreateProbeInFlight = true
+	w.recreateMu.Unlock()
+	slot1.mu.Lock()
+	slot1.creation = &streamCreation{done: hungProbeDone, probe: true}
+	slot1.activeGenerations++
+	hungInstalled = true
+	slot1.notifyGenerationChangeLocked()
+	slot1.mu.Unlock()
+
+	// Complete req0: slot 0 is now live and open, while slot 1 holds a different
+	// creation than the one callerA kicked. callerA must pick slot 0 instead of
+	// parking on slot 1's unrelated probe creation.
+	completeReq0()
+
+	select {
+	case <-reselectedSlot1:
+		clearHungProbe()
+		t.Fatal("callerA reselected slot 1 for an unrelated replacement creation instead of routing to live slot 0")
+	case outA := <-callerA:
+		callerAJoined = true
+		if outA.Err != nil || outA.AcknowledgedRows != 2 {
+			t.Fatalf("callerA: ack=%d err=%v verdict=%+v, want 2 acked rows",
+				outA.AcknowledgedRows, outA.Err, outA.Verdict)
+		}
+	case <-time.After(2 * time.Second):
+		clearHungProbe()
+		t.Fatal("timed out waiting for callerA to route req1 to live slot 0")
 	}
 	clearHungProbe()
 }

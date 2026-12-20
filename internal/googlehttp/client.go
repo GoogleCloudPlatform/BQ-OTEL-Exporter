@@ -705,8 +705,10 @@ func noClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 // WithoutAmbientClientCert is set without raw credential detection options, an
 // empty-certificate ClientCertSource suppresses ambient discovery without
 // sending a client certificate or violating crypto/tls's non-nil contract.
-// When opts targets a non-default universe domain without an explicit endpoint
-// override, it also pins a resolved endpoint so cloud.google.com/go/auth's
+// Whenever explicit client cert configuration (or WithoutAmbientClientCert) is
+// present on a non-default universe domain without an explicit endpoint
+// override, it also pins a resolved endpoint—independently of whether raw
+// credential detection options are present—so cloud.google.com/go/auth's
 // non-GDU mTLS guard does not reject the transport options before endpoint
 // selection runs.
 func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option.ClientOption {
@@ -714,19 +716,28 @@ func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option
 	if certSrc == nil && hasWithoutAmbientClientCert(opts) {
 		certSrc = noClientCertSource
 	}
-	if certSrc == nil || hasCredentialDetectOption(opts) {
+	if certSrc == nil {
 		return opts
 	}
-	out := append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(certSrc))
+	var extra []option.ClientOption
+	if !hasCredentialDetectOption(opts) {
+		extra = append(extra, option.WithClientCertSource(certSrc))
+	}
 	if universe := configuredUniverseDomain(opts); universe != "" && universe != "googleapis.com" {
 		endpoint, resolvedDefault := inspectEndpointDialSettings(opts)
 		if endpoint == "" {
 			if resolvedDefault == "" {
 				resolvedDefault = "https://" + universe
 			}
-			out = append(out, option.WithEndpoint(resolvedDefault))
+			extra = append(extra, option.WithEndpoint(resolvedDefault))
 		}
 	}
+	if len(extra) == 0 {
+		return opts
+	}
+	out := make([]option.ClientOption, 0, len(opts)+len(extra))
+	out = append(out, opts...)
+	out = append(out, extra...)
 	return out
 }
 

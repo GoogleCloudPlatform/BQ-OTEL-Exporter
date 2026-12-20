@@ -53,9 +53,9 @@ type terraformViewSpec struct {
 }
 
 var terraformDedupViewSpecs = []terraformViewSpec{
-	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}, dedupSignal: schema.SignalSpans},
-	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}, dedupSignal: schema.SignalLogs},
-	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}, dedupSignal: schema.SignalMetrics},
+	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, args: []any{tfTestProject, tfTestDataset, tfTestSpans}, dedupSignal: schema.SignalSpans},
+	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, args: []any{tfTestProject, tfTestDataset, tfTestLogs}, dedupSignal: schema.SignalLogs},
+	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}, dedupSignal: schema.SignalMetrics},
 }
 
 var terraformCompanionViewSpecs = []terraformViewSpec{
@@ -164,8 +164,15 @@ func terraformViewSQLProblemForContract(mainTF string, tc terraformViewSpec, con
 		if errMsg != "" {
 			return errMsg
 		}
+		if len(tc.args) < 3 {
+			return fmt.Sprintf("terraformDedupViewSpecs[%q] missing table argument (got %d args)", tc.resource, len(tc.args))
+		}
+		tableName, ok := tc.args[2].(string)
+		if !ok {
+			return fmt.Sprintf("terraformDedupViewSpecs[%q] args[2] = %T, want string", tc.resource, tc.args[2])
+		}
 		var err error
-		wantRaw, err = schema.DedupViewQueryForContract(contract, tc.dedupSignal, tfTestProject, tfTestDataset, tc.args[2].(string))
+		wantRaw, err = schema.DedupViewQueryForContract(contract, tc.dedupSignal, tfTestProject, tfTestDataset, tableName)
 		if err != nil {
 			return fmt.Sprintf("DedupViewQueryForContract(%s, %s): %v", contract, tc.dedupSignal, err)
 		}
@@ -723,4 +730,33 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTerraformDedupViewSpecMalformedArgsReturnsProblem(t *testing.T) {
+	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
+	for _, tc := range []struct {
+		name    string
+		args    []any
+		wantSub string
+	}{
+		{
+			name:    "too_few_args",
+			args:    []any{"proj", "ds"},
+			wantSub: "missing table argument",
+		},
+		{
+			name:    "non_string_table_arg",
+			args:    []any{"proj", "ds", 42},
+			wantSub: "want string",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := terraformDedupViewSpecs[0]
+			spec.args = tc.args
+			got := terraformViewSQLProblemForContract(mainTF, spec, schema.ContractV1)
+			if !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("terraformViewSQLProblemForContract(%s) = %q, want substring %q", tc.name, got, tc.wantSub)
+			}
+		})
+	}
 }
