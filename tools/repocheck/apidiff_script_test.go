@@ -490,6 +490,17 @@ func TestAPIDiffScript(t *testing.T) {
 			!strings.Contains(text, `go run "${APIDIFF_TOOL}"`) {
 			t.Errorf("%s must invoke go run \"${APIDIFF_TOOL}\" with ${APIDIFF_MODULE_PATH}@${APIDIFF_VERSION}", apidiffScriptRelPath)
 		}
+		if !strings.Contains(text, `export GOWORK=off`) {
+			t.Errorf("%s must export GOWORK=off at top level so both go run and APIDIFF_BIN ignore ambient go.work", apidiffScriptRelPath)
+		}
+		for _, gitVar := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_ALTERNATE_OBJECT_DIRECTORIES"} {
+			if !strings.Contains(text, gitVar) {
+				t.Errorf("%s must unset %s before git operations", apidiffScriptRelPath, gitVar)
+			}
+		}
+		if !strings.Contains(text, "ERROR: apidiff -incompatible failed with exit code") {
+			t.Errorf("%s must preserve diagnostics and report explicit exit error when apidiff -incompatible fails under set -e", apidiffScriptRelPath)
+		}
 		if strings.Contains(text, "@latest") || strings.Contains(text, "@main") || strings.Contains(text, "@master") {
 			t.Errorf("%s must not reference floating @latest/@main/@master tool versions", apidiffScriptRelPath)
 		}
@@ -805,6 +816,160 @@ exit 0
 					t.Errorf("%s stderr = %q, want substring %q", tc.name, stderr, tc.wantStderr)
 				}
 			})
+		}
+	})
+
+	t.Run("unset_git_dir_and_git_work_tree_ignores_poisoned_git_env", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		poisonRepo := t.TempDir()
+		runGitInDir(t, poisonRepo, "init", "-q")
+
+		env := cleanBashEnv(
+			"GOPROXY=off",
+			"APIDIFF_BIN="+fakeBin,
+			"GIT_DIR="+filepath.Join(poisonRepo, ".git"),
+			"GIT_WORK_TREE="+poisonRepo,
+			"GIT_COMMON_DIR="+filepath.Join(poisonRepo, ".git"),
+			"GIT_INDEX_FILE="+filepath.Join(poisonRepo, "missing-index"),
+			"GIT_OBJECT_DIRECTORY="+filepath.Join(poisonRepo, "missing-objects"),
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(poisonRepo, "missing-alt-objects"),
+		)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("poisoned GIT_* variables broke check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "no incompatible exported API changes") {
+			t.Errorf("expected success confirmation in stdout, got %q", stdout)
+		}
+	})
+
+	t.Run("gowork_off_isolates_ambient_go_work", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell go shim test skipped on Windows")
+		}
+		scratch := initScratchAPIDiffRepo(t)
+		shimDir := t.TempDir()
+		observedGowork := filepath.Join(t.TempDir(), "observed_gowork.txt")
+		fakeGoPath := filepath.Join(shimDir, "go")
+		fakeGoScript := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			"printf '%s\\n' \"${GOWORK:-UNSET}\" >> " + posixSingleQuote(observedGowork) + "\n" +
+			"if [[ \"${GOWORK:-}\" != \"off\" ]]; then\n" +
+			"  printf 'go: ambient GOWORK leaked (%s)\\n' \"${GOWORK:-UNSET}\" >&2\n" +
+			"  exit 1\n" +
+			"fi\n" +
+			"if [[ \"${1:-}\" != \"run\" || $# -lt 3 ]]; then\n" +
+			"  printf 'unexpected fake go args: %s\\n' \"$*\" >&2\n" +
+			"  exit 2\n" +
+			"fi\n" +
+			"shift 2\n" +
+			"exec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
+		if err := os.WriteFile(fakeGoPath, []byte(fakeGoScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		ambientPath := shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
+		env := cleanBashEnv(
+			"GOPROXY=off",
+			"PATH="+ambientPath,
+			"GOWORK="+filepath.Join(t.TempDir(), "nonexistent.work"),
+		)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("ambient GOWORK broke check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "no incompatible exported API changes") {
+			t.Errorf("expected success confirmation in stdout, got %q", stdout)
+		}
+		rawObs, err := os.ReadFile(observedGowork)
+		if err != nil {
+			t.Fatalf("read observed GOWORK log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawObs)), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 go run invocations, got %d (%q)", len(lines), lines)
+		}
+		for i, line := range lines {
+			if line != "off" {
+				t.Errorf("invocation %d GOWORK = %q, want \"off\"", i+1, line)
+			}
+		}
+	})
+
+	t.Run("gowork_off_isolates_apidiff_bin", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX shell APIDIFF_BIN wrapper test skipped on Windows")
+		}
+		scratch := initScratchAPIDiffRepo(t)
+		observedGowork := filepath.Join(t.TempDir(), "observed_bin_gowork.txt")
+		wrapperBin := filepath.Join(t.TempDir(), "apidiff-bin-gowork-check")
+		wrapperScript := "#!/usr/bin/env bash\nset -euo pipefail\n" +
+			"printf '%s\\n' \"${GOWORK:-UNSET}\" >> " + posixSingleQuote(observedGowork) + "\n" +
+			"if [[ \"${GOWORK:-}\" != \"off\" ]]; then\n" +
+			"  printf 'apidiff_bin: ambient GOWORK leaked (%s)\\n' \"${GOWORK:-UNSET}\" >&2\n" +
+			"  exit 1\n" +
+			"fi\n" +
+			"exec " + posixSingleQuote(fakeBin) + " \"$@\"\n"
+		if err := os.WriteFile(wrapperBin, []byte(wrapperScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		env := cleanBashEnv(
+			"GOPROXY=off",
+			"APIDIFF_BIN="+wrapperBin,
+			"GOWORK="+filepath.Join(t.TempDir(), "nonexistent.work"),
+		)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err != nil {
+			t.Fatalf("ambient GOWORK broke APIDIFF_BIN check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		rawObs, err := os.ReadFile(observedGowork)
+		if err != nil {
+			t.Fatalf("read observed GOWORK log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawObs)), "\n")
+		if len(lines) != 3 {
+			t.Fatalf("expected 3 APIDIFF_BIN invocations, got %d (%q)", len(lines), lines)
+		}
+		for i, line := range lines {
+			if line != "off" {
+				t.Errorf("APIDIFF_BIN invocation %d GOWORK = %q, want \"off\"", i+1, line)
+			}
+		}
+	})
+
+	t.Run("incompat_stderr_preserved_under_errexit", func(t *testing.T) {
+		scratch := initScratchAPIDiffRepo(t)
+		stubBin := filepath.Join(t.TempDir(), "stub-incompat-stderr")
+		stubScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-w" ]]; then
+  printf 'export\n' > "$2"
+  exit 0
+fi
+printf 'partial stdout diagnostic\n'
+printf 'fatal incompat error: corrupt export\n' >&2
+exit 2
+`
+		if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		env := cleanBashEnv("GOPROXY=off", "APIDIFF_BIN="+stubBin)
+		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
+		if err == nil {
+			t.Fatalf("expected non-zero exit on apidiff -incompatible failure (stdout=%q stderr=%q)", stdout, stderr)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("exit error = %v, want exit code 2 (stderr=%q)", err, stderr)
+		}
+		for _, want := range []string{
+			"fatal incompat error: corrupt export",
+			"partial stdout diagnostic",
+			"ERROR: apidiff -incompatible failed with exit code 2",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr missing %q:\n%s", want, stderr)
+			}
 		}
 	})
 }
