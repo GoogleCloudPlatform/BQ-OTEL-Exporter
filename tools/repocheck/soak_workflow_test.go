@@ -4161,18 +4161,36 @@ func TestSoakScriptValueFlagParityWithTestbenchCLI(t *testing.T) {
 			return true
 		}
 		method := sel.Sel.Name
-		if !strings.HasSuffix(method, "Var") || len(call.Args) < 2 {
+		switch method {
+		case "SetOutput", "Parse", "NArg", "Args", "Visit", "VisitAll", "Lookup",
+			"NFlag", "Name", "Output", "Init", "Set", "Usage", "PrintDefaults",
+			"ErrorHandling", "Parsed":
 			return true
-		}
-		lit, ok := call.Args[1].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		flagName := strings.Trim(lit.Value, `"`)
-		if method == "BoolVar" {
-			cliBoolFlags[flagName] = true
-		} else {
-			cliValueFlags[flagName] = true
+		case "BoolVar":
+			if len(call.Args) < 2 {
+				t.Errorf("unexpected fs.%s call with %d args in %s", method, len(call.Args), mainPath)
+				return true
+			}
+			lit, ok := call.Args[1].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				t.Errorf("non-literal flag name in fs.%s in %s", method, mainPath)
+				return true
+			}
+			cliBoolFlags[strings.Trim(lit.Value, `"`)] = true
+		case "StringVar", "IntVar", "Int64Var", "UintVar", "Uint64Var",
+			"Float64Var", "DurationVar", "TextVar":
+			if len(call.Args) < 2 {
+				t.Errorf("unexpected fs.%s call with %d args in %s", method, len(call.Args), mainPath)
+				return true
+			}
+			lit, ok := call.Args[1].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				t.Errorf("non-literal flag name in fs.%s in %s", method, mainPath)
+				return true
+			}
+			cliValueFlags[strings.Trim(lit.Value, `"`)] = true
+		default:
+			t.Errorf("unrecognized fs.%s call in %s (add explicit parity handling for non-*Var flag registrations)", method, mainPath)
 		}
 		return true
 	})

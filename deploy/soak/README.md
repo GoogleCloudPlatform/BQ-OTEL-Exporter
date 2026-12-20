@@ -193,10 +193,20 @@ Optional sequential single-process variant (`24h` per signal, `72h` combined
 wall clock):
 
 ```bash
+BQ_PROJECT="your-gcp-project-id" \
+BQ_LOCATION="US" \
 TMPDIR="/var/lib/otelcol-bq/queue" \
 COLLECTOR_CONFIG="/etc/otelcol-bq/soak-persistent-queue.yaml" \
+SOAK_TARGET="live" \
+SOAK_EPHEMERAL_DATASET="1" \
+SOAK_WORKLOAD_PROFILE="genai-mixed" \
 SOAK_SIGNALS="traces,logs,metrics" \
 SOAK_DURATION="24h" \
+SOAK_FAULT_SCHEDULE="72h-ga-live" \
+SOAK_RECONCILE_BQ="1" \
+SOAK_VERIFY_THRESHOLDS="1" \
+SOAK_REQUIRE_EXTENDED_METRICS="1" \
+REBUILD_COLLECTOR="0" \
 SOAK_JSON_OUT="/var/tmp/soak-72h-gce-sequential.json" \
 ./scripts/run_collector_soak.sh \
   -rate=5000 \

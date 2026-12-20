@@ -2413,7 +2413,7 @@ func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 
 	h := &collectorRuntimeHandle{conn: dummyConn}
 	h.inflightCond = sync.NewCond(&h.inflightMu)
-	if conn, _, _, _ := h.beginRPC(); conn == nil {
+	if _, conn, _, _, _ := h.beginRPC(); conn == nil {
 		t.Fatal("beginRPC() returned nil conn")
 	}
 
@@ -4460,6 +4460,31 @@ service:
 		}
 		t.Logf("post-warmup leak caught: restarts=%d fd_delta=%d", res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta)
 	})
+
+	t.Run("restart_meets_inflight_warm_after_first_export", func(t *testing.T) {
+		// 2500ms warmSettle exceeds the 2000ms collector_restart cadence so the
+		// second restart arrives while Gen 1's warm re-baseline is still in its
+		// settle window after first export; finishWarmRebaseline() must let the
+		// active warm baseline complete before sampling Gen 1's pre-restart FDs.
+		res, err := runRealProcCase(t, 300*time.Millisecond, 2500*time.Millisecond, 7*time.Second, 160, "collector_restart@2000ms", "")
+		if err != nil {
+			t.Fatalf("hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts, summary = %+v", res.FaultScheduleSummary)
+		}
+		if res.Memory.FDDelta == nil || *res.Memory.FDDelta > 0 {
+			t.Fatalf("restart-vs-warm Memory.FDDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.FDDelta))
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta > 0 {
+			t.Fatalf("restart-vs-warm Memory.GoroutineDelta = %s, want non-nil <= 0", fmtIntPtr(res.Memory.GoroutineDelta))
+		}
+		if res.BQReconciliation == nil || !res.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true", res.BQReconciliation)
+		}
+		t.Logf("restart-vs-warm: restarts=%d fd_delta=%d goroutine_delta=%d bq_passed=%v",
+			res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta, *res.Memory.GoroutineDelta, res.BQReconciliation.Passed)
+	})
 }
 
 func TestRunCollectorSoak_FailedFinalScrapeFailsClosedMemoryAndGoroutines(t *testing.T) {
@@ -4820,20 +4845,64 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("never_quiescing_loaded_pipeline_retains_eager_baseline", func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		queue    int
+		inflight int
+	}{
+		{name: "never_quiescing_queue_only_loaded_pipeline_retains_eager_baseline", queue: 2, inflight: 0},
+		{name: "never_quiescing_inflight_only_loaded_pipeline_retains_eager_baseline", queue: 0, inflight: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+				_, _ = fmt.Fprintf(w,
+					"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+						"otelcol_exporter_queue_size{exporter=\"bigquery\"} %d\n"+
+						"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} %d\n"+
+						"go_goroutines 95\n",
+					tc.queue, tc.inflight,
+				)
+			}))
+			defer srv.Close()
+
+			h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
+			h.postRestartBatches.Store(1)
+			warmCtx, warmCancel := context.WithCancel(t.Context())
+			stopIdleCh := make(chan struct{})
+			h.warmCancel = warmCancel
+			h.stopIdleCh = stopIdleCh
+			h.warmWg.Add(1)
+			go h.runWarmRebaseline(
+				warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+				10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+			)
+			h.warmWg.Wait()
+
+			h.mu.RLock()
+			gotFD, gotG := h.fdBefore, h.goroutinesBefore
+			h.mu.RUnlock()
+			if gotFD != 20 || gotG != 40 {
+				t.Fatalf("permanently loaded pipeline overwrote eager baseline: fdBefore=%d goroutinesBefore=%d, want 20 / 40", gotFD, gotG)
+			}
+		})
+	}
+
+	t.Run("failed_warm_fd_probe_fails_closed", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 			_, _ = io.WriteString(w,
 				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
-					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 2\n"+
-					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 3\n"+
-					"go_goroutines 95\n",
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+					"go_goroutines 48\n",
 			)
 		}))
 		defer srv.Close()
 
-		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 0, false })
 		h.postRestartBatches.Store(1)
 		warmCtx, warmCancel := context.WithCancel(t.Context())
 		stopIdleCh := make(chan struct{})
@@ -4846,11 +4915,134 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 		)
 		h.warmWg.Wait()
 
-		h.mu.RLock()
-		gotFD, gotG := h.fdBefore, h.goroutinesBefore
-		h.mu.RUnlock()
-		if gotFD != 20 || gotG != 40 {
-			t.Fatalf("permanently loaded pipeline overwrote eager baseline: fdBefore=%d goroutinesBefore=%d, want 20 / 40", gotFD, gotG)
+		if d, ok := h.ComputeFDDelta(25, true); ok {
+			t.Fatalf("ComputeFDDelta() = (%d, true) after failed warm FD probe, want (0, false) fail-closed", d)
+		}
+		if d, ok := h.ComputeGoroutineDelta(48, true); !ok || d != 0 {
+			t.Fatalf("ComputeGoroutineDelta(48) = (%d, %v), want (0, true) when warm metrics succeeded", d, ok)
+		}
+	})
+
+	t.Run("failed_warm_metrics_scrape_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		if d, ok := h.ComputeFDDelta(25, true); ok {
+			t.Fatalf("ComputeFDDelta() = (%d, true) after failed warm /metrics scrape, want (0, false) fail-closed", d)
+		}
+		if d, ok := h.ComputeGoroutineDelta(45, true); ok {
+			t.Fatalf("ComputeGoroutineDelta() = (%d, true) after failed warm /metrics scrape, want (0, false) fail-closed", d)
+		}
+	})
+
+	t.Run("warm_metrics_missing_goroutines_after_startup_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		if d, ok := h.ComputeGoroutineDelta(45, true); ok {
+			t.Fatalf("ComputeGoroutineDelta() = (%d, true) when warm scrape omitted go_goroutines after startup exposed it, want (0, false)", d)
+		}
+		if d, ok := h.ComputeFDDelta(25, true); !ok || d != 0 {
+			t.Fatalf("ComputeFDDelta(25) = (%d, %v), want (0, true) when warm FD probe succeeded", d, ok)
+		}
+	})
+
+	t.Run("stop_idle_metrics_scrape_error_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			50*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.finishWarmRebaseline()
+
+		if d, ok := h.ComputeFDDelta(25, true); ok {
+			t.Fatalf("ComputeFDDelta() = (%d, true) after failed stopIdleCh /metrics scrape, want (0, false) fail-closed", d)
+		}
+		if d, ok := h.ComputeGoroutineDelta(45, true); ok {
+			t.Fatalf("ComputeGoroutineDelta() = (%d, true) after failed stopIdleCh /metrics scrape, want (0, false) fail-closed", d)
+		}
+	})
+
+	t.Run("warm_metrics_without_goroutines_when_startup_lacked_goroutines_keeps_fd_ok", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
+		h.goroutinesBefore = 0
+		h.goroutinesBeforeOK = false
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		if d, ok := h.ComputeFDDelta(25, true); !ok || d != 0 {
+			t.Fatalf("ComputeFDDelta(25) = (%d, %v), want (0, true)", d, ok)
+		}
+		if d, ok := h.ComputeGoroutineDelta(45, true); ok {
+			t.Fatalf("ComputeGoroutineDelta(45) = (%d, true), want (0, false) when startup lacked goroutines", d)
 		}
 	})
 
@@ -4892,4 +5084,68 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 			t.Fatalf("restart meeting in-flight warm: fdBefore=%d goroutinesBefore=%d pendingWarmGen=%d, want 24 / 48 / 0", gotFD, gotG, gotPending)
 		}
 	})
+}
+
+func TestRecordAcceptedGenerationGuard(t *testing.T) {
+	t.Parallel()
+
+	dummyConn, err := grpc.NewClient("passthrough:///127.0.0.1:0", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = dummyConn.Close() }()
+
+	h := &collectorRuntimeHandle{
+		conn:       dummyConn,
+		generation: 1,
+		trafficCh:  make(chan struct{}, 1),
+	}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
+
+	oldGen, conn, _, _, _ := h.beginRPC()
+	if conn == nil || oldGen != 1 {
+		t.Fatalf("beginRPC() = (gen=%d, conn=%v), want (1, non-nil)", oldGen, conn)
+	}
+
+	// Simulate Restart() advancing the active generation and resetting
+	// postRestartBatches before the old-generation RPC completes.
+	h.mu.Lock()
+	h.generation = 2
+	h.postRestartBatches.Store(0)
+	h.mu.Unlock()
+
+	h.RecordAccepted(oldGen, 4)
+	h.endRPC()
+
+	if got := h.totalSubmitted.Load(); got != 4 {
+		t.Fatalf("totalSubmitted = %d, want 4", got)
+	}
+	if got := h.postRestartBatches.Load(); got != 0 {
+		t.Fatalf("postRestartBatches = %d after stale pre-restart RecordAccepted(gen=%d), want 0", got, oldGen)
+	}
+	select {
+	case <-h.trafficCh:
+		t.Fatal("stale pre-restart RecordAccepted unexpectedly notified trafficCh for replacement generation")
+	default:
+	}
+
+	// A new-generation RPC must credit postRestartBatches and notify trafficCh.
+	curGen, conn2, _, _, _ := h.beginRPC()
+	if conn2 == nil || curGen != 2 {
+		t.Fatalf("second beginRPC() = (gen=%d, conn=%v), want (2, non-nil)", curGen, conn2)
+	}
+	h.RecordAccepted(curGen, 6)
+	h.endRPC()
+
+	if got := h.totalSubmitted.Load(); got != 10 {
+		t.Fatalf("totalSubmitted = %d, want 10", got)
+	}
+	if got := h.postRestartBatches.Load(); got != 1 {
+		t.Fatalf("postRestartBatches = %d after current-generation RecordAccepted(gen=%d), want 1", got, curGen)
+	}
+	select {
+	case <-h.trafficCh:
+	default:
+		t.Fatal("current-generation RecordAccepted did not notify trafficCh")
+	}
 }

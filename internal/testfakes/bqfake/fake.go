@@ -2550,11 +2550,12 @@ func (s *Server) CreditUncertainSubmittedKeys(table string, submitted *Submitted
 	if s == nil || submitted == nil || table == "" {
 		return
 	}
-	submitted.mu.Lock()
-	defer submitted.mu.Unlock()
-
+	// Lock s.mu before submitted.mu to match reconcileTablePhaseLocked lock order.
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	submitted.mu.Lock()
+	defer submitted.mu.Unlock()
 	capRows := s.maxUniqueAckedRows
 	if capRows <= 0 || (!s.customMaxUniqueAcked && capRows > DefaultMaxUniqueAckedRows) {
 		capRows = DefaultMaxUniqueAckedRows

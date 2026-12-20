@@ -3327,3 +3327,41 @@ func TestAppendRowsUniqueTrackingGeneratedSpanRepeatedStartTime(t *testing.T) {
 		t.Errorf("UniqueAckedTierCountsForTable() = (%d, %d), want (0, 2)", tier1, tier2)
 	}
 }
+
+func TestCreditUncertainSubmittedKeysConcurrentReconcileNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	srv, err := New()
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	table := CanonicalTableKey("proj", "ds", "concurrent_credit_reconcile")
+	submitted := NewSubmittedKeySet()
+	for i := range 64 {
+		submitted.RecordLog(int64(1700000000000000000+i), "svc", "projects/proj/logs/app", "", "", 9, fmt.Sprintf("ins-%d", i), false)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			srv.CreditUncertainSubmittedKeys(table, submitted)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_, _ = srv.ReconcileAndSnapshotForTable(table, submitted)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 100 {
+			submitted.RecordLog(int64(1700000001000000000+i), "svc", "projects/proj/logs/app", "", "", 9, fmt.Sprintf("ins-late-%d", i), false)
+		}
+	}()
+	wg.Wait()
+}

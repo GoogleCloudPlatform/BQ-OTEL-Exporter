@@ -2258,21 +2258,25 @@ func hasNonZeroInt64Map(m map[string]int64) bool {
 	return false
 }
 
+func hasTelemetryActivity(telem TelemetrySnapshot) bool {
+	return telem.AcknowledgedRows != 0 ||
+		telem.RejectedRows != 0 ||
+		telem.QuarantinedRows != 0 ||
+		telem.ReplayedRows != 0 ||
+		telem.Retries != 0 ||
+		telem.AppendBytesTotal != 0 ||
+		telem.AppendWaitCount != 0 ||
+		telem.RedactedValuesTotal != 0 ||
+		telem.OffloadedPayloads != 0 ||
+		telem.OffloadedBytes != 0 ||
+		telem.OffloadDedupHits != 0 ||
+		telem.BackpressureLevel > 0 ||
+		hasNonZeroInt64Map(telem.BackpressureEvents) ||
+		hasNonZeroInt64Map(telem.RedactedByMatchType)
+}
+
 func hasCollectorExporterActivity(s collectorMetricsSample) bool {
-	return s.Telemetry.AcknowledgedRows > 0 ||
-		s.Telemetry.AppendBytesTotal > 0 ||
-		s.Telemetry.RejectedRows > 0 ||
-		s.Telemetry.QuarantinedRows > 0 ||
-		s.Telemetry.ReplayedRows > 0 ||
-		s.Telemetry.Retries > 0 ||
-		s.Telemetry.AppendWaitCount > 0 ||
-		s.Telemetry.RedactedValuesTotal > 0 ||
-		s.Telemetry.OffloadedPayloads > 0 ||
-		s.Telemetry.OffloadedBytes > 0 ||
-		s.Telemetry.OffloadDedupHits > 0 ||
-		s.Telemetry.BackpressureLevel > 0 ||
-		hasNonZeroInt64Map(s.Telemetry.BackpressureEvents) ||
-		hasNonZeroInt64Map(s.Telemetry.RedactedByMatchType) ||
+	return hasTelemetryActivity(s.Telemetry) ||
 		s.SendFailed > 0 ||
 		s.EnqueueFailed > 0 ||
 		s.QueueSize > 0 ||
@@ -2295,20 +2299,7 @@ func isCollectorGenerationIdle(
 	sample collectorMetricsSample,
 ) bool {
 	return scrapeOK &&
-		telem.AcknowledgedRows == 0 &&
-		telem.RejectedRows == 0 &&
-		telem.QuarantinedRows == 0 &&
-		telem.ReplayedRows == 0 &&
-		telem.Retries == 0 &&
-		telem.AppendBytesTotal == 0 &&
-		telem.AppendWaitCount == 0 &&
-		telem.RedactedValuesTotal == 0 &&
-		telem.OffloadedPayloads == 0 &&
-		telem.OffloadedBytes == 0 &&
-		telem.OffloadDedupHits == 0 &&
-		telem.BackpressureLevel <= 0 &&
-		!hasNonZeroInt64Map(telem.BackpressureEvents) &&
-		!hasNonZeroInt64Map(telem.RedactedByMatchType) &&
+		!hasTelemetryActivity(telem) &&
 		sendFailed == 0 &&
 		enqueueFailed == 0 &&
 		sample.QueueSize <= 0 &&
@@ -2504,6 +2495,26 @@ func (h *collectorRuntimeHandle) finishWarmRebaseline() {
 	}
 }
 
+func (h *collectorRuntimeHandle) markWarmBaselineUnavailable(targetGen uint64, doneCh <-chan struct{}, fdUnavail, goroutinesUnavail bool) {
+	h.mu.Lock()
+	if h.generation == targetGen && h.pendingWarmGen == targetGen && !h.finalized {
+		select {
+		case <-doneCh:
+		default:
+			if fdUnavail {
+				h.fdBeforeOK = false
+				h.fdUnavailable = true
+			}
+			if goroutinesUnavail {
+				h.goroutinesBeforeOK = false
+				h.goroutinesUnavailable = true
+			}
+		}
+		h.pendingWarmGen = 0
+	}
+	h.mu.Unlock()
+}
+
 func (h *collectorRuntimeHandle) runWarmRebaseline(
 	warmCtx context.Context,
 	warmCancel context.CancelFunc,
@@ -2530,7 +2541,9 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	// (either a new post-restart OTLP batch via trafficCh/postRestartBatches or
 	// a persisted sending_queue.storage replay observed via /metrics). Idle
 	// replacements exit immediately when stopIdleCh closes and retain their
-	// eager-connected startup baseline.
+	// eager-connected startup baseline; if the idle check's /metrics scrape
+	// fails, fail closed on FD/goroutine deltas instead of trusting cold
+	// startup baselines.
 	if h.postRestartBatches.Load() == 0 {
 		pollTicker := time.NewTicker(100 * time.Millisecond)
 		defer pollTicker.Stop()
@@ -2548,7 +2561,14 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 				if h.postRestartBatches.Load() > 0 {
 					break waitActivity
 				}
-				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasCollectorExporterActivity(s) {
+				s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID)
+				if err != nil {
+					if warmCtx.Err() == nil {
+						h.markWarmBaselineUnavailable(targetGen, doneCh, true, true)
+					}
+					return
+				}
+				if hasCollectorExporterActivity(s) {
 					break waitActivity
 				}
 				return
@@ -2584,8 +2604,9 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	// for inflight/queue activity to quiesce (InflightRequests <= 0 &&
 	// QueueSize <= 0) before sampling FD/goroutine baselines so loaded
 	// transients cannot shift replacement baselines upward and mask leaks. If
-	// exportWaitBudget expires without a clean quiesced active sample, retain
-	// the fail-closed eager startup baseline.
+	// exportWaitBudget expires with clean scrapes that show no quiesced active
+	// sample, retain the eager startup baseline; if /metrics scraping itself
+	// failed (sErr != nil), fail closed on FD/goroutine deltas.
 	exportWaitBudget := min(2*time.Second, max(500*time.Millisecond, waitCfg.batchProcTimeout+waitCfg.queueBatchFlushTimeout+500*time.Millisecond))
 	exportDeadline := time.Now().Add(exportWaitBudget)
 	var (
@@ -2624,7 +2645,13 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		case <-waitTimer.C:
 		}
 	}
-	if !quiescedActive || warmCtx.Err() != nil {
+	if warmCtx.Err() != nil {
+		return
+	}
+	if !quiescedActive {
+		if sErr != nil {
+			h.markWarmBaselineUnavailable(targetGen, doneCh, true, true)
+		}
 		return
 	}
 	select {
@@ -2641,7 +2668,9 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	// (leaving h.baseMetrics at zero so cumulative row accounting is untouched).
 	// Do not reject h.restarting.Load() here because Restart() awaits
 	// finishWarmRebaseline() before reading oldFDBefore/oldGoroutinesBefore and
-	// before advancing h.generation.
+	// before advancing h.generation. If a warm probe fails (!fdOK, or
+	// go_goroutines vanished after startup exposed it), fail closed instead of
+	// leaving the pre-traffic cold baseline active.
 	h.mu.Lock()
 	if h.generation == targetGen && h.pendingWarmGen == targetGen && !h.finalized {
 		select {
@@ -2650,10 +2679,16 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 			if fdOK {
 				h.fdBefore = fdCount
 				h.fdBeforeOK = true
+			} else {
+				h.fdBeforeOK = false
+				h.fdUnavailable = true
 			}
 			if sample.HasGoroutines {
 				h.goroutinesBefore = sample.Goroutines
 				h.goroutinesBeforeOK = true
+			} else if h.goroutinesBeforeOK {
+				h.goroutinesBeforeOK = false
+				h.goroutinesUnavailable = true
 			}
 		}
 		h.pendingWarmGen = 0
@@ -2661,18 +2696,26 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 	h.mu.Unlock()
 }
 
-func (h *collectorRuntimeHandle) RecordAccepted(records int64) {
+func (h *collectorRuntimeHandle) RecordAccepted(gen uint64, records int64) {
 	if h == nil || records <= 0 {
 		return
 	}
 	h.totalSubmitted.Add(records)
-	h.postRestartBatches.Add(1)
-	if h.trafficCh != nil {
-		select {
-		case h.trafficCh <- struct{}{}:
-		default:
+	// Hold h.mu.RLock across the generation check, postRestartBatches update,
+	// and non-blocking trafficCh wakeup so an old-generation OTLP RPC that
+	// outlives Restart()'s waitInflightRPCs cap cannot race Restart()'s h.mu.Lock
+	// generation bump/reset and falsely mark the replacement generation active.
+	h.mu.RLock()
+	if h.generation == gen {
+		h.postRestartBatches.Add(1)
+		if h.trafficCh != nil {
+			select {
+			case h.trafficCh <- struct{}{}:
+			default:
+			}
 		}
 	}
+	h.mu.RUnlock()
 }
 
 func newCollectorRuntimeHandle(
@@ -2850,23 +2893,23 @@ func (h *collectorRuntimeHandle) WaitReady(ctx context.Context) bool {
 	}
 }
 
-func (h *collectorRuntimeHandle) beginRPC() (*grpc.ClientConn, ptraceotlp.GRPCClient, plogotlp.GRPCClient, pmetricotlp.GRPCClient) {
+func (h *collectorRuntimeHandle) beginRPC() (uint64, *grpc.ClientConn, ptraceotlp.GRPCClient, plogotlp.GRPCClient, pmetricotlp.GRPCClient) {
 	h.inflightMu.Lock()
 	if h.restarting.Load() {
 		h.inflightMu.Unlock()
-		return nil, nil, nil, nil
+		return 0, nil, nil, nil, nil
 	}
 	h.inflightRPCs++
 	h.inflightMu.Unlock()
 
 	h.mu.RLock()
-	conn, tCli, lCli, mCli := h.conn, h.tracesClient, h.logsClient, h.metricsClient
+	gen, conn, tCli, lCli, mCli := h.generation, h.conn, h.tracesClient, h.logsClient, h.metricsClient
 	h.mu.RUnlock()
 	if conn == nil {
 		h.endRPC()
-		return nil, nil, nil, nil
+		return 0, nil, nil, nil, nil
 	}
-	return conn, tCli, lCli, mCli
+	return gen, conn, tCli, lCli, mCli
 }
 
 func (h *collectorRuntimeHandle) endRPC() {
@@ -3620,10 +3663,13 @@ func runCollectorWorkerPhasePreparedWithOptions(
 						}
 						break
 					}
-					var usedConn *grpc.ClientConn
+					var (
+						rpcGen   uint64
+						usedConn *grpc.ClientConn
+					)
 					tCli, lCli, mCli := tracesClient, logsClient, metricsClient
 					if runtimeHandle != nil {
-						usedConn, tCli, lCli, mCli = runtimeHandle.beginRPC()
+						rpcGen, usedConn, tCli, lCli, mCli = runtimeHandle.beginRPC()
 						if usedConn == nil {
 							if !runtimeHandle.WaitReady(rpcParentCtx) {
 								rpcErr = rpcParentCtx.Err()
@@ -3648,7 +3694,7 @@ func runCollectorWorkerPhasePreparedWithOptions(
 						exported = true
 						if runtimeHandle != nil {
 							if acc := max(int64(0), batch.recordCount-rejected); acc > 0 {
-								runtimeHandle.RecordAccepted(acc)
+								runtimeHandle.RecordAccepted(rpcGen, acc)
 							}
 							runtimeHandle.endRPC()
 						}
