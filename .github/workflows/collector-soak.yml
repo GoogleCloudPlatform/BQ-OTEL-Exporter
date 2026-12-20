@@ -191,7 +191,7 @@ jobs:
       # permitting negative deltas from idle WIF/HTTP keep-alive reclamation
       # after the 5s -soak warmup), and unresolved_results (0) emitted by
       # bq-otel-testbench. SOAK_REQUIRE_GOROUTINE_DELTA is set to "0" because
-      # otelcol-bq uses otelconf@v0.27.0's isolated Prometheus registry and
+      # otelcol-bq uses otelconf@v0.28.0's isolated Prometheus registry and
       # Collector proctelemetry does not expose a goroutine gauge on /metrics
       # (if a Collector build emits one, positive goroutine_delta > 0 still
       # fails closed).

@@ -675,7 +675,7 @@ jobs:
       IMAGE: bq-otel-collector:0.2.0-dev
       # Track when upstream otel/opentelemetry-collector-contrib first includes bigqueryexporter.
       # Empty means upstream releases up to STOCK_IMAGE do not yet ship the exporter and must reject the example.
-      STOCK_IMAGE: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+      STOCK_IMAGE: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
       STOCK_CONTRIB_INCLUDES_BIGQUERY_SINCE: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -924,7 +924,7 @@ jobs:
         run: |
           bin="${RUNNER_TEMP}/bin"
           mkdir -p "${bin}"
-          GOBIN="${bin}" GOTOOLCHAIN=local go install go.opentelemetry.io/collector/cmd/builder@v0.166.0
+          GOBIN="${bin}" GOTOOLCHAIN=local go install go.opentelemetry.io/collector/cmd/builder@v0.167.0
           ln -sf "${bin}/builder" "${bin}/ocb"
           echo "${bin}" >> "${GITHUB_PATH}"
 

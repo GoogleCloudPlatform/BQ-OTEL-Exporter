@@ -148,7 +148,7 @@ every ~1h on live runs).
 
 ```bash
 # 1. Build the Collector binary once on the GCE VM
-go run go.opentelemetry.io/collector/cmd/builder@v0.166.0 \
+go run go.opentelemetry.io/collector/cmd/builder@v0.167.0 \
   --config=example/otelcol-builder.yaml
 
 # 2. Primary recipe: 72-hour continuous parallel multi-signal soak (traces,

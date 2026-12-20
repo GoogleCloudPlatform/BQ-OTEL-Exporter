@@ -23,9 +23,14 @@ updates:
       # The Collector, pdata and contrib modules are versioned in lockstep, so
       # they move together or not at all. After merging one of these PRs, also
       # update OCB_VERSION in the Makefile, both example/otelcol-builder*.yaml
-      # manifests, the builder version in example/Dockerfile, ci.yml and
-      # release.yml, and the STOCK_IMAGE tag and digest in ci.yml to the same
-      # release. TestCollectorPinsStayInLockstepWithGoMod fails until they match.
+      # manifests (tracking graduated v1.x core/contrib modules such as
+      # otlpreceiver and transformprocessor alongside v0.x modules), the builder
+      # version in example/Dockerfile, ci.yml, release.yml,
+      # scripts/run_collector_soak.sh, and deploy/soak/README.md, the
+      # STOCK_IMAGE tag and digest in ci.yml, and APIDIFF_VERSION in
+      # scripts/check_apidiff.sh (when golang.org/x/exp advances) to the same
+      # release. TestCollectorPinsStayInLockstepWithGoMod and TestAPIDiffScript
+      # fail until they match.
       # The go.opentelemetry.io/otel SDK and API modules in this group can run
       # ahead of the otel release the pinned Collector itself requires; Go's
       # minimal version selection builds with the newer one, and

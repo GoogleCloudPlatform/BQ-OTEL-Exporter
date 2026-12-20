@@ -5740,15 +5740,10 @@ func TestHasMultiDocumentYAMLMarkersUnicodeBOMAndTabDirectives(t *testing.T) {
 		if errTrailing == nil || strings.Contains(errTrailing.Error(), "multi-document YAML") {
 			t.Fatalf("TRAILING_BOM_COMMENT err = %v, want non-multidoc error", errTrailing)
 		}
-		for _, k := range []string{"VALID_DOC1_TRAILING_SPACE_BOM_COMMENT"} {
-			_, errTrailingSpace := resolveAndValidateCollectorBlockedValuePatterns("${env:"+k+"}", "exporters.bigquery", lookup)
-			if errTrailingSpace == nil || !strings.Contains(errTrailingSpace.Error(), "expected YAML sequence of strings, got string") || strings.Contains(errTrailingSpace.Error(), "multi-document YAML") {
-				t.Fatalf("%s err = %v, want non-multidoc sequence error", k, errTrailingSpace)
-			}
-		}
 		for _, k := range []string{
 			"VALID_DOC1_TRAILING_BOM_COMMENT",
 			"VALID_DOC1_TRAILING_REPEATED_BOM_COMMENT",
+			"VALID_DOC1_TRAILING_SPACE_BOM_COMMENT",
 			"VALID_DOC1_TRAILING_BOM_BLANK",
 			"VALID_DOC1_TRAILING_SPACE_BOM_BLANK",
 		} {

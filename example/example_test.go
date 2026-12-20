@@ -4,6 +4,7 @@
 package example_test
 
 import (
+	"fmt"
 	"os"
 	"regexp"
 	"slices"
@@ -37,8 +38,25 @@ func collectorVersionsFromGoMod(t *testing.T, path string) (collectorVersion, co
 		required("go.opentelemetry.io/collector/confmap")
 }
 
+// contribStableV1Version computes the v1.x Contrib module-set version paired
+// with a v0.x Collector release (e.g. v0.167.0 -> v1.6.0 for pkg/ottl and
+// processor/transformprocessor, offset 161).
+func contribStableV1Version(t *testing.T, collectorVersion string) string {
+	t.Helper()
+	m := regexp.MustCompile(`^v0\.(\d+)\.(\d+)$`).FindStringSubmatch(collectorVersion)
+	if m == nil {
+		t.Fatalf("unexpected collector version %q (want v0.<minor>.<patch>)", collectorVersion)
+	}
+	minor, err := strconv.Atoi(m[1])
+	if err != nil || minor < 161 {
+		t.Fatalf("cannot derive contrib v1.x version from collector version %q", collectorVersion)
+	}
+	return fmt.Sprintf("v1.%d.%s", minor-161, m[2])
+}
+
 func TestCustomCollectorExampleIsSelfContainedAndPinned(t *testing.T) {
 	collectorVersion, confmapVersion := collectorVersionsFromGoMod(t, "../go.mod")
+	contribV1Version := contribStableV1Version(t, collectorVersion)
 
 	tests := []struct {
 		path       string
@@ -55,8 +73,8 @@ func TestCustomCollectorExampleIsSelfContainedAndPinned(t *testing.T) {
 				"github.com/open-telemetry/opentelemetry-collector-contrib/exporter/fileexporter " + collectorVersion,
 				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/attributesprocessor " + collectorVersion,
 				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor " + collectorVersion,
-				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor " + collectorVersion,
-				"go.opentelemetry.io/collector/receiver/otlpreceiver " + collectorVersion,
+				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor " + contribV1Version,
+				"go.opentelemetry.io/collector/receiver/otlpreceiver " + confmapVersion,
 				"go.opentelemetry.io/collector/processor/memorylimiterprocessor " + collectorVersion,
 				"github.com/open-telemetry/opentelemetry-collector-contrib/extension/healthcheckextension " + collectorVersion,
 				"go.opentelemetry.io/collector/confmap/provider/envprovider " + confmapVersion,
@@ -67,7 +85,8 @@ func TestCustomCollectorExampleIsSelfContainedAndPinned(t *testing.T) {
 			contains: []string{
 				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/attributesprocessor " + collectorVersion,
 				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/resourceprocessor " + collectorVersion,
-				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor " + collectorVersion,
+				"github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor " + contribV1Version,
+				"go.opentelemetry.io/collector/receiver/otlpreceiver " + confmapVersion,
 			},
 		},
 		{
