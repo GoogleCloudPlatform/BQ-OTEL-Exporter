@@ -378,11 +378,22 @@ Property Graph over `m_gen_ai_agent_trajectory` for multi-hop GQL
   `CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name]))`), with
   leaf-safe token sums (`is_token_leaf`). Scoping vertices by `trace_id`
   prevents multi-hop traversals from cross-wiring unrelated traces that share
-  the same `(service_name, node_name)`. `v_graph_invocation_edges` deduplicates
+  the same `(service_name, node_name)`. Note the per-trace vertex granularity:
+  if the same agent name is invoked multiple times within one trace (for
+  example in an intra-trace retry loop), those spans share one `(trace_id,
+  service_name, node_name)` vertex while each invocation remains a distinct
+  `InvocationEdge` keyed by `span_id`. `v_graph_invocation_edges` deduplicates
   spans per `(trace_id, service_name, span_id)` and projects directed
   `InvocationEdge` rows keyed by injective `edge_id` for both agent-to-tool
   invocations (`edge_type = 'agent_tool'`) and same- or cross-service
-  agent-to-agent delegations (`edge_type = 'agent_delegation'`).
+  agent-to-agent delegations (`edge_type = 'agent_delegation'`). Both views
+  resolve each span's owning agent via trajectory attribution first
+  (`agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]`, then
+  `nearest_agent_name`, then `gen_ai_agent_name`) so child `execute_tool` or
+  `chat` spans whose `gen_ai_agent_name` fell back to `service_name` still
+  attach to their owning agent. Errors are
+  flagged when `status_code = 2 OR error_type IS NOT NULL` (with blank
+  `error_type` normalized to `NULL` via `NULLIF(TRIM(error_type), '')`).
   `otel_agent_trajectory_graph` (`type: "operations"`, `hasOutput: true`) runs
   `CREATE OR REPLACE PROPERTY GRAPH` with explicit `PROPERTIES (...)` lists
   (aligned with `deploy/terraform/property_graph.tf`).
@@ -396,22 +407,56 @@ Property Graph over `m_gen_ai_agent_trajectory` for multi-hop GQL
   down to prune `DATE(start_time)` partitions on `m_gen_ai_agent_trajectory`,
   so bytes scanned grow with mart retention; operators who need
   partition-pruned graph scans should bound `m_gen_ai_agent_trajectory`
-  partition expiration or add a raw `start_time` predicate inside
-  `normalized_spans`.
+  partition expiration or add an identical raw `start_time` predicate inside
+  `normalized_spans` in both `v_graph_agent_nodes.sqlx` and
+  `v_graph_invocation_edges.sqlx` so edges never reference filtered-out nodes.
 - **CLS-safe projection.** Both views read only `m_gen_ai_agent_trajectory` and
   omit `status_message` and raw attribute/event/link bags.
 
-Sample multi-hop GQL query finding delegation chains from a root agent to
-failing tool invocations (replace project and dataset; kept in exact parity
-with `property_graph_sample_queries.agent_to_failing_tool_paths` in
-`deploy/terraform/property_graph.tf`):
+Sample multi-hop GQL queries (replace project and dataset; kept in exact parity
+with `property_graph_sample_queries` in `deploy/terraform/property_graph.tf`):
+
+1. Multi-hop agent delegation paths (`LET` + `RETURN` computes horizontal
+   `SUM(e.duration_ms)` over the quantified edge group variable `e`):
 
 ```sql
 SELECT
-  root_agent,
+  ancestor_agent,
+  leaf_agent,
+  service_name,
+  COUNT(*) AS path_count,
+  AVG(hop_count) AS avg_hops,
+  SUM(total_duration_ms) AS total_path_duration_ms
+FROM GRAPH_TABLE(
+  `my-project.otel_marts.otel_agent_trajectory_graph`
+  MATCH TRAIL (src:TrajectoryNode)-[e:InvocationEdge WHERE e.edge_type = 'agent_delegation']->{1,5}(dst:TrajectoryNode)
+  WHERE src.node_type = 'agent'
+    AND dst.node_type = 'agent'
+    AND src.first_seen_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+  LET total_duration_ms = SUM(e.duration_ms)
+  LET hop_count = ARRAY_LENGTH(e)
+  RETURN
+    src.trace_id AS trace_id,
+    src.node_name AS ancestor_agent,
+    dst.node_name AS leaf_agent,
+    src.service_name AS service_name,
+    hop_count,
+    total_duration_ms
+)
+GROUP BY ancestor_agent, leaf_agent, service_name
+ORDER BY path_count DESC
+LIMIT 20;
+```
+
+2. Delegation chains from an ancestor agent to failing tool invocations:
+
+```sql
+SELECT
+  ancestor_agent,
   target_tool,
   service_name,
   COUNT(*) AS failing_paths,
+  COUNT(DISTINCT failing_edge_id) AS distinct_failing_calls,
   AVG(delegation_hops + 1) AS avg_hops
 FROM GRAPH_TABLE(
   `my-project.otel_marts.otel_agent_trajectory_graph`
@@ -422,13 +467,14 @@ FROM GRAPH_TABLE(
     AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
   COLUMNS (
     src.trace_id AS trace_id,
-    src.node_name AS root_agent,
+    src.node_name AS ancestor_agent,
     dst.node_name AS target_tool,
     src.service_name AS service_name,
+    call.edge_id AS failing_edge_id,
     ARRAY_LENGTH(d) AS delegation_hops
   )
 )
-GROUP BY root_agent, target_tool, service_name
+GROUP BY ancestor_agent, target_tool, service_name
 ORDER BY failing_paths DESC
 LIMIT 20;
 ```

@@ -100,6 +100,10 @@ var (
 	pgGQLPropRefRE       = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b`)
 	pgGQLQuantifierRE    = regexp.MustCompile(`->\s*\{\s*\d+\s*,\s*\d+\s*\}`)
 	pgGQLMatchTrailRE    = regexp.MustCompile(`(?i)\bMATCH\s+TRAIL\b`)
+	pgGQLColumnsClauseRE = regexp.MustCompile(`(?i)\bCOLUMNS\s*\(`)
+	pgGQLReturnClauseRE  = regexp.MustCompile(`(?i)\bRETURN\b`)
+	pgGQLLetClauseRE     = regexp.MustCompile(`(?i)\bLET\s+[A-Za-z_][A-Za-z0-9_]*\s*=`)
+	pgGQLHorizAggRE      = regexp.MustCompile(`(?i)\b(SUM|AVG|MIN|MAX|COUNT|ARRAY_AGG|STRING_AGG|LOGICAL_AND|LOGICAL_OR|ANY_VALUE)\s*\(`)
 	pgGraphFQNRE         = regexp.MustCompile("`[^`]+\\." + pgGraphName + "`")
 )
 
@@ -137,7 +141,7 @@ func pgSplitCSVIdents(raw string) ([]string, error) {
 // immediately following kw (case-insensitive) at the current cursor in s.
 func pgExtractParenBlock(s, kw string) (body, rest string, err error) {
 	trimmed := strings.TrimSpace(s)
-	kwRe := regexp.MustCompile(`(?i)^` + strings.ReplaceAll(regexp.QuoteMeta(kw), `\ `, `\s+`) + `\s*\(`)
+	kwRe := regexp.MustCompile(`(?i)^` + strings.ReplaceAll(regexp.QuoteMeta(kw), " ", `\s+`) + `\s*\(`)
 	loc := kwRe.FindStringIndex(trimmed)
 	if loc == nil {
 		return "", "", fmt.Errorf("expected %s (...)", kw)
@@ -156,6 +160,63 @@ func pgExtractParenBlock(s, kw string) (body, rest string, err error) {
 		}
 	}
 	return "", "", fmt.Errorf("unclosed parenthesis in %s (...)", kw)
+}
+
+// pgExtractHCLSubBlock extracts the balanced {...} body of an HCL block (top-level
+// or indented) matching header, ignoring braces inside double-quoted strings and
+// line comments. Returns empty string if header is not present.
+func pgExtractHCLSubBlock(src, header string) string {
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(header) + `\s*\{`)
+	loc := re.FindStringIndex(src)
+	if loc == nil {
+		return ""
+	}
+	openIdx := loc[1] - 1
+	depth := 0
+	inStr := false
+	esc := false
+	inLineComment := false
+	for i := openIdx; i < len(src); i++ {
+		ch := src[i]
+		if inLineComment {
+			if ch == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inStr {
+			if esc {
+				esc = false
+				continue
+			}
+			if ch == '\\' {
+				esc = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '#':
+			inLineComment = true
+		case '/':
+			if i+1 < len(src) && src[i+1] == '/' {
+				inLineComment = true
+			}
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return src[openIdx+1 : i]
+			}
+		}
+	}
+	return ""
 }
 
 // pgSplitTopLevelComma splits a NODE TABLES / EDGE TABLES body on top-level commas.
@@ -384,8 +445,24 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 	if !strings.Contains(cleaned, "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)") {
 		p.addf("%s: sample query must include a 7-day TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) working-set predicate", label)
 	}
-	if !strings.Contains(strings.ToUpper(cleaned), "COLUMNS") {
-		p.addf("%s: sample query must contain an explicit COLUMNS (...) clause", label)
+	hasColumns := pgGQLColumnsClauseRE.MatchString(cleaned)
+	hasReturn := pgGQLReturnClauseRE.MatchString(cleaned)
+	hasLet := pgGQLLetClauseRE.MatchString(cleaned)
+	if !hasColumns && !hasReturn {
+		p.addf("%s: sample query must contain an explicit COLUMNS (...) or GQL RETURN clause", label)
+	}
+	if hasLet && hasColumns {
+		p.addf("%s: sample query must use GQL RETURN (not SQL/PGQ COLUMNS) when computing variables with LET", label)
+	}
+	if hasColumns {
+		if loc := pgGQLColumnsClauseRE.FindStringIndex(cleaned); loc != nil {
+			colsBody, _, err := pgExtractParenBlock(cleaned[loc[0]:], "COLUMNS")
+			if err != nil {
+				p.addf("%s: invalid COLUMNS (...) clause: %v", label, err)
+			} else if m := pgGQLHorizAggRE.FindString(colsBody); m != "" {
+				p.addf("%s: horizontal aggregate %q is not allowed directly inside COLUMNS (...); compute it via LET ... RETURN instead", label, strings.TrimSpace(m))
+			}
+		}
 	}
 	for _, prot := range dfxProtected {
 		if regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(prot) + `\b`).MatchString(cleaned) {
@@ -480,6 +557,9 @@ func pgValidateDDLAgainstViews(label string, ddl *pgGraphDDL, nodeCols, edgeCols
 			p.addf("%s: node label %q is invalid or a reserved GQL keyword", label, n.label)
 		}
 		nodeKeyByAlias[n.alias] = n.keyCols
+		if !slices.Equal(n.keyCols, []string{"node_id"}) {
+			p.addf("%s: node %s KEY is (%s), want (node_id)", label, n.alias, strings.Join(n.keyCols, ", "))
+		}
 		for _, c := range n.keyCols {
 			if !nodeColSet[c] {
 				p.addf("%s: node %s KEY column %q is not projected by %s", label, n.alias, c, pgNodesViewName)
@@ -509,6 +589,15 @@ func pgValidateDDLAgainstViews(label string, ddl *pgGraphDDL, nodeCols, edgeCols
 		if !pgSafeIdentRE.MatchString(e.label) || pgReservedGQLLabels[strings.ToUpper(e.label)] {
 			p.addf("%s: edge label %q is invalid or a reserved GQL keyword", label, e.label)
 		}
+		if !slices.Equal(e.keyCols, []string{"edge_id"}) {
+			p.addf("%s: edge %s KEY is (%s), want (edge_id)", label, e.alias, strings.Join(e.keyCols, ", "))
+		}
+		if !slices.Equal(e.srcKeyCols, []string{"source_node_id"}) {
+			p.addf("%s: edge %s SOURCE KEY is (%s), want (source_node_id)", label, e.alias, strings.Join(e.srcKeyCols, ", "))
+		}
+		if !slices.Equal(e.dstKeyCols, []string{"destination_node_id"}) {
+			p.addf("%s: edge %s DESTINATION KEY is (%s), want (destination_node_id)", label, e.alias, strings.Join(e.dstKeyCols, ", "))
+		}
 		for _, c := range slices.Concat(e.keyCols, e.srcKeyCols, e.dstKeyCols) {
 			if !edgeColSet[c] {
 				p.addf("%s: edge %s key column %q is not projected by %s", label, e.alias, c, pgEdgesViewName)
@@ -518,16 +607,28 @@ func pgValidateDDLAgainstViews(label string, ddl *pgGraphDDL, nodeCols, edgeCols
 			p.addf("%s: edge %s SOURCE REFERENCES unknown node alias %q", label, e.alias, e.srcRefNode)
 		} else {
 			referencedAliases[e.srcRefNode] = true
+			if e.srcRefNode != pgNodeAlias {
+				p.addf("%s: edge %s SOURCE REFERENCES %q, want %q", label, e.alias, e.srcRefNode, pgNodeAlias)
+			}
 			if !slices.Equal(e.srcRefCols, wantKey) {
 				p.addf("%s: edge %s SOURCE REFERENCES %s (%v) does not match node KEY (%v)", label, e.alias, e.srcRefNode, e.srcRefCols, wantKey)
+			}
+			if !slices.Equal(e.srcRefCols, []string{"node_id"}) {
+				p.addf("%s: edge %s SOURCE REFERENCES (%s), want (node_id)", label, e.alias, strings.Join(e.srcRefCols, ", "))
 			}
 		}
 		if wantKey, ok := nodeKeyByAlias[e.dstRefNode]; !ok {
 			p.addf("%s: edge %s DESTINATION REFERENCES unknown node alias %q", label, e.alias, e.dstRefNode)
 		} else {
 			referencedAliases[e.dstRefNode] = true
+			if e.dstRefNode != pgNodeAlias {
+				p.addf("%s: edge %s DESTINATION REFERENCES %q, want %q", label, e.alias, e.dstRefNode, pgNodeAlias)
+			}
 			if !slices.Equal(e.dstRefCols, wantKey) {
 				p.addf("%s: edge %s DESTINATION REFERENCES %s (%v) does not match node KEY (%v)", label, e.alias, e.dstRefNode, e.dstRefCols, wantKey)
+			}
+			if !slices.Equal(e.dstRefCols, []string{"node_id"}) {
+				p.addf("%s: edge %s DESTINATION REFERENCES (%s), want (node_id)", label, e.alias, strings.Join(e.dstRefCols, ", "))
 			}
 		}
 		for _, c := range e.properties {
@@ -696,15 +797,28 @@ func pgValidateAll(files dashFileSet) []string {
 	if !ok {
 		p.addf("%s is missing", pgTerraformTestFile)
 	} else {
+		if runIdx := strings.Index(tfTest, `run "`); runIdx >= 0 {
+			if topVarsBlk := pgExtractHCLSubBlock(tfTest[:runIdx], "variables"); strings.Contains(topVarsBlk, "enable_property_graph_ddl") {
+				p.addf(`%s top-level variables block must omit enable_property_graph_ddl so run "property_graph_default_off" exercises the variable default`, pgTerraformTestFile)
+			}
+		}
+		defaultOffBlk := testsupport.TerraformBlock(tfTest, `run "property_graph_default_off"`)
+		if defaultOffBlk == "" {
+			p.addf(`%s missing run "property_graph_default_off"`, pgTerraformTestFile)
+		} else if defaultOffVars := pgExtractHCLSubBlock(defaultOffBlk, "variables"); strings.Contains(defaultOffVars, "enable_property_graph_ddl") {
+			p.addf(`%s run "property_graph_default_off" must omit enable_property_graph_ddl from variables so it exercises the variable default`, pgTerraformTestFile)
+		}
 		for _, needle := range []string{
 			`mock_provider "google"`,
-			"enable_property_graph_ddl = false",
+			`run "property_graph_default_off"`,
 			"enable_property_graph_ddl = true",
 			"output.property_graph_ddl == null",
 			"output.property_graph_sample_queries == null",
 			"CREATE OR REPLACE PROPERTY GRAPH",
 			pgGraphName,
 			"GRAPH_TABLE",
+			"ancestor_agent",
+			"distinct_failing_calls",
 			"expect_failures = [var.property_graph_marts_dataset_id]",
 		} {
 			if !strings.Contains(tfTest, needle) {
@@ -774,31 +888,45 @@ func pgValidateGraphViewSemantics(files dashFileSet) []string {
 			p.addf("%s must GROUP BY trace_id, service_name, node_name in both agent_nodes and tool_nodes to prevent cross-trace path fabrication", pgDataformNodesFile)
 		}
 		for _, needle := range []string{
-			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name]))`,
-			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name]))`,
+			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name])) AS node_id`,
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name])) AS node_id`,
+			`NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), '')`,
+			`NULLIF(TRIM(nearest_agent_name), '')`,
+			`NULLIF(TRIM(gen_ai_agent_name), '')`,
+			`MAX(NULLIF(TRIM(agent_id), '')) AS agent_id`,
+			`MAX(NULLIF(TRIM(agent_version), '')) AS agent_version`,
+			`NULLIF(TRIM(error_type), '') AS error_type`,
 			`trace_id IS NOT NULL`,
 			`TRIM(trace_id) != ''`,
 			`span_id IS NOT NULL`,
 			`TRIM(span_id) != ''`,
 			`QUALIFY ROW_NUMBER() OVER (`,
-			`COALESCE(resolved_agent_name, '') ASC`,
-			`COALESCE(resolved_tool_name, '') ASC`,
-			`COALESCE(parent_span_id, '') ASC`,
+			`resolved_agent_name IS NULL ASC`,
+			`resolved_agent_name ASC`,
+			`resolved_tool_name IS NULL ASC`,
+			`resolved_tool_name ASC`,
+			`parent_span_id IS NULL ASC`,
+			`parent_span_id ASC`,
 		} {
 			if !strings.Contains(nodesSQL, needle) {
 				p.addf("%s missing required trace-scoped/injective/dedup clause %q", pgDataformNodesFile, needle)
 			}
 		}
+		p = append(p, pgValidateAgentPrecedence(pgDataformNodesFile, nodesSQL)...)
 	}
 
 	if edgesSQL != "" {
 		for _, needle := range []string{
-			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, span_id]))`,
-			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name]))`,
-			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, resolved_tool_name]))`,
-			`CONCAT('delegation:', TO_JSON_STRING([child.trace_id, child.service_name, child.span_id]))`,
-			`CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name]))`,
-			`CONCAT('agent:', TO_JSON_STRING([child.trace_id, child.service_name, child.resolved_agent_name]))`,
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, span_id])) AS edge_id`,
+			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name])) AS source_node_id`,
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, resolved_tool_name])) AS destination_node_id`,
+			`CONCAT('delegation:', TO_JSON_STRING([child.trace_id, child.service_name, child.span_id])) AS edge_id`,
+			`CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name])) AS source_node_id`,
+			`CONCAT('agent:', TO_JSON_STRING([child.trace_id, child.service_name, child.resolved_agent_name])) AS destination_node_id`,
+			`NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), '')`,
+			`NULLIF(TRIM(nearest_agent_name), '')`,
+			`NULLIF(TRIM(gen_ai_agent_name), '')`,
+			`NULLIF(TRIM(error_type), '') AS error_type`,
 			`trace_id IS NOT NULL`,
 			`TRIM(trace_id) != ''`,
 			`span_id IS NOT NULL`,
@@ -806,9 +934,12 @@ func pgValidateGraphViewSemantics(files dashFileSet) []string {
 			`child.parent_span_id != child.span_id`,
 			`parent.service_name != child.service_name`,
 			`OR parent.resolved_agent_name != child.resolved_agent_name`,
-			`COALESCE(resolved_agent_name, '') ASC`,
-			`COALESCE(resolved_tool_name, '') ASC`,
-			`COALESCE(parent_span_id, '') ASC`,
+			`resolved_agent_name IS NULL ASC`,
+			`resolved_agent_name ASC`,
+			`resolved_tool_name IS NULL ASC`,
+			`resolved_tool_name ASC`,
+			`parent_span_id IS NULL ASC`,
+			`parent_span_id ASC`,
 			`parent.service_name ASC`,
 			`parent.resolved_agent_name ASC`,
 			`parent.span_id ASC`,
@@ -823,8 +954,28 @@ func pgValidateGraphViewSemantics(files dashFileSet) []string {
 		if strings.Contains(edgesSQL, "raw_service_name") {
 			p.addf("%s must join delegation parents on (trace_id, span_id = parent_span_id) without restricting to raw_service_name so cross-service W3C trace delegations work", pgDataformEdgesFile)
 		}
+		p = append(p, pgValidateAgentPrecedence(pgDataformEdgesFile, edgesSQL)...)
 	}
 	return p
+}
+
+// pgValidateAgentPrecedence ensures resolved_agent_name prioritizes trajectory
+// attribution (agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)] then nearest_agent_name)
+// ahead of raw gen_ai_agent_name (which falls back to service_name in v_gen_ai_spans).
+func pgValidateAgentPrecedence(file, sql string) []string {
+	idxPath := strings.Index(sql, "agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]")
+	idxNearest := strings.Index(sql, "NULLIF(TRIM(nearest_agent_name), '')")
+	idxRaw := strings.Index(sql, "NULLIF(TRIM(gen_ai_agent_name), '')")
+	if idxPath < 0 || idxNearest < 0 || idxRaw < 0 {
+		return nil // missing-needle errors already reported by caller
+	}
+	if idxPath >= idxNearest || idxNearest >= idxRaw {
+		return []string{fmt.Sprintf(
+			"%s must resolve agent_path and nearest_agent_name ahead of gen_ai_agent_name so service_name fallback does not shadow owning agents",
+			file,
+		)}
+	}
+	return nil
 }
 
 func pgLoadFiles(t *testing.T) dashFileSet {
@@ -839,6 +990,49 @@ func pgLoadFiles(t *testing.T) dashFileSet {
 		}
 	}
 	return files
+}
+
+func TestPropertyGraphExtractParenBlockMultiWordKeywords(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		kw       string
+		wantBody string
+		wantRest string
+	}{
+		{
+			name:     "node_tables_multiline_whitespace",
+			input:    "NODE\n   TABLES\t (v_graph_agent_nodes AS TrajectoryNode) EDGE TABLES (x)",
+			kw:       "NODE TABLES",
+			wantBody: "v_graph_agent_nodes AS TrajectoryNode",
+			wantRest: "EDGE TABLES (x)",
+		},
+		{
+			name:     "source_key_newline_between_words",
+			input:    "SOURCE\n  KEY (source_node_id) REFERENCES TrajectoryNode (node_id)",
+			kw:       "SOURCE KEY",
+			wantBody: "source_node_id",
+			wantRest: "REFERENCES TrajectoryNode (node_id)",
+		},
+		{
+			name:     "destination_key_multiple_spaces",
+			input:    "DESTINATION   KEY   (destination_node_id) LABEL InvocationEdge",
+			kw:       "DESTINATION KEY",
+			wantBody: "destination_node_id",
+			wantRest: "LABEL InvocationEdge",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, rest, err := pgExtractParenBlock(tc.input, tc.kw)
+			if err != nil {
+				t.Fatalf("pgExtractParenBlock(%q, %q) unexpected error: %v", tc.input, tc.kw, err)
+			}
+			if body != tc.wantBody || rest != tc.wantRest {
+				t.Errorf("pgExtractParenBlock() = (%q, %q), want (%q, %q)", body, rest, tc.wantBody, tc.wantRest)
+			}
+		})
+	}
 }
 
 func TestPropertyGraphConformance(t *testing.T) {
@@ -1014,6 +1208,114 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 				return strings.Replace(s, "LIMIT 20;\n```", "LIMIT 50;\n```", 1)
 			},
 			want: "drifted from deploy/terraform/property_graph.tf property_graph_sample_queries",
+		},
+		{
+			name: "edge_view_swaps_delegation_direction",
+			file: pgDataformEdgesFile,
+			edit: func(s string) string {
+				s = strings.Replace(s, "CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name])) AS source_node_id", "CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name])) AS destination_node_id", 1)
+				return strings.Replace(s, "CONCAT('agent:', TO_JSON_STRING([child.trace_id, child.service_name, child.resolved_agent_name])) AS destination_node_id", "CONCAT('agent:', TO_JSON_STRING([child.trace_id, child.service_name, child.resolved_agent_name])) AS source_node_id", 1)
+			},
+			want: `CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name])) AS source_node_id`,
+		},
+		{
+			name: "edge_view_swaps_tool_direction",
+			file: pgDataformEdgesFile,
+			edit: func(s string) string {
+				s = strings.Replace(s, "CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name])) AS source_node_id", "CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name])) AS destination_node_id", 1)
+				return strings.Replace(s, "CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, resolved_tool_name])) AS destination_node_id", "CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, resolved_tool_name])) AS source_node_id", 1)
+			},
+			want: `CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name])) AS source_node_id`,
+		},
+		{
+			name: "dataform_ddl_swaps_source_destination_keys",
+			file: pgDataformGraphFile,
+			edit: func(s string) string {
+				s = strings.Replace(s, "SOURCE KEY (source_node_id)", "SOURCE KEY (destination_node_id)", 1)
+				return strings.Replace(s, "DESTINATION KEY (destination_node_id)", "DESTINATION KEY (source_node_id)", 1)
+			},
+			want: "SOURCE KEY is (destination_node_id), want (source_node_id)",
+		},
+		{
+			name: "terraform_ddl_swaps_source_destination_keys",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				s = strings.Replace(s, "SOURCE KEY (source_node_id)", "SOURCE KEY (destination_node_id)", 1)
+				return strings.Replace(s, "DESTINATION KEY (destination_node_id)", "DESTINATION KEY (source_node_id)", 1)
+			},
+			want: "SOURCE KEY is (destination_node_id), want (source_node_id)",
+		},
+		{
+			name: "dataform_ddl_rekeys_node_onto_non_unique_name",
+			file: pgDataformGraphFile,
+			edit: func(s string) string {
+				s = strings.Replace(s, "KEY (node_id)", "KEY (node_name)", 1)
+				return strings.ReplaceAll(s, "REFERENCES TrajectoryNode (node_id)", "REFERENCES TrajectoryNode (node_name)")
+			},
+			want: "KEY is (node_name), want (node_id)",
+		},
+		{
+			name: "dataform_ddl_rekeys_edge_onto_non_unique_type",
+			file: pgDataformGraphFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "KEY (edge_id)", "KEY (edge_type)", 1)
+			},
+			want: "KEY is (edge_type), want (edge_id)",
+		},
+		{
+			name: "tf_test_default_off_overrides_default",
+			file: pgTerraformTestFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "run \"property_graph_default_off\" {\n  command = plan\n", "run \"property_graph_default_off\" {\n  command = plan\n\n  variables {\n    enable_property_graph_ddl = false\n  }\n", 1)
+			},
+			want: `must omit enable_property_graph_ddl from variables so it exercises the variable default`,
+		},
+		{
+			name: "node_view_reverses_agent_precedence",
+			file: pgDataformNodesFile,
+			edit: func(s string) string {
+				return strings.Replace(
+					s,
+					"        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),\n        NULLIF(TRIM(nearest_agent_name), ''),\n        NULLIF(TRIM(gen_ai_agent_name), '')",
+					"        NULLIF(TRIM(gen_ai_agent_name), ''),\n        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),\n        NULLIF(TRIM(nearest_agent_name), '')",
+					1,
+				)
+			},
+			want: "must resolve agent_path and nearest_agent_name ahead of gen_ai_agent_name",
+		},
+		{
+			name: "edge_view_reverses_agent_precedence",
+			file: pgDataformEdgesFile,
+			edit: func(s string) string {
+				return strings.Replace(
+					s,
+					"        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),\n        NULLIF(TRIM(nearest_agent_name), ''),\n        NULLIF(TRIM(gen_ai_agent_name), '')",
+					"        NULLIF(TRIM(gen_ai_agent_name), ''),\n        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),\n        NULLIF(TRIM(nearest_agent_name), '')",
+					1,
+				)
+			},
+			want: "must resolve agent_path and nearest_agent_name ahead of gen_ai_agent_name",
+		},
+		{
+			name: "node_view_uses_any_value_agent_id",
+			file: pgDataformNodesFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "MAX(NULLIF(TRIM(agent_id), '')) AS agent_id", "ANY_VALUE(agent_id) AS agent_id", 1)
+			},
+			want: "MAX(NULLIF(TRIM(agent_id), '')) AS agent_id",
+		},
+		{
+			name: "terraform_sample_query_horizontal_agg_in_columns",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(
+					s,
+					"        LET total_duration_ms = SUM(e.duration_ms)\n        LET hop_count = ARRAY_LENGTH(e)\n        RETURN\n          src.trace_id AS trace_id,\n          src.node_name AS ancestor_agent,\n          dst.node_name AS leaf_agent,\n          src.service_name AS service_name,\n          hop_count,\n          total_duration_ms",
+					"        COLUMNS (\n          src.trace_id AS trace_id,\n          src.node_name AS ancestor_agent,\n          dst.node_name AS leaf_agent,\n          src.service_name AS service_name,\n          ARRAY_LENGTH(e) AS hop_count,\n          SUM(e.duration_ms) AS total_duration_ms\n        )",
+					1,
+				)
+			},
+			want: "not allowed directly inside COLUMNS (...)",
 		},
 		{
 			name: "cls_protected_column_in_node_view",

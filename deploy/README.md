@@ -1037,7 +1037,7 @@ terraform -chdir=deploy/terraform apply \
   -var="enable_property_graph_ddl=true"
 
 terraform -chdir=deploy/terraform output -raw property_graph_ddl | \
-  bq query --project_id=my-project --location=US --use_legacy_sql=false
+  bq query --project_id=my-project --location=<LOCATION> --use_legacy_sql=false
 
 terraform -chdir=deploy/terraform output -json property_graph_sample_queries | \
   jq -r '.multi_hop_agent_delegation_paths'
@@ -1059,6 +1059,8 @@ Outputs:
   `start_time` predicates to narrow the `GRAPH_TABLE` traversal working set and
   result rows (note: these outer predicates do not push down below `GROUP BY` /
   `QUALIFY` to prune `DATE(start_time)` partitions on
-  `m_gen_ai_agent_trajectory`, so bytes scanned grow with mart retention unless
-  you bound mart partition expiration or filter `start_time` inside
-  `normalized_spans`).
+  `m_gen_ai_agent_trajectory`, so bytes scanned grow with
+  mart retention unless you bound mart partition expiration or apply an
+  identical `start_time` lookback predicate inside `normalized_spans` in both
+  `v_graph_agent_nodes.sqlx` and `v_graph_invocation_edges.sqlx` (so edges
+  never reference filtered-out nodes)).

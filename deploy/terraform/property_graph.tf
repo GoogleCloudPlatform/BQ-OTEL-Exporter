@@ -72,7 +72,7 @@ locals {
   property_graph_sample_queries = {
     multi_hop_agent_delegation_paths = <<-SQL
       SELECT
-        root_agent,
+        ancestor_agent,
         leaf_agent,
         service_name,
         COUNT(*) AS path_count,
@@ -84,26 +84,28 @@ locals {
         WHERE src.node_type = 'agent'
           AND dst.node_type = 'agent'
           AND src.first_seen_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
-        COLUMNS (
+        LET total_duration_ms = SUM(e.duration_ms)
+        LET hop_count = ARRAY_LENGTH(e)
+        RETURN
           src.trace_id AS trace_id,
-          src.node_name AS root_agent,
+          src.node_name AS ancestor_agent,
           dst.node_name AS leaf_agent,
           src.service_name AS service_name,
-          ARRAY_LENGTH(e) AS hop_count,
-          SUM(e.duration_ms) AS total_duration_ms
-        )
+          hop_count,
+          total_duration_ms
       )
-      GROUP BY root_agent, leaf_agent, service_name
+      GROUP BY ancestor_agent, leaf_agent, service_name
       ORDER BY path_count DESC
       LIMIT 20;
     SQL
 
     agent_to_failing_tool_paths = <<-SQL
       SELECT
-        root_agent,
+        ancestor_agent,
         target_tool,
         service_name,
         COUNT(*) AS failing_paths,
+        COUNT(DISTINCT failing_edge_id) AS distinct_failing_calls,
         AVG(delegation_hops + 1) AS avg_hops
       FROM GRAPH_TABLE(
         `${local.property_graph_fqn}`
@@ -114,13 +116,14 @@ locals {
           AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
         COLUMNS (
           src.trace_id AS trace_id,
-          src.node_name AS root_agent,
+          src.node_name AS ancestor_agent,
           dst.node_name AS target_tool,
           src.service_name AS service_name,
+          call.edge_id AS failing_edge_id,
           ARRAY_LENGTH(d) AS delegation_hops
         )
       )
-      GROUP BY root_agent, target_tool, service_name
+      GROUP BY ancestor_agent, target_tool, service_name
       ORDER BY failing_paths DESC
       LIMIT 20;
     SQL

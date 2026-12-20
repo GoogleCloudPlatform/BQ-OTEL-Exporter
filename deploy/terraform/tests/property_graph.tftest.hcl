@@ -28,10 +28,6 @@ variables {
 run "property_graph_default_off" {
   command = plan
 
-  variables {
-    enable_property_graph_ddl = false
-  }
-
   assert {
     condition     = output.property_graph_ddl == null && output.property_graph_sample_queries == null
     error_message = "Default enable_property_graph_ddl = false must emit null property_graph_ddl and property_graph_sample_queries outputs."
@@ -69,8 +65,12 @@ run "property_graph_opt_in_default_marts_dataset" {
       strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "GRAPH_TABLE(") &&
       strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "test-project.otel_marts.otel_agent_trajectory_graph") &&
       strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "MATCH TRAIL ") &&
+      strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "LET total_duration_ms = SUM(e.duration_ms)") &&
+      strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "RETURN") &&
+      strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "ancestor_agent") &&
       strcontains(output.property_graph_sample_queries["multi_hop_agent_delegation_paths"], "->{1,5}") &&
       strcontains(output.property_graph_sample_queries["agent_to_failing_tool_paths"], "MATCH TRAIL ") &&
+      strcontains(output.property_graph_sample_queries["agent_to_failing_tool_paths"], "distinct_failing_calls") &&
       strcontains(output.property_graph_sample_queries["agent_to_failing_tool_paths"], "->{0,4}")
     )
     error_message = "enable_property_graph_ddl = true must render sample multi-hop GRAPH_TABLE(...) GQL queries targeting test-project.otel_marts.otel_agent_trajectory_graph."

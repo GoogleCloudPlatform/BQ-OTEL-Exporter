@@ -1475,31 +1475,54 @@ func (e *analyticsLiveEnv) verifyPropertyGraphDryRunAndQueries(ctx context.Conte
 		}
 	}
 
-	// Prove trace-scoped TrajectoryNode isolation: seed two distinct traces
-	// sharing the same (service_name, node_name):
-	//   - Trace A: iso_planner -> iso_researcher (no tool call)
-	//   - Trace B: iso_researcher -> iso_failing_tool (error, no iso_planner)
-	// agent_to_failing_tool_paths must report iso_researcher -> iso_failing_tool
-	// and must NEVER fabricate a cross-trace iso_planner -> iso_failing_tool path.
+	// Prove trace-scoped TrajectoryNode isolation AND delegation edge direction:
+	//   - isoSvc Trace A: iso_planner -> iso_researcher (no tool call)
+	//   - isoSvc Trace B: iso_researcher -> iso_failing_tool (error, no iso_planner;
+	//     child execute_tool span sets gen_ai_agent_name = @isoSvc fallback while
+	//     nearest_agent_name holds 'iso_researcher', proving nearest_agent_name
+	//     precedes raw gen_ai_agent_name).
+	//     => agent_to_failing_tool_paths must report iso_researcher -> iso_failing_tool
+	//        and must NEVER fabricate a cross-trace iso_planner -> iso_failing_tool
+	//        path or attach the tool to @isoSvc.
+	//   - dirSvc Trace C: dir_planner -> dir_researcher -> dir_failing_tool (1-hop
+	//     delegation + error; child execute_tool span sets gen_ai_agent_name = @dirSvc
+	//     fallback while agent_path = ['dir_planner', 'dir_researcher'] and
+	//     nearest_agent_name = 'dir_researcher').
+	//     => multi_hop_agent_delegation_paths must report dir_planner -> dir_researcher
+	//        and must NOT report reversed dir_researcher -> dir_planner;
+	//        agent_to_failing_tool_paths must report both dir_planner -> dir_failing_tool
+	//        and dir_researcher -> dir_failing_tool with distinct_failing_calls = 1
+	//        (and never @dirSvc).
 	isoSvc := "svc-pg-iso-" + e.runID
+	dirSvc := "svc-pg-dir-" + e.runID
 	traceA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
 	traceB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02"
+	traceC := "cccccccccccccccccccccccccccccc03"
 	t.Cleanup(func() {
 		cCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		delSQL := fmt.Sprintf(
-			"DELETE FROM `%s.%s.m_gen_ai_agent_trajectory` WHERE service_name = @svc AND trace_id IN (@ta, @tb)",
+			"DELETE FROM `%s.%s.m_gen_ai_agent_trajectory` WHERE service_name IN (@isoSvc, @dirSvc) AND trace_id IN (@ta, @tb, @tc)",
 			e.project, e.martDataset,
 		)
 		q := e.admin.Query(delSQL)
 		q.Location = e.location
 		q.Parameters = []bq.QueryParameter{
-			{Name: "svc", Value: isoSvc},
+			{Name: "isoSvc", Value: isoSvc},
+			{Name: "dirSvc", Value: dirSvc},
 			{Name: "ta", Value: traceA},
 			{Name: "tb", Value: traceB},
+			{Name: "tc", Value: traceC},
 		}
-		if job, err := q.Run(cCtx); err == nil {
-			_, _ = job.Wait(cCtx)
+		job, err := q.Run(cCtx)
+		if err != nil {
+			t.Logf("cleanup synthetic property graph traces failed to start: %v", err)
+			return
+		}
+		if st, err := job.Wait(cCtx); err != nil {
+			t.Logf("cleanup synthetic property graph traces failed waiting: %v", err)
+		} else if err := st.Err(); err != nil {
+			t.Logf("cleanup synthetic property graph traces job status error: %v", err)
 		}
 	})
 	seedSQL := fmt.Sprintf(`
@@ -1513,6 +1536,8 @@ INSERT INTO `+"`%s.%s.m_gen_ai_agent_trajectory`"+` (
   status_code,
   gen_ai_operation_name,
   gen_ai_agent_name,
+  nearest_agent_name,
+  agent_path,
   gen_ai_tool_name,
   error_type,
   depth,
@@ -1520,36 +1545,87 @@ INSERT INTO `+"`%s.%s.m_gen_ai_agent_trajectory`"+` (
   is_token_leaf
 )
 VALUES
-  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE), 500.0, @ta, '0000000000000a01', '', @svc, 1, 'invoke_agent', 'iso_planner', NULL, NULL, 0, 1, FALSE),
-  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 4 MINUTE), 200.0, @ta, '0000000000000a02', '0000000000000a01', @svc, 1, 'invoke_agent', 'iso_researcher', NULL, NULL, 1, 2, FALSE),
-  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 MINUTE), 400.0, @tb, '0000000000000b01', '', @svc, 1, 'invoke_agent', 'iso_researcher', NULL, NULL, 0, 1, FALSE),
-  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 MINUTE), 150.0, @tb, '0000000000000b02', '0000000000000b01', @svc, 2, 'execute_tool', 'iso_researcher', 'iso_failing_tool', 'TOOL_TIMEOUT', 1, 2, FALSE)
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE), 500.0, @ta, '0000000000000a01', '', @isoSvc, 1, 'invoke_agent', 'iso_planner', 'iso_planner', ['iso_planner'], NULL, NULL, 0, 1, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 4 MINUTE), 200.0, @ta, '0000000000000a02', '0000000000000a01', @isoSvc, 1, 'invoke_agent', 'iso_researcher', 'iso_researcher', ['iso_planner', 'iso_researcher'], NULL, NULL, 1, 2, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 MINUTE), 400.0, @tb, '0000000000000b01', '', @isoSvc, 1, 'invoke_agent', 'iso_researcher', 'iso_researcher', ['iso_researcher'], NULL, NULL, 0, 1, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 MINUTE), 150.0, @tb, '0000000000000b02', '0000000000000b01', @isoSvc, 2, 'execute_tool', @isoSvc, 'iso_researcher', CAST([] AS ARRAY<STRING>), 'iso_failing_tool', 'TOOL_TIMEOUT', 1, 2, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE), 600.0, @tc, '0000000000000c01', '', @dirSvc, 1, 'invoke_agent', 'dir_planner', 'dir_planner', ['dir_planner'], NULL, NULL, 0, 1, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 4 MINUTE), 300.0, @tc, '0000000000000c02', '0000000000000c01', @dirSvc, 1, 'invoke_agent', 'dir_researcher', 'dir_researcher', ['dir_planner', 'dir_researcher'], NULL, NULL, 1, 2, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 MINUTE), 120.0, @tc, '0000000000000c03', '0000000000000c02', @dirSvc, 2, 'execute_tool', @dirSvc, 'dir_researcher', ['dir_planner', 'dir_researcher'], 'dir_failing_tool', 'TOOL_TIMEOUT', 2, 3, FALSE)
 `, e.project, e.martDataset)
-	e.mustExecSQL(ctx, t, "seed cross-trace isolation traces", seedSQL,
-		bq.QueryParameter{Name: "svc", Value: isoSvc},
+	e.mustExecSQL(ctx, t, "seed cross-trace isolation and delegation direction traces", seedSQL,
+		bq.QueryParameter{Name: "isoSvc", Value: isoSvc},
+		bq.QueryParameter{Name: "dirSvc", Value: dirSvc},
 		bq.QueryParameter{Name: "ta", Value: traceA},
 		bq.QueryParameter{Name: "tb", Value: traceB},
+		bq.QueryParameter{Name: "tc", Value: traceC},
 	)
+
+	delegSQL := strings.ReplaceAll(sampleQueries["multi_hop_agent_delegation_paths"], "test-project.otel_marts.", fmt.Sprintf("%s.%s.", e.project, e.martDataset))
+	delegRows, _ := e.mustQueryRows(ctx, t, "exec GQL multi_hop_agent_delegation_paths direction check", delegSQL)
+	foundForwardDeleg := false
+	for _, r := range delegRows {
+		if len(r) < 3 {
+			t.Fatalf("multi_hop_agent_delegation_paths returned row with %d columns, want >= 3: %#v", len(r), r)
+		}
+		ancestorAgent, _ := r[0].(string)
+		leafAgent, _ := r[1].(string)
+		svc, _ := r[2].(string)
+		if svc != dirSvc {
+			continue
+		}
+		if ancestorAgent == "dir_researcher" && leafAgent == "dir_planner" {
+			t.Fatalf("reversed delegation direction detected: multi_hop_agent_delegation_paths returned (%s -> %s) in %s", ancestorAgent, leafAgent, svc)
+		}
+		if ancestorAgent == "dir_planner" && leafAgent == "dir_researcher" {
+			foundForwardDeleg = true
+		}
+	}
+	if !foundForwardDeleg {
+		t.Fatalf("multi_hop_agent_delegation_paths missing forward delegation (dir_planner -> dir_researcher) for %s; rows=%#v", dirSvc, delegRows)
+	}
 
 	failToolSQL := strings.ReplaceAll(sampleQueries["agent_to_failing_tool_paths"], "test-project.otel_marts.", fmt.Sprintf("%s.%s.", e.project, e.martDataset))
 	isoRows, _ := e.mustQueryRows(ctx, t, "exec GQL agent_to_failing_tool_paths cross-trace isolation", failToolSQL)
-	foundLegit := false
+	foundLegitIso := false
+	foundDirPlanner := false
+	foundDirResearcher := false
 	for _, r := range isoRows {
-		rootAgent, _ := r[0].(string)
+		if len(r) < 5 {
+			t.Fatalf("agent_to_failing_tool_paths returned row with %d columns, want >= 5: %#v", len(r), r)
+		}
+		ancestorAgent, _ := r[0].(string)
 		targetTool, _ := r[1].(string)
 		svc, _ := r[2].(string)
-		if svc != isoSvc {
-			continue
-		}
-		if rootAgent == "iso_planner" && targetTool == "iso_failing_tool" {
-			t.Fatalf("cross-trace path fabrication detected: agent_to_failing_tool_paths returned (%s -> %s) in %s", rootAgent, targetTool, svc)
-		}
-		if rootAgent == "iso_researcher" && targetTool == "iso_failing_tool" {
-			foundLegit = true
+		distinctCalls, _ := r[4].(int64)
+		switch svc {
+		case isoSvc:
+			if ancestorAgent == isoSvc {
+				t.Fatalf("service_name fallback shadowed nearest_agent_name: agent_to_failing_tool_paths returned (%s -> %s) in %s", ancestorAgent, targetTool, svc)
+			}
+			if ancestorAgent == "iso_planner" && targetTool == "iso_failing_tool" {
+				t.Fatalf("cross-trace path fabrication detected: agent_to_failing_tool_paths returned (%s -> %s) in %s", ancestorAgent, targetTool, svc)
+			}
+			if ancestorAgent == "iso_researcher" && targetTool == "iso_failing_tool" && distinctCalls == 1 {
+				foundLegitIso = true
+			}
+		case dirSvc:
+			if ancestorAgent == dirSvc {
+				t.Fatalf("service_name fallback shadowed agent_path/nearest_agent_name: agent_to_failing_tool_paths returned (%s -> %s) in %s", ancestorAgent, targetTool, svc)
+			}
+			if ancestorAgent == "dir_planner" && targetTool == "dir_failing_tool" && distinctCalls == 1 {
+				foundDirPlanner = true
+			}
+			if ancestorAgent == "dir_researcher" && targetTool == "dir_failing_tool" && distinctCalls == 1 {
+				foundDirResearcher = true
+			}
 		}
 	}
-	if !foundLegit {
-		t.Fatalf("agent_to_failing_tool_paths missing legitimate intra-trace path (iso_researcher -> iso_failing_tool) for %s; rows=%#v", isoSvc, isoRows)
+	if !foundLegitIso {
+		t.Fatalf("agent_to_failing_tool_paths missing legitimate intra-trace path (iso_researcher -> iso_failing_tool, distinct_failing_calls=1) for %s; rows=%#v", isoSvc, isoRows)
+	}
+	if !foundDirPlanner || !foundDirResearcher {
+		t.Fatalf("agent_to_failing_tool_paths missing multi-hop chain paths for %s (planner=%v researcher=%v); rows=%#v", dirSvc, foundDirPlanner, foundDirResearcher, isoRows)
 	}
 }
 

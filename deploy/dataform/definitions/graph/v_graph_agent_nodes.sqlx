@@ -40,12 +40,16 @@ WITH
       TRIM(span_id) AS span_id,
       NULLIF(TRIM(parent_span_id), '') AS parent_span_id,
       COALESCE(NULLIF(TRIM(service_name), ''), 'unknown') AS service_name,
-      COALESCE(NULLIF(TRIM(gen_ai_agent_name), ''), NULLIF(TRIM(nearest_agent_name), '')) AS resolved_agent_name,
+      COALESCE(
+        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),
+        NULLIF(TRIM(nearest_agent_name), ''),
+        NULLIF(TRIM(gen_ai_agent_name), '')
+      ) AS resolved_agent_name,
       NULLIF(TRIM(gen_ai_tool_name), '') AS resolved_tool_name,
       NULLIF(TRIM(gen_ai_agent_id), '') AS agent_id,
       NULLIF(TRIM(gen_ai_agent_version), '') AS agent_version,
       status_code,
-      error_type,
+      NULLIF(TRIM(error_type), '') AS error_type,
       duration_ms,
       is_token_leaf,
       gen_ai_usage_input_tokens,
@@ -81,9 +85,12 @@ WITH
       ORDER BY
         start_time DESC,
         duration_ms DESC,
-        COALESCE(resolved_agent_name, '') ASC,
-        COALESCE(resolved_tool_name, '') ASC,
-        COALESCE(parent_span_id, '') ASC
+        resolved_agent_name IS NULL ASC,
+        resolved_agent_name ASC,
+        resolved_tool_name IS NULL ASC,
+        resolved_tool_name ASC,
+        parent_span_id IS NULL ASC,
+        parent_span_id ASC
     ) = 1
   ),
   agent_spans AS (
@@ -112,8 +119,8 @@ WITH
       trace_id,
       service_name,
       node_name,
-      ANY_VALUE(agent_id) AS agent_id,
-      ANY_VALUE(agent_version) AS agent_version,
+      MAX(NULLIF(TRIM(agent_id), '')) AS agent_id,
+      MAX(NULLIF(TRIM(agent_version), '')) AS agent_version,
       COUNT(*) AS span_count,
       COUNTIF(status_code = 2 OR error_type IS NOT NULL) AS error_count,
       COALESCE(AVG(IF(resolved_tool_name IS NULL, duration_ms, NULL)), AVG(duration_ms)) AS avg_duration_ms,
