@@ -259,6 +259,59 @@ jobs:
               deploy/helm/bigquery-otel-collector --set autoscaling.enabled=true --set-string 'autoscaling.behavior.scaleDown.selectPolicy=<nil>'
             expect_render_failure "$helm_bin" 'selectPolicy' \
               deploy/helm/bigquery-otel-collector --set autoscaling.enabled=true --set persistentQueue.enabled=true --set-string 'autoscaling.behavior.scaleDown.selectPolicy=<nil>'
+            # Opt-in exporter config parity, HA resources, and #642 render-time guards.
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set credentials=null --set endpoint=null --set limits=null \
+              --set pipelines=null --set trimAccessLogs=null \
+              --set podDisruptionBudget=null --set networkPolicy=null > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set podDisruptionBudget.enabled=true > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set podDisruptionBudget.enabled=true \
+              --set-string podDisruptionBudget.minAvailable=50% \
+              --set-string podDisruptionBudget.maxUnavailable= > /dev/null
+            rendered_np=$("$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set networkPolicy.enabled=true)
+            for want_np in 'cidr: 169.254.169.254/32' 'port: 80' 'port: 8080' 'cidr: 169.254.169.252/32' 'port: 988' 'port: 987'; do
+              if ! grep -qF -- "$want_np" <<<"$rendered_np"; then
+                echo "helm template networkPolicy missing expected $want_np:"
+                echo "$rendered_np"
+                exit 1
+              fi
+            done
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set networkPolicy.enabled=true --set networkPolicy.allowMetadataServer=false > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set bigquery.autoCreateTables=true --set bigquery.autoCreateCompanionTVFs=true > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set offload.enabled=true --set offload.bucket=bkt \
+              --set offload.kmsKeyName=projects/p/locations/us/keyRings/kr/cryptoKeys/k \
+              --set endpoint.url=bigquerystorage.psc.internal:443 \
+              --set endpoint.adminURL=https://bigquery.psc.internal \
+              --set endpoint.storageURL=https://storage.psc.internal \
+              --set endpoint.tls.caSecretName=corp-ca \
+              --set endpoint.tls.clientSecretName=corp-mtls \
+              --set endpoint.tls.serverNameOverride=bigquerystorage.psc.internal \
+              --set credentials.impersonateServiceAccount=sa@proj.iam.gserviceaccount.com \
+              --set credentials.quotaProject=proj \
+              --set credentials.universeDomain=googleapis.com > /dev/null
+            "$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
+              --set credentials.secretName=gcp-creds --set credentials.mountPath=/a \
+              --set pipelines.traces.enabled=false --set pipelines.metrics.enabled=false \
+              --set trimAccessLogs.enabled=true > /dev/null
+            expect_render_failure "$helm_bin" 'bigquery.autoCreateCompanionTVFs requires bigquery.autoCreateTables' \
+              deploy/helm/bigquery-otel-collector --set bigquery.autoCreateCompanionTVFs=true
+            expect_render_failure "$helm_bin" 'endpoint.tls.serverNameOverride requires endpoint.url' \
+              deploy/helm/bigquery-otel-collector --set endpoint.tls.serverNameOverride=psc.internal
+            expect_render_failure "$helm_bin" 'endpoint.tls private CA with custom endpoint overrides requires endpoint.adminURL' \
+              deploy/helm/bigquery-otel-collector --set endpoint.tls.caSecretName=corp-ca \
+              --set endpoint.url=bigquerystorage.psc.internal:443
+            expect_render_failure "$helm_bin" "'.' or '..'" \
+              deploy/helm/bigquery-otel-collector --set credentials.secretName=s --set credentials.mountPath=/var/../etc/otel
+            expect_render_failure "$helm_bin" 'persistentQueue.mountPath' \
+              deploy/helm/bigquery-otel-collector --set persistentQueue.enabled=true \
+              --set persistentQueue.mountPath=/var/lib/otel/queue/ \
+              --set credentials.secretName=s --set credentials.mountPath=/var/lib/otel/queue/creds
           }
           validate_chart helm
           helm341_dir="$RUNNER_TEMP/helm-v3.4.1"
