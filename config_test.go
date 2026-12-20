@@ -256,6 +256,34 @@ func TestLoadConfig(t *testing.T) {
 				return cfg
 			}(),
 		},
+		{
+			id: component.NewIDWithName(metadata.Type, "routing"),
+			expected: func() component.Config {
+				cfg := createDefaultConfig().(*Config)
+				cfg.Project = "my-project"
+				cfg.Dataset = "otel"
+				cfg.Routing = RoutingConfig{
+					FromResourceAttribute: "tenant.id",
+					AllowedDestinations: []RoutingDestination{
+						{
+							Alias:        "tenant-a",
+							Project:      "tenant-a-project",
+							Dataset:      "otel_a",
+							TracesTable:  "spans_a",
+							LogsTable:    "logs_a",
+							MetricsTable: "metrics_a",
+						},
+						{
+							Project: "tenant-b-project",
+							Dataset: "otel_b",
+						},
+					},
+					MaxDestinations: 32,
+					IdleTTL:         10 * time.Minute,
+				}
+				return cfg
+			}(),
+		},
 	}
 
 	wantSections := make([]string, 0, len(tests))

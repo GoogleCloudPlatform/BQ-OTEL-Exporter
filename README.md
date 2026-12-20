@@ -208,6 +208,10 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.pseudonymize_keys`   | —                     | Experimental. Attribute keys whose entire value is replaced by a keyed HMAC-SHA256 pseudonym, so equal values still group and join. Case-insensitive; `*` is a wildcard. Requires `redaction.hmac_key`. See [Pseudonymization](#pseudonymization). |
 | `redaction.hmac_key`            | —                     | Experimental. Secret key for `redaction.pseudonymize_keys`: at least 16 bytes, no NUL bytes, and no leading or trailing whitespace. Masked in configuration dumps; inject it with `${env:...}`. |
 | `redaction.hmac_key_id`         | —                     | Experimental. Optional label (1 to 32 ASCII letters, digits, `_`, or `-`) written into every pseudonym, so a key rotation is visible in the data. |
+| `routing.from_resource_attribute` | —                   | Experimental. Resource attribute key selecting an allowlisted destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants (`route_mode="dynamic"`). Empty disables routing. See [Dynamic routing](#dynamic-routing). |
+| `routing.allowed_destinations`  | —                     | Experimental. Explicit allowlist of destination datasets (`alias`, `project`, `dataset`, and optional `traces_table`, `logs_table`, `metrics_table`) required when `routing.from_resource_attribute` is set; wildcards are rejected. |
+| `routing.max_destinations`      | `64`                  | Experimental. Upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool, capping open streams at `max_destinations * write.stream_pool_size` over one shared `managedwriter.Client`. |
+| `routing.idle_ttl`              | `15m`                 | Experimental. Idle window after which unused dynamic routing writers are evicted and closed. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
 | `credentials.impersonate_service_account` | —           | Target principal for service-account impersonation, using ambient ADC as the source. |
@@ -448,6 +452,66 @@ exporters:
 - **Backfill.** `bq-otel-backfill` has no flags for these keys and
   pseudonymizes only when `-config` sets them; see
   [Backfill with Pseudonymization](docs/operator-guides/schema-validation-and-backfill.md#backfill-with-pseudonymization).
+
+### Dynamic routing
+
+`routing.from_resource_attribute`, `routing.allowed_destinations`,
+`routing.max_destinations`, and `routing.idle_ttl` are experimental. When
+`routing.from_resource_attribute` is empty (the default), the exporter runs on
+the static single-destination path (`route_mode="static"`). When set, each
+incoming `ResourceSpans`, `ResourceLogs`, or `ResourceMetrics` group is matched
+against the explicit `routing.allowed_destinations` allowlist and partitioned
+before batching so tenant rows never mix in an `AppendRows` batch or stream:
+
+```yaml
+exporters:
+  bigquery:
+    project: platform-project
+    dataset: otel_ops
+    quarantine:
+      enabled: true
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - alias: tenant-a
+          project: tenant-a-project
+          dataset: otel_a
+          traces_table: spans_a
+        - project: tenant-b-project
+          dataset: otel_b
+      max_destinations: 64
+      idle_ttl: 15m
+```
+
+- **Match key, trust boundary, and per-signal tables.** Each entry matches `alias` when set, or
+  `project.dataset` otherwise. Wildcards (`*`) are rejected. Ensure the routing
+  resource attribute (`routing.from_resource_attribute`) is stamped or verified
+  by a trusted collector processor or ingress gateway rather than untrusted
+  client telemetry so one tenant cannot steer its rows into another allowlisted
+  destination. Optional `traces_table`, `logs_table`, and `metrics_table`
+  override the top-level `traces.table`, `logs.table`, and `metrics.table`
+  defaults so a single multi-signal exporter never mixes signals into one
+  physical table.
+- **Unmatched routes.** Missing, non-string, or unlisted attribute values are
+  permanently rejected with `reason="unmatched_route"` and, when
+  `quarantine.enabled` is `true`, written to the exporter's single configured
+  `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
+  intended-destination metadata in `raw_attributes`.
+- **Bounded per-signal LRU writer pool and lazy preparation.** Each enabled
+  signal (traces, logs, metrics) maintains its own shared `managedwriter.Client`
+  and LRU router capped at `routing.max_destinations` live writers (at most
+  `max_destinations * write.stream_pool_size` streams per enabled signal),
+  evicting only idle writers and expiring unused entries after `routing.idle_ttl`.
+  Each physical destination table is lazily validated (or reconciled when
+  `auto_create.tables: true`) once on first use; `auto_create.companion_views`
+  and `auto_create.companion_tvfs` are rejected when dynamic routing is enabled.
+- **Closed self-telemetry cardinality and shared backpressure.** Dynamic routing
+  never emits tenant or destination table names as metric labels: the AIMD
+  backpressure metrics emit the fixed sentinel `table="<routed>"` (driven by one
+  shared AIMD backpressure controller per enabled signal across its routed
+  destinations), and delivery/retry/backpressure metrics carry the closed
+  `route_mode` label (`static` or `dynamic`). Per-destination activation,
+  eviction, and preparation errors are reported in structured logs.
 
 <a id="getting-started"></a>
 
@@ -1325,12 +1389,12 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 
 | Metric | Type | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
-| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |
+| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{route_mode, signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |
 | `otelcol_exporter_bigquery_append_bytes` | `Counter (int)` | `By` | `{signal}` | Serialized protobuf bytes sent to `AppendRows`. |
 | `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `s` | `{signal, stream_role}` | Dispatch-to-terminal wait duration for BigQuery `AppendRows` results, in seconds. |
-| `otelcol_exporter_bigquery_backpressure_events` | `Counter (int)` | `{event}` | `{signal, table, trigger}` | Count of adaptive AIMD step-down and recovery transitions. |
-| `otelcol_exporter_bigquery_backpressure_level` | `Gauge (double)` | `1` | `{signal, table}` | Current adaptive AIMD backpressure level in `[0.0, 1.0]` (`0.0` at ceiling, `1.0` at floor). |
-| `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested). |
+| `otelcol_exporter_bigquery_backpressure_events` | `Counter (int)` | `{event}` | `{route_mode, signal, table, trigger}` | Count of adaptive AIMD step-down and recovery transitions (`table` is `"<routed>"` in dynamic routing mode). |
+| `otelcol_exporter_bigquery_backpressure_level` | `Gauge (double)` | `1` | `{route_mode, signal, table}` | Current adaptive AIMD backpressure level in `[0.0, 1.0]` (`0.0` at ceiling, `1.0` at floor; `table` is `"<routed>"` in dynamic routing mode). |
+| `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{route_mode, signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested; `table` is `"<routed>"` in dynamic routing mode). |
 | `otelcol_exporter_bigquery_inflight_requests` | `UpDownCounter (int)` | `{request}` | `{signal, stream_role}` | Dispatched `AppendRows` results not yet terminal. |
 | `otelcol_exporter_bigquery_offload_dedup_hits` | `Counter (int)` | `{hit}` | `{signal}` | Offload attempts satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache (`offload.cache_size`) instead of uploading. |
 | `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by signal and failure class. |
@@ -1339,8 +1403,8 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 | `otelcol_exporter_bigquery_quarantine_failed_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Quarantine rows that could not be written to the quarantine table. |
 | `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`), grouped by signal and reason. |
 | `otelcol_exporter_bigquery_redacted_values` | `Counter (int)` | `{value}` | `{match_type, signal}` | Attribute keys and string values masked by [redaction](#redaction); never records key names or values. |
-| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by signal and rejection reason. |
-| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by signal and retry classification. |
+| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, route_mode, signal}` | Rows rejected by BigQuery or validation, grouped by signal, route mode, and rejection reason. |
+| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, route_mode, signal}` | Retried export failures grouped by signal, route mode, and retry classification. |
 | `otelcol_exporter_bigquery_stream_retirements` | `Counter (int)` | `{retirement}` | `{signal, stream_role}` | Unsafe stream generations retired for recovery. |
 | `otelcol_exporter_bigquery_timeouts_after_dispatch` | `Counter (int)` | `{timeout}` | `{signal, stream_role}` | Export attempts whose context ended after dispatch began. |
 | `otelcol_exporter_bigquery_transform_duration` | `Histogram (double)` | `s` | `{signal}` | Pre-append transform, redaction, offload, and encoding duration, in seconds (classified in the `LevelDetailed` tier). |

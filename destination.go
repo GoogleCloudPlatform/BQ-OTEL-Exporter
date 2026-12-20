@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -383,9 +384,9 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 		}
 	case isNotFound(tableErr):
 		if !e.cfg.AutoCreate.Tables {
-			return fmt.Errorf(
+			return wrapPermanentPrepareError(bqi.LabelInvalidStream, fmt.Errorf(
 				"destination table %s does not exist; create it or enable auto_create.tables",
-				e.tableID())
+				e.tableID()))
 		}
 		createTable = true
 	default:
@@ -463,7 +464,7 @@ func (e *signalExporter) reconcileTableSchemaForContract(
 	}
 	for attempt := range 2 {
 		if _, labelErr := schema.ValidateTableLabels(contract, md, subject); labelErr != nil {
-			return nil, labelErr
+			return nil, wrapPermanentPrepareError(bqi.LabelSchemaMismatch, labelErr)
 		}
 		if have, err := schema.FromBigQuery(md.Schema); err == nil {
 			if col, legacy := schema.FirstV0Alpha2Column(have); legacy {
@@ -582,9 +583,9 @@ func (e *signalExporter) ensureDataset(ctx context.Context, admin destinationAdm
 		return nil
 	case isNotFound(datasetErr):
 		if !e.cfg.AutoCreate.Dataset {
-			return fmt.Errorf(
+			return wrapPermanentPrepareError(bqi.LabelInvalidStream, fmt.Errorf(
 				"destination dataset %s.%s does not exist; create it or enable auto_create.dataset",
-				e.cfg.Project, e.cfg.Dataset)
+				e.cfg.Project, e.cfg.Dataset))
 		}
 		dsMD := &bq.DatasetMetadata{Location: e.cfg.Location}
 		if e.cfg.KMSKeyName != "" {
@@ -1535,7 +1536,7 @@ func (e *signalExporter) validateSchemaLabelsAndStructureForContract(
 ) error {
 	warnings, err := schema.ValidateTableLabelsAndStructure(contract, want, md, subject)
 	if err != nil {
-		return err
+		return wrapPermanentPrepareError(bqi.LabelSchemaMismatch, err)
 	}
 	if e.logger != nil {
 		for _, w := range warnings {

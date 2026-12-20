@@ -204,6 +204,11 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"redaction.hmac_key":               {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.hmac_key_id":            {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.pseudonymize_keys":      {Since: "v0.5.0", Stability: stabilityExperimental},
+
+	"routing.from_resource_attribute": {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.allowed_destinations":    {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.max_destinations":        {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.idle_ttl":                {Since: "v0.5.0", Stability: stabilityExperimental},
 }
 
 // TestConfigInventoryGate is the gate CI runs: live keys, golden inventory,

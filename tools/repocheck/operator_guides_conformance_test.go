@@ -618,6 +618,9 @@ var configInventoryValueValidators = map[string]func(val string) bool{
 	"[]string": func(val string) bool {
 		return strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
 	},
+	"[]bigqueryexporter.RoutingDestination": func(val string) bool {
+		return strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
+	},
 	"map[string]string": isYAMLFlowMapping,
 	// Upstream Collector blocks (sending_queue, retry_on_failure, endpoint.tls)
 	// are mappings: a scalar such as `sending_queue: true` is never valid.
@@ -1420,6 +1423,8 @@ func TestValidateConfigValueForType(t *testing.T) {
 		{"configopaque.String", "False", false},
 		{"[]string", "[a, b]", true},
 		{"[]string", "a", false},
+		{"[]bigqueryexporter.RoutingDestination", "[{project: p, dataset: d, traces_table: t}]", true},
+		{"[]bigqueryexporter.RoutingDestination", "p.d.t", false},
 		{"map[string]string", "{team: obs}", true},
 		{"map[string]string", "obs", false},
 		{"configoptional.Optional[queuebatch.Config]", "{queue_size: 2048}", true},

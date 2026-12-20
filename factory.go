@@ -63,6 +63,10 @@ const (
 	defaultBackpressureRecoveryInterval    = 10 * time.Second
 	defaultBackpressureLatencyThreshold    = 2 * time.Second
 
+	// Defaults for optional bounded dynamic multi-destination routing.
+	defaultRoutingMaxDestinations = 64
+	defaultRoutingIdleTTL         = 15 * time.Minute
+
 	// defaultMaxElapsedTime sits deliberately above the ten-minute outage the
 	// reliability journey exercises. Horizon expiry is terminal — the
 	// persistent queue deletes the item — so a sub-outage horizon would break
@@ -160,6 +164,10 @@ func createDefaultConfig() component.Config {
 			MaxConcurrency: defaultOffloadMaxConcurrency,
 			CacheSize:      defaultOffloadCacheSize,
 			Timeout:        defaultOffloadTimeout,
+		},
+		Routing: RoutingConfig{
+			MaxDestinations: defaultRoutingMaxDestinations,
+			IdleTTL:         defaultRoutingIdleTTL,
 		},
 		Redaction: RedactionConfig{
 			MaskReplacement: redact.DefaultMaskReplacement,

@@ -7220,7 +7220,7 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			mutateReadme: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
+					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{route_mode, signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
 					"",
 					1,
 				)

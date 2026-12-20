@@ -1,0 +1,544 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package bigquery // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+
+import (
+	"container/list"
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"go.uber.org/zap"
+)
+
+// DestinationKey uniquely identifies a BigQuery table managed by Router.
+type DestinationKey struct {
+	Project string
+	Dataset string
+	Table   string
+}
+
+// TableID returns the canonical "project.dataset.table" identifier for k.
+func (k DestinationKey) TableID() string {
+	return k.Project + "." + k.Dataset + "." + k.Table
+}
+
+// routedWriter is the narrow writer surface managed by Router. *Writer
+// satisfies it directly; tests may substitute an in-memory fake via
+// RouterOptions.NewWriter.
+type routedWriter interface {
+	Append(ctx context.Context, rows [][]byte) AppendOutcome
+	Close() error
+	CloseContext(ctx context.Context) error
+}
+
+// RouterOptions configures a bounded LRU pool of per-destination Writers
+// sharing one managedwriter.Client.
+type RouterOptions struct {
+	// Base carries the shared WriterOptions template. Project, Dataset, and
+	// Table are overwritten for each destination writer.
+	Base WriterOptions
+	// MaxDestinations bounds the number of concurrently live (unclosed)
+	// destination writers managed by the pool. Values <= 0 default to 64.
+	MaxDestinations int
+	// IdleTTL evicts and closes idle destination writers after this duration.
+	// Values <= 0 disable idle expiration.
+	IdleTTL time.Duration
+	// SweepInterval overrides how often the idle janitor checks for expired
+	// writers. When <= 0, a bounded fraction of IdleTTL is used.
+	SweepInterval time.Duration
+	// Now optionally replaces time.Now for LRU timestamps and idle expiration.
+	Now func() time.Time
+	// NewWriter optionally replaces NewWriter for unit testing.
+	NewWriter func(ctx context.Context, client *managedwriter.Client, opts WriterOptions) routedWriter
+}
+
+const (
+	defaultRouterMaxDestinations = 64
+	maxRouterSweepInterval       = 30 * time.Second
+	minRouterSweepInterval       = 10 * time.Millisecond
+)
+
+var errRouterClosed = errors.New("writer is closed")
+
+type routerEntry struct {
+	key      DestinationKey
+	writer   routedWriter
+	ready    chan struct{}
+	elem     *list.Element
+	lastUsed time.Time
+	inFlight int
+	evicted  bool
+	closed   bool
+}
+
+// WriterLease pins a routed destination writer for the duration of an Append
+// call so concurrent LRU eviction or idle expiration never closes the writer
+// while Append is still in flight.
+type WriterLease struct {
+	router   *Router
+	entry    *routerEntry
+	released sync.Once
+}
+
+// Append delegates to the leased destination writer.
+func (l *WriterLease) Append(ctx context.Context, rows [][]byte) AppendOutcome {
+	if l == nil || l.entry == nil || l.entry.writer == nil {
+		return AppendOutcome{
+			Err:     errRouterClosed,
+			Verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelShutdown},
+		}
+	}
+	return l.entry.writer.Append(ctx, rows)
+}
+
+// Release releases the lease, wakes any Acquire waiters blocked at capacity,
+// and closes the writer if shutdown detached it while this lease was active.
+func (l *WriterLease) Release() {
+	if l == nil || l.router == nil || l.entry == nil {
+		return
+	}
+	l.released.Do(func() {
+		l.router.release(l.entry)
+	})
+}
+
+// Router manages a bounded LRU pool of per-destination Writers sharing a
+// single managedwriter.Client. Evicted and idle writers are always closed
+// outside the pool mutex and only when no leases are in flight. The total
+// number of live (unclosed) writers — resident plus draining/closing — never
+// exceeds MaxDestinations, capping open streams at
+// MaxDestinations * effective stream_pool_size.
+type Router struct {
+	lifetimeCtx     context.Context
+	client          *managedwriter.Client
+	baseOpts        WriterOptions
+	maxDestinations int
+	idleTTL         time.Duration
+	now             func() time.Time
+	newWriter       func(ctx context.Context, client *managedwriter.Client, opts WriterOptions) routedWriter
+
+	mu           sync.Mutex
+	entries      map[DestinationKey]*routerEntry
+	closingCount map[DestinationKey]int
+	lru          *list.List
+	liveWriters  int
+	waitCh       chan struct{}
+	closed       bool
+
+	activeLeases sync.WaitGroup
+	closeWG      sync.WaitGroup
+
+	stopOnce    sync.Once
+	stopCh      chan struct{}
+	janitorDone chan struct{}
+}
+
+// NewRouter creates a bounded LRU pool of per-destination Writers sharing
+// client. Callers must call Close or CloseContext when done.
+func NewRouter(ctx context.Context, client *managedwriter.Client, opts RouterOptions) *Router {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxDest := opts.MaxDestinations
+	if maxDest <= 0 {
+		maxDest = defaultRouterMaxDestinations
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = opts.Base.Now
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	factory := opts.NewWriter
+	if factory == nil {
+		factory = func(wCtx context.Context, c *managedwriter.Client, wOpts WriterOptions) routedWriter {
+			return NewWriter(wCtx, c, wOpts)
+		}
+	}
+	r := &Router{
+		lifetimeCtx:     ctx,
+		client:          client,
+		baseOpts:        opts.Base,
+		maxDestinations: maxDest,
+		idleTTL:         opts.IdleTTL,
+		now:             nowFn,
+		newWriter:       factory,
+		entries:         make(map[DestinationKey]*routerEntry, min(maxDest, 64)),
+		closingCount:    make(map[DestinationKey]int),
+		lru:             list.New(),
+		waitCh:          make(chan struct{}),
+		stopCh:          make(chan struct{}),
+	}
+	if opts.IdleTTL > 0 {
+		interval := opts.SweepInterval
+		if interval <= 0 {
+			interval = min(opts.IdleTTL/2, maxRouterSweepInterval)
+			if interval < minRouterSweepInterval {
+				interval = minRouterSweepInterval
+			}
+		}
+		r.janitorDone = make(chan struct{})
+		go r.runJanitor(interval)
+	}
+	return r
+}
+
+func (r *Router) notifyLocked() {
+	close(r.waitCh)
+	r.waitCh = make(chan struct{})
+}
+
+func (r *Router) runJanitor(interval time.Duration) {
+	defer close(r.janitorDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case <-r.lifetimeCtx.Done():
+			return
+		case <-ticker.C:
+			r.SweepIdle(r.lifetimeCtx)
+		}
+	}
+}
+
+// Len returns the number of currently resident (non-evicted) destination
+// entries in the pool.
+func (r *Router) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.entries)
+}
+
+// ActiveStreamCount returns the upper-bound stream count across ALL live
+// (unclosed) destination writers — resident plus draining/closing — multiplied
+// by effective stream_pool_size.
+func (r *Router) ActiveStreamCount() int {
+	poolSize := r.baseOpts.StreamPoolSize
+	if poolSize < 1 {
+		poolSize = 1
+	}
+	r.mu.Lock()
+	live := r.liveWriters
+	r.mu.Unlock()
+	return live * poolSize
+}
+
+// SweepIdle evicts and closes all resident entries that have no in-flight
+// appends and have been idle for at least IdleTTL.
+func (r *Router) SweepIdle(ctx context.Context) {
+	if r.idleTTL <= 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	toClose := r.collectExpiredLocked(r.now())
+	r.mu.Unlock()
+	r.closeEntries(ctx, toClose, "idle_ttl")
+}
+
+func (r *Router) collectExpiredLocked(now time.Time) []*routerEntry {
+	if r.idleTTL <= 0 {
+		return nil
+	}
+	var toClose []*routerEntry
+	for elem := r.lru.Back(); elem != nil; {
+		prev := elem.Prev()
+		e := elem.Value.(*routerEntry)
+		if e.inFlight == 0 && now.Sub(e.lastUsed) >= r.idleTTL {
+			r.lru.Remove(elem)
+			delete(r.entries, e.key)
+			e.elem = nil
+			e.evicted = true
+			if !e.closed {
+				e.closed = true
+				r.closingCount[e.key]++
+				r.closeWG.Add(1)
+				toClose = append(toClose, e)
+			}
+		}
+		elem = prev
+	}
+	return toClose
+}
+
+// Acquire returns a pinned lease for dest's Writer, creating one on miss.
+// When all MaxDestinations slots are occupied by live writers, Acquire first
+// evicts and closes an idle (inFlight == 0) LRU entry; if all slots are
+// currently busy or closing, it waits bounded by ctx.Done() or Router close
+// rather than exceeding MaxDestinations or opening duplicate writers for dest.
+func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return nil, errRouterClosed
+		}
+		now := r.now()
+
+		if e, ok := r.entries[dest]; ok {
+			r.lru.MoveToFront(e.elem)
+			e.inFlight++
+			e.lastUsed = now
+			r.activeLeases.Add(1)
+			r.mu.Unlock()
+			select {
+			case <-e.ready:
+				return &WriterLease{router: r, entry: e}, nil
+			case <-ctx.Done():
+				r.release(e)
+				return nil, ctx.Err()
+			}
+		}
+
+		// Never open a second concurrent writer for the same destination while
+		// a previous writer for dest is still finishing CloseContext.
+		if r.closingCount[dest] > 0 {
+			ch := r.waitCh
+			r.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		if r.liveWriters >= r.maxDestinations {
+			if expired := r.collectExpiredLocked(now); len(expired) > 0 {
+				r.mu.Unlock()
+				r.closeEntries(r.lifetimeCtx, expired, "idle_ttl")
+				continue
+			}
+			if victim := r.pickIdleEvictionVictimLocked(); victim != nil {
+				r.lru.Remove(victim.elem)
+				delete(r.entries, victim.key)
+				victim.elem = nil
+				victim.evicted = true
+				victim.closed = true
+				r.closingCount[victim.key]++
+				r.closeWG.Add(1)
+				r.mu.Unlock()
+				r.closeOne(r.lifetimeCtx, victim, "lru_capacity")
+				continue
+			}
+			ch := r.waitCh
+			r.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		entry := &routerEntry{
+			key:      dest,
+			ready:    make(chan struct{}),
+			lastUsed: now,
+			inFlight: 1,
+		}
+		entry.elem = r.lru.PushFront(entry)
+		r.entries[dest] = entry
+		r.liveWriters++
+		liveAfter := r.liveWriters
+		r.activeLeases.Add(1)
+		r.mu.Unlock()
+
+		wOpts := r.baseOpts
+		wOpts.Project = dest.Project
+		wOpts.Dataset = dest.Dataset
+		wOpts.Table = dest.Table
+		w := r.newWriter(r.lifetimeCtx, r.client, wOpts)
+
+		r.mu.Lock()
+		entry.writer = w
+		close(entry.ready)
+		r.mu.Unlock()
+
+		if r.baseOpts.Logger != nil {
+			r.baseOpts.Logger.Info("activated routed destination writer",
+				zap.String("destination", dest.TableID()),
+				zap.Int("active_destinations", liveAfter),
+				zap.Int("max_destinations", r.maxDestinations),
+			)
+		}
+
+		return &WriterLease{router: r, entry: entry}, nil
+	}
+}
+
+func (r *Router) pickIdleEvictionVictimLocked() *routerEntry {
+	for elem := r.lru.Back(); elem != nil; elem = elem.Prev() {
+		e := elem.Value.(*routerEntry)
+		if e.inFlight == 0 {
+			return e
+		}
+	}
+	return nil
+}
+
+func (r *Router) release(e *routerEntry) {
+	defer r.activeLeases.Done()
+	r.mu.Lock()
+	e.inFlight--
+	e.lastUsed = r.now()
+	shouldClose := false
+	if e.inFlight == 0 {
+		if e.evicted && !e.closed {
+			e.closed = true
+			r.closingCount[e.key]++
+			r.closeWG.Add(1)
+			shouldClose = true
+		}
+		r.notifyLocked()
+	}
+	r.mu.Unlock()
+
+	if shouldClose {
+		r.closeOne(context.Background(), e, "shutdown")
+	}
+}
+
+func (r *Router) closeOne(ctx context.Context, e *routerEntry, reason string) {
+	_ = r.closeOneErr(ctx, e, reason)
+}
+
+func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string) error {
+	defer r.closeWG.Done()
+	<-e.ready
+	var closeErr error
+	if e.writer != nil {
+		closeErr = e.writer.CloseContext(ctx)
+	}
+	r.mu.Lock()
+	r.liveWriters--
+	remaining := r.liveWriters
+	r.closingCount[e.key]--
+	if r.closingCount[e.key] <= 0 {
+		delete(r.closingCount, e.key)
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+
+	if r.baseOpts.Logger != nil && reason != "shutdown" {
+		r.baseOpts.Logger.Info("evicted routed destination writer",
+			zap.String("destination", e.key.TableID()),
+			zap.String("reason", reason),
+			zap.Int("active_destinations", remaining),
+			zap.Int("max_destinations", r.maxDestinations),
+		)
+	}
+	return closeErr
+}
+
+func (r *Router) closeEntries(ctx context.Context, entries []*routerEntry, reason string) {
+	for _, e := range entries {
+		r.closeOne(ctx, e, reason)
+	}
+}
+
+// Append acquires a lease for dest, runs Append, and releases the lease.
+func (r *Router) Append(ctx context.Context, dest DestinationKey, rows [][]byte) AppendOutcome {
+	lease, err := r.Acquire(ctx, dest)
+	if err != nil {
+		label := LabelCanceled
+		switch {
+		case errors.Is(err, errRouterClosed):
+			label = LabelShutdown
+		case errors.Is(err, context.DeadlineExceeded):
+			label = LabelUnavailable
+		}
+		return AppendOutcome{
+			Err:     err,
+			Verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
+		}
+	}
+	defer lease.Release()
+	return lease.Append(ctx, rows)
+}
+
+// Close drains and closes all routed writers and stops the idle janitor.
+func (r *Router) Close() error {
+	return r.CloseContext(context.Background())
+}
+
+// CloseContext stops the idle janitor, detaches all resident destination
+// writers, closes idle writers concurrently under ctx, and waits for in-flight
+// leases and deferred closes to complete (bounded by ctx).
+func (r *Router) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.stopOnce.Do(func() {
+		close(r.stopCh)
+	})
+	if r.janitorDone != nil {
+		<-r.janitorDone
+	}
+
+	r.mu.Lock()
+	r.closed = true
+	r.notifyLocked()
+	var toClose []*routerEntry
+	for elem := r.lru.Front(); elem != nil; {
+		next := elem.Next()
+		e := elem.Value.(*routerEntry)
+		r.lru.Remove(elem)
+		delete(r.entries, e.key)
+		e.elem = nil
+		e.evicted = true
+		if e.inFlight == 0 && !e.closed {
+			e.closed = true
+			r.closingCount[e.key]++
+			r.closeWG.Add(1)
+			toClose = append(toClose, e)
+		}
+		elem = next
+	}
+	r.mu.Unlock()
+
+	var (
+		errMu sync.Mutex
+		errs  []error
+		wg    sync.WaitGroup
+	)
+	for _, e := range toClose {
+		wg.Add(1)
+		go func(entry *routerEntry) {
+			defer wg.Done()
+			if err := r.closeOneErr(ctx, entry, "shutdown"); err != nil {
+				errMu.Lock()
+				errs = append(errs, err)
+				errMu.Unlock()
+			}
+		}(e)
+	}
+	wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		r.activeLeases.Wait()
+		r.closeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		errs = append(errs, ctx.Err())
+	}
+	return errors.Join(errs...)
+}

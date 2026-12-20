@@ -2644,7 +2644,14 @@ type QuarantineEntry struct {
 	// from diagnostic Detail text.
 	OffloadErrorClass string
 	OffloadErrorOp    string
+	// IntendedDestination optionally carries a sanitized, length-bounded
+	// intended routing destination for ReasonUnmatchedRoute entries. When set
+	// (and QuarantineMetadataOnly is false), it is recorded under
+	// "routing.intended_destination" in raw_attributes.
+	IntendedDestination string
 }
+
+const maxRoutingIntendedDestinationBytes = 256
 
 // Size bounds on a quarantine row. Every column except raw_payload and
 // raw_attributes has a fixed cap, so the row size budget only ever has to
@@ -3120,7 +3127,17 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	}
 	// Attributes that breach a structural limit are left to raw_payload: the
 	// limits exist because such values make unqueryable JSON.
-	if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
+	if e.IntendedDestination != "" {
+		intended := truncateUTF8(sanitize(e.IntendedDestination), maxRoutingIntendedDestinationBytes)
+		merged := pcommon.NewMap()
+		if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
+			q.attrs.CopyTo(merged)
+		}
+		merged.PutStr("routing.intended_destination", intended)
+		if attrs := otlpjson.EncodePlainMap(merged); len(attrs) <= budget {
+			r["raw_attributes"] = attrs
+		}
+	} else if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
 		if attrs := otlpjson.EncodePlainMap(q.attrs); len(attrs) <= budget {
 			r["raw_attributes"] = attrs
 		}

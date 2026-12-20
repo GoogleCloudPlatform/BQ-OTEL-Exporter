@@ -112,7 +112,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [signal]
+      attributes: [route_mode, signal]
 
     exporter_bigquery_append_bytes:
       enabled: true
@@ -145,7 +145,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [signal, table, trigger]
+      attributes: [route_mode, signal, table, trigger]
 
     exporter_bigquery_backpressure_level:
       enabled: true
@@ -157,7 +157,7 @@ telemetry:
       unit: "1"
       gauge:
         value_type: double
-      attributes: [signal, table]
+      attributes: [route_mode, signal, table]
 
     exporter_bigquery_effective_request_bytes:
       enabled: true
@@ -168,7 +168,7 @@ telemetry:
       unit: By
       gauge:
         value_type: int
-      attributes: [signal, table]
+      attributes: [route_mode, signal, table]
 
     exporter_bigquery_inflight_requests:
       enabled: true
@@ -279,7 +279,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [reason, signal]
+      attributes: [reason, route_mode, signal]
 
     exporter_bigquery_retries:
       enabled: true
@@ -289,7 +289,7 @@ telemetry:
       sum:
         value_type: int
         monotonic: true
-      attributes: [class, signal]
+      attributes: [class, route_mode, signal]
 
     exporter_bigquery_stream_retirements:
       enabled: true
@@ -414,7 +414,18 @@ attributes:
       - invalid_id
       - missing_timestamp
       - timestamp_overflow
+      - unmatched_route
       - other
+
+  route_mode:
+    description: >-
+      Whether the exporter writes to a single static destination table or
+      dynamically routes across allowlisted destinations. Bounded by
+      construction; this enumeration is the whole domain.
+    type: string
+    enum:
+      - static
+      - dynamic
 
   signal:
     description: >-
@@ -438,8 +449,9 @@ attributes:
 
   table:
     description: >-
-      The configured destination BigQuery table ID for the signal writer.
-      Bounded by configuration (one table per signal exporter).
+      The configured destination BigQuery table ID for the signal writer in
+      static mode, or the fixed closed sentinel "<routed>" when dynamic
+      multi-destination routing is enabled so metric cardinality stays bounded.
     type: string
 
   trigger:

@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **115 keys**: 105 stable and **10 experimental**. Keys
+The exporter declares **119 keys**: 105 stable and **14 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -54,10 +54,11 @@ history before tagging is in `git log -S` over `config.go`.
     locked under the `N+2` release and six months deprecation protection in
     [`docs/migration.md`](migration.md#configuration-keys).
     A key added in `v0.5.0` or later may also start as `experimental`, as
-    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`, and
-    `redaction.pseudonymize_keys` do: its default, bounds, or output format
-    may change in any release, with a `CHANGELOG.md` entry, until it is
-    marked `stable`.
+    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
+    `redaction.pseudonymize_keys`, `routing.from_resource_attribute`,
+    `routing.allowed_destinations`, `routing.max_destinations`, and
+    `routing.idle_ttl` do: its default, bounds, or output format may change in
+    any release, with a `CHANGELOG.md` entry, until it is marked `stable`.
 
 ## Keys
 
@@ -178,6 +179,10 @@ history before tagging is in `git log -S` over `config.go`.
 | `redaction.hmac_key` | `configopaque.String` | `""` | v0.5.0 | experimental | Secret key for `redaction.pseudonymize_keys`, required when that list is set: at least 16 bytes, with no NUL bytes and no leading or trailing whitespace, and masked in configuration dumps. Use a printable key stored without a trailing newline, such as the output of `openssl rand -hex 32`. A new key gives every value a new pseudonym, so groups and joins do not span a key change. |
 | `redaction.hmac_key_id` | `string` | `""` | v0.5.0 | experimental | Optional key label (1 to 32 ASCII letters, digits, `_` or `-`) written into every pseudonym as `hmac-sha256:<hmac_key_id>:<hex>`, so a key rotation is visible in the data. |
 | `redaction.pseudonymize_keys` | `[]string` | `unset` | v0.5.0 | experimental | Attribute keys (case-insensitive, `*` globs) whose whole value is replaced by `hmac-sha256:` and the lowercase hex HMAC-SHA256 of the value under `redaction.hmac_key`, so equal values still group and join. Must not overlap the built-in or configured blocked keys, `logs.insert_id_attribute`, or `logs.log_name_attribute`; a key that a blocked glob also matches is masked. Counted as `match_type=key`. Not idempotent: replay quarantined records through a pipeline with this list unset or empty, since they already hold pseudonyms. |
+| `routing.from_resource_attribute` | `string` | `""` | v0.5.0 | experimental | Resource attribute key that selects an allowlisted BigQuery destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants in a batch; empty disables dynamic routing (`route_mode="static"`). Incompatible with `auto_create.companion_views` and `auto_create.companion_tvfs`. |
+| `routing.allowed_destinations` | `[]bigqueryexporter.RoutingDestination` | `unset` | v0.5.0 | experimental | Explicit allowlist of destination entries (`alias`, `project`, `dataset`, and optional per-signal overrides `traces_table`, `logs_table`, `metrics_table` defaulting to `traces.table`, `logs.table`, `metrics.table`) required when `routing.from_resource_attribute` is set; match key is `alias` if set, else `project.dataset`. Wildcards (`*`), duplicate match keys, identical resolved `(project, dataset, table)` across signals in the same destination, and collisions with `quarantine.table` in the same project and dataset are rejected. Unmatched records are permanently rejected with `reason="unmatched_route"` and quarantined when `quarantine.enabled` is true. |
+| `routing.max_destinations` | `int` | `64` | v0.5.0 | experimental | Per-signal upper bound on concurrently open destination writers in the dynamic routing LRU pool (`1..1024`, default `64`): each enabled signal maintains its own `managedwriter.Client` and router, capping active streams at `max_destinations * write.stream_pool_size` per enabled signal. |
+| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental | Idle expiration window after which an unused dynamic routing destination writer is evicted and closed once in-flight appends finish (default `15m`). |
 
 ## Deprecated keys
 

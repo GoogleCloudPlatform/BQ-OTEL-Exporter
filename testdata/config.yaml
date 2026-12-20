@@ -210,3 +210,22 @@ bigquery/emulator:
     url: localhost:9050
     insecure: true
     without_authentication: true
+
+# Dynamic multi-destination routing. Incompatible with auto_create.companion_views
+# and auto_create.companion_tvfs, so in its own section.
+bigquery/routing:
+  project: my-project
+  dataset: otel
+  routing:
+    from_resource_attribute: tenant.id
+    allowed_destinations:
+      - alias: tenant-a
+        project: tenant-a-project
+        dataset: otel_a
+        traces_table: spans_a
+        logs_table: logs_a
+        metrics_table: metrics_a
+      - project: tenant-b-project
+        dataset: otel_b
+    max_destinations: 32
+    idle_ttl: 10m

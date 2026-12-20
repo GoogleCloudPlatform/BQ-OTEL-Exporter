@@ -1199,6 +1199,11 @@ var helmUnexposedExporterKeys = map[string]string{
 	"redaction.hmac_key":          "a secret that must never be rendered into a plaintext ConfigMap, and the chart has no Secret-backed value for it yet",
 	"redaction.hmac_key_id":       "labels the pseudonyms made with redaction.hmac_key, which the chart does not expose yet",
 	"redaction.pseudonymize_keys": "requires redaction.hmac_key, which the chart does not expose yet",
+
+	"routing.from_resource_attribute": "experimental multi-tenant dynamic routing knob not yet surfaced as a Helm chart value",
+	"routing.allowed_destinations":    "explicit multi-tenant destination allowlist for routing.from_resource_attribute, which the chart does not expose yet",
+	"routing.max_destinations":        "bounds the dynamic routing LRU writer pool for routing.from_resource_attribute, which the chart does not expose yet",
+	"routing.idle_ttl":                "bounds idle eviction for dynamic routing writers, which the chart does not expose yet",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {

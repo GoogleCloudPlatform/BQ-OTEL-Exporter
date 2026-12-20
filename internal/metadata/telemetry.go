@@ -130,6 +130,7 @@ const (
 	AttrMatchType  = "match_type"
 	AttrTable      = "table"
 	AttrTrigger    = "trigger"
+	AttrRouteMode  = "route_mode"
 )
 
 // Closed stream_role label values for writer-lifecycle instruments.
@@ -137,6 +138,17 @@ const (
 	StreamRolePrimary    = "primary"
 	StreamRoleQuarantine = "quarantine"
 )
+
+// Closed route_mode label values for delivery and backpressure instruments.
+const (
+	RouteModeStatic  = "static"
+	RouteModeDynamic = "dynamic"
+)
+
+// RoutedTableSentinel is the closed table label value emitted on backpressure
+// instruments when dynamic multi-destination routing is enabled, preserving
+// bounded cardinality without leaking tenant table identifiers.
+const RoutedTableSentinel = "<routed>"
 
 // NewTelemetry builds the full instrument set on mp. In OpenTelemetry
 // Collector v1.x, service.telemetry.metrics.level: none suppresses all exporter
@@ -301,33 +313,47 @@ func NewTelemetryWithLevel(mp metric.MeterProvider, level configtelemetry.Level)
 	return t, nil
 }
 
-// RecordAcknowledged records confirmed rows.
-func (t *Telemetry) RecordAcknowledged(ctx context.Context, signal string, n int) {
+// RecordAcknowledged records confirmed rows under signal and closed route_mode labels.
+func (t *Telemetry) RecordAcknowledged(ctx context.Context, signal string, n int, routeMode string) {
 	if t == nil || n <= 0 {
 		return
 	}
-	t.AcknowledgedRows.Add(ctx, int64(n), metric.WithAttributes(attribute.String(AttrSignal, signal)))
+	if routeMode == "" {
+		routeMode = RouteModeStatic
+	}
+	t.AcknowledgedRows.Add(ctx, int64(n), metric.WithAttributes(
+		attribute.String(AttrSignal, signal),
+		attribute.String(AttrRouteMode, routeMode),
+	))
 }
 
-// RecordRejected records permanently dropped rows under signal and bounded reason labels.
-func (t *Telemetry) RecordRejected(ctx context.Context, signal, reason string, n int) {
+// RecordRejected records permanently dropped rows under signal, bounded reason, and closed route_mode labels.
+func (t *Telemetry) RecordRejected(ctx context.Context, signal, reason string, n int, routeMode string) {
 	if t == nil || n <= 0 {
 		return
+	}
+	if routeMode == "" {
+		routeMode = RouteModeStatic
 	}
 	t.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(
 		attribute.String(AttrSignal, signal),
 		attribute.String(AttrReason, reason),
+		attribute.String(AttrRouteMode, routeMode),
 	))
 }
 
-// RecordRetry records a retryable failure under signal and bounded class labels.
-func (t *Telemetry) RecordRetry(ctx context.Context, signal, class string) {
+// RecordRetry records a retryable failure under signal, bounded class, and closed route_mode labels.
+func (t *Telemetry) RecordRetry(ctx context.Context, signal, class, routeMode string) {
 	if t == nil {
 		return
+	}
+	if routeMode == "" {
+		routeMode = RouteModeStatic
 	}
 	t.Retries.Add(ctx, 1, metric.WithAttributes(
 		attribute.String(AttrSignal, signal),
 		attribute.String(AttrClass, class),
+		attribute.String(AttrRouteMode, routeMode),
 	))
 }
 
@@ -481,36 +507,48 @@ func (t *Telemetry) RecordRedactedValues(ctx context.Context, signal, matchType 
 }
 
 // RecordBackpressureLevel records the current AIMD backpressure level in [0.0, 1.0].
-func (t *Telemetry) RecordBackpressureLevel(ctx context.Context, signal, table string, level float64) {
+func (t *Telemetry) RecordBackpressureLevel(ctx context.Context, signal, table string, level float64, routeMode string) {
 	if t == nil {
 		return
+	}
+	if routeMode == "" {
+		routeMode = RouteModeStatic
 	}
 	t.BackpressureLevel.Record(ctx, level, metric.WithAttributes(
 		attribute.String(AttrSignal, signal),
 		attribute.String(AttrTable, table),
+		attribute.String(AttrRouteMode, routeMode),
 	))
 }
 
 // RecordEffectiveRequestBytes records the current AIMD per-request byte split threshold.
-func (t *Telemetry) RecordEffectiveRequestBytes(ctx context.Context, signal, table string, bytes int64) {
+func (t *Telemetry) RecordEffectiveRequestBytes(ctx context.Context, signal, table string, bytes int64, routeMode string) {
 	if t == nil || bytes <= 0 {
 		return
+	}
+	if routeMode == "" {
+		routeMode = RouteModeStatic
 	}
 	t.EffectiveRequestBytes.Record(ctx, bytes, metric.WithAttributes(
 		attribute.String(AttrSignal, signal),
 		attribute.String(AttrTable, table),
+		attribute.String(AttrRouteMode, routeMode),
 	))
 }
 
 // RecordBackpressureEvent records one AIMD step-down or recovery transition.
-func (t *Telemetry) RecordBackpressureEvent(ctx context.Context, signal, table, trigger string) {
+func (t *Telemetry) RecordBackpressureEvent(ctx context.Context, signal, table, trigger, routeMode string) {
 	if t == nil {
 		return
+	}
+	if routeMode == "" {
+		routeMode = RouteModeStatic
 	}
 	t.BackpressureEvents.Add(ctx, 1, metric.WithAttributes(
 		attribute.String(AttrSignal, signal),
 		attribute.String(AttrTable, table),
 		attribute.String(AttrTrigger, trigger),
+		attribute.String(AttrRouteMode, routeMode),
 	))
 }
 

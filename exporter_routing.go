@@ -1,0 +1,938 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package bigqueryexporter // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	stdhttp "net/http"
+	"net/url"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	bq "cloud.google.com/go/bigquery"
+	"github.com/googleapis/gax-go/v2/apierror"
+	"go.opentelemetry.io/collector/consumer/consumererror"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.uber.org/zap"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/diag"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
+)
+
+const (
+	maxIntendedDestinationBytes = 256
+	defaultDestNegCacheTTL      = 30 * time.Second
+)
+
+// signalRouter is the narrow multi-destination append surface used when
+// routing.from_resource_attribute is configured. *bqi.Router satisfies it.
+type signalRouter interface {
+	Append(ctx context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome
+	Close() error
+	CloseContext(ctx context.Context) error
+}
+
+// routedRowAppender binds a signalRouter to one resolved destination so the
+// shared single-destination batch pipeline can append without cross-tenant
+// mixing.
+type routedRowAppender struct {
+	router signalRouter
+	dest   bqi.DestinationKey
+}
+
+func (a routedRowAppender) Append(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+	if a.router == nil {
+		return bqi.AppendOutcome{
+			Err:     errWriterClosed,
+			Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
+		}
+	}
+	return a.router.Append(ctx, a.dest, rows)
+}
+
+func (a routedRowAppender) Close() error                       { return nil }
+func (a routedRowAppender) CloseContext(context.Context) error { return nil }
+
+// destReconcileCall coordinates singleflight lazy destination preparation
+// (read-only metadata validation or auto_create reconciliation) for one
+// physical (project, dataset, table).
+type destReconcileCall struct {
+	done chan struct{}
+	err  error
+}
+
+// destNegCacheEntry caches a deterministic permanent destination-preparation
+// failure for a bounded TTL so repeated batches for a broken destination do
+// not rebuild metadata clients on every push.
+type destNegCacheEntry struct {
+	err       error
+	expiresAt time.Time
+}
+
+func (e *signalExporter) routingEnabled() bool {
+	return e.cfg != nil && e.cfg.Routing.FromResourceAttribute != ""
+}
+
+func (e *signalExporter) routeMode() string {
+	if e.routingEnabled() {
+		return metadata.RouteModeDynamic
+	}
+	return metadata.RouteModeStatic
+}
+
+func (e *signalExporter) telemetryTable() string {
+	if e.routingEnabled() {
+		return metadata.RoutedTableSentinel
+	}
+	return e.table
+}
+
+func (e *signalExporter) nowTime() time.Time {
+	if e.writerNow != nil {
+		return e.writerNow()
+	}
+	return time.Now()
+}
+
+func (e *signalExporter) destNegCacheTTL() time.Duration {
+	if e.destNegTTL > 0 {
+		return e.destNegTTL
+	}
+	return defaultDestNegCacheTTL
+}
+
+func (e *signalExporter) activeRouter() signalRouter {
+	e.writerMu.RLock()
+	r := e.router
+	e.writerMu.RUnlock()
+	return r
+}
+
+func (e *signalExporter) resolveRoute(res pcommon.Resource) (dest bqi.DestinationKey, matched bool, intended, detail string) {
+	attrName := e.cfg.Routing.FromResourceAttribute
+	v, ok := res.Attributes().Get(attrName)
+	if !ok {
+		return bqi.DestinationKey{}, false, "<missing>", "missing resource attribute " + attrName
+	}
+	if v.Type() != pcommon.ValueTypeStr {
+		tag := "<non-string:" + v.Type().String() + ">"
+		return bqi.DestinationKey{}, false, tag, "non-string resource attribute " + attrName + " (" + v.Type().String() + ")"
+	}
+	raw := v.Str()
+	if d, found := e.routeTable[raw]; found {
+		return d, true, "", ""
+	}
+	scrubbed := e.sanitizeIntendedDestination(raw)
+	return bqi.DestinationKey{}, false, scrubbed, "destination not in routing.allowed_destinations: " + scrubbed
+}
+
+// sanitizeIntendedDestination redacts (when redaction is active), sanitizes
+// invalid UTF-8 / control characters, and length-bounds a destination value
+// before it is written to quarantine metadata.
+func (e *signalExporter) sanitizeIntendedDestination(raw string) string {
+	val := raw
+	if e.opts.Redactor != nil {
+		src := pcommon.NewMap()
+		src.PutStr(e.cfg.Routing.FromResourceAttribute, raw)
+		dst := pcommon.NewMap()
+		e.opts.Redactor.CopyMap(dst, src)
+		if v, ok := dst.Get(e.cfg.Routing.FromResourceAttribute); ok {
+			val = v.AsString()
+		}
+	}
+	val = strings.ToValidUTF8(val, "\uFFFD")
+	var b strings.Builder
+	b.Grow(min(len(val), maxIntendedDestinationBytes))
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > maxIntendedDestinationBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// permanentPrepareError marks a deterministic local destination-preparation
+// failure (such as missing dataset/table with auto_create disabled or an
+// incompatible existing table schema/label contract) so routing classifies it
+// permanently without relying on brittle substring matches against user-chosen
+// dataset or table names.
+type permanentPrepareError struct {
+	label string
+	err   error
+}
+
+func (e *permanentPrepareError) Error() string { return e.err.Error() }
+func (e *permanentPrepareError) Unwrap() error { return e.err }
+
+func wrapPermanentPrepareError(label string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentPrepareError{label: label, err: err}
+}
+
+func unwrapURLErrors(err error) error {
+	cur := err
+	for {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) || urlErr == nil || urlErr.Err == nil {
+			return cur
+		}
+		cur = urlErr.Err
+	}
+}
+
+func isTLSCertVerificationError(err error) bool {
+	var (
+		certVerifyErr *tls.CertificateVerificationError
+		unknownAuth   x509.UnknownAuthorityError
+		certInvalid   x509.CertificateInvalidError
+		hostErr       x509.HostnameError
+		sysRootsErr   x509.SystemRootsError
+		insecureAlg   x509.InsecureAlgorithmError
+		constraintErr x509.ConstraintViolationError
+		unhandledExt  x509.UnhandledCriticalExtension
+	)
+	return errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &insecureAlg) ||
+		errors.As(err, &constraintErr) ||
+		errors.As(err, &unhandledExt)
+}
+
+func isQuotaAPIReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyBQReason(reason string) (permanent bool, label string, matched bool) {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
+		return false, bqi.LabelQuota, true
+	case "backenderror", "internalerror":
+		return false, bqi.LabelInternal, true
+	case "stopped":
+		return false, bqi.LabelCanceled, true
+	case "accessdenied":
+		return true, bqi.LabelPermission, true
+	case "notfound":
+		return true, bqi.LabelInvalidStream, true
+	case "invalid", "invalidquery", "duplicate":
+		return true, bqi.LabelInvalidArgument, true
+	default:
+		return false, "", false
+	}
+}
+
+func isPermanentCredentialConfigError(err error) bool {
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "gdch_service_account") ||
+		strings.Contains(lower, "does not match the universe domain") ||
+		strings.Contains(lower, "universe_domain") ||
+		strings.Contains(lower, "unsupported credentials type") ||
+		strings.Contains(lower, "missing 'type' field in credentials") ||
+		strings.Contains(lower, "parsing credentials json") ||
+		strings.Contains(lower, "has unsupported type")
+}
+
+// classifyDestinationPrepareError splits lazy destination preparation failures
+// into permanent (non-retryable, negative-cached, quarantined) vs transient
+// (retryable, counted under exporter_bigquery_retries). Unknown errors default
+// to retryable so unrecognized transient failures never poison destNegCache or
+// drop tenant data.
+func classifyDestinationPrepareError(err error) (permanent bool, label string) {
+	if err == nil {
+		return false, ""
+	}
+	if errors.Is(err, errWriterClosed) {
+		return false, bqi.LabelShutdown
+	}
+
+	var permErr *permanentPrepareError
+	if errors.As(err, &permErr) {
+		return true, permErr.label
+	}
+	if consumererror.IsPermanent(err) {
+		return true, bqi.LabelUnknown
+	}
+
+	// Unwrap *url.Error before checking net.Error so *url.Error-wrapped TLS
+	// verification failures or lazy credential/universe-domain mismatches are
+	// not masked as transient connection errors.
+	inner := unwrapURLErrors(err)
+
+	if errors.Is(inner, context.Canceled) {
+		return false, bqi.LabelCanceled
+	}
+	if errors.Is(inner, context.DeadlineExceeded) {
+		return false, bqi.LabelUnavailable
+	}
+	if isTLSCertVerificationError(inner) {
+		return true, bqi.LabelAuth
+	}
+	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
+		return false, bqi.LabelConnection
+	}
+	var netErr net.Error
+	if errors.As(inner, &netErr) {
+		return false, bqi.LabelConnection
+	}
+
+	var bqErrPtr *bq.Error
+	if errors.As(inner, &bqErrPtr) && bqErrPtr != nil {
+		if perm, lbl, ok := classifyBQReason(bqErrPtr.Reason); ok {
+			return perm, lbl
+		}
+	}
+	var bqErrVal bq.Error
+	if errors.As(inner, &bqErrVal) {
+		if perm, lbl, ok := classifyBQReason(bqErrVal.Reason); ok {
+			return perm, lbl
+		}
+	}
+
+	httpCode := 0
+	var googleErr *googleapi.Error
+	if errors.As(inner, &googleErr) && googleErr != nil {
+		httpCode = googleErr.Code
+	}
+	grpcCode := status.Code(inner)
+	apiErr, hasAPIErr := apierror.FromError(inner)
+	if hasAPIErr {
+		if httpCode == 0 {
+			httpCode = apiErr.HTTPCode()
+		}
+		if grpcCode == codes.Unknown {
+			grpcCode = apiErr.GRPCStatus().Code()
+		}
+	}
+
+	switch {
+	case httpCode == stdhttp.StatusRequestTimeout:
+		return false, bqi.LabelUnavailable
+	case httpCode == stdhttp.StatusTooManyRequests:
+		return false, bqi.LabelQuota
+	case httpCode == stdhttp.StatusUnauthorized:
+		return false, bqi.LabelAuth
+	case httpCode == stdhttp.StatusForbidden:
+		if googleErr != nil {
+			for _, item := range googleErr.Errors {
+				if isQuotaAPIReason(item.Reason) {
+					return false, bqi.LabelQuota
+				}
+			}
+		}
+		if hasAPIErr && isQuotaAPIReason(apiErr.Reason()) {
+			return false, bqi.LabelQuota
+		}
+		return true, bqi.LabelPermission
+	case httpCode == stdhttp.StatusNotFound:
+		return true, bqi.LabelInvalidStream
+	case httpCode == stdhttp.StatusBadRequest,
+		httpCode == stdhttp.StatusPreconditionFailed,
+		httpCode == stdhttp.StatusNotImplemented:
+		return true, bqi.LabelInvalidArgument
+	case httpCode == stdhttp.StatusBadGateway,
+		httpCode == stdhttp.StatusServiceUnavailable,
+		httpCode == stdhttp.StatusGatewayTimeout:
+		return false, bqi.LabelUnavailable
+	case httpCode >= 500:
+		return false, bqi.LabelInternal
+	}
+
+	switch grpcCode {
+	case codes.ResourceExhausted:
+		return false, bqi.LabelQuota
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return false, bqi.LabelUnavailable
+	case codes.Internal, codes.Aborted:
+		return false, bqi.LabelInternal
+	case codes.Unauthenticated:
+		return false, bqi.LabelAuth
+	case codes.Canceled:
+		return false, bqi.LabelCanceled
+	case codes.PermissionDenied:
+		return true, bqi.LabelPermission
+	case codes.NotFound:
+		return true, bqi.LabelInvalidStream
+	case codes.InvalidArgument, codes.FailedPrecondition:
+		return true, bqi.LabelInvalidArgument
+	}
+
+	if isPermanentCredentialConfigError(inner) {
+		return true, bqi.LabelAuth
+	}
+	return false, bqi.LabelUnknown
+}
+
+// ensureRoutedDestination lazily validates (when auto_create.tables is false)
+// or reconciles (when auto_create.tables is true) an allowlisted physical
+// destination once on first use behind a per-physical-table singleflight lock.
+// Preparation executes on a tracked goroutine tied to e.lifetimeCtx so both
+// leader and followers honor caller ctx.Done() cleanly and shutdown drains all
+// in-flight probes without goroutine leaks.
+func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.DestinationKey) error {
+	if e.cfg.Endpoint.WithoutAuthentication {
+		return nil
+	}
+
+	e.destReadyMu.Lock()
+	if e.destClosed {
+		e.destReadyMu.Unlock()
+		return errWriterClosed
+	}
+	if e.destReady[dest] {
+		e.destReadyMu.Unlock()
+		return nil
+	}
+	now := e.nowTime()
+	if neg, ok := e.destNegCache[dest]; ok {
+		if now.Before(neg.expiresAt) {
+			e.destReadyMu.Unlock()
+			return neg.err
+		}
+		delete(e.destNegCache, dest)
+	}
+	if call, inFlight := e.destInflight[dest]; inFlight {
+		e.destReadyMu.Unlock()
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	call := &destReconcileCall{done: make(chan struct{})}
+	if e.destInflight == nil {
+		e.destInflight = make(map[bqi.DestinationKey]*destReconcileCall)
+	}
+	e.destInflight[dest] = call
+	e.destPrepareWG.Add(1)
+	e.destReadyMu.Unlock()
+
+	baseCtx := e.lifetimeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	go func() {
+		defer e.destPrepareWG.Done()
+		reconcileErr := e.prepareRoutedDestination(baseCtx, dest)
+
+		e.destReadyMu.Lock()
+		call.err = reconcileErr
+		if reconcileErr == nil {
+			if e.destReady == nil {
+				e.destReady = make(map[bqi.DestinationKey]bool)
+			}
+			e.destReady[dest] = true
+			delete(e.destNegCache, dest)
+		} else if perm, _ := classifyDestinationPrepareError(reconcileErr); perm {
+			if e.destNegCache == nil {
+				e.destNegCache = make(map[bqi.DestinationKey]destNegCacheEntry)
+			}
+			e.destNegCache[dest] = destNegCacheEntry{
+				err:       reconcileErr,
+				expiresAt: e.nowTime().Add(e.destNegCacheTTL()),
+			}
+		}
+		delete(e.destInflight, dest)
+		close(call.done)
+		e.destReadyMu.Unlock()
+	}()
+
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.DestinationKey) error {
+	timeout := e.cfg.TimeoutSettings.Timeout
+	if timeout <= 0 {
+		timeout = defaultQuarantineTimeout
+	}
+	reconcilerCtx, reconcilerCancel := context.WithCancel(ctx)
+	clientCtx, clientCancel := context.WithTimeout(reconcilerCtx, timeout)
+	defer clientCancel()
+
+	destCfg := *e.cfg
+	destCfg.Project = dest.Project
+	destCfg.Dataset = dest.Dataset
+	// Defensively disable fixed-name dataset views/TVFs on routed destinations
+	// even if a caller bypassed Config.Validate().
+	destCfg.AutoCreate.CompanionViews = false
+	destCfg.AutoCreate.CompanionTVFs = false
+
+	reconciler := &signalExporter{
+		cfg:            &destCfg,
+		table:          dest.Table,
+		signal:         e.signal,
+		logger:         e.logger,
+		schema:         e.schema,
+		tvfRetryDelay:  e.tvfRetryDelay,
+		lifetimeCtx:    reconcilerCtx,
+		lifetimeCancel: reconcilerCancel,
+	}
+	if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
+		reconciler.tlsConfig = tlsCfg.Clone()
+		reconciler.grpcClientCert = ambientCert
+	}
+	defer func() {
+		reconcilerCancel()
+		for i := len(reconciler.authCleanup) - 1; i >= 0; i-- {
+			reconciler.authCleanup[i]()
+		}
+	}()
+
+	metadataOpts, err := reconciler.metadataClientOptions(clientCtx)
+	if err != nil {
+		return err
+	}
+	admin, err := newDestinationAdmin(clientCtx, dest.Project, dest.Dataset, metadataOpts...)
+	if err != nil {
+		return fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
+	}
+	prepareErr := reconciler.prepareSignalDestination(reconcilerCtx, withPerCallTimeout(admin, timeout))
+	closeErr := admin.Close()
+	if closeErr != nil {
+		if prepareErr != nil {
+			return errors.Join(prepareErr, fmt.Errorf("closing BigQuery metadata client for %s: %w", dest.TableID(), closeErr))
+		}
+		e.logger.Warn("closing BigQuery metadata client failed", zap.String("destination", dest.TableID()), zap.Error(closeErr))
+	}
+	return prepareErr
+}
+
+func countMetricDataPoints(rm pmetric.ResourceMetrics) int {
+	n := 0
+	for _, sm := range rm.ScopeMetrics().All() {
+		for _, m := range sm.Metrics().All() {
+			switch m.Type() {
+			case pmetric.MetricTypeGauge:
+				n += m.Gauge().DataPoints().Len()
+			case pmetric.MetricTypeSum:
+				n += m.Sum().DataPoints().Len()
+			case pmetric.MetricTypeHistogram:
+				n += m.Histogram().DataPoints().Len()
+			case pmetric.MetricTypeExponentialHistogram:
+				n += m.ExponentialHistogram().DataPoints().Len()
+			case pmetric.MetricTypeSummary:
+				n += m.Summary().DataPoints().Len()
+			}
+		}
+	}
+	return n
+}
+
+func countTotalMetricDataPoints(md pmetric.Metrics) int {
+	n := 0
+	for _, rm := range md.ResourceMetrics().All() {
+		n += countMetricDataPoints(rm)
+	}
+	return n
+}
+
+func buildPermanentPrepareEntries(n int, errLabel string, err error, intended string) []transform.QuarantineEntry {
+	entries := make([]transform.QuarantineEntry, n)
+	detail := errLabel + ": " + err.Error()
+	for i := range n {
+		entries[i] = transform.QuarantineEntry{
+			Rejection: transform.Rejection{
+				Index:  i,
+				Reason: transform.ReasonRequestPermanent,
+			},
+			Detail:              detail,
+			IntendedDestination: intended,
+		}
+	}
+	return entries
+}
+
+func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces) error {
+	opID := diag.OperationID()
+
+	type partition struct {
+		dest bqi.DestinationKey
+		data ptrace.Traces
+	}
+	var (
+		order     []bqi.DestinationKey
+		byDest    = make(map[bqi.DestinationKey]*partition)
+		unmatched = ptrace.NewTraces()
+		unmEnts   []transform.QuarantineEntry
+		unmIdx    = 0
+	)
+	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
+	for _, rs := range td.ResourceSpans().All() {
+		dest, ok, intended, detail := e.resolveRoute(rs.Resource())
+		if !ok {
+			rs.CopyTo(unmatched.ResourceSpans().AppendEmpty())
+			for _, ss := range rs.ScopeSpans().All() {
+				for range ss.Spans().Len() {
+					unmEnts = append(unmEnts, transform.QuarantineEntry{
+						Rejection: transform.Rejection{
+							Index:     unmIdx,
+							Reason:    transform.ReasonUnmatchedRoute,
+							FieldPath: fieldPath,
+						},
+						Detail:              detail,
+						IntendedDestination: intended,
+					})
+					unmIdx++
+				}
+			}
+			continue
+		}
+		p, exists := byDest[dest]
+		if !exists {
+			p = &partition{dest: dest, data: ptrace.NewTraces()}
+			byDest[dest] = p
+			order = append(order, dest)
+		}
+		rs.CopyTo(p.data.ResourceSpans().AppendEmpty())
+	}
+
+	if len(unmEnts) > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+		e.logger.Debug("dropping spans with unmatched routing destination",
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
+		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+				return transform.SpanQuarantineRows(unmatched, entries, qOpts)
+			})
+		}
+	}
+
+	router := e.activeRouter()
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryTD   = ptrace.NewTraces()
+		hasRetry  bool
+	)
+	for _, dest := range order {
+		part := byDest[dest]
+		destID := dest.TableID()
+		intended := e.sanitizeIntendedDestination(destID)
+		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := part.data.SpanCount()
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if e.quarantineEnabled() || e.activeQuarantine() != nil {
+						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.SpanQuarantineRows(part.data, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				permErrs = append(permErrs, err)
+				continue
+			}
+			e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning spans for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryErrs = append(retryErrs, err)
+			part.data.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+			hasRetry = true
+			continue
+		}
+		appender := routedRowAppender{router: router, dest: dest}
+		err := e.pushTraceBatch(ctx, part.data, appender, destID, intended)
+		if err == nil {
+			continue
+		}
+		if consumererror.IsPermanent(err) {
+			permErrs = append(permErrs, err)
+			continue
+		}
+		retryErrs = append(retryErrs, err)
+		var te consumererror.Traces
+		if errors.As(err, &te) {
+			te.Data().ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+		} else {
+			part.data.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+		}
+		hasRetry = true
+	}
+
+	if hasRetry {
+		return consumererror.NewTraces(errors.Join(retryErrs...), retryTD)
+	}
+	if len(permErrs) > 0 {
+		return consumererror.NewPermanent(errors.Join(permErrs...))
+	}
+	return nil
+}
+
+func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
+	opID := diag.OperationID()
+
+	type partition struct {
+		dest bqi.DestinationKey
+		data plog.Logs
+	}
+	var (
+		order     []bqi.DestinationKey
+		byDest    = make(map[bqi.DestinationKey]*partition)
+		unmatched = plog.NewLogs()
+		unmEnts   []transform.QuarantineEntry
+		unmIdx    = 0
+	)
+	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
+	for _, rl := range ld.ResourceLogs().All() {
+		dest, ok, intended, detail := e.resolveRoute(rl.Resource())
+		if !ok {
+			rl.CopyTo(unmatched.ResourceLogs().AppendEmpty())
+			for _, sl := range rl.ScopeLogs().All() {
+				for range sl.LogRecords().Len() {
+					unmEnts = append(unmEnts, transform.QuarantineEntry{
+						Rejection: transform.Rejection{
+							Index:     unmIdx,
+							Reason:    transform.ReasonUnmatchedRoute,
+							FieldPath: fieldPath,
+						},
+						Detail:              detail,
+						IntendedDestination: intended,
+					})
+					unmIdx++
+				}
+			}
+			continue
+		}
+		p, exists := byDest[dest]
+		if !exists {
+			p = &partition{dest: dest, data: plog.NewLogs()}
+			byDest[dest] = p
+			order = append(order, dest)
+		}
+		rl.CopyTo(p.data.ResourceLogs().AppendEmpty())
+	}
+
+	if len(unmEnts) > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+		e.logger.Debug("dropping log records with unmatched routing destination",
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
+		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+				return transform.LogQuarantineRows(unmatched, entries, qOpts)
+			})
+		}
+	}
+
+	router := e.activeRouter()
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryLD   = plog.NewLogs()
+		hasRetry  bool
+	)
+	for _, dest := range order {
+		part := byDest[dest]
+		destID := dest.TableID()
+		intended := e.sanitizeIntendedDestination(destID)
+		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := part.data.LogRecordCount()
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if e.quarantineEnabled() || e.activeQuarantine() != nil {
+						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.LogQuarantineRows(part.data, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				permErrs = append(permErrs, err)
+				continue
+			}
+			e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning logs for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryErrs = append(retryErrs, err)
+			part.data.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+			hasRetry = true
+			continue
+		}
+		appender := routedRowAppender{router: router, dest: dest}
+		err := e.pushLogBatch(ctx, part.data, appender, destID, intended)
+		if err == nil {
+			continue
+		}
+		if consumererror.IsPermanent(err) {
+			permErrs = append(permErrs, err)
+			continue
+		}
+		retryErrs = append(retryErrs, err)
+		var le consumererror.Logs
+		if errors.As(err, &le) {
+			le.Data().ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+		} else {
+			part.data.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+		}
+		hasRetry = true
+	}
+
+	if hasRetry {
+		return consumererror.NewLogs(errors.Join(retryErrs...), retryLD)
+	}
+	if len(permErrs) > 0 {
+		return consumererror.NewPermanent(errors.Join(permErrs...))
+	}
+	return nil
+}
+
+func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metrics) error {
+	opID := diag.OperationID()
+
+	type partition struct {
+		dest bqi.DestinationKey
+		data pmetric.Metrics
+	}
+	var (
+		order     []bqi.DestinationKey
+		byDest    = make(map[bqi.DestinationKey]*partition)
+		unmatched = pmetric.NewMetrics()
+		unmEnts   []transform.QuarantineEntry
+		unmIdx    = 0
+	)
+	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
+	for _, rm := range md.ResourceMetrics().All() {
+		dest, ok, intended, detail := e.resolveRoute(rm.Resource())
+		if !ok {
+			rm.CopyTo(unmatched.ResourceMetrics().AppendEmpty())
+			for range countMetricDataPoints(rm) {
+				unmEnts = append(unmEnts, transform.QuarantineEntry{
+					Rejection: transform.Rejection{
+						Index:     unmIdx,
+						Reason:    transform.ReasonUnmatchedRoute,
+						FieldPath: fieldPath,
+					},
+					Detail:              detail,
+					IntendedDestination: intended,
+				})
+				unmIdx++
+			}
+			continue
+		}
+		p, exists := byDest[dest]
+		if !exists {
+			p = &partition{dest: dest, data: pmetric.NewMetrics()}
+			byDest[dest] = p
+			order = append(order, dest)
+		}
+		rm.CopyTo(p.data.ResourceMetrics().AppendEmpty())
+	}
+
+	if len(unmEnts) > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+		e.logger.Debug("dropping metric data points with unmatched routing destination",
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
+		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+				return transform.MetricQuarantineRows(unmatched, entries, qOpts)
+			})
+		}
+	}
+
+	router := e.activeRouter()
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryMD   = pmetric.NewMetrics()
+		hasRetry  bool
+	)
+	for _, dest := range order {
+		part := byDest[dest]
+		destID := dest.TableID()
+		intended := e.sanitizeIntendedDestination(destID)
+		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := countTotalMetricDataPoints(part.data)
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if e.quarantineEnabled() || e.activeQuarantine() != nil {
+						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.MetricQuarantineRows(part.data, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				permErrs = append(permErrs, err)
+				continue
+			}
+			e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning metrics for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryErrs = append(retryErrs, err)
+			part.data.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+			hasRetry = true
+			continue
+		}
+		appender := routedRowAppender{router: router, dest: dest}
+		err := e.pushMetricBatch(ctx, part.data, appender, destID, intended)
+		if err == nil {
+			continue
+		}
+		if consumererror.IsPermanent(err) {
+			permErrs = append(permErrs, err)
+			continue
+		}
+		retryErrs = append(retryErrs, err)
+		var me consumererror.Metrics
+		if errors.As(err, &me) {
+			me.Data().ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+		} else {
+			part.data.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+		}
+		hasRetry = true
+	}
+
+	if hasRetry {
+		return consumererror.NewMetrics(errors.Join(retryErrs...), retryMD)
+	}
+	if len(permErrs) > 0 {
+		return consumererror.NewPermanent(errors.Join(permErrs...))
+	}
+	return nil
+}
