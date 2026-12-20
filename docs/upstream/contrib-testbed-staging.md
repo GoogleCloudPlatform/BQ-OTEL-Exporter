@@ -5,7 +5,7 @@
 1. `testbed/datareceivers/bigquerydatareceiver/receiver.go`
 2. `testbed/tests/bigquery_exporter_test.go`
 
-**Component under test**: `github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter` (wired into `cmd/oteltestbedcol/builder-config.yaml` at the [pinned commit](contrib-pr-staging.md#pinned-references) `e70e729ba001613ee170c5afb025d51546416b20` and built with `make genoteltestbedcol oteltestbedcol`; `exporter/bigqueryexporter` wraps `github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0`, with runtime `RUN_TESTBED=1` capture pending the tagged `v0.2.0` release).
+**Component under test**: `github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter` (wired into `cmd/oteltestbedcol/builder-config.yaml` at the [pinned commit](contrib-pr-staging.md#pinned-references) `12e6ffebc669eb1ff62351328dc39b0fd1816791` and built with `make genoteltestbedcol oteltestbedcol`; `exporter/bigqueryexporter` wraps `github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0`, with runtime `RUN_TESTBED=1` capture pending the tagged `v0.2.0` release).
 
 > **Note (historical pre-`v0.1.0` dry-run record):** Prior to `v0.1.0`, compile-and-lint staging was dry-run against pre-release `github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.0.3` in an `opentelemetry-collector-contrib` checkout at commit `96567c08` (author-reported workstation check, outside CI).
 
@@ -725,7 +725,7 @@ Register `exporter/bigqueryexporter` under `exporters:` in
 `cmd/oteltestbedcol/builder-config.yaml`, matching `contrib-base` in
 `versions.yaml` at the PR base commit (`versions.yaml` at the
 [pinned commit](contrib-pr-staging.md#pinned-references)
-`e70e729ba001613ee170c5afb025d51546416b20` had `contrib-base: v0.166.0`; the
+`12e6ffebc669eb1ff62351328dc39b0fd1816791` had `contrib-base: v0.167.0`; the
 snippet below uses `v0.167.0` to match this repository's Collector baseline and
 is updated at rebase time to the target checkout's `contrib-base`), and
 regenerate/build the testbed collector:

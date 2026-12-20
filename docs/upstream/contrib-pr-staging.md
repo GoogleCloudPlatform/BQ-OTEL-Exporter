@@ -21,8 +21,8 @@ drafted in [new-component-issue-draft.md](new-component-issue-draft.md).
 ## Pinned references
 
 The contrib files cited in `docs/upstream` are at commit
-[`e70e729ba001613ee170c5afb025d51546416b20`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/e70e729ba001613ee170c5afb025d51546416b20),
-unless a citation says otherwise. `Makefile:676` is line 676 of the root
+[`12e6ffebc669eb1ff62351328dc39b0fd1816791`](https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/12e6ffebc669eb1ff62351328dc39b0fd1816791),
+unless a citation says otherwise. `Makefile:681` is line 681 of the root
 `Makefile` at that commit. Line numbers and generated lists drift, so re-pin
 before filing.
 
@@ -642,7 +642,7 @@ bigquery/missing_dataset:
 
 `docs/new-components.md` line 144 says to add the component to
 `versions.yaml`. It belongs in the `contrib-base` module set
-(versions.yaml:11), between lines 48 and 49:
+(versions.yaml:12), between lines 49 and 50:
 
 ```diff
        - github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter
@@ -706,17 +706,17 @@ in `.github/workflows/contrib-verify.yml`
 
 | Gate | Recipe source | Recipe excerpt | Status | Local coverage, or why it needs a checkout |
 | --- | --- | --- | --- | --- |
-| `make checkdoc` | `Makefile:676` | `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "README.md"` | static precondition verified locally | `README.md` exists and starts with the status section. `COMP_REL_PATH` is `cmd/otelcontribcol/components.go` (Makefile:12), and the comment above the target (Makefile:673) says it checks the READMEs of the default components of that collector. The component joins it in pull request 3. In an author-reported scratch run (2026-10-25, not run in CI), checkfile v0.30.0 exited 0 on all three trees with a hand-written `components.go` that imports the component, and panicked when `README.md` was deleted from the pull request 3 tree. |
-| `make checkmetadata` | `Makefile:681` | `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "metadata.yaml"` | static precondition verified locally | `metadata.yaml` exists and decodes strictly into the keys `contribcheck` models, with the checks listed above. Same `components.go` caveat as checkdoc (comment at Makefile:678). In an author-reported scratch run (2026-10-25, not run in CI), checkfile v0.30.0 exited 0 on all three trees and mdatagen v0.164.0 accepted each `metadata.yaml`. |
-| `make checkapi` | `Makefile:685` | `$(CHECKAPI) -folder . -config .checkapi.yaml` | static precondition verified locally | The package root exports only `NewFactory() exporter.Factory`, the exporter entry of `.checkapi.yaml:61-64`. In an author-reported scratch run (2026-10-25, not run in CI), checkapi v0.30.0 exited 0 on all three trees; on the pull request 3 tree it reported an added exported function and a `NewFactory` that returns `any`. With `component_api_strict: true` it failed (see Risks). |
+| `make checkdoc` | `Makefile:681` | `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "README.md"` | static precondition verified locally | `README.md` exists and starts with the status section. `COMP_REL_PATH` is `cmd/otelcontribcol/components.go` (Makefile:12), and the comment above the target (Makefile:678) says it checks the READMEs of the default components of that collector. The component joins it in pull request 3. In an author-reported scratch run (2026-10-25, not run in CI), checkfile v0.30.0 exited 0 on all three trees with a hand-written `components.go` that imports the component, and panicked when `README.md` was deleted from the pull request 3 tree. |
+| `make checkmetadata` | `Makefile:686` | `$(CHECKFILE) --project-path $(CURDIR) --component-rel-path $(COMP_REL_PATH) --module-name $(MOD_NAME) --file-name "metadata.yaml"` | static precondition verified locally | `metadata.yaml` exists and decodes strictly into the keys `contribcheck` models, with the checks listed above. Same `components.go` caveat as checkdoc (comment at Makefile:683). In an author-reported scratch run (2026-10-25, not run in CI), checkfile v0.30.0 exited 0 on all three trees and mdatagen v0.164.0 accepted each `metadata.yaml`. |
+| `make checkapi` | `Makefile:690` | `$(CHECKAPI) -folder . -config .checkapi.yaml` | static precondition verified locally | The package root exports only `NewFactory() exporter.Factory`, the exporter entry of `.checkapi.yaml:61-64`. In an author-reported scratch run (2026-10-25, not run in CI), checkapi v0.30.0 exited 0 on all three trees; on the pull request 3 tree it reported an added exported function and a `NewFactory` that returns `any`. With `component_api_strict: true` it failed (see Risks). |
 | `make goporto` | `Makefile:273` | `$(PORTO) -w --include-internal --skip-dirs "^cmd$$" ./` | static precondition verified locally | Each non-test Go file that is not generated has `package <name> // import "<module path>"`. In an author-reported scratch run (2026-10-25, not run in CI), porto v0.7.0 changed nothing on all three trees under a root `go.mod`, as in a checkout, and `porto -l` listed a file of the pull request 3 tree whose import comment was removed. |
-| `make crosslink` | `Makefile:779` | `$(CROSSLINK) --root=$(shell pwd) --prune` | requires upstream checkout | It runs on the repository root. `docs/new-components.md` line 143 says it adds a `replace` directive to the `go.mod` of every intra-repository dependant. The staged `go.mod` files carry no `replace`; commit what crosslink writes. |
+| `make crosslink` | `Makefile:784` | `$(CROSSLINK) --root=$(shell pwd) --prune` | requires upstream checkout | It runs on the repository root. `docs/new-components.md` line 143 says it adds a `replace` directive to the `go.mod` of every intra-repository dependant. The staged `go.mod` files carry no `replace`; commit what crosslink writes. |
 | `make tidylist` | `Makefile:169` | `$(CROSSLINK) tidylist` | requires upstream checkout | It runs in `internal/tidylist` with `--validate`, `--allow-circular allow-circular.txt`, two `--skip` flags, and `tidylist.txt` (Makefile:167-174). Both files are outside the component. |
 | `make gotidy` | `Makefile:181` | `$(GOCMD) mod tidy -compat=$(GO_COMPAT_VERSION)` | static precondition verified locally | `go.mod` declares the module path and `go 1.26.0`, requires the library at `v0.2.0`, and has no `replace` and no `toolchain` line; the recipe runs `go get toolchain@none` (Makefile:182). In an author-reported scratch run (2026-10-25, not run in CI), `go mod tidy` with a local `replace` kept every direct requirement and raised the go line to 1.26.5 before this library's go.mod was lowered to 1.26.0 (with go 1.26.0 in the library, go mod tidy -compat=1.26.0 leaves the staged go line at 1.26.0; see the go directive decision). The recipe loops over `internal/tidylist/tidylist.txt`, so the module must be listed there first. |
 | `make genotelcontribcol` | `Makefile:514` | `$(BUILDER) --skip-compilation --config cmd/otelcontribcol/builder-config-replaced.yaml` | requires upstream checkout | It runs `./internal/buildscripts/ocb-add-replaces.sh otelcontribcol` first (Makefile:512) and reads the builder config of `cmd/otelcontribcol`. The component enters that config in pull request 3 (`docs/new-components.md` line 219). |
 | `make generate` | `Makefile.Common:320` | `$(MAKE) for-all CMD="$(GOCMD) generate ./..."` | static precondition verified locally | `doc.go` holds the only `//go:generate make mdatagen`. In a component directory the target runs `go generate ./...`, `fmt`, and `gci` (Makefile.Common:327-329). In an author-reported scratch run (2026-10-25, not run in CI), `mdatagen metadata.yaml` (v0.164.0) exited 0 on all three trees and left each staged README unchanged; `go vet` and `go test -race` then passed with 100% statement coverage of the component package. |
-| `make multimod-verify` | `Makefile:763` | `$(MULTIMOD) verify` | requires upstream checkout | It runs on the repository root, whose `versions.yaml` pull request 1 changes (diff above). |
-| `make generate-gh-issue-templates` | `Makefile:802` | `$(GITHUBGEN) issue-templates` | requires upstream checkout | `docs/new-components.md` line 167 says it adds the component to the dropdown list in the issue templates, which are in `.github`. |
+| `make multimod-verify` | `Makefile:768` | `$(MULTIMOD) verify` | requires upstream checkout | It runs on the repository root, whose `versions.yaml` pull request 1 changes (diff above). |
+| `make generate-gh-issue-templates` | `Makefile:807` | `$(GITHUBGEN) issue-templates` | requires upstream checkout | `docs/new-components.md` line 167 says it adds the component to the dropdown list in the issue templates, which are in `.github`. |
 | `make gengithub` | `Makefile:459` | `$(GITHUBGEN) $(GITHUBGEN_ARGS)` | requires upstream checkout | `GITHUBGEN_ARGS ?= -skipgithub` (Makefile:454). The comment above the target (Makefile:456) says it updates CODEOWNERS and the issue template component lists in `.github`. |
 | `make genlabels` | `Makefile:139` | `@echo "# This file is auto-generated. Do not edit manually." > .github/component_labels.txt` | requires upstream checkout | It writes `.github/component_labels.txt`. |
 | `make gencodecov` | `Makefile:468` | `cd $(SRC_ROOT)/cmd/codecovgen && go run . --base-prefix github.com/open-telemetry/opentelemetry-collector-contrib` | requires upstream checkout | It runs `cmd/codecovgen` with `--dir $(SRC_ROOT)`, the repository root. |
@@ -1465,8 +1465,8 @@ and the generated tests.
 ## Risks
 
 - **checkapi strategy and maintainer alignment (alias vs local `Config` struct).**
-  At the pinned commit (`e70e729ba001613ee170c5afb025d51546416b20`),
-  `.checkapi.yaml` sets `component_api: true` (line 98) without
+  At the pinned commit (`12e6ffebc669eb1ff62351328dc39b0fd1816791`),
+  `.checkapi.yaml` sets `component_api: true` (line 97) without
   `component_api_strict: true`. Because the staged wrapper currently defines
   `type Config = bqotel.Config`, `make checkapi` passes in the
   [historical pre-`v0.1.0` contrib dry-runs](#historical-20-gate-pre-release-dry-run-table)
@@ -1492,21 +1492,21 @@ and the generated tests.
     `confmap.Unmarshaler` delegation paired with explicit `sending_queue` wiring.
 - **Collector module versions.** The staged `go.mod` files require the
   collector modules at the versions this library uses (v1.73.0 and v0.167.0).
-  Contrib modules at the pinned commit (`e70e729ba`) require pseudo-versions, for
-  example
-  `go.opentelemetry.io/collector/exporter v1.72.1-0.20261126161120-4c6c46bf6bc6`
-  (`exporter/googlecloudexporter/go.mod` line 13). Align with the checkout at
-  filing time. The library then builds against versions that this repository
-  does not test.
+  At the pinned `v0.167.0` release commit (`12e6ffebc`), contrib modules
+  require the matching released versions, for example
+  `go.opentelemetry.io/collector/exporter v1.73.0`
+  (`exporter/googlecloudexporter/go.mod` line 14). Between releases, contrib
+  `main` requires pseudo-versions; align with the checkout at filing time. The
+  library then builds against versions that this repository does not test.
 - **Generator version.** Only mdatagen v0.164.0 was run (author-reported
   workstation observation on 2026-10-25, outside CI). At the pinned commit
-  (`e70e729ba`), contrib's tools module pins
-  `go.opentelemetry.io/collector/cmd/mdatagen v0.166.1-0.20261126161120-4c6c46bf6bc6`
+  (`12e6ffebc`), contrib's tools module pins
+  `go.opentelemetry.io/collector/cmd/mdatagen v0.167.0`
   (`internal/tools/go.mod` line 292), verified against live contrib tools by `scripts/verify_contrib_gates.sh`.
 - **Linter version.** `gci` and `gofumpt` in the 2026-10-25 workstation scratch
   check ran with `golangci-lint` v2.14.0 (this repository's local/CI version,
   outside contrib's tools module). Contrib's `internal/tools/go.mod` pins
-  `golangci-lint/v2` v2.13.2 at pinned commit `e70e729ba` (line 135).
+  `golangci-lint/v2` v2.15.1-0.20261201212535-e1e768633145 at pinned commit `12e6ffebc` (line 134).
 - **Self-telemetry scope.** The library records its own metrics under its own
   instrumentation scope (`ScopeName` in this repository's
   `internal/metadata/generated_status.go`), not under the scope of the contrib
@@ -1576,7 +1576,7 @@ upstream contrib CI gates):
 > retained logs for `v0.2.0` are tracked by `.github/workflows/contrib-verify.yml`
 > ([#36](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/36)).
 > Staged line citations and `contribcheck.PinnedCommit` are anchored at
-> `e70e729ba001613ee170c5afb025d51546416b20`, and staged `go.mod` files keep
+> `12e6ffebc669eb1ff62351328dc39b0fd1816791`, and staged `go.mod` files keep
 > `contribcheck.LibraryVersion` (`v0.2.0`) until final Step 7 post-tag
 > verification. (Historical `CHANGELOG.md` `[0.0.3]` summarizes `19` gates prior
 > to counting `genoteltestbedcol` separately as the 16th Makefile gate alongside
@@ -1659,7 +1659,7 @@ v0.0.2` from `proxy.golang.org`.
 > (`77dcaea05770`) dry-run above, this `96567c08` (`v0.0.3`) dry-run is an
 > interim pre-`v0.1.0` check. Document line citations and
 > `contribcheck.PinnedCommit` are anchored at
-> `e70e729ba001613ee170c5afb025d51546416b20`, and staged `go.mod` files keep
+> `12e6ffebc669eb1ff62351328dc39b0fd1816791`, and staged `go.mod` files keep
 > `contribcheck.LibraryVersion` (`v0.2.0`) until final Step 7 post-tag
 > verification.
 

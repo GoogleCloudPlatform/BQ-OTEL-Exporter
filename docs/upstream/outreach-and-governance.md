@@ -7,7 +7,7 @@ to those steps, not a record that they happened.
 The steps come from contrib's `docs/new-components.md` and from the "Component
 donation" issue form, `.github/ISSUE_TEMPLATE/new_component.yaml`, both at the
 [pinned commit](contrib-pr-staging.md#pinned-references)
-(`e70e729ba001613ee170c5afb025d51546416b20`). Line numbers below
+(`12e6ffebc669eb1ff62351328dc39b0fd1816791`). Line numbers below
 refer to those files at that commit. "Milestone item 5.4" is item 5.4 of the
 donation milestone issue, [#23](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/23).
 
