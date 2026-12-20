@@ -1149,6 +1149,10 @@ func TestMdatagen(t *testing.T) {
 	}
 	levels := map[string]string{"development": "Development", "alpha": "Alpha"}
 	files := stagedFiles(t)
+	rootMeta, err := os.ReadFile(filepath.Join("..", "..", "..", "metadata.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, e := range expects {
 		t.Run("pr"+strconv.Itoa(e.pr), func(t *testing.T) {
 			tree := stagedTree(t, files, e.pr)
@@ -1180,7 +1184,11 @@ func TestMdatagen(t *testing.T) {
 					t.Errorf("generated_status.go has no line matching %s:\n%s", want, status)
 				}
 			}
-			problems, err := CheckTree(dir, e.want)
+			want := e.want
+			if !want.SkipLifecycle {
+				want.RootMetadata = rootMeta
+			}
+			problems, err := CheckTree(dir, want)
 			if err != nil {
 				t.Fatal(err)
 			}

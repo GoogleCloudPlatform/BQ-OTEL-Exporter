@@ -22,10 +22,11 @@ import (
 
 func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 	const (
-		exporterScope = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
-		foreignScope  = "example.com/unrelated-component"
-		metricAck     = "otelcol_exporter_bigquery_acknowledged_rows"
-		metricTxDur   = "otelcol_exporter_bigquery_transform_duration"
+		exporterScope  = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+		foreignScope   = "example.com/unrelated-component"
+		metricAck      = "otelcol_exporter_bigquery_acknowledged_rows"
+		metricRedacted = "otelcol_exporter_bigquery_redacted_values"
+		metricTxDur    = "otelcol_exporter_bigquery_transform_duration"
 	)
 
 	srv := bqfake.NewServer(t)
@@ -33,12 +34,13 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 	for _, tc := range []struct {
 		level        configtelemetry.Level
 		wantAck      bool
+		wantNormal   bool
 		wantDetailed bool
 	}{
-		{level: configtelemetry.LevelNone, wantAck: false, wantDetailed: false},
-		{level: configtelemetry.LevelBasic, wantAck: true, wantDetailed: false},
-		{level: configtelemetry.LevelNormal, wantAck: true, wantDetailed: false},
-		{level: configtelemetry.LevelDetailed, wantAck: true, wantDetailed: true},
+		{level: configtelemetry.LevelNone, wantAck: false, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelBasic, wantAck: true, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelNormal, wantAck: true, wantNormal: true, wantDetailed: false},
+		{level: configtelemetry.LevelDetailed, wantAck: true, wantNormal: true, wantDetailed: true},
 	} {
 		t.Run(tc.level.String(), func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
@@ -60,6 +62,7 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			cfg.Endpoint.Insecure = true
 			cfg.Endpoint.WithoutAuthentication = true
 			cfg.BackOffConfig.Enabled = false
+			cfg.Redaction.Enabled = true
 
 			set := exportertest.NewNopSettings(factory.Type())
 			set.MeterProvider = mp
@@ -86,6 +89,7 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			span.SetName("external-view-test")
 			span.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
 			span.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+			span.Attributes().PutStr("password", "secret")
 
 			if err := exp.ConsumeTraces(ctx, td); err != nil {
 				t.Fatalf("ConsumeTraces: %v", err)
@@ -106,6 +110,11 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 				t.Fatalf("foreign Int64Counter: %v", err)
 			}
 			foreignAck.Add(ctx, 1)
+			foreignRedacted, err := foreignMeter.Int64Counter(metricRedacted, metric.WithUnit("{value}"))
+			if err != nil {
+				t.Fatalf("foreign redacted Int64Counter: %v", err)
+			}
+			foreignRedacted.Add(ctx, 1)
 			foreignTx, err := foreignMeter.Float64Histogram(metricTxDur, metric.WithUnit("s"))
 			if err != nil {
 				t.Fatalf("foreign Float64Histogram: %v", err)
@@ -131,11 +140,17 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			if got := byScope[exporterScope][metricAck]; got != tc.wantAck {
 				t.Errorf("exporter %s emitted=%t, want %t", metricAck, got, tc.wantAck)
 			}
+			if got := byScope[exporterScope][metricRedacted]; got != tc.wantNormal {
+				t.Errorf("exporter %s emitted=%t, want %t", metricRedacted, got, tc.wantNormal)
+			}
 			if got := byScope[exporterScope][metricTxDur]; got != tc.wantDetailed {
 				t.Errorf("exporter %s emitted=%t, want %t", metricTxDur, got, tc.wantDetailed)
 			}
 			if !byScope[foreignScope][metricAck] {
 				t.Errorf("foreign scope %s was unexpectedly dropped at %s", metricAck, tc.level)
+			}
+			if !byScope[foreignScope][metricRedacted] {
+				t.Errorf("foreign scope %s was unexpectedly dropped at %s", metricRedacted, tc.level)
 			}
 			if !byScope[foreignScope][metricTxDur] {
 				t.Errorf("foreign scope %s was unexpectedly dropped at %s", metricTxDur, tc.level)
