@@ -286,8 +286,9 @@ type Writer struct {
 	recreateHorizonLogged       bool
 	singleRecreateLogged        bool
 	recreateRetryDisabledLogged bool
-	// recreateStreak is set while consecutiveRecreateFailures > 0, so a clean
-	// acknowledgement outside a streak never takes recreateMu.
+	// recreateStreak is set while consecutiveRecreateFailures > 0. The
+	// governor refuses no stream creation outside a streak, so neither a clean
+	// acknowledgement nor slot selection takes recreateMu then.
 	recreateStreak atomic.Bool
 }
 
@@ -519,6 +520,25 @@ func anyLiveSlot(slots []*streamSlot, effectiveInflight int) bool {
 	return false
 }
 
+// slotHoldsLiveStream reports whether slot holds a live stream, whether or
+// not its dispatch window is free.
+func slotHoldsLiveStream(slot *streamSlot) bool {
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	return !slot.closed && !slot.retiring && slot.ms != nil && !slot.ms.retired
+}
+
+// anyLiveStream reports whether some slot holds a live stream, whether or
+// not its dispatch window is free.
+func anyLiveStream(slots []*streamSlot) bool {
+	for _, s := range slots {
+		if slotHoldsLiveStream(s) {
+			return true
+		}
+	}
+	return false
+}
+
 // selectSlot picks the slot for the next sub-request. Scanning from start, it
 // takes the first slot that can accept a dispatch and has nothing pending, and
 // otherwise the open slot with the fewest pending requests. Equally loaded
@@ -532,45 +552,75 @@ func anyLiveSlot(slots []*streamSlot, effectiveInflight int) bool {
 // exist before the attempt ends while healthy slots go unused. A slot with no
 // stream and no creation stays attractive, because selecting it is what starts
 // its creation (see acquireSlotStream).
+//
+// That changes while the stream recreation governor refuses new streams and
+// some slot holds a live stream. A slot without one could then only return
+// the refusal, failing a batch that the live stream could take. So every slot
+// without a live stream, including one whose stream another caller is
+// creating, ranks below every slot holding one, even a slot whose window is
+// full: the caller drains its own requests or waits for that window, as it
+// would on a single-slot pool. waitOn still counts as open. With no live
+// stream in the pool, a slot without one is chosen as before, and its
+// creation is refused or admitted as the streak's probe.
 func (w *Writer) selectSlot(
 	slots []*streamSlot, start int, waitOn *streamSlot,
 ) *streamSlot {
 	if len(slots) == 1 {
 		return slots[0]
 	}
+	// Slots rank by how soon they can take the sub-request, and among equals
+	// the slot with fewer pending requests wins.
+	const (
+		// rankStreamless has no live stream while the governor refuses new
+		// ones, so it could only return the refusal.
+		rankStreamless = iota
+		// rankWaiting cannot take a dispatch now.
+		rankWaiting
+		// rankOpen can take a dispatch now, or start the stream that will.
+		rankOpen
+	)
 	effectiveInflight := w.EffectiveMaxInflightRequests()
-	var liveKnown, anyLive bool
-	open := func(s *streamSlot) bool {
-		switch slotReadinessOf(s, effectiveInflight) {
-		case slotLive, slotCold:
-			return true
-		case slotCreating:
-			if s == waitOn {
-				return true
+	var liveKnown, anyLive, refusedKnown, refused bool
+	rank := func(s *streamSlot) int {
+		readiness := slotReadinessOf(s, effectiveInflight)
+		if readiness == slotLive || (readiness == slotCreating && s == waitOn) {
+			return rankOpen
+		}
+		if !refusedKnown {
+			refused, refusedKnown = w.creationsRefused() && anyLiveStream(slots), true
+		}
+		if refused {
+			if readiness == slotBlocked && slotHoldsLiveStream(s) {
+				return rankWaiting
 			}
+			return rankStreamless
+		}
+		switch readiness {
+		case slotCold:
+			return rankOpen
+		case slotCreating:
 			if !liveKnown {
 				anyLive, liveKnown = anyLiveSlot(slots, effectiveInflight), true
 			}
-			return !anyLive
-		default:
-			return false
+			if !anyLive {
+				return rankOpen
+			}
 		}
+		return rankWaiting
 	}
 	best := slots[start]
-	bestOpen := open(best)
+	bestRank := rank(best)
 	bestPending := best.pending.Load()
-	if bestOpen && bestPending == 0 {
+	if bestRank == rankOpen && bestPending == 0 {
 		return best
 	}
 	for i := 1; i < len(slots); i++ {
 		cand := slots[(start+i)%len(slots)]
-		candOpen := open(cand)
+		candRank := rank(cand)
 		candPending := cand.pending.Load()
-		if (candOpen && !bestOpen) || (candOpen == bestOpen && candPending < bestPending) {
-			best = cand
-			bestOpen = candOpen
-			bestPending = candPending
-			if bestOpen && bestPending == 0 {
+		if candRank > bestRank || (candRank == bestRank && candPending < bestPending) {
+			best, bestRank, bestPending = cand, candRank, candPending
+			if bestRank == rankOpen && bestPending == 0 {
 				break
 			}
 		}
@@ -1755,16 +1805,21 @@ func (w *Writer) classifyPreDispatchFailure(ctx context.Context, err error) Verd
 //   - A FailedPrecondition that names no stream-scoped cause
 //     (Verdict.SingleRecreate) gets one fresh stream per streak. When a
 //     stream created since then fails the same way, a fresh one would fail
-//     too, so the writer keeps the failing stream: a single-slot pool
-//     recovers on that stream's next clean append. Stream creation then
-//     waits at least streamRecreateCooldownBase, so a slot without a
-//     stream, such as a cold slot of a larger pool, probes whether the
-//     precondition has cleared at most once per cooldown. With
+//     too, so the writer keeps the failing stream: the pool recovers on
+//     that stream's next clean append. Stream creation then waits at least
+//     streamRecreateCooldownBase, so a slot without a stream, such as a
+//     cold slot of a larger pool, probes whether the precondition has
+//     cleared at most once per cooldown. With
 //     WriterOptions.QuarantineEnabled the batch fails permanently, and so
 //     do the creations refused while the streak's latest counted failure is
 //     such a precondition. Without it both go back for retry, until the
 //     streak outlives the retry horizon, so a precondition that clears
 //     within the batch's retry budget loses no data.
+//
+// While the governor refuses new streams, slot selection prefers a slot that
+// holds a live stream, even one with no free window, to a slot that would
+// have to start a stream (see Writer.selectSlot), so batches keep going to
+// the streams the pool still has.
 //
 // A clean acknowledgement ends the streak, even one that arrives after its
 // attempt stopped waiting for it.
@@ -1857,14 +1912,13 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal, *recr
 	now := w.now()
 	w.recreateMu.Lock()
 	defer w.recreateMu.Unlock()
-	gated := w.consecutiveRecreateFailures > immediateStreamRecreates || w.singleRecreateExhausted
-	coolingDown := now.Before(w.recreateNotBefore)
-	if !coolingDown && (!gated || !w.recreateProbeInFlight) {
-		if gated {
+	if refused, probe := w.creationGateLocked(now); !refused {
+		if probe {
 			w.recreateProbeInFlight = true
 		}
-		return streamAdmission{epoch: w.recreateEpoch, probe: gated}, nil, nil
+		return streamAdmission{epoch: w.recreateEpoch, probe: probe}, nil, nil
 	}
+	coolingDown := now.Before(w.recreateNotBefore)
 	label := w.recreateLabel
 	if label == "" {
 		label = LabelInvalidStream
@@ -1912,6 +1966,30 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal, *recr
 	warn.msg = recreateCoolingDownWarning
 	warn.retryAfter = wait
 	return streamAdmission{}, refusal, warn
+}
+
+// creationGateLocked reports whether the governor refuses a stream creation
+// at now: inside a cooldown, or while the streak's probe is being created
+// once its creations are gated to one probe at a time. probe reports whether
+// a creation it admits is that probe. The caller holds recreateMu.
+func (w *Writer) creationGateLocked(now time.Time) (refused, probe bool) {
+	probe = w.consecutiveRecreateFailures > immediateStreamRecreates || w.singleRecreateExhausted
+	refused = now.Before(w.recreateNotBefore) || (probe && w.recreateProbeInFlight)
+	return refused, probe
+}
+
+// creationsRefused reports whether the governor would refuse a stream
+// creation now. It refuses none outside a streak, so the check takes no lock
+// then.
+func (w *Writer) creationsRefused() bool {
+	if !w.recreateStreak.Load() {
+		return false
+	}
+	now := w.now()
+	w.recreateMu.Lock()
+	defer w.recreateMu.Unlock()
+	refused, _ := w.creationGateLocked(now)
+	return refused
 }
 
 // outageLocked returns how long the current streak has lasted, never less
@@ -2315,6 +2393,11 @@ func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone boo
 // available for dispatch, pool-wide byte budget frees up, or ctx ends. Waiting
 // across all pool slots prevents a caller with no in-flight requests from
 // parking exclusively behind one stalled slot while healthy siblings finish.
+//
+// A slot without a stream is available only if it may start one. While the
+// stream recreation governor refuses new streams and another slot holds a
+// live stream, selectSlot would pick that live stream again, so the caller
+// waits for its window instead of spinning between the two.
 func (w *Writer) waitForAnySlotOrBytes(
 	ctx context.Context, slots []*streamSlot, reqBytes int,
 ) error {
@@ -2343,6 +2426,11 @@ func (w *Writer) waitForAnySlotOrBytes(
 	var sigBuf [8]<-chan struct{}
 	signals := sigBuf[:0]
 	allClosed := true
+	// cold records a slot that may start a stream if the governor lets it,
+	// and live a slot holding a live stream. Outside a streak the governor
+	// refuses nothing, so a cold slot is available at once.
+	streak := w.recreateStreak.Load()
+	var cold, live bool
 	for _, s := range slots {
 		s.mu.Lock()
 		if s.closed {
@@ -2355,9 +2443,16 @@ func (w *Writer) waitForAnySlotOrBytes(
 			s.mu.Unlock()
 			return nil
 		case !s.retiring && s.ms == nil && s.creation == nil && s.activeGenerations < maxActiveStreamGenerations:
+			if !streak {
+				s.mu.Unlock()
+				return nil
+			}
+			cold = true
+			sig := s.generationSignalLocked()
 			s.mu.Unlock()
-			return nil
+			signals = append(signals, sig)
 		case s.ms != nil && !s.ms.retired:
+			live = live || !s.retiring
 			sig := slotSignalLocked(s.ms)
 			retiredDone := s.ms.retiredDone
 			s.mu.Unlock()
@@ -2374,6 +2469,9 @@ func (w *Writer) waitForAnySlotOrBytes(
 	}
 	if allClosed {
 		return errWriterClosed
+	}
+	if cold && (!live || !w.creationsRefused()) {
+		return nil
 	}
 	if len(signals) == 0 {
 		return nil

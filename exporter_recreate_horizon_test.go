@@ -438,8 +438,8 @@ func TestPushStreamOutageStaysRecoverableWithRetriesAndQuarantineDisabled(t *tes
 
 // failPreconditionOnAppends rewrites every acknowledgement on an AppendRows
 // stream that writes to table into a bare FailedPrecondition, an in-band
-// error that names no stream-scoped cause.
-func failPreconditionOnAppends(table string) grpc.StreamClientInterceptor {
+// error that names no stream-scoped cause, for as long as failing is set.
+func failPreconditionOnAppends(table string, failing *atomic.Bool) grpc.StreamClientInterceptor {
 	marker := "/tables/" + table + "/"
 	return func(
 		ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
@@ -449,17 +449,18 @@ func failPreconditionOnAppends(table string) grpc.StreamClientInterceptor {
 		if err != nil || !strings.HasSuffix(method, "/AppendRows") {
 			return cs, err
 		}
-		return &preconditionStream{ClientStream: cs, marker: marker}, nil
+		return &preconditionStream{ClientStream: cs, marker: marker, failing: failing}, nil
 	}
 }
 
 // preconditionStream marks itself once a request names the target table,
 // which only the first request on a connection has to, and from then on
-// fails every response it receives.
+// fails every response it receives while failing is set.
 type preconditionStream struct {
 	grpc.ClientStream
-	marker string
-	hit    atomic.Bool
+	marker  string
+	failing *atomic.Bool
+	hit     atomic.Bool
 }
 
 func (s *preconditionStream) SendMsg(m any) error {
@@ -473,7 +474,7 @@ func (s *preconditionStream) RecvMsg(m any) error {
 	if err := s.ClientStream.RecvMsg(m); err != nil {
 		return err
 	}
-	if resp, ok := m.(*storagepb.AppendRowsResponse); ok && s.hit.Load() && resp.GetError() == nil {
+	if resp, ok := m.(*storagepb.AppendRowsResponse); ok && s.hit.Load() && s.failing.Load() && resp.GetError() == nil {
 		resp.Response = &storagepb.AppendRowsResponse_Error{
 			Error: status.New(codes.FailedPrecondition, "precondition failed").Proto(),
 		}
@@ -482,15 +483,19 @@ func (s *preconditionStream) RecvMsg(m any) error {
 }
 
 // wirePreconditionFailures makes every acknowledgement for the spans table a
-// bare FailedPrecondition. It replaces the client constructor wireFakeHooks
-// installed, which restores the real one when the test ends.
-func wirePreconditionFailures(srv *bqfake.Server) {
-	interceptor := failPreconditionOnAppends("otel_spans")
+// bare FailedPrecondition until the returned flag is cleared. It replaces the
+// client constructor wireFakeHooks installed, which restores the real one
+// when the test ends.
+func wirePreconditionFailures(srv *bqfake.Server) *atomic.Bool {
+	failing := new(atomic.Bool)
+	failing.Store(true)
+	interceptor := failPreconditionOnAppends("otel_spans", failing)
 	newManagedWriterClient = func(ctx context.Context, projectID string, _ ...option.ClientOption) (*managedwriter.Client, error) {
 		opts := append([]option.ClientOption(nil), srv.WriteClientOptions()...)
 		opts = append(opts, option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(interceptor)))
 		return managedwriter.NewClient(ctx, projectID, opts...)
 	}
+	return failing
 }
 
 // A bare FailedPrecondition that the fresh stream hits too fails the batch
@@ -624,7 +629,9 @@ func TestPushQuarantinesPipelinedBatchWhenRetriesDisabled(t *testing.T) {
 // One request at a time, the first failure of a stream outage used to let
 // the rest of a split batch go out, each request on a fresh stream. The
 // batch now stops once its stream is retired: one spans stream fails, and
-// every row of the batch reaches the quarantine table.
+// every row of the batch reaches the quarantine table. Only the first
+// request meets the outage, so any later request that went out would have
+// been acknowledged.
 func TestPushStopsSerialBatchAtStreamOutageWhenRetriesDisabled(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	wireFakeHooks(t, srv)
@@ -633,11 +640,14 @@ func TestPushStopsSerialBatchAtStreamOutageWhenRetriesDisabled(t *testing.T) {
 	tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
 
 	const spans = 3
-	srv.EnqueueFault(schemaMismatchFaults(spans)...)
+	srv.EnqueueFault(schemaMismatchFaults(1)...)
 	connectionsBefore, _, _ := srv.Counts()
 	err := tracesExp.pushTraceData(context.Background(), newTestTraces(spans))
 	if !consumererror.IsPermanent(err) {
 		t.Fatalf("push error = %v, want the permanent error of a quarantined batch", err)
+	}
+	if n := srv.RowCount("otel_spans"); n != 0 {
+		t.Fatalf("%d span rows, want none: the requests after the first must not be sent", n)
 	}
 	if n := srv.RowCount("otel_quarantine"); n != spans {
 		t.Fatalf("%d quarantine rows, want all %d", n, spans)
@@ -645,5 +655,92 @@ func TestPushStopsSerialBatchAtStreamOutageWhenRetriesDisabled(t *testing.T) {
 	if connections, _, _ := srv.Counts(); connections-connectionsBefore != 2 {
 		t.Fatalf("%d write streams appended, want the spans stream that failed and the quarantine stream",
 			connections-connectionsBefore)
+	}
+}
+
+// keptStreamPoolConfig is horizonConfig with a pool of four dedicated write
+// streams, each on a connection of its own.
+func keptStreamPoolConfig() *Config {
+	cfg := horizonConfig()
+	cfg.Write.StreamPoolSize = 4
+	cfg.Write.EnableMultiplexing = false
+	return cfg
+}
+
+// While the writer refuses new streams after a bare FailedPrecondition
+// failed the fresh stream too, a batch must go to the stream the writer
+// kept, wherever its slot scan starts. A batch whose scan started at a slot
+// without a stream used to be refused there and quarantined, although the
+// kept stream would have delivered it.
+func TestPushRoutesBatchToKeptStreamWhilePoolCreationIsRefused(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	failing := wirePreconditionFailures(srv)
+	tracesExp := startHorizonExporter(t, keptStreamPoolConfig(), newHorizonClock())
+	ctx := context.Background()
+
+	const spans = 3
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(spans)); err == nil || consumererror.IsPermanent(err) {
+		t.Fatalf("first precondition failure: error = %v, want a retryable error", err)
+	}
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(spans)); !consumererror.IsPermanent(err) {
+		t.Fatalf("precondition failure on the fresh stream: error = %v, want a permanent error", err)
+	}
+
+	// The precondition clears inside the cooldown, and the next batch's scan
+	// starts at a slot without a stream.
+	failing.Store(false)
+	quarantined, delivered := srv.RowCount("otel_quarantine"), srv.RowCount("otel_spans")
+	connections, _, _ := srv.Counts()
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(spans)); err != nil {
+		t.Fatalf("push during the cooldown: %v, want it delivered on the kept stream", err)
+	}
+	if n := srv.RowCount("otel_quarantine") - quarantined; n != 0 {
+		t.Fatalf("%d rows quarantined during the cooldown, want none", n)
+	}
+	if n := srv.RowCount("otel_spans") - delivered; n != spans {
+		t.Fatalf("%d span rows delivered during the cooldown, want %d", n, spans)
+	}
+	if after, _, _ := srv.Counts(); after != connections {
+		t.Fatalf("%d write streams opened during the cooldown, want none", after-connections)
+	}
+}
+
+// A batch split into several requests must not spill onto the pool's slots
+// without a stream while the writer refuses new ones. Its first request
+// went out on the kept stream, and a refusal for a later one used to
+// quarantine the whole batch.
+func TestPushKeepsSplitBatchOffRefusedPoolSlots(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+	failing := wirePreconditionFailures(srv)
+	cfg := keptStreamPoolConfig()
+	cfg.Write.MaxRequestBytes = 384
+	cfg.Write.MaxRowBytes = 384
+	tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+	ctx := context.Background()
+
+	// Single-span batches fail the first stream and then the fresh one, and
+	// turn the slot rotation until the next scan starts at the kept stream.
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(1)); err == nil || consumererror.IsPermanent(err) {
+		t.Fatalf("first precondition failure: error = %v, want a retryable error", err)
+	}
+	for i := range 4 {
+		if err := tracesExp.pushTraceData(ctx, newTestTraces(1)); !consumererror.IsPermanent(err) {
+			t.Fatalf("precondition failure %d after the fresh stream: error = %v, want a permanent error", i+1, err)
+		}
+	}
+
+	failing.Store(false)
+	const spans = 3
+	quarantined, delivered := srv.RowCount("otel_quarantine"), srv.RowCount("otel_spans")
+	if err := tracesExp.pushTraceData(ctx, newTestTraces(spans)); err != nil {
+		t.Fatalf("split batch during the cooldown: %v, want every request delivered on the kept stream", err)
+	}
+	if n := srv.RowCount("otel_quarantine") - quarantined; n != 0 {
+		t.Fatalf("%d rows quarantined during the cooldown, want none", n)
+	}
+	if n := srv.RowCount("otel_spans") - delivered; n != spans {
+		t.Fatalf("%d span rows delivered during the cooldown, want %d", n, spans)
 	}
 }

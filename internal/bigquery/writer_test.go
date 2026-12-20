@@ -10436,3 +10436,545 @@ func TestWriterConcurrentRetirementKeepsPipelinedOutagePermanent(t *testing.T) {
 		t.Fatalf("%d streams opened, want the one both callers shared", n)
 	}
 }
+
+// --- slot selection while stream creation is refused ---
+
+// exhaustPreconditionPool fails a pool's first stream with a bare
+// FailedPrecondition, and then the fresh stream that failure earns, so the
+// writer keeps the fresh stream and refuses new ones for a cooldown. It
+// clears the failure and returns the slot of the kept stream, the only slot
+// holding one.
+func exhaustPreconditionPool(t *testing.T, w *Writer, f *outageFactory) *streamSlot {
+	t.Helper()
+	ctx := context.Background()
+	f.setAppendErr(status.Error(codes.FailedPrecondition, "precondition failed"))
+	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.SingleRecreate {
+		t.Fatalf("first failure: verdict %+v, want a single stream recreation", out.Verdict)
+	}
+	if out := w.Append(ctx, [][]byte{{1}}); out.Err == nil || out.Verdict.StreamRecreate {
+		t.Fatalf("failure on the fresh stream: verdict %+v (error %v), want a failure that keeps the stream",
+			out.Verdict, out.Err)
+	}
+	f.setAppendErr(nil)
+	var kept []*streamSlot
+	for _, s := range w.slots {
+		s.mu.Lock()
+		live := s.ms != nil
+		s.mu.Unlock()
+		if live {
+			kept = append(kept, s)
+		}
+	}
+	if len(kept) != 1 {
+		t.Fatalf("%d slots hold a stream, want only the kept one", len(kept))
+	}
+	return kept[0]
+}
+
+// awaitCondition fails the test unless cond holds within a real-time bound
+// that only a hang can exceed.
+func awaitCondition(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// While the governor refuses new streams, a batch whose slot scan starts at
+// a slot without a stream must go to the slot that holds one. Starting a
+// stream there could only return the refusal, so the batch would be
+// quarantined or retried although the kept stream could take it. A single
+// slot has no other slot to try.
+func TestWriterRoutesBatchToKeptStreamWhileCreationIsRefused(t *testing.T) {
+	forEachExhaustedPrecondition(t, func(t *testing.T, tc exhaustedPrecondition) {
+		for _, pool := range []struct {
+			name        string
+			size        int
+			multiplexed bool
+		}{
+			{"single slot", 1, false},
+			{"dedicated streams", 4, false},
+			{"shared multiplexed pool", 4, true},
+		} {
+			t.Run(pool.name, func(t *testing.T) {
+				clock := newRecreateClock()
+				f := &outageFactory{clock: clock}
+				w := newOutageWriter(clock, f, 0)
+				w.opts.StreamPoolSize = pool.size
+				w.opts.QuarantineEnabled = tc.quarantine
+				w.multiplexed = pool.multiplexed
+				defer func() { _ = w.Close() }()
+				kept := exhaustPreconditionPool(t, w, f)
+
+				// The next scan starts at the slot after the kept one.
+				w.nextSlot.Store(uint64(kept.index + 1))
+				if out := w.Append(context.Background(), [][]byte{{2}}); out.Err != nil {
+					t.Fatalf("append during the cooldown: %v (verdict %+v), want it acknowledged on the kept stream",
+						out.Err, out.Verdict)
+				}
+				if n := len(f.creations()); n != 2 {
+					t.Fatalf("%d stream creations, want only the original and the fresh one", n)
+				}
+			})
+		}
+	})
+}
+
+// A batch split into several requests must not spill its later requests
+// onto slots without a stream while the governor refuses new streams: the
+// first request has gone out on the kept stream, and a refusal for another
+// would fail the whole batch. They follow it on the kept stream, and wait
+// for a window there when it has none free.
+func TestWriterSplitBatchDoesNotSpillOntoRefusedSlots(t *testing.T) {
+	for _, window := range []int{1, 3} {
+		t.Run(fmt.Sprintf("window %d", window), func(t *testing.T) {
+			clock := newRecreateClock()
+			f := &outageFactory{clock: clock}
+			w := newOutageWriter(clock, f, 0)
+			w.opts.StreamPoolSize = 4
+			w.opts.QuarantineEnabled = true
+			w.opts.MaxRequestBytes = 1
+			w.opts.MaxInflightRequests = window
+			defer func() { _ = w.Close() }()
+			kept := exhaustPreconditionPool(t, w, f)
+
+			w.nextSlot.Store(uint64(kept.index))
+			out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}})
+			if out.Err != nil || out.AcknowledgedRows != 3 {
+				t.Fatalf("split batch during the cooldown: %d rows acknowledged, error %v (verdict %+v), want all 3",
+					out.AcknowledgedRows, out.Err, out.Verdict)
+			}
+		})
+	}
+}
+
+// Once the cooldown has passed, one slot probes the table with a new stream.
+// While that probe is being created the governor refuses every other
+// creation, so batches go to the kept stream instead of to another slot
+// without a stream.
+func TestWriterRoutesBatchToKeptStreamWhileProbeIsCreated(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 4
+	w.opts.QuarantineEnabled = true
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	defer func() { _ = w.Close() }()
+	defer g.release()
+	ctx := context.Background()
+	kept := exhaustPreconditionPool(t, w, f)
+
+	clock.Advance(streamRecreateCooldownBase)
+	g.arm()
+	w.nextSlot.Store(uint64(kept.index + 1))
+	probe := make(chan AppendOutcome, 1)
+	go func() { probe <- w.Append(ctx, [][]byte{{1}}) }()
+	waitClosed(t, g.entered, "the probe's stream creation")
+
+	if out := w.Append(ctx, [][]byte{{2}}); out.Err != nil {
+		t.Fatalf("append while the probe is created: %v (verdict %+v), want it acknowledged on the kept stream",
+			out.Err, out.Verdict)
+	}
+	if n := g.calls.Load(); n != 3 {
+		t.Fatalf("%d stream creations started, want the original, the fresh one and the probe", n)
+	}
+	g.release()
+	if out := awaitOutcome(t, probe, "the probe"); out.Err != nil {
+		t.Fatalf("probe: %v, want its append acknowledged once its stream exists", out.Err)
+	}
+}
+
+// With no slot holding a live stream, a slot without one is still chosen
+// while the governor refuses creations. The batch gets the refusal at once,
+// during a cooldown and while another slot creates the probe, and the probe
+// is admitted once the cooldown has passed.
+func TestWriterChoosesSlotWithoutStreamWhenNoneIsLive(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 4
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	defer func() { _ = w.Close() }()
+	defer g.release()
+
+	failStreamCreations(t, w, 3)
+	// A refusal comes back at once. The deadline only keeps a batch that
+	// waits on the probe instead from hanging the test.
+	refused := func(what string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
+			t.Fatalf("%s: verdict %+v (error %v), want a retryable refusal", what, out.Verdict, out.Err)
+		}
+	}
+	for i := range 4 {
+		refused(fmt.Sprintf("append %d during the cooldown", i+1))
+	}
+
+	clock.Advance(streamRecreateCooldownBase)
+	f.setCreateErr(nil)
+	g.arm()
+	probe := make(chan AppendOutcome, 1)
+	go func() { probe <- w.Append(context.Background(), [][]byte{{1}}) }()
+	waitClosed(t, g.entered, "the probe's stream creation")
+	for i := range 3 {
+		refused(fmt.Sprintf("append %d while the probe is created", i+1))
+	}
+	if n := g.calls.Load(); n != 4 {
+		t.Fatalf("%d stream creations started, want the 3 that failed and the probe", n)
+	}
+	g.release()
+	if out := awaitOutcome(t, probe, "the probe"); out.Err != nil {
+		t.Fatalf("probe: %v, want its append acknowledged once its stream exists", out.Err)
+	}
+}
+
+// A caller with nothing in flight that finds the kept stream's window full
+// waits for that window while the governor refuses new streams, instead of
+// being refused at a slot without a stream.
+func TestWriterWaitsForKeptStreamWhileCreationIsRefused(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 4
+	w.opts.QuarantineEnabled = true
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+	kept := exhaustPreconditionPool(t, w, f)
+
+	busy := newControlledResult()
+	release := sync.OnceFunc(func() { busy.complete(nil) })
+	defer release()
+	f.setNext(busy)
+	w.nextSlot.Store(uint64(kept.index))
+	first := make(chan AppendOutcome, 1)
+	go func() { first <- w.Append(ctx, [][]byte{{1}}) }()
+	awaitCondition(t, "the first batch's request on the kept stream", func() bool {
+		kept.mu.Lock()
+		defer kept.mu.Unlock()
+		return kept.ms != nil && kept.ms.dispatched == 1
+	})
+
+	// The second batch's scan starts at a slot without a stream.
+	second := make(chan AppendOutcome, 1)
+	go func() { second <- w.Append(ctx, [][]byte{{2}}) }()
+	awaitCondition(t, "the second batch to wait for the kept stream's window", func() bool {
+		select {
+		case out := <-second:
+			t.Fatalf("second batch finished while the kept stream was busy: verdict %+v (error %v)", out.Verdict, out.Err)
+		default:
+		}
+		kept.mu.Lock()
+		defer kept.mu.Unlock()
+		return kept.ms != nil && kept.ms.slotSignal != nil
+	})
+	release()
+	for _, c := range []struct {
+		what string
+		ch   <-chan AppendOutcome
+	}{{"the first batch", first}, {"the second batch", second}} {
+		if out := awaitOutcome(t, c.ch, c.what); out.Err != nil {
+			t.Fatalf("%s: %v (verdict %+v), want it acknowledged", c.what, out.Err, out.Verdict)
+		}
+	}
+}
+
+// governorState is a stream recreation governor state that the slot
+// selection tests set directly, with whether the governor refuses a stream
+// creation in it.
+type governorState struct {
+	consecutive int
+	// cooldown is how long from now stream creation is held off.
+	cooldown  time.Duration
+	probe     bool
+	exhausted bool
+	refused   bool
+}
+
+func (g governorState) apply(w *Writer, now time.Time) {
+	w.recreateMu.Lock()
+	defer w.recreateMu.Unlock()
+	w.consecutiveRecreateFailures = g.consecutive
+	if g.consecutive > 0 {
+		w.recreateOutageSince = now
+		w.recreateNotBefore = now.Add(g.cooldown)
+		w.recreateStreak.Store(true)
+	}
+	w.recreateProbeInFlight = g.probe
+	w.singleRecreateSpent = g.exhausted
+	w.singleRecreateExhausted = g.exhausted
+	w.recreateLastSingle = g.exhausted
+}
+
+// Governor states for the slot selection tests. A probe flag can outlive
+// the streak that set it, or predate the point at which a streak gates its
+// creations, and refuses nothing then.
+var (
+	governorCooling        = governorState{consecutive: 3, cooldown: time.Second, refused: true}
+	governorProbing        = governorState{consecutive: 3, probe: true, refused: true}
+	governorCooled         = governorState{consecutive: 3}
+	governorIdle           = governorState{}
+	governorStaleProbe     = governorState{probe: true}
+	governorEarlyProbe     = governorState{consecutive: 1, probe: true}
+	governorExhaustedProbe = governorState{consecutive: 2, exhausted: true, probe: true, refused: true}
+)
+
+// newSelectionWriter returns a writer with a dispatch window of one whose
+// governor is in state.
+func newSelectionWriter(state governorState) *Writer {
+	clock := newRecreateClock()
+	w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1, Now: clock.Now}}
+	state.apply(w, clock.Now())
+	return w
+}
+
+// Slots for the slot selection tests, for a dispatch window of one.
+func liveTestSlot() *streamSlot {
+	return &streamSlot{ms: &streamGeneration{retiredDone: make(chan struct{})}}
+}
+
+func busyTestSlot() *streamSlot {
+	s := &streamSlot{ms: &streamGeneration{dispatched: 1, retiredDone: make(chan struct{})}}
+	s.pending.Store(1)
+	return s
+}
+
+func coldTestSlot() *streamSlot { return &streamSlot{} }
+
+func creatingTestSlot() *streamSlot {
+	return &streamSlot{creation: &streamCreation{done: make(chan struct{})}, activeGenerations: 1}
+}
+
+func drainingTestSlot() *streamSlot {
+	return &streamSlot{activeGenerations: maxActiveStreamGenerations}
+}
+
+func retiringTestSlot() *streamSlot {
+	return &streamSlot{retiring: true, ms: &streamGeneration{retiredDone: make(chan struct{})}}
+}
+
+func retiredTestSlot() *streamSlot {
+	return &streamSlot{ms: &streamGeneration{retired: true, retiredDone: make(chan struct{})}}
+}
+
+// While the governor refuses stream creation and some slot holds a live
+// stream, selectSlot ranks every slot without one below every slot with
+// one, even one whose window is full: a slot without a stream could only
+// return the refusal, and a stream another caller is creating may never be
+// ready. The slot whose creation the caller started still comes first.
+// Without a live stream, or while creation is allowed, selection is as
+// before. Each case also checks that admitStreamCreation agrees on whether
+// the governor refuses.
+func TestSelectSlotWhileCreationIsRefused(t *testing.T) {
+	const none = -1
+	tests := []struct {
+		name   string
+		state  governorState
+		slots  []func() *streamSlot
+		start  int
+		waitOn int
+		want   int
+	}{
+		{"cooldown prefers the live stream", governorCooling,
+			[]func() *streamSlot{coldTestSlot, coldTestSlot, liveTestSlot}, 0, none, 2},
+		{"cooldown prefers a busy live stream", governorCooling,
+			[]func() *streamSlot{coldTestSlot, busyTestSlot, coldTestSlot}, 2, none, 1},
+		{"a draining slot ranks below a busy live stream", governorCooling,
+			[]func() *streamSlot{drainingTestSlot, coldTestSlot, busyTestSlot}, 0, none, 2},
+		{"probe in flight prefers the live stream", governorProbing,
+			[]func() *streamSlot{creatingTestSlot, coldTestSlot, liveTestSlot}, 1, none, 2},
+		{"a busy live stream beats the probe being created", governorProbing,
+			[]func() *streamSlot{creatingTestSlot, busyTestSlot, coldTestSlot}, 0, none, 1},
+		{"the caller's own creation comes first", governorProbing,
+			[]func() *streamSlot{busyTestSlot, creatingTestSlot}, 0, 1, 1},
+		{"without a live stream a slot without one is chosen", governorCooling,
+			[]func() *streamSlot{drainingTestSlot, coldTestSlot, coldTestSlot}, 0, none, 1},
+		{"a retiring stream is not live", governorCooling,
+			[]func() *streamSlot{retiringTestSlot, coldTestSlot}, 0, none, 1},
+		{"a retired stream is not live", governorCooling,
+			[]func() *streamSlot{retiredTestSlot, coldTestSlot}, 0, none, 1},
+		{"cooldown passed", governorCooled,
+			[]func() *streamSlot{busyTestSlot, coldTestSlot}, 0, none, 1},
+		{"no streak", governorIdle,
+			[]func() *streamSlot{busyTestSlot, coldTestSlot}, 0, none, 1},
+		{"probe flag outside a streak", governorStaleProbe,
+			[]func() *streamSlot{busyTestSlot, coldTestSlot}, 0, none, 1},
+		{"probe flag before the streak gates creations", governorEarlyProbe,
+			[]func() *streamSlot{coldTestSlot, liveTestSlot}, 0, none, 0},
+		{"probe after an exhausted precondition", governorExhaustedProbe,
+			[]func() *streamSlot{coldTestSlot, liveTestSlot}, 0, none, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSelectionWriter(tc.state)
+			slots := make([]*streamSlot, len(tc.slots))
+			for i, slot := range tc.slots {
+				slots[i] = slot()
+				slots[i].index = i
+			}
+			var waitOn *streamSlot
+			if tc.waitOn != none {
+				waitOn = slots[tc.waitOn]
+			}
+			if got := w.selectSlot(slots, tc.start, waitOn); got != slots[tc.want] {
+				t.Errorf("selectSlot chose slot %d, want slot %d", got.index, tc.want)
+			}
+			if _, refusal, _ := w.admitStreamCreation(); (refusal != nil) != tc.state.refused {
+				t.Errorf("admitStreamCreation refusal = %v, want refused = %t", refusal, tc.state.refused)
+			}
+		})
+	}
+}
+
+// waitForAnySlotOrBytes returns at once for a slot without a stream only
+// when that slot could start one. While the governor refuses creations and
+// another slot holds a live stream, the caller waits for that stream's
+// window instead of spinning back into a selection that picks it again.
+func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
+	t.Run("refused with a live stream", func(t *testing.T) {
+		w := newSelectionWriter(governorCooling)
+		kept := busyTestSlot()
+		slots := []*streamSlot{coldTestSlot(), kept}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- w.waitForAnySlotOrBytes(ctx, slots, 0) }()
+		awaitCondition(t, "the caller to wait for the live stream's window", func() bool {
+			select {
+			case err := <-done:
+				t.Fatalf("returned %v while the only live stream's window was full", err)
+			default:
+			}
+			kept.mu.Lock()
+			defer kept.mu.Unlock()
+			return kept.ms.slotSignal != nil
+		})
+		kept.mu.Lock()
+		kept.ms.dispatched = 0
+		w.notifySlotChangeLocked(kept.ms)
+		kept.mu.Unlock()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("returned %v once the live stream's window opened, want nil", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("still waiting after the live stream's window opened")
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		state governorState
+		slots []func() *streamSlot
+	}{
+		{"refused without a live stream", governorCooling, []func() *streamSlot{coldTestSlot, coldTestSlot}},
+		{"refused with only a retiring stream", governorCooling, []func() *streamSlot{coldTestSlot, retiringTestSlot}},
+		{"cooldown passed", governorCooled, []func() *streamSlot{coldTestSlot, busyTestSlot}},
+		{"no streak", governorIdle, []func() *streamSlot{coldTestSlot, busyTestSlot}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSelectionWriter(tc.state)
+			slots := make([]*streamSlot, len(tc.slots))
+			for i, slot := range tc.slots {
+				slots[i] = slot()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := w.waitForAnySlotOrBytes(ctx, slots, 0); err != nil {
+				t.Fatalf("returned %v, want nil at once for a slot that may start a stream", err)
+			}
+		})
+	}
+}
+
+// The terminal verdict one request draws on a stream decides only for the
+// batch's other requests on that stream. A request on another slot's stream
+// that a concurrent retirement cuts off may already have reached the
+// service, so it stays uncertain, and the batch goes back for a replay
+// rather than to the quarantine table.
+func TestWriterPipelinedOutageDoomsOnlyItsOwnStream(t *testing.T) {
+	notFound := tableNotFoundErr(t)
+	doomedRead := make(chan struct{})
+	var readOnce sync.Once
+	newStream := func() stream {
+		closed := make(chan struct{})
+		var closeOnce sync.Once
+		return &funcStream{
+			appendFn: func(_ context.Context, rows [][]byte) (appendResult, error) {
+				var get func() error
+				switch rows[0][0] {
+				case 'w':
+					get = func() error { return nil }
+				case 'a':
+					// The batch's first request dooms its stream.
+					get = func() error {
+						readOnce.Do(func() { close(doomedRead) })
+						return notFound
+					}
+				default:
+					// The batch's request on the other stream ends only when
+					// that stream closes.
+					get = func() error {
+						select {
+						case <-closed:
+							return status.Error(codes.Canceled, "stream closed")
+						case <-time.After(10 * time.Second):
+							return status.Error(codes.DeadlineExceeded, "the test's stream never closed")
+						}
+					}
+				}
+				return &callbackAppendResult{getFn: func(context.Context) (int64, error) { return 0, get() }}, nil
+			},
+			closeFn: func() error {
+				closeOnce.Do(func() { close(closed) })
+				return nil
+			},
+		}
+	}
+	w := &Writer{
+		opts: WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     1,
+			MaxInflightRequests: 8,
+			StreamPoolSize:      2,
+			RetryDisabled:       true,
+			QuarantineEnabled:   true,
+		},
+		factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return newStream(), nil
+		},
+	}
+	defer func() { _ = w.Close() }()
+	ctx := context.Background()
+
+	// Warm both slots up, so the batch's two requests go out on different
+	// streams.
+	for i := range 2 {
+		if out := w.Append(ctx, [][]byte{{'w'}}); out.Err != nil {
+			t.Fatalf("warm-up append %d: %v", i+1, out.Err)
+		}
+	}
+	batch := make(chan AppendOutcome, 1)
+	go func() { batch <- w.Append(ctx, [][]byte{{'a'}, {'x'}}) }()
+	waitClosed(t, doomedRead, "the answer that dooms the first stream")
+	other := w.slots[1]
+	other.mu.Lock()
+	gen := other.ms
+	other.mu.Unlock()
+	if gen == nil {
+		t.Fatal("the second slot has no stream to retire")
+	}
+	w.retireStream(other, gen)
+	if out := awaitOutcome(t, batch, "the batch"); out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("verdict %+v, want uncertain with label %s", out.Verdict, LabelUncertainAck)
+	}
+}
