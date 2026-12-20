@@ -5,12 +5,14 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -30,9 +32,10 @@ const (
 )
 
 var (
-	apidiffWorkflowSHAPinRE      = regexp.MustCompile(`^actions/[a-zA-Z0-9._-]+@[0-9a-f]{40}$`)
-	apidiffBacktickTokenRE       = regexp.MustCompile("`([^`]+)`")
-	apidiffExportedSingleIdentRE = regexp.MustCompile(`^[A-Z][A-Za-z0-9_]*$`)
+	apidiffWorkflowSHAPinRE          = regexp.MustCompile(`^actions/[a-zA-Z0-9._-]+@[0-9a-f]{40}$`)
+	apidiffBacktickTokenRE           = regexp.MustCompile("`([^`]+)`")
+	apidiffExportedSingleIdentRE     = regexp.MustCompile(`^[A-Z][A-Za-z0-9_]*$`)
+	apidiffExportedQualifiedMethodRE = regexp.MustCompile(`^([A-Z][A-Za-z0-9_]*)\.([A-Z][A-Za-z0-9_]*)$`)
 )
 
 type rootPackageExportAudit struct {
@@ -151,9 +154,9 @@ func checkCIAPIDiffJob(ciYAML string) (string, error) {
 	if err := yaml.Unmarshal([]byte(ciYAML), &jobPerms); err != nil {
 		return "", fmt.Errorf("unmarshaling ci.yml job permissions: %w", err)
 	}
-	for scope, level := range jobPerms.Jobs["apidiff"].Permissions {
-		if level != "read" && level != "none" {
-			return "", fmt.Errorf("ci.yml apidiff job grants non-read permission %s: %s", scope, level)
+	if jp := jobPerms.Jobs["apidiff"].Permissions; len(jp) > 0 {
+		if len(jp) != 1 || jp["contents"] != "read" {
+			return "", fmt.Errorf("ci.yml apidiff job permissions = %v, want unset or strictly {contents: read}", jp)
 		}
 	}
 
@@ -192,16 +195,28 @@ func checkCIAPIDiffJob(ciYAML string) (string, error) {
 		uses := strings.TrimSpace(step.Uses)
 		switch {
 		case strings.HasPrefix(uses, "actions/checkout@"):
+			if checkoutIdx >= 0 {
+				return "", fmt.Errorf("ci.yml apidiff job must declare exactly one actions/checkout step")
+			}
 			checkoutIdx = i
 			checkoutUses = uses
 			checkoutStep = step
 		case strings.HasPrefix(uses, "actions/setup-go@"):
+			if setupGoIdx >= 0 {
+				return "", fmt.Errorf("ci.yml apidiff job must declare exactly one actions/setup-go step")
+			}
 			setupGoIdx = i
 			setupGoUses = uses
 			setupGoStep = step
 		case strings.TrimSpace(step.Name) == verifyGoToolchainStepName:
+			if verifyGoIdx >= 0 {
+				return "", fmt.Errorf("ci.yml apidiff job must declare exactly one %s step", verifyGoToolchainStepName)
+			}
 			verifyGoIdx = i
 		case strings.TrimSpace(step.Name) == apidiffCICheckStepName:
+			if checkIdx >= 0 {
+				return "", fmt.Errorf("ci.yml apidiff job must declare exactly one %q step", apidiffCICheckStepName)
+			}
 			checkIdx = i
 			checkStep = step
 		}
@@ -286,16 +301,25 @@ func isCheckoutStepNode(step *yaml.Node) bool {
 	return ok && uses != nil && strings.HasPrefix(uses.Value, "actions/checkout@")
 }
 
+func findMarkdownHeadingBounds(doc, heading string, from int) (start, after int, ok bool) {
+	re := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(heading) + `[ \t]*\r?$`)
+	loc := re.FindStringIndex(doc[from:])
+	if loc == nil {
+		return 0, 0, false
+	}
+	return from + loc[0], from + loc[1], true
+}
+
 func extractMarkdownSection(doc, startHeading, endHeading string) (string, error) {
-	_, rest, ok := strings.Cut(doc, startHeading)
+	_, startAfter, ok := findMarkdownHeadingBounds(doc, startHeading, 0)
 	if !ok {
 		return "", fmt.Errorf("missing heading %q", startHeading)
 	}
-	section, _, ok := strings.Cut(rest, endHeading)
+	endStart, _, ok := findMarkdownHeadingBounds(doc, endHeading, startAfter)
 	if !ok {
 		return "", fmt.Errorf("missing following heading %q after %q", endHeading, startHeading)
 	}
-	return section, nil
+	return doc[startAfter:endStart], nil
 }
 
 func extractBacktickTokens(text string) map[string]bool {
@@ -325,7 +349,7 @@ func checkPublicAPIAuditAndEmbedPolicy(contribMD, stagingMD string, live rootPac
 	}
 
 	apiSectionNorm := normalizeMarkdownWhitespace(apiSection)
-	if strings.Contains(apiSectionNorm, "maintainer-aligned") {
+	if strings.Contains(strings.ToLower(apiSectionNorm), "maintainer-aligned") {
 		return fmt.Errorf("CONTRIBUTING.md must not claim checkapi strategy is already maintainer-aligned")
 	}
 	for _, want := range []string{
@@ -335,9 +359,14 @@ func checkPublicAPIAuditAndEmbedPolicy(contribMD, stagingMD string, live rootPac
 		"configoptional.Optional[exporterhelper.QueueBatchConfig]",
 		"BackOffConfig",
 		"configretry.BackOffConfig",
+		"EndpointConfig.TLS",
+		"configtls.ClientConfig",
+		"CredentialsConfig.JSON",
+		"configopaque.String",
 		"configtelemetry.Level",
 		"./scripts/check_apidiff.sh",
 		"apidiff",
+		"treats imported named types as opaque",
 		"v1.MINOR.PATCH",
 		"add `apidiff` as a required status check in the `main` branch ruleset",
 		"zero exported constants or package variables",
@@ -353,36 +382,41 @@ func checkPublicAPIAuditAndEmbedPolicy(contribMD, stagingMD string, live rootPac
 	}
 
 	auditTokens := extractBacktickTokens(auditSection)
-	liveAll := map[string]bool{}
+	liveFuncsTypes := map[string]bool{}
 	for _, fn := range live.funcs {
-		liveAll[fn] = true
+		liveFuncsTypes[fn] = true
 		if !auditTokens[fn] {
 			return fmt.Errorf("CONTRIBUTING.md root API audit missing backticked live exported function %q", fn)
 		}
 	}
 	for _, tp := range live.types {
-		liveAll[tp] = true
+		liveFuncsTypes[tp] = true
 		if !auditTokens[tp] {
 			return fmt.Errorf("CONTRIBUTING.md root API audit missing backticked live exported type %q", tp)
 		}
 	}
+	liveMethods := map[string]bool{}
 	for recv, methodList := range live.methods {
 		for _, m := range methodList {
-			liveAll[m] = true
-			if !auditTokens[m] {
-				return fmt.Errorf("CONTRIBUTING.md root API audit missing backticked live exported method %s.%s", recv, m)
+			qual := recv + "." + m
+			liveMethods[qual] = true
+			if !auditTokens[qual] {
+				return fmt.Errorf("CONTRIBUTING.md root API audit missing backticked live exported method %q", qual)
 			}
 		}
 	}
-	// Reverse check: every backticked exported Go identifier in the audit table must exist in root AST.
+	// Reverse checks: every backticked exported Go identifier or Type.Method in the audit section must exist in root AST.
 	for _, tok := range slices.Sorted(maps.Keys(auditTokens)) {
-		if apidiffExportedSingleIdentRE.MatchString(tok) && !liveAll[tok] {
-			return fmt.Errorf("CONTRIBUTING.md root API audit lists %q which is not an exported root-package symbol", tok)
+		if apidiffExportedSingleIdentRE.MatchString(tok) && !liveFuncsTypes[tok] {
+			return fmt.Errorf("CONTRIBUTING.md root API audit lists %q which is not an exported root-package function or type", tok)
+		}
+		if apidiffExportedQualifiedMethodRE.MatchString(tok) && !liveMethods[tok] {
+			return fmt.Errorf("CONTRIBUTING.md root API audit lists %q which is not a live exported method", tok)
 		}
 	}
 
 	stagingMDNorm := normalizeMarkdownWhitespace(stagingMD)
-	if strings.Contains(stagingMDNorm, "Maintainer-aligned strategy") || strings.Contains(stagingMDNorm, "maintainer-aligned") {
+	if strings.Contains(strings.ToLower(stagingMDNorm), "maintainer-aligned") {
 		return fmt.Errorf("docs/upstream/contrib-pr-staging.md must not claim checkapi strategy is already maintainer-aligned")
 	}
 	for _, want := range []string{
@@ -487,6 +521,35 @@ func TestAPIDiffCIWorkflowContract(t *testing.T) {
 			want: "want strictly {contents: read}",
 		},
 		{
+			name: "job_extra_read_permission_escalated",
+			yaml: onAPIDiff(func(_ *testing.T, jobNode *yaml.Node) {
+				yamlSetMapValue(jobNode, "permissions", &yaml.Node{
+					Kind: yaml.MappingNode,
+					Content: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "contents"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "read"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "packages"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "read"},
+					},
+				})
+			}),
+			want: "want unset or strictly {contents: read}",
+		},
+		{
+			name: "duplicate_checkout_step",
+			yaml: onAPIDiff(func(t *testing.T, jobNode *yaml.Node) {
+				steps := yamlMustMapValue(t, jobNode, "steps")
+				steps.Content = append(steps.Content, &yaml.Node{
+					Kind: yaml.MappingNode,
+					Content: []*yaml.Node{
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "uses"},
+						{Kind: yaml.ScalarNode, Tag: "!!str", Value: "actions/checkout@v7"},
+					},
+				})
+			}),
+			want: "must declare exactly one actions/checkout step",
+		},
+		{
 			name: "missing_head_pre_v1_fallback",
 			yaml: onAPIDiff(func(t *testing.T, jobNode *yaml.Node) {
 				_, step, _ := yamlFindJobStep(t, jobNode, "apidiff", isAPIDiffCheckStepNode)
@@ -528,7 +591,7 @@ func TestAPIDiffCIWorkflowContract(t *testing.T) {
 		requirePOSIXTool(t, "git")
 		requirePOSIXTool(t, "awk")
 
-		runWorkflowSnippet := func(t *testing.T, tags ...string) string {
+		runWorkflowSnippet := func(t *testing.T, stubExit int, tags ...string) ([]string, int) {
 			t.Helper()
 			repo := t.TempDir()
 			if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("ok\n"), 0o644); err != nil {
@@ -539,7 +602,7 @@ func TestAPIDiffCIWorkflowContract(t *testing.T) {
 			if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			stubCheck := "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' \"$*\" > " + posixSingleQuote(recordedArgs) + "\n"
+			stubCheck := "#!/usr/bin/env bash\nset -euo pipefail\nfor arg in \"$@\"; do\n  printf '%s\\n' \"${arg}\" >> " + posixSingleQuote(recordedArgs) + "\ndone\nexit \"${STUB_EXIT:-0}\"\n"
 			if err := os.WriteFile(filepath.Join(scriptsDir, "check_apidiff.sh"), []byte(stubCheck), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -555,60 +618,89 @@ func TestAPIDiffCIWorkflowContract(t *testing.T) {
 			defer cancel()
 			cmd := newBoundedBashCommand(ctx, "-c", checkScript)
 			cmd.Dir = repo
-			cmd.Env = cleanBashEnv()
+			cmd.Env = cleanBashEnv(fmt.Sprintf("STUB_EXIT=%d", stubExit))
 			out, err := cmd.CombinedOutput()
 			failIfBoundedCommandTimedOut(ctx, t, "ci apidiff live snippet", err, out)
+			exitCode := 0
 			if err != nil {
-				t.Fatalf("live workflow snippet failed: %v\noutput:\n%s", err, out)
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("live workflow snippet failed with non-exit error: %v\noutput:\n%s", err, out)
+				}
+				exitCode = exitErr.ExitCode()
 			}
 			got, readErr := os.ReadFile(recordedArgs)
 			if readErr != nil {
 				t.Fatalf("read recorded args: %v", readErr)
 			}
-			return strings.TrimSpace(string(got))
+			trimmed := strings.TrimRight(string(got), "\r\n")
+			if trimmed == "" {
+				return nil, exitCode
+			}
+			return strings.Split(trimmed, "\n"), exitCode
 		}
 
 		cases := []struct {
-			name string
-			tags []string
-			want string
+			name     string
+			tags     []string
+			stubExit int
+			wantArgs []string
+			wantExit int
 		}{
 			{
-				name: "pre_v1_only",
-				tags: []string{"v0.1.0", "v0.2.0"},
-				want: "--baseline HEAD",
+				name:     "pre_v1_only",
+				tags:     []string{"v0.1.0", "v0.2.0"},
+				wantArgs: []string{"--baseline", "HEAD"},
 			},
 			{
-				name: "pre_v1_with_rc",
-				tags: []string{"v0.2.0", "v1.0.0-rc.1"},
-				want: "--baseline HEAD",
+				name:     "pre_v1_with_rc",
+				tags:     []string{"v0.2.0", "v1.0.0-rc.1"},
+				wantArgs: []string{"--baseline", "HEAD"},
 			},
 			{
-				name: "v1_0_0_beats_rc",
-				tags: []string{"v1.0.0-rc.1", "v1.0.0"},
-				want: "--baseline v1.0.0",
+				name:     "v1_0_0_beats_rc",
+				tags:     []string{"v1.0.0-rc.1", "v1.0.0"},
+				wantArgs: []string{"--baseline", "v1.0.0"},
 			},
 			{
-				name: "ignores_higher_v1_rc",
-				tags: []string{"v1.0.0", "v1.1.0-rc.1"},
-				want: "--baseline v1.0.0",
+				name:     "ignores_higher_v1_rc",
+				tags:     []string{"v1.0.0", "v1.1.0-rc.1"},
+				wantArgs: []string{"--baseline", "v1.0.0"},
 			},
 			{
-				name: "ignores_build_metadata",
-				tags: []string{"v1.0.0", "v1.3.0+meta"},
-				want: "--baseline v1.0.0",
+				name:     "ignores_build_metadata",
+				tags:     []string{"v1.0.0", "v1.3.0+meta"},
+				wantArgs: []string{"--baseline", "v1.0.0"},
 			},
 			{
-				name: "numeric_minor_sorting",
-				tags: []string{"v1.0.0", "v1.9.0", "v1.10.0", "v1.10.0-rc.1"},
-				want: "--baseline v1.10.0",
+				name:     "numeric_minor_sorting",
+				tags:     []string{"v1.0.0", "v1.9.0", "v1.10.0", "v1.10.0-rc.1"},
+				wantArgs: []string{"--baseline", "v1.10.0"},
+			},
+			{
+				name:     "v1_tag_branch_propagates_nonzero_exit",
+				tags:     []string{"v1.0.0"},
+				stubExit: 7,
+				wantArgs: []string{"--baseline", "v1.0.0"},
+				wantExit: 7,
+			},
+			{
+				name:     "head_branch_propagates_nonzero_exit",
+				tags:     []string{"v0.2.0"},
+				stubExit: 7,
+				wantArgs: []string{"--baseline", "HEAD"},
+				wantExit: 7,
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if got := runWorkflowSnippet(t, tc.tags...); got != tc.want {
-					t.Errorf("tags %v invoked check_apidiff.sh with %q, want %q", tc.tags, got, tc.want)
+				gotArgs, gotExit := runWorkflowSnippet(t, tc.stubExit, tc.tags...)
+				if gotExit != tc.wantExit {
+					t.Fatalf("tags %v stubExit=%d exited %d, want %d", tc.tags, tc.stubExit, gotExit, tc.wantExit)
+				}
+				if !slices.Equal(gotArgs, tc.wantArgs) {
+					t.Errorf("tags %v invoked check_apidiff.sh with args %q, want %q", tc.tags, gotArgs, tc.wantArgs)
 				}
 			})
 		}
@@ -648,24 +740,59 @@ func TestPublicAPIAuditAndEmbedPolicyDocs(t *testing.T) {
 		},
 		{
 			name:      "missing_live_exported_func",
-			contribMD: strings.ReplaceAll(contribMD, live.funcs[0], "RemovedFunc"),
+			contribMD: strings.ReplaceAll(contribMD, live.funcs[0], "removed_func"),
 			stagingMD: stagingMD,
 			live:      live,
 			want:      "missing backticked live exported function",
 		},
 		{
+			name:      "missing_live_exported_type",
+			contribMD: strings.ReplaceAll(contribMD, "`WriteConfig`", "`write_config_removed`"),
+			stagingMD: stagingMD,
+			live:      live,
+			want:      "missing backticked live exported type",
+		},
+		{
 			name:      "missing_live_exported_method",
-			contribMD: strings.ReplaceAll(contribMD, "`Validate`", "validate_removed"),
+			contribMD: strings.ReplaceAll(contribMD, "`Config.Validate`", "validate_removed"),
 			stagingMD: stagingMD,
 			live:      live,
 			want:      "Config.Validate",
+		},
+		{
+			name:      "missing_endpoint_has_tls_method",
+			contribMD: strings.ReplaceAll(contribMD, "`EndpointConfig.HasTLSConfig`", "has_tls_removed"),
+			stagingMD: stagingMD,
+			live:      live,
+			want:      "EndpointConfig.HasTLSConfig",
+		},
+		{
+			name:      "wrong_method_receiver",
+			contribMD: strings.ReplaceAll(contribMD, "`EndpointConfig.HasTLSConfig`", "`Config.HasTLSConfig`"),
+			stagingMD: stagingMD,
+			live:      live,
+			want:      "EndpointConfig.HasTLSConfig",
+		},
+		{
+			name:      "missing_configtls_passthrough",
+			contribMD: strings.ReplaceAll(contribMD, "configtls.ClientConfig", "redacted.ClientConfig"),
+			stagingMD: stagingMD,
+			live:      live,
+			want:      "configtls.ClientConfig",
+		},
+		{
+			name:      "missing_configopaque_passthrough",
+			contribMD: strings.ReplaceAll(contribMD, "configopaque.String", "redacted.String"),
+			stagingMD: stagingMD,
+			live:      live,
+			want:      "configopaque.String",
 		},
 		{
 			name:      "stale_symbol_in_audit",
 			contribMD: strings.Replace(contribMD, "`WriteConfig`.", "`WriteConfig`, and `ObsoleteExportedType`.", 1),
 			stagingMD: stagingMD,
 			live:      live,
-			want:      "not an exported root-package symbol",
+			want:      "not an exported root-package function or type",
 		},
 		{
 			name:      "unexpected_exported_const_or_var",

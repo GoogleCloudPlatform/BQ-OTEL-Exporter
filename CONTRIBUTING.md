@@ -300,22 +300,23 @@ excluded from this compatibility check.
 #### Root-package exported symbol audit
 
 The root package exports strictly the factory/wiring functions, configuration
-structs, and self-telemetry view helper below (zero exported constants or
-package variables):
+structs, exported methods, and self-telemetry view helper below (zero exported
+constants or package variables):
 
 - **Functions (6):** `NewFactory`, `CreateDefaultConfig`,
   `CreateTracesExporter`, `CreateLogsExporter`, `CreateMetricsExporter`, and
   `TelemetryViews` (`(level configtelemetry.Level) []sdkmetric.View`).
-- **Types (14):** `Config` (with methods `Unmarshal`, `Validate`, and
-  `ValidateForContract`), `AutoCreateConfig`, `BackpressureConfig`,
-  `CredentialsConfig`, `EndpointConfig`, `KeepaliveConfig`, `LimitsConfig`,
-  `LogsConfig`, `OffloadConfig`, `QuarantineConfig`, `RedactionConfig`,
-  `SearchIndexConfig`, `SignalConfig`, and `WriteConfig`.
+- **Types (14):** `Config` (with methods `Config.Unmarshal`, `Config.Validate`,
+  and `Config.ValidateForContract`), `AutoCreateConfig`, `BackpressureConfig`,
+  `CredentialsConfig`, `EndpointConfig` (with method
+  `EndpointConfig.HasTLSConfig`), `KeepaliveConfig`, `LimitsConfig`, `LogsConfig`,
+  `OffloadConfig`, `QuarantineConfig`, `RedactionConfig`, `SearchIndexConfig`,
+  `SignalConfig`, and `WriteConfig`.
   `(*Config).ValidateForContract` accepts an `internal/schema.Contract`
   parameter whose underlying type is `int`, so external callers could pass
-  untyped integer constants; internal contract values are outside `v1.x`
-  compatibility guarantees, are not tracked by `apidiff`, and may be
-  unexported prior to `v1.0.0`.
+  untyped integer constants; `(*Config).ValidateForContract` itself (along with
+  internal `internal/schema` contract values) is outside `v1.x` compatibility
+  guarantees and may be unexported prior to `v1.0.0`.
 
 #### Upstream Collector pass-through boundary
 
@@ -339,16 +340,27 @@ Collector `0.x` modules and `1.x` modules:
   - **`Config.BackOffConfig` (`configretry.BackOffConfig`)**:
     Re-exported from `go.opentelemetry.io/collector/config/configretry` (`1.x`)
     for native Collector `retry_on_failure` configuration.
+  - **`EndpointConfig.TLS` (`configtls.ClientConfig`)**:
+    Re-exported from `go.opentelemetry.io/collector/config/configtls` (`1.x`) for
+    custom root CAs, mTLS client certificates, server name overrides, and TLS
+    version/cipher configuration (`endpoint.tls`).
+  - **`CredentialsConfig.JSON` (`configopaque.String`)**:
+    Uses `go.opentelemetry.io/collector/config/configopaque` (`1.x`) for redacted
+    inline credential JSON formatting (`credentials.json`).
 
 Google-authored exported symbols and field signatures remain backward-compatible
-across `v1.x` minor releases under `./scripts/check_apidiff.sh`. Breaking
-signature or field changes inside upstream `0.x` Collector pass-through types
+across `v1.x` minor releases under `./scripts/check_apidiff.sh`. Because
+`apidiff` treats imported named types as opaque, internal field additions or
+changes inside upstream `0.x` Collector pass-through types
 (`exporterhelper.TimeoutConfig`, `exporterhelper.QueueBatchConfig`,
-`configtelemetry.Level`) occur only on explicit, coordinated dependency upgrades
-rather than breaking-wrapper churn inside this module. For downstream
-`opentelemetry-collector-contrib` alignment, the wrapper aliases
-`type Config = bqotel.Config` and documents a proposed `checkapi` strategy for
-upstream maintainer review in
+`configtelemetry.Level`) will not fail `./scripts/check_apidiff.sh` and should
+be called out explicitly in release notes, whereas an upstream type rename or
+module relocation alters root-package signatures and fails `apidiff`. Breaking
+changes inside upstream `0.x` Collector pass-through types occur only on
+explicit, coordinated dependency upgrades rather than breaking-wrapper churn
+inside this module. For downstream `opentelemetry-collector-contrib` alignment,
+the wrapper aliases `type Config = bqotel.Config` and documents a proposed
+`checkapi` strategy for upstream maintainer review in
 [`docs/upstream/contrib-pr-staging.md`](docs/upstream/contrib-pr-staging.md).
 
 ## Security and conduct

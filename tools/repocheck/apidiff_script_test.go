@@ -829,10 +829,14 @@ exit 0
 			"APIDIFF_BIN="+fakeBin,
 			"GIT_DIR="+filepath.Join(poisonRepo, ".git"),
 			"GIT_WORK_TREE="+poisonRepo,
+			"GIT_COMMON_DIR="+filepath.Join(poisonRepo, ".git"),
+			"GIT_INDEX_FILE="+filepath.Join(poisonRepo, "missing-index"),
+			"GIT_OBJECT_DIRECTORY="+filepath.Join(poisonRepo, "missing-objects"),
+			"GIT_ALTERNATE_OBJECT_DIRECTORIES="+filepath.Join(poisonRepo, "missing-alt-objects"),
 		)
 		stdout, stderr, err := runBoundedAPIDiffCmd(t, repoRoot, env, scriptPath, "--repo", scratch, "--baseline", "v0.1.0")
 		if err != nil {
-			t.Fatalf("poisoned GIT_DIR/GIT_WORK_TREE broke check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+			t.Fatalf("poisoned GIT_* variables broke check_apidiff.sh: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 		}
 		if !strings.Contains(stdout, "no incompatible exported API changes") {
 			t.Errorf("expected success confirmation in stdout, got %q", stdout)
