@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/component/componentstatus"
+	"go.opentelemetry.io/collector/config/configretry"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.uber.org/zap"
 	"golang.org/x/oauth2/google"
@@ -66,6 +68,44 @@ const scopeRead = "https://www.googleapis.com/auth/bigquery.readonly"
 
 // scopeStorageReadWrite authorizes uploading offloaded payloads to GCS.
 const scopeStorageReadWrite = "https://www.googleapis.com/auth/devstorage.read_write"
+
+// writerRetryHorizon derives the signal writer's retry horizon from the
+// retry_on_failure settings and the attempt timeout. A sustained stream
+// outage stays retryable until it is this old; the first attempt that finds
+// it older fails the batch permanently, so that its rows reach the
+// quarantine table. The exporter sets the horizon only when quarantine is
+// enabled: without it, failing the batch permanently would just drop it
+// before its retry budget runs out.
+//
+// The horizon has to expire before exporterhelper's retry sender gives up,
+// or the batch is dropped instead. The sender gives up once the backoff
+// after a failed attempt would end past max_elapsed_time, so its last
+// attempt fails later than max_elapsed_time less the longest backoff: the
+// larger of initial_interval and max_interval, stretched by
+// randomization_factor. That attempt reaches its verdict at most one
+// timeout before it fails, and an outage the batch's first attempt found
+// began at most one timeout after the batch started, so at the last verdict
+// the outage is older than max_elapsed_time less the longest backoff and
+// two timeouts. That is the horizon: 845s with the default settings, which
+// still rides out a ten-minute outage. A budget too short to leave any gets
+// a 1ns horizon, so only the first failure of an outage is retried.
+//
+// With retries disabled exporterhelper makes a single attempt. With
+// quarantine enabled the writer then fails stream outages permanently from
+// the start instead (WriterOptions.RetryDisabled); without it they stay
+// retryable, so whatever sent the batch can still retry it. With no
+// elapsed-time limit the sender never gives up. Neither has a horizon.
+func writerRetryHorizon(retry configretry.BackOffConfig, attemptTimeout time.Duration) time.Duration {
+	if !retry.Enabled || retry.MaxElapsedTime <= 0 {
+		return 0
+	}
+	longestWait := math.Ceil(float64(max(retry.InitialInterval, retry.MaxInterval, 0)) * (1 + math.Abs(retry.RandomizationFactor)))
+	margin := longestWait + 2*float64(max(attemptTimeout, 0))
+	if margin < float64(retry.MaxElapsedTime) {
+		return retry.MaxElapsedTime - time.Duration(margin)
+	}
+	return time.Nanosecond
+}
 
 // newManagedWriterClient is the external constructor seam. Keeping it narrow
 // lets lifecycle tests prove which context is retained without opening a real
@@ -126,6 +166,9 @@ type signalExporter struct {
 	grpcClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
 	tvfRetryDelay func(int) time.Duration
+	// writerNow replaces the writers' clock in unit tests; nil keeps the
+	// wall clock.
+	writerNow func() time.Time
 
 	// writerMu guards writer and quarantine between concurrent push calls and
 	// shutdown detach. Always released before any network call or wait.
@@ -1365,6 +1408,16 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	}
 
 	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+	// Without quarantine a batch keeps its whole retry budget through a
+	// stream outage, because failing it permanently would only drop it
+	// sooner. For the same reason only a quarantining writer fails stream
+	// outages permanently when retries are disabled: without quarantine a
+	// permanent error would only tell whatever sent the batch not to retry
+	// it. The writer still paces stream recreation either way.
+	var retryHorizon time.Duration
+	if e.cfg.Quarantine.Enabled {
+		retryHorizon = writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout)
+	}
 	primaryWriter := bqi.NewWriter(lifetimeCtx, client, bqi.WriterOptions{
 		Project:             e.cfg.Project,
 		Dataset:             e.cfg.Dataset,
@@ -1379,6 +1432,11 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		Observer:            newWriterObserver(e.tel, signal, metadata.StreamRolePrimary),
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
+		Logger:              e.logger,
+		RetryHorizon:        retryHorizon,
+		RetryDisabled:       !e.cfg.BackOffConfig.Enabled && e.cfg.Quarantine.Enabled,
+		QuarantineEnabled:   e.cfg.Quarantine.Enabled,
+		Now:                 e.writerNow,
 	})
 	e.writerMu.Lock()
 	e.writer = primaryWriter
@@ -1421,6 +1479,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			TraceID:             e.clientAgent(),
 			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
 			Multiplexed:         &qMultiplexed,
+			// Quarantine appends are never retried, so they need no retry
+			// horizon. The recreation cooldown still paces their streams.
+			Logger: e.logger,
+			Now:    e.writerNow,
 		})
 		e.writerMu.Lock()
 		e.quarantine = quarantineWriter
