@@ -268,6 +268,67 @@ func TestClassifyUnexpectedEOFAsRetryableConnection(t *testing.T) {
 	}
 }
 
+// A bare FailedPrecondition names no culprit: it can be the stream, or a
+// project, dataset, or encryption-key precondition that no fresh stream can
+// satisfy. It earns one fresh stream per failure streak. A stream-scoped
+// StorageError detail names the stream, which keeps the ordinary recreate
+// verdict however long the streak runs.
+func TestClassifyMarksGenericFailedPreconditionSingleRecreate(t *testing.T) {
+	tests := map[string]struct {
+		err    error
+		single bool
+	}{
+		"bare failed precondition": {
+			status.Error(codes.FailedPrecondition, "precondition failed"), true,
+		},
+		"failed precondition with an unspecified storage error": {
+			mustStatusWithStorageError(t, codes.FailedPrecondition, "precondition failed", storagepb.StorageError_STORAGE_ERROR_CODE_UNSPECIFIED), true,
+		},
+		"stream finalized": {
+			mustStatusWithStorageError(t, codes.FailedPrecondition, "closed", storagepb.StorageError_STREAM_FINALIZED), false,
+		},
+		"invalid stream state": {
+			mustStatusWithStorageError(t, codes.FailedPrecondition, "bad state", storagepb.StorageError_INVALID_STREAM_STATE), false,
+		},
+		"table not found": {
+			mustStatusWithStorageError(t, codes.NotFound, "table missing", storagepb.StorageError_TABLE_NOT_FOUND), false,
+		},
+		"bare not found": {
+			status.Error(codes.NotFound, "not found"), false,
+		},
+		"schema mismatch extra fields": {
+			mustStatusWithStorageError(t, codes.InvalidArgument, "extra fields present", storagepb.StorageError_SCHEMA_MISMATCH_EXTRA_FIELDS), false,
+		},
+		"schema mismatch message": {
+			status.Error(codes.InvalidArgument, "Schema mismatch for field foo"), false,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := Classify(tc.err)
+			if !got.StreamRecreate {
+				t.Fatalf("stream recreate = false, want true")
+			}
+			if got.SingleRecreate != tc.single {
+				t.Fatalf("single recreate = %v, want %v", got.SingleRecreate, tc.single)
+			}
+		})
+	}
+
+	// The single-recreate cap only ever narrows a recreate verdict.
+	for _, err := range []error{
+		status.Error(codes.PermissionDenied, "nope"),
+		status.Error(codes.Unavailable, "down"),
+		status.Error(codes.InvalidArgument, "malformed row"),
+		mustStatusWithStorageError(t, codes.FailedPrecondition, "cmek missing", storagepb.StorageError_CMEK_NOT_PROVIDED),
+		io.EOF,
+	} {
+		if v := Classify(err); v.SingleRecreate {
+			t.Errorf("Classify(%v) = %+v; single recreate without a stream recreation", err, v)
+		}
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (func() bool {
 		for i := 0; i+len(sub) <= len(s); i++ {
