@@ -133,6 +133,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"endpoint.storage_url":            {Since: "v0.3.0", Stability: stabilityStable},
 	"endpoint.insecure":               {Since: "v0.0.1", Stability: stabilityStable},
 	"endpoint.without_authentication": {Since: "v0.0.1", Stability: stabilityStable},
+	"endpoint.tls":                    {Since: "v0.4.0", Stability: stabilityStable},
 
 	"auto_create.dataset":                {Since: "v0.0.1", Stability: stabilityStable},
 	"auto_create.tables":                 {Since: "v0.0.1", Stability: stabilityStable},
@@ -390,6 +391,8 @@ func TestLiveConfigKeysShape(t *testing.T) {
 	assert.Equal(t, "configoptional.Optional[queuebatch.Config]", live["sending_queue"].Type)
 	assert.Equal(t, defaultUpstream, live["retry_on_failure"].Default)
 	assert.Equal(t, "configretry.BackOffConfig", live["retry_on_failure"].Type)
+	assert.Equal(t, defaultUpstream, live["endpoint.tls"].Default)
+	assert.Equal(t, "configtls.ClientConfig", live["endpoint.tls"].Type)
 
 	for path := range live {
 		assert.NotContains(t, path, "..", path)
