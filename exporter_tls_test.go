@@ -25,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,7 @@ import (
 	grpccreds "google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/resolver"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
@@ -55,6 +57,60 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
+
+// hermeticGRPCResolverRecorder intercepts gRPC's dns:/// and passthrough:///
+// resolvers for client-construction tests targeting non-loopback hostnames so
+// DialPool never spawns background net.(*Resolver).lookupIPAddr /
+// net.dnsPacketRoundTrip goroutines that can outlive ClientConn.Close and
+// flake goleak in CI.
+type hermeticGRPCResolverRecorder struct {
+	mu        sync.Mutex
+	endpoints []string
+}
+
+func (r *hermeticGRPCResolverRecorder) builder(scheme string) resolver.Builder {
+	return captureNoDNSResolverBuilder{scheme: scheme, recorder: r}
+}
+
+func (r *hermeticGRPCResolverRecorder) Endpoints() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.endpoints)
+}
+
+type captureNoDNSResolverBuilder struct {
+	scheme   string
+	recorder *hermeticGRPCResolverRecorder
+}
+
+func (b captureNoDNSResolverBuilder) Build(target resolver.Target, _ resolver.ClientConn, _ resolver.BuildOptions) (resolver.Resolver, error) {
+	b.recorder.mu.Lock()
+	b.recorder.endpoints = append(b.recorder.endpoints, target.Endpoint())
+	b.recorder.mu.Unlock()
+	return noOpGRPCResolver{}, nil
+}
+
+func (b captureNoDNSResolverBuilder) Scheme() string { return b.scheme }
+
+type noOpGRPCResolver struct{}
+
+func (noOpGRPCResolver) ResolveNow(resolver.ResolveNowOptions) {}
+func (noOpGRPCResolver) Close()                                {}
+
+// appendHermeticNoDNSDialOpts appends per-ClientConn gRPC dial options that
+// prevent background UDP DNS lookups and outbound network dials while keeping
+// the caller's writerClientOptions (endpoint, TLS, credentials, cert source)
+// intact.
+func appendHermeticNoDNSDialOpts(opts []option.ClientOption) ([]option.ClientOption, *hermeticGRPCResolverRecorder) {
+	rec := &hermeticGRPCResolverRecorder{}
+	hermetic := append(slices.Clone(opts),
+		option.WithGRPCDialOption(grpc.WithResolvers(rec.builder("dns"), rec.builder("passthrough"))),
+		option.WithGRPCDialOption(grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+			return nil, errors.New("unexpected network dial in client-construction test")
+		})),
+	)
+	return hermetic, rec
+}
 
 type endpointTLSPKI struct {
 	caCert        *x509.Certificate
@@ -2418,11 +2474,21 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		if err != nil {
 			t.Fatalf("writerClientOptions() error = %v", err)
 		}
-		mwClient, err := managedwriter.NewClient(ctx, cfg.Project, writerOpts...)
+		hermeticWriterOpts, noDNS := appendHermeticNoDNSDialOpts(writerOpts)
+		mwClient, err := managedwriter.NewClient(ctx, cfg.Project, hermeticWriterOpts...)
 		if err != nil {
 			t.Fatalf("managedwriter.NewClient(non-GDU, empty URL, explicit mTLS) error = %v", err)
 		}
 		_ = mwClient.Close()
+		eps := noDNS.Endpoints()
+		if len(eps) == 0 {
+			t.Fatal("expected hermetic gRPC resolver to intercept non-GDU endpoint")
+		}
+		for _, ep := range eps {
+			if ep != "bigquerystorage.partner.example:443" {
+				t.Fatalf("gRPC resolved endpoint = %q, want %q", ep, "bigquerystorage.partner.example:443")
+			}
+		}
 
 		offOpts, err := e.offloadClientOptions(ctx)
 		if err != nil {
@@ -2697,11 +2763,21 @@ func TestEndpointTLS_ExplicitCertPinnedDefaultEndpoints(t *testing.T) {
 			if gotGRPC := lastEndpointOpt(writerOpts); gotGRPC != tc.wantGRPCAddr {
 				t.Fatalf("gRPC pinned endpoint = %q, want %q", gotGRPC, tc.wantGRPCAddr)
 			}
-			mwClient, err := managedwriter.NewClient(ctx, cfg.Project, writerOpts...)
+			hermeticWriterOpts, noDNS := appendHermeticNoDNSDialOpts(writerOpts)
+			mwClient, err := managedwriter.NewClient(ctx, cfg.Project, hermeticWriterOpts...)
 			if err != nil {
 				t.Fatalf("managedwriter.NewClient() error = %v", err)
 			}
 			_ = mwClient.Close()
+			eps := noDNS.Endpoints()
+			if len(eps) == 0 {
+				t.Fatal("expected hermetic gRPC resolver to intercept pinned endpoint")
+			}
+			for _, ep := range eps {
+				if ep != tc.wantGRPCAddr {
+					t.Fatalf("gRPC resolved endpoint = %q, want %q", ep, tc.wantGRPCAddr)
+				}
+			}
 		})
 	}
 }
@@ -2962,11 +3038,21 @@ func TestEndpointTLS_WithoutAuthenticationIgnoresADCAndBrokenAmbientConfig(t *te
 	if err != nil {
 		t.Fatalf("partner writerClientOptions() error = %v", err)
 	}
-	pWriter, err := managedwriter.NewClient(ctx, partnerCfg.Project, pWriterOpts...)
+	hermeticPartnerOpts, partnerNoDNS := appendHermeticNoDNSDialOpts(pWriterOpts)
+	pWriter, err := managedwriter.NewClient(ctx, partnerCfg.Project, hermeticPartnerOpts...)
 	if err != nil {
 		t.Fatalf("partner managedwriter.NewClient() error = %v", err)
 	}
 	_ = pWriter.Close()
+	partnerEps := partnerNoDNS.Endpoints()
+	if len(partnerEps) == 0 {
+		t.Fatal("expected hermetic gRPC resolver to intercept partner endpoint")
+	}
+	for _, ep := range partnerEps {
+		if ep != "bigquerystorage.partner.example:443" {
+			t.Fatalf("partner gRPC resolved endpoint = %q, want %q", ep, "bigquerystorage.partner.example:443")
+		}
+	}
 	pOffOpts, err := pe.offloadClientOptions(ctx)
 	if err != nil {
 		t.Fatalf("partner offloadClientOptions() error = %v", err)
