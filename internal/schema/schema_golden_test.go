@@ -526,6 +526,9 @@ func collectDDLCompanionViewsForContract(_ Contract, proj, ds, spansTbl, logsTbl
 		fmt.Sprintf(GenAIAgentTrajectoryViewDDL, proj, ds),
 		fmt.Sprintf(MCPSpansViewDDL, proj, ds, spansTbl),
 		fmt.Sprintf(MCPToolUsageViewDDL, proj, ds),
+		fmt.Sprintf(ServiceSpansViewDDL, proj, ds, spansTbl),
+		fmt.Sprintf(HTTPRequestsViewDDL, proj, ds, spansTbl),
+		fmt.Sprintf(ErrorSummaryViewDDL, proj, ds, spansTbl),
 	}
 	digests := make(map[string]string, len(formattedDDLs))
 	for _, ddl := range formattedDDLs {
@@ -2443,52 +2446,72 @@ func TestV0Alpha3CandidateGoldenMatchesV1PhysicalLayout(t *testing.T) {
 		t.Fatalf("normalized v0alpha3 candidate is not compatible with v1.0.0:\n  - %s", strings.Join(diffs, "\n  - "))
 	}
 
-	// Physical table layouts (fields, types, modes, partitioning, clustering,
-	// search indexes, and normalized labels) and v1.0.0 dedup views must remain
-	// byte-for-byte identical to the frozen v0alpha3 candidate snapshot.
-	rawCandTables, err := json.Marshal(cand.Tables)
-	if err != nil {
-		t.Fatalf("marshal normalized candidate tables: %v", err)
+	// Companion views and TVFs may only evolve additively within v1.0.0. Verify
+	// that v1.0.0 adds only the expected additive companion views and updates
+	// only the allowlisted digests, then copy those exact additive evolutions
+	// onto a clone of cand and compare the entire SchemaSnapshot byte-for-byte.
+	addedCompanionViews := []string{
+		ServiceSpansViewName,
+		HTTPRequestsViewName,
+		ErrorSummaryViewName,
 	}
-	rawV1Tables, err := json.Marshal(v1.Tables)
-	if err != nil {
-		t.Fatalf("marshal v1 tables: %v", err)
+	wantCompanionViews := slices.Sorted(slices.Values(append(slices.Clone(cand.CompanionViews), addedCompanionViews...)))
+	if !slices.Equal(v1.CompanionViews, wantCompanionViews) {
+		t.Fatalf("v1 companion_views = %v, want %v", v1.CompanionViews, wantCompanionViews)
 	}
-	if !bytes.Equal(rawCandTables, rawV1Tables) {
-		t.Fatalf("normalized v0alpha3 candidate physical tables differ from v1.0.0 golden tables")
+	if len(v1.CompanionViewDigests) != len(cand.CompanionViewDigests)+len(addedCompanionViews) {
+		t.Fatalf("v1 companion_view_digests len = %d, want %d (cand %d + %d added)",
+			len(v1.CompanionViewDigests), len(cand.CompanionViewDigests)+len(addedCompanionViews), len(cand.CompanionViewDigests), len(addedCompanionViews))
 	}
-	if !maps.Equal(cand.DedupViewDigests, v1.DedupViewDigests) {
-		t.Fatalf("v0alpha3 candidate dedup_view_digests differ from v1.0.0 golden:\n  cand=%v\n  v1=%v", cand.DedupViewDigests, v1.DedupViewDigests)
-	}
-	if !slices.Equal(cand.CompanionViews, v1.CompanionViews) {
-		t.Fatalf("v0alpha3 candidate companion_views = %v, want %v", cand.CompanionViews, v1.CompanionViews)
-	}
-	if !slices.Equal(cand.CompanionTVFs, v1.CompanionTVFs) {
-		t.Fatalf("v0alpha3 candidate companion_tvfs = %v, want %v", cand.CompanionTVFs, v1.CompanionTVFs)
+	if len(v1.CompanionTVFDigests) != len(cand.CompanionTVFDigests) {
+		t.Fatalf("v1 companion_tvf_digests len = %d, want %d", len(v1.CompanionTVFDigests), len(cand.CompanionTVFDigests))
 	}
 
-	// Companion views and TVFs may only evolve additively within v1.0.0; verify
-	// that every view/TVF outside the additive GenAI v1.40+ log/trajectory
-	// evolutions keeps its exact v0alpha3 digest.
-	additiveViewUpdates := map[string]bool{
-		GenAILogsViewName:            true,
-		GenAIAgentTrajectoryViewName: true,
-	}
-	for name, candDigest := range cand.CompanionViewDigests {
-		v1Digest := v1.CompanionViewDigests[name]
-		if !additiveViewUpdates[name] && candDigest != v1Digest {
-			t.Errorf("unchanged companion view %q digest drifted from v0alpha3 candidate (%s != %s)", name, v1Digest, candDigest)
+	cand.CompanionViews = wantCompanionViews
+	cand.CompanionViewDigests = maps.Clone(cand.CompanionViewDigests)
+	for _, name := range append([]string{
+		GenAILogsViewName,
+		GenAIAgentTrajectoryViewName,
+	}, addedCompanionViews...) {
+		v1Digest, ok := v1.CompanionViewDigests[name]
+		if !ok || v1Digest == "" {
+			t.Fatalf("v1 companion_view_digests missing non-empty digest for %q", name)
 		}
+		cand.CompanionViewDigests[name] = v1Digest
 	}
-	additiveTVFUpdates := map[string]bool{
-		GenAILogsTVFName:            true,
-		GenAIAgentTrajectoryTVFName: true,
-	}
-	for name, candDigest := range cand.CompanionTVFDigests {
-		v1Digest := v1.CompanionTVFDigests[name]
-		if !additiveTVFUpdates[name] && candDigest != v1Digest {
-			t.Errorf("unchanged companion TVF %q digest drifted from v0alpha3 candidate (%s != %s)", name, v1Digest, candDigest)
+
+	cand.CompanionTVFDigests = maps.Clone(cand.CompanionTVFDigests)
+	for _, name := range []string{
+		GenAILogsTVFName,
+		GenAIAgentTrajectoryTVFName,
+	} {
+		v1Digest, ok := v1.CompanionTVFDigests[name]
+		if !ok || v1Digest == "" {
+			t.Fatalf("v1 companion_tvf_digests missing non-empty digest for %q", name)
 		}
+		cand.CompanionTVFDigests[name] = v1Digest
+	}
+
+	rawCand, err := json.Marshal(cand)
+	if err != nil {
+		t.Fatalf("marshal normalized candidate snapshot: %v", err)
+	}
+	rawV1, err := json.Marshal(v1)
+	if err != nil {
+		t.Fatalf("marshal v1 snapshot: %v", err)
+	}
+	if !bytes.Equal(rawCand, rawV1) {
+		diffAt := 0
+		for diffAt < len(rawCand) && diffAt < len(rawV1) && rawCand[diffAt] == rawV1[diffAt] {
+			diffAt++
+		}
+		snip := func(b []byte) string {
+			start := max(0, diffAt-40)
+			end := min(len(b), diffAt+80)
+			return string(b[start:end])
+		}
+		t.Fatalf("normalized v0alpha3 candidate snapshot (%d bytes) differs from v1.0.0 golden snapshot (%d bytes) at byte %d:\ncand: ...%s...\nv1:   ...%s...",
+			len(rawCand), len(rawV1), diffAt, snip(rawCand), snip(rawV1))
 	}
 }
 

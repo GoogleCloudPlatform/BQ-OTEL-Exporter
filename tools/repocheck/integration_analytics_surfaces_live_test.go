@@ -1447,6 +1447,9 @@ func (e *analyticsLiveEnv) verifyPropertyGraphDryRunAndQueries(ctx context.Conte
 	if !ok {
 		t.Fatalf("missing Dataform property graph operations action %s", pgGraphName)
 	}
+	if graphAct.disabled {
+		t.Fatalf("expected %s to remain enabled when enablePropertyGraph=true", pgGraphName)
+	}
 	dfDDL := compileActionScript(t, graphAct, byName, false)
 	e.mustDryRunSQL(ctx, t, "dry-run Dataform "+pgGraphName, dfDDL)
 	e.mustExecSQL(ctx, t, "create Dataform "+pgGraphName, dfDDL)

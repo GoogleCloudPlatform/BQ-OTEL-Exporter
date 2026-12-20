@@ -312,6 +312,9 @@ func TestCompanionViewsMetadata(t *testing.T) {
 				"v_gen_ai_agent_trajectory": fmt.Sprintf(GenAIAgentTrajectoryViewQuery, "proj", "ds"),
 				"v_mcp_spans":               fmt.Sprintf(MCPSpansViewQuery, "proj", "ds", "spans_tbl"),
 				"v_mcp_tool_usage":          fmt.Sprintf(MCPToolUsageViewQuery, "proj", "ds"),
+				"v_service_spans":           fmt.Sprintf(ServiceSpansViewQuery, "proj", "ds", "spans_tbl"),
+				"v_http_requests":           fmt.Sprintf(HTTPRequestsViewQuery, "proj", "ds", "spans_tbl"),
+				"v_error_summary":           fmt.Sprintf(ErrorSummaryViewQuery, "proj", "ds", "spans_tbl"),
 			},
 		},
 		{

@@ -96,8 +96,9 @@ resource "google_bigquery_dataset" "otel" {
 # expiration. require_partition_filter is set on the table itself, because the
 # time_partitioning argument of that name is deprecated.
 
-# otel_spans: 28-column v1.0.0 span table, HOUR- or DAY-partitioned on
-# start_time, clustered by var.spans_clustering (default: service_name, trace_id, name).
+# otel_spans: 28-column v1.0.0 (29-column v1.1.0 with nullable is_truncated) span
+# table, HOUR- or DAY-partitioned on start_time, clustered by
+# var.spans_clustering (default: service_name, trace_id, name).
 resource "google_bigquery_table" "otel_spans" {
   dataset_id          = google_bigquery_dataset.otel.dataset_id
   table_id            = var.spans_table
@@ -190,8 +191,9 @@ resource "google_bigquery_table" "otel_spans" {
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
 }
 
-# otel_logs: 24-column v1.0.0 log table, DAY- or HOUR-partitioned on timestamp,
-# clustered by var.logs_clustering (default: service_name, trace_id, severity_number).
+# otel_logs: 24-column v1.0.0 (25-column v1.1.0 with nullable is_truncated) log
+# table, DAY- or HOUR-partitioned on timestamp, clustered by var.logs_clustering
+# (default: service_name, trace_id, severity_number).
 resource "google_bigquery_table" "otel_logs" {
   dataset_id          = google_bigquery_dataset.otel.dataset_id
   table_id            = var.logs_table
@@ -248,8 +250,9 @@ resource "google_bigquery_table" "otel_logs" {
   depends_on = [google_kms_crypto_key_iam_member.bq_encryptor]
 }
 
-# otel_metrics: 37-column v1.0.0 metric data-point table, daily-partitioned on
-# timestamp, clustered by (service_name, metric_name, metric_type).
+# otel_metrics: 37-column v1.0.0 (38-column v1.1.0 with nullable is_truncated)
+# metric data-point table, daily-partitioned on timestamp, clustered by
+# (service_name, metric_name, metric_type).
 resource "google_bigquery_table" "otel_metrics" {
   dataset_id          = google_bigquery_dataset.otel.dataset_id
   table_id            = var.metrics_table
@@ -2027,6 +2030,229 @@ resource "google_bigquery_table" "v_mcp_tool_usage" {
         p95_duration_ms,
         p99_duration_ms
       FROM mcp_tool_agg
+    EOT
+  }
+}
+
+resource "google_bigquery_table" "v_service_spans" {
+  dataset_id = google_bigquery_dataset.otel.dataset_id
+  table_id   = "v_service_spans"
+
+  deletion_protection = false
+  labels              = var.labels
+
+  view {
+    use_legacy_sql = false
+    query          = <<EOT
+      SELECT
+        start_time,
+        end_time,
+        duration_nano,
+        ROUND(duration_nano / 1e6, 3) AS duration_ms,
+        trace_id,
+        span_id,
+        parent_span_id,
+        service_name,
+        name AS span_name,
+        kind AS span_kind,
+        kind_name AS span_kind_name,
+        status.code AS status_code,
+        status.message AS status_message,
+        -- Promoted OTel HTTP, URL, and server semantic convention attributes (v1.45.0)
+        JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+        LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+        JSON_VALUE(attributes, '$."http.route"') AS http_route,
+        JSON_VALUE(attributes, '$."url.path"') AS url_path,
+        JSON_VALUE(attributes, '$."url.scheme"') AS url_scheme,
+        JSON_VALUE(attributes, '$."url.full"') AS url_full,
+        JSON_VALUE(attributes, '$."server.address"') AS server_address,
+        LAX_INT64(attributes['server.port']) AS server_port,
+        -- Promoted OTel RPC semantic convention attributes (v1.45.0 with pre-v1.39 fallbacks)
+        COALESCE(
+          JSON_VALUE(attributes, '$."rpc.system.name"'),
+          JSON_VALUE(attributes, '$."rpc.system"')
+        ) AS rpc_system,
+        JSON_VALUE(attributes, '$."rpc.service"') AS rpc_service,
+        JSON_VALUE(attributes, '$."rpc.method"') AS rpc_method,
+        COALESCE(
+          JSON_VALUE(attributes, '$."rpc.status_code"'),
+          JSON_VALUE(attributes, '$."rpc.response.status_code"'),
+          JSON_VALUE(attributes, '$."rpc.grpc.status_code"')
+        ) AS rpc_status_code,
+        -- Error classification (explicit OTel StatusCodeOk = 1 suppresses inferred errors)
+        JSON_VALUE(attributes, '$."error.type"') AS error_type,
+        (
+          COALESCE(status.code = 2, FALSE)
+          OR (
+            COALESCE(status.code, 0) <> 1
+            AND (
+              JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+              OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+            )
+          )
+        ) AS is_error,
+        -- Raw attribute, resource, and scope bags
+        attributes,
+        resource,
+        instrumentation_scope
+      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`
+    EOT
+  }
+}
+
+resource "google_bigquery_table" "v_http_requests" {
+  dataset_id = google_bigquery_dataset.otel.dataset_id
+  table_id   = "v_http_requests"
+
+  deletion_protection = false
+  labels              = var.labels
+
+  view {
+    use_legacy_sql = false
+    query          = <<EOT
+      SELECT
+        start_time,
+        end_time,
+        duration_nano,
+        ROUND(duration_nano / 1e6, 3) AS duration_ms,
+        trace_id,
+        span_id,
+        parent_span_id,
+        service_name,
+        name AS span_name,
+        kind AS span_kind,
+        kind_name AS span_kind_name,
+        status.code AS status_code,
+        status.message AS status_message,
+        -- Promoted OTel HTTP, URL, and server semantic convention attributes (v1.45.0)
+        JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+        LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+        CASE
+          WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 100 AND 199 THEN '1xx'
+          WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 200 AND 299 THEN '2xx'
+          WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 300 AND 399 THEN '3xx'
+          WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 400 AND 499 THEN '4xx'
+          WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599 THEN '5xx'
+          ELSE NULL
+        END AS http_status_class,
+        JSON_VALUE(attributes, '$."http.route"') AS http_route,
+        JSON_VALUE(attributes, '$."url.path"') AS url_path,
+        JSON_VALUE(attributes, '$."url.scheme"') AS url_scheme,
+        JSON_VALUE(attributes, '$."url.full"') AS url_full,
+        JSON_VALUE(attributes, '$."server.address"') AS server_address,
+        LAX_INT64(attributes['server.port']) AS server_port,
+        -- Error classification (explicit OTel StatusCodeOk = 1 suppresses inferred errors)
+        JSON_VALUE(attributes, '$."error.type"') AS error_type,
+        (
+          COALESCE(status.code = 2, FALSE)
+          OR (
+            COALESCE(status.code, 0) <> 1
+            AND (
+              JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+              OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+            )
+          )
+        ) AS is_error,
+        -- Raw attribute, resource, and scope bags
+        attributes,
+        resource,
+        instrumentation_scope
+      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`
+      WHERE JSON_VALUE(attributes, '$."http.request.method"') IS NOT NULL
+         OR JSON_VALUE(attributes, '$."http.route"') IS NOT NULL
+         OR LAX_INT64(attributes['http.response.status_code']) IS NOT NULL
+    EOT
+  }
+}
+
+resource "google_bigquery_table" "v_error_summary" {
+  dataset_id = google_bigquery_dataset.otel.dataset_id
+  table_id   = "v_error_summary"
+
+  deletion_protection = false
+  labels              = var.labels
+
+  view {
+    use_legacy_sql = false
+    query          = <<EOT
+      WITH span_red AS (
+        SELECT
+          start_time,
+          service_name,
+          name AS span_name,
+          kind AS span_kind,
+          JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+          JSON_VALUE(attributes, '$."http.route"') AS http_route,
+          COALESCE(
+            JSON_VALUE(attributes, '$."rpc.system.name"'),
+            JSON_VALUE(attributes, '$."rpc.system"')
+          ) AS rpc_system,
+          JSON_VALUE(attributes, '$."rpc.method"') AS rpc_method,
+          JSON_VALUE(attributes, '$."error.type"') AS error_type,
+          LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+          ROUND(duration_nano / 1e6, 3) AS duration_ms,
+          (
+            COALESCE(status.code = 2, FALSE)
+            OR (
+              COALESCE(status.code, 0) <> 1
+              AND (
+                JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+                OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+              )
+            )
+          ) AS is_error
+        FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`
+      ),
+      error_agg AS (
+        SELECT
+          TIMESTAMP_TRUNC(start_time, HOUR) AS usage_hour,
+          service_name,
+          span_name,
+          span_kind,
+          http_request_method,
+          http_route,
+          rpc_system,
+          rpc_method,
+          COUNT(*) AS span_count,
+          COUNTIF(is_error) AS error_count,
+          COUNTIF(is_error AND error_type IS NOT NULL) AS typed_error_count,
+          COUNTIF(is_error AND COALESCE(http_response_status_code BETWEEN 500 AND 599, FALSE)) AS http_5xx_count,
+          APPROX_TOP_COUNT(IF(is_error, error_type, NULL), 6) AS raw_top_error_types,
+          SAFE_DIVIDE(COUNTIF(is_error), COUNT(*)) AS error_rate,
+          ROUND(AVG(duration_ms), 3) AS avg_duration_ms,
+          APPROX_QUANTILES(duration_ms, 100)[OFFSET(50)] AS p50_duration_ms,
+          APPROX_QUANTILES(duration_ms, 100)[OFFSET(95)] AS p95_duration_ms,
+          APPROX_QUANTILES(duration_ms, 100)[OFFSET(99)] AS p99_duration_ms
+        FROM span_red
+        GROUP BY usage_hour, service_name, span_name, span_kind, http_request_method, http_route, rpc_system, rpc_method
+        HAVING COUNTIF(is_error) > 0
+      )
+      SELECT
+        usage_hour,
+        service_name,
+        span_name,
+        span_kind,
+        http_request_method,
+        http_route,
+        rpc_system,
+        rpc_method,
+        span_count,
+        error_count,
+        typed_error_count,
+        http_5xx_count,
+        ARRAY(
+          SELECT AS STRUCT x.value, x.count
+          FROM UNNEST(raw_top_error_types) AS x
+          WHERE x.value IS NOT NULL
+          ORDER BY x.count DESC, x.value ASC
+          LIMIT 5
+        ) AS top_error_types,
+        error_rate,
+        avg_duration_ms,
+        p50_duration_ms,
+        p95_duration_ms,
+        p99_duration_ms
+      FROM error_agg
     EOT
   }
 }

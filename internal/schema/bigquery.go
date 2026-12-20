@@ -487,17 +487,21 @@ var SpanCompanionViewOrder = []string{
 	GenAIAgentTrajectoryViewName,
 	MCPSpansViewName,
 	MCPToolUsageViewName,
+	ServiceSpansViewName,
+	HTTPRequestsViewName,
+	ErrorSummaryViewName,
 }
 
 // CompanionViewsMetadata builds the optional companion views of one signal,
 // keyed by view name, for the active default contract: otel_spans_as_allspans,
 // v_gen_ai_spans, v_gen_ai_model_costs, v_gen_ai_sessions,
-// v_gen_ai_tool_usage, v_gen_ai_agent_trajectory, v_mcp_spans, and
-// v_mcp_tool_usage for traces, and otel_logs_as_alllogs (over raw otel_logs)
-// plus v_gen_ai_logs for logs. Except for otel_logs_as_alllogs, the views
-// read the dedup views, never the raw tables, and v_gen_ai_logs reads the span
-// dedup view as well as the log one, so v_gen_ai_logs can only be created once
-// the span dedup view exists.
+// v_gen_ai_tool_usage, v_gen_ai_agent_trajectory, v_mcp_spans,
+// v_mcp_tool_usage, v_service_spans, v_http_requests, and v_error_summary for
+// traces, and otel_logs_as_alllogs (over raw otel_logs) plus v_gen_ai_logs for
+// logs. Except for otel_logs_as_alllogs, the views read the dedup views, never
+// the raw tables, and v_gen_ai_logs reads the span dedup view as well as the
+// log one, so v_gen_ai_logs can only be created once the span dedup view
+// exists.
 func CompanionViewsMetadata(
 	project, dataset, spansTable, logsTable string, isSpans bool,
 ) map[string]*bq.TableMetadata {
@@ -522,6 +526,9 @@ func CompanionViewsMetadataForContract(
 			GenAIAgentTrajectoryViewName: view(fmt.Sprintf(GenAIAgentTrajectoryViewQuery, project, dataset)),
 			MCPSpansViewName:             view(fmt.Sprintf(MCPSpansViewQuery, project, dataset, spansTable)),
 			MCPToolUsageViewName:         view(fmt.Sprintf(MCPToolUsageViewQuery, project, dataset)),
+			ServiceSpansViewName:         view(fmt.Sprintf(ServiceSpansViewQuery, project, dataset, spansTable)),
+			HTTPRequestsViewName:         view(fmt.Sprintf(HTTPRequestsViewQuery, project, dataset, spansTable)),
+			ErrorSummaryViewName:         view(fmt.Sprintf(ErrorSummaryViewQuery, project, dataset, spansTable)),
 		}
 	}
 	return map[string]*bq.TableMetadata{

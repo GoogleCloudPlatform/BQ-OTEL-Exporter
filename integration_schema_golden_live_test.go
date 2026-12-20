@@ -416,6 +416,24 @@ func buildGoldenParityTraces(now time.Time) ptrace.Traces {
 	attrs.PutInt("gen_ai.usage.input_tokens", 12)
 	attrs.PutInt("gen_ai.usage.output_tokens", 6)
 
+	// HTTP error span ensures v_service_spans, v_http_requests, and
+	// v_error_summary deterministically return >= 1 row in live parity runs.
+	httpErr := spans.AppendEmpty()
+	httpErr.SetName("POST /v1/chat")
+	httpErr.SetKind(ptrace.SpanKindServer)
+	httpErr.SetTraceID(pcommon.TraceID{2})
+	httpErr.SetSpanID(pcommon.SpanID{2})
+	httpErr.SetStartTimestamp(pcommon.NewTimestampFromTime(now.Add(-250 * time.Millisecond)))
+	httpErr.SetEndTimestamp(pcommon.NewTimestampFromTime(now))
+	httpErr.Status().SetCode(ptrace.StatusCodeError)
+	httpErr.Status().SetMessage("upstream unavailable")
+	httpAttrs := httpErr.Attributes()
+	httpAttrs.PutStr("http.request.method", "POST")
+	httpAttrs.PutStr("http.route", "/v1/chat")
+	httpAttrs.PutStr("url.path", "/v1/chat")
+	httpAttrs.PutInt("http.response.status_code", 503)
+	httpAttrs.PutStr("error.type", "503")
+
 	// Zero TraceID and SpanID triggers pre-append rejection so a real row is
 	// written via Storage Write API to otel_quarantine as well.
 	quarantined := spans.AppendEmpty()
@@ -1169,7 +1187,9 @@ func viewLiveFilterClause(viewName string) string {
 		schema.SpansAsAllSpansViewName,
 		schema.GenAISpansViewName,
 		schema.GenAIAgentTrajectoryViewName,
-		schema.MCPSpansViewName:
+		schema.MCPSpansViewName,
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName:
 		return "start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 25 HOUR)"
 	case "otel_logs_dedup",
 		"otel_metrics_dedup",
@@ -1181,7 +1201,8 @@ func viewLiveFilterClause(viewName string) string {
 		return "metric_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 25 HOUR)"
 	case schema.GenAIModelCostsViewName,
 		schema.GenAIToolUsageViewName,
-		schema.MCPToolUsageViewName:
+		schema.MCPToolUsageViewName,
+		schema.ErrorSummaryViewName:
 		return "usage_hour >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 25 HOUR)"
 	case schema.GenAISessionsViewName:
 		return "session_start_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 2 DAY)"

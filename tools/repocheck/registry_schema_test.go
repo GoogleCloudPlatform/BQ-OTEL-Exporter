@@ -201,8 +201,11 @@ func TestOpenTelemetryRegistryEntryAndReleaseDocs(t *testing.T) {
 		schema.GenAIAgentTrajectoryViewName: true,
 		schema.MCPSpansViewName:             true,
 		schema.MCPToolUsageViewName:         true,
+		schema.ServiceSpansViewName:         true,
+		schema.HTTPRequestsViewName:         true,
+		schema.ErrorSummaryViewName:         true,
 	}
-	viewIdentRe := regexp.MustCompile("`((?:v_gen_ai_|v_mcp_)[a-z0-9_]+)`")
+	viewIdentRe := regexp.MustCompile("`((?:v_gen_ai_|v_mcp_|v_service_|v_http_|v_error_)[a-z0-9_]+)`")
 	for _, docPath := range []string{"CHANGELOG.md", "docs/provenance.md"} {
 		docText := testsupport.ReadRepoText(t, docPath)
 		for _, bad := range []string{
@@ -221,6 +224,18 @@ func TestOpenTelemetryRegistryEntryAndReleaseDocs(t *testing.T) {
 			if !knownCompanionViews[m[1]] {
 				t.Errorf("%s references unknown companion view %q", docPath, m[1])
 			}
+		}
+	}
+
+	// Negative control: typos of the RED companion view names must be matched
+	// by viewIdentRe and rejected as unknown companion views.
+	for _, typo := range []string{"v_service_span", "v_http_request", "v_error_summaries"} {
+		matches := viewIdentRe.FindAllStringSubmatch("`"+typo+"`", -1)
+		if len(matches) != 1 || matches[0][1] != typo {
+			t.Fatalf("viewIdentRe did not capture typo %q (matches=%v)", typo, matches)
+		}
+		if knownCompanionViews[matches[0][1]] {
+			t.Fatalf("knownCompanionViews unexpectedly contains typo %q", typo)
 		}
 	}
 }
