@@ -209,6 +209,7 @@ type tlsRecordingWriteServer struct {
 	appendCount     int
 	peerCNs         []string
 	authHeaders     []string
+	userAgents      []string
 	streamNames     []string
 	tlsVersions     []uint16
 }
@@ -233,10 +234,13 @@ func (s *tlsRecordingWriteServer) AppendRows(stream storagepb.BigQueryWrite_Appe
 			}
 		}
 	}
-	var authHeader string
+	var authHeader, userAgent string
 	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {
 		if vals := md.Get("authorization"); len(vals) > 0 {
 			authHeader = vals[0]
+		}
+		if vals := md.Get("user-agent"); len(vals) > 0 {
+			userAgent = vals[0]
 		}
 	}
 	for {
@@ -251,6 +255,9 @@ func (s *tlsRecordingWriteServer) AppendRows(stream storagepb.BigQueryWrite_Appe
 		s.appendCount++
 		s.peerCNs = append(s.peerCNs, peerCN)
 		s.authHeaders = append(s.authHeaders, authHeader)
+		if userAgent != "" {
+			s.userAgents = append(s.userAgents, userAgent)
+		}
 		s.tlsVersions = append(s.tlsVersions, tlsVersion)
 		if req.GetWriteStream() != "" {
 			s.streamNames = append(s.streamNames, req.GetWriteStream())
@@ -697,7 +704,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("metadataClientOptions(no SNI) error = %v", err)
 		}
-		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, append(badMetaOpts, option.WithoutAuthentication())...)
+		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, badMetaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin(no SNI) error = %v", err)
 		}
@@ -751,7 +758,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("metadataClientOptions(with SNI) error = %v", err)
 		}
-		okAdmin, err := newDestinationAdmin(context.Background(), okCfg.Project, okCfg.Dataset, append(okMetaOpts, option.WithoutAuthentication())...)
+		okAdmin, err := newDestinationAdmin(context.Background(), okCfg.Project, okCfg.Dataset, okMetaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin(with SNI) error = %v", err)
 		}
@@ -831,7 +838,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("metadataClientOptions(TLS 1.2 server) error = %v", err)
 		}
-		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, append(badMetaOpts, option.WithoutAuthentication())...)
+		badAdmin, err := newDestinationAdmin(context.Background(), badCfg.Project, badCfg.Dataset, badMetaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin(TLS 1.2 server) error = %v", err)
 		}
@@ -1709,10 +1716,30 @@ func TestEndpointTLS_CountingServerCredsRemoteAlerts(t *testing.T) {
 	}
 }
 
+func stripADCForTest(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var mdsHits atomic.Int32
+	fakeMDS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mdsHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(fakeMDS.Close)
+
+	emptyHome := t.TempDir()
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("HOME", emptyHome)
+	t.Setenv("XDG_CONFIG_HOME", emptyHome)
+	t.Setenv("APPDATA", emptyHome)
+	t.Setenv("USERPROFILE", emptyHome)
+	t.Setenv("GCE_METADATA_HOST", strings.TrimPrefix(fakeMDS.URL, "http://"))
+	return &mdsHits
+}
+
 // TestEndpointTLS_ClientCertReloadInterval verifies that endpoint.tls
 // reload_interval lazily reloads rotated client cert/key files on subsequent
 // TLS handshakes while reusing the exporter's cached *tls.Config.
 func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
+	mdsHits := stripADCForTest(t)
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
@@ -1871,6 +1898,9 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	}
 	if gotGRPCV2 != cnV2 {
 		t.Fatalf("post-rotation gRPC handshake peer CN = %q, want %q after reload_interval", gotGRPCV2, cnV2)
+	}
+	if hits := mdsHits.Load(); hits != 0 {
+		t.Fatalf("ADC metadata server hits = %d, want 0 when endpoint.without_authentication is true", hits)
 	}
 }
 
@@ -2673,5 +2703,281 @@ func TestEndpointTLS_ExplicitCertPinnedDefaultEndpoints(t *testing.T) {
 			}
 			_ = mwClient.Close()
 		})
+	}
+}
+
+func TestEndpointTLS_WithoutAuthenticationIgnoresADCAndBrokenAmbientConfig(t *testing.T) {
+	mode := os.Getenv("BQ_TEST_WITHOUT_AUTH_STRIPPED_ADC_MODE")
+	if mode == "" {
+		badCfg := filepath.Join(t.TempDir(), "broken-cert-config.json")
+		if err := os.WriteFile(badCfg, []byte("{not-valid-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "ci_no_adc_default_env", mode: "default"},
+			{name: "e1_no_adc_broken_ambient_cert", mode: "E1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				emptyHome := t.TempDir()
+				cmd := exec.CommandContext(
+					t.Context(),
+					os.Args[0],
+					"-test.run=^TestEndpointTLS_WithoutAuthenticationIgnoresADCAndBrokenAmbientConfig$",
+					"-test.v",
+					"-test.timeout=30s",
+				)
+				env := envWithoutKeys(
+					"GOOGLE_APPLICATION_CREDENTIALS",
+					"HOME",
+					"XDG_CONFIG_HOME",
+					"APPDATA",
+					"USERPROFILE",
+					"GCE_METADATA_HOST",
+					"GOOGLE_API_USE_CLIENT_CERTIFICATE",
+					"GOOGLE_API_CERTIFICATE_CONFIG",
+					"GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+				)
+				env = append(env,
+					"BQ_TEST_WITHOUT_AUTH_STRIPPED_ADC_MODE="+tc.mode,
+					"BQ_TEST_BAD_CERT_CONFIG="+badCfg,
+					"HOME="+emptyHome,
+					"XDG_CONFIG_HOME="+emptyHome,
+					"APPDATA="+emptyHome,
+					"USERPROFILE="+emptyHome,
+				)
+				if tc.mode == "E1" {
+					env = append(env, "GOOGLE_API_USE_CLIENT_CERTIFICATE=true")
+				}
+				cmd.Env = env
+				output, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("subprocess %s failed: %v\n%s", tc.mode, err, output)
+				}
+				if !strings.Contains(string(output), "--- PASS: TestEndpointTLS_WithoutAuthenticationIgnoresADCAndBrokenAmbientConfig") {
+					t.Fatalf("subprocess %s did not execute test:\n%s", tc.mode, output)
+				}
+			})
+		}
+		return
+	}
+
+	mdsHits := stripADCForTest(t)
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	if mode == "E1" {
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", os.Getenv("BQ_TEST_BAD_CERT_CONFIG"))
+	}
+
+	pki := newEndpointTLSPKI(t)
+	const wantUA = "no-auth-platform/1.0"
+
+	var (
+		restHits atomic.Int32
+		restCN   atomic.Value
+		restAuth atomic.Value
+		restUA   atomic.Value
+	)
+	adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		restHits.Add(1)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			restCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		restAuth.Store(r.Header.Get("Authorization"))
+		restUA.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`))
+	}))
+	adminSrv.EnableHTTP2 = true
+	adminSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	adminSrv.StartTLS()
+	t.Cleanup(adminSrv.Close)
+
+	grpcAddr, grpcRec := startTLSWriteGRPCServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	})
+
+	var (
+		gcsHits atomic.Int32
+		gcsCN   atomic.Value
+		gcsAuth atomic.Value
+		gcsUA   atomic.Value
+	)
+	gcsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/upload/storage/v1/b/unauth-adc-stripped/o" {
+			http.NotFound(w, r)
+			return
+		}
+		gcsHits.Add(1)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			gcsCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		gcsAuth.Store(r.Header.Get("Authorization"))
+		gcsUA.Store(r.Header.Get("User-Agent"))
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"generation":"77","updated":"2026-12-20T00:00:00Z"}`)
+	}))
+	gcsSrv.EnableHTTP2 = true
+	gcsSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	gcsSrv.StartTLS()
+	t.Cleanup(gcsSrv.Close)
+
+	cfg := validConfig()
+	cfg.UserAgent = wantUA
+	cfg.Endpoint.URL = grpcAddr
+	cfg.Endpoint.AdminURL = adminSrv.URL
+	cfg.Endpoint.StorageURL = gcsSrv.URL
+	cfg.Endpoint.WithoutAuthentication = true
+	cfg.Offload.Enabled = true
+	cfg.Offload.Bucket = "unauth-adc-stripped"
+	cfg.Offload.MinBytes = 64
+	cfg.Offload.MaxObjectBytes = 1024 * 1024
+	cfg.Write.ConnectionPoolSize = 1
+	cfg.Write.EnableMultiplexing = false
+	cfg.Endpoint.TLS = configtls.ClientConfig{
+		Config: configtls.Config{
+			CAFile:   pki.caFile,
+			CertFile: pki.clientCertF,
+			KeyFile:  pki.clientKeyF,
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate() error = %v", err)
+	}
+
+	e, err := newTracesExporter(
+		component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+		cfg,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	metaOpts, err := e.metadataClientOptions(ctx)
+	if err != nil {
+		t.Fatalf("metadataClientOptions() error = %v", err)
+	}
+	admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset, metaOpts...)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin() error = %v", err)
+	}
+	if _, err := admin.DatasetMetadata(ctx); err != nil {
+		_ = admin.Close()
+		t.Fatalf("DatasetMetadata() error = %v", err)
+	}
+	_ = admin.Close()
+
+	if restHits.Load() != 1 {
+		t.Fatalf("REST hits = %d, want 1", restHits.Load())
+	}
+	if gotCN, _ := restCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("REST mTLS peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+	if gotAuth, _ := restAuth.Load().(string); gotAuth != "" {
+		t.Fatalf("REST Authorization = %q, want empty", gotAuth)
+	}
+	if gotUA, _ := restUA.Load().(string); !strings.Contains(gotUA, wantUA) {
+		t.Fatalf("REST User-Agent = %q, want substring %q", gotUA, wantUA)
+	}
+
+	if err := e.start(ctx, nil); err != nil {
+		t.Fatalf("e.start() error = %v", err)
+	}
+	defer func() { _ = e.shutdown(context.Background()) }()
+	td := newTestTraces(1)
+	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("d", 256))
+	if err := e.pushTraceData(ctx, td); err != nil {
+		t.Fatalf("e.pushTraceData() error = %v", err)
+	}
+
+	if gcsHits.Load() != 1 {
+		t.Fatalf("GCS offload hits = %d, want 1", gcsHits.Load())
+	}
+	if gotCN, _ := gcsCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("GCS offload mTLS peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+	if gotAuth, _ := gcsAuth.Load().(string); gotAuth != "" {
+		t.Fatalf("GCS offload Authorization = %q, want empty", gotAuth)
+	}
+	if gotUA, _ := gcsUA.Load().(string); !strings.Contains(gotUA, wantUA) {
+		t.Fatalf("GCS offload User-Agent = %q, want substring %q", gotUA, wantUA)
+	}
+
+	grpcRec.mu.Lock()
+	gotCount := grpcRec.appendCount
+	gotCNs := append([]string(nil), grpcRec.peerCNs...)
+	gotAuths := append([]string(nil), grpcRec.authHeaders...)
+	gotUAs := append([]string(nil), grpcRec.userAgents...)
+	grpcRec.mu.Unlock()
+	if gotCount != 1 || len(gotCNs) != 1 || gotCNs[0] != pki.clientCN {
+		t.Fatalf("gRPC count=%d cns=%v, want 1 and [%q]", gotCount, gotCNs, pki.clientCN)
+	}
+	for _, authHdr := range gotAuths {
+		if authHdr != "" {
+			t.Fatalf("gRPC Authorization headers = %v, want empty", gotAuths)
+		}
+	}
+	if len(gotUAs) == 0 || !strings.Contains(gotUAs[0], wantUA) {
+		t.Fatalf("gRPC User-Agents = %v, want substring %q", gotUAs, wantUA)
+	}
+
+	// Verify non-GDU universe_domain with empty endpoints and WithoutAuthentication
+	// also constructs REST, Storage Write, and GCS clients without touching ADC.
+	partnerCfg := validConfig()
+	partnerCfg.Credentials.UniverseDomain = "partner.example"
+	partnerCfg.Endpoint.WithoutAuthentication = true
+	partnerCfg.Offload.Enabled = true
+	partnerCfg.Offload.Bucket = "partner-unauth-bucket"
+	partnerCfg.Endpoint.TLS = cfg.Endpoint.TLS
+	pe := newTestSignalExporter(partnerCfg, partnerCfg.Traces.Table, schema.SpansTableSchema())
+	pMetaOpts, err := pe.metadataClientOptions(ctx)
+	if err != nil {
+		t.Fatalf("partner metadataClientOptions() error = %v", err)
+	}
+	pAdmin, err := newDestinationAdmin(ctx, partnerCfg.Project, partnerCfg.Dataset, pMetaOpts...)
+	if err != nil {
+		t.Fatalf("partner newDestinationAdmin() error = %v", err)
+	}
+	_ = pAdmin.Close()
+	pWriterOpts, err := pe.writerClientOptions(ctx)
+	if err != nil {
+		t.Fatalf("partner writerClientOptions() error = %v", err)
+	}
+	pWriter, err := managedwriter.NewClient(ctx, partnerCfg.Project, pWriterOpts...)
+	if err != nil {
+		t.Fatalf("partner managedwriter.NewClient() error = %v", err)
+	}
+	_ = pWriter.Close()
+	pOffOpts, err := pe.offloadClientOptions(ctx)
+	if err != nil {
+		t.Fatalf("partner offloadClientOptions() error = %v", err)
+	}
+	pStore, err := offload.NewGCSBlobStore(ctx, pOffOpts...)
+	if err != nil {
+		t.Fatalf("partner offload.NewGCSBlobStore() error = %v", err)
+	}
+	_ = pStore.Close()
+
+	if hits := mdsHits.Load(); hits != 0 {
+		t.Fatalf("ADC metadata server hits = %d, want 0", hits)
 	}
 }

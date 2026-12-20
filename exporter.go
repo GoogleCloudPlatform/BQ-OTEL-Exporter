@@ -1063,9 +1063,22 @@ func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRe
 }
 
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
-	opts, err := e.authenticationOptions(ctx, e.metadataScopes())
-	if err != nil {
-		return nil, err
+	var opts []option.ClientOption
+	if e.cfg.Endpoint.WithoutAuthentication {
+		effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, option.WithoutAuthentication())
+		if effectiveUniverse != "" {
+			opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
+		}
+	} else {
+		var err error
+		opts, err = e.authenticationOptions(ctx, e.metadataScopes())
+		if err != nil {
+			return nil, err
+		}
 	}
 	tlsCfg, err := e.endpointTLSConfig(ctx)
 	if err != nil {
@@ -1150,7 +1163,15 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 		return "", nil, err
 	}
 	if e.cfg.Endpoint.WithoutAuthentication {
-		return target, nil, nil
+		effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+		if err != nil {
+			return "", nil, err
+		}
+		var authOpts []option.ClientOption
+		if effectiveUniverse != "" {
+			authOpts = append(authOpts, option.WithUniverseDomain(effectiveUniverse))
+		}
+		return target, authOpts, nil
 	}
 	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
 	if err != nil {
@@ -1213,9 +1234,9 @@ func (e *signalExporter) writerOptions(
 			opts = append(opts, option.WithGRPCDialOption(
 				grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
-		if e.cfg.Endpoint.WithoutAuthentication {
-			opts = append(opts, option.WithoutAuthentication())
-		}
+	}
+	if e.cfg.Endpoint.WithoutAuthentication {
+		opts = append(opts, option.WithoutAuthentication())
 	}
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
 		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {

@@ -1949,6 +1949,29 @@ func TestWithTLSConfig(t *testing.T) {
 		if err := ConfigureAPICertificate(baseNoAmbient, []option.ClientOption{WithoutAmbientClientCert()}); err != nil {
 			t.Fatalf("ConfigureAPICertificate(WithoutAmbientClientCert) error = %v", err)
 		}
+		emptyCert, emptyCertErr := noClientCertSource(nil)
+		if emptyCertErr != nil || emptyCert == nil || len(emptyCert.Certificate) != 0 {
+			t.Fatalf("noClientCertSource(nil) = (%#v, %v), want non-nil empty &tls.Certificate{}, nil", emptyCert, emptyCertErr)
+		}
+		reqClientSrv, _, _ := startMTLSServer(t, tls.RequestClientCert)
+		noCertClient := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:              pki.caPool,
+					GetClientCertificate: noClientCertSource,
+					MinVersion:           tls.VersionTLS12,
+				},
+			},
+		}
+		defer noCertClient.CloseIdleConnections()
+		noCertResp, noCertReqErr := noCertClient.Get(reqClientSrv.URL)
+		if noCertResp != nil {
+			_, _ = io.Copy(io.Discard, noCertResp.Body)
+			_ = noCertResp.Body.Close()
+		}
+		if noCertReqErr != nil {
+			t.Fatalf("GET with noClientCertSource against RequestClientCert server error = %v", noCertReqErr)
+		}
 
 		for _, tc := range []struct {
 			name string

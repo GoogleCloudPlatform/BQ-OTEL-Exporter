@@ -692,7 +692,7 @@ func HasExplicitClientCert(opts []option.ClientOption) bool {
 }
 
 func noClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-	return nil, nil
+	return &tls.Certificate{}, nil
 }
 
 // TransportOptionsWithExplicitClientCert appends a synthetic
@@ -700,9 +700,9 @@ func noClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 // configures an explicit client certificate and does not rely on raw credential
 // detection options, preventing htransport.NewTransport from resolving ambient
 // GOOGLE_API_CERTIFICATE_CONFIG in the new auth transport path. When
-// WithoutAmbientClientCert is set without raw credential detection options, a
-// nil-returning ClientCertSource suppresses ambient discovery without installing
-// a client certificate on the base transport.
+// WithoutAmbientClientCert is set without raw credential detection options, an
+// empty-certificate ClientCertSource suppresses ambient discovery without
+// sending a client certificate or violating crypto/tls's non-nil contract.
 func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option.ClientOption {
 	certSrc := explicitClientCertSource(opts)
 	if certSrc != nil {
