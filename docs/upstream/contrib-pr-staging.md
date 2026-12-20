@@ -1464,17 +1464,32 @@ and the generated tests.
 
 ## Risks
 
-- **checkapi passes only because the component API check is not strict (2026-10-25 observation).**
+- **checkapi strategy and maintainer alignment (alias vs local `Config` struct).**
   At the pinned commit (`e70e729ba001613ee170c5afb025d51546416b20`),
   `.checkapi.yaml` sets `component_api: true` (line 98) without
-  `component_api_strict: true`. In an author-reported workstation scratch run
-  (2026-10-25, outside CI), manually enabling `component_api_strict: true` on
-  `checkapi` v0.30.0 failed with `cannot find the config struct`: the type alias
-  is not a struct of the component package. Standard `make checkapi` passed in
-  the [historical pre-`v0.1.0` contrib dry-runs](#historical-20-gate-pre-release-dry-run-table)
-  recorded below; reviewers may still ask for a local struct, though embedding
-  the library configuration with `squash` previously failed the generated
-  sending queue test (see the design notes).
+  `component_api_strict: true`. Because the staged wrapper currently defines
+  `type Config = bqotel.Config`, `make checkapi` passes in the
+  [historical pre-`v0.1.0` contrib dry-runs](#historical-20-gate-pre-release-dry-run-table)
+  recorded below, while manually enabling `component_api_strict: true` on
+  `checkapi` v0.30.0 (author-reported 2026-10-25 scratch run, outside CI)
+  failed with `cannot find the config struct` because a type alias is not a
+  struct declared directly in the contrib package.
+  - **Proposed strategy for upstream maintainer review:** Keep
+    `type Config = bqotel.Config` as the default so upstream Collector
+    `TimeoutSettings` (`exporterhelper.TimeoutConfig`), `QueueSettings`
+    (`configoptional.Optional[exporterhelper.QueueBatchConfig]`), and
+    `BackOffConfig` (`configretry.BackOffConfig`) pass straight through without
+    duplicating validation, defaults, or `mapstructure` tags. Ask contrib
+    maintainers explicitly during PR 1 review whether an explicit
+    `component_api_strict: true` exemption or a thin wrapper struct is
+    preferred. Do **not** blindly wrap `bqotel.Config` in a local struct with
+    `mapstructure:",squash"`: as recorded in [Design of the wrapper](#design-of-the-wrapper),
+    embedding with `mapstructure:",squash"` broke mdatagen's generated
+    `sending_queue` default check (`exporter default config must define sending_queue`).
+    If reviewers require a local struct declaration in contrib, define an
+    explicit non-squashed struct (noting that nesting fields under a subkey
+    changes the component YAML configuration shape) or explicit
+    `confmap.Unmarshaler` delegation paired with explicit `sending_queue` wiring.
 - **Collector module versions.** The staged `go.mod` files require the
   collector modules at the versions this library uses (v1.72.0 and v0.166.0).
   Contrib modules at the pinned commit (`e70e729ba`) require pseudo-versions, for

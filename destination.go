@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -208,6 +209,11 @@ var newBigQueryHTTPClient = func(
 		return nil, nil, errors.New("default HTTP transport is not configurable")
 	}
 	base := defaultTransport.Clone()
+	if err := googlehttp.ConfigureAPICertificate(base, opts); err != nil {
+		base.CloseIdleConnections()
+		return nil, nil, err
+	}
+	googlehttp.ApplyTLSConfig(base, opts)
 	authenticated, err := htransport.NewTransport(ctx, base, opts...)
 	if err != nil {
 		base.CloseIdleConnections()

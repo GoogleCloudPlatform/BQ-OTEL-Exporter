@@ -379,12 +379,62 @@ func hasAuthOption(opts []option.ClientOption) bool {
 	return false
 }
 
+type withTLSConfig struct {
+	internaloption.EmbeddableAdapter
+	cfg *tls.Config
+}
+
+// WithTLSConfig configures the TLS client settings applied to the owned base
+// *http.Transport created by NewClient (and applied via ApplyTLSConfig). The
+// supplied config is cloned defensively so subsequent caller mutations do not
+// affect the transport. A nil tlsCfg is a no-op.
+func WithTLSConfig(tlsCfg *tls.Config) option.ClientOption {
+	if tlsCfg == nil {
+		return &withTLSConfig{}
+	}
+	return &withTLSConfig{cfg: tlsCfg.Clone()}
+}
+
+func extractTLSConfig(opts []option.ClientOption) *tls.Config {
+	var cfg *tls.Config
+	for _, opt := range opts {
+		if w, ok := opt.(*withTLSConfig); ok && w != nil && w.cfg != nil {
+			cfg = w.cfg
+		}
+	}
+	return cfg
+}
+
+// ApplyTLSConfig applies the last non-nil WithTLSConfig option in opts to
+// base.TLSClientConfig using a defensive clone. If the supplied TLS config
+// does not specify a client certificate (GetClientCertificate or Certificates),
+// any existing GetClientCertificate callback already configured on base is
+// preserved.
+func ApplyTLSConfig(base *http.Transport, opts []option.ClientOption) {
+	if base == nil {
+		return
+	}
+	customTLS := extractTLSConfig(opts)
+	if customTLS == nil {
+		return
+	}
+	cloned := customTLS.Clone()
+	if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 &&
+		base.TLSClientConfig != nil && base.TLSClientConfig.GetClientCertificate != nil {
+		cloned.GetClientCertificate = base.TLSClientConfig.GetClientCertificate
+	}
+	base.TLSClientConfig = cloned
+}
+
 // NewClient creates an API client and returns its endpoint and pool cleanup.
 // It also owns ADC token transport when options only configure the API.
 // Explicit credentials and HTTP clients retain their caller-owned lifetime.
 func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
 	for _, opt := range opts {
 		if typ := reflect.TypeOf(opt); typ != nil && typ.Name() == "withHTTPClient" {
+			if extractTLSConfig(opts) != nil {
+				return nil, "", nil, errors.New("googlehttp: WithTLSConfig cannot be combined with option.WithHTTPClient")
+			}
 			// A supplied client and its pools belong to the caller.
 			client, endpoint, err := htransport.NewClient(ctx, opts...)
 			return client, endpoint, func() {}, err
@@ -419,6 +469,7 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		cleanup()
 		return nil, "", nil, err
 	}
+	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
 	rt, err := newAPITransport(ctx, base, allOpts...)
 	if err != nil {
@@ -438,6 +489,28 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		return nil, "", nil, err
 	}
 	return client, endpoint, cleanup, nil
+}
+
+// ConfigureAPICertificate resolves ambient (SecureConnect/DCA/workload) or
+// explicit option.WithClientCertSource client certificate callbacks and
+// installs the resulting provider on base.TLSClientConfig.GetClientCertificate.
+func ConfigureAPICertificate(base *http.Transport, opts []option.ClientOption) error {
+	return configureAPICertificate(base, opts)
+}
+
+// ResolveClientCertProvider resolves any ambient (SecureConnect/DCA/workload)
+// or explicit option.WithClientCertSource client certificate callback for opts.
+// It returns (nil, nil) when no client certificate provider is active.
+func ResolveClientCertProvider(opts []option.ClientOption) (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+	base := &http.Transport{}
+	defer base.CloseIdleConnections()
+	if err := configureAPICertificate(base, opts); err != nil {
+		return nil, err
+	}
+	if base.TLSClientConfig == nil {
+		return nil, nil
+	}
+	return base.TLSClientConfig.GetClientCertificate, nil
 }
 
 // configureAPICertificate resolves the provider before auth middleware wraps the

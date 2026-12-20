@@ -111,6 +111,9 @@ bigquery/full:
   endpoint:
     admin_url: https://bigquery.googleapis.com
     storage_url: https://storage.googleapis.com
+    tls:
+      min_version: "1.2"
+      include_system_ca_certs_pool: true
   auto_create:
     dataset: true
     tables: true
