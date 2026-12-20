@@ -48,7 +48,9 @@ WITH RECURSIVE
       start_time,
       gen_ai_usage_input_tokens AS raw_input_tokens,
       gen_ai_usage_output_tokens AS raw_output_tokens,
-      gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens
+      gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens,
+      gen_ai_usage_cache_read_input_tokens AS raw_cache_read_tokens,
+      gen_ai_usage_cache_creation_input_tokens AS raw_cache_creation_tokens
     FROM ${ref("stg_spans_dedup")}
     WHERE start_time >= TIMESTAMP_SUB(
       (SELECT rw.window_start FROM ${ref("stg_run_window")} AS rw),
@@ -66,9 +68,13 @@ WITH RECURSIVE
       m.gen_ai_usage_input_tokens AS input_tokens,
       m.gen_ai_usage_output_tokens AS output_tokens,
       m.gen_ai_usage_reasoning_tokens AS reasoning_tokens,
+      m.gen_ai_usage_cache_read_input_tokens AS cache_read_tokens,
+      m.gen_ai_usage_cache_creation_input_tokens AS cache_creation_tokens,
       s.gen_ai_usage_input_tokens AS raw_input_tokens,
       s.gen_ai_usage_output_tokens AS raw_output_tokens,
-      s.gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens
+      s.gen_ai_usage_reasoning_tokens AS raw_reasoning_tokens,
+      s.gen_ai_usage_cache_read_input_tokens AS raw_cache_read_tokens,
+      s.gen_ai_usage_cache_creation_input_tokens AS raw_cache_creation_tokens
     FROM ${ref("m_gen_ai_agent_trajectory")} AS m
     JOIN ${ref("stg_spans_dedup")} AS s
       ON m.trace_id = s.trace_id
@@ -92,6 +98,8 @@ WITH RECURSIVE
       c.raw_input_tokens IS NOT NULL AS has_input,
       c.raw_output_tokens IS NOT NULL AS has_output,
       c.raw_reasoning_tokens IS NOT NULL AS has_reasoning,
+      c.raw_cache_read_tokens IS NOT NULL AS has_cache_read,
+      c.raw_cache_creation_tokens IS NOT NULL AS has_cache_creation,
       p.span_id AS ancestor_span_id,
       p.parent_span_id AS ancestor_parent_span_id,
       p.start_time AS ancestor_start_time,
@@ -114,6 +122,8 @@ WITH RECURSIVE
       ea.has_input,
       ea.has_output,
       ea.has_reasoning,
+      ea.has_cache_read,
+      ea.has_cache_creation,
       p.span_id AS ancestor_span_id,
       p.parent_span_id AS ancestor_parent_span_id,
       p.start_time AS ancestor_start_time,
@@ -134,14 +144,16 @@ WITH RECURSIVE
       ea.ancestor_span_id AS span_id,
       LOGICAL_OR(ea.has_input) AS has_input,
       LOGICAL_OR(ea.has_output) AS has_output,
-      LOGICAL_OR(ea.has_reasoning) AS has_reasoning
+      LOGICAL_OR(ea.has_reasoning) AS has_reasoning,
+      LOGICAL_OR(ea.has_cache_read) AS has_cache_read,
+      LOGICAL_OR(ea.has_cache_creation) AS has_cache_creation
     FROM emitted_ancestors AS ea
     LEFT JOIN emitted_ancestors AS reverse_path
       ON reverse_path.trace_id = ea.trace_id
       AND reverse_path.service_name IS NOT DISTINCT FROM ea.service_name
       AND reverse_path.descendant_span_id = ea.ancestor_span_id
       AND reverse_path.ancestor_span_id = ea.descendant_span_id
-    WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)
+    WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)
       AND (
         reverse_path.ancestor_span_id IS NULL
         OR ea.descendant_start_time > ea.ancestor_start_time
@@ -163,16 +175,24 @@ WITH RECURSIVE
       m.input_tokens,
       m.output_tokens,
       m.reasoning_tokens,
+      m.cache_read_tokens,
+      m.cache_creation_tokens,
       m.raw_input_tokens,
       m.raw_output_tokens,
       m.raw_reasoning_tokens,
+      m.raw_cache_read_tokens,
+      m.raw_cache_creation_tokens,
       COALESCE(cov.has_input, FALSE) AS cov_input,
       COALESCE(cov.has_output, FALSE) AS cov_output,
       COALESCE(cov.has_reasoning, FALSE) AS cov_reasoning,
+      COALESCE(cov.has_cache_read, FALSE) AS cov_cache_read,
+      COALESCE(cov.has_cache_creation, FALSE) AS cov_cache_creation,
       (
         (m.raw_input_tokens IS NOT NULL AND NOT COALESCE(cov.has_input, FALSE))
         OR (m.raw_output_tokens IS NOT NULL AND NOT COALESCE(cov.has_output, FALSE))
         OR (m.raw_reasoning_tokens IS NOT NULL AND NOT COALESCE(cov.has_reasoning, FALSE))
+        OR (m.raw_cache_read_tokens IS NOT NULL AND NOT COALESCE(cov.has_cache_read, FALSE))
+        OR (m.raw_cache_creation_tokens IS NOT NULL AND NOT COALESCE(cov.has_cache_creation, FALSE))
       ) AS expected_is_token_leaf
     FROM trajectory_context AS m
     LEFT JOIN token_parent_coverage AS cov
@@ -193,6 +213,8 @@ WITH RECURSIVE
         WHEN (e.input_tokens IS NOT NULL AND e.input_tokens IS DISTINCT FROM e.raw_input_tokens)
           OR (e.output_tokens IS NOT NULL AND e.output_tokens IS DISTINCT FROM e.raw_output_tokens)
           OR (e.reasoning_tokens IS NOT NULL AND e.reasoning_tokens IS DISTINCT FROM e.raw_reasoning_tokens)
+          OR (e.cache_read_tokens IS NOT NULL AND e.cache_read_tokens IS DISTINCT FROM e.raw_cache_read_tokens)
+          OR (e.cache_creation_tokens IS NOT NULL AND e.cache_creation_tokens IS DISTINCT FROM e.raw_cache_creation_tokens)
         THEN 'projected_token_differs_from_raw'
         WHEN NOT e.is_token_leaf
           AND (
@@ -200,6 +222,8 @@ WITH RECURSIVE
             OR e.input_tokens IS DISTINCT FROM e.raw_input_tokens
             OR e.output_tokens IS DISTINCT FROM e.raw_output_tokens
             OR e.reasoning_tokens IS DISTINCT FROM e.raw_reasoning_tokens
+            OR e.cache_read_tokens IS DISTINCT FROM e.raw_cache_read_tokens
+            OR e.cache_creation_tokens IS DISTINCT FROM e.raw_cache_creation_tokens
           )
         THEN 'rollup_token_changed'
         WHEN e.is_token_leaf
@@ -207,10 +231,18 @@ WITH RECURSIVE
             (NOT e.cov_input AND e.input_tokens IS DISTINCT FROM e.raw_input_tokens)
             OR (NOT e.cov_output AND e.output_tokens IS DISTINCT FROM e.raw_output_tokens)
             OR (NOT e.cov_reasoning AND e.reasoning_tokens IS DISTINCT FROM e.raw_reasoning_tokens)
+            OR (NOT e.cov_cache_read AND e.cache_read_tokens IS DISTINCT FROM e.raw_cache_read_tokens)
+            OR (NOT e.cov_cache_creation AND e.cache_creation_tokens IS DISTINCT FROM e.raw_cache_creation_tokens)
           )
         THEN 'rollup_token_changed'
         WHEN e.is_token_leaf
-          AND COALESCE(e.input_tokens, e.output_tokens, e.reasoning_tokens) IS NULL
+          AND COALESCE(
+            e.input_tokens,
+            e.output_tokens,
+            e.reasoning_tokens,
+            e.cache_read_tokens,
+            e.cache_creation_tokens
+          ) IS NULL
         THEN 'token_leaf_without_tokens'
         ELSE NULL
       END AS violation
@@ -223,12 +255,20 @@ WITH RECURSIVE
       e.span_id,
       'token_double_counted_with_child' AS violation
     FROM emitted AS e
-    WHERE (e.cov_input OR e.cov_output OR e.cov_reasoning)
+    WHERE (
+        e.cov_input
+        OR e.cov_output
+        OR e.cov_reasoning
+        OR e.cov_cache_read
+        OR e.cov_cache_creation
+      )
       AND (
         (e.is_token_leaf AND NOT e.expected_is_token_leaf)
         OR (e.is_token_leaf AND e.cov_input AND e.input_tokens IS NOT NULL)
         OR (e.is_token_leaf AND e.cov_output AND e.output_tokens IS NOT NULL)
         OR (e.is_token_leaf AND e.cov_reasoning AND e.reasoning_tokens IS NOT NULL)
+        OR (e.is_token_leaf AND e.cov_cache_read AND e.cache_read_tokens IS NOT NULL)
+        OR (e.is_token_leaf AND e.cov_cache_creation AND e.cache_creation_tokens IS NOT NULL)
       )
   ),
   missing AS (
@@ -242,6 +282,8 @@ WITH RECURSIVE
         s.raw_input_tokens IS NOT NULL
         OR s.raw_output_tokens IS NOT NULL
         OR s.raw_reasoning_tokens IS NOT NULL
+        OR s.raw_cache_read_tokens IS NOT NULL
+        OR s.raw_cache_creation_tokens IS NOT NULL
       )
       AND NOT EXISTS (
         SELECT 1

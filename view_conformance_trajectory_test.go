@@ -26,6 +26,7 @@ var trajectoryBaseCols = []string{
 	"gen_ai_main_agent_id", "gen_ai_main_agent_name",
 	"gen_ai_tool_name", "gen_ai_tool_call_id",
 	"gen_ai_usage_input_tokens", "gen_ai_usage_output_tokens", "gen_ai_usage_reasoning_tokens",
+	"gen_ai_usage_cache_read_input_tokens", "gen_ai_usage_cache_creation_input_tokens",
 	"adk_session_id", "adk_invocation_id", "adk_user_id",
 	"error_type",
 }
@@ -93,34 +94,42 @@ func agentPathName(t testing.TB, s map[string]any) (string, bool) {
 }
 
 // reportsTokens matches the token-bearing test of v_gen_ai_agent_trajectory:
-// an input, output, or reasoning token count that is not NULL, an explicit 0
-// included.
+// an input, output, reasoning, cache-read, or cache-creation token count that
+// is not NULL, an explicit 0 included.
 func reportsTokens(s map[string]any) bool {
 	_, hasIn := colInt(s, "gen_ai_usage_input_tokens")
 	_, hasOut := colInt(s, "gen_ai_usage_output_tokens")
 	_, hasReasoning := colInt(s, "gen_ai_usage_reasoning_tokens")
-	return hasIn || hasOut || hasReasoning
+	_, hasCacheRead := colInt(s, "gen_ai_usage_cache_read_input_tokens")
+	_, hasCacheCreation := colInt(s, "gen_ai_usage_cache_creation_input_tokens")
+	return hasIn || hasOut || hasReasoning || hasCacheRead || hasCacheCreation
 }
 
 // tokenCoverage holds the LOGICAL_OR per-family descendant token coverage for
 // a parent span in token_parent_coverage.
 type tokenCoverage struct {
-	hasInput     bool
-	hasOutput    bool
-	hasReasoning bool
+	hasInput         bool
+	hasOutput        bool
+	hasReasoning     bool
+	hasCacheRead     bool
+	hasCacheCreation bool
 }
 
 func recordTokenCoverage(cov map[string]tokenCoverage, key string, child map[string]any) {
 	_, hasIn := colInt(child, "gen_ai_usage_input_tokens")
 	_, hasOut := colInt(child, "gen_ai_usage_output_tokens")
 	_, hasReas := colInt(child, "gen_ai_usage_reasoning_tokens")
-	if !hasIn && !hasOut && !hasReas {
+	_, hasCacheRead := colInt(child, "gen_ai_usage_cache_read_input_tokens")
+	_, hasCacheCreation := colInt(child, "gen_ai_usage_cache_creation_input_tokens")
+	if !hasIn && !hasOut && !hasReas && !hasCacheRead && !hasCacheCreation {
 		return
 	}
 	cur := cov[key]
 	cur.hasInput = cur.hasInput || hasIn
 	cur.hasOutput = cur.hasOutput || hasOut
 	cur.hasReasoning = cur.hasReasoning || hasReas
+	cur.hasCacheRead = cur.hasCacheRead || hasCacheRead
+	cur.hasCacheCreation = cur.hasCacheCreation || hasCacheCreation
 	cov[key] = cur
 }
 
@@ -486,19 +495,29 @@ func genAIAgentTrajectoryView(t testing.TB, spans []map[string]any) []map[string
 			_, hasIn := colInt(row, "gen_ai_usage_input_tokens")
 			_, hasOut := colInt(row, "gen_ai_usage_output_tokens")
 			_, hasReas := colInt(row, "gen_ai_usage_reasoning_tokens")
+			_, hasCacheRead := colInt(row, "gen_ai_usage_cache_read_input_tokens")
+			_, hasCacheCreation := colInt(row, "gen_ai_usage_cache_creation_input_tokens")
 			uncovIn := hasIn && !cov.hasInput
 			uncovOut := hasOut && !cov.hasOutput
 			uncovReas := hasReas && !cov.hasReasoning
-			if cov.hasInput && (uncovOut || uncovReas) {
+			uncovCacheRead := hasCacheRead && !cov.hasCacheRead
+			uncovCacheCreation := hasCacheCreation && !cov.hasCacheCreation
+			if cov.hasInput && (uncovOut || uncovReas || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_input_tokens")
 			}
-			if cov.hasOutput && (uncovIn || uncovReas) {
+			if cov.hasOutput && (uncovIn || uncovReas || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_output_tokens")
 			}
-			if cov.hasReasoning && (uncovIn || uncovOut) {
+			if cov.hasReasoning && (uncovIn || uncovOut || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_reasoning_tokens")
 			}
-			row["is_token_leaf"] = uncovIn || uncovOut || uncovReas
+			if cov.hasCacheRead && (uncovIn || uncovOut || uncovReas || uncovCacheCreation) {
+				delete(row, "gen_ai_usage_cache_read_input_tokens")
+			}
+			if cov.hasCacheCreation && (uncovIn || uncovOut || uncovReas || uncovCacheRead) {
+				delete(row, "gen_ai_usage_cache_creation_input_tokens")
+			}
+			row["is_token_leaf"] = uncovIn || uncovOut || uncovReas || uncovCacheRead || uncovCacheCreation
 			out = append(out, row)
 		}
 	}
@@ -544,6 +563,8 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 		hasIn             bool
 		hasOut            bool
 		hasReas           bool
+		hasCacheRead      bool
+		hasCacheCreation  bool
 	}
 	type topoEdge struct {
 		rawParentIdx  int
@@ -584,6 +605,8 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 			_, hasIn := colInt(s, "gen_ai_usage_input_tokens")
 			_, hasOut := colInt(s, "gen_ai_usage_output_tokens")
 			_, hasReas := colInt(s, "gen_ai_usage_reasoning_tokens")
+			_, hasCacheRead := colInt(s, "gen_ai_usage_cache_read_input_tokens")
+			_, hasCacheCreation := colInt(s, "gen_ai_usage_cache_creation_input_tokens")
 			nodes[i] = topoNode{
 				span:              s,
 				startTime:         st,
@@ -599,6 +622,8 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 				hasIn:             hasIn,
 				hasOut:            hasOut,
 				hasReas:           hasReas,
+				hasCacheRead:      hasCacheRead,
+				hasCacheCreation:  hasCacheCreation,
 			}
 		}
 		sort.SliceStable(nodes, func(i, j int) bool {
@@ -687,7 +712,7 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 		// topo_cov CTE: aggregate token coverage with mutual-reachability tie-break.
 		covRows := make([]tokenCoverage, len(nodes))
 		for dIdx, dNode := range nodes {
-			if !dNode.hasIn && !dNode.hasOut && !dNode.hasReas {
+			if !dNode.hasIn && !dNode.hasOut && !dNode.hasReas && !dNode.hasCacheRead && !dNode.hasCacheCreation {
 				continue
 			}
 			for ancIdx := range emittedAncs[dIdx] {
@@ -704,6 +729,12 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 				}
 				if dNode.hasReas {
 					cov.hasReasoning = true
+				}
+				if dNode.hasCacheRead {
+					cov.hasCacheRead = true
+				}
+				if dNode.hasCacheCreation {
+					cov.hasCacheCreation = true
 				}
 				covRows[ancIdx] = cov
 			}
@@ -770,16 +801,24 @@ func genAIAgentTrajectoryTVF(t testing.TB, rawViewSpans []map[string]any, startT
 			uncovIn := n.hasIn && !cov.hasInput
 			uncovOut := n.hasOut && !cov.hasOutput
 			uncovReas := n.hasReas && !cov.hasReasoning
-			if cov.hasInput && (uncovOut || uncovReas) {
+			uncovCacheRead := n.hasCacheRead && !cov.hasCacheRead
+			uncovCacheCreation := n.hasCacheCreation && !cov.hasCacheCreation
+			if cov.hasInput && (uncovOut || uncovReas || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_input_tokens")
 			}
-			if cov.hasOutput && (uncovIn || uncovReas) {
+			if cov.hasOutput && (uncovIn || uncovReas || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_output_tokens")
 			}
-			if cov.hasReasoning && (uncovIn || uncovOut) {
+			if cov.hasReasoning && (uncovIn || uncovOut || uncovCacheRead || uncovCacheCreation) {
 				delete(row, "gen_ai_usage_reasoning_tokens")
 			}
-			row["is_token_leaf"] = uncovIn || uncovOut || uncovReas
+			if cov.hasCacheRead && (uncovIn || uncovOut || uncovReas || uncovCacheCreation) {
+				delete(row, "gen_ai_usage_cache_read_input_tokens")
+			}
+			if cov.hasCacheCreation && (uncovIn || uncovOut || uncovReas || uncovCacheRead) {
+				delete(row, "gen_ai_usage_cache_creation_input_tokens")
+			}
+			row["is_token_leaf"] = uncovIn || uncovOut || uncovReas || uncovCacheRead || uncovCacheCreation
 			out = append(out, row)
 		}
 	}
@@ -2226,13 +2265,14 @@ func TestTrajectoryViewModelMatchesViewSQL(t *testing.T) {
 	}
 	requireSQL(t, "v_gen_ai_agent_trajectory", sql,
 		"WITH spans AS (",
-		// declaredAgentName and agentPathName.
+		// declaredAgentName, agentPathName, and cache token columns.
 		`error_type, COALESCE( JSON_VALUE(attributes, '$."gen_ai.agent.name"'), JSON_VALUE(attributes, '$."gcp.vertex.agent.name"') ) AS declared_agent_name, `+
 			`COALESCE( JSON_VALUE(attributes, '$."gen_ai.agent.name"'), JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'), `+
-			`IF(gen_ai_operation_name IN ('invoke_agent', 'create_agent'), gen_ai_agent_name, NULL) ) AS agent_path_name FROM`,
+			`IF(gen_ai_operation_name IN ('invoke_agent', 'create_agent'), gen_ai_agent_name, NULL) ) AS agent_path_name, `+
+			`gen_ai_usage_cache_read_input_tokens, gen_ai_usage_cache_creation_input_tokens FROM`,
 		"FROM `"+confProject+"."+confDataset+".v_gen_ai_spans` "+
 			"QUALIFY ROW_NUMBER() OVER ( PARTITION BY trace_id, service_name, span_id ORDER BY start_time ASC, end_time DESC, span_name ASC, duration_nano DESC ) = 1",
-		"topo_raw AS ( SELECT trace_id, service_name, ARRAY_AGG( STRUCT( start_time, span_id, parent_span_id, (parent_span_id IS NOT NULL AND parent_span_id != '') AS has_parent_id, (gen_ai_operation_name IN ('invoke_agent', 'create_agent')) AS is_agent_op, (declared_agent_name IS NOT NULL) AS has_declared_agent, COALESCE(declared_agent_name, gen_ai_agent_name) AS resolved_agent_name, agent_path_name, (gen_ai_usage_input_tokens IS NOT NULL) AS has_in, (gen_ai_usage_output_tokens IS NOT NULL) AS has_out, (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas ) ORDER BY start_time ASC, span_id ASC ) AS topo_nodes FROM spans GROUP BY trace_id, service_name )",
+		"topo_raw AS ( SELECT trace_id, service_name, ARRAY_AGG( STRUCT( start_time, span_id, parent_span_id, (parent_span_id IS NOT NULL AND parent_span_id != '') AS has_parent_id, (gen_ai_operation_name IN ('invoke_agent', 'create_agent')) AS is_agent_op, (declared_agent_name IS NOT NULL) AS has_declared_agent, COALESCE(declared_agent_name, gen_ai_agent_name) AS resolved_agent_name, agent_path_name, (gen_ai_usage_input_tokens IS NOT NULL) AS has_in, (gen_ai_usage_output_tokens IS NOT NULL) AS has_out, (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas, (gen_ai_usage_cache_read_input_tokens IS NOT NULL) AS has_cache_read, (gen_ai_usage_cache_creation_input_tokens IS NOT NULL) AS has_cache_creation ) ORDER BY start_time ASC, span_id ASC ) AS topo_nodes FROM spans GROUP BY trace_id, service_name )",
 		"topo_edges AS ( SELECT g.trace_id, g.service_name, g.topo_nodes, ARRAY( SELECT AS STRUCT p_idx AS raw_parent_idx, IF( p_idx IS NOT NULL AND p.start_time BETWEEN TIMESTAMP_SUB(n.start_time, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(n.start_time, INTERVAL 1 HOUR), p_idx, CAST(NULL AS INT64) ) AS tree_parent_idx FROM UNNEST(g.topo_nodes) AS n WITH OFFSET AS n_idx LEFT JOIN UNNEST(g.topo_nodes) AS p WITH OFFSET AS p_idx ON n.has_parent_id AND p.span_id = n.parent_span_id ORDER BY n_idx ASC ) AS edges FROM topo_raw AS g )",
 		"topo_walks AS (",
 		"SELECT COUNT(anc_idx) FROM UNNEST([ e0.tree_parent_idx,",
@@ -2240,18 +2280,20 @@ func TestTrajectoryViewModelMatchesViewSQL(t *testing.T) {
 		"topo_emitted AS ( SELECT g.trace_id, g.service_name, g.topo_nodes, g.edges, g.tree_info, ARRAY( SELECT IF( ti.depth <= 16 AND e.raw_parent_idx IS NOT NULL AND e.raw_parent_idx != n_idx AND g.tree_info[SAFE_OFFSET(e.raw_parent_idx)].depth <= 16, e.raw_parent_idx, CAST(NULL AS INT64) ) FROM UNNEST(g.edges) AS e WITH OFFSET AS n_idx INNER JOIN UNNEST([g.tree_info[OFFSET(n_idx)]]) AS ti ON TRUE ORDER BY n_idx ASC ) AS emitted_parent_idxs FROM topo_walks AS g )",
 		"topo_ancestors AS (",
 		"LEFT JOIN UNNEST([g.emitted_parent_idxs[SAFE_OFFSET(p31)]]) AS p32 ON TRUE ORDER BY n_idx ASC ) AS emitted_ancs FROM topo_emitted AS g )",
-		"topo_cov AS ( SELECT g.trace_id, g.service_name, g.topo_nodes, g.edges, g.tree_info, ARRAY( SELECT AS STRUCT anc_idx, LOGICAL_OR(d_node.has_in) AS has_input, LOGICAL_OR(d_node.has_out) AS has_output, LOGICAL_OR(d_node.has_reas) AS has_reasoning FROM UNNEST(g.emitted_ancs) AS d_anc WITH OFFSET AS d_idx INNER JOIN UNNEST([g.topo_nodes[OFFSET(d_idx)]]) AS d_node ON TRUE INNER JOIN UNNEST(d_anc.anc_idxs) AS anc_idx INNER JOIN UNNEST([g.topo_nodes[OFFSET(anc_idx)]]) AS a_node ON TRUE WHERE (d_node.has_in OR d_node.has_out OR d_node.has_reas) AND ( d_idx NOT IN UNNEST(g.emitted_ancs[OFFSET(anc_idx)].anc_idxs) OR d_node.start_time > a_node.start_time OR (d_node.start_time = a_node.start_time AND d_node.span_id > a_node.span_id) ) GROUP BY anc_idx ) AS cov_rows FROM topo_ancestors AS g )",
+		"topo_cov AS ( SELECT g.trace_id, g.service_name, g.topo_nodes, g.edges, g.tree_info, ARRAY( SELECT AS STRUCT anc_idx, LOGICAL_OR(d_node.has_in) AS has_input, LOGICAL_OR(d_node.has_out) AS has_output, LOGICAL_OR(d_node.has_reas) AS has_reasoning, LOGICAL_OR(d_node.has_cache_read) AS has_cache_read, LOGICAL_OR(d_node.has_cache_creation) AS has_cache_creation FROM UNNEST(g.emitted_ancs) AS d_anc WITH OFFSET AS d_idx INNER JOIN UNNEST([g.topo_nodes[OFFSET(d_idx)]]) AS d_node ON TRUE INNER JOIN UNNEST(d_anc.anc_idxs) AS anc_idx INNER JOIN UNNEST([g.topo_nodes[OFFSET(anc_idx)]]) AS a_node ON TRUE WHERE (d_node.has_in OR d_node.has_out OR d_node.has_reas OR d_node.has_cache_read OR d_node.has_cache_creation) AND ( d_idx NOT IN UNNEST(g.emitted_ancs[OFFSET(anc_idx)].anc_idxs) OR d_node.start_time > a_node.start_time OR (d_node.start_time = a_node.start_time AND d_node.span_id > a_node.span_id) ) GROUP BY anc_idx ) AS cov_rows FROM topo_ancestors AS g )",
 		"resolved_topology AS (",
 		"WHERE ti.depth <= 16 )",
 		"trajectory AS (",
 		"FROM resolved_topology AS r INNER JOIN spans AS s ON s.trace_id = r.trace_id AND s.span_id = r.span_id AND s.service_name IS NOT DISTINCT FROM r.service_name )",
-		"IF( COALESCE(token_leaf_check.has_input, FALSE) AND ( (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_input_tokens ) AS gen_ai_usage_input_tokens,",
-		"IF( COALESCE(token_leaf_check.has_output, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_output_tokens ) AS gen_ai_usage_output_tokens,",
-		"IF( COALESCE(token_leaf_check.has_reasoning, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_reasoning_tokens ) AS gen_ai_usage_reasoning_tokens,",
+		"IF( COALESCE(token_leaf_check.has_input, FALSE) AND ( (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_input_tokens ) AS gen_ai_usage_input_tokens,",
+		"IF( COALESCE(token_leaf_check.has_output, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_output_tokens ) AS gen_ai_usage_output_tokens,",
+		"IF( COALESCE(token_leaf_check.has_reasoning, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_reasoning_tokens ) AS gen_ai_usage_reasoning_tokens,",
 		"ROW_NUMBER() OVER ( PARTITION BY t.trace_id, t.service_name ORDER BY t.start_time ASC, t.span_id ASC ) AS step_index,",
 		"(leaf_check.span_id IS NULL) AS is_leaf,",
-		"( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ) AS is_token_leaf",
-		"FROM trajectory AS t LEFT JOIN UNNEST([STRUCT(t.leaf_parent_span_id AS span_id)]) AS leaf_check ON leaf_check.span_id IS NOT NULL LEFT JOIN UNNEST([ STRUCT( t.cov_has_input AS has_input, t.cov_has_output AS has_output, t.cov_has_reasoning AS has_reasoning ) ]) AS token_leaf_check ON TRUE",
+		"( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ) AS is_token_leaf,",
+		"IF( COALESCE(token_leaf_check.has_cache_read, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_cache_read_input_tokens ) AS gen_ai_usage_cache_read_input_tokens,",
+		"IF( COALESCE(token_leaf_check.has_cache_creation, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_cache_creation_input_tokens ) AS gen_ai_usage_cache_creation_input_tokens",
+		"FROM trajectory AS t LEFT JOIN UNNEST([STRUCT(t.leaf_parent_span_id AS span_id)]) AS leaf_check ON leaf_check.span_id IS NOT NULL LEFT JOIN UNNEST([ STRUCT( t.cov_has_input AS has_input, t.cov_has_output AS has_output, t.cov_has_reasoning AS has_reasoning, t.cov_has_cache_read AS has_cache_read, t.cov_has_cache_creation AS has_cache_creation ) ]) AS token_leaf_check ON TRUE",
 	)
 
 	tvfSQL := fmt.Sprintf(schema.GenAIAgentTrajectoryTVFDDL, confProject, confDataset)
@@ -2263,6 +2305,7 @@ func TestTrajectoryViewModelMatchesViewSQL(t *testing.T) {
 	requireSQL(t, "tvf_gen_ai_agent_trajectory", tvfSQL,
 		"CREATE OR REPLACE TABLE FUNCTION `"+confProject+"."+confDataset+".tvf_gen_ai_agent_trajectory`(start_ts TIMESTAMP, end_ts TIMESTAMP, context_start_ts TIMESTAMP, context_end_ts TIMESTAMP) AS (",
 		"WHERE start_time >= context_start_ts AND start_time < context_end_ts",
+		"gen_ai_usage_cache_read_input_tokens, gen_ai_usage_cache_creation_input_tokens",
 		"topo_raw AS (",
 		"topo_edges AS (",
 		"topo_walks AS (",
@@ -2274,6 +2317,113 @@ func TestTrajectoryViewModelMatchesViewSQL(t *testing.T) {
 		"WHERE ti.depth <= 16 )",
 		"trajectory AS (",
 		"t.depth, t.root_span_id, t.nearest_agent_span_id, t.nearest_agent_name, t.agent_path, t.is_orphan, t.step_index,",
+		"AS gen_ai_usage_cache_read_input_tokens,",
+		"AS gen_ai_usage_cache_creation_input_tokens",
 		"WHERE t.start_time >= start_ts AND t.start_time < end_ts",
 	)
+}
+
+func TestTrajectoryViewCacheTokenCoverageAndPartialOverlap(t *testing.T) {
+	t0 := time.Date(2026, 8, 12, 10, 0, 0, 0, time.UTC).UnixMicro()
+	makeCacheSpan := func(traceID, spanID, parentID string, startMicros int64, extra map[string]any) map[string]any {
+		row := map[string]any{
+			"start_time":            startMicros,
+			"end_time":              startMicros + 1000,
+			"duration_nano":         int64(1_000_000),
+			"duration_ms":           float64(1.0),
+			"trace_id":              traceID,
+			"span_id":               spanID,
+			"span_name":             "op " + spanID,
+			"span_kind":             int64(1),
+			"status_code":           int64(1),
+			"service_name":          "cache-svc",
+			"gen_ai_operation_name": "invoke_agent",
+			"gen_ai_agent_name":     "planner",
+			"attributes":            `{"gen_ai.agent.name":"planner"}`,
+		}
+		if parentID != "" {
+			row["parent_span_id"] = parentID
+		}
+		for k, v := range extra {
+			row[k] = v
+		}
+		return row
+	}
+
+	spans := []map[string]any{
+		// Trace 1 (partial overlap): parent reports input+output+reasoning+cache_read;
+		// child reports input+output+cache_read. Parent remains is_token_leaf=true for
+		// uncovered reasoning while nulling covered input/output/cache_read so cache_read
+		// is never double-counted.
+		makeCacheSpan("t-partial", "p1", "", t0, map[string]any{
+			"gen_ai_usage_input_tokens":            int64(100),
+			"gen_ai_usage_output_tokens":           int64(50),
+			"gen_ai_usage_reasoning_tokens":        int64(30),
+			"gen_ai_usage_cache_read_input_tokens": int64(80),
+		}),
+		makeCacheSpan("t-partial", "c1", "p1", t0+100, map[string]any{
+			"gen_ai_usage_input_tokens":            int64(100),
+			"gen_ai_usage_output_tokens":           int64(50),
+			"gen_ai_usage_cache_read_input_tokens": int64(80),
+		}),
+		// Trace 2 (parent-only cache): parent reports input+cache_read+cache_creation;
+		// child reports input only. Parent stays is_token_leaf=true, nulls input, keeps cache_*.
+		makeCacheSpan("t-parent-cache", "p2", "", t0, map[string]any{
+			"gen_ai_usage_input_tokens":                int64(200),
+			"gen_ai_usage_cache_read_input_tokens":     int64(120),
+			"gen_ai_usage_cache_creation_input_tokens": int64(40),
+		}),
+		makeCacheSpan("t-parent-cache", "c2", "p2", t0+100, map[string]any{
+			"gen_ai_usage_input_tokens": int64(200),
+		}),
+		// Trace 3 (standalone cache-only span): only cache_creation reported -> is_token_leaf=true.
+		makeCacheSpan("t-cache-only", "s3", "", t0, map[string]any{
+			"gen_ai_usage_cache_creation_input_tokens": int64(75),
+		}),
+	}
+
+	viewRows := genAIAgentTrajectoryView(t, spans)
+	tvfRows := genAIAgentTrajectoryTVF(t, spans, 0, int64(1)<<60, 0, int64(1)<<60)
+	if !reflect.DeepEqual(tvfRows, viewRows) {
+		t.Fatalf("tvf_gen_ai_agent_trajectory rows differed from v_gen_ai_agent_trajectory:\ngot:  %#v\nwant: %#v", tvfRows, viewRows)
+	}
+
+	requireCols(t, "p1 partial leaf", onlyRow(t, "p1", viewRows, "span_id", "p1"), map[string]any{
+		"is_token_leaf":                            true,
+		"gen_ai_usage_input_tokens":                nil,
+		"gen_ai_usage_output_tokens":               nil,
+		"gen_ai_usage_reasoning_tokens":            int64(30),
+		"gen_ai_usage_cache_read_input_tokens":     nil,
+		"gen_ai_usage_cache_creation_input_tokens": nil,
+	})
+	requireCols(t, "c1 leaf", onlyRow(t, "c1", viewRows, "span_id", "c1"), map[string]any{
+		"is_token_leaf":                        true,
+		"gen_ai_usage_input_tokens":            int64(100),
+		"gen_ai_usage_output_tokens":           int64(50),
+		"gen_ai_usage_cache_read_input_tokens": int64(80),
+	})
+	requireCols(t, "p2 parent-only cache leaf", onlyRow(t, "p2", viewRows, "span_id", "p2"), map[string]any{
+		"is_token_leaf":                            true,
+		"gen_ai_usage_input_tokens":                nil,
+		"gen_ai_usage_cache_read_input_tokens":     int64(120),
+		"gen_ai_usage_cache_creation_input_tokens": int64(40),
+	})
+	requireCols(t, "s3 cache-only leaf", onlyRow(t, "s3", viewRows, "span_id", "s3"), map[string]any{
+		"is_token_leaf": true,
+		"gen_ai_usage_cache_creation_input_tokens": int64(75),
+	})
+
+	var sumCacheRead, sumCacheCreate int64
+	for _, r := range viewRows {
+		if r["is_token_leaf"] == true {
+			sumCacheRead += intOrZero(r, "gen_ai_usage_cache_read_input_tokens")
+			sumCacheCreate += intOrZero(r, "gen_ai_usage_cache_creation_input_tokens")
+		}
+	}
+	if sumCacheRead != 200 {
+		t.Errorf("leaf sum gen_ai_usage_cache_read_input_tokens = %d, want 200 (80 + 120)", sumCacheRead)
+	}
+	if sumCacheCreate != 115 {
+		t.Errorf("leaf sum gen_ai_usage_cache_creation_input_tokens = %d, want 115 (40 + 75)", sumCacheCreate)
+	}
 }
