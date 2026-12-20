@@ -346,6 +346,153 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 	}
 }
 
+func extractPolicySectionAndExperimentalPara(doc string) (policyNorm, expPara string, errMsg string) {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	const heading = "### Policy\n"
+	idx := strings.Index(doc, heading)
+	if idx < 0 {
+		return "", "", `docs/migration.md missing heading "### Policy"`
+	}
+	rest := doc[idx+len(heading):]
+	if nextIdx := strings.Index(rest, "\n### "); nextIdx >= 0 {
+		rest = rest[:nextIdx]
+	}
+	if nextH2 := strings.Index(rest, "\n## "); nextH2 >= 0 {
+		rest = rest[:nextH2]
+	}
+
+	for _, para := range strings.Split(rest, "\n\n") {
+		if strings.Contains(para, "`write.backpressure.enabled`") {
+			expPara = para
+			break
+		}
+	}
+	if expPara == "" {
+		return strings.Join(strings.Fields(rest), " "), "", `docs/migration.md ### Policy missing paragraph naming "` + "`write.backpressure.enabled`" + `"`
+	}
+	return strings.Join(strings.Fields(rest), " "), expPara, ""
+}
+
+func experimentalKeyDeprecationProblems(doc string) []string {
+	policyNorm, expPara, errMsg := extractPolicySectionAndExperimentalPara(doc)
+	if errMsg != "" {
+		return []string{errMsg}
+	}
+
+	var problems []string
+	if strings.Contains(strings.ToLower(policyNorm), "minor release") {
+		problems = append(problems, `docs/migration.md ### Policy must say "N+2 releases" (not "minor releases"), matching releaseDistance`)
+	}
+
+	paraNorm := strings.Join(strings.Fields(expPara), " ")
+	for _, want := range []string{
+		"`write.backpressure.enabled`",
+		"`write.backpressure.min_request_bytes`",
+		"`write.backpressure.min_inflight_requests`",
+		"`write.backpressure.decrease_factor`",
+		"`write.backpressure.recovery_interval`",
+		"`write.backpressure.latency_threshold`",
+		"`experimental`",
+		"defaults or bounds",
+		"`CHANGELOG.md`",
+		"`deprecatedConfigKeys`",
+		"N+2",
+		"six months",
+	} {
+		if !strings.Contains(paraNorm, want) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md ### Policy experimental paragraph missing %q", want))
+		}
+	}
+	if strings.Contains(strings.ToLower(paraNorm), "without deprecation") {
+		problems = append(problems, "docs/migration.md ### Policy experimental paragraph must not allow removal without deprecation")
+	}
+	return problems
+}
+
+func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
+	doc := testsupport.ReadRepoText(t, filepath.Join("docs", "migration.md"))
+	for _, p := range experimentalKeyDeprecationProblems(doc) {
+		t.Error(p)
+	}
+
+	// Verify mutations strictly inside the experimental paragraph fail even when
+	// sibling paragraphs in ### Policy still carry N+2, six months, and
+	// deprecatedConfigKeys.
+	for _, tc := range []struct {
+		name     string
+		old, rep string
+		wantSubs string
+	}{
+		{
+			name:     "missing_backpressure_enabled",
+			old:      "`write.backpressure.enabled`",
+			rep:      "`write.backpressure.removed`",
+			wantSubs: "`write.backpressure.enabled`",
+		},
+		{
+			name:     "missing_n_plus_2_in_experimental_paragraph",
+			old:      "N+2",
+			rep:      "N+1",
+			wantSubs: `"N+2"`,
+		},
+		{
+			name:     "missing_six_months_in_experimental_paragraph",
+			old:      "six months",
+			rep:      "30 days",
+			wantSubs: `"six months"`,
+		},
+		{
+			name:     "missing_deprecatedConfigKeys_in_experimental_paragraph",
+			old:      "`deprecatedConfigKeys`",
+			rep:      "release notes",
+			wantSubs: "`deprecatedConfigKeys`",
+		},
+		{
+			name:     "inverted_without_deprecation_claim",
+			old:      "`deprecatedConfigKeys`",
+			rep:      "removed without deprecation",
+			wantSubs: "without deprecation",
+		},
+		{
+			name:     "reintroduced_minor_releases_wording",
+			old:      "counts releases",
+			rep:      "counts minor releases",
+			wantSubs: "minor releases",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mutated string
+			if tc.name == "reintroduced_minor_releases_wording" {
+				mutated = strings.Replace(doc, tc.old, tc.rep, 1)
+			} else {
+				_, expPara, errMsg := extractPolicySectionAndExperimentalPara(doc)
+				if errMsg != "" {
+					t.Fatal(errMsg)
+				}
+				mutatedPara := strings.ReplaceAll(expPara, tc.old, tc.rep)
+				if mutatedPara == expPara {
+					t.Fatalf("mutation %s did not change experimental paragraph", tc.name)
+				}
+				mutated = strings.Replace(strings.ReplaceAll(doc, "\r\n", "\n"), expPara, mutatedPara, 1)
+			}
+			if mutated == doc {
+				t.Fatalf("mutation %s did not change docs/migration.md", tc.name)
+			}
+			problems := experimentalKeyDeprecationProblems(mutated)
+			found := false
+			for _, p := range problems {
+				if strings.Contains(p, tc.wantSubs) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
+	}
+}
+
 func extractSQLCodeBlocks(md string) []string {
 	var blocks []string
 	var buf strings.Builder

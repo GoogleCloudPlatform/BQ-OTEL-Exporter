@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **111 keys**: 98 stable and **13 experimental**. Keys
+The exporter declares **111 keys**: 105 stable and **6 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -41,8 +41,18 @@ history before tagging is in `git log -S` over `config.go`.
     working with a startup `WARN` for at least one more release and is
     removed no earlier than two releases and six months later.
   - `experimental`: a write-path tuning knob. Its default or bounds may be
-    retuned in any release, with a `CHANGELOG.md` entry; its name still
-    follows the deprecation path above if it is renamed or removed.
+    retuned in any release, with a `CHANGELOG.md` entry; its name still follows
+    the deprecation path above (`N+2` releases and six months) if it is renamed
+    or removed. In the pre-freeze beta inventory, only the six
+    `write.backpressure.*` AIMD backpressure keys remain `experimental` so
+    their defaults and bounds can continue to be tuned against real Storage Write
+    API congestion telemetry alongside the `development`-stability AIMD
+    self-telemetry instruments in `metadata.yaml`
+    (`exporter_bigquery_backpressure_events`,
+    `exporter_bigquery_backpressure_level`, and
+    `exporter_bigquery_effective_request_bytes`), while their key names remain
+    locked under the `N+2` release and six months deprecation protection in
+    [`docs/migration.md`](migration.md#configuration-keys).
 
 ## Keys
 
@@ -113,13 +123,13 @@ history before tagging is in `git log -S` over `config.go`.
 | `write.max_row_bytes` | `int` | `1048576` | v0.0.1 | stable | Largest serialized row accepted (1 MiB); larger rows are rejected and, if enabled, quarantined. |
 | `write.max_inflight_requests` | `int` | `8` | v0.0.1 | stable | Upper bound on concurrent unacknowledged `AppendRows` requests per stream. |
 | `write.max_inflight_bytes` | `int` | `67108864` | v0.0.1 | stable | Upper bound on bytes held by unacknowledged requests (64 MiB). |
-| `write.stream_pool_size` | `int` | `1` | v0.0.1 | experimental | Number of default-stream writers per table, `1` to `16`; above `1` each writer gets its own connection. |
-| `write.enable_multiplexing` | `bool` | `true` | v0.0.1 | experimental | Shares gRPC connections across default streams when `write.stream_pool_size` is `1`. The quarantine writer has its own single-stream client and follows this setting whatever `write.stream_pool_size` is. |
-| `write.connection_pool_size` | `int` | `4` | v0.0.1 | experimental | gRPC connection pool size for the Storage Write client; raised to `write.stream_pool_size` when that is larger. The quarantine writer's own client always uses a pool of `1`. |
-| `write.compression` | `string` | `""` | v0.0.1 | experimental | gRPC compressor for `AppendRows`: empty (none) or `gzip`. |
-| `write.keepalive.time` | `time.Duration` | `0s` | v0.0.1 | experimental | Idle time before the client sends a keepalive ping; `0s` leaves the gRPC default. |
-| `write.keepalive.timeout` | `time.Duration` | `0s` | v0.0.1 | experimental | Time to wait for a keepalive ack; `0s` leaves the gRPC default. |
-| `write.keepalive.permit_without_stream` | `bool` | `false` | v0.0.1 | experimental | Sends keepalive pings even with no active RPC. |
+| `write.stream_pool_size` | `int` | `1` | v0.0.1 | stable | Number of default-stream writers per table, `1` to `16`; above `1` each writer gets its own connection. |
+| `write.enable_multiplexing` | `bool` | `true` | v0.0.1 | stable | Shares gRPC connections across default streams when `write.stream_pool_size` is `1`. The quarantine writer has its own single-stream client and follows this setting whatever `write.stream_pool_size` is. |
+| `write.connection_pool_size` | `int` | `4` | v0.0.1 | stable | gRPC connection pool size for the Storage Write client; raised to `write.stream_pool_size` when that is larger. The quarantine writer's own client always uses a pool of `1`. |
+| `write.compression` | `string` | `""` | v0.0.1 | stable | gRPC compressor for `AppendRows`: empty (none) or `gzip`. |
+| `write.keepalive.time` | `time.Duration` | `0s` | v0.0.1 | stable | Idle time before the client sends a keepalive ping; `0s` leaves the gRPC default. |
+| `write.keepalive.timeout` | `time.Duration` | `0s` | v0.0.1 | stable | Time to wait for a keepalive ack; `0s` leaves the gRPC default. |
+| `write.keepalive.permit_without_stream` | `bool` | `false` | v0.0.1 | stable | Sends keepalive pings even with no active RPC. |
 | `write.backpressure.enabled` | `bool` | `false` | v0.0.1 | experimental | Turns on adaptive (AIMD) request sizing and in-flight concurrency control under Storage Write API congestion. |
 | `write.backpressure.min_request_bytes` | `int` | `1048576` | v0.0.1 | experimental | AIMD floor for the effective request size (1 MiB); must be positive and at most `write.max_request_bytes` when enabled. |
 | `write.backpressure.min_inflight_requests` | `int` | `1` | v0.0.1 | experimental | AIMD floor for effective in-flight requests; `1` to `write.max_inflight_requests` when enabled. |

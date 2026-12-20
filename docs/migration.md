@@ -33,9 +33,21 @@ mechanism in `config_deprecation.go`:
 
 New keys always carry a default that keeps existing deployments unchanged, so
 upgrading never requires editing the configuration. Keys classified as
-`experimental` in the inventory may have their *default or bounds* retuned in
-any release (recorded in `CHANGELOG.md`); their *names* follow the same
-deprecation path as stable keys.
+`experimental` in [`docs/config-inventory.md`](config-inventory.md) may have
+their *defaults or bounds* retuned in any release (recorded in `CHANGELOG.md`);
+their *names* follow the same `deprecatedConfigKeys` deprecation path as stable
+keys (startup `WARN` in release N, continued acceptance in release N+1, and
+removal no earlier than release N+2 and six months after release N).
+
+In particular, only the six AIMD backpressure keys
+(`write.backpressure.enabled`, `write.backpressure.min_request_bytes`,
+`write.backpressure.min_inflight_requests`, `write.backpressure.decrease_factor`,
+`write.backpressure.recovery_interval`, and
+`write.backpressure.latency_threshold`) remain classified as `experimental`:
+their defaults or bounds may be retuned in any release (recorded in
+`CHANGELOG.md`) as Storage Write API congestion telemetry matures, while their
+key names remain locked under `deprecatedConfigKeys` until at least release N+2
+and six months after deprecation.
 
 The release that deprecates a key is a tagged release of this repository
 while the component lives here, and a contrib release
