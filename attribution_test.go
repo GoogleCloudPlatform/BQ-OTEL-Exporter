@@ -522,10 +522,21 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 
 	assertOrderedAgent := func(t *testing.T, got, label string) {
 		t.Helper()
-		idx := strings.Index(got, wantCombined)
-		if idx < 0 {
-			t.Errorf("%s = %q, want substring %q preserving primary attribution before suffix", label, got, wantCombined)
+		for off := 0; off < len(got); {
+			rel := strings.Index(got[off:], wantCombined)
+			if rel < 0 {
+				break
+			}
+			start := off + rel
+			end := start + len(wantCombined)
+			leftOK := start == 0 || got[start-1] == ' '
+			rightOK := end == len(got) || got[end] == ' '
+			if leftOK && rightOK {
+				return
+			}
+			off = start + 1
 		}
+		t.Errorf("%s = %q, want space-delimited token sequence %q preserving primary attribution before suffix", label, got, wantCombined)
 	}
 
 	t.Run("storage write grpc user-agent and trace_id preserve primary attribution first", func(t *testing.T) {
@@ -555,7 +566,15 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
 
 		td := makeMinimalTraceBatch()
-		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("oversized", strings.Repeat("x", 4096))
+		spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+		spans.At(0).Attributes().PutStr("oversized", strings.Repeat("x", 4096))
+		normal := spans.AppendEmpty()
+		normal.SetTraceID(pcommon.TraceID([16]byte{2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}))
+		normal.SetSpanID(pcommon.SpanID([8]byte{2, 2, 3, 4, 5, 6, 7, 8}))
+		normal.SetName("normal-span")
+		now := time.Now()
+		normal.SetStartTimestamp(pcommon.NewTimestampFromTime(now))
+		normal.SetEndTimestamp(pcommon.NewTimestampFromTime(now.Add(time.Millisecond)))
 		if err := exp.ConsumeTraces(context.Background(), td); err != nil {
 			t.Fatalf("ConsumeTraces: %v", err)
 		}
@@ -567,17 +586,23 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 			t.Fatal("expected GetWriteStream call")
 		}
 		assertOrderedAgent(t, capture.getStreamUserAgents[0], "GetWriteStream user-agent")
-		var sawQuarantineTraceID bool
+		var sawPrimaryTraceID, sawQuarantineTraceID bool
 		for _, a := range capture.appends {
 			assertOrderedAgent(t, a.userAgent, "AppendRows user-agent")
 			if a.traceID != "" {
 				if a.traceID != wantTraceID {
 					t.Errorf("AppendRows(stream=%q) trace_id = %q, want %q", a.stream, a.traceID, wantTraceID)
 				}
+				if strings.Contains(a.stream, "/tables/otel_spans/") {
+					sawPrimaryTraceID = true
+				}
 				if strings.Contains(a.stream, "/tables/otel_quarantine/") {
 					sawQuarantineTraceID = true
 				}
 			}
+		}
+		if !sawPrimaryTraceID {
+			t.Errorf("expected primary otel_spans AppendRows trace_id = %q", wantTraceID)
 		}
 		if !sawQuarantineTraceID {
 			t.Errorf("expected quarantine AppendRows trace_id = %q", wantTraceID)
@@ -585,9 +610,12 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 	})
 
 	t.Run("bigquery rest user-agent appends suffix after primary token", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotUAs []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
 			gotUAs = append(gotUAs, r.Header.Get("User-Agent"))
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"attr-proj","datasetId":"otel"},"location":"US"}`))
 		}))
@@ -614,16 +642,22 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
 			t.Fatalf("DatasetMetadata: %v", err)
 		}
-		if len(gotUAs) == 0 {
+		mu.Lock()
+		uas := slices.Clone(gotUAs)
+		mu.Unlock()
+		if len(uas) == 0 {
 			t.Fatal("expected REST request")
 		}
-		assertOrderedAgent(t, gotUAs[0], "REST User-Agent")
+		assertOrderedAgent(t, uas[0], "REST User-Agent")
 	})
 
 	t.Run("gcs offload user-agent appends suffix after primary token", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotUA string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
 			gotUA = r.Header.Get("User-Agent")
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"generation":"1","updated":"2026-12-08T00:00:00Z"}`))
 		}))
@@ -650,6 +684,9 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 		if _, err := store.WriteObject(context.Background(), "bkt", "obj", "text/plain", []byte("payload")); err != nil {
 			t.Fatalf("WriteObject: %v", err)
 		}
-		assertOrderedAgent(t, gotUA, "GCS offload User-Agent")
+		mu.Lock()
+		ua := gotUA
+		mu.Unlock()
+		assertOrderedAgent(t, ua, "GCS offload User-Agent")
 	})
 }

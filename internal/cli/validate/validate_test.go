@@ -102,7 +102,7 @@ type fakeBigQuery struct {
 }
 
 // newFake returns a fake whose dataset conforms: the four tables with the
-// current schemas and the 12 companion views.
+// current schemas and the 15 companion views.
 func newFake(t *testing.T) *fakeBigQuery {
 	t.Helper()
 	f := &fakeBigQuery{

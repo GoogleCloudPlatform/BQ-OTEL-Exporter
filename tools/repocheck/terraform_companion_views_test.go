@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -44,16 +45,17 @@ var terraformExporterViewSubstitutions = strings.NewReplacer(
 )
 
 type terraformViewSpec struct {
-	resource string
-	refs     []string
-	query    string
-	args     []any
+	resource    string
+	refs        []string
+	query       string
+	args        []any
+	dedupSignal string
 }
 
 var terraformDedupViewSpecs = []terraformViewSpec{
-	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
-	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
+	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}, dedupSignal: schema.SignalSpans},
+	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}, dedupSignal: schema.SignalLogs},
+	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}, dedupSignal: schema.SignalMetrics},
 }
 
 var terraformCompanionViewSpecs = []terraformViewSpec{
@@ -110,7 +112,38 @@ func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (str
 	return substituted, ""
 }
 
-func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
+var tfSchemaVersionTernaryRE = regexp.MustCompile(`\$\{\s*var\.schema_version\s*==\s*"1\.1\.0"\s*\?\s*("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")\s*\}`)
+
+func evalTerraformSchemaVersionTernary(resource, rawSQL, schemaVersion string) (string, string) {
+	var evalErr string
+	rendered := tfSchemaVersionTernaryRE.ReplaceAllStringFunc(rawSQL, func(match string) string {
+		if evalErr != "" {
+			return match
+		}
+		parts := tfSchemaVersionTernaryRE.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			evalErr = fmt.Sprintf("%s contains malformed var.schema_version ternary %q", resource, match)
+			return match
+		}
+		trueLit, err := strconv.Unquote(parts[1])
+		if err != nil {
+			evalErr = fmt.Sprintf("%s has invalid true-branch string literal %s: %v", resource, parts[1], err)
+			return match
+		}
+		falseLit, err := strconv.Unquote(parts[2])
+		if err != nil {
+			evalErr = fmt.Sprintf("%s has invalid false-branch string literal %s: %v", resource, parts[2], err)
+			return match
+		}
+		if schemaVersion == "1.1.0" {
+			return trueLit
+		}
+		return falseLit
+	})
+	return rendered, evalErr
+}
+
+func terraformViewSQLProblemForContract(mainTF string, tc terraformViewSpec, contract schema.Contract) string {
 	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
 	if block == "" {
 		return fmt.Sprintf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
@@ -119,17 +152,52 @@ func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
 	if !ok {
 		return fmt.Sprintf("google_bigquery_table.%s has no view query heredoc", tc.resource)
 	}
-	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, rawQuery, tc.refs)
+	evalQuery := rawQuery
+	var wantRaw string
+	if tc.dedupSignal != "" {
+		schemaVersion := "1.0.0"
+		if contract == schema.ContractV1_1 {
+			schemaVersion = "1.1.0"
+		}
+		var errMsg string
+		evalQuery, errMsg = evalTerraformSchemaVersionTernary("google_bigquery_table."+tc.resource, rawQuery, schemaVersion)
+		if errMsg != "" {
+			return errMsg
+		}
+		var err error
+		wantRaw, err = schema.DedupViewQueryForContract(contract, tc.dedupSignal, tfTestProject, tfTestDataset, tc.args[2].(string))
+		if err != nil {
+			return fmt.Sprintf("DedupViewQueryForContract(%s, %s): %v", contract, tc.dedupSignal, err)
+		}
+	} else {
+		wantRaw = fmt.Sprintf(tc.query, tc.args...)
+	}
+	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, evalQuery, tc.refs)
 	if problem != "" {
 		return problem
 	}
+	if tc.dedupSignal != "" && contract == schema.ContractV1 && strings.Contains(strings.ToLower(tfQuery), "is_truncated") {
+		return fmt.Sprintf("Terraform view %s (schema_version=1.0.0) must not reference is_truncated", tc.resource)
+	}
 	got := normalizeCompanionViewSQL(tfQuery)
-	want := normalizeCompanionViewSQL(terraformExporterViewSubstitutions.Replace(fmt.Sprintf(tc.query, tc.args...)))
+	want := normalizeCompanionViewSQL(terraformExporterViewSubstitutions.Replace(wantRaw))
 	if got != want {
-		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
-			tc.resource, got, want)
+		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL (%s):\n--- terraform ---\n%s\n--- exporter ---\n%s",
+			tc.resource, contract, got, want)
 	}
 	return ""
+}
+
+func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
+	if tc.dedupSignal != "" {
+		for _, contract := range []schema.Contract{schema.ContractV1, schema.ContractV1_1} {
+			if problem := terraformViewSQLProblemForContract(mainTF, tc, contract); problem != "" {
+				return problem
+			}
+		}
+		return ""
+	}
+	return terraformViewSQLProblemForContract(mainTF, tc, schema.ContractV1)
 }
 
 func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
@@ -538,8 +606,10 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 		})
 	}
 
+	const spansDedupOrderBy = `${var.schema_version == "1.1.0" ? "COALESCE(is_truncated, FALSE) ASC,\n    " : ""}end_time_unix_nano DESC, receive_time_unix_nano DESC`
+
 	t.Run("reformatted_order_by_whitespace_is_still_mutated_and_rejected", func(t *testing.T) {
-		reformatted := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+		reformatted := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", spansDedupOrderBy)
 		if problem := terraformViewSQLProblem(reformatted, terraformDedupViewSpecs[0]); problem != "" {
 			t.Fatalf("harmlessly reformatted ORDER BY unexpectedly failed: %s", problem)
 		}
@@ -550,6 +620,49 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
 		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
 			t.Fatalf("got %q, want SQL mismatch", got)
+		}
+	})
+
+	t.Run("dedup_v1_1_schema_version_gate_mutations_rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			spec    terraformViewSpec
+			old     string
+			repl    string
+			wantSub string
+		}{
+			{
+				name:    "dropping_v1_1_gate_on_spans_dedup_fails_v1_1_parity",
+				spec:    terraformDedupViewSpecs[0],
+				old:     `${var.schema_version == "1.1.0" ? "COALESCE(is_truncated, FALSE) ASC,\n    " : ""}`,
+				repl:    "",
+				wantSub: "Terraform view otel_spans_dedup SQL does not match exporter view SQL (v1.1.0)",
+			},
+			{
+				name:    "leaking_is_truncated_into_v1_0_branch_on_logs_dedup_fails_v1_0_parity",
+				spec:    terraformDedupViewSpecs[1],
+				old:     `: ""}`,
+				repl:    `: "COALESCE(is_truncated, FALSE) ASC,\n    "}`,
+				wantSub: "Terraform view otel_logs_dedup (schema_version=1.0.0) must not reference is_truncated",
+			},
+			{
+				name:    "reversing_v1_1_is_truncated_direction_on_metrics_dedup_fails_v1_1_parity",
+				spec:    terraformDedupViewSpecs[2],
+				old:     `COALESCE(is_truncated, FALSE) ASC,`,
+				repl:    `COALESCE(is_truncated, FALSE) DESC,`,
+				wantSub: "Terraform view otel_metrics_dedup SQL does not match exporter view SQL (v1.1.0)",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := replaceTerraformViewBlock(mainTF, tc.spec.resource, tc.old, tc.repl)
+				if mutated == mainTF {
+					t.Fatalf("mutation %s did not modify %s", tc.name, tc.spec.resource)
+				}
+				got := terraformViewSQLProblem(mutated, tc.spec)
+				if !strings.Contains(got, tc.wantSub) {
+					t.Fatalf("terraformViewSQLProblem(%s) = %q, want substring %q", tc.name, got, tc.wantSub)
+				}
+			})
 		}
 	})
 
@@ -594,7 +707,7 @@ func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
 					t.Fatalf("prepared %s unexpectedly failed parity: %s", tc.name, problem)
 				}
 				// Splicing equivalent keys must preserve surrounding SQL/comments and remain green.
-				sameKeys := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
+				sameKeys := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", spansDedupOrderBy)
 				if problem := terraformViewSQLProblem(sameKeys, terraformDedupViewSpecs[0]); problem != "" {
 					t.Fatalf("splicing equivalent keys on %s corrupted SQL: %s", tc.name, problem)
 				}
