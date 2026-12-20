@@ -304,6 +304,21 @@ func (s *ExporterSettings) OffloadBucket() (value string, ok bool, err error) {
 	return s.optional("offload", "bucket")
 }
 
+// LimitsOnOversize returns the exporter's limits.on_oversize mode ("reject" or
+// "truncate"). ok is false when limits.on_oversize is unset or empty.
+func (s *ExporterSettings) LimitsOnOversize() (value string, ok bool, err error) {
+	val, present, err := s.optional("limits", "on_oversize")
+	if err != nil || !present {
+		return "", false, err
+	}
+	switch val {
+	case "reject", "truncate":
+		return val, true, nil
+	default:
+		return "", false, fmt.Errorf("exporters::%s::limits::on_oversize must be reject or truncate", s.id)
+	}
+}
+
 // KMSKeys returns the unique Cloud KMS key resource names configured across
 // the exporter's default kms_key_name, the checked signals' kms_key_name
 // overrides, and (when enabled) quarantine.kms_key_name. Unchecked signals and

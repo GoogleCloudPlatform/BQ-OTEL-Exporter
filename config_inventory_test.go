@@ -171,6 +171,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"limits.max_collection_size":     {Since: "v0.0.1", Stability: stabilityStable},
 	"limits.max_attribute_key_bytes": {Since: "v0.0.1", Stability: stabilityStable},
 	"limits.max_value_bytes":         {Since: "v0.0.1", Stability: stabilityStable},
+	"limits.on_oversize":             {Since: "v0.5.0", Stability: stabilityExperimental},
 
 	"quarantine.enabled":                   {Since: "v0.0.1", Stability: stabilityStable},
 	"quarantine.table":                     {Since: "v0.0.1", Stability: stabilityStable},

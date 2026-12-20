@@ -1136,9 +1136,13 @@ func ValidateTableLabelsAndStructureForVersion(
 		)
 	}
 	if len(diffs) > 0 {
+		guide := MigrationGuideURL
+		if writerMajor == 1 && writerMinor == 1 && slices.Contains(diffs, "is_truncated is missing") {
+			guide = MigrationGuideURL + "#v100--v110"
+		}
 		return nil, fmt.Errorf(
 			"%s does not match schema %s: %v — create or migrate the table before starting (%s)",
-			subject, writerVersion, diffs, MigrationGuideURL,
+			subject, writerVersion, diffs, guide,
 		)
 	}
 	return warnings, nil

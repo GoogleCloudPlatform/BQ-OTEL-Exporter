@@ -44,6 +44,7 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 const (
@@ -72,6 +73,7 @@ type ephemeralTableSpec struct {
 	signal              string
 	exporterID          string
 	table               string
+	contract            schema.Contract
 	provisionsDedupView bool
 	destOpts            schema.DestinationOptions
 }
@@ -545,14 +547,14 @@ func startCollectorWithLoopbackRetryWithMaxAttempts(ctx context.Context, spec co
 	return nil, fmt.Errorf("collector startup port-bind retries exhausted (maxAttempts=%d)", maxAttempts)
 }
 
-func signalTableSchema(signal string) *storagepb.TableSchema {
+func signalTableSchemaForContract(signal string, contract schema.Contract) *storagepb.TableSchema {
 	switch signal {
 	case "traces":
-		return schema.SpansTableSchema()
+		return schema.SpansTableSchemaForContract(contract)
 	case "metrics":
-		return schema.MetricsTableSchema()
+		return schema.MetricsTableSchemaForContract(contract)
 	default:
-		return schema.LogsTableSchema()
+		return schema.LogsTableSchemaForContract(contract)
 	}
 }
 
@@ -615,6 +617,10 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 	if expCfg == nil {
 		return nil
 	}
+	tableContract := schema.ContractV1
+	if expCfg.Limits.OnOversize == transform.OnOversizeTruncate {
+		tableContract = schema.ContractV1_1
+	}
 	var specs []ephemeralTableSpec
 	switch signal {
 	case "traces":
@@ -622,6 +628,7 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 			signal:              "traces",
 			exporterID:          exporterID,
 			table:               expCfg.Traces.Table,
+			contract:            tableContract,
 			provisionsDedupView: provisionsDedupView,
 			destOpts: schema.DestinationOptions{
 				PartitionExpirationDays: expCfg.Traces.PartitionExpirationDays,
@@ -638,6 +645,7 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 			signal:              "metrics",
 			exporterID:          exporterID,
 			table:               expCfg.Metrics.Table,
+			contract:            tableContract,
 			provisionsDedupView: provisionsDedupView,
 			destOpts: schema.DestinationOptions{
 				PartitionExpirationDays: expCfg.Metrics.PartitionExpirationDays,
@@ -654,6 +662,7 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 			signal:              "logs",
 			exporterID:          exporterID,
 			table:               expCfg.Logs.Table,
+			contract:            tableContract,
 			provisionsDedupView: provisionsDedupView,
 			destOpts: schema.DestinationOptions{
 				PartitionExpirationDays: expCfg.Logs.PartitionExpirationDays,
@@ -671,6 +680,7 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 			signal:     "quarantine",
 			exporterID: exporterID,
 			table:      expCfg.Quarantine.Table,
+			contract:   tableContract,
 			destOpts: schema.DestinationOptions{
 				PartitionExpirationDays: expCfg.Quarantine.PartitionExpirationDays,
 				RequirePartitionFilter:  expCfg.Quarantine.RequirePartitionFilter,
@@ -681,6 +691,23 @@ func buildCollectorEphemeralTableSpecs(signal, exporterID string, provisionsDedu
 		})
 	}
 	return specs
+}
+
+func seedCollectorBQFakeTable(fakeSrv *bqfake.Server, projectID, datasetID, signal string, meta collectorRewriteMeta) error {
+	if fakeSrv == nil {
+		return nil
+	}
+	tableContract := schema.ContractV1
+	if meta.effectiveLimits.OnOversize == transform.OnOversizeTruncate {
+		tableContract = schema.ContractV1_1
+	}
+	if meta.effectiveTable == collectorTargetTable(signal) && tableContract == schema.ContractV1 {
+		return nil
+	}
+	if seedErr := fakeSrv.SeedTable(projectID, datasetID, meta.effectiveTable, signalTableSchemaForContract(signal, tableContract)); seedErr != nil {
+		return fmt.Errorf("seeding table %q in bqfake: %w", meta.effectiveTable, seedErr)
+	}
+	return nil
 }
 
 func resolveCollectorBinaryPath(rawBin string) (string, error) {
@@ -3933,10 +3960,8 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 					meta.exporterDiagnosticID(),
 				)
 			}
-			if fakeSrv != nil && meta.effectiveTable != collectorTargetTable(signal) {
-				if seedErr := fakeSrv.SeedTable(cfg.ProjectID, cfg.DatasetID, meta.effectiveTable, signalTableSchema(signal)); seedErr != nil {
-					return fmt.Errorf("seeding custom table %q in bqfake: %w", meta.effectiveTable, seedErr)
-				}
+			if seedErr := seedCollectorBQFakeTable(fakeSrv, cfg.ProjectID, cfg.DatasetID, signal, meta); seedErr != nil {
+				return seedErr
 			}
 
 			usesNullIDTracker = signal == "logs" && !meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID

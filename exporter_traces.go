@@ -35,7 +35,7 @@ func newTracesExporterWithLevel(set component.TelemetrySettings, cfg *Config, le
 	if err != nil {
 		return nil, err
 	}
-	se := newSignalExporter(set, cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	se := newSignalExporter(set, cfg, cfg.Traces.Table, schema.SpansTableSchemaForContract(cfg.tableContract()))
 	se.tel = tel
 	return &tracesExporter{se}, nil
 }

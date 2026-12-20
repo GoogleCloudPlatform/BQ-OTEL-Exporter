@@ -1465,3 +1465,62 @@ exporters:
 		})
 	}
 }
+
+func TestExporterSettingsLimitsOnOversize(t *testing.T) {
+	t.Run("unset returns false", func(t *testing.T) {
+		s := exporterSettings(t, nil, exporterBlock("project: p", "dataset: d"))
+		val, ok, err := s.LimitsOnOversize()
+		if err != nil || ok || val != "" {
+			t.Fatalf("LimitsOnOversize() = (%q, %v, %v), want (\"\", false, nil)", val, ok, err)
+		}
+	})
+
+	t.Run("reject and truncate accepted including env expansion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			yaml string
+			env  testEnv
+			want string
+		}{
+			{
+				name: "reject",
+				yaml: exporterBlock("limits:", "  on_oversize: reject"),
+				want: "reject",
+			},
+			{
+				name: "truncate",
+				yaml: exporterBlock("limits:", "  on_oversize: truncate"),
+				want: "truncate",
+			},
+			{
+				name: "env_truncate",
+				yaml: exporterBlock("limits:", `  on_oversize: "${env:BQ_OVERSIZE_MODE}"`),
+				env:  testEnv{"BQ_OVERSIZE_MODE": "truncate"},
+				want: "truncate",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := exporterSettings(t, tc.env, tc.yaml)
+				val, ok, err := s.LimitsOnOversize()
+				if err != nil || !ok || val != tc.want {
+					t.Fatalf("LimitsOnOversize() = (%q, %v, %v), want (%q, true, nil)", val, ok, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid value rejected without leaking secret", func(t *testing.T) {
+		const secret = "super-secret-invalid-mode"
+		s := exporterSettings(t, testEnv{"MODE": secret}, exporterBlock("limits:", `  on_oversize: "${env:MODE}"`))
+		_, _, err := s.LimitsOnOversize()
+		if err == nil {
+			t.Fatal("expected error for invalid limits.on_oversize")
+		}
+		if !strings.Contains(err.Error(), "limits::on_oversize") {
+			t.Errorf("error %q should mention limits::on_oversize", err.Error())
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error %q leaked config value", err.Error())
+		}
+	})
+}

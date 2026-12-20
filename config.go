@@ -431,6 +431,12 @@ type LimitsConfig struct {
 	MaxCollectionSize    int `mapstructure:"max_collection_size"`
 	MaxAttributeKeyBytes int `mapstructure:"max_attribute_key_bytes"`
 	MaxValueBytes        int `mapstructure:"max_value_bytes"`
+	// OnOversize controls what happens when a string or bytes value exceeds
+	// MaxValueBytes: "reject" (default, keeps the v1.0.0 table schema) drops
+	// the record; "truncate" (opt-in, requires the v1.1.0 table schema with
+	// is_truncated) truncates eligible values at UTF-8 rune boundaries after
+	// any GCS offload and sets is_truncated=true.
+	OnOversize string `mapstructure:"on_oversize"`
 }
 
 func (l LimitsConfig) toTransform() transform.Limits {
@@ -442,6 +448,7 @@ func (l LimitsConfig) toTransform() transform.Limits {
 		MaxCollectionSize:    l.MaxCollectionSize,
 		MaxAttributeKeyBytes: l.MaxAttributeKeyBytes,
 		MaxValueBytes:        l.MaxValueBytes,
+		OnOversize:           l.OnOversize,
 	}
 }
 
@@ -579,10 +586,21 @@ func (r RedactionConfig) toRedact(onRedact func(matchType string, n int)) redact
 	}
 }
 
-// Validate checks the configuration against the active default schema
-// contract and fails fast at startup.
+// tableContract selects the BigQuery table schema contract required by cfg.
+// Enabling limits.on_oversize: truncate opts into ContractV1_1 (which adds the
+// nullable is_truncated column); the default "reject" (or empty) stays on
+// ContractV1 so existing v1.0.0 tables require no schema changes.
+func (cfg *Config) tableContract() schema.Contract {
+	if cfg != nil && cfg.Limits.OnOversize == transform.OnOversizeTruncate {
+		return schema.ContractV1_1
+	}
+	return schema.ContractV1
+}
+
+// Validate checks the configuration against the active schema contract
+// selected by cfg and fails fast at startup.
 func (cfg *Config) Validate() error {
-	return cfg.ValidateForContract(schema.DefaultContract)
+	return cfg.ValidateForContract(cfg.tableContract())
 }
 
 // ValidateForContract checks the configuration against contract c (for example

@@ -5659,6 +5659,14 @@ func (s *Server) handleREST(w http.ResponseWriter, r *http.Request) {
 			if patch.Clustering != nil {
 				existing.Clustering = cloneJSON(patch.Clustering)
 			}
+			if patch.Labels != nil {
+				if r.Method == http.MethodPut || existing.Labels == nil {
+					existing.Labels = make(map[string]string, len(patch.Labels))
+				}
+				for k, v := range patch.Labels {
+					existing.Labels[k] = v
+				}
+			}
 			s.etagSeq++
 			existing.Etag = fmt.Sprintf("etag-%s-%d", tableID, s.etagSeq)
 			if existing.Schema != nil && len(existing.Schema.Fields) > 0 {

@@ -28,6 +28,7 @@ type SpanWireInput struct {
 	ScopeWire           []byte
 	ScopeSchemaURL      string
 	Refs                []PayloadRef
+	IsTruncated         bool
 }
 
 // LogWireInput carries one validated log record and its pre-encoded origin
@@ -47,6 +48,7 @@ type LogWireInput struct {
 	Refs                []PayloadRef
 	LogName             string
 	InsertID            string
+	IsTruncated         bool
 }
 
 // MetricWireInput carries one validated metric data point and its pre-encoded
@@ -97,6 +99,7 @@ type MetricWireInput struct {
 	ScopeWire              []byte
 	ScopeSchemaURL         string
 	PointFingerprint       string
+	IsTruncated            bool
 }
 
 // SpanWireSink serializes pre-validated span batches directly to protobuf wire
@@ -142,7 +145,7 @@ func StreamSpanRows(
 	encoded = make([][]byte, 0, spanCount)
 	keptIndex = make([]int, 0, spanCount)
 
-	emitSpan := func(idx int, rowSpan ptrace.Span, svc, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef) {
+	emitSpan := func(idx int, rowSpan ptrace.Span, svc, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef, isTruncated bool) {
 		if opts.onEncodeRecord != nil {
 			opts.onEncodeRecord()
 		}
@@ -156,6 +159,7 @@ func StreamSpanRows(
 			ScopeWire:           rowScopeWire,
 			ScopeSchemaURL:      scopeSchemaURL,
 			Refs:                refs,
+			IsTruncated:         isTruncated,
 		}
 		b, actualLen, oversized := sink.EncodeSpanWire(&in, maxRowBytes)
 		if oversized {
@@ -174,17 +178,20 @@ func StreamSpanRows(
 			resource := rs.Resource()
 			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 			var resWire []byte
+			var resTrunc bool
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
+					effRes, cut := truncateResource(resource, opts.Limits, false)
+					resTrunc = cut
+					resWire = sink.EncodeSpanResource(effRes.Attributes(), effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
 					resEncoded = true
 				}
 			}
-			svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+			svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 			resSchemaURL := sanitize(rs.SchemaUrl())
 
 			for _, ss := range rs.ScopeSpans().All() {
@@ -194,10 +201,13 @@ func StreamSpanRows(
 					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 				}
 				var scopeWire []byte
+				var scopeTrunc bool
 				scopeEncoded := false
 				ensureScope := func() {
 					if !scopeEncoded {
-						scopeWire = sink.EncodeSpanScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+						effScope, cut := truncateScope(scope, opts.Limits, false)
+						scopeTrunc = cut
+						scopeWire = sink.EncodeSpanScope(sanitize(effScope.Name()), sanitize(effScope.Version()), effScope.Attributes(), effScope.DroppedAttributesCount())
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
 						}
@@ -214,7 +224,8 @@ func StreamSpanRows(
 					}
 					ensureRes()
 					ensureScope()
-					emitSpan(idx, span, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil)
+					effSpan, spanTrunc := truncateSpan(span, opts.Limits, false)
+					emitSpan(idx, effSpan, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil, resTrunc || scopeTrunc || svcTrunc || spanTrunc)
 				}
 			}
 		}
@@ -234,11 +245,12 @@ func StreamSpanRows(
 			rp := &plan.res[rIdx]
 			resSchemaURL := sanitize(rs.SchemaUrl())
 			var svc string
+			var svcTrunc bool
 			var resWire []byte
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
+					svc, svcTrunc = truncateResolvedString(sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr)), opts.Limits)
 					resWire = sink.EncodeSpanResource(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -268,13 +280,13 @@ func StreamSpanRows(
 					cp := &plan.children[idx]
 					curIdx := idx
 					idx++
-					rowSpan, refs, ok := resolveEnvelopeSpanChild(curIdx, span, rp, sp, cp, opts, &rejects)
+					rowSpan, refs, truncated, ok := resolveEnvelopeSpanChild(curIdx, span, rp, sp, cp, opts, &rejects)
 					if !ok {
 						continue
 					}
 					ensureRes()
 					ensureScope()
-					emitSpan(curIdx, rowSpan, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs)
+					emitSpan(curIdx, rowSpan, svc, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs, truncated || svcTrunc)
 				}
 				sGlobal++
 			}
@@ -298,10 +310,13 @@ func StreamSpanRows(
 			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
 		}
 		var resWire []byte
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				resWire = sink.EncodeSpanResource(resource.Attributes(), resource.DroppedAttributesCount())
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				resWire = sink.EncodeSpanResource(effRes.Attributes(), effRes.DroppedAttributesCount())
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
@@ -310,7 +325,7 @@ func StreamSpanRows(
 		}
 		var resPostChecked bool
 		var resPostBad *Violation
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 		resSchemaURL := sanitize(rs.SchemaUrl())
 
 		for _, ss := range rs.ScopeSpans().All() {
@@ -320,10 +335,13 @@ func StreamSpanRows(
 				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
 			}
 			var scopeWire []byte
+			var scopeTrunc bool
 			scopeEncoded := false
 			ensureScope := func() {
 				if !scopeEncoded {
-					scopeWire = sink.EncodeSpanScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
+					scopeWire = sink.EncodeSpanScope(sanitize(effScope.Name()), sanitize(effScope.Version()), effScope.Attributes(), effScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
@@ -347,6 +365,7 @@ func StreamSpanRows(
 					continue
 				}
 				var rowResWire []byte
+				rowResTrunc := false
 				if prep.resMutated {
 					rowResWire = sink.EncodeSpanResource(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
@@ -355,8 +374,10 @@ func StreamSpanRows(
 				} else {
 					ensureRes()
 					rowResWire = resWire
+					rowResTrunc = resTrunc
 				}
 				var rowScopeWire []byte
+				rowScopeTrunc := false
 				if prep.scopeMutated {
 					rowScopeWire = sink.EncodeSpanScope(sanitize(prep.workScope.Name()), sanitize(prep.workScope.Version()), prep.workScope.Attributes(), prep.workScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
@@ -365,8 +386,9 @@ func StreamSpanRows(
 				} else {
 					ensureScope()
 					rowScopeWire = scopeWire
+					rowScopeTrunc = scopeTrunc
 				}
-				emitSpan(idx, prep.span, svc, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs)
+				emitSpan(idx, prep.span, svc, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs, prep.truncated || rowResTrunc || rowScopeTrunc || svcTrunc)
 			}
 		}
 	}
@@ -397,14 +419,14 @@ func StreamLogRows(
 	v1Fingerprints := fingerprinterV1{}
 	var v1Hash hash.Hash
 
-	emitLog := func(idx int, origLR, rowLR plog.LogRecord, origin *logOrigin, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef) {
+	emitLog := func(idx int, origLR, rowLR plog.LogRecord, origin *logOrigin, resSchemaURL, scopeSchemaURL string, rowResWire, rowScopeWire []byte, refs []PayloadRef, isTruncated bool) {
 		// Derive all dedup-view identity columns (service_name via origin.svc,
 		// log_name, insert_id) plus event_name from pre-offload origLR and
 		// pre-offload origin.rawRes / origin.rawScope, matching logRowV1 so GCS
 		// offload placeholders (including UTC-dated URIs when
 		// resource.attributes["service.name"] is offloaded) never alter logical
 		// record identity or break retry deduplication across UTC midnight.
-		resolvedInsertID := firstStringAttr(origLR.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
+		resolvedInsertID, insertIDCut := resolveExplicitInsertID(origLR.Attributes(), opts.InsertIDAttribute, opts.Limits)
 		if resolvedInsertID == "" && opts.SynthesizeInsertID {
 			if v1Hash == nil {
 				v1Hash = sha256.New()
@@ -418,6 +440,17 @@ func StreamLogRows(
 
 		resolvedLogName := logName(origLR.Attributes(), origin.svc, opts.LogNameAttribute)
 		resolvedEventName := eventName(origLR)
+		svc := origin.svc
+		if opts.Limits.truncateOversize() {
+			var svcCut, eventCut, logNameCut bool
+			svc, svcCut = truncateResolvedString(svc, opts.Limits)
+			resolvedEventName, eventCut = truncateResolvedString(resolvedEventName, opts.Limits)
+			resolvedLogName, logNameCut = truncateResolvedString(resolvedLogName, opts.Limits)
+			if resolvedLogName == "" {
+				resolvedLogName = defaultLogName
+			}
+			isTruncated = isTruncated || svcCut || eventCut || logNameCut || insertIDCut
+		}
 
 		partitionMicros := receiveMicros
 		source := schema.TimestampSourceExporter
@@ -440,7 +473,7 @@ func StreamLogRows(
 			ReceiveTimeMicros:   receiveMicros,
 			ReceiveTimeUnixNano: receiveNano,
 			EventName:           resolvedEventName,
-			ServiceName:         origin.svc,
+			ServiceName:         svc,
 			ResourceWire:        rowResWire,
 			ResourceSchemaURL:   resSchemaURL,
 			ScopeWire:           rowScopeWire,
@@ -448,6 +481,7 @@ func StreamLogRows(
 			Refs:                refs,
 			LogName:             resolvedLogName,
 			InsertID:            resolvedInsertID,
+			IsTruncated:         isTruncated,
 		}
 		b, actualLen, oversized := sink.EncodeLogWire(&in, maxRowBytes)
 		if oversized {
@@ -466,10 +500,13 @@ func StreamLogRows(
 			resource := rl.Resource()
 			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 			var resWire []byte
+			var resTrunc bool
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
+					effRes, cut := truncateResource(resource, opts.Limits, false)
+					resTrunc = cut
+					resWire = sink.EncodeLogResource(effRes.Attributes(), effRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
@@ -486,10 +523,13 @@ func StreamLogRows(
 					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 				}
 				var scopeWire []byte
+				var scopeTrunc bool
 				scopeEncoded := false
 				ensureScope := func() {
 					if !scopeEncoded {
-						scopeWire = sink.EncodeLogScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+						effScope, cut := truncateScope(scope, opts.Limits, false)
+						scopeTrunc = cut
+						scopeWire = sink.EncodeLogScope(sanitize(effScope.Name()), sanitize(effScope.Version()), effScope.Attributes(), effScope.DroppedAttributesCount())
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
 						}
@@ -513,7 +553,8 @@ func StreamLogRows(
 					}
 					ensureRes()
 					ensureScope()
-					emitLog(idx, lr, lr, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil)
+					effLR, lrTrunc := truncateLogRecord(lr, opts.Limits, false)
+					emitLog(idx, lr, effLR, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, nil, resTrunc || scopeTrunc || lrTrunc)
 				}
 			}
 		}
@@ -576,13 +617,13 @@ func StreamLogRows(
 					cp := &plan.children[idx]
 					curIdx := idx
 					idx++
-					rowLR, refs, ok := resolveEnvelopeLogChild(curIdx, lr, rp, sp, cp, opts, &rejects)
+					rowLR, refs, truncated, ok := resolveEnvelopeLogChild(curIdx, lr, rp, sp, cp, opts, &rejects)
 					if !ok {
 						continue
 					}
 					ensureRes()
 					ensureScope()
-					emitLog(curIdx, lr, rowLR, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs)
+					emitLog(curIdx, lr, rowLR, &origin, resSchemaURL, scopeSchemaURL, resWire, scopeWire, refs, truncated)
 				}
 				sGlobal++
 			}
@@ -606,10 +647,13 @@ func StreamLogRows(
 			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
 		}
 		var resWire []byte
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				resWire = sink.EncodeLogResource(resource.Attributes(), resource.DroppedAttributesCount())
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				resWire = sink.EncodeLogResource(effRes.Attributes(), effRes.DroppedAttributesCount())
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
@@ -628,10 +672,13 @@ func StreamLogRows(
 				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
 			}
 			var scopeWire []byte
+			var scopeTrunc bool
 			scopeEncoded := false
 			ensureScope := func() {
 				if !scopeEncoded {
-					scopeWire = sink.EncodeLogScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
+					scopeWire = sink.EncodeLogScope(sanitize(effScope.Name()), sanitize(effScope.Version()), effScope.Attributes(), effScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
@@ -662,6 +709,7 @@ func StreamLogRows(
 					continue
 				}
 				var rowResWire []byte
+				rowResTrunc := false
 				if prep.resMutated {
 					rowResWire = sink.EncodeLogResource(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount())
 					if opts.onEncodeResource != nil {
@@ -670,8 +718,10 @@ func StreamLogRows(
 				} else {
 					ensureRes()
 					rowResWire = resWire
+					rowResTrunc = resTrunc
 				}
 				var rowScopeWire []byte
+				rowScopeTrunc := false
 				if prep.scopeMutated {
 					rowScopeWire = sink.EncodeLogScope(sanitize(prep.workScope.Name()), sanitize(prep.workScope.Version()), prep.workScope.Attributes(), prep.workScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
@@ -680,8 +730,9 @@ func StreamLogRows(
 				} else {
 					ensureScope()
 					rowScopeWire = scopeWire
+					rowScopeTrunc = scopeTrunc
 				}
-				emitLog(idx, lr, prep.lr, &origin, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs)
+				emitLog(idx, lr, prep.lr, &origin, resSchemaURL, scopeSchemaURL, rowResWire, rowScopeWire, prep.refs, prep.truncated || rowResTrunc || rowScopeTrunc)
 			}
 		}
 	}
@@ -720,10 +771,13 @@ func StreamMetricRows(
 		resSchemaURL, scopeSchemaURL string,
 		writeValue func(hash.Hash),
 		in *MetricWireInput,
+		envTrunc bool,
 	) {
 		fp := v1Fingerprints.nextMetricFingerprint(func(ordinal int) [32]byte {
 			return hashMetricPointV1(v1Hash, ts, startTS, flags, attrs, exemplars, desc, origin, writeValue, ordinal)
 		})
+		effAttrs, attrsTrunc := truncateMap(attrs, opts.Limits)
+		effExemplars, exTrunc := truncateExemplars(exemplars, opts.Limits)
 		in.Timestamp = ts
 		in.StartTimestamp = startTS
 		in.ReceiveTimeMicros = receiveMicros
@@ -739,15 +793,16 @@ func StreamMetricRows(
 			in.IsMonotonic = *desc.monotonic
 		}
 		in.Flags = flags
-		in.Attributes = attrs
+		in.Attributes = effAttrs
 		in.HasMetadata = desc.hasMeta
 		in.MetadataJSON = metaJSON
-		in.Exemplars = exemplars
+		in.Exemplars = effExemplars
 		in.ResourceWire = resWire
 		in.ResourceSchemaURL = resSchemaURL
 		in.ScopeWire = scopeWire
 		in.ScopeSchemaURL = scopeSchemaURL
 		in.PointFingerprint = fp
+		in.IsTruncated = envTrunc || attrsTrunc || exTrunc
 
 		if opts.onEncodeRecord != nil {
 			opts.onEncodeRecord()
@@ -767,17 +822,20 @@ func StreamMetricRows(
 		resource := rm.Resource()
 		resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 		var resWire []byte
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				resWire = sink.EncodeMetricResource(resource.Attributes(), resource.DroppedAttributesCount())
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				resWire = sink.EncodeMetricResource(effRes.Attributes(), effRes.DroppedAttributesCount())
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
 				resEncoded = true
 			}
 		}
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 		resSchemaURL := sanitize(rm.SchemaUrl())
 
 		for _, sm := range rm.ScopeMetrics().All() {
@@ -787,6 +845,7 @@ func StreamMetricRows(
 				scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 			}
 			var scopeWire []byte
+			var scopeTrunc bool
 			scopeSchemaURL := sanitize(sm.SchemaUrl())
 			origin := metricOrigin{
 				resSchemaURL:   rm.SchemaUrl(),
@@ -797,7 +856,9 @@ func StreamMetricRows(
 			ensureOrigin := func() {
 				ensureRes()
 				if !scopeEncoded {
-					scopeWire = sink.EncodeMetricScope(sanitize(scope.Name()), sanitize(scope.Version()), scope.Attributes(), scope.DroppedAttributesCount())
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
+					scopeWire = sink.EncodeMetricScope(sanitize(effScope.Name()), sanitize(effScope.Version()), effScope.Attributes(), effScope.DroppedAttributesCount())
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
 					}
@@ -812,12 +873,15 @@ func StreamMetricRows(
 				if resBad == nil && scopeBad == nil {
 					metaBad = checkEnvelopeMap(opts, m.Metadata(), "metric_metadata", true)
 				}
+				metricName, nameTrunc := truncateResolvedString(sanitize(m.Name()), opts.Limits)
+				metricDesc, descTrunc := truncateResolvedString(sanitize(m.Description()), opts.Limits)
+				metricUnit, unitTrunc := truncateResolvedString(sanitize(m.Unit()), opts.Limits)
 				desc := metricDescriptor{
-					name:    sanitize(m.Name()),
+					name:    metricName,
 					rawName: m.Name(),
-					desc:    sanitize(m.Description()),
+					desc:    metricDesc,
 					rawDesc: m.Description(),
-					unit:    sanitize(m.Unit()),
+					unit:    metricUnit,
 					rawUnit: m.Unit(),
 					hasMeta: hasMeta,
 					rawMeta: m.Metadata(),
@@ -833,15 +897,21 @@ func StreamMetricRows(
 					topStrBad: topStrBad,
 				}
 				var metaJSON []byte
+				var metaTrunc bool
 				metaEncoded := false
 				ensurePointReady := func() {
 					ensureOrigin()
 					if !metaEncoded {
 						if hasMeta {
-							metaJSON = otlpjson.AppendPlainMap(nil, m.Metadata())
+							effMeta, cut := truncateMap(m.Metadata(), opts.Limits)
+							metaTrunc = cut
+							metaJSON = otlpjson.AppendPlainMap(nil, effMeta)
 						}
 						metaEncoded = true
 					}
+				}
+				envelopeTrunc := func() bool {
+					return resTrunc || svcTrunc || scopeTrunc || metaTrunc || nameTrunc || descTrunc || unitTrunc
 				}
 
 				switch m.Type() {
@@ -869,7 +939,7 @@ func StreamMetricRows(
 						}
 						emitPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, metaJSON, origin, resWire, scopeWire, resSchemaURL, scopeSchemaURL, func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
-						}, &in)
+						}, &in, envelopeTrunc())
 					}
 
 				case pmetric.MetricTypeSum:
@@ -899,7 +969,7 @@ func StreamMetricRows(
 						}
 						emitPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, metaJSON, origin, resWire, scopeWire, resSchemaURL, scopeSchemaURL, func(hh hash.Hash) {
 							writeHashNumberValueV1(hh, dp)
-						}, &in)
+						}, &in, envelopeTrunc())
 					}
 
 				case pmetric.MetricTypeHistogram:
@@ -933,7 +1003,7 @@ func StreamMetricRows(
 						}
 						emitPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, metaJSON, origin, resWire, scopeWire, resSchemaURL, scopeSchemaURL, func(hh hash.Hash) {
 							writeHashHistogramValueV1(hh, dp)
-						}, &in)
+						}, &in, envelopeTrunc())
 					}
 
 				case pmetric.MetricTypeExponentialHistogram:
@@ -971,7 +1041,7 @@ func StreamMetricRows(
 						}
 						emitPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), dp.Exemplars(), desc, metaJSON, origin, resWire, scopeWire, resSchemaURL, scopeSchemaURL, func(hh hash.Hash) {
 							writeHashExpHistogramValueV1(hh, dp)
-						}, &in)
+						}, &in, envelopeTrunc())
 					}
 
 				case pmetric.MetricTypeSummary:
@@ -994,7 +1064,7 @@ func StreamMetricRows(
 						}
 						emitPoint(dp.Timestamp(), dp.StartTimestamp(), dp.Flags(), dp.Attributes(), pmetric.NewExemplarSlice(), desc, metaJSON, origin, resWire, scopeWire, resSchemaURL, scopeSchemaURL, func(hh hash.Hash) {
 							writeHashSummaryValueV1(hh, dp)
-						}, &in)
+						}, &in, envelopeTrunc())
 					}
 				}
 			}

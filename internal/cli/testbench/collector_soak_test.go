@@ -26,12 +26,18 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"gopkg.in/yaml.v3"
 
+	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cli/testbench/diagredact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -5325,4 +5331,226 @@ service:
 	if strings.Contains(msg, "sec_pseudo_id") {
 		t.Fatalf("validateRunConfig quoted a pseudonymize_keys entry in %q", msg)
 	}
+}
+
+func TestTruncateTestbenchKeyReconciliationAndContractSeeding(t *testing.T) {
+	t.Run("recordDispatchedKeys matches truncated spans, logs, and metrics in bqfake", func(t *testing.T) {
+		lim := transform.DefaultLimits()
+		lim.MaxValueBytes = 10
+		lim.OnOversize = transform.OnOversizeTruncate
+		ts := pcommon.Timestamp(DefaultBaseTime.UnixNano())
+
+		// Traces
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "service-name-oversize")
+		sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+		sp.SetName("span-name-oversize")
+		sp.SetStartTimestamp(ts)
+		sp.SetEndTimestamp(ts + 1_000_000)
+
+		spanEnc, err := protoenc.New(schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		spanSrv := bqfake.NewServer(t)
+		if err := spanSrv.SeedTable("p", "d", "otel_spans", schema.SpansTableSchemaForContract(schema.ContractV1_1)); err != nil {
+			t.Fatal(err)
+		}
+		spanSrv.SetTrackUniqueAcked(true)
+		spanWires, _, sRej, _ := transform.StreamSpanRows(td, transform.Options{Limits: lim}, 0, spanEnc)
+		if len(sRej) != 0 || len(spanWires) != 1 {
+			t.Fatalf("StreamSpanRows rej=%+v len=%d", sRej, len(spanWires))
+		}
+		spanKeys := bqfake.NewSubmittedKeySet()
+		recordDispatchedTracesKeys(spanKeys, td, traceKeyRecordOptions{limits: &lim})
+		if err := appendRawRowsToBQFake(t, spanSrv, "p", "d", "otel_spans", spanEnc.Descriptor(), spanWires); err != nil {
+			t.Fatalf("append span: %v", err)
+		}
+		if _, rec := spanSrv.ReconcileAndSnapshotForTable("otel_spans", spanKeys); rec.MatchedRows != 1 || rec.MissingRows != 0 || rec.UnexpectedRows != 0 {
+			t.Fatalf("spans reconcile = %+v, want matched=1 missing=0 unexpected=0", rec)
+		}
+
+		// Logs
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("service.name", "service-name-oversize")
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(ts)
+		lr.SetSeverityNumber(plog.SeverityNumberInfo)
+		lr.Attributes().PutStr("gcp.log_name", "custom-log-name-oversize")
+		lr.Attributes().PutStr("logging.googleapis.com/insertId", "explicit-insert-id-oversize")
+
+		logEnc, err := protoenc.New(schema.LogsTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		logSrv := bqfake.NewServer(t)
+		if err := logSrv.SeedTable("p", "d", "otel_logs", schema.LogsTableSchemaForContract(schema.ContractV1_1)); err != nil {
+			t.Fatal(err)
+		}
+		logSrv.SetTrackUniqueAcked(true)
+		logWires, _, lRej, _ := transform.StreamLogRows(ld, transform.Options{Limits: lim, SynthesizeInsertID: true}, 0, logEnc)
+		if len(lRej) != 0 || len(logWires) != 1 {
+			t.Fatalf("StreamLogRows rej=%+v len=%d", lRej, len(logWires))
+		}
+		logKeys := bqfake.NewSubmittedKeySet()
+		recordDispatchedLogsKeys(logKeys, ld, logKeyRecordOptions{synthesizeInsertID: true, predictDerivedTag: true, limits: &lim})
+		if err := appendRawRowsToBQFake(t, logSrv, "p", "d", "otel_logs", logEnc.Descriptor(), logWires); err != nil {
+			t.Fatalf("append log: %v", err)
+		}
+		if _, rec := logSrv.ReconcileAndSnapshotForTable("otel_logs", logKeys); rec.MatchedRows != 1 || rec.MissingRows != 0 || rec.UnexpectedRows != 0 {
+			t.Fatalf("logs reconcile = %+v, want matched=1 missing=0 unexpected=0", rec)
+		}
+
+		// Metrics
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("service.name", "service-name-oversize")
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("metric.name.oversize.suffix")
+		m.SetUnit("milliseconds.oversize")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(ts)
+		dp.SetIntValue(7)
+
+		metricEnc, err := protoenc.New(schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		metricSrv := bqfake.NewServer(t)
+		if err := metricSrv.SeedTable("p", "d", "otel_metrics", schema.MetricsTableSchemaForContract(schema.ContractV1_1)); err != nil {
+			t.Fatal(err)
+		}
+		metricSrv.SetTrackUniqueAcked(true)
+		metricWires, _, mRej, _ := transform.StreamMetricRows(md, transform.Options{Limits: lim}, 0, metricEnc)
+		if len(mRej) != 0 || len(metricWires) != 1 {
+			t.Fatalf("StreamMetricRows rej=%+v len=%d", mRej, len(metricWires))
+		}
+		metricKeys := bqfake.NewSubmittedKeySet()
+		recordDispatchedMetricsKeys(metricKeys, md, metricKeyRecordOptions{predictDerivedTag: true, limits: &lim})
+		if err := appendRawRowsToBQFake(t, metricSrv, "p", "d", "otel_metrics", metricEnc.Descriptor(), metricWires); err != nil {
+			t.Fatalf("append metric: %v", err)
+		}
+		if _, rec := metricSrv.ReconcileAndSnapshotForTable("otel_metrics", metricKeys); rec.MatchedRows != 1 || rec.MissingRows != 0 || rec.UnexpectedRows != 0 {
+			t.Fatalf("metrics reconcile = %+v, want matched=1 missing=0 unexpected=0", rec)
+		}
+	})
+
+	t.Run("collector bqfake seeding upgrades default tables to ContractV1_1 for truncate", func(t *testing.T) {
+		for _, sig := range []string{"traces", "logs", "metrics"} {
+			t.Run(sig, func(t *testing.T) {
+				srv := bqfake.NewServer(t)
+				meta := collectorRewriteMeta{
+					effectiveTable: collectorTargetTable(sig),
+					effectiveLimits: bigqueryexporter.LimitsConfig{
+						OnOversize: transform.OnOversizeTruncate,
+					},
+				}
+				if err := seedCollectorBQFakeTable(srv, "bench-project", "otel_bench", sig, meta); err != nil {
+					t.Fatalf("seedCollectorBQFakeTable: %v", err)
+				}
+				tbl, ok := srv.Table("bench-project", "otel_bench", collectorTargetTable(sig))
+				if !ok || tbl == nil || tbl.Schema == nil {
+					t.Fatalf("default table %s not seeded in bqfake", collectorTargetTable(sig))
+				}
+				found := false
+				for _, f := range tbl.Schema.Fields {
+					if f.Name == "is_truncated" {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("default table %s schema missing is_truncated after ContractV1_1 seeding", collectorTargetTable(sig))
+				}
+			})
+		}
+	})
+
+	t.Run("buildCollectorEphemeralTableSpecs and ensureEphemeralDatasetTables use ContractV1_1 for truncate", func(t *testing.T) {
+		expCfg := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config)
+		expCfg.Limits.OnOversize = transform.OnOversizeTruncate
+		expCfg.Quarantine.Enabled = true
+		specs := buildCollectorEphemeralTableSpecs("traces", "bigquery", true, expCfg)
+		if len(specs) != 2 {
+			t.Fatalf("len(specs) = %d, want 2", len(specs))
+		}
+		for _, sp := range specs {
+			if sp.contract != schema.ContractV1_1 {
+				t.Errorf("spec %s contract = %v, want ContractV1_1", sp.signal, sp.contract)
+			}
+		}
+
+		srv := bqfake.NewServer(t)
+		srv.SeedDataset("bench-project", "ephemeral_ds", "US")
+		restOpts := []option.ClientOption{
+			option.WithEndpoint(srv.RESTURL() + "/bigquery/v2/"),
+			option.WithoutAuthentication(),
+		}
+		if err := ensureEphemeralDatasetTables(context.Background(), "bench-project", "ephemeral_ds", specs, restOpts...); err != nil {
+			t.Fatalf("ensureEphemeralDatasetTables: %v", err)
+		}
+		tbl, ok := srv.Table("bench-project", "ephemeral_ds", "otel_spans")
+		if !ok || tbl == nil || tbl.Schema == nil {
+			t.Fatalf("ephemeral otel_spans not created")
+		}
+		hasTrunc := false
+		for _, f := range tbl.Schema.Fields {
+			if f.Name == "is_truncated" {
+				hasTrunc = true
+				break
+			}
+		}
+		if !hasTrunc {
+			t.Errorf("ephemeral otel_spans missing is_truncated column")
+		}
+		if tbl.Labels[schema.LabelSchemaMinor] != "1" {
+			t.Errorf("ephemeral otel_spans otel_schema_minor = %q, want 1", tbl.Labels[schema.LabelSchemaMinor])
+		}
+		dedupView, ok := srv.Table("bench-project", "ephemeral_ds", "otel_spans_dedup")
+		if !ok || dedupView == nil || dedupView.View == nil || !strings.Contains(dedupView.View.Query, "COALESCE(is_truncated, FALSE) ASC") {
+			t.Errorf("ephemeral otel_spans_dedup view missing v1.1 COALESCE(is_truncated, FALSE) ASC: %+v", dedupView)
+		}
+		qTbl, ok := srv.Table("bench-project", "ephemeral_ds", "otel_quarantine")
+		if !ok || qTbl == nil || qTbl.Labels[schema.LabelSchemaMinor] != "1" {
+			t.Errorf("ephemeral otel_quarantine otel_schema_minor != 1: %+v", qTbl)
+		}
+	})
+}
+
+func appendRawRowsToBQFake(t *testing.T, srv *bqfake.Server, project, dataset, table string, desc *descriptorpb.DescriptorProto, rows [][]byte) error {
+	t.Helper()
+	conn, err := grpc.NewClient(srv.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	client := storagepb.NewBigQueryWriteClient(conn)
+	stream, err := client.AppendRows(context.Background())
+	if err != nil {
+		return err
+	}
+	if err := stream.Send(&storagepb.AppendRowsRequest{
+		WriteStream: fmt.Sprintf("projects/%s/datasets/%s/tables/%s/streams/_default", project, dataset, table),
+		Rows: &storagepb.AppendRowsRequest_ProtoRows{
+			ProtoRows: &storagepb.AppendRowsRequest_ProtoData{
+				WriterSchema: &storagepb.ProtoSchema{ProtoDescriptor: desc},
+				Rows:         &storagepb.ProtoRows{SerializedRows: rows},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	resp, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	if resp.GetError() != nil {
+		return fmt.Errorf("append error: %v", resp.GetError())
+	}
+	_ = stream.CloseSend()
+	return nil
 }

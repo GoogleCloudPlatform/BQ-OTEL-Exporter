@@ -751,6 +751,9 @@ func transformLimitsFromExporterConfig(cfg bigqueryexporter.LimitsConfig) *trans
 	if cfg.MaxValueBytes > 0 {
 		lim.MaxValueBytes = cfg.MaxValueBytes
 	}
+	if cfg.OnOversize != "" {
+		lim.OnOversize = cfg.OnOversize
+	}
 	return &lim
 }
 

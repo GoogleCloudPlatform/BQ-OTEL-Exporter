@@ -747,6 +747,7 @@ type envResPlan struct {
 	workRes       pcommon.Resource
 	refs          []PayloadRef
 	hasValidChild bool
+	truncated     bool
 }
 
 type envScopePlan struct {
@@ -759,6 +760,7 @@ type envScopePlan struct {
 	refs          []PayloadRef
 	envRefs       []PayloadRef
 	hasValidChild bool
+	truncated     bool
 }
 
 func offloadAndValidateEnvelopes(
@@ -800,6 +802,9 @@ func offloadAndValidateEnvelopes(
 			continue
 		}
 		rp.postBad = opts.Limits.checkMap(rp.effRes.Attributes(), "resource.attributes")
+		if rp.postBad == nil && opts.Limits.truncateOversize() {
+			rp.effRes, rp.truncated = truncateResource(rp.effRes, opts.Limits, len(rp.refs) > 0)
+		}
 	}
 
 	var eligibleScopes []int
@@ -840,6 +845,9 @@ func offloadAndValidateEnvelopes(
 		}
 		sp.postBad = opts.Limits.checkMap(sp.effScope.Attributes(), "instrumentation_scope.attributes")
 		if sp.postBad == nil {
+			if opts.Limits.truncateOversize() {
+				sp.effScope, sp.truncated = truncateScope(sp.effScope, opts.Limits, len(sp.refs) > 0)
+			}
 			sp.envRefs = combineSpanRefs(rp.refs, sp.refs, nil)
 		}
 	}
@@ -950,49 +958,53 @@ func resolveEnvelopeSpanChild(
 	cp *envSpanChildPlan,
 	opts Options,
 	rejects *[]Rejection,
-) (ptrace.Span, []PayloadRef, bool) {
+) (ptrace.Span, []PayloadRef, bool, bool) {
 	if cp.preBad != nil {
 		*rejects = append(*rejects, Rejection{idx, cp.preBad.Reason, cp.preBad.FieldPath, cp.preBad.Limit, cp.preBad.Actual})
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	if rp.offloadErr != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, rp.offloadErr)
 		}
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	if rp.postBad != nil {
 		*rejects = append(*rejects, Rejection{idx, rp.postBad.Reason, rp.postBad.FieldPath, rp.postBad.Limit, rp.postBad.Actual})
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	if sp.offloadErr != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, sp.offloadErr)
 		}
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	if sp.postBad != nil {
 		*rejects = append(*rejects, Rejection{idx, sp.postBad.Reason, sp.postBad.FieldPath, sp.postBad.Limit, sp.postBad.Actual})
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	if cp.attempted && cp.err != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, cp.err)
 		}
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
 	effSpan := span
+	owned := false
 	if cp.attempted && cp.report.Mutated {
 		effSpan = cp.workSpan
+		owned = true
 	}
 	if bad := checkSpanRecordMode(effSpan, opts.Limits, true); bad != nil {
 		*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
-		return ptrace.Span{}, nil, false
+		return ptrace.Span{}, nil, false, false
 	}
+	effSpan, spanTrunc := truncateSpan(effSpan, opts.Limits, owned)
+	isTruncated := rp.truncated || sp.truncated || spanTrunc
 	if len(cp.report.Refs) == 0 {
-		return effSpan, sp.envRefs, true
+		return effSpan, sp.envRefs, isTruncated, true
 	}
-	return effSpan, combineSpanRefs(rp.refs, sp.refs, cp.report.Refs), true
+	return effSpan, combineSpanRefs(rp.refs, sp.refs, cp.report.Refs), isTruncated, true
 }
 
 // SpanRows converts a traces batch into rows, dropping records that violate
@@ -1016,17 +1028,20 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 			resource := rs.Resource()
 			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 			var res encodedBag
+			var resTrunc bool
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+					effRes, cut := truncateResource(resource, opts.Limits, false)
+					resTrunc = cut
+					res = encodeBagForContract(effRes.Attributes(), effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
 					resEncoded = true
 				}
 			}
-			svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+			svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 			for _, ss := range rs.ScopeSpans().All() {
 				scope := ss.Scope()
@@ -1035,13 +1050,16 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 				}
 				var sc encodedScope
+				var scopeTrunc bool
 				scopeEncoded := false
 				ensureScope := func() {
 					if !scopeEncoded {
+						effScope, cut := truncateScope(scope, opts.Limits, false)
+						scopeTrunc = cut
 						sc = encodedScope{
-							name:    sanitize(scope.Name()),
-							version: sanitize(scope.Version()),
-							bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+							name:    sanitize(effScope.Name()),
+							version: sanitize(effScope.Version()),
+							bag:     encodeBagForContract(effScope.Attributes(), effScope.DroppedAttributesCount(), opts.Contract),
 						}
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
@@ -1058,10 +1076,11 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 					}
 					ensureRes()
 					ensureScope()
+					rowSpan, spanTrunc := truncateSpan(span, opts.Limits, false)
 					if opts.onEncodeRecord != nil {
 						opts.onEncodeRecord()
 					}
-					rows = append(rows, spanRow(span, rs.SchemaUrl(), ss.SchemaUrl(), res, sc, svc, received, nil, opts.Contract))
+					rows = append(rows, spanRow(rowSpan, rs.SchemaUrl(), ss.SchemaUrl(), res, sc, svc, received, nil, opts.Contract, resTrunc || scopeTrunc || svcTrunc || spanTrunc))
 				}
 			}
 		}
@@ -1080,11 +1099,12 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 			rawRes := rs.Resource()
 			rp := &plan.res[rIdx]
 			var svc string
+			var svcTrunc bool
 			var res encodedBag
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					svc = sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr))
+					svc, svcTrunc = truncateResolvedString(sanitize(stringAttr(rawRes.Attributes(), serviceNameAttr)), opts.Limits)
 					res = encodeBagForContract(rp.effRes.Attributes(), rp.effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
@@ -1117,7 +1137,7 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 					cp := &plan.children[idx]
 					curIdx := idx
 					idx++
-					rowSpan, refs, ok := resolveEnvelopeSpanChild(curIdx, span, rp, sp, cp, opts, &rejects)
+					rowSpan, refs, isTruncated, ok := resolveEnvelopeSpanChild(curIdx, span, rp, sp, cp, opts, &rejects)
 					if !ok {
 						continue
 					}
@@ -1126,7 +1146,7 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 					if opts.onEncodeRecord != nil {
 						opts.onEncodeRecord()
 					}
-					rows = append(rows, spanRow(rowSpan, rs.SchemaUrl(), ss.SchemaUrl(), res, sc, svc, received, refs, opts.Contract))
+					rows = append(rows, spanRow(rowSpan, rs.SchemaUrl(), ss.SchemaUrl(), res, sc, svc, received, refs, opts.Contract, isTruncated || svcTrunc))
 				}
 				sGlobal++
 			}
@@ -1150,10 +1170,13 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
 		}
 		var res encodedBag
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				res = encodeBagForContract(effRes.Attributes(), effRes.DroppedAttributesCount(), opts.Contract)
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
@@ -1162,7 +1185,7 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 		}
 		var resPostChecked bool
 		var resPostBad *Violation
-		svc := sanitize(stringAttr(resource.Attributes(), serviceNameAttr))
+		svc, svcTrunc := truncateResolvedString(sanitize(stringAttr(resource.Attributes(), serviceNameAttr)), opts.Limits)
 
 		for _, ss := range rs.ScopeSpans().All() {
 			scope := ss.Scope()
@@ -1171,13 +1194,16 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
 			}
 			var sc encodedScope
+			var scopeTrunc bool
 			scopeEncoded := false
 			ensureScope := func() {
 				if !scopeEncoded {
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
 					sc = encodedScope{
-						name:    sanitize(scope.Name()),
-						version: sanitize(scope.Version()),
-						bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+						name:    sanitize(effScope.Name()),
+						version: sanitize(effScope.Version()),
+						bag:     encodeBagForContract(effScope.Attributes(), effScope.DroppedAttributesCount(), opts.Contract),
 					}
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
@@ -1201,6 +1227,7 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 					continue
 				}
 				var rowRes encodedBag
+				rowResTrunc := false
 				if prep.resMutated {
 					rowRes = encodeBagForContract(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
@@ -1209,8 +1236,10 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 				} else {
 					ensureRes()
 					rowRes = res
+					rowResTrunc = resTrunc
 				}
 				var rowScope encodedScope
+				rowScopeTrunc := false
 				if prep.scopeMutated {
 					rowScope = encodedScope{
 						name:    sanitize(prep.workScope.Name()),
@@ -1223,11 +1252,12 @@ func SpanRows(td ptrace.Traces, opts Options) ([]Row, []Rejection) {
 				} else {
 					ensureScope()
 					rowScope = sc
+					rowScopeTrunc = scopeTrunc
 				}
 				if opts.onEncodeRecord != nil {
 					opts.onEncodeRecord()
 				}
-				rows = append(rows, spanRow(prep.span, rs.SchemaUrl(), ss.SchemaUrl(), rowRes, rowScope, svc, received, prep.refs, opts.Contract))
+				rows = append(rows, spanRow(prep.span, rs.SchemaUrl(), ss.SchemaUrl(), rowRes, rowScope, svc, received, prep.refs, opts.Contract, prep.truncated || rowResTrunc || rowScopeTrunc || svcTrunc))
 			}
 		}
 	}
@@ -1295,6 +1325,7 @@ type spanPrepared struct {
 	refs         []PayloadRef
 	resMutated   bool
 	scopeMutated bool
+	truncated    bool
 	ok           bool
 }
 
@@ -1346,7 +1377,8 @@ func prepareSpan(
 			*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 			return spanPrepared{}
 		}
-		return spanPrepared{span: span, ok: true}
+		effSpan, spanTrunc := truncateSpan(span, opts.Limits, false)
+		return spanPrepared{span: effSpan, truncated: spanTrunc, ok: true}
 	}
 	if offloadErr != nil {
 		if opts.OnOffloadError != nil {
@@ -1360,11 +1392,20 @@ func prepareSpan(
 			*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 			return spanPrepared{}
 		}
-		return spanPrepared{span: span, refs: report.Refs, ok: true}
+		effSpan, spanTrunc := truncateSpan(span, opts.Limits, false)
+		return spanPrepared{span: effSpan, refs: report.Refs, truncated: spanTrunc, ok: true}
 	}
 	if bad := checkSpan(workSpan, workRes, workScope, opts.Limits); bad != nil {
 		*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 		return spanPrepared{}
+	}
+	workSpan, spanTrunc := truncateSpan(workSpan, opts.Limits, true)
+	var resTrunc, scopeTrunc bool
+	if report.ResourceMutated {
+		workRes, resTrunc = truncateResource(workRes, opts.Limits, true)
+	}
+	if report.ScopeMutated {
+		workScope, scopeTrunc = truncateScope(workScope, opts.Limits, true)
 	}
 	return spanPrepared{
 		span:         workSpan,
@@ -1373,6 +1414,7 @@ func prepareSpan(
 		refs:         report.Refs,
 		resMutated:   report.ResourceMutated,
 		scopeMutated: report.ScopeMutated,
+		truncated:    spanTrunc || resTrunc || scopeTrunc,
 		ok:           true,
 	}
 }
@@ -1572,6 +1614,7 @@ func spanRow(
 	received time.Time,
 	refs []PayloadRef,
 	_ schema.Contract,
+	isTruncated bool,
 ) Row {
 	// validateSpan has already guaranteed both timestamps are set and fit
 	// INT64, so these conversions are exact.
@@ -1650,6 +1693,9 @@ func spanRow(
 
 	if refRows := ObjectRefsToRows(refs); len(refRows) > 0 {
 		r["object_refs"] = refRows
+	}
+	if isTruncated {
+		r["is_truncated"] = true
 	}
 	return r
 }
@@ -1810,49 +1856,53 @@ func resolveEnvelopeLogChild(
 	cp *envLogChildPlan,
 	opts Options,
 	rejects *[]Rejection,
-) (plog.LogRecord, []PayloadRef, bool) {
+) (plog.LogRecord, []PayloadRef, bool, bool) {
 	if cp.preBad != nil {
 		*rejects = append(*rejects, Rejection{idx, cp.preBad.Reason, cp.preBad.FieldPath, cp.preBad.Limit, cp.preBad.Actual})
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	if rp.offloadErr != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, rp.offloadErr)
 		}
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	if rp.postBad != nil {
 		*rejects = append(*rejects, Rejection{idx, rp.postBad.Reason, rp.postBad.FieldPath, rp.postBad.Limit, rp.postBad.Actual})
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	if sp.offloadErr != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, sp.offloadErr)
 		}
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	if sp.postBad != nil {
 		*rejects = append(*rejects, Rejection{idx, sp.postBad.Reason, sp.postBad.FieldPath, sp.postBad.Limit, sp.postBad.Actual})
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	if cp.attempted && cp.err != nil {
 		if opts.OnOffloadError != nil {
 			opts.OnOffloadError(idx, cp.err)
 		}
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
 	effLR := lr
+	owned := false
 	if cp.attempted && cp.report.Mutated {
 		effLR = cp.workLR
+		owned = true
 	}
 	if bad := checkLogRecordMode(effLR, opts.Limits, true); bad != nil {
 		*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
-		return plog.LogRecord{}, nil, false
+		return plog.LogRecord{}, nil, false, false
 	}
+	effLR, lrTrunc := truncateLogRecord(effLR, opts.Limits, owned)
+	truncated := rp.truncated || sp.truncated || lrTrunc
 	if len(cp.report.Refs) == 0 {
-		return effLR, sp.envRefs, true
+		return effLR, sp.envRefs, truncated, true
 	}
-	return effLR, combineLogRefs(rp.refs, sp.refs, cp.report.Refs, cp.report.BodyRefCount), true
+	return effLR, combineLogRefs(rp.refs, sp.refs, cp.report.Refs, cp.report.BodyRefCount), truncated, true
 }
 
 // LogRows converts a logs batch into rows, dropping records that violate the
@@ -1881,10 +1931,13 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 			resource := rl.Resource()
 			resBad := checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", true)
 			var res encodedBag
+			var resTrunc bool
 			resEncoded := false
 			ensureRes := func() {
 				if !resEncoded {
-					res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+					effRes, cut := truncateResource(resource, opts.Limits, false)
+					resTrunc = cut
+					res = encodeBagForContract(effRes.Attributes(), effRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
 						opts.onEncodeResource()
 					}
@@ -1900,6 +1953,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					scopeBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", true)
 				}
 				var sc encodedScope
+				var scopeTrunc bool
 				scopeEncoded := false
 				origin := logOrigin{
 					resSchemaURL:   rl.SchemaUrl(),
@@ -1911,10 +1965,12 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				ensureScope := func() {
 					ensureRes()
 					if !scopeEncoded {
+						effScope, cut := truncateScope(scope, opts.Limits, false)
+						scopeTrunc = cut
 						sc = encodedScope{
-							name:    sanitize(scope.Name()),
-							version: sanitize(scope.Version()),
-							bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+							name:    sanitize(effScope.Name()),
+							version: sanitize(effScope.Version()),
+							bag:     encodeBagForContract(effScope.Attributes(), effScope.DroppedAttributesCount(), opts.Contract),
 						}
 						if opts.onEncodeScope != nil {
 							opts.onEncodeScope()
@@ -1930,10 +1986,11 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 						continue
 					}
 					ensureScope()
+					effLR, lrTrunc := truncateLogRecord(lr, opts.Limits, false)
 					if opts.onEncodeRecord != nil {
 						opts.onEncodeRecord()
 					}
-					rows = append(rows, logRowV1(lr, lr, res, sc, nil, &origin, v1Fingerprints, &v1Hash, received, opts))
+					rows = append(rows, logRowV1(lr, effLR, res, sc, nil, &origin, v1Fingerprints, &v1Hash, received, opts, resTrunc || scopeTrunc || lrTrunc))
 				}
 			}
 		}
@@ -1998,7 +2055,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					cp := &plan.children[idx]
 					curIdx := idx
 					idx++
-					rowLR, refs, ok := resolveEnvelopeLogChild(curIdx, lr, rp, sp, cp, opts, &rejects)
+					rowLR, refs, truncated, ok := resolveEnvelopeLogChild(curIdx, lr, rp, sp, cp, opts, &rejects)
 					if !ok {
 						continue
 					}
@@ -2006,7 +2063,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					if opts.onEncodeRecord != nil {
 						opts.onEncodeRecord()
 					}
-					rows = append(rows, logRowV1(lr, rowLR, res, sc, refs, &origin, v1Fingerprints, &v1Hash, received, opts))
+					rows = append(rows, logRowV1(lr, rowLR, res, sc, refs, &origin, v1Fingerprints, &v1Hash, received, opts, truncated))
 				}
 				sGlobal++
 			}
@@ -2030,10 +2087,13 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 			resPreBad = checkEnvelopeMap(opts, resource.Attributes(), "resource.attributes", false)
 		}
 		var res encodedBag
+		var resTrunc bool
 		resEncoded := false
 		ensureRes := func() {
 			if !resEncoded {
-				res = encodeBagForContract(resource.Attributes(), resource.DroppedAttributesCount(), opts.Contract)
+				effRes, cut := truncateResource(resource, opts.Limits, false)
+				resTrunc = cut
+				res = encodeBagForContract(effRes.Attributes(), effRes.DroppedAttributesCount(), opts.Contract)
 				if opts.onEncodeResource != nil {
 					opts.onEncodeResource()
 				}
@@ -2051,6 +2111,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				scopePreBad = checkEnvelopeMap(opts, scope.Attributes(), "instrumentation_scope.attributes", false)
 			}
 			var sc encodedScope
+			var scopeTrunc bool
 			scopeEncoded := false
 			origin := logOrigin{
 				resSchemaURL:   rl.SchemaUrl(),
@@ -2061,10 +2122,12 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 			}
 			ensureScope := func() {
 				if !scopeEncoded {
+					effScope, cut := truncateScope(scope, opts.Limits, false)
+					scopeTrunc = cut
 					sc = encodedScope{
-						name:    sanitize(scope.Name()),
-						version: sanitize(scope.Version()),
-						bag:     encodeBagForContract(scope.Attributes(), scope.DroppedAttributesCount(), opts.Contract),
+						name:    sanitize(effScope.Name()),
+						version: sanitize(effScope.Version()),
+						bag:     encodeBagForContract(effScope.Attributes(), effScope.DroppedAttributesCount(), opts.Contract),
 					}
 					if opts.onEncodeScope != nil {
 						opts.onEncodeScope()
@@ -2088,6 +2151,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 					continue
 				}
 				var rowRes encodedBag
+				rowResTrunc := false
 				if prep.resMutated {
 					rowRes = encodeBagForContract(prep.workRes.Attributes(), prep.workRes.DroppedAttributesCount(), opts.Contract)
 					if opts.onEncodeResource != nil {
@@ -2096,8 +2160,10 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				} else {
 					ensureRes()
 					rowRes = res
+					rowResTrunc = resTrunc
 				}
 				var rowScope encodedScope
+				rowScopeTrunc := false
 				if prep.scopeMutated {
 					rowScope = encodedScope{
 						name:    sanitize(prep.workScope.Name()),
@@ -2110,6 +2176,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				} else {
 					ensureScope()
 					rowScope = sc
+					rowScopeTrunc = scopeTrunc
 				}
 				if opts.onEncodeRecord != nil {
 					opts.onEncodeRecord()
@@ -2117,7 +2184,7 @@ func LogRows(ld plog.Logs, opts Options) ([]Row, []Rejection) {
 				// Only kept records consume an intra_batch_ordinal. A rejected
 				// record is rejected again on every retry, so the ordinals of
 				// the others still repeat.
-				rows = append(rows, logRowV1(lr, prep.lr, rowRes, rowScope, prep.refs, &origin, v1Fingerprints, &v1Hash, received, opts))
+				rows = append(rows, logRowV1(lr, prep.lr, rowRes, rowScope, prep.refs, &origin, v1Fingerprints, &v1Hash, received, opts, prep.truncated || rowResTrunc || rowScopeTrunc))
 			}
 		}
 	}
@@ -2141,6 +2208,7 @@ type logPrepared struct {
 	refs         []PayloadRef
 	resMutated   bool
 	scopeMutated bool
+	truncated    bool
 	ok           bool
 }
 
@@ -2192,7 +2260,8 @@ func prepareLog(
 			*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 			return logPrepared{}
 		}
-		return logPrepared{lr: lr, ok: true}
+		effLR, lrTrunc := truncateLogRecord(lr, opts.Limits, false)
+		return logPrepared{lr: effLR, truncated: lrTrunc, ok: true}
 	}
 	if offloadErr != nil {
 		if opts.OnOffloadError != nil {
@@ -2206,11 +2275,20 @@ func prepareLog(
 			*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 			return logPrepared{}
 		}
-		return logPrepared{lr: lr, refs: report.Refs, ok: true}
+		effLR, lrTrunc := truncateLogRecord(lr, opts.Limits, false)
+		return logPrepared{lr: effLR, refs: report.Refs, truncated: lrTrunc, ok: true}
 	}
 	if bad := checkLog(workLR, workRes, workScope, opts.Limits); bad != nil {
 		*rejects = append(*rejects, Rejection{idx, bad.Reason, bad.FieldPath, bad.Limit, bad.Actual})
 		return logPrepared{}
+	}
+	workLR, lrTrunc := truncateLogRecord(workLR, opts.Limits, true)
+	var resTrunc, scopeTrunc bool
+	if report.ResourceMutated {
+		workRes, resTrunc = truncateResource(workRes, opts.Limits, true)
+	}
+	if report.ScopeMutated {
+		workScope, scopeTrunc = truncateScope(workScope, opts.Limits, true)
 	}
 	return logPrepared{
 		lr:           workLR,
@@ -2219,6 +2297,7 @@ func prepareLog(
 		refs:         report.Refs,
 		resMutated:   report.ResourceMutated,
 		scopeMutated: report.ScopeMutated,
+		truncated:    lrTrunc || resTrunc || scopeTrunc,
 		ok:           true,
 	}
 }
@@ -2339,6 +2418,7 @@ func logRowV1(
 	hasher *hash.Hash,
 	received time.Time,
 	opts Options,
+	isTruncated bool,
 ) Row {
 	// Fast-path per ADR-07: resolve upstream insert_id BEFORE any hashing. When
 	// present, or when !opts.SynthesizeInsertID, skip SHA-256 completely and do
@@ -2350,7 +2430,7 @@ func logRowV1(
 	// resource.attributes["service.name"] into a UTC-dated <offloaded:...> URI)
 	// never alters logical identity or breaks retry deduplication across UTC
 	// midnight.
-	resolvedInsertID := firstStringAttr(origLR.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
+	resolvedInsertID, insertIDCut := resolveExplicitInsertID(origLR.Attributes(), opts.InsertIDAttribute, opts.Limits)
 	if resolvedInsertID == "" && opts.SynthesizeInsertID {
 		if *hasher == nil {
 			*hasher = sha256.New()
@@ -2364,6 +2444,17 @@ func logRowV1(
 
 	resolvedLogName := logName(origLR.Attributes(), origin.svc, opts.LogNameAttribute)
 	resolvedEventName := eventName(origLR)
+	svc := origin.svc
+	if opts.Limits.truncateOversize() {
+		var svcCut, eventCut, logNameCut bool
+		svc, svcCut = truncateResolvedString(svc, opts.Limits)
+		resolvedEventName, eventCut = truncateResolvedString(resolvedEventName, opts.Limits)
+		resolvedLogName, logNameCut = truncateResolvedString(resolvedLogName, opts.Limits)
+		if resolvedLogName == "" {
+			resolvedLogName = defaultLogName
+		}
+		isTruncated = isTruncated || svcCut || eventCut || logNameCut || insertIDCut
+	}
 	attrs := otlpjson.EncodePlainMap(rowLR.Attributes())
 
 	partitionMicros := received.UnixMicro()
@@ -2406,13 +2497,16 @@ func logRowV1(
 	putStrIfSet(r, "span_id", spanIDString(rowLR.SpanID()))
 	putStrIfSet(r, "event_name", resolvedEventName)
 	putStrIfSet(r, "severity_text", sanitize(rowLR.SeverityText()))
-	putStrIfSet(r, "service_name", origin.svc)
+	putStrIfSet(r, "service_name", svc)
 	putStrIfSet(r, "resource_schema_url", sanitize(origin.resSchemaURL))
 	putStrIfSet(r, "scope_schema_url", sanitize(origin.scopeSchemaURL))
 	putStrIfSet(r, "insert_id", resolvedInsertID)
 
 	if refRows := ObjectRefsToRows(refs); len(refRows) > 0 {
 		r["object_refs"] = refRows
+	}
+	if isTruncated {
+		r["is_truncated"] = true
 	}
 	return r
 }

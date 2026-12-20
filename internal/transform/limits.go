@@ -13,6 +13,16 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
+// OnOversize policy values controlling how Limits handles string and bytes
+// values exceeding MaxValueBytes.
+const (
+	// OnOversizeReject drops records with values exceeding MaxValueBytes.
+	OnOversizeReject = "reject"
+	// OnOversizeTruncate truncates eligible values at UTF-8 rune boundaries
+	// (after any GCS offload) and marks the row is_truncated=true.
+	OnOversizeTruncate = "truncate"
+)
+
 // Limits are the FR8 structural bounds, enforced before serialization.
 //
 // These are about shape, not encoded size: a payload can be structurally
@@ -43,6 +53,11 @@ type Limits struct {
 	// PayloadOffloader is configured, attribute and log body bounds are
 	// enforced after eligible large values have been offloaded.
 	MaxValueBytes int
+	// OnOversize controls what happens when a string or bytes value exceeds
+	// MaxValueBytes: "" or "reject" rejects the record; "truncate" truncates
+	// eligible values at UTF-8 rune boundaries after offload and sets
+	// is_truncated=true on the row.
+	OnOversize string
 }
 
 // DefaultLimits are deliberately generous: they exist to stop pathological
@@ -57,7 +72,12 @@ func DefaultLimits() Limits {
 		MaxCollectionSize:    4096,
 		MaxAttributeKeyBytes: 1024,
 		MaxValueBytes:        256 * 1024,
+		OnOversize:           OnOversizeReject,
 	}
+}
+
+func (l Limits) truncateOversize() bool {
+	return l.OnOversize == OnOversizeTruncate
 }
 
 // Validate rejects non-positive bounds; limits are strict, so a zero bound
@@ -76,6 +96,11 @@ func (l Limits) Validate() error {
 		if v <= 0 {
 			return fmt.Errorf("limits.%s must be positive, got %d", name, v)
 		}
+	}
+	switch l.OnOversize {
+	case "", OnOversizeReject, OnOversizeTruncate:
+	default:
+		return fmt.Errorf("limits.on_oversize must be %q or %q, got %q", OnOversizeReject, OnOversizeTruncate, l.OnOversize)
 	}
 	return nil
 }
@@ -131,8 +156,12 @@ func (v Violation) Error() string {
 }
 
 // checkStringBytes enforces MaxValueBytes on a string column (measured in raw
-// UTF-8 bytes before encoding).
+// UTF-8 bytes before encoding). When OnOversize is "truncate", value-size
+// breaches are deferred to post-offload UTF-8 rune-boundary truncation.
 func (l Limits) checkStringBytes(s, path string) *Violation {
+	if l.truncateOversize() {
+		return nil
+	}
 	if n := len(s); n > l.MaxValueBytes {
 		return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 	}
@@ -215,13 +244,13 @@ func (l Limits) checkValueMode(v pcommon.Value, path string, depth int, checkVal
 
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
-		if checkValueBytes {
+		if checkValueBytes && !l.truncateOversize() {
 			if bad := l.checkStringBytes(v.Str(), path); bad != nil {
 				return bad
 			}
 		}
 	case pcommon.ValueTypeBytes:
-		if checkValueBytes {
+		if checkValueBytes && !l.truncateOversize() {
 			if n := v.Bytes().Len(); n > l.MaxValueBytes {
 				return &Violation{ReasonValueSize, path, l.MaxValueBytes, n}
 			}

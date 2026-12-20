@@ -700,7 +700,7 @@ func TestV1CandidateMetricRowsTypeTaggedPointFingerprint(t *testing.T) {
 	if dupRows[0]["point_fingerprint"] == dupRows[1]["point_fingerprint"] {
 		t.Fatal("duplicate points shared point_fingerprint")
 	}
-	peers := PreserveMetricOrdinalPeersForContract(dupMD, []int{0, 1}, []int{1}, schema.ContractV1Candidate)
+	peers := PreserveMetricOrdinalPeersForContract(dupMD, []int{0, 1}, []int{1}, Options{Contract: schema.ContractV1Candidate})
 	if len(peers) != 2 || peers[0] != 0 || peers[1] != 1 {
 		t.Fatalf("PreserveMetricOrdinalPeersForContract = %v, want [0 1]", peers)
 	}

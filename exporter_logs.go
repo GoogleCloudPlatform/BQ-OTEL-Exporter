@@ -35,7 +35,7 @@ func newLogsExporterWithLevel(set component.TelemetrySettings, cfg *Config, leve
 	if err != nil {
 		return nil, err
 	}
-	se := newSignalExporter(set, cfg, cfg.Logs.Table, schema.LogsTableSchema())
+	se := newSignalExporter(set, cfg, cfg.Logs.Table, schema.LogsTableSchemaForContract(cfg.tableContract()))
 	se.tel = tel
 	return &logsExporter{se}, nil
 }
@@ -144,7 +144,7 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 	switch {
 	case !e.opts.SynthesizeInsertID:
 		retry = decision.retryableIndices
-	case transform.AllLogsHaveExplicitInsertID(ld, decision.retryableIndices, e.opts.InsertIDAttribute):
+	case transform.AllLogsHaveExplicitInsertIDWithLimits(ld, decision.retryableIndices, e.opts.InsertIDAttribute, e.opts.Limits):
 		retry = decision.retryableIndices
 	default:
 		candidates := validRecordIndices(candidateRows, decision.rowErrors)

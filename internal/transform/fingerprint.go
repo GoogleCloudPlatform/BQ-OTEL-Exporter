@@ -342,6 +342,13 @@ func (f fingerprinterV1) nextMetricFingerprint(hashOrdinal func(int) [32]byte) s
 // carries a non-empty upstream insert_id attribute (configured insertIDAttr or
 // well-known insertIDAttrs).
 func AllLogsHaveExplicitInsertID(ld plog.Logs, indices []int, insertIDAttr string) bool {
+	return AllLogsHaveExplicitInsertIDWithLimits(ld, indices, insertIDAttr, Limits{})
+}
+
+// AllLogsHaveExplicitInsertIDWithLimits reports whether every log record at
+// indices in ld carries a non-empty upstream insert_id attribute after
+// applying any configured limits.on_oversize truncation.
+func AllLogsHaveExplicitInsertIDWithLimits(ld plog.Logs, indices []int, insertIDAttr string, l Limits) bool {
 	if len(indices) == 0 {
 		return true
 	}
@@ -355,7 +362,7 @@ func AllLogsHaveExplicitInsertID(ld plog.Logs, indices []int, insertIDAttr strin
 				if !need[idx] {
 					continue
 				}
-				if firstStringAttr(lr.Attributes(), insertIDAttr, insertIDAttrs) == "" {
+				if id, _ := resolveExplicitInsertID(lr.Attributes(), insertIDAttr, l); id == "" {
 					return false
 				}
 				matched++
@@ -383,7 +390,7 @@ func PreserveLogOrdinalPeersForContract(
 	if !opts.SynthesizeInsertID || len(candidateIndices) == 0 {
 		return retryableIndices
 	}
-	if AllLogsHaveExplicitInsertID(ld, retryableIndices, opts.InsertIDAttribute) {
+	if AllLogsHaveExplicitInsertIDWithLimits(ld, retryableIndices, opts.InsertIDAttribute, opts.Limits) {
 		return retryableIndices
 	}
 	candidate := indexSet(candidateIndices)
@@ -421,7 +428,7 @@ func PreserveLogOrdinalPeersForContract(
 				if !candidate[idx] && !retryable[idx] {
 					continue
 				}
-				if firstStringAttr(lr.Attributes(), opts.InsertIDAttribute, insertIDAttrs) != "" {
+				if id, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits); id != "" {
 					members = append(members, member{idx: idx, explicit: true})
 					continue
 				}
@@ -475,7 +482,7 @@ func ResolveLogInsertIDs(ld plog.Logs, opts Options) []string {
 			var originDigest [32]byte
 			hasOrigin := false
 			for _, lr := range sl.LogRecords().All() {
-				resolved := firstStringAttr(lr.Attributes(), opts.InsertIDAttribute, insertIDAttrs)
+				resolved, _ := resolveExplicitInsertID(lr.Attributes(), opts.InsertIDAttribute, opts.Limits)
 				if resolved == "" && opts.SynthesizeInsertID {
 					if v1Hash == nil {
 						v1Hash = sha256.New()

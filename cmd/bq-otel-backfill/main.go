@@ -234,6 +234,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			MaxCollectionSize:    yamlExp.Limits.MaxCollectionSize,
 			MaxAttributeKeyBytes: yamlExp.Limits.MaxAttributeKeyBytes,
 			MaxValueBytes:        yamlExp.Limits.MaxValueBytes,
+			OnOversize:           yamlExp.Limits.OnOversize,
 		}
 		effLimits = &lim
 	}

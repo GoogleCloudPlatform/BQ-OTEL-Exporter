@@ -199,6 +199,7 @@ func TestLoadConfig(t *testing.T) {
 					MaxCollectionSize:    4096,
 					MaxValueBytes:        262144,
 					MaxAttributeKeyBytes: 4096,
+					OnOversize:           "reject",
 				}
 				q := cfg.QueueSettings.Get()
 				require.NotNil(t, q)
@@ -3027,6 +3028,46 @@ func TestConfigValidate_UserAgent(t *testing.T) {
 			err := cfg.Validate()
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "user_agent")
+		})
+	}
+}
+
+func TestConfigValidate_LimitsOnOversize(t *testing.T) {
+	t.Run("default is reject and selects ContractV1", func(t *testing.T) {
+		cfg := validConfig()
+		assert.Equal(t, transform.OnOversizeReject, cfg.Limits.OnOversize)
+		assert.Equal(t, schema.ContractV1, cfg.tableContract())
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("empty normalizes to ContractV1 and is valid", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Limits.OnOversize = ""
+		assert.Equal(t, schema.ContractV1, cfg.tableContract())
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("reject selects ContractV1 and is valid", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Limits.OnOversize = transform.OnOversizeReject
+		assert.Equal(t, schema.ContractV1, cfg.tableContract())
+		require.NoError(t, cfg.Validate())
+	})
+
+	t.Run("truncate selects ContractV1_1 and is valid", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Limits.OnOversize = transform.OnOversizeTruncate
+		assert.Equal(t, schema.ContractV1_1, cfg.tableContract())
+		require.NoError(t, cfg.Validate())
+	})
+
+	for _, bad := range []string{"drop", "TRUNCATE", "REJECT", " truncate", "allow"} {
+		t.Run("invalid/"+bad, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Limits.OnOversize = bad
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "on_oversize")
 		})
 	}
 }

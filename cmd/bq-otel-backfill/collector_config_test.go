@@ -1789,3 +1789,49 @@ func TestBackfillConsumesEveryRedactionSetting(t *testing.T) {
 		t.Errorf("-redact=false still reads redaction settings: %v", disabled.children["redaction"].children)
 	}
 }
+
+func TestBackfillLimitsConsumedScopeParity(t *testing.T) {
+	consumed := []string{
+		"max_attribute_count",
+		"max_event_count",
+		"max_link_count",
+		"max_nesting_depth",
+		"max_collection_size",
+		"max_attribute_key_bytes",
+		"max_value_bytes",
+		"on_oversize",
+	}
+	rt := reflect.TypeFor[bigqueryexporter.LimitsConfig]()
+	if got := rt.NumField(); got != len(consumed) {
+		t.Fatalf("LimitsConfig has %d fields, bq-otel-backfill consumes %d: %v", got, len(consumed), consumed)
+	}
+	scope := backfillConsumedScope(LoadCollectorConfigOptions{}, false).children["limits"]
+	for i := range rt.NumField() {
+		key, _, _ := strings.Cut(rt.Field(i).Tag.Get("mapstructure"), ",")
+		if !slices.Contains(consumed, key) {
+			t.Errorf("limits.%s is not listed as consumed", key)
+		}
+		if _, ok := scope.children[key]; !ok {
+			t.Errorf("backfillConsumedScope does not read limits.%s", key)
+		}
+	}
+}
+
+func TestLoadCollectorConfigLimitsOnOversize(t *testing.T) {
+	yamlText := `
+exporters:
+  bigquery:
+    project: proj-a
+    dataset: otel_ds
+    limits:
+      max_value_bytes: 512
+      on_oversize: truncate
+`
+	loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(yamlText), "config.yaml", "", LoadCollectorConfigOptions{})
+	if err != nil {
+		t.Fatalf("LoadCollectorConfigReaderWithOptions() = %v", err)
+	}
+	if loaded.Exporter.Limits.OnOversize != "truncate" || loaded.Exporter.Limits.MaxValueBytes != 512 {
+		t.Fatalf("Limits = %+v, want on_oversize=truncate max_value_bytes=512", loaded.Exporter.Limits)
+	}
+}
