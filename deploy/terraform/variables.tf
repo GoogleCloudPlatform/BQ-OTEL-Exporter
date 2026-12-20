@@ -45,7 +45,7 @@ variable "quarantine_table" {
 }
 
 variable "schema_version" {
-  description = "BigQuery table schema contract version provisioned by this module (\"1.0.0\" default, or \"1.1.0\" opt-in additive minor bump appending nullable is_truncated BOOL to otel_spans, otel_logs, and otel_metrics and setting otel_schema_minor = \"1\" on all four base tables while leaving otel_quarantine at 11 columns)."
+  description = "BigQuery table schema contract version provisioned by this module (\"1.0.0\" default, or \"1.1.0\" opt-in additive minor bump appending nullable is_truncated BOOL to otel_spans, otel_logs, and otel_metrics and setting otel_schema_minor = \"1\" on all four base tables while leaving otel_quarantine at 11 columns). Lowering schema_version from \"1.1.0\" to \"1.0.0\" is unsupported and destructive: removing is_truncated from a managed table may cause the provider to drop the column or force table replacement (blocked when table_deletion_protection = true; see docs/migration.md)."
   type        = string
   default     = "1.0.0"
   nullable    = false

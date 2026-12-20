@@ -1,0 +1,80 @@
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $npEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "networkPolicy.enabled" "block" $np "key" "enabled" "default" false)) "true" -}}
+{{- if $npEnabled }}
+{{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
+{{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
+{{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
+{{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
+{{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
+{{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
+{{- $allowMetadata := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "networkPolicy.allowMetadataServer" "block" $np "key" "allowMetadataServer" "default" true)) "true" -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: bigquery-otel-collector
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: bigquery-otel-collector
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ $grpcPort }}
+        - protocol: TCP
+          port: {{ $httpPort }}
+      {{- with $np.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $metricsEnabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ $metricsPort }}
+      {{- with $np.metricsIngressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if $healthEnabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ $healthPort }}
+    {{- end }}
+    {{- with $np.additionalIngress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- if $allowMetadata }}
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 988
+    {{- end }}
+    {{- with $np.additionalEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

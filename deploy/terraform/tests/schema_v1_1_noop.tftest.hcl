@@ -1,7 +1,7 @@
 # Verifies Terraform configuration, state transitions, and plan/apply evaluation
-# for schema_version = "1.0.0" -> "1.1.0" with a mocked google provider (no
-# credentials or API calls; live-provider BigQuery API drift is verified
-# separately against GCP). Covers:
+# for one-way additive schema_version = "1.0.0" -> "1.1.0" upgrades with a
+# mocked google provider only (no credentials or GCP API calls; downgrading
+# 1.1.0 -> 1.0.0 is unsupported and destructive, see docs/migration.md). Covers:
 #   1. Default v1.0.0 plan (28/24/37/11 columns, otel_schema_minor = "0", zero
 #      CLS policyTags including nested status.message, and GenAI v1.40+ log and
 #      trajectory companion view/TVF projections).

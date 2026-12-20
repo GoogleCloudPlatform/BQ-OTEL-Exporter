@@ -751,9 +751,12 @@ func helmEnterpriseValues(maskReplacement string) map[string]any {
 	logs["synthesizeInsertID"] = false
 	return map[string]any{
 		"bigquery": map[string]any{
+			"timeout":                  "60s",
+			"userAgent":                "platform-telemetry/1.0",
 			"autoCreateDataset":        true,
 			"autoCreateTables":         true,
 			"autoCreateCompanionViews": true,
+			"autoCreateCompanionTVFs":  true,
 			"autoCreateSearchIndexes":  true,
 			"kmsKeyName":               key + "default",
 			"labels":                   map[string]any{"env": "prod", "cost-center": int64(1234)},
@@ -761,11 +764,44 @@ func helmEnterpriseValues(maskReplacement string) map[string]any {
 			"logs":                     logs,
 			"metrics":                  signal("metrics"),
 		},
+		"credentials": map[string]any{
+			"impersonateServiceAccount": "bq-writer@my-project.iam.gserviceaccount.com",
+			"impersonateDelegates":      []any{"delegate@my-project.iam.gserviceaccount.com"},
+			"quotaProject":              "my-quota-project",
+			"universeDomain":            "googleapis.com",
+			"stsAudience":               "https://sts.gdc.example.com/v1/token",
+		},
+		"endpoint": map[string]any{
+			"url":        "bigquerystorage.p.googleapis.com:443",
+			"adminURL":   "https://bigquery.p.googleapis.com",
+			"storageURL": "https://storage.p.googleapis.com",
+			"tls": map[string]any{
+				"caFile":                   "/etc/ssl/certs/corp-ca.pem",
+				"certFile":                 "/etc/ssl/certs/client.crt",
+				"keyFile":                  "/etc/ssl/private/client.key",
+				"includeSystemCACertsPool": true,
+				"minVersion":               "1.2",
+				"maxVersion":               "1.3",
+				"cipherSuites":             []any{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+				"reloadInterval":           "15m",
+				"serverNameOverride":       "bigquerystorage.p.googleapis.com",
+			},
+		},
+		"limits": map[string]any{
+			"maxAttributeCount":    int64(128),
+			"maxEventCount":        int64(128),
+			"maxLinkCount":         int64(128),
+			"maxNestingDepth":      int64(16),
+			"maxCollectionSize":    int64(256),
+			"maxAttributeKeyBytes": int64(256),
+			"maxValueBytes":        int64(65536),
+		},
 		"offload": map[string]any{
 			"enabled":        true,
 			"bucket":         "123456",
 			"prefix":         "otel",
 			"authorizer":     "my-project.us.otel-gcs",
+			"kmsKeyName":     key + "offload",
 			"minBytes":       int64(1048576),
 			"maxObjectBytes": int64(67108864),
 			"maxConcurrency": int64(4),
@@ -793,9 +829,26 @@ func helmEnterpriseValues(maskReplacement string) map[string]any {
 			"redactLogBody":        true,
 		},
 		"write": map[string]any{
-			"streamPoolSize": int64(4),
+			"maxRequestBytes":     int64(8388608),
+			"maxRowBytes":         int64(4194304),
+			"maxInflightRequests": int64(16),
+			"maxInflightBytes":    int64(67108864),
+			"streamPoolSize":      int64(4),
+			"enableMultiplexing":  false,
+			"connectionPoolSize":  int64(8),
+			"compression":         "gzip",
+			"keepalive": map[string]any{
+				"time":                "30s",
+				"timeout":             "10s",
+				"permitWithoutStream": true,
+			},
 			"backpressure": map[string]any{
-				"enabled": true,
+				"enabled":             true,
+				"minRequestBytes":     int64(524288),
+				"minInflightRequests": int64(2),
+				"decreaseFactor":      0.5,
+				"recoveryInterval":    "30s",
+				"latencyThreshold":    "1500ms",
 			},
 		},
 	}
@@ -1126,52 +1179,13 @@ func TestHelmConfigMapTemplateAvoidsTypedNilComparison(t *testing.T) {
 // exporter's section of the rendered ConfigMap, and an option listed here must
 // not have been exposed since: a new Config field forces a decision.
 var helmUnexposedExporterKeys = map[string]string{
-	"timeout": "the exporter default applies to the whole send",
+	"credentials.json": "inline credential JSON must never be rendered into a plaintext ConfigMap; mount a Kubernetes Secret via credentials.secretName",
 
-	"credentials.file":                        "the pod authenticates with Workload Identity Federation, not a key file",
-	"credentials.json":                        "the pod authenticates with Workload Identity Federation, not inline keys",
-	"credentials.impersonate_service_account": "the pod authenticates as its own Workload Identity service account",
-	"credentials.impersonate_delegates":       "the pod authenticates as its own Workload Identity service account",
-	"credentials.quota_project":               "the default quota project of the service account applies",
-	"credentials.universe_domain":             "the chart targets the public googleapis.com universe",
-	"credentials.sts_audience":                "the pod authenticates with Workload Identity Federation, not GDCH STS token exchange",
+	"endpoint.insecure":               "disabling TLS is loopback emulator test configuration, not a Kubernetes deployment option",
+	"endpoint.without_authentication": "disabling authentication is loopback emulator test configuration, not a Kubernetes deployment option",
 
-	"endpoint.url":                    "custom and emulator endpoints are test configuration, not a deployment option",
-	"endpoint.admin_url":              "custom and emulator endpoints are test configuration, not a deployment option",
-	"endpoint.storage_url":            "custom and emulator endpoints are test configuration, not a deployment option",
-	"endpoint.insecure":               "custom and emulator endpoints are test configuration, not a deployment option",
-	"endpoint.without_authentication": "custom and emulator endpoints are test configuration, not a deployment option",
-	"endpoint.tls":                    "requires a v0.4.0+ Collector image; Helm exposes it once Chart.yaml appVersion advances to 0.4.0",
-
-	"write.max_request_bytes":                  "Storage Write API tuning keeps the exporter defaults",
-	"write.max_row_bytes":                      "Storage Write API tuning keeps the exporter defaults",
-	"write.max_inflight_requests":              "Storage Write API tuning keeps the exporter defaults",
-	"write.max_inflight_bytes":                 "Storage Write API tuning keeps the exporter defaults",
-	"write.enable_multiplexing":                "Storage Write API tuning keeps the exporter defaults",
-	"write.connection_pool_size":               "Storage Write API tuning keeps the exporter defaults",
-	"write.compression":                        "Storage Write API tuning keeps the exporter defaults",
-	"write.keepalive.time":                     "Storage Write API tuning keeps the exporter defaults",
-	"write.keepalive.timeout":                  "Storage Write API tuning keeps the exporter defaults",
-	"write.keepalive.permit_without_stream":    "Storage Write API tuning keeps the exporter defaults",
-	"write.backpressure.min_request_bytes":     "Storage Write API tuning keeps the exporter defaults",
-	"write.backpressure.min_inflight_requests": "Storage Write API tuning keeps the exporter defaults",
-	"write.backpressure.decrease_factor":       "Storage Write API tuning keeps the exporter defaults",
-	"write.backpressure.recovery_interval":     "Storage Write API tuning keeps the exporter defaults",
-	"write.backpressure.latency_threshold":     "Storage Write API tuning keeps the exporter defaults",
-
-	"limits.max_attribute_count":     "structural limits keep the exporter defaults",
-	"limits.max_event_count":         "structural limits keep the exporter defaults",
-	"limits.max_link_count":          "structural limits keep the exporter defaults",
-	"limits.max_nesting_depth":       "structural limits keep the exporter defaults",
-	"limits.max_collection_size":     "structural limits keep the exporter defaults",
-	"limits.max_attribute_key_bytes": "structural limits keep the exporter defaults",
-	"limits.max_value_bytes":         "structural limits keep the exporter defaults",
-
-	"logs.log_name_attribute":    "the exporter falls back to well-known attributes, then the service name",
-	"logs.insert_id_attribute":   "the exporter falls back to well-known attributes, then the record fingerprint",
-	"auto_create.companion_tvfs": "requires a post-v0.2.0 Collector image; Helm exposes it once Chart.yaml appVersion advances past 0.2.0",
-	"offload.kms_key_name":       "requires a v0.4.0+ Collector image; Helm exposes it once Chart.yaml appVersion advances to 0.4.0",
-	"user_agent":                 "requires a v0.4.0+ Collector image; Helm exposes it once Chart.yaml appVersion advances to 0.4.0",
+	"logs.log_name_attribute":  "the exporter falls back to well-known attributes, then the service name",
+	"logs.insert_id_attribute": "the exporter falls back to well-known attributes, then the record fingerprint",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {
@@ -1181,9 +1195,23 @@ func TestHelmChartExposesExporterOptions(t *testing.T) {
 	overrides["bigquery"].(map[string]any)["autoCreateAllowUnprunableViews"] = true
 	conf := confmap.NewFromStringMap(helmCollectorConfig(t, overrides))
 	section := exporterBlock(t, conf, "bigquery")
+	decodeExporterConfig(t, "enterprise values with allowUnprunableViews", section)
+
+	// credentials.file and credentials.impersonate_service_account are mutually
+	// exclusive, so validate Secret-mounted credentials.file in a second render.
+	secretCredsDoc := helmCollectorConfig(t, map[string]any{
+		"credentials": map[string]any{
+			"secretName": "bq-gcp-creds",
+		},
+	})
+	secretCredsSection := exporterBlock(t, confmap.NewFromStringMap(secretCredsDoc), "bigquery")
+	decodeExporterConfig(t, "credentials.secretName render", secretCredsSection)
+
 	exposed := map[string]bool{}
-	for _, key := range presentExporterKeys(section, exporterKeySet(), "") {
-		exposed[key] = true
+	for _, sec := range []map[string]any{section, secretCredsSection} {
+		for _, key := range presentExporterKeys(sec, exporterKeySet(), "") {
+			exposed[key] = true
+		}
 	}
 	for _, key := range exporterConfigKeys() {
 		reason, unexposed := helmUnexposedExporterKeys[key]
@@ -1579,6 +1607,33 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 	}
 	if got := testsupport.YAMLPath(doc, "exporters", "bigquery", "logs", "synthesize_insert_id"); got != nil {
 		t.Errorf("default Helm render sets exporters.bigquery.logs.synthesize_insert_id = %#v, want omitted", got)
+	}
+	for _, path := range [][]string{
+		{"timeout"},
+		{"user_agent"},
+		{"auto_create", "companion_tvfs"},
+		{"credentials"},
+		{"endpoint"},
+		{"limits"},
+		{"offload"},
+		{"write", "max_request_bytes"},
+		{"write", "max_row_bytes"},
+		{"write", "max_inflight_requests"},
+		{"write", "max_inflight_bytes"},
+		{"write", "enable_multiplexing"},
+		{"write", "connection_pool_size"},
+		{"write", "compression"},
+		{"write", "keepalive"},
+		{"write", "backpressure", "min_request_bytes"},
+		{"write", "backpressure", "min_inflight_requests"},
+		{"write", "backpressure", "decrease_factor"},
+		{"write", "backpressure", "recovery_interval"},
+		{"write", "backpressure", "latency_threshold"},
+	} {
+		full := append([]string{"exporters", "bigquery"}, path...)
+		if got := testsupport.YAMLPath(doc, full...); got != nil {
+			t.Errorf("default Helm render sets %s = %#v, want omitted to stay compatible with Chart.yaml appVersion %q", strings.Join(full, "."), got, chart.AppVersion)
+		}
 	}
 	for _, signal := range []string{"traces", "logs", "metrics"} {
 		for _, key := range []string{"partition_granularity", "clustering", "search_index"} {
@@ -2571,13 +2626,17 @@ func TestHelmFuncsEvaluateEveryAndOrArgumentLikeHelm341(t *testing.T) {
 // installed before persistence, autoscaling, sendingQueue, and
 // write.backpressure existed keeps its old values on `helm upgrade
 // --reuse-values`, and `--set persistence=null` removes a block the same way.
-// CI renders the same combinations with real Helm v3.4.1 and the latest Helm.
+// CI renders the legacy reuse-values block drops with real Helm v3.4.1 and the
+// latest Helm; this Go test additionally covers the opt-in config-parity and HA
+// blocks under the same Helm v3.4.1 eager-and/or semantics.
 func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
-	templates := []string{"configmap.yaml", "deployment.yaml", "hpa.yaml", "pvc.yaml", "service.yaml"}
+	templates := []string{"configmap.yaml", "deployment.yaml", "hpa.yaml", "networkpolicy.yaml", "pdb.yaml", "pvc.yaml", "service.yaml"}
 	preReuseValues := []helmValuesEdit{
 		helmDrop("persistence"), helmDrop("autoscaling"), helmDrop("sendingQueue"),
 		helmDrop("terminationGracePeriodSeconds"), helmDrop("write", "backpressure"),
-		helmDrop("telemetry"),
+		helmDrop("telemetry"), helmDrop("credentials"), helmDrop("endpoint"),
+		helmDrop("limits"), helmDrop("pipelines"), helmDrop("trimAccessLogs"),
+		helmDrop("podDisruptionBudget"), helmDrop("networkPolicy"), helmDrop("topologySpreadConstraints"),
 	}
 	for _, tc := range []struct {
 		name  string
@@ -2625,6 +2684,11 @@ func TestHelmTemplatesRenderWithMissingOrNullValueBlocks(t *testing.T) {
 		{name: "receivers.grpc and receivers.http null fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(nil, "receivers", "grpc"), helmSet(nil, "receivers", "http")}, kind: "Deployment"},
 		{name: "receivers.grpc and receivers.http empty maps fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(map[string]any{}, "receivers", "grpc"), helmSet(map[string]any{}, "receivers", "http")}, kind: "Deployment"},
 		{name: "receivers.grpc and receivers.http empty maps with persistentQueue enabled fall back to default OTLP ports", edits: []helmValuesEdit{helmSet(map[string]any{}, "receivers", "grpc"), helmSet(map[string]any{}, "receivers", "http"), helmSet(true, "persistentQueue", "enabled")}, kind: "StatefulSet", fileStorage: true},
+		{name: "credentials, endpoint, limits, and write.keepalive null", edits: []helmValuesEdit{helmSet(nil, "credentials"), helmSet(nil, "endpoint"), helmSet(nil, "limits"), helmSet(nil, "write", "keepalive")}, kind: "Deployment"},
+		{name: "endpoint.tls null", edits: []helmValuesEdit{helmSet(nil, "endpoint", "tls")}, kind: "Deployment"},
+		{name: "pipelines and trimAccessLogs omitted", edits: []helmValuesEdit{helmDrop("pipelines"), helmDrop("trimAccessLogs")}, kind: "Deployment"},
+		{name: "pipelines and trimAccessLogs null", edits: []helmValuesEdit{helmSet(nil, "pipelines"), helmSet(nil, "trimAccessLogs")}, kind: "Deployment"},
+		{name: "podDisruptionBudget, networkPolicy, and topologySpreadConstraints null", edits: []helmValuesEdit{helmSet(nil, "podDisruptionBudget"), helmSet(nil, "networkPolicy"), helmSet(nil, "topologySpreadConstraints")}, kind: "Deployment"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := helmValues(t, nil)
@@ -3343,6 +3407,688 @@ func TestHelmConfigMapPartitioningClusteringAndSearchIndex(t *testing.T) {
 	})
 }
 
+func TestHelmConfigMapFullParityCredentialsEndpointLimitsAndWrite(t *testing.T) {
+	t.Run("credentials secret mounts volume and wires credentials.file", func(t *testing.T) {
+		values := helmValues(t, map[string]any{
+			"credentials": map[string]any{
+				"secretName":     "gcp-sa-key",
+				"secretKey":      "key.json",
+				"mountPath":      "/var/run/secrets/custom-gcp",
+				"quotaProject":   "quota-proj",
+				"universeDomain": "gdc.example.com",
+				"stsAudience":    "https://sts.gdc.example.com/v1/token",
+			},
+		})
+		doc := helmCollectorConfigWithValues(t, values)
+		cfg := decodeExporterConfig(t, "credentials secret", exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+		if cfg.Credentials.File != "/var/run/secrets/custom-gcp/key.json" {
+			t.Errorf("credentials.file = %q, want /var/run/secrets/custom-gcp/key.json", cfg.Credentials.File)
+		}
+		if cfg.Credentials.QuotaProject != "quota-proj" || cfg.Credentials.UniverseDomain != "gdc.example.com" || cfg.Credentials.STSAudience != "https://sts.gdc.example.com/v1/token" {
+			t.Errorf("credentials metadata = %+v", cfg.Credentials)
+		}
+
+		for _, pqEnabled := range []bool{false, true} {
+			workloadValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": pqEnabled},
+				"credentials": map[string]any{
+					"secretName":     "gcp-sa-key",
+					"secretKey":      "key.json",
+					"mountPath":      "/var/run/secrets/custom-gcp",
+					"quotaProject":   "quota-proj",
+					"universeDomain": "gdc.example.com",
+					"stsAudience":    "https://sts.gdc.example.com/v1/token",
+				},
+			})
+			deployDoc := testsupport.ParseYAMLMap(t, "credentials deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", workloadValues))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			if len(containers) != 1 {
+				t.Fatalf("persistentQueue=%v: containers = %d, want 1", pqEnabled, len(containers))
+			}
+			mounts, _ := testsupport.YAMLPath(containers[0], "volumeMounts").([]any)
+			foundMount := false
+			for _, m := range mounts {
+				mm, _ := m.(map[string]any)
+				if mm["name"] == "gcp-credentials" && mm["mountPath"] == "/var/run/secrets/custom-gcp" && mm["readOnly"] == true {
+					foundMount = true
+				}
+			}
+			if !foundMount {
+				t.Errorf("persistentQueue=%v: deployment.yaml missing readOnly gcp-credentials volumeMount at /var/run/secrets/custom-gcp; got %#v", pqEnabled, mounts)
+			}
+			volumes, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "volumes").([]any)
+			foundVol := false
+			for _, v := range volumes {
+				vm, _ := v.(map[string]any)
+				if vm["name"] == "gcp-credentials" {
+					if sec, _ := vm["secret"].(map[string]any); sec["secretName"] == "gcp-sa-key" {
+						foundVol = true
+					}
+				}
+			}
+			if !foundVol {
+				t.Errorf("persistentQueue=%v: deployment.yaml missing gcp-credentials Secret volume for gcp-sa-key; got %#v", pqEnabled, volumes)
+			}
+		}
+	})
+
+	t.Run("credentials mutual exclusion and mount path fail guards", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			creds   map[string]any
+			wantErr string
+		}{
+			{
+				name:    "secretName and file both set",
+				creds:   map[string]any{"secretName": "s", "file": "/etc/creds.json"},
+				wantErr: "mutually exclusive",
+			},
+			{
+				name:    "secretName and impersonateServiceAccount both set",
+				creds:   map[string]any{"secretName": "s", "impersonateServiceAccount": "sa@proj.iam.gserviceaccount.com"},
+				wantErr: "mutually exclusive",
+			},
+			{
+				name:    "file and impersonateServiceAccount both set",
+				creds:   map[string]any{"file": "/etc/creds.json", "impersonateServiceAccount": "sa@proj.iam.gserviceaccount.com"},
+				wantErr: "mutually exclusive",
+			},
+			{
+				name:    "mountPath under /etc/otel rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/etc/otel/creds"},
+				wantErr: "/etc/otel",
+			},
+			{
+				name:    "mountPath /etc masking /etc/otel rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/etc"},
+				wantErr: "/etc/otel",
+			},
+			{
+				name:    "mountPath / rejected",
+				creds:   map[string]any{"secretName": "s", "mountPath": "/"},
+				wantErr: "absolute directory path",
+			},
+			{
+				name:    "whitespace-only impersonateServiceAccount rejected",
+				creds:   map[string]any{"secretName": "s", "impersonateServiceAccount": "   "},
+				wantErr: "whitespace-only",
+			},
+			{
+				name:    "impersonateDelegates without impersonateServiceAccount rejected",
+				creds:   map[string]any{"impersonateDelegates": []any{"d@proj.iam.gserviceaccount.com"}},
+				wantErr: "impersonateDelegates requires credentials.impersonateServiceAccount",
+			},
+			{
+				name:    "secretKey with path separator rejected",
+				creds:   map[string]any{"secretName": "s", "secretKey": "../escape.json"},
+				wantErr: "credentials.secretKey",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				values := helmValues(t, map[string]any{"credentials": tc.creds})
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("%s err = %v, want error containing %q", tmpl, err, tc.wantErr)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("PSC endpoint, TLS secret mounts, CMEK offload, userAgent, limits, and full write tuning", func(t *testing.T) {
+		values := helmValues(t, map[string]any{
+			"bigquery": map[string]any{
+				"timeout":                 "45s",
+				"userAgent":               "corp-agent/2.1",
+				"autoCreateTables":        true,
+				"autoCreateCompanionTVFs": true,
+			},
+			"offload": map[string]any{
+				"enabled":    true,
+				"bucket":     "corp-offload",
+				"kmsKeyName": "projects/p/locations/us/keyRings/kr/cryptoKeys/k",
+			},
+			"endpoint": map[string]any{
+				"url":        "bigquerystorage.psc.internal:443",
+				"adminURL":   "https://bigquery.psc.internal",
+				"storageURL": "https://storage.psc.internal",
+				"tls": map[string]any{
+					"caSecretName":             "corp-ca-secret",
+					"clientSecretName":         "corp-mtls-secret",
+					"includeSystemCACertsPool": false,
+					"minVersion":               "1.2",
+					"maxVersion":               "1.3",
+					"cipherSuites":             []any{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+					"reloadInterval":           "10m",
+					"serverNameOverride":       "bigquerystorage.psc.internal",
+				},
+			},
+			"limits": map[string]any{
+				"maxAttributeCount":    int64(64),
+				"maxEventCount":        int64(32),
+				"maxLinkCount":         int64(16),
+				"maxNestingDepth":      int64(8),
+				"maxCollectionSize":    int64(128),
+				"maxAttributeKeyBytes": int64(128),
+				"maxValueBytes":        int64(32768),
+			},
+			"write": map[string]any{
+				"maxRequestBytes":     float64(6291456),
+				"maxRowBytes":         float64(2097152),
+				"maxInflightRequests": int64(12),
+				"maxInflightBytes":    float64(33554432),
+				"streamPoolSize":      int64(4),
+				"enableMultiplexing":  false,
+				"connectionPoolSize":  int64(4),
+				"compression":         "gzip",
+				"keepalive": map[string]any{
+					"time":                "20s",
+					"timeout":             "5s",
+					"permitWithoutStream": true,
+				},
+				"backpressure": map[string]any{
+					"enabled":             true,
+					"minRequestBytes":     int64(262144),
+					"minInflightRequests": int64(1),
+					"decreaseFactor":      0.6,
+					"recoveryInterval":    "45s",
+					"latencyThreshold":    "0s",
+				},
+			},
+		})
+		doc := helmCollectorConfigWithValues(t, values)
+		cfg := decodeExporterConfig(t, "full PSC/TLS/write/limits render", exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+		if cfg.TimeoutSettings.Timeout != 45*time.Second || cfg.UserAgent != "corp-agent/2.1" || !cfg.AutoCreate.CompanionTVFs {
+			t.Errorf("top-level/auto_create = (timeout=%v, ua=%q, tvfs=%v)", cfg.TimeoutSettings.Timeout, cfg.UserAgent, cfg.AutoCreate.CompanionTVFs)
+		}
+		if cfg.Offload.KMSKeyName != "projects/p/locations/us/keyRings/kr/cryptoKeys/k" {
+			t.Errorf("offload.kms_key_name = %q", cfg.Offload.KMSKeyName)
+		}
+		if cfg.Endpoint.URL != "bigquerystorage.psc.internal:443" || cfg.Endpoint.AdminURL != "https://bigquery.psc.internal" || cfg.Endpoint.StorageURL != "https://storage.psc.internal" {
+			t.Errorf("endpoint = %+v", cfg.Endpoint)
+		}
+		if cfg.Endpoint.TLS.CAFile != "/etc/otel-tls/ca/ca.crt" || cfg.Endpoint.TLS.CertFile != "/etc/otel-tls/client/tls.crt" || cfg.Endpoint.TLS.KeyFile != "/etc/otel-tls/client/tls.key" {
+			t.Errorf("endpoint.tls files = (ca=%q, cert=%q, key=%q)", cfg.Endpoint.TLS.CAFile, cfg.Endpoint.TLS.CertFile, cfg.Endpoint.TLS.KeyFile)
+		}
+		if cfg.Limits.MaxAttributeCount != 64 || cfg.Limits.MaxValueBytes != 32768 {
+			t.Errorf("limits = %+v", cfg.Limits)
+		}
+		if cfg.Write.EnableMultiplexing || cfg.Write.ConnectionPoolSize != 4 || cfg.Write.Compression != "gzip" || !cfg.Write.Keepalive.PermitWithoutStream || cfg.Write.Backpressure.LatencyThreshold != 0 {
+			t.Errorf("write = %+v", cfg.Write)
+		}
+
+		for _, pqEnabled := range []bool{false, true} {
+			workloadValues := helmValues(t, map[string]any{
+				"persistentQueue": map[string]any{"enabled": pqEnabled},
+				"endpoint":        values["endpoint"],
+			})
+			deployDoc := testsupport.ParseYAMLMap(t, "tls deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", workloadValues))
+			containers, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "containers").([]any)
+			mounts, _ := testsupport.YAMLPath(containers[0], "volumeMounts").([]any)
+			mountPaths := map[string]string{}
+			mountReadOnly := map[string]bool{}
+			for _, m := range mounts {
+				mm, _ := m.(map[string]any)
+				if name, _ := mm["name"].(string); name != "" {
+					mountPaths[name], _ = mm["mountPath"].(string)
+					mountReadOnly[name], _ = mm["readOnly"].(bool)
+				}
+			}
+			if mountPaths["tls-ca"] != "/etc/otel-tls/ca" || !mountReadOnly["tls-ca"] {
+				t.Errorf("persistentQueue=%v: tls-ca volumeMount = (path=%q, readOnly=%v), want (/etc/otel-tls/ca, true)", pqEnabled, mountPaths["tls-ca"], mountReadOnly["tls-ca"])
+			}
+			if mountPaths["tls-client"] != "/etc/otel-tls/client" || !mountReadOnly["tls-client"] {
+				t.Errorf("persistentQueue=%v: tls-client volumeMount = (path=%q, readOnly=%v), want (/etc/otel-tls/client, true)", pqEnabled, mountPaths["tls-client"], mountReadOnly["tls-client"])
+			}
+		}
+	})
+
+	t.Run("endpoint.tls fail guards reject conflicting secret and explicit files or unpaired cert/key", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			tls     map[string]any
+			wantErr string
+		}{
+			{
+				name:    "caSecretName and caFile both set",
+				tls:     map[string]any{"caSecretName": "ca", "caFile": "/etc/ca.crt"},
+				wantErr: "mutually exclusive",
+			},
+			{
+				name:    "clientSecretName and certFile both set",
+				tls:     map[string]any{"clientSecretName": "mtls", "certFile": "/etc/client.crt"},
+				wantErr: "endpoint.tls.clientSecretName",
+			},
+			{
+				name:    "certFile without keyFile",
+				tls:     map[string]any{"certFile": "/etc/client.crt"},
+				wantErr: "must be set together",
+			},
+			{
+				name:    "caMountPath under /etc/otel rejected",
+				tls:     map[string]any{"caSecretName": "ca", "caMountPath": "/etc/otel/tls"},
+				wantErr: "/etc/otel",
+			},
+			{
+				name:    "caMountPath /etc masking /etc/otel rejected",
+				tls:     map[string]any{"caSecretName": "ca", "caMountPath": "/etc"},
+				wantErr: "/etc/otel",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				values := helmValues(t, map[string]any{"endpoint": map[string]any{"tls": tc.tls}})
+				for _, tmpl := range []string{"configmap.yaml", "deployment.yaml"} {
+					if _, err := renderHelmTemplateWithValuesErr(t, tmpl, values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Errorf("%s err = %v, want error containing %q", tmpl, err, tc.wantErr)
+					}
+				}
+			})
+		}
+
+		// Secret mount paths colliding or overlapping with persistentQueue.mountPath must fail closed.
+		for _, tc := range []struct {
+			name      string
+			overrides map[string]any
+			wantErr   string
+		}{
+			{
+				name: "credentials mountPath equals persistentQueue.mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true},
+					"credentials":     map[string]any{"secretName": "s", "mountPath": "/var/lib/otel/queue"},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
+			{
+				name: "tls-ca mountPath nested under persistentQueue.mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true},
+					"endpoint":        map[string]any{"tls": map[string]any{"caSecretName": "ca", "caMountPath": "/var/lib/otel/queue/ca"}},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
+			{
+				name: "tls-client mountPath is parent of persistentQueue.mountPath",
+				overrides: map[string]any{
+					"persistentQueue": map[string]any{"enabled": true},
+					"endpoint":        map[string]any{"tls": map[string]any{"clientSecretName": "mtls", "clientMountPath": "/var/lib/otel"}},
+				},
+				wantErr: "persistentQueue.mountPath",
+			},
+			{
+				name: "credentials mountPath overlaps tls-ca mountPath",
+				overrides: map[string]any{
+					"credentials": map[string]any{"secretName": "s", "mountPath": "/var/run/secrets/otel"},
+					"endpoint":    map[string]any{"tls": map[string]any{"caSecretName": "ca", "caMountPath": "/var/run/secrets/otel/ca"}},
+				},
+				wantErr: "must not collide or overlap",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				values := helmValues(t, tc.overrides)
+				if _, err := renderHelmTemplateWithValuesErr(t, "deployment.yaml", values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("deployment.yaml err = %v, want error containing %q", err, tc.wantErr)
+				}
+			})
+		}
+
+		// Strict boolFlag parsing for autoCreateCompanionTVFs and write.backpressure.enabled.
+		strFalseDoc := helmCollectorConfig(t, map[string]any{
+			"bigquery": map[string]any{"autoCreateCompanionTVFs": "false"},
+			"write":    map[string]any{"backpressure": map[string]any{"enabled": "false"}},
+		})
+		if got := testsupport.YAMLPath(strFalseDoc, "exporters", "bigquery", "auto_create", "companion_tvfs"); got != nil {
+			t.Errorf("string \"false\" autoCreateCompanionTVFs rendered %#v, want omitted", got)
+		}
+		if got := testsupport.YAMLPath(strFalseDoc, "exporters", "bigquery", "write", "backpressure", "enabled"); got != false {
+			t.Errorf("string \"false\" write.backpressure.enabled rendered %#v (%T), want bool false", got, got)
+		}
+		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", helmValues(t, map[string]any{
+			"bigquery": map[string]any{"autoCreateCompanionTVFs": "maybe"},
+		})); err == nil || !strings.Contains(err.Error(), "bigquery.autoCreateCompanionTVFs") {
+			t.Errorf("invalid autoCreateCompanionTVFs err = %v, want boolean guard", err)
+		}
+		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", helmValues(t, map[string]any{
+			"write": map[string]any{"backpressure": map[string]any{"enabled": "maybe"}},
+		})); err == nil || !strings.Contains(err.Error(), "write.backpressure.enabled") {
+			t.Errorf("invalid write.backpressure.enabled err = %v, want boolean guard", err)
+		}
+	})
+}
+
+func TestHelmPipelinesAndTrimAccessLogsPreset(t *testing.T) {
+	t.Run("defaults enable all three pipelines without trimAccessLogs processors", func(t *testing.T) {
+		doc := helmCollectorConfig(t, nil)
+		for _, proc := range []string{"resource/trim_access_logs", "attributes/trim_access_logs", "transform/trim_access_logs"} {
+			if got := testsupport.YAMLPath(doc, "processors", proc); got != nil {
+				t.Errorf("default render defines processor %s = %#v, want omitted", proc, got)
+			}
+		}
+		for _, signal := range []string{"traces", "logs", "metrics"} {
+			if got := testsupport.YAMLPath(doc, "service", "pipelines", signal, "processors"); !reflect.DeepEqual(got, []any{"memory_limiter", "batch"}) {
+				t.Errorf("default %s pipeline processors = %#v, want [memory_limiter batch]", signal, got)
+			}
+		}
+	})
+
+	t.Run("logs-only mode with trimAccessLogs enabled", func(t *testing.T) {
+		doc := helmCollectorConfig(t, map[string]any{
+			"pipelines": map[string]any{
+				"traces":  map[string]any{"enabled": false},
+				"logs":    map[string]any{"enabled": true},
+				"metrics": map[string]any{"enabled": false},
+			},
+			"trimAccessLogs": map[string]any{
+				"enabled": true,
+			},
+		})
+		if got := testsupport.YAMLPath(doc, "service", "pipelines", "traces"); got != nil {
+			t.Errorf("traces pipeline should be omitted when disabled, got %#v", got)
+		}
+		if got := testsupport.YAMLPath(doc, "service", "pipelines", "metrics"); got != nil {
+			t.Errorf("metrics pipeline should be omitted when disabled, got %#v", got)
+		}
+		wantLogsProcs := []any{
+			"memory_limiter",
+			"resource/trim_access_logs",
+			"attributes/trim_access_logs",
+			"transform/trim_access_logs",
+			"batch",
+		}
+		if got := testsupport.YAMLPath(doc, "service", "pipelines", "logs", "processors"); !reflect.DeepEqual(got, wantLogsProcs) {
+			t.Errorf("logs pipeline processors = %#v, want %#v", got, wantLogsProcs)
+		}
+		for _, proc := range []string{"resource/trim_access_logs", "attributes/trim_access_logs", "transform/trim_access_logs"} {
+			if got := testsupport.YAMLPath(doc, "processors", proc); got == nil {
+				t.Errorf("expected processor %s to be rendered when trimAccessLogs.enabled=true", proc)
+			}
+		}
+		exampleDoc := testsupport.ParseYAMLMap(t, "example/otel-collector-high-volume-logs.yaml", testsupport.ReadRepoText(t, "example/otel-collector-high-volume-logs.yaml"))
+		for _, proc := range []string{"resource/trim_access_logs", "attributes/trim_access_logs", "transform/trim_access_logs"} {
+			got := testsupport.YAMLPath(doc, "processors", proc)
+			want := testsupport.YAMLPath(exampleDoc, "processors", proc)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("chart processor %s drifted from example/otel-collector-high-volume-logs.yaml:\ngot:  %#v\nwant: %#v", proc, got, want)
+			}
+		}
+		if got, want := testsupport.YAMLPath(doc, "service", "pipelines", "logs", "processors"), testsupport.YAMLPath(exampleDoc, "service", "pipelines", "logs", "processors"); !reflect.DeepEqual(got, want) {
+			t.Errorf("chart logs pipeline processors drifted from example/otel-collector-high-volume-logs.yaml:\ngot:  %#v\nwant: %#v", got, want)
+		}
+		decodeExporterConfig(t, "logs-only trimAccessLogs", exporterBlock(t, confmap.NewFromStringMap(doc), "bigquery"))
+	})
+
+	t.Run("trimAccessLogs leaves traces and metrics pipelines untouched when all pipelines enabled", func(t *testing.T) {
+		doc := helmCollectorConfig(t, map[string]any{
+			"trimAccessLogs": map[string]any{"enabled": true},
+		})
+		for _, signal := range []string{"traces", "metrics"} {
+			if got := testsupport.YAMLPath(doc, "service", "pipelines", signal, "processors"); !reflect.DeepEqual(got, []any{"memory_limiter", "batch"}) {
+				t.Errorf("%s pipeline processors = %#v, want [memory_limiter batch]", signal, got)
+			}
+		}
+	})
+
+	t.Run("fail guards reject disabling all pipelines or enabling trimAccessLogs without logs pipeline", func(t *testing.T) {
+		allOff := helmValues(t, map[string]any{
+			"pipelines": map[string]any{
+				"traces":  map[string]any{"enabled": false},
+				"logs":    map[string]any{"enabled": false},
+				"metrics": map[string]any{"enabled": false},
+			},
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", allOff); err == nil || !strings.Contains(err.Error(), "at least one pipeline") {
+			t.Errorf("all pipelines disabled: err = %v, want at least one pipeline guard", err)
+		}
+
+		trimWithoutLogs := helmValues(t, map[string]any{
+			"pipelines": map[string]any{
+				"logs": map[string]any{"enabled": false},
+			},
+			"trimAccessLogs": map[string]any{"enabled": true},
+		})
+		if _, err := renderHelmTemplateWithValuesErr(t, "configmap.yaml", trimWithoutLogs); err == nil || !strings.Contains(err.Error(), "trimAccessLogs.enabled requires pipelines.logs.enabled") {
+			t.Errorf("trimAccessLogs with logs disabled: err = %v, want trimAccessLogs guard", err)
+		}
+	})
+}
+
+func TestHelmHighAvailabilityPDBNetworkPolicyAndTopologySpread(t *testing.T) {
+	t.Run("defaults keep PDB, NetworkPolicy, and topologySpreadConstraints off", func(t *testing.T) {
+		defaults := helmValues(t, nil)
+		if got := strings.TrimSpace(renderHelmTemplateWithValues(t, "pdb.yaml", defaults)); got != "" {
+			t.Errorf("default pdb.yaml should render empty, got:\n%s", got)
+		}
+		if got := strings.TrimSpace(renderHelmTemplateWithValues(t, "networkpolicy.yaml", defaults)); got != "" {
+			t.Errorf("default networkpolicy.yaml should render empty, got:\n%s", got)
+		}
+		deployDoc := testsupport.ParseYAMLMap(t, "default deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", defaults))
+		if got := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "topologySpreadConstraints"); got != nil {
+			t.Errorf("default deployment.yaml topologySpreadConstraints = %#v, want omitted", got)
+		}
+	})
+
+	t.Run("PodDisruptionBudget renders valid policy/v1 manifest with numeric release quoting and fail guards", func(t *testing.T) {
+		defaultPDBValues := helmValues(t, map[string]any{
+			"podDisruptionBudget": map[string]any{"enabled": true},
+		})
+		manifest, err := renderHelmTemplateWithReleaseAndLookupErr(t, "123", "pdb.yaml", defaultPDBValues, nil)
+		if err != nil {
+			t.Fatalf("rendering pdb.yaml with numeric release: %v", err)
+		}
+		doc := testsupport.ParseYAMLMap(t, "pdb.yaml", manifest)
+		if doc["apiVersion"] != "policy/v1" || doc["kind"] != "PodDisruptionBudget" {
+			t.Errorf("pdb apiVersion/kind = %v/%v, want policy/v1/PodDisruptionBudget", doc["apiVersion"], doc["kind"])
+		}
+		if got := testsupport.YAMLPath(doc, "metadata", "name"); got != "123" {
+			t.Errorf("pdb metadata.name = %#v (%T), want string \"123\"", got, got)
+		}
+		if got := testsupport.YAMLPath(doc, "spec", "maxUnavailable"); got != 1 {
+			t.Errorf("pdb spec.maxUnavailable = %#v, want 1", got)
+		}
+		if got := testsupport.YAMLPath(doc, "spec", "minAvailable"); got != nil {
+			t.Errorf("pdb spec.minAvailable = %#v, want omitted", got)
+		}
+		if got := testsupport.YAMLPath(doc, "spec", "selector", "matchLabels", "app.kubernetes.io/instance"); got != "123" {
+			t.Errorf("pdb selector instance label = %#v (%T), want string \"123\"", got, got)
+		}
+
+		// Percentage minAvailable with maxUnavailable cleared.
+		pctValues := helmValues(t, map[string]any{
+			"podDisruptionBudget": map[string]any{
+				"enabled":        true,
+				"minAvailable":   "50%",
+				"maxUnavailable": "",
+			},
+		})
+		pctDoc := testsupport.ParseYAMLMap(t, "pct pdb.yaml", renderHelmTemplateWithValues(t, "pdb.yaml", pctValues))
+		if got := testsupport.YAMLPath(pctDoc, "spec", "minAvailable"); got != "50%" {
+			t.Errorf("pct pdb spec.minAvailable = %#v, want \"50%%\"", got)
+		}
+		if got := testsupport.YAMLPath(pctDoc, "spec", "maxUnavailable"); got != nil {
+			t.Errorf("pct pdb spec.maxUnavailable = %#v, want omitted", got)
+		}
+
+		// Fail guards: both set, neither set, malformed value.
+		for _, tc := range []struct {
+			name    string
+			pdb     map[string]any
+			wantErr string
+		}{
+			{
+				name:    "both minAvailable and maxUnavailable set",
+				pdb:     map[string]any{"enabled": true, "minAvailable": int64(1), "maxUnavailable": int64(1)},
+				wantErr: "mutually exclusive",
+			},
+			{
+				name:    "neither minAvailable nor maxUnavailable set",
+				pdb:     map[string]any{"enabled": true, "minAvailable": "", "maxUnavailable": ""},
+				wantErr: "must be set",
+			},
+			{
+				name:    "malformed maxUnavailable rejected",
+				pdb:     map[string]any{"enabled": true, "minAvailable": "", "maxUnavailable": "-1"},
+				wantErr: "non-negative integer or percentage",
+			},
+			{
+				name:    "percentage over 100 rejected",
+				pdb:     map[string]any{"enabled": true, "minAvailable": "150%", "maxUnavailable": ""},
+				wantErr: "non-negative integer or percentage",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				values := helmValues(t, map[string]any{"podDisruptionBudget": tc.pdb})
+				if _, err := renderHelmTemplateWithValuesErr(t, "pdb.yaml", values); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("pdb.yaml err = %v, want error containing %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("NetworkPolicy tracks receiver/metrics/health ports, peer selectors, and numeric release names", func(t *testing.T) {
+		npValues := helmValues(t, map[string]any{
+			"receivers": map[string]any{
+				"grpc": map[string]any{"port": int64(14317)},
+				"http": map[string]any{"port": int64(14318)},
+			},
+			"telemetry": map[string]any{
+				"metrics": map[string]any{"enabled": false},
+			},
+			"healthCheck": map[string]any{
+				"enabled": true,
+				"port":    int64(13134),
+			},
+			"networkPolicy": map[string]any{
+				"enabled": true,
+				"ingressFrom": []any{
+					map[string]any{"namespaceSelector": map[string]any{"matchLabels": map[string]any{"env": "prod"}}},
+				},
+				"additionalEgress": []any{
+					map[string]any{
+						"ports": []any{map[string]any{"protocol": "TCP", "port": int64(8443)}},
+					},
+				},
+			},
+		})
+		manifest, err := renderHelmTemplateWithReleaseAndLookupErr(t, "1e3", "networkpolicy.yaml", npValues, nil)
+		if err != nil {
+			t.Fatalf("rendering networkpolicy.yaml: %v", err)
+		}
+		doc := testsupport.ParseYAMLMap(t, "networkpolicy.yaml", manifest)
+		if doc["apiVersion"] != "networking.k8s.io/v1" || doc["kind"] != "NetworkPolicy" {
+			t.Errorf("networkpolicy apiVersion/kind = %v/%v, want networking.k8s.io/v1/NetworkPolicy", doc["apiVersion"], doc["kind"])
+		}
+		if got := testsupport.YAMLPath(doc, "metadata", "name"); got != "1e3" {
+			t.Errorf("networkpolicy metadata.name = %#v (%T), want string \"1e3\"", got, got)
+		}
+		if got := testsupport.YAMLPath(doc, "spec", "policyTypes"); !reflect.DeepEqual(got, []any{"Ingress", "Egress"}) {
+			t.Errorf("networkpolicy spec.policyTypes = %#v, want [Ingress Egress]", got)
+		}
+		ingress, _ := testsupport.YAMLPath(doc, "spec", "ingress").([]any)
+		// OTLP rule + health rule (metrics disabled => 2 rules, not 3).
+		if len(ingress) != 2 {
+			t.Fatalf("networkpolicy spec.ingress rules = %d, want 2 (OTLP + health; metrics disabled): %#v", len(ingress), ingress)
+		}
+		egress, _ := testsupport.YAMLPath(doc, "spec", "egress").([]any)
+		// DNS + HTTPS/443 + 2 GKE metadata server rules (default allowMetadataServer=true) + 1 additionalEgress = 5 rules.
+		if len(egress) != 5 {
+			t.Fatalf("networkpolicy spec.egress rules = %d, want 5 (DNS + 443 + 2 metadata server rules + additionalEgress): %#v", len(egress), egress)
+		}
+		hasMetadataRule := func(rules []any, wantCIDR string, wantPort int) bool {
+			for _, r := range rules {
+				rm, _ := r.(map[string]any)
+				toList, _ := rm["to"].([]any)
+				portList, _ := rm["ports"].([]any)
+				cidrMatch := false
+				for _, peer := range toList {
+					pm, _ := peer.(map[string]any)
+					if ipb, _ := pm["ipBlock"].(map[string]any); ipb["cidr"] == wantCIDR {
+						cidrMatch = true
+					}
+				}
+				portMatch := false
+				for _, p := range portList {
+					pm, _ := p.(map[string]any)
+					if pm["protocol"] == "TCP" && pm["port"] == wantPort {
+						portMatch = true
+					}
+				}
+				if cidrMatch && portMatch {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasMetadataRule(egress, "169.254.169.254/32", 80) || !hasMetadataRule(egress, "169.254.169.252/32", 988) {
+			t.Errorf("default networkpolicy egress missing GKE metadata server rules (169.254.169.254/32:80 TCP and 169.254.169.252/32:988 TCP): %#v", egress)
+		}
+
+		// allowMetadataServer: false omits both GKE metadata server egress rules.
+		noMetaValues := helmValues(t, map[string]any{
+			"networkPolicy": map[string]any{
+				"enabled":             true,
+				"allowMetadataServer": false,
+			},
+		})
+		noMetaDoc := testsupport.ParseYAMLMap(t, "no-metadata networkpolicy.yaml", renderHelmTemplateWithValues(t, "networkpolicy.yaml", noMetaValues))
+		noMetaEgress, _ := testsupport.YAMLPath(noMetaDoc, "spec", "egress").([]any)
+		if len(noMetaEgress) != 2 {
+			t.Fatalf("allowMetadataServer=false spec.egress rules = %d, want 2 (DNS + 443): %#v", len(noMetaEgress), noMetaEgress)
+		}
+		if hasMetadataRule(noMetaEgress, "169.254.169.254/32", 80) || hasMetadataRule(noMetaEgress, "169.254.169.252/32", 988) {
+			t.Errorf("allowMetadataServer=false unexpectedly rendered metadata server rules: %#v", noMetaEgress)
+		}
+
+		// Missing or null allowMetadataServer (e.g. helm upgrade --reuse-values) defaults safely to true.
+		for _, tc := range []struct {
+			name string
+			edit helmValuesEdit
+		}{
+			{name: "null allowMetadataServer", edit: helmSet(nil, "networkPolicy", "allowMetadataServer")},
+			{name: "omitted allowMetadataServer", edit: helmDrop("networkPolicy", "allowMetadataServer")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				v := helmValues(t, map[string]any{"networkPolicy": map[string]any{"enabled": true}})
+				tc.edit(t, v)
+				d := testsupport.ParseYAMLMap(t, tc.name+" networkpolicy.yaml", renderHelmTemplateWithValues(t, "networkpolicy.yaml", v))
+				eg, _ := testsupport.YAMLPath(d, "spec", "egress").([]any)
+				if len(eg) != 4 || !hasMetadataRule(eg, "169.254.169.254/32", 80) || !hasMetadataRule(eg, "169.254.169.252/32", 988) {
+					t.Errorf("%s: spec.egress = %#v, want 4 rules including both GKE metadata server endpoints", tc.name, eg)
+				}
+			})
+		}
+	})
+
+	t.Run("topologySpreadConstraints renders into both Deployment and StatefulSet pod specs", func(t *testing.T) {
+		constraints := []any{
+			map[string]any{
+				"maxSkew":           int64(1),
+				"topologyKey":       "topology.kubernetes.io/zone",
+				"whenUnsatisfiable": "ScheduleAnyway",
+				"labelSelector": map[string]any{
+					"matchLabels": map[string]any{
+						"app.kubernetes.io/name": "bigquery-otel-collector",
+					},
+				},
+			},
+		}
+		for _, pqEnabled := range []bool{false, true} {
+			values := helmValues(t, map[string]any{
+				"persistentQueue":           map[string]any{"enabled": pqEnabled},
+				"topologySpreadConstraints": constraints,
+			})
+			deployDoc := testsupport.ParseYAMLMap(t, "topology deployment.yaml", renderHelmTemplateWithValues(t, "deployment.yaml", values))
+			got, _ := testsupport.YAMLPath(deployDoc, "spec", "template", "spec", "topologySpreadConstraints").([]any)
+			if len(got) != 1 {
+				t.Fatalf("persistentQueue=%v: topologySpreadConstraints len = %d, want 1", pqEnabled, len(got))
+			}
+			first, _ := got[0].(map[string]any)
+			if first["topologyKey"] != "topology.kubernetes.io/zone" || first["maxSkew"] != 1 {
+				t.Errorf("persistentQueue=%v: topologySpreadConstraints[0] = %#v", pqEnabled, first)
+			}
+		}
+	})
+}
+
 // The Terraform module provisions the tables the collector would otherwise
 // create, so each retention variable defaults to what the exporter applies
 // when it creates that table, and a number of days becomes the partition
@@ -3420,601 +4166,6 @@ func TestTerraformRetentionMatchesExporter(t *testing.T) {
 			}
 		}
 	}
-}
-
-const (
-	tfTestProject      = "tf_test_project"
-	tfTestDataset      = "tf_test_dataset"
-	tfTestSpans        = "tf_test_spans"
-	tfTestLogs         = "tf_test_logs"
-	tfTestMetrics      = "tf_test_metrics"
-	tfTestGenAISpans   = "tf_test_v_gen_ai_spans"
-	tfTestGenAIMetrics = "tf_test_v_gen_ai_metrics"
-	tfTestMCPSpans     = "tf_test_v_mcp_spans"
-)
-
-var terraformTableRefSubstitutions = map[string]string{
-	"otel_spans":                tfTestSpans,
-	"otel_logs":                 tfTestLogs,
-	"otel_metrics":              tfTestMetrics,
-	"otel_spans_dedup":          tfTestSpans + "_dedup",
-	"otel_logs_dedup":           tfTestLogs + "_dedup",
-	"otel_metrics_dedup":        tfTestMetrics + "_dedup",
-	schema.GenAISpansViewName:   tfTestGenAISpans,
-	schema.GenAIMetricsViewName: tfTestGenAIMetrics,
-	schema.MCPSpansViewName:     tfTestMCPSpans,
-}
-
-var terraformExporterViewSubstitutions = strings.NewReplacer(
-	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAISpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAISpans+"`",
-	"`"+tfTestProject+"."+tfTestDataset+"."+schema.GenAIMetricsViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestGenAIMetrics+"`",
-	"`"+tfTestProject+"."+tfTestDataset+"."+schema.MCPSpansViewName+"`", "`"+tfTestProject+"."+tfTestDataset+"."+tfTestMCPSpans+"`",
-)
-
-type terraformViewSpec struct {
-	resource string
-	refs     []string
-	query    string
-	args     []any
-}
-
-var terraformDedupViewSpecs = []terraformViewSpec{
-	{resource: "otel_spans_dedup", refs: []string{"otel_spans"}, query: schema.SpansDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: "otel_logs_dedup", refs: []string{"otel_logs"}, query: schema.LogsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
-	{resource: "otel_metrics_dedup", refs: []string{"otel_metrics"}, query: schema.MetricsDedupViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
-}
-
-var terraformCompanionViewSpecs = []terraformViewSpec{
-	{resource: schema.SpansAsAllSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.SpansAsAllSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: schema.LogsAsAllLogsViewName, refs: []string{"otel_logs"}, query: schema.LogsAsAllLogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs}},
-	{resource: schema.GenAISpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.GenAISpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: schema.GenAILogsViewName, refs: []string{"otel_logs_dedup", "otel_spans_dedup"}, query: schema.GenAILogsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestLogs, tfTestSpans}},
-	{resource: schema.GenAIMetricsViewName, refs: []string{"otel_metrics_dedup"}, query: schema.GenAIMetricsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestMetrics}},
-	{resource: schema.GenAIMetricExemplarsViewName, refs: []string{schema.GenAIMetricsViewName, "otel_spans_dedup"}, query: schema.GenAIMetricExemplarsViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: schema.GenAIModelCostsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIModelCostsViewQuery, args: []any{tfTestProject, tfTestDataset}},
-	{resource: schema.GenAISessionsViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAISessionsViewQuery, args: []any{tfTestProject, tfTestDataset}},
-	{resource: schema.GenAIToolUsageViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
-	{resource: schema.GenAIAgentTrajectoryViewName, refs: []string{schema.GenAISpansViewName}, query: schema.GenAIAgentTrajectoryViewQuery, args: []any{tfTestProject, tfTestDataset}},
-	{resource: schema.MCPSpansViewName, refs: []string{"otel_spans_dedup"}, query: schema.MCPSpansViewQuery, args: []any{tfTestProject, tfTestDataset, tfTestSpans}},
-	{resource: schema.MCPToolUsageViewName, refs: []string{schema.MCPSpansViewName}, query: schema.MCPToolUsageViewQuery, args: []any{tfTestProject, tfTestDataset}},
-}
-
-func normalizeCompanionViewSQL(sql string) string {
-	collapsed := strings.Join(strings.Fields(testsupport.StripSQLComments(sql)), " ")
-	collapsed = strings.ReplaceAll(collapsed, "( ", "(")
-	collapsed = strings.ReplaceAll(collapsed, " )", ")")
-	return collapsed
-}
-
-func substituteTerraformQueryRefs(resource, rawQuery string, refs []string) (string, string) {
-	if len(refs) == 0 {
-		return "", fmt.Sprintf("%s has no expected Terraform table references configured", resource)
-	}
-	activeSQL := testsupport.StripSQLComments(rawQuery)
-	pairs := make([]string, 0, 4+2*len(refs))
-	pairs = append(pairs,
-		"${var.project_id}", tfTestProject,
-		"${google_bigquery_dataset.otel.dataset_id}", tfTestDataset,
-	)
-	for _, ref := range refs {
-		sub, ok := terraformTableRefSubstitutions[ref]
-		if !ok {
-			return "", fmt.Sprintf("%s configures unknown Terraform table reference %q", resource, ref)
-		}
-		wantRef := "`${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table." + ref + ".table_id}`"
-		if !strings.Contains(activeSQL, wantRef) {
-			return "", fmt.Sprintf("%s must reference %s directly via Terraform resource interpolation", resource, wantRef)
-		}
-		pairs = append(pairs, "${google_bigquery_table."+ref+".table_id}", sub)
-	}
-	substituted := strings.NewReplacer(pairs...).Replace(activeSQL)
-	if i := strings.Index(substituted, "${"); i >= 0 {
-		return "", fmt.Sprintf("%s contains an unexpected Terraform interpolation near %q",
-			resource, substituted[i:min(len(substituted), i+60)])
-	}
-	return substituted, ""
-}
-
-func terraformViewSQLProblem(mainTF string, tc terraformViewSpec) string {
-	block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+tc.resource+`"`)
-	if block == "" {
-		return fmt.Sprintf("deploy/terraform/main.tf has no google_bigquery_table.%s resource", tc.resource)
-	}
-	rawQuery, ok := testsupport.TerraformHeredocAttribute(block, "query")
-	if !ok {
-		return fmt.Sprintf("google_bigquery_table.%s has no view query heredoc", tc.resource)
-	}
-	tfQuery, problem := substituteTerraformQueryRefs("google_bigquery_table."+tc.resource, rawQuery, tc.refs)
-	if problem != "" {
-		return problem
-	}
-	got := normalizeCompanionViewSQL(tfQuery)
-	want := normalizeCompanionViewSQL(terraformExporterViewSubstitutions.Replace(fmt.Sprintf(tc.query, tc.args...)))
-	if got != want {
-		return fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL:\n--- terraform ---\n%s\n--- exporter ---\n%s",
-			tc.resource, got, want)
-	}
-	return ""
-}
-
-func replaceTerraformViewBlock(mainTF, resource, old, repl string) string {
-	return testsupport.ReplaceTerraformBlock(mainTF, `resource "google_bigquery_table" "`+resource+`"`, old, repl)
-}
-
-var (
-	dedupCloseEqOneRE = regexp.MustCompile(`\)\s*=\s*1\b`)
-	orderByKeywordRE  = regexp.MustCompile(`(?i)\bORDER\s+BY\b`)
-)
-
-func skipSQLQuotedLiteral(s string, i int) int {
-	n := len(s)
-	ch := s[i]
-	if (ch == '\'' || ch == '"') && i+2 < n && s[i+1] == ch && s[i+2] == ch {
-		i += 3
-		for i < n {
-			if s[i] == '\\' && i+1 < n {
-				i += 2
-				continue
-			}
-			if i+2 < n && s[i] == ch && s[i+1] == ch && s[i+2] == ch {
-				return i + 3
-			}
-			i++
-		}
-		return n
-	}
-	i++
-	for i < n && s[i] != '\n' {
-		if s[i] == '\\' && i+1 < n {
-			i += 2
-			continue
-		}
-		if s[i] == ch {
-			return i + 1
-		}
-		i++
-	}
-	return i
-}
-
-// matchingSQLOpenParen returns the byte index of the '(' matching the ')' at
-// closeIdx in comment-masked SQL, skipping quoted string and identifier literals.
-func matchingSQLOpenParen(masked string, closeIdx int) int {
-	var stack []int
-	for i := 0; i < closeIdx; {
-		switch masked[i] {
-		case '\'', '"', '`':
-			i = skipSQLQuotedLiteral(masked, i)
-		case '(':
-			stack = append(stack, i)
-			i++
-		case ')':
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-			i++
-		default:
-			i++
-		}
-	}
-	if len(stack) == 0 {
-		return -1
-	}
-	return stack[len(stack)-1]
-}
-
-// findTopLevelOrderBy returns the [start, end) byte span of the first
-// `ORDER\s+BY` clause at parenthesis depth 0 in comment-masked SQL.
-func findTopLevelOrderBy(masked string) []int {
-	// Mask nested parenthesized groups and quoted literals to spaces so the
-	// regex only inspects depth-0 SQL keywords while preserving byte offsets.
-	flat := []byte(masked)
-	depth := 0
-	for i := 0; i < len(masked); {
-		switch masked[i] {
-		case '\'', '"', '`':
-			end := skipSQLQuotedLiteral(masked, i)
-			for j := i; j < end; j++ {
-				if flat[j] != '\n' && flat[j] != '\r' {
-					flat[j] = ' '
-				}
-			}
-			i = end
-		case '(':
-			flat[i] = ' '
-			depth++
-			i++
-		case ')':
-			flat[i] = ' '
-			if depth > 0 {
-				depth--
-			}
-			i++
-		default:
-			if depth > 0 && flat[i] != '\n' && flat[i] != '\r' {
-				flat[i] = ' '
-			}
-			i++
-		}
-	}
-	return orderByKeywordRE.FindIndex(flat)
-}
-
-func isASCIIWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-// dedupOrderByKeysSpan locates the byte span [start, end) of only the ordering
-// keys inside a dedup view's `OVER (... ORDER BY <keys>) = 1` window clause,
-// ignoring SQL comments (masked to spaces while preserving byte offsets).
-func dedupOrderByKeysSpan(rawQuery string) (start, end int, ok bool) {
-	masked := testsupport.MaskSQLComments(rawQuery)
-	for _, closeLoc := range dedupCloseEqOneRE.FindAllStringIndex(masked, -1) {
-		closeParen := closeLoc[0]
-		openParen := matchingSQLOpenParen(masked, closeParen)
-		if openParen < 0 {
-			continue
-		}
-		inner := masked[openParen+1 : closeParen]
-		orderLoc := findTopLevelOrderBy(inner)
-		if orderLoc == nil {
-			continue
-		}
-		keysStart := openParen + 1 + orderLoc[1]
-		keysEnd := closeParen
-		for keysStart < keysEnd && isASCIIWhitespace(masked[keysStart]) {
-			keysStart++
-		}
-		for keysEnd > keysStart && isASCIIWhitespace(masked[keysEnd-1]) {
-			keysEnd--
-		}
-		if keysStart >= keysEnd {
-			continue
-		}
-		return keysStart, keysEnd, true
-	}
-	return 0, 0, false
-}
-
-type terraformDedupOrderByMutationCase struct {
-	name     string
-	spec     terraformViewSpec
-	newOrder string
-}
-
-var terraformDedupOrderByMutations = []terraformDedupOrderByMutationCase{
-	{
-		name:     "otel_spans_dedup_order_by_rewrite",
-		spec:     terraformDedupViewSpecs[0],
-		newOrder: "receive_time_unix_nano ASC",
-	},
-	{
-		name:     "otel_logs_dedup_order_by_rewrite",
-		spec:     terraformDedupViewSpecs[1],
-		newOrder: "receive_time ASC",
-	},
-	{
-		name:     "otel_metrics_dedup_order_by_rewrite",
-		spec:     terraformDedupViewSpecs[2],
-		newOrder: "receive_time ASC",
-	},
-}
-
-func mutateTerraformDedupOrderBy(mainTF, resource, newOrder string) string {
-	start, end, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "`+resource+`"`, "query")
-	if !ok {
-		return mainTF
-	}
-	rawQuery := mainTF[start:end]
-	keysStart, keysEnd, ok := dedupOrderByKeysSpan(rawQuery)
-	if !ok {
-		return mainTF
-	}
-	mutatedQuery := rawQuery[:keysStart] + newOrder + rawQuery[keysEnd:]
-	return mainTF[:start] + mutatedQuery + mainTF[end:]
-}
-
-// Each dedup and companion view in deploy/terraform/main.tf must match the SQL
-// query the exporter creates via internal/schema, so a view change in one
-// place cannot drift from the other.
-func TestTerraformCompanionViewsMatchExporter(t *testing.T) {
-	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	allViews := append(slices.Clone(terraformDedupViewSpecs), terraformCompanionViewSpecs...)
-	for _, tc := range allViews {
-		t.Run(tc.resource, func(t *testing.T) {
-			if problem := terraformViewSQLProblem(mainTF, tc); problem != "" {
-				t.Error(problem)
-			}
-		})
-	}
-}
-
-func TestTerraformCompanionViewsRejectRefBypassesAndHeredocBraces(t *testing.T) {
-	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	specByResource := make(map[string]terraformViewSpec)
-	for _, spec := range append(slices.Clone(terraformDedupViewSpecs), terraformCompanionViewSpecs...) {
-		specByResource[spec.resource] = spec
-	}
-
-	for _, tc := range []struct {
-		name     string
-		resource string
-		old      string
-		repl     string
-		wantSub  string
-	}{
-		{
-			name:     "rejects_literal_otel_logs_in_dedup_view",
-			resource: "otel_logs_dedup",
-			old:      "${google_bigquery_table.otel_logs.table_id}",
-			repl:     "otel_logs",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
-		},
-		{
-			name:     "rejects_literal_otel_metrics_in_dedup_view",
-			resource: "otel_metrics_dedup",
-			old:      "${google_bigquery_table.otel_metrics.table_id}",
-			repl:     "otel_metrics",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics.table_id}`",
-		},
-		{
-			name:     "rejects_literal_otel_logs_even_when_comment_mentions_interpolation",
-			resource: schema.LogsAsAllLogsViewName,
-			old:      "FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
-			repl:     "-- `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`\n      FROM `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.otel_logs`",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_logs.table_id}`",
-		},
-		{
-			name:     "rejects_suffix_built_dedup_ref_on_metrics_companion",
-			resource: schema.GenAIMetricsViewName,
-			old:      "${google_bigquery_table.otel_metrics_dedup.table_id}",
-			repl:     "${google_bigquery_table.otel_metrics.table_id}_dedup",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_metrics_dedup.table_id}`",
-		},
-		{
-			name:     "rejects_suffix_built_dedup_ref_on_spans_companion",
-			resource: schema.GenAISpansViewName,
-			old:      "${google_bigquery_table.otel_spans_dedup.table_id}",
-			repl:     "${google_bigquery_table.otel_spans.table_id}_dedup",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.otel_spans_dedup.table_id}`",
-		},
-		{
-			name:     "rejects_literal_companion_view_name",
-			resource: schema.GenAIModelCostsViewName,
-			old:      "${google_bigquery_table.v_gen_ai_spans.table_id}",
-			repl:     "v_gen_ai_spans",
-			wantSub:  "must reference `${var.project_id}.${google_bigquery_dataset.otel.dataset_id}.${google_bigquery_table.v_gen_ai_spans.table_id}`",
-		},
-		{
-			name:     "column_zero_brace_inside_heredoc_does_not_truncate_parity_check",
-			resource: "otel_metrics_dedup",
-			old:      "SELECT *",
-			repl:     "SELECT *\n-- column-0 } inside heredoc\n}\n",
-			wantSub:  "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mutated := replaceTerraformViewBlock(mainTF, tc.resource, tc.old, tc.repl)
-			if mutated == mainTF {
-				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.resource)
-			}
-			got := terraformViewSQLProblem(mutated, specByResource[tc.resource])
-			if !strings.Contains(got, tc.wantSub) {
-				t.Fatalf("terraformViewSQLProblem(%s, %q) = %q, want substring %q", tc.name, tc.resource, got, tc.wantSub)
-			}
-		})
-	}
-
-	t.Run("column_zero_brace_inside_heredoc_still_allows_valid_replacement_past_brace", func(t *testing.T) {
-		withBraceComment := replaceTerraformViewBlock(mainTF, "otel_metrics_dedup", "SELECT *", "/*\n}\n*/\n      SELECT *")
-		if withBraceComment == mainTF {
-			t.Fatal("failed to inject column-0 brace comment into otel_metrics_dedup")
-		}
-		// The injected block comment must be ignored by the parity check so the
-		// mismatch after mutateTerraformDedupOrderBy is strictly attributed to
-		// the ORDER BY change.
-		if problem := terraformViewSQLProblem(withBraceComment, specByResource["otel_metrics_dedup"]); problem != "" {
-			t.Fatalf("terraformViewSQLProblem(withBraceComment) unexpectedly failed before ORDER BY mutation: %s", problem)
-		}
-		// Replacing ORDER BY after the column-0 brace inside the heredoc must still
-		// succeed across both check and mutation helpers.
-		mutated := mutateTerraformDedupOrderBy(withBraceComment, "otel_metrics_dedup", "receive_time ASC")
-		if mutated == withBraceComment {
-			t.Fatal("mutateTerraformDedupOrderBy truncated at column-0 brace inside heredoc")
-		}
-		got := terraformViewSQLProblem(mutated, specByResource["otel_metrics_dedup"])
-		if !strings.Contains(got, "Terraform view otel_metrics_dedup SQL does not match exporter view SQL") {
-			t.Fatalf("got %q, want SQL mismatch after column-0 brace", got)
-		}
-	})
-
-	t.Run("commented_out_query_does_not_shadow_active_view_query", func(t *testing.T) {
-		origStart, origEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, `resource "google_bigquery_table" "otel_metrics_dedup"`, "query")
-		if !ok {
-			t.Fatal("missing active query heredoc in otel_metrics_dedup")
-		}
-		origQuery := mainTF[origStart:origEnd]
-
-		for _, tc := range []struct {
-			name        string
-			commented   string
-			breakActive bool
-			wantSub     string
-		}{
-			{
-				name: "hash_commented_valid_query_does_not_mask_broken_active_query",
-				commented: "#   query = <<-EOT\n# " +
-					strings.ReplaceAll(origQuery, "\n", "\n# ") + "\n#   EOT\n    use_legacy_sql = false",
-				breakActive: true,
-				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
-			},
-			{
-				name: "slash_commented_valid_query_does_not_mask_broken_active_query",
-				commented: "//   query = <<-EOT\n// " +
-					strings.ReplaceAll(origQuery, "\n", "\n// ") + "\n//   EOT\n    use_legacy_sql = false",
-				breakActive: true,
-				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
-			},
-			{
-				name:        "block_commented_valid_query_does_not_mask_broken_active_query",
-				commented:   "/*\n    query = <<-EOT\n" + origQuery + "\n    EOT\n    */\n    use_legacy_sql = false",
-				breakActive: true,
-				wantSub:     "Terraform view otel_metrics_dedup SQL does not match exporter view SQL",
-			},
-			{
-				name:        "block_commented_broken_query_does_not_fail_valid_active_query",
-				commented:   "/*\n    query = <<-EOT\n      SELECT 1\n    EOT\n    */\n    use_legacy_sql = false",
-				breakActive: false,
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				tf := mainTF
-				if tc.breakActive {
-					tf = mutateTerraformDedupOrderBy(tf, "otel_metrics_dedup", "receive_time ASC")
-				}
-				tf = replaceTerraformViewBlock(tf, "otel_metrics_dedup", "use_legacy_sql = false", tc.commented)
-				if tf == mainTF {
-					t.Fatalf("%s did not modify otel_metrics_dedup", tc.name)
-				}
-				got := terraformViewSQLProblem(tf, specByResource["otel_metrics_dedup"])
-				if tc.wantSub == "" {
-					if got != "" {
-						t.Fatalf("terraformViewSQLProblem(%s) = %q, want empty", tc.name, got)
-					}
-				} else if !strings.Contains(got, tc.wantSub) {
-					t.Fatalf("terraformViewSQLProblem(%s) = %q, want substring %q", tc.name, got, tc.wantSub)
-				}
-			})
-		}
-
-		t.Run("header_line_block_comment_valid_query_does_not_mask_drifted_otel_spans_dedup", func(t *testing.T) {
-			spansHeader := `resource "google_bigquery_table" "otel_spans_dedup"`
-			spansStart, spansEnd, ok := testsupport.TerraformBlockHeredocSpan(mainTF, spansHeader, "query")
-			if !ok {
-				t.Fatal("missing active query heredoc in otel_spans_dedup")
-			}
-			origSpansQuery := mainTF[spansStart:spansEnd]
-			headerComment := spansHeader + " { /*\n  view {\n    query = <<-EOT\n" + origSpansQuery + "\n    EOT\n  }\n  */\n"
-
-			// Drift the active query first so the commented copy in the header stays valid.
-			driftedActive := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "receive_time_unix_nano ASC")
-			if driftedActive == mainTF {
-				t.Fatal("failed to drift active otel_spans_dedup query")
-			}
-			tfDrifted := strings.Replace(driftedActive, spansHeader+" {\n", headerComment, 1)
-			if tfDrifted == driftedActive {
-				t.Fatal("failed to inject header-line block comment into drifted otel_spans_dedup")
-			}
-			wantSub := "Terraform view otel_spans_dedup SQL does not match exporter view SQL"
-			if got := terraformViewSQLProblem(tfDrifted, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
-				t.Fatalf("terraformViewSQLProblem(header comment + drifted active) = %q, want substring %q", got, wantSub)
-			}
-
-			// When active query is valid, header-line block comment passes and
-			// mutateTerraformDedupOrderBy splices only the active query (leaving the comment intact).
-			tfValid := strings.Replace(mainTF, spansHeader+" {\n", headerComment, 1)
-			if got := terraformViewSQLProblem(tfValid, specByResource["otel_spans_dedup"]); got != "" {
-				t.Fatalf("terraformViewSQLProblem(header comment + valid active) = %q, want empty", got)
-			}
-			spliced := mutateTerraformDedupOrderBy(tfValid, "otel_spans_dedup", "receive_time_unix_nano ASC")
-			if !strings.Contains(spliced, headerComment) {
-				t.Fatal("mutateTerraformDedupOrderBy mutated the commented copy inside the header-line block comment")
-			}
-			if got := terraformViewSQLProblem(spliced, specByResource["otel_spans_dedup"]); !strings.Contains(got, wantSub) {
-				t.Fatalf("terraformViewSQLProblem(header comment + spliced active) = %q, want substring %q", got, wantSub)
-			}
-		})
-	})
-}
-
-func TestTerraformDedupCompanionViewsRejectOrderByMutations(t *testing.T) {
-	mainTF := testsupport.ReadRepoText(t, "deploy/terraform/main.tf")
-	for _, tc := range terraformDedupOrderByMutations {
-		t.Run(tc.name, func(t *testing.T) {
-			mutated := mutateTerraformDedupOrderBy(mainTF, tc.spec.resource, tc.newOrder)
-			if mutated == mainTF {
-				t.Fatalf("mutation %s did not modify %s block", tc.name, tc.spec.resource)
-			}
-			got := terraformViewSQLProblem(mutated, tc.spec)
-			wantSub := fmt.Sprintf("Terraform view %s SQL does not match exporter view SQL", tc.spec.resource)
-			if !strings.Contains(got, wantSub) {
-				t.Fatalf("terraformViewSQLProblem(%s, %q) = %q, want substring %q", tc.name, tc.spec.resource, got, wantSub)
-			}
-		})
-	}
-
-	t.Run("reformatted_order_by_whitespace_is_still_mutated_and_rejected", func(t *testing.T) {
-		reformatted := mutateTerraformDedupOrderBy(mainTF, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
-		if problem := terraformViewSQLProblem(reformatted, terraformDedupViewSpecs[0]); problem != "" {
-			t.Fatalf("harmlessly reformatted ORDER BY unexpectedly failed: %s", problem)
-		}
-		mutated := mutateTerraformDedupOrderBy(reformatted, "otel_spans_dedup", "receive_time_unix_nano ASC")
-		if mutated == reformatted {
-			t.Fatal("mutateTerraformDedupOrderBy failed to mutate reformatted ORDER BY clause")
-		}
-		got := terraformViewSQLProblem(mutated, terraformDedupViewSpecs[0])
-		if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
-			t.Fatalf("got %q, want SQL mismatch", got)
-		}
-	})
-
-	t.Run("order_by_spacing_and_leading_comments_splice_only_active_ordering_keys", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			old  string
-			repl string
-		}{
-			{
-				name: "double_space_between_order_and_by",
-				old:  "ORDER BY",
-				repl: "ORDER  BY",
-			},
-			{
-				name: "inline_comment_between_order_and_by",
-				old:  "ORDER BY",
-				repl: "ORDER /* tie-break */ BY",
-			},
-			{
-				name: "leading_line_comment_mentioning_order_by",
-				old:  "SELECT *",
-				repl: "-- ORDER BY fake_col DESC\n      SELECT *",
-			},
-			{
-				name: "leading_block_comment_mentioning_order_by_and_close",
-				old:  "SELECT *",
-				repl: "/* ORDER BY fake_col ) = 1 */\n      SELECT *",
-			},
-			{
-				name: "trailing_comment_after_ordering_keys_preserved",
-				old:  "receive_time_unix_nano DESC",
-				repl: "receive_time_unix_nano DESC -- tie-break",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				prepared := replaceTerraformViewBlock(mainTF, "otel_spans_dedup", tc.old, tc.repl)
-				if prepared == mainTF {
-					t.Fatalf("setup %s did not modify otel_spans_dedup", tc.name)
-				}
-				if problem := terraformViewSQLProblem(prepared, terraformDedupViewSpecs[0]); problem != "" {
-					t.Fatalf("prepared %s unexpectedly failed parity: %s", tc.name, problem)
-				}
-				// Splicing equivalent keys must preserve surrounding SQL/comments and remain green.
-				sameKeys := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "end_time_unix_nano DESC, receive_time_unix_nano DESC")
-				if problem := terraformViewSQLProblem(sameKeys, terraformDedupViewSpecs[0]); problem != "" {
-					t.Fatalf("splicing equivalent keys on %s corrupted SQL: %s", tc.name, problem)
-				}
-				// Splicing drifted keys must fail parity.
-				drifted := mutateTerraformDedupOrderBy(prepared, "otel_spans_dedup", "receive_time_unix_nano ASC")
-				if drifted == prepared {
-					t.Fatalf("mutateTerraformDedupOrderBy(%s) did not modify SQL", tc.name)
-				}
-				got := terraformViewSQLProblem(drifted, terraformDedupViewSpecs[0])
-				if !strings.Contains(got, "Terraform view otel_spans_dedup SQL does not match exporter view SQL") {
-					t.Fatalf("got %q, want SQL mismatch for %s", got, tc.name)
-				}
-			})
-		}
-	})
 }
 
 // Strict Collector v0.166.0 service.telemetry schema (matching

@@ -163,6 +163,9 @@ func TestVerticalSliceEndToEndTracesLogsAndQuarantine(t *testing.T) {
 		schema.GenAIAgentTrajectoryViewName,
 		schema.MCPSpansViewName,
 		schema.MCPToolUsageViewName,
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName,
+		schema.ErrorSummaryViewName,
 		schema.GenAILogsViewName,
 	} {
 		if _, ok := srv.Table("my-project", "otel", name); !ok {
@@ -1060,6 +1063,7 @@ func assertMetricsProvisioned(t *testing.T, srv *bqfake.Server, cfg *Config) {
 		schema.GenAIModelCostsViewName, schema.GenAISessionsViewName,
 		schema.GenAIToolUsageViewName, schema.GenAIAgentTrajectoryViewName,
 		schema.MCPSpansViewName, schema.MCPToolUsageViewName,
+		schema.ServiceSpansViewName, schema.HTTPRequestsViewName, schema.ErrorSummaryViewName,
 		schema.LogsAsAllLogsViewName, schema.GenAILogsViewName,
 		schema.GenAIMetricExemplarsViewName,
 	} {

@@ -179,6 +179,9 @@ func TestAutoCreateLiveBigQuery(t *testing.T) {
 		"v_gen_ai_agent_trajectory",
 		"v_mcp_spans",
 		"v_mcp_tool_usage",
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName,
+		schema.ErrorSummaryViewName,
 	} {
 		if _, err := admin.Dataset(dataset).Table(name).Metadata(ctx); err != nil {
 			t.Errorf("resource %s metadata: %v", name, err)
@@ -499,6 +502,18 @@ func assertIntegrationViewDryRuns(ctx context.Context, t *testing.T, client *bq.
 			name: "MCPToolUsageViewQuery",
 			sql:  fmt.Sprintf(schema.MCPToolUsageViewQuery, project, dataset),
 		},
+		{
+			name: "ServiceSpansViewQuery",
+			sql:  fmt.Sprintf(schema.ServiceSpansViewQuery, project, dataset, spansTable),
+		},
+		{
+			name: "HTTPRequestsViewQuery",
+			sql:  fmt.Sprintf(schema.HTTPRequestsViewQuery, project, dataset, spansTable),
+		},
+		{
+			name: "ErrorSummaryViewQuery",
+			sql:  fmt.Sprintf(schema.ErrorSummaryViewQuery, project, dataset, spansTable),
+		},
 	} {
 		q := client.Query(tc.sql)
 		q.DryRun = true
@@ -529,6 +544,9 @@ func assertIntegrationViewDryRuns(ctx context.Context, t *testing.T, client *bq.
 		schema.GenAIAgentTrajectoryViewName,
 		schema.MCPSpansViewName,
 		schema.MCPToolUsageViewName,
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName,
+		schema.ErrorSummaryViewName,
 	} {
 		q := client.Query(fmt.Sprintf("SELECT * FROM `%s.%s.%s` WHERE FALSE", project, dataset, view))
 		q.DryRun = true
@@ -1109,6 +1127,9 @@ func TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery(t *testing.T)
 		schema.GenAIToolUsageViewName,
 		schema.MCPSpansViewName,
 		schema.MCPToolUsageViewName,
+		schema.ServiceSpansViewName,
+		schema.HTTPRequestsViewName,
+		schema.ErrorSummaryViewName,
 	} {
 		if _, err := admin.Dataset(dataset).Table(view).Metadata(ctx); err != nil {
 			t.Errorf("prunable view %s metadata: %v", view, err)
