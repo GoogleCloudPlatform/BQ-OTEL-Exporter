@@ -389,6 +389,12 @@ go run ./cmd/bq-quarantine-replay \
   --error-code=OVERSIZE_ROW
 ```
 
+With `redaction.pseudonymize_keys` set, quarantined payloads already hold
+pseudonyms, and pseudonymization is not idempotent. Replay them through a
+pipeline whose `redaction.pseudonymize_keys` is unset or empty, or the replayed
+values match no live row. See
+[Replaying Pseudonymized Records](operator-guides/quarantine-replay-and-dlq.md#replaying-pseudonymized-records).
+
 ### Redaction
 
 Client-side PII and secret redaction runs at Step 0, before offload,
@@ -407,6 +413,13 @@ redaction:
 Default sensitive keys (`authorization`, `token`, `password`, `api_key`,
 `secret`, `private_key`, etc.) are redacted unless `disable_default_keys` is
 true.
+
+To keep values joinable without writing them, the experimental
+`redaction.pseudonymize_keys` replaces the values of the listed keys with
+keyed HMAC-SHA256 pseudonyms (`hmac-sha256:<hex>`, or
+`hmac-sha256:<hmac_key_id>:<hex>`) under `redaction.hmac_key`, a secret of at
+least 16 bytes to inject with `${env:...}`. See
+[Pseudonymization](../README.md#pseudonymization).
 
 ### CMEK Encryption and Labels
 

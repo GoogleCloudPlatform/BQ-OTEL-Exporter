@@ -32,6 +32,8 @@ package redact // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/intern
 import (
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -158,7 +160,9 @@ type Config struct {
 	// are still scrubbed to MaskReplacement without recursing deeper.
 	RedactLogBody bool
 	// HMACKey is the secret key of the pseudonym digest. It must be at least
-	// MinHMACKeyBytes long when PseudonymizeKeys is set.
+	// MinHMACKeyBytes long when PseudonymizeKeys is set, and it must not hold
+	// a NUL byte or start or end with whitespace (see HMACKeyMalformed).
+	// Formatting a Config with fmt prints [REDACTED] in its place.
 	HMACKey string
 	// HMACKeyID, when set, labels every pseudonym with the key that made it
 	// so a key rotation is visible in the data: 1 to 32 ASCII letters,
@@ -190,9 +194,12 @@ type Config struct {
 type Redactor struct {
 	blocked      keyMatcher
 	pseudonymize keyMatcher
-	// hmacKey and pseudonymPrefix are set only when pseudonymize is not
-	// empty. hmacKey is a private copy of Config.HMACKey.
-	hmacKey         []byte
+	// newMAC and pseudonymPrefix are set only when pseudonymize is not
+	// empty. newMAC returns an HMAC-SHA256 hash keyed with a private copy of
+	// Config.HMACKey that only the closure holds. fmt prints a func as its
+	// address whatever the verb, so even a Redactor value, which lacks the
+	// formatting methods of *Redactor, cannot print the key.
+	newMAC          func() hash.Hash
 	pseudonymPrefix string
 	// valuePattern is every configured value pattern folded into one
 	// alternation, so each string value is scanned once however many
@@ -238,6 +245,81 @@ func (p *pass[B]) load(in B) (out B, ok bool) {
 	return out, false
 }
 
+// redactedHMACKey stands in for a set HMAC key wherever a Config or a
+// Redactor is formatted.
+const redactedHMACKey = "[REDACTED]"
+
+// configFields is Config without its methods, so formatting it prints the
+// fields instead of calling Config.Format again.
+type configFields Config
+
+// masked returns the fields of c with redactedHMACKey in place of HMACKey
+// when it is set.
+func (c Config) masked() configFields {
+	f := configFields(c)
+	if f.HMACKey != "" {
+		f.HMACKey = redactedHMACKey
+	}
+	return f
+}
+
+// String returns the fields of c as %+v prints them, with [REDACTED] in
+// place of HMACKey when it is set, so logging a Config never prints the key.
+func (c Config) String() string {
+	return fmt.Sprintf("%+v", c.masked())
+}
+
+// GoString returns c in Go syntax, with "[REDACTED]" in place of HMACKey
+// when it is set.
+func (c Config) GoString() string {
+	return "redact.Config" + strings.TrimPrefix(fmt.Sprintf("%#v", c.masked()), "redact.configFields")
+}
+
+// Format writes GoString for %#v and String for every other verb, so no verb
+// or flag prints HMACKey.
+func (c Config) Format(f fmt.State, verb rune) {
+	if verb == 'v' && f.Flag('#') {
+		_, _ = io.WriteString(f, c.GoString())
+		return
+	}
+	_, _ = io.WriteString(f, c.String())
+}
+
+// String describes r without its key: the number of entries in each key
+// list, whether it has value patterns, its other settings, and [REDACTED] in
+// place of the HMAC key when it holds one.
+func (r *Redactor) String() string {
+	if r == nil {
+		return "<nil>"
+	}
+	key := `""`
+	if r.newMAC != nil {
+		key = redactedHMACKey
+	}
+	return fmt.Sprintf(
+		"redact.Redactor{blocked_keys:%d pseudonymize_keys:%d value_patterns:%t mask:%q redact_log_body:%t max_nesting_depth:%d pseudonym_prefix:%q hmac_key:%s}",
+		r.blocked.size(), r.pseudonymize.size(), r.valuePattern != nil, r.mask, r.logBody, r.maxNestingDepth, r.pseudonymPrefix, key)
+}
+
+// GoString returns String prefixed with &, so %#v does not print the key
+// either.
+func (r *Redactor) GoString() string {
+	if r == nil {
+		return "(*redact.Redactor)(nil)"
+	}
+	return "&" + r.String()
+}
+
+// Format writes GoString for %#v and String for every other verb, so no verb
+// or flag prints the key.
+func (r *Redactor) Format(f fmt.State, verb rune) {
+	if verb == 'v' && f.Flag('#') {
+		_, _ = io.WriteString(f, r.GoString())
+		return
+	}
+	_, _ = io.WriteString(f, r.String())
+}
+
 // CompilePatterns compiles RE2 value patterns, reporting the first invalid
 // one by position so a configuration error names the offending entry.
 func CompilePatterns(patterns []string) ([]*regexp.Regexp, error) {
@@ -260,8 +342,9 @@ func CompilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 
 // New compiles cfg. It fails on an invalid value pattern, an empty blocked
 // or pseudonymize key, an invalid HMACKeyID, an HMACKey shorter than
-// MinHMACKeyBytes, or a pseudonymize entry that overlaps the blocked list,
-// all of which Config validation is expected to have rejected already.
+// MinHMACKeyBytes or one that HMACKeyMalformed reports, or a pseudonymize
+// entry that overlaps the blocked list, all of which Config validation is
+// expected to have rejected already.
 func New(cfg Config) (*Redactor, error) {
 	// Compile individually first so an invalid entry is reported by position,
 	// then fold them into one alternation for execution.
@@ -306,7 +389,7 @@ func New(cfg Config) (*Redactor, error) {
 		r.mask = DefaultMaskReplacement
 	}
 	if !pseudonymize.empty() {
-		r.hmacKey = []byte(cfg.HMACKey)
+		r.newMAC = keyedMAC(cfg.HMACKey)
 		r.pseudonymPrefix = pseudonymScheme
 		if cfg.HMACKeyID != "" {
 			r.pseudonymPrefix += cfg.HMACKeyID + ":"
@@ -357,6 +440,12 @@ func newKeyMatcher(field string, keys []string) (keyMatcher, error) {
 
 func (m *keyMatcher) empty() bool {
 	return len(m.exact) == 0 && len(m.suffixes) == 0 && len(m.prefixes) == 0 && len(m.globs) == 0
+}
+
+// size returns how many entries the list holds; a repeated exact name counts
+// once.
+func (m *keyMatcher) size() int {
+	return len(m.exact) + len(m.suffixes) + len(m.prefixes) + len(m.globs)
 }
 
 // match reports whether the normalized key k is on the list.

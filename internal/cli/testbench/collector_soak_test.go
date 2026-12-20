@@ -5083,14 +5083,20 @@ func TestCollectorPreflightWriteLimitsAndCLIOverride(t *testing.T) {
 // Collector rewrite records redaction.hmac_key, as written and as resolved,
 // among the secrets scrubbed from Collector diagnostics, against both the
 // BigQuery fake and a live endpoint, so a Collector that echoes its
-// configuration cannot leak the key through the testbench.
+// configuration cannot leak the key through the testbench. That includes a
+// key from ${env:...} that YAML would read as a number or a mapping, which
+// the Collector keeps as the string it is.
 func TestRewriteRecordsRedactionHMACKeyAsDiagnosticSecret(t *testing.T) {
 	// Test data, not credentials.
 	const (
 		literalKey = "testbench-literal-hmac-key-01"
 		envKey     = "testbench-env-hmac-key-0002"
+		numericKey = "1234567890123456789012"
+		mappingKey = "{rotation: 2026-01-01-key}"
 	)
 	t.Setenv("TESTBENCH_TEST_HMAC_KEY", envKey)
+	t.Setenv("TESTBENCH_TEST_HMAC_KEY_NUMERIC", numericKey)
+	t.Setenv("TESTBENCH_TEST_HMAC_KEY_MAPPING", mappingKey)
 	modes := []struct {
 		name string
 		cfg  RunnerConfig
@@ -5132,6 +5138,8 @@ func TestRewriteRecordsRedactionHMACKeyAsDiagnosticSecret(t *testing.T) {
 	}{
 		{name: "literal", hmacKey: literalKey, resolved: literalKey},
 		{name: "env reference", hmacKey: "${env:TESTBENCH_TEST_HMAC_KEY}", resolved: envKey},
+		{name: "env reference to a numeric key", hmacKey: "${env:TESTBENCH_TEST_HMAC_KEY_NUMERIC}", resolved: numericKey},
+		{name: "env reference to a mapping-shaped key", hmacKey: "${env:TESTBENCH_TEST_HMAC_KEY_MAPPING}", resolved: mappingKey},
 	}
 	for _, mode := range modes {
 		for _, key := range keys {
@@ -5173,5 +5181,148 @@ service:
 				}
 			})
 		}
+	}
+}
+
+// TestCollectorPreflightKeepsHMACRedactionEnvValuesAsStrings checks that a
+// standalone ${env:...} reference in redaction.hmac_key, hmac_key_id, or a
+// pseudonymize_keys entry stays a string during collector-mode preflight, as
+// the Collector keeps it for these string fields, so a numeric or
+// date-stamped key id, a numeric or mapping-shaped key, and a numeric entry
+// all pass.
+func TestCollectorPreflightKeepsHMACRedactionEnvValuesAsStrings(t *testing.T) {
+	const yml = `receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+    redaction:
+      enabled: true
+      hmac_key: '${env:TESTBENCH_TEST_PREFLIGHT_HMAC_KEY}'
+      hmac_key_id: '${env:TESTBENCH_TEST_PREFLIGHT_HMAC_KEY_ID}'
+      pseudonymize_keys: ['${env:TESTBENCH_TEST_PREFLIGHT_PSEUDONYMIZE_KEY}']
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	// Test data, not credentials.
+	const key, keyID, entry = "testbench-preflight-hmac-key", "k1", "user.id"
+	for _, tc := range []struct {
+		name              string
+		key, keyID, entry string
+	}{
+		{name: "numeric key id", key: key, keyID: "202601", entry: entry},
+		{name: "date-stamped key id", key: key, keyID: "2026-01-01", entry: entry},
+		{name: "numeric key", key: "1234567890123456789012", keyID: keyID, entry: entry},
+		{name: "mapping-shaped key", key: "{rotation: 2026-01-01-key}", keyID: keyID, entry: entry},
+		{name: "numeric pseudonymize entry", key: key, keyID: keyID, entry: "12345"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TESTBENCH_TEST_PREFLIGHT_HMAC_KEY", tc.key)
+			t.Setenv("TESTBENCH_TEST_PREFLIGHT_HMAC_KEY_ID", tc.keyID)
+			t.Setenv("TESTBENCH_TEST_PREFLIGHT_PSEUDONYMIZE_KEY", tc.entry)
+			hide := func(err error) string { return strings.ReplaceAll(err.Error(), tc.key, "<hmac_key>") }
+
+			for path, want := range map[string]string{
+				"exporters.bigquery.redaction.hmac_key":             tc.key,
+				"exporters.bigquery.redaction.hmac_key_id":          tc.keyID,
+				"exporters.bigquery.redaction.pseudonymize_keys[0]": tc.entry,
+			} {
+				raw := "${env:TESTBENCH_TEST_PREFLIGHT_HMAC_KEY}"
+				switch {
+				case strings.HasSuffix(path, "hmac_key_id"):
+					raw = "${env:TESTBENCH_TEST_PREFLIGHT_HMAC_KEY_ID}"
+				case strings.HasSuffix(path, "]"):
+					raw = "${env:TESTBENCH_TEST_PREFLIGHT_PSEUDONYMIZE_KEY}"
+				}
+				got, err := resolveCollectorEnvYAMLValueWithOptions(raw, path, os.LookupEnv, true)
+				if err != nil {
+					t.Fatalf("resolving %s: %s", path, hide(err))
+				}
+				if s, ok := got.(string); !ok || s != want {
+					t.Errorf("%s resolved to a %T, want the string from the environment", path, got)
+				}
+			}
+
+			p := filepath.Join(t.TempDir(), "collector.yaml")
+			if err := os.WriteFile(p, []byte(yml), 0o600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			cfg := RunnerConfig{
+				Mode:            ModeCollector,
+				CollectorBin:    os.Args[0],
+				CollectorConfig: p,
+				Signals:         []string{"logs"},
+				WorkloadProfile: WorkloadProfileAccessLogs,
+				Workers:         1,
+				BatchSize:       2,
+				Duration:        5 * time.Second,
+			}
+			if err := validateRunConfig(t.Context(), &cfg, nil); err != nil {
+				t.Fatalf("validateRunConfig = %s, want nil", hide(err))
+			}
+			if err := validateCollectorPreflightConfig(cfg, "logs"); err != nil {
+				t.Fatalf("validateCollectorPreflightConfig = %s, want nil", hide(err))
+			}
+		})
+	}
+}
+
+// TestCollectorValidationRedactsCSVPseudonymizeKeysFromEnv checks that a
+// comma-separated redaction.pseudonymize_keys from one ${env:...} reference
+// is split into entries, as redaction.blocked_keys is, when collector-mode
+// validation redacts its errors, so no entry is quoted in the clear.
+func TestCollectorValidationRedactsCSVPseudonymizeKeysFromEnv(t *testing.T) {
+	if !isCSVStringToSlicePath([]string{"redaction", "pseudonymize_keys"}) {
+		t.Error("isCSVStringToSlicePath([redaction pseudonymize_keys]) = false, want true")
+	}
+	t.Setenv("TESTBENCH_TEST_PSEUDONYMIZE_CSV", "other_pk,sec_pseudo_id")
+	const yml = `receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    location: US
+    logs:
+      insert_id_attribute: sec_pseudo_id
+    redaction:
+      enabled: true
+      hmac_key: testbench-csv-hmac-key-01
+      pseudonymize_keys: '${env:TESTBENCH_TEST_PSEUDONYMIZE_CSV}'
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	p := filepath.Join(t.TempDir(), "collector.yaml")
+	if err := os.WriteFile(p, []byte(yml), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    os.Args[0],
+		CollectorConfig: p,
+		Signals:         []string{"logs"},
+		WorkloadProfile: WorkloadProfileAccessLogs,
+		Workers:         1,
+		BatchSize:       2,
+		Duration:        5 * time.Second,
+	}
+	err := validateRunConfig(t.Context(), &cfg, nil)
+	if err == nil {
+		t.Fatal("validateRunConfig succeeded, want the insert_id_attribute rejection")
+	}
+	msg := err.Error()
+	if want := "logs.insert_id_attribute [REDACTED] matches redaction.pseudonymize_keys"; !strings.Contains(msg, want) {
+		t.Fatalf("validateRunConfig = %q, want substring %q", msg, want)
+	}
+	if strings.Contains(msg, "sec_pseudo_id") {
+		t.Fatalf("validateRunConfig quoted a pseudonymize_keys entry in %q", msg)
 	}
 }

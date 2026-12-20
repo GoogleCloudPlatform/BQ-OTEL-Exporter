@@ -248,7 +248,7 @@ When `auto_create.tables` is `false`:
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-source-gcs-prefix` | string | `""` | `gs://bucket/prefix` whose `.jsonl` and `.jsonl.gz` objects are appended; end it with `/` to select one folder (required). |
-| `-config` | string | `""` | Path to an OpenTelemetry Collector YAML config file (or `/dev/stdin`, 4 MiB cap) whose `bigquery` exporter block supplies defaults (`project`, `dataset`, signal tables, `credentials.*`, `endpoint.*`, `logs.*`, `redaction.*`, `limits.*`, `write.stream_pool_size`); supports `${env:NAME}`, `${env:NAME:-default}` (default applies when unset), `${NAME}`, and `$$`. Explicit CLI flags always override YAML values. |
+| `-config` | string | `""` | Path to an OpenTelemetry Collector YAML config file (or `/dev/stdin`, 4 MiB cap) whose `bigquery` exporter block supplies defaults (`project`, `dataset`, signal tables, `credentials.*`, `endpoint.*`, `logs.*`, `redaction.*`, `limits.*`, `write.stream_pool_size`); supports `${env:NAME}`, `${env:NAME:-default}` (default applies when unset), `${NAME}`, and `$$`, and rejects other providers such as `${file:...}`. Explicit CLI flags always override YAML values. It is the only way to set `redaction.pseudonymize_keys`, `redaction.hmac_key`, and `redaction.hmac_key_id`, which have no flags; see [Backfill with Pseudonymization](#backfill-with-pseudonymization). |
 | `-exporter` | string | `""` | BigQuery exporter component ID in `-config` (`bigquery` or `bigquery/<name>`); required when `-config` defines more than one `bigquery` exporter, and rejected when `-config` is omitted. |
 | `-project` | string | `""` | BigQuery project that holds `-dataset` (required unless supplied by `-config`). |
 | `-dataset` | string | `""` | BigQuery dataset the exporter writes to (required unless supplied by `-config`). |
@@ -330,6 +330,41 @@ bq-otel-backfill \
   -redact-value-pattern='\\b\\d{4}\\d{4}\\d{4}\\d{4}\\b' \
   -redact-log-body
 ```
+
+### Backfill with Pseudonymization
+
+`bq-otel-backfill` has no flags for `redaction.pseudonymize_keys`,
+`redaction.hmac_key`, or `redaction.hmac_key_id`, so a run configured only by
+flags never pseudonymizes. To write the same pseudonyms as your Collector, pass
+`-config` with a `bigquery` exporter block that sets them, and supply the key
+through `${env:...}`, because `${file:...}` and other providers are rejected:
+
+```yaml
+exporters:
+  bigquery:
+    project: my-project
+    dataset: otel
+    redaction:
+      enabled: true
+      pseudonymize_keys: ["enduser.id"]
+      hmac_key: ${env:BQ_OTEL_HMAC_KEY}
+      hmac_key_id: k2026a
+```
+
+```bash
+# BQ_OTEL_HMAC_KEY holds the same key as the live Collector
+bq-otel-backfill \
+  -source-gcs-prefix=gs://my-bucket/historical-otlp/ \
+  -config=/etc/otelcol/backfill.yaml
+```
+
+Use the same `redaction.hmac_key` and `redaction.hmac_key_id` as the live
+Collector, or the backfilled pseudonyms will not join the live rows. The key
+must be at least 16 bytes, with no NUL bytes and no leading or trailing
+whitespace, and errors never print it. The `-redact-*` flags still override the
+matching YAML settings. Do not set `redaction.pseudonymize_keys` when the
+source already holds pseudonyms, such as replayed quarantine records:
+pseudonymization is not idempotent.
 
 ### Backfill with Custom Log Name and Insert ID
 

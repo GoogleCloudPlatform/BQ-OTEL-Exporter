@@ -1380,6 +1380,9 @@ func (cfg *Config) validateRedaction() []error {
 	if r.HMACKey != "" && len(r.HMACKey) < redact.MinHMACKeyBytes {
 		errs = append(errs, fmt.Errorf("redaction.hmac_key must be at least %d bytes", redact.MinHMACKeyBytes))
 	}
+	if redact.HMACKeyMalformed(string(r.HMACKey)) {
+		errs = append(errs, errors.New("redaction.hmac_key must not contain NUL bytes or start or end with whitespace"))
+	}
 	if !r.Enabled || len(errs) > 0 {
 		return errs
 	}

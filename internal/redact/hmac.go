@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"math"
 	"strconv"
 	"strings"
@@ -29,6 +30,27 @@ const maxHMACKeyIDLen = 32
 
 // pseudonymScheme starts every pseudonym.
 const pseudonymScheme = "hmac-sha256:"
+
+// HMACKeyMalformed reports whether key contains a NUL byte or starts or ends
+// with ASCII whitespace: a space, \t, \n, \r, \v, or \f. Such a key is
+// almost always a copy or file mistake, such as the newline that echo or an
+// editor appends to a key file, and it would make pseudonyms that differ
+// from those of a deployment given the same key without it, so it is refused
+// rather than trimmed. An empty key is unset, not malformed.
+func HMACKeyMalformed(key string) bool {
+	if key == "" {
+		return false
+	}
+	return strings.IndexByte(key, 0) >= 0 || isASCIISpace(key[0]) || isASCIISpace(key[len(key)-1])
+}
+
+func isASCIISpace(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\v', '\f':
+		return true
+	}
+	return false
+}
 
 // ValidHMACKeyID reports whether id can label pseudonyms: 1 to 32 ASCII
 // letters, digits, '_', or '-'. The label sits between colons in the
@@ -90,6 +112,9 @@ func checkPseudonymization(cfg Config) error {
 	case cfg.HMACKey != "" && len(cfg.HMACKey) < MinHMACKeyBytes:
 		return fmt.Errorf("hmac_key must be at least %d bytes", MinHMACKeyBytes)
 	}
+	if HMACKeyMalformed(cfg.HMACKey) {
+		return errors.New("hmac_key must not contain NUL bytes or start or end with whitespace")
+	}
 	if i, b, ok := KeyOverlap(cfg.BlockedKeys, cfg.PseudonymizeKeys); ok {
 		return fmt.Errorf("pseudonymize_keys[%d] %q overlaps blocked key %q; a key is either masked or pseudonymized, not both",
 			i, cfg.PseudonymizeKeys[i], b)
@@ -101,6 +126,13 @@ func checkPseudonymization(cfg Config) error {
 // replaced by a pseudonym. It is false for every key that KeyBlocked
 // reports: a key that both lists match is masked, so a secret never feeds a
 // digest.
+//
+// Inside a map or slice value, only the values of blocked keys are masked
+// before the digest; BlockedValuePatterns do not rewrite nested strings. The
+// pseudonym of a map or slice therefore changes when BlockedKeys or
+// MaskReplacement does, which in the exporter includes setting
+// disable_default_keys, while the pseudonym of a scalar depends only on
+// HMACKey and HMACKeyID. See digestInput for the exact input.
 func (r *Redactor) KeyPseudonymized(key string) bool {
 	return r.actionFor(key) == pseudonymizeKey
 }
@@ -119,13 +151,20 @@ func (r *Redactor) pseudonym(v pcommon.Value, depth int) string {
 	if err != nil {
 		return r.maskText()
 	}
-	mac := hmac.New(sha256.New, r.hmacKey)
+	mac := r.newMAC()
 	mac.Write(input)
 	var sum [sha256.Size]byte
 	out := make([]byte, 0, len(r.pseudonymPrefix)+hex.EncodedLen(sha256.Size))
 	out = append(out, r.pseudonymPrefix...)
 	out = hex.AppendEncode(out, mac.Sum(sum[:0]))
 	return string(out)
+}
+
+// keyedMAC returns a function that builds an HMAC-SHA256 hash keyed with a
+// private copy of key, so a Redactor keeps the key only inside a closure.
+func keyedMAC(key string) func() hash.Hash {
+	k := []byte(key)
+	return func() hash.Hash { return hmac.New(sha256.New, k) }
 }
 
 // digestInput returns the bytes a pseudonym digests for v.
@@ -137,10 +176,16 @@ func (r *Redactor) pseudonym(v pcommon.Value, depth int) string {
 // or "false", and an empty value the empty string. An int 42, a double 42,
 // and a string "42" therefore share a pseudonym.
 //
-// A map or slice digests its compact JSON: map keys sorted, the first of
-// duplicate keys kept, bytes as base64 strings (empty bytes as ""), NaN and
-// the infinities as strings, empty values as null, and the mask in place of
-// the value of every nested key that the blocked list matches.
+// A map or slice digests its compact JSON as encoding/json writes it: map
+// keys sorted, the first of duplicate keys kept, bytes as base64 strings
+// (empty bytes as ""), NaN and the infinities as strings, empty values as
+// null, and the mask in place of the value of every nested key that the
+// blocked list matches. Strings are escaped for HTML, so <, >, and & are
+// written as \u003c, \u003e, and \u0026 (and U+2028 and U+2029 as \u2028 and
+// \u2029); anyone recomputing a pseudonym must escape the same way. Value
+// patterns are not applied to nested strings. The digest does not reveal
+// them, but two maps that differ only in a string that a pattern would mask
+// get different pseudonyms.
 func (r *Redactor) digestInput(v pcommon.Value) ([]byte, error) {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
@@ -160,7 +205,10 @@ func (r *Redactor) digestInput(v pcommon.Value) ([]byte, error) {
 }
 
 // digestTree converts v into the tree whose JSON a map or slice pseudonym
-// digests. The caller has checked that v is within MaxNestingDepth.
+// digests. The caller has checked that v is within MaxNestingDepth. It masks
+// the values of blocked keys and leaves every other string as it is, so the
+// tree, and the pseudonym, depend on BlockedKeys and MaskReplacement but not
+// on BlockedValuePatterns.
 func (r *Redactor) digestTree(v pcommon.Value) any {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:

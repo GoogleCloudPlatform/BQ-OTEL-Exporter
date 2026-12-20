@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -62,9 +63,12 @@ func setBytes(b []byte) func(pcommon.Value) {
 
 // TestPseudonymizeMatchesRFC4231Vectors pins the pseudonym to
 // HMAC-SHA256(hmac_key, value) in lowercase hex using the RFC 4231 section 4
-// test cases whose key meets the 16-byte minimum (cases 2 and 5 do not, or
-// truncate the output). String values digest their UTF-8 bytes and bytes
-// values their raw bytes, so cases 3 and 4 go through a bytes attribute.
+// test cases whose key New accepts. Case 2's key is shorter than 16 bytes,
+// case 5 truncates the output, and the keys of cases 1 and 5 are runs of
+// 0x0b and 0x0c, the whitespace bytes \v and \f that HMACKeyMalformed
+// refuses. String values digest their UTF-8 bytes and bytes values their raw
+// bytes, so cases 3 and 4 go through a bytes attribute. Case 4's key holds
+// \t, \n, \v, \f, and \r between its first and last bytes, which is allowed.
 func TestPseudonymizeMatchesRFC4231Vectors(t *testing.T) {
 	seq := make([]byte, 25)
 	for i := range seq {
@@ -76,12 +80,6 @@ func TestPseudonymizeMatchesRFC4231Vectors(t *testing.T) {
 		set  func(pcommon.Value)
 		hex  string
 	}{
-		{
-			name: "case 1",
-			key:  bytes.Repeat([]byte{0x0b}, 20),
-			set:  setStr("Hi There"),
-			hex:  "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
-		},
 		{
 			name: "case 3",
 			key:  bytes.Repeat([]byte{0xaa}, 20),
@@ -752,7 +750,10 @@ func TestPseudonymizeConcurrentCallsAgree(t *testing.T) {
 }
 
 func TestNewRejectsInvalidPseudonymization(t *testing.T) {
-	const short = "fifteen-bytes!!"
+	const (
+		short     = "fifteen-bytes!!"
+		malformed = "hmac_key must not contain NUL bytes or start or end with whitespace"
+	)
 	cases := []struct {
 		name string
 		cfg  Config
@@ -761,6 +762,16 @@ func TestNewRejectsInvalidPseudonymization(t *testing.T) {
 		{"key missing", Config{PseudonymizeKeys: []string{"user.id"}}, "hmac_key must be at least 16 bytes when pseudonymize_keys is set"},
 		{"key too short", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: short}, "hmac_key must be at least 16 bytes"},
 		{"short key without pseudonymize keys", Config{BlockedKeys: []string{"a"}, HMACKey: short}, "hmac_key must be at least 16 bytes"},
+		{"key of 16 spaces", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: strings.Repeat(" ", 16)}, malformed},
+		{"key of 16 NUL bytes", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: strings.Repeat("\x00", 16)}, malformed},
+		{"key with an embedded NUL byte", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: "pseudonymize-test\x00key-24"}, malformed},
+		{"key with a trailing newline", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey + "\n"}, malformed},
+		{"key with a trailing CRLF", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey + "\r\n"}, malformed},
+		{"key with a leading space", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: " " + testHMACKey}, malformed},
+		{"key with a leading tab", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: "\t" + testHMACKey}, malformed},
+		{"key with a trailing vertical tab", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey + "\v"}, malformed},
+		{"key with a leading form feed", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: "\f" + testHMACKey}, malformed},
+		{"malformed key without pseudonymize keys", Config{BlockedKeys: []string{"a"}, HMACKey: testHMACKey + "\n"}, malformed},
 		{"empty entry", Config{PseudonymizeKeys: []string{"user.id", " "}, HMACKey: testHMACKey}, "pseudonymize_keys[1] is empty"},
 		{"key id with separator", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: "a:b"}, "hmac_key_id must be"},
 		{"key id too long", Config{PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: strings.Repeat("k", 33)}, "hmac_key_id must be"},
@@ -796,8 +807,10 @@ func TestNewRejectsInvalidPseudonymization(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
 			}
-			if tc.cfg.HMACKey != "" && strings.Contains(err.Error(), tc.cfg.HMACKey) {
-				t.Fatal("error echoes the HMAC key")
+			for _, k := range []string{tc.cfg.HMACKey, strings.Trim(tc.cfg.HMACKey, " \t\n\r\v\f\x00")} {
+				if k != "" && strings.Contains(err.Error(), k) {
+					t.Fatal("error echoes the HMAC key")
+				}
 			}
 		})
 	}
@@ -809,10 +822,33 @@ func TestNewRejectsInvalidPseudonymization(t *testing.T) {
 		"pseudonymize keys alone":  {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: "k-2026_a"},
 		"exactly 16 bytes":         {PseudonymizeKeys: []string{"user.id"}, HMACKey: "sixteen-bytes-ok"},
 		"32 character key id":      {PseudonymizeKeys: []string{"user.id"}, HMACKey: testHMACKey, HMACKeyID: strings.Repeat("Z", 32)},
+		// Only the ends are checked for whitespace.
+		"key with inner whitespace": {PseudonymizeKeys: []string{"user.id"}, HMACKey: "inner space\tand tab ok"},
 	}
 	for name, cfg := range valid {
 		if _, err := New(cfg); err != nil {
 			t.Errorf("%s: New = %v, want nil", name, err)
+		}
+	}
+}
+
+func TestHMACKeyMalformed(t *testing.T) {
+	for _, key := range []string{
+		"\x00",
+		strings.Repeat(" ", 16),
+		strings.Repeat("\x00", 16),
+		"embedded\x00nul-byte",
+		" leading-space", "\tleading-tab", "\nleading-newline", "\rleading-cr", "\vleading-vt", "\fleading-ff",
+		"trailing-space ", "trailing-tab\t", "trailing-newline\n", "trailing-cr\r", "trailing-vt\v", "trailing-ff\f",
+	} {
+		if !HMACKeyMalformed(key) {
+			t.Errorf("HMACKeyMalformed(%q) = false, want true", key)
+		}
+	}
+	// An empty key is unset, which the length checks report.
+	for _, key := range []string{"", "k", testHMACKey, "inner space\tand tab ok"} {
+		if HMACKeyMalformed(key) {
+			t.Errorf("HMACKeyMalformed(%q) = true, want false", key)
 		}
 	}
 }
@@ -867,5 +903,223 @@ func TestKeyPseudonymizedOnNoOpRedactors(t *testing.T) {
 	}
 	if mustNew(t, Config{BlockedKeys: []string{"user.*"}}).KeyPseudonymized("user.id") {
 		t.Error("a blocked-only Redactor must pseudonymize nothing")
+	}
+}
+
+// TestPseudonymizeDuplicateMapKeysKeepFirst pins that the digest of a map
+// keeps the first of duplicate keys, the value pcommon.Map.Get returns, at
+// the top of the value and inside a slice, on the copy and in-place paths.
+func TestPseudonymizeDuplicateMapKeysKeepFirst(t *testing.T) {
+	const payload = `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[` +
+		`{"key":"user","value":{"kvlistValue":{"values":[` +
+		`{"key":"id","value":{"stringValue":"first"}},` +
+		`{"key":"id","value":{"stringValue":"second"}},` +
+		`{"key":"groups","value":{"arrayValue":{"values":[{"kvlistValue":{"values":[` +
+		`{"key":"name","value":{"stringValue":"g-first"}},` +
+		`{"key":"name","value":{"stringValue":"g-second"}}` +
+		`]}}]}}}` +
+		`]}}}` +
+		`]}]}]}]}`
+	want := wantDigest(testHMACKey, "", []byte(`{"groups":[{"name":"g-first"}],"id":"first"}`))
+	r := mustNew(t, Config{PseudonymizeKeys: []string{"user"}, HMACKey: testHMACKey})
+	for name, run := range map[string]func(plog.Logs) plog.Logs{
+		"copy": r.Logs,
+		"in place": func(ld plog.Logs) plog.Logs {
+			r.RedactLogs(ld)
+			return ld
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ld, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs([]byte(payload))
+			if err != nil {
+				t.Fatalf("UnmarshalLogs: %v", err)
+			}
+			got, ok := run(ld).ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("user")
+			if !ok || got.Str() != want {
+				t.Fatalf("user = %q, want the digest of the first duplicates %q", got.Str(), want)
+			}
+		})
+	}
+}
+
+// TestPseudonymizeReplayContract pins what the replay documentation says. A
+// quarantined payload holds records as redaction wrote them, so replaying it
+// through a pipeline that still sets pseudonymize_keys digests each pseudonym
+// a second time and the replayed row no longer joins the live rows, while a
+// pipeline with pseudonymize_keys empty keeps the pseudonym and still masks
+// the blocked keys.
+func TestPseudonymizeReplayContract(t *testing.T) {
+	live := Config{
+		BlockedKeys:      DefaultBlockedKeys(),
+		PseudonymizeKeys: []string{"user.id"},
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+	}
+	attrsOf := func(ld plog.Logs) pcommon.Map {
+		return ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes()
+	}
+	ld := plog.NewLogs()
+	attrs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes()
+	attrs.PutStr("user.id", "alice")
+	attrs.PutStr("password", "hunter2")
+
+	written := mustNew(t, live).Logs(ld)
+	first, _ := attrsOf(written).Get("user.id")
+	if want := wantDigest(testHMACKey, "k1", []byte("alice")); first.Str() != want {
+		t.Fatalf("live user.id = %q, want %q", first.Str(), want)
+	}
+	// The quarantine payload is the redacted record in OTLP JSON.
+	payload, err := (&plog.JSONMarshaler{}).MarshalLogs(written)
+	if err != nil {
+		t.Fatalf("MarshalLogs: %v", err)
+	}
+	replay := func(cfg Config) pcommon.Map {
+		t.Helper()
+		in, err := (&plog.JSONUnmarshaler{}).UnmarshalLogs(payload)
+		if err != nil {
+			t.Fatalf("UnmarshalLogs: %v", err)
+		}
+		return attrsOf(mustNew(t, cfg).Logs(in))
+	}
+
+	again, _ := replay(live).Get("user.id")
+	if want := wantDigest(testHMACKey, "k1", []byte(first.Str())); again.Str() != want {
+		t.Fatalf("replay with pseudonymize_keys set: user.id = %q, want the digest of the live pseudonym %q", again.Str(), want)
+	}
+
+	emptied := live
+	emptied.PseudonymizeKeys = nil
+	out := replay(emptied)
+	if got, _ := out.Get("user.id"); got.Str() != first.Str() {
+		t.Fatalf("replay with pseudonymize_keys empty: user.id = %q, want the live pseudonym %q", got.Str(), first.Str())
+	}
+	if got, _ := out.Get("password"); got.Str() != DefaultMaskReplacement {
+		t.Fatalf("replay with pseudonymize_keys empty: password = %q, want %q", got.Str(), DefaultMaskReplacement)
+	}
+}
+
+// TestFormattingNeverPrintsHMACKey formats a Config and a Redactor that hold
+// a key with the fmt verbs callers use, on their own and nested, and checks
+// that the key never appears as text, hex, or bytes while the rest of the
+// configuration stays readable.
+func TestFormattingNeverPrintsHMACKey(t *testing.T) {
+	cfg := Config{
+		BlockedKeys:      []string{"password"},
+		PseudonymizeKeys: []string{"user.id"},
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+	}
+	r := mustNew(t, cfg)
+	var nilRedactor *Redactor
+
+	for name, v := range map[string]any{"Config": cfg, "*Config": &cfg, "*Redactor": r, "nil *Redactor": nilRedactor} {
+		if _, ok := v.(fmt.Formatter); !ok {
+			t.Errorf("%s does not implement fmt.Formatter", name)
+		}
+		s, ok := v.(fmt.Stringer)
+		if !ok {
+			t.Errorf("%s does not implement fmt.Stringer", name)
+			continue
+		}
+		g, ok := v.(fmt.GoStringer)
+		if !ok {
+			t.Errorf("%s does not implement fmt.GoStringer", name)
+			continue
+		}
+		for _, out := range []string{s.String(), g.GoString()} {
+			if strings.Contains(out, testHMACKey) {
+				t.Errorf("%s String or GoString prints the key", name)
+			}
+			if name != "nil *Redactor" && !strings.Contains(out, "[REDACTED]") {
+				t.Errorf("%s String or GoString = %q, want [REDACTED] in place of the key", name, out)
+			}
+		}
+	}
+
+	key := []byte(testHMACKey)
+	leaks := map[string]string{
+		"text":           testHMACKey,
+		"hex":            hex.EncodeToString(key),
+		"upper hex":      strings.ToUpper(hex.EncodeToString(key)),
+		"spaced hex":     fmt.Sprintf("% x", key),
+		"decimal bytes":  strings.Trim(fmt.Sprintf("%d", key), "[]"),
+		"Go byte syntax": strings.TrimSuffix(strings.TrimPrefix(fmt.Sprintf("%#v", key), "[]byte{"), "}"),
+	}
+	args := map[string]any{
+		"Config":                  cfg,
+		"*Config":                 &cfg,
+		"[]Config":                []Config{cfg},
+		"struct with a Config":    struct{ C Config }{cfg},
+		"*Redactor":               r,
+		"Redactor value":          *r,
+		"[]*Redactor":             []*Redactor{r},
+		"struct with a *Redactor": struct{ R *Redactor }{r},
+		"nil *Redactor":           nilRedactor,
+	}
+	for name, arg := range args {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "% x", "%d", "%T %[1]v"} {
+			out := fmt.Sprintf(verb, arg)
+			for form, leak := range leaks {
+				if strings.Contains(out, leak) {
+					t.Errorf("fmt.Sprintf(%q, %s) prints the key as %s", verb, name, form)
+				}
+			}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		got        string
+		want, deny []string
+	}{
+		"Config %v":            {got: fmt.Sprintf("%v", cfg), want: []string{"HMACKey:[REDACTED]", "HMACKeyID:k1", "PseudonymizeKeys:[user.id]"}},
+		"Config %#v":           {got: fmt.Sprintf("%#v", cfg), want: []string{"redact.Config{", `HMACKey:"[REDACTED]"`, `HMACKeyID:"k1"`}},
+		"Config without a key": {got: fmt.Sprintf("%+v", Config{BlockedKeys: []string{"a"}}), want: []string{"HMACKey: HMACKeyID:"}, deny: []string{"[REDACTED]"}},
+		"*Redactor %v":         {got: fmt.Sprintf("%v", r), want: []string{"hmac_key:[REDACTED]", `pseudonym_prefix:"hmac-sha256:k1:"`}},
+		"*Redactor %#v":        {got: fmt.Sprintf("%#v", r), want: []string{"&redact.Redactor{", "hmac_key:[REDACTED]"}},
+		"Redactor without a key": {
+			got:  fmt.Sprintf("%v", mustNew(t, Config{BlockedKeys: []string{"a"}, HMACKey: testHMACKey})),
+			want: []string{`hmac_key:""`},
+		},
+		"nil *Redactor": {got: fmt.Sprintf("%v %#v", nilRedactor, nilRedactor), want: []string{"<nil> (*redact.Redactor)(nil)"}},
+	} {
+		shown := strconv.Quote(tc.got)
+		for _, leak := range leaks {
+			if strings.Contains(tc.got, leak) {
+				shown = "output that holds the key"
+			}
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(tc.got, w) {
+				t.Errorf("%s = %s, want it to contain %q", name, shown, w)
+			}
+		}
+		for _, d := range tc.deny {
+			if strings.Contains(tc.got, d) {
+				t.Errorf("%s = %s, want no %q", name, shown, d)
+			}
+		}
+	}
+}
+
+// TestPseudonymizeCompositeDigestInput pins what the digest of a map covers
+// beyond its plain JSON: the mask in place of a nested blocked value, so the
+// pseudonym follows MaskReplacement; nested strings as they are, even where a
+// value pattern matches; and the HTML escaping of encoding/json.
+func TestPseudonymizeCompositeDigestInput(t *testing.T) {
+	r := mustNew(t, Config{
+		BlockedKeys:          []string{"password"},
+		BlockedValuePatterns: []string{`sk-live-[0-9a-f]+`},
+		MaskReplacement:      "***",
+		PseudonymizeKeys:     []string{"v"},
+		HMACKey:              testHMACKey,
+	})
+	got, _, _ := pseudonymizeOne(t, r, "v", func(v pcommon.Value) {
+		m := v.SetEmptyMap()
+		m.PutStr("password", "hunter2")
+		m.PutStr("note", "sk-live-0a1b <b>&</b>")
+	})
+	want := wantDigest(testHMACKey, "", []byte(`{"note":"sk-live-0a1b \u003cb\u003e\u0026\u003c/b\u003e","password":"***"}`))
+	if got.Str() != want {
+		t.Fatalf("v = %q, want %q", got.Str(), want)
 	}
 }

@@ -378,6 +378,9 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 	if c.HMACKey != "" && len(c.HMACKey) < redact.MinHMACKeyBytes {
 		return nil, fmt.Errorf("hmac_key must be at least %d bytes", redact.MinHMACKeyBytes)
 	}
+	if redact.HMACKeyMalformed(string(c.HMACKey)) {
+		return nil, errors.New("hmac_key must not contain NUL bytes or start or end with whitespace")
+	}
 	if !c.Redact {
 		return nil, nil
 	}
@@ -429,6 +432,22 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 		}
 	}
 	return rd, nil
+}
+
+// fallbackWarning is the OnWarning text for a fallback collision. It names
+// an attribute list only when the list has entries.
+func fallbackWarning(c transform.RedactionFallbackCollision) string {
+	var lists []string
+	if len(c.MatchedAttributes) > 0 {
+		lists = append(lists, "matched_attributes="+strings.Join(c.MatchedAttributes, ","))
+	}
+	if len(c.PseudonymizedAttributes) > 0 {
+		lists = append(lists, "pseudonymized_attributes="+strings.Join(c.PseudonymizedAttributes, ","))
+	}
+	if len(lists) == 0 {
+		return c.Message()
+	}
+	return fmt.Sprintf("%s (%s)", c.Message(), strings.Join(lists, " "))
 }
 
 func (c *Config) signals() []string {
@@ -723,11 +742,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	if cfg.OnWarning != nil && rd != nil && (cfg.Signal == SignalLogs || cfg.Signal == SignalAuto) {
 		for _, c := range transform.RedactionFallbackCollisions(rd, cfg.InsertIDAttribute, cfg.LogNameAttribute) {
-			attrs := "matched_attributes=" + strings.Join(c.MatchedAttributes, ",")
-			if len(c.PseudonymizedAttributes) > 0 {
-				attrs += " pseudonymized_attributes=" + strings.Join(c.PseudonymizedAttributes, ",")
-			}
-			cfg.OnWarning(fmt.Sprintf("%s (%s)", c.Message(), attrs))
+			cfg.OnWarning(fallbackWarning(c))
 		}
 	}
 

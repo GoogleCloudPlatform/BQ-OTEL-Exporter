@@ -1331,7 +1331,10 @@ func TestValidateRedaction(t *testing.T) {
 // redaction.hmac_key_id, and redaction.pseudonymize_keys: what validates,
 // what each rejection says, and that no rejection quotes the key.
 func TestValidateRedactionPseudonymization(t *testing.T) {
-	const key = configopaque.String("validate-test-hmac-key-0001")
+	const (
+		key          = configopaque.String("validate-test-hmac-key-0001")
+		malformedKey = "redaction.hmac_key must not contain NUL bytes or start or end with whitespace"
+	)
 	enable := func(c *Config) {
 		c.Redaction.Enabled = true
 		c.Redaction.HMACKey = key
@@ -1383,6 +1386,38 @@ func TestValidateRedactionPseudonymization(t *testing.T) {
 		"short key even when disabled": {
 			func(c *Config) { c.Redaction.HMACKey = "fifteen-bytes!!" },
 			"redaction.hmac_key must be at least 16 bytes",
+		},
+		"key of 16 spaces even when disabled": {
+			func(c *Config) { c.Redaction.HMACKey = configopaque.String(strings.Repeat(" ", 16)) },
+			malformedKey,
+		},
+		"key of 16 NUL bytes": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKey = configopaque.String(strings.Repeat("\x00", 16))
+			},
+			malformedKey,
+		},
+		"key with an embedded NUL byte": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKey = "validate-test\x00hmac-key-0001"
+			},
+			malformedKey,
+		},
+		"key with a trailing newline": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKey = key + "\n"
+			},
+			malformedKey,
+		},
+		"key with a leading space": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKey = " " + key
+			},
+			malformedKey,
 		},
 		"pseudonymize keys without a key": {
 			func(c *Config) {
@@ -1458,8 +1493,11 @@ func TestValidateRedactionPseudonymization(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
 			}
-			if k := string(cfg.Redaction.HMACKey); k != "" && strings.Contains(err.Error(), k) {
-				t.Fatal("validation error quotes redaction.hmac_key")
+			hk := string(cfg.Redaction.HMACKey)
+			for _, k := range []string{hk, strings.Trim(hk, " \t\n\r\v\f\x00")} {
+				if k != "" && strings.Contains(err.Error(), k) {
+					t.Fatal("validation error quotes redaction.hmac_key")
+				}
 			}
 		})
 	}

@@ -181,6 +181,26 @@ bq-quarantine-replay \
   -output=/tmp/replay.jsonl
 ```
 
+### Replaying Pseudonymized Records
+
+Pseudonymization is not idempotent. With `redaction.pseudonymize_keys` set, a
+quarantined record holds what redaction wrote: inline `raw_payload` and
+offloaded `payload_ref` copies already carry `hmac-sha256:...` pseudonyms in
+place of the matched values. A Collector whose `bigquery` exporter also sets
+`redaction.pseudonymize_keys` digests those pseudonyms again. The replayed rows
+then hold values that match no live row, so groups and joins on those columns
+split without any error.
+
+Replay pseudonymized records through a pipeline whose `bigquery` exporter
+leaves `redaction.pseudonymize_keys` unset or empty, such as a separate
+Collector or pipeline kept for replay. The replayed pseudonyms then keep the
+key and `redaction.hmac_key_id` they were written with. Blocked keys can stay,
+because masking a masked value changes nothing, but a
+`redaction.blocked_value_patterns` entry that matches a pseudonym, such as a
+pattern for long hex strings, masks it during replay. If you load replayed
+records with `bq-otel-backfill` instead, leave `redaction.pseudonymize_keys`
+unset or empty in its `-config` file too.
+
 ### Enterprise Authentication, Custom Endpoints, and Universe Domains
 
 For environments that require service-account impersonation, explicit credentials

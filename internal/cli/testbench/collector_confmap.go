@@ -1600,6 +1600,8 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".user_agent",
 		".write.compression",
 		".redaction.mask_replacement",
+		".redaction.hmac_key",
+		".redaction.hmac_key_id",
 		".offload.bucket",
 		".offload.prefix",
 		".offload.authorizer",
@@ -1621,6 +1623,7 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".redaction.blocked_keys[",
 		".redaction.blocked_key_patterns[",
 		".redaction.blocked_value_patterns[",
+		".redaction.pseudonymize_keys[",
 		".output_paths[",
 	} {
 		if idx := strings.Index(pathDesc, elemSub); idx >= 0 && strings.HasSuffix(pathDesc, "]") {
@@ -2899,7 +2902,7 @@ func isCSVStringToSlicePath(pathParts []string) bool {
 		return parent == "search_index"
 	case "impersonate_delegates":
 		return parent == "credentials"
-	case "blocked_keys", "blocked_key_patterns", "blocked_value_patterns":
+	case "blocked_keys", "blocked_key_patterns", "blocked_value_patterns", "pseudonymize_keys":
 		return parent == "redaction"
 	case "metadata_keys":
 		return parent == "partition"

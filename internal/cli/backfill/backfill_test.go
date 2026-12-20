@@ -29,6 +29,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -911,6 +912,7 @@ func TestConfigCarriesEveryExporterRedactionSetting(t *testing.T) {
 }
 
 func TestRedactionValidatesPseudonymization(t *testing.T) {
+	const malformedKey = "redaction: hmac_key must not contain NUL bytes or start or end with whitespace"
 	base := Config{
 		Source:           testSource,
 		Project:          testProject,
@@ -946,6 +948,31 @@ func TestRedactionValidatesPseudonymization(t *testing.T) {
 			name: "short hmac_key while redaction is disabled",
 			edit: func(c *Config) { c.Redact = false; c.HMACKey = "short-hmac-key" },
 			want: "redaction: hmac_key must be at least 16 bytes",
+		},
+		{
+			name: "hmac_key of 16 spaces while redaction is disabled",
+			edit: func(c *Config) { c.Redact = false; c.HMACKey = configopaque.String(strings.Repeat(" ", 16)) },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key of 16 NUL bytes",
+			edit: func(c *Config) { c.HMACKey = configopaque.String(strings.Repeat("\x00", 16)) },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with an embedded NUL byte",
+			edit: func(c *Config) { c.HMACKey = "backfill-test\x00hmac-key-0123" },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with a trailing newline",
+			edit: func(c *Config) { c.HMACKey = testHMACKey + "\n" },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with a leading space",
+			edit: func(c *Config) { c.HMACKey = " " + testHMACKey },
+			want: malformedKey,
 		},
 		{
 			name: "invalid hmac_key_id while redaction is disabled",
@@ -990,8 +1017,11 @@ func TestRedactionValidatesPseudonymization(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Validate() = %v, want %q", err, tc.want)
 			}
-			if c.HMACKey != "" && strings.Contains(err.Error(), string(c.HMACKey)) {
-				t.Fatal("Validate() error includes hmac_key")
+			hk := string(c.HMACKey)
+			for _, k := range []string{hk, strings.Trim(hk, " \t\n\r\v\f\x00")} {
+				if k != "" && strings.Contains(err.Error(), k) {
+					t.Fatal("Validate() error includes hmac_key")
+				}
 			}
 			e := newTestEnv(t)
 			ld, records := newLogs(1, "event", logTime)
@@ -1011,6 +1041,43 @@ func TestRedactionValidatesPseudonymization(t *testing.T) {
 			}
 			if got := e.bq.RowCount(DefaultLogsTable); got != 0 {
 				t.Errorf("otel_logs holds %d rows after a rejected redaction config, want 0", got)
+			}
+		})
+	}
+}
+
+// TestFallbackWarningNamesOnlyNonEmptyAttributeLists checks that the
+// OnWarning text names an attribute list only when it has entries, so a
+// collision that reports only pseudonymized attributes carries no empty
+// matched_attributes= token.
+func TestFallbackWarningNamesOnlyNonEmptyAttributeLists(t *testing.T) {
+	base := transform.RedactionFallbackCollision{Column: "log_name", ConfigField: "logs.log_name_attribute"}
+	for _, tc := range []struct {
+		name                   string
+		matched, pseudonymized []string
+		want                   string
+	}{
+		{name: "masked", matched: []string{"log.iostream"}, want: " (matched_attributes=log.iostream)"},
+		{
+			name:          "masked and pseudonymized",
+			matched:       []string{"log.iostream", "log.file.name"},
+			pseudonymized: []string{"log.file.name"},
+			want:          " (matched_attributes=log.iostream,log.file.name pseudonymized_attributes=log.file.name)",
+		},
+		{name: "pseudonymized only", pseudonymized: []string{"log.iostream"}, want: " (pseudonymized_attributes=log.iostream)"},
+		{name: "no attributes", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.MatchedAttributes, c.PseudonymizedAttributes = tc.matched, tc.pseudonymized
+			got := fallbackWarning(c)
+			if want := c.Message() + tc.want; got != want {
+				t.Fatalf("fallbackWarning = %q, want %q", got, want)
+			}
+			for _, empty := range []string{"_attributes= ", "_attributes=)", "()"} {
+				if strings.Contains(got, empty) {
+					t.Fatalf("fallbackWarning = %q holds the empty token %q", got, empty)
+				}
 			}
 		})
 	}
