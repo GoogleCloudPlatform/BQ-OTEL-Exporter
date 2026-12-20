@@ -273,7 +273,7 @@ jobs:
             rendered_np=$("$helm_bin" template bq-otel deploy/helm/bigquery-otel-collector \
               --set networkPolicy.enabled=true)
             for want_np in 'cidr: 169.254.169.254/32' 'port: 80' 'port: 8080' 'cidr: 169.254.169.252/32' 'port: 988' 'port: 987'; do
-              if ! grep -qF -- "$want_np" <<<"$rendered_np"; then
+              if ! grep -Eq -- "^[[:space:]]*${want_np//./\\.}[[:space:]]*$" <<<"$rendered_np"; then
                 echo "helm template networkPolicy missing expected $want_np:"
                 echo "$rendered_np"
                 exit 1

@@ -1055,7 +1055,7 @@ func TestCloudRunServiceUsesSupportedRegistryAndPreProvisionedTables(t *testing.
 func TestHelmPersistentQueueCompactsOnTheQueueVolume(t *testing.T) {
 	text := testsupport.ReadRepoText(t, "deploy/helm/bigquery-otel-collector/templates/configmap.yaml")
 	starts := strings.Count(text, "on_start: true")
-	dirs := strings.Count(text, "          directory: {{ .Values.persistentQueue.mountPath }}")
+	dirs := strings.Count(text, "          directory: {{ $pqMountPath | quote }}")
 	if starts == 0 || dirs != starts {
 		t.Errorf("configmap has %d on_start compactions and %d compaction directories on the queue mount, want them equal and non-zero", starts, dirs)
 	}

@@ -25,7 +25,7 @@ import (
 // train offset between stable v1.X.Z modules (such as collector/component and
 // collector/pdata) and unstable v0.(X+94).Z modules (such as
 // collector/exporter/exporterhelper and collector/service). For example,
-// Collector v0.166.0 pairs with v1.72.0 (72 + 94 == 166).
+// Collector v0.167.0 pairs with v1.73.0 (73 + 94 == 167).
 //
 // Only the minor numbers and the prerelease suffix pair up across the two
 // trains. Patch numbers move independently because upstream cuts patch
@@ -35,7 +35,7 @@ import (
 // Dependabot updates the stable go.opentelemetry.io/otel v1.x SDK/API family
 // as an atomic group independently of the Collector release train: Go Minimal
 // Version Selection upgrades those modules cleanly even while the pinned
-// Collector release (v0.166.0) still declares the previous v1.47.0 family as
+// Collector release (v0.167.0) still declares the previous v1.47.0 family as
 // its minimum requirement. Checking go.mod directly ensures direct and indirect
 // modules within each family never drift apart on partial edits or reverts.
 const collectorV1ToV0MinorOffset = 94
