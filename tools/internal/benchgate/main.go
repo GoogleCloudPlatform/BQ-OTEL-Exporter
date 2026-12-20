@@ -1,0 +1,501 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+// Command benchgate enforces timing and allocation regression gates over
+// CSV output produced by `benchstat -format csv`.
+//
+// Usage:
+//
+//	go run ./tools/internal/benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-summary=FILE]
+//
+// benchgate validates every non-geomean benchmark row in the `sec/op` and
+// `allocs/op` tables:
+//   - column order: requires the CSV table header columns to match -base-col
+//     and -cand-col in that exact order so an inverted comparison fails closed.
+//   - sample count: parses the `n=<K>` or `n=<B>+<C>` token from benchstat's
+//     `P` column and requires both sides to have at least -min-samples samples.
+//   - sec/op: rejects any statistically significant timing slowdown >= max-ns-pct
+//     (strict `< max-ns-pct`), or any unverifiable `?` comparison.
+//     Non-significant deltas (`~`) pass once column order and sample counts pass.
+//   - allocs/op: rejects any candidate whose median allocation count exceeds
+//     base by more than max-extra-allocs (default 0, catching `0 -> 1` even
+//     when benchstat prints `?` in `vs base`), or any missing/unpaired column.
+//
+// Exit codes:
+//   - 0: all required tables and benchmark rows met the gate
+//   - 1: one or more regressions or missing required tables/rows
+//   - 2: usage, flag, CSV parse, or I/O error
+package main
+
+import (
+	"encoding/csv"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+)
+
+const (
+	exitOK   = 0
+	exitFail = 1
+	exitErr  = 2
+)
+
+const usageText = `usage: benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-summary=FILE]
+`
+
+type options struct {
+	input          string
+	baseCol        string
+	candCol        string
+	minSamples     int
+	maxNsPct       float64
+	maxExtraAllocs float64
+	minBenchmarks  int
+	requirePrefix  string
+	summary        string
+}
+
+type benchRow struct {
+	pkg      string
+	name     string
+	unit     string
+	baseCol  string
+	candCol  string
+	baseVal  float64
+	candVal  float64
+	vsBase   string
+	pText    string
+	parseErr string
+}
+
+type violation struct {
+	row    benchRow
+	reason string
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	opts, err := parseFlags(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = io.WriteString(stdout, usageText)
+			return exitOK
+		}
+		_, _ = fmt.Fprintf(stderr, "benchgate: %v\n\n%s", err, usageText)
+		return exitErr
+	}
+
+	raw, err := os.ReadFile(opts.input)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "benchgate: reading %s: %v\n", opts.input, err)
+		return exitErr
+	}
+
+	rows, err := parseBenchstatCSV(strings.NewReader(string(raw)))
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "benchgate: parsing %s: %v\n", opts.input, err)
+		return exitErr
+	}
+
+	eval := evaluateRows(rows, opts)
+	if err := writeReport(stdout, eval, opts); err != nil {
+		_, _ = fmt.Fprintf(stderr, "benchgate: writing report: %v\n", err)
+		return exitErr
+	}
+	if opts.summary != "" {
+		if err := appendSummary(opts.summary, eval, opts); err != nil {
+			_, _ = fmt.Fprintf(stderr, "benchgate: writing summary: %v\n", err)
+			return exitErr
+		}
+	}
+
+	if len(eval.violations) > 0 {
+		for _, v := range eval.violations {
+			_, _ = fmt.Fprintf(stderr, "benchgate: FAIL: %s [%s]: %s\n", v.row.displayName(), v.row.unit, v.reason)
+		}
+		_, _ = fmt.Fprintf(stderr, "benchgate: FAIL: %d violation(s) across %d timing and %d alloc rows\n",
+			len(eval.violations), eval.timingCount, eval.allocCount)
+		return exitFail
+	}
+
+	_, _ = fmt.Fprintf(stdout, "benchgate: PASS: %d timing rows (< %.2f%% ns/op) and %d alloc rows (<= %.2f extra allocs/op)\n",
+		eval.timingCount, opts.maxNsPct, eval.allocCount, opts.maxExtraAllocs)
+	return exitOK
+}
+
+func parseFlags(args []string) (options, error) {
+	var opts options
+	fs := flag.NewFlagSet("benchgate", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&opts.input, "input", "", "path to benchstat -format csv output")
+	fs.StringVar(&opts.baseCol, "base-col", "direct", "required base column header name in benchstat CSV")
+	fs.StringVar(&opts.candCol, "cand-col", "routing_disabled", "required candidate column header name in benchstat CSV")
+	fs.IntVar(&opts.minSamples, "min-samples", 6, "minimum required sample count per side parsed from benchstat P column")
+	fs.Float64Var(&opts.maxNsPct, "max-ns-pct", 2.0, "strict upper bound on statistically significant sec/op slowdown percentage")
+	fs.Float64Var(&opts.maxExtraAllocs, "max-extra-allocs", 0.0, "maximum allowed candidate minus base allocs/op delta")
+	fs.IntVar(&opts.minBenchmarks, "min-benchmarks", 1, "minimum number of paired benchmarks required in both sec/op and allocs/op tables")
+	fs.StringVar(&opts.requirePrefix, "require-prefix", "", "optional required benchmark name prefix")
+	fs.StringVar(&opts.summary, "summary", "", "optional path to append a Markdown summary table")
+
+	if err := fs.Parse(args); err != nil {
+		return options{}, err
+	}
+	if fs.NArg() > 0 {
+		return options{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(opts.input) == "" {
+		return options{}, errors.New("-input is required")
+	}
+	opts.baseCol = strings.TrimSpace(opts.baseCol)
+	opts.candCol = strings.TrimSpace(opts.candCol)
+	if opts.baseCol == "" {
+		return options{}, errors.New("-base-col is required")
+	}
+	if opts.candCol == "" {
+		return options{}, errors.New("-cand-col is required")
+	}
+	if opts.baseCol == opts.candCol {
+		return options{}, fmt.Errorf("-base-col and -cand-col must differ (both %q)", opts.baseCol)
+	}
+	if opts.minSamples < 1 {
+		return options{}, fmt.Errorf("-min-samples must be >= 1 (got %d)", opts.minSamples)
+	}
+	if math.IsNaN(opts.maxNsPct) || math.IsInf(opts.maxNsPct, 0) || opts.maxNsPct <= 0 {
+		return options{}, fmt.Errorf("-max-ns-pct must be a finite number > 0 (got %v)", opts.maxNsPct)
+	}
+	if math.IsNaN(opts.maxExtraAllocs) || math.IsInf(opts.maxExtraAllocs, 0) || opts.maxExtraAllocs < 0 {
+		return options{}, fmt.Errorf("-max-extra-allocs must be a finite number >= 0 (got %v)", opts.maxExtraAllocs)
+	}
+	if opts.minBenchmarks < 1 {
+		return options{}, fmt.Errorf("-min-benchmarks must be >= 1 (got %d)", opts.minBenchmarks)
+	}
+	return opts, nil
+}
+
+func parseBenchstatCSV(r io.Reader) ([]benchRow, error) {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = -1
+
+	var (
+		rows        []benchRow
+		curPkg      string
+		curBaseCol  string
+		curCandCol  string
+		curUnit     string
+		inDataTable bool
+	)
+
+	for {
+		rec, err := cr.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading CSV: %w", err)
+		}
+		if len(rec) == 0 || (len(rec) == 1 && strings.TrimSpace(rec[0]) == "") {
+			inDataTable = false
+			curUnit = ""
+			continue
+		}
+		if len(rec) == 1 {
+			line := strings.TrimSpace(rec[0])
+			if pkg, ok := strings.CutPrefix(line, "pkg:"); ok {
+				curPkg = strings.TrimSpace(pkg)
+			}
+			inDataTable = false
+			curUnit = ""
+			continue
+		}
+
+		// Column-name header row: ,<base>,,<cand>,,,
+		if len(rec) == 7 && rec[0] == "" && rec[2] == "" && rec[5] == "" && rec[6] == "" &&
+			strings.TrimSpace(rec[1]) != "" && strings.TrimSpace(rec[3]) != "" {
+			curBaseCol = strings.TrimSpace(rec[1])
+			curCandCol = strings.TrimSpace(rec[3])
+			inDataTable = false
+			curUnit = ""
+			continue
+		}
+
+		// Unit header row: ,<unit>,CI,<unit>,CI,vs base,P
+		if len(rec) == 7 && rec[0] == "" &&
+			strings.TrimSpace(rec[2]) == "CI" &&
+			strings.TrimSpace(rec[4]) == "CI" &&
+			strings.TrimSpace(rec[5]) == "vs base" &&
+			strings.TrimSpace(rec[6]) == "P" {
+			unit := strings.TrimSpace(rec[1])
+			candUnit := strings.TrimSpace(rec[3])
+			if unit == "" || unit != candUnit {
+				return nil, fmt.Errorf("mismatched CSV unit headers: base=%q cand=%q", unit, candUnit)
+			}
+			curUnit = unit
+			inDataTable = true
+			continue
+		}
+
+		if !inDataTable || curUnit == "" {
+			continue
+		}
+
+		name := strings.TrimSpace(rec[0])
+		if name == "" || name == "geomean" {
+			continue
+		}
+
+		row := benchRow{
+			pkg:     curPkg,
+			name:    name,
+			unit:    curUnit,
+			baseCol: curBaseCol,
+			candCol: curCandCol,
+		}
+		if len(rec) != 7 {
+			row.parseErr = fmt.Sprintf("expected 7 CSV columns, got %d", len(rec))
+			rows = append(rows, row)
+			continue
+		}
+
+		row.vsBase = strings.TrimSpace(rec[5])
+		row.pText = strings.TrimSpace(rec[6])
+
+		baseStr := strings.TrimSpace(rec[1])
+		candStr := strings.TrimSpace(rec[3])
+		baseVal, bErr := strconv.ParseFloat(baseStr, 64)
+		candVal, cErr := strconv.ParseFloat(candStr, 64)
+		switch {
+		case bErr != nil || math.IsNaN(baseVal) || math.IsInf(baseVal, 0):
+			row.parseErr = fmt.Sprintf("missing or invalid base value %q", baseStr)
+		case cErr != nil || math.IsNaN(candVal) || math.IsInf(candVal, 0):
+			row.parseErr = fmt.Sprintf("missing or invalid candidate value %q", candStr)
+		default:
+			row.baseVal = baseVal
+			row.candVal = candVal
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+type evalResult struct {
+	timingRows  []benchRow
+	allocRows   []benchRow
+	timingCount int
+	allocCount  int
+	violations  []violation
+}
+
+func (r benchRow) displayName() string {
+	if r.pkg != "" {
+		return r.pkg + ":" + r.name
+	}
+	return r.name
+}
+
+func evaluateRows(rows []benchRow, opts options) evalResult {
+	var res evalResult
+	for _, r := range rows {
+		if opts.requirePrefix != "" && !strings.HasPrefix(r.name, opts.requirePrefix) {
+			continue
+		}
+		switch r.unit {
+		case "sec/op":
+			res.timingRows = append(res.timingRows, r)
+			res.timingCount++
+			if reason := checkTimingRow(r, opts); reason != "" {
+				res.violations = append(res.violations, violation{row: r, reason: reason})
+			}
+		case "allocs/op":
+			res.allocRows = append(res.allocRows, r)
+			res.allocCount++
+			if reason := checkAllocRow(r, opts); reason != "" {
+				res.violations = append(res.violations, violation{row: r, reason: reason})
+			}
+		}
+	}
+
+	if res.timingCount < opts.minBenchmarks {
+		res.violations = append(res.violations, violation{
+			row:    benchRow{name: "<gate>", unit: "sec/op"},
+			reason: fmt.Sprintf("evaluated %d sec/op benchmarks, want >= %d", res.timingCount, opts.minBenchmarks),
+		})
+	}
+	if res.allocCount < opts.minBenchmarks {
+		res.violations = append(res.violations, violation{
+			row:    benchRow{name: "<gate>", unit: "allocs/op"},
+			reason: fmt.Sprintf("evaluated %d allocs/op benchmarks, want >= %d", res.allocCount, opts.minBenchmarks),
+		})
+	}
+	if res.timingCount > 0 && res.allocCount > 0 && res.timingCount != res.allocCount {
+		res.violations = append(res.violations, violation{
+			row:    benchRow{name: "<gate>", unit: "pairing"},
+			reason: fmt.Sprintf("sec/op row count (%d) != allocs/op row count (%d)", res.timingCount, res.allocCount),
+		})
+	}
+	return res
+}
+
+// parseSampleCounts extracts the base and candidate sample counts from
+// benchstat's P column, which formats equal counts as `n=K` (e.g. `p=0.100 n=3`)
+// and unequal counts as `n=B+C` (e.g. `p=0.024 n=3+6`).
+func parseSampleCounts(pText string) (baseN, candN int, ok bool) {
+	found := false
+	for _, tok := range strings.Fields(pText) {
+		val, hasPrefix := strings.CutPrefix(tok, "n=")
+		if !hasPrefix {
+			continue
+		}
+		if found {
+			return 0, 0, false
+		}
+		if bStr, cStr, split := strings.Cut(val, "+"); split {
+			b, bErr := strconv.Atoi(bStr)
+			c, cErr := strconv.Atoi(cStr)
+			if bErr != nil || cErr != nil || b <= 0 || c <= 0 {
+				return 0, 0, false
+			}
+			baseN, candN = b, c
+		} else {
+			n, err := strconv.Atoi(val)
+			if err != nil || n <= 0 {
+				return 0, 0, false
+			}
+			baseN, candN = n, n
+		}
+		found = true
+	}
+	return baseN, candN, found
+}
+
+func checkRowPreconditions(r benchRow, opts options) string {
+	if r.parseErr != "" {
+		return r.parseErr
+	}
+	if r.baseCol != opts.baseCol || r.candCol != opts.candCol {
+		return fmt.Sprintf("column mismatch: got base=%q cand=%q, want base=%q cand=%q",
+			r.baseCol, r.candCol, opts.baseCol, opts.candCol)
+	}
+	if strings.Contains(strings.ToLower(r.pText), "need >=") {
+		return fmt.Sprintf("insufficient benchmark samples (%s)", r.pText)
+	}
+	baseN, candN, ok := parseSampleCounts(r.pText)
+	if !ok {
+		return fmt.Sprintf("missing or invalid sample count in P=%q", r.pText)
+	}
+	if baseN < opts.minSamples || candN < opts.minSamples {
+		return fmt.Sprintf("insufficient benchmark samples: base n=%d, cand n=%d, want >= %d",
+			baseN, candN, opts.minSamples)
+	}
+	return ""
+}
+
+func checkTimingRow(r benchRow, opts options) string {
+	if reason := checkRowPreconditions(r, opts); reason != "" {
+		return reason
+	}
+	if r.vsBase == "~" {
+		return ""
+	}
+	pct, ok := parseSignedPercent(r.vsBase)
+	if !ok {
+		return fmt.Sprintf("unverifiable sec/op delta %q (P=%q)", r.vsBase, r.pText)
+	}
+	if pct >= opts.maxNsPct {
+		return fmt.Sprintf("sec/op regression %s >= %.2f%% limit (%s)", r.vsBase, opts.maxNsPct, r.pText)
+	}
+	return ""
+}
+
+func checkAllocRow(r benchRow, opts options) string {
+	if reason := checkRowPreconditions(r, opts); reason != "" {
+		return reason
+	}
+	extra := r.candVal - r.baseVal
+	if extra > opts.maxExtraAllocs {
+		return fmt.Sprintf("allocs/op regression: base=%.3g cand=%.3g (+%.3g > %.3g allowed, vs_base=%s)",
+			r.baseVal, r.candVal, extra, opts.maxExtraAllocs, r.vsBase)
+	}
+	if pct, ok := parseSignedPercent(r.vsBase); ok && pct > 0 && opts.maxExtraAllocs == 0 {
+		return fmt.Sprintf("allocs/op percentage regression %s exceeds 0 extra allocs/op limit", r.vsBase)
+	}
+	return ""
+}
+
+func parseSignedPercent(s string) (float64, bool) {
+	if len(s) < 3 || (s[0] != '+' && s[0] != '-') || s[len(s)-1] != '%' {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s[:len(s)-1], 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func writeReport(w io.Writer, eval evalResult, opts options) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "BENCHMARK\tUNIT\tBASE\tCANDIDATE\tVS_BASE\tP"); err != nil {
+		return err
+	}
+	for _, r := range eval.timingRows {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%.6g\t%.6g\t%s\t%s\n",
+			r.displayName(), r.unit, r.baseVal, r.candVal, r.vsBase, r.pText); err != nil {
+			return err
+		}
+	}
+	for _, r := range eval.allocRows {
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%.6g\t%.6g\t%s\t%s\n",
+			r.displayName(), r.unit, r.baseVal, r.candVal, r.vsBase, r.pText); err != nil {
+			return err
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "limits: base=%s cand=%s min_samples=%d sec/op < +%.2f%%, extra allocs/op <= %.2f\n",
+		opts.baseCol, opts.candCol, opts.minSamples, opts.maxNsPct, opts.maxExtraAllocs)
+	return err
+}
+
+func appendSummary(path string, eval evalResult, opts options) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	status := "PASS"
+	if len(eval.violations) > 0 {
+		status = "FAIL"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n#### Routing fast-path gate: %s (`%s` vs `%s`, `n >= %d`, `sec/op < +%.2f%%`, `extra allocs/op <= %.2f`)\n\n",
+		status, opts.baseCol, opts.candCol, opts.minSamples, opts.maxNsPct, opts.maxExtraAllocs)
+	b.WriteString("| Benchmark | Unit | Base | Candidate | vs base | P |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | --- |\n")
+	for _, r := range eval.timingRows {
+		fmt.Fprintf(&b, "| `%s` | `%s` | %.6g | %.6g | %s | %s |\n",
+			r.displayName(), r.unit, r.baseVal, r.candVal, r.vsBase, r.pText)
+	}
+	for _, r := range eval.allocRows {
+		fmt.Fprintf(&b, "| `%s` | `%s` | %.6g | %.6g | %s | %s |\n",
+			r.displayName(), r.unit, r.baseVal, r.candVal, r.vsBase, r.pText)
+	}
+	if len(eval.violations) > 0 {
+		b.WriteString("\n**Violations:**\n")
+		for _, v := range eval.violations {
+			fmt.Fprintf(&b, "- `%s` (`%s`): %s\n", v.row.displayName(), v.row.unit, v.reason)
+		}
+	}
+	_, err = io.WriteString(f, b.String())
+	return err
+}
