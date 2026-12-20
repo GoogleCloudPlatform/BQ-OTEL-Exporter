@@ -371,20 +371,33 @@ Property Graph over `m_gen_ai_agent_trajectory` for multi-hop GQL
   (`dataform run --tags otel_graph --vars=enable_property_graph=true`, after
   `otel_marts` has materialized `m_gen_ai_agent_trajectory`). Default
   `dataform run --tags otel_marts` runs never create or touch them.
-- **Node and edge model.** `v_graph_agent_nodes` projects distinct
-  `TrajectoryNode` rows keyed by `node_id` (`agent:<service>:<name>` and
-  `tool:<service>:<name>`) with leaf-safe token sums (`is_token_leaf`).
-  `v_graph_invocation_edges` projects directed `InvocationEdge` rows keyed by
-  `edge_id` for both agent-to-tool invocations (`edge_type = 'agent_tool'`) and
+- **Trace-scoped node and edge model.** `v_graph_agent_nodes` projects
+  trace-scoped `TrajectoryNode` rows grouped by `(trace_id, service_name,
+  node_name)` and keyed by injective JSON-array `node_id`
+  (`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name]))` and
+  `CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name]))`), with
+  leaf-safe token sums (`is_token_leaf`). Scoping vertices by `trace_id`
+  prevents multi-hop traversals from cross-wiring unrelated traces that share
+  the same `(service_name, node_name)`. `v_graph_invocation_edges` deduplicates
+  spans per `(trace_id, service_name, span_id)` and projects directed
+  `InvocationEdge` rows keyed by injective `edge_id` for both agent-to-tool
+  invocations (`edge_type = 'agent_tool'`) and same- or cross-service
   agent-to-agent delegations (`edge_type = 'agent_delegation'`).
   `otel_agent_trajectory_graph` (`type: "operations"`, `hasOutput: true`) runs
   `CREATE OR REPLACE PROPERTY GRAPH` with explicit `PROPERTIES (...)` lists
   (aligned with `deploy/terraform/property_graph.tf`).
+- **Path-mode safety and production scan bounds.** Quantified multi-hop queries
+  use `MATCH TRAIL` so intra-trace loops never traverse the same invocation
+  edge twice, and filter on `first_seen_time` or `start_time` (for example the
+  last 7 days) so production scans over `m_gen_ai_agent_trajectory` stay
+  partition-bounded.
 - **CLS-safe projection.** Both views read only `m_gen_ai_agent_trajectory` and
   omit `status_message` and raw attribute/event/link bags.
 
 Sample multi-hop GQL query finding delegation chains from a root agent to
-failing tool invocations (replace project and dataset):
+failing tool invocations (replace project and dataset; kept in exact parity
+with `property_graph_sample_queries.agent_to_failing_tool_paths` in
+`deploy/terraform/property_graph.tf`):
 
 ```sql
 SELECT
@@ -395,11 +408,13 @@ SELECT
   AVG(delegation_hops + 1) AS avg_hops
 FROM GRAPH_TABLE(
   `my-project.otel_marts.otel_agent_trajectory_graph`
-  MATCH (src:TrajectoryNode)-[d:InvocationEdge WHERE d.edge_type = 'agent_delegation']->{0,4}(caller:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool' AND (call.status_code = 2 OR call.error_type IS NOT NULL)]->(dst:TrajectoryNode)
+  MATCH TRAIL (src:TrajectoryNode)-[d:InvocationEdge WHERE d.edge_type = 'agent_delegation']->{0,4}(caller:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool' AND (call.status_code = 2 OR call.error_type IS NOT NULL)]->(dst:TrajectoryNode)
   WHERE src.node_type = 'agent'
     AND caller.node_type = 'agent'
     AND dst.node_type = 'tool'
+    AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
   COLUMNS (
+    src.trace_id AS trace_id,
     src.node_name AS root_agent,
     dst.node_name AS target_tool,
     src.service_name AS service_name,

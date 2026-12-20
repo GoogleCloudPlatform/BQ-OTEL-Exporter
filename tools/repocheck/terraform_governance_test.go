@@ -2476,7 +2476,8 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
 		"terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'",
 		"terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'",
-		"terraform -chdir=deploy/terraform plan",
+		"does not revoke `roles/cloudkms.cryptoKeyEncrypterDecrypter` from the Cloud Storage service agent",
+		"verify `terraform -chdir=deploy/terraform plan` shows zero unexpected destroys before applying",
 		"non-authoritative",
 		"+ 1",
 		"matches_prefix",
@@ -2632,9 +2633,66 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 	if strings.Contains(tfTest, "concat(") {
 		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert module-rendered schema_version = \"1.1.0\" schemas rather than test-side concat(...)")
 	}
-	if regexp.MustCompile(`(?s)try\([^)]*policyTags`).MatchString(tfTest) {
+	if tfHasVacuousPolicyTagsTry(tfTest) {
 		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert policyTags omission directly via !contains(keys(...), \"policyTags\") rather than try(..., null)")
 	}
+	t.Run("rejects_vacuous_try_policyTags_forms", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			want bool
+		}{
+			{
+				name: "single_line_try_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = try(one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags, null) == null
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "multiline_try_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = (
+      try(
+        one([
+          for f in jsondecode(google_bigquery_table.otel_spans.schema) : f
+          if f.name == "is_truncated"
+        ]).policyTags,
+        null
+      ) == null
+    )
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "assert_block_mixing_try_and_policyTags",
+				src: `run "x" {
+  assert {
+    condition = try(length(a), 0) == 1 && !contains(keys(b), "policyTags")
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "direct_contains_keys_without_try",
+				src: `run "x" {
+  assert {
+    condition = !contains(keys(one([for f in jsondecode(s) : f if f.name == "is_truncated"])), "policyTags")
+  }
+}`,
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			if got := tfHasVacuousPolicyTagsTry(tc.src); got != tc.want {
+				t.Errorf("%s: tfHasVacuousPolicyTagsTry() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
 	for _, want := range []string{
 		`!contains(keys(`,
 		`mock_provider "google"`,
@@ -2672,4 +2730,67 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 			t.Errorf("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl does not cover %s", want)
 		}
 	}
+}
+
+// tfHasVacuousPolicyTagsTry returns true if an HCL test file either passes
+// policyTags inside any balanced try(...) invocation (single- or multi-line) or
+// uses try( anywhere inside an assert { ... } block that checks policyTags.
+func tfHasVacuousPolicyTagsTry(tfTest string) bool {
+	code := terraformCode(tfTest)
+	tryRE := regexp.MustCompile(`\btry\s*\(`)
+	for _, loc := range tryRE.FindAllStringIndex(code, -1) {
+		openIdx := loc[1] - 1
+		if body, ok := tfBalancedBody(code, openIdx, '(', ')'); ok && strings.Contains(body, "policyTags") {
+			return true
+		}
+	}
+	assertRE := regexp.MustCompile(`\bassert\s*\{`)
+	for _, loc := range assertRE.FindAllStringIndex(code, -1) {
+		openIdx := loc[1] - 1
+		if body, ok := tfBalancedBody(code, openIdx, '{', '}'); ok {
+			if strings.Contains(body, "policyTags") && tryRE.MatchString(body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tfBalancedBody returns the slice inside the balanced open/close delimiters
+// starting at openIdx, ignoring delimiters inside double-quoted HCL strings.
+func tfBalancedBody(src string, openIdx int, openCh, closeCh byte) (string, bool) {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := openIdx; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		switch c {
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return src[openIdx+1 : i], true
+			}
+		}
+	}
+	return "", false
 }

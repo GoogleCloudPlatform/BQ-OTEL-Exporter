@@ -71,14 +71,14 @@ func TestLiveAnalyticsDataformAndDashboardsBigQuery(t *testing.T) {
 	t.Run("DataformFullRefreshAndIncrementalDAG", func(t *testing.T) {
 		env.verifyDataformDAGAndAssertions(ctx, t, exps)
 	})
-	t.Run("PropertyGraphDryRunAndGQLQueries", func(t *testing.T) {
-		env.verifyPropertyGraphDryRunAndQueries(ctx, t)
-	})
 	t.Run("LookerStudioQueriesExecuteAndMatchMarts", func(t *testing.T) {
 		env.verifyLookerStudioSurfaces(ctx, t, exps)
 	})
 	t.Run("GrafanaDashboardsMatchLiveViews", func(t *testing.T) {
 		env.verifyGrafanaBigQuery(ctx, t, exps)
+	})
+	t.Run("PropertyGraphDryRunAndGQLQueries", func(t *testing.T) {
+		env.verifyPropertyGraphDryRunAndQueries(ctx, t)
 	})
 }
 
@@ -1473,6 +1473,83 @@ func (e *analyticsLiveEnv) verifyPropertyGraphDryRunAndQueries(ctx context.Conte
 		if len(rows) < 1 {
 			t.Fatalf("GQL sample query %s returned 0 rows against live seeded multi-agent traces, want >= 1", name)
 		}
+	}
+
+	// Prove trace-scoped TrajectoryNode isolation: seed two distinct traces
+	// sharing the same (service_name, node_name):
+	//   - Trace A: iso_planner -> iso_researcher (no tool call)
+	//   - Trace B: iso_researcher -> iso_failing_tool (error, no iso_planner)
+	// agent_to_failing_tool_paths must report iso_researcher -> iso_failing_tool
+	// and must NEVER fabricate a cross-trace iso_planner -> iso_failing_tool path.
+	isoSvc := "svc-pg-iso-" + e.runID
+	traceA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+	traceB := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02"
+	t.Cleanup(func() {
+		cCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		delSQL := fmt.Sprintf(
+			"DELETE FROM `%s.%s.m_gen_ai_agent_trajectory` WHERE service_name = @svc AND trace_id IN (@ta, @tb)",
+			e.project, e.martDataset,
+		)
+		q := e.admin.Query(delSQL)
+		q.Location = e.location
+		q.Parameters = []bq.QueryParameter{
+			{Name: "svc", Value: isoSvc},
+			{Name: "ta", Value: traceA},
+			{Name: "tb", Value: traceB},
+		}
+		if job, err := q.Run(cCtx); err == nil {
+			_, _ = job.Wait(cCtx)
+		}
+	})
+	seedSQL := fmt.Sprintf(`
+INSERT INTO `+"`%s.%s.m_gen_ai_agent_trajectory`"+` (
+  start_time,
+  duration_ms,
+  trace_id,
+  span_id,
+  parent_span_id,
+  service_name,
+  status_code,
+  gen_ai_operation_name,
+  gen_ai_agent_name,
+  gen_ai_tool_name,
+  error_type,
+  depth,
+  step_index,
+  is_token_leaf
+)
+VALUES
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 5 MINUTE), 500.0, @ta, '0000000000000a01', '', @svc, 1, 'invoke_agent', 'iso_planner', NULL, NULL, 0, 1, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 4 MINUTE), 200.0, @ta, '0000000000000a02', '0000000000000a01', @svc, 1, 'invoke_agent', 'iso_researcher', NULL, NULL, 1, 2, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 MINUTE), 400.0, @tb, '0000000000000b01', '', @svc, 1, 'invoke_agent', 'iso_researcher', NULL, NULL, 0, 1, FALSE),
+  (TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 2 MINUTE), 150.0, @tb, '0000000000000b02', '0000000000000b01', @svc, 2, 'execute_tool', 'iso_researcher', 'iso_failing_tool', 'TOOL_TIMEOUT', 1, 2, FALSE)
+`, e.project, e.martDataset)
+	e.mustExecSQL(ctx, t, "seed cross-trace isolation traces", seedSQL,
+		bq.QueryParameter{Name: "svc", Value: isoSvc},
+		bq.QueryParameter{Name: "ta", Value: traceA},
+		bq.QueryParameter{Name: "tb", Value: traceB},
+	)
+
+	failToolSQL := strings.ReplaceAll(sampleQueries["agent_to_failing_tool_paths"], "test-project.otel_marts.", fmt.Sprintf("%s.%s.", e.project, e.martDataset))
+	isoRows, _ := e.mustQueryRows(ctx, t, "exec GQL agent_to_failing_tool_paths cross-trace isolation", failToolSQL)
+	foundLegit := false
+	for _, r := range isoRows {
+		rootAgent, _ := r[0].(string)
+		targetTool, _ := r[1].(string)
+		svc, _ := r[2].(string)
+		if svc != isoSvc {
+			continue
+		}
+		if rootAgent == "iso_planner" && targetTool == "iso_failing_tool" {
+			t.Fatalf("cross-trace path fabrication detected: agent_to_failing_tool_paths returned (%s -> %s) in %s", rootAgent, targetTool, svc)
+		}
+		if rootAgent == "iso_researcher" && targetTool == "iso_failing_tool" {
+			foundLegit = true
+		}
+	}
+	if !foundLegit {
+		t.Fatalf("agent_to_failing_tool_paths missing legitimate intra-trace path (iso_researcher -> iso_failing_tool) for %s; rows=%#v", isoSvc, isoRows)
 	}
 }
 

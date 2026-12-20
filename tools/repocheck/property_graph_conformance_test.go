@@ -94,10 +94,13 @@ var (
 	)
 	pgTFResourceOrDataRE = regexp.MustCompile(`(?m)^\s*(?:resource|data)\s+"`)
 	pgTFHeredocStartRE   = regexp.MustCompile(`^\s*([a-z0-9_]+)\s*=\s*<<-?([A-Za-z0-9_]+)\s*$`)
-	pgGQLMatchLabelRE    = regexp.MustCompile(`[\(\[]\s*[A-Za-z_][A-Za-z0-9_]*?\s*:\s*([A-Za-z_][A-Za-z0-9_|]*)`)
+	pgStripSingleQuoteRE = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'`)
+	pgGQLMatchLabelRE    = regexp.MustCompile(`[\(\[]\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*:\s*([A-Za-z_][A-Za-z0-9_|]*)`)
 	pgGQLVarBindingRE    = regexp.MustCompile(`[\(\[]\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)`)
 	pgGQLPropRefRE       = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\b`)
 	pgGQLQuantifierRE    = regexp.MustCompile(`->\s*\{\s*\d+\s*,\s*\d+\s*\}`)
+	pgGQLMatchTrailRE    = regexp.MustCompile(`(?i)\bMATCH\s+TRAIL\b`)
+	pgGraphFQNRE         = regexp.MustCompile("`[^`]+\\." + pgGraphName + "`")
 )
 
 func pgStripSQLComments(s string) string {
@@ -356,6 +359,13 @@ func pgExtractTFSampleQueries(tfContent string) (map[string]string, error) {
 	return out, nil
 }
 
+func pgNormalizeSampleGQL(query string) string {
+	cleaned := pgStripSQLComments(query)
+	cleaned = pgGraphFQNRE.ReplaceAllString(cleaned, "`<GRAPH_FQN>`")
+	cleaned = strings.TrimRight(strings.TrimSpace(cleaned), ";")
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
 func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 	var p dashProblems
 	cleaned := pgStripSQLComments(query)
@@ -367,6 +377,9 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 	}
 	if !strings.Contains(strings.ToUpper(cleaned), "MATCH") {
 		p.addf("%s: sample query must contain a MATCH clause", label)
+	}
+	if pgGQLQuantifierRE.MatchString(cleaned) && !pgGQLMatchTrailRE.MatchString(cleaned) {
+		p.addf("%s: quantified multi-hop GQL query must use MATCH TRAIL to prevent repeated-edge traversal loops", label)
 	}
 	if !strings.Contains(strings.ToUpper(cleaned), "COLUMNS") {
 		p.addf("%s: sample query must contain an explicit COLUMNS (...) clause", label)
@@ -385,7 +398,8 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 		labelProps[e.label] = dashSet(e.properties)
 	}
 
-	for _, m := range pgGQLMatchLabelRE.FindAllStringSubmatch(cleaned, -1) {
+	noStrings := pgStripSingleQuoteRE.ReplaceAllString(cleaned, "''")
+	for _, m := range pgGQLMatchLabelRE.FindAllStringSubmatch(noStrings, -1) {
 		for _, lbl := range strings.Split(m[1], "|") {
 			lbl = strings.TrimSpace(lbl)
 			if lbl == "" {
@@ -398,10 +412,10 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 	}
 
 	varToLabel := map[string]string{}
-	for _, m := range pgGQLVarBindingRE.FindAllStringSubmatch(cleaned, -1) {
+	for _, m := range pgGQLVarBindingRE.FindAllStringSubmatch(noStrings, -1) {
 		varToLabel[m[1]] = m[2]
 	}
-	for _, m := range pgGQLPropRefRE.FindAllStringSubmatch(cleaned, -1) {
+	for _, m := range pgGQLPropRefRE.FindAllStringSubmatch(noStrings, -1) {
 		vName, prop := m[1], m[2]
 		lbl, bound := varToLabel[vName]
 		if !bound {
@@ -467,6 +481,9 @@ func pgValidateDDLAgainstViews(label string, ddl *pgGraphDDL, nodeCols, edgeCols
 			if !nodeColSet[c] {
 				p.addf("%s: node %s KEY column %q is not projected by %s", label, n.alias, c, pgNodesViewName)
 			}
+		}
+		if !slices.Contains(n.properties, "trace_id") {
+			p.addf("%s: node %s PROPERTIES must expose trace_id for trace-scoped TrajectoryNode isolation", label, n.alias)
 		}
 		for _, c := range n.properties {
 			if protSet[c] {
@@ -570,6 +587,7 @@ func pgValidateAll(files dashFileSet) []string {
 	p = append(p, nodeProbs...)
 	edgeCols, edgeProbs := pgValidateGraphViewColumns(files, pgEdgesViewName, trajCols)
 	p = append(p, edgeProbs...)
+	p = append(p, pgValidateGraphViewSemantics(files)...)
 
 	// Dataform graph operations DDL.
 	pkg := dfxLoad(files)
@@ -618,6 +636,7 @@ func pgValidateAll(files dashFileSet) []string {
 
 	tfGraph, ok := files[pgTerraformFile]
 	var tfDDL *pgGraphDDL
+	var tfSampleQueries map[string]string
 	if !ok {
 		p.addf("%s is missing", pgTerraformFile)
 	} else {
@@ -638,6 +657,7 @@ func pgValidateAll(files dashFileSet) []string {
 			if err != nil {
 				p.addf("%v", err)
 			} else {
+				tfSampleQueries = queries
 				hasMultiHop := false
 				for _, qName := range dashSortedKeys(queries) {
 					qText := queries[qName]
@@ -707,6 +727,10 @@ func pgValidateAll(files dashFileSet) []string {
 
 	dfReadme := files[dfxDoc]
 	if tfDDL != nil && dfReadme != "" {
+		tfNormSet := map[string]bool{}
+		for _, qText := range tfSampleQueries {
+			tfNormSet[pgNormalizeSampleGQL(qText)] = true
+		}
 		sqlBlockRE := regexp.MustCompile("(?s)```sql\n(.*?)\n```")
 		foundDFGraphQuery := false
 		for i, m := range sqlBlockRE.FindAllStringSubmatch(dfReadme, -1) {
@@ -715,12 +739,72 @@ func pgValidateAll(files dashFileSet) []string {
 			}
 			foundDFGraphQuery = true
 			p = append(p, pgValidateSampleGQL(fmt.Sprintf("%s sql block #%d", dfxDoc, i+1), m[1], tfDDL)...)
+			if len(tfNormSet) > 0 && !tfNormSet[pgNormalizeSampleGQL(m[1])] {
+				p.addf("%s sql block #%d drifted from %s property_graph_sample_queries (must keep exact GQL query parity)", dfxDoc, i+1, pgTerraformFile)
+			}
 		}
 		if !foundDFGraphQuery {
 			p.addf("%s has no sample GRAPH_TABLE(...) GQL query block", dfxDoc)
 		}
 	}
 
+	return p
+}
+
+// pgValidateGraphViewSemantics verifies trace-scoped TrajectoryNode grouping,
+// injective TO_JSON_STRING array keys, non-null trace_id/span_id guards,
+// QUALIFY ROW_NUMBER() deduplication, and cross-service W3C delegation joins.
+func pgValidateGraphViewSemantics(files dashFileSet) []string {
+	var p dashProblems
+	nodesSQL := pgStripSQLComments(files[pgDataformNodesFile])
+	edgesSQL := pgStripSQLComments(files[pgDataformEdgesFile])
+
+	if nodesSQL != "" {
+		if strings.Count(nodesSQL, "GROUP BY trace_id, service_name, node_name") != 2 {
+			p.addf("%s must GROUP BY trace_id, service_name, node_name in both agent_nodes and tool_nodes to prevent cross-trace path fabrication", pgDataformNodesFile)
+		}
+		for _, needle := range []string{
+			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name]))`,
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name]))`,
+			`trace_id IS NOT NULL`,
+			`TRIM(trace_id) != ''`,
+			`span_id IS NOT NULL`,
+			`TRIM(span_id) != ''`,
+			`QUALIFY ROW_NUMBER() OVER (`,
+		} {
+			if !strings.Contains(nodesSQL, needle) {
+				p.addf("%s missing required trace-scoped/injective/dedup clause %q", pgDataformNodesFile, needle)
+			}
+		}
+	}
+
+	if edgesSQL != "" {
+		for _, needle := range []string{
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, span_id]))`,
+			`CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, resolved_agent_name]))`,
+			`CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, resolved_tool_name]))`,
+			`CONCAT('delegation:', TO_JSON_STRING([child.trace_id, child.service_name, child.span_id]))`,
+			`CONCAT('agent:', TO_JSON_STRING([parent.trace_id, parent.service_name, parent.resolved_agent_name]))`,
+			`CONCAT('agent:', TO_JSON_STRING([child.trace_id, child.service_name, child.resolved_agent_name]))`,
+			`trace_id IS NOT NULL`,
+			`TRIM(trace_id) != ''`,
+			`span_id IS NOT NULL`,
+			`TRIM(span_id) != ''`,
+			`child.parent_span_id != child.span_id`,
+			`parent.service_name != child.service_name`,
+			`OR parent.resolved_agent_name != child.resolved_agent_name`,
+		} {
+			if !strings.Contains(edgesSQL, needle) {
+				p.addf("%s missing required trace-scoped/injective/dedup/cross-service clause %q", pgDataformEdgesFile, needle)
+			}
+		}
+		if strings.Count(edgesSQL, "QUALIFY ROW_NUMBER() OVER (") < 2 {
+			p.addf("%s must deduplicate both base_spans and agent_delegation_edges via QUALIFY ROW_NUMBER() OVER (...)", pgDataformEdgesFile)
+		}
+		if strings.Contains(edgesSQL, "raw_service_name") {
+			p.addf("%s must join delegation parents on (trace_id, span_id = parent_span_id) without restricting to raw_service_name so cross-service W3C trace delegations work", pgDataformEdgesFile)
+		}
+	}
 	return p
 }
 
@@ -760,8 +844,14 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 		{
 			name: "dataform_ddl_unknown_property",
 			file: pgDataformGraphFile,
-			edit: func(s string) string { return strings.Replace(s, "agent_version", "unknown_node_col", 1) },
+			edit: func(s string) string { return strings.Replace(s, "last_seen_time", "nonexistent_prop", 1) },
 			want: "not projected by",
+		},
+		{
+			name: "dataform_ddl_missing_trace_id_property",
+			file: pgDataformGraphFile,
+			edit: func(s string) string { return strings.Replace(s, "        trace_id,\n", "", 1) },
+			want: "PROPERTIES must expose trace_id",
 		},
 		{
 			name: "dataform_ddl_broken_node_reference",
@@ -819,6 +909,70 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 			want: `undeclared graph label "GhostNode"`,
 		},
 		{
+			name: "sample_gql_anonymous_node_label",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "(src:TrajectoryNode)", "(:BogusLabel)", 1)
+			},
+			want: `undeclared graph label "BogusLabel"`,
+		},
+		{
+			name: "sample_gql_anonymous_edge_label",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "[call:InvocationEdge", "[:BOGUS_EDGE", 1)
+			},
+			want: `undeclared graph label "BOGUS_EDGE"`,
+		},
+		{
+			name: "quantified_sample_gql_missing_match_trail",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "MATCH TRAIL ", "MATCH ", 1)
+			},
+			want: "must use MATCH TRAIL",
+		},
+		{
+			name: "node_view_drops_trace_id_group_by",
+			file: pgDataformNodesFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "GROUP BY trace_id, service_name, node_name", "GROUP BY service_name, node_name", 1)
+			},
+			want: "must GROUP BY trace_id, service_name, node_name",
+		},
+		{
+			name: "node_view_drops_injective_json_key",
+			file: pgDataformNodesFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name]))", "CONCAT('agent:', trace_id, ':', service_name, ':', node_name)", 1)
+			},
+			want: "missing required trace-scoped/injective/dedup clause",
+		},
+		{
+			name: "edge_view_drops_qualify_dedup",
+			file: pgDataformEdgesFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "QUALIFY ROW_NUMBER() OVER (\n      PARTITION BY child.trace_id, child.service_name, child.span_id\n      ORDER BY CASE WHEN parent.service_name = child.service_name THEN 0 ELSE 1 END, parent.start_time DESC\n    ) = 1", "", 1)
+			},
+			want: "must deduplicate both base_spans and agent_delegation_edges",
+		},
+		{
+			name: "edge_view_drops_cross_service_delegation",
+			file: pgDataformEdgesFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "parent.service_name != child.service_name\n        OR parent.resolved_agent_name != child.resolved_agent_name", "parent.resolved_agent_name != child.resolved_agent_name", 1)
+			},
+			want: `missing required trace-scoped/injective/dedup/cross-service clause "parent.service_name != child.service_name"`,
+		},
+		{
+			name: "readme_sample_gql_drift_from_terraform",
+			file: dfxDoc,
+			edit: func(s string) string {
+				return strings.Replace(s, "LIMIT 20;\n```", "LIMIT 50;\n```", 1)
+			},
+			want: "drifted from deploy/terraform/property_graph.tf property_graph_sample_queries",
+		},
+		{
 			name: "cls_protected_column_in_node_view",
 			file: pgDataformNodesFile,
 			edit: func(s string) string {
@@ -826,11 +980,6 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 			},
 			want: "status_message",
 		},
-	}
-
-	// Wire the unknown_property edit cleanly to replace an actual projected column name.
-	cases[0].edit = func(s string) string {
-		return strings.Replace(s, "last_seen_time", "nonexistent_prop", 1)
 	}
 
 	for _, tc := range cases {

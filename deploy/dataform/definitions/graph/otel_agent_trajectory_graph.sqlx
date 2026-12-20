@@ -26,6 +26,7 @@ CREATE OR REPLACE PROPERTY GRAPH ${self()}
       PROPERTIES (
         node_id,
         node_type,
+        trace_id,
         service_name,
         node_name,
         agent_id,

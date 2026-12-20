@@ -19,6 +19,7 @@ locals {
           PROPERTIES (
             node_id,
             node_type,
+            trace_id,
             service_name,
             node_name,
             agent_id,
@@ -79,10 +80,12 @@ locals {
         SUM(total_duration_ms) AS total_path_duration_ms
       FROM GRAPH_TABLE(
         `${local.property_graph_fqn}`
-        MATCH (src:TrajectoryNode)-[e:InvocationEdge WHERE e.edge_type = 'agent_delegation']->{1,5}(dst:TrajectoryNode)
+        MATCH TRAIL (src:TrajectoryNode)-[e:InvocationEdge WHERE e.edge_type = 'agent_delegation']->{1,5}(dst:TrajectoryNode)
         WHERE src.node_type = 'agent'
           AND dst.node_type = 'agent'
+          AND src.first_seen_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
         COLUMNS (
+          src.trace_id AS trace_id,
           src.node_name AS root_agent,
           dst.node_name AS leaf_agent,
           src.service_name AS service_name,
@@ -104,11 +107,13 @@ locals {
         AVG(delegation_hops + 1) AS avg_hops
       FROM GRAPH_TABLE(
         `${local.property_graph_fqn}`
-        MATCH (src:TrajectoryNode)-[d:InvocationEdge WHERE d.edge_type = 'agent_delegation']->{0,4}(caller:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool' AND (call.status_code = 2 OR call.error_type IS NOT NULL)]->(dst:TrajectoryNode)
+        MATCH TRAIL (src:TrajectoryNode)-[d:InvocationEdge WHERE d.edge_type = 'agent_delegation']->{0,4}(caller:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool' AND (call.status_code = 2 OR call.error_type IS NOT NULL)]->(dst:TrajectoryNode)
         WHERE src.node_type = 'agent'
           AND caller.node_type = 'agent'
           AND dst.node_type = 'tool'
+          AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
         COLUMNS (
+          src.trace_id AS trace_id,
           src.node_name AS root_agent,
           dst.node_name AS target_tool,
           src.service_name AS service_name,
@@ -133,7 +138,9 @@ locals {
         MATCH (src:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool']->(dst:TrajectoryNode)
         WHERE src.node_type = 'agent'
           AND dst.node_type = 'tool'
+          AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
         COLUMNS (
+          src.trace_id AS trace_id,
           src.node_name AS agent_name,
           dst.node_name AS tool_name,
           src.service_name AS service_name,

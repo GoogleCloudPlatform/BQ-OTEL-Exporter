@@ -1047,8 +1047,14 @@ Outputs:
 
 - `property_graph_ddl`: rendered `CREATE OR REPLACE PROPERTY GRAPH` DDL for
   `otel_agent_trajectory_graph` with explicit CLS-safe `PROPERTIES (...)` lists
-  over `v_graph_agent_nodes` and `v_graph_invocation_edges`, or `null` when
+  over trace-scoped `v_graph_agent_nodes` (`TrajectoryNode`, including
+  `trace_id`) and `v_graph_invocation_edges` (`InvocationEdge`), or `null` when
   `enable_property_graph_ddl = false`.
 - `property_graph_sample_queries`: map of ready-to-run `GRAPH_TABLE(...)` GQL
   queries (`multi_hop_agent_delegation_paths`, `agent_to_failing_tool_paths`,
-  and `top_agent_tool_fanout`), or `null` when `enable_property_graph_ddl = false`.
+  and `top_agent_tool_fanout`), or `null` when
+  `enable_property_graph_ddl = false`. Multi-hop templates use `MATCH TRAIL`
+  over trace-scoped `TrajectoryNode` vertices to prevent cross-trace path
+  fabrication and edge-repeat loops, and include time-window predicates
+  (`first_seen_time` / `start_time`) to keep production scans over
+  `m_gen_ai_agent_trajectory` bounded.
