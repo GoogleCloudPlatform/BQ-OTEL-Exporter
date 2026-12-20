@@ -1254,3 +1254,214 @@ exporters:
 		}
 	}
 }
+
+func TestExporterSettings_EndpointTLSFailClosed(t *testing.T) {
+	allowed := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "absent",
+			yaml: "exporters:\n  bigquery:\n    project: p\n    dataset: d\n",
+		},
+		{
+			name: "null_tls",
+			yaml: "exporters:\n  bigquery:\n    endpoint:\n      tls: null\n",
+		},
+		{
+			name: "empty_mapping",
+			yaml: "exporters:\n  bigquery:\n    endpoint:\n      tls: {}\n",
+		},
+		{
+			name: "zero_defaults",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      url: 127.0.0.1:9050
+      tls:
+        insecure: false
+        insecure_skip_verify: false
+        ca_file: ""
+        reload_interval: 0s
+        cipher_suites: []
+        tpm:
+          enabled: false
+`,
+		},
+		{
+			name: "delimited_null_and_empty_tls",
+			yaml: "exporters:\n  bigquery:\n    endpoint::tls: {}\n",
+		},
+		{
+			name: "delimited_zero_defaults",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::insecure: false
+    endpoint::tls::ca_file: ""
+    endpoint::tls::reload_interval: 0s
+    endpoint:
+      tls::insecure_skip_verify: false
+`,
+		},
+	}
+	for _, tc := range allowed {
+		t.Run("allowed/"+tc.name, func(t *testing.T) {
+			s := exporterSettings(t, nil, tc.yaml)
+			if err := s.CheckEndpointAuthenticates(); err != nil {
+				t.Errorf("CheckEndpointAuthenticates() error = %v, want nil", err)
+			}
+			if _, err := s.RESTEndpoint(); err != nil {
+				t.Errorf("RESTEndpoint() error = %v, want nil", err)
+			}
+			if _, err := s.WriteEndpoint(); err != nil {
+				t.Errorf("WriteEndpoint() error = %v, want nil", err)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name      string
+		yaml      string
+		noLeakStr string
+	}{
+		{
+			name: "tls_insecure_true",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      url: 127.0.0.1:9050
+      tls:
+        insecure: true
+`,
+		},
+		{
+			name: "custom_ca_file",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      url: psc.example.internal:443
+      admin_url: https://psc.example.internal/bigquery/v2/
+      tls:
+        ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+		{
+			name:      "inline_key_pem_env_not_expanded_or_leaked",
+			noLeakStr: "SUPER_SECRET_PRIVATE_KEY_MATERIAL",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      tls:
+        key_pem: "${env:BQ_VALIDATE_UNSET_TLS_SECRET}"
+`,
+		},
+		{
+			name: "min_version",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      tls:
+        min_version: "1.3"
+`,
+		},
+		{
+			name: "tpm_enabled",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      tls:
+        tpm:
+          enabled: true
+`,
+		},
+		{
+			name: "non_mapping_tls",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      tls: "${env:BQ_VALIDATE_TLS_BLOCK}"
+`,
+		},
+		{
+			name: "delimited_top_level_ca_file",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+		{
+			name:      "delimited_top_level_key_pem_env_not_expanded_or_leaked",
+			noLeakStr: "SUPER_SECRET_DELIMITED_KEY",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls::key_pem: "${env:BQ_VALIDATE_UNSET_TLS_SECRET}"
+`,
+		},
+		{
+			name: "delimited_top_level_block",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls:
+      ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+		{
+			name: "delimited_top_level_non_mapping",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint::tls: "${env:BQ_VALIDATE_TLS_BLOCK}"
+`,
+		},
+		{
+			name: "delimited_nested_under_endpoint",
+			yaml: `
+exporters:
+  bigquery:
+    endpoint:
+      url: psc.example.internal:443
+      tls::ca_file: /etc/ssl/private-ca.pem
+`,
+		},
+	}
+	for _, tc := range rejected {
+		t.Run("rejected/"+tc.name, func(t *testing.T) {
+			env := testEnv{}
+			if tc.noLeakStr != "" {
+				env["BQ_VALIDATE_UNSET_TLS_SECRET"] = tc.noLeakStr
+			}
+			s := exporterSettings(t, env, tc.yaml)
+			for _, check := range []struct {
+				method string
+				fn     func() error
+			}{
+				{"CheckEndpointAuthenticates", s.CheckEndpointAuthenticates},
+				{"RESTEndpoint", func() error { _, err := s.RESTEndpoint(); return err }},
+				{"WriteEndpoint", func() error { _, err := s.WriteEndpoint(); return err }},
+			} {
+				err := check.fn()
+				if err == nil {
+					t.Errorf("%s() = nil, want fail-closed error for endpoint.tls", check.method)
+					continue
+				}
+				if !strings.Contains(err.Error(), "exporters::bigquery::endpoint::tls") {
+					t.Errorf("%s() error = %q, want exporters::bigquery::endpoint::tls", check.method, err.Error())
+				}
+				if tc.noLeakStr != "" && strings.Contains(err.Error(), tc.noLeakStr) {
+					t.Errorf("%s() error leaked secret value", check.method)
+				}
+			}
+		})
+	}
+}

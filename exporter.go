@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -40,6 +41,7 @@ import (
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	grpccreds "google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/keepalive"
@@ -159,6 +161,9 @@ type signalExporter struct {
 	lifetimeCtx    context.Context
 	lifetimeCancel context.CancelFunc
 	authCleanup    []func()
+	tlsMu          sync.RWMutex
+	tlsConfig      *tls.Config
+	grpcClientCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 	// tvfRetryDelay overrides companion TVF conflict backoff in unit tests.
 	tvfRetryDelay func(int) time.Duration
 	// writerNow replaces the writers' clock in unit tests; nil keeps the
@@ -1044,10 +1049,53 @@ func (e *signalExporter) clientAgent() string {
 	return clientinfo.Agent(writeAPITraceID, e.buildVersion)
 }
 
+// endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets
+// explicit TLS options, or (nil, nil) when endpoint.tls is unset or insecure.
+// The config is loaded once and cached across metadata, Storage Write, and
+// GCS offload clients.
+func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, error) {
+	if errs := validateEndpointTLS(e.cfg.Endpoint, e.cfg.Offload.Enabled); len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure || !hasExplicitTLSSettings(e.cfg.Endpoint.TLS) {
+		return nil, nil
+	}
+	e.tlsMu.RLock()
+	cached := e.tlsConfig
+	e.tlsMu.RUnlock()
+	if cached != nil {
+		return cached, nil
+	}
+	e.tlsMu.Lock()
+	defer e.tlsMu.Unlock()
+	if e.tlsConfig != nil {
+		return e.tlsConfig, nil
+	}
+	tlsCfg, err := e.cfg.Endpoint.TLS.LoadTLSConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("loading endpoint.tls config: %w", err)
+	}
+	e.tlsConfig = tlsCfg
+	return e.tlsConfig, nil
+}
+
+func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) {
+	e.tlsMu.RLock()
+	defer e.tlsMu.RUnlock()
+	return e.tlsConfig, e.grpcClientCert
+}
+
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
 	opts, err := e.authenticationOptions(ctx, e.metadataScopes())
 	if err != nil {
 		return nil, err
+	}
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		opts = append(opts, googlehttp.WithTLSConfig(tlsCfg))
 	}
 	if e.cfg.Endpoint.AdminURL != "" {
 		opts = append(opts, option.WithEndpoint(e.cfg.Endpoint.AdminURL))
@@ -1120,12 +1168,29 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 			return "", nil, errors.New("endpoint.url must specify a non-empty target")
 		}
 	}
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
+		return "", nil, err
+	}
 	if e.cfg.Endpoint.WithoutAuthentication {
 		return target, nil, nil
 	}
 	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
 	if err != nil {
 		return "", nil, err
+	}
+	if tlsCfg != nil && tlsCfg.GetClientCertificate == nil && len(tlsCfg.Certificates) == 0 {
+		resolveOpts := slices.Clone(authOpts)
+		if target != "" {
+			resolveOpts = append(resolveOpts, option.WithEndpoint(target))
+		}
+		provider, certErr := googlehttp.ResolveClientCertProvider(resolveOpts)
+		if certErr != nil {
+			return "", nil, fmt.Errorf("resolving ambient client certificate for Storage Write: %w", certErr)
+		}
+		e.tlsMu.Lock()
+		e.grpcClientCert = provider
+		e.tlsMu.Unlock()
 	}
 	return target, authOpts, nil
 }
@@ -1166,13 +1231,23 @@ func (e *signalExporter) writerOptions(
 	opts := slices.Clone(authOpts)
 	if target != "" {
 		opts = append(opts, option.WithEndpoint(target))
-		if e.cfg.Endpoint.Insecure {
+		if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
 			// Validation has already confirmed this is a loopback endpoint.
 			opts = append(opts, option.WithGRPCDialOption(
 				grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
 		if e.cfg.Endpoint.WithoutAuthentication {
 			opts = append(opts, option.WithoutAuthentication())
+		}
+	}
+	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
+		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
+			cloned := tlsCfg.Clone()
+			if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 && ambientCert != nil {
+				cloned.GetClientCertificate = ambientCert
+			}
+			opts = append(opts, option.WithGRPCDialOption(
+				grpc.WithTransportCredentials(grpccreds.NewTLS(cloned))))
 		}
 	}
 	if enableMultiplexing {
@@ -1217,6 +1292,13 @@ func (e *signalExporter) offloadClientOptions(ctx context.Context) ([]option.Cli
 			return nil, err
 		}
 	}
+	tlsCfg, err := e.endpointTLSConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tlsCfg != nil {
+		opts = append(opts, googlehttp.WithTLSConfig(tlsCfg))
+	}
 	if e.cfg.Endpoint.StorageURL != "" {
 		opts = append(opts, option.WithEndpoint(normalizeStorageEndpointURL(e.cfg.Endpoint.StorageURL)))
 	}
@@ -1243,6 +1325,14 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			err = errors.Join(err, e.shutdownStatus(context.Background(), false))
 		}
 	}()
+
+	if _, err = e.endpointTLSConfig(ctx); err != nil {
+		return err
+	}
+	if e.cfg.Endpoint.TLS.InsecureSkipVerify {
+		e.logger.Warn("endpoint.tls.insecure_skip_verify is enabled; TLS server certificate verification is disabled for loopback endpoints",
+			zap.String("endpoint", e.cfg.Endpoint.URL))
+	}
 
 	if !e.cfg.Endpoint.WithoutAuthentication {
 		clientCtx, clientCancel := context.WithTimeout(ctx, e.cfg.TimeoutSettings.Timeout)
@@ -1544,6 +1634,10 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 		e.authCleanup[i]()
 	}
 	e.authCleanup = nil
+	e.tlsMu.Lock()
+	e.tlsConfig = nil
+	e.grpcClientCert = nil
+	e.tlsMu.Unlock()
 	if report {
 		componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusStopped))
 	}

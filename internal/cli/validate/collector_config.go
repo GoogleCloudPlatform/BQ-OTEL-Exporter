@@ -496,15 +496,17 @@ func (s *ExporterSettings) WriteEndpoint() (string, error) {
 }
 
 // CheckEndpointAuthenticates refuses an exporter that sends no credentials
-// (endpoint.without_authentication). The validator always authenticates, so
-// it cannot reach Google Cloud APIs the way that exporter does.
+// (endpoint.without_authentication) or configures custom TLS settings
+// (endpoint.tls). The validator always authenticates using system trust roots,
+// so it cannot reach Google Cloud APIs the way that exporter does.
 func (s *ExporterSettings) CheckEndpointAuthenticates() error {
 	return s.checkEndpointAuthenticates()
 }
 
 // checkEndpointAuthenticates refuses an exporter that sends no credentials
-// (endpoint.without_authentication). The validator always authenticates, so
-// it cannot reach BigQuery the way that exporter does.
+// (endpoint.without_authentication) or configures custom TLS settings
+// (endpoint.tls). The validator always authenticates using system trust roots,
+// so it cannot reach BigQuery the way that exporter does.
 func (s *ExporterSettings) checkEndpointAuthenticates() error {
 	off, err := s.boolean("endpoint", "without_authentication")
 	if err != nil {
@@ -513,7 +515,91 @@ func (s *ExporterSettings) checkEndpointAuthenticates() error {
 	if off {
 		return fmt.Errorf("%s is set, and bq-otel-validate always authenticates", s.keyName("endpoint", "without_authentication"))
 	}
+	return s.checkEndpointTLS()
+}
+
+// checkEndpointTLS refuses an exporter that configures endpoint.tls (including
+// endpoint.tls.insecure, Collector "::"-delimited keys such as
+// endpoint::tls::ca_file or endpoint -> tls::ca_file, or any custom CA, client
+// certificate, version, cipher, server_name_override, insecure_skip_verify,
+// reload_interval, or TPM option). It inspects the raw YAML value without
+// expanding ${...} references so inline PEM secrets are never dereferenced or
+// echoed.
+func (s *ExporterSettings) checkEndpointTLS() error {
+	tlsErr := func() error {
+		return fmt.Errorf("%s is set, which bq-otel-validate does not support; pass -bigquery-endpoint to override the endpoint block", s.keyName("endpoint", "tls"))
+	}
+	v, err := s.raw("endpoint", "tls")
+	if err != nil {
+		return err
+	}
+	if v != nil {
+		mapping, ok := v.(map[string]any)
+		if !ok || hasConfiguredTLSValue(mapping) {
+			return tlsErr()
+		}
+	}
+	if ep, ok := s.block["endpoint"].(map[string]any); ok {
+		for k, val := range ep {
+			if strings.HasPrefix(k, "tls::") && hasConfiguredTLSValue(val) {
+				return tlsErr()
+			}
+		}
+	}
+	for k, val := range s.block {
+		switch {
+		case k == "endpoint::tls":
+			if val != nil {
+				mapping, ok := val.(map[string]any)
+				if !ok || hasConfiguredTLSValue(mapping) {
+					return tlsErr()
+				}
+			}
+		case strings.HasPrefix(k, "endpoint::tls::"):
+			if hasConfiguredTLSValue(val) {
+				return tlsErr()
+			}
+		}
+	}
 	return nil
+}
+
+// hasConfiguredTLSValue reports whether a raw YAML value under endpoint.tls
+// specifies any non-zero / non-default TLS setting (without expanding ${...}).
+func hasConfiguredTLSValue(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return val
+	case int:
+		return val != 0
+	case int64:
+		return val != 0
+	case uint64:
+		return val != 0
+	case float64:
+		return val != 0
+	case string:
+		if val == "" {
+			return false
+		}
+		if d, err := time.ParseDuration(val); err == nil && d == 0 {
+			return false
+		}
+		return true
+	case []any:
+		return len(val) > 0
+	case map[string]any:
+		for _, child := range val {
+			if hasConfiguredTLSValue(child) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
 }
 
 // writeEndpointTarget returns the gRPC target the exporter dials for an

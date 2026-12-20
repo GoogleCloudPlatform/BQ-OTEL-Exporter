@@ -3503,6 +3503,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"C . RAW_INPUT_TOKENS IS NOT NULL AS HAS_INPUT",
 				"C . RAW_OUTPUT_TOKENS IS NOT NULL AS HAS_OUTPUT",
 				"C . RAW_REASONING_TOKENS IS NOT NULL AS HAS_REASONING",
+				"C . RAW_CACHE_READ_TOKENS IS NOT NULL AS HAS_CACHE_READ",
+				"C . RAW_CACHE_CREATION_TOKENS IS NOT NULL AS HAS_CACHE_CREATION",
 				"P . SPAN_ID AS ANCESTOR_SPAN_ID",
 				"P . PARENT_SPAN_ID AS ANCESTOR_PARENT_SPAN_ID",
 				"P . START_TIME AS ANCESTOR_START_TIME",
@@ -3528,6 +3530,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"EA . HAS_INPUT",
 				"EA . HAS_OUTPUT",
 				"EA . HAS_REASONING",
+				"EA . HAS_CACHE_READ",
+				"EA . HAS_CACHE_CREATION",
 				"P . SPAN_ID AS ANCESTOR_SPAN_ID",
 				"P . PARENT_SPAN_ID AS ANCESTOR_PARENT_SPAN_ID",
 				"P . START_TIME AS ANCESTOR_START_TIME",
@@ -3554,6 +3558,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"LOGICAL_OR ( EA . HAS_INPUT ) AS HAS_INPUT",
 				"LOGICAL_OR ( EA . HAS_OUTPUT ) AS HAS_OUTPUT",
 				"LOGICAL_OR ( EA . HAS_REASONING ) AS HAS_REASONING",
+				"LOGICAL_OR ( EA . HAS_CACHE_READ ) AS HAS_CACHE_READ",
+				"LOGICAL_OR ( EA . HAS_CACHE_CREATION ) AS HAS_CACHE_CREATION",
 			}
 			if d := dfxDiffSeq(dfxItemSigs(cov.branches[0]), wantItems); d != "" {
 				p.addf("%s: token_parent_coverage select items: %s", a.name, d)
@@ -3562,7 +3568,7 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			if gotCovFrom := dashJoin(cov.branches[0].clauses["FROM"]); gotCovFrom != wantCovFrom {
 				p.addf("%s: token_parent_coverage FROM is %q, want %q", a.name, gotCovFrom, wantCovFrom)
 			}
-			wantCovWhere := "( EA . HAS_INPUT OR EA . HAS_OUTPUT OR EA . HAS_REASONING ) AND ( REVERSE_PATH . ANCESTOR_SPAN_ID IS NULL OR EA . DESCENDANT_START_TIME > EA . ANCESTOR_START_TIME OR ( EA . DESCENDANT_START_TIME = EA . ANCESTOR_START_TIME AND EA . DESCENDANT_SPAN_ID > EA . ANCESTOR_SPAN_ID ) )"
+			wantCovWhere := "( EA . HAS_INPUT OR EA . HAS_OUTPUT OR EA . HAS_REASONING OR EA . HAS_CACHE_READ OR EA . HAS_CACHE_CREATION ) AND ( REVERSE_PATH . ANCESTOR_SPAN_ID IS NULL OR EA . DESCENDANT_START_TIME > EA . ANCESTOR_START_TIME OR ( EA . DESCENDANT_START_TIME = EA . ANCESTOR_START_TIME AND EA . DESCENDANT_SPAN_ID > EA . ANCESTOR_SPAN_ID ) )"
 			if gotCovWhere := dashJoin(cov.branches[0].clauses["WHERE"]); gotCovWhere != wantCovWhere {
 				p.addf("%s: token_parent_coverage WHERE is %q, want %q", a.name, gotCovWhere, wantCovWhere)
 			}
@@ -3594,7 +3600,7 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			}
 		}
 		if missing := dfxCTE(q, "missing"); missing != nil && len(missing.branches) == 1 {
-			wantMissingWhere := repl.Replace("( S . RAW_INPUT_TOKENS IS NOT NULL OR S . RAW_OUTPUT_TOKENS IS NOT NULL OR S . RAW_REASONING_TOKENS IS NOT NULL ) AND NOT EXISTS ( SELECT 1 FROM ref.m_gen_ai_agent_trajectory AS M WHERE M . START_TIME >= %R AND M . TRACE_ID = S . TRACE_ID AND M . SERVICE_NAME IS NOT DISTINCT FROM S . SERVICE_NAME AND M . SPAN_ID = S . SPAN_ID )")
+			wantMissingWhere := repl.Replace("( S . RAW_INPUT_TOKENS IS NOT NULL OR S . RAW_OUTPUT_TOKENS IS NOT NULL OR S . RAW_REASONING_TOKENS IS NOT NULL OR S . RAW_CACHE_READ_TOKENS IS NOT NULL OR S . RAW_CACHE_CREATION_TOKENS IS NOT NULL ) AND NOT EXISTS ( SELECT 1 FROM ref.m_gen_ai_agent_trajectory AS M WHERE M . START_TIME >= %R AND M . TRACE_ID = S . TRACE_ID AND M . SERVICE_NAME IS NOT DISTINCT FROM S . SERVICE_NAME AND M . SPAN_ID = S . SPAN_ID )")
 			if gotMissingWhere := dashJoin(missing.branches[0].clauses["WHERE"]); gotMissingWhere != wantMissingWhere {
 				p.addf("%s: the WHERE of the WITH table missing is %q, want %q", a.name, gotMissingWhere, wantMissingWhere)
 			}
@@ -4075,6 +4081,11 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
 		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE`: `--full-refresh` fails on an existing unprotected table with a different partitioning spec, while on an existing `protected: true` incremental table Dataform runs incremental DML without re-creating the table or checking the changed partitioning spec (so the old partitioning remains). Changing partitioning on either unprotected or protected tables therefore requires creating a new table",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
+		"**Upgrading `m_gen_ai_agent_trajectory` for cache-token columns.**",
+		"ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_read_input_tokens INT64",
+		"ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_creation_input_tokens INT64",
+		"ALTER TABLE `<project>.<dataset>.stg_spans_dedup`",
+		"ALTER TABLE `<project>.<dataset>.m_gen_ai_agent_trajectory`",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
 		"npm install -g @dataform/cli", "dataform init-creds bigquery", "`.df-credentials.json`",
@@ -4786,7 +4797,7 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "tool_usage_mart_columns_reordered", file: dfxFToolUsageMart,
 		edit: dashReplaceFirst("  usage_hour,\n  service_name,\n", "  service_name,\n  usage_hour,\n"), want: "m_gen_ai_tool_usage_hourly: the columns differ from those of v_gen_ai_tool_usage, in its order: column 1 is service_name, want usage_hour"},
 	{area: "marts", name: "trajectory_loses_its_last_column", file: dfxFTraj,
-		edit: dashReplaceFirst("  is_leaf,\n  is_token_leaf\nFROM trajectory_rows", "  is_leaf\nFROM trajectory_rows"), want: "lacks is_token_leaf"},
+		edit: dashReplaceFirst("  gen_ai_usage_cache_read_input_tokens,\n  gen_ai_usage_cache_creation_input_tokens\nFROM trajectory_rows", "  gen_ai_usage_cache_read_input_tokens\nFROM trajectory_rows"), want: "lacks gen_ai_usage_cache_creation_input_tokens"},
 	{area: "marts", name: "trajectory_depth_limit_changed", file: dfxFTraj,
 		edit: dashReplaceFirst("ON cov.anc_idx = n_idx\n      WHERE ti.depth <= 16", "ON cov.anc_idx = n_idx\n      WHERE ti.depth <= 15"), want: "the WITH table resolved_topology differs from the one of v_gen_ai_agent_trajectory, apart from status_message"},
 	{area: "marts", name: "trajectory_spans_ignore_the_context", file: dfxFTraj,
@@ -4800,7 +4811,7 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "trajectory_query_reads_another_table", file: dfxFTraj,
 		edit: dashReplaceFirst("FROM trajectory_rows\n", "FROM touched_traces\n"), want: `FROM is "TOUCHED_TRACES", want TRAJECTORY_ROWS`},
 	{area: "marts", name: "trajectory_reads_a_column_the_staging_table_lacks", file: dfxFTraj,
-		edit: dashReplaceFirst("        s.agent_path_name\n", "        s.agent_path_label\n"), want: "agent_path_label"},
+		edit: dashReplaceFirst("        s.agent_path_name,\n", "        s.agent_path_label,\n"), want: "agent_path_label"},
 	{area: "marts", name: "trajectory_post_assert_cycles_drifted", file: dfxFTraj,
 		edit: dashReplaceFirst("WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1", "WHERE emitted.emitted_rows IS NULL"), want: "m_gen_ai_agent_trajectory: assert no_unhandled_cycles final SELECT differs from assert_no_unhandled_cycles"},
 	{area: "marts", name: "trajectory_post_assert_orphans_drifted", file: dfxFTraj,
@@ -4834,9 +4845,9 @@ var dfxMutations = []dfxMutation{
 		},
 		want: "assert_no_orphan_tokens: token_parent_coverage FROM is"},
 	{area: "assertions", name: "orphans_coverage_where_false_and_paired", file: dfxFOrphans,
-		edit: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning)"),
+		edit: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)"),
 		also: map[string]func(string) (string, error){
-			dfxFTraj: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning)"),
+			dfxFTraj: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)"),
 		},
 		want: "assert_no_orphan_tokens: token_parent_coverage WHERE is"},
 	{area: "assertions", name: "orphans_coverage_group_by_broken_paired", file: dfxFOrphans,
