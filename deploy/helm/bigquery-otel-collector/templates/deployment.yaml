@@ -78,14 +78,9 @@
 {{- if and (ne $tlsCASecretName "") (ne $tlsClientSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $tlsCAMountPath "b" $tlsClientMountPath)) "true") -}}
 {{- fail (printf "endpoint.tls.caMountPath (%q) and endpoint.tls.clientMountPath (%q) must not collide or overlap" $tlsCAMountPath $tlsClientMountPath) -}}
 {{- end -}}
-{{- if or $persistentQueue.enabled $persistence.enabled -}}
 {{- $pqMountPath := "" -}}
-{{- if hasKey $persistentQueue "mountPath" -}}
-{{- if ne (printf "%T" $persistentQueue.mountPath) "<nil>" -}}
-{{- $pqMountPath = trim (printf "%v" $persistentQueue.mountPath) -}}
-{{- end -}}
-{{- end -}}
-{{- if ne $pqMountPath "" -}}
+{{- if or $persistentQueue.enabled $persistence.enabled -}}
+{{- $pqMountPath = include "bigquery-otel-collector.validatePersistentQueueMountPath" . -}}
 {{- if and (ne $credSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $credMountPath "b" $pqMountPath)) "true") -}}
 {{- fail (printf "credentials.mountPath (%q) must not collide or overlap with persistentQueue.mountPath (%q)" $credMountPath $pqMountPath) -}}
 {{- end -}}
@@ -94,7 +89,6 @@
 {{- end -}}
 {{- if and (ne $tlsClientSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $tlsClientMountPath "b" $pqMountPath)) "true") -}}
 {{- fail (printf "endpoint.tls.clientMountPath (%q) must not collide or overlap with persistentQueue.mountPath (%q)" $tlsClientMountPath $pqMountPath) -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
@@ -238,7 +232,7 @@ spec:
               readOnly: true
             {{- if or $persistentQueue.enabled $persistence.enabled }}
             - name: file-storage
-              mountPath: {{ $persistentQueue.mountPath | quote }}
+              mountPath: {{ $pqMountPath | quote }}
             {{- end }}
             {{- if ne $credSecretName "" }}
             - name: gcp-credentials

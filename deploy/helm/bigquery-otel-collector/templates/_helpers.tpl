@@ -320,13 +320,28 @@ Defaults to "false" when `trimAccessLogs` / `enabled` is missing, null, or empty
 {{- end -}}
 
 {{- /*
-Report "true" when two normalized absolute mount paths are identical or one is
-an ancestor directory of the other. Uses a newline prefix anchor with `contains`
-so regex metacharacters in path names never alter the match.
+Report "true" when two absolute mount paths are identical or one is an ancestor
+directory of the other. Trailing slashes are normalized (preserving "/" without
+collapsing it to "") and a newline prefix anchor is used with `contains` so
+regex metacharacters in path names never alter the match.
 */ -}}
 {{- define "bigquery-otel-collector.pathsOverlap" -}}
 {{- $a := .a -}}
 {{- $b := .b -}}
+{{- if ne $a "" -}}
+{{- if regexMatch "^/+$" $a -}}
+{{- $a = "/" -}}
+{{- else -}}
+{{- $a = regexReplaceAll "/+$" $a "" -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $b "" -}}
+{{- if regexMatch "^/+$" $b -}}
+{{- $b = "/" -}}
+{{- else -}}
+{{- $b = regexReplaceAll "/+$" $b "" -}}
+{{- end -}}
+{{- end -}}
 {{- if or (eq $a "") (eq $b "") -}}
 false
 {{- else if or (eq $a "/") (eq $b "/") (eq $a $b) -}}
@@ -340,8 +355,9 @@ false
 
 {{- /*
 Validate a Secret key filename (non-empty, single path segment without '/' or '..')
-and a Secret mountPath (absolute path without trailing '/', not colliding with,
-nesting under, or masking /etc/otel where the read-only ConfigMap is mounted).
+and a Secret mountPath (normalized absolute directory path without trailing '/',
+repeated slashes, or '.'/'..' segments, not colliding with, nesting under, or
+masking /etc/otel where the read-only ConfigMap is mounted).
 */ -}}
 {{- define "bigquery-otel-collector.validateSecretMount" -}}
 {{- $keyField := .keyField -}}
@@ -351,12 +367,45 @@ nesting under, or masking /etc/otel where the read-only ConfigMap is mounted).
 {{- if or (eq $keyVal "") (contains "/" $keyVal) (eq $keyVal ".") (eq $keyVal "..") -}}
 {{- fail (printf "%s (%q) must be a non-empty single filename without path separators" $keyField $keyVal) -}}
 {{- end -}}
-{{- if not (regexMatch "^/(.+[^/])$" $mountVal) -}}
-{{- fail (printf "%s (%q) must be an absolute directory path without a trailing slash" $mountField $mountVal) -}}
+{{- if not (regexMatch "^/[^/]+(/[^/]+)*$" $mountVal) -}}
+{{- fail (printf "%s (%q) must be an absolute directory path without repeated or trailing slashes" $mountField $mountVal) -}}
+{{- end -}}
+{{- if regexMatch "(^|/)\\.{1,2}($|/)" $mountVal -}}
+{{- fail (printf "%s (%q) must be a normalized path without '.' or '..' segments" $mountField $mountVal) -}}
 {{- end -}}
 {{- if eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $mountVal "b" "/etc/otel")) "true" -}}
 {{- fail (printf "%s (%q) must not collide with, nest under, or mask /etc/otel (the read-only ConfigMap mount)" $mountField $mountVal) -}}
 {{- end -}}
+{{- end -}}
+
+{{- /*
+Validate persistentQueue.mountPath when persistence.enabled or
+persistentQueue.enabled is true: must be non-empty, an absolute normalized
+directory path (an optional single trailing '/' is permitted for backwards
+compatibility; repeated slashes and '.'/'..' segments are rejected), and must
+not collide with, nest under, or mask /etc/otel.
+*/ -}}
+{{- define "bigquery-otel-collector.validatePersistentQueueMountPath" -}}
+{{- $pqMountPath := "" -}}
+{{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- if hasKey $persistentQueue "mountPath" -}}
+{{- if ne (printf "%T" $persistentQueue.mountPath) "<nil>" -}}
+{{- $pqMountPath = trim (printf "%v" $persistentQueue.mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $pqMountPath "" -}}
+{{- fail "persistentQueue.mountPath must be set when persistentQueue.enabled or persistence.enabled is true: the file_storage extension keeps the queue in that directory" -}}
+{{- end -}}
+{{- if not (regexMatch "^/[^/]+(/[^/]+)*/?$" $pqMountPath) -}}
+{{- fail (printf "persistentQueue.mountPath (%q) must be an absolute directory path without repeated slashes" $pqMountPath) -}}
+{{- end -}}
+{{- if regexMatch "(^|/)\\.{1,2}($|/)" $pqMountPath -}}
+{{- fail (printf "persistentQueue.mountPath (%q) must be a normalized path without '.' or '..' segments" $pqMountPath) -}}
+{{- end -}}
+{{- if eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $pqMountPath "b" "/etc/otel")) "true" -}}
+{{- fail (printf "persistentQueue.mountPath (%q) must not collide with, nest under, or mask /etc/otel (the read-only ConfigMap mount)" $pqMountPath) -}}
+{{- end -}}
+{{- $pqMountPath -}}
 {{- end -}}
 
 {{- /*

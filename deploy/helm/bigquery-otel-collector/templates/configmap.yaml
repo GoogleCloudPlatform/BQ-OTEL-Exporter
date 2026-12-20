@@ -41,7 +41,64 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $backpressure := $write.backpressure | default dict -}}
 {{- $enableMultiplexing := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.enableMultiplexing" "block" $write "key" "enableMultiplexing" "default" true)) "true" -}}
 {{- $permitWithoutStream := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.keepalive.permitWithoutStream" "block" $keepalive "key" "permitWithoutStream" "default" false)) "true" -}}
+{{- $autoCreateTables := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateTables" "block" $bigquery "key" "autoCreateTables" "default" false)) "true" -}}
 {{- $autoCreateCompanionTVFs := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateCompanionTVFs" "block" $bigquery "key" "autoCreateCompanionTVFs" "default" false)) "true" -}}
+{{- $offloadEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "offload.enabled" "block" $offload "key" "enabled" "default" false)) "true" -}}
+{{- if and $autoCreateCompanionTVFs (not $autoCreateTables) -}}
+{{- fail "bigquery.autoCreateCompanionTVFs requires bigquery.autoCreateTables to be true" -}}
+{{- end -}}
+{{- $endpointURLRaw := "" -}}
+{{- if hasKey $endpoint "url" -}}
+{{- if ne (printf "%T" $endpoint.url) "<nil>" -}}
+{{- $endpointURLRaw = printf "%v" $endpoint.url -}}
+{{- end -}}
+{{- end -}}
+{{- $endpointURLTrimmed := trim $endpointURLRaw -}}
+{{- $hasEndpointURLTarget := and (ne $endpointURLTrimmed "") (not (regexMatch "^(?i)(https?://)?[[:space:]]*/*$" $endpointURLTrimmed)) -}}
+{{- $endpointAdminURLRaw := "" -}}
+{{- if hasKey $endpoint "adminURL" -}}
+{{- if ne (printf "%T" $endpoint.adminURL) "<nil>" -}}
+{{- $endpointAdminURLRaw = printf "%v" $endpoint.adminURL -}}
+{{- end -}}
+{{- end -}}
+{{- $endpointAdminURL := trim $endpointAdminURLRaw -}}
+{{- $endpointStorageURLRaw := "" -}}
+{{- if hasKey $endpoint "storageURL" -}}
+{{- if ne (printf "%T" $endpoint.storageURL) "<nil>" -}}
+{{- $endpointStorageURLRaw = printf "%v" $endpoint.storageURL -}}
+{{- end -}}
+{{- end -}}
+{{- $endpointStorageURL := trim $endpointStorageURLRaw -}}
+{{- $tlsServerNameRaw := "" -}}
+{{- if hasKey $endpointTLS "serverNameOverride" -}}
+{{- if ne (printf "%T" $endpointTLS.serverNameOverride) "<nil>" -}}
+{{- $tlsServerNameRaw = printf "%v" $endpointTLS.serverNameOverride -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $tlsServerNameRaw "" -}}
+{{- if not $hasEndpointURLTarget -}}
+{{- fail "endpoint.tls.serverNameOverride requires endpoint.url" -}}
+{{- end -}}
+{{- if eq $endpointAdminURL "" -}}
+{{- fail "endpoint.tls.serverNameOverride requires endpoint.adminURL" -}}
+{{- end -}}
+{{- if and $offloadEnabled (eq $endpointStorageURL "") -}}
+{{- fail "endpoint.tls.serverNameOverride requires endpoint.storageURL when offload.enabled is true" -}}
+{{- end -}}
+{{- end -}}
+{{- $hasPrivateOnlyCA := and (ne $tlsCAFile "") (not $tlsIncludeSystemCA) -}}
+{{- $hasAnyEndpointOverride := or (ne $endpointURLRaw "") (ne $endpointAdminURLRaw "") (ne $endpointStorageURLRaw "") -}}
+{{- if and $hasPrivateOnlyCA $hasAnyEndpointOverride -}}
+{{- if not $hasEndpointURLTarget -}}
+{{- fail "endpoint.tls private CA with custom endpoint overrides requires endpoint.url (or set endpoint.tls.includeSystemCACertsPool: true)" -}}
+{{- end -}}
+{{- if eq $endpointAdminURL "" -}}
+{{- fail "endpoint.tls private CA with custom endpoint overrides requires endpoint.adminURL (or set endpoint.tls.includeSystemCACertsPool: true)" -}}
+{{- end -}}
+{{- if and $offloadEnabled (eq $endpointStorageURL "") -}}
+{{- fail "endpoint.tls private CA with custom endpoint overrides requires endpoint.storageURL when offload.enabled is true (or set endpoint.tls.includeSystemCACertsPool: true)" -}}
+{{- end -}}
+{{- end -}}
 {{- $impersonateSA := "" -}}
 {{- if hasKey $credentials "impersonateServiceAccount" -}}
 {{- if ne (printf "%T" $credentials.impersonateServiceAccount) "<nil>" -}}
@@ -60,8 +117,8 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- end -}}
 {{- /* Only a case-insensitive "false" turns synthesis off, here and where synthesize_insert_id is rendered below. */ -}}
 {{- $synthLogID := not (and (hasKey $logs "synthesizeInsertID") (eq (lower (printf "%v" $logs.synthesizeInsertID)) "false")) -}}
-{{- if and (or $persistentQueue.enabled $persistence.enabled) (not $persistentQueue.mountPath) -}}
-{{- fail "persistentQueue.mountPath must be set when persistentQueue.enabled or persistence.enabled is true: the file_storage extension keeps the queue in that directory" -}}
+{{- if or $persistentQueue.enabled $persistence.enabled -}}
+{{- $_pqMountCheck := include "bigquery-otel-collector.validatePersistentQueueMountPath" . -}}
 {{- end -}}
 {{- if $batch.enabled -}}
 {{- $batchMinSize := 0 -}}
@@ -154,7 +211,7 @@ data:
         {{- end }}
         auto_create:
           dataset: {{ $bigquery.autoCreateDataset }}
-          tables: {{ $bigquery.autoCreateTables }}
+          tables: {{ $autoCreateTables }}
           {{- if $bigquery.autoCreateCompanionViews }}
           companion_views: {{ $bigquery.autoCreateCompanionViews }}
           {{- end }}
@@ -409,7 +466,7 @@ data:
           max_value_bytes: {{ int $limits.maxValueBytes }}
           {{- end }}
         {{- end }}
-        {{- if $offload.enabled }}
+        {{- if $offloadEnabled }}
         offload:
           enabled: true
           bucket: {{ $offload.bucket | quote }}
