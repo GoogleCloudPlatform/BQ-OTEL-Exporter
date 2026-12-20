@@ -1193,6 +1193,10 @@ var helmUnexposedExporterKeys = map[string]string{
 
 	"logs.log_name_attribute":  "the exporter falls back to well-known attributes, then the service name",
 	"logs.insert_id_attribute": "the exporter falls back to well-known attributes, then the record fingerprint",
+
+	"redaction.hmac_key":          "a secret that must never be rendered into a plaintext ConfigMap, and the chart has no Secret-backed value for it yet",
+	"redaction.hmac_key_id":       "labels the pseudonyms made with redaction.hmac_key, which the chart does not expose yet",
+	"redaction.pseudonymize_keys": "requires redaction.hmac_key, which the chart does not expose yet",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {

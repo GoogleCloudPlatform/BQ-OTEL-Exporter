@@ -5078,3 +5078,100 @@ func TestCollectorPreflightWriteLimitsAndCLIOverride(t *testing.T) {
 		}
 	})
 }
+
+// TestRewriteRecordsRedactionHMACKeyAsDiagnosticSecret checks that the
+// Collector rewrite records redaction.hmac_key, as written and as resolved,
+// among the secrets scrubbed from Collector diagnostics, against both the
+// BigQuery fake and a live endpoint, so a Collector that echoes its
+// configuration cannot leak the key through the testbench.
+func TestRewriteRecordsRedactionHMACKeyAsDiagnosticSecret(t *testing.T) {
+	// Test data, not credentials.
+	const (
+		literalKey = "testbench-literal-hmac-key-01"
+		envKey     = "testbench-env-hmac-key-0002"
+	)
+	t.Setenv("TESTBENCH_TEST_HMAC_KEY", envKey)
+	modes := []struct {
+		name string
+		cfg  RunnerConfig
+		ep   collectorEndpointOverride
+	}{
+		{
+			name: "bigquery fake",
+			cfg:  RunnerConfig{ProjectID: "bench-project", DatasetID: "otel_bench", Location: "US"},
+			ep: collectorEndpointOverride{
+				otlpAddr:    "127.0.0.1:4317",
+				healthAddr:  "127.0.0.1:13133",
+				storageRoot: t.TempDir(),
+				useBQFake:   true,
+				fakeGRPCURL: "127.0.0.1:50051",
+				fakeRESTURL: "http://127.0.0.1:8080/bigquery/v2/",
+			},
+		},
+		{
+			name: "live endpoint",
+			cfg: RunnerConfig{
+				Mode:               ModeCollector,
+				CollectorAllowLive: true,
+				ProjectID:          "live-proj",
+				DatasetID:          "live_ds",
+				Location:           "US",
+				Signals:            []string{"logs"},
+			},
+			ep: collectorEndpointOverride{
+				otlpAddr:    "127.0.0.1:14317",
+				healthAddr:  "127.0.0.1:13133",
+				metricsHost: "127.0.0.1",
+				metricsPort: 18888,
+				storageRoot: t.TempDir(),
+			},
+		},
+	}
+	keys := []struct {
+		name, hmacKey, resolved string
+	}{
+		{name: "literal", hmacKey: literalKey, resolved: literalKey},
+		{name: "env reference", hmacKey: "${env:TESTBENCH_TEST_HMAC_KEY}", resolved: envKey},
+	}
+	for _, mode := range modes {
+		for _, key := range keys {
+			t.Run(mode.name+"/"+key.name, func(t *testing.T) {
+				rawYAML := fmt.Sprintf(`
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: %s
+    dataset: %s
+    redaction:
+      enabled: true
+      hmac_key: %q
+      pseudonymize_keys: [user.id]
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`, mode.cfg.ProjectID, mode.cfg.DatasetID, key.hmacKey)
+				_, meta, err := rewriteCollectorLoopbackConfig([]byte(rawYAML), mode.cfg, "logs", mode.ep)
+				if err != nil {
+					t.Fatalf("rewriteCollectorLoopbackConfig: %v", err)
+				}
+				if got := string(meta.effectiveRedactionConfig.HMACKey); got != key.resolved {
+					t.Fatalf("effective redaction.hmac_key was not resolved to the configured key")
+				}
+				if !slices.Contains(meta.rawCredentialSecrets, key.resolved) {
+					t.Fatalf("meta.rawCredentialSecrets does not hold the resolved redaction.hmac_key (%d secrets recorded)", len(meta.rawCredentialSecrets))
+				}
+				_, stderrDiag := diagredact.NewCollectorDiagBuffers()
+				stderrDiag.SetCredentialRedactionsWithFiles(meta.effectiveCredentials, meta.adcCredentialPaths, meta.rawCredentialSecrets...)
+				if _, err := fmt.Fprintf(stderrDiag, "Error: invalid configuration: exporters::bigquery: redaction.hmac_key %s rejected\n", key.resolved); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(stderrDiag.String(), key.resolved) {
+					t.Fatal("Collector diagnostics kept redaction.hmac_key in the clear")
+				}
+			})
+		}
+	}
+}

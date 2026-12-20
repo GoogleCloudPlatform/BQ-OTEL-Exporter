@@ -1744,3 +1744,48 @@ exporters:
 		}
 	})
 }
+
+// TestBackfillConsumesEveryRedactionSetting fails when the exporter gains a
+// redaction setting that -config does not read. Such a setting is skipped
+// without a word, so the backfill writes rows the exporter never would, such
+// as cleartext values that the exporter pseudonymizes. Read the new setting
+// in backfillConsumedScope, pass it to backfill.Config in run, and list it
+// here.
+func TestBackfillConsumesEveryRedactionSetting(t *testing.T) {
+	consumed := []string{
+		"enabled",
+		"blocked_keys",
+		"disable_default_keys",
+		"blocked_value_patterns",
+		"mask_replacement",
+		"redact_log_body",
+		"hmac_key",
+		"hmac_key_id",
+		"pseudonymize_keys",
+	}
+	rt := reflect.TypeFor[bigqueryexporter.RedactionConfig]()
+	if got := rt.NumField(); got != len(consumed) {
+		t.Fatalf("RedactionConfig has %d fields, bq-otel-backfill consumes %d: %v", got, len(consumed), consumed)
+	}
+	scope := backfillConsumedScope(LoadCollectorConfigOptions{}, true).children["redaction"]
+	for i := range rt.NumField() {
+		key, _, _ := strings.Cut(rt.Field(i).Tag.Get("mapstructure"), ",")
+		if !slices.Contains(consumed, key) {
+			t.Errorf("redaction.%s is not listed as consumed", key)
+		}
+		if _, ok := scope.children[key]; !ok {
+			t.Errorf("backfillConsumedScope does not read redaction.%s when redaction is enabled", key)
+		}
+	}
+	// A flag that overrides a setting stops -config from reading it; no flag
+	// overrides the pseudonymization settings.
+	cliScope := backfillConsumedScope(LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{"redact": true}}, false).children["redaction"]
+	for _, key := range []string{"hmac_key", "hmac_key_id", "pseudonymize_keys"} {
+		if _, ok := cliScope.children[key]; !ok {
+			t.Errorf("backfillConsumedScope does not read redaction.%s when -redact enables redaction", key)
+		}
+	}
+	if disabled := backfillConsumedScope(LoadCollectorConfigOptions{DisableRedaction: true}, true); len(disabled.children["redaction"].children) != 0 {
+		t.Errorf("-redact=false still reads redaction settings: %v", disabled.children["redaction"].children)
+	}
+}

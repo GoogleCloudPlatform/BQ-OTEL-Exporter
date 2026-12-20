@@ -297,9 +297,10 @@ func newSignalExporter(
 }
 
 type redactionFallbackWarnKey struct {
-	column            string
-	explicitAttribute string
-	matchedAttributes string
+	column                  string
+	explicitAttribute       string
+	matchedAttributes       string
+	pseudonymizedAttributes string
 }
 
 type redactionFallbackWarnState struct {
@@ -309,9 +310,10 @@ type redactionFallbackWarnState struct {
 
 func (s *redactionFallbackWarnState) markSeen(c transform.RedactionFallbackCollision) bool {
 	key := redactionFallbackWarnKey{
-		column:            c.Column,
-		explicitAttribute: c.ExplicitAttribute,
-		matchedAttributes: strings.Join(c.MatchedAttributes, "\x00"),
+		column:                  c.Column,
+		explicitAttribute:       c.ExplicitAttribute,
+		matchedAttributes:       strings.Join(c.MatchedAttributes, "\x00"),
+		pseudonymizedAttributes: strings.Join(c.PseudonymizedAttributes, "\x00"),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -325,15 +327,18 @@ func (s *redactionFallbackWarnState) markSeen(c transform.RedactionFallbackColli
 	return true
 }
 
-// warnRedactionFallbackCollisions logs a startup warning when
-// redaction.blocked_keys masks a built-in fallback log identity attribute.
-// When cfg was initialized via CreateDefaultConfig or Unmarshal, identical
-// warnings (same column, explicit attribute, and matched keys) are logged once
-// per shared state; direct Config struct literals have nil state and warn on
-// every construction. Even when logs.insert_id_attribute or
-// logs.log_name_attribute is set, records without a non-empty string in that
-// attribute still fall through to the built-in fallback keys, so both unset
-// and explicit-attribute configs warn with distinct advice.
+// warnRedactionFallbackCollisions logs a startup warning when redaction masks
+// (redaction.blocked_keys) or pseudonymizes (redaction.pseudonymize_keys) a
+// built-in fallback log identity attribute. The matched_attributes field lists
+// every such attribute; pseudonymized_attributes, present only when non-empty,
+// lists the pseudonymized ones among them. When cfg was initialized via
+// CreateDefaultConfig or Unmarshal, identical warnings (same column, explicit
+// attribute, matched keys, and pseudonymized keys) are logged once per shared
+// state; direct Config struct literals have nil state and warn on every
+// construction. Even when logs.insert_id_attribute or logs.log_name_attribute
+// is set, records without a non-empty string in that attribute still fall
+// through to the built-in fallback keys, so both unset and explicit-attribute
+// configs warn with distinct advice.
 func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact.Redactor) {
 	if logger == nil || cfg == nil || rd == nil || !cfg.Redaction.Enabled {
 		return
@@ -354,6 +359,9 @@ func warnRedactionFallbackCollisions(logger *zap.Logger, cfg *Config, rd *redact
 			zap.String("column", c.Column),
 			zap.String("config_field", c.ConfigField),
 			zap.Strings("matched_attributes", c.MatchedAttributes),
+		}
+		if len(c.PseudonymizedAttributes) > 0 {
+			fields = append(fields, zap.Strings("pseudonymized_attributes", c.PseudonymizedAttributes))
 		}
 		if c.ExplicitAttribute != "" {
 			fields = append(fields, zap.String("explicit_attribute", c.ExplicitAttribute))

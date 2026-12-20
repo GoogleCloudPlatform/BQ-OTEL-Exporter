@@ -102,6 +102,11 @@ bigquery/full:
       - "Bearer [A-Za-z0-9._-]+"
     mask_replacement: "[REDACTED]"
     redact_log_body: false
+    # A placeholder, not a real key.
+    hmac_key: placeholder-hmac-key
+    hmac_key_id: k2026-01
+    pseudonymize_keys:
+      - enduser.id
   credentials:
     impersonate_service_account: writer@my-project.iam.gserviceaccount.com
     impersonate_delegates:

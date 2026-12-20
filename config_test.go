@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -25,6 +26,7 @@ import (
 	"go.opentelemetry.io/collector/config/configtls"
 	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/confmap/confmaptest"
+	"gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -138,6 +140,9 @@ func TestLoadConfig(t *testing.T) {
 					BlockedValuePatterns: []string{"Bearer [A-Za-z0-9._-]+"},
 					MaskReplacement:      "[REDACTED]",
 					RedactLogBody:        false,
+					HMACKey:              "placeholder-hmac-key",
+					HMACKeyID:            "k2026-01",
+					PseudonymizeKeys:     []string{"enduser.id"},
 				}
 				cfg.Credentials = CredentialsConfig{
 					ImpersonateServiceAccount: "writer@my-project.iam.gserviceaccount.com",
@@ -1322,6 +1327,199 @@ func TestValidateRedaction(t *testing.T) {
 	})
 }
 
+// TestValidateRedactionPseudonymization covers redaction.hmac_key,
+// redaction.hmac_key_id, and redaction.pseudonymize_keys: what validates,
+// what each rejection says, and that no rejection quotes the key.
+func TestValidateRedactionPseudonymization(t *testing.T) {
+	const key = configopaque.String("validate-test-hmac-key-0001")
+	enable := func(c *Config) {
+		c.Redaction.Enabled = true
+		c.Redaction.HMACKey = key
+		c.Redaction.PseudonymizeKeys = []string{"enduser.id"}
+	}
+
+	valid := map[string]func(*Config){
+		"pseudonymize keys next to the built-in blocked keys": func(c *Config) {
+			enable(c)
+			c.Redaction.HMACKeyID = "k2026-01_a"
+			c.Redaction.PseudonymizeKeys = []string{"enduser.id", "user.*", "*.email"}
+		},
+		"pseudonymize keys alone with disable_default_keys": func(c *Config) {
+			enable(c)
+			c.Redaction.DisableDefaultKeys = true
+		},
+		"pseudonymize keys staged without a key while disabled": func(c *Config) {
+			c.Redaction.PseudonymizeKeys = []string{"enduser.id"}
+		},
+		"key staged without pseudonymize keys": func(c *Config) {
+			c.Redaction.Enabled = true
+			c.Redaction.HMACKey = key
+		},
+		"exactly 16 byte key and 32 character key id": func(c *Config) {
+			enable(c)
+			c.Redaction.HMACKey = "sixteen-bytes-ok"
+			c.Redaction.HMACKeyID = strings.Repeat("k", 32)
+		},
+		"identity attributes that are not pseudonymized": func(c *Config) {
+			enable(c)
+			c.Logs.InsertIDAttribute = "log.record.uid"
+			c.Logs.LogNameAttribute = "gcp.log_name"
+		},
+	}
+	for name, mutate := range valid {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig()
+			mutate(cfg)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+
+	rejects := map[string]struct {
+		mutate func(*Config)
+		want   string
+	}{
+		"short key even when disabled": {
+			func(c *Config) { c.Redaction.HMACKey = "fifteen-bytes!!" },
+			"redaction.hmac_key must be at least 16 bytes",
+		},
+		"pseudonymize keys without a key": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKey = ""
+			},
+			"redaction.hmac_key must be at least 16 bytes when redaction.pseudonymize_keys is set",
+		},
+		"key id with a colon even when disabled": {
+			func(c *Config) { c.Redaction.HMACKeyID = "2026:01" },
+			"redaction.hmac_key_id must be 1 to 32 ASCII letters, digits, '_', or '-'",
+		},
+		"key id longer than 32 characters": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.HMACKeyID = strings.Repeat("k", 33)
+			},
+			"redaction.hmac_key_id must be",
+		},
+		"empty pseudonymize entry even when disabled": {
+			func(c *Config) { c.Redaction.PseudonymizeKeys = []string{"enduser.id", "  "} },
+			"redaction.pseudonymize_keys[1] is empty",
+		},
+		"entry that redaction.blocked_keys names": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.BlockedKeys = []string{"Customer.Email"}
+				c.Redaction.PseudonymizeKeys = []string{"enduser.id", "customer.email"}
+			},
+			`redaction.pseudonymize_keys[1] "customer.email" overlaps blocked key "Customer.Email" (built-in or redaction.blocked_keys)`,
+		},
+		"entry that a built-in glob matches": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.PseudonymizeKeys = []string{"user.password"}
+			},
+			`redaction.pseudonymize_keys[0] "user.password" overlaps blocked key "*password*"`,
+		},
+		"glob that matches a blocked name": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.DisableDefaultKeys = true
+				c.Redaction.BlockedKeys = []string{"user.ssn"}
+				c.Redaction.PseudonymizeKeys = []string{"user.*"}
+			},
+			`redaction.pseudonymize_keys[0] "user.*" overlaps blocked key "user.ssn"`,
+		},
+		"insert_id attribute would be pseudonymized": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.PseudonymizeKeys = []string{"custom.*"}
+				c.Logs.InsertIDAttribute = "custom.insert_id"
+			},
+			`logs.insert_id_attribute "custom.insert_id" matches redaction.pseudonymize_keys and would be replaced by a pseudonym on every record`,
+		},
+		"log_name attribute would be pseudonymized": {
+			func(c *Config) {
+				enable(c)
+				c.Redaction.PseudonymizeKeys = []string{"GCP.Log_Name"}
+				c.Logs.LogNameAttribute = "gcp.log_name"
+			},
+			`logs.log_name_attribute "gcp.log_name" matches redaction.pseudonymize_keys`,
+		},
+	}
+	for name, tc := range rejects {
+		t.Run(name, func(t *testing.T) {
+			cfg := validConfig()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.want)
+			}
+			if k := string(cfg.Redaction.HMACKey); k != "" && strings.Contains(err.Error(), k) {
+				t.Fatal("validation error quotes redaction.hmac_key")
+			}
+		})
+	}
+
+	t.Run("toRedact passes the pseudonymization fields", func(t *testing.T) {
+		cfg := validConfig()
+		enable(cfg)
+		cfg.Redaction.HMACKeyID = "k1"
+		rc := cfg.Redaction.toRedact(nil)
+		if rc.HMACKey != string(key) || rc.HMACKeyID != "k1" || !slices.Equal(rc.PseudonymizeKeys, []string{"enduser.id"}) {
+			t.Fatalf("toRedact: key passed=%v, key id %q, pseudonymize keys %v", rc.HMACKey == string(key), rc.HMACKeyID, rc.PseudonymizeKeys)
+		}
+	})
+}
+
+// TestRedactionHMACKeyIsMasked shows that redaction.hmac_key loads in full
+// from collector YAML but never prints or serializes in the clear.
+func TestRedactionHMACKeyIsMasked(t *testing.T) {
+	const secret = "masking-test-hmac-key-0123456789"
+	var raw map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(`
+project: my-project
+dataset: otel
+redaction:
+  enabled: true
+  hmac_key: `+secret+`
+  hmac_key_id: k1
+  pseudonymize_keys: [enduser.id]
+`), &raw))
+	cfg := createDefaultConfig().(*Config)
+	require.NoError(t, confmap.NewFromStringMap(raw).Unmarshal(cfg))
+	require.Equal(t, configopaque.String(secret), cfg.Redaction.HMACKey)
+	require.Equal(t, "k1", cfg.Redaction.HMACKeyID)
+	require.Equal(t, []string{"enduser.id"}, cfg.Redaction.PseudonymizeKeys)
+	require.NoError(t, cfg.Validate())
+
+	js, err := json.Marshal(cfg.Redaction)
+	require.NoError(t, err)
+	ym, err := yaml.Marshal(cfg.Redaction)
+	require.NoError(t, err)
+	marshaled := confmap.New()
+	require.NoError(t, marshaled.Marshal(cfg))
+	if got := marshaled.Get("redaction::hmac_key"); got != "[REDACTED]" {
+		t.Errorf("marshaled redaction::hmac_key = %v, want [REDACTED]", got)
+	}
+	for name, out := range map[string]string{
+		"fmt.Sprint":      fmt.Sprint(cfg.Redaction.HMACKey),
+		"%v":              fmt.Sprintf("%v", cfg.Redaction),
+		"%+v":             fmt.Sprintf("%+v", cfg),
+		"%#v":             fmt.Sprintf("%#v", cfg.Redaction),
+		"encoding/json":   string(js),
+		"yaml.Marshal":    string(ym),
+		"confmap.Marshal": fmt.Sprint(marshaled.ToStringMap()),
+	} {
+		if strings.Contains(out, secret) || !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("%s output does not mask redaction.hmac_key", name)
+		}
+	}
+}
+
 // TestRedactionConfigKeys pins the YAML keys operators write. A mistyped
 // mapstructure tag would otherwise surface only when a collector refuses to
 // start with the documented configuration.
@@ -1337,6 +1535,9 @@ func TestRedactionConfigKeys(t *testing.T) {
 		"BlockedValuePatterns": "blocked_value_patterns",
 		"MaskReplacement":      "mask_replacement",
 		"RedactLogBody":        "redact_log_body",
+		"HMACKey":              "hmac_key",
+		"HMACKeyID":            "hmac_key_id",
+		"PseudonymizeKeys":     "pseudonymize_keys",
 	}
 	rt := reflect.TypeOf(RedactionConfig{})
 	if rt.NumField() != len(want) {

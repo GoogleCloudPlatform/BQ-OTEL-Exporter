@@ -3,7 +3,9 @@
 
 // Package redact scrubs sensitive attribute keys and string values from
 // OTLP telemetry before the exporter offloads, size-checks, fingerprints,
-// or serializes it.
+// or serializes it. A key can also be pseudonymized instead of masked: its
+// value is replaced by a keyed HMAC-SHA256 digest, so equal values still
+// group and join without the value itself being stored.
 //
 // The ordering matters more than the matching. GCS object keys and the
 // synthesized insert_id / point_fingerprint columns are content-addressed, so a
@@ -42,7 +44,10 @@ import (
 )
 
 // Match types reported to OnRedact. They are the only two values the
-// redacted_values metric's match_type label ever takes.
+// redacted_values metric's match_type label ever takes. MatchKey counts
+// values replaced because of their key, whether masked or pseudonymized;
+// MatchValue counts value-pattern matches and values masked for nesting
+// beyond MaxNestingDepth.
 const (
 	MatchKey   = "key"
 	MatchValue = "value"
@@ -152,6 +157,20 @@ type Config struct {
 	// this flag, values in plog.LogRecord.Body nested beyond MaxNestingDepth
 	// are still scrubbed to MaskReplacement without recursing deeper.
 	RedactLogBody bool
+	// HMACKey is the secret key of the pseudonym digest. It must be at least
+	// MinHMACKeyBytes long when PseudonymizeKeys is set.
+	HMACKey string
+	// HMACKeyID, when set, labels every pseudonym with the key that made it
+	// so a key rotation is visible in the data: 1 to 32 ASCII letters,
+	// digits, '_', or '-'.
+	HMACKeyID string
+	// PseudonymizeKeys are attribute keys whose whole value is replaced by a
+	// keyed digest: "hmac-sha256:", then HMACKeyID and ':' when it is set,
+	// then the lowercase hex HMAC-SHA256 of the value under HMACKey. Equal
+	// values get equal pseudonyms, so they still group and join without
+	// exposing the value. Keys match like BlockedKeys, and a key that both
+	// lists match is masked, never digested.
+	PseudonymizeKeys []string
 	// MaxNestingDepth bounds recursive map/slice traversal during redaction,
 	// using the same depth model as transform.Limits.MaxNestingDepth (depth 1
 	// is a scalar attribute value or top-level log body). Values <= 0 default
@@ -169,13 +188,12 @@ type Config struct {
 // Redactor applies a compiled Config. The zero value and a nil *Redactor are
 // both no-ops, so callers can hold one unconditionally.
 type Redactor struct {
-	exact map[string]struct{}
-	// Globs are split by shape so a single-star suffix or prefix form, such
-	// as "*token" or "x-*", is a HasSuffix / HasPrefix instead of a wildcard
-	// walk.
-	suffixes []string
-	prefixes []string
-	globs    []string
+	blocked      keyMatcher
+	pseudonymize keyMatcher
+	// hmacKey and pseudonymPrefix are set only when pseudonymize is not
+	// empty. hmacKey is a private copy of Config.HMACKey.
+	hmacKey         []byte
+	pseudonymPrefix string
 	// valuePattern is every configured value pattern folded into one
 	// alternation, so each string value is scanned once however many
 	// patterns are configured. Nil when there are none.
@@ -240,13 +258,25 @@ func CompilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 	return out, nil
 }
 
-// New compiles cfg. It fails only on an invalid value pattern or an empty
-// blocked key, both of which Config validation is expected to have rejected
-// already.
+// New compiles cfg. It fails on an invalid value pattern, an empty blocked
+// or pseudonymize key, an invalid HMACKeyID, an HMACKey shorter than
+// MinHMACKeyBytes, or a pseudonymize entry that overlaps the blocked list,
+// all of which Config validation is expected to have rejected already.
 func New(cfg Config) (*Redactor, error) {
 	// Compile individually first so an invalid entry is reported by position,
 	// then fold them into one alternation for execution.
 	if _, err := CompilePatterns(cfg.BlockedValuePatterns); err != nil {
+		return nil, err
+	}
+	blocked, err := newKeyMatcher("blocked_keys", cfg.BlockedKeys)
+	if err != nil {
+		return nil, err
+	}
+	pseudonymize, err := newKeyMatcher("pseudonymize_keys", cfg.PseudonymizeKeys)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPseudonymization(cfg); err != nil {
 		return nil, err
 	}
 	maxDepth := cfg.MaxNestingDepth
@@ -254,7 +284,8 @@ func New(cfg Config) (*Redactor, error) {
 		maxDepth = DefaultMaxNestingDepth
 	}
 	r := &Redactor{
-		exact:           make(map[string]struct{}, len(cfg.BlockedKeys)),
+		blocked:         blocked,
+		pseudonymize:    pseudonymize,
 		mask:            cfg.MaskReplacement,
 		logBody:         cfg.RedactLogBody,
 		maxNestingDepth: maxDepth,
@@ -274,25 +305,15 @@ func New(cfg Config) (*Redactor, error) {
 	if r.mask == "" {
 		r.mask = DefaultMaskReplacement
 	}
-	for i, k := range cfg.BlockedKeys {
-		k = normalizeKey(k)
-		if k == "" {
-			return nil, fmt.Errorf("blocked_keys[%d] is empty", i)
-		}
-		stars := strings.Count(k, "*")
-		switch {
-		case stars == 0:
-			r.exact[k] = struct{}{}
-		case stars == 1 && strings.HasPrefix(k, "*"):
-			r.suffixes = append(r.suffixes, k[1:])
-		case stars == 1 && strings.HasSuffix(k, "*"):
-			r.prefixes = append(r.prefixes, k[:len(k)-1])
-		default:
-			r.globs = append(r.globs, k)
+	if !pseudonymize.empty() {
+		r.hmacKey = []byte(cfg.HMACKey)
+		r.pseudonymPrefix = pseudonymScheme
+		if cfg.HMACKeyID != "" {
+			r.pseudonymPrefix += cfg.HMACKeyID + ":"
 		}
 	}
-	if len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0 && r.valuePattern == nil && cfg.MaxNestingDepth <= 0 {
-		return nil, errors.New("redaction has no blocked keys and no value patterns")
+	if blocked.empty() && pseudonymize.empty() && r.valuePattern == nil && cfg.MaxNestingDepth <= 0 {
+		return nil, errors.New("redaction has no blocked keys, no pseudonymize keys, and no value patterns")
 	}
 	return r, nil
 }
@@ -301,31 +322,97 @@ func normalizeKey(k string) string {
 	return strings.ToLower(strings.TrimSpace(k))
 }
 
-// KeyBlocked reports whether an attribute key would have its value masked.
-func (r *Redactor) KeyBlocked(key string) bool {
-	if r == nil || (len(r.exact) == 0 && len(r.suffixes) == 0 && len(r.prefixes) == 0 && len(r.globs) == 0) {
-		return false
+// keyMatcher matches normalized attribute keys against one key list. Globs
+// are split by shape so a single-star suffix or prefix form, such as
+// "*token" or "x-*", is a HasSuffix / HasPrefix instead of a wildcard walk.
+type keyMatcher struct {
+	exact    map[string]struct{}
+	suffixes []string
+	prefixes []string
+	globs    []string
+}
+
+// newKeyMatcher compiles keys, naming an empty entry by field and position.
+func newKeyMatcher(field string, keys []string) (keyMatcher, error) {
+	m := keyMatcher{exact: make(map[string]struct{}, len(keys))}
+	for i, k := range keys {
+		k = normalizeKey(k)
+		if k == "" {
+			return keyMatcher{}, fmt.Errorf("%s[%d] is empty", field, i)
+		}
+		stars := strings.Count(k, "*")
+		switch {
+		case stars == 0:
+			m.exact[k] = struct{}{}
+		case stars == 1 && strings.HasPrefix(k, "*"):
+			m.suffixes = append(m.suffixes, k[1:])
+		case stars == 1 && strings.HasSuffix(k, "*"):
+			m.prefixes = append(m.prefixes, k[:len(k)-1])
+		default:
+			m.globs = append(m.globs, k)
+		}
 	}
-	k := normalizeKey(key)
-	if _, ok := r.exact[k]; ok {
+	return m, nil
+}
+
+func (m *keyMatcher) empty() bool {
+	return len(m.exact) == 0 && len(m.suffixes) == 0 && len(m.prefixes) == 0 && len(m.globs) == 0
+}
+
+// match reports whether the normalized key k is on the list.
+func (m *keyMatcher) match(k string) bool {
+	if _, ok := m.exact[k]; ok {
 		return true
 	}
-	for _, s := range r.suffixes {
+	for _, s := range m.suffixes {
 		if strings.HasSuffix(k, s) {
 			return true
 		}
 	}
-	for _, p := range r.prefixes {
+	for _, p := range m.prefixes {
 		if strings.HasPrefix(k, p) {
 			return true
 		}
 	}
-	for _, g := range r.globs {
+	for _, g := range m.globs {
 		if wildcardMatch(g, k) {
 			return true
 		}
 	}
 	return false
+}
+
+// keyAction is what redaction does to the value of an attribute key.
+type keyAction uint8
+
+const (
+	keepKey keyAction = iota
+	maskKey
+	pseudonymizeKey
+)
+
+// actionFor normalizes key once and matches it against both lists. The
+// blocked list wins, so a key that both lists match is masked.
+func (r *Redactor) actionFor(key string) keyAction {
+	if r == nil || (r.blocked.empty() && r.pseudonymize.empty()) {
+		return keepKey
+	}
+	k := normalizeKey(key)
+	switch {
+	case r.blocked.match(k):
+		return maskKey
+	case r.pseudonymize.match(k):
+		return pseudonymizeKey
+	}
+	return keepKey
+}
+
+// KeyBlocked reports whether an attribute key would have its value masked.
+func (r *Redactor) KeyBlocked(key string) bool {
+	if r == nil || r.blocked.empty() {
+		return false
+	}
+	return r.blocked.match(normalizeKey(key))
 }
 
 // wildcardMatch reports whether s matches pattern, where '*' matches any
@@ -378,7 +465,7 @@ func (r *Redactor) isNoOp() bool {
 }
 
 func (r *Redactor) hasContentRules() bool {
-	return r != nil && (len(r.exact) > 0 || len(r.suffixes) > 0 || len(r.prefixes) > 0 || len(r.globs) > 0 || r.valuePattern != nil)
+	return r != nil && (!r.blocked.empty() || !r.pseudonymize.empty() || r.valuePattern != nil)
 }
 
 func (r *Redactor) maskText() string {
@@ -942,9 +1029,10 @@ func (r *Redactor) walkMetric(m pmetric.Metric, apply bool, c *counts) (hit bool
 	return hit
 }
 
-// walkMap matches keys first: a blocked key has its whole value replaced,
-// whatever its type, so a nested map under a blocked key is not descended
-// into. Other values are scanned for value patterns up to r.maxDepth().
+// walkMap matches keys first: a blocked or pseudonymized key has its whole
+// value replaced, whatever its type, so a nested map under such a key is not
+// descended into. Other values are scanned for value patterns up to
+// r.maxDepth().
 func (r *Redactor) walkMap(m pcommon.Map, apply bool, c *counts) bool {
 	return r.walkMapAtDepth(m, 1, true, apply, c)
 }
@@ -953,16 +1041,22 @@ func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, redactContent, 
 	maxDepth := r.maxDepth()
 	mask := r.maskText()
 	for k, v := range m.All() {
-		if redactContent && r.KeyBlocked(k) {
-			if !apply {
-				return true
+		if redactContent {
+			if action := r.actionFor(k); action != keepKey {
+				if !apply {
+					return true
+				}
+				if action == maskKey {
+					v.SetStr(mask)
+				} else {
+					v.SetStr(r.pseudonym(v, valueDepth))
+				}
+				if c != nil {
+					c.keys++
+				}
+				hit = true
+				continue
 			}
-			v.SetStr(mask)
-			if c != nil {
-				c.keys++
-			}
-			hit = true
-			continue
 		}
 		if valueDepth > maxDepth {
 			if !apply {
@@ -1476,12 +1570,18 @@ func (r *Redactor) copyMapRedacted(dst, src pcommon.Map, valueDepth int, redactC
 		if loaded {
 			continue
 		}
-		if redactContent && r.KeyBlocked(k) {
-			dv.SetStr(mask)
-			if c != nil {
-				c.keys++
+		if redactContent {
+			if action := r.actionFor(k); action != keepKey {
+				if action == maskKey {
+					dv.SetStr(mask)
+				} else {
+					dv.SetStr(r.pseudonym(v, valueDepth))
+				}
+				if c != nil {
+					c.keys++
+				}
+				continue
 			}
-			continue
 		}
 		if valueDepth > maxDepth {
 			dv.SetStr(mask)

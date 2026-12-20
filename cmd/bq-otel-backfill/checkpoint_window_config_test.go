@@ -5,6 +5,9 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -1710,6 +1713,233 @@ exporters:
 					t.Errorf("missing <DELIM_E2E> redaction marker: %s", attrsDump)
 				}
 			})
+		}
+	})
+}
+
+// TestCLIConfigPseudonymizesKeys runs -config with the exporter's
+// pseudonymization settings: a pseudonymized value reaches BigQuery only as
+// the pseudonym the exporter writes, an invalid setting stops the run before
+// anything is appended, and hmac_key never appears in the output.
+func TestCLIConfigPseudonymizesKeys(t *testing.T) {
+	// Test data, not a credential.
+	const hmacKey = "backfill-cli-hmac-key-0123"
+	t.Setenv("TEST_BACKFILL_HMAC_KEY", hmacKey)
+	mac := hmac.New(sha256.New, []byte(hmacKey))
+	mac.Write([]byte("session-cleartext"))
+	pseudonym := "hmac-sha256:k2026:" + hex.EncodeToString(mac.Sum(nil))
+
+	writeConfig := func(t *testing.T, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "collector.yaml")
+		yamlContent := "exporters:\n  bigquery:\n    project: yaml-project\n    dataset: yaml_dataset\n" + body
+		if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	checkNoKey := func(t *testing.T, key, stdout, stderr string) {
+		t.Helper()
+		if strings.Contains(stdout, key) || strings.Contains(stderr, key) {
+			t.Error("the output includes hmac_key")
+		}
+	}
+
+	t.Run("pseudonymizes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			body string
+			args []string
+		}{
+			{
+				name: "alongside the built-in keys",
+				body: `    redaction:
+      enabled: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      hmac_key_id: k2026
+      pseudonymize_keys: [x-session]
+`,
+			},
+			{
+				name: "with disable_default_keys and only pseudonymize_keys",
+				body: `    redaction:
+      enabled: true
+      disable_default_keys: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      hmac_key_id: k2026
+      pseudonymize_keys: [X-Session]
+`,
+			},
+			{
+				name: "with ::-delimited keys",
+				body: `    redaction::enabled: true
+    redaction::hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+    redaction::hmac_key_id: k2026
+    redaction::pseudonymize_keys: [x-session]
+`,
+			},
+			{
+				name: "when -redact enables redaction",
+				body: `    redaction:
+      enabled: false
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      hmac_key_id: k2026
+      pseudonymize_keys: [x-session]
+`,
+				args: []string{"-redact"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := startEnv(t)
+				e.gcs.put("exports/data.jsonl", jsonl(spansLine))
+				args := append([]string{"-source-gcs-prefix=" + testSource, "-config=" + writeConfig(t, tc.body)}, tc.args...)
+				code, stdout, stderr := runCommand(t, args...)
+				if code != 0 {
+					t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+				}
+				checkNoKey(t, hmacKey, stdout, stderr)
+				rows := e.bq.Rows("otel_spans")
+				if len(rows) != 2 {
+					t.Fatalf("otel_spans rows = %d, want 2", len(rows))
+				}
+				attrs := strings.Join(column(rows, "attributes"), " ")
+				if strings.Contains(attrs, "session-cleartext") {
+					t.Errorf("cleartext x-session reached BigQuery: %s", attrs)
+				}
+				if !strings.Contains(attrs, pseudonym) {
+					t.Errorf("x-session is not the pseudonym %q: %s", pseudonym, attrs)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			key  string
+			body string
+			want string
+		}{
+			{
+				name: "short hmac_key",
+				key:  "short-hmac-key",
+				body: `    redaction:
+      enabled: true
+      hmac_key: short-hmac-key
+      pseudonymize_keys: [x-session]
+`,
+				want: "hmac_key must be at least 16 bytes",
+			},
+			{
+				name: "missing hmac_key",
+				key:  hmacKey,
+				body: `    redaction:
+      enabled: true
+      pseudonymize_keys: [x-session]
+`,
+				want: "hmac_key must be at least 16 bytes when pseudonymize_keys is set",
+			},
+			{
+				name: "invalid hmac_key_id",
+				key:  hmacKey,
+				body: `    redaction:
+      enabled: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      hmac_key_id: "k:2026"
+      pseudonymize_keys: [x-session]
+`,
+				want: "hmac_key_id must be 1 to 32 ASCII letters, digits, '_', or '-'",
+			},
+			{
+				name: "pseudonymize_keys overlaps a built-in blocked key",
+				key:  hmacKey,
+				body: `    redaction:
+      enabled: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      pseudonymize_keys: [x-session, authorization]
+`,
+				want: `pseudonymize_keys[1] "authorization" overlaps blocked key "authorization"`,
+			},
+			{
+				name: "log_name_attribute is pseudonymized",
+				key:  hmacKey,
+				body: `    logs:
+      log_name_attribute: x-session
+    redaction:
+      enabled: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      pseudonymize_keys: [x-session]
+`,
+				want: `log_name_attribute "x-session" matches pseudonymize_keys and would be replaced by a pseudonym on every record`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e := startEnv(t)
+				e.gcs.put("exports/data.jsonl", jsonl(spansLine))
+				code, stdout, stderr := runCommand(t, "-source-gcs-prefix="+testSource, "-config="+writeConfig(t, tc.body))
+				if code != 2 || !strings.Contains(stderr, tc.want) {
+					t.Fatalf("exit=%d, stderr=%q, want exit 2 and %q", code, stderr, tc.want)
+				}
+				checkNoKey(t, tc.key, stdout, stderr)
+				if got := e.bq.RowCount("otel_spans"); got != 0 {
+					t.Errorf("otel_spans holds %d rows after a rejected redaction config, want 0", got)
+				}
+			})
+		}
+	})
+
+	t.Run("skips the settings when redaction is off", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			enabled string
+			args    []string
+		}{
+			{name: "-redact=false", enabled: "true", args: []string{"-redact=false"}},
+			{name: "redaction.enabled false", enabled: "false"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				body := `    redaction:
+      enabled: ` + tc.enabled + `
+      hmac_key: "${file:/nonexistent/hmac-key}"
+      hmac_key_id: "${file:/nonexistent/hmac-key-id}"
+      pseudonymize_keys: "${file:/nonexistent/pseudonymize-keys}"
+`
+				e := startEnv(t)
+				e.gcs.put("exports/data.jsonl", jsonl(spansLine))
+				args := append([]string{"-source-gcs-prefix=" + testSource, "-config=" + writeConfig(t, body)}, tc.args...)
+				code, stdout, stderr := runCommand(t, args...)
+				if code != 0 {
+					t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+				}
+				if attrs := strings.Join(column(e.bq.Rows("otel_spans"), "attributes"), " "); !strings.Contains(attrs, "session-cleartext") {
+					t.Errorf("x-session was redacted although redaction is off: %s", attrs)
+				}
+			})
+		}
+	})
+
+	t.Run("warns when a fallback log identity attribute is pseudonymized", func(t *testing.T) {
+		e := startEnv(t)
+		e.gcs.put("exports/logs.jsonl", jsonl(logsLine))
+		body := `    redaction:
+      enabled: true
+      hmac_key: "${env:TEST_BACKFILL_HMAC_KEY}"
+      pseudonymize_keys: [log.iostream]
+`
+		code, stdout, stderr := runCommand(t, "-source-gcs-prefix="+testSource, "-config="+writeConfig(t, body), "-signal=logs", "-progress=false")
+		if code != 0 {
+			t.Fatalf("exit=%d, stderr=%q, stdout:\n%s", code, stderr, stdout)
+		}
+		checkNoKey(t, hmacKey, stdout, stderr)
+		for _, want := range []string{
+			"bq-otel-backfill: warning: redaction.pseudonymize_keys matches built-in fallback log_name attribute(s)",
+			"may use a pseudonymized fallback for log_name",
+			"matched_attributes=log.iostream",
+			"pseudonymized_attributes=log.iostream",
+		} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr does not contain %q:\n%s", want, stderr)
+			}
 		}
 	})
 }

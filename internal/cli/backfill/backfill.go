@@ -65,6 +65,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
@@ -193,14 +194,22 @@ type Config struct {
 	// BlockedValuePatterns are RE2 expressions whose matches are masked
 	// inside string values, MaskReplacement is the replacement text
 	// (defaulting to redact.DefaultMaskReplacement), and RedactLogBody
-	// applies value patterns to log bodies. Use the deployment's redaction
-	// settings so backfilled rows look like exported ones.
+	// applies value patterns to log bodies. PseudonymizeKeys are attribute
+	// keys whose whole value is replaced by an HMAC-SHA256 pseudonym under
+	// HMACKey (at least 16 bytes) instead of MaskReplacement, labeled with
+	// HMACKeyID when it is set (the exporter's redaction.pseudonymize_keys,
+	// redaction.hmac_key, and redaction.hmac_key_id). Use the deployment's
+	// redaction settings, including its key, so backfilled rows look like
+	// exported ones and their pseudonyms join with exported ones.
 	Redact               bool
 	BlockedKeys          []string
 	DisableDefaultKeys   bool
 	BlockedValuePatterns []string
 	MaskReplacement      string
 	RedactLogBody        bool
+	HMACKey              configopaque.String
+	HMACKeyID            string
+	PseudonymizeKeys     []string
 	// LogNameAttribute and InsertIDAttribute are the exporter's
 	// logs.log_name_attribute and logs.insert_id_attribute. Use the
 	// deployment's values so backfilled logs get the same identity.
@@ -357,6 +366,18 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 			return nil, fmt.Errorf("blocked_keys[%d] is empty", i)
 		}
 	}
+	for i, k := range c.PseudonymizeKeys {
+		if strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("pseudonymize_keys[%d] is empty", i)
+		}
+	}
+	// These errors, like those of redact.New, never include the key.
+	if c.HMACKeyID != "" && !redact.ValidHMACKeyID(c.HMACKeyID) {
+		return nil, errors.New("hmac_key_id must be 1 to 32 ASCII letters, digits, '_', or '-'")
+	}
+	if c.HMACKey != "" && len(c.HMACKey) < redact.MinHMACKeyBytes {
+		return nil, fmt.Errorf("hmac_key must be at least %d bytes", redact.MinHMACKeyBytes)
+	}
 	if !c.Redact {
 		return nil, nil
 	}
@@ -365,8 +386,8 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 		keys = append(keys, redact.DefaultBlockedKeys()...)
 	}
 	keys = append(keys, c.BlockedKeys...)
-	if len(keys) == 0 && len(c.BlockedValuePatterns) == 0 {
-		return nil, errors.New("redact is enabled but disable_default_keys leaves no blocked_keys and no blocked_value_patterns")
+	if len(keys) == 0 && len(c.BlockedValuePatterns) == 0 && len(c.PseudonymizeKeys) == 0 {
+		return nil, errors.New("redact is enabled but disable_default_keys leaves no blocked_keys and no blocked_value_patterns, and pseudonymize_keys is empty")
 	}
 	mask := c.MaskReplacement
 	if mask == "" {
@@ -376,22 +397,35 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 	if c.Limits != nil {
 		maxNestingDepth = c.Limits.MaxNestingDepth
 	}
+	// redact.New also refuses pseudonymize_keys without a long enough
+	// hmac_key and a pseudonymize entry that overlaps the blocked list.
 	rd, err := redact.New(redact.Config{
 		BlockedKeys:          keys,
 		BlockedValuePatterns: c.BlockedValuePatterns,
 		MaskReplacement:      mask,
 		RedactLogBody:        c.RedactLogBody,
 		MaxNestingDepth:      maxNestingDepth,
+		HMACKey:              string(c.HMACKey),
+		HMACKeyID:            c.HMACKeyID,
+		PseudonymizeKeys:     c.PseudonymizeKeys,
 	})
 	if err != nil {
 		return nil, err
 	}
+	// A masked log identity attribute would give every record the same
+	// insert_id or log_name, and a pseudonymized one would stop matching the
+	// upstream value and change with hmac_key, so refuse both, as the
+	// exporter does.
 	for _, item := range []struct{ field, key string }{
 		{"insert_id_attribute", c.InsertIDAttribute},
 		{"log_name_attribute", c.LogNameAttribute},
 	} {
-		if item.key != "" && rd.KeyBlocked(item.key) {
+		switch {
+		case item.key == "":
+		case rd.KeyBlocked(item.key):
 			return nil, fmt.Errorf("%s %q matches a blocked redaction key (built-in or blocked_keys) and would be masked on every record", item.field, item.key)
+		case rd.KeyPseudonymized(item.key):
+			return nil, fmt.Errorf("%s %q matches pseudonymize_keys and would be replaced by a pseudonym on every record", item.field, item.key)
 		}
 	}
 	return rd, nil
@@ -689,7 +723,11 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	if cfg.OnWarning != nil && rd != nil && (cfg.Signal == SignalLogs || cfg.Signal == SignalAuto) {
 		for _, c := range transform.RedactionFallbackCollisions(rd, cfg.InsertIDAttribute, cfg.LogNameAttribute) {
-			cfg.OnWarning(fmt.Sprintf("%s (matched_attributes=%s)", c.Message(), strings.Join(c.MatchedAttributes, ",")))
+			attrs := "matched_attributes=" + strings.Join(c.MatchedAttributes, ",")
+			if len(c.PseudonymizedAttributes) > 0 {
+				attrs += " pseudonymized_attributes=" + strings.Join(c.PseudonymizedAttributes, ",")
+			}
+			cfg.OnWarning(fmt.Sprintf("%s (%s)", c.Message(), attrs))
 		}
 	}
 
