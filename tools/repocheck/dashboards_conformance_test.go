@@ -3393,12 +3393,13 @@ type dashGrafanaTarget struct {
 }
 
 type dashGrafanaPanel struct {
-	ID         int            `json:"id"`
-	Type       string         `json:"type"`
-	Title      string         `json:"title"`
-	Collapsed  bool           `json:"collapsed"`
-	Datasource *dashGrafanaDS `json:"datasource"`
-	GridPos    struct {
+	ID          int            `json:"id"`
+	Type        string         `json:"type"`
+	Title       string         `json:"title"`
+	Description string         `json:"description"`
+	Collapsed   bool           `json:"collapsed"`
+	Datasource  *dashGrafanaDS `json:"datasource"`
+	GridPos     struct {
 		H int `json:"h"`
 		W int `json:"w"`
 		X int `json:"x"`
@@ -4028,9 +4029,11 @@ type dashMetric struct {
 	Sum  *struct {
 		Monotonic bool `yaml:"monotonic"`
 	} `yaml:"sum"`
-	Gauge      *struct{} `yaml:"gauge"`
-	Histogram  *struct{} `yaml:"histogram"`
-	Attributes []string  `yaml:"attributes"`
+	Gauge     *struct{} `yaml:"gauge"`
+	Histogram *struct {
+		BucketBoundaries []float64 `yaml:"bucket_boundaries"`
+	} `yaml:"histogram"`
+	Attributes []string `yaml:"attributes"`
 }
 
 // dashMetadata is the part of metadata.yaml that the rules read.
@@ -4106,16 +4109,18 @@ func (m dashMetric) promPattern(name string) string {
 }
 
 var (
-	dashPromSelector        = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
-	dashPromMatcher         = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
-	dashPromGroup           = regexp.MustCompile(`\(_[a-z]+\)\?`)
-	dashPromBy              = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
-	dashPromLegend          = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
-	dashPromShape           = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
-	dashPromNonHistShape    = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
-	dashPromQueueRatioShape = regexp.MustCompile(`^max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) */ *\(max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) *> *0\)$`)
-	dashPromWord            = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
-	dashPromLabelValues     = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
+	dashPromSelector         = regexp.MustCompile(`\{__name__=~"([^"]*)"((?:, *[a-z_]+(?:=|=~|!=|!~)"[^"]*")*)\}`)
+	dashPromMatcher          = regexp.MustCompile(`, *([a-z_]+)(=|=~|!=|!~)"([^"]*)"`)
+	dashPromGroup            = regexp.MustCompile(`\(_[a-z]+\)\?`)
+	dashPromBy               = regexp.MustCompile(`\bby \(([a-z_, ]*)\)`)
+	dashPromLegend           = regexp.MustCompile(`\{\{([a-z_]+)\}\}`)
+	dashPromShape            = regexp.MustCompile(`^histogram_quantile\((0\.[0-9]+), sum by \((le(?:, *[a-z_]+)*)\) \(rate\(SEL\[\$__rate_interval\]\)\)\)$`)
+	dashPromNonHistShape     = regexp.MustCompile(`^(?:sum|max)(?: +by *\(([a-z_]+(?:, *[a-z_]+)*)\))? *\((?:rate\(SEL\[\$__rate_interval\]\)|SEL)\)$`)
+	dashPromQueueRatioShape  = regexp.MustCompile(`^max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) */ *\(max +by *\(([a-z_]+(?:, *[a-z_]+)*)\) *\(SEL\) *> *0\)$`)
+	dashPromWord             = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
+	dashPromLabelValues      = regexp.MustCompile(`^label_values\(\{__name__=~"([^"]*)"\}, instance\)$`)
+	dashPromBucketsEndPhrase = regexp.MustCompile(`(?i)\bbuckets\s+end\s+at\b`)
+	dashPromBucketsEnd       = regexp.MustCompile(`(?i)^buckets end at ([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]+)\b\.?`)
 
 	// dashPromRequired are the metrics the acceptance criteria name.
 	dashPromRequired = []string{
@@ -4387,6 +4392,64 @@ func dashPromMetricsRead(g *dashGrafana) map[string]bool {
 	return read
 }
 
+// dashCheckPanelBucketDescription verifies that any "Buckets end at <N> <unit>"
+// claim in a Grafana panel description is well-formed and matches the final
+// bucket_boundaries value and unit declared in metadata.yaml for the histogram
+// metric(s) the panel reads.
+func dashCheckPanelBucketDescription(md *dashMetadata, label, desc string, panelMetrics map[string]bool) []string {
+	locs := dashPromBucketsEndPhrase.FindAllStringIndex(desc, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var histMetrics []string
+	for _, name := range dashSortedKeys(panelMetrics) {
+		if m, ok := md.Telemetry.Metrics[name]; ok && m.Histogram != nil {
+			histMetrics = append(histMetrics, name)
+		}
+	}
+	var p dashProblems
+	for _, loc := range locs {
+		tail := desc[loc[0]:]
+		m := dashPromBucketsEnd.FindStringSubmatch(tail)
+		if m == nil {
+			excerpt := tail
+			if len(excerpt) > 40 {
+				excerpt = excerpt[:40] + "..."
+			}
+			p.addf("%s: description has malformed bucket-boundary claim near %q; want \"Buckets end at <number> <unit>.\"", label, excerpt)
+			continue
+		}
+		phrase := strings.TrimSpace(m[0])
+		claimed, err := strconv.ParseFloat(m[1], 64)
+		if err != nil {
+			p.addf("%s: description has unparseable bucket boundary %q: %v", label, phrase, err)
+			continue
+		}
+		unit := m[2]
+		if len(histMetrics) == 0 {
+			p.addf("%s: description claims %q, but panel reads no histogram metric declared in metadata.yaml", label, phrase)
+			continue
+		}
+		for _, name := range histMetrics {
+			metric := md.Telemetry.Metrics[name]
+			if metric.Unit != "" && unit != metric.Unit {
+				p.addf("%s: description claims unit %q in %q, want %q from metadata.yaml for %s", label, unit, phrase, metric.Unit, name)
+			}
+			bounds := metric.Histogram.BucketBoundaries
+			if len(bounds) == 0 {
+				p.addf("%s: description claims %q, but metadata.yaml declares no bucket_boundaries for %s", label, phrase, name)
+				continue
+			}
+			want := bounds[len(bounds)-1]
+			if claimed != want {
+				p.addf("%s: description says %q, but metadata.yaml %s last bucket_boundary is %s %s",
+					label, phrase, name, strconv.FormatFloat(want, 'f', -1, 64), metric.Unit)
+			}
+		}
+	}
+	return p
+}
+
 // dashValidateGrafanaProm runs every rule on the collector dashboard.
 func dashValidateGrafanaProm(files dashFileSet) []string {
 	g, p := dashDecodeGrafana(files, dashGrafanaProm)
@@ -4411,6 +4474,7 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 		if pn.Type != "stat" && pn.Type != "timeseries" {
 			p.addf("%s: type %q is not one of the panel types the dashboard declares", label, pn.Type)
 		}
+		panelMetrics := map[string]bool{}
 		for _, t := range pn.Targets {
 			if t.EditorMode != "code" || !t.Range || t.Expr == "" {
 				p.addf("%s: query %s has to be a PromQL expression in the code editor with Range on", label, t.RefID)
@@ -4421,11 +4485,13 @@ func dashValidateGrafanaProm(files dashFileSet) []string {
 			}
 			for _, r := range rs {
 				reads[r.metric] = append(reads[r.metric], r.by)
+				panelMetrics[r.metric] = true
 				if r.isQueueRatio {
 					hasQueueRatio = true
 				}
 			}
 		}
+		p = append(p, dashCheckPanelBucketDescription(md, label, pn.Description, panelMetrics)...)
 	}
 	for _, name := range dashPromRequired {
 		if len(reads[testsupport.PromMetricPrefix+name]) == 0 {
@@ -5748,6 +5814,23 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "exporterhelper queue metric drops exporter filter", dashGrafanaProm,
 		dashEditTarget("Sending queue size and capacity", "expr", `, exporter=~"bigquery(/.*)?"`, ""),
 		`otelcol_exporter_queue_size is a shared exporterhelper metric and must be filtered on exporter=~"bigquery(/.*)?"`},
+	{"grafana_prometheus", "histogram panel description drifts from metadata.yaml bucket_boundaries", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "Buckets end at 120 s.", "Buckets end at 5 s.", 1)
+			return nil
+		}),
+		"last bucket_boundary is 120 s"},
+	{"grafana_prometheus", "metadata.yaml histogram bucket_boundaries drifts from panel description", "metadata.yaml",
+		dashReplaceFirst("bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]", "bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 60]"),
+		"last bucket_boundary is 60 s"},
+	{"grafana_prometheus", "histogram panel description has malformed bucket-boundary claim", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "Buckets end at 120 s.", "Buckets end at 120.", 1)
+			return nil
+		}),
+		"malformed bucket-boundary claim"},
 	{"grafana_prometheus", "exporterhelper queue metric widens exporter filter", dashGrafanaProm,
 		dashEditTarget("Sending queue size and capacity", "expr", `exporter=~"bigquery(/.*)?"`, `exporter=~".*"`),
 		`otelcol_exporter_queue_size filters exporter with =~ ".*", want =~"bigquery(/.*)?"`},

@@ -576,7 +576,7 @@
           "refId": "A"
         }
       ],
-      "description": "match_type is key (the value of a blocked attribute key) or value (a blocked pattern inside a string).",
+      "description": "match_type is key (a blocked_keys mask or pseudonymize_keys HMAC-SHA256 pseudonymization) or value (a blocked_value_patterns match or a value masked for exceeding limits.max_nesting_depth).",
       "id": 9,
       "gridPos": {
         "h": 8,
@@ -1093,7 +1093,7 @@
           "refId": "C"
         }
       ],
-      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (classified in the exporter's detailed tier; emitted unless dropped by metric views or level: none). Buckets end at 5 s.",
+      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (classified in the exporter's detailed tier; emitted unless dropped by metric views or level: none). Buckets end at 120 s.",
       "id": 26,
       "gridPos": {
         "h": 8,

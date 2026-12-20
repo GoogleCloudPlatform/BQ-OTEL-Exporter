@@ -103,7 +103,7 @@ telemetry:
   metrics:
     exporter_bigquery_acknowledged_rows:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Rows acknowledged by the BigQuery Storage Write API. Incremented only
         after acknowledgement, never at enqueue time, so it can be compared
@@ -116,7 +116,7 @@ telemetry:
 
     exporter_bigquery_append_bytes:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
       unit: By
@@ -127,7 +127,7 @@ telemetry:
 
     exporter_bigquery_append_result_wait:
       enabled: true
-      stability: beta
+      stability: stable
       description: Time from append dispatch until its result owner finishes.
       unit: s
       histogram:
@@ -172,7 +172,7 @@ telemetry:
 
     exporter_bigquery_inflight_requests:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Dispatched append results that have not reached an exporter-owned
         terminal state.
@@ -197,7 +197,7 @@ telemetry:
 
     exporter_bigquery_offload_errors:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Payload offload attempts to external object storage that failed, by
         signal and error class.
@@ -209,7 +209,7 @@ telemetry:
 
     exporter_bigquery_offloaded_bytes:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Payload bytes offloaded to external object storage.
       unit: By
@@ -220,7 +220,7 @@ telemetry:
 
     exporter_bigquery_offloaded_payloads:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Multimodal or oversized payloads offloaded to external object storage.
       unit: "{payload}"
@@ -231,7 +231,7 @@ telemetry:
 
     exporter_bigquery_quarantine_failed_rows:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Rows targeted for quarantine that could not be written due to
         serialization, size limit, or quarantine stream append failures.
@@ -243,7 +243,7 @@ telemetry:
 
     exporter_bigquery_quarantined_rows:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Rows acknowledged by the BigQuery quarantine table stream, by signal and
         reason.
@@ -255,7 +255,7 @@ telemetry:
 
     exporter_bigquery_redacted_values:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Attribute keys and string values masked by the redaction step before
         the batch is offloaded, size-checked, fingerprinted, or quarantined,
@@ -268,7 +268,7 @@ telemetry:
 
     exporter_bigquery_rejected_rows:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Rows permanently rejected and dropped from the signal tables, by signal
         and reason. Counted whether or not quarantine is enabled. With
@@ -283,7 +283,7 @@ telemetry:
 
     exporter_bigquery_retries:
       enabled: true
-      stability: beta
+      stability: stable
       description: Retryable append failures, by signal and error class.
       unit: "{failure}"
       sum:
@@ -293,7 +293,7 @@ telemetry:
 
     exporter_bigquery_stream_retirements:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Managed stream generations retired after an unsafe append outcome.
       unit: "{retirement}"
@@ -304,7 +304,7 @@ telemetry:
 
     exporter_bigquery_timeouts_after_dispatch:
       enabled: true
-      stability: beta
+      stability: stable
       description: Append attempts whose context ended after dispatch began.
       unit: "{timeout}"
       sum:
@@ -321,12 +321,12 @@ telemetry:
       unit: s
       histogram:
         value_type: double
-        bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5]
+        bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]
       attributes: [signal]
 
     exporter_bigquery_uncertain_ack_replays:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Append replays triggered by an uncertain acknowledgement. This is the
         observable side of the duplicate bound: N replays permit at most N+1
@@ -340,7 +340,7 @@ telemetry:
 
     exporter_bigquery_unresolved_results:
       enabled: true
-      stability: beta
+      stability: stable
       description: >-
         Append results retained by lifecycle drainers after their original
         exporterhelper attempt ended.
@@ -385,9 +385,11 @@ attributes:
 
   match_type:
     description: >-
-      Whether a redaction replaced the value of a blocked attribute key or a
-      substring of a string value that matched a blocked pattern. Bounded by
-      construction; this enumeration is the whole domain.
+      Whether a redaction matched an attribute key (counting both blocked_keys
+      masks and pseudonymize_keys HMAC-SHA256 pseudonymizations as key) or a
+      value (counting both blocked_value_patterns matches inside string values
+      and values masked for exceeding limits.max_nesting_depth as value).
+      Bounded by construction; this enumeration is the whole domain.
     type: string
     enum:
       - key

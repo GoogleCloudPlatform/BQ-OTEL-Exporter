@@ -37,7 +37,7 @@ Rows acknowledged by the BigQuery Storage Write API. Incremented only after ackn
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Beta |
+| {row} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -52,7 +52,7 @@ Serialized protobuf wire bytes dispatched to the BigQuery Storage Write API.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| By | Sum | Int | true | Beta |
+| By | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -66,7 +66,7 @@ Time from append dispatch until its result owner finishes.
 
 | Unit | Metric Type | Value Type | Stability |
 | ---- | ----------- | ---------- | --------- |
-| s | Histogram | Double | Beta |
+| s | Histogram | Double | Stable |
 
 #### Attributes
 
@@ -130,7 +130,7 @@ Dispatched append results that have not reached an exporter-owned terminal state
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {request} | Sum | Int | false | Beta |
+| {request} | Sum | Int | false | Stable |
 
 #### Attributes
 
@@ -159,7 +159,7 @@ Payload offload attempts to external object storage that failed, by signal and e
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {error} | Sum | Int | true | Beta |
+| {error} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -174,7 +174,7 @@ Payload bytes offloaded to external object storage.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| By | Sum | Int | true | Beta |
+| By | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -188,7 +188,7 @@ Multimodal or oversized payloads offloaded to external object storage.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {payload} | Sum | Int | true | Beta |
+| {payload} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -202,7 +202,7 @@ Rows targeted for quarantine that could not be written due to serialization, siz
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Beta |
+| {row} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -217,7 +217,7 @@ Rows acknowledged by the BigQuery quarantine table stream, by signal and reason.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Beta |
+| {row} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -232,13 +232,13 @@ Attribute keys and string values masked by the redaction step before the batch i
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {value} | Sum | Int | true | Beta |
+| {value} | Sum | Int | true | Stable |
 
 #### Attributes
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
-| match_type | Whether a redaction replaced the value of a blocked attribute key or a substring of a string value that matched a blocked pattern. Bounded by construction; this enumeration is the whole domain. | Str: ``key``, ``value`` | - |
+| match_type | Whether a redaction matched an attribute key (counting both blocked_keys masks and pseudonymize_keys HMAC-SHA256 pseudonymizations as key) or a value (counting both blocked_value_patterns matches inside string values and values masked for exceeding limits.max_nesting_depth as value). Bounded by construction; this enumeration is the whole domain. | Str: ``key``, ``value`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_rejected_rows
@@ -247,7 +247,7 @@ Rows permanently rejected and dropped from the signal tables, by signal and reas
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {row} | Sum | Int | true | Beta |
+| {row} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -263,7 +263,7 @@ Retryable append failures, by signal and error class.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {failure} | Sum | Int | true | Beta |
+| {failure} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -279,7 +279,7 @@ Managed stream generations retired after an unsafe append outcome.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {retirement} | Sum | Int | true | Beta |
+| {retirement} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -294,7 +294,7 @@ Append attempts whose context ended after dispatch began.
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {timeout} | Sum | Int | true | Beta |
+| {timeout} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -323,7 +323,7 @@ Append replays triggered by an uncertain acknowledgement. This is the observable
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {replay} | Sum | Int | true | Beta |
+| {replay} | Sum | Int | true | Stable |
 
 #### Attributes
 
@@ -337,7 +337,7 @@ Append results retained by lifecycle drainers after their original exporterhelpe
 
 | Unit | Metric Type | Value Type | Monotonic | Stability |
 | ---- | ----------- | ---------- | --------- | --------- |
-| {result} | Sum | Int | false | Beta |
+| {result} | Sum | Int | false | Stable |
 
 #### Attributes
 
