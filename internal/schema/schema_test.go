@@ -609,6 +609,30 @@ func TestCompanionViewTemplates(t *testing.T) {
 			args:    []any{"proj", "ds"},
 			sources: []string{"FROM `proj.ds.v_mcp_spans`"},
 		},
+		{
+			name:    "service_spans",
+			view:    "v_service_spans",
+			query:   ServiceSpansViewQuery,
+			ddl:     ServiceSpansViewDDL,
+			args:    []any{"proj", "ds", "spans_tbl"},
+			sources: []string{"FROM `proj.ds.spans_tbl_dedup`"},
+		},
+		{
+			name:    "http_requests",
+			view:    "v_http_requests",
+			query:   HTTPRequestsViewQuery,
+			ddl:     HTTPRequestsViewDDL,
+			args:    []any{"proj", "ds", "spans_tbl"},
+			sources: []string{"FROM `proj.ds.spans_tbl_dedup`"},
+		},
+		{
+			name:    "error_summary",
+			view:    "v_error_summary",
+			query:   ErrorSummaryViewQuery,
+			ddl:     ErrorSummaryViewDDL,
+			args:    []any{"proj", "ds", "spans_tbl"},
+			sources: []string{"FROM `proj.ds.spans_tbl_dedup`"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query := strings.TrimSpace(fmt.Sprintf(tc.query, tc.args...))
@@ -750,17 +774,20 @@ func TestGenAISpansViewPromotesReasoningTokensAndErrorType(t *testing.T) {
 func TestGenAILogsViewAlignsWithGenAISpansView(t *testing.T) {
 	spans := projectionExprs(t, GenAISpansViewQuery, "proj", "ds", "spans")
 	logs := projectionExprs(t, GenAILogsViewQuery, "proj", "ds", "logs", "spans")
-	for _, col := range []string{
-		"gen_ai_system",
-		"gen_ai_agent_name",
-		"adk_session_id",
-		"adk_user_id",
-		"gen_ai_tool_call_id",
-		"gen_ai_tool_name",
+	for _, tc := range []struct {
+		col     string
+		minKeys int
+	}{
+		{col: "gen_ai_system", minKeys: 2},
+		{col: "gen_ai_agent_name", minKeys: 2},
+		{col: "adk_session_id", minKeys: 2},
+		{col: "adk_user_id", minKeys: 2},
+		{col: "gen_ai_tool_call_id", minKeys: 1},
+		{col: "gen_ai_tool_name", minKeys: 1},
 	} {
-		keys := attributeKeys(spans[col])
-		if len(keys) == 0 {
-			t.Fatalf("v_gen_ai_spans.%s reads no attribute keys", col)
+		keys := attributeKeys(spans[tc.col])
+		if len(keys) < tc.minKeys {
+			t.Fatalf("v_gen_ai_spans.%s reads %d attribute key(s) (%v), want at least %d", tc.col, len(keys), keys, tc.minKeys)
 		}
 		var want []string
 		for _, alias := range []string{"l", "s"} {
@@ -768,9 +795,9 @@ func TestGenAILogsViewAlignsWithGenAISpansView(t *testing.T) {
 				want = append(want, alias+":"+key)
 			}
 		}
-		if got := attributeKeys(logs[col]); !slices.Equal(got, want) {
+		if got := attributeKeys(logs[tc.col]); !slices.Equal(got, want) {
 			t.Errorf("v_gen_ai_logs.%s reads %v, want the keys of v_gen_ai_spans.%s first from the record, then from the span: %v",
-				col, got, col, want)
+				tc.col, got, tc.col, want)
 		}
 	}
 }
@@ -1376,6 +1403,55 @@ func TestCompanionViewsProjectPublishedColumns(t *testing.T) {
 				"usage_hour", "service_name", "mcp_method_name", "mcp_protocol_version",
 				"gen_ai_tool_name", "mcp_target_name", "span_kind", "server_address",
 				"call_count", "gen_ai_tagged_call_count", "error_count", "typed_error_count",
+				"top_error_types", "error_rate", "avg_duration_ms",
+				"p50_duration_ms", "p95_duration_ms", "p99_duration_ms",
+			},
+		},
+		{
+			name:     "service_spans",
+			query:    ServiceSpansViewQuery,
+			args:     []any{"proj", "ds", "spans"},
+			contract: SpansTableSchema(),
+			// 30 columns: 13 span identity/timing/status fields, 8 HTTP/URL/server
+			// fields, 4 RPC fields, error_type, is_error, and 3 raw bags.
+			want: []string{
+				"start_time", "end_time", "duration_nano", "duration_ms",
+				"trace_id", "span_id", "parent_span_id", "service_name",
+				"span_name", "span_kind", "span_kind_name", "status_code", "status_message",
+				"http_request_method", "http_response_status_code", "http_route",
+				"url_path", "url_scheme", "url_full", "server_address", "server_port",
+				"rpc_system", "rpc_service", "rpc_method", "rpc_status_code",
+				"error_type", "is_error",
+				"attributes", "resource", "instrumentation_scope",
+			},
+		},
+		{
+			name:     "http_requests",
+			query:    HTTPRequestsViewQuery,
+			args:     []any{"proj", "ds", "spans"},
+			contract: SpansTableSchema(),
+			// 27 columns: 13 span identity/timing/status fields, 9 HTTP/URL/server
+			// fields (including http_status_class), error_type, is_error, and 3 raw bags.
+			want: []string{
+				"start_time", "end_time", "duration_nano", "duration_ms",
+				"trace_id", "span_id", "parent_span_id", "service_name",
+				"span_name", "span_kind", "span_kind_name", "status_code", "status_message",
+				"http_request_method", "http_response_status_code", "http_status_class",
+				"http_route", "url_path", "url_scheme", "url_full", "server_address", "server_port",
+				"error_type", "is_error",
+				"attributes", "resource", "instrumentation_scope",
+			},
+		},
+		{
+			name:  "error_summary",
+			query: ErrorSummaryViewQuery,
+			args:  []any{"proj", "ds", "spans"},
+			// 18 columns: 8 hourly operation grouping keys and 10 RED volume,
+			// error, and latency rollup columns.
+			want: []string{
+				"usage_hour", "service_name", "span_name", "span_kind",
+				"http_request_method", "http_route", "rpc_system", "rpc_method",
+				"span_count", "error_count", "typed_error_count", "http_5xx_count",
 				"top_error_types", "error_rate", "avg_duration_ms",
 				"p50_duration_ms", "p95_duration_ms", "p99_duration_ms",
 			},
@@ -2253,5 +2329,79 @@ func TestBoundedWindowTVFDDLsAndStaticPartitionBounds(t *testing.T) {
 				t.Errorf("%s outer SELECT projection drifted from companion view:\ngot:\n%s\nwant:\n%s", tc.tvfName, tvfSelect, viewSelect)
 			}
 		})
+	}
+}
+
+func TestServiceSpansHTTPRequestsAndErrorSummaryViews(t *testing.T) {
+	serviceExprs := projectionExprs(t, ServiceSpansViewQuery, "proj", "ds", "spans_tbl")
+	if serviceExprs["start_time"] != "start_time" {
+		t.Errorf("v_service_spans.start_time = %q, want direct start_time pass-through for partition pruning", serviceExprs["start_time"])
+	}
+	for col, want := range map[string][]string{
+		"http_request_method":       {"http.request.method"},
+		"http_response_status_code": {"http.response.status_code"},
+		"http_route":                {"http.route"},
+		"url_path":                  {"url.path"},
+		"url_scheme":                {"url.scheme"},
+		"url_full":                  {"url.full"},
+		"server_address":            {"server.address"},
+		"server_port":               {"server.port"},
+		"rpc_system":                {"rpc.system.name", "rpc.system"},
+		"rpc_service":               {"rpc.service"},
+		"rpc_method":                {"rpc.method"},
+		"rpc_status_code":           {"rpc.status_code", "rpc.response.status_code", "rpc.grpc.status_code"},
+		"error_type":                {"error.type"},
+	} {
+		if got := attributeKeys(serviceExprs[col]); !slices.Equal(got, want) {
+			t.Errorf("v_service_spans.%s reads %v, want %v", col, got, want)
+		}
+	}
+	wantIsError := `( COALESCE(status.code = 2, FALSE) OR ( COALESCE(status.code, 0) <> 1 AND ( JSON_VALUE(attributes, '$."error.type"') IS NOT NULL OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE) ) ) )`
+	if got := normalizeSQL(serviceExprs["is_error"]); got != wantIsError {
+		t.Errorf("v_service_spans.is_error = %q, want %q", got, wantIsError)
+	}
+
+	httpExprs := projectionExprs(t, HTTPRequestsViewQuery, "proj", "ds", "spans_tbl")
+	if httpExprs["start_time"] != "start_time" {
+		t.Errorf("v_http_requests.start_time = %q, want direct start_time pass-through for partition pruning", httpExprs["start_time"])
+	}
+	if got := normalizeSQL(httpExprs["is_error"]); got != wantIsError {
+		t.Errorf("v_http_requests.is_error = %q, want %q", got, wantIsError)
+	}
+	statusClass := normalizeSQL(httpExprs["http_status_class"])
+	for _, want := range []string{
+		"BETWEEN 100 AND 199 THEN '1xx'",
+		"BETWEEN 200 AND 299 THEN '2xx'",
+		"BETWEEN 300 AND 399 THEN '3xx'",
+		"BETWEEN 400 AND 499 THEN '4xx'",
+		"BETWEEN 500 AND 599 THEN '5xx'",
+		"ELSE NULL END",
+	} {
+		if !strings.Contains(statusClass, want) {
+			t.Errorf("v_http_requests.http_status_class = %q, missing %q", statusClass, want)
+		}
+	}
+	httpNorm := normalizeSQL(fmt.Sprintf(HTTPRequestsViewQuery, "proj", "ds", "spans_tbl"))
+	wantHTTPWhere := `WHERE JSON_VALUE(attributes, '$."http.request.method"') IS NOT NULL OR JSON_VALUE(attributes, '$."http.route"') IS NOT NULL OR LAX_INT64(attributes['http.response.status_code']) IS NOT NULL`
+	if !strings.HasSuffix(httpNorm, wantHTTPWhere) {
+		t.Errorf("v_http_requests WHERE clause = %q, want suffix %q", httpNorm, wantHTTPWhere)
+	}
+
+	errNorm := normalizeSQL(fmt.Sprintf(ErrorSummaryViewQuery, "proj", "ds", "spans_tbl"))
+	for _, want := range []string{
+		"TIMESTAMP_TRUNC(start_time, HOUR) AS usage_hour",
+		"FROM `proj.ds.spans_tbl_dedup`",
+		"COUNT(*) AS span_count",
+		"COUNTIF(is_error) AS error_count",
+		"COUNTIF(is_error AND error_type IS NOT NULL) AS typed_error_count",
+		"COUNTIF(is_error AND COALESCE(http_response_status_code BETWEEN 500 AND 599, FALSE)) AS http_5xx_count",
+		"APPROX_TOP_COUNT(IF(is_error, error_type, NULL), 6) AS raw_top_error_types",
+		"SAFE_DIVIDE(COUNTIF(is_error), COUNT(*)) AS error_rate",
+		"GROUP BY usage_hour, service_name, span_name, span_kind, http_request_method, http_route, rpc_system, rpc_method",
+		"HAVING COUNTIF(is_error) > 0",
+	} {
+		if !strings.Contains(errNorm, want) {
+			t.Errorf("v_error_summary missing %q in:\n%s", want, errNorm)
+		}
 	}
 }

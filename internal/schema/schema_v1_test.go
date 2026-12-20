@@ -874,10 +874,27 @@ func TestV1CandidateCompanionViewsAndTVFsMatchV1Columns(t *testing.T) {
 		{LogsAsAllLogsViewName, allQueries[LogsAsAllLogsViewName], logsPaths},
 		{GenAISpansViewName, allQueries[GenAISpansViewName], spansPaths},
 		{MCPSpansViewName, allQueries[MCPSpansViewName], spansPaths},
+		{ServiceSpansViewName, allQueries[ServiceSpansViewName], spansPaths},
+		{HTTPRequestsViewName, allQueries[HTTPRequestsViewName], spansPaths},
 		{GenAIMetricsViewName, allQueries[GenAIMetricsViewName], metricsPaths},
 	} {
 		if bad := findInvalidSingleTableColumns(tc.sql, tc.validPaths); len(bad) > 0 {
 			t.Errorf("v1 %s references unknown base columns: %v", tc.name, bad)
+		}
+	}
+
+	// v_error_summary reads otel_spans_dedup inside its first CTE (span_red);
+	// validate that CTE's SELECT body against V1 span columns.
+	if q := allQueries[ErrorSummaryViewName]; q != "" {
+		const cteStart = "span_red AS ("
+		const cteEnd = "),\nerror_agg AS ("
+		start := strings.Index(q, cteStart)
+		end := strings.Index(q, cteEnd)
+		if start < 0 || end <= start+len(cteStart) {
+			t.Fatalf("v1 %s missing expected span_red CTE structure", ErrorSummaryViewName)
+		}
+		if bad := findInvalidSingleTableColumns(q[start+len(cteStart):end], spansPaths); len(bad) > 0 {
+			t.Errorf("v1 %s span_red CTE references unknown base columns: %v", ErrorSummaryViewName, bad)
 		}
 	}
 

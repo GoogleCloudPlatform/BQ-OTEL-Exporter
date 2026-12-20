@@ -348,7 +348,7 @@ func TestConfigSuppliesCredentialsAndEndpoints(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 	}
-	if !strings.Contains(stdout, "\nCONFORMANT: 27 passed, 0 warnings, 0 failed, 0 skipped\n") {
+	if !strings.Contains(stdout, "\nCONFORMANT: 30 passed, 0 warnings, 0 failed, 0 skipped\n") {
 		t.Errorf("unexpected stdout:\n%s", stdout)
 	}
 	f.verify(t, 1+3+len(viewNames))

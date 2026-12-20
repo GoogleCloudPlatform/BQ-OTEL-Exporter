@@ -41,6 +41,7 @@ var viewNames = []string{
 	schema.SpansAsAllSpansViewName, schema.GenAISpansViewName, schema.GenAIModelCostsViewName,
 	schema.GenAISessionsViewName, schema.GenAIToolUsageViewName, schema.GenAIAgentTrajectoryViewName,
 	schema.MCPSpansViewName, schema.MCPToolUsageViewName,
+	schema.ServiceSpansViewName, schema.HTTPRequestsViewName, schema.ErrorSummaryViewName,
 	schema.LogsAsAllLogsViewName, schema.GenAILogsViewName,
 	schema.GenAIMetricsViewName, schema.GenAIMetricExemplarsViewName,
 }
@@ -230,7 +231,7 @@ func TestConformantDataset(t *testing.T) {
 		"PASS  views          v_gen_ai_sessions (test-project.telemetry.v_gen_ai_sessions): dry run with a filter on session_start_date compiles",
 		"PASS  iam            traces table permissions (test-project.telemetry.otel_spans): has bigquery.tables.get and bigquery.tables.updateData\n",
 		"PASS  storage_write  default stream (test-project.telemetry.otel_spans): GetWriteStream answered",
-		"\nCONFORMANT: 27 passed, 0 warnings, 0 failed, 0 skipped\n",
+		"\nCONFORMANT: 30 passed, 0 warnings, 0 failed, 0 skipped\n",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout does not contain %q:\n%s", want, stdout)
@@ -262,18 +263,18 @@ func TestJSONReport(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &report); err != nil {
 		t.Fatalf("stdout is not a JSON report: %v\n%s", err, stdout)
 	}
-	// dataset and traces table, 9 trace views (otel_spans_dedup + 8 companion; 6 views/dedup read logs or
+	// dataset and traces table, 12 trace views (otel_spans_dedup + 11 companion; 6 views/dedup read logs or
 	// metrics and are skipped), datasets.get, jobs.create, and traces
 	// table permissions, and the write probe.
-	if !report.Conforms || report.Summary.Pass != 15 || report.Summary.Skip != 6 {
-		t.Errorf("report = %+v, want a conformant report of 15 passes and 6 skips", report)
+	if !report.Conforms || report.Summary.Pass != 18 || report.Summary.Skip != 6 {
+		t.Errorf("report = %+v, want a conformant report of 18 passes and 6 skips", report)
 	}
 	for _, c := range report.Checks {
 		if c.Name == "logs table" || c.Name == "metrics table" || c.Name == "quarantine table" {
 			t.Errorf("traces-only run without quarantine checked the %s", c.Name)
 		}
 	}
-	f.verify(t, 1+9)
+	f.verify(t, 1+12)
 }
 
 func TestNonConformantDataset(t *testing.T) {
@@ -581,7 +582,7 @@ func TestEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
 		}
-		if !strings.Contains(stdout, "CONFORMANT: 27 passed") {
+		if !strings.Contains(stdout, "CONFORMANT: 30 passed") {
 			t.Errorf("unexpected stdout:\n%s", stdout)
 		}
 		f.verify(t, 1+3+len(viewNames))

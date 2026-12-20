@@ -464,6 +464,18 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 			}
 		}
 	}
+	if hasReturn {
+		if gtLoc := regexp.MustCompile(`(?i)\bGRAPH_TABLE\s*\(`).FindStringIndex(cleaned); gtLoc == nil {
+			p.addf("%s: missing GRAPH_TABLE (...) block for RETURN validation", label)
+		} else if graphBody, _, err := pgExtractParenBlock(cleaned[gtLoc[0]:], "GRAPH_TABLE"); err != nil {
+			p.addf("%s: invalid GRAPH_TABLE (...) block: %v", label, err)
+		} else if loc := pgGQLReturnClauseRE.FindStringIndex(graphBody); loc != nil {
+			returnBody := graphBody[loc[1]:]
+			if m := pgGQLHorizAggRE.FindString(returnBody); m != "" {
+				p.addf("%s: horizontal aggregate %q is not allowed directly inside RETURN; compute it via LET before RETURN instead", label, strings.TrimSpace(m))
+			}
+		}
+	}
 	for _, prot := range dfxProtected {
 		if regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(prot) + `\b`).MatchString(cleaned) {
 			p.addf("%s: sample query references CLS-protected column %s", label, prot)
@@ -851,24 +863,31 @@ func pgValidateAll(files dashFileSet) []string {
 		p.addf("%s must not claim outer GRAPH_TABLE predicates are partition-bounded (they narrow the traversal working set without pushing down below GROUP BY / QUALIFY)", dfxDoc)
 	}
 	if tfDDL != nil && dfReadme != "" {
-		tfNormSet := map[string]bool{}
-		for _, qText := range tfSampleQueries {
-			tfNormSet[pgNormalizeSampleGQL(qText)] = true
+		tfNormToName := map[string]string{}
+		for name, qText := range tfSampleQueries {
+			tfNormToName[pgNormalizeSampleGQL(qText)] = name
 		}
 		sqlBlockRE := regexp.MustCompile("(?s)```sql\n(.*?)\n```")
-		foundDFGraphQuery := false
+		foundDFGraphQueries := map[string]bool{}
 		for i, m := range sqlBlockRE.FindAllStringSubmatch(dfReadme, -1) {
 			if !strings.Contains(m[1], "GRAPH_TABLE") {
 				continue
 			}
-			foundDFGraphQuery = true
 			p = append(p, pgValidateSampleGQL(fmt.Sprintf("%s sql block #%d", dfxDoc, i+1), m[1], tfDDL)...)
-			if len(tfNormSet) > 0 && !tfNormSet[pgNormalizeSampleGQL(m[1])] {
+			norm := pgNormalizeSampleGQL(m[1])
+			if name, ok := tfNormToName[norm]; ok {
+				foundDFGraphQueries[name] = true
+			} else if len(tfNormToName) > 0 {
 				p.addf("%s sql block #%d drifted from %s property_graph_sample_queries (must keep exact GQL query parity)", dfxDoc, i+1, pgTerraformFile)
 			}
 		}
-		if !foundDFGraphQuery {
+		if len(foundDFGraphQueries) == 0 {
 			p.addf("%s has no sample GRAPH_TABLE(...) GQL query block", dfxDoc)
+		}
+		for _, name := range slices.Sorted(maps.Keys(tfSampleQueries)) {
+			if !foundDFGraphQueries[name] {
+				p.addf("%s is missing sample GRAPH_TABLE(...) GQL query %q exported by %s property_graph_sample_queries", dfxDoc, name, pgTerraformFile)
+			}
 		}
 	}
 
@@ -1316,6 +1335,27 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 				)
 			},
 			want: "not allowed directly inside COLUMNS (...)",
+		},
+		{
+			name: "terraform_sample_query_horizontal_agg_in_return",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(
+					s,
+					"          total_duration_ms\n      )\n      GROUP BY ancestor_agent, leaf_agent, service_name",
+					"          SUM(e.duration_ms) AS total_duration_ms\n      )\n      GROUP BY ancestor_agent, leaf_agent, service_name",
+					1,
+				)
+			},
+			want: "not allowed directly inside RETURN",
+		},
+		{
+			name: "dataform_graph_missing_has_output",
+			file: pgDataformGraphFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "  hasOutput: true,\n", "", 1)
+			},
+			want: "hasOutput: true",
 		},
 		{
 			name: "cls_protected_column_in_node_view",

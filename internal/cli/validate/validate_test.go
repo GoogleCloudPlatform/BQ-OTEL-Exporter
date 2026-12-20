@@ -497,10 +497,10 @@ var tableLabels = []string{"traces table", "logs table", "metrics table", "quara
 func TestRunConformantDataset(t *testing.T) {
 	f := newFake(t)
 	r := f.run(f.config())
-	// 5 schema checks (dataset and 4 tables), 15 views (3 dedup + 12 companion),
+	// 5 schema checks (dataset and 4 tables), 18 views (3 dedup + 15 companion),
 	// 6 iam checks (datasets.get, jobs.create, and 4 tables), and the write probe.
-	if !r.Conforms || r.Summary != (Summary{Pass: 27}) {
-		t.Fatalf("Conforms = %v, Summary = %+v, want a conformant report of 27 passing checks:%s",
+	if !r.Conforms || r.Summary != (Summary{Pass: 30}) {
+		t.Fatalf("Conforms = %v, Summary = %+v, want a conformant report of 30 passing checks:%s",
 			r.Conforms, r.Summary, listChecks(r))
 	}
 	if r.Project != testProject || r.Dataset != testDataset || r.SchemaVersion != schema.Version {
@@ -637,9 +637,9 @@ func TestRunLogsOnlyDatasetWithoutTraces(t *testing.T) {
 	cfg.SkipQuarantine = true
 	r := f.run(cfg)
 	// dataset + logs table (2 schema) + otel_logs_dedup + otel_logs_as_alllogs (2 views)
-	// + datasets.get + jobs.create + logs table IAM (3 iam) + write stream probe (1) = 8 passing, 13 skipped.
-	if !r.Conforms || r.Summary != (Summary{Pass: 8, Skip: 13}) {
-		t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 8, Skip: 13 for logs-only dataset:%s",
+	// + datasets.get + jobs.create + logs table IAM (3 iam) + write stream probe (1) = 8 passing, 16 skipped.
+	if !r.Conforms || r.Summary != (Summary{Pass: 8, Skip: 16}) {
+		t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 8, Skip: 16 for logs-only dataset:%s",
 			r.Conforms, r.Summary, listChecks(r))
 	}
 	expectCheck(t, r, CategoryViews, schema.LogsAsAllLogsViewName, StatusPass,
@@ -1292,8 +1292,8 @@ func TestRunSignalSubsets(t *testing.T) {
 		}
 		expectCheck(t, r, CategoryViews, schema.GenAILogsViewName, StatusSkip, "this run leaves out logs")
 		expectCheck(t, r, CategoryViews, schema.GenAIMetricExemplarsViewName, StatusPass)
-		if r.Summary != (Summary{Pass: 20, Skip: 3}) {
-			t.Errorf("Summary = %+v, want 20 passes and 3 skips:%s", r.Summary, listChecks(r))
+		if r.Summary != (Summary{Pass: 23, Skip: 3}) {
+			t.Errorf("Summary = %+v, want 23 passes and 3 skips:%s", r.Summary, listChecks(r))
 		}
 	})
 }
@@ -1695,8 +1695,8 @@ func TestRunChecksDedupViewsAndOptionalTVFs(t *testing.T) {
 			f.addRoutine(tvf.name)
 		}
 		r := f.run(f.config())
-		if !r.Conforms || r.Summary != (Summary{Pass: 30}) {
-			t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 30:%s", r.Conforms, r.Summary, listChecks(r))
+		if !r.Conforms || r.Summary != (Summary{Pass: 33}) {
+			t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 33:%s", r.Conforms, r.Summary, listChecks(r))
 		}
 		for _, tvf := range companionTVFs {
 			expectCheck(t, r, CategoryViews, tvf.name, StatusPass, "dry run compiles (estimated 2048 bytes)")
@@ -1768,8 +1768,8 @@ func TestRunChecksDedupViewsAndOptionalTVFs(t *testing.T) {
 			}
 		})
 		r := f.run(f.config())
-		if !r.Conforms || r.Summary != (Summary{Pass: 27, Skip: len(companionTVFs)}) {
-			t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 27, Skip: %d:%s",
+		if !r.Conforms || r.Summary != (Summary{Pass: 30, Skip: len(companionTVFs)}) {
+			t.Fatalf("Conforms = %v, Summary = %+v, want Pass: 30, Skip: %d:%s",
 				r.Conforms, r.Summary, len(companionTVFs), listChecks(r))
 		}
 		for _, tvf := range companionTVFs {

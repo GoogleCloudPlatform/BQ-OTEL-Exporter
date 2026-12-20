@@ -48,6 +48,21 @@ output "v_mcp_tool_usage_table_id" {
   value       = google_bigquery_table.v_mcp_tool_usage.id
 }
 
+output "v_service_spans_table_id" {
+  description = "Fully-qualified v_service_spans view ID"
+  value       = google_bigquery_table.v_service_spans.id
+}
+
+output "v_http_requests_table_id" {
+  description = "Fully-qualified v_http_requests view ID"
+  value       = google_bigquery_table.v_http_requests.id
+}
+
+output "v_error_summary_table_id" {
+  description = "Fully-qualified v_error_summary view ID"
+  value       = google_bigquery_table.v_error_summary.id
+}
+
 output "service_account_email" {
   description = "Service account email for the collector"
   value       = google_service_account.otel_collector.email

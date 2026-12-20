@@ -1106,6 +1106,7 @@
   "companion_views": [
     "otel_logs_as_alllogs",
     "otel_spans_as_allspans",
+    "v_error_summary",
     "v_gen_ai_agent_trajectory",
     "v_gen_ai_logs",
     "v_gen_ai_metric_exemplars",
@@ -1114,8 +1115,10 @@
     "v_gen_ai_sessions",
     "v_gen_ai_spans",
     "v_gen_ai_tool_usage",
+    "v_http_requests",
     "v_mcp_spans",
-    "v_mcp_tool_usage"
+    "v_mcp_tool_usage",
+    "v_service_spans"
   ],
   "companion_tvfs": [
     "tvf_gen_ai_agent_trajectory",
@@ -1130,6 +1133,7 @@
   "companion_view_digests": {
     "otel_logs_as_alllogs": "ead17134002909cf4421a5e057be304b4a881514842c8fb0d58e7f3dbe76ec15",
     "otel_spans_as_allspans": "e4a258808092c22caf8d39b2d74f6d28cee06ba212f7b91b3e0a7ba038899ac6",
+    "v_error_summary": "e82c351549bf3248baf9634741d130b1f928a16ea9b5066704b34f44ba4cf0e0",
     "v_gen_ai_agent_trajectory": "157b14a4123f93e86b1db43fe27537374c376911ce683121834a7c2120c5f2f0",
     "v_gen_ai_logs": "6b7a37f3973170d206cb20fda09ceb36988026701a82a3402e100480975cea19",
     "v_gen_ai_metric_exemplars": "ed382523e885eccc5c730f48b09838183c160940ec0581057b9f1e549c8025d4",
@@ -1138,8 +1142,10 @@
     "v_gen_ai_sessions": "24edcf2c4e979e43b0ac2c69770a376bbeae74842dcc90fad0ff3969bc573be6",
     "v_gen_ai_spans": "c40ff73633c86ed2d11648a7e847e911b37af47465cb03dddc38e7aa448a7fb4",
     "v_gen_ai_tool_usage": "914cc99412223c40f688fad8d290d01d37c03c4ac29f04f97ec49fb8e814f69a",
+    "v_http_requests": "bf024cc3c2ca5c3923004ccafb20fd10765f6e6a187d2449d2d7bdc1f2b46c41",
     "v_mcp_spans": "ace8046f5db168255496c26aed949d131c22a176366adee0373d4883cf3119c0",
-    "v_mcp_tool_usage": "697ee53fad5bfca2c2b445bba330f71eb877d918b6a05466ab89140bf7761e9a"
+    "v_mcp_tool_usage": "697ee53fad5bfca2c2b445bba330f71eb877d918b6a05466ab89140bf7761e9a",
+    "v_service_spans": "d7a236eae67cb5dd1574c345092e418e0aeb9a9ca5f50f07dbfad11a06b1291a"
   },
   "companion_tvf_digests": {
     "tvf_gen_ai_agent_trajectory": "93780c5a8083fc57679dc0ba0cec9e582bad1a3a3cb719b4436a4c5cde2edd37",
