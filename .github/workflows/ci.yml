@@ -542,6 +542,48 @@ jobs:
       - name: Check for known vulnerabilities
         run: govulncheck ./...
 
+  apidiff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="$(tr -d '\r' < go.mod | sed -nE 's/^toolchain[[:space:]]+(go[0-9]+\.[0-9]+(\.[0-9]+)?)[[:space:]]*$/\1/p')"
+          if [ -z "${want}" ] || [ "$(printf '%s\n' "${want}" | wc -l | tr -d ' ')" -ne 1 ]; then
+            echo "::error::go.mod must declare a single toolchain goX.Y.Z directive" >&2
+            exit 1
+          fi
+          got="$(GOTOOLCHAIN=local go version)"
+          printf '%s\n' "${got}"
+          case "${got}" in
+            "go version ${want} "*|"go version ${want}") ;;
+            *)
+              echo "::error::Go toolchain mismatch: got '${got}', want ${want} from go.mod" >&2
+              exit 1
+              ;;
+          esac
+      - name: Check exported root API compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_V1_TAG="$(git -c versionsort.suffix=- tag -l 'v1.*' --sort=-v:refname | LC_ALL=C awk '/^v1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found { print; found = 1 }')"
+          if [[ -n "${LATEST_V1_TAG}" ]]; then
+            echo "Enforcing apidiff against latest canonical v1.* tag: ${LATEST_V1_TAG}"
+            ./scripts/check_apidiff.sh --baseline "${LATEST_V1_TAG}"
+          else
+            echo "No canonical v1.MINOR.PATCH tag found yet; validating apidiff invocation against HEAD."
+            ./scripts/check_apidiff.sh --baseline HEAD
+          fi
+
   # Checks the Terraform module without credentials or a backend: its
   # formatting, and every resource block, including those behind opt-in
   # variables, against the newest provider release versions.tf allows. The

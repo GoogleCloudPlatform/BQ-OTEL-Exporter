@@ -1954,7 +1954,7 @@ var goVersionFileWorkflowJobs = []struct {
 	jobs []string
 }{
 	{".github/workflows/bench-fuzz.yml", []string{"bench", "fuzz"}},
-	{".github/workflows/ci.yml", []string{ciBuildChecksJob, ciBuildCoreJob, ciBuildTestbenchJob, ciBuildRepocheckJob, ciBuildClientCertJob, "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
+	{".github/workflows/ci.yml", []string{"apidiff", ciBuildChecksJob, ciBuildCoreJob, ciBuildTestbenchJob, ciBuildRepocheckJob, ciBuildClientCertJob, "lint", "vulncheck", "terraform-apply", "release-stamping", "cross-os"}},
 	{".github/workflows/contrib-verify.yml", []string{"verify-contrib-gates", "verify-contrib-gates-pr", "verify-contrib-floating-main"}},
 	{".github/workflows/testbench-parity.yml", []string{"testbench-parity"}},
 }

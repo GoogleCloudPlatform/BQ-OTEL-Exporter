@@ -260,8 +260,9 @@ type Writer struct {
 	// recreateEpoch advances with every counted failure, and when an
 	// uncounted generic FailedPrecondition claims the streak's single fresh
 	// stream. Each stream generation records the epoch at which its creation
-	// was admitted.
-	recreateEpoch uint64
+	// was admitted. recreateStreakID advances whenever a fresh streak begins.
+	recreateEpoch    uint64
+	recreateStreakID uint64
 	// recreateLabel is the label of the streak's latest counted failure,
 	// which refused creations report.
 	recreateLabel string
@@ -290,6 +291,10 @@ type Writer struct {
 	// governor refuses no stream creation outside a streak, so neither a clean
 	// acknowledgement nor slot selection takes recreateMu then.
 	recreateStreak atomic.Bool
+
+	// Test-only synchronization hooks; nil in production.
+	beforeAcquireSlotStream func(*streamSlot)
+	onSlotWait              func()
 }
 
 type updatedSchemaState struct {
@@ -309,10 +314,13 @@ var (
 )
 
 type streamCreation struct {
-	done      chan struct{}
-	err       error
-	cancel    context.CancelFunc
-	aborted   bool
+	done   chan struct{}
+	err    error
+	cancel context.CancelFunc
+	// aborted is stored before cancel() is called so settleStreamCreation can
+	// distinguish an internal abort from a backend cancellation without taking
+	// slot.mu.
+	aborted   atomic.Bool
 	completed bool
 	// verdict classifies err when the factory itself failed. The other
 	// creation errors (errWriterClosed, errStreamRetired, the lifecycle
@@ -560,8 +568,10 @@ func anyLiveStream(slots []*streamSlot) bool {
 // creating, ranks below every slot holding one, even a slot whose window is
 // full: the caller drains its own requests or waits for that window, as it
 // would on a single-slot pool. waitOn still counts as open. With no live
-// stream in the pool, a slot without one is chosen as before, and its
-// creation is refused or admitted as the streak's probe.
+// stream in the pool, a cold slot stays open so its creation is refused or
+// admitted as the streak's probe, while another caller's in-flight probe ranks
+// below cold slots so waiting callers get the refusal instead of parking behind
+// it.
 func (w *Writer) selectSlot(
 	slots []*streamSlot, start int, waitOn *streamSlot,
 ) *streamSlot {
@@ -580,16 +590,20 @@ func (w *Writer) selectSlot(
 		rankOpen
 	)
 	effectiveInflight := w.EffectiveMaxInflightRequests()
-	var liveKnown, anyLive, refusedKnown, refused bool
+	var liveKnown, anyLive, govKnown, govRefused, hasLive bool
 	rank := func(s *streamSlot) int {
 		readiness := slotReadinessOf(s, effectiveInflight)
 		if readiness == slotLive || (readiness == slotCreating && s == waitOn) {
 			return rankOpen
 		}
-		if !refusedKnown {
-			refused, refusedKnown = w.creationsRefused() && anyLiveStream(slots), true
+		if !govKnown {
+			govRefused = w.creationsRefused()
+			if govRefused {
+				hasLive = anyLiveStream(slots)
+			}
+			govKnown = true
 		}
-		if refused {
+		if govRefused && hasLive {
 			if readiness == slotBlocked && slotHoldsLiveStream(s) {
 				return rankWaiting
 			}
@@ -599,6 +613,9 @@ func (w *Writer) selectSlot(
 		case slotCold:
 			return rankOpen
 		case slotCreating:
+			if govRefused {
+				return rankWaiting
+			}
 			if !liveKnown {
 				anyLive, liveKnown = anyLiveSlot(slots, effectiveInflight), true
 			}
@@ -638,6 +655,12 @@ func (w *Writer) ensureSlotStream(
 	ctx context.Context, slot *streamSlot,
 ) (*streamGeneration, error) {
 	gen, _, err := w.acquireSlotStream(ctx, slot, true)
+	if err != nil {
+		var refusal *recreateRefusal
+		if errors.As(err, &refusal) {
+			w.logRecreateRefusal(refusal)
+		}
+	}
 	return gen, err
 }
 
@@ -676,10 +699,9 @@ func (w *Writer) acquireSlotStream(
 		}
 
 		if !slot.retiring && slot.creation == nil && slot.activeGenerations < maxActiveStreamGenerations {
-			admission, refusal, warn := w.admitStreamCreation()
+			admission, refusal := w.admitStreamCreation()
 			if refusal != nil {
 				slot.mu.Unlock()
-				w.logRecreateWarning(warn)
 				return nil, false, refusal
 			}
 			w.startSlotStreamCreationLocked(slot, admission)
@@ -726,7 +748,7 @@ func (s *streamSlot) abortStreamCreationLocked(err error) {
 	if c == nil || c.completed {
 		return
 	}
-	c.aborted = true
+	c.aborted.Store(true)
 	c.completed = true
 	c.err = err
 	s.creation = nil
@@ -766,7 +788,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 		)
 
 		slot.mu.Lock()
-		if creation.aborted || creation.completed {
+		if creation.aborted.Load() || creation.completed {
 			slot.mu.Unlock()
 			createCancel()
 			if ms != nil {
@@ -1493,6 +1515,10 @@ func (w *Writer) now() time.Time {
 	return time.Now()
 }
 
+func (w *Writer) usesWallClock() bool {
+	return w.opts.Now == nil && (w.opts.Backpressure == nil || w.opts.Backpressure.opts.Now == nil)
+}
+
 func (w *Writer) observeResultWaitDuration(elapsed time.Duration) {
 	if w.opts.Observer != nil {
 		if elapsed < 0 {
@@ -1855,11 +1881,26 @@ func streamRecreateCooldown(consecutive int) time.Duration {
 	return min(d, streamRecreateCooldownMax)
 }
 
+type recreateRefusalWarnKind uint8
+
+const (
+	recreateRefusalWarnNone recreateRefusalWarnKind = iota
+	recreateRefusalWarnRetryDisabled
+	recreateRefusalWarnHorizon
+	recreateRefusalWarnSingleRecreate
+	recreateRefusalWarnCoolingDown
+)
+
 // recreateRefusal is returned in place of a stream creation the governor
-// does not admit, and carries the verdict for the refused batch.
+// does not admit, and carries the verdict for the refused batch along with
+// any warning deferred until the refusal actually terminates dispatch.
 type recreateRefusal struct {
-	verdict Verdict
-	msg     string
+	verdict   Verdict
+	msg       string
+	warnKind  recreateRefusalWarnKind
+	streakID  uint64
+	notBefore time.Time
+	warn      *recreateWarning
 }
 
 func (r *recreateRefusal) Error() string { return r.msg }
@@ -1900,15 +1941,17 @@ type streamAdmission struct {
 
 // admitStreamCreation decides whether a slot may start creating a stream. It
 // returns the admission to record on the creation, or else the refusal to
-// return in its place and any warning to log once the caller has released
-// slot.mu, which it holds.
+// return in its place. Any warning carried on the refusal is deduplicated and
+// emitted by logRecreateRefusal only if the refusal terminates dispatch, so an
+// internally rerouted refusal neither logs spuriously nor suppresses a later
+// terminal warning.
 //
 // A refusal is Permanent when retries are disabled and the caller
 // quarantines, when the streak has outlived the retry horizon, or when its
 // latest counted failure found the single fresh stream failing the same
 // precondition and the caller quarantines. Otherwise it is retryable: the
 // batch waits out the cooldown, or the probe another slot is running.
-func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal, *recreateWarning) {
+func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 	now := w.now()
 	w.recreateMu.Lock()
 	defer w.recreateMu.Unlock()
@@ -1916,7 +1959,7 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal, *recr
 		if probe {
 			w.recreateProbeInFlight = true
 		}
-		return streamAdmission{epoch: w.recreateEpoch, probe: probe}, nil, nil
+		return streamAdmission{epoch: w.recreateEpoch, probe: probe}, nil
 	}
 	coolingDown := now.Before(w.recreateNotBefore)
 	label := w.recreateLabel
@@ -1924,48 +1967,87 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal, *recr
 		label = LabelInvalidStream
 	}
 	table, consecutive := w.opts.TableID(), w.consecutiveRecreateFailures
-	warn := &recreateWarning{label: label, consecutive: consecutive, outage: w.outageLocked(now)}
-	// terminal refuses the creation permanently, with warning logged the
-	// first time in the streak.
-	terminal := func(msg string, logged *bool, warning string) (streamAdmission, *recreateRefusal, *recreateWarning) {
-		refusal := &recreateRefusal{verdict: Verdict{Class: Permanent, Owner: OwnerExporter, Label: label}, msg: msg}
-		if *logged {
-			return streamAdmission{}, refusal, nil
+	streakID, notBefore := w.recreateStreakID, w.recreateNotBefore
+	outage := w.outageLocked(now)
+	terminal := func(msg string, kind recreateRefusalWarnKind, warning string) (streamAdmission, *recreateRefusal) {
+		return streamAdmission{}, &recreateRefusal{
+			verdict:  Verdict{Class: Permanent, Owner: OwnerExporter, Label: label},
+			msg:      msg,
+			warnKind: kind,
+			streakID: streakID,
+			warn:     &recreateWarning{msg: warning, label: label, consecutive: consecutive, outage: outage},
 		}
-		*logged = true
-		warn.msg = warning
-		return streamAdmission{}, refusal, warn
 	}
 	switch {
 	case w.opts.RetryDisabled && w.opts.QuarantineEnabled:
 		return terminal(fmt.Sprintf("write stream recreation for %s is refused after %d consecutive failures because retries are disabled",
-			table, consecutive), &w.recreateRetryDisabledLogged, recreateRetryDisabledWarning)
+			table, consecutive), recreateRefusalWarnRetryDisabled, recreateRetryDisabledWarning)
 	case w.horizonExpiredLocked(now):
 		return terminal(fmt.Sprintf("write stream outage on %s outlived the %s retry horizon after %d consecutive failures",
-			table, w.opts.RetryHorizon, consecutive), &w.recreateHorizonLogged, recreateHorizonWarning)
+			table, w.opts.RetryHorizon, consecutive), recreateRefusalWarnHorizon, recreateHorizonWarning)
 	case w.singleRecreateExhausted && w.recreateLastSingle && w.opts.QuarantineEnabled:
 		return terminal(fmt.Sprintf("write stream for %s failed a precondition again on a fresh stream; not recreating it after %d consecutive failures",
-			table, consecutive), &w.singleRecreateLogged, singleRecreateWarning)
+			table, consecutive), recreateRefusalWarnSingleRecreate, singleRecreateWarning)
 	case !coolingDown:
 		return streamAdmission{}, &recreateRefusal{
 			verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
 			msg: fmt.Sprintf("write stream recreation for %s is waiting on another stream creation after %d consecutive failures",
 				table, consecutive),
-		}, nil
+		}
 	}
-	wait := w.recreateNotBefore.Sub(now)
-	refusal := &recreateRefusal{
+	wait := notBefore.Sub(now)
+	return streamAdmission{}, &recreateRefusal{
 		verdict: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: label},
 		msg: fmt.Sprintf("write stream recreation for %s is cooling down after %d consecutive failures; retry in %s",
 			table, consecutive, wait),
+		warnKind:  recreateRefusalWarnCoolingDown,
+		streakID:  streakID,
+		notBefore: notBefore,
+		warn: &recreateWarning{
+			msg:         recreateCoolingDownWarning,
+			label:       label,
+			consecutive: consecutive,
+			outage:      outage,
+			retryAfter:  wait,
+		},
 	}
-	if w.recreateRefusalLoggedFor.Equal(w.recreateNotBefore) {
-		return streamAdmission{}, refusal, nil
+}
+
+// logRecreateRefusal commits the one-per-streak/cooldown dedup state for
+// refusal and emits its warning. Call only when refusal terminates dispatch,
+// without holding any slot.mu.
+func (w *Writer) logRecreateRefusal(refusal *recreateRefusal) {
+	if refusal == nil || refusal.warn == nil || refusal.warnKind == recreateRefusalWarnNone {
+		return
 	}
-	w.recreateRefusalLoggedFor = w.recreateNotBefore
-	warn.msg = recreateCoolingDownWarning
-	warn.retryAfter = wait
-	return streamAdmission{}, refusal, warn
+	var warn *recreateWarning
+	w.recreateMu.Lock()
+	if w.consecutiveRecreateFailures > 0 && w.recreateStreakID == refusal.streakID {
+		switch refusal.warnKind {
+		case recreateRefusalWarnRetryDisabled:
+			if !w.recreateRetryDisabledLogged {
+				w.recreateRetryDisabledLogged = true
+				warn = refusal.warn
+			}
+		case recreateRefusalWarnHorizon:
+			if !w.recreateHorizonLogged {
+				w.recreateHorizonLogged = true
+				warn = refusal.warn
+			}
+		case recreateRefusalWarnSingleRecreate:
+			if !w.singleRecreateLogged {
+				w.singleRecreateLogged = true
+				warn = refusal.warn
+			}
+		case recreateRefusalWarnCoolingDown:
+			if w.recreateNotBefore.Equal(refusal.notBefore) && !w.recreateRefusalLoggedFor.Equal(refusal.notBefore) {
+				w.recreateRefusalLoggedFor = refusal.notBefore
+				warn = refusal.warn
+			}
+		}
+	}
+	w.recreateMu.Unlock()
+	w.logRecreateWarning(warn)
 }
 
 // creationGateLocked reports whether the governor refuses a stream creation
@@ -1982,14 +2064,28 @@ func (w *Writer) creationGateLocked(now time.Time) (refused, probe bool) {
 // creation now. It refuses none outside a streak, so the check takes no lock
 // then.
 func (w *Writer) creationsRefused() bool {
+	refused, _ := w.creationRefusalWait()
+	return refused
+}
+
+// creationRefusalWait reports whether the governor refuses stream creation now
+// and, when a cooldown alone is holding creations back (no probe in flight),
+// how long remains until that cooldown expires.
+func (w *Writer) creationRefusalWait() (refused bool, retryAfter time.Duration) {
 	if !w.recreateStreak.Load() {
-		return false
+		return false, 0
 	}
 	now := w.now()
 	w.recreateMu.Lock()
 	defer w.recreateMu.Unlock()
-	refused, _ := w.creationGateLocked(now)
-	return refused
+	refused, probe := w.creationGateLocked(now)
+	if !refused {
+		return false, 0
+	}
+	if (!probe || !w.recreateProbeInFlight) && now.Before(w.recreateNotBefore) {
+		return true, w.recreateNotBefore.Sub(now)
+	}
+	return true, 0
 }
 
 // outageLocked returns how long the current streak has lasted, never less
@@ -2027,6 +2123,7 @@ func (w *Writer) governRecreateLocked(v Verdict, genEpoch uint64, now time.Time)
 	if counted {
 		if w.consecutiveRecreateFailures == 0 {
 			w.recreateOutageSince = now
+			w.recreateStreakID++
 		}
 		w.consecutiveRecreateFailures++
 		w.recreateEpoch++
@@ -2106,11 +2203,12 @@ func (w *Writer) governRecreateLocked(v Verdict, genEpoch uint64, now time.Time)
 // against the streak like one whose appends fail, and a probe makes way for
 // the next. A probe that fails otherwise while the streak lasts does not
 // count, but restarts the cooldown if it has passed, so the next probe waits
-// the streak's current step. A probe admitted before the streak's latest
-// epoch advance, even in an earlier streak, restarts nothing: whatever
-// advanced the epoch is newer news of the outage, and the streak's latest
-// counted failure already set the cooldown. It returns the verdict for a
-// non-nil err.
+// the streak's current step; cancellation returned after an internal abort
+// (abortStreamCreationLocked) still releases the probe without restarting a
+// cooldown step. A probe admitted before the streak's latest epoch advance,
+// even in an earlier streak, restarts nothing: whatever advanced the epoch is
+// newer news of the outage, and the streak's latest counted failure already
+// set the cooldown. It returns the verdict for a non-nil err.
 func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdict {
 	var v Verdict
 	if err != nil {
@@ -2125,7 +2223,8 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 	switch {
 	case v.StreamRecreate:
 		v, _, warn = w.governRecreateLocked(v, creation.recreateEpoch, now)
-	case err != nil && creation.recreateEpoch == w.recreateEpoch &&
+	case err != nil && (!creation.aborted.Load() || v.Label != LabelCanceled) &&
+		creation.recreateEpoch == w.recreateEpoch &&
 		w.consecutiveRecreateFailures > 0 && !now.Before(w.recreateNotBefore):
 		step := max(streamRecreateCooldown(w.consecutiveRecreateFailures), streamRecreateCooldownBase)
 		w.recreateNotBefore = now.Add(step)
@@ -2325,9 +2424,10 @@ func removeInflight(inflight []pendingAppend, idx int) (pendingAppend, []pending
 	return p, inflight[:len(inflight)-1]
 }
 
-// waitAnyChannel blocks until any non-nil channel in signals closes or ctx is
-// canceled, returning true if ctx.Done() fired. It never spawns goroutines.
-func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone bool) {
+// waitAnyChannel blocks until any non-nil channel in signals closes, wake
+// receives a tick, or ctx is canceled, returning true if ctx.Done() fired.
+// It never spawns goroutines.
+func waitAnyChannel(ctx context.Context, signals []<-chan struct{}, wake <-chan time.Time) (ctxDone bool) {
 	if len(signals) <= 8 {
 		var (
 			ch    [8]<-chan struct{}
@@ -2339,7 +2439,7 @@ func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone boo
 				valid++
 			}
 		}
-		if valid == 0 {
+		if valid == 0 && wake == nil {
 			return false
 		}
 		ctxCh := ctx.Done()
@@ -2360,12 +2460,14 @@ func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone boo
 			return false
 		case <-ch[7]:
 			return false
+		case <-wake:
+			return false
 		case <-ctxCh:
 			return true
 		}
 	}
 
-	cases := make([]reflect.SelectCase, 0, len(signals)+1)
+	cases := make([]reflect.SelectCase, 0, len(signals)+2)
 	for _, s := range signals {
 		if s != nil {
 			cases = append(cases, reflect.SelectCase{
@@ -2373,6 +2475,12 @@ func waitAnyChannel(ctx context.Context, signals []<-chan struct{}) (ctxDone boo
 				Chan: reflect.ValueOf(s),
 			})
 		}
+	}
+	if wake != nil {
+		cases = append(cases, reflect.SelectCase{
+			Dir:  reflect.SelectRecv,
+			Chan: reflect.ValueOf(wake),
+		})
 	}
 	if len(cases) == 0 {
 		return false
@@ -2470,13 +2578,28 @@ func (w *Writer) waitForAnySlotOrBytes(
 	if allClosed {
 		return errWriterClosed
 	}
-	if cold && (!live || !w.creationsRefused()) {
+	var wake <-chan time.Time
+	if cold {
+		if !live {
+			return nil
+		}
+		refused, retryAfter := w.creationRefusalWait()
+		if !refused {
+			return nil
+		}
+		if retryAfter > 0 && w.usesWallClock() {
+			timer := time.NewTimer(retryAfter)
+			defer timer.Stop()
+			wake = timer.C
+		}
+	}
+	if len(signals) == 0 && wake == nil {
 		return nil
 	}
-	if len(signals) == 0 {
-		return nil
+	if w.onSlotWait != nil {
+		w.onSlotWait()
 	}
-	if waitAnyChannel(ctx, signals) {
+	if waitAnyChannel(ctx, signals, wake) {
 		return ctx.Err()
 	}
 	return nil
@@ -2790,12 +2913,27 @@ dispatch:
 			slot = w.selectSlot(slots, slotStart, waitOn)
 			gen = slotGens[slot.index]
 			if gen == nil {
+				if w.beforeAcquireSlotStream != nil {
+					w.beforeAcquireSlotStream(slot)
+				}
 				var (
 					ensured bool
 					serr    error
 				)
 				gen, ensured, serr = w.acquireSlotStream(ctx, slot, len(inflight) == 0)
 				if serr != nil {
+					var refusal *recreateRefusal
+					if errors.As(serr, &refusal) {
+						if len(slots) > 1 && anyLiveStream(slots) {
+							if err := ctx.Err(); err != nil {
+								fail(w.classifyPreDispatchFailure(ctx, err), err)
+								break dispatch
+							}
+							kicked = nil
+							continue
+						}
+						w.logRecreateRefusal(refusal)
+					}
 					fail(w.classifyPreDispatchFailure(ctx, serr), serr)
 					break dispatch
 				}
