@@ -28,8 +28,9 @@ type fakeRoutedWriter struct {
 	inFlight      int32
 	closedWhileIn atomic.Bool
 
-	onAppend func(ctx context.Context, rows [][]byte) AppendOutcome
-	onClose  func()
+	onAppend  func(ctx context.Context, rows [][]byte) AppendOutcome
+	onClose   func()
+	onCloseCt func(ctx context.Context) error
 }
 
 func (f *fakeRoutedWriter) Append(ctx context.Context, rows [][]byte) AppendOutcome {
@@ -56,7 +57,7 @@ func (f *fakeRoutedWriter) Close() error {
 	return f.CloseContext(context.Background())
 }
 
-func (f *fakeRoutedWriter) CloseContext(_ context.Context) error {
+func (f *fakeRoutedWriter) CloseContext(ctx context.Context) error {
 	if atomic.LoadInt32(&f.inFlight) > 0 {
 		f.closedWhileIn.Store(true)
 	}
@@ -64,7 +65,11 @@ func (f *fakeRoutedWriter) CloseContext(_ context.Context) error {
 	f.closed = true
 	f.closeCount++
 	cb := f.onClose
+	cbCtx := f.onCloseCt
 	f.mu.Unlock()
+	if cbCtx != nil {
+		return cbCtx(ctx)
+	}
 	if cb != nil {
 		cb()
 	}
@@ -84,7 +89,7 @@ func (f *fakeRoutedWriter) closeCalls() int {
 }
 
 func TestRouterLRUEvictionAndStreamCap(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
 		mu      sync.Mutex
@@ -149,7 +154,7 @@ func TestRouterLRUEvictionAndStreamCap(t *testing.T) {
 }
 
 func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	appendStarted := make(chan struct{})
 	releaseAppend := make(chan struct{})
@@ -247,7 +252,7 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 }
 
 func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	appendStarted := make(chan struct{})
 	releaseAppend := make(chan struct{})
@@ -308,7 +313,7 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 }
 
 func TestRouterIdleTTLExpiration(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
 		mu      sync.Mutex
@@ -358,7 +363,7 @@ func TestRouterIdleTTLExpiration(t *testing.T) {
 }
 
 func TestRouterConcurrentAppendsAndEvictionRaceFree(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
 		mu      sync.Mutex
@@ -420,7 +425,7 @@ func TestRouterConcurrentAppendsAndEvictionRaceFree(t *testing.T) {
 }
 
 func TestRouterStrictConcurrencyCapNeverExceedsMaxDestinations(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
 		mu              sync.Mutex
@@ -494,7 +499,7 @@ func TestRouterStrictConcurrencyCapNeverExceedsMaxDestinations(t *testing.T) {
 }
 
 func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
 		mu            sync.Mutex
@@ -566,4 +571,360 @@ func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
 	r.SweepIdle(context.Background())
 	assert.Equal(t, 0, r.Len())
 	assert.True(t, wa.isClosed())
+}
+
+func TestWriterLeaseRejectsAppendAfterRelease(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var fw *fakeRoutedWriter
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			fw = &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+			return fw
+		},
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	lease, err := r.Acquire(context.Background(), dest)
+	require.NoError(t, err)
+
+	// Release is idempotent; subsequent Append must fail without touching writer.
+	lease.Release()
+	lease.Release()
+
+	out := lease.Append(context.Background(), [][]byte{[]byte("row")})
+	require.Error(t, out.Err)
+	assert.ErrorContains(t, out.Err, "released")
+	assert.Equal(t, 0, out.AcknowledgedRows)
+	require.NotNil(t, fw)
+	fw.mu.Lock()
+	assert.Empty(t, fw.appends)
+	fw.mu.Unlock()
+}
+
+func TestRouterAcquireAndCloseContextRespectCallerDeadlines(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	closeStarted := make(chan struct{}, 4)
+	releaseClose := make(chan struct{})
+	var closeOnce sync.Once
+	defer closeOnce.Do(func() { close(releaseClose) })
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 1,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{
+				key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
+				onCloseCt: func(ctx context.Context) error {
+					select {
+					case closeStarted <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseClose:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+		},
+	})
+
+	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
+	destB := DestinationKey{Project: "p", Dataset: "d", Table: "b"}
+
+	out := r.Append(context.Background(), destA, [][]byte{[]byte("a")})
+	require.NoError(t, out.Err)
+
+	// Acquire for destB must evict destA, whose CloseContext blocks; caller's
+	// 100ms deadline must be honored promptly instead of hanging.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := r.Acquire(shortCtx, destB)
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, 450*time.Millisecond, "Acquire must bound slow victim eviction by caller ctx")
+	assert.Equal(t, 1, r.ActiveStreamCount(), "closing victim must still count against liveWriters")
+
+	// CloseContext with a short deadline must also return promptly and cancel
+	// slow background eviction closes so no goroutines leak.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer closeCancel()
+	startClose := time.Now()
+	err = r.CloseContext(closeCtx)
+	closeElapsed := time.Since(startClose)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, closeElapsed, 450*time.Millisecond, "CloseContext must bound shutdown by caller ctx")
+
+	closeOnce.Do(func() { close(releaseClose) })
+	require.NoError(t, r.Close())
+}
+
+func TestRouterCancelledReadyWaiterReleasesInFlight(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	newStarted := make(chan struct{})
+	releaseNew := make(chan struct{})
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			close(newStarted)
+			<-releaseNew
+			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+		},
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	leaderDone := make(chan *WriterLease, 1)
+	go func() {
+		l, err := r.Acquire(context.Background(), dest)
+		assert.NoError(t, err)
+		leaderDone <- l
+	}()
+
+	<-newStarted
+
+	followerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := r.Acquire(followerCtx, dest)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	close(releaseNew)
+	leaderLease := <-leaderDone
+	leaderLease.Release()
+
+	// Entry must now be idle (inFlight == 0) and cleanly evictable / closable.
+	require.NoError(t, r.Close())
+	assert.Equal(t, 0, r.ActiveStreamCount())
+}
+
+func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var (
+		mu          sync.Mutex
+		now         = time.Unix(1_700_000_000, 0)
+		created     int
+		openForDest int
+		maxOpenDest int
+	)
+	closeStarted := make(chan struct{}, 1)
+	releaseClose := make(chan struct{})
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		IdleTTL:         time.Second,
+		SweepInterval:   time.Hour,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			mu.Lock()
+			created++
+			idx := created
+			openForDest++
+			if openForDest > maxOpenDest {
+				maxOpenDest = openForDest
+			}
+			mu.Unlock()
+			return &fakeRoutedWriter{
+				key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
+				onCloseCt: func(ctx context.Context) error {
+					if idx == 1 {
+						close(closeStarted)
+						select {
+						case <-releaseClose:
+						case <-ctx.Done():
+						}
+					}
+					mu.Lock()
+					openForDest--
+					mu.Unlock()
+					return nil
+				},
+			}
+		},
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+
+	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
+	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("1")}).Err)
+
+	// Trigger idle eviction of destA in background so closingCount[destA] > 0.
+	mu.Lock()
+	now = now.Add(10 * time.Second)
+	mu.Unlock()
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		r.SweepIdle(context.Background())
+	}()
+	<-closeStarted
+
+	// Re-acquiring destA while its prior writer is closing must wait (not open a
+	// second concurrent writer for destA) and respect ctx cancellation.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := r.Acquire(shortCtx, destA)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	reacquireDone := make(chan *WriterLease, 1)
+	go func() {
+		l, aErr := r.Acquire(context.Background(), destA)
+		assert.NoError(t, aErr)
+		reacquireDone <- l
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(releaseClose)
+	<-sweepDone
+
+	lease := <-reacquireDone
+	lease.Release()
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, created)
+	assert.Equal(t, 1, maxOpenDest, "never open two concurrent writers for the same destination")
+}
+
+func TestRouterCloseContextWaitsForActiveLeaseRelease(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+		},
+	})
+
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	lease, err := r.Acquire(context.Background(), dest)
+	require.NoError(t, err)
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- r.CloseContext(context.Background())
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("CloseContext returned before active lease was released: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	lease.Release()
+	require.NoError(t, <-closeDone)
+	assert.Equal(t, 0, r.ActiveStreamCount())
+}
+
+func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
+	destB := DestinationKey{Project: "p", Dataset: "d", Table: "b"}
+	destC := DestinationKey{Project: "p", Dataset: "d", Table: "c"}
+	destD := DestinationKey{Project: "p", Dataset: "d", Table: "d"}
+
+	closeAStarted := make(chan struct{}, 1)
+	releaseCloseA := make(chan struct{})
+	var (
+		closeOnce    sync.Once
+		createdByKey sync.Map
+		closeCountA  atomic.Int32
+		closeCountB  atomic.Int32
+		closeCountC  atomic.Int32
+	)
+	defer closeOnce.Do(func() { close(releaseCloseA) })
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 3,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+			if val, ok := createdByKey.Load(k); ok {
+				val.(*atomic.Int32).Add(1)
+			} else {
+				c := &atomic.Int32{}
+				c.Store(1)
+				createdByKey.Store(k, c)
+			}
+			return &fakeRoutedWriter{
+				key: k,
+				onCloseCt: func(ctx context.Context) error {
+					switch k {
+					case destA:
+						closeCountA.Add(1)
+						select {
+						case closeAStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-releaseCloseA:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					case destB:
+						closeCountB.Add(1)
+					case destC:
+						closeCountC.Add(1)
+					}
+					return nil
+				},
+			}
+		},
+	})
+	defer func() {
+		closeOnce.Do(func() { close(releaseCloseA) })
+		require.NoError(t, r.Close())
+	}()
+
+	// Populate 3 slots: destA (oldest idle), destB (healthy idle), destC (active lease).
+	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+	require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+	leaseC, err := r.Acquire(context.Background(), destC)
+	require.NoError(t, err)
+
+	// Acquire destD: evicts LRU idle victim destA asynchronously and waits for its slot.
+	acquireDone := make(chan *WriterLease, 1)
+	go func() {
+		l, aErr := r.Acquire(context.Background(), destD)
+		assert.NoError(t, aErr)
+		acquireDone <- l
+	}()
+
+	<-closeAStarted
+
+	// Unrelated release of destC fires notifyLocked() before destA finishes closing.
+	// Acquire must NOT wake up and evict healthy idle destB or destC.
+	leaseC.Release()
+	time.Sleep(50 * time.Millisecond)
+
+	assert.Equal(t, int32(1), closeCountA.Load(), "exactly one victim close should be started for one needed slot")
+	assert.Equal(t, int32(0), closeCountB.Load(), "healthy idle tenant b must not be over-evicted while victim a is still closing")
+	assert.Equal(t, int32(0), closeCountC.Load(), "healthy recently-released tenant c must not be over-evicted while victim a is still closing")
+
+	// Healthy tenant b continues appending on its existing writer without churn.
+	outB := r.Append(context.Background(), destB, [][]byte{[]byte("b2")})
+	require.NoError(t, outB.Err)
+	assert.Equal(t, 1, outB.AcknowledgedRows)
+	bCount, _ := createdByKey.Load(destB)
+	assert.Equal(t, int32(1), bCount.(*atomic.Int32).Load(), "healthy tenant b must not reopen a new writer")
+
+	closeOnce.Do(func() { close(releaseCloseA) })
+	leaseD := <-acquireDone
+	leaseD.Release()
 }

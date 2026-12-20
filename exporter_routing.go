@@ -14,6 +14,8 @@ import (
 	stdhttp "net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,6 +41,7 @@ import (
 const (
 	maxIntendedDestinationBytes = 256
 	defaultDestNegCacheTTL      = 30 * time.Second
+	maxRoutedBatchConcurrency   = 16
 )
 
 // signalRouter is the narrow multi-destination append surface used when
@@ -172,6 +175,45 @@ func (e *signalExporter) sanitizeIntendedDestination(raw string) string {
 	return b.String()
 }
 
+func (e *signalExporter) intendedDestinationFor(dest bqi.DestinationKey) string {
+	if cached, ok := e.routeIntended[dest]; ok {
+		return cached
+	}
+	return e.sanitizeIntendedDestination(dest.TableID())
+}
+
+// runRoutedPartitions executes fn(0..n-1) inline for a single destination or
+// across a bounded worker pool for multi-destination batches so one slow or
+// stalled tenant cannot head-of-line block healthy co-batched tenants.
+func runRoutedPartitions(n int, fn func(i int)) {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		fn(0)
+		return
+	}
+	workers := min(n, maxRoutedBatchConcurrency)
+	var (
+		nextIdx atomic.Int64
+		wg      sync.WaitGroup
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // permanentPrepareError marks a deterministic local destination-preparation
 // failure (such as missing dataset/table with auto_create disabled or an
 // incompatible existing table schema/label contract) so routing classifies it
@@ -224,8 +266,12 @@ func isTLSCertVerificationError(err error) bool {
 		errors.As(err, &unhandledExt)
 }
 
+func normalizeAPIReason(reason string) string {
+	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(reason)), "_", "")
+}
+
 func isQuotaAPIReason(reason string) bool {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
+	switch normalizeAPIReason(reason) {
 	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
 		return true
 	default:
@@ -234,18 +280,20 @@ func isQuotaAPIReason(reason string) bool {
 }
 
 func classifyBQReason(reason string) (permanent bool, label string, matched bool) {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
+	switch normalizeAPIReason(reason) {
 	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
 		return false, bqi.LabelQuota, true
 	case "backenderror", "internalerror":
 		return false, bqi.LabelInternal, true
+	case "conflict", "duplicate", "aborted":
+		return false, bqi.LabelUnavailable, true
 	case "stopped":
 		return false, bqi.LabelCanceled, true
 	case "accessdenied":
 		return true, bqi.LabelPermission, true
 	case "notfound":
 		return true, bqi.LabelInvalidStream, true
-	case "invalid", "invalidquery", "duplicate":
+	case "invalid", "invalidquery":
 		return true, bqi.LabelInvalidArgument, true
 	default:
 		return false, "", false
@@ -336,7 +384,9 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	}
 
 	switch {
-	case httpCode == stdhttp.StatusRequestTimeout:
+	case httpCode == stdhttp.StatusRequestTimeout,
+		httpCode == stdhttp.StatusConflict,
+		httpCode == stdhttp.StatusPreconditionFailed:
 		return false, bqi.LabelUnavailable
 	case httpCode == stdhttp.StatusTooManyRequests:
 		return false, bqi.LabelQuota
@@ -357,7 +407,6 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case httpCode == stdhttp.StatusNotFound:
 		return true, bqi.LabelInvalidStream
 	case httpCode == stdhttp.StatusBadRequest,
-		httpCode == stdhttp.StatusPreconditionFailed,
 		httpCode == stdhttp.StatusNotImplemented:
 		return true, bqi.LabelInvalidArgument
 	case httpCode == stdhttp.StatusBadGateway,
@@ -380,6 +429,9 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case codes.Canceled:
 		return false, bqi.LabelCanceled
 	case codes.PermissionDenied:
+		if hasAPIErr && isQuotaAPIReason(apiErr.Reason()) {
+			return false, bqi.LabelQuota
+		}
 		return true, bqi.LabelPermission
 	case codes.NotFound:
 		return true, bqi.LabelInvalidStream
@@ -635,16 +687,18 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 	}
 
 	router := e.activeRouter()
-	var (
-		retryErrs []error
-		permErrs  []error
-		retryTD   = ptrace.NewTraces()
+	type partitionResult struct {
+		retryErr  error
+		permErr   error
+		retryData ptrace.Traces
 		hasRetry  bool
-	)
-	for _, dest := range order {
+	}
+	results := make([]partitionResult, len(order))
+	runRoutedPartitions(len(order), func(i int) {
+		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
-		intended := e.sanitizeIntendedDestination(destID)
+		intended := e.intendedDestinationFor(dest)
 		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
 			perm, errLabel := classifyDestinationPrepareError(err)
 			if perm {
@@ -660,34 +714,48 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 				}
 				e.logger.Error("routed destination preparation failed permanently",
 					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-				permErrs = append(permErrs, err)
-				continue
+				results[i].permErr = err
+				return
 			}
 			e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning spans for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryErrs = append(retryErrs, err)
-			part.data.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
-			hasRetry = true
-			continue
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
 		err := e.pushTraceBatch(ctx, part.data, appender, destID, intended)
 		if err == nil {
-			continue
+			return
 		}
 		if consumererror.IsPermanent(err) {
-			permErrs = append(permErrs, err)
-			continue
+			results[i].permErr = err
+			return
 		}
-		retryErrs = append(retryErrs, err)
 		var te consumererror.Traces
 		if errors.As(err, &te) {
-			te.Data().ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+			results[i] = partitionResult{retryErr: err, retryData: te.Data(), hasRetry: true}
 		} else {
-			part.data.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
-		hasRetry = true
+	})
+
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryTD   = ptrace.NewTraces()
+		hasRetry  bool
+	)
+	for i := range results {
+		res := &results[i]
+		if res.permErr != nil {
+			permErrs = append(permErrs, res.permErr)
+		}
+		if res.hasRetry {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+			hasRetry = true
+		}
 	}
 
 	if hasRetry {
@@ -755,16 +823,18 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 	}
 
 	router := e.activeRouter()
-	var (
-		retryErrs []error
-		permErrs  []error
-		retryLD   = plog.NewLogs()
+	type partitionResult struct {
+		retryErr  error
+		permErr   error
+		retryData plog.Logs
 		hasRetry  bool
-	)
-	for _, dest := range order {
+	}
+	results := make([]partitionResult, len(order))
+	runRoutedPartitions(len(order), func(i int) {
+		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
-		intended := e.sanitizeIntendedDestination(destID)
+		intended := e.intendedDestinationFor(dest)
 		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
 			perm, errLabel := classifyDestinationPrepareError(err)
 			if perm {
@@ -780,34 +850,48 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 				}
 				e.logger.Error("routed destination preparation failed permanently",
 					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-				permErrs = append(permErrs, err)
-				continue
+				results[i].permErr = err
+				return
 			}
 			e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning logs for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryErrs = append(retryErrs, err)
-			part.data.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
-			hasRetry = true
-			continue
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
 		err := e.pushLogBatch(ctx, part.data, appender, destID, intended)
 		if err == nil {
-			continue
+			return
 		}
 		if consumererror.IsPermanent(err) {
-			permErrs = append(permErrs, err)
-			continue
+			results[i].permErr = err
+			return
 		}
-		retryErrs = append(retryErrs, err)
 		var le consumererror.Logs
 		if errors.As(err, &le) {
-			le.Data().ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+			results[i] = partitionResult{retryErr: err, retryData: le.Data(), hasRetry: true}
 		} else {
-			part.data.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
-		hasRetry = true
+	})
+
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryLD   = plog.NewLogs()
+		hasRetry  bool
+	)
+	for i := range results {
+		res := &results[i]
+		if res.permErr != nil {
+			permErrs = append(permErrs, res.permErr)
+		}
+		if res.hasRetry {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+			hasRetry = true
+		}
 	}
 
 	if hasRetry {
@@ -873,16 +957,18 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 	}
 
 	router := e.activeRouter()
-	var (
-		retryErrs []error
-		permErrs  []error
-		retryMD   = pmetric.NewMetrics()
+	type partitionResult struct {
+		retryErr  error
+		permErr   error
+		retryData pmetric.Metrics
 		hasRetry  bool
-	)
-	for _, dest := range order {
+	}
+	results := make([]partitionResult, len(order))
+	runRoutedPartitions(len(order), func(i int) {
+		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
-		intended := e.sanitizeIntendedDestination(destID)
+		intended := e.intendedDestinationFor(dest)
 		if err := e.ensureRoutedDestination(ctx, dest); err != nil {
 			perm, errLabel := classifyDestinationPrepareError(err)
 			if perm {
@@ -898,34 +984,48 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 				}
 				e.logger.Error("routed destination preparation failed permanently",
 					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-				permErrs = append(permErrs, err)
-				continue
+				results[i].permErr = err
+				return
 			}
 			e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning metrics for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryErrs = append(retryErrs, err)
-			part.data.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
-			hasRetry = true
-			continue
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
 		err := e.pushMetricBatch(ctx, part.data, appender, destID, intended)
 		if err == nil {
-			continue
+			return
 		}
 		if consumererror.IsPermanent(err) {
-			permErrs = append(permErrs, err)
-			continue
+			results[i].permErr = err
+			return
 		}
-		retryErrs = append(retryErrs, err)
 		var me consumererror.Metrics
 		if errors.As(err, &me) {
-			me.Data().ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+			results[i] = partitionResult{retryErr: err, retryData: me.Data(), hasRetry: true}
 		} else {
-			part.data.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
-		hasRetry = true
+	})
+
+	var (
+		retryErrs []error
+		permErrs  []error
+		retryMD   = pmetric.NewMetrics()
+		hasRetry  bool
+	)
+	for i := range results {
+		res := &results[i]
+		if res.permErr != nil {
+			permErrs = append(permErrs, res.permErr)
+		}
+		if res.hasRetry {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+			hasRetry = true
+		}
 	}
 
 	if hasRetry {

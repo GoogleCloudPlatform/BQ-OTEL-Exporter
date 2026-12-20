@@ -377,6 +377,42 @@ func TestValidateRoutingRejects(t *testing.T) {
 			},
 			want: "auto_create.companion_tvfs",
 		},
+		"alias with leading whitespace": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				d := validDest()
+				d.Alias = " tenant-a"
+				c.Routing.AllowedDestinations = []RoutingDestination{d}
+			},
+			want: "whitespace or control characters",
+		},
+		"alias with embedded space": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				d := validDest()
+				d.Alias = "tenant a"
+				c.Routing.AllowedDestinations = []RoutingDestination{d}
+			},
+			want: "whitespace or control characters",
+		},
+		"alias with control character": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				d := validDest()
+				d.Alias = "tenant\na"
+				c.Routing.AllowedDestinations = []RoutingDestination{d}
+			},
+			want: "whitespace or control characters",
+		},
+		"blank alias": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				d := validDest()
+				d.Alias = "   "
+				c.Routing.AllowedDestinations = []RoutingDestination{d}
+			},
+			want: "whitespace or control characters",
+		},
 	}
 
 	for name, tc := range tests {

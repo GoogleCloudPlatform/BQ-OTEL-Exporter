@@ -26,6 +26,8 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componentstatus"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/consumer/consumererror"
@@ -41,6 +43,9 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -1333,8 +1338,44 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			wantLabel: bqi.LabelInvalidArgument,
 		},
 		{
-			name:      "bq_error_duplicate_permanent",
+			name:      "bq_error_duplicate_transient_conflict",
 			err:       &bq.Error{Reason: "duplicate", Message: "duplicate"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "bq_error_conflict_transient",
+			err:       &bq.Error{Reason: "conflict", Message: "conflict"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "bq_error_upper_snake_rate_limit_exceeded_transient",
+			err:       &bq.Error{Reason: "RATE_LIMIT_EXCEEDED", Message: "slow down"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "bq_error_upper_snake_backend_error_transient",
+			err:       &bq.Error{Reason: "BACKEND_ERROR", Message: "backend"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelInternal,
+		},
+		{
+			name:      "bq_error_upper_snake_access_denied_permanent",
+			err:       &bq.Error{Reason: "ACCESS_DENIED", Message: "denied"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelPermission,
+		},
+		{
+			name:      "bq_error_upper_snake_not_found_permanent",
+			err:       &bq.Error{Reason: "NOT_FOUND", Message: "missing"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidStream,
+		},
+		{
+			name:      "bq_error_upper_snake_invalid_query_permanent",
+			err:       &bq.Error{Reason: "INVALID_QUERY", Message: "bad sql"},
 			wantPerm:  true,
 			wantLabel: bqi.LabelInvalidArgument,
 		},
@@ -1345,10 +1386,77 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			wantLabel: bqi.LabelUnavailable,
 		},
 		{
+			name:      "http_409_conflict_transient",
+			err:       &googleapi.Error{Code: 409, Message: "already exists"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name:      "http_412_precondition_failed_etag_transient",
+			err:       &googleapi.Error{Code: 412, Message: "etag mismatch"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
 			name:      "http_403_rate_limit_exceeded_transient_quota",
 			err:       &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "rateLimitExceeded"}}},
 			wantPerm:  false,
 			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_upper_snake_rate_limit_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "RATE_LIMIT_EXCEEDED"}}},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_upper_snake_user_rate_limit_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "USER_RATE_LIMIT_EXCEEDED"}}},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_upper_snake_quota_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Errors: []googleapi.ErrorItem{{Reason: "QUOTA_EXCEEDED"}}},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_aip193_errorinfo_rate_limit_exceeded_transient_quota",
+			err: func() error {
+				st, err := status.New(codes.PermissionDenied, "rate limit").WithDetails(&errdetails.ErrorInfo{
+					Reason: "RATE_LIMIT_EXCEEDED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return fmt.Errorf("wrap: %w", st.Err())
+			}(),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_aip193_json_errorinfo_rate_limit_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Message: "rate limit", Body: `{"error":{"code":403,"message":"rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_aip193_json_errorinfo_quota_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Message: "quota exceeded", Body: `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "http_403_aip193_json_errorinfo_user_rate_limit_exceeded_transient_quota",
+			err:       &googleapi.Error{Code: 403, Message: "user rate limit", Body: `{"error":{"code":403,"message":"user rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "context_deadline_exceeded_transient",
+			err:       fmt.Errorf("prepare timed out: %w", context.DeadlineExceeded),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
 		},
 		{
 			name:      "http_403_user_rate_limit_exceeded_transient_quota",
@@ -1704,6 +1812,424 @@ func TestDynamicRoutingLatePushAfterShutdownDoesNotRacePrepareWG(t *testing.T) {
 	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 	err = exp.ensureRoutedDestination(context.Background(), destA)
 	require.ErrorIs(t, err, errWriterClosed)
+}
+
+type syncStatusHost struct {
+	mu     sync.Mutex
+	events []*componentstatus.Event
+}
+
+func (h *syncStatusHost) GetExtensions() map[component.ID]component.Component { return nil }
+
+func (h *syncStatusHost) Report(ev *componentstatus.Event) {
+	h.mu.Lock()
+	h.events = append(h.events, ev)
+	h.mu.Unlock()
+}
+
+func (h *syncStatusHost) statuses() []componentstatus.Status {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]componentstatus.Status, len(h.events))
+	for i, ev := range h.events {
+		out[i] = ev.Status()
+	}
+	return out
+}
+
+func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	t.Run("traces_stalled_append_does_not_block_healthy_tenant", func(t *testing.T) {
+		cfg := routingTestConfig(false, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: "otel_spans"}
+		exp.destReady = map[bqi.DestinationKey]bool{destA: true, destB: true}
+
+		var ackedB atomic.Int32
+		fr := newFakeSignalRouter()
+		fr.onAppend = func(ctx context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+			if dest == destA {
+				<-ctx.Done()
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			if ctx.Err() != nil {
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			ackedB.Add(int32(len(rows)))
+			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+		}
+		exp.router = fr
+
+		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+		td := ptrace.NewTraces()
+		rsA := td.ResourceSpans().AppendEmpty()
+		rsA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		spA := rsA.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		spA.SetTraceID([16]byte{1})
+		spA.SetSpanID([8]byte{1})
+		spA.SetStartTimestamp(now)
+		spA.SetEndTimestamp(now)
+		spA.SetName("stalled-a")
+		rsB := td.ResourceSpans().AppendEmpty()
+		rsB.Resource().Attributes().PutStr("tenant.id", "tenant-b-proj.otel_b")
+		spB := rsB.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		spB.SetTraceID([16]byte{2})
+		spB.SetSpanID([8]byte{2})
+		spB.SetStartTimestamp(now)
+		spB.SetEndTimestamp(now)
+		spB.SetName("healthy-b")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		err = exp.pushTraceData(ctx, td)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), ackedB.Load(), "healthy tenant-b must acknowledge its row on attempt 1 even while tenant-a stalls past deadline")
+
+		var te consumererror.Traces
+		require.ErrorAs(t, err, &te)
+		assert.Equal(t, 1, te.Data().SpanCount())
+		assert.Equal(t, "stalled-a", te.Data().ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Name())
+	})
+
+	t.Run("traces_stalled_lazy_prepare_does_not_block_healthy_tenant", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		unblockA := make(chan struct{})
+		t.Cleanup(func() { close(unblockA) })
+
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			if project == "tenant-a-proj" {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadataCtx: func(ctx context.Context, id string) (*bq.TableMetadata, error) {
+						select {
+						case <-unblockA:
+							return validTableMetadataForTable(t, schema.ContractV1, id), nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					},
+				}, nil
+			}
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					return validTableMetadataForTable(t, schema.ContractV1, id), nil
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(false, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		var ackedB atomic.Int32
+		fr := newFakeSignalRouter()
+		fr.onAppend = func(ctx context.Context, _ bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+			if ctx.Err() != nil {
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			ackedB.Add(int32(len(rows)))
+			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+		}
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+		td := ptrace.NewTraces()
+		rsA := td.ResourceSpans().AppendEmpty()
+		rsA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		spA := rsA.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		spA.SetTraceID([16]byte{3})
+		spA.SetSpanID([8]byte{3})
+		spA.SetStartTimestamp(now)
+		spA.SetEndTimestamp(now)
+		spA.SetName("prep-stall-a")
+		rsB := td.ResourceSpans().AppendEmpty()
+		rsB.Resource().Attributes().PutStr("tenant.id", "tenant-b-proj.otel_b")
+		spB := rsB.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		spB.SetTraceID([16]byte{4})
+		spB.SetSpanID([8]byte{4})
+		spB.SetStartTimestamp(now)
+		spB.SetEndTimestamp(now)
+		spB.SetName("prep-healthy-b")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		err = exp.pushTraceData(ctx, td)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), ackedB.Load(), "healthy tenant-b must succeed even while tenant-a stalls in lazy prepare")
+
+		var te consumererror.Traces
+		require.ErrorAs(t, err, &te)
+		assert.Equal(t, 1, te.Data().SpanCount())
+		assert.Equal(t, "prep-stall-a", te.Data().ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Name())
+	})
+
+	t.Run("logs_stalled_append_does_not_block_healthy_tenant", func(t *testing.T) {
+		cfg := routingTestConfig(false, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "logs_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: "otel_logs"}
+		exp.destReady = map[bqi.DestinationKey]bool{destA: true, destB: true}
+
+		var ackedB atomic.Int32
+		fr := newFakeSignalRouter()
+		fr.onAppend = func(ctx context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+			if dest == destA {
+				<-ctx.Done()
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			if ctx.Err() != nil {
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			ackedB.Add(int32(len(rows)))
+			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+		}
+		exp.router = fr
+
+		ld := plog.NewLogs()
+		rlA := ld.ResourceLogs().AppendEmpty()
+		rlA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		rlA.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("stalled-log-a")
+		rlB := ld.ResourceLogs().AppendEmpty()
+		rlB.Resource().Attributes().PutStr("tenant.id", "tenant-b-proj.otel_b")
+		rlB.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("healthy-log-b")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		err = exp.pushLogData(ctx, ld)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), ackedB.Load())
+
+		var le consumererror.Logs
+		require.ErrorAs(t, err, &le)
+		assert.Equal(t, 1, le.Data().LogRecordCount())
+		assert.Equal(t, "stalled-log-a", le.Data().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str())
+	})
+
+	t.Run("metrics_stalled_append_does_not_block_healthy_tenant", func(t *testing.T) {
+		cfg := routingTestConfig(false, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "metrics_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: "otel_metrics"}
+		exp.destReady = map[bqi.DestinationKey]bool{destA: true, destB: true}
+
+		var ackedB atomic.Int32
+		fr := newFakeSignalRouter()
+		fr.onAppend = func(ctx context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+			if dest == destA {
+				<-ctx.Done()
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			if ctx.Err() != nil {
+				return bqi.AppendOutcome{
+					Err:     ctx.Err(),
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			ackedB.Add(int32(len(rows)))
+			return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+		}
+		exp.router = fr
+
+		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+		md := pmetric.NewMetrics()
+		rmA := md.ResourceMetrics().AppendEmpty()
+		rmA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		mA := rmA.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		mA.SetName("stalled_metric_a")
+		dpA := mA.SetEmptyGauge().DataPoints().AppendEmpty()
+		dpA.SetTimestamp(now)
+		dpA.SetIntValue(1)
+		rmB := md.ResourceMetrics().AppendEmpty()
+		rmB.Resource().Attributes().PutStr("tenant.id", "tenant-b-proj.otel_b")
+		mB := rmB.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		mB.SetName("healthy_metric_b")
+		dpB := mB.SetEmptyGauge().DataPoints().AppendEmpty()
+		dpB.SetTimestamp(now)
+		dpB.SetIntValue(2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		err = exp.pushMetricsData(ctx, md)
+		require.Error(t, err)
+		assert.Equal(t, int32(1), ackedB.Load())
+
+		var me consumererror.Metrics
+		require.ErrorAs(t, err, &me)
+		assert.Equal(t, 1, countTotalMetricDataPoints(me.Data()))
+		assert.Equal(t, "stalled_metric_a", me.Data().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Name())
+	})
+}
+
+func TestDynamicRoutingPermanentErrorDoesNotPoisonSharedComponentStatus(t *testing.T) {
+	cfg := routingTestConfig(false, false)
+	require.NoError(t, cfg.Validate())
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	enc, err := protoenc.New(exp.schema)
+	require.NoError(t, err)
+	exp.enc = enc
+
+	host := &syncStatusHost{}
+	exp.host = host
+
+	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+	destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: "otel_spans"}
+	exp.destReady = map[bqi.DestinationKey]bool{destA: true, destB: true}
+
+	fr := newFakeSignalRouter()
+	fr.onAppend = func(_ context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+		if dest == destA {
+			permErr := status.Error(codes.PermissionDenied, "tenant-a denied")
+			return bqi.AppendOutcome{Err: permErr, Verdict: bqi.Classify(permErr)}
+		}
+		return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+	}
+	exp.router = fr
+
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	td := ptrace.NewTraces()
+	rsA := td.ResourceSpans().AppendEmpty()
+	rsA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+	spA := rsA.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spA.SetTraceID([16]byte{5})
+	spA.SetSpanID([8]byte{5})
+	spA.SetStartTimestamp(now)
+	spA.SetEndTimestamp(now)
+	spA.SetName("denied-a")
+	rsB := td.ResourceSpans().AppendEmpty()
+	rsB.Resource().Attributes().PutStr("tenant.id", "tenant-b-proj.otel_b")
+	spB := rsB.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spB.SetTraceID([16]byte{6})
+	spB.SetSpanID([8]byte{6})
+	spB.SetStartTimestamp(now)
+	spB.SetEndTimestamp(now)
+	spB.SetName("ok-b")
+
+	err = exp.pushTraceData(context.Background(), td)
+	require.Error(t, err)
+	assert.True(t, consumererror.IsPermanent(err))
+	assert.Equal(t, 1, fr.rowCount(destB))
+
+	statuses := host.statuses()
+	assert.NotContains(t, statuses, componentstatus.StatusPermanentError,
+		"single-destination permanent error in dynamic routing mode must not latch shared component into StatusPermanentError")
+	assert.Contains(t, statuses, componentstatus.StatusRecoverableError)
+	assert.Contains(t, statuses, componentstatus.StatusOK)
+}
+
+func TestDynamicRoutingMissingTableWithAutoCreateDisabledIsPermanent(t *testing.T) {
+	origAdmin := newDestinationAdmin
+	t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+	var adminCalls atomic.Int32
+	newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+		adminCalls.Add(1)
+		return &routingFakeAdmin{
+			key: project + "." + dataset,
+			onTableMetadata: func(string) (*bq.TableMetadata, error) {
+				return nil, &googleapi.Error{Code: 404, Message: "table not found"}
+			},
+		}, nil
+	}
+
+	cfg := routingTestConfig(true, false)
+	require.NoError(t, cfg.Validate())
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	enc, err := protoenc.New(exp.schema)
+	require.NoError(t, err)
+	exp.enc = enc
+	qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+	require.NoError(t, err)
+	exp.quarantineEnc = qEnc
+	qCap := &capturingAppender{}
+	exp.quarantine = qCap
+	exp.router = newFakeSignalRouter()
+	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+	require.Error(t, err)
+	assert.True(t, consumererror.IsPermanent(err))
+	assert.Equal(t, int32(1), adminCalls.Load())
+	qCap.mu.Lock()
+	qBatches := len(qCap.batches)
+	qCap.mu.Unlock()
+	require.Equal(t, 1, qBatches)
+
+	// Negative-cached on immediate second push.
+	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2))
+	require.Error(t, err)
+	assert.True(t, consumererror.IsPermanent(err))
+	assert.Equal(t, int32(1), adminCalls.Load())
+}
+
+func TestSanitizeIntendedDestinationControlCharsAndUTF8Boundary(t *testing.T) {
+	cfg := routingTestConfig(false, false)
+	require.NoError(t, cfg.Validate())
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+
+	// Control characters and DEL are replaced with spaces; invalid UTF-8 becomes U+FFFD.
+	got := exp.sanitizeIntendedDestination("tenant\x00a\r\nb\x1fc\x7fd\xff")
+	assert.Equal(t, "tenant a  b c d\uFFFD", got)
+
+	// Multi-byte UTF-8 truncation respects rune boundaries and maxIntendedDestinationBytes.
+	longUTF8 := strings.Repeat("é", 200) // 400 bytes, 2 bytes per rune
+	trunc := exp.sanitizeIntendedDestination(longUTF8)
+	assert.LessOrEqual(t, len(trunc), maxIntendedDestinationBytes)
+	assert.Equal(t, 0, len(trunc)%2)
+	assert.True(t, strings.HasPrefix(longUTF8, trunc))
+
+	// Cached intended destination for allowlisted destination matches sanitizeIntendedDestination.
+	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+	assert.Equal(t, exp.sanitizeIntendedDestination(destA.TableID()), exp.intendedDestinationFor(destA))
 }
 
 var _ = (*storagepb.TableSchema)(nil)

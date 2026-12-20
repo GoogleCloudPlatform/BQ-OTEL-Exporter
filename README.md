@@ -497,21 +497,31 @@ exporters:
   `quarantine.enabled` is `true`, written to the exporter's single configured
   `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
   intended-destination metadata in `raw_attributes`.
-- **Bounded per-signal LRU writer pool and lazy preparation.** Each enabled
-  signal (traces, logs, metrics) maintains its own shared `managedwriter.Client`
-  and LRU router capped at `routing.max_destinations` live writers (at most
-  `max_destinations * write.stream_pool_size` streams per enabled signal),
-  evicting only idle writers and expiring unused entries after `routing.idle_ttl`.
+- **Bounded per-signal LRU writer pool, concurrent partitioning, and lazy preparation.**
+  Each enabled signal (traces, logs, metrics) maintains its own shared
+  `managedwriter.Client` and LRU router capped at `routing.max_destinations` live
+  writers (at most `max_destinations * write.stream_pool_size` streams per
+  enabled signal), evicting only idle writers and expiring unused entries after
+  `routing.idle_ttl`. Within a multi-tenant batch, distinct destination
+  partitions are pushed concurrently (bounded concurrency) so one stalled or
+  failing destination does not head-of-line block healthy co-batched tenants.
   Each physical destination table is lazily validated (or reconciled when
-  `auto_create.tables: true`) once on first use; `auto_create.companion_views`
-  and `auto_create.companion_tvfs` are rejected when dynamic routing is enabled.
+  `auto_create.tables: true`) once on first use; deterministic permanent
+  preparation failures (such as `PERMISSION_DENIED`, missing table/dataset with
+  `auto_create` disabled, or incompatible schema) are negative-cached for `30s`,
+  quarantined (when `quarantine.enabled` is `true`) with
+  `error_code="REQUEST_PERMANENT"` and sanitized intended destination metadata,
+  and never latch the shared exporter into a permanent error state.
+  `auto_create.companion_views` and `auto_create.companion_tvfs`
+  are rejected when dynamic routing is enabled.
 - **Closed self-telemetry cardinality and shared backpressure.** Dynamic routing
   never emits tenant or destination table names as metric labels: the AIMD
   backpressure metrics emit the fixed sentinel `table="<routed>"` (driven by one
   shared AIMD backpressure controller per enabled signal across its routed
-  destinations), and delivery/retry/backpressure metrics carry the closed
-  `route_mode` label (`static` or `dynamic`). Per-destination activation,
-  eviction, and preparation errors are reported in structured logs.
+  destinations), and the six delivery, retry, and backpressure metrics carry the
+  closed `route_mode` label (`static` when routing is disabled, `dynamic` when
+  enabled). Per-destination activation, eviction, and preparation errors are
+  reported in structured logs.
 
 <a id="getting-started"></a>
 

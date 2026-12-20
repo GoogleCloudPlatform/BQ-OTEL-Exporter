@@ -181,8 +181,10 @@ type signalExporter struct {
 
 	// routeTable maps exact resource attribute match keys to resolved
 	// signal-specific physical BigQuery destinations when
-	// routing.from_resource_attribute is configured.
-	routeTable map[string]bqi.DestinationKey
+	// routing.from_resource_attribute is configured. routeIntended caches the
+	// sanitized intended-destination tag per allowlisted destination.
+	routeTable    map[string]bqi.DestinationKey
+	routeIntended map[bqi.DestinationKey]string
 
 	// destReadyMu guards lazy per-destination validation/reconciliation state
 	// keyed by physical (project, dataset, table) so concurrent pushes (even
@@ -317,6 +319,14 @@ func newSignalExporter(
 			se.opts.Redactor = rd
 			if signal == schema.SignalLogs {
 				warnRedactionFallbackCollisions(set.Logger, cfg, rd)
+			}
+		}
+	}
+	if len(se.routeTable) > 0 {
+		se.routeIntended = make(map[bqi.DestinationKey]string, len(se.routeTable))
+		for _, dest := range se.routeTable {
+			if _, ok := se.routeIntended[dest]; !ok {
+				se.routeIntended[dest] = se.sanitizeIntendedDestination(dest.TableID())
 			}
 		}
 	}
@@ -1948,7 +1958,15 @@ func (e *signalExporter) appendEncodedWith(
 			e.tel.RecordRetry(ctx, signal, v.Label, routeMode)
 			componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
 		case v.Class == bqi.Permanent:
-			componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(out.Err))
+			if e.routingEnabled() {
+				// A permanent error on one routed destination (e.g. tenant IAM
+				// denial or missing table) must not latch the shared
+				// multi-destination exporter into StatusPermanentError while
+				// sibling destinations remain healthy.
+				componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
+			} else {
+				componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(out.Err))
+			}
 		}
 
 		if v.Label == bqi.LabelPermission {
