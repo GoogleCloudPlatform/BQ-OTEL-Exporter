@@ -205,6 +205,9 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.blocked_value_patterns` | —                  | RE2 regular expressions; every match inside a string value is replaced by `redaction.mask_replacement`. A pattern that does not compile fails startup. |
 | `redaction.mask_replacement`    | `[REDACTED]`          | Replacement text, inserted literally (no `$1` expansion). |
 | `redaction.redact_log_body`     | `false`               | Also scan string, map, and slice log record bodies. |
+| `redaction.pseudonymize_keys`   | —                     | Experimental. Attribute keys whose entire value is replaced by a keyed HMAC-SHA256 pseudonym, so equal values still group and join. Case-insensitive; `*` is a wildcard. Requires `redaction.hmac_key`. See [Pseudonymization](#pseudonymization). |
+| `redaction.hmac_key`            | —                     | Experimental. Secret key for `redaction.pseudonymize_keys`: at least 16 bytes, no NUL bytes, and no leading or trailing whitespace. Masked in configuration dumps; inject it with `${env:...}`. |
+| `redaction.hmac_key_id`         | —                     | Experimental. Optional label (1 to 32 ASCII letters, digits, `_`, or `-`) written into every pseudonym, so a key rotation is visible in the data. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
 | `credentials.impersonate_service_account` | —           | Target principal for service-account impersonation, using ambient ADC as the source. |
@@ -319,6 +322,9 @@ metadata, data point attributes, and exemplar filtered attributes; and, when
   boolean, and bytes values are never scanned for patterns. A pattern that is
   empty or does not compile fails startup, even while redaction is disabled, so
   a typo surfaces before the switch is flipped.
+- **Pseudonymized keys** (experimental) replace the entire value with a keyed
+  HMAC-SHA256 digest instead of the mask, so equal values still group and join.
+  See [Pseudonymization](#pseudonymization).
 
 The built-in key list is `authorization`, `proxy-authorization`, `cookie`,
 `set-cookie`, `x-api-key`, `api_key`, `api-key`, `api.key`, `apikey`,
@@ -340,27 +346,34 @@ default; add `*token*` to `redaction.blocked_keys` if you want them masked.
 Startup also refuses a configuration where `logs.insert_id_attribute` or
 `logs.log_name_attribute` names a key the redaction would mask: every record
 would then carry the same `insert_id` or `log_name`, and the deduplication view
-would treat distinct records as duplicates. Because records without a non-empty
+would treat distinct records as duplicates. It refuses a pseudonymized one too,
+whose values would stop matching the upstream value and change with the key.
+Because records without a non-empty
 string in `logs.insert_id_attribute` or `logs.log_name_attribute` (including
 when the attribute is unset, omitted, empty, or non-string) still fall through
 to the built-in fallback identity attributes (`gcp.log_name`,
 `logging.googleapis.com/logName`, `log.iostream`,
 `logging.googleapis.com/insertId`, `gcp.insert.id`, `gcp.insert_id`, and
-`log.record.uid`) and may use a masked fallback when no earlier unblocked
-fallback provides a non-empty string, startup (and `bq-otel-backfill`) logs a
-warning whenever `redaction.blocked_keys` matches any of those fallback keys
-(whether the explicit setting is unset or configured), naming the matched
-attributes. Configuring an explicit attribute avoids the fallback collision
-only on records where that attribute is a non-empty string, so either ensure
-every record sets it to a non-empty string or narrow `redaction.blocked_keys`.
+`log.record.uid`) and may use a masked or pseudonymized fallback when no earlier
+unmatched fallback provides a non-empty string, startup (and `bq-otel-backfill`)
+logs a warning whenever `redaction.blocked_keys` or `redaction.pseudonymize_keys`
+matches any of those fallback keys (whether the explicit setting is unset or
+configured), naming the matched attributes in `matched_attributes` and the
+pseudonymized ones among them in `pseudonymized_attributes`. Configuring an
+explicit attribute avoids the fallback collision only on records where that
+attribute is a non-empty string, so either ensure every record sets it to a
+non-empty string or narrow `redaction.blocked_keys` or
+`redaction.pseudonymize_keys`.
 
 `otelcol_exporter_bigquery_redacted_values` (`{signal, match_type}`, where
-`match_type` is `key` or `value`) counts what was masked. It never records key
+`match_type` is `key` or `value`) counts what was masked; a pseudonymized value
+counts as `key`. It never records key
 names or values, and it counts each time a batch is redacted, so a retried
 batch is counted again.
 
 Fingerprints, synthesized `insert_id` hashes, and offloaded object names are computed from the masked content,
-so changing the redaction settings changes them for the same input. Rows
+so changing the redaction settings, including `redaction.hmac_key` and
+`redaction.hmac_key_id`, changes them for the same input. Rows
 written before and after such a change are not matched as duplicates wherever
 the deduplication identity includes `insert_id` or `point_fingerprint`.
 
@@ -375,6 +388,66 @@ What it does not do:
   names, and schema URLs are not scanned, and blocked keys are matched against
   attribute and map-body keys only.
 - It does not find secrets that no configured key or pattern describes.
+
+#### Pseudonymization
+
+`redaction.pseudonymize_keys`, `redaction.hmac_key`, and
+`redaction.hmac_key_id` are experimental: their bounds and output format may
+change in any release. A key on `redaction.pseudonymize_keys` keeps a stable
+stand-in instead of the mask. Its value, whatever its type, is replaced by a
+keyed HMAC-SHA256 digest, so equal values still group, count, and join, and the
+value itself is not written:
+
+```yaml
+exporters:
+  bigquery:
+    redaction:
+      enabled: true
+      pseudonymize_keys: ["enduser.id", "user.email"]
+      hmac_key: ${env:BQ_OTEL_HMAC_KEY}
+      hmac_key_id: k2026a
+```
+
+- **Output.** A pseudonym is `hmac-sha256:<hex>`, or
+  `hmac-sha256:<hmac_key_id>:<hex>` when `redaction.hmac_key_id` is set, where
+  `<hex>` is the lowercase hex HMAC-SHA256 of the value (64 characters). A
+  string digests its bytes and a bytes value its raw bytes. Other scalars digest
+  their text, so an int `42` and a string `"42"` share a pseudonym. A map or
+  slice digests its compact JSON after the values of its nested blocked keys
+  are masked, so its pseudonym also changes when `redaction.blocked_keys`,
+  `redaction.disable_default_keys`, or `redaction.mask_replacement` does.
+- **Key.** `redaction.hmac_key` must be at least 16 bytes, must not contain NUL
+  bytes, and must not start or end with whitespace. Startup names the problem
+  without printing the key, and configuration dumps mask it. Use a printable
+  key without a trailing newline, which `echo` and many editors add to a key
+  file: for example, `printf '%s' "$(openssl rand -hex 32)" > hmac.key`.
+- **Rotation.** A new key gives every value a new pseudonym, so groups and
+  joins do not span a key change. Change `redaction.hmac_key_id` with every key
+  so that rows from each key can be told apart by their prefix.
+- **Overlap.** A key is either masked or pseudonymized. Startup fails when an
+  entry of `redaction.pseudonymize_keys` names a blocked key (built-in or
+  configured), matches one with its glob, or is matched by a blocked glob. A
+  key that a pseudonymize glob and a blocked glob both happen to match is
+  masked.
+- **Size limits.** The `limits.*` checks see the pseudonym, not the original
+  value. A pseudonym is 76 bytes, or up to 109 bytes with a 32-character
+  `redaction.hmac_key_id`, so a `limits.max_value_bytes` below that can reject
+  records whose original values were short.
+- **Quarantine replay.** Pseudonymization is not idempotent. Quarantined
+  `raw_payload` values and offloaded payloads already hold pseudonyms, and a
+  pipeline that sets `redaction.pseudonymize_keys` digests them again into
+  values that match no live row. Replay quarantined records through a pipeline
+  whose `redaction.pseudonymize_keys` is unset or empty; see
+  [Replaying Pseudonymized Records](docs/operator-guides/quarantine-replay-and-dlq.md#replaying-pseudonymized-records).
+- **Helm.** The chart does not expose these keys yet, and it never renders a
+  key into its ConfigMap. Until it does, pseudonymization needs a Collector
+  configuration that you manage outside the chart: keep the key in a
+  Kubernetes Secret, pass it to the Collector container as an environment
+  variable (for example with `valueFrom.secretKeyRef`), and reference it as
+  `${env:...}`.
+- **Backfill.** `bq-otel-backfill` has no flags for these keys and
+  pseudonymizes only when `-config` sets them; see
+  [Backfill with Pseudonymization](docs/operator-guides/schema-validation-and-backfill.md#backfill-with-pseudonymization).
 
 <a id="getting-started"></a>
 

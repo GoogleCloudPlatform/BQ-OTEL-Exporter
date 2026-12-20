@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **111 keys**: 105 stable and **6 experimental**. Keys
+The exporter declares **114 keys**: 105 stable and **9 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -53,6 +53,11 @@ history before tagging is in `git log -S` over `config.go`.
     `exporter_bigquery_effective_request_bytes`), while their key names remain
     locked under the `N+2` release and six months deprecation protection in
     [`docs/migration.md`](migration.md#configuration-keys).
+    A key added in `v0.5.0` or later may also start as `experimental`, as
+    `redaction.hmac_key`, `redaction.hmac_key_id`, and
+    `redaction.pseudonymize_keys` do: its default, bounds, or output format
+    may change in any release, with a `CHANGELOG.md` entry, until it is
+    marked `stable`.
 
 ## Keys
 
@@ -169,6 +174,9 @@ history before tagging is in `git log -S` over `config.go`.
 | `redaction.blocked_value_patterns` | `[]string` | `unset` | v0.0.1 | stable | RE2 patterns; every match inside a string value is masked. |
 | `redaction.mask_replacement` | `string` | `"[REDACTED]"` | v0.0.1 | stable | Replacement text for masked keys and matches. |
 | `redaction.redact_log_body` | `bool` | `false` | v0.0.1 | stable | Also scans string, map and slice log bodies. |
+| `redaction.hmac_key` | `configopaque.String` | `""` | v0.5.0 | experimental | Secret key for `redaction.pseudonymize_keys`, required when that list is set: at least 16 bytes, with no NUL bytes and no leading or trailing whitespace, and masked in configuration dumps. Use a printable key stored without a trailing newline, such as the output of `openssl rand -hex 32`. A new key gives every value a new pseudonym, so groups and joins do not span a key change. |
+| `redaction.hmac_key_id` | `string` | `""` | v0.5.0 | experimental | Optional key label (1 to 32 ASCII letters, digits, `_` or `-`) written into every pseudonym as `hmac-sha256:<hmac_key_id>:<hex>`, so a key rotation is visible in the data. |
+| `redaction.pseudonymize_keys` | `[]string` | `unset` | v0.5.0 | experimental | Attribute keys (case-insensitive, `*` globs) whose whole value is replaced by `hmac-sha256:` and the lowercase hex HMAC-SHA256 of the value under `redaction.hmac_key`, so equal values still group and join. Must not overlap the built-in or configured blocked keys, `logs.insert_id_attribute`, or `logs.log_name_attribute`; a key that a blocked glob also matches is masked. Counted as `match_type=key`. Not idempotent: replay quarantined records through a pipeline with this list unset or empty, since they already hold pseudonyms. |
 
 ## Deprecated keys
 

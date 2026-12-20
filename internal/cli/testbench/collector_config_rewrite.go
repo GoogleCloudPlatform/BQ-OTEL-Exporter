@@ -224,8 +224,18 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 	}
 	meta.effectiveRedaction = cfg.Redaction || yamlRedaction
 	if rawRed, hasRed := bq["redaction"].(map[string]any); hasRed && rawRed != nil {
+		// A Collector that echoes its configuration in diagnostics must not
+		// leak redaction.hmac_key, as written or as resolved, so it is
+		// scrubbed like the credentials.
+		collectHMACKey := func(m map[string]any) {
+			if s, ok := m["hmac_key"].(string); ok && s != "" {
+				meta.rawCredentialSecrets = append(meta.rawCredentialSecrets, s)
+			}
+		}
+		collectHMACKey(rawRed)
 		if resolvedRedAny, resErr := resolveCollectorEnvYAMLValueWithOptions(rawRed, exporterPath+".redaction", lookupEnv, true); resErr == nil {
 			if resolvedRedMap, isMap := resolvedRedAny.(map[string]any); isMap && resolvedRedMap != nil {
+				collectHMACKey(resolvedRedMap)
 				if err := confmap.NewFromStringMap(resolvedRedMap).Unmarshal(&defaultExpCfg.Redaction); err == nil {
 					meta.effectiveRedactionConfig = defaultExpCfg.Redaction
 					meta.effectiveRedaction = defaultExpCfg.Redaction.Enabled

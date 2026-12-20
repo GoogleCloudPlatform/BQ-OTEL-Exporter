@@ -312,7 +312,8 @@ type AutoCreateConfig struct {
 	// and reconciles an existing view to the current definition (the query
 	// only, best effort): otel_spans_as_allspans, v_gen_ai_spans,
 	// v_gen_ai_model_costs, v_gen_ai_sessions, v_gen_ai_tool_usage,
-	// v_gen_ai_agent_trajectory, v_mcp_spans, and v_mcp_tool_usage with the
+	// v_gen_ai_agent_trajectory, v_mcp_spans, v_mcp_tool_usage,
+	// v_service_spans, v_http_requests, and v_error_summary with the
 	// traces table, otel_logs_as_alllogs (over raw otel_logs) and v_gen_ai_logs
 	// (once the traces dedup view exists) with the logs table, and
 	// v_gen_ai_metrics and v_gen_ai_metric_exemplars with the metrics table
@@ -507,11 +508,12 @@ type OffloadConfig struct {
 // offloader, the record fingerprints, and the quarantine table only ever see
 // the masked form.
 //
-// Startup warnings for redaction.blocked_keys matching built-in fallback log
-// identity attributes are deduplicated per distinct warning (column, explicit
-// attribute, and matched keys) on Configs initialized by CreateDefaultConfig
-// or Unmarshal; direct Config struct literals leave the deduplication state
-// nil and warn on every logs exporter construction.
+// Startup warnings for redaction.blocked_keys or redaction.pseudonymize_keys
+// matching built-in fallback log identity attributes are deduplicated per
+// distinct warning (column, explicit attribute, matched keys, and
+// pseudonymized keys) on Configs initialized by CreateDefaultConfig or
+// Unmarshal; direct Config struct literals leave the deduplication state nil
+// and warn on every logs exporter construction.
 type RedactionConfig struct {
 	Enabled bool `mapstructure:"enabled"`
 	// BlockedKeys are attribute keys whose whole value is replaced by
@@ -530,6 +532,22 @@ type RedactionConfig struct {
 	MaskReplacement string `mapstructure:"mask_replacement"`
 	// RedactLogBody also scans string, map, and slice log bodies.
 	RedactLogBody bool `mapstructure:"redact_log_body"`
+	// HMACKey is the secret key PseudonymizeKeys digests values with: at
+	// least 16 bytes when PseudonymizeKeys is set, and masked whenever the
+	// configuration is printed or serialized. A new key gives every value a
+	// new pseudonym, so groups and joins do not span a key change.
+	HMACKey configopaque.String `mapstructure:"hmac_key"`
+	// HMACKeyID, when set, labels every pseudonym with the key that made it,
+	// "hmac-sha256:<hmac_key_id>:<hex>", so a key rotation is visible in the
+	// data: 1 to 32 ASCII letters, digits, '_', or '-'.
+	HMACKeyID string `mapstructure:"hmac_key_id"`
+	// PseudonymizeKeys are attribute keys whose whole value is replaced by a
+	// pseudonym instead of MaskReplacement: "hmac-sha256:" and the lowercase
+	// hex HMAC-SHA256 of the value under HMACKey. Equal values get equal
+	// pseudonyms, so they still group and join. Keys match like BlockedKeys
+	// and must not overlap them (built-in or configured); a key that a
+	// blocked glob and a pseudonymize glob both match is masked.
+	PseudonymizeKeys []string `mapstructure:"pseudonymize_keys"`
 }
 
 // effectiveBlockedKeys is the key list a Redactor is built from: the
@@ -554,6 +572,9 @@ func (r RedactionConfig) toRedact(onRedact func(matchType string, n int)) redact
 		BlockedValuePatterns: r.BlockedValuePatterns,
 		MaskReplacement:      mask,
 		RedactLogBody:        r.RedactLogBody,
+		HMACKey:              string(r.HMACKey),
+		HMACKeyID:            r.HMACKeyID,
+		PseudonymizeKeys:     r.PseudonymizeKeys,
 		OnRedact:             onRedact,
 	}
 }
@@ -1009,10 +1030,12 @@ func (cfg *Config) validateEndpoint() []error {
 	var errs []error
 	e := cfg.Endpoint
 
-	// The metadata client always sends credentials, whatever
-	// without_authentication says about the Storage Write endpoint. Plain HTTP
-	// is therefore acceptable only to a loopback emulator; anywhere else it
-	// would put the bearer token on the wire in the clear.
+	// The metadata client sends credentials to endpoint.admin_url unless
+	// endpoint.without_authentication is set, which only a loopback
+	// endpoint.url accepts. Plain HTTP is therefore acceptable only to a
+	// loopback admin_url, with or without authentication: anywhere else it
+	// would put the bearer token, or the dataset metadata, on the wire in the
+	// clear.
 	if e.AdminURL != "" {
 		u, err := url.Parse(e.AdminURL)
 		switch {
@@ -1331,9 +1354,10 @@ func (cfg *Config) validateOffload() []error {
 	return errs
 }
 
-// validateRedaction compiles the value patterns whether or not redaction is
-// enabled, so a typo surfaces before the operator flips the switch, and
-// checks the enabled configuration can actually be built.
+// validateRedaction checks the value patterns, the key lists, and the
+// pseudonymization key and label whether or not redaction is enabled, so a
+// typo surfaces before the operator flips the switch, and checks the enabled
+// configuration can actually be built. No error ever includes hmac_key.
 func (cfg *Config) validateRedaction() []error {
 	var errs []error
 	r := cfg.Redaction
@@ -1345,12 +1369,35 @@ func (cfg *Config) validateRedaction() []error {
 			errs = append(errs, fmt.Errorf("redaction.blocked_keys[%d] is empty", i))
 		}
 	}
+	for i, k := range r.PseudonymizeKeys {
+		if strings.TrimSpace(k) == "" {
+			errs = append(errs, fmt.Errorf("redaction.pseudonymize_keys[%d] is empty", i))
+		}
+	}
+	if r.HMACKeyID != "" && !redact.ValidHMACKeyID(r.HMACKeyID) {
+		errs = append(errs, errors.New("redaction.hmac_key_id must be 1 to 32 ASCII letters, digits, '_', or '-'"))
+	}
+	if r.HMACKey != "" && len(r.HMACKey) < redact.MinHMACKeyBytes {
+		errs = append(errs, fmt.Errorf("redaction.hmac_key must be at least %d bytes", redact.MinHMACKeyBytes))
+	}
+	if redact.HMACKeyMalformed(string(r.HMACKey)) {
+		errs = append(errs, errors.New("redaction.hmac_key must not contain NUL bytes or start or end with whitespace"))
+	}
 	if !r.Enabled || len(errs) > 0 {
 		return errs
 	}
-	if len(r.effectiveBlockedKeys()) == 0 && len(r.BlockedValuePatterns) == 0 {
+	if len(r.effectiveBlockedKeys()) == 0 && len(r.BlockedValuePatterns) == 0 && len(r.PseudonymizeKeys) == 0 {
 		return append(errs, errors.New(
-			"redaction.enabled is set but disable_default_keys leaves no blocked_keys and no blocked_value_patterns"))
+			"redaction.enabled is set but disable_default_keys leaves no blocked_keys and no blocked_value_patterns, and pseudonymize_keys is empty"))
+	}
+	if len(r.PseudonymizeKeys) > 0 && r.HMACKey == "" {
+		return append(errs, fmt.Errorf(
+			"redaction.hmac_key must be at least %d bytes when redaction.pseudonymize_keys is set", redact.MinHMACKeyBytes))
+	}
+	if i, blocked, ok := redact.KeyOverlap(r.effectiveBlockedKeys(), r.PseudonymizeKeys); ok {
+		return append(errs, fmt.Errorf(
+			"redaction.pseudonymize_keys[%d] %q overlaps blocked key %q (built-in or redaction.blocked_keys); a key is either masked or pseudonymized, not both",
+			i, r.PseudonymizeKeys[i], blocked))
 	}
 	rd, err := redact.New(r.toRedact(nil))
 	if err != nil {
@@ -1358,14 +1405,20 @@ func (cfg *Config) validateRedaction() []error {
 	}
 	// A log identity attribute that the key list masks would give every
 	// record the same insert_id or log_name and collapse them in the dedup
-	// view, so refuse the combination up front.
+	// view, and one it pseudonymizes would stop matching the upstream value
+	// and change whenever hmac_key does, so refuse both up front.
 	for _, item := range []struct{ field, key string }{
 		{"logs.insert_id_attribute", cfg.Logs.InsertIDAttribute},
 		{"logs.log_name_attribute", cfg.Logs.LogNameAttribute},
 	} {
-		if item.key != "" && rd.KeyBlocked(item.key) {
+		switch {
+		case item.key == "":
+		case rd.KeyBlocked(item.key):
 			errs = append(errs, fmt.Errorf(
 				"%s %q matches a blocked redaction key (built-in or redaction.blocked_keys) and would be masked on every record", item.field, item.key))
+		case rd.KeyPseudonymized(item.key):
+			errs = append(errs, fmt.Errorf(
+				"%s %q matches redaction.pseudonymize_keys and would be replaced by a pseudonym on every record", item.field, item.key))
 		}
 	}
 	return errs

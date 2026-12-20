@@ -49,6 +49,12 @@ their defaults or bounds may be retuned in any release (recorded in
 key names remain locked under `deprecatedConfigKeys` until at least release N+2
 and six months after deprecation.
 
+Keys added in `v0.5.0` or later may also start as `experimental`, as
+`redaction.hmac_key`, `redaction.hmac_key_id`, and
+`redaction.pseudonymize_keys` do: their defaults, bounds, or output format
+may change in any release (recorded in `CHANGELOG.md`) until they are marked
+`stable`, and their names follow the same deprecation path.
+
 The release that deprecates a key is a tagged release of this repository
 while the component lives here, and a contrib release
 (`opentelemetry-collector-contrib` `v0.X.0`) once it has moved. The N+2 rule

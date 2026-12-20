@@ -6,10 +6,13 @@ package testbench
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -5422,4 +5425,33 @@ func TestAccessLogsCanonicalCycleAndSingleChunkReuse(t *testing.T) {
 			t.Fatalf("warmup/steady counts = (%d, %d), want (1000, 6000)", warmupCount, steadyCount)
 		}
 	})
+}
+
+// TestBuildBenchRedactorForwardsPseudonymization checks that the testbench's
+// own Redactor receives hmac_key, hmac_key_id, and pseudonymize_keys, so the
+// rows it predicts carry the pseudonyms the exporter writes.
+func TestBuildBenchRedactorForwardsPseudonymization(t *testing.T) {
+	// Test data, not a credential.
+	const key = "testbench-bench-hmac-key-01"
+	rd, ok := buildBenchRedactor(bigqueryexporter.RedactionConfig{
+		Enabled:          true,
+		HMACKey:          key,
+		HMACKeyID:        "kid",
+		PseudonymizeKeys: []string{"user.id"},
+	})
+	if !ok || rd == nil {
+		t.Fatal("buildBenchRedactor rejected a valid pseudonymization config")
+	}
+	if !rd.KeyPseudonymized("user.id") {
+		t.Fatal("buildBenchRedactor did not forward pseudonymize_keys")
+	}
+	m := pcommon.NewMap()
+	m.PutStr("user.id", "alice")
+	rd.RedactMap(m)
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte("alice"))
+	want := "hmac-sha256:kid:" + hex.EncodeToString(mac.Sum(nil))
+	if got, _ := m.Get("user.id"); got.Str() != want {
+		t.Fatalf("user.id = %q, want %q", got.Str(), want)
+	}
 }

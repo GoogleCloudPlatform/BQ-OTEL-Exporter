@@ -4348,6 +4348,9 @@ func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig) (*redact.Redactor
 		BlockedValuePatterns: rCfg.BlockedValuePatterns,
 		MaskReplacement:      mask,
 		RedactLogBody:        rCfg.RedactLogBody,
+		HMACKey:              string(rCfg.HMACKey),
+		HMACKeyID:            rCfg.HMACKeyID,
+		PseudonymizeKeys:     rCfg.PseudonymizeKeys,
 	})
 	if err != nil {
 		return nil, false

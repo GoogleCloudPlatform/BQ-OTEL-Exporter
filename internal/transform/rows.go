@@ -565,31 +565,49 @@ func DefaultInsertIDAttributes() []string {
 }
 
 // RedactionFallbackCollision describes a built-in fallback log identity
-// attribute set that overlaps with a Redactor's blocked keys.
+// attribute set that overlaps with a Redactor's blocked or pseudonymized
+// keys.
 type RedactionFallbackCollision struct {
 	Column            string
 	ConfigField       string
 	ExplicitAttribute string
+	// MatchedAttributes are the fallback attributes, in fallback order, whose
+	// value redaction masks or pseudonymizes.
 	MatchedAttributes []string
+	// PseudonymizedAttributes are the MatchedAttributes that
+	// redaction.pseudonymize_keys replaces by a pseudonym rather than the
+	// blocked keys masking them. It is nil when every match is masked.
+	PseudonymizedAttributes []string
 }
 
 // Message returns a startup warning describing the fallback collision and
-// qualifying explicit-attribute mitigation.
+// qualifying explicit-attribute mitigation. It names the key list that
+// matched: redaction.blocked_keys, redaction.pseudonymize_keys, or both.
 func (c RedactionFallbackCollision) Message() string {
+	matches, earlier, fallback, narrow := "redaction.blocked_keys matches", "an earlier unblocked fallback", "a masked fallback", "redaction.blocked_keys"
+	switch len(c.PseudonymizedAttributes) {
+	case 0:
+	case len(c.MatchedAttributes):
+		matches, earlier, fallback, narrow = "redaction.pseudonymize_keys matches", "an earlier unmatched fallback", "a pseudonymized fallback", "redaction.pseudonymize_keys"
+	default:
+		matches, earlier, fallback, narrow = "redaction.blocked_keys and redaction.pseudonymize_keys match", "an earlier unmatched fallback", "a masked or pseudonymized fallback", "redaction.blocked_keys or redaction.pseudonymize_keys"
+	}
 	if c.ExplicitAttribute == "" {
 		return fmt.Sprintf(
-			"redaction.blocked_keys matches built-in fallback %s attribute(s) while %s is unset; records without a non-empty string in an earlier unblocked fallback may use a masked fallback for %s (configure an explicit %s with a non-empty string on every record or narrow redaction.blocked_keys)",
-			c.Column, c.ConfigField, c.Column, c.ConfigField,
+			"%s built-in fallback %s attribute(s) while %s is unset; records without a non-empty string in %s may use %s for %s (configure an explicit %s with a non-empty string on every record or narrow %s)",
+			matches, c.Column, c.ConfigField, earlier, fallback, c.Column, c.ConfigField, narrow,
 		)
 	}
 	return fmt.Sprintf(
-		"redaction.blocked_keys matches built-in fallback %s attribute(s); records without a non-empty string in %s (%q) may use a masked fallback for %s (ensure every record sets %s to a non-empty string or narrow redaction.blocked_keys)",
-		c.Column, c.ConfigField, c.ExplicitAttribute, c.Column, c.ConfigField,
+		"%s built-in fallback %s attribute(s); records without a non-empty string in %s (%q) may use %s for %s (ensure every record sets %s to a non-empty string or narrow %s)",
+		matches, c.Column, c.ConfigField, c.ExplicitAttribute, fallback, c.Column, c.ConfigField, narrow,
 	)
 }
 
 // RedactionFallbackCollisions reports built-in fallback log identity
-// attribute sets whose keys are matched by rd.
+// attribute sets whose keys rd masks or pseudonymizes. A pseudonymized
+// fallback is reported too: the identity column would then hold a pseudonym
+// that matches no upstream value and changes whenever the key does.
 func RedactionFallbackCollisions(
 	rd *redact.Redactor,
 	insertIDAttr, logNameAttr string,
@@ -618,20 +636,25 @@ func RedactionFallbackCollisions(
 	}
 	var out []RedactionFallbackCollision
 	for _, check := range checks {
-		var matched []string
+		var matched, pseudonymized []string
 		for _, attr := range check.fallbacks {
-			if rd.KeyBlocked(attr) {
+			switch {
+			case rd.KeyBlocked(attr):
 				matched = append(matched, attr)
+			case rd.KeyPseudonymized(attr):
+				matched = append(matched, attr)
+				pseudonymized = append(pseudonymized, attr)
 			}
 		}
 		if len(matched) == 0 {
 			continue
 		}
 		out = append(out, RedactionFallbackCollision{
-			Column:            check.column,
-			ConfigField:       check.configField,
-			ExplicitAttribute: check.explicitAttr,
-			MatchedAttributes: matched,
+			Column:                  check.column,
+			ConfigField:             check.configField,
+			ExplicitAttribute:       check.explicitAttr,
+			MatchedAttributes:       matched,
+			PseudonymizedAttributes: pseudonymized,
 		})
 	}
 	return out

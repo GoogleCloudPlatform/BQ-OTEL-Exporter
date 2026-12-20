@@ -71,9 +71,9 @@ type configKeyGolden struct {
 // Since values come from the tagged history of config.go (every key below was
 // present at v0.0.1, the first tagged release). Stability: "stable" keys keep
 // their meaning and default within the beta line; "experimental" keys are
-// write-path tuning knobs whose defaults and bounds may be retuned in any
-// release with a CHANGELOG entry. Both classes go through the deprecation
-// mechanism when renamed or removed.
+// write-path tuning knobs or newly added options whose defaults, bounds, or
+// output format may change in any release with a CHANGELOG entry. Both
+// classes go through the deprecation mechanism when renamed or removed.
 var configInventoryGolden = map[string]configKeyGolden{
 	"timeout":          {Since: "v0.0.1", Stability: stabilityStable},
 	"sending_queue":    {Since: "v0.0.1", Stability: stabilityStable},
@@ -200,6 +200,9 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"redaction.blocked_value_patterns": {Since: "v0.0.1", Stability: stabilityStable},
 	"redaction.mask_replacement":       {Since: "v0.0.1", Stability: stabilityStable},
 	"redaction.redact_log_body":        {Since: "v0.0.1", Stability: stabilityStable},
+	"redaction.hmac_key":               {Since: "v0.5.0", Stability: stabilityExperimental},
+	"redaction.hmac_key_id":            {Since: "v0.5.0", Stability: stabilityExperimental},
+	"redaction.pseudonymize_keys":      {Since: "v0.5.0", Stability: stabilityExperimental},
 }
 
 // TestConfigInventoryGate is the gate CI runs: live keys, golden inventory,
@@ -214,12 +217,33 @@ func TestConfigInventoryGate(t *testing.T) {
 	anchors := markdownAnchors(readRepoFile(t, migrationGuideDoc))
 	require.NoError(t, errors.Join(checkConfigInventoryDoc(doc, liveByPath, configInventoryGolden, deprecatedConfigKeys, anchors)...))
 
-	// The counts in the prose must match the live table they describe.
+	// The count sentence in the prose must match the live table it describes.
 	text := string(readRepoFile(t, configInventoryDoc))
-	assert.Contains(t, text, fmt.Sprintf("%d keys", len(live)), "docs/config-inventory.md must state the key count")
 	stable, experimental := countLiveStability(liveByPath, configInventoryGolden)
-	assert.Contains(t, text, fmt.Sprintf("%d stable", stable), "docs/config-inventory.md must state the stable count")
-	assert.Contains(t, text, fmt.Sprintf("%d experimental", experimental), "docs/config-inventory.md must state the experimental count")
+	require.NoError(t, checkConfigInventoryCounts(text, len(live), stable, experimental))
+
+	t.Run("rejects_stale_count_sentence", func(t *testing.T) {
+		// The live figures still appear elsewhere in the mutated document;
+		// only the count sentence may carry them.
+		norm := strings.Join(strings.Fields(text), " ")
+		stale := strings.Replace(norm,
+			fmt.Sprintf("**%d keys**: %d stable and **%d experimental**", len(live), stable, experimental),
+			fmt.Sprintf("**%d keys**: %d stable and **%d experimental**", len(live)-1, stable, experimental-1), 1)
+		require.NotEqual(t, norm, stale)
+		stale += fmt.Sprintf(" %d keys, %d stable, %d experimental", len(live), stable, experimental)
+		assert.Error(t, checkConfigInventoryCounts(stale, len(live), stable, experimental))
+	})
+}
+
+// checkConfigInventoryCounts requires the count sentence of
+// docs/config-inventory.md to state the live totals, so a matching figure
+// elsewhere in the document cannot stand in for a stale one.
+func checkConfigInventoryCounts(doc string, total, stable, experimental int) error {
+	want := fmt.Sprintf("**%d keys**: %d stable and **%d experimental**", total, stable, experimental)
+	if !strings.Contains(strings.Join(strings.Fields(doc), " "), want) {
+		return fmt.Errorf("%s must state the live key counts as %q", configInventoryDoc, want)
+	}
+	return nil
 }
 
 func countLiveStability(live map[string]configKeyInfo, golden map[string]configKeyGolden) (stable, experimental int) {
@@ -311,11 +335,25 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 
 	t.Run("countLiveStability_ignores_retired_golden_keys", func(t *testing.T) {
 		live := indexConfigKeys(liveConfigKeys(t))
+		stable, experimental := countLiveStability(live, configInventoryGolden)
+		require.Equal(t, len(live), stable+experimental)
+		require.Positive(t, experimental)
+
 		goldenWithRetired := maps.Clone(configInventoryGolden)
 		goldenWithRetired["write.retired_experimental"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		stable, experimental := countLiveStability(live, goldenWithRetired)
-		assert.Equal(t, 6, experimental)
-		assert.Equal(t, len(live)-6, stable)
+		goldenWithRetired["write.retired_stable"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityStable}
+		gotStable, gotExperimental := countLiveStability(live, goldenWithRetired)
+		assert.Equal(t, stable, gotStable)
+		assert.Equal(t, experimental, gotExperimental)
+
+		// The golden stability of a live key still moves the counts.
+		require.Contains(t, live, "timeout")
+		require.Equal(t, stabilityStable, configInventoryGolden["timeout"].Stability)
+		flipped := maps.Clone(configInventoryGolden)
+		flipped["timeout"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
+		gotStable, gotExperimental = countLiveStability(live, flipped)
+		assert.Equal(t, stable-1, gotStable)
+		assert.Equal(t, experimental+1, gotExperimental)
 	})
 }
 

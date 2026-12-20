@@ -6763,6 +6763,114 @@ func TestLogsExporterStartupWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 		}
 	})
 
+	t.Run("logs pseudonymized_attributes when pseudonymize_keys matches fallback keys", func(t *testing.T) {
+		const hmacKey = "fallback-warning-hmac-key"
+		set, logs := newSet()
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.HMACKey = hmacKey
+		cfg.Redaction.BlockedKeys = []string{"gcp.insert.id"}
+		cfg.Redaction.PseudonymizeKeys = []string{"log.iostream", "log.record.uid"}
+
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(): %v", err)
+		}
+		if _, err := newLogsExporter(set, cfg); err != nil {
+			t.Fatalf("newLogsExporter(): %v", err)
+		}
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		if len(warns) != 2 {
+			t.Fatalf("warnings = %d, want 2 (%+v)", len(warns), warns)
+		}
+		byCol := map[string]observer.LoggedEntry{}
+		for _, w := range warns {
+			col, _ := w.ContextMap()["column"].(string)
+			byCol[col] = w
+			if strings.Contains(w.Message, hmacKey) || strings.Contains(fmt.Sprint(w.ContextMap()), hmacKey) {
+				t.Fatalf("warning leaks redaction.hmac_key: %+v", w)
+			}
+		}
+		wantAttrs := func(w observer.LoggedEntry, field string, want ...string) {
+			t.Helper()
+			got, ok := w.ContextMap()[field].([]any)
+			if !ok || len(got) != len(want) {
+				t.Fatalf("%s %s = %#v, want %v", w.ContextMap()["column"], field, w.ContextMap()[field], want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s %s = %#v, want %v", w.ContextMap()["column"], field, got, want)
+				}
+			}
+		}
+
+		// Every log_name match is pseudonymized.
+		logNameWarn, ok := byCol["log_name"]
+		if !ok {
+			t.Fatalf("missing log_name warning: %+v", warns)
+		}
+		if !strings.Contains(logNameWarn.Message, "redaction.pseudonymize_keys matches built-in fallback log_name attribute(s)") ||
+			!strings.Contains(logNameWarn.Message, "may use a pseudonymized fallback for log_name") {
+			t.Fatalf("unexpected log_name warning wording: %q", logNameWarn.Message)
+		}
+		wantAttrs(logNameWarn, "matched_attributes", "log.iostream")
+		wantAttrs(logNameWarn, "pseudonymized_attributes", "log.iostream")
+
+		// insert_id has one masked and one pseudonymized match.
+		insertWarn, ok := byCol["insert_id"]
+		if !ok {
+			t.Fatalf("missing insert_id warning: %+v", warns)
+		}
+		if !strings.Contains(insertWarn.Message, "redaction.blocked_keys and redaction.pseudonymize_keys match built-in fallback insert_id attribute(s)") ||
+			!strings.Contains(insertWarn.Message, "may use a masked or pseudonymized fallback for insert_id") {
+			t.Fatalf("unexpected insert_id warning wording: %q", insertWarn.Message)
+		}
+		wantAttrs(insertWarn, "matched_attributes", "gcp.insert.id", "log.record.uid")
+		wantAttrs(insertWarn, "pseudonymized_attributes", "log.record.uid")
+	})
+
+	t.Run("shallow copies warn again when a fallback key moves between masked and pseudonymized", func(t *testing.T) {
+		set, logs := newSet()
+		base := validConfig()
+		base.Redaction.Enabled = true
+
+		masked := *base
+		masked.Redaction.BlockedKeys = []string{"log.iostream"}
+		if _, err := newLogsExporter(set, &masked); err != nil {
+			t.Fatalf("masked newLogsExporter(): %v", err)
+		}
+		warns := logs.FilterLevelExact(zap.WarnLevel).All()
+		if len(warns) != 1 {
+			t.Fatalf("after masked: warnings = %d, want 1", len(warns))
+		}
+		if got, has := warns[0].ContextMap()["pseudonymized_attributes"]; has {
+			t.Fatalf("masked warning has pseudonymized_attributes = %#v, want none", got)
+		}
+
+		// Same column and matched key, but the warning names a different key
+		// list, so it is not a duplicate.
+		pseudonymized := *base
+		pseudonymized.Redaction.HMACKey = "fallback-warning-hmac-key"
+		pseudonymized.Redaction.PseudonymizeKeys = []string{"log.iostream"}
+		if _, err := newLogsExporter(set, &pseudonymized); err != nil {
+			t.Fatalf("pseudonymized newLogsExporter(): %v", err)
+		}
+		warns = logs.FilterLevelExact(zap.WarnLevel).All()
+		if len(warns) != 2 {
+			t.Fatalf("after pseudonymized: warnings = %d, want 2", len(warns))
+		}
+		if got, ok := warns[1].ContextMap()["pseudonymized_attributes"].([]any); !ok || len(got) != 1 || got[0] != "log.iostream" {
+			t.Fatalf("pseudonymized_attributes = %#v, want [log.iostream]", warns[1].ContextMap()["pseudonymized_attributes"])
+		}
+
+		pseudonymizedDup := pseudonymized
+		if _, err := newLogsExporter(set, &pseudonymizedDup); err != nil {
+			t.Fatalf("pseudonymizedDup newLogsExporter(): %v", err)
+		}
+		if got := logs.FilterLevelExact(zap.WarnLevel).Len(); got != 2 {
+			t.Fatalf("after pseudonymizedDup: warnings = %d, want 2", got)
+		}
+	})
+
 	t.Run("does not warn when default redaction is enabled, unrelated key is blocked, redaction is off, or signal is not logs", func(t *testing.T) {
 		cases := []struct {
 			name   string

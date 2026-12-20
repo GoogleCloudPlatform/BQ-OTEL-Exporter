@@ -175,6 +175,10 @@ func backfillConsumedScope(opts LoadCollectorConfigOptions, yamlRedactionEnabled
 			if !isSet("redact-log-body") {
 				redactChildren["redact_log_body"] = consumedFieldScope{leaf: true}
 			}
+			// No flag sets these, so they are read whenever redaction is on.
+			redactChildren["hmac_key"] = consumedFieldScope{leaf: true}
+			redactChildren["hmac_key_id"] = consumedFieldScope{leaf: true}
+			redactChildren["pseudonymize_keys"] = consumedFieldScope{leaf: true}
 		}
 		if len(redactChildren) > 0 {
 			top["redaction"] = consumedFieldScope{children: redactChildren}

@@ -6,6 +6,9 @@ package transform
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -4338,6 +4341,99 @@ func TestRedactionFallbackCollisionsAndResolutionSemantics(t *testing.T) {
 					t.Errorf("log_name = %v, want %q", got, tc.wantLogName)
 				}
 			})
+		}
+	})
+}
+
+// TestRedactionFallbackCollisionsReportPseudonymizedFallbacks covers fallback
+// identity attributes that redaction.pseudonymize_keys rewrites: such a
+// fallback puts a pseudonym in the identity column, so it warns like a
+// masked one, and the warning names the key list that matched.
+func TestRedactionFallbackCollisionsReportPseudonymizedFallbacks(t *testing.T) {
+	const hmacKey = "fallback-test-hmac-key-01"
+	newRedactor := func(t *testing.T, blocked, pseudonymize []string) *redact.Redactor {
+		t.Helper()
+		rd, err := redact.New(redact.Config{BlockedKeys: blocked, PseudonymizeKeys: pseudonymize, HMACKey: hmacKey})
+		if err != nil {
+			t.Fatalf("redact.New: %v", err)
+		}
+		return rd
+	}
+
+	t.Run("pseudonymize keys only", func(t *testing.T) {
+		rd := newRedactor(t, nil, []string{"gcp.insert.id", "log.iostream"})
+		unset := RedactionFallbackCollisions(rd, "", "")
+		want := []RedactionFallbackCollision{
+			{Column: "insert_id", ConfigField: "logs.insert_id_attribute", MatchedAttributes: []string{"gcp.insert.id"}, PseudonymizedAttributes: []string{"gcp.insert.id"}},
+			{Column: "log_name", ConfigField: "logs.log_name_attribute", MatchedAttributes: []string{"log.iostream"}, PseudonymizedAttributes: []string{"log.iostream"}},
+		}
+		if !reflect.DeepEqual(unset, want) {
+			t.Fatalf("collisions = %+v, want %+v", unset, want)
+		}
+		for _, c := range unset {
+			msg := c.Message()
+			if !strings.HasPrefix(msg, "redaction.pseudonymize_keys matches built-in fallback "+c.Column+" attribute(s) while "+c.ConfigField+" is unset") ||
+				!strings.Contains(msg, "records without a non-empty string in an earlier unmatched fallback may use a pseudonymized fallback for "+c.Column) ||
+				!strings.HasSuffix(msg, "or narrow redaction.pseudonymize_keys)") ||
+				strings.Contains(msg, "blocked_keys") || strings.Contains(msg, "masked") {
+				t.Errorf("unset %s message = %q", c.Column, msg)
+			}
+		}
+		for _, c := range RedactionFallbackCollisions(rd, "custom.insert_id", "custom.log_name") {
+			msg := c.Message()
+			if !strings.Contains(msg, fmt.Sprintf("records without a non-empty string in %s (%q) may use a pseudonymized fallback for %s", c.ConfigField, c.ExplicitAttribute, c.Column)) ||
+				!strings.HasSuffix(msg, "or narrow redaction.pseudonymize_keys)") ||
+				strings.Contains(msg, "is unset") {
+				t.Errorf("explicit %s message = %q", c.Column, msg)
+			}
+		}
+	})
+
+	t.Run("blocked and pseudonymize keys", func(t *testing.T) {
+		rd := newRedactor(t, []string{"gcp.insert.id"}, []string{"log.record.uid"})
+		got := RedactionFallbackCollisions(rd, "", "")
+		want := []RedactionFallbackCollision{{
+			Column:                  "insert_id",
+			ConfigField:             "logs.insert_id_attribute",
+			MatchedAttributes:       []string{"gcp.insert.id", "log.record.uid"},
+			PseudonymizedAttributes: []string{"log.record.uid"},
+		}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("collisions = %+v, want %+v", got, want)
+		}
+		msg := got[0].Message()
+		if !strings.HasPrefix(msg, "redaction.blocked_keys and redaction.pseudonymize_keys match built-in fallback insert_id attribute(s)") ||
+			!strings.Contains(msg, "may use a masked or pseudonymized fallback for insert_id") ||
+			!strings.HasSuffix(msg, "or narrow redaction.blocked_keys or redaction.pseudonymize_keys)") {
+			t.Errorf("message = %q", msg)
+		}
+	})
+
+	t.Run("blocked keys only report no pseudonymized attributes", func(t *testing.T) {
+		rd := newRedactor(t, []string{"gcp.insert.id"}, []string{"enduser.id"})
+		got := RedactionFallbackCollisions(rd, "", "")
+		if len(got) != 1 || got[0].PseudonymizedAttributes != nil ||
+			!strings.HasPrefix(got[0].Message(), "redaction.blocked_keys matches built-in fallback insert_id") {
+			t.Fatalf("collisions = %+v", got)
+		}
+	})
+
+	t.Run("a pseudonymized fallback fills the identity column", func(t *testing.T) {
+		opts := testOpts()
+		opts.Redactor = newRedactor(t, nil, []string{"gcp.insert.id"})
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+		lr.Body().SetStr("entry")
+		lr.Attributes().PutStr("gcp.insert.id", "raw-id")
+		rows, rejects := LogRows(ld, opts)
+		if len(rejects) != 0 || len(rows) != 1 {
+			t.Fatalf("LogRows rows=%d rejects=%+v, want 1 row and 0 rejects", len(rows), rejects)
+		}
+		mac := hmac.New(sha256.New, []byte(hmacKey))
+		mac.Write([]byte("raw-id"))
+		if got, want := rows[0]["insert_id"], "hmac-sha256:"+hex.EncodeToString(mac.Sum(nil)); got != want {
+			t.Fatalf("insert_id = %v, want the pseudonym %q", got, want)
 		}
 	})
 }

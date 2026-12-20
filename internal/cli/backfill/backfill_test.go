@@ -8,6 +8,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +29,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -703,6 +707,28 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			wantAuthKept: false,
 			wantCustKept: false,
 		},
+		{
+			name: "enabled pseudonymization alongside the built-ins",
+			configure: func(rc *bigqueryexporter.RedactionConfig) {
+				rc.Enabled = true
+				rc.HMACKey = testHMACKey
+				rc.HMACKeyID = "parity"
+				rc.PseudonymizeKeys = []string{"x-custom"}
+			},
+			wantAuthKept: false,
+			wantCustKept: false,
+		},
+		{
+			name: "enabled pseudonymization only, with disabled built-ins",
+			configure: func(rc *bigqueryexporter.RedactionConfig) {
+				rc.Enabled = true
+				rc.DisableDefaultKeys = true
+				rc.HMACKey = testHMACKey
+				rc.PseudonymizeKeys = []string{"X-Custom"}
+			},
+			wantAuthKept: true,
+			wantCustKept: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -769,6 +795,9 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			bfCfg.BlockedValuePatterns = slices.Clone(expCfg.Redaction.BlockedValuePatterns)
 			bfCfg.MaskReplacement = expCfg.Redaction.MaskReplacement
 			bfCfg.RedactLogBody = expCfg.Redaction.RedactLogBody
+			bfCfg.HMACKey = expCfg.Redaction.HMACKey
+			bfCfg.HMACKeyID = expCfg.Redaction.HMACKeyID
+			bfCfg.PseudonymizeKeys = slices.Clone(expCfg.Redaction.PseudonymizeKeys)
 			bfCfg.LogNameAttribute = expCfg.Logs.LogNameAttribute
 			bfCfg.InsertIDAttribute = expCfg.Logs.InsertIDAttribute
 
@@ -814,6 +843,294 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			}
 			if got := strings.Contains(dump, "custom value"); got != tc.wantCustKept {
 				t.Errorf("x-custom cleartext present = %v, want %v (row=%s)", got, tc.wantCustKept, dump)
+			}
+			if len(expCfg.Redaction.PseudonymizeKeys) > 0 {
+				if want := wantPseudonym(expCfg.Redaction.HMACKeyID, "custom value"); !strings.Contains(dump, want) {
+					t.Errorf("x-custom is not the pseudonym %q (row=%s)", want, dump)
+				}
+			}
+		})
+	}
+}
+
+// testHMACKey is test data, not a credential.
+const testHMACKey = "backfill-test-hmac-key-0123"
+
+// wantPseudonym computes the pseudonym of value under testHMACKey with the
+// standard library alone.
+func wantPseudonym(keyID, value string) string {
+	mac := hmac.New(sha256.New, []byte(testHMACKey))
+	mac.Write([]byte(value))
+	prefix := "hmac-sha256:"
+	if keyID != "" {
+		prefix += keyID + ":"
+	}
+	return prefix + hex.EncodeToString(mac.Sum(nil))
+}
+
+// backfillRedactionFields names, for every exporter redaction setting, the
+// Config field that carries it.
+var backfillRedactionFields = map[string]string{
+	"Enabled":              "Redact",
+	"BlockedKeys":          "BlockedKeys",
+	"DisableDefaultKeys":   "DisableDefaultKeys",
+	"BlockedValuePatterns": "BlockedValuePatterns",
+	"MaskReplacement":      "MaskReplacement",
+	"RedactLogBody":        "RedactLogBody",
+	"HMACKey":              "HMACKey",
+	"HMACKeyID":            "HMACKeyID",
+	"PseudonymizeKeys":     "PseudonymizeKeys",
+}
+
+// TestConfigCarriesEveryExporterRedactionSetting fails when the exporter
+// gains a redaction setting that Config cannot carry. A backfill that drops
+// one writes rows the exporter never would, such as cleartext values that
+// the exporter pseudonymizes, so add the field to Config, apply it in
+// redactor, read it from -config in bq-otel-backfill, and list it here.
+func TestConfigCarriesEveryExporterRedactionSetting(t *testing.T) {
+	rt := reflect.TypeFor[bigqueryexporter.RedactionConfig]()
+	if got, want := rt.NumField(), len(backfillRedactionFields); got != want {
+		t.Fatalf("RedactionConfig has %d fields, backfillRedactionFields lists %d", got, want)
+	}
+	ct := reflect.TypeFor[Config]()
+	for i := range rt.NumField() {
+		f := rt.Field(i)
+		name, ok := backfillRedactionFields[f.Name]
+		if !ok {
+			t.Errorf("RedactionConfig.%s is not listed in backfillRedactionFields", f.Name)
+			continue
+		}
+		cf, ok := ct.FieldByName(name)
+		if !ok {
+			t.Errorf("Config has no field %s for RedactionConfig.%s", name, f.Name)
+			continue
+		}
+		if cf.Type != f.Type {
+			t.Errorf("Config.%s is a %s, RedactionConfig.%s a %s", name, cf.Type, f.Name, f.Type)
+		}
+	}
+}
+
+func TestRedactionValidatesPseudonymization(t *testing.T) {
+	const malformedKey = "redaction: hmac_key must not contain NUL bytes or start or end with whitespace"
+	base := Config{
+		Source:           testSource,
+		Project:          testProject,
+		Dataset:          testDataset,
+		Redact:           true,
+		HMACKey:          testHMACKey,
+		PseudonymizeKeys: []string{"user.id"},
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	only := base
+	only.DisableDefaultKeys = true
+	if err := only.Validate(); err != nil {
+		t.Fatalf("Validate() with disable_default_keys and only pseudonymize_keys = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{
+			name: "missing hmac_key",
+			edit: func(c *Config) { c.HMACKey = "" },
+			want: "redaction: hmac_key must be at least 16 bytes when pseudonymize_keys is set",
+		},
+		{
+			name: "short hmac_key",
+			edit: func(c *Config) { c.HMACKey = "short-hmac-key" },
+			want: "redaction: hmac_key must be at least 16 bytes",
+		},
+		{
+			name: "short hmac_key while redaction is disabled",
+			edit: func(c *Config) { c.Redact = false; c.HMACKey = "short-hmac-key" },
+			want: "redaction: hmac_key must be at least 16 bytes",
+		},
+		{
+			name: "hmac_key of 16 spaces while redaction is disabled",
+			edit: func(c *Config) { c.Redact = false; c.HMACKey = configopaque.String(strings.Repeat(" ", 16)) },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key of 16 NUL bytes",
+			edit: func(c *Config) { c.HMACKey = configopaque.String(strings.Repeat("\x00", 16)) },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with an embedded NUL byte",
+			edit: func(c *Config) { c.HMACKey = "backfill-test\x00hmac-key-0123" },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with a trailing newline",
+			edit: func(c *Config) { c.HMACKey = testHMACKey + "\n" },
+			want: malformedKey,
+		},
+		{
+			name: "hmac_key with a leading space",
+			edit: func(c *Config) { c.HMACKey = " " + testHMACKey },
+			want: malformedKey,
+		},
+		{
+			name: "invalid hmac_key_id while redaction is disabled",
+			edit: func(c *Config) { c.Redact = false; c.HMACKeyID = "2026:a" },
+			want: "redaction: hmac_key_id must be 1 to 32 ASCII letters, digits, '_', or '-'",
+		},
+		{
+			name: "empty pseudonymize_keys entry while redaction is disabled",
+			edit: func(c *Config) { c.Redact = false; c.PseudonymizeKeys = []string{"user.id", " "} },
+			want: "redaction: pseudonymize_keys[1] is empty",
+		},
+		{
+			name: "overlaps a built-in blocked key",
+			edit: func(c *Config) { c.PseudonymizeKeys = []string{"user.id", "Authorization"} },
+			want: `redaction: pseudonymize_keys[1] "Authorization" overlaps blocked key "authorization"`,
+		},
+		{
+			name: "overlaps blocked_keys",
+			edit: func(c *Config) { c.DisableDefaultKeys = true; c.BlockedKeys = []string{"user.*"} },
+			want: `redaction: pseudonymize_keys[0] "user.id" overlaps blocked key "user.*"`,
+		},
+		{
+			name: "insert_id_attribute is pseudonymized",
+			edit: func(c *Config) { c.InsertIDAttribute = "USER.ID" },
+			want: `redaction: insert_id_attribute "USER.ID" matches pseudonymize_keys and would be replaced by a pseudonym on every record`,
+		},
+		{
+			name: "log_name_attribute is pseudonymized",
+			edit: func(c *Config) { c.PseudonymizeKeys = []string{"app.*"}; c.LogNameAttribute = "app.log" },
+			want: `redaction: log_name_attribute "app.log" matches pseudonymize_keys and would be replaced by a pseudonym on every record`,
+		},
+		{
+			name: "disable_default_keys leaves nothing to redact",
+			edit: func(c *Config) { c.DisableDefaultKeys = true; c.PseudonymizeKeys = nil },
+			want: "redaction: redact is enabled but disable_default_keys leaves no blocked_keys and no blocked_value_patterns, and pseudonymize_keys is empty",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.edit(&c)
+			err := c.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want %q", err, tc.want)
+			}
+			hk := string(c.HMACKey)
+			for _, k := range []string{hk, strings.Trim(hk, " \t\n\r\v\f\x00")} {
+				if k != "" && strings.Contains(err.Error(), k) {
+					t.Fatal("Validate() error includes hmac_key")
+				}
+			}
+			e := newTestEnv(t)
+			ld, records := newLogs(1, "event", logTime)
+			records.At(0).Attributes().PutStr("user.id", "alice")
+			e.gcs.put("exports/logs.jsonl", jsonl(logsJSON(t, ld)))
+			runCfg := e.config()
+			runCfg.Redact = c.Redact
+			runCfg.DisableDefaultKeys = c.DisableDefaultKeys
+			runCfg.BlockedKeys = c.BlockedKeys
+			runCfg.HMACKey = c.HMACKey
+			runCfg.HMACKeyID = c.HMACKeyID
+			runCfg.PseudonymizeKeys = c.PseudonymizeKeys
+			runCfg.InsertIDAttribute = c.InsertIDAttribute
+			runCfg.LogNameAttribute = c.LogNameAttribute
+			if _, err := Run(context.Background(), runCfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Run() error = %v, want %q", err, tc.want)
+			}
+			if got := e.bq.RowCount(DefaultLogsTable); got != 0 {
+				t.Errorf("otel_logs holds %d rows after a rejected redaction config, want 0", got)
+			}
+		})
+	}
+}
+
+// TestFallbackWarningNamesOnlyNonEmptyAttributeLists checks that the
+// OnWarning text names an attribute list only when it has entries, so a
+// collision that reports only pseudonymized attributes carries no empty
+// matched_attributes= token.
+func TestFallbackWarningNamesOnlyNonEmptyAttributeLists(t *testing.T) {
+	base := transform.RedactionFallbackCollision{Column: "log_name", ConfigField: "logs.log_name_attribute"}
+	for _, tc := range []struct {
+		name                   string
+		matched, pseudonymized []string
+		want                   string
+	}{
+		{name: "masked", matched: []string{"log.iostream"}, want: " (matched_attributes=log.iostream)"},
+		{
+			name:          "masked and pseudonymized",
+			matched:       []string{"log.iostream", "log.file.name"},
+			pseudonymized: []string{"log.file.name"},
+			want:          " (matched_attributes=log.iostream,log.file.name pseudonymized_attributes=log.file.name)",
+		},
+		{name: "pseudonymized only", pseudonymized: []string{"log.iostream"}, want: " (pseudonymized_attributes=log.iostream)"},
+		{name: "no attributes", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.MatchedAttributes, c.PseudonymizedAttributes = tc.matched, tc.pseudonymized
+			got := fallbackWarning(c)
+			if want := c.Message() + tc.want; got != want {
+				t.Fatalf("fallbackWarning = %q, want %q", got, want)
+			}
+			for _, empty := range []string{"_attributes= ", "_attributes=)", "()"} {
+				if strings.Contains(got, empty) {
+					t.Fatalf("fallbackWarning = %q holds the empty token %q", got, empty)
+				}
+			}
+		})
+	}
+}
+
+func TestRunPseudonymizesBeforeAppending(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disableBuilt bool
+		wantAuthKept bool
+	}{
+		{name: "alongside the built-in keys", wantAuthKept: false},
+		{name: "with disable_default_keys and only pseudonymize_keys", disableBuilt: true, wantAuthKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			td, spans := newSpans(1, "pseudonym", spanStart)
+			spans.At(0).Attributes().PutStr("user.id", "alice")
+			spans.At(0).Attributes().PutStr("authorization", "Bearer span-cleartext")
+			ld, records := newLogs(1, "event", logTime)
+			records.At(0).Attributes().PutStr("User.Id", "bob")
+			md, points := newMetrics(1, metricTime)
+			points.At(0).Attributes().PutStr("user.id", "carol")
+			e.gcs.put("exports/pseudonyms.jsonl", jsonl(tracesJSON(t, td), logsJSON(t, ld), metricsJSON(t, md)))
+
+			cfg := e.config()
+			cfg.Redact = true
+			cfg.DisableDefaultKeys = tc.disableBuilt
+			cfg.HMACKey = testHMACKey
+			cfg.HMACKeyID = "k2026"
+			cfg.PseudonymizeKeys = []string{"user.id"}
+			if rep := mustRun(t, cfg); !rep.Complete() {
+				t.Fatalf("Complete() = false: %+v", rep.Failures)
+			}
+			for table, value := range map[string]string{
+				DefaultTracesTable:  "alice",
+				DefaultLogsTable:    "bob",
+				DefaultMetricsTable: "carol",
+			} {
+				dump := fmt.Sprint(e.bq.Rows(table))
+				if strings.Contains(dump, `"`+value+`"`) {
+					t.Errorf("%s rows hold %q in the clear: %s", table, value, dump)
+				}
+				if want := wantPseudonym("k2026", value); !strings.Contains(dump, want) {
+					t.Errorf("%s rows do not hold the pseudonym %q: %s", table, want, dump)
+				}
+				if strings.Contains(dump, testHMACKey) {
+					t.Errorf("%s rows hold hmac_key", table)
+				}
+			}
+			spansDump := fmt.Sprint(e.bq.Rows(DefaultTracesTable))
+			if got := strings.Contains(spansDump, "span-cleartext"); got != tc.wantAuthKept {
+				t.Errorf("authorization cleartext present = %v, want %v: %s", got, tc.wantAuthKept, spansDump)
 			}
 		})
 	}
@@ -990,6 +1307,44 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 				},
 			},
 			{
+				name:   "unset log_name_attribute with log.iostream pseudonymized",
+				signal: SignalLogs,
+				edit: func(c *Config) {
+					c.HMACKey = testHMACKey
+					c.PseudonymizeKeys = []string{"log.iostream"}
+				},
+				wantWarnings: []wantWarning{
+					{
+						subs: []string{
+							"redaction.pseudonymize_keys matches built-in fallback log_name attribute(s)",
+							"may use a pseudonymized fallback for log_name",
+							"matched_attributes=log.iostream",
+							"pseudonymized_attributes=log.iostream",
+						},
+						rejectSubs: []string{testHMACKey},
+					},
+				},
+			},
+			{
+				name:   "fallback keys both blocked and pseudonymized",
+				signal: SignalAuto,
+				edit: func(c *Config) {
+					c.BlockedKeys = []string{"gcp.insert.id"}
+					c.HMACKey = testHMACKey
+					c.PseudonymizeKeys = []string{"gcp.insert_id"}
+				},
+				wantWarnings: []wantWarning{
+					{
+						subs: []string{
+							"redaction.blocked_keys and redaction.pseudonymize_keys match built-in fallback insert_id attribute(s)",
+							"may use a masked or pseudonymized fallback for insert_id",
+							"matched_attributes=gcp.insert.id,gcp.insert_id",
+							"pseudonymized_attributes=gcp.insert_id",
+						},
+					},
+				},
+			},
+			{
 				name:   "explicit attributes set while fallback keys are blocked",
 				signal: SignalLogs,
 				edit: func(c *Config) {
@@ -1012,7 +1367,7 @@ func TestRunWarnsOnRedactedFallbackIdentityAttrs(t *testing.T) {
 							"ensure every record sets logs.log_name_attribute to a non-empty string",
 							"matched_attributes=log.iostream",
 						},
-						rejectSubs: []string{"is unset"},
+						rejectSubs: []string{"is unset", "pseudonymized_attributes="},
 					},
 				},
 			},
