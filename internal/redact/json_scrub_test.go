@@ -3449,27 +3449,13 @@ func TestJSONScrubDryRunKeyOnlyRawMatch(t *testing.T) {
 	}
 }
 
-func TestJSONScrubEscapedContainerMemberMasksKeyOnly(t *testing.T) {
-	// checkEscapedMember uses an O(1) empty container stub ("[]" / "{}") so
-	// escaped-key member checks stay strictly O(N) at arbitrary nesting depth.
-	// When an escaped key + container-stub pattern matches only via decoded key
-	// escaping (never matching raw text under parse_json_strings: false), it
-	// masks the escaped key while leaving container children intact (Pass A
-	// still scrubs children independently).
+func TestJSONScrubEscapedContainerMemberMasksChildren(t *testing.T) {
+	// A container-body value pattern matching an escaped key and its child
+	// array/object must mask every overlapped unprotected child leaf as well as
+	// the escaped key, while keeping protected BlockedKeys/PseudonymizeKeys
+	// values intact.
 	input := `{"\u0063ards":["4111-secret","4222-secret"]}`
 	pattern := `"cards"\s*:\s*\[[^\]]*\]`
-
-	rOff := mustNew(t, Config{
-		BlockedValuePatterns: []string{pattern},
-		ParseJSONStrings:     false,
-	})
-	mOff := pcommon.NewMap()
-	mOff.PutStr("p", input)
-	offKeys, offVals := rOff.RedactMap(mOff)
-	gotOff, _ := mOff.Get("p")
-	if gotOff.Str() != input || offKeys != 0 || offVals != 0 {
-		t.Fatalf("parse_json_strings=false unexpectedly modified input: got=%s counts=(%d,%d)", gotOff.Str(), offKeys, offVals)
-	}
 
 	cfg := Config{
 		BlockedValuePatterns: []string{pattern},
@@ -3480,7 +3466,7 @@ func TestJSONScrubEscapedContainerMemberMasksKeyOnly(t *testing.T) {
 	mOn.PutStr("p", input)
 	inKeys, inVals := rOn.RedactMap(mOn)
 	gotOn, _ := mOn.Get("p")
-	want := `{"[REDACTED]":["4111-secret","4222-secret"]}`
+	want := `{"[REDACTED]":["[REDACTED]","[REDACTED]"]}`
 	if !json.Valid([]byte(gotOn.Str())) {
 		t.Fatalf("invalid JSON: %s", gotOn.Str())
 	}
@@ -3504,24 +3490,37 @@ func TestJSONScrubEscapedContainerMemberMasksKeyOnly(t *testing.T) {
 	td := ptrace.NewTraces()
 	td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
 	tdOut := rCOW.Traces(td)
+	if tdOut == td {
+		t.Fatal("Traces() dry-run missed escaped container-body pattern")
+	}
 	gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
 	if gotCOW.Str() != gotOn.Str() || cowKeys != inKeys || cowVals != inVals {
 		t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, gotOn.Str(), inKeys, inVals)
 	}
 
-	// Independent child value patterns still scrub matching container elements
-	// while checkEscapedMember masks the escaped key.
-	rChild := mustNew(t, Config{
-		BlockedValuePatterns: []string{pattern, `4111-secret`},
+	// Protected members nested inside the matched container keep their masks
+	// and HMAC pseudonyms intact while unprotected sibling elements are masked.
+	inputMixed := `{"\u0063ards":["4111-secret",{"user.id":"alice","password":"pw"}]}`
+	rMixed := mustNew(t, Config{
+		BlockedKeys:          []string{"password"},
+		HMACKey:              testHMACKey,
+		HMACKeyID:            "k1",
+		PseudonymizeKeys:     []string{"user.id"},
+		BlockedValuePatterns: []string{pattern},
 		ParseJSONStrings:     true,
 	})
-	mChild := pcommon.NewMap()
-	mChild.PutStr("p", input)
-	cKeys, cVals := rChild.RedactMap(mChild)
-	gotChild, _ := mChild.Get("p")
-	wantChild := `{"[REDACTED]":["[REDACTED]","4222-secret"]}`
-	if gotChild.Str() != wantChild || cKeys != 0 || cVals != 2 {
-		t.Fatalf("child pattern: got=(%s, %d,%d), want=(%s, 0,2)", gotChild.Str(), cKeys, cVals, wantChild)
+	mMixed := pcommon.NewMap()
+	mMixed.PutStr("p", inputMixed)
+	rMixed.RedactMap(mMixed)
+	gotMixed, _ := mMixed.Get("p")
+	if !json.Valid([]byte(gotMixed.Str())) {
+		t.Fatalf("invalid JSON: %s", gotMixed.Str())
+	}
+	if strings.Contains(gotMixed.Str(), "4111-secret") || strings.Contains(gotMixed.Str(), `"pw"`) || strings.Contains(gotMixed.Str(), `"alice"`) {
+		t.Fatalf("leaked secret in %s", gotMixed.Str())
+	}
+	if !strings.Contains(gotMixed.Str(), "hmac-sha256:k1:") {
+		t.Fatalf("lost HMAC pseudonym in %s", gotMixed.Str())
 	}
 }
 
@@ -3636,5 +3635,622 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 				t.Fatalf("%s took %v (> %v)", tc.name, elapsed, limit)
 			}
 		})
+	}
+
+	t.Run("1 MiB escaped cross-member object", func(t *testing.T) {
+		var b strings.Builder
+		b.Grow(MaxAllowedJSONParseBytes)
+		b.WriteByte('{')
+		const entry = `"\u006b":"v",`
+		for b.Len()+len(entry)+len(`"\u0075ser":"alice","\u0073sn":"123-45-6789"}`) <= MaxAllowedJSONParseBytes {
+			b.WriteString(entry)
+		}
+		b.WriteString(`"\u0075ser":"alice","\u0073sn":"123-45-6789"}`)
+		payload := b.String()
+
+		r := mustNew(t, Config{
+			BlockedValuePatterns: []string{`"user"\s*:\s*"[^"]+",\s*"ssn"\s*:\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", payload)
+		start := time.Now()
+		keys, vals := r.RedactMap(m)
+		elapsed := time.Since(start)
+
+		if keys != 0 || vals != 1 {
+			t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
+		}
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatal("invalid JSON output")
+		}
+		if strings.Contains(got.Str(), "123-45-6789") {
+			t.Fatal("leaked SSN in 1 MiB escaped cross-member object")
+		}
+		limit := time.Second
+		if raceEnabled {
+			limit *= 15
+		}
+		t.Logf("1 MiB escaped cross-member object: payload=%dB, elapsed=%v (limit=%v, race=%v)", len(payload), elapsed, limit, raceEnabled)
+		if elapsed > limit {
+			t.Fatalf("1 MiB escaped cross-member object took %v (> %v)", elapsed, limit)
+		}
+	})
+
+	t.Run("1 MiB leading whitespace spanning protected keys", func(t *testing.T) {
+		var b strings.Builder
+		b.Grow(MaxAllowedJSONParseBytes)
+		b.WriteString(`["`)
+		b.WriteString(strings.Repeat(" ", 512*1024))
+		b.WriteString(`x"`)
+		const unit = `,{"password":1}`
+		protectedCount := 0
+		for b.Len()+len(unit)+1 <= MaxAllowedJSONParseBytes {
+			b.WriteString(unit)
+			protectedCount++
+		}
+		b.WriteByte(']')
+		payload := b.String()
+
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`\s+x[\s\S]*`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", payload)
+		start := time.Now()
+		keys, vals := r.RedactMap(m)
+		elapsed := time.Since(start)
+
+		if keys != protectedCount || vals != 2 {
+			t.Fatalf("counts = (%d, %d), want (%d, 2)", keys, vals, protectedCount)
+		}
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatal("invalid JSON output")
+		}
+		if strings.Contains(got.Str(), `x"`) {
+			t.Fatal("leaked matched element in leading-whitespace payload")
+		}
+		limit := time.Second
+		if raceEnabled {
+			limit *= 15
+		}
+		t.Logf("1 MiB leading whitespace spanning protected keys: payload=%dB, protectedKeys=%d, elapsed=%v (limit=%v, race=%v)", len(payload), protectedCount, elapsed, limit, raceEnabled)
+		if elapsed > limit {
+			t.Fatalf("1 MiB leading whitespace spanning protected keys took %v (> %v)", elapsed, limit)
+		}
+	})
+}
+
+func TestJSONScrubEscapedCrossMemberPatterns(t *testing.T) {
+	pattern := `"user"\s*:\s*"[^"]+",\s*"ssn"\s*:\s*"[^"]+"`
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "both sibling keys unicode-escaped",
+			input: `{"\u0075ser":"alice","\u0073sn":"123-45-6789","ok":"keep"}`,
+			want:  `{"[REDACTED]":"[REDACTED]","[REDACTED]":"[REDACTED]","ok":"keep"}`,
+		},
+		{
+			name:  "single sibling key unicode-escaped",
+			input: `{"user":"alice","\u0073sn":"123-45-6789","ok":"keep"}`,
+			want:  `{"[REDACTED]":"[REDACTED]","[REDACTED]":"[REDACTED]","ok":"keep"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				BlockedValuePatterns: []string{pattern},
+				ParseJSONStrings:     true,
+			}
+			r := mustNew(t, cfg)
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			inKeys, inVals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatalf("invalid JSON: %s", got.Str())
+			}
+			if got.Str() != tc.want {
+				t.Fatalf("RedactMap got %s, want %s", got.Str(), tc.want)
+			}
+			if inKeys != 0 || inVals != 1 {
+				t.Fatalf("RedactMap counts = (%d, %d), want (0, 1)", inKeys, inVals)
+			}
+
+			var cowKeys, cowVals int
+			cfgCOW := cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+			td := ptrace.NewTraces()
+			td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+			tdOut := rCOW.Traces(td)
+			if tdOut == td {
+				t.Fatalf("Traces() dry-run left escaped cross-member secret untouched: %s", tc.input)
+			}
+			gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+			if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+			}
+		})
+	}
+
+	t.Run("cross-member spanning protected key and escaped sibling preserves protected key", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			BlockedValuePatterns: []string{`"password"\s*:\s*"[^"]+",\s*"ssn"\s*:\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"password":"\u0070w","\u0073sn":"123-45-6789","ok":"keep"}`)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		want := `{"password":"[REDACTED]","[REDACTED]":"[REDACTED]","ok":"keep"}`
+		if got.Str() != want {
+			t.Fatalf("got %s, want %s", got.Str(), want)
+		}
+	})
+}
+
+func TestJSONScrubNestedJSONMatchEndingInEscapedQuote(t *testing.T) {
+	t.Run("nested object preserves pseudonymized email and sibling field", func(t *testing.T) {
+		cfg := Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`[^\s"]+@[^\s"]+`},
+			ParseJSONStrings:     true,
+		}
+		input := `{"log":"{\"email\":\"a@example.org\",\"n\":42}"}`
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatalf("invalid JSON: %s", got.Str())
+		}
+		var outer map[string]string
+		if err := json.Unmarshal([]byte(got.Str()), &outer); err != nil {
+			t.Fatalf("unmarshal outer: %v (%s)", err, got.Str())
+		}
+		var inner map[string]any
+		if err := json.Unmarshal([]byte(outer["log"]), &inner); err != nil {
+			t.Fatalf("outer log was collapsed instead of preserving nested JSON: %q (outer=%s)", outer["log"], got.Str())
+		}
+		emailStr, _ := inner["email"].(string)
+		if !strings.HasPrefix(emailStr, "hmac-sha256:k1:") {
+			t.Fatalf("inner email = %q, want hmac-sha256:k1: prefix", emailStr)
+		}
+		if inner["n"] != float64(42) {
+			t.Fatalf("inner n = %v, want 42", inner["n"])
+		}
+		if inKeys != 1 || inVals != 0 {
+			t.Fatalf("counts = (%d, %d), want (1, 0)", inKeys, inVals)
+		}
+
+		// Verify COW Traces() parity.
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+			t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+		}
+	})
+
+	t.Run("nested object and array preserve sibling fields on value-pattern matches", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedValuePatterns: []string{`[^\s"]+@[^\s"]+`},
+			ParseJSONStrings:     true,
+		})
+		cases := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{
+				name:  "nested object full leaf mask",
+				input: `{"log":"{\"email\":\"a@example.org\",\"n\":42}"}`,
+				want:  `{"log":"{\"email\":\"[REDACTED]\",\"n\":42}"}`,
+			},
+			{
+				name:  "nested object partial leaf mask ending before escaped quote",
+				input: `{"log":"{\"msg\":\"contact a@example.org\",\"n\":42}"}`,
+				want:  `{"log":"{\"msg\":\"contact [REDACTED]\",\"n\":42}"}`,
+			},
+			{
+				name:  "nested array full element mask",
+				input: `{"log":"[\"a@example.org\",42]"}`,
+				want:  `{"log":"[\"[REDACTED]\",42]"}`,
+			},
+			{
+				name:  "nested array partial element mask ending before escaped quote",
+				input: `{"log":"[\"hi a@example.org\",42]"}`,
+				want:  `{"log":"[\"hi [REDACTED]\",42]"}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				keys, vals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if got.Str() != tc.want || keys != 0 || vals != 1 {
+					t.Fatalf("got=(%s, %d,%d), want=(%s, 0,1)", got.Str(), keys, vals, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestJSONScrubProtectedKeyLeadingWhitespaceExemption(t *testing.T) {
+	pat := `\s*"?(?:email|phone)"?\s*:\s*"[^"]+"`
+	inputs := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "compact JSON",
+			input: `{"email":"a@example.org","phone":"5550123"}`,
+		},
+		{
+			name:  "single-line spaced JSON",
+			input: `{ "email": "a@example.org", "phone": "5550123" }`,
+		},
+		{
+			name:  "multi-line indented JSON",
+			input: "{\n  \"email\": \"a@example.org\",\n  \"phone\": \"5550123\"\n}",
+		},
+	}
+
+	for _, mode := range []struct {
+		name             string
+		blockedKeys      []string
+		pseudonymizeKeys []string
+	}{
+		{name: "pseudonymized keys", pseudonymizeKeys: []string{"email", "phone"}},
+		{name: "blocked keys", blockedKeys: []string{"email", "phone"}},
+	} {
+		for _, tc := range inputs {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				cfg := Config{
+					BlockedKeys:          mode.blockedKeys,
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     mode.pseudonymizeKeys,
+					BlockedValuePatterns: []string{pat},
+					ParseJSONStrings:     true,
+				}
+				r := mustNew(t, cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				keys, vals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatalf("invalid JSON: %s", got.Str())
+				}
+				var parsed map[string]string
+				if err := json.Unmarshal([]byte(got.Str()), &parsed); err != nil {
+					t.Fatalf("unmarshal: %v (%s)", err, got.Str())
+				}
+				if len(parsed) != 2 {
+					t.Fatalf("expected 2 unique preserved keys, got %d in %s", len(parsed), got.Str())
+				}
+				for _, k := range []string{"email", "phone"} {
+					v, ok := parsed[k]
+					if !ok {
+						t.Fatalf("missing protected key %q in %s", k, got.Str())
+					}
+					if len(mode.pseudonymizeKeys) > 0 && !strings.HasPrefix(v, "hmac-sha256:k1:") {
+						t.Fatalf("key %q = %q, want HMAC pseudonym", k, v)
+					}
+					if len(mode.blockedKeys) > 0 && v != DefaultMaskReplacement {
+						t.Fatalf("key %q = %q, want %q", k, v, DefaultMaskReplacement)
+					}
+				}
+				if keys != 2 || vals != 0 {
+					t.Fatalf("counts = (%d, %d), want (2, 0)", keys, vals)
+				}
+			})
+		}
+	}
+
+	t.Run("non-whitespace prefix before protected key is not exempted", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"phone"},
+			BlockedValuePatterns: []string{`ok"\s*,\s*"phone"\s*:\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"note":"ok","phone":"5550123"}`)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		if strings.Contains(got.Str(), `"ok"`) || strings.Contains(got.Str(), `"5550123"`) {
+			t.Fatalf("leaked matched content in %s", got.Str())
+		}
+		if !strings.Contains(got.Str(), `"[REDACTED]":"[REDACTED]"`) {
+			t.Fatalf("expected non-whitespace-prefixed key to be masked: %s", got.Str())
+		}
+	})
+}
+
+func TestJSONScrubIdempotentReplacementPreservesSurroundingText(t *testing.T) {
+	r := mustNew(t, Config{
+		BlockedValuePatterns: []string{`\[REDACTED\]`},
+		ParseJSONStrings:     true,
+	})
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "partial literal mask inside string leaf",
+			input: `{"a":"prefix [REDACTED] suffix","b":"keep"}`,
+		},
+		{
+			name:  "exact literal mask inside string leaf",
+			input: `{"a":"[REDACTED]","b":"keep"}`,
+		},
+		{
+			name:  "escaped string leaf with literal mask",
+			input: `{"a":"line1\n[REDACTED]\nline2","b":"keep"}`,
+		},
+		{
+			name:  "nested JSON string with literal mask",
+			input: `{"log":"{\"a\":\"prefix [REDACTED] suffix\",\"n\":42}","b":"keep"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			keys, vals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if got.Str() != tc.input {
+				t.Fatalf("idempotent re-redaction altered string:\ngot:  %s\nwant: %s", got.Str(), tc.input)
+			}
+			if keys != 0 || vals != 0 {
+				t.Fatalf("idempotent re-redaction counts = (%d, %d), want (0, 0)", keys, vals)
+			}
+		})
+	}
+}
+
+func TestJSONScrubQuoteFreeNumericArrayLowAlloc(t *testing.T) {
+	var b strings.Builder
+	b.Grow(DefaultMaxJSONParseBytes)
+	b.WriteByte('[')
+	for i := 0; ; i++ {
+		tok := "0.12345"
+		if i > 0 {
+			tok = "," + tok
+		}
+		if b.Len()+len(tok)+1 > DefaultMaxJSONParseBytes {
+			break
+		}
+		b.WriteString(tok)
+	}
+	b.WriteByte(']')
+	payload := b.String()
+
+	for _, tc := range []struct {
+		name string
+		pats []string
+	}{
+		{name: "no value patterns", pats: nil},
+		{name: "non-matching anchor-free value pattern", pats: []string{`Bearer \S+`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustNew(t, Config{
+				BlockedKeys:          []string{"password"},
+				BlockedValuePatterns: tc.pats,
+				ParseJSONStrings:     true,
+			})
+			m := pcommon.NewMap()
+			m.PutStr("vec", payload)
+
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			keys, vals := r.RedactMap(m)
+			runtime.ReadMemStats(&after)
+
+			if keys != 0 || vals != 0 {
+				t.Fatalf("counts = (%d, %d), want (0, 0)", keys, vals)
+			}
+			got, _ := m.Get("vec")
+			if got.Str() != payload {
+				t.Fatal("numeric array was modified")
+			}
+			allocBytes := after.TotalAlloc - before.TotalAlloc
+			if !raceEnabled && allocBytes > 4096 {
+				t.Fatalf("quote-free 64 KiB numeric array allocated %d bytes (> 4096B); expected validation-only zero-tree path", allocBytes)
+			}
+		})
+	}
+
+	// Malformed and over-depth quote-free inputs still fall back to raw regex.
+	r := mustNew(t, Config{
+		BlockedValuePatterns: []string{`999999`},
+		ParseJSONStrings:     true,
+		MaxJSONParseDepth:    2,
+	})
+	for _, bad := range []string{`[1, 999999,]`, `[[[999999]]]`} {
+		m := pcommon.NewMap()
+		m.PutStr("p", bad)
+		keys, vals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		if keys != 0 || vals != 1 || strings.Contains(got.Str(), "999999") {
+			t.Fatalf("bad quote-free input %s did not fall back: got=(%s, %d,%d)", bad, got.Str(), keys, vals)
+		}
+	}
+}
+
+func TestJSONScrubEmptyContainerValuePattern(t *testing.T) {
+	cases := []struct {
+		name    string
+		pattern string
+		input   string
+		want    string
+	}{
+		{name: "empty object", pattern: `\{\}`, input: `{}`, want: `"[REDACTED]"`},
+		{name: "empty array", pattern: `\[\]`, input: `[]`, want: `"[REDACTED]"`},
+		{name: "padded empty object", pattern: `\{\}`, input: `  {}  `, want: `  "[REDACTED]"  `},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				BlockedValuePatterns: []string{tc.pattern},
+				ParseJSONStrings:     true,
+			}
+			r := mustNew(t, cfg)
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			inKeys, inVals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatalf("invalid JSON: %s", got.Str())
+			}
+			if got.Str() != tc.want || inKeys != 0 || inVals != 1 {
+				t.Fatalf("got=(%q, %d,%d), want=(%q, 0,1)", got.Str(), inKeys, inVals, tc.want)
+			}
+
+			var cowKeys, cowVals int
+			cfgCOW := cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+			td := ptrace.NewTraces()
+			td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+			tdOut := rCOW.Traces(td)
+			if tdOut == td {
+				t.Fatalf("Traces() dry-run missed empty container match for %q", tc.input)
+			}
+			gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+			if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+			}
+		})
+	}
+}
+
+func TestIsBoundedValidJSONLargeExponent(t *testing.T) {
+	for _, in := range []string{`[1e500]`, `{"n":1e500,"password":"pw"}`} {
+		if !isBoundedValidJSON(in) {
+			t.Fatalf("isBoundedValidJSON(%q) = false, want true", in)
+		}
+	}
+	r := mustNew(t, Config{
+		BlockedKeys:      []string{"password"},
+		ParseJSONStrings: true,
+	})
+	m := pcommon.NewMap()
+	m.PutStr("p", `{"n":1e500,"password":"pw"}`)
+	r.RedactMap(m)
+	got, _ := m.Get("p")
+	want := `{"n":1e500,"password":"[REDACTED]"}`
+	if got.Str() != want {
+		t.Fatalf("got %s, want %s", got.Str(), want)
+	}
+}
+
+func TestEscapedIntervalCoveredAtTrailingBackslashGuard(t *testing.T) {
+	t.Run("positive escaped quote inside literal", func(t *testing.T) {
+		// Literal body: `a@b.c\"rest` (quotes at 0 and 12; litEnd = 12).
+		text := `"a@b.c\"rest"`
+		litEnd := len(text) - 1
+		rawCov := []intRange{{lo: 1, hi: 6}} // covers `a@b.c`
+		cur := 0
+		// Match [1, 7) is `a@b.c\`, ending right before '"' of '\"' inside literal.
+		if !escapedIntervalCoveredAt(text, litEnd, rawCov, &cur, 1, 7) {
+			t.Fatal("expected trailing syntax backslash before escaped quote to be covered")
+		}
+	})
+
+	t.Run("negative literal escaped backslash before closing quote", func(t *testing.T) {
+		// Literal body: `a@b.c\\` (quotes at 0 and 8; litEnd = 8).
+		// The closing '"' is at litEnd, NOT inside the literal; `\\` is a content
+		// backslash, so neither mEnd=7 (before second '\') nor mEnd=8 (at litEnd)
+		// may be treated as a covered trailing syntax backslash.
+		text := `"a@b.c\\"`
+		litEnd := len(text) - 1
+		rawCov := []intRange{{lo: 1, hi: 6}} // covers `a@b.c` only
+		for _, mEnd := range []int{7, 8} {
+			cur := 0
+			if escapedIntervalCoveredAt(text, litEnd, rawCov, &cur, 1, mEnd) {
+				t.Fatalf("escapedIntervalCoveredAt(%q, litEnd=%d, mEnd=%d) = true, want false", text, litEnd, mEnd)
+			}
+		}
+
+		// End-to-end check: raw match covering the literal escaped backslash `\\`
+		// beyond Pass A's match on `a@b.c` must fail closed and mask the leaf.
+		r := mustNew(t, Config{
+			BlockedValuePatterns: []string{`a@b\.c\\\\|a@b\.c`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"s":"a@b.c\\"}`)
+		keys, vals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		want := `{"s":"[REDACTED]"}`
+		if got.Str() != want || keys != 0 || vals != 1 {
+			t.Fatalf("got=(%s, %d,%d), want=(%s, 0,1)", got.Str(), keys, vals, want)
+		}
+	})
+
+	t.Run("negative non-quote escape after trailing backslash", func(t *testing.T) {
+		// Literal body: `a@b.c\nx` (quotes at 0 and 9; litEnd = 9).
+		// mEnd = 7 ends at '\' of '\n' where text[mEnd] == 'n' != '"'.
+		text := `"a@b.c\nx"`
+		litEnd := len(text) - 1
+		rawCov := []intRange{{lo: 1, hi: 6}} // covers `a@b.c`
+		cur := 0
+		if escapedIntervalCoveredAt(text, litEnd, rawCov, &cur, 1, 7) {
+			t.Fatal("expected trailing backslash before non-quote escape (\\n) to be uncovered")
+		}
+	})
+}
+
+func TestJSONParserValidateOnlyNilArenaWithEscapedString(t *testing.T) {
+	in := `{"k":"a\nb","n":[1,2,3]}`
+	p := jsonParser{s: in, pos: 0, end: len(in), maxDepth: 4, validateOnly: true}
+	if _, ok := p.parseRoot(); !ok {
+		t.Fatal("validateOnly parseRoot() = false, want true")
+	}
+	bad := `{"k":"bad\q"}`
+	pBad := jsonParser{s: bad, pos: 0, end: len(bad), maxDepth: 4, validateOnly: true}
+	if _, ok := pBad.parseRoot(); ok {
+		t.Fatal("validateOnly parseRoot() on invalid escape = true, want false")
 	}
 }

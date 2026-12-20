@@ -441,6 +441,7 @@ func isBoundedValidJSON(s string) bool {
 		return false
 	}
 	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	depth := 0
 	for {
 		tok, err := dec.Token()

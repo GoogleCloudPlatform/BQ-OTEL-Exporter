@@ -1333,20 +1333,34 @@ func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bo
 // scrubStringRegexMatches runs value-pattern scrubbing on s and, when
 // needMatches is true and apply is true, returns the non-overlapping match
 // intervals in s in a single FindAllStringIndex pass without rescanning.
-func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts) (string, bool, [][]int) {
+// matched reports whether r.valuePattern matched s even when replacement was
+// idempotent (out == s), so JSON coverage sweeps preserve surrounding text.
+func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts) (out string, changed, matched bool, matches [][]int) {
 	if !needMatches {
-		out, ok := r.scrubStringRegex(s, apply, c)
-		return out, ok, nil
+		if !r.valuePatternMatches(s) {
+			return "", false, false, nil
+		}
+		if !apply {
+			return "", true, true, nil
+		}
+		out = r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
+		if out == s {
+			return "", false, true, nil
+		}
+		if c != nil {
+			c.values++
+		}
+		return out, true, true, nil
 	}
 	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
-		return "", false, nil
+		return "", false, false, nil
 	}
-	matches := r.valuePattern.FindAllStringIndex(s, -1)
+	matches = r.valuePattern.FindAllStringIndex(s, -1)
 	if len(matches) == 0 {
-		return "", false, nil
+		return "", false, false, nil
 	}
 	if !apply {
-		return "", true, nil
+		return "", true, true, nil
 	}
 	mask := r.maskText()
 	var b strings.Builder
@@ -1358,14 +1372,14 @@ func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c 
 		pos = m[1]
 	}
 	b.WriteString(s[pos:])
-	out := b.String()
+	out = b.String()
 	if out == s {
-		return "", false, nil
+		return "", false, true, matches
 	}
 	if c != nil {
 		c.values++
 	}
-	return out, true, matches
+	return out, true, true, matches
 }
 
 func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, apply bool, c *counts) (hit bool) {

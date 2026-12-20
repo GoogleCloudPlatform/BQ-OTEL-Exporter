@@ -469,10 +469,15 @@ exporters:
   bigquery:
     redaction:
       enabled: true
+      redact_log_body: true       # required to also scrub JSON log record bodies
       parse_json_strings: true
       max_json_parse_bytes: 65536
       max_json_parse_depth: 16
 ```
+
+- **Log bodies.** Set `redaction.redact_log_body: true` when you want
+  `redaction.parse_json_strings` to scrub serialized JSON inside log record
+  bodies in addition to attributes.
 
 - **Valid JSON output.** Rewritten JSON strings remain valid JSON with original
   formatting, key order, and 64-bit integer lexemes preserved wherever tokens
