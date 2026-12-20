@@ -10897,7 +10897,7 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 	})
 	t.Run("wall clock wakes when cooldown expires", func(t *testing.T) {
 		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1}}
-		governorState{consecutive: 3, cooldown: 25 * time.Millisecond, refused: true}.apply(w, time.Now())
+		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
 		waiting := make(chan struct{})
 		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
 		slots := []*streamSlot{coldTestSlot(), busyTestSlot()}
@@ -10908,9 +10908,7 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 		select {
 		case <-waiting:
 		case err := <-done:
-			if err != nil {
-				t.Fatalf("returned %v before cooldown expired", err)
-			}
+			t.Fatalf("returned %v before parking for wall-clock cooldown", err)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for waitForAnySlotOrBytes to park")
 		}
@@ -10919,8 +10917,75 @@ func TestWriterWaitForAnySlotIgnoresRefusedColdSlots(t *testing.T) {
 			if err != nil {
 				t.Fatalf("returned %v after cooldown expired, want nil", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("did not wake when wall-clock cooldown expired")
+		}
+	})
+	t.Run("wall clock wakes with default backpressure controller", func(t *testing.T) {
+		w := &Writer{opts: WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxInflightRequests: 1,
+			Backpressure:        NewBackpressureController(BackpressureOptions{MaxInflightRequests: 1}),
+		}}
+		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
+		waiting := make(chan struct{})
+		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
+		slots := []*streamSlot{coldTestSlot(), busyTestSlot()}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- w.waitForAnySlotOrBytes(ctx, slots, 0) }()
+		select {
+		case <-waiting:
+		case err := <-done:
+			t.Fatalf("returned %v before parking for wall-clock cooldown", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for waitForAnySlotOrBytes to park")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("returned %v after cooldown expired with default backpressure controller, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not wake when wall-clock cooldown expired with default backpressure controller")
+		}
+	})
+	t.Run("wall clock wakes when cooldown expires with >8 wait signals", func(t *testing.T) {
+		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxInflightRequests: 1}}
+		governorState{consecutive: 3, cooldown: 150 * time.Millisecond, refused: true}.apply(w, time.Now())
+		waiting := make(chan struct{})
+		w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
+		// 1 cold slot (1 signal) + 5 busy live slots (10 signals) = 11 wait
+		// signals, exercising the reflect.Select wake branch in waitAnyChannel.
+		slots := []*streamSlot{
+			coldTestSlot(),
+			busyTestSlot(),
+			busyTestSlot(),
+			busyTestSlot(),
+			busyTestSlot(),
+			busyTestSlot(),
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- w.waitForAnySlotOrBytes(ctx, slots, 0) }()
+		select {
+		case <-waiting:
+		case err := <-done:
+			t.Fatalf("returned %v before parking for wall-clock cooldown", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for waitForAnySlotOrBytes to park")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("returned %v after cooldown expired on >8-signal path, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not wake when wall-clock cooldown expired on >8-signal path")
 		}
 	})
 	for _, tc := range []struct {
@@ -11395,4 +11460,467 @@ func TestWriterReroutedRefusalPreservesWarningForLaterTerminalRefusal(t *testing
 		t.Fatalf("horizon warnings after terminal refusal = %d, want 1", n)
 	}
 	g.release()
+}
+
+// usesWallClock must stay true when a default BackpressureController is
+// attached (NewBackpressureController fills in time.Now when opts.Now is nil),
+// and false whenever either WriterOptions.Now or BackpressureOptions.Now
+// injects a custom clock.
+func TestWriterUsesWallClock(t *testing.T) {
+	clock := newRecreateClock()
+	for _, tc := range []struct {
+		name string
+		opts WriterOptions
+		want bool
+	}{
+		{
+			name: "default options",
+			opts: WriterOptions{},
+			want: true,
+		},
+		{
+			name: "default backpressure controller",
+			opts: WriterOptions{Backpressure: NewBackpressureController(BackpressureOptions{})},
+			want: true,
+		},
+		{
+			name: "injected writer clock",
+			opts: WriterOptions{Now: clock.Now},
+			want: false,
+		},
+		{
+			name: "injected backpressure clock",
+			opts: WriterOptions{Backpressure: NewBackpressureController(BackpressureOptions{Now: clock.Now})},
+			want: false,
+		},
+		{
+			name: "injected writer clock with default backpressure",
+			opts: WriterOptions{Now: clock.Now, Backpressure: NewBackpressureController(BackpressureOptions{})},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &Writer{opts: tc.opts}
+			if got := w.usesWallClock(); got != tc.want {
+				t.Fatalf("usesWallClock() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// creationRefusalWait returns retryAfter == 0 whenever a probe is already in
+// flight on a probe-gated streak, even while a cooldown deadline is still in
+// the future, so waitForAnySlotOrBytes never arms a pointless or zero-duration
+// hot-spin timer.
+func TestWriterCreationRefusalWait(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		state       governorState
+		wantRefused bool
+		wantRetry   time.Duration
+	}{
+		{
+			name:        "idle",
+			state:       governorIdle,
+			wantRefused: false,
+			wantRetry:   0,
+		},
+		{
+			name:        "cooling without probe",
+			state:       governorState{consecutive: 3, cooldown: 500 * time.Millisecond},
+			wantRefused: true,
+			wantRetry:   500 * time.Millisecond,
+		},
+		{
+			name:        "probe in flight with active cooldown",
+			state:       governorState{consecutive: 3, cooldown: 500 * time.Millisecond, probe: true},
+			wantRefused: true,
+			wantRetry:   0,
+		},
+		{
+			name:        "probe in flight after cooldown",
+			state:       governorState{consecutive: 3, probe: true},
+			wantRefused: true,
+			wantRetry:   0,
+		},
+		{
+			name:        "single recreate exhausted probe in flight with active cooldown",
+			state:       governorState{consecutive: 2, cooldown: 500 * time.Millisecond, exhausted: true, probe: true},
+			wantRefused: true,
+			wantRetry:   0,
+		},
+		{
+			name:        "early streak with stale probe flag and active cooldown",
+			state:       governorState{consecutive: 1, cooldown: 500 * time.Millisecond, probe: true},
+			wantRefused: true,
+			wantRetry:   500 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSelectionWriter(tc.state)
+			gotRefused, gotRetry := w.creationRefusalWait()
+			if gotRefused != tc.wantRefused || gotRetry != tc.wantRetry {
+				t.Fatalf("creationRefusalWait() = (%v, %v), want (%v, %v)",
+					gotRefused, gotRetry, tc.wantRefused, tc.wantRetry)
+			}
+		})
+	}
+}
+
+// logRecreateRefusal ignores refusals from an older streak or an older
+// cooldown deadline without consuming the current streak's or cooldown's
+// one-shot warning dedup state.
+func TestWriterLogRecreateRefusalDedup(t *testing.T) {
+	t.Run("stale streakID does not log or suppress current streak", func(t *testing.T) {
+		clock := newRecreateClock()
+		core, logs := observer.New(zap.WarnLevel)
+		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", Now: clock.Now, Logger: zap.New(core)}}
+		now := clock.Now()
+		w.recreateMu.Lock()
+		w.consecutiveRecreateFailures = 3
+		w.recreateStreakID = 2
+		w.recreateNotBefore = now.Add(time.Second)
+		w.recreateStreak.Store(true)
+		w.recreateMu.Unlock()
+
+		for _, kind := range []recreateRefusalWarnKind{
+			recreateRefusalWarnRetryDisabled,
+			recreateRefusalWarnHorizon,
+			recreateRefusalWarnSingleRecreate,
+			recreateRefusalWarnCoolingDown,
+		} {
+			stale := &recreateRefusal{
+				warnKind:  kind,
+				streakID:  1,
+				notBefore: now.Add(time.Second),
+				warn:      &recreateWarning{msg: "stale warning"},
+			}
+			w.logRecreateRefusal(stale)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("stale streakID logged %d warnings, want 0", logs.Len())
+		}
+
+		// Every current-streak warning kind must still log once and then dedup.
+		for _, tc := range []struct {
+			kind recreateRefusalWarnKind
+			msg  string
+		}{
+			{recreateRefusalWarnRetryDisabled, recreateRetryDisabledWarning},
+			{recreateRefusalWarnHorizon, recreateHorizonWarning},
+			{recreateRefusalWarnSingleRecreate, singleRecreateWarning},
+			{recreateRefusalWarnCoolingDown, recreateCoolingDownWarning},
+		} {
+			before := logs.Len()
+			current := &recreateRefusal{
+				warnKind:  tc.kind,
+				streakID:  2,
+				notBefore: now.Add(time.Second),
+				warn:      &recreateWarning{msg: tc.msg},
+			}
+			w.logRecreateRefusal(current)
+			w.logRecreateRefusal(current)
+			if got := logs.Len() - before; got != 1 {
+				t.Fatalf("warnKind %d logged %d times across two calls, want 1", tc.kind, got)
+			}
+		}
+	})
+
+	t.Run("stale notBefore does not log or suppress current cooldown", func(t *testing.T) {
+		clock := newRecreateClock()
+		core, logs := observer.New(zap.WarnLevel)
+		w := &Writer{opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", Now: clock.Now, Logger: zap.New(core)}}
+		now := clock.Now()
+		oldDeadline := now.Add(time.Second)
+		curDeadline := now.Add(2 * time.Second)
+		w.recreateMu.Lock()
+		w.consecutiveRecreateFailures = 4
+		w.recreateStreakID = 1
+		w.recreateNotBefore = curDeadline
+		w.recreateStreak.Store(true)
+		w.recreateMu.Unlock()
+
+		w.logRecreateRefusal(&recreateRefusal{
+			warnKind:  recreateRefusalWarnCoolingDown,
+			streakID:  1,
+			notBefore: oldDeadline,
+			warn:      &recreateWarning{msg: recreateCoolingDownWarning},
+		})
+		if logs.Len() != 0 {
+			t.Fatalf("stale notBefore logged %d warnings, want 0", logs.Len())
+		}
+
+		curRefusal := &recreateRefusal{
+			warnKind:  recreateRefusalWarnCoolingDown,
+			streakID:  1,
+			notBefore: curDeadline,
+			warn:      &recreateWarning{msg: recreateCoolingDownWarning},
+		}
+		w.logRecreateRefusal(curRefusal)
+		w.logRecreateRefusal(curRefusal)
+		if logs.Len() != 1 {
+			t.Fatalf("current notBefore logged %d warnings across two calls, want 1", logs.Len())
+		}
+	})
+}
+
+// When a multi-request batch kicks a cold slot, drains its in-flight request,
+// and later reroutes away from that slot after a governor refusal while a live
+// stream exists, Append must clear its kicked-slot pin so a probe subsequently
+// started on that slot cannot hijack slot selection away from the live stream.
+func TestWriterRerouteClearsKickedSlotPin(t *testing.T) {
+	clock := newRecreateClock()
+	f := &outageFactory{clock: clock}
+	w := newOutageWriter(clock, f, 0)
+	w.opts.StreamPoolSize = 2
+	w.opts.MaxInflightRequests = 1
+	w.opts.MaxRequestBytes = 1
+	g := newGatedProbeFactory(f)
+	w.factory = g.create
+	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(g.release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Warm slot 0; leave slot 1 cold.
+	w.nextSlot.Store(0)
+	if out := w.Append(ctx, [][]byte{{0}}); out.Err != nil {
+		t.Fatalf("warm-up failed: %v", out.Err)
+	}
+	w.mu.Lock()
+	slot0, slot1 := w.slots[0], w.slots[1]
+	w.mu.Unlock()
+
+	// Hold req0 on slot 0 while req1 kicks a transient failing creation on slot 1.
+	req0Res := newControlledResult()
+	completeReq0 := sync.OnceFunc(func() { req0Res.complete(nil) })
+	f.setNext(req0Res)
+	f.setCreateErr(status.Error(codes.Unavailable, "transient create error"))
+	g.arm()
+
+	atSecondAcquire := make(chan struct{})
+	resumeSecondAcquire := make(chan struct{})
+	closeResume := sync.OnceFunc(func() { close(resumeSecondAcquire) })
+	var slot1Acquires atomic.Int32
+	w.beforeAcquireSlotStream = func(slot *streamSlot) {
+		if slot == slot1 && slot1Acquires.Add(1) == 2 {
+			close(atSecondAcquire)
+			<-resumeSecondAcquire
+		}
+	}
+
+	wait1 := make(chan struct{})
+	wait2 := make(chan struct{})
+	var waitCalls atomic.Int32
+	w.onSlotWait = func() {
+		switch waitCalls.Add(1) {
+		case 1:
+			close(wait1)
+		case 2:
+			close(wait2)
+		}
+	}
+
+	callerA := make(chan AppendOutcome, 1)
+	w.nextSlot.Store(0)
+	go func() { callerA <- w.Append(ctx, [][]byte{{1}, {2}}) }()
+
+	blockerRes := newControlledResult()
+	completeBlocker := sync.OnceFunc(func() { blockerRes.complete(nil) })
+	blockerDone := make(chan AppendOutcome, 1)
+	blockerStarted := false
+
+	hungProbeDone := make(chan struct{})
+	hungInstalled := false
+	clearHungProbe := sync.OnceFunc(func() {
+		if !hungInstalled {
+			return
+		}
+		slot1.mu.Lock()
+		if slot1.creation != nil && slot1.creation.done == hungProbeDone {
+			slot1.creation.completed = true
+			slot1.creation.aborted.Store(true)
+			slot1.creation = nil
+			slot1.activeGenerations--
+			close(hungProbeDone)
+			slot1.notifyGenerationChangeLocked()
+		}
+		slot1.mu.Unlock()
+		w.recreateMu.Lock()
+		w.recreateProbeInFlight = false
+		w.recreateMu.Unlock()
+	})
+	callerAJoined := false
+	blockerJoined := false
+	t.Cleanup(func() {
+		g.release()
+		completeReq0()
+		closeResume()
+		clearHungProbe()
+		completeBlocker()
+		if blockerStarted && !blockerJoined {
+			<-blockerDone
+		}
+		if !callerAJoined {
+			<-callerA
+		}
+	})
+
+	// req0 is in flight on slot 0 and req1 has kicked slot 1's creation.
+	waitClosed(t, g.entered, "slot 1 kicked creation to start")
+	g.release()
+	awaitCondition(t, "slot 1 transient creation to finish", func() bool {
+		slot1.mu.Lock()
+		defer slot1.mu.Unlock()
+		return slot1.creation == nil && slot1.ms == nil
+	})
+
+	// Finish req0 so callerA loops around with len(inflight)==0, kicked==slot1,
+	// and slotStart==1, selecting cold slot 1 again.
+	completeReq0()
+	waitClosed(t, atSecondAcquire, "callerA to reach second acquire on slot 1")
+
+	// Occupy slot 0's single in-flight slot and start a governor cooldown so
+	// callerA's second acquire on slot 1 returns a refusal and reroutes.
+	f.setNext(blockerRes)
+	w.nextSlot.Store(0)
+	blockerStarted = true
+	go func() { blockerDone <- w.Append(ctx, [][]byte{{99}}) }()
+	awaitCondition(t, "blocker to occupy slot 0", func() bool {
+		slot0.mu.Lock()
+		defer slot0.mu.Unlock()
+		return slot0.ms != nil && slot0.ms.dispatched == 1
+	})
+	governorState{consecutive: 3, cooldown: time.Hour, refused: true}.apply(w, clock.Now())
+	closeResume()
+
+	// callerA reroutes onto busy slot 0 and parks in waitForAnySlotOrBytes.
+	waitClosed(t, wait1, "callerA to park behind busy slot 0")
+
+	// Install a hung probe creation on slot 1 and wake waitForAnySlotOrBytes via
+	// slot 1's generation signal. If kicked was NOT cleared on reroute,
+	// selectSlot would rank slot 1 as open (waitOn == slot1) and block forever
+	// on hungProbeDone instead of staying on slot 0.
+	w.recreateMu.Lock()
+	w.recreateProbeInFlight = true
+	w.recreateMu.Unlock()
+	slot1.mu.Lock()
+	slot1.creation = &streamCreation{done: hungProbeDone, probe: true}
+	slot1.activeGenerations++
+	hungInstalled = true
+	slot1.notifyGenerationChangeLocked()
+	slot1.mu.Unlock()
+
+	// callerA must pick busy slot 0 again and re-enter waitForAnySlotOrBytes.
+	waitClosed(t, wait2, "callerA to stay on busy slot 0 despite slot 1 creating")
+	completeBlocker()
+
+	outBlocker := awaitOutcome(t, blockerDone, "blocker on slot 0")
+	blockerJoined = true
+	if outBlocker.Err != nil {
+		t.Fatalf("blocker failed: %v", outBlocker.Err)
+	}
+	outA := awaitOutcome(t, callerA, "callerA rerouted batch")
+	callerAJoined = true
+	if outA.Err != nil || outA.AcknowledgedRows != 2 {
+		t.Fatalf("callerA: ack=%d err=%v verdict=%+v, want 2 acked rows",
+			outA.AcknowledgedRows, outA.Err, outA.Verdict)
+	}
+	clearHungProbe()
+}
+
+// When abortStreamCreationLocked cancels a probe's creation context and the
+// context-aware factory returns context.Canceled or gRPC codes.Canceled,
+// settleStreamCreation releases the probe without restarting a spurious
+// cooldown step. An unaborted probe returning codes.Canceled from the server
+// still restarts the cooldown.
+func TestWriterAbortedProbeCanceledDoesNotRestartCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancelErr func(ctx context.Context) error
+	}{
+		{
+			name:      "context.Canceled",
+			cancelErr: func(ctx context.Context) error { return ctx.Err() },
+		},
+		{
+			name:      "grpc codes.Canceled",
+			cancelErr: func(ctx context.Context) error { return status.FromContextError(ctx.Err()).Err() },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := newRecreateClock()
+			f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+			w := newOutageWriter(clock, f, 0)
+			var blockNext atomic.Bool
+			entered := make(chan struct{})
+			ctxCanceled := make(chan struct{})
+			releaseCancel := make(chan struct{})
+			closeRelease := sync.OnceFunc(func() { close(releaseCancel) })
+			w.factory = func(ctx context.Context, opts ...managedwriter.WriterOption) (stream, error) {
+				if blockNext.CompareAndSwap(true, false) {
+					close(entered)
+					<-ctx.Done()
+					close(ctxCanceled)
+					<-releaseCancel
+					return nil, tc.cancelErr(ctx)
+				}
+				return f.create(ctx, opts...)
+			}
+			t.Cleanup(func() { _ = w.Close() })
+			t.Cleanup(closeRelease)
+			ctx := context.Background()
+
+			failStreamCreations(t, w, 3)
+			clock.Advance(time.Second)
+			f.setCreateErr(nil)
+			blockNext.Store(true)
+
+			done := make(chan AppendOutcome, 1)
+			go func() { done <- w.Append(ctx, [][]byte{{1}}) }()
+			waitClosed(t, entered, "context-aware probe factory to start")
+
+			w.mu.Lock()
+			slot := w.slots[0]
+			w.mu.Unlock()
+			slot.mu.Lock()
+			slot.abortStreamCreationLocked(errStreamRetired)
+			slot.mu.Unlock()
+			waitClosed(t, ctxCanceled, "aborted probe context to cancel")
+			if out := awaitOutcome(t, done, "aborted probe append"); !isRecreateRefusal(out.Verdict) {
+				t.Fatalf("aborted probe append: verdict %+v (err %v), want refusal while waiting for probe", out.Verdict, out.Err)
+			}
+
+			closeRelease()
+			w.constructorWG.Wait()
+			if w.creationsRefused() {
+				t.Fatalf("creationsRefused() = true right after aborted canceled probe settled, want false")
+			}
+			// Without advancing the clock, the next creation must be admitted
+			// immediately instead of hitting a spurious cooldown restart.
+			if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
+				t.Fatalf("creation right after aborted canceled probe failed: verdict %+v err=%v", out.Verdict, out.Err)
+			}
+		})
+	}
+
+	t.Run("unaborted server codes.Canceled still restarts cooldown", func(t *testing.T) {
+		clock := newRecreateClock()
+		f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
+		w := newOutageWriter(clock, f, 0)
+		t.Cleanup(func() { _ = w.Close() })
+		ctx := context.Background()
+
+		failStreamCreations(t, w, 3)
+		clock.Advance(time.Second)
+		f.setCreateErr(status.Error(codes.Canceled, "server canceled"))
+		if out := w.Append(ctx, [][]byte{{1}}); out.Err == nil || out.Verdict.StreamRecreate {
+			t.Fatalf("unaborted server cancel: verdict %+v (err %v), want non-recreate failure", out.Verdict, out.Err)
+		}
+		var refusal *recreateRefusal
+		if out := w.Append(ctx, [][]byte{{1}}); !errors.As(out.Err, &refusal) || !isRecreateRefusal(out.Verdict) {
+			t.Fatalf("right after unaborted server cancel: verdict %+v (err %v), want cooldown refusal", out.Verdict, out.Err)
+		}
+	})
 }

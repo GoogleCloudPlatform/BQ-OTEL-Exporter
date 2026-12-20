@@ -314,10 +314,13 @@ var (
 )
 
 type streamCreation struct {
-	done      chan struct{}
-	err       error
-	cancel    context.CancelFunc
-	aborted   bool
+	done   chan struct{}
+	err    error
+	cancel context.CancelFunc
+	// aborted is stored before cancel() is called so settleStreamCreation can
+	// distinguish an internal abort from a backend cancellation without taking
+	// slot.mu.
+	aborted   atomic.Bool
 	completed bool
 	// verdict classifies err when the factory itself failed. The other
 	// creation errors (errWriterClosed, errStreamRetired, the lifecycle
@@ -745,7 +748,7 @@ func (s *streamSlot) abortStreamCreationLocked(err error) {
 	if c == nil || c.completed {
 		return
 	}
-	c.aborted = true
+	c.aborted.Store(true)
 	c.completed = true
 	c.err = err
 	s.creation = nil
@@ -785,7 +788,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 		)
 
 		slot.mu.Lock()
-		if creation.aborted || creation.completed {
+		if creation.aborted.Load() || creation.completed {
 			slot.mu.Unlock()
 			createCancel()
 			if ms != nil {
@@ -1513,7 +1516,7 @@ func (w *Writer) now() time.Time {
 }
 
 func (w *Writer) usesWallClock() bool {
-	return w.opts.Now == nil && (w.opts.Backpressure == nil || w.opts.Backpressure.now == nil)
+	return w.opts.Now == nil && (w.opts.Backpressure == nil || w.opts.Backpressure.opts.Now == nil)
 }
 
 func (w *Writer) observeResultWaitDuration(elapsed time.Duration) {
@@ -2200,11 +2203,12 @@ func (w *Writer) governRecreateLocked(v Verdict, genEpoch uint64, now time.Time)
 // against the streak like one whose appends fail, and a probe makes way for
 // the next. A probe that fails otherwise while the streak lasts does not
 // count, but restarts the cooldown if it has passed, so the next probe waits
-// the streak's current step. A probe admitted before the streak's latest
-// epoch advance, even in an earlier streak, restarts nothing: whatever
-// advanced the epoch is newer news of the outage, and the streak's latest
-// counted failure already set the cooldown. It returns the verdict for a
-// non-nil err.
+// the streak's current step; cancellation returned after an internal abort
+// (abortStreamCreationLocked) still releases the probe without restarting a
+// cooldown step. A probe admitted before the streak's latest epoch advance,
+// even in an earlier streak, restarts nothing: whatever advanced the epoch is
+// newer news of the outage, and the streak's latest counted failure already
+// set the cooldown. It returns the verdict for a non-nil err.
 func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdict {
 	var v Verdict
 	if err != nil {
@@ -2219,7 +2223,8 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 	switch {
 	case v.StreamRecreate:
 		v, _, warn = w.governRecreateLocked(v, creation.recreateEpoch, now)
-	case err != nil && creation.recreateEpoch == w.recreateEpoch &&
+	case err != nil && (!creation.aborted.Load() || v.Label != LabelCanceled) &&
+		creation.recreateEpoch == w.recreateEpoch &&
 		w.consecutiveRecreateFailures > 0 && !now.Before(w.recreateNotBefore):
 		step := max(streamRecreateCooldown(w.consecutiveRecreateFailures), streamRecreateCooldownBase)
 		w.recreateNotBefore = now.Add(step)

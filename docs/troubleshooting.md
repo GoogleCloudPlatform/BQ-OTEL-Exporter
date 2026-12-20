@@ -123,9 +123,11 @@ retryable/uncertain errors) so retries are never multiplied across layers.
   `FailedPrecondition`, without a stream error such as `STREAM_FINALIZED`,
   gets one fresh stream per outage: if that stream fails the same way, the
   writer keeps it instead of opening more. With `quarantine.enabled` set to
-  `true`, the batch is quarantined at once; with quarantine disabled, retries
-  continue on that kept stream until `retry_on_failure.max_elapsed_time`
-  (`900s` default) expires and drops the batch.
+  `true`, the batch is quarantined at once; with quarantine disabled and
+  `retry_on_failure.enabled` set to `true`, retries continue on that kept
+  stream until `retry_on_failure.max_elapsed_time` (`900s` default) expires and
+  drops the batch (with `retry_on_failure.enabled` set to `false`, the batch
+  fails immediately without retrying).
 - **Remediation:**
   1. Confirm the table still exists and Terraform `deletion_protection` is
      enabled in production.
@@ -137,16 +139,20 @@ retryable/uncertain errors) so retries are never multiplied across layers.
      balancers, configure `write.keepalive.time`, `write.keepalive.timeout`,
      and `write.keepalive.permit_without_stream`.
 
-### The `900s` retry horizon and uncertain acknowledgements
+### The `900s` retry horizon (`~845s` quarantine horizon) and uncertain acknowledgements
 
-- **Symptom:** Batches begin dropping after ~15 minutes of a BigQuery outage,
+- **Symptom:** Batches begin dropping after ~15 minutes of a BigQuery outage
+  (or move to `otel_quarantine` after `~845s` with `quarantine.enabled: true`),
   or `otelcol_exporter_bigquery_timeouts_after_dispatch` and
   `otelcol_exporter_bigquery_uncertain_ack_replays` rise while
   `otelcol_exporter_bigquery_append_result_wait` stretches toward `timeout`.
 - **Root cause:** The exporter defaults `retry_on_failure.max_elapsed_time` to
   `900s` (15 minutes) so a 10-minute destination outage does not expire queued
   telemetry while keeping the retry horizon finite (preserving the at-most-`N+1`
-  duplicate bound). When an `AppendRows` RPC times out after dispatch
+  duplicate bound). When `quarantine.enabled` is `true`, the writer derives an
+  earlier quarantine horizon (`845s` with default `retry_on_failure` and
+  `timeout`) so stream-recreation failures quarantine inside the `900s` retry
+  window rather than being dropped at expiry. When an `AppendRows` RPC times out after dispatch
   (`DeadlineExceeded`, `class="uncertain_ack"`), the server may already have
   committed the rows; replaying can write duplicates that the `*_dedup` views
   collapse. If a drain outlives the caller context,
