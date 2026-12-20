@@ -42,7 +42,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CONTRIB_REPO="${CONTRIB_REPO:-https://github.com/open-telemetry/opentelemetry-collector-contrib.git}"
-CONTRIB_SHA="${CONTRIB_SHA:-e70e729ba001613ee170c5afb025d51546416b20}"
+CONTRIB_SHA="${CONTRIB_SHA:-12e6ffebc669eb1ff62351328dc39b0fd1816791}"
 LIBRARY_VERSION="${LIBRARY_VERSION:-v0.2.0}"
 USE_LOCAL_CHECKOUT="${USE_LOCAL_CHECKOUT:-false}"
 USE_LOCAL_REPLACE="${USE_LOCAL_REPLACE:-false}"

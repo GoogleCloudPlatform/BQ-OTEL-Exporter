@@ -181,7 +181,7 @@ jobs:
 
       - name: Authenticate to Google Cloud via Workload Identity Federation
         if: steps.check-config.outputs.configured == 'true'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
           workload_identity_provider: ${{ vars.GCP_SOAK_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ vars.GCP_SOAK_SERVICE_ACCOUNT }}
@@ -191,7 +191,7 @@ jobs:
       # permitting negative deltas from idle WIF/HTTP keep-alive reclamation
       # after the 5s -soak warmup), and unresolved_results (0) emitted by
       # bq-otel-testbench. SOAK_REQUIRE_GOROUTINE_DELTA is set to "0" because
-      # otelcol-bq uses otelconf@v0.27.0's isolated Prometheus registry and
+      # otelcol-bq uses otelconf@v0.28.0's isolated Prometheus registry and
       # Collector proctelemetry does not expose a goroutine gauge on /metrics
       # (if a Collector build emits one, positive goroutine_delta > 0 still
       # fails closed).

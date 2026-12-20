@@ -2311,21 +2311,39 @@ func checkWorkflowGoPins(workflows map[string]string, want string) []string {
 	return problems
 }
 
+// contribStableV1Version computes the v1.x Contrib module-set version paired
+// with a v0.x Collector release (e.g. v0.167.0 -> v1.6.0 for pkg/ottl and
+// processor/transformprocessor, offset 161).
+func contribStableV1Version(t *testing.T, collectorVersion string) string {
+	t.Helper()
+	m := regexp.MustCompile(`^v0\.(\d+)\.(\d+)$`).FindStringSubmatch(collectorVersion)
+	if m == nil {
+		t.Fatalf("unexpected collector version %q (want v0.<minor>.<patch>)", collectorVersion)
+	}
+	minor, err := strconv.Atoi(m[1])
+	if err != nil || minor < 161 {
+		t.Fatalf("cannot derive contrib v1.x version from collector version %q", collectorVersion)
+	}
+	return fmt.Sprintf("v1.%d.%s", minor-161, m[2])
+}
+
 // The Collector release is pinned in several places that no tool bumps
-// together: the Makefile, both OCB manifests, the example Dockerfile, and the CI
-// and release workflows. go.mod is the source of truth. A pin that lags it
+// together: the Makefile, both OCB manifests, the example Dockerfile, the soak
+// builder script and runbook, and the CI and release workflows. go.mod is the
+// source of truth. A pin that lags it
 // builds the custom distribution from a different Collector than the one the
 // exporter's own tests ran against, and leaves the stock image that CI compares
 // the example against on another release than the builder.
 func TestCollectorPinsStayInLockstepWithGoMod(t *testing.T) {
 	collectorVersion, confmapVersion := testsupport.CollectorVersionsFromGoMod(t, "go.mod")
+	contribV1Version := contribStableV1Version(t, collectorVersion)
 
 	if got := testsupport.FirstCapture(`(?m)^OCB_VERSION \?= (\S+)$`, testsupport.ReadRepoText(t, "Makefile")); got != collectorVersion {
 		t.Errorf("Makefile OCB_VERSION = %q, want %q from go.mod", got, collectorVersion)
 	}
 
 	builderPin := regexp.MustCompile(`go\.opentelemetry\.io/collector/cmd/builder@(v\d+\.\d+\.\d+)`)
-	for _, path := range []string{"example/Dockerfile", ".github/workflows/ci.yml", ".github/workflows/release.yml"} {
+	for _, path := range []string{"example/Dockerfile", ".github/workflows/ci.yml", ".github/workflows/release.yml", "scripts/run_collector_soak.sh", "deploy/soak/README.md"} {
 		pins := builderPin.FindAllStringSubmatch(testsupport.ReadRepoText(t, path), -1)
 		if len(pins) == 0 {
 			t.Errorf("%s does not pin the OpenTelemetry Collector builder", path)
@@ -2352,6 +2370,12 @@ func TestCollectorPinsStayInLockstepWithGoMod(t *testing.T) {
 			case strings.HasPrefix(module, "go.opentelemetry.io/collector/confmap/provider/"):
 				want = confmapVersion
 				providers++
+			case module == "go.opentelemetry.io/collector/receiver/otlpreceiver":
+				want = confmapVersion
+				collectorModules++
+			case module == "github.com/open-telemetry/opentelemetry-collector-contrib/processor/transformprocessor":
+				want = contribV1Version
+				collectorModules++
 			case strings.HasPrefix(module, "go.opentelemetry.io/collector/"),
 				strings.HasPrefix(module, "github.com/open-telemetry/opentelemetry-collector-contrib/"):
 				want = collectorVersion

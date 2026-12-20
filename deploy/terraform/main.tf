@@ -441,7 +441,7 @@ resource "google_bigquery_table" "otel_spans_dedup" {
           span_id,
           name
         ORDER BY
-          end_time_unix_nano DESC,
+          ${var.schema_version == "1.1.0" ? "COALESCE(is_truncated, FALSE) ASC,\n    " : ""}end_time_unix_nano DESC,
           receive_time_unix_nano DESC
       ) = 1
     EOT
@@ -471,7 +471,7 @@ resource "google_bigquery_table" "otel_logs_dedup" {
           log_name,
           insert_id
         ORDER BY
-          receive_time_unix_nano DESC,
+          ${var.schema_version == "1.1.0" ? "COALESCE(is_truncated, FALSE) ASC,\n    " : ""}receive_time_unix_nano DESC,
           receive_time DESC
       ) = 1
     EOT
@@ -499,7 +499,7 @@ resource "google_bigquery_table" "otel_metrics_dedup" {
           metric_type,
           point_fingerprint
         ORDER BY
-          receive_time_unix_nano DESC
+          ${var.schema_version == "1.1.0" ? "COALESCE(is_truncated, FALSE) ASC,\n    " : ""}receive_time_unix_nano DESC
       ) = 1
     EOT
   }

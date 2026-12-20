@@ -1913,6 +1913,116 @@ func TestWithTLSConfig(t *testing.T) {
 				t.Fatalf("NewClient(ADC + explicit mTLS) newAuthHTTPClient calls = %d, want 0", got)
 			}
 		})
+
+		t.Run("without_ambient_client_cert_new_client", func(t *testing.T) {
+			reqClientSrv, _, reqPeerCN := startMTLSServer(t, tls.RequestClientCert)
+			caOnlyTLS := WithTLSConfig(&tls.Config{
+				RootCAs:    pki.caPool,
+				MinVersion: tls.VersionTLS12,
+			})
+			for _, tc := range []struct {
+				name    string
+				authOpt option.ClientOption
+			}{
+				{name: "without_authentication", authOpt: option.WithoutAuthentication()},
+				{name: "with_auth_credentials", authOpt: option.WithAuthCredentials(creds)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					reqPeerCN.Store("")
+					client, _, cleanup, err := NewClient(
+						context.Background(), nil,
+						tc.authOpt,
+						WithoutAmbientClientCert(),
+						option.WithEndpoint(reqClientSrv.URL),
+						caOnlyTLS,
+					)
+					if err != nil {
+						t.Fatalf("NewClient(WithoutAmbientClientCert + broken ambient config) error = %v", err)
+					}
+					resp, reqErr := client.Get(reqClientSrv.URL)
+					if resp != nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						_ = resp.Body.Close()
+					}
+					cleanup()
+					if reqErr != nil {
+						t.Fatalf("GET() error = %v", reqErr)
+					}
+					if gotCN, _ := reqPeerCN.Load().(string); gotCN != "" {
+						t.Fatalf("server observed client CN = %q, want empty (no ambient client cert sent)", gotCN)
+					}
+				})
+			}
+
+			for _, tc := range []struct {
+				name         string
+				universe     string
+				mtlsEnv      string
+				wantEndpoint string
+			}{
+				{
+					name:         "gdu_auto_stays_regular_endpoint",
+					universe:     "",
+					mtlsEnv:      "auto",
+					wantEndpoint: "https://storage.googleapis.com/storage/v1/",
+				},
+				{
+					name:         "gdu_always_uses_mtls_endpoint",
+					universe:     "",
+					mtlsEnv:      "always",
+					wantEndpoint: "https://storage.mtls.googleapis.com/storage/v1/",
+				},
+				{
+					name:         "non_gdu_auto_keeps_partner_endpoint",
+					universe:     "partner.example",
+					mtlsEnv:      "auto",
+					wantEndpoint: "https://storage.partner.example/storage/v1/",
+				},
+				{
+					name:         "non_gdu_always_keeps_partner_endpoint",
+					universe:     "partner.example",
+					mtlsEnv:      "always",
+					wantEndpoint: "https://storage.partner.example/storage/v1/",
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tc.mtlsEnv)
+					opts := []option.ClientOption{
+						option.WithoutAuthentication(),
+						WithoutAmbientClientCert(),
+						internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+						internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+						caOnlyTLS,
+					}
+					if tc.universe != "" {
+						opts = append(opts, option.WithUniverseDomain(tc.universe))
+					}
+					client, endpoint, cleanup, err := NewClient(context.Background(), nil, opts...)
+					if err != nil {
+						t.Fatalf("NewClient(%s) error = %v", tc.name, err)
+					}
+					cleanup()
+					if client == nil || endpoint != tc.wantEndpoint {
+						t.Fatalf("NewClient(%s) = (%v, %q), want non-nil client and %q", tc.name, client, endpoint, tc.wantEndpoint)
+					}
+				})
+			}
+
+			clientEmpty, endpointEmpty, cleanupEmpty, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				WithoutAmbientClientCert(),
+				option.WithUniverseDomain("partner.example"),
+				caOnlyTLS,
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, empty endpoint, WithoutAmbientClientCert) error = %v", err)
+			}
+			cleanupEmpty()
+			if clientEmpty == nil || endpointEmpty != "" {
+				t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", clientEmpty, endpointEmpty)
+			}
+		})
 	})
 
 	t.Run("transport_options_with_explicit_client_cert_exclusions", func(t *testing.T) {

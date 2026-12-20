@@ -62,7 +62,7 @@ var (
 		"retry_on_failure.max_interval":         true,
 		"retry_on_failure.max_elapsed_time":     true,
 	}
-	// Verified exporterhelper v0.166.0 queue and send metrics.
+	// Verified exporterhelper v0.167.0 queue and send metrics.
 	tsAllowedExporterHelperMetrics = map[string]bool{
 		"otelcol_exporter_queue_size":                   true,
 		"otelcol_exporter_queue_capacity":               true,

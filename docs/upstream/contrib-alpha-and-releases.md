@@ -2,7 +2,7 @@
 
 Status: draft. Nothing on this page has been filed upstream. Contrib files are
 cited at the commit pinned in [contrib-pr-staging.md](contrib-pr-staging.md#pinned-references)
-(`e70e729ba001613ee170c5afb025d51546416b20`).
+(`12e6ffebc669eb1ff62351328dc39b0fd1816791`).
 
 This page stages the last two steps of the donation:
 
@@ -674,14 +674,14 @@ Queue batching and persistent-queue behavior are governed by OpenTelemetry Colle
 Insert it between lines 78 and 79:
 
 ```diff
-   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter v0.159.0
-+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter v0.159.0
-   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bmchelixexporter v0.159.0
+   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/azuremonitorexporter v0.167.0
++  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigqueryexporter v0.167.0
+   - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bmchelixexporter v0.167.0
 ```
 
-The neighbouring entries carry v0.159.0 at the pinned commit, while the
-`contrib-base` module set in `versions.yaml` at that commit is at v0.166.0
-(line 12; `stable-base` is at `v1.5.0`, line 6). Use the
+The neighbouring entries carry v0.167.0 at the pinned commit, matching the
+`contrib-base` module set in `versions.yaml` at that commit (`v0.167.0`,
+line 13; `stable-base` is at `v1.6.0`, line 6). Use the
 version that the neighbouring entries carry at filing time. Then run
 `make generate` and `make genotelcontribcol` (`docs/new-components.md` lines
 220-222), plus `make gendistributions` (which updates

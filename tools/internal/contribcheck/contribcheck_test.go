@@ -828,7 +828,7 @@ func TestUpstreamDiffs(t *testing.T) {
 		{"contrib-pr-staging.md", "+      - " + ModulePath},
 		{"contrib-alpha-and-releases.md", "+    alpha: [traces, logs, metrics]"},
 		{"contrib-alpha-and-releases.md", "+  distributions: [contrib]"},
-		{"contrib-alpha-and-releases.md", "+  - gomod: " + ModulePath + " v0.159.0"},
+		{"contrib-alpha-and-releases.md", "+  - gomod: " + ModulePath + " v0.167.0"},
 		{"contrib-alpha-and-releases.md", "+  - gomod: " + ModulePath + " <first-contrib-release-with-alpha>"},
 	}
 	for _, tt := range tests {
@@ -1351,7 +1351,7 @@ func TestOutreachAndGovernanceOtelcolGoogleBundle(t *testing.T) {
 
 var (
 	collectorModVerRE     = regexp.MustCompile(`go\.opentelemetry\.io/collector(?:/[A-Za-z0-9_./-]+)?\s+(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`)
-	snapshotObservationRE = regexp.MustCompile("(?is)(?:`versions\\.yaml`\\s+at\\s+that\\s+commit\\s+is\\s+at\\s+v0\\.166\\.0|`e70e729ba001613ee170c5afb025d51546416b20`\\s+had\\s+`contrib-base:\\s+v0\\.166\\.0`|8d961f25bcc4626a4e5e86eb0b516154f000684d/distributions/otelcol-contrib/manifest\\.yaml\\)\\s*\\(2026-11-30\\)\\.\\s*There,\\s+the\\s+distribution\\s+version\\s+is\\s+0\\.166\\.0\\s+\\(line\\s+5\\),\\s+and\\s+the\\s+contrib\\s+modules\\s+are\\s+at\\s+v0\\.166\\.0\\b)")
+	snapshotObservationRE = regexp.MustCompile("(?is)(?:`versions\\.yaml`\\s+at\\s+that\\s+commit\\s+is\\s+at\\s+v0\\.167\\.0|`12e6ffebc669eb1ff62351328dc39b0fd1816791`\\s+had\\s+`contrib-base:\\s+v0\\.167\\.0`|8d961f25bcc4626a4e5e86eb0b516154f000684d/distributions/otelcol-contrib/manifest\\.yaml\\)\\s*\\(2026-11-30\\)\\.\\s*There,\\s+the\\s+distribution\\s+version\\s+is\\s+0\\.166\\.0\\s+\\(line\\s+5\\),\\s+and\\s+the\\s+contrib\\s+modules\\s+are\\s+at\\s+v0\\.166\\.0\\b)")
 )
 
 func validateCollectorVersionParity(docs map[string]string, coreStableVer, coreBetaVer string) error {
@@ -1414,7 +1414,7 @@ func validateCollectorVersionParity(docs map[string]string, coreStableVer, coreB
 
 // TestUpstreamDocsCollectorVersions verifies that active staged and fenced
 // Collector module baselines in docs/upstream/*.md match the root go.mod while
-// permitting verbatim observations of upstream snapshot commits (e70e729b,
+// permitting verbatim observations of upstream snapshot commits (12e6ffeb,
 // 8d961f25).
 func TestUpstreamDocsCollectorVersions(t *testing.T) {
 	goMod, err := os.ReadFile(filepath.Join("..", "..", "..", "go.mod"))
@@ -1518,7 +1518,7 @@ func TestUpstreamDocsCollectorVersions(t *testing.T) {
 			name: "CV_E4_snapshot_sentence_plus_second_stale_sentence_in_same_paragraph",
 			doc:  "contrib-alpha-and-releases.md",
 			mutate: func(s string) string {
-				return s + "\n## Collector baseline\n\n`" + PinnedCommit + "` had `contrib-base: v0.166.0`. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
+				return s + "\n## Collector baseline\n\n`" + PinnedCommit + "` had `contrib-base: v0.167.0`. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
 			},
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},
@@ -1526,7 +1526,7 @@ func TestUpstreamDocsCollectorVersions(t *testing.T) {
 			name: "CV_E4b_unquoted_snapshot_sentence_plus_stale_sentence",
 			doc:  "contrib-alpha-and-releases.md",
 			mutate: func(s string) string {
-				return s + "\n## Collector baseline\n\n`versions.yaml` at " + PinnedCommit[:9] + " had v0.166.0. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
+				return s + "\n## Collector baseline\n\n`versions.yaml` at " + PinnedCommit[:9] + " had v0.167.0. Therefore this library's active go.mod also requires v0.163.0 and v1.69.0.\n"
 			},
 			wantErr: "active prose references stale Collector version v0.163.0",
 		},

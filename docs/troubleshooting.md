@@ -600,9 +600,15 @@ exporters:
   whereas setting `include_system_ca_certs_pool: true` adds the custom CA
   alongside system roots on non-overridden planes as well. Explicit
   `endpoint.tls` client certificates take precedence over ambient
-  `GOOGLE_API_USE_CLIENT_CERTIFICATE`, and `reload_interval` lazily reloads
-  client cert/key files on handshake so long-lived gRPC connections pick up
-  rotated client certificates on reconnect.
+  `GOOGLE_API_USE_CLIENT_CERTIFICATE` and `GOOGLE_API_CERTIFICATE_CONFIG`
+  discovery: when endpoint overrides are omitted, Google Default Universe
+  endpoints stay on standard hostnames under `GOOGLE_API_USE_MTLS_ENDPOINT=auto`
+  or `never` and switch to `*.mtls.googleapis.com` only under
+  `GOOGLE_API_USE_MTLS_ENDPOINT=always`, while non-default
+  `credentials.universe_domain` deployments stay pinned to their partner
+  universe endpoints rather than rewriting to `*.mtls.googleapis.com`.
+  `reload_interval` lazily reloads client cert/key files on handshake so
+  long-lived gRPC connections pick up rotated client certificates on reconnect.
 - **Do not mix `auto_create.tables: true` with Terraform-managed production tables.**
   `auto_create.*` is intended for local development and quickstarts. In
   production, manage datasets, tables, views, CMEK, and search indexes in

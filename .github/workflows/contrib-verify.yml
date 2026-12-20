@@ -34,7 +34,7 @@ on:
         description: Pinned opentelemetry-collector-contrib commit SHA to verify against
         required: false
         type: string
-        default: 'e70e729ba001613ee170c5afb025d51546416b20'
+        default: '12e6ffebc669eb1ff62351328dc39b0fd1816791'
       library_version:
         description: Target github.com/GoogleCloudPlatform/BQ-OTEL-Exporter tag
         required: false
@@ -151,7 +151,7 @@ jobs:
 
       - name: Run staged contrib gates against pinned CONTRIB_SHA
         env:
-          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'
+          CONTRIB_SHA: '12e6ffebc669eb1ff62351328dc39b0fd1816791'
           LIBRARY_VERSION: 'v0.2.0'
           USE_LOCAL_CHECKOUT: 'true'
           WORK_DIR: ${{ runner.temp }}/contrib-verify-pr
