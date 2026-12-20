@@ -1740,5 +1740,88 @@ func TestWithTLSConfig(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("non_gdu_empty_endpoint_explicit_mtls_does_not_fail", func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				option.WithUniverseDomain("partner.example"),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, empty endpoint, explicit mTLS) error = %v", err)
+			}
+			cleanup()
+			if client == nil || endpoint != "" {
+				t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", client, endpoint)
+			}
+
+			client2, endpoint2, cleanup2, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				option.WithUniverseDomain("partner.example"),
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+				internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, default template, explicit mTLS) error = %v", err)
+			}
+			cleanup2()
+			if client2 == nil || endpoint2 != "https://storage.partner.example/storage/v1/" {
+				t.Fatalf("NewClient(non-GDU, default template) = (%v, %q), want non-nil client and %q",
+					client2, endpoint2, "https://storage.partner.example/storage/v1/")
+			}
+		})
+	})
+
+	t.Run("transport_options_with_explicit_client_cert_exclusions", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		tlsOpt := WithTLSConfig(&tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		creds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "tok", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+		})
+		withCreds := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			tlsOpt,
+		})
+		if len(withCreds) != 3 {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(WithAuthCredentials) len = %d, want 3 (appended ClientCertSource)", len(withCreds))
+		}
+
+		for _, tc := range []struct {
+			name string
+			opt  option.ClientOption
+		}{
+			{name: "with_auth_credentials_json", opt: option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(`{}`))},
+			{name: "with_auth_credentials_file", opt: option.WithAuthCredentialsFile(option.ServiceAccount, "/nonexistent/sa.json")},
+			//nolint:staticcheck // SA1019: intentionally verifying deprecated credential detect option exclusions.
+			{name: "with_credentials_json", opt: option.WithCredentialsJSON([]byte(`{}`))},
+			//nolint:staticcheck // SA1019: intentionally verifying deprecated credential detect option exclusions.
+			{name: "with_credentials_file", opt: option.WithCredentialsFile("/nonexistent/sa.json")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				in := []option.ClientOption{tc.opt, tlsOpt}
+				out := TransportOptionsWithExplicitClientCert(in)
+				if len(out) != len(in) {
+					t.Fatalf("TransportOptionsWithExplicitClientCert(%s) len = %d, want %d (must exclude raw detect option)", tc.name, len(out), len(in))
+				}
+			})
+		}
 	})
 }

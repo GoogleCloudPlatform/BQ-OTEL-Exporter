@@ -38,6 +38,7 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 	"google.golang.org/grpc"
 	grpccreds "google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -1200,7 +1201,18 @@ func (e *signalExporter) writerOptions(
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
 		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
 			cloned := tlsCfg.Clone()
-			if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 && ambientCert != nil {
+			if certSrc := googlehttp.ExplicitClientCertSourceFromTLS(cloned); certSrc != nil {
+				if !googlehttp.HasCredentialDetectOption(opts) {
+					opts = append(opts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
+				}
+				if target == "" {
+					universe := googlehttp.ConfiguredUniverseDomain(opts)
+					if universe == "" {
+						universe = "googleapis.com"
+					}
+					opts = append(opts, option.WithEndpoint("bigquerystorage."+universe+":443"))
+				}
+			} else if ambientCert != nil {
 				cloned.GetClientCertificate = ambientCert
 			}
 			opts = append(opts, option.WithGRPCDialOption(

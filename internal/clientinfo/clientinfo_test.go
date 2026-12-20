@@ -210,6 +210,8 @@ func TestValidateUserAgent(t *testing.T) {
 		{name: "missing space after comment", in: "(team)my-platform/1.0"},
 		{name: "trailing escape breaks comment close", in: `my-platform/1.0 (foo\)`},
 		{name: "tab inside comment", in: "my-platform/1.0 (bad\ttab)"},
+		{name: "del inside comment", in: "my-platform/1.0 (bad\x7fdel)"},
+		{name: "dquote inside token", in: `my"platform/1.0`},
 	}
 	for _, tc := range invalid {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {

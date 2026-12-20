@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -29,6 +30,8 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
@@ -1945,4 +1948,487 @@ func TestEndpointTLS_NewBigQueryHTTPClientExplicitCertIgnoresBrokenAmbientConfig
 	if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
 		t.Fatalf("server observed peer CN = %q, want %q", gotCN, pki.clientCN)
 	}
+
+	var authHdr atomic.Value
+	adminSrvWithAuth := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			peerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		authHdr.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+	}))
+	adminSrvWithAuth.EnableHTTP2 = true
+	adminSrvWithAuth.TLS = adminSrv.TLS.Clone()
+	adminSrvWithAuth.StartTLS()
+	t.Cleanup(adminSrvWithAuth.Close)
+
+	peerCN.Store("")
+	creds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: tlsTokenProviderFunc(func(context.Context) (*auth.Token, error) {
+			return &auth.Token{Value: "test-explicit-mtls-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+		}),
+	})
+	authClient, authBase, err := newBigQueryHTTPClient(
+		context.Background(),
+		option.WithAuthCredentials(creds),
+		option.WithEndpoint(adminSrvWithAuth.URL),
+		googlehttp.WithTLSConfig(&tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("newBigQueryHTTPClient(WithAuthCredentials) error = %v", err)
+	}
+	defer authBase.CloseIdleConnections()
+
+	authResp, err := authClient.Get(adminSrvWithAuth.URL)
+	if err != nil {
+		t.Fatalf("authenticated GET() error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, authResp.Body)
+	_ = authResp.Body.Close()
+	if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("authenticated server observed peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+	if gotAuth, _ := authHdr.Load().(string); gotAuth != "Bearer test-explicit-mtls-token" {
+		t.Fatalf("authenticated server observed Authorization = %q, want %q", gotAuth, "Bearer test-explicit-mtls-token")
+	}
+
+	peerCN.Store("")
+	authHdr.Store("")
+	admin, err := newDestinationAdmin(
+		context.Background(),
+		"my-project",
+		"otel",
+		option.WithAuthCredentials(creds),
+		option.WithEndpoint(adminSrvWithAuth.URL),
+		googlehttp.WithTLSConfig(&tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("newDestinationAdmin(WithAuthCredentials) error = %v", err)
+	}
+	defer func() { _ = admin.Close() }()
+	if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+		t.Fatalf("admin.DatasetMetadata() error = %v", err)
+	}
+	if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("admin server observed peer CN = %q, want %q", gotCN, pki.clientCN)
+	}
+	if gotAuth, _ := authHdr.Load().(string); gotAuth != "Bearer test-explicit-mtls-token" {
+		t.Fatalf("admin server observed Authorization = %q, want %q", gotAuth, "Bearer test-explicit-mtls-token")
+	}
+}
+
+type tlsTokenProviderFunc func(context.Context) (*auth.Token, error)
+
+func (f tlsTokenProviderFunc) Token(ctx context.Context) (*auth.Token, error) {
+	return f(ctx)
+}
+
+func envWithoutKeys(keys ...string) []string {
+	drop := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		drop[k] = struct{}{}
+	}
+	out := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		name, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, skip := drop[name]; skip {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *testing.T) {
+	mode := os.Getenv("BQ_TEST_EXPORTER_START_EXPLICIT_MTLS_MODE")
+	if mode == "" {
+		badCfg := filepath.Join(t.TempDir(), "broken-cert-config.json")
+		if err := os.WriteFile(badCfg, []byte("{not-valid-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			mode string
+		}{
+			{name: "E1_use_client_cert_true", mode: "E1"},
+			{name: "E2_use_client_cert_unset", mode: "E2"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.CommandContext(
+					t.Context(),
+					os.Args[0],
+					"-test.run=^TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig$",
+					"-test.v",
+					"-test.timeout=30s",
+				)
+				env := envWithoutKeys("GOOGLE_API_USE_CLIENT_CERTIFICATE", "GOOGLE_API_CERTIFICATE_CONFIG", "GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+				env = append(env,
+					"BQ_TEST_EXPORTER_START_EXPLICIT_MTLS_MODE="+tc.mode,
+					"BQ_TEST_BAD_CERT_CONFIG="+badCfg,
+				)
+				if tc.mode == "E1" {
+					env = append(env, "GOOGLE_API_USE_CLIENT_CERTIFICATE=true")
+				}
+				cmd.Env = env
+				output, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("subprocess %s failed: %v\n%s", tc.mode, err, output)
+				}
+				if !strings.Contains(string(output), "--- PASS: TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig") {
+					t.Fatalf("subprocess %s did not execute test:\n%s", tc.mode, output)
+				}
+			})
+		}
+		return
+	}
+
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", os.Getenv("BQ_TEST_BAD_CERT_CONFIG"))
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	if mode == "E1" {
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+	} else {
+		if origVal, ok := os.LookupEnv("GOOGLE_API_USE_CLIENT_CERTIFICATE"); ok {
+			if err := os.Unsetenv("GOOGLE_API_USE_CLIENT_CERTIFICATE"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", origVal) })
+		}
+	}
+
+	pki := newEndpointTLSPKI(t)
+	rawFields, err := testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()).ToJSONFields()
+	if err != nil {
+		t.Fatalf("encoding spans schema fields: %v", err)
+	}
+	tablePayload, err := json.Marshal(map[string]any{
+		"tableReference": map[string]string{
+			"projectId": "my-project",
+			"datasetId": "otel",
+			"tableId":   "otel_spans",
+		},
+		"schema": map[string]any{
+			"fields": json.RawMessage(rawFields),
+		},
+		"labels": schema.ContractLabels(schema.ContractV1),
+	})
+	if err != nil {
+		t.Fatalf("marshaling table payload: %v", err)
+	}
+
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyFile := writeAmbientServiceAccountKey(t, rsaKey, "")
+
+	startServers := func(t *testing.T, bucket string) (
+		adminURL string, restHits *atomic.Int32, restCN, restAuth *atomic.Value,
+		grpcAddr string, grpcRec *tlsRecordingWriteServer,
+		gcsURL string, gcsHits *atomic.Int32, gcsCN, gcsAuth *atomic.Value,
+	) {
+		t.Helper()
+		restHits = &atomic.Int32{}
+		restCN = &atomic.Value{}
+		restAuth = &atomic.Value{}
+		adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			restHits.Add(1)
+			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				restCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+			}
+			restAuth.Store(r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			switch strings.TrimPrefix(r.URL.Path, "/bigquery/v2") {
+			case "/projects/my-project/datasets/otel":
+				_, _ = w.Write([]byte(`{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`))
+			case "/projects/my-project/datasets/otel/tables/otel_spans":
+				_, _ = w.Write(tablePayload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		adminSrv.EnableHTTP2 = true
+		adminSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS12,
+		}
+		adminSrv.StartTLS()
+		t.Cleanup(adminSrv.Close)
+
+		grpcAddr, grpcRec = startTLSWriteGRPCServer(t, &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS12,
+		})
+
+		gcsHits = &atomic.Int32{}
+		gcsCN = &atomic.Value{}
+		gcsAuth = &atomic.Value{}
+		gcsSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				http.NotFound(w, r)
+				return
+			}
+			gcsHits.Add(1)
+			if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+				gcsCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+			}
+			gcsAuth.Store(r.Header.Get("Authorization"))
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"generation":"91","updated":"2026-12-20T00:00:00Z"}`)
+		}))
+		gcsSrv.EnableHTTP2 = true
+		gcsSrv.TLS = &tls.Config{
+			Certificates: []tls.Certificate{pki.serverCert},
+			ClientCAs:    pki.caPool,
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			MinVersion:   tls.VersionTLS12,
+		}
+		gcsSrv.StartTLS()
+		t.Cleanup(gcsSrv.Close)
+
+		return adminSrv.URL, restHits, restCN, restAuth, grpcAddr, grpcRec, gcsSrv.URL, gcsHits, gcsCN, gcsAuth
+	}
+
+	t.Run("authenticated_with_auth_credentials_start_and_consume", func(t *testing.T) {
+		const bucket = "explicit-mtls-auth-bucket"
+		adminURL, restHits, restCN, restAuth, grpcAddr, grpcRec, gcsURL, gcsHits, gcsCN, gcsAuth := startServers(t, bucket)
+
+		creds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tlsTokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "test-explicit-mtls-bearer", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return "googleapis.com", nil
+			}),
+		})
+		origCreds := newRunningCredentials
+		t.Cleanup(func() { newRunningCredentials = origCreds })
+		newRunningCredentials = func(credentials.DetectOptions, []byte, googlehttp.CredentialsPolicy, string) (*auth.Credentials, func(), error) {
+			return creds, func() {}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Credentials.File = keyFile
+		cfg.Endpoint.URL = grpcAddr
+		cfg.Endpoint.AdminURL = adminURL
+		cfg.Endpoint.StorageURL = gcsURL
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = bucket
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+		cfg.Write.ConnectionPoolSize = 1
+		cfg.Write.EnableMultiplexing = false
+		cfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{
+				CAFile:   pki.caFile,
+				CertFile: pki.clientCertF,
+				KeyFile:  pki.clientKeyF,
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := e.start(ctx, nil); err != nil {
+			t.Fatalf("e.start() failed under %s: %v", mode, err)
+		}
+		defer func() { _ = e.shutdown(context.Background()) }()
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("a", 256))
+		if err := e.pushTraceData(ctx, td); err != nil {
+			t.Fatalf("e.pushTraceData() failed under %s: %v", mode, err)
+		}
+
+		if restHits.Load() < 2 {
+			t.Fatalf("REST metadata hits = %d, want >= 2 (dataset + table)", restHits.Load())
+		}
+		if gotCN, _ := restCN.Load().(string); gotCN != pki.clientCN {
+			t.Fatalf("REST mTLS peer CN = %q, want %q", gotCN, pki.clientCN)
+		}
+		if gotAuth, _ := restAuth.Load().(string); gotAuth != "Bearer test-explicit-mtls-bearer" {
+			t.Fatalf("REST Authorization = %q, want %q", gotAuth, "Bearer test-explicit-mtls-bearer")
+		}
+		if gcsHits.Load() != 1 {
+			t.Fatalf("GCS offload hits = %d, want 1", gcsHits.Load())
+		}
+		if gotCN, _ := gcsCN.Load().(string); gotCN != pki.clientCN {
+			t.Fatalf("GCS offload mTLS peer CN = %q, want %q", gotCN, pki.clientCN)
+		}
+		if gotAuth, _ := gcsAuth.Load().(string); gotAuth != "Bearer test-explicit-mtls-bearer" {
+			t.Fatalf("GCS offload Authorization = %q, want %q", gotAuth, "Bearer test-explicit-mtls-bearer")
+		}
+		grpcRec.mu.Lock()
+		gotCount := grpcRec.appendCount
+		gotCNs := append([]string(nil), grpcRec.peerCNs...)
+		gotAuths := append([]string(nil), grpcRec.authHeaders...)
+		grpcRec.mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("gRPC AppendRows count = %d, want 1", gotCount)
+		}
+		if len(gotCNs) != 1 || gotCNs[0] != pki.clientCN {
+			t.Fatalf("gRPC mTLS peer CNs = %v, want [%q]", gotCNs, pki.clientCN)
+		}
+		if len(gotAuths) != 1 || gotAuths[0] != "Bearer test-explicit-mtls-bearer" {
+			t.Fatalf("gRPC Authorization headers = %v, want [%q]", gotAuths, "Bearer test-explicit-mtls-bearer")
+		}
+	})
+
+	t.Run("without_authentication_start_and_consume", func(t *testing.T) {
+		const bucket = "explicit-mtls-unauth-bucket"
+		_, _, _, _, grpcAddr, grpcRec, gcsURL, gcsHits, gcsCN, _ := startServers(t, bucket)
+
+		cfg := validConfig()
+		cfg.Endpoint.URL = grpcAddr
+		cfg.Endpoint.StorageURL = gcsURL
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = bucket
+		cfg.Offload.MinBytes = 64
+		cfg.Offload.MaxObjectBytes = 1024 * 1024
+		cfg.Write.ConnectionPoolSize = 1
+		cfg.Write.EnableMultiplexing = false
+		cfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{
+				CAFile:   pki.caFile,
+				CertFile: pki.clientCertF,
+				KeyFile:  pki.clientKeyF,
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e, err := newTracesExporter(
+			component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+			cfg,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := e.start(ctx, nil); err != nil {
+			t.Fatalf("e.start() without auth failed under %s: %v", mode, err)
+		}
+		defer func() { _ = e.shutdown(context.Background()) }()
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("b", 256))
+		if err := e.pushTraceData(ctx, td); err != nil {
+			t.Fatalf("e.pushTraceData() without auth failed under %s: %v", mode, err)
+		}
+
+		if gcsHits.Load() != 1 {
+			t.Fatalf("GCS offload hits = %d, want 1", gcsHits.Load())
+		}
+		if gotCN, _ := gcsCN.Load().(string); gotCN != pki.clientCN {
+			t.Fatalf("GCS offload mTLS peer CN = %q, want %q", gotCN, pki.clientCN)
+		}
+		grpcRec.mu.Lock()
+		gotCount := grpcRec.appendCount
+		gotCNs := append([]string(nil), grpcRec.peerCNs...)
+		grpcRec.mu.Unlock()
+		if gotCount != 1 {
+			t.Fatalf("gRPC AppendRows count = %d, want 1", gotCount)
+		}
+		if len(gotCNs) != 1 || gotCNs[0] != pki.clientCN {
+			t.Fatalf("gRPC mTLS peer CNs = %v, want [%q]", gotCNs, pki.clientCN)
+		}
+	})
+
+	t.Run("non_gdu_universe_empty_endpoints_client_construction", func(t *testing.T) {
+		const partnerUniverse = "partner.example"
+		partnerKeyFile := writeAmbientServiceAccountKey(t, rsaKey, partnerUniverse)
+		partnerCreds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tlsTokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "partner-bearer", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+			UniverseDomainProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return partnerUniverse, nil
+			}),
+		})
+		origCreds := newRunningCredentials
+		t.Cleanup(func() { newRunningCredentials = origCreds })
+		newRunningCredentials = func(credentials.DetectOptions, []byte, googlehttp.CredentialsPolicy, string) (*auth.Credentials, func(), error) {
+			return partnerCreds, func() {}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Credentials.File = partnerKeyFile
+		cfg.Credentials.UniverseDomain = partnerUniverse
+		cfg.Offload.Enabled = true
+		cfg.Offload.Bucket = "partner-bucket"
+		cfg.Endpoint.TLS = configtls.ClientConfig{
+			Config: configtls.Config{
+				CAFile:   pki.caFile,
+				CertFile: pki.clientCertF,
+				KeyFile:  pki.clientKeyF,
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("cfg.Validate() error = %v", err)
+		}
+
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
+		defer func() { _ = e.shutdownStatus(context.Background(), false) }()
+
+		metaOpts, err := e.metadataClientOptions(ctx)
+		if err != nil {
+			t.Fatalf("metadataClientOptions() error = %v", err)
+		}
+		admin, err := newDestinationAdmin(ctx, cfg.Project, cfg.Dataset, metaOpts...)
+		if err != nil {
+			t.Fatalf("newDestinationAdmin(non-GDU, empty AdminURL, explicit mTLS) error = %v", err)
+		}
+		_ = admin.Close()
+
+		writerOpts, err := e.writerClientOptions(ctx)
+		if err != nil {
+			t.Fatalf("writerClientOptions() error = %v", err)
+		}
+		mwClient, err := managedwriter.NewClient(ctx, cfg.Project, writerOpts...)
+		if err != nil {
+			t.Fatalf("managedwriter.NewClient(non-GDU, empty URL, explicit mTLS) error = %v", err)
+		}
+		_ = mwClient.Close()
+
+		offOpts, err := e.offloadClientOptions(ctx)
+		if err != nil {
+			t.Fatalf("offloadClientOptions() error = %v", err)
+		}
+		store, err := offload.NewGCSBlobStore(ctx, offOpts...)
+		if err != nil {
+			t.Fatalf("offload.NewGCSBlobStore(non-GDU, empty StorageURL, explicit mTLS) error = %v", err)
+		}
+		_ = store.Close()
+	})
 }

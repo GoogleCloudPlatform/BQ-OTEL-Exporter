@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -350,6 +351,13 @@ func (l *lazyCredentials) property(get func(*auth.Credentials, context.Context) 
 // checks credentials against, when one is configured: the last
 // option.WithUniverseDomain, or else GOOGLE_CLOUD_UNIVERSE_DOMAIN. It returns
 // "" when neither is set.
+// ConfiguredUniverseDomain returns the universe domain configured via the
+// last option.WithUniverseDomain in opts, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when
+// unset. It returns "" when neither is set.
+func ConfiguredUniverseDomain(opts []option.ClientOption) string {
+	return configuredUniverseDomain(opts)
+}
+
 func configuredUniverseDomain(opts []option.ClientOption) string {
 	universe := ""
 	for _, opt := range opts {
@@ -466,11 +474,9 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		closeAuth()
 	}
 	certSrc := explicitClientCertSource(opts)
-	if certSrc == nil {
-		if err := configureAPICertificate(base, opts); err != nil {
-			cleanup()
-			return nil, "", nil, err
-		}
+	if err := configureAPICertificate(base, opts); err != nil {
+		cleanup()
+		return nil, "", nil, err
 	}
 	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
@@ -490,9 +496,19 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	// that already applied to rt; endpoint resolution does not allocate a pool.
 	endpointOpts := append([]option.ClientOption{}, allOpts...)
 	if certSrc != nil {
+		endpoint, resolvedDefault := inspectEndpointDialSettings(allOpts)
+		if endpoint == "" && resolvedDefault == "" {
+			return client, "", cleanup, nil
+		}
 		// Suppress ambient GOOGLE_API_CERTIFICATE_CONFIG resolution in
 		// htransport.NewClient when WithTLSConfig already supplies a client
-		// certificate; WithHTTPClient prevents any transport or token use.
+		// certificate (and pin the non-mTLS default endpoint when empty so
+		// non-default universes do not hit errUniverseNotSupportedMTLS or
+		// rewrite to *.mtls.googleapis.com); WithHTTPClient prevents any
+		// transport or token use.
+		if endpoint == "" {
+			endpointOpts = append(endpointOpts, option.WithEndpoint(resolvedDefault))
+		}
 		endpointOpts = append(endpointOpts, option.WithClientCertSource(certSrc))
 	}
 	endpointOpts = append(endpointOpts, option.WithHTTPClient(client), internaloption.SkipDialSettingsValidation())
@@ -526,8 +542,49 @@ func ResolveClientCertProvider(opts []option.ClientOption) (func(*tls.Certificat
 	return base.TLSClientConfig.GetClientCertificate, nil
 }
 
-func explicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
-	tlsCfg := extractTLSConfig(opts)
+func inspectEndpointDialSettings(opts []option.ClientOption) (endpoint, resolvedDefault string) {
+	applyRef := reflect.ValueOf(internaloption.SkipDialSettingsValidation()).MethodByName("Apply")
+	if !applyRef.IsValid() || applyRef.Type().NumIn() != 1 || applyRef.Type().In(0).Kind() != reflect.Pointer {
+		return "", ""
+	}
+	dsPtr := reflect.New(applyRef.Type().In(0).Elem())
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if m := reflect.ValueOf(opt).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
+		}
+	}
+	dsVal := dsPtr.Elem()
+	strField := func(name string) string {
+		f := dsVal.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.String {
+			return f.String()
+		}
+		return ""
+	}
+	endpoint = strField("Endpoint")
+	defaultEndpoint := strField("DefaultEndpoint")
+	defaultTemplate := strField("DefaultEndpointTemplate")
+	universe := strField("UniverseDomain")
+	if universe == "" {
+		universe = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	}
+	if universe == "" {
+		universe = "googleapis.com"
+	}
+	resolvedDefault = defaultEndpoint
+	if defaultTemplate != "" {
+		resolvedDefault = strings.Replace(defaultTemplate, "UNIVERSE_DOMAIN", universe, 1)
+	}
+	return endpoint, resolvedDefault
+}
+
+// ExplicitClientCertSourceFromTLS returns an option.ClientCertSource backed by
+// tlsCfg's GetClientCertificate callback or first static certificate, or nil
+// when tlsCfg supplies neither.
+func ExplicitClientCertSourceFromTLS(tlsCfg *tls.Config) option.ClientCertSource {
 	if tlsCfg == nil {
 		return nil
 	}
@@ -543,13 +600,29 @@ func explicitClientCertSource(opts []option.ClientOption) option.ClientCertSourc
 	return nil
 }
 
+// ExplicitClientCertSource returns an option.ClientCertSource derived from the
+// last WithTLSConfig option in opts when it supplies a client certificate.
+func ExplicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
+	return explicitClientCertSource(opts)
+}
+
+func explicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
+	return ExplicitClientCertSourceFromTLS(extractTLSConfig(opts))
+}
+
+// HasCredentialDetectOption reports whether opts configures raw JSON or file
+// credentials via option.WithCredentialsFile/JSON or
+// option.WithAuthCredentialsFile/JSON.
+func HasCredentialDetectOption(opts []option.ClientOption) bool {
+	return hasCredentialDetectOption(opts)
+}
+
 func hasCredentialDetectOption(opts []option.ClientOption) bool {
 	for _, opt := range opts {
 		if typ := reflect.TypeOf(opt); typ != nil {
 			switch typ.Name() {
 			case "withCredFile", "withAuthCredentialsFile",
-				"withCredentialsJSON", "withAuthCredentialsJSON",
-				"withCredentials":
+				"withCredentialsJSON", "withAuthCredentialsJSON":
 				return true
 			}
 		}
