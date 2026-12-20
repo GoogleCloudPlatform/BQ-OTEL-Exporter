@@ -34,7 +34,9 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -2356,6 +2358,33 @@ func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
 		t.Fatalf("addTelemetrySnapshot(2, 0) UnresolvedResults = %v, want 2", afterLeakThenZero.UnresolvedResults)
 	}
 
+	// Negative UpDownCounter underflow anomalies (< 0) must be preserved across
+	// zero or nil sibling scrapes, while any positive leak (> 0) takes precedence.
+	carriedNeg := carried
+	carriedNeg.UnresolvedResults = int64Ptr(-2)
+	afterNegThenZero := addTelemetrySnapshot(carriedNeg, curZero)
+	if afterNegThenZero.UnresolvedResults == nil || *afterNegThenZero.UnresolvedResults != -2 {
+		t.Fatalf("addTelemetrySnapshot(-2, 0) UnresolvedResults = %v, want -2", afterNegThenZero.UnresolvedResults)
+	}
+	curNeg := cur
+	curNeg.UnresolvedResults = int64Ptr(-3)
+	afterZeroThenNeg := addTelemetrySnapshot(carriedZero, curNeg)
+	if afterZeroThenNeg.UnresolvedResults == nil || *afterZeroThenNeg.UnresolvedResults != -3 {
+		t.Fatalf("addTelemetrySnapshot(0, -3) UnresolvedResults = %v, want -3", afterZeroThenNeg.UnresolvedResults)
+	}
+	afterNegThenNeg := addTelemetrySnapshot(carriedNeg, curNeg)
+	if afterNegThenNeg.UnresolvedResults == nil || *afterNegThenNeg.UnresolvedResults != -3 {
+		t.Fatalf("addTelemetrySnapshot(-2, -3) UnresolvedResults = %v, want -3 (most negative)", afterNegThenNeg.UnresolvedResults)
+	}
+	afterNegThenPos := addTelemetrySnapshot(carriedNeg, cur)
+	if afterNegThenPos.UnresolvedResults == nil || *afterNegThenPos.UnresolvedResults != 4 {
+		t.Fatalf("addTelemetrySnapshot(-2, 4) UnresolvedResults = %v, want 4 (positive leak takes precedence)", afterNegThenPos.UnresolvedResults)
+	}
+	afterNegThenNil := addTelemetrySnapshot(carriedNeg, curMissingUnres)
+	if afterNegThenNil.UnresolvedResults == nil || *afterNegThenNil.UnresolvedResults != -2 {
+		t.Fatalf("addTelemetrySnapshot(-2, nil) UnresolvedResults = %v, want -2", afterNegThenNil.UnresolvedResults)
+	}
+
 	// Verify concurrent readers of carried alongside addTelemetrySnapshot are race-free.
 	var wg sync.WaitGroup
 	for range 8 {
@@ -3396,8 +3425,12 @@ func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *
 	t.Run("unexpected_child_exit_records_failure_and_exits_worker", func(t *testing.T) {
 		t.Parallel()
 		childDoneCh := make(chan struct{})
-		var calls atomic.Int64
-		var closeOnce sync.Once
+		var (
+			calls     atomic.Int64
+			closeOnce sync.Once
+			gotCtxMu  sync.Mutex
+			gotCtxErr error
+		)
 		logsCli := fakeLogsOTLPClient{
 			exportFn: func(ctx context.Context, _ plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
 				calls.Add(1)
@@ -3405,6 +3438,9 @@ func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *
 				// cancels both phaseCtx and rpcParentCtx.
 				closeOnce.Do(func() { close(childDoneCh) })
 				<-ctx.Done()
+				gotCtxMu.Lock()
+				gotCtxErr = ctx.Err()
+				gotCtxMu.Unlock()
 				return plogotlp.NewExportResponse(), status.Error(codes.Unavailable, "collector exited unexpectedly")
 			},
 		}
@@ -3414,6 +3450,7 @@ func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *
 			CallTimeout: 5 * time.Second,
 		}
 		var seq atomic.Uint64
+		start := time.Now()
 		stats := runCollectorWorkerPhasePreparedWithOptions(
 			t.Context(), cfg, "logs", 5*time.Second, 0,
 			nil, 0, 0,
@@ -3421,6 +3458,16 @@ func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *
 			nil, traceKeyRecordOptions{}, logKeyRecordOptions{}, metricKeyRecordOptions{},
 			nil, nil, nil, "",
 		)
+		elapsed := time.Since(start)
+		if elapsed >= time.Second {
+			t.Fatalf("worker phase elapsed = %v, want prompt exit < 1s on unexpected child exit", elapsed)
+		}
+		gotCtxMu.Lock()
+		ctxErr := gotCtxErr
+		gotCtxMu.Unlock()
+		if !errors.Is(ctxErr, context.Canceled) {
+			t.Fatalf("export RPC ctx.Err() = %v, want context.Canceled", ctxErr)
+		}
 		if calls.Load() != 1 {
 			t.Fatalf("OTLP Export calls = %d, want 1 (worker must exit on childDoneCh)", calls.Load())
 		}
@@ -3593,6 +3640,29 @@ func TestMergeRollingRestartTelemetryUnresolvedResultsBranches(t *testing.T) {
 		}
 	})
 
+	t.Run("negative_underflow_survives_zero_and_nil_scrapes", func(t *testing.T) {
+		a := TelemetrySnapshot{UnresolvedResults: int64Ptr(-2)}
+		b := TelemetrySnapshot{UnresolvedResults: int64Ptr(0)}
+		got, unavail := mergeRollingRestartTelemetry(a, b, true, false, false)
+		if unavail {
+			t.Fatalf("unavail = true, want false")
+		}
+		if got.UnresolvedResults == nil || *got.UnresolvedResults != -2 {
+			t.Fatalf("(-2, 0): UnresolvedResults = %v, want -2", got.UnresolvedResults)
+		}
+		gotNil, unavailNil := mergeRollingRestartTelemetry(a, TelemetrySnapshot{AcknowledgedRows: 4}, true, false, false)
+		if !unavailNil {
+			t.Fatalf("(-2, nil): unavail = false, want true")
+		}
+		if gotNil.UnresolvedResults == nil || *gotNil.UnresolvedResults != -2 {
+			t.Fatalf("(-2, nil): UnresolvedResults = %v, want -2", gotNil.UnresolvedResults)
+		}
+		gotPos, _ := mergeRollingRestartTelemetry(a, TelemetrySnapshot{UnresolvedResults: int64Ptr(3)}, true, false, false)
+		if gotPos.UnresolvedResults == nil || *gotPos.UnresolvedResults != 3 {
+			t.Fatalf("(-2, 3): UnresolvedResults = %v, want 3", gotPos.UnresolvedResults)
+		}
+	})
+
 	t.Run("idle_intermediate_generation", func(t *testing.T) {
 		// Gen 0 active 0 -> Gen 1 idle nil -> Gen 2 active 0 -> final 0.
 		c1, u1 := mergeRollingRestartTelemetry(
@@ -3619,6 +3689,26 @@ func TestIsCollectorGenerationIdlePredicate(t *testing.T) {
 	if !isCollectorGenerationIdle(true, TelemetrySnapshot{}, 0, 0, collectorMetricsSample{}) {
 		t.Fatal("expected completely idle generation with valid scrape to return true")
 	}
+	if hasCollectorExporterActivity(collectorMetricsSample{}) {
+		t.Fatal("expected empty collectorMetricsSample to have no exporter activity")
+	}
+	for _, sample := range []collectorMetricsSample{
+		{QueueSize: 1},
+		{InflightRequests: 1},
+		{SendFailed: 1},
+		{EnqueueFailed: 1},
+		{Telemetry: TelemetrySnapshot{BackpressureEvents: map[string]int64{"throttle": 1}}},
+		{Telemetry: TelemetrySnapshot{BackpressureLevel: 0.5}},
+		{Telemetry: TelemetrySnapshot{AppendWaitCount: 1}},
+		{Telemetry: TelemetrySnapshot{RedactedValuesTotal: 1}},
+		{Telemetry: TelemetrySnapshot{OffloadedPayloads: 1}},
+		{Telemetry: TelemetrySnapshot{OffloadedBytes: 64}},
+		{Telemetry: TelemetrySnapshot{OffloadDedupHits: 1}},
+	} {
+		if !hasCollectorExporterActivity(sample) {
+			t.Fatalf("hasCollectorExporterActivity(%+v) = false, want true", sample)
+		}
+	}
 	nonIdleCases := []struct {
 		name          string
 		scrapeOK      bool
@@ -3638,6 +3728,14 @@ func TestIsCollectorGenerationIdlePredicate(t *testing.T) {
 		{name: "enqueue_failed", scrapeOK: true, enqueueFailed: 1},
 		{name: "queue_size", scrapeOK: true, sample: collectorMetricsSample{QueueSize: 1}},
 		{name: "inflight_requests", scrapeOK: true, sample: collectorMetricsSample{InflightRequests: 1}},
+		{name: "backpressure_events", scrapeOK: true, telem: TelemetrySnapshot{BackpressureEvents: map[string]int64{"throttle": 1}}},
+		{name: "backpressure_level", scrapeOK: true, telem: TelemetrySnapshot{BackpressureLevel: 0.25}},
+		{name: "append_wait_count", scrapeOK: true, telem: TelemetrySnapshot{AppendWaitCount: 1}},
+		{name: "redacted_values_total", scrapeOK: true, telem: TelemetrySnapshot{RedactedValuesTotal: 1}},
+		{name: "redacted_by_match_type", scrapeOK: true, telem: TelemetrySnapshot{RedactedByMatchType: map[string]int64{"api_key": 1}}},
+		{name: "offloaded_payloads", scrapeOK: true, telem: TelemetrySnapshot{OffloadedPayloads: 1}},
+		{name: "offloaded_bytes", scrapeOK: true, telem: TelemetrySnapshot{OffloadedBytes: 256}},
+		{name: "offload_dedup_hits", scrapeOK: true, telem: TelemetrySnapshot{OffloadDedupHits: 1}},
 	}
 	for _, tc := range nonIdleCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3892,6 +3990,9 @@ service:
 		if err != nil {
 			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
 		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected collector_restart to fire, summary = %+v", res.FaultScheduleSummary)
+		}
 		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 10 {
 			t.Fatalf("Memory.FDDelta = %s, want +10 (pre-restart PID 1 leak must not be masked by lower PID 2 count)", fmtIntPtr(res.Memory.FDDelta))
 		}
@@ -3920,6 +4021,9 @@ service:
 		)
 		if err != nil {
 			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
+			t.Fatalf("expected collector_restart to fire, summary = %+v", res.FaultScheduleSummary)
 		}
 		if res.Memory.FDDelta == nil || *res.Memory.FDDelta != 10 {
 			t.Fatalf("Memory.FDDelta = %s, want +10 (post-restart PID 2 leak must be detected; restarts=%d submitted=%d acked=%d goroutines=%d)",
@@ -4355,5 +4459,437 @@ service:
 			t.Fatalf("leaking replacement Memory.FDDelta = %s, want >= 6 (3 leaked pipe pairs)", fmtIntPtr(res.Memory.FDDelta))
 		}
 		t.Logf("post-warmup leak caught: restarts=%d fd_delta=%d", res.FaultScheduleSummary.RestartsCompleted, *res.Memory.FDDelta)
+	})
+}
+
+func TestRunCollectorSoak_FailedFinalScrapeFailsClosedMemoryAndGoroutines(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no SIGTERM graceful shutdown")
+	}
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "metrics_rss_and_goroutines")
+	genFile := filepath.Join(t.TempDir(), "gen.txt")
+	t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
+	t.Setenv("GO_WANT_FAKE_COLLECTOR_FAIL_ON_GEN", "1")
+
+	queueDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "collector-failed-final-scrape.yaml")
+	collectorYAML := `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  file_storage:
+    directory: ` + queueDir + `
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    sending_queue:
+      enabled: true
+      storage: file_storage
+service:
+  extensions: [health_check, file_storage]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Workers:         1,
+		BatchSize:       4,
+		TargetRate:      40,
+		Duration:        1500 * time.Millisecond,
+		CallTimeout:     5 * time.Second,
+		FaultSchedule:   "collector_restart@200ms",
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	// Return ok=false from readMemMB so the only RSS source would be the
+	// afterMetrics.MemoryRSSBytes fallback; with activeProc == nil after the
+	// failed rolling restart (finalScrapeOK == false), fallback RSS, peak RSS,
+	// collectorGoroutines, and goroutineDelta must all fail closed.
+	probes := collectorProcessSampler{
+		now: time.Now,
+		readMemMB: func(int) (float64, float64, bool) {
+			return 0, 0, false
+		},
+		readFDs: func(int) (int, bool) {
+			return 0, false
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	res, _, _ := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if !res.IncompleteDrain {
+		t.Fatalf("IncompleteDrain = false, want true after failed rolling restart")
+	}
+	if res.Memory.Goroutines != 0 {
+		t.Fatalf("Memory.Goroutines = %d, want 0 when finalScrapeOK is false", res.Memory.Goroutines)
+	}
+	if res.Memory.GoroutineDelta != nil {
+		t.Fatalf("Memory.GoroutineDelta = %d, want <nil> when finalScrapeOK is false", *res.Memory.GoroutineDelta)
+	}
+	if res.Memory.RSSStartMB != nil || res.Memory.RSSEndMB != nil || res.Memory.RSSSlopeMBPerHr != nil || res.Memory.RSSDriftPct != nil {
+		t.Fatalf("fallback RSS trend fabricated on failed final scrape: start=%v end=%v slope=%v drift=%v",
+			res.Memory.RSSStartMB, res.Memory.RSSEndMB, res.Memory.RSSSlopeMBPerHr, res.Memory.RSSDriftPct)
+	}
+	if !res.Memory.PeakRSSUnavailable || res.Memory.PeakRSSMB != 0 {
+		t.Fatalf("fallback peak RSS fabricated on failed final scrape: peak=%.2f unavail=%v, want 0 / true",
+			res.Memory.PeakRSSMB, res.Memory.PeakRSSUnavailable)
+	}
+}
+
+func TestRunCollectorSoak_ConnectCollectorOTLPClientRecoversFromIdle(t *testing.T) {
+	t.Parallel()
+
+	// Reserve a free loopback port, then close it so initial connect attempts
+	// enter TransientFailure and transition back to Idle.
+	var lc net.ListenConfig
+	probeLis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := probeLis.Addr().String()
+	_ = probeLis.Close()
+
+	conn, err := dialCollectorOTLPClient(addr)
+	if err != nil {
+		t.Fatalf("dialCollectorOTLPClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Drive the channel into TransientFailure (with backoff active) before
+	// starting the server and calling connectCollectorOTLPClient.
+	conn.Connect()
+	tfCtx, tfCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer tfCancel()
+	for conn.GetState() != connectivity.TransientFailure {
+		if !conn.WaitForStateChange(tfCtx, conn.GetState()) {
+			t.Fatalf("channel never entered TransientFailure (state=%s)", conn.GetState())
+		}
+	}
+
+	// Start a real gRPC server on addr while the channel is in TransientFailure
+	// backoff, then call connectCollectorOTLPClient with a 500ms budget:
+	// without ResetConnectBackoff() + re-issuing Connect() on Idle, the channel
+	// stays in TransientFailure/Idle past the 500ms budget (default gRPC backoff
+	// is ~1s) and never reaches Ready.
+	srvLis, err := lc.Listen(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Skipf("ephemeral port %s reclaimed before test server bind: %v", addr, err)
+	}
+	srv := grpc.NewServer()
+	go func() { _ = srv.Serve(srvLis) }()
+	defer func() {
+		srv.Stop()
+		_ = srvLis.Close()
+	}()
+
+	connectCollectorOTLPClient(t.Context(), conn, 500*time.Millisecond)
+	if got := conn.GetState(); got != connectivity.Ready {
+		t.Fatalf("conn.GetState() = %s, want Ready within 500ms after ResetConnectBackoff + Idle reconnect", got)
+	}
+
+	// Second check: when a channel transitions TransientFailure -> Idle while
+	// connectCollectorOTLPClient is waiting, the loop must re-issue Connect()
+	// on Idle instead of blocking until timeout.
+	probeLis2, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve second loopback port: %v", err)
+	}
+	addr2 := probeLis2.Addr().String()
+	_ = probeLis2.Close()
+
+	conn2, err := grpc.NewClient(
+		addr2,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  20 * time.Millisecond,
+				Multiplier: 1.0,
+				Jitter:     0,
+				MaxDelay:   20 * time.Millisecond,
+			},
+			MinConnectTimeout: 20 * time.Millisecond,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("grpc.NewClient(addr2): %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+
+	srv2Ready := make(chan struct{})
+	var srv2 *grpc.Server
+	var srvLis2 net.Listener
+	go func() {
+		defer close(srv2Ready)
+		// Wait long enough for initial dial to fail into TransientFailure and
+		// exit backoff into Idle before starting the listener.
+		time.Sleep(80 * time.Millisecond)
+		l, lErr := lc.Listen(context.Background(), "tcp", addr2)
+		if lErr != nil {
+			return
+		}
+		srvLis2 = l
+		srv2 = grpc.NewServer()
+		go func() { _ = srv2.Serve(l) }()
+	}()
+	defer func() {
+		<-srv2Ready
+		if srv2 != nil {
+			srv2.Stop()
+		}
+		if srvLis2 != nil {
+			_ = srvLis2.Close()
+		}
+	}()
+
+	connectCollectorOTLPClient(t.Context(), conn2, 1500*time.Millisecond)
+	<-srv2Ready
+	if srv2 == nil {
+		t.Skipf("ephemeral port %s reclaimed before second test server bind", addr2)
+	}
+	if got := conn2.GetState(); got != connectivity.Ready {
+		t.Fatalf("conn2.GetState() = %s, want Ready after TransientFailure -> Idle reconnect", got)
+	}
+}
+
+func TestFakeCollectorHelperLeakedFilesConcurrentExportAndClose(t *testing.T) {
+	t.Parallel()
+
+	for range 16 {
+		helper := &fakeCollectorHelperServer{
+			mode:              "normal",
+			leakFDCount:       2,
+			leakFDTargetAfter: 0,
+		}
+		ld := plog.NewLogs()
+		ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("race-check")
+		req := plogotlp.NewExportRequestFromLogs(ld)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = helper.Export(t.Context(), req)
+		}()
+		go func() {
+			defer wg.Done()
+			helper.closeLeakedFiles()
+		}()
+		wg.Wait()
+		helper.closeLeakedFiles()
+	}
+}
+
+func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
+	t.Parallel()
+
+	newTestHandle := func(t *testing.T, metricsURL string, readFDs func(int) (int, bool)) (*collectorRuntimeHandle, string, chan struct{}) {
+		t.Helper()
+		metricsAddr := strings.TrimPrefix(metricsURL, "http://")
+		doneCh := make(chan struct{})
+		h := &collectorRuntimeHandle{
+			procCtx:            t.Context(),
+			metricsHTTP:        &http.Client{Timeout: 2 * time.Second},
+			signal:             "logs",
+			exporterID:         "bigquery",
+			generation:         1,
+			pendingWarmGen:     1,
+			fdBefore:           20,
+			fdBeforeOK:         true,
+			goroutinesBefore:   40,
+			goroutinesBeforeOK: true,
+			trafficCh:          make(chan struct{}, 1),
+			readFDs:            readFDs,
+		}
+		return h, metricsAddr, doneCh
+	}
+
+	t.Run("export_wait_budget_expires_without_activity_retains_eager_baseline", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+					"go_goroutines 95\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		h.mu.RLock()
+		gotFD, gotG := h.fdBefore, h.goroutinesBefore
+		h.mu.RUnlock()
+		if gotFD != 20 || gotG != 40 {
+			t.Fatalf("baselines overwritten without exporter activity: fdBefore=%d goroutinesBefore=%d, want 20 / 40", gotFD, gotG)
+		}
+	})
+
+	t.Run("waits_for_quiesced_inflight_and_queue_before_sampling", func(t *testing.T) {
+		t.Parallel()
+		var scrapes atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := scrapes.Add(1)
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			if n <= 3 {
+				_, _ = io.WriteString(w,
+					"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+						"otelcol_exporter_queue_size{exporter=\"bigquery\"} 2\n"+
+						"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 3\n"+
+						"go_goroutines 95\n",
+				)
+				return
+			}
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+					"go_goroutines 50\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) {
+			if scrapes.Load() <= 3 {
+				return 80, true
+			}
+			return 25, true
+		})
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		h.mu.RLock()
+		gotFD, gotG := h.fdBefore, h.goroutinesBefore
+		h.mu.RUnlock()
+		if gotFD != 25 || gotG != 50 {
+			t.Fatalf("warm re-baseline sampled under load: fdBefore=%d goroutinesBefore=%d, want quiesced 25 / 50", gotFD, gotG)
+		}
+	})
+
+	t.Run("never_quiescing_loaded_pipeline_retains_eager_baseline", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 2\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 3\n"+
+					"go_goroutines 95\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		h.warmWg.Wait()
+
+		h.mu.RLock()
+		gotFD, gotG := h.fdBefore, h.goroutinesBefore
+		h.mu.RUnlock()
+		if gotFD != 20 || gotG != 40 {
+			t.Fatalf("permanently loaded pipeline overwrote eager baseline: fdBefore=%d goroutinesBefore=%d, want 20 / 40", gotFD, gotG)
+		}
+	})
+
+	t.Run("restart_meets_inflight_warm_after_first_export", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = io.WriteString(w,
+				"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+					"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n"+
+					"go_goroutines 48\n",
+			)
+		}))
+		defer srv.Close()
+
+		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 24, true })
+		h.postRestartBatches.Store(1)
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			60*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
+		)
+		// Simulate Restart() beginning while runWarmRebaseline is mid-settle:
+		// restarting=true and finishWarmRebaseline() must let the active
+		// replacement's warm baseline finish instead of discarding it.
+		time.Sleep(15 * time.Millisecond)
+		h.restarting.Store(true)
+		h.finishWarmRebaseline()
+
+		h.mu.RLock()
+		gotFD, gotG, gotPending := h.fdBefore, h.goroutinesBefore, h.pendingWarmGen
+		h.mu.RUnlock()
+		if gotFD != 24 || gotG != 48 || gotPending != 0 {
+			t.Fatalf("restart meeting in-flight warm: fdBefore=%d goroutinesBefore=%d pendingWarmGen=%d, want 24 / 48 / 0", gotFD, gotG, gotPending)
+		}
 	})
 }

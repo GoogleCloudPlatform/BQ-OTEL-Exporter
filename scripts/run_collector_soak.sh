@@ -113,7 +113,7 @@ if [[ $# -gt 0 ]]; then
       continue
     fi
     case "${_arg}" in
-      --)
+      -|--)
         break
         ;;
       -*)

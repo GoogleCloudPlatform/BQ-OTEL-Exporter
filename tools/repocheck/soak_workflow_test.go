@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3725,6 +3728,8 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 		// requested without enabling SOAK_RECONCILE_BQ=1 or -reconcile-bq.
 		cmdReq := newBoundedBashCommand(t.Context(), scriptPath)
 		cmdReq.Env = append(os.Environ(),
+			"SOAK_RECONCILE_BQ=",
+			"SOAK_FAULT_SCHEDULE=",
 			"SOAK_VERIFY_THRESHOLDS=1",
 			"SOAK_JSON_OUT="+filepath.Join(t.TempDir(), "soak.json"),
 			"SOAK_REQUIRE_BQ_RECONCILIATION=1",
@@ -3737,8 +3742,8 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 
 		// Last-flag-wins parity with Go flag.Bool: -reconcile-bq=true followed by -reconcile-bq=false
 		// (or =0 / =f / =F / =False / =FALSE) must reset _extra_reconcile_bq=0 and fail fast.
-		// Arguments after "--", after a positional argument, or consumed as a value-taking flag's
-		// argument must NOT be parsed as -reconcile-bq.
+		// Arguments after "--", after "-", after a positional argument, or consumed as a value-taking
+		// flag's argument must NOT be parsed as -reconcile-bq.
 		for _, flagPair := range [][]string{
 			{"-reconcile-bq=true", "-reconcile-bq=false"},
 			{"-reconcile-bq", "-reconcile-bq=0"},
@@ -3747,12 +3752,15 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 			{"-reconcile-bq=1", "-reconcile-bq=F"},
 			{"-reconcile-bq=TRUE", "-reconcile-bq=False"},
 			{"--", "-reconcile-bq=true"},
+			{"-", "-reconcile-bq=true"},
 			{"positional-arg", "-reconcile-bq=true"},
 			{"-fault-schedule", "-reconcile-bq"},
 		} {
 			args := append([]string{scriptPath}, flagPair...)
 			cmdDisable := newBoundedBashCommand(t.Context(), args...)
 			cmdDisable.Env = append(os.Environ(),
+				"SOAK_RECONCILE_BQ=",
+				"SOAK_FAULT_SCHEDULE=",
 				"SOAK_VERIFY_THRESHOLDS=1",
 				"SOAK_JSON_OUT="+filepath.Join(t.TempDir(), "soak.json"),
 				"SOAK_REQUIRE_BQ_RECONCILIATION=1",
@@ -3766,17 +3774,20 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 
 		// Go strconv.ParseBool true casing after an earlier false flag re-enables _extra_reconcile_bq=1
 		// so the SOAK_REQUIRE_BQ_RECONCILIATION preflight passes and reaches the SOAK_JSON_OUT check.
-		// Likewise, a -reconcile-bq=false after "--" must NOT disable an earlier -reconcile-bq=true.
+		// Likewise, a -reconcile-bq=false after "--" or "-" must NOT disable an earlier -reconcile-bq=true.
 		for _, flagPair := range [][]string{
 			{"-reconcile-bq=false", "-reconcile-bq=TRUE"},
 			{"--reconcile-bq=0", "--reconcile-bq=True"},
 			{"-reconcile-bq=False", "-reconcile-bq=t"},
 			{"-reconcile-bq=F", "-reconcile-bq=T"},
 			{"-reconcile-bq=true", "--", "-reconcile-bq=false"},
+			{"-reconcile-bq=true", "-", "-reconcile-bq=false"},
 		} {
 			args := append([]string{scriptPath}, flagPair...)
 			cmdEnable := newBoundedBashCommand(t.Context(), args...)
 			cmdEnable.Env = append(os.Environ(),
+				"SOAK_RECONCILE_BQ=",
+				"SOAK_FAULT_SCHEDULE=",
 				"SOAK_VERIFY_THRESHOLDS=1",
 				"SOAK_JSON_OUT=",
 				"SOAK_REQUIRE_BQ_RECONCILIATION=1",
@@ -4121,4 +4132,104 @@ func TestSoakFaultScheduleReconcileAndRunbook(t *testing.T) {
 			t.Fatalf("unexpected non-zero otel_quarantine rows when want_quar==0 expected failure, got err=%v stderr=%q", err, stderr)
 		}
 	})
+}
+
+func TestSoakScriptValueFlagParityWithTestbenchCLI(t *testing.T) {
+	t.Parallel()
+
+	root := testsupport.RepoRoot(t)
+	mainPath := filepath.Join(root, "cmd", "bq-otel-testbench", "main.go")
+	fset := token.NewFileSet()
+	fileAST, err := parser.ParseFile(fset, mainPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", mainPath, err)
+	}
+
+	cliValueFlags := make(map[string]bool)
+	cliBoolFlags := make(map[string]bool)
+	ast.Inspect(fileAST, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := sel.X.(*ast.Ident)
+		if !ok || ident.Name != "fs" {
+			return true
+		}
+		method := sel.Sel.Name
+		if !strings.HasSuffix(method, "Var") || len(call.Args) < 2 {
+			return true
+		}
+		lit, ok := call.Args[1].(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		flagName := strings.Trim(lit.Value, `"`)
+		if method == "BoolVar" {
+			cliBoolFlags[flagName] = true
+		} else {
+			cliValueFlags[flagName] = true
+		}
+		return true
+	})
+	if len(cliValueFlags) == 0 {
+		t.Fatalf("discovered 0 fs.*Var value flags in %s", mainPath)
+	}
+
+	scriptText := testsupport.ReadRepoText(t, soakScriptRelPath)
+	parts := strings.Split(scriptText, `case "${_arg}" in`)
+	var rawCase string
+	for _, part := range parts[1:] {
+		idx := strings.Index(part, "_skip_next_arg=1")
+		if idx < 0 {
+			continue
+		}
+		rawCase = part[:idx]
+		break
+	}
+	if rawCase == "" {
+		t.Fatalf("could not locate _skip_next_arg=1 case block in %s", soakScriptRelPath)
+	}
+	rawCase = strings.ReplaceAll(rawCase, "\\\n", "")
+	rawCase = strings.TrimSpace(rawCase)
+	rawCase = strings.TrimSuffix(rawCase, ")")
+
+	shellSingle := make(map[string]bool)
+	shellDouble := make(map[string]bool)
+	for _, tok := range strings.Split(rawCase, "|") {
+		tok = strings.TrimSpace(tok)
+		switch {
+		case strings.HasPrefix(tok, "--"):
+			shellDouble[strings.TrimPrefix(tok, "--")] = true
+		case strings.HasPrefix(tok, "-"):
+			shellSingle[strings.TrimPrefix(tok, "-")] = true
+		default:
+			t.Fatalf("unexpected token %q in %s _skip_next_arg=1 list", tok, soakScriptRelPath)
+		}
+	}
+
+	for name := range cliValueFlags {
+		if !shellSingle[name] || !shellDouble[name] {
+			t.Errorf("%s _skip_next_arg=1 missing value flag -%s / --%s declared in %s", soakScriptRelPath, name, name, mainPath)
+		}
+	}
+	for name := range cliBoolFlags {
+		if shellSingle[name] || shellDouble[name] {
+			t.Errorf("%s _skip_next_arg=1 must NOT include boolean flag %q", soakScriptRelPath, name)
+		}
+	}
+	for name := range shellSingle {
+		if !cliValueFlags[name] {
+			t.Errorf("%s _skip_next_arg=1 has unknown/non-value single-dash flag -%s", soakScriptRelPath, name)
+		}
+	}
+	for name := range shellDouble {
+		if !cliValueFlags[name] {
+			t.Errorf("%s _skip_next_arg=1 has unknown/non-value double-dash flag --%s", soakScriptRelPath, name)
+		}
+	}
 }

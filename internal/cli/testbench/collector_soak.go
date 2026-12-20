@@ -1154,11 +1154,15 @@ func connectCollectorOTLPClient(ctx context.Context, conn *grpc.ClientConn, time
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	conn.ResetConnectBackoff()
 	conn.Connect()
 	for {
 		state := conn.GetState()
 		if state == connectivity.Ready || state == connectivity.Shutdown {
 			return
+		}
+		if state == connectivity.Idle {
+			conn.Connect()
 		}
 		if !conn.WaitForStateChange(waitCtx, state) {
 			return
@@ -2228,23 +2232,61 @@ func addTelemetrySnapshot(a, b TelemetrySnapshot) TelemetrySnapshot {
 	}
 	switch {
 	case a.UnresolvedResults != nil && b.UnresolvedResults != nil:
-		out.UnresolvedResults = int64Ptr(max(*a.UnresolvedResults, *b.UnresolvedResults))
+		av, bv := *a.UnresolvedResults, *b.UnresolvedResults
+		switch {
+		case av > 0 || bv > 0:
+			out.UnresolvedResults = int64Ptr(max(av, bv))
+		case av < 0 || bv < 0:
+			out.UnresolvedResults = int64Ptr(min(av, bv))
+		default:
+			out.UnresolvedResults = int64Ptr(0)
+		}
 	case b.UnresolvedResults != nil:
 		out.UnresolvedResults = int64Ptr(*b.UnresolvedResults)
-	case a.UnresolvedResults != nil && *a.UnresolvedResults > 0:
+	case a.UnresolvedResults != nil && *a.UnresolvedResults != 0:
 		out.UnresolvedResults = int64Ptr(*a.UnresolvedResults)
 	}
 	return out
 }
 
+func hasNonZeroInt64Map(m map[string]int64) bool {
+	for _, v := range m {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCollectorExporterActivity(s collectorMetricsSample) bool {
+	return s.Telemetry.AcknowledgedRows > 0 ||
+		s.Telemetry.AppendBytesTotal > 0 ||
+		s.Telemetry.RejectedRows > 0 ||
+		s.Telemetry.QuarantinedRows > 0 ||
+		s.Telemetry.ReplayedRows > 0 ||
+		s.Telemetry.Retries > 0 ||
+		s.Telemetry.AppendWaitCount > 0 ||
+		s.Telemetry.RedactedValuesTotal > 0 ||
+		s.Telemetry.OffloadedPayloads > 0 ||
+		s.Telemetry.OffloadedBytes > 0 ||
+		s.Telemetry.OffloadDedupHits > 0 ||
+		s.Telemetry.BackpressureLevel > 0 ||
+		hasNonZeroInt64Map(s.Telemetry.BackpressureEvents) ||
+		hasNonZeroInt64Map(s.Telemetry.RedactedByMatchType) ||
+		s.SendFailed > 0 ||
+		s.EnqueueFailed > 0 ||
+		s.QueueSize > 0 ||
+		s.InflightRequests > 0
+}
+
 // isCollectorGenerationIdle reports whether a Collector process generation
 // had a valid metrics scrape and zero BigQuery exporter or sending-queue
 // dispatch activity (acknowledged, rejected, quarantined, or replayed rows,
-// retries, append bytes, send/enqueue failures, or residual queue/inflight
-// items). OTLP batches buffered in the Collector's batch processor without
-// dispatching to the BigQuery exporter never trigger synchronous exporter
-// instruments; their true exporter unresolved_results count is 0 rather than a
-// missing metric.
+// retries, append bytes/wait, redaction, payload offload, backpressure,
+// send/enqueue failures, or residual queue/inflight items). OTLP batches
+// buffered in the Collector's batch processor without dispatching to the
+// BigQuery exporter never trigger synchronous exporter instruments; their true
+// exporter unresolved_results count is 0 rather than a missing metric.
 func isCollectorGenerationIdle(
 	scrapeOK bool,
 	telem TelemetrySnapshot,
@@ -2259,6 +2301,14 @@ func isCollectorGenerationIdle(
 		telem.ReplayedRows == 0 &&
 		telem.Retries == 0 &&
 		telem.AppendBytesTotal == 0 &&
+		telem.AppendWaitCount == 0 &&
+		telem.RedactedValuesTotal == 0 &&
+		telem.OffloadedPayloads == 0 &&
+		telem.OffloadedBytes == 0 &&
+		telem.OffloadDedupHits == 0 &&
+		telem.BackpressureLevel <= 0 &&
+		!hasNonZeroInt64Map(telem.BackpressureEvents) &&
+		!hasNonZeroInt64Map(telem.RedactedByMatchType) &&
 		sendFailed == 0 &&
 		enqueueFailed == 0 &&
 		sample.QueueSize <= 0 &&
@@ -2268,14 +2318,16 @@ func isCollectorGenerationIdle(
 // mergeRollingRestartTelemetry combines pre-restart carried telemetry with the
 // current Collector generation's telemetry while maintaining a sticky
 // unresolvedUnavailable latch across arbitrary restart chains:
-//   - Positive UnresolvedResults leaks (> 0) are always preserved via
-//     addTelemetrySnapshot (max across all generations) and are never masked by
-//     a subsequent 0 or nil scrape.
+//   - Non-zero UnresolvedResults anomalies (positive leaks > 0 or negative
+//     UpDownCounter underflows < 0) are always preserved via
+//     addTelemetrySnapshot (preferring the highest positive leak if any > 0,
+//     else the most-negative underflow < 0) and are never masked by a
+//     subsequent 0 or nil scrape.
 //   - If any non-idle generation omits UnresolvedResults (nil) or fails its
 //     final scrape, unresolvedUnavailable latches true so a later clean 0
-//     reading cannot overwrite the missing observation; unless a positive leak
-//     was observed on another generation, UnresolvedResults stays nil (fail
-//     closed).
+//     reading cannot overwrite the missing observation; unless a non-zero
+//     anomaly was observed on another generation, UnresolvedResults stays nil
+//     (fail closed).
 //   - When a replacement Collector generation is genuinely idle (currentIdle)
 //     and therefore emits no exporter metric series (current.UnresolvedResults
 //     == nil) while unresolvedUnavailable is false, a pre-restart 0 reading is
@@ -2286,7 +2338,7 @@ func mergeRollingRestartTelemetry(
 ) (TelemetrySnapshot, bool) {
 	out := addTelemetrySnapshot(carried, current)
 	nextUnavail := unresolvedUnavailable || (!currentIdle && current.UnresolvedResults == nil)
-	if out.UnresolvedResults != nil && *out.UnresolvedResults > 0 {
+	if out.UnresolvedResults != nil && *out.UnresolvedResults != 0 {
 		return out, nextUnavail
 	}
 	if nextUnavail {
@@ -2466,19 +2518,19 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 ) {
 	defer h.warmWg.Done()
 	defer warmCancel()
+	defer func() {
+		h.mu.Lock()
+		if h.generation == targetGen && h.pendingWarmGen == targetGen {
+			h.pendingWarmGen = 0
+		}
+		h.mu.Unlock()
+	}()
 
 	// Step 1: Wait until the replacement Collector handles its first export
 	// (either a new post-restart OTLP batch via trafficCh/postRestartBatches or
 	// a persisted sending_queue.storage replay observed via /metrics). Idle
 	// replacements exit immediately when stopIdleCh closes and retain their
 	// eager-connected startup baseline.
-	hasExporterActivity := func(s collectorMetricsSample) bool {
-		return s.Telemetry.AcknowledgedRows > 0 ||
-			s.Telemetry.AppendBytesTotal > 0 ||
-			s.Telemetry.RejectedRows > 0 ||
-			s.Telemetry.QuarantinedRows > 0 ||
-			s.Telemetry.ReplayedRows > 0
-	}
 	if h.postRestartBatches.Load() == 0 {
 		pollTicker := time.NewTicker(100 * time.Millisecond)
 		defer pollTicker.Stop()
@@ -2496,7 +2548,7 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 				if h.postRestartBatches.Load() > 0 {
 					break waitActivity
 				}
-				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasExporterActivity(s) {
+				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasCollectorExporterActivity(s) {
 					break waitActivity
 				}
 				return
@@ -2505,7 +2557,7 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 					break waitActivity
 				}
 			case <-pollTicker.C:
-				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasExporterActivity(s) {
+				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasCollectorExporterActivity(s) {
 					break waitActivity
 				}
 			}
@@ -2528,14 +2580,18 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		}
 	}
 
-	// Step 3: Ensure at least one backend export has completed (in case the
-	// batch processor buffered the first post-restart batch past settle),
-	// bounded so fault-stalled pipelines still exit promptly.
+	// Step 3: Wait (bounded) for at least one backend export to complete AND
+	// for inflight/queue activity to quiesce (InflightRequests <= 0 &&
+	// QueueSize <= 0) before sampling FD/goroutine baselines so loaded
+	// transients cannot shift replacement baselines upward and mask leaks. If
+	// exportWaitBudget expires without a clean quiesced active sample, retain
+	// the fail-closed eager startup baseline.
 	exportWaitBudget := min(2*time.Second, max(500*time.Millisecond, waitCfg.batchProcTimeout+waitCfg.queueBatchFlushTimeout+500*time.Millisecond))
 	exportDeadline := time.Now().Add(exportWaitBudget)
 	var (
-		sample collectorMetricsSample
-		sErr   error
+		sample         collectorMetricsSample
+		sErr           error
+		quiescedActive bool
 	)
 	for {
 		if warmCtx.Err() != nil {
@@ -2550,13 +2606,14 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		if warmCtx.Err() != nil {
 			return
 		}
-		if sErr == nil && hasExporterActivity(sample) {
+		if sErr == nil && hasCollectorExporterActivity(sample) && sample.InflightRequests <= 0 && sample.QueueSize <= 0 {
+			quiescedActive = true
 			break
 		}
 		if !time.Now().Before(exportDeadline) {
 			break
 		}
-		waitTimer := time.NewTimer(50 * time.Millisecond)
+		waitTimer := time.NewTimer(25 * time.Millisecond)
 		select {
 		case <-warmCtx.Done():
 			waitTimer.Stop()
@@ -2567,7 +2624,7 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		case <-waitTimer.C:
 		}
 	}
-	if warmCtx.Err() != nil {
+	if !quiescedActive || warmCtx.Err() != nil {
 		return
 	}
 	select {
@@ -2594,7 +2651,7 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 				h.fdBefore = fdCount
 				h.fdBeforeOK = true
 			}
-			if sErr == nil && sample.HasGoroutines {
+			if sample.HasGoroutines {
 				h.goroutinesBefore = sample.Goroutines
 				h.goroutinesBeforeOK = true
 			}
@@ -4568,7 +4625,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 
 	curTelem, curSendFailed := diffCollectorTelemetry(activeBaseMetrics, afterMetrics)
 	curEnqueueFailed := max(int64(0), afterMetrics.EnqueueFailed-activeBaseMetrics.EnqueueFailed)
-	if !finalScrapeOK && (curTelem.UnresolvedResults == nil || *curTelem.UnresolvedResults <= 0) {
+	if !finalScrapeOK && (curTelem.UnresolvedResults == nil || *curTelem.UnresolvedResults == 0) {
 		curTelem.UnresolvedResults = nil
 	}
 	curIdle := isCollectorGenerationIdle(finalScrapeOK, curTelem, curSendFailed, curEnqueueFailed, afterMetrics)
@@ -4718,14 +4775,14 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		memMu.Lock()
 		rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = rssSeries.Summary()
 		memMu.Unlock()
-		if rssStartMB == nil && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
+		if finalScrapeOK && rssStartMB == nil && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
 			var fallbackRSS rssTracker
 			fallbackRSS.Add(probeStartWall, float64(baseMetrics.MemoryRSSBytes)/(1024.0*1024.0))
 			fallbackRSS.Add(drainWall, float64(afterMetrics.MemoryRSSBytes)/(1024.0*1024.0))
 			rssStartMB, rssEndMB, rssSlopeMBPerHr, rssDriftPct = fallbackRSS.Summary()
 		}
 	}
-	if !memSampledOK && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
+	if finalScrapeOK && !memSampledOK && baseMetrics.MemoryRSSBytes > 0 && afterMetrics.MemoryRSSBytes > 0 {
 		afterRSSMB := float64(afterMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
 		beforeRSSMB := float64(baseMetrics.MemoryRSSBytes) / (1024.0 * 1024.0)
 		lastRSSMB = afterRSSMB
@@ -4734,11 +4791,12 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	}
 
 	var collectorGoroutines int
-	if afterMetrics.HasGoroutines {
+	afterGoroutinesOK := finalScrapeOK && afterMetrics.HasGoroutines
+	if afterGoroutinesOK {
 		collectorGoroutines = afterMetrics.Goroutines
 		if emitExtendedMemMetrics {
 			if runtimeHandle != nil {
-				if d, ok := runtimeHandle.ComputeGoroutineDelta(afterMetrics.Goroutines, true); ok {
+				if d, ok := runtimeHandle.ComputeGoroutineDelta(afterMetrics.Goroutines, afterGoroutinesOK); ok {
 					goroutineDelta = intPtr(d)
 				}
 			} else if baseMetrics.HasGoroutines {

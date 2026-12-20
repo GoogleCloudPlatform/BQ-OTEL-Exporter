@@ -1390,7 +1390,20 @@ type fakeCollectorHelperServer struct {
 	firstExportAtMu      sync.Mutex
 	firstExportAt        time.Time
 	leakFDOnce           sync.Once
+	leakedFilesMu        sync.Mutex
+	leakedFilesClosed    bool
 	leakedFiles          []*os.File
+}
+
+func (s *fakeCollectorHelperServer) closeLeakedFiles() {
+	s.leakedFilesMu.Lock()
+	s.leakedFilesClosed = true
+	leaked := s.leakedFiles
+	s.leakedFiles = nil
+	s.leakedFilesMu.Unlock()
+	for _, f := range leaked {
+		_ = f.Close()
+	}
 }
 
 func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Context, rawPayload string) error {
@@ -1566,11 +1579,22 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 		s.firstExportAtMu.Unlock()
 		if elapsed >= s.leakFDTargetAfter {
 			s.leakFDOnce.Do(func() {
+				var created []*os.File
 				for range s.leakFDCount {
 					if r, w, err := os.Pipe(); err == nil {
-						s.leakedFiles = append(s.leakedFiles, r, w)
+						created = append(created, r, w)
 					}
 				}
+				s.leakedFilesMu.Lock()
+				if s.leakedFilesClosed {
+					s.leakedFilesMu.Unlock()
+					for _, f := range created {
+						_ = f.Close()
+					}
+					return
+				}
+				s.leakedFiles = append(s.leakedFiles, created...)
+				s.leakedFilesMu.Unlock()
 			})
 		}
 	}
@@ -2064,12 +2088,12 @@ func runFakeCollectorHelperMain(mode string) {
 		_, _ = fmt.Fprintf(os.Stderr, "listen otlp: %v\n", err)
 		os.Exit(2)
 	}
-	grpcSrv := grpc.NewServer()
-	plogotlp.RegisterGRPCServer(grpcSrv, helper)
-	go func() { _ = grpcSrv.Serve(otlpLis) }()
 
-	var hcLis net.Listener
-	var metricsLis net.Listener
+	var (
+		hcLis      net.Listener
+		hcSrv      *http.Server
+		metricsLis net.Listener
+	)
 	if hcEndpoint != "" {
 		var simulatedRealHold net.Listener
 		if holdAttempt, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_LISTEN_COLLIDE_ATTEMPT")); holdAttempt > 0 && attemptNum == holdAttempt {
@@ -2094,33 +2118,16 @@ func runFakeCollectorHelperMain(mode string) {
 		hcMux.HandleFunc(hcPath, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		hcSrv := &http.Server{Handler: hcMux, ReadHeaderTimeout: 2 * time.Second}
-		// Bind metrics listener before starting hcSrv or incrementing
-		// GO_WANT_FAKE_COLLECTOR_GENERATION_FILE so loopback port-bind retries
-		// cannot skip a generation index or advertise readiness early.
-		var mLis net.Listener
-		if metricsAddr != "" {
-			var mErr error
-			mLis, mErr = net.Listen("tcp", metricsAddr)
-			if mErr != nil {
-				_ = otlpLis.Close()
-				if hcLis != nil {
-					_ = hcLis.Close()
-				}
-				if recordCollideAttempt != nil {
-					recordCollideAttempt(listenOutcome(mErr))
-				}
-				_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
-				os.Exit(2)
-			}
-		}
-		go func() { _ = hcSrv.Serve(hcLis) }()
-		metricsLis = mLis
-	} else if metricsAddr != "" {
+		hcSrv = &http.Server{Handler: hcMux, ReadHeaderTimeout: 2 * time.Second}
+	}
+	if metricsAddr != "" {
 		var mErr error
 		metricsLis, mErr = net.Listen("tcp", metricsAddr)
 		if mErr != nil {
 			_ = otlpLis.Close()
+			if hcLis != nil {
+				_ = hcLis.Close()
+			}
 			if recordCollideAttempt != nil {
 				recordCollideAttempt(listenOutcome(mErr))
 			}
@@ -2129,11 +2136,28 @@ func runFakeCollectorHelperMain(mode string) {
 		}
 	}
 
+	// Complete all generation tracking, helper.* field initialization, and
+	// /metrics wiring BEFORE serving OTLP gRPC, /metrics, or health_check so
+	// handlers never race with startup writes and readiness is never advertised
+	// before all endpoints are wired.
 	fakeGen := 0
 	if genFile := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE")); genFile != "" {
 		if rawGen, rErr := os.ReadFile(genFile); rErr == nil {
 			if n, pErr := strconv.Atoi(strings.TrimSpace(string(rawGen))); pErr == nil && n >= 0 {
 				fakeGen = n
+			}
+		}
+		if failGenRaw := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_FAIL_ON_GEN")); failGenRaw != "" {
+			if failGen, fgErr := strconv.Atoi(failGenRaw); fgErr == nil && fakeGen == failGen {
+				_ = otlpLis.Close()
+				if hcLis != nil {
+					_ = hcLis.Close()
+				}
+				if metricsLis != nil {
+					_ = metricsLis.Close()
+				}
+				_, _ = fmt.Fprintf(os.Stderr, "simulated startup failure on generation %d\n", fakeGen)
+				os.Exit(2)
 			}
 		}
 		_ = os.WriteFile(genFile, []byte(strconv.Itoa(fakeGen+1)), 0o600)
@@ -2197,6 +2221,10 @@ func runFakeCollectorHelperMain(mode string) {
 			}
 		}
 	}
+
+	grpcSrv := grpc.NewServer()
+	plogotlp.RegisterGRPCServer(grpcSrv, helper)
+	go func() { _ = grpcSrv.Serve(otlpLis) }()
 
 	if metricsLis != nil {
 		mLis := metricsLis
@@ -2284,6 +2312,9 @@ func runFakeCollectorHelperMain(mode string) {
 		mSrv := &http.Server{Handler: mMux, ReadHeaderTimeout: 2 * time.Second}
 		go func() { _ = mSrv.Serve(mLis) }()
 	}
+	if hcSrv != nil && hcLis != nil {
+		go func() { _ = hcSrv.Serve(hcLis) }()
+	}
 
 	if recordCollideAttempt != nil {
 		recordCollideAttempt("started")
@@ -2323,9 +2354,7 @@ func runFakeCollectorHelperMain(mode string) {
 		_ = helper.lazyBackendConn.Close()
 	}
 	helper.lazyBackendMu.Unlock()
-	for _, f := range helper.leakedFiles {
-		_ = f.Close()
-	}
+	helper.closeLeakedFiles()
 	if mode == "exit_error_on_sigterm" || mode == "drain_stall_exit_error_on_sigterm" {
 		_, _ = os.Stderr.WriteString("post-drain fatal exit\n")
 		os.Exit(3)
