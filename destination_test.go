@@ -575,13 +575,16 @@ func TestPrepareDestinationCreatesSpanCompanionViews(t *testing.T) {
 		"v_gen_ai_agent_trajectory": fmt.Sprintf(schema.GenAIAgentTrajectoryViewQuery, "my-project", "otel"),
 		"v_mcp_spans":               fmt.Sprintf(schema.MCPSpansViewQuery, "my-project", "otel", cfg.Traces.Table),
 		"v_mcp_tool_usage":          fmt.Sprintf(schema.MCPToolUsageViewQuery, "my-project", "otel"),
+		"v_service_spans":           fmt.Sprintf(schema.ServiceSpansViewQuery, "my-project", "otel", cfg.Traces.Table),
+		"v_http_requests":           fmt.Sprintf(schema.HTTPRequestsViewQuery, "my-project", "otel", cfg.Traces.Table),
+		"v_error_summary":           fmt.Sprintf(schema.ErrorSummaryViewQuery, "my-project", "otel", cfg.Traces.Table),
 	} {
 		if md := admin.createdTables[id]; md == nil || md.ViewQuery != want {
 			t.Errorf("companion view %s = %#v, want expected view query", id, md)
 		}
 	}
-	if got := len(admin.createdTables); got != 10 {
-		t.Errorf("created %d tables and views, want the table, its dedup view and eight span companion views", got)
+	if got := len(admin.createdTables); got != 13 {
+		t.Errorf("created %d tables and views, want the table, its dedup view and eleven span companion views", got)
 	}
 	spansIdx := slices.Index(admin.createdTableOrder, "v_gen_ai_spans")
 	for _, rollup := range []string{"v_gen_ai_model_costs", "v_gen_ai_sessions", "v_gen_ai_tool_usage", "v_gen_ai_agent_trajectory"} {
@@ -646,8 +649,8 @@ func TestPrepareDestinationCreatesLogsCompanionViewWhenTracesStartsSecond(t *tes
 	if md := admin.createdTables["v_gen_ai_logs"]; md == nil || md.ViewQuery != want {
 		t.Fatalf("v_gen_ai_logs = %#v, want traces startup to create v_gen_ai_logs when log dedup view already exists", md)
 	}
-	if got := len(admin.createdTables); got != 11 {
-		t.Errorf("created %d tables and views, want the table, its dedup view, eight span companion views, and v_gen_ai_logs", got)
+	if got := len(admin.createdTables); got != 14 {
+		t.Errorf("created %d tables and views, want the table, its dedup view, eleven span companion views, and v_gen_ai_logs", got)
 	}
 	if !slices.Contains(admin.tableReadIDs, cfg.Logs.Table+"_dedup") {
 		t.Errorf("table reads = %v, want a probe of the log dedup view", admin.tableReadIDs)

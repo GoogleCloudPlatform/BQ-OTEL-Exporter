@@ -313,7 +313,7 @@ type companionView struct {
 	signals []Signal
 }
 
-// companionViews lists the 12 companion views in the order the exporter
+// companionViews lists the 15 companion views in the order the exporter
 // creates them.
 var companionViews = []companionView{
 	{name: schema.SpansAsAllSpansViewName, filterColumn: "start_time", signals: []Signal{SignalTraces}},
@@ -324,6 +324,9 @@ var companionViews = []companionView{
 	{name: schema.GenAIAgentTrajectoryViewName, filterColumn: "start_time", unprunable: true, signals: []Signal{SignalTraces}},
 	{name: schema.MCPSpansViewName, filterColumn: "start_time", signals: []Signal{SignalTraces}},
 	{name: schema.MCPToolUsageViewName, filterColumn: "usage_hour", signals: []Signal{SignalTraces}},
+	{name: schema.ServiceSpansViewName, filterColumn: "start_time", signals: []Signal{SignalTraces}},
+	{name: schema.HTTPRequestsViewName, filterColumn: "start_time", signals: []Signal{SignalTraces}},
+	{name: schema.ErrorSummaryViewName, filterColumn: "usage_hour", signals: []Signal{SignalTraces}},
 	{name: schema.LogsAsAllLogsViewName, filterColumn: "timestamp", signals: []Signal{SignalLogs}},
 	{name: schema.GenAILogsViewName, filterColumn: "timestamp", unprunable: true, signals: []Signal{SignalLogs, SignalTraces}},
 	{name: schema.GenAIMetricsViewName, filterColumn: "timestamp", signals: []Signal{SignalMetrics}},

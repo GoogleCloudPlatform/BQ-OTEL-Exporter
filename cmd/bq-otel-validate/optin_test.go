@@ -186,7 +186,7 @@ func TestDefaultInvocationDoesNotRunOptInProbes(t *testing.T) {
 		t.Errorf("default invocation called opt-in services: gcs=%d kms=%d crm=%d bqSA=%d",
 			opt.gcsCalls, opt.kmsCalls, opt.crmCalls, opt.bqSACalls)
 	}
-	opt.bqFake.verify(t, 16)
+	opt.bqFake.verify(t, 1+3+len(viewNames))
 }
 
 func TestOptInCLIFlagsEnableProbes(t *testing.T) {
@@ -215,7 +215,7 @@ func TestOptInCLIFlagsEnableProbes(t *testing.T) {
 			t.Errorf("stdout missing %q:\n%s", want, stdout)
 		}
 	}
-	opt.bqFake.verify(t, 16)
+	opt.bqFake.verify(t, 1+3+len(viewNames))
 }
 
 func TestOptInChecksOnlyAndSpellings(t *testing.T) {
@@ -477,7 +477,7 @@ func TestOptInConfigExtractionAndCLIOverride(t *testing.T) {
 	if len(opt.crmRequestedPerms) != 1 || !slices.Equal(opt.crmRequestedPerms[0], []string{"bigquery.tables.create"}) {
 		t.Errorf("crmRequestedPerms = %v, want [[bigquery.tables.create]]", opt.crmRequestedPerms)
 	}
-	opt.bqFake.verify(t, 16)
+	opt.bqFake.verify(t, 1+3+len(viewNames))
 
 	// CLI overrides prevent reading unset env vars from -config.
 	opt2 := startOptInFakes(t)

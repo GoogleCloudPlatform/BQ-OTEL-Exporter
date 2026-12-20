@@ -80,9 +80,12 @@ var semconvAllowlist = map[string]string{
 	"net.host.ip":                  "Legacy pre-v1.21 network fallback in otel_logs_as_alllogs, superseded by server.address",
 	"net.peer.ip":                  "Legacy pre-v1.21 network fallback in otel_logs_as_alllogs, superseded by client.address",
 
-	// Core keys that the MCP conventions still use but later semconv releases
-	// renamed.
-	"rpc.response.status_code": "Renamed to rpc.status_code in semconv v1.45.0; kept in v_mcp_spans because the v1.41.0 MCP conventions still emit this key",
+	// Core keys that the MCP or legacy RPC conventions still emit but later
+	// semconv releases renamed or removed.
+	"rpc.grpc.status_code":     "Legacy pre-v1.39 gRPC integer status code retained as COALESCE fallback behind rpc.status_code and rpc.response.status_code in v_service_spans",
+	"rpc.response.status_code": "Renamed to rpc.status_code in semconv v1.45.0; kept in v_mcp_spans (v1.41.0 MCP conventions) and as COALESCE fallback in v_service_spans",
+	"rpc.service":              "Removed in semconv v1.39.0 in favor of fully-qualified rpc.method; retained in v_service_spans for legacy pre-v1.39 gRPC/RPC instrumentation",
+	"rpc.system":               "Renamed to rpc.system.name in semconv v1.39.0; retained as COALESCE fallback in v_service_spans and v_error_summary",
 
 	// Opt-in OpenInference fallback attributes (internal/schema/openinference.go).
 	"input.value":                "OpenInference fallback coalesced behind gen_ai.input.messages in opt-in v_openinference_gen_ai_spans",

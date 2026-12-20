@@ -477,6 +477,9 @@ const (
 	GenAIAgentTrajectoryViewName = "v_gen_ai_agent_trajectory"
 	MCPSpansViewName             = "v_mcp_spans"
 	MCPToolUsageViewName         = "v_mcp_tool_usage"
+	ServiceSpansViewName         = "v_service_spans"
+	HTTPRequestsViewName         = "v_http_requests"
+	ErrorSummaryViewName         = "v_error_summary"
 )
 
 // SpansAsAllSpansViewDDL creates otel_spans_as_allspans, which presents the
@@ -838,15 +841,15 @@ WHERE JSON_VALUE(attributes, '$."gen_ai.operation.name"') IS NOT NULL
 `
 
 // GenAILogsViewDDL creates v_gen_ai_logs: the log records whose event name
-// starts with "gen_ai.", or that carry gen_ai.system, gen_ai.provider.name or
-// gcp.vertex.agent.invocation_id, with the GenAI and agent fields promoted
-// from the record's own attributes and, where the record lacks one, from the
-// attributes of the span it belongs to. The event name falls back from the
-// event_name column to the event.name attribute. The agent name, session ID
-// and user ID are coalesced over the same attribute keys, in the same order,
-// as the columns of v_gen_ai_spans with those names, the record's attributes
-// first and the span's second. Unlike the span view, the agent name does not
-// fall back to service_name.
+// starts with "gen_ai.", or that carry gen_ai.system, gen_ai.provider.name,
+// gcp.vertex.agent.invocation_id, or gen_ai.evaluation.name, with the GenAI
+// and agent fields promoted from the record's own attributes and, where the
+// record lacks one, from the attributes of the span it belongs to. The event
+// name falls back from the event_name column to the event.name attribute. The
+// agent name, session ID and user ID are coalesced over the same attribute keys,
+// in the same order, as the columns of v_gen_ai_spans with those names, the
+// record's attributes first and the span's second. Unlike the span view, the
+// agent name does not fall back to service_name.
 const GenAILogsViewDDL = `
 CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + GenAILogsViewName + "`" + ` AS
 ` + GenAILogsViewQuery + `;
@@ -2195,6 +2198,233 @@ SELECT
   p95_duration_ms,
   p99_duration_ms
 FROM mcp_tool_agg
+`
+
+// ServiceSpansViewDDL creates v_service_spans: a general-purpose service RED
+// span view over the span deduplication view promoting OTel v1.45.0 HTTP, URL,
+// server, RPC (with pre-v1.39 fallbacks), and error attributes while keeping
+// start_time direct pass-through for partition pruning.
+const ServiceSpansViewDDL = `
+CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + ServiceSpansViewName + "`" + ` AS
+` + ServiceSpansViewQuery + `;
+`
+
+// ServiceSpansViewQuery is shared by operator-run DDL and metadata-API view
+// creation. It takes (project, dataset, spans table) and reads the span dedup
+// view, never the raw table.
+const ServiceSpansViewQuery = `
+SELECT
+  start_time,
+  end_time,
+  duration_nano,
+  ROUND(duration_nano / 1e6, 3) AS duration_ms,
+  trace_id,
+  span_id,
+  parent_span_id,
+  service_name,
+  name AS span_name,
+  kind AS span_kind,
+  kind_name AS span_kind_name,
+  status.code AS status_code,
+  status.message AS status_message,
+  -- Promoted OTel HTTP, URL, and server semantic convention attributes (v1.45.0)
+  JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+  LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+  JSON_VALUE(attributes, '$."http.route"') AS http_route,
+  JSON_VALUE(attributes, '$."url.path"') AS url_path,
+  JSON_VALUE(attributes, '$."url.scheme"') AS url_scheme,
+  JSON_VALUE(attributes, '$."url.full"') AS url_full,
+  JSON_VALUE(attributes, '$."server.address"') AS server_address,
+  LAX_INT64(attributes['server.port']) AS server_port,
+  -- Promoted OTel RPC semantic convention attributes (v1.45.0 with pre-v1.39 fallbacks)
+  COALESCE(
+    JSON_VALUE(attributes, '$."rpc.system.name"'),
+    JSON_VALUE(attributes, '$."rpc.system"')
+  ) AS rpc_system,
+  JSON_VALUE(attributes, '$."rpc.service"') AS rpc_service,
+  JSON_VALUE(attributes, '$."rpc.method"') AS rpc_method,
+  COALESCE(
+    JSON_VALUE(attributes, '$."rpc.status_code"'),
+    JSON_VALUE(attributes, '$."rpc.response.status_code"'),
+    JSON_VALUE(attributes, '$."rpc.grpc.status_code"')
+  ) AS rpc_status_code,
+  -- Error classification (explicit OTel StatusCodeOk = 1 suppresses inferred errors)
+  JSON_VALUE(attributes, '$."error.type"') AS error_type,
+  (
+    COALESCE(status.code = 2, FALSE)
+    OR (
+      COALESCE(status.code, 0) <> 1
+      AND (
+        JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+        OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+      )
+    )
+  ) AS is_error,
+  -- Raw attribute, resource, and scope bags
+  attributes,
+  resource,
+  instrumentation_scope
+FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + `
+`
+
+// HTTPRequestsViewDDL creates v_http_requests: HTTP spans filtered from the
+// span deduplication view with promoted OTel v1.45.0 HTTP, URL, server, and
+// error attributes plus an HTTP status class bucket, preserving start_time
+// direct pass-through for partition pruning.
+const HTTPRequestsViewDDL = `
+CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + HTTPRequestsViewName + "`" + ` AS
+` + HTTPRequestsViewQuery + `;
+`
+
+// HTTPRequestsViewQuery is shared by operator-run DDL and metadata-API view
+// creation. It takes (project, dataset, spans table) and reads the span dedup
+// view, never the raw table.
+const HTTPRequestsViewQuery = `
+SELECT
+  start_time,
+  end_time,
+  duration_nano,
+  ROUND(duration_nano / 1e6, 3) AS duration_ms,
+  trace_id,
+  span_id,
+  parent_span_id,
+  service_name,
+  name AS span_name,
+  kind AS span_kind,
+  kind_name AS span_kind_name,
+  status.code AS status_code,
+  status.message AS status_message,
+  -- Promoted OTel HTTP, URL, and server semantic convention attributes (v1.45.0)
+  JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+  LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+  CASE
+    WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 100 AND 199 THEN '1xx'
+    WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 200 AND 299 THEN '2xx'
+    WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 300 AND 399 THEN '3xx'
+    WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 400 AND 499 THEN '4xx'
+    WHEN LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599 THEN '5xx'
+    ELSE NULL
+  END AS http_status_class,
+  JSON_VALUE(attributes, '$."http.route"') AS http_route,
+  JSON_VALUE(attributes, '$."url.path"') AS url_path,
+  JSON_VALUE(attributes, '$."url.scheme"') AS url_scheme,
+  JSON_VALUE(attributes, '$."url.full"') AS url_full,
+  JSON_VALUE(attributes, '$."server.address"') AS server_address,
+  LAX_INT64(attributes['server.port']) AS server_port,
+  -- Error classification (explicit OTel StatusCodeOk = 1 suppresses inferred errors)
+  JSON_VALUE(attributes, '$."error.type"') AS error_type,
+  (
+    COALESCE(status.code = 2, FALSE)
+    OR (
+      COALESCE(status.code, 0) <> 1
+      AND (
+        JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+        OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+      )
+    )
+  ) AS is_error,
+  -- Raw attribute, resource, and scope bags
+  attributes,
+  resource,
+  instrumentation_scope
+FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + `
+WHERE JSON_VALUE(attributes, '$."http.request.method"') IS NOT NULL
+   OR JSON_VALUE(attributes, '$."http.route"') IS NOT NULL
+   OR LAX_INT64(attributes['http.response.status_code']) IS NOT NULL
+`
+
+// ErrorSummaryViewDDL creates v_error_summary: hourly service/HTTP/RPC RED
+// error rollup over the span deduplication view, returning every hourly
+// operation bucket with at least one error alongside total span volume, error
+// counts, error rate, top error types, and latency percentiles. Filtering on
+// usage_hour preserves BigQuery partition pruning on start_time.
+const ErrorSummaryViewDDL = `
+CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s." + ErrorSummaryViewName + "`" + ` AS
+` + ErrorSummaryViewQuery + `;
+`
+
+// ErrorSummaryViewQuery is shared by operator-run DDL and metadata-API view
+// creation. It takes (project, dataset, spans table) and reads the span dedup
+// view, never the raw table.
+const ErrorSummaryViewQuery = `
+WITH span_red AS (
+  SELECT
+    start_time,
+    service_name,
+    name AS span_name,
+    kind AS span_kind,
+    JSON_VALUE(attributes, '$."http.request.method"') AS http_request_method,
+    JSON_VALUE(attributes, '$."http.route"') AS http_route,
+    COALESCE(
+      JSON_VALUE(attributes, '$."rpc.system.name"'),
+      JSON_VALUE(attributes, '$."rpc.system"')
+    ) AS rpc_system,
+    JSON_VALUE(attributes, '$."rpc.method"') AS rpc_method,
+    JSON_VALUE(attributes, '$."error.type"') AS error_type,
+    LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code,
+    ROUND(duration_nano / 1e6, 3) AS duration_ms,
+    (
+      COALESCE(status.code = 2, FALSE)
+      OR (
+        COALESCE(status.code, 0) <> 1
+        AND (
+          JSON_VALUE(attributes, '$."error.type"') IS NOT NULL
+          OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE)
+        )
+      )
+    ) AS is_error
+  FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + `
+),
+error_agg AS (
+  SELECT
+    TIMESTAMP_TRUNC(start_time, HOUR) AS usage_hour,
+    service_name,
+    span_name,
+    span_kind,
+    http_request_method,
+    http_route,
+    rpc_system,
+    rpc_method,
+    COUNT(*) AS span_count,
+    COUNTIF(is_error) AS error_count,
+    COUNTIF(is_error AND error_type IS NOT NULL) AS typed_error_count,
+    COUNTIF(is_error AND COALESCE(http_response_status_code BETWEEN 500 AND 599, FALSE)) AS http_5xx_count,
+    APPROX_TOP_COUNT(IF(is_error, error_type, NULL), 6) AS raw_top_error_types,
+    SAFE_DIVIDE(COUNTIF(is_error), COUNT(*)) AS error_rate,
+    ROUND(AVG(duration_ms), 3) AS avg_duration_ms,
+    APPROX_QUANTILES(duration_ms, 100)[OFFSET(50)] AS p50_duration_ms,
+    APPROX_QUANTILES(duration_ms, 100)[OFFSET(95)] AS p95_duration_ms,
+    APPROX_QUANTILES(duration_ms, 100)[OFFSET(99)] AS p99_duration_ms
+  FROM span_red
+  GROUP BY usage_hour, service_name, span_name, span_kind, http_request_method, http_route, rpc_system, rpc_method
+  HAVING COUNTIF(is_error) > 0
+)
+SELECT
+  usage_hour,
+  service_name,
+  span_name,
+  span_kind,
+  http_request_method,
+  http_route,
+  rpc_system,
+  rpc_method,
+  span_count,
+  error_count,
+  typed_error_count,
+  http_5xx_count,
+  ARRAY(
+    SELECT AS STRUCT x.value, x.count
+    FROM UNNEST(raw_top_error_types) AS x
+    WHERE x.value IS NOT NULL
+    ORDER BY x.count DESC, x.value ASC
+    LIMIT 5
+  ) AS top_error_types,
+  error_rate,
+  avg_duration_ms,
+  p50_duration_ms,
+  p95_duration_ms,
+  p99_duration_ms
+FROM error_agg
 `
 
 // FingerprintPrefix is the version tag on point_fingerprint values, which are
