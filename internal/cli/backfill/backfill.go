@@ -198,9 +198,13 @@ type Config struct {
 	// keys whose whole value is replaced by an HMAC-SHA256 pseudonym under
 	// HMACKey (at least 16 bytes) instead of MaskReplacement, labeled with
 	// HMACKeyID when it is set (the exporter's redaction.pseudonymize_keys,
-	// redaction.hmac_key, and redaction.hmac_key_id). Use the deployment's
-	// redaction settings, including its key, so backfilled rows look like
-	// exported ones and their pseudonyms join with exported ones.
+	// redaction.hmac_key, and redaction.hmac_key_id). ParseJSONStrings,
+	// MaxJSONParseBytes, and MaxJSONParseDepth mirror the exporter's
+	// redaction.parse_json_strings, redaction.max_json_parse_bytes, and
+	// redaction.max_json_parse_depth settings for bounded JSON-string
+	// scrubbing. Use the deployment's redaction settings, including its key,
+	// so backfilled rows look like exported ones and their pseudonyms join
+	// with exported ones.
 	Redact               bool
 	BlockedKeys          []string
 	DisableDefaultKeys   bool
@@ -210,6 +214,9 @@ type Config struct {
 	HMACKey              configopaque.String
 	HMACKeyID            string
 	PseudonymizeKeys     []string
+	ParseJSONStrings     bool
+	MaxJSONParseBytes    int
+	MaxJSONParseDepth    int
 	// LogNameAttribute and InsertIDAttribute are the exporter's
 	// logs.log_name_attribute and logs.insert_id_attribute. Use the
 	// deployment's values so backfilled logs get the same identity.
@@ -381,6 +388,14 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 	if redact.HMACKeyMalformed(string(c.HMACKey)) {
 		return nil, errors.New("hmac_key must not contain NUL bytes or start or end with whitespace")
 	}
+	if c.MaxJSONParseBytes < 0 || c.MaxJSONParseBytes > redact.MaxAllowedJSONParseBytes {
+		return nil, fmt.Errorf("max_json_parse_bytes must be between 0 and %d (got %d)",
+			redact.MaxAllowedJSONParseBytes, c.MaxJSONParseBytes)
+	}
+	if c.MaxJSONParseDepth < 0 || c.MaxJSONParseDepth > redact.MaxAllowedJSONParseDepth {
+		return nil, fmt.Errorf("max_json_parse_depth must be between 0 and %d (got %d)",
+			redact.MaxAllowedJSONParseDepth, c.MaxJSONParseDepth)
+	}
 	if !c.Redact {
 		return nil, nil
 	}
@@ -411,6 +426,9 @@ func (c *Config) redactor() (*redact.Redactor, error) {
 		HMACKey:              string(c.HMACKey),
 		HMACKeyID:            c.HMACKeyID,
 		PseudonymizeKeys:     c.PseudonymizeKeys,
+		ParseJSONStrings:     c.ParseJSONStrings,
+		MaxJSONParseBytes:    c.MaxJSONParseBytes,
+		MaxJSONParseDepth:    c.MaxJSONParseDepth,
 	})
 	if err != nil {
 		return nil, err

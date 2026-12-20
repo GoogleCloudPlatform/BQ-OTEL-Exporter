@@ -1311,3 +1311,221 @@ func TestSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing.T) {
 		}
 	})
 }
+
+func TestParseJSONStringsRunsBeforeOffloadFingerprintAndQuarantine(t *testing.T) {
+	rd, err := redact.New(redact.Config{
+		BlockedKeys:          redact.DefaultBlockedKeys(),
+		BlockedValuePatterns: []string{`Bearer [A-Za-z0-9._-]+`},
+		HMACKey:              "0123456789abcdef0123456789abcdef",
+		HMACKeyID:            "k1",
+		PseudonymizeKeys:     []string{"user.id"},
+		RedactLogBody:        true,
+		ParseJSONStrings:     true,
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	t.Run("spans: JSON string attribute scrubbed before GCS offload", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "agent")
+		span := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		padding := strings.Repeat("x", 180)
+		span.Attributes().PutStr("gen_ai.input.messages", `{"password":"span-secret","user.id":"alice","big":9007199254740993,"text":"`+padding+` Bearer tok-span"}`)
+
+		off := newContentOffloader()
+		opts := testOpts()
+		opts.PayloadOffloader = off
+		opts.Redactor = rd
+		rows, rejects := SpanRows(td, opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("SpanRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if len(off.uploads) != 1 {
+			t.Fatalf("uploads = %d, want 1", len(off.uploads))
+		}
+		for _, uploaded := range off.uploads {
+			s := string(uploaded)
+			for _, secret := range []string{"span-secret", "alice", "tok-span"} {
+				if strings.Contains(s, secret) {
+					t.Fatalf("uploaded JSON leaked %q: %s", secret, s)
+				}
+			}
+			if !strings.Contains(s, "9007199254740993") || !strings.Contains(s, `"password":"[REDACTED]"`) || !strings.Contains(s, "hmac-sha256:k1:") {
+				t.Fatalf("uploaded JSON missing expected scrubbed fields: %s", s)
+			}
+		}
+	})
+
+	t.Run("logs: JSON string body scrubbed before insert_id fingerprint", func(t *testing.T) {
+		build := func() plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "agent")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr(`{"password":"log-secret","user.id":"bob","note":"Bearer tok-log"}`)
+			return ld
+		}
+		plain, _ := LogRows(build(), testOpts())
+		opts := testOpts()
+		opts.Redactor = rd
+		rows, rejects := LogRows(build(), opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("LogRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if rows[0]["insert_id"] == plain[0]["insert_id"] {
+			t.Fatal("insert_id matched cleartext digest instead of scrubbed JSON body")
+		}
+		body := asString(rows[0]["body"])
+		for _, secret := range []string{"log-secret", "bob", "tok-log"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("log body leaked %q: %s", secret, body)
+			}
+		}
+		if !strings.Contains(body, "hmac-sha256:k1:") {
+			t.Fatalf("log body missing pseudonym: %s", body)
+		}
+	})
+
+	t.Run("metrics: JSON string attribute scrubbed before point_fingerprint", func(t *testing.T) {
+		build := func() pmetric.Metrics {
+			md := pmetric.NewMetrics()
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", "agent")
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("agent.calls")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			dp.SetIntValue(1)
+			dp.Attributes().PutStr("payload", `{"password":"metric-secret","user.id":"carol"}`)
+			return md
+		}
+		plain, _ := MetricRows(build(), testOpts())
+		opts := testOpts()
+		opts.Redactor = rd
+		rows, rejects := MetricRows(build(), opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("MetricRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if rows[0]["point_fingerprint"] == plain[0]["point_fingerprint"] {
+			t.Fatal("point_fingerprint matched cleartext digest instead of scrubbed JSON attribute")
+		}
+		flat := flattenRow(rows[0])
+		if strings.Contains(flat, "metric-secret") || strings.Contains(flat, "carol") {
+			t.Fatalf("metric row leaked secret: %s", flat)
+		}
+	})
+
+	t.Run("spans: JSON string attribute scrubbed before SpanQuarantineRows inline and offload", func(t *testing.T) {
+		buildQuarantineSpan := func() ptrace.Traces {
+			td := ptrace.NewTraces()
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("service.name", "agent")
+			sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+			sp.SetTraceID(pcommon.NewTraceIDEmpty()) // force quarantine rejection
+			sp.Attributes().PutStr("payload", `{"password":"span-q-secret","user.id":"alice-q","note":"Bearer tok-q-span"}`)
+			return td
+		}
+
+		inlineOpts := quarantineOpts()
+		inlineOpts.QuarantinePayloadOffloader = nil
+		inlineOpts.Redactor = rd
+		td := buildQuarantineSpan()
+		before := marshalTracesJSON(t, td)
+		_, rejects := SpanRows(td, inlineOpts)
+		qRows := SpanQuarantineRows(td, entriesFor(rejects), inlineOpts)
+		if len(qRows) != 1 {
+			t.Fatalf("inline span qRows=%d, want 1", len(qRows))
+		}
+		if after := marshalTracesJSON(t, td); after != before {
+			t.Fatal("SpanQuarantineRows mutated caller's batch")
+		}
+		assertQuarantineRedacted(t, "spans", qRows[0], []string{"span-q-secret", "alice-q", "tok-q-span"})
+		if !strings.Contains(asString(qRows[0]["raw_payload"]), "hmac-sha256:k1:") {
+			t.Fatalf("span quarantine raw_payload missing pseudonym: %s", asString(qRows[0]["raw_payload"]))
+		}
+
+		offOpts := quarantineOpts()
+		offOpts.Redactor = rd
+		var uploaded []byte
+		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			uploaded = append([]byte(nil), payload...)
+			return ObjectRef{URI: "gs://bucket/span-q.json"}
+		}
+		tdOff := buildQuarantineSpan()
+		_, offRejects := SpanRows(tdOff, offOpts)
+		offRows := SpanQuarantineRows(tdOff, entriesFor(offRejects), offOpts)
+		if len(offRows) != 1 || uploaded == nil {
+			t.Fatalf("offRows=%d uploaded=%v", len(offRows), uploaded != nil)
+		}
+		for _, secret := range []string{"span-q-secret", "alice-q", "tok-q-span"} {
+			if strings.Contains(string(uploaded), secret) {
+				t.Fatalf("offloaded span quarantine payload leaked %q: %s", secret, uploaded)
+			}
+		}
+		if !strings.Contains(string(uploaded), "hmac-sha256:k1:") {
+			t.Fatalf("offloaded span quarantine payload missing pseudonym: %s", uploaded)
+		}
+	})
+
+	t.Run("logs: JSON string body and attribute scrubbed before LogQuarantineRows inline and offload", func(t *testing.T) {
+		buildQuarantineLog := func(maxAttrs int) plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "agent")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr(`{"password":"log-q-body-secret","user.id":"bob-q","note":"Bearer tok-q-log"}`)
+			lr.Attributes().PutStr("ctx", `{"api_key":"log-q-attr-secret"}`)
+			// Force a structural-limit rejection into quarantine.
+			for i := 0; i < maxAttrs+1; i++ {
+				lr.Attributes().PutStr("k"+strconv.Itoa(i), "v")
+			}
+			return ld
+		}
+
+		inlineOpts := quarantineOpts()
+		inlineOpts.QuarantinePayloadOffloader = nil
+		inlineOpts.Limits.MaxAttributeCount = 4
+		inlineOpts.Redactor = rd
+		ld := buildQuarantineLog(inlineOpts.Limits.MaxAttributeCount)
+		before := marshalLogsJSON(t, ld)
+		_, rejects := LogRows(ld, inlineOpts)
+		qRows := LogQuarantineRows(ld, entriesFor(rejects), inlineOpts)
+		if len(qRows) != 1 {
+			t.Fatalf("inline log qRows=%d, want 1", len(qRows))
+		}
+		if after := marshalLogsJSON(t, ld); after != before {
+			t.Fatal("LogQuarantineRows mutated caller's batch")
+		}
+		assertQuarantineRedacted(t, "logs", qRows[0], []string{"log-q-body-secret", "bob-q", "tok-q-log", "log-q-attr-secret"})
+		if !strings.Contains(asString(qRows[0]["raw_payload"]), "hmac-sha256:k1:") {
+			t.Fatalf("log quarantine raw_payload missing pseudonym: %s", asString(qRows[0]["raw_payload"]))
+		}
+
+		offOpts := quarantineOpts()
+		offOpts.Limits.MaxAttributeCount = 4
+		offOpts.Redactor = rd
+		var uploaded []byte
+		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			uploaded = append([]byte(nil), payload...)
+			return ObjectRef{URI: "gs://bucket/log-q.json"}
+		}
+		ldOff := buildQuarantineLog(offOpts.Limits.MaxAttributeCount)
+		_, offRejects := LogRows(ldOff, offOpts)
+		offRows := LogQuarantineRows(ldOff, entriesFor(offRejects), offOpts)
+		if len(offRows) != 1 || uploaded == nil {
+			t.Fatalf("offRows=%d uploaded=%v", len(offRows), uploaded != nil)
+		}
+		for _, secret := range []string{"log-q-body-secret", "bob-q", "tok-q-log", "log-q-attr-secret"} {
+			if strings.Contains(string(uploaded), secret) {
+				t.Fatalf("offloaded log quarantine payload leaked %q: %s", secret, uploaded)
+			}
+		}
+		if !strings.Contains(string(uploaded), "hmac-sha256:k1:") {
+			t.Fatalf("offloaded log quarantine payload missing pseudonym: %s", uploaded)
+		}
+	})
+}

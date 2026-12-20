@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"slices"
@@ -118,9 +119,22 @@ func FuzzRedact(f *testing.F) {
 	// An operator key and pattern on top of the defaults, with a mask that
 	// differs from the default.
 	f.Add([]byte{0x00, 4, 'u', 's', 'e', 'r', 6, 'S', 'S', 'N', ' ', '1', '2'}, " and ", "session.cookie_id", `\d{3}-\d{2}-\d{4}`, uint8(0x29))
+	// JSON-encoded strings carrying blocked keys, nested double-encoded JSON,
+	// duplicate keys, and value-pattern secrets for ParseJSONStrings coverage.
+	f.Add([]byte{0x81, 13}, `{"password":"pw","inner":"{\"api_key\":\"k1\",\"a\":1,\"a\":2}","tok":"Bearer eyJabc.def.ghi"}`, "", "", uint8(0x01))
+	f.Add([]byte{0x81, 13}, `[{"password":"pw"},{"a":1,"a":2}]`, "", "", uint8(0x41))
+	// Superset-oracle seeds covering cross-member, container, escape-crossing,
+	// anchored-prefix, and protected-key patterns.
+	f.Add([]byte{0x81, 13}, "x", "", `"cards":\s*\[[^\]]*\]`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `"address":\s*\{[^}]*\}`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `https:\\/\\/secret\.example\\/\S+`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `^Bearer`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `(?i)bearer\s+[a-z0-9]+`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `(?i)token\s*[:=]\s*\w+`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `(?m)^\w{4}`, uint8(0x01))
+	f.Add([]byte{0x81, 13}, "x", "", `\S{48,}`, uint8(0x01))
 
 	f.Fuzz(func(t *testing.T, raw []byte, carrier, customKey, customPattern string, sel uint8) {
-		h := newFuzzRedactHarness(t, customKey, customPattern, sel)
 		in := fuzzRedactInput{
 			raw:       raw,
 			carrier:   strings.ReplaceAll(carrier, "\n", ""),
@@ -129,72 +143,93 @@ func FuzzRedact(f *testing.F) {
 			plant:     sel&0x40 == 0,
 		}
 
-		logs := fuzzSignal[plog.Logs]{
-			name:    "logs",
-			build:   in.logs,
-			redact:  h.r.Logs,
-			inPlace: h.r.RedactLogs,
-			marshal: (&plog.ProtoMarshaler{}).MarshalLogs,
-			maps: func(ld plog.Logs) []pcommon.Map {
-				rl := ld.ResourceLogs().At(0)
-				sl := rl.ScopeLogs().At(0)
-				return []pcommon.Map{rl.Resource().Attributes(), sl.Scope().Attributes(), sl.LogRecords().At(0).Attributes()}
-			},
+		var logsOff plog.Logs
+		var tracesOff ptrace.Traces
+		var hOff *fuzzRedactHarness
+		for _, parseJSON := range []bool{false, true} {
+			h := newFuzzRedactHarness(t, customKey, customPattern, sel, parseJSON)
+
+			logs := fuzzSignal[plog.Logs]{
+				name:    "logs",
+				build:   in.logs,
+				redact:  h.r.Logs,
+				inPlace: h.r.RedactLogs,
+				marshal: (&plog.ProtoMarshaler{}).MarshalLogs,
+				maps: func(ld plog.Logs) []pcommon.Map {
+					rl := ld.ResourceLogs().At(0)
+					sl := rl.ScopeLogs().At(0)
+					return []pcommon.Map{rl.Resource().Attributes(), sl.Scope().Attributes(), sl.LogRecords().At(0).Attributes()}
+				},
+			}
+			out := logs.check(t, h, in)
+			h.checkBodies(t, in, out)
+
+			tdOut := fuzzSignal[ptrace.Traces]{
+				name:    "traces",
+				build:   in.traces,
+				redact:  h.r.Traces,
+				inPlace: h.r.RedactTraces,
+				marshal: (&ptrace.ProtoMarshaler{}).MarshalTraces,
+				maps: func(td ptrace.Traces) []pcommon.Map {
+					rs := td.ResourceSpans().At(0)
+					ss := rs.ScopeSpans().At(0)
+					span := ss.Spans().At(0)
+					return []pcommon.Map{
+						rs.Resource().Attributes(), ss.Scope().Attributes(), span.Attributes(),
+						span.Events().At(0).Attributes(), span.Links().At(0).Attributes(),
+					}
+				},
+			}.check(t, h, in)
+			h.checkSpanFields(t, in, tdOut)
+
+			fuzzSignal[pmetric.Metrics]{
+				name:    "metrics",
+				build:   in.metrics,
+				redact:  h.r.Metrics,
+				inPlace: h.r.RedactMetrics,
+				marshal: (&pmetric.ProtoMarshaler{}).MarshalMetrics,
+				maps: func(md pmetric.Metrics) []pcommon.Map {
+					rm := md.ResourceMetrics().At(0)
+					sm := rm.ScopeMetrics().At(0)
+					ms := sm.Metrics()
+					gauge := ms.At(0).Gauge().DataPoints().At(0)
+					sum := ms.At(1).Sum().DataPoints().At(0)
+					hist := ms.At(2).Histogram().DataPoints().At(0)
+					exp := ms.At(3).ExponentialHistogram().DataPoints().At(0)
+					return []pcommon.Map{
+						rm.Resource().Attributes(), sm.Scope().Attributes(), ms.At(0).Metadata(),
+						gauge.Attributes(), gauge.Exemplars().At(0).FilteredAttributes(),
+						sum.Attributes(), sum.Exemplars().At(0).FilteredAttributes(),
+						hist.Attributes(), hist.Exemplars().At(0).FilteredAttributes(),
+						exp.Attributes(), exp.Exemplars().At(0).FilteredAttributes(),
+						ms.At(4).Summary().DataPoints().At(0).Attributes(),
+					}
+				},
+			}.check(t, h, in)
+
+			if !parseJSON {
+				hOff = h
+				logsOff = out
+				tracesOff = tdOut
+			} else {
+				// Compare ParseJSONStrings=false vs ParseJSONStrings=true:
+				// non-JSON strings must produce byte-identical output and any
+				// valid bounded JSON string must remain valid JSON after scrubbing.
+				checkParseJSONParity(t, h, in.logs(), logsOff, out)
+				checkParseJSONTraceParity(t, h, in.traces(), tracesOff, tdOut)
+				checkParseJSONSupersetOracle(t, hOff.r, h.r, in.carrier)
+			}
 		}
-		out := logs.check(t, h, in)
-		h.checkBodies(t, in, out)
-
-		tdOut := fuzzSignal[ptrace.Traces]{
-			name:    "traces",
-			build:   in.traces,
-			redact:  h.r.Traces,
-			inPlace: h.r.RedactTraces,
-			marshal: (&ptrace.ProtoMarshaler{}).MarshalTraces,
-			maps: func(td ptrace.Traces) []pcommon.Map {
-				rs := td.ResourceSpans().At(0)
-				ss := rs.ScopeSpans().At(0)
-				span := ss.Spans().At(0)
-				return []pcommon.Map{
-					rs.Resource().Attributes(), ss.Scope().Attributes(), span.Attributes(),
-					span.Events().At(0).Attributes(), span.Links().At(0).Attributes(),
-				}
-			},
-		}.check(t, h, in)
-		h.checkSpanFields(t, in, tdOut)
-
-		fuzzSignal[pmetric.Metrics]{
-			name:    "metrics",
-			build:   in.metrics,
-			redact:  h.r.Metrics,
-			inPlace: h.r.RedactMetrics,
-			marshal: (&pmetric.ProtoMarshaler{}).MarshalMetrics,
-			maps: func(md pmetric.Metrics) []pcommon.Map {
-				rm := md.ResourceMetrics().At(0)
-				sm := rm.ScopeMetrics().At(0)
-				ms := sm.Metrics()
-				gauge := ms.At(0).Gauge().DataPoints().At(0)
-				sum := ms.At(1).Sum().DataPoints().At(0)
-				hist := ms.At(2).Histogram().DataPoints().At(0)
-				exp := ms.At(3).ExponentialHistogram().DataPoints().At(0)
-				return []pcommon.Map{
-					rm.Resource().Attributes(), sm.Scope().Attributes(), ms.At(0).Metadata(),
-					gauge.Attributes(), gauge.Exemplars().At(0).FilteredAttributes(),
-					sum.Attributes(), sum.Exemplars().At(0).FilteredAttributes(),
-					hist.Attributes(), hist.Exemplars().At(0).FilteredAttributes(),
-					exp.Attributes(), exp.Exemplars().At(0).FilteredAttributes(),
-					ms.At(4).Summary().DataPoints().At(0).Attributes(),
-				}
-			},
-		}.check(t, h, in)
 	})
 }
 
 // fuzzRedactHarness is the Redactor under test and what its configuration
 // promises.
 type fuzzRedactHarness struct {
-	r       *Redactor
-	mask    string
-	logBody bool
+	r         *Redactor
+	mask      string
+	logBody   bool
+	parseJSON bool
 	// idempotent is false when a fuzzed value pattern is in force: such a
 	// pattern may match the mask, so a second pass may legitimately change
 	// the output, and it may match across the line break in front of a
@@ -204,14 +239,15 @@ type fuzzRedactHarness struct {
 	keys, values int
 }
 
-func newFuzzRedactHarness(t *testing.T, customKey, customPattern string, sel uint8) *fuzzRedactHarness {
+func newFuzzRedactHarness(t *testing.T, customKey, customPattern string, sel uint8, parseJSON bool) *fuzzRedactHarness {
 	t.Helper()
-	h := &fuzzRedactHarness{logBody: sel&0x80 == 0, idempotent: true}
+	h := &fuzzRedactHarness{logBody: sel&0x80 == 0, parseJSON: parseJSON, idempotent: true}
 	cfg := Config{
 		BlockedKeys:          DefaultBlockedKeys(),
 		BlockedValuePatterns: slices.Clone(fuzzSecretPatterns),
 		MaskReplacement:      fuzzMasks[int(sel>>4)%len(fuzzMasks)],
 		RedactLogBody:        h.logBody,
+		ParseJSONStrings:     parseJSON,
 		OnRedact: func(matchType string, n int) {
 			switch matchType {
 			case MatchKey:
@@ -381,6 +417,193 @@ func (h *fuzzRedactHarness) checkBodies(t *testing.T, in fuzzRedactInput, out pl
 			h.checkValue(t, where, body)
 			if in.plant {
 				h.checkPlanted(t, where, in, body.Str(), h.idempotent)
+			}
+		}
+	}
+}
+
+// isBoundedValidJSON reports whether s is a valid JSON object or array within
+// the default ParseJSONStrings byte and depth limits using stdlib encoding/json
+// as an independent oracle (not the parser under test).
+func isBoundedValidJSON(s string) bool {
+	if len(s) > DefaultMaxJSONParseBytes {
+		return false
+	}
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 {
+		return false
+	}
+	if (trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}') &&
+		(trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']') {
+		return false
+	}
+	if !json.Valid([]byte(s)) {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				depth++
+				if depth > DefaultMaxJSONParseDepth {
+					return false
+				}
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+}
+
+func checkStringParseJSONParity(t *testing.T, where, orig, off, on string) {
+	t.Helper()
+	if isBoundedValidJSON(orig) {
+		if !json.Valid([]byte(on)) {
+			t.Fatalf("%s: ParseJSONStrings=true emitted invalid JSON for valid bounded input %q: %q", where, orig, on)
+		}
+		return
+	}
+	if on != off {
+		t.Fatalf("%s: non-JSON string differed between ParseJSONStrings=false (%q) and true (%q) for input %q", where, off, on, orig)
+	}
+}
+
+func checkMapParseJSONParity(t *testing.T, h *fuzzRedactHarness, where string, orig, off, on pcommon.Map) {
+	t.Helper()
+	for k, origV := range orig.All() {
+		if h.r.KeyBlocked(k) {
+			continue
+		}
+		offV, okOff := off.Get(k)
+		onV, okOn := on.Get(k)
+		if !okOff || !okOn {
+			continue
+		}
+		checkValueParseJSONParity(t, h, where+"."+k, origV, offV, onV)
+	}
+}
+
+func checkValueParseJSONParity(t *testing.T, h *fuzzRedactHarness, where string, orig, off, on pcommon.Value) {
+	t.Helper()
+	if orig.Type() != off.Type() || orig.Type() != on.Type() {
+		return
+	}
+	switch orig.Type() {
+	case pcommon.ValueTypeStr:
+		checkStringParseJSONParity(t, where, orig.Str(), off.Str(), on.Str())
+	case pcommon.ValueTypeMap:
+		checkMapParseJSONParity(t, h, where, orig.Map(), off.Map(), on.Map())
+	case pcommon.ValueTypeSlice:
+		n := min(orig.Slice().Len(), min(off.Slice().Len(), on.Slice().Len()))
+		for i := range n {
+			checkValueParseJSONParity(t, h, fmt.Sprintf("%s[%d]", where, i), orig.Slice().At(i), off.Slice().At(i), on.Slice().At(i))
+		}
+	}
+}
+
+func checkParseJSONParity(t *testing.T, h *fuzzRedactHarness, orig, off, on plog.Logs) {
+	t.Helper()
+	rlOrig, rlOff, rlOn := orig.ResourceLogs().At(0), off.ResourceLogs().At(0), on.ResourceLogs().At(0)
+	checkMapParseJSONParity(t, h, "logs.resource", rlOrig.Resource().Attributes(), rlOff.Resource().Attributes(), rlOn.Resource().Attributes())
+	slOrig, slOff, slOn := rlOrig.ScopeLogs().At(0), rlOff.ScopeLogs().At(0), rlOn.ScopeLogs().At(0)
+	checkMapParseJSONParity(t, h, "logs.scope", slOrig.Scope().Attributes(), slOff.Scope().Attributes(), slOn.Scope().Attributes())
+	checkMapParseJSONParity(t, h, "logs.record[0].attrs", slOrig.LogRecords().At(0).Attributes(), slOff.LogRecords().At(0).Attributes(), slOn.LogRecords().At(0).Attributes())
+	if h.logBody {
+		for i := range slOrig.LogRecords().Len() {
+			checkValueParseJSONParity(t, h, fmt.Sprintf("logs.record[%d].body", i),
+				slOrig.LogRecords().At(i).Body(), slOff.LogRecords().At(i).Body(), slOn.LogRecords().At(i).Body())
+		}
+	}
+}
+
+func checkParseJSONTraceParity(t *testing.T, h *fuzzRedactHarness, orig, off, on ptrace.Traces) {
+	t.Helper()
+	spOrig := orig.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	spOff := off.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	spOn := on.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	checkStringParseJSONParity(t, "span.name", spOrig.Name(), spOff.Name(), spOn.Name())
+	checkStringParseJSONParity(t, "span.status.message", spOrig.Status().Message(), spOff.Status().Message(), spOn.Status().Message())
+	checkStringParseJSONParity(t, "span.events[0].name", spOrig.Events().At(0).Name(), spOff.Events().At(0).Name(), spOn.Events().At(0).Name())
+	checkMapParseJSONParity(t, h, "span.attrs", spOrig.Attributes(), spOff.Attributes(), spOn.Attributes())
+}
+
+// supersetSentinel is a unique marker token that never appears in any fuzzMasks
+// entry or HMAC pseudonym, used alongside realistic synthetic token shapes to
+// verify that ParseJSONStrings=true never leaks any 8-byte secret fragment that
+// ParseJSONStrings=false removes.
+const supersetSentinel = "SUPERSET_TOK_9f8e7d6c5b4a"
+
+var supersetTokens = []string{
+	supersetSentinel,
+	"eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJzdXBlcnNldCJ9.c2lnbmF0dXJlOTk",
+	"sk_live_" + "9f8e7d6c5b4a3210fedcba987654",
+	"ghp_" + "ZxCvBnMaSdFgHjKlQwErTyUiOp1234567890",
+}
+
+func checkParseJSONSupersetOracle(t *testing.T, rOff, rOn *Redactor, carrier string) {
+	t.Helper()
+	if rOn.KeyBlocked("p") {
+		return
+	}
+	safeCarrier, err := json.Marshal(carrier)
+	if err != nil {
+		return
+	}
+	carrierInner := strings.Trim(string(safeCarrier), `"`)
+	jwt := supersetTokens[1]
+	stripe := supersetTokens[2]
+	ghp := supersetTokens[3]
+	payloads := []struct {
+		json   string
+		secret string
+	}{
+		{fmt.Sprintf(`{"cards": ["%s", {"password": "x"}], "c": %s}`, supersetSentinel, safeCarrier), supersetSentinel},
+		{fmt.Sprintf(`{"address": {"street": "%s", "password": "x"}, "c": %s}`, supersetSentinel, safeCarrier), supersetSentinel},
+		{fmt.Sprintf(`{"user": "alice", "ssn": "%s", "password": "pw", "c": %s}`, supersetSentinel, safeCarrier), supersetSentinel},
+		{fmt.Sprintf(`{"log": "{\"password\":\"pw\",\"url\":\"https:\\/\\/secret.example\\/%s\"}"}`, supersetSentinel), supersetSentinel},
+		{fmt.Sprintf(`{"note": "Bearer %s %s"}`, supersetSentinel, carrierInner), supersetSentinel},
+		{fmt.Sprintf(`{"note": "\u0042earer Bearer %s"}`, supersetSentinel), supersetSentinel},
+		{fmt.Sprintf(`{"note": "%s Bearer %s\u0061bc"}`, carrierInner, supersetSentinel), supersetSentinel},
+		{fmt.Sprintf(`{"auth": "Bearer\n%s", "msg": "refresh token:\t%s"}`, jwt, jwt), jwt},
+		{fmt.Sprintf(`{"k": "key\n%s", "note": "%s"}`, stripe, carrierInner), stripe},
+		{fmt.Sprintf(`{"log": "{\"auth\":\"Bearer\\n%s\",\"token\":\"%s\"}"}`, jwt, ghp), jwt},
+		{fmt.Sprintf(`{"note": "x", "%s_secret": "v"}`, stripe), stripe},
+	}
+	mask := rOn.maskText()
+	for _, tc := range payloads {
+		if !isBoundedValidJSON(tc.json) {
+			continue
+		}
+		mOff := pcommon.NewMap()
+		mOff.PutStr("p", tc.json)
+		rOff.RedactMap(mOff)
+		offVal, _ := mOff.Get("p")
+
+		mOn := pcommon.NewMap()
+		mOn.PutStr("p", tc.json)
+		rOn.RedactMap(mOn)
+		onVal, _ := mOn.Get("p")
+
+		if !json.Valid([]byte(onVal.Str())) {
+			t.Fatalf("superset oracle: ParseJSONStrings=true emitted invalid JSON for %q: %q", tc.json, onVal.Str())
+		}
+		for i := 0; i+fuzzSecretWindow <= len(tc.secret); i++ {
+			frag := tc.secret[i : i+fuzzSecretWindow]
+			if strings.Contains(mask, frag) || strings.Contains(carrierInner, frag) {
+				continue
+			}
+			if !strings.Contains(offVal.Str(), frag) && strings.Contains(onVal.Str(), frag) {
+				t.Fatalf("superset oracle violated: ParseJSONStrings=false removed 8-byte fragment %q of %q (%q) but ParseJSONStrings=true leaked it (%q) for input %q",
+					frag, tc.secret, offVal.Str(), onVal.Str(), tc.json)
 			}
 		}
 	}
