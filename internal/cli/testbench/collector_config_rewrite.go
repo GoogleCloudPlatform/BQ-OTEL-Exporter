@@ -154,7 +154,7 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 	if _, err := optionalInlineYAMLSubmap(bq, "retry_on_failure", exporterPath+".retry_on_failure"); err != nil {
 		return err
 	}
-	if ep.useBQFake && (cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0) {
+	if ep.useBQFake && (cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0 || strings.TrimSpace(cfg.FaultSchedule) != "") {
 		retryCfg, rErr := ensureInlineYAMLSubmap(bq, "retry_on_failure", exporterPath+".retry_on_failure")
 		if rErr != nil {
 			return rErr
@@ -258,6 +258,42 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 	}
 	if ep.useBQFake {
 		bq["offload"] = map[string]any{"enabled": false}
+	}
+
+	meta.effectiveLimits = defaultExpCfg.Limits
+	if rawLimits, hasLimits := bq["limits"]; hasLimits && rawLimits != nil {
+		resolvedLimitsAny, resLimErr := resolveCollectorEnvYAMLValueWithOptions(rawLimits, exporterPath+".limits", lookupEnv, true)
+		if resLimErr != nil {
+			return resLimErr
+		}
+		resolvedLimitsRaw, normLimErr := normalizeNestedMapsToStringKeys(resolvedLimitsAny)
+		if normLimErr != nil {
+			return normLimErr
+		}
+		if resolvedLimitsMap, isMap := resolvedLimitsRaw.(map[string]any); isMap && resolvedLimitsMap != nil {
+			if err := confmap.NewFromStringMap(resolvedLimitsMap).Unmarshal(&defaultExpCfg.Limits); err != nil {
+				return fmt.Errorf("decoding collector exporter %q limits config: %w", exporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"limits"}, rawLimits, resolvedLimitsMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+			}
+			meta.effectiveLimits = defaultExpCfg.Limits
+		}
+	}
+
+	meta.effectiveOffloadConfig = defaultExpCfg.Offload
+	if rawOff, hasOff := bq["offload"]; hasOff && rawOff != nil {
+		resolvedOffAny, resOffErr := resolveCollectorEnvYAMLValueWithOptions(rawOff, exporterPath+".offload", lookupEnv, true)
+		if resOffErr != nil {
+			return resOffErr
+		}
+		resolvedOffRaw, normOffErr := normalizeNestedMapsToStringKeys(resolvedOffAny)
+		if normOffErr != nil {
+			return normOffErr
+		}
+		if resolvedOffMap, isMap := resolvedOffRaw.(map[string]any); isMap && resolvedOffMap != nil {
+			if err := confmap.NewFromStringMap(resolvedOffMap).Unmarshal(&defaultExpCfg.Offload); err != nil {
+				return fmt.Errorf("decoding collector exporter %q offload config: %w", exporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"offload"}, rawOff, resolvedOffMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+			}
+			meta.effectiveOffloadConfig = defaultExpCfg.Offload
+		}
 	}
 
 	quarantineMap, err := optionalInlineYAMLSubmap(bq, "quarantine", exporterPath+".quarantine")
@@ -394,6 +430,39 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 				meta.adcCredentialPaths = append(meta.adcCredentialPaths, wellKnown)
 			}
 		}
+	}
+	meta.effectiveQuarantineEnabled = defaultExpCfg.Quarantine.Enabled
+	meta.effectiveQuarantineTable = strings.TrimSpace(defaultExpCfg.Quarantine.Table)
+	if rawQ, ok := bq["quarantine"].(map[string]any); ok && rawQ != nil {
+		if rawEnabled, hasEnabled := rawQ["enabled"]; hasEnabled {
+			resolvedEnabled, qBoolErr := resolveCollectorYAMLBoolWithLookupWithOptions(
+				rawEnabled,
+				exporterPath+".quarantine.enabled",
+				lookupEnv,
+				meta.activeExporterBodyEnvSourced,
+			)
+			if qBoolErr != nil {
+				return qBoolErr
+			}
+			meta.effectiveQuarantineEnabled = resolvedEnabled
+		}
+		if rawTbl, hasTbl := rawQ["table"]; hasTbl {
+			resolvedTblAny, qTblErr := resolveCollectorEnvYAMLValueWithOptions(
+				rawTbl,
+				exporterPath+".quarantine.table",
+				lookupEnv,
+				meta.activeExporterBodyEnvSourced,
+			)
+			if qTblErr != nil {
+				return qTblErr
+			}
+			if tbl, ok := resolvedTblAny.(string); ok && strings.TrimSpace(tbl) != "" {
+				meta.effectiveQuarantineTable = strings.TrimSpace(tbl)
+			}
+		}
+	}
+	if meta.effectiveQuarantineTable == "" {
+		meta.effectiveQuarantineTable = "otel_quarantine"
 	}
 	return nil
 }
@@ -1232,6 +1301,7 @@ func rewriteCollectorLoopbackConfig(rawYAML []byte, cfg RunnerConfig, signal str
 					}
 					return nil, meta, fmt.Errorf("collector exporter %q sending_queue.storage %q is not enabled in service.extensions", diagExporterID, stID)
 				}
+				meta.hasPersistentSendingQueueStorage = true
 			}
 		}
 		if sqExpCfg.QueueSettings.HasValue() {
@@ -2140,6 +2210,25 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 	}
 	meta.effectiveKMSKeyName = strings.TrimSpace(expCfg.KMSKeyName)
 	meta.effectiveLabels = maps.Clone(expCfg.Labels)
+	meta.effectiveLimits = expCfg.Limits
+	meta.effectiveOffloadConfig = expCfg.Offload
+	meta.effectiveQuarantineEnabled = expCfg.Quarantine.Enabled
+	meta.effectiveQuarantineTable = strings.TrimSpace(expCfg.Quarantine.Table)
+	if meta.effectiveQuarantineTable == "" {
+		meta.effectiveQuarantineTable = "otel_quarantine"
+	}
+	if strings.TrimSpace(cfg.FaultSchedule) != "" {
+		sched, sErr := ParseFaultSchedule(cfg.FaultSchedule)
+		if sErr != nil {
+			return emptyMeta, fmt.Errorf("invalid fault_schedule %q: %w", cfg.FaultSchedule, sErr)
+		}
+		if sched.HasKind(FaultKindCollectorRestart) && !meta.hasPersistentSendingQueueStorage {
+			return emptyMeta, fmt.Errorf(
+				"fault_schedule includes collector_restart, which requires persistent sending_queue.storage (file_storage*) enabled on collector exporter %q and in service.extensions",
+				diagExporterID,
+			)
+		}
+	}
 	provisionsDedupView := (cfg.CollectorAllowLive && cfg.EphemeralDataset) || expCfg.AutoCreate.Tables || expCfg.AutoCreate.CompanionViews
 	meta.destinationTables = buildCollectorEphemeralTableSpecs(signal, diagExporterID, provisionsDedupView, expCfg)
 	if cfg.EphemeralDataset && cfg.CollectorAllowLive && meta.effectiveEndpoint.WithoutAuthentication {

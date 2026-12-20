@@ -1661,3 +1661,87 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIFaultScheduleAndReconcileBQFlags(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	t.Run("defaults_off", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces",
+			"-duration=100ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-format=json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("run() error = %v (stderr=%s)", err, stderr.String())
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if report.Config.FaultSchedule != "" || report.Config.ReconcileBQ {
+			t.Fatalf("defaults not off: FaultSchedule=%q ReconcileBQ=%v", report.Config.FaultSchedule, report.Config.ReconcileBQ)
+		}
+		if report.BQReconciliation != nil {
+			t.Fatalf("BQReconciliation = %+v, want nil when -reconcile-bq is false", report.BQReconciliation)
+		}
+	})
+
+	t.Run("enabled_bqfake_reconcile_and_fault_schedule", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		err := run(ctx, []string{
+			"-mode=bqfake",
+			"-signals=traces,logs",
+			"-duration=250ms",
+			"-batch-size=10",
+			"-workers=1",
+			"-stream-pool-size=1",
+			"-payload-bytes=1024",
+			"-offload-dir=" + t.TempDir(),
+			"-offload-threshold-bytes=256",
+			"-fault-schedule=smoke",
+			"-reconcile-bq=true",
+			"-format=json",
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("run(-fault-schedule=smoke -reconcile-bq) error = %v (stderr=%s)", err, stderr.String())
+		}
+		var report testbench.BenchmarkReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if report.Config.FaultSchedule != "smoke" || !report.Config.ReconcileBQ {
+			t.Fatalf("config = (%q, %v), want (smoke, true)", report.Config.FaultSchedule, report.Config.ReconcileBQ)
+		}
+		if report.BQReconciliation == nil || !report.BQReconciliation.Passed {
+			t.Fatalf("BQReconciliation = %+v, want Passed=true", report.BQReconciliation)
+		}
+	})
+
+	t.Run("smoke_without_offload_dir_exits_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runArgs(ctx, []string{
+			"-mode=bqfake",
+			"-fault-schedule=smoke",
+		}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("runArgs(smoke without -offload-dir) = %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+	})
+
+	t.Run("invalid_fault_schedule_exits_2", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runArgs(ctx, []string{
+			"-mode=bqfake",
+			"-fault-schedule=invalid_kind@1s",
+		}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("runArgs(invalid -fault-schedule) = %d, want 2 (stderr=%q)", code, stderr.String())
+		}
+	})
+}
