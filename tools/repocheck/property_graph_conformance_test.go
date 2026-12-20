@@ -381,6 +381,9 @@ func pgValidateSampleGQL(label, query string, ddl *pgGraphDDL) []string {
 	if pgGQLQuantifierRE.MatchString(cleaned) && !pgGQLMatchTrailRE.MatchString(cleaned) {
 		p.addf("%s: quantified multi-hop GQL query must use MATCH TRAIL to prevent repeated-edge traversal loops", label)
 	}
+	if !strings.Contains(cleaned, "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)") {
+		p.addf("%s: sample query must include a 7-day TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) working-set predicate", label)
+	}
 	if !strings.Contains(strings.ToUpper(cleaned), "COLUMNS") {
 		p.addf("%s: sample query must contain an explicit COLUMNS (...) clause", label)
 	}
@@ -719,13 +722,20 @@ func pgValidateAll(files dashFileSet) []string {
 		"property_graph_sample_queries",
 		pgGraphName,
 		"GRAPH_TABLE",
+		"normalized_spans",
 	} {
 		if !strings.Contains(deployReadme, needle) {
 			p.addf("%s does not document %q", pgDeployReadmeFile, needle)
 		}
 	}
+	if strings.Contains(strings.ToLower(deployReadme), "partition-bounded") {
+		p.addf("%s must not claim outer GRAPH_TABLE predicates are partition-bounded (they narrow the traversal working set without pushing down below GROUP BY / QUALIFY)", pgDeployReadmeFile)
+	}
 
 	dfReadme := files[dfxDoc]
+	if strings.Contains(strings.ToLower(dfReadme), "partition-bounded") {
+		p.addf("%s must not claim outer GRAPH_TABLE predicates are partition-bounded (they narrow the traversal working set without pushing down below GROUP BY / QUALIFY)", dfxDoc)
+	}
 	if tfDDL != nil && dfReadme != "" {
 		tfNormSet := map[string]bool{}
 		for _, qText := range tfSampleQueries {
@@ -771,6 +781,9 @@ func pgValidateGraphViewSemantics(files dashFileSet) []string {
 			`span_id IS NOT NULL`,
 			`TRIM(span_id) != ''`,
 			`QUALIFY ROW_NUMBER() OVER (`,
+			`COALESCE(resolved_agent_name, '') ASC`,
+			`COALESCE(resolved_tool_name, '') ASC`,
+			`COALESCE(parent_span_id, '') ASC`,
 		} {
 			if !strings.Contains(nodesSQL, needle) {
 				p.addf("%s missing required trace-scoped/injective/dedup clause %q", pgDataformNodesFile, needle)
@@ -793,6 +806,12 @@ func pgValidateGraphViewSemantics(files dashFileSet) []string {
 			`child.parent_span_id != child.span_id`,
 			`parent.service_name != child.service_name`,
 			`OR parent.resolved_agent_name != child.resolved_agent_name`,
+			`COALESCE(resolved_agent_name, '') ASC`,
+			`COALESCE(resolved_tool_name, '') ASC`,
+			`COALESCE(parent_span_id, '') ASC`,
+			`parent.service_name ASC`,
+			`parent.resolved_agent_name ASC`,
+			`parent.span_id ASC`,
 		} {
 			if !strings.Contains(edgesSQL, needle) {
 				p.addf("%s missing required trace-scoped/injective/dedup/cross-service clause %q", pgDataformEdgesFile, needle)
@@ -933,6 +952,30 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 			want: "must use MATCH TRAIL",
 		},
 		{
+			name: "sample_gql_drops_working_set_time_predicate",
+			file: pgTerraformFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "          AND src.first_seen_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)\n", "", 1)
+			},
+			want: "must include a 7-day TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) working-set predicate",
+		},
+		{
+			name: "dataform_readme_claims_partition_bounded",
+			file: dfxDoc,
+			edit: func(s string) string {
+				return strings.Replace(s, "narrow the `GRAPH_TABLE` traversal working set", "keep scans partition-bounded", 1)
+			},
+			want: "must not claim outer GRAPH_TABLE predicates are partition-bounded",
+		},
+		{
+			name: "deploy_readme_claims_partition_bounded",
+			file: pgDeployReadmeFile,
+			edit: func(s string) string {
+				return strings.Replace(s, "narrow the `GRAPH_TABLE` traversal working set", "keep scans partition-bounded", 1)
+			},
+			want: "must not claim outer GRAPH_TABLE predicates are partition-bounded",
+		},
+		{
 			name: "node_view_drops_trace_id_group_by",
 			file: pgDataformNodesFile,
 			edit: func(s string) string {
@@ -952,7 +995,7 @@ func TestPropertyGraphConformanceDetectsRegressions(t *testing.T) {
 			name: "edge_view_drops_qualify_dedup",
 			file: pgDataformEdgesFile,
 			edit: func(s string) string {
-				return strings.Replace(s, "QUALIFY ROW_NUMBER() OVER (\n      PARTITION BY child.trace_id, child.service_name, child.span_id\n      ORDER BY CASE WHEN parent.service_name = child.service_name THEN 0 ELSE 1 END, parent.start_time DESC\n    ) = 1", "", 1)
+				return strings.Replace(s, "    QUALIFY ROW_NUMBER() OVER (\n      PARTITION BY child.trace_id, child.service_name, child.span_id\n      ORDER BY\n        CASE WHEN parent.service_name = child.service_name THEN 0 ELSE 1 END,\n        parent.start_time DESC,\n        parent.service_name ASC,\n        parent.resolved_agent_name ASC,\n        parent.span_id ASC\n    ) = 1", "", 1)
 			},
 			want: "must deduplicate both base_spans and agent_delegation_edges",
 		},

@@ -386,11 +386,18 @@ Property Graph over `m_gen_ai_agent_trajectory` for multi-hop GQL
   `otel_agent_trajectory_graph` (`type: "operations"`, `hasOutput: true`) runs
   `CREATE OR REPLACE PROPERTY GRAPH` with explicit `PROPERTIES (...)` lists
   (aligned with `deploy/terraform/property_graph.tf`).
-- **Path-mode safety and production scan bounds.** Quantified multi-hop queries
-  use `MATCH TRAIL` so intra-trace loops never traverse the same invocation
-  edge twice, and filter on `first_seen_time` or `start_time` (for example the
-  last 7 days) so production scans over `m_gen_ai_agent_trajectory` stay
-  partition-bounded.
+- **Path-mode safety and traversal working-set bounds.** Quantified multi-hop
+  queries use `MATCH TRAIL` so intra-trace loops never traverse the same
+  invocation edge twice, and filter on `first_seen_time` or `start_time` (for
+  example the last 7 days) to narrow the `GRAPH_TABLE` traversal working set
+  and result rows. Because `v_graph_agent_nodes` and `v_graph_invocation_edges`
+  aggregate (`GROUP BY`) and deduplicate (`QUALIFY`) over
+  `m_gen_ai_agent_trajectory`, outer `GRAPH_TABLE` time predicates do not push
+  down to prune `DATE(start_time)` partitions on `m_gen_ai_agent_trajectory`,
+  so bytes scanned grow with mart retention; operators who need
+  partition-pruned graph scans should bound `m_gen_ai_agent_trajectory`
+  partition expiration or add a raw `start_time` predicate inside
+  `normalized_spans`.
 - **CLS-safe projection.** Both views read only `m_gen_ai_agent_trajectory` and
   omit `status_message` and raw attribute/event/link bags.
 

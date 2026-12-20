@@ -1055,6 +1055,10 @@ Outputs:
   and `top_agent_tool_fanout`), or `null` when
   `enable_property_graph_ddl = false`. Multi-hop templates use `MATCH TRAIL`
   over trace-scoped `TrajectoryNode` vertices to prevent cross-trace path
-  fabrication and edge-repeat loops, and include time-window predicates
-  (`first_seen_time` / `start_time`) to keep production scans over
-  `m_gen_ai_agent_trajectory` bounded.
+  fabrication and edge-repeat loops, and include 7-day `first_seen_time` /
+  `start_time` predicates to narrow the `GRAPH_TABLE` traversal working set and
+  result rows (note: these outer predicates do not push down below `GROUP BY` /
+  `QUALIFY` to prune `DATE(start_time)` partitions on
+  `m_gen_ai_agent_trajectory`, so bytes scanned grow with mart retention unless
+  you bound mart partition expiration or filter `start_time` inside
+  `normalized_spans`).

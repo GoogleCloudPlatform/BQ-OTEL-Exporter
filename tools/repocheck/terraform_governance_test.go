@@ -2678,6 +2678,25 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 				want: true,
 			},
 			{
+				name: "negated_can_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = !can(one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags)
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "standalone_try_outside_assert_block",
+				src: `locals {
+  has_policy_tags = try(
+    one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags,
+    null
+  ) == null
+}`,
+				want: true,
+			},
+			{
 				name: "direct_contains_keys_without_try",
 				src: `run "x" {
   assert {
@@ -2733,12 +2752,13 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 }
 
 // tfHasVacuousPolicyTagsTry returns true if an HCL test file either passes
-// policyTags inside any balanced try(...) invocation (single- or multi-line) or
-// uses try( anywhere inside an assert { ... } block that checks policyTags.
+// policyTags inside any balanced try(...) or can(...) invocation (single- or
+// multi-line) or uses try( / can( anywhere inside an assert { ... } block that
+// checks policyTags.
 func tfHasVacuousPolicyTagsTry(tfTest string) bool {
 	code := terraformCode(tfTest)
-	tryRE := regexp.MustCompile(`\btry\s*\(`)
-	for _, loc := range tryRE.FindAllStringIndex(code, -1) {
+	tryOrCanRE := regexp.MustCompile(`\b(?:try|can)\s*\(`)
+	for _, loc := range tryOrCanRE.FindAllStringIndex(code, -1) {
 		openIdx := loc[1] - 1
 		if body, ok := tfBalancedBody(code, openIdx, '(', ')'); ok && strings.Contains(body, "policyTags") {
 			return true
@@ -2748,7 +2768,7 @@ func tfHasVacuousPolicyTagsTry(tfTest string) bool {
 	for _, loc := range assertRE.FindAllStringIndex(code, -1) {
 		openIdx := loc[1] - 1
 		if body, ok := tfBalancedBody(code, openIdx, '{', '}'); ok {
-			if strings.Contains(body, "policyTags") && tryRE.MatchString(body) {
+			if strings.Contains(body, "policyTags") && tryOrCanRE.MatchString(body) {
 				return true
 			}
 		}

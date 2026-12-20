@@ -88,7 +88,12 @@ WITH
     FROM normalized_spans
     QUALIFY ROW_NUMBER() OVER (
       PARTITION BY trace_id, service_name, span_id
-      ORDER BY start_time DESC, duration_ms DESC
+      ORDER BY
+        start_time DESC,
+        duration_ms DESC,
+        COALESCE(resolved_agent_name, '') ASC,
+        COALESCE(resolved_tool_name, '') ASC,
+        COALESCE(parent_span_id, '') ASC
     ) = 1
   ),
   agent_tool_edges AS (
@@ -163,7 +168,12 @@ WITH
       )
     QUALIFY ROW_NUMBER() OVER (
       PARTITION BY child.trace_id, child.service_name, child.span_id
-      ORDER BY CASE WHEN parent.service_name = child.service_name THEN 0 ELSE 1 END, parent.start_time DESC
+      ORDER BY
+        CASE WHEN parent.service_name = child.service_name THEN 0 ELSE 1 END,
+        parent.start_time DESC,
+        parent.service_name ASC,
+        parent.resolved_agent_name ASC,
+        parent.span_id ASC
     ) = 1
   )
 SELECT
