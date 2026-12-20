@@ -86,6 +86,7 @@ var newImpersonatedTokenSource = impersonate.CredentialsTokenSource
 // running exporter owns. Tests replace it to see which client universe domain
 // those credentials check.
 var newRunningCredentials = googlehttp.CredentialsForUniverse
+var newRunningCredentialsWithoutAmbientClientCert = googlehttp.CredentialsForUniverseWithoutAmbientClientCert
 
 // rowAppender is the append surface the push paths depend on. Narrowing it to
 // an interface is what lets the FR6 subset logic be tested without a live
@@ -816,6 +817,11 @@ func (e *signalExporter) authenticationOptions(
 		return nil, err
 	}
 
+	credsFn := newRunningCredentials
+	if e.hasExplicitEndpointClientCert() {
+		credsFn = newRunningCredentialsWithoutAmbientClientCert
+	}
+
 	switch {
 	case e.cfg.Credentials.JSON != "":
 		rawJSON = []byte(e.cfg.Credentials.JSON)
@@ -857,7 +863,7 @@ func (e *signalExporter) authenticationOptions(
 			// keep their declared universe_domain. The IAM Credentials client
 			// below then fails closed, before it sends a token, when that
 			// universe differs from the configured one.
-			creds, closeAuth, err := newRunningCredentials(credentials.DetectOptions{
+			creds, closeAuth, err := credsFn(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
 				STSAudience: e.cfg.Credentials.STSAudience,
 			}, nil, policy(), checkedUniverse())
@@ -868,6 +874,9 @@ func (e *signalExporter) authenticationOptions(
 			sourceOpts := []option.ClientOption{option.WithAuthCredentials(creds)}
 			if effectiveUniverse != "" {
 				sourceOpts = append(sourceOpts, option.WithUniverseDomain(effectiveUniverse))
+			}
+			if e.hasExplicitEndpointClientCert() {
+				sourceOpts = append(sourceOpts, googlehttp.WithoutAmbientClientCert())
 			}
 			client, base, err := newBigQueryHTTPClient(ctx, sourceOpts...)
 			if err != nil {
@@ -915,7 +924,7 @@ func (e *signalExporter) authenticationOptions(
 			Scopes: scopes, UseSelfSignedJWT: true,
 			STSAudience: e.cfg.Credentials.STSAudience,
 		}
-		creds, closeAuth, err := newRunningCredentials(detect, rawJSON, policy(), checkedUniverse())
+		creds, closeAuth, err := credsFn(detect, rawJSON, policy(), checkedUniverse())
 		if err != nil {
 			return nil, err
 		}
@@ -1035,6 +1044,16 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 	}
 	e.tlsConfig = tlsCfg
 	return e.tlsConfig, nil
+}
+
+func (e *signalExporter) hasExplicitEndpointClientCert() bool {
+	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
+		return false
+	}
+	if tlsCfg, _ := e.cachedTLSConfig(); tlsCfg != nil {
+		return googlehttp.ExplicitClientCertSourceFromTLS(tlsCfg) != nil
+	}
+	return e.cfg.Endpoint.TLS.CertFile != "" || e.cfg.Endpoint.TLS.CertPem != ""
 }
 
 func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) {
@@ -1210,7 +1229,11 @@ func (e *signalExporter) writerOptions(
 					if universe == "" {
 						universe = "googleapis.com"
 					}
-					opts = append(opts, option.WithEndpoint("bigquerystorage."+universe+":443"))
+					defaultTarget := "bigquerystorage." + universe + ":443"
+					if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+						defaultTarget = "bigquerystorage.mtls.googleapis.com:443"
+					}
+					opts = append(opts, option.WithEndpoint(defaultTarget))
 				}
 			} else if ambientCert != nil {
 				cloned.GetClientCertificate = ambientCert

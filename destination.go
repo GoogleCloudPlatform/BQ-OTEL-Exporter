@@ -251,7 +251,11 @@ var newDestinationAdmin = func(
 			if universe == "" {
 				universe = "googleapis.com"
 			}
-			bqOpts = append(bqOpts, option.WithEndpoint("https://bigquery."+universe+"/bigquery/v2/"))
+			defaultEndpoint := "https://bigquery." + universe + "/bigquery/v2/"
+			if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+				defaultEndpoint = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
+			}
+			bqOpts = append(bqOpts, option.WithEndpoint(defaultEndpoint))
 		}
 		bqOpts = append(bqOpts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
 	}
