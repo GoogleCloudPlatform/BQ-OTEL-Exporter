@@ -574,7 +574,7 @@ func validateSingleDocEnvYAML(val string) error {
 	return nil
 }
 
-func (p *lookupEnvConfmapProvider) Retrieve(_ context.Context, uri string, _ confmap.WatcherFunc) (*confmap.Retrieved, error) {
+func (p *lookupEnvConfmapProvider) Retrieve(ctx context.Context, uri string, _ confmap.WatcherFunc) (*confmap.Retrieved, error) {
 	if !strings.HasPrefix(uri, collectorEnvConfmapScheme+":") {
 		return nil, redactedConfmapError{msg: "unsupported collector config provider (only env is supported)"}
 	}
@@ -598,9 +598,16 @@ func (p *lookupEnvConfmapProvider) Retrieve(_ context.Context, uri string, _ con
 	if err := validateSingleDocEnvYAML(val); err != nil {
 		return nil, err
 	}
+	// Check the single-document prefix before any explicit "..." marker with
+	// yaml.v3 so trailing tab/BOM trivia after "..." cannot hide colliding map
+	// keys (such as {1: a, 1.0: b}) from preflight collision detection while
+	// keeping structured-vs-string decoding aligned with envprovider@v1.73.0.
+	docSlice := val
+	if multiDoc, validDocEndTriviaOnly, docEndStartByte, _ := inspectEnvYAMLDocMarkersWithEndOffset(val); !multiDoc && validDocEndTriviaOnly && docEndStartByte >= 0 {
+		docSlice = val[:docEndStartByte]
+	}
 	var envDoc any
-	dec := yaml.NewDecoder(strings.NewReader(val))
-	if decErr := dec.Decode(&envDoc); decErr == nil {
+	if decErr := yaml.NewDecoder(strings.NewReader(docSlice)).Decode(&envDoc); decErr == nil {
 		if err := rejectCollidingYAMLMapKeys(envDoc, "environment variable YAML", false); err != nil {
 			return nil, redactedConfmapError{msg: "ambiguous duplicate map keys in environment variable YAML"}
 		}
@@ -608,6 +615,18 @@ func (p *lookupEnvConfmapProvider) Retrieve(_ context.Context, uri string, _ con
 	ret, err := confmap.NewRetrievedFromYAML([]byte(val))
 	if err != nil {
 		return nil, redactedConfmapError{msg: "invalid environment variable YAML value"}
+	}
+	// Also inspect the value confmap (go.yaml.in/yaml/v4) actually decoded so
+	// yaml/v4-specific scalar/merge-key collisions fail closed rather than
+	// collapsing silently during map normalization.
+	if raw, rawErr := ret.AsRaw(); rawErr == nil {
+		if err := rejectCollidingYAMLMapKeys(raw, "environment variable YAML", false); err != nil {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			_ = ret.Close(ctx)
+			return nil, redactedConfmapError{msg: "ambiguous duplicate map keys in environment variable YAML"}
+		}
 	}
 	return ret, nil
 }

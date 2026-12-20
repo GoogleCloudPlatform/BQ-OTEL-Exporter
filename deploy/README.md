@@ -68,7 +68,7 @@ Helm chart defaults (`deploy/helm/bigquery-otel-collector/values.yaml` and `temp
 
 - `goMemLimit: "400MiB"` injects `GOMEMLIMIT` below the default `512Mi` container memory limit (`resources.limits.memory`).
 - `startupProbe` (active when `healthCheck.enabled: true`) polls `httpGet` `/` on port `health` (`healthCheck.port`, default `13133`) with `initialDelaySeconds: 5`, `periodSeconds: 5`, and `failureThreshold: 12`, giving startup `auto_create` DDL up to 60s after the initial delay before liveness/readiness probes fail the pod.
-- `telemetry.metrics` (`enabled: true`, `port: 8888` by default) binds the Collector's internal Prometheus self-telemetry listener to `0.0.0.0:8888` inside the pod (overriding Collector `v0.166.0`'s `localhost:8888` default) and publishes port `8888` (`metrics`) on the Kubernetes `Service`.
+- `telemetry.metrics` (`enabled: true`, `port: 8888` by default) binds the Collector's internal Prometheus self-telemetry listener to `0.0.0.0:8888` inside the pod (overriding Collector `v0.167.0`'s `localhost:8888` default) and publishes port `8888` (`metrics`) on the Kubernetes `Service`.
 - Pod template annotation `checksum/config` hashes `configmap.yaml` so ConfigMap updates roll pods automatically.
 - `podSecurityContext.seccompProfile.type: RuntimeDefault` pairs with container `securityContext` (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`).
 

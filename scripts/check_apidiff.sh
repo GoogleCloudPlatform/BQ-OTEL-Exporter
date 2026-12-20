@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 
 readonly APIDIFF_MODULE_PATH="golang.org/x/exp/cmd/apidiff"
-readonly APIDIFF_VERSION="v0.0.0-20261113113407-e3970619a1a4"
+readonly APIDIFF_VERSION="v0.0.0-20261204235906-32bfc6760be1"
 readonly APIDIFF_TOOL="${APIDIFF_MODULE_PATH}@${APIDIFF_VERSION}"
 
 usage() {

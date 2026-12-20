@@ -1297,7 +1297,7 @@ exporter metrics): `LevelBasic` covers core delivery SLIs (`acknowledged_rows`,
 diagnostic instruments (`effective_request_bytes`, `offload_dedup_hits`,
 `transform_duration`).
 
-In OpenTelemetry Collector v1.x (`service` v0.166.0),
+In OpenTelemetry Collector v1.x (`service` v0.167.0),
 `component.TelemetrySettings` no longer exposes `MetricsLevel`: setting
 `service.telemetry.metrics.level: none` swaps in a no-op `MeterProvider` and
 suppresses every exporter metric, whereas `basic`, `normal`, and `detailed`
