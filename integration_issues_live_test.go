@@ -1635,6 +1635,9 @@ func (r *liveIssuesRun) checkRollupViewsPrunePartitions(ctx context.Context, t *
 	createView(spans+"_dedup", dedupQuery)
 	createView("v_gen_ai_spans_rpf", fmt.Sprintf(schema.GenAISpansViewQuery, r.project, r.dataset, spans))
 	createView("v_mcp_spans_rpf", fmt.Sprintf(schema.MCPSpansViewQuery, r.project, r.dataset, spans))
+	createView("v_service_spans_rpf", fmt.Sprintf(schema.ServiceSpansViewQuery, r.project, r.dataset, spans))
+	createView("v_http_requests_rpf", fmt.Sprintf(schema.HTTPRequestsViewQuery, r.project, r.dataset, spans))
+	createView("v_error_summary_rpf", fmt.Sprintf(schema.ErrorSummaryViewQuery, r.project, r.dataset, spans))
 	views := []struct {
 		name, column string
 		date         bool
@@ -1644,6 +1647,9 @@ func (r *liveIssuesRun) checkRollupViewsPrunePartitions(ctx context.Context, t *
 		{"v_gen_ai_tool_usage_rpf", "usage_hour", false},
 		{"v_mcp_spans_rpf", "start_time", false},
 		{"v_mcp_tool_usage_rpf", "usage_hour", false},
+		{"v_service_spans_rpf", "start_time", false},
+		{"v_http_requests_rpf", "start_time", false},
+		{"v_error_summary_rpf", "usage_hour", false},
 	}
 	createView(views[0].name, over(fmt.Sprintf(schema.GenAIModelCostsViewQuery, r.project, r.dataset), schema.GenAISpansViewName, "v_gen_ai_spans_rpf"))
 	createView(views[1].name, over(fmt.Sprintf(schema.GenAISessionsViewQuery, r.project, r.dataset), schema.GenAISpansViewName, "v_gen_ai_spans_rpf"))
@@ -1658,7 +1664,7 @@ func (r *liveIssuesRun) checkRollupViewsPrunePartitions(ctx context.Context, t *
 			TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL age_minutes MINUTE), 1000,
 			TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL age_minutes MINUTE), 2000,
 			CURRENT_TIMESTAMP(), 3000, 1000, trace_id, span_id, 'chat gemini-2.5-pro', 3, 'rpf-svc',
-			JSON '{"gen_ai.operation.name":"chat","gen_ai.request.model":"gemini-2.5-pro","gen_ai.conversation.id":"conv-rpf","gen_ai.tool.name":"search","mcp.method.name":"tools/call","gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":5}'
+			JSON '{"gen_ai.operation.name":"chat","gen_ai.request.model":"gemini-2.5-pro","gen_ai.conversation.id":"conv-rpf","gen_ai.tool.name":"search","mcp.method.name":"tools/call","gen_ai.usage.input_tokens":10,"gen_ai.usage.output_tokens":5,"http.request.method":"POST","http.route":"/v1/chat","http.response.status_code":500,"error.type":"InternalError"}'
 		FROM UNNEST([
 			STRUCT(72 * 60 AS age_minutes, '0102030405060708090a0b0c0d0e0f10' AS trace_id, '0102030405060708' AS span_id),
 			STRUCT(30 AS age_minutes, '1112131415161718191a1b1c1d1e1f20' AS trace_id, '1112131415161718' AS span_id)

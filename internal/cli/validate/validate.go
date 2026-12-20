@@ -7,7 +7,7 @@
 //
 //   - schema: the dataset exists, and the span, log, metric, and quarantine
 //     tables can take rows of the current schema contract;
-//   - views: a dry run of each of the 12 companion views, with a filter on the
+//   - views: a dry run of each of the 15 companion views, with a filter on the
 //     column that prunes its partitions, compiles, so a view that BigQuery
 //     rejects because a table it reads requires a partition filter is found;
 //   - iam: the identity running the checks has bigquery.datasets.get on the

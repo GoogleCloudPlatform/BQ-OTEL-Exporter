@@ -878,6 +878,9 @@ func TestV1CandidateCompanionViewsAndTVFsMatchV1Columns(t *testing.T) {
 		{HTTPRequestsViewName, allQueries[HTTPRequestsViewName], spansPaths},
 		{GenAIMetricsViewName, allQueries[GenAIMetricsViewName], metricsPaths},
 	} {
+		if tc.sql == "" {
+			t.Fatalf("v1 %s missing from allQueries", tc.name)
+		}
 		if bad := findInvalidSingleTableColumns(tc.sql, tc.validPaths); len(bad) > 0 {
 			t.Errorf("v1 %s references unknown base columns: %v", tc.name, bad)
 		}
@@ -885,17 +888,19 @@ func TestV1CandidateCompanionViewsAndTVFsMatchV1Columns(t *testing.T) {
 
 	// v_error_summary reads otel_spans_dedup inside its first CTE (span_red);
 	// validate that CTE's SELECT body against V1 span columns.
-	if q := allQueries[ErrorSummaryViewName]; q != "" {
-		const cteStart = "span_red AS ("
-		const cteEnd = "),\nerror_agg AS ("
-		start := strings.Index(q, cteStart)
-		end := strings.Index(q, cteEnd)
-		if start < 0 || end <= start+len(cteStart) {
-			t.Fatalf("v1 %s missing expected span_red CTE structure", ErrorSummaryViewName)
-		}
-		if bad := findInvalidSingleTableColumns(q[start+len(cteStart):end], spansPaths); len(bad) > 0 {
-			t.Errorf("v1 %s span_red CTE references unknown base columns: %v", ErrorSummaryViewName, bad)
-		}
+	q, ok := allQueries[ErrorSummaryViewName]
+	if !ok || q == "" {
+		t.Fatalf("v1 %s missing from allQueries", ErrorSummaryViewName)
+	}
+	const cteStart = "span_red AS ("
+	const cteEnd = "),\nerror_agg AS ("
+	start := strings.Index(q, cteStart)
+	end := strings.Index(q, cteEnd)
+	if start < 0 || end <= start+len(cteStart) {
+		t.Fatalf("v1 %s missing expected span_red CTE structure", ErrorSummaryViewName)
+	}
+	if bad := findInvalidSingleTableColumns(q[start+len(cteStart):end], spansPaths); len(bad) > 0 {
+		t.Errorf("v1 %s span_red CTE references unknown base columns: %v", ErrorSummaryViewName, bad)
 	}
 
 	// Aliased cross-signal views & TVFs must resolve every l.* / s.* column against V1 schemas.
@@ -909,6 +914,9 @@ func TestV1CandidateCompanionViewsAndTVFsMatchV1Columns(t *testing.T) {
 		{GenAIMetricExemplarsViewName, allQueries[GenAIMetricExemplarsViewName], map[string]map[string]bool{"s": spansPaths}},
 		{GenAIMetricExemplarsTVFName, allQueries[GenAIMetricExemplarsTVFName], map[string]map[string]bool{"s": spansPaths}},
 	} {
+		if tc.sql == "" {
+			t.Fatalf("v1 %s missing from allQueries", tc.name)
+		}
 		if bad := findInvalidAliasedColumns(tc.sql, tc.schemas); len(bad) > 0 {
 			t.Errorf("v1 %s references unknown aliased base columns: %v", tc.name, bad)
 		}

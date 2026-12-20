@@ -4,7 +4,6 @@
 package bigqueryexporter
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"testing"
@@ -599,7 +598,17 @@ func TestREDViewModelsMatchViewSQL(t *testing.T) {
 		" AND ( JSON_VALUE(attributes, '$.\"error.type\"') IS NOT NULL" +
 		" OR COALESCE(LAX_INT64(attributes['http.response.status_code']) BETWEEN 500 AND 599, FALSE) ) ) ) AS is_error"
 
-	serviceSQL := fmt.Sprintf(schema.ServiceSpansViewQuery, confProject, confDataset, confSpans)
+	spanViews := schema.CompanionViewsMetadata(confProject, confDataset, confSpans, confLogs, true)
+	lookupSpanView := func(name string) string {
+		t.Helper()
+		md, ok := spanViews[name]
+		if !ok || md == nil || md.ViewQuery == "" {
+			t.Fatalf("CompanionViewsMetadata missing view query for %s", name)
+		}
+		return md.ViewQuery
+	}
+
+	serviceSQL := lookupSpanView(schema.ServiceSpansViewName)
 	serviceFragments := []string{
 		"ROUND(duration_nano / 1e6, 3) AS duration_ms",
 		"name AS span_name",
@@ -615,7 +624,7 @@ func TestREDViewModelsMatchViewSQL(t *testing.T) {
 	}
 	requireSQL(t, "v_service_spans", serviceSQL, serviceFragments...)
 
-	httpSQL := fmt.Sprintf(schema.HTTPRequestsViewQuery, confProject, confDataset, confSpans)
+	httpSQL := lookupSpanView(schema.HTTPRequestsViewName)
 	httpFragments := []string{
 		"ROUND(duration_nano / 1e6, 3) AS duration_ms",
 		"name AS span_name",
@@ -640,11 +649,19 @@ func TestREDViewModelsMatchViewSQL(t *testing.T) {
 	}
 	requireSQL(t, "v_http_requests", httpSQL, httpFragments...)
 
-	errorSQL := fmt.Sprintf(schema.ErrorSummaryViewQuery, confProject, confDataset, confSpans)
+	errorSQL := lookupSpanView(schema.ErrorSummaryViewName)
 	requireSQL(t, "v_error_summary", errorSQL,
 		"WITH span_red AS (",
 		"FROM `"+confProject+"."+confDataset+"."+confSpans+"_dedup`",
+		"name AS span_name",
+		"kind AS span_kind",
+		"JSON_VALUE(attributes, '$.\"http.request.method\"') AS http_request_method",
+		"JSON_VALUE(attributes, '$.\"http.route\"') AS http_route",
 		"COALESCE( JSON_VALUE(attributes, '$.\"rpc.system.name\"'), JSON_VALUE(attributes, '$.\"rpc.system\"') ) AS rpc_system",
+		"JSON_VALUE(attributes, '$.\"rpc.method\"') AS rpc_method",
+		"JSON_VALUE(attributes, '$.\"error.type\"') AS error_type",
+		"LAX_INT64(attributes['http.response.status_code']) AS http_response_status_code",
+		"ROUND(duration_nano / 1e6, 3) AS duration_ms",
 		isErrorFrag,
 		"error_agg AS (",
 		"TIMESTAMP_TRUNC(start_time, HOUR) AS usage_hour",

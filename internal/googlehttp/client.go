@@ -519,10 +519,7 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	}
 	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
-	transportOpts := allOpts
-	if certSrc != nil && !hasCredentialDetectOption(opts) {
-		transportOpts = append(append([]option.ClientOption(nil), allOpts...), option.WithClientCertSource(certSrc))
-	}
+	transportOpts := TransportOptionsWithExplicitClientCert(allOpts)
 	rt, err := newAPITransport(ctx, base, transportOpts...)
 	if err != nil {
 		cleanup()
@@ -534,21 +531,26 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	// client conflicts with options (such as certificate sources or quota project)
 	// that already applied to rt; endpoint resolution does not allocate a pool.
 	endpointOpts := append([]option.ClientOption{}, allOpts...)
-	if certSrc != nil {
+	suppressAmbientCertSrc := certSrc
+	if suppressAmbientCertSrc == nil && hasWithoutAmbientClientCert(opts) {
+		suppressAmbientCertSrc = noClientCertSource
+	}
+	if suppressAmbientCertSrc != nil {
 		endpoint, resolvedDefault := inspectEndpointDialSettings(allOpts)
 		if endpoint == "" && resolvedDefault == "" {
 			return client, "", cleanup, nil
 		}
 		// Suppress ambient GOOGLE_API_CERTIFICATE_CONFIG resolution in
 		// htransport.NewClient when WithTLSConfig already supplies a client
-		// certificate (and pin the non-mTLS default endpoint when empty so
-		// non-default universes do not hit errUniverseNotSupportedMTLS or
-		// rewrite to *.mtls.googleapis.com); WithHTTPClient prevents any
-		// transport or token use.
+		// certificate or WithoutAmbientClientCert disables ambient discovery
+		// (and pin the resolved default endpoint when empty so non-default
+		// universes do not hit errUniverseNotSupportedMTLS or rewrite to
+		// *.mtls.googleapis.com); WithHTTPClient prevents any transport or
+		// token use.
 		if endpoint == "" {
 			endpointOpts = append(endpointOpts, option.WithEndpoint(resolvedDefault))
 		}
-		endpointOpts = append(endpointOpts, option.WithClientCertSource(certSrc))
+		endpointOpts = append(endpointOpts, option.WithClientCertSource(suppressAmbientCertSrc))
 	}
 	endpointOpts = append(endpointOpts, option.WithHTTPClient(client), internaloption.SkipDialSettingsValidation())
 	_, endpoint, err := newAPIClient(ctx, endpointOpts...)
