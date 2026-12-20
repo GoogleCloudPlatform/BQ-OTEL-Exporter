@@ -144,6 +144,11 @@ type WriterOptions struct {
 	// recreation cooldowns, RetryHorizon, and append latency. Tests use it to
 	// run long outages in virtual time.
 	Now func() time.Time
+
+	// recreate optionally supplies an externally owned recreation governor so a
+	// destination's cooldown, single-recreate allowance, and RetryHorizon
+	// survive LRU/idle writer eviction in Router.
+	recreate *recreateGovernor
 }
 
 // UpdatedSchemaEvent describes a distinct server-reported BigQuery table schema
@@ -246,6 +251,22 @@ type Writer struct {
 	latestSchema           atomic.Pointer[updatedSchemaState]
 	rawSchemaNotifications atomic.Int64
 
+	// recreate optionally points to a Router-owned per-destination governor so
+	// recreation history survives writer eviction. When nil, w.gov() returns
+	// the embedded inline recreateGovernor below.
+	recreate *recreateGovernor
+	recreateGovernor
+
+	// Test-only synchronization hooks; nil in production.
+	beforeAcquireSlotStream func(*streamSlot)
+	onSlotWait              func()
+}
+
+// recreateGovernor holds the stream recreation governor state for one logical
+// destination. Static Writers use their embedded inline instance; Routed
+// Writers share a Router-owned instance keyed by DestinationKey so eviction
+// never resets an active outage streak or RetryHorizon.
+type recreateGovernor struct {
 	// recreateMu guards the stream recreation governor state below (see
 	// immediateStreamRecreates). It may be acquired while holding a slot.mu,
 	// and nothing is acquired while it is held.
@@ -291,10 +312,13 @@ type Writer struct {
 	// governor refuses no stream creation outside a streak, so neither a clean
 	// acknowledgement nor slot selection takes recreateMu then.
 	recreateStreak atomic.Bool
+}
 
-	// Test-only synchronization hooks; nil in production.
-	beforeAcquireSlotStream func(*streamSlot)
-	onSlotWait              func()
+func (w *Writer) gov() *recreateGovernor {
+	if w.recreate != nil {
+		return w.recreate
+	}
+	return &w.recreateGovernor
 }
 
 type updatedSchemaState struct {
@@ -419,6 +443,7 @@ func NewWriter(
 		multiplexed:               multiplexed,
 		descriptorWireBytes:       descriptorWireBytes,
 		descriptorWireBytesCached: true,
+		recreate:                  opts.recreate,
 		factory: func(ctx context.Context, wopts ...managedwriter.WriterOption) (stream, error) {
 			ms, err := client.NewManagedStream(ctx, wopts...)
 			if err != nil {
@@ -1953,22 +1978,23 @@ type streamAdmission struct {
 // batch waits out the cooldown, or the probe another slot is running.
 func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 	now := w.now()
-	w.recreateMu.Lock()
-	defer w.recreateMu.Unlock()
-	if refused, probe := w.creationGateLocked(now); !refused {
+	g := w.gov()
+	g.recreateMu.Lock()
+	defer g.recreateMu.Unlock()
+	if refused, probe := w.creationGateLocked(g, now); !refused {
 		if probe {
-			w.recreateProbeInFlight = true
+			g.recreateProbeInFlight = true
 		}
-		return streamAdmission{epoch: w.recreateEpoch, probe: probe}, nil
+		return streamAdmission{epoch: g.recreateEpoch, probe: probe}, nil
 	}
-	coolingDown := now.Before(w.recreateNotBefore)
-	label := w.recreateLabel
+	coolingDown := now.Before(g.recreateNotBefore)
+	label := g.recreateLabel
 	if label == "" {
 		label = LabelInvalidStream
 	}
-	table, consecutive := w.opts.TableID(), w.consecutiveRecreateFailures
-	streakID, notBefore := w.recreateStreakID, w.recreateNotBefore
-	outage := w.outageLocked(now)
+	table, consecutive := w.opts.TableID(), g.consecutiveRecreateFailures
+	streakID, notBefore := g.recreateStreakID, g.recreateNotBefore
+	outage := g.outageLocked(now)
 	terminal := func(msg string, kind recreateRefusalWarnKind, warning string) (streamAdmission, *recreateRefusal) {
 		return streamAdmission{}, &recreateRefusal{
 			verdict:  Verdict{Class: Permanent, Owner: OwnerExporter, Label: label},
@@ -1982,10 +2008,10 @@ func (w *Writer) admitStreamCreation() (streamAdmission, *recreateRefusal) {
 	case w.opts.RetryDisabled && w.opts.QuarantineEnabled:
 		return terminal(fmt.Sprintf("write stream recreation for %s is refused after %d consecutive failures because retries are disabled",
 			table, consecutive), recreateRefusalWarnRetryDisabled, recreateRetryDisabledWarning)
-	case w.horizonExpiredLocked(now):
+	case w.horizonExpiredLocked(g, now):
 		return terminal(fmt.Sprintf("write stream outage on %s outlived the %s retry horizon after %d consecutive failures",
 			table, w.opts.RetryHorizon, consecutive), recreateRefusalWarnHorizon, recreateHorizonWarning)
-	case w.singleRecreateExhausted && w.recreateLastSingle && w.opts.QuarantineEnabled:
+	case g.singleRecreateExhausted && g.recreateLastSingle && w.opts.QuarantineEnabled:
 		return terminal(fmt.Sprintf("write stream for %s failed a precondition again on a fresh stream; not recreating it after %d consecutive failures",
 			table, consecutive), recreateRefusalWarnSingleRecreate, singleRecreateWarning)
 	case !coolingDown:
@@ -2021,42 +2047,43 @@ func (w *Writer) logRecreateRefusal(refusal *recreateRefusal) {
 		return
 	}
 	var warn *recreateWarning
-	w.recreateMu.Lock()
-	if w.consecutiveRecreateFailures > 0 && w.recreateStreakID == refusal.streakID {
+	g := w.gov()
+	g.recreateMu.Lock()
+	if g.consecutiveRecreateFailures > 0 && g.recreateStreakID == refusal.streakID {
 		switch refusal.warnKind {
 		case recreateRefusalWarnRetryDisabled:
-			if !w.recreateRetryDisabledLogged {
-				w.recreateRetryDisabledLogged = true
+			if !g.recreateRetryDisabledLogged {
+				g.recreateRetryDisabledLogged = true
 				warn = refusal.warn
 			}
 		case recreateRefusalWarnHorizon:
-			if !w.recreateHorizonLogged {
-				w.recreateHorizonLogged = true
+			if !g.recreateHorizonLogged {
+				g.recreateHorizonLogged = true
 				warn = refusal.warn
 			}
 		case recreateRefusalWarnSingleRecreate:
-			if !w.singleRecreateLogged {
-				w.singleRecreateLogged = true
+			if !g.singleRecreateLogged {
+				g.singleRecreateLogged = true
 				warn = refusal.warn
 			}
 		case recreateRefusalWarnCoolingDown:
-			if w.recreateNotBefore.Equal(refusal.notBefore) && !w.recreateRefusalLoggedFor.Equal(refusal.notBefore) {
-				w.recreateRefusalLoggedFor = refusal.notBefore
+			if g.recreateNotBefore.Equal(refusal.notBefore) && !g.recreateRefusalLoggedFor.Equal(refusal.notBefore) {
+				g.recreateRefusalLoggedFor = refusal.notBefore
 				warn = refusal.warn
 			}
 		}
 	}
-	w.recreateMu.Unlock()
+	g.recreateMu.Unlock()
 	w.logRecreateWarning(warn)
 }
 
 // creationGateLocked reports whether the governor refuses a stream creation
 // at now: inside a cooldown, or while the streak's probe is being created
 // once its creations are gated to one probe at a time. probe reports whether
-// a creation it admits is that probe. The caller holds recreateMu.
-func (w *Writer) creationGateLocked(now time.Time) (refused, probe bool) {
-	probe = w.consecutiveRecreateFailures > immediateStreamRecreates || w.singleRecreateExhausted
-	refused = now.Before(w.recreateNotBefore) || (probe && w.recreateProbeInFlight)
+// a creation it admits is that probe. The caller holds g.recreateMu.
+func (w *Writer) creationGateLocked(g *recreateGovernor, now time.Time) (refused, probe bool) {
+	probe = g.consecutiveRecreateFailures > immediateStreamRecreates || g.singleRecreateExhausted
+	refused = now.Before(g.recreateNotBefore) || (probe && g.recreateProbeInFlight)
 	return refused, probe
 }
 
@@ -2072,34 +2099,35 @@ func (w *Writer) creationsRefused() bool {
 // and, when a cooldown alone is holding creations back (no probe in flight),
 // how long remains until that cooldown expires.
 func (w *Writer) creationRefusalWait() (refused bool, retryAfter time.Duration) {
-	if !w.recreateStreak.Load() {
+	g := w.gov()
+	if !g.recreateStreak.Load() {
 		return false, 0
 	}
 	now := w.now()
-	w.recreateMu.Lock()
-	defer w.recreateMu.Unlock()
-	refused, probe := w.creationGateLocked(now)
+	g.recreateMu.Lock()
+	defer g.recreateMu.Unlock()
+	refused, probe := w.creationGateLocked(g, now)
 	if !refused {
 		return false, 0
 	}
-	if (!probe || !w.recreateProbeInFlight) && now.Before(w.recreateNotBefore) {
-		return true, w.recreateNotBefore.Sub(now)
+	if (!probe || !g.recreateProbeInFlight) && now.Before(g.recreateNotBefore) {
+		return true, g.recreateNotBefore.Sub(now)
 	}
 	return true, 0
 }
 
 // outageLocked returns how long the current streak has lasted, never less
 // than zero, even if the clock stepped back since it began. The caller holds
-// recreateMu.
-func (w *Writer) outageLocked(now time.Time) time.Duration {
-	return max(now.Sub(w.recreateOutageSince), 0)
+// g.recreateMu.
+func (g *recreateGovernor) outageLocked(now time.Time) time.Duration {
+	return max(now.Sub(g.recreateOutageSince), 0)
 }
 
 // horizonExpiredLocked reports whether the current streak has outlived
-// WriterOptions.RetryHorizon. The caller holds recreateMu.
-func (w *Writer) horizonExpiredLocked(now time.Time) bool {
-	return w.opts.RetryHorizon > 0 && w.consecutiveRecreateFailures > 0 &&
-		w.outageLocked(now) >= w.opts.RetryHorizon
+// WriterOptions.RetryHorizon. The caller holds g.recreateMu.
+func (w *Writer) horizonExpiredLocked(g *recreateGovernor, now time.Time) bool {
+	return w.opts.RetryHorizon > 0 && g.consecutiveRecreateFailures > 0 &&
+		g.outageLocked(now) >= w.opts.RetryHorizon
 }
 
 // governRecreate counts a stream recreation failure on a stream whose
@@ -2107,93 +2135,94 @@ func (w *Writer) horizonExpiredLocked(now time.Time) bool {
 // batch and whether the stream must still be retired.
 func (w *Writer) governRecreate(v Verdict, genEpoch uint64) (Verdict, bool) {
 	now := w.now()
-	w.recreateMu.Lock()
-	v, retire, warn := w.governRecreateLocked(v, genEpoch, now)
-	w.recreateMu.Unlock()
+	g := w.gov()
+	g.recreateMu.Lock()
+	v, retire, warn := w.governRecreateLocked(g, v, genEpoch, now)
+	g.recreateMu.Unlock()
 	w.logRecreateWarning(warn)
 	return v, retire
 }
 
-// governRecreateLocked is governRecreate for a caller that holds recreateMu.
-// It also returns the warning to log once recreateMu is released.
-func (w *Writer) governRecreateLocked(v Verdict, genEpoch uint64, now time.Time) (Verdict, bool, *recreateWarning) {
+// governRecreateLocked is governRecreate for a caller that holds g.recreateMu.
+// It also returns the warning to log once g.recreateMu is released.
+func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch uint64, now time.Time) (Verdict, bool, *recreateWarning) {
 	retire := true
 	var warn *recreateWarning
-	counted := w.consecutiveRecreateFailures == 0 || genEpoch == w.recreateEpoch
+	counted := g.consecutiveRecreateFailures == 0 || genEpoch == g.recreateEpoch
 	if counted {
-		if w.consecutiveRecreateFailures == 0 {
-			w.recreateOutageSince = now
-			w.recreateStreakID++
+		if g.consecutiveRecreateFailures == 0 {
+			g.recreateOutageSince = now
+			g.recreateStreakID++
 		}
-		w.consecutiveRecreateFailures++
-		w.recreateEpoch++
-		w.recreateNotBefore = now.Add(streamRecreateCooldown(w.consecutiveRecreateFailures))
-		w.recreateLabel = v.Label
-		w.recreateLastSingle = v.SingleRecreate
-		w.recreateStreak.Store(true)
+		g.consecutiveRecreateFailures++
+		g.recreateEpoch++
+		g.recreateNotBefore = now.Add(streamRecreateCooldown(g.consecutiveRecreateFailures))
+		g.recreateLabel = v.Label
+		g.recreateLastSingle = v.SingleRecreate
+		g.recreateStreak.Store(true)
 	}
 	if v.SingleRecreate {
 		switch {
-		case w.singleRecreateExhausted || (w.singleRecreateSpent && genEpoch >= w.singleRecreateEpoch):
-			if !w.singleRecreateExhausted {
+		case g.singleRecreateExhausted || (g.singleRecreateSpent && genEpoch >= g.singleRecreateEpoch):
+			if !g.singleRecreateExhausted {
 				// The fresh stream failed too. Hold every slot off for at
 				// least one cooldown, so the pool's other slots do not open
 				// streams of their own that would fail the same way.
-				w.singleRecreateExhausted = true
-				if floor := now.Add(streamRecreateCooldownBase); w.recreateNotBefore.Before(floor) {
-					w.recreateNotBefore = floor
+				g.singleRecreateExhausted = true
+				if floor := now.Add(streamRecreateCooldownBase); g.recreateNotBefore.Before(floor) {
+					g.recreateNotBefore = floor
 				}
 			}
 			retire = false
 			// The stream is kept either way. The batch fails permanently
 			// only when the caller quarantines it, or once the streak has
 			// outlived the retry horizon.
-			msg, logged := singleRecreateRetryWarning, &w.singleRecreateLogged
+			msg, logged := singleRecreateRetryWarning, &g.singleRecreateLogged
 			v = Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: v.Label}
 			switch {
 			case w.opts.QuarantineEnabled:
 				v.Class, v.Owner, msg = Permanent, OwnerExporter, singleRecreateWarning
-			case w.horizonExpiredLocked(now):
+			case w.horizonExpiredLocked(g, now):
 				v.Class, v.Owner = Permanent, OwnerExporter
-				msg, logged = recreateHorizonWarning, &w.recreateHorizonLogged
+				msg, logged = recreateHorizonWarning, &g.recreateHorizonLogged
 			}
 			if !*logged {
 				*logged = true
 				warn = &recreateWarning{msg: msg}
 			}
-		case !w.singleRecreateSpent:
+		case !g.singleRecreateSpent:
 			if !counted {
 				// The failing stream predates the streak's latest counted
 				// failure, and so may streams other slots have open at the
 				// current epoch. Advance the epoch, so only a stream created
 				// from now on counts as the fresh one. At worst this leaves
 				// one failure of the streak uncounted.
-				w.recreateEpoch++
+				g.recreateEpoch++
 			}
-			w.singleRecreateSpent = true
-			w.singleRecreateEpoch = w.recreateEpoch
+			g.singleRecreateSpent = true
+			g.singleRecreateEpoch = g.recreateEpoch
 		}
 	}
 	if v.StreamRecreate {
 		switch {
 		case w.opts.RetryDisabled && w.opts.QuarantineEnabled:
 			v = Verdict{Class: Permanent, Owner: OwnerExporter, Label: v.Label}
-			if !w.recreateRetryDisabledLogged {
-				w.recreateRetryDisabledLogged = true
+			if !g.recreateRetryDisabledLogged {
+				g.recreateRetryDisabledLogged = true
 				warn = &recreateWarning{msg: recreateRetryDisabledWarning}
 			}
-		case w.horizonExpiredLocked(now):
+		case w.horizonExpiredLocked(g, now):
 			v = Verdict{Class: Permanent, Owner: OwnerExporter, Label: v.Label}
-			if !w.recreateHorizonLogged {
-				w.recreateHorizonLogged = true
+			if !g.recreateHorizonLogged {
+				g.recreateHorizonLogged = true
 				warn = &recreateWarning{msg: recreateHorizonWarning}
 			}
 		}
 	}
 	if warn != nil {
 		warn.label = v.Label
-		warn.consecutive = w.consecutiveRecreateFailures
-		warn.outage = w.outageLocked(now)
+		warn.consecutive = g.consecutiveRecreateFailures
+		warn.outage = g.outageLocked(now)
 	}
 	return v, retire, warn
 }
@@ -2219,20 +2248,21 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 	}
 	now := w.now()
 	var warn *recreateWarning
-	w.recreateMu.Lock()
+	g := w.gov()
+	g.recreateMu.Lock()
 	switch {
 	case v.StreamRecreate:
-		v, _, warn = w.governRecreateLocked(v, creation.recreateEpoch, now)
+		v, _, warn = w.governRecreateLocked(g, v, creation.recreateEpoch, now)
 	case err != nil && (!creation.aborted.Load() || v.Label != LabelCanceled) &&
-		creation.recreateEpoch == w.recreateEpoch &&
-		w.consecutiveRecreateFailures > 0 && !now.Before(w.recreateNotBefore):
-		step := max(streamRecreateCooldown(w.consecutiveRecreateFailures), streamRecreateCooldownBase)
-		w.recreateNotBefore = now.Add(step)
+		creation.recreateEpoch == g.recreateEpoch &&
+		g.consecutiveRecreateFailures > 0 && !now.Before(g.recreateNotBefore):
+		step := max(streamRecreateCooldown(g.consecutiveRecreateFailures), streamRecreateCooldownBase)
+		g.recreateNotBefore = now.Add(step)
 	}
 	if creation.probe {
-		w.recreateProbeInFlight = false
+		g.recreateProbeInFlight = false
 	}
-	w.recreateMu.Unlock()
+	g.recreateMu.Unlock()
 	w.logRecreateWarning(warn)
 	return v
 }
@@ -2242,28 +2272,29 @@ func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdi
 // with a fresh single recreation for a generic FailedPrecondition. A probe
 // still being created keeps its claim until the factory returns.
 func (w *Writer) noteRecreateSuccess() {
-	if !w.recreateStreak.Load() {
+	g := w.gov()
+	if !g.recreateStreak.Load() {
 		return
 	}
 	now := w.now()
-	w.recreateMu.Lock()
-	consecutive := w.consecutiveRecreateFailures
-	label := w.recreateLabel
-	outage := w.outageLocked(now)
-	w.consecutiveRecreateFailures = 0
-	w.recreateNotBefore = time.Time{}
-	w.recreateOutageSince = time.Time{}
-	w.recreateLabel = ""
-	w.recreateLastSingle = false
-	w.singleRecreateSpent = false
-	w.singleRecreateEpoch = 0
-	w.singleRecreateExhausted = false
-	w.recreateRefusalLoggedFor = time.Time{}
-	w.recreateHorizonLogged = false
-	w.singleRecreateLogged = false
-	w.recreateRetryDisabledLogged = false
-	w.recreateStreak.Store(false)
-	w.recreateMu.Unlock()
+	g.recreateMu.Lock()
+	consecutive := g.consecutiveRecreateFailures
+	label := g.recreateLabel
+	outage := g.outageLocked(now)
+	g.consecutiveRecreateFailures = 0
+	g.recreateNotBefore = time.Time{}
+	g.recreateOutageSince = time.Time{}
+	g.recreateLabel = ""
+	g.recreateLastSingle = false
+	g.singleRecreateSpent = false
+	g.singleRecreateEpoch = 0
+	g.singleRecreateExhausted = false
+	g.recreateRefusalLoggedFor = time.Time{}
+	g.recreateHorizonLogged = false
+	g.singleRecreateLogged = false
+	g.recreateRetryDisabledLogged = false
+	g.recreateStreak.Store(false)
+	g.recreateMu.Unlock()
 	if consecutive > immediateStreamRecreates && w.opts.Logger != nil {
 		w.opts.Logger.Info("write stream recovered after consecutive recreation failures",
 			w.recreateLogFields(label, consecutive, outage)...)
@@ -2537,7 +2568,7 @@ func (w *Writer) waitForAnySlotOrBytes(
 	// cold records a slot that may start a stream if the governor lets it,
 	// and live a slot holding a live stream. Outside a streak the governor
 	// refuses nothing, so a cold slot is available at once.
-	streak := w.recreateStreak.Load()
+	streak := w.gov().recreateStreak.Load()
 	var cold, live bool
 	for _, s := range slots {
 		s.mu.Lock()

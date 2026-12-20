@@ -928,3 +928,74 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 	leaseD := <-acquireDone
 	leaseD.Release()
 }
+
+func TestRouterGovernorBoundsAndPruning(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
+	destB := DestinationKey{Project: "p", Dataset: "d", Table: "b"}
+	destC := DestinationKey{Project: "p", Dataset: "d", Table: "c"}
+
+	t.Run("allowed_destinations_bounds_governors_and_reuses_same_instance", func(t *testing.T) {
+		var seenGovA []*recreateGovernor
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:                WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations:     1,
+			AllowedDestinations: []DestinationKey{destA, destB, destA},
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				if opts.Table == "a" {
+					seenGovA = append(seenGovA, opts.recreate)
+				}
+				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+			},
+		})
+		defer func() { require.NoError(t, r.Close()) }()
+
+		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a1")}).Err)
+		require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b1")}).Err)
+		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a2")}).Err)
+		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c1")}).Err)
+
+		require.Len(t, seenGovA, 2)
+		assert.Same(t, seenGovA[0], seenGovA[1], "evicted and recreated allowlisted destination must share the exact same recreateGovernor")
+
+		r.mu.Lock()
+		govCount := len(r.governors)
+		r.mu.Unlock()
+		assert.Equal(t, 2, govCount, "governors map must remain strictly bounded to unique AllowedDestinations")
+	})
+
+	t.Run("unbounded_mode_prunes_clean_evicted_governors_and_keeps_active_streaks", func(t *testing.T) {
+		var govByTable sync.Map
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 1,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				govByTable.Store(opts.Table, opts.recreate)
+				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+			},
+		})
+		defer func() { require.NoError(t, r.Close()) }()
+
+		// destA has an active outage streak; destB is clean.
+		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a1")}).Err)
+		rawGovA, ok := govByTable.Load("a")
+		require.True(t, ok)
+		govA := rawGovA.(*recreateGovernor)
+		govA.recreateStreak.Store(true)
+
+		// Evict destA via destB -> destA's active-streak governor must survive.
+		require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b1")}).Err)
+		r.mu.Lock()
+		_, hasA := r.governors[destA]
+		r.mu.Unlock()
+		assert.True(t, hasA, "active outage streak governor must survive eviction")
+
+		// Evict clean destB via destC -> destB's clean governor must be pruned.
+		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c1")}).Err)
+		r.mu.Lock()
+		_, hasB := r.governors[destB]
+		r.mu.Unlock()
+		assert.False(t, hasB, "clean evicted governor must be pruned when AllowedDestinations is empty")
+	})
+}

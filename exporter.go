@@ -190,13 +190,15 @@ type signalExporter struct {
 	// keyed by physical (project, dataset, table) so concurrent pushes (even
 	// across aliases pointing at the same physical table) share one
 	// control-plane call without duplicate DDL races.
-	destReadyMu   sync.Mutex
-	destClosed    bool
-	destReady     map[bqi.DestinationKey]bool
-	destNegCache  map[bqi.DestinationKey]destNegCacheEntry
-	destInflight  map[bqi.DestinationKey]*destReconcileCall
-	destPrepareWG sync.WaitGroup
-	destNegTTL    time.Duration
+	destReadyMu    sync.Mutex
+	destClosed     bool
+	destReady      map[bqi.DestinationKey]bool
+	destDeferred   map[bqi.DestinationKey]bool
+	destNegCache   map[bqi.DestinationKey]destNegCacheEntry
+	destInflight   map[bqi.DestinationKey]*destReconcileCall
+	destPrepareSem chan struct{}
+	destPrepareWG  sync.WaitGroup
+	destNegTTL     time.Duration
 
 	// quarantine, quarantineClient, and quarantineEnc write the opt-in
 	// quarantine table on a client and stream of its own so an idle quarantine
@@ -253,6 +255,7 @@ func newSignalExporter(
 	}
 	if cfg.Routing.FromResourceAttribute != "" {
 		se.routeTable = make(map[string]bqi.DestinationKey, len(cfg.Routing.AllowedDestinations))
+		se.destPrepareSem = make(chan struct{}, maxRoutedBatchConcurrency)
 		for _, d := range cfg.Routing.AllowedDestinations {
 			se.routeTable[d.MatchKey()] = bqi.DestinationKey{
 				Project: d.Project,
@@ -1286,18 +1289,35 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 	return e.primaryWriterOptions(target, authOpts), nil
 }
 
+// primaryEnableMultiplexing reports whether the primary Storage Write client
+// enables managedwriter connection multiplexing. Multiplexing is disabled when
+// StreamPoolSize > 1 (where multiple slots would collapse onto one shared
+// multiConn) and when dynamic routing is enabled (where multiple destinations
+// sharing one managedwriter.Client in the same BigQuery location would
+// collapse onto one multiConn, allowing one tenant's stall to block sibling
+// tenants and preventing single-destination retirement from resetting the
+// shared connection).
+func (e *signalExporter) primaryEnableMultiplexing() bool {
+	if e.routingEnabled() {
+		return false
+	}
+	return e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+}
+
 func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
 	// Each signalExporter creates its own managedwriter.Client for one table.
 	// Passing WithMultiplexing() when StreamPoolSize > 1 attaches all N
 	// default-stream slots onto a single shared multiConn (1 AppendRows stream),
-	// defeating stream-pool concurrency. Only enable multiplexing for a
-	// single-slot stream; when StreamPoolSize > 1, use dedicated per-stream
-	// connections and size the gRPC connection pool to at least StreamPoolSize.
+	// defeating stream-pool concurrency, and in dynamic routing mode shares one
+	// multiConn across destinations in the same location. Only enable
+	// multiplexing for a static single-slot stream; when StreamPoolSize > 1,
+	// use dedicated per-stream connections and size the gRPC connection pool to
+	// at least StreamPoolSize.
 	connPool := e.cfg.Write.ConnectionPoolSize
 	if e.cfg.Write.StreamPoolSize > 1 && e.cfg.Write.StreamPoolSize > connPool {
 		connPool = e.cfg.Write.StreamPoolSize
 	}
-	return e.writerOptions(target, authOpts, connPool, e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1)
+	return e.writerOptions(target, authOpts, connPool, e.primaryEnableMultiplexing())
 }
 
 func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
@@ -1517,7 +1537,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		e.tel.RecordEffectiveRequestBytes(lifetimeCtx, signal, telTable, int64(bp.EffectiveRequestBytes()), routeMode)
 	}
 
-	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+	multiplexed := e.primaryEnableMultiplexing()
 	// Without quarantine a batch keeps its whole retry budget through a
 	// stream outage, because failing it permanently would only drop it
 	// sooner. For the same reason only a quarantining writer fails stream
@@ -1551,11 +1571,16 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	if e.routingEnabled() {
 		baseWriterOpts.Observer = newRoutedWriterObserver(
 			e.tel, signal, metadata.StreamRolePrimary, metadata.RouteModeDynamic, metadata.RoutedTableSentinel)
+		allowedDests := make([]bqi.DestinationKey, 0, len(e.routeTable))
+		for _, dest := range e.routeTable {
+			allowedDests = append(allowedDests, dest)
+		}
 		routedPool := bqi.NewRouter(lifetimeCtx, client, bqi.RouterOptions{
-			Base:            baseWriterOpts,
-			MaxDestinations: e.cfg.Routing.MaxDestinations,
-			IdleTTL:         e.cfg.Routing.IdleTTL,
-			Now:             e.writerNow,
+			Base:                baseWriterOpts,
+			MaxDestinations:     e.cfg.Routing.MaxDestinations,
+			IdleTTL:             e.cfg.Routing.IdleTTL,
+			AllowedDestinations: allowedDests,
+			Now:                 e.writerNow,
 		})
 		e.writerMu.Lock()
 		e.router = routedPool
@@ -1744,19 +1769,26 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 			errs = append(errs, err)
 		}
 	}
-	// Cancel the exporter lifetime context before closing the context-less
-	// managedwriter clients so any stalled send inside managedwriter unblocks
-	// instead of holding client Close() past the shutdown deadline. Also drain
-	// any tracked lazy destination-preparation goroutines so none outlive
-	// shutdown.
+	// Mark lazy destination preparation closed before canceling the exporter
+	// lifetime context so no new probes can start after Wait begins, then drain
+	// tracked probes bounded by the shutdown context deadline.
+	e.destReadyMu.Lock()
+	e.destClosed = true
+	e.destReadyMu.Unlock()
 	if e.lifetimeCancel != nil {
 		e.lifetimeCancel()
 		e.lifetimeCancel = nil
 	}
-	e.destReadyMu.Lock()
-	e.destClosed = true
-	e.destReadyMu.Unlock()
-	e.destPrepareWG.Wait()
+	prepDone := make(chan struct{})
+	go func() {
+		e.destPrepareWG.Wait()
+		close(prepDone)
+	}()
+	select {
+	case <-prepDone:
+	case <-ctx.Done():
+		errs = append(errs, fmt.Errorf("waiting for routed destination preparation probes to stop: %w", ctx.Err()))
+	}
 	if e.quarantineClient != nil {
 		if err := e.quarantineClient.Close(); err != nil {
 			errs = append(errs, err)
@@ -2247,8 +2279,9 @@ func (e *signalExporter) quarantineOrRecordDetached(
 	entries := quarantineEntries(rejects, drops, rowToRecord, rowErrors)
 	if intendedDest != "" {
 		for i := range entries {
-			if entries[i].IntendedDestination == "" {
+			if !entries[i].HasIntendedDestination && entries[i].IntendedDestination == "" {
 				entries[i].IntendedDestination = intendedDest
+				entries[i].HasIntendedDestination = true
 			}
 		}
 	}

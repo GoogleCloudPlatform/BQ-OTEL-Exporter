@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -4434,6 +4435,98 @@ func TestRedactionFallbackCollisionsReportPseudonymizedFallbacks(t *testing.T) {
 		mac.Write([]byte("raw-id"))
 		if got, want := rows[0]["insert_id"], "hmac-sha256:"+hex.EncodeToString(mac.Sum(nil)); got != want {
 			t.Fatalf("insert_id = %v, want the pseudonym %q", got, want)
+		}
+	})
+}
+
+// TestQuarantineHasIntendedDestinationClearsPreExistingAttribute verifies that
+// setting HasIntendedDestination=true with an empty IntendedDestination
+// authoritatively clears any pre-existing routing.intended_destination attribute
+// across spans, logs, and metrics instead of leaving a spoofed value behind.
+func TestQuarantineHasIntendedDestinationClearsPreExistingAttribute(t *testing.T) {
+	opts := testOpts()
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	entry := QuarantineEntry{
+		Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+		Detail:                 "empty route",
+		IntendedDestination:    "",
+		HasIntendedDestination: true,
+	}
+
+	t.Run("spans", func(t *testing.T) {
+		td, sp := newTraces()
+		sp.Attributes().PutStr("routing.intended_destination", "spoofed-span-dest")
+		sp.Attributes().PutStr("keep", "span-ok")
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "span-ok" {
+			t.Fatalf("keep = %v, want span-ok", attrs["keep"])
+		}
+		if got, ok := sp.Attributes().Get("routing.intended_destination"); !ok || got.Str() != "spoofed-span-dest" {
+			t.Fatalf("caller span routing.intended_destination mutated: got (%q, %v), want %q", got.AsString(), ok, "spoofed-span-dest")
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(now)
+		lr.Body().SetStr("hello")
+		lr.Attributes().PutStr("routing.intended_destination", "spoofed-log-dest")
+		lr.Attributes().PutStr("keep", "log-ok")
+		rows := LogQuarantineRows(ld, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("LogQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "log-ok" {
+			t.Fatalf("keep = %v, want log-ok", attrs["keep"])
+		}
+		if got, ok := lr.Attributes().Get("routing.intended_destination"); !ok || got.Str() != "spoofed-log-dest" {
+			t.Fatalf("caller log routing.intended_destination mutated: got (%q, %v), want %q", got.AsString(), ok, "spoofed-log-dest")
+		}
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req.count")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(now)
+		dp.SetIntValue(1)
+		dp.Attributes().PutStr("routing.intended_destination", "spoofed-metric-dest")
+		dp.Attributes().PutStr("keep", "metric-ok")
+		rows := MetricQuarantineRows(md, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("MetricQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "metric-ok" {
+			t.Fatalf("keep = %v, want metric-ok", attrs["keep"])
+		}
+		if got, ok := dp.Attributes().Get("routing.intended_destination"); !ok || got.Str() != "spoofed-metric-dest" {
+			t.Fatalf("caller metric routing.intended_destination mutated: got (%q, %v), want %q", got.AsString(), ok, "spoofed-metric-dest")
 		}
 	})
 }

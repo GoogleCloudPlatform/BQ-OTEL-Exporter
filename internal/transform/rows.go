@@ -2645,10 +2645,13 @@ type QuarantineEntry struct {
 	OffloadErrorClass string
 	OffloadErrorOp    string
 	// IntendedDestination optionally carries a sanitized, length-bounded
-	// intended routing destination for ReasonUnmatchedRoute entries. When set
-	// (and QuarantineMetadataOnly is false), it is recorded under
-	// "routing.intended_destination" in raw_attributes.
-	IntendedDestination string
+	// intended routing destination for routed quarantine entries. When
+	// HasIntendedDestination is true (or IntendedDestination is non-empty) and
+	// QuarantineMetadataOnly is false, it authoritatively sets (or clears when
+	// empty) "routing.intended_destination" in raw_attributes so a pre-existing
+	// record attribute cannot spoof the routed destination.
+	IntendedDestination    string
+	HasIntendedDestination bool
 }
 
 const maxRoutingIntendedDestinationBytes = 256
@@ -3127,15 +3130,21 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	}
 	// Attributes that breach a structural limit are left to raw_payload: the
 	// limits exist because such values make unqueryable JSON.
-	if e.IntendedDestination != "" {
+	if e.HasIntendedDestination || e.IntendedDestination != "" {
 		intended := truncateUTF8(sanitize(e.IntendedDestination), maxRoutingIntendedDestinationBytes)
 		merged := pcommon.NewMap()
 		if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
 			q.attrs.CopyTo(merged)
 		}
-		merged.PutStr("routing.intended_destination", intended)
-		if attrs := otlpjson.EncodePlainMap(merged); len(attrs) <= budget {
-			r["raw_attributes"] = attrs
+		if intended == "" {
+			merged.Remove("routing.intended_destination")
+		} else {
+			merged.PutStr("routing.intended_destination", intended)
+		}
+		if merged.Len() > 0 {
+			if attrs := otlpjson.EncodePlainMap(merged); len(attrs) <= budget {
+				r["raw_attributes"] = attrs
+			}
 		}
 	} else if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
 		if attrs := otlpjson.EncodePlainMap(q.attrs); len(attrs) <= budget {

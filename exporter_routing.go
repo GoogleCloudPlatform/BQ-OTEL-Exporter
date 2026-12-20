@@ -184,12 +184,19 @@ func (e *signalExporter) intendedDestinationFor(dest bqi.DestinationKey) string 
 
 // runRoutedPartitions executes fn(0..n-1) inline for a single destination or
 // across a bounded worker pool for multi-destination batches so one slow or
-// stalled tenant cannot head-of-line block healthy co-batched tenants.
-func runRoutedPartitions(n int, fn func(i int)) {
+// stalled tenant cannot head-of-line block healthy co-batched tenants. When
+// ctx is already canceled before a queued partition starts, onCanceled(i) runs
+// instead of fn(i) so queued partitions are returned for retry without starting
+// new background metadata probes or appends.
+func runRoutedPartitions(ctx context.Context, n int, fn func(i int), onCanceled func(i int)) {
 	if n <= 0 {
 		return
 	}
 	if n == 1 {
+		if ctx != nil && ctx.Err() != nil && onCanceled != nil {
+			onCanceled(0)
+			return
+		}
 		fn(0)
 		return
 	}
@@ -207,11 +214,34 @@ func runRoutedPartitions(n int, fn func(i int)) {
 				if i >= n {
 					return
 				}
+				if ctx != nil && ctx.Err() != nil && onCanceled != nil {
+					onCanceled(i)
+					continue
+				}
 				fn(i)
 			}
 		}()
 	}
 	wg.Wait()
+}
+
+// transientPrepareError marks a destination-preparation failure whose
+// underlying API status (for example HTTP 404 on child table creation after an
+// unresolved dataset metadata read) must stay retryable rather than poisoning
+// destNegCache or permanently quarantining tenant data.
+type transientPrepareError struct {
+	label string
+	err   error
+}
+
+func (e *transientPrepareError) Error() string { return e.err.Error() }
+func (e *transientPrepareError) Unwrap() error { return e.err }
+
+func wrapTransientPrepareError(label string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &transientPrepareError{label: label, err: err}
 }
 
 // permanentPrepareError marks a deterministic local destination-preparation
@@ -322,6 +352,11 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	}
 	if errors.Is(err, errWriterClosed) {
 		return false, bqi.LabelShutdown
+	}
+
+	var transErr *transientPrepareError
+	if errors.As(err, &transErr) {
+		return false, transErr.label
 	}
 
 	var permErr *permanentPrepareError
@@ -445,12 +480,20 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	return false, bqi.LabelUnknown
 }
 
+func (e *signalExporter) prepareSemaphoreLocked() chan struct{} {
+	if e.destPrepareSem == nil {
+		e.destPrepareSem = make(chan struct{}, maxRoutedBatchConcurrency)
+	}
+	return e.destPrepareSem
+}
+
 // ensureRoutedDestination lazily validates (when auto_create.tables is false)
 // or reconciles (when auto_create.tables is true) an allowlisted physical
 // destination once on first use behind a per-physical-table singleflight lock.
-// Preparation executes on a tracked goroutine tied to e.lifetimeCtx so both
-// leader and followers honor caller ctx.Done() cleanly and shutdown drains all
-// in-flight probes without goroutine leaks.
+// Preparation executes on a tracked goroutine tied to e.lifetimeCtx, gated by a
+// bounded semaphore (maxRoutedBatchConcurrency) so timed-out or canceled callers
+// never cause unbounded background probe fanout and shutdown drains in-flight
+// probes without goroutine leaks.
 func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.DestinationKey) error {
 	if e.cfg.Endpoint.WithoutAuthentication {
 		return nil
@@ -461,7 +504,7 @@ func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.D
 		e.destReadyMu.Unlock()
 		return errWriterClosed
 	}
-	if e.destReady[dest] {
+	if e.destReady[dest] || e.destDeferred[dest] {
 		e.destReadyMu.Unlock()
 		return nil
 	}
@@ -482,6 +525,60 @@ func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.D
 			return ctx.Err()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		e.destReadyMu.Unlock()
+		return err
+	}
+	sem := e.prepareSemaphoreLocked()
+	e.destReadyMu.Unlock()
+
+	baseCtx := e.lifetimeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-baseCtx.Done():
+		return errWriterClosed
+	}
+
+	e.destReadyMu.Lock()
+	if e.destClosed {
+		e.destReadyMu.Unlock()
+		<-sem
+		return errWriterClosed
+	}
+	if e.destReady[dest] || e.destDeferred[dest] {
+		e.destReadyMu.Unlock()
+		<-sem
+		return nil
+	}
+	now = e.nowTime()
+	if neg, ok := e.destNegCache[dest]; ok {
+		if now.Before(neg.expiresAt) {
+			e.destReadyMu.Unlock()
+			<-sem
+			return neg.err
+		}
+		delete(e.destNegCache, dest)
+	}
+	if call, inFlight := e.destInflight[dest]; inFlight {
+		e.destReadyMu.Unlock()
+		<-sem
+		select {
+		case <-call.done:
+			return call.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		e.destReadyMu.Unlock()
+		<-sem
+		return err
+	}
 	call := &destReconcileCall{done: make(chan struct{})}
 	if e.destInflight == nil {
 		e.destInflight = make(map[bqi.DestinationKey]*destReconcileCall)
@@ -490,22 +587,28 @@ func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.D
 	e.destPrepareWG.Add(1)
 	e.destReadyMu.Unlock()
 
-	baseCtx := e.lifetimeCtx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-
 	go func() {
-		defer e.destPrepareWG.Done()
-		reconcileErr := e.prepareRoutedDestination(baseCtx, dest)
+		defer func() {
+			<-sem
+			e.destPrepareWG.Done()
+		}()
+		validated, deferred, reconcileErr := e.prepareRoutedDestination(baseCtx, dest)
 
 		e.destReadyMu.Lock()
 		call.err = reconcileErr
 		if reconcileErr == nil {
-			if e.destReady == nil {
-				e.destReady = make(map[bqi.DestinationKey]bool)
+			if validated {
+				if e.destReady == nil {
+					e.destReady = make(map[bqi.DestinationKey]bool)
+				}
+				e.destReady[dest] = true
+				delete(e.destDeferred, dest)
+			} else if deferred {
+				if e.destDeferred == nil {
+					e.destDeferred = make(map[bqi.DestinationKey]bool)
+				}
+				e.destDeferred[dest] = true
 			}
-			e.destReady[dest] = true
 			delete(e.destNegCache, dest)
 		} else if perm, _ := classifyDestinationPrepareError(reconcileErr); perm {
 			if e.destNegCache == nil {
@@ -529,7 +632,7 @@ func (e *signalExporter) ensureRoutedDestination(ctx context.Context, dest bqi.D
 	}
 }
 
-func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.DestinationKey) error {
+func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.DestinationKey) (validated, deferred bool, err error) {
 	timeout := e.cfg.TimeoutSettings.Timeout
 	if timeout <= 0 {
 		timeout = defaultQuarantineTimeout
@@ -569,21 +672,21 @@ func (e *signalExporter) prepareRoutedDestination(ctx context.Context, dest bqi.
 
 	metadataOpts, err := reconciler.metadataClientOptions(clientCtx)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	admin, err := newDestinationAdmin(clientCtx, dest.Project, dest.Dataset, metadataOpts...)
 	if err != nil {
-		return fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
+		return false, false, fmt.Errorf("creating BigQuery metadata client for %s: %w", dest.TableID(), err)
 	}
-	prepareErr := reconciler.prepareSignalDestination(reconcilerCtx, withPerCallTimeout(admin, timeout))
+	validated, deferred, prepareErr := reconciler.prepareSignalDestinationWithOutcome(reconcilerCtx, withPerCallTimeout(admin, timeout), true)
 	closeErr := admin.Close()
 	if closeErr != nil {
 		if prepareErr != nil {
-			return errors.Join(prepareErr, fmt.Errorf("closing BigQuery metadata client for %s: %w", dest.TableID(), closeErr))
+			return false, false, errors.Join(prepareErr, fmt.Errorf("closing BigQuery metadata client for %s: %w", dest.TableID(), closeErr))
 		}
 		e.logger.Warn("closing BigQuery metadata client failed", zap.String("destination", dest.TableID()), zap.Error(closeErr))
 	}
-	return prepareErr
+	return validated, deferred, prepareErr
 }
 
 func countMetricDataPoints(rm pmetric.ResourceMetrics) int {
@@ -624,8 +727,9 @@ func buildPermanentPrepareEntries(n int, errLabel string, err error, intended st
 				Index:  i,
 				Reason: transform.ReasonRequestPermanent,
 			},
-			Detail:              detail,
-			IntendedDestination: intended,
+			Detail:                 detail,
+			IntendedDestination:    intended,
+			HasIntendedDestination: true,
 		}
 	}
 	return entries
@@ -658,8 +762,9 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 							Reason:    transform.ReasonUnmatchedRoute,
 							FieldPath: fieldPath,
 						},
-						Detail:              detail,
-						IntendedDestination: intended,
+						Detail:                 detail,
+						IntendedDestination:    intended,
+						HasIntendedDestination: true,
 					})
 					unmIdx++
 				}
@@ -675,14 +780,26 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		rs.CopyTo(p.data.ResourceSpans().AppendEmpty())
 	}
 
+	var unmWG sync.WaitGroup
 	if len(unmEnts) > 0 {
 		e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
 		e.logger.Debug("dropping spans with unmatched routing destination",
 			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
 		if e.quarantineEnabled() || e.activeQuarantine() != nil {
-			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
-				return transform.SpanQuarantineRows(unmatched, entries, qOpts)
-			})
+			runUnmatched := func() {
+				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+					return transform.SpanQuarantineRows(unmatched, entries, qOpts)
+				})
+			}
+			if len(order) > 0 {
+				unmWG.Add(1)
+				go func() {
+					defer unmWG.Done()
+					runUnmatched()
+				}()
+			} else {
+				runUnmatched()
+			}
 		}
 	}
 
@@ -694,7 +811,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		hasRetry  bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -738,7 +855,13 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		} else {
 			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
+	}, func(i int) {
+		err := ctx.Err()
+		_, errLabel := classifyDestinationPrepareError(err)
+		e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
+		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
 	})
+	unmWG.Wait()
 
 	var (
 		retryErrs []error
@@ -794,8 +917,9 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 							Reason:    transform.ReasonUnmatchedRoute,
 							FieldPath: fieldPath,
 						},
-						Detail:              detail,
-						IntendedDestination: intended,
+						Detail:                 detail,
+						IntendedDestination:    intended,
+						HasIntendedDestination: true,
 					})
 					unmIdx++
 				}
@@ -811,14 +935,26 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		rl.CopyTo(p.data.ResourceLogs().AppendEmpty())
 	}
 
+	var unmWG sync.WaitGroup
 	if len(unmEnts) > 0 {
 		e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
 		e.logger.Debug("dropping log records with unmatched routing destination",
 			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
 		if e.quarantineEnabled() || e.activeQuarantine() != nil {
-			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
-				return transform.LogQuarantineRows(unmatched, entries, qOpts)
-			})
+			runUnmatched := func() {
+				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+					return transform.LogQuarantineRows(unmatched, entries, qOpts)
+				})
+			}
+			if len(order) > 0 {
+				unmWG.Add(1)
+				go func() {
+					defer unmWG.Done()
+					runUnmatched()
+				}()
+			} else {
+				runUnmatched()
+			}
 		}
 	}
 
@@ -830,7 +966,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		hasRetry  bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -874,7 +1010,13 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		} else {
 			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
+	}, func(i int) {
+		err := ctx.Err()
+		_, errLabel := classifyDestinationPrepareError(err)
+		e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
+		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
 	})
+	unmWG.Wait()
 
 	var (
 		retryErrs []error
@@ -929,8 +1071,9 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 						Reason:    transform.ReasonUnmatchedRoute,
 						FieldPath: fieldPath,
 					},
-					Detail:              detail,
-					IntendedDestination: intended,
+					Detail:                 detail,
+					IntendedDestination:    intended,
+					HasIntendedDestination: true,
 				})
 				unmIdx++
 			}
@@ -945,14 +1088,26 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		rm.CopyTo(p.data.ResourceMetrics().AppendEmpty())
 	}
 
+	var unmWG sync.WaitGroup
 	if len(unmEnts) > 0 {
 		e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
 		e.logger.Debug("dropping metric data points with unmatched routing destination",
 			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
 		if e.quarantineEnabled() || e.activeQuarantine() != nil {
-			e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
-				return transform.MetricQuarantineRows(unmatched, entries, qOpts)
-			})
+			runUnmatched := func() {
+				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+					return transform.MetricQuarantineRows(unmatched, entries, qOpts)
+				})
+			}
+			if len(order) > 0 {
+				unmWG.Add(1)
+				go func() {
+					defer unmWG.Done()
+					runUnmatched()
+				}()
+			} else {
+				runUnmatched()
+			}
 		}
 	}
 
@@ -964,7 +1119,7 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		hasRetry  bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -1008,7 +1163,13 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		} else {
 			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
 		}
+	}, func(i int) {
+		err := ctx.Err()
+		_, errLabel := classifyDestinationPrepareError(err)
+		e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
+		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
 	})
+	unmWG.Wait()
 
 	var (
 		retryErrs []error

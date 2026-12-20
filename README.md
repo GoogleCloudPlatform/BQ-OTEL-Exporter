@@ -497,11 +497,14 @@ exporters:
   `quarantine.enabled` is `true`, written to the exporter's single configured
   `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
   intended-destination metadata in `raw_attributes`.
-- **Bounded per-signal LRU writer pool, concurrent partitioning, and lazy preparation.**
+- **Bounded per-signal LRU writer pool, simplex per-destination streams, concurrent partitioning, and lazy preparation.**
   Each enabled signal (traces, logs, metrics) maintains its own shared
-  `managedwriter.Client` and LRU router capped at `routing.max_destinations` live
-  writers (at most `max_destinations * write.stream_pool_size` streams per
-  enabled signal), evicting only idle writers and expiring unused entries after
+  `managedwriter.Client` (with connection multiplexing disabled so destinations
+  in the same BigQuery location use independent simplex streams and cannot
+  share a stalled multiplexed connection) and LRU router capped at
+  `routing.max_destinations` live writers (at most
+  `max_destinations * write.stream_pool_size` streams per enabled signal),
+  evicting only idle writers and expiring unused entries after
   `routing.idle_ttl`. Within a multi-tenant batch, distinct destination
   partitions are pushed concurrently (bounded concurrency) so one stalled or
   failing destination does not head-of-line block healthy co-batched tenants.
@@ -1227,7 +1230,12 @@ every acknowledgement.
   write.stream_pool_size)`. When `write.enable_multiplexing` is `false` and
   `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least
   `write.stream_pool_size` so simplex `AppendRows` streams do not share fewer
-  gRPC channels than configured stream slots.
+  gRPC channels than configured stream slots. When dynamic routing is enabled,
+  each signal's primary client disables multiplexing and can open up to
+  `routing.max_destinations * write.stream_pool_size` simplex `AppendRows`
+  streams across `max(write.connection_pool_size, write.stream_pool_size)` gRPC
+  channels; raise `write.connection_pool_size` when configuring a large
+  `routing.max_destinations` to avoid per-connection HTTP/2 stream limits.
 - **Adaptive backpressure (`write.backpressure.enabled`).** When enabled, AIMD
   congestion control steps the per-request byte split threshold down toward
   `write.backpressure.min_request_bytes` and the concurrent dispatch window down

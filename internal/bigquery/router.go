@@ -51,6 +51,11 @@ type RouterOptions struct {
 	// SweepInterval overrides how often the idle janitor checks for expired
 	// writers. When <= 0, a bounded fraction of IdleTTL is used.
 	SweepInterval time.Duration
+	// AllowedDestinations optionally bounds the Router's persistent
+	// per-destination recreation governor state to the finite configured
+	// allowlist. When empty, governors are allocated lazily and pruned on
+	// eviction once their outage streak has cleared.
+	AllowedDestinations []DestinationKey
 	// Now optionally replaces time.Now for LRU timestamps and idle expiration.
 	Now func() time.Time
 	// NewWriter optionally replaces NewWriter for unit testing.
@@ -143,6 +148,8 @@ type Router struct {
 	mu           sync.Mutex
 	entries      map[DestinationKey]*routerEntry
 	closingCount map[DestinationKey]int
+	allowedDests map[DestinationKey]struct{}
+	governors    map[DestinationKey]*recreateGovernor
 	lru          *list.List
 	liveWriters  int
 	waitCh       chan struct{}
@@ -193,9 +200,20 @@ func NewRouter(ctx context.Context, client *managedwriter.Client, opts RouterOpt
 		newWriter:       factory,
 		entries:         make(map[DestinationKey]*routerEntry, min(maxDest, 64)),
 		closingCount:    make(map[DestinationKey]int),
+		governors:       make(map[DestinationKey]*recreateGovernor, len(opts.AllowedDestinations)),
 		lru:             list.New(),
 		waitCh:          make(chan struct{}),
 		stopCh:          make(chan struct{}),
+	}
+	if len(opts.AllowedDestinations) > 0 {
+		r.allowedDests = make(map[DestinationKey]struct{}, len(opts.AllowedDestinations))
+		for _, dest := range opts.AllowedDestinations {
+			if _, exists := r.allowedDests[dest]; exists {
+				continue
+			}
+			r.allowedDests[dest] = struct{}{}
+			r.governors[dest] = &recreateGovernor{}
+		}
 	}
 	if opts.IdleTTL > 0 {
 		interval := opts.SweepInterval
@@ -405,6 +423,7 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		r.entries[dest] = entry
 		r.liveWriters++
 		liveAfter := r.liveWriters
+		gov := r.governorForLocked(dest)
 		r.activeLeases.Add(1)
 		r.mu.Unlock()
 
@@ -412,6 +431,7 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wOpts.Project = dest.Project
 		wOpts.Dataset = dest.Dataset
 		wOpts.Table = dest.Table
+		wOpts.recreate = gov
 		w := r.newWriter(r.lifetimeCtx, r.client, wOpts)
 
 		r.mu.Lock()
@@ -429,6 +449,19 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 
 		return &WriterLease{router: r, entry: entry}, nil
 	}
+}
+
+func (r *Router) governorForLocked(dest DestinationKey) *recreateGovernor {
+	if gov, ok := r.governors[dest]; ok {
+		return gov
+	}
+	if len(r.allowedDests) > 0 {
+		// Keep governor storage strictly bounded by the configured allowlist.
+		return &recreateGovernor{}
+	}
+	gov := &recreateGovernor{}
+	r.governors[dest] = gov
+	return gov
 }
 
 func (r *Router) pickIdleEvictionVictimLocked() *routerEntry {
@@ -485,6 +518,13 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 	r.closingCount[e.key]--
 	if r.closingCount[e.key] <= 0 {
 		delete(r.closingCount, e.key)
+		if len(r.allowedDests) == 0 {
+			if _, resident := r.entries[e.key]; !resident {
+				if gov := r.governors[e.key]; gov != nil && !gov.recreateStreak.Load() {
+					delete(r.governors, e.key)
+				}
+			}
+		}
 	}
 	close(e.closeDone)
 	r.notifyLocked()

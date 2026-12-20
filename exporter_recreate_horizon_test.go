@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"go.opentelemetry.io/collector/exporter/exportertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/zap"
 	"google.golang.org/api/option"
@@ -742,5 +743,271 @@ func TestPushKeepsSplitBatchOffRefusedPoolSlots(t *testing.T) {
 	}
 	if n := srv.RowCount("otel_spans") - delivered; n != spans {
 		t.Fatalf("%d span rows delivered during the cooldown, want %d", n, spans)
+	}
+}
+
+func makeRoutedHorizonTraces(tenant string, n int) ptrace.Traces {
+	td := newTestTraces(n)
+	for i := range td.ResourceSpans().Len() {
+		td.ResourceSpans().At(i).Resource().Attributes().PutStr("tenant.id", tenant)
+	}
+	return td
+}
+
+// Blocking #1: Evicting a routed destination writer under capacity pressure
+// (max_destinations=1 with competing healthy traffic) or short idle_ttl must
+// NOT wipe the per-destination outage start, failure count, or single-recreate
+// allowance needed to transition sustained outages to quarantine before the
+// Collector's retry budget runs out.
+func TestRoutedOutagePreservesGovernorAndQuarantinesAcrossEviction(t *testing.T) {
+	t.Run("capacity_eviction_max_destinations_1_retry_horizon", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+
+		cfg := horizonConfig()
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       1,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{Alias: "tenant-a", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_a"},
+				{Alias: "tenant-b", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_b"},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		horizon := writerRetryHorizon(cfg.BackOffConfig, cfg.TimeoutSettings.Timeout)
+		clock := newHorizonClock()
+		tracesExp := startHorizonExporter(t, cfg, clock)
+		ctx := context.Background()
+
+		const spans = 3
+		for range 10 {
+			srv.EnqueueFault(bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: extra field"})
+		}
+
+		// Outage starts on tenant-a at t=0 -> retryable, 0 quarantine rows.
+		err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("t=0 tenant-a: err = %v, want retryable", err)
+		}
+		if n := srv.RowCount("otel_quarantine"); n != 0 {
+			t.Fatalf("t=0: quarantine rows = %d, want 0", n)
+		}
+
+		// Healthy tenant-b pushes under max_destinations=1, evicting tenant-a's writer.
+		if err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-b", spans)); err != nil {
+			t.Fatalf("tenant-b healthy push 1 failed: %v", err)
+		}
+		if n := srv.RowCount("otel_spans_b"); n != spans {
+			t.Fatalf("tenant-b rows = %d, want %d", n, spans)
+		}
+
+		// Advance inside the retry horizon -> tenant-a still retryable, then evicted again.
+		clock.Advance(horizon - time.Second)
+		err = tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("inside horizon tenant-a: err = %v, want retryable", err)
+		}
+		if err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-b", spans)); err != nil {
+			t.Fatalf("tenant-b healthy push 2 failed: %v", err)
+		}
+
+		// Reach retry horizon -> tenant-a MUST fail permanently and quarantine its rows
+		// despite repeated capacity evictions.
+		clock.Advance(time.Second)
+		err = tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if !consumererror.IsPermanent(err) {
+			t.Fatalf("at horizon after capacity eviction: err = %v, want permanent", err)
+		}
+		if n := srv.RowCount("otel_quarantine"); n != spans {
+			t.Fatalf("at horizon after capacity eviction: quarantine rows = %d, want %d", n, spans)
+		}
+	})
+
+	t.Run("capacity_eviction_preserves_single_recreate_allowance", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+		wirePreconditionFailures(srv)
+
+		cfg := horizonConfig()
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       1,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{Alias: "tenant-a", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans"},
+				{Alias: "tenant-b", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_b"},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		tracesExp := startHorizonExporter(t, cfg, newHorizonClock())
+		ctx := context.Background()
+
+		const spans = 3
+		// First FailedPrecondition spends tenant-a's single fresh stream allowance (retryable).
+		err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("first precondition failure: err = %v, want retryable", err)
+		}
+		// Competing healthy tenant-b evicts tenant-a's writer.
+		if err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-b", spans)); err != nil {
+			t.Fatalf("tenant-b healthy push failed: %v", err)
+		}
+		// Second FailedPrecondition on fresh stream must see singleRecreateSpent and quarantine permanently.
+		err = tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if !consumererror.IsPermanent(err) {
+			t.Fatalf("second precondition failure after eviction: err = %v, want permanent", err)
+		}
+		if n := srv.RowCount("otel_quarantine"); n != spans {
+			t.Fatalf("second precondition failure after eviction: quarantine rows = %d, want %d", n, spans)
+		}
+	})
+
+	t.Run("idle_ttl_eviction_preserves_retry_horizon_and_resets_on_clean_ack", func(t *testing.T) {
+		srv := bqfake.NewServer(t)
+		wireFakeHooks(t, srv)
+
+		cfg := horizonConfig()
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       4,
+			IdleTTL:               5 * time.Second,
+			AllowedDestinations: []RoutingDestination{
+				{Alias: "tenant-a", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_a"},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		horizon := writerRetryHorizon(cfg.BackOffConfig, cfg.TimeoutSettings.Timeout)
+		clock := newHorizonClock()
+		tracesExp := startHorizonExporter(t, cfg, clock)
+		ctx := context.Background()
+
+		const spans = 3
+		srv.EnqueueFault(
+			bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: extra field"},
+			bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: extra field"},
+		)
+
+		// Outage starts at t=0.
+		err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("t=0 tenant-a: err = %v, want retryable", err)
+		}
+
+		// Advance past IdleTTL and sweep idle writers so tenant-a's writer is evicted & closed.
+		clock.Advance(10 * time.Second)
+		type idleSweeper interface{ SweepIdle(context.Context) }
+		tracesExp.activeRouter().(idleSweeper).SweepIdle(ctx)
+
+		// Advance to the retry horizon -> recreated writer must preserve outage start and quarantine.
+		clock.Advance(horizon - 10*time.Second)
+		err = tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if !consumererror.IsPermanent(err) {
+			t.Fatalf("at horizon after idle_ttl eviction: err = %v, want permanent", err)
+		}
+		if n := srv.RowCount("otel_quarantine"); n != spans {
+			t.Fatalf("at horizon after idle_ttl eviction: quarantine rows = %d, want %d", n, spans)
+		}
+
+		// Clean ack after cooldown clears resets the streak for future outages.
+		clock.Advance(5 * time.Minute)
+		if err := tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans)); err != nil {
+			t.Fatalf("recovery push after fault clears: %v", err)
+		}
+		if n := srv.RowCount("otel_spans_a"); n != spans {
+			t.Fatalf("recovered rows = %d, want %d", n, spans)
+		}
+		srv.EnqueueFault(bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: new outage"})
+		err = tracesExp.pushTraceData(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+		if err == nil || consumererror.IsPermanent(err) {
+			t.Fatalf("fresh outage after recovery: err = %v, want retryable (streak must have reset)", err)
+		}
+	})
+}
+
+// End-to-end through the Collector's own retry sender with dynamic routing and
+// max_destinations=1: competing healthy traffic to tenant-b repeatedly evicts
+// tenant-a's writer, yet tenant-a's sustained outage still transitions to
+// permanent and quarantines all rows before the Collector's retry budget runs out.
+func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) {
+	srv := bqfake.NewServer(t)
+	wireFakeHooks(t, srv)
+
+	cfg := horizonConfig()
+	cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+	cfg.TimeoutSettings.Timeout = time.Second
+	cfg.BackOffConfig = configretry.BackOffConfig{
+		Enabled:             true,
+		InitialInterval:     100 * time.Millisecond,
+		RandomizationFactor: 0,
+		Multiplier:          1,
+		MaxInterval:         100 * time.Millisecond,
+		MaxElapsedTime:      3 * time.Second,
+	}
+	cfg.Routing = RoutingConfig{
+		FromResourceAttribute: "tenant.id",
+		MaxDestinations:       1,
+		IdleTTL:               10 * time.Minute,
+		AllowedDestinations: []RoutingDestination{
+			{Alias: "tenant-a", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_a"},
+			{Alias: "tenant-b", Project: "my-project", Dataset: "otel", TracesTable: "otel_spans_b"},
+		},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	ctx := context.Background()
+	exp, err := CreateTracesExporter(ctx, exportertest.NewNopSettings(component.MustNewType("bigquery")), cfg)
+	if err != nil {
+		t.Fatalf("CreateTracesExporter: %v", err)
+	}
+	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+
+	for range 60 {
+		srv.EnqueueFault(bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: extra field"})
+	}
+
+	// Background healthy tenant-b traffic forces continuous LRU eviction of tenant-a.
+	stopB := make(chan struct{})
+	bDone := make(chan struct{})
+	go func() {
+		defer close(bDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopB:
+				return
+			case <-ticker.C:
+				_ = exp.ConsumeTraces(ctx, makeRoutedHorizonTraces("tenant-b", 1))
+			}
+		}
+	}()
+
+	const spans = 3
+	start := time.Now()
+	err = exp.ConsumeTraces(ctx, makeRoutedHorizonTraces("tenant-a", spans))
+	elapsed := time.Since(start)
+	close(stopB)
+	<-bDone
+
+	if !consumererror.IsPermanent(err) {
+		t.Fatalf("ConsumeTraces after %v: error = %v, want permanent error of a quarantined routed batch", elapsed, err)
+	}
+	if n := srv.RowCount("otel_quarantine"); n != spans {
+		t.Fatalf("quarantine rows = %d, want %d", n, spans)
+	}
+	if n := srv.RowCount("otel_spans_b"); n == 0 {
+		t.Fatal("competing healthy tenant-b delivered 0 rows, want > 0 to prove eviction churn occurred")
 	}
 }
