@@ -40,6 +40,7 @@ import (
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/impersonate"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 	"google.golang.org/grpc"
 	grpccreds "google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -125,6 +126,7 @@ var newImpersonatedTokenSource = impersonate.CredentialsTokenSource
 // running exporter owns. Tests replace it to see which client universe domain
 // those credentials check.
 var newRunningCredentials = googlehttp.CredentialsForUniverse
+var newRunningCredentialsWithoutAmbientClientCert = googlehttp.CredentialsForUniverseWithoutAmbientClientCert
 
 // rowAppender is the append surface the push paths depend on. Narrowing it to
 // an interface is what lets the FR6 subset logic be tested without a live
@@ -858,6 +860,11 @@ func (e *signalExporter) authenticationOptions(
 		return nil, err
 	}
 
+	credsFn := newRunningCredentials
+	if e.hasExplicitEndpointClientCert() {
+		credsFn = newRunningCredentialsWithoutAmbientClientCert
+	}
+
 	switch {
 	case e.cfg.Credentials.JSON != "":
 		rawJSON = []byte(e.cfg.Credentials.JSON)
@@ -899,7 +906,7 @@ func (e *signalExporter) authenticationOptions(
 			// keep their declared universe_domain. The IAM Credentials client
 			// below then fails closed, before it sends a token, when that
 			// universe differs from the configured one.
-			creds, closeAuth, err := newRunningCredentials(credentials.DetectOptions{
+			creds, closeAuth, err := credsFn(credentials.DetectOptions{
 				Scopes: []string{bigqueryapi.CloudPlatformScope}, UseSelfSignedJWT: true,
 				STSAudience: e.cfg.Credentials.STSAudience,
 			}, nil, policy(), checkedUniverse())
@@ -910,6 +917,9 @@ func (e *signalExporter) authenticationOptions(
 			sourceOpts := []option.ClientOption{option.WithAuthCredentials(creds)}
 			if effectiveUniverse != "" {
 				sourceOpts = append(sourceOpts, option.WithUniverseDomain(effectiveUniverse))
+			}
+			if e.hasExplicitEndpointClientCert() {
+				sourceOpts = append(sourceOpts, googlehttp.WithoutAmbientClientCert())
 			}
 			client, base, err := newBigQueryHTTPClient(ctx, sourceOpts...)
 			if err != nil {
@@ -957,7 +967,7 @@ func (e *signalExporter) authenticationOptions(
 			Scopes: scopes, UseSelfSignedJWT: true,
 			STSAudience: e.cfg.Credentials.STSAudience,
 		}
-		creds, closeAuth, err := newRunningCredentials(detect, rawJSON, policy(), checkedUniverse())
+		creds, closeAuth, err := credsFn(detect, rawJSON, policy(), checkedUniverse())
 		if err != nil {
 			return nil, err
 		}
@@ -1044,9 +1054,9 @@ func credentialsFileOptionAndData(
 
 func (e *signalExporter) clientAgent() string {
 	if v := clientinfo.ModuleVersion(); v != "" {
-		return clientinfo.Agent(writeAPITraceID, v)
+		return clientinfo.AgentWithUserAgent(writeAPITraceID, v, e.cfg.UserAgent)
 	}
-	return clientinfo.Agent(writeAPITraceID, e.buildVersion)
+	return clientinfo.AgentWithUserAgent(writeAPITraceID, e.buildVersion, e.cfg.UserAgent)
 }
 
 // endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets
@@ -1079,6 +1089,16 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 	return e.tlsConfig, nil
 }
 
+func (e *signalExporter) hasExplicitEndpointClientCert() bool {
+	if e.cfg.Endpoint.Insecure || e.cfg.Endpoint.TLS.Insecure {
+		return false
+	}
+	if tlsCfg, _ := e.cachedTLSConfig(); tlsCfg != nil {
+		return googlehttp.ExplicitClientCertSourceFromTLS(tlsCfg) != nil
+	}
+	return e.cfg.Endpoint.TLS.CertFile != "" || e.cfg.Endpoint.TLS.CertPem != ""
+}
+
 func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) {
 	e.tlsMu.RLock()
 	defer e.tlsMu.RUnlock()
@@ -1086,9 +1106,22 @@ func (e *signalExporter) cachedTLSConfig() (*tls.Config, func(*tls.CertificateRe
 }
 
 func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.ClientOption, error) {
-	opts, err := e.authenticationOptions(ctx, e.metadataScopes())
-	if err != nil {
-		return nil, err
+	var opts []option.ClientOption
+	if e.cfg.Endpoint.WithoutAuthentication {
+		effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, option.WithoutAuthentication())
+		if effectiveUniverse != "" {
+			opts = append(opts, option.WithUniverseDomain(effectiveUniverse))
+		}
+	} else {
+		var err error
+		opts, err = e.authenticationOptions(ctx, e.metadataScopes())
+		if err != nil {
+			return nil, err
+		}
 	}
 	tlsCfg, err := e.endpointTLSConfig(ctx)
 	if err != nil {
@@ -1173,7 +1206,15 @@ func (e *signalExporter) writerConnection(ctx context.Context) (string, []option
 		return "", nil, err
 	}
 	if e.cfg.Endpoint.WithoutAuthentication {
-		return target, nil, nil
+		effectiveUniverse, _, err := resolveCredentialsUniverseDomain(e.cfg.Credentials.UniverseDomain, "")
+		if err != nil {
+			return "", nil, err
+		}
+		var authOpts []option.ClientOption
+		if effectiveUniverse != "" {
+			authOpts = append(authOpts, option.WithUniverseDomain(effectiveUniverse))
+		}
+		return target, authOpts, nil
 	}
 	authOpts, err := e.authenticationOptions(ctx, []string{bigqueryapi.BigqueryInsertdataScope})
 	if err != nil {
@@ -1236,14 +1277,29 @@ func (e *signalExporter) writerOptions(
 			opts = append(opts, option.WithGRPCDialOption(
 				grpc.WithTransportCredentials(insecure.NewCredentials())))
 		}
-		if e.cfg.Endpoint.WithoutAuthentication {
-			opts = append(opts, option.WithoutAuthentication())
-		}
+	}
+	if e.cfg.Endpoint.WithoutAuthentication {
+		opts = append(opts, option.WithoutAuthentication())
 	}
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
 		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
 			cloned := tlsCfg.Clone()
-			if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 && ambientCert != nil {
+			if certSrc := googlehttp.ExplicitClientCertSourceFromTLS(cloned); certSrc != nil {
+				if !googlehttp.HasCredentialDetectOption(opts) {
+					opts = append(opts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
+				}
+				if target == "" {
+					universe := googlehttp.ConfiguredUniverseDomain(opts)
+					if universe == "" {
+						universe = "googleapis.com"
+					}
+					defaultTarget := "bigquerystorage." + universe + ":443"
+					if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+						defaultTarget = "bigquerystorage.mtls.googleapis.com:443"
+					}
+					opts = append(opts, option.WithEndpoint(defaultTarget))
+				}
+			} else if ambientCert != nil {
 				cloned.GetClientCertificate = ambientCert
 			}
 			opts = append(opts, option.WithGRPCDialOption(

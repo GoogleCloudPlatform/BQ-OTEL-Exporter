@@ -155,3 +155,81 @@ func TestModuleVersionFromBuildInfo(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateUserAgent(t *testing.T) {
+	valid := []struct {
+		name string
+		in   string
+	}{
+		{name: "empty unset", in: ""},
+		{name: "single product token", in: "my-platform"},
+		{name: "product with version", in: "my-platform/1.0"},
+		{name: "product with semver prerelease and build", in: "my-platform/1.0.2-rc.1+build.4"},
+		{name: "product and comment", in: "my-platform/1.0 (team-observability; linux)"},
+		{name: "multiple products and comments", in: "my-platform/1.0 sub-agent/2.1 (prod-eu)"},
+		{name: "comment only suffix", in: "(team-observability)"},
+		{name: "nested balanced comment", in: "my-platform/1.0 (outer (inner) tail)"},
+		{name: "quoted pair inside comment", in: `my-platform/1.0 (foo\)bar)`},
+		{name: "all RFC 9110 tchar punctuation", in: "!#$%&'*+-.^_`|~/1.0"},
+		{name: "max length 128 bytes", in: strings.Repeat("a", MaxUserAgentBytes)},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			if err := ValidateUserAgent(tc.in); err != nil {
+				t.Fatalf("ValidateUserAgent(%q) error = %v, want nil", tc.in, err)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		in   string
+	}{
+		{name: "leading space", in: " my-platform/1.0"},
+		{name: "trailing space", in: "my-platform/1.0 "},
+		{name: "whitespace only", in: "   "},
+		{name: "double space separator", in: "my-platform/1.0  sub/2.0"},
+		{name: "tab character", in: "my-platform/1.0\tsub/2.0"},
+		{name: "cr", in: "my-platform/1.0\r"},
+		{name: "lf", in: "my-platform/1.0\n"},
+		{name: "crlf header injection", in: "my-platform/1.0\r\nX-Injected: true"},
+		{name: "nul byte", in: "my-platform/1.0\x00"},
+		{name: "control char 0x1f", in: "my-platform/\x1f1.0"},
+		{name: "del 0x7f", in: "my-platform/1.0\x7f"},
+		{name: "non-ascii utf8", in: "my-platform/1.0-β"},
+		{name: "over 128 bytes", in: strings.Repeat("a", MaxUserAgentBytes+1)},
+		{name: "trailing slash in product", in: "my-platform/"},
+		{name: "leading slash in product", in: "/1.0"},
+		{name: "multiple slashes in product", in: "my-platform/1.0/extra"},
+		{name: "colon injection outside comment", in: "my-platform:1.0"},
+		{name: "semicolon outside comment", in: "my-platform/1.0;extra"},
+		{name: "equals outside comment", in: "my-platform=1.0"},
+		{name: "unclosed comment", in: "my-platform/1.0 (unclosed"},
+		{name: "stray closing paren", in: "my-platform/1.0 extra)"},
+		{name: "missing space before comment", in: "my-platform/1.0(nospace)"},
+		{name: "missing space after comment", in: "(team)my-platform/1.0"},
+		{name: "trailing escape breaks comment close", in: `my-platform/1.0 (foo\)`},
+		{name: "tab inside comment", in: "my-platform/1.0 (bad\ttab)"},
+		{name: "del inside comment", in: "my-platform/1.0 (bad\x7fdel)"},
+		{name: "dquote inside token", in: `my"platform/1.0`},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			if err := ValidateUserAgent(tc.in); err == nil {
+				t.Fatalf("ValidateUserAgent(%q) = nil, want validation error", tc.in)
+			}
+		})
+	}
+}
+
+func TestAgentWithUserAgent(t *testing.T) {
+	if got := AgentWithUserAgent(ExporterToken, "v0.4.0", ""); got != "otel-bigqueryexporter/0.4.0" {
+		t.Errorf("AgentWithUserAgent(empty suffix) = %q, want %q", got, "otel-bigqueryexporter/0.4.0")
+	}
+	if got := AgentWithUserAgent(ExporterToken, "v0.4.0", "my-platform/1.0 (team-a)"); got != "otel-bigqueryexporter/0.4.0 my-platform/1.0 (team-a)" {
+		t.Errorf("AgentWithUserAgent(valid suffix) = %q, want primary first + suffix", got)
+	}
+	if got := AgentWithUserAgent(ExporterToken, "v0.4.0", "bad\r\nX-Inject: 1"); got != "otel-bigqueryexporter/0.4.0" {
+		t.Errorf("AgentWithUserAgent(invalid suffix) = %q, want bare primary agent", got)
+	}
+}

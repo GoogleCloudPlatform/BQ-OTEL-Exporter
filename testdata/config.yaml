@@ -130,6 +130,7 @@ bigquery/full:
   labels:
     environment: test
     team: observability
+  user_agent: my-platform/1.0
   write:
     max_request_bytes: 8388608
     max_row_bytes: 1048576

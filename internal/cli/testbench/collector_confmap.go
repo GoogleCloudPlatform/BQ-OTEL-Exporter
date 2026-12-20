@@ -1597,6 +1597,7 @@ func preserveResolvedCollectorStringPath(pathDesc string) bool {
 		".endpoint.url",
 		".endpoint.admin_url",
 		".endpoint.storage_url",
+		".user_agent",
 		".write.compression",
 		".redaction.mask_replacement",
 		".offload.bucket",
@@ -2321,6 +2322,7 @@ var bigQueryConfigTopLevelSections = map[string]struct{}{
 	"sending_queue":    {},
 	"timeout":          {},
 	"traces":           {},
+	"user_agent":       {},
 	"write":            {},
 }
 

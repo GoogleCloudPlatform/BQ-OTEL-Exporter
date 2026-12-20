@@ -83,6 +83,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"location":     {Since: "v0.0.1", Stability: stabilityStable},
 	"kms_key_name": {Since: "v0.0.1", Stability: stabilityStable},
 	"labels":       {Since: "v0.0.1", Stability: stabilityStable},
+	"user_agent":   {Since: "v0.4.0", Stability: stabilityStable},
 
 	"traces.table":                     {Since: "v0.0.1", Stability: stabilityStable},
 	"traces.partition_granularity":     {Since: "v0.2.0", Stability: stabilityStable},
