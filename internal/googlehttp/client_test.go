@@ -653,7 +653,7 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("mtls_and_non_default_universe_conflict_fails_newAPITransport", func(t *testing.T) {
+	t.Run("mtls_and_non_default_universe_conflict_fails_configureAPICertificate_and_newClient", func(t *testing.T) {
 		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
 		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
 		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
@@ -664,12 +664,12 @@ func TestDefaultTransportAndCertificateErrorPaths(t *testing.T) {
 				return &tls.Certificate{}, nil
 			}),
 		}
-		if err := configureAPICertificate(&http.Transport{}, opts); err != nil {
-			t.Fatalf("configureAPICertificate() with BaseRoundTripper unexpected error = %v", err)
+		if err := configureAPICertificate(&http.Transport{}, opts); err == nil || !strings.Contains(err.Error(), "mTLS") {
+			t.Fatalf("configureAPICertificate() error = %v, want mTLS/universe conflict error", err)
 		}
 		_, _, _, err := NewClient(context.Background(), nil, opts...)
 		if err == nil || !strings.Contains(err.Error(), "mTLS") {
-			t.Fatalf("NewClient() error = %v, want newAPITransport mTLS/universe conflict error", err)
+			t.Fatalf("NewClient() error = %v, want mTLS/universe conflict error", err)
 		}
 	})
 }
@@ -1742,44 +1742,55 @@ func TestWithTLSConfig(t *testing.T) {
 		}
 
 		t.Run("non_gdu_empty_endpoint_explicit_mtls_does_not_fail", func(t *testing.T) {
-			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
-			client, endpoint, cleanup, err := NewClient(
-				context.Background(), nil,
-				option.WithoutAuthentication(),
-				option.WithUniverseDomain("partner.example"),
-				WithTLSConfig(&tls.Config{
-					RootCAs:      pki.caPool,
-					Certificates: []tls.Certificate{pki.clientCert},
-					MinVersion:   tls.VersionTLS12,
-				}),
-			)
-			if err != nil {
-				t.Fatalf("NewClient(non-GDU, empty endpoint, explicit mTLS) error = %v", err)
-			}
-			cleanup()
-			if client == nil || endpoint != "" {
-				t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", client, endpoint)
-			}
+			tlsOpt := WithTLSConfig(&tls.Config{
+				RootCAs:      pki.caPool,
+				Certificates: []tls.Certificate{pki.clientCert},
+				MinVersion:   tls.VersionTLS12,
+			})
+			for _, mtlsMode := range []string{"auto", "always"} {
+				t.Run("mtls_"+mtlsMode, func(t *testing.T) {
+					t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", mtlsMode)
+					for _, authCase := range []struct {
+						name string
+						opt  option.ClientOption
+					}{
+						{name: "without_authentication", opt: option.WithoutAuthentication()},
+						{name: "with_auth_credentials", opt: option.WithAuthCredentials(creds)},
+					} {
+						t.Run(authCase.name, func(t *testing.T) {
+							client, endpoint, cleanup, err := NewClient(
+								context.Background(), nil,
+								authCase.opt,
+								option.WithUniverseDomain("partner.example"),
+								tlsOpt,
+							)
+							if err != nil {
+								t.Fatalf("NewClient(non-GDU, empty endpoint, explicit mTLS) error = %v", err)
+							}
+							cleanup()
+							if client == nil || endpoint != "" {
+								t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", client, endpoint)
+							}
 
-			client2, endpoint2, cleanup2, err := NewClient(
-				context.Background(), nil,
-				option.WithoutAuthentication(),
-				option.WithUniverseDomain("partner.example"),
-				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
-				internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
-				WithTLSConfig(&tls.Config{
-					RootCAs:      pki.caPool,
-					Certificates: []tls.Certificate{pki.clientCert},
-					MinVersion:   tls.VersionTLS12,
-				}),
-			)
-			if err != nil {
-				t.Fatalf("NewClient(non-GDU, default template, explicit mTLS) error = %v", err)
-			}
-			cleanup2()
-			if client2 == nil || endpoint2 != "https://storage.partner.example/storage/v1/" {
-				t.Fatalf("NewClient(non-GDU, default template) = (%v, %q), want non-nil client and %q",
-					client2, endpoint2, "https://storage.partner.example/storage/v1/")
+							client2, endpoint2, cleanup2, err := NewClient(
+								context.Background(), nil,
+								authCase.opt,
+								option.WithUniverseDomain("partner.example"),
+								internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+								internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+								tlsOpt,
+							)
+							if err != nil {
+								t.Fatalf("NewClient(non-GDU, default template, explicit mTLS) error = %v", err)
+							}
+							cleanup2()
+							if client2 == nil || endpoint2 != "https://storage.partner.example/storage/v1/" {
+								t.Fatalf("NewClient(non-GDU, default template) = (%v, %q), want non-nil client and %q",
+									client2, endpoint2, "https://storage.partner.example/storage/v1/")
+							}
+						})
+					}
+				})
 			}
 		})
 
@@ -2008,19 +2019,34 @@ func TestWithTLSConfig(t *testing.T) {
 				})
 			}
 
-			clientEmpty, endpointEmpty, cleanupEmpty, err := NewClient(
-				context.Background(), nil,
-				option.WithoutAuthentication(),
-				WithoutAmbientClientCert(),
-				option.WithUniverseDomain("partner.example"),
-				caOnlyTLS,
-			)
-			if err != nil {
-				t.Fatalf("NewClient(non-GDU, empty endpoint, WithoutAmbientClientCert) error = %v", err)
-			}
-			cleanupEmpty()
-			if clientEmpty == nil || endpointEmpty != "" {
-				t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", clientEmpty, endpointEmpty)
+			for _, authCase := range []struct {
+				name string
+				opt  option.ClientOption
+			}{
+				{name: "without_authentication", opt: option.WithoutAuthentication()},
+				{name: "with_auth_credentials", opt: option.WithAuthCredentials(creds)},
+			} {
+				t.Run(authCase.name+"_non_gdu_empty_endpoint", func(t *testing.T) {
+					for _, mtlsMode := range []string{"auto", "always"} {
+						t.Run("mtls_"+mtlsMode, func(t *testing.T) {
+							t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", mtlsMode)
+							clientEmpty, endpointEmpty, cleanupEmpty, err := NewClient(
+								context.Background(), nil,
+								authCase.opt,
+								WithoutAmbientClientCert(),
+								option.WithUniverseDomain("partner.example"),
+								caOnlyTLS,
+							)
+							if err != nil {
+								t.Fatalf("NewClient(non-GDU, empty endpoint, WithoutAmbientClientCert) error = %v", err)
+							}
+							cleanupEmpty()
+							if clientEmpty == nil || endpointEmpty != "" {
+								t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", clientEmpty, endpointEmpty)
+							}
+						})
+					}
+				})
 			}
 		})
 	})
@@ -2051,6 +2077,32 @@ func TestWithTLSConfig(t *testing.T) {
 		})
 		if len(withWithoutAmbient) != 3 {
 			t.Fatalf("TransportOptionsWithExplicitClientCert(WithoutAmbientClientCert) len = %d, want 3", len(withWithoutAmbient))
+		}
+		withNonGDU := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			option.WithUniverseDomain("partner.example"),
+			tlsOpt,
+		})
+		if gotEP, _ := inspectEndpointDialSettings(withNonGDU); gotEP != "https://partner.example" {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(non-GDU, empty endpoint) endpoint = %q, want %q", gotEP, "https://partner.example")
+		}
+		withNonGDUTemplate := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			option.WithUniverseDomain("partner.example"),
+			internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+			tlsOpt,
+		})
+		if gotEP, _ := inspectEndpointDialSettings(withNonGDUTemplate); gotEP != "https://storage.partner.example/storage/v1/" {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(non-GDU, template) endpoint = %q, want %q", gotEP, "https://storage.partner.example/storage/v1/")
+		}
+		withNonGDUExplicitEP := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			option.WithUniverseDomain("partner.example"),
+			option.WithEndpoint("https://custom.partner.example"),
+			tlsOpt,
+		})
+		if len(withNonGDUExplicitEP) != 5 {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(non-GDU, explicit endpoint) len = %d, want 5 (no extra endpoint pinned)", len(withNonGDUExplicitEP))
 		}
 		baseNoAmbient := &http.Transport{}
 		defer baseNoAmbient.CloseIdleConnections()
