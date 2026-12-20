@@ -21,6 +21,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
 	htransport "google.golang.org/api/transport/http"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -214,7 +215,7 @@ var newBigQueryHTTPClient = func(
 		return nil, nil, err
 	}
 	googlehttp.ApplyTLSConfig(base, opts)
-	authenticated, err := htransport.NewTransport(ctx, base, opts...)
+	authenticated, err := htransport.NewTransport(ctx, base, googlehttp.TransportOptionsWithExplicitClientCert(opts)...)
 	if err != nil {
 		base.CloseIdleConnections()
 		return nil, nil, err
@@ -230,13 +231,33 @@ var newDestinationAdmin = func(
 		return nil, err
 	}
 	bqOpts := []option.ClientOption{option.WithHTTPClient(httpClient)}
+	hasEndpoint := false
 	for _, opt := range opts {
 		if rt := reflect.TypeOf(opt); rt != nil {
-			name := rt.Name()
-			if name == "withEndpoint" || name == "withUniverseDomain" {
+			switch rt.Name() {
+			case "withEndpoint":
+				if rv := reflect.ValueOf(opt); rv.Kind() == reflect.String && rv.String() != "" {
+					hasEndpoint = true
+				}
+				bqOpts = append(bqOpts, opt)
+			case "withUniverseDomain":
 				bqOpts = append(bqOpts, opt)
 			}
 		}
+	}
+	if certSrc := googlehttp.ExplicitClientCertSource(opts); certSrc != nil {
+		if !hasEndpoint {
+			universe := googlehttp.ConfiguredUniverseDomain(opts)
+			if universe == "" {
+				universe = "googleapis.com"
+			}
+			defaultEndpoint := "https://bigquery." + universe + "/bigquery/v2/"
+			if universe == "googleapis.com" && googlehttp.IsMTLSAlwaysMode() {
+				defaultEndpoint = "https://bigquery.mtls.googleapis.com/bigquery/v2/"
+			}
+			bqOpts = append(bqOpts, option.WithEndpoint(defaultEndpoint))
+		}
+		bqOpts = append(bqOpts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
 	}
 	client, err := bq.NewClient(ctx, project, bqOpts...)
 	if err != nil {

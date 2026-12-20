@@ -61,6 +61,7 @@ func TestLoadConfig(t *testing.T) {
 					"environment": "test",
 					"team":        "observability",
 				}
+				cfg.UserAgent = "my-platform/1.0"
 				cfg.Traces = SignalConfig{
 					Table:                   "spans",
 					PartitionGranularity:    "HOUR",
@@ -2748,4 +2749,45 @@ func TestHasExplicitTLSSettingsCoversAllClientConfigFields(t *testing.T) {
 	walk("", reflect.ValueOf(&cfg).Elem(), func() bool {
 		return hasExplicitTLSSettings(cfg)
 	})
+}
+
+func TestConfigValidate_UserAgent(t *testing.T) {
+	t.Run("default empty user_agent is valid", func(t *testing.T) {
+		cfg := validConfig()
+		assert.Empty(t, cfg.UserAgent)
+		require.NoError(t, cfg.Validate())
+	})
+
+	for _, ua := range []string{
+		"my-platform/1.0",
+		"my-platform/1.0 (team-observability)",
+		strings.Repeat("a", 128),
+	} {
+		t.Run("valid/"+ua, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.UserAgent = ua
+			require.NoError(t, cfg.Validate())
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		ua   string
+	}{
+		{name: "crlf injection", ua: "my-platform/1.0\r\nX-Test: 1"},
+		{name: "nul byte", ua: "my-platform/1.0\x00"},
+		{name: "leading space", ua: " my-platform/1.0"},
+		{name: "trailing space", ua: "my-platform/1.0 "},
+		{name: "non-ascii", ua: "my-platform/1.0-β"},
+		{name: "too long", ua: strings.Repeat("a", 129)},
+		{name: "invalid header char", ua: "my-platform/1.0;injected"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.UserAgent = tc.ua
+			err := cfg.Validate()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "user_agent")
+		})
+	}
 }

@@ -206,6 +206,15 @@ type RunnerConfig struct {
 	// WarmupDuration overrides the warmup discard period before steady-state
 	// measurement (auto-populated when Soak is true and WarmupDuration is 0).
 	WarmupDuration time.Duration `json:"warmup_duration,omitempty"`
+	// FaultSchedule configures an optional deterministic fault-injection schedule
+	// (preset name such as "72h-ga", "smoke", or "collector-smoke", or a
+	// comma-separated list of <kind>@<interval> rules). Strictly OFF by default.
+	FaultSchedule string `json:"fault_schedule,omitempty"`
+	// ReconcileBQ enables end-of-run BigQuery reconciliation verifying 100% of
+	// admitted non-rejected records across otel_*_dedup views and otel_quarantine
+	// (row counts + sampled payload checksums), steady-state RSS drift (<5%), and
+	// unresolved_results == 0. Strictly OFF by default.
+	ReconcileBQ bool `json:"reconcile_bq,omitempty"`
 
 	ephemeralDatasetGenerated bool
 	maxBatches                int
@@ -417,6 +426,44 @@ func (c *RunnerConfig) Normalize() error {
 	}
 	if c.warmupMaxBatches < 0 {
 		return fmt.Errorf("warmup_max_batches %d must be >= 0", c.warmupMaxBatches)
+	}
+	if strings.TrimSpace(c.FaultSchedule) != "" {
+		sched, err := ParseFaultSchedule(c.FaultSchedule)
+		if err != nil {
+			return fmt.Errorf("fault_schedule: %w", err)
+		}
+		if sched.HasKind(FaultKindCollectorRestart) && c.Mode != ModeCollector {
+			return errors.New("fault_schedule rule collector_restart is supported only when mode is \"collector\"")
+		}
+		if isLiveSinkConfig(*c) && sched.HasKind(FaultKindCollectorRestart) && !c.ReconcileBQ {
+			return errors.New("fault_schedule rule collector_restart in live mode requires -reconcile-bq to verify end-to-end delivery across rolling restarts")
+		}
+		if sched.HasKind(FaultKindCredRefresh) && c.Mode != ModeBQFake {
+			return errors.New("fault_schedule rule cred_refresh is supported only when mode is \"bqfake\" (live GCP ADC/WIF rotates OAuth2 tokens automatically; external Collector processes cannot have synthetic credentials injected in-process)")
+		}
+		if isLiveSinkConfig(*c) {
+			for _, k := range []FaultEventKind{
+				FaultKindWrite429, FaultKindWrite503, FaultKindStreamDrop,
+				FaultKindGCS429, FaultKindGCS503,
+			} {
+				if sched.HasKind(k) {
+					return fmt.Errorf("fault_schedule rule %q is simulated only against bqfake/local offload (not mode \"live\" or --collector-allow-live; use preset \"72h-ga-live\" or an external egress proxy for live Write API/GCS faults)", k)
+				}
+			}
+		}
+		if sched.HasGCSFaults() {
+			if c.Mode == ModeCollector {
+				return errors.New("fault_schedule rules gcs_429 and gcs_503 are not supported in-process in mode \"collector\" (use an external egress fault proxy for live Collector GCS faults)")
+			}
+			if c.Mode == ModeBQFake && strings.TrimSpace(c.OffloadDir) == "" {
+				return errors.New("fault_schedule rules gcs_429 and gcs_503 require -offload-dir when mode is \"bqfake\"")
+			}
+		}
+		c.FaultSchedule = sched.Raw
+	}
+	if c.ReconcileBQ && c.TargetRate > 0 && c.Duration > 0 && float64(c.TargetRate)*c.Duration.Seconds() >= float64(warmupSeqOffset) {
+		return fmt.Errorf("reconcile_bq estimated steady-state volume (%.0f rows = rate %d/s * %s) reaches or exceeds the per-signal warmup sequence boundary (%d); lower -rate or shorten -duration per signal",
+			float64(c.TargetRate)*c.Duration.Seconds(), c.TargetRate, c.Duration, warmupSeqOffset)
 	}
 	if c.CollectorAllowLive && c.Mode != ModeCollector {
 		return errors.New("collector_allow_live is valid only when mode is \"collector\"")
@@ -869,6 +916,9 @@ func buildExporterConfig(cfg RunnerConfig, signal, fakeAddr string) (*bigqueryex
 		expCfg.Endpoint.Insecure = true
 		expCfg.Endpoint.WithoutAuthentication = true
 		expCfg.TimeoutSettings.Timeout = 10 * time.Second
+		if strings.TrimSpace(cfg.FaultSchedule) != "" {
+			expCfg.BackOffConfig.Enabled = true
+		}
 		expCfg.BackOffConfig.InitialInterval = 10 * time.Millisecond
 		expCfg.BackOffConfig.MaxInterval = 50 * time.Millisecond
 	} else {
@@ -1234,44 +1284,47 @@ func (t TelemetrySnapshot) rawAppendWaitSumSeconds() float64 {
 
 // SignalResult captures the benchmark measurements for one signal or combined run.
 type SignalResult struct {
-	Signal                        string                `json:"signal"`
-	Mode                          string                `json:"mode"`
-	WorkloadProfile               string                `json:"workload_profile,omitempty"`
-	StreamPoolSize                int                   `json:"stream_pool_size"`
-	ConnectionPoolSize            int                   `json:"connection_pool_size"`
-	Workers                       int                   `json:"workers"`
-	BatchSize                     int                   `json:"batch_size"`
-	PayloadBytes                  int                   `json:"payload_bytes"`
-	Redaction                     bool                  `json:"redaction"`
-	Backpressure                  bool                  `json:"backpressure"`
-	ElapsedSeconds                float64               `json:"elapsed_seconds"`
-	BatchesAttempted              int64                 `json:"batches_attempted"`
-	BatchesSucceeded              int64                 `json:"batches_succeeded"`
-	BatchesFailed                 int64                 `json:"batches_failed"`
-	RecordsAttempted              int64                 `json:"records_attempted"`
-	RecordsSubmitted              int64                 `json:"records_submitted"`
-	DeliveredRows                 int64                 `json:"delivered_rows,omitempty"`
-	MatchedRows                   int64                 `json:"matched_rows,omitempty"`
-	MissingRows                   int64                 `json:"missing_rows,omitempty"`
-	UnexpectedRows                int64                 `json:"unexpected_rows,omitempty"`
-	Reconciled                    bool                  `json:"reconciled,omitempty"`
-	UniqueDeliveryVerified        bool                  `json:"unique_delivery_verified,omitempty"`
-	ObservedUncertainCommitFaults int64                 `json:"observed_uncertain_commit_faults,omitempty"`
-	ObservedUncertainCommitRows   int64                 `json:"observed_uncertain_commit_rows,omitempty"`
-	ObservedDelayedAckFaults      int64                 `json:"observed_delayed_ack_faults,omitempty"`
-	UnexplainedReplayRows         int64                 `json:"unexplained_replay_rows,omitempty"`
-	AchievedRowsPerSec            float64               `json:"achieved_rows_per_sec"`
-	WireMBPerSec                  float64               `json:"wire_mb_per_sec"`
-	BytesPerRow                   float64               `json:"bytes_per_row"`
-	BytesPerRowUnavailable        bool                  `json:"bytes_per_row_unavailable,omitempty"`
-	AttemptedBytesPerAckedRow     float64               `json:"attempted_bytes_per_acked_row,omitempty"`
-	IncompleteDrain               bool                  `json:"incomplete_drain,omitempty"`
-	DrainWarning                  string                `json:"drain_warning,omitempty"`
-	Latency                       LatencySummary        `json:"latency"`
-	Memory                        MemorySummary         `json:"memory"`
-	Telemetry                     TelemetrySnapshot     `json:"telemetry"`
-	ByteLayers                    *ByteLayersSummary    `json:"byte_layers,omitempty"`
-	FieldFamilyBytes              *FieldFamilyBreakdown `json:"field_family_bytes,omitempty"`
+	Signal                        string                   `json:"signal"`
+	Mode                          string                   `json:"mode"`
+	WorkloadProfile               string                   `json:"workload_profile,omitempty"`
+	StreamPoolSize                int                      `json:"stream_pool_size"`
+	ConnectionPoolSize            int                      `json:"connection_pool_size"`
+	Workers                       int                      `json:"workers"`
+	BatchSize                     int                      `json:"batch_size"`
+	PayloadBytes                  int                      `json:"payload_bytes"`
+	Redaction                     bool                     `json:"redaction"`
+	Backpressure                  bool                     `json:"backpressure"`
+	ElapsedSeconds                float64                  `json:"elapsed_seconds"`
+	BatchesAttempted              int64                    `json:"batches_attempted"`
+	BatchesSucceeded              int64                    `json:"batches_succeeded"`
+	BatchesFailed                 int64                    `json:"batches_failed"`
+	RecordsAttempted              int64                    `json:"records_attempted"`
+	RecordsSubmitted              int64                    `json:"records_submitted"`
+	DeliveredRows                 int64                    `json:"delivered_rows,omitempty"`
+	MatchedRows                   int64                    `json:"matched_rows,omitempty"`
+	MissingRows                   int64                    `json:"missing_rows,omitempty"`
+	UnexpectedRows                int64                    `json:"unexpected_rows,omitempty"`
+	Reconciled                    bool                     `json:"reconciled,omitempty"`
+	UniqueDeliveryVerified        bool                     `json:"unique_delivery_verified,omitempty"`
+	ObservedUncertainCommitFaults int64                    `json:"observed_uncertain_commit_faults,omitempty"`
+	ObservedUncertainCommitRows   int64                    `json:"observed_uncertain_commit_rows,omitempty"`
+	ObservedDelayedAckFaults      int64                    `json:"observed_delayed_ack_faults,omitempty"`
+	UnexplainedReplayRows         int64                    `json:"unexplained_replay_rows,omitempty"`
+	RestartUnobservedAcks         int64                    `json:"restart_unobserved_acks,omitempty"`
+	AchievedRowsPerSec            float64                  `json:"achieved_rows_per_sec"`
+	WireMBPerSec                  float64                  `json:"wire_mb_per_sec"`
+	BytesPerRow                   float64                  `json:"bytes_per_row"`
+	BytesPerRowUnavailable        bool                     `json:"bytes_per_row_unavailable,omitempty"`
+	AttemptedBytesPerAckedRow     float64                  `json:"attempted_bytes_per_acked_row,omitempty"`
+	IncompleteDrain               bool                     `json:"incomplete_drain,omitempty"`
+	DrainWarning                  string                   `json:"drain_warning,omitempty"`
+	Latency                       LatencySummary           `json:"latency"`
+	Memory                        MemorySummary            `json:"memory"`
+	Telemetry                     TelemetrySnapshot        `json:"telemetry"`
+	ByteLayers                    *ByteLayersSummary       `json:"byte_layers,omitempty"`
+	FieldFamilyBytes              *FieldFamilyBreakdown    `json:"field_family_bytes,omitempty"`
+	FaultScheduleSummary          *FaultScheduleSummary    `json:"fault_schedule_summary,omitempty"`
+	BQReconciliation              *BQReconciliationSummary `json:"bq_reconciliation,omitempty"`
 }
 
 // MarshalJSON preserves omitempty on MatchedRows for unreconciled zero values
@@ -1294,15 +1347,16 @@ func (r SignalResult) MarshalJSON() ([]byte, error) {
 
 // BenchmarkReport aggregates one or more SignalResults from a run or sweep.
 type BenchmarkReport struct {
-	Timestamp               string         `json:"timestamp"`
-	GoVersion               string         `json:"go_version"`
-	GOOS                    string         `json:"goos"`
-	GOARCH                  string         `json:"goarch"`
-	NumCPU                  int            `json:"num_cpu"`
-	GOMAXPROCS              int            `json:"gomaxprocs,omitempty"`
-	Config                  RunnerConfig   `json:"config"`
-	EphemeralDatasetDeleted bool           `json:"ephemeral_dataset_deleted,omitempty"`
-	Results                 []SignalResult `json:"results"`
+	Timestamp               string                   `json:"timestamp"`
+	GoVersion               string                   `json:"go_version"`
+	GOOS                    string                   `json:"goos"`
+	GOARCH                  string                   `json:"goarch"`
+	NumCPU                  int                      `json:"num_cpu"`
+	GOMAXPROCS              int                      `json:"gomaxprocs,omitempty"`
+	Config                  RunnerConfig             `json:"config"`
+	EphemeralDatasetDeleted bool                     `json:"ephemeral_dataset_deleted,omitempty"`
+	Results                 []SignalResult           `json:"results"`
+	BQReconciliation        *BQReconciliationSummary `json:"bq_reconciliation,omitempty"`
 }
 
 // Run executes the benchmark specified by cfg and returns a structured report.
@@ -1374,15 +1428,19 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 
 	var runErr error
 	for _, sig := range cfg.Signals {
+		sigCfg := cfg
+		if isLiveSinkConfig(sigCfg) {
+			sigCfg.liveRunBaseTime = time.Now().UTC().Truncate(time.Second)
+		}
 		var (
 			res             SignalResult
 			firstConsumeErr error
 			err             error
 		)
-		if cfg.Mode == ModeCollector {
-			res, firstConsumeErr, err = runCollectorSingleSignal(ctx, cfg, sig)
+		if sigCfg.Mode == ModeCollector {
+			res, firstConsumeErr, err = runCollectorSingleSignal(ctx, sigCfg, sig)
 		} else {
-			res, firstConsumeErr, err = runSingleSignal(ctx, cfg, sig)
+			res, firstConsumeErr, err = runSingleSignal(ctx, sigCfg, sig)
 		}
 		if res.Signal != "" {
 			report.Results = append(report.Results, res)
@@ -1393,8 +1451,16 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 		if ctx.Err() != nil {
 			return report, fmt.Errorf("benchmark signal %s interrupted before completion: %w", sig, ctx.Err())
 		}
-		if sigErr := checkSignalResultLossless(cfg, sig, res, firstConsumeErr); sigErr != nil && runErr == nil {
+		if sigErr := checkSignalResultLossless(sigCfg, sig, res, firstConsumeErr); sigErr != nil && runErr == nil {
 			runErr = sigErr
+		}
+	}
+	if cfg.ReconcileBQ {
+		report.BQReconciliation = aggregateBQReconciliations(cfg, report.Results)
+		// -allow-partial-failures treats BigQuery reconciliation failures as
+		// non-fatal while preserving them in report.BQReconciliation.Failures.
+		if report.BQReconciliation != nil && !report.BQReconciliation.Passed && !cfg.AllowPartialFailures && runErr == nil {
+			runErr = fmt.Errorf("BigQuery reconciliation failed: %s", strings.Join(report.BQReconciliation.Failures, "; "))
 		}
 	}
 	if runErr != nil {
@@ -1404,7 +1470,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (report *BenchmarkReport, retErr
 }
 
 func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, firstConsumeErr error) error {
-	if res.Latency.Samples == 0 || res.BatchesSucceeded == 0 || res.RecordsSubmitted == 0 || res.Telemetry.AcknowledgedRows == 0 || ((res.Mode == ModeCollector || res.Mode == ModeBQFake) && res.DeliveredRows == 0) {
+	if res.RestartUnobservedAcks < 0 {
+		return fmt.Errorf("benchmark signal %s has invalid restart_unobserved_acks=%d", sig, res.RestartUnobservedAcks)
+	}
+	if res.Latency.Samples == 0 || res.BatchesSucceeded == 0 || res.RecordsSubmitted == 0 || (res.Telemetry.AcknowledgedRows+res.RestartUnobservedAcks) == 0 || ((res.Mode == ModeCollector || res.Mode == ModeBQFake) && res.DeliveredRows == 0) {
 		sigErr := fmt.Errorf("benchmark signal %s acknowledged 0 rows or completed 0 batches (samples=%d, batches_attempted=%d, batches_succeeded=%d, batches_failed=%d, submitted=%d, rejected=%d, acked=%d, delivered=%d)",
 			sig, res.Latency.Samples, res.BatchesAttempted, res.BatchesSucceeded, res.BatchesFailed, res.RecordsSubmitted, res.Telemetry.RejectedRows, res.Telemetry.AcknowledgedRows, res.DeliveredRows)
 		if firstConsumeErr != nil {
@@ -1422,11 +1491,43 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 		return sigErr
 	}
 	if !cfg.AllowPartialFailures {
-		faultSimConfigured := cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0
-		observedFaultOrRetry := res.Telemetry.Retries > 0 || res.ObservedUncertainCommitFaults > 0
-		replayAllowed := faultSimConfigured && res.UniqueDeliveryVerified && observedFaultOrRetry
+		faultSimConfigured := cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0 || strings.TrimSpace(cfg.FaultSchedule) != ""
+		var (
+			schedReplayEvents int64
+			restartsCompleted int64
+		)
+		if res.FaultScheduleSummary != nil {
+			restartsCompleted = res.FaultScheduleSummary.RestartsCompleted
+			schedReplayEvents = restartsCompleted +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindStreamDrop)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite429)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite503)]
+		}
+		observedFaultOrRetry := res.Telemetry.Retries > 0 || res.ObservedUncertainCommitFaults > 0 || schedReplayEvents > 0
+		liveBQRecVerified := false
+		if isLiveSinkConfig(cfg) && cfg.ReconcileBQ && res.BQReconciliation != nil && res.BQReconciliation.Passed {
+			for _, tbl := range res.BQReconciliation.Tables {
+				if tbl.Signal == sig && strings.HasSuffix(tbl.Table, "_dedup") &&
+					tbl.Passed &&
+					tbl.SampledChecksums > 0 &&
+					tbl.MatchedChecksums == tbl.SampledChecksums &&
+					tbl.ExpectedRows == max(int64(0), res.RecordsSubmitted-res.Telemetry.QuarantinedRows) &&
+					tbl.ObservedRows == tbl.ExpectedRows {
+					liveBQRecVerified = true
+					break
+				}
+			}
+		}
+		restartAckVerified := restartsCompleted > 0 &&
+			res.RestartUnobservedAcks > 0 &&
+			(res.UniqueDeliveryVerified || liveBQRecVerified) &&
+			res.Telemetry.AcknowledgedRows+res.RestartUnobservedAcks == res.RecordsSubmitted
+		replayAllowed := (faultSimConfigured && res.UniqueDeliveryVerified && observedFaultOrRetry) ||
+			(liveBQRecVerified && observedFaultOrRetry)
 		ackMismatch := res.Telemetry.AcknowledgedRows != res.RecordsSubmitted
-		if replayAllowed {
+		if res.RestartUnobservedAcks > 0 {
+			ackMismatch = !restartAckVerified
+		} else if replayAllowed {
 			ackMismatch = res.Telemetry.AcknowledgedRows < res.RecordsSubmitted ||
 				res.Telemetry.AcknowledgedRows > res.DeliveredRows+res.Telemetry.ReplayedRows
 		}
@@ -1434,8 +1535,14 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 			(res.DeliveredRows != res.RecordsSubmitted || res.MissingRows > 0 || res.UnexpectedRows > 0)) ||
 			ackMismatch
 		maxAllowedReplays := res.ObservedUncertainCommitRows
-		if res.ObservedDelayedAckFaults > 0 && res.Telemetry.Retries > 0 && res.BatchSize > 0 {
+		if (res.ObservedDelayedAckFaults > 0 || liveBQRecVerified) && res.Telemetry.Retries > 0 && res.BatchSize > 0 {
 			maxAllowedReplays += res.Telemetry.Retries * int64(res.BatchSize)
+		}
+		if res.FaultScheduleSummary != nil && res.BatchSize > 0 {
+			maxAllowedReplays += res.FaultScheduleSummary.RestartsCompleted * int64(max(1, res.Workers)) * int64(res.BatchSize)
+			maxAllowedReplays += (res.FaultScheduleSummary.InjectedByKind[string(FaultKindStreamDrop)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite429)] +
+				res.FaultScheduleSummary.InjectedByKind[string(FaultKindWrite503)]) * int64(res.BatchSize)
 		}
 		unexpectedReplay := res.UnexplainedReplayRows > 0 ||
 			(res.Telemetry.ReplayedRows != 0 && (!replayAllowed || res.Telemetry.ReplayedRows > maxAllowedReplays))
@@ -1450,6 +1557,9 @@ func checkSignalResultLossless(cfg RunnerConfig, sig string, res SignalResult, f
 				sigErr = errors.Join(sigErr, firstConsumeErr)
 			}
 			return sigErr
+		}
+		if cfg.ReconcileBQ && res.BQReconciliation != nil && !res.BQReconciliation.Passed {
+			return fmt.Errorf("benchmark signal %s failed BigQuery reconciliation: %s", sig, strings.Join(res.BQReconciliation.Failures, "; "))
 		}
 	}
 	return nil
@@ -1538,6 +1648,9 @@ func RunStreamPoolSweep(ctx context.Context, cfg RunnerConfig, streamPoolSizes [
 		if err != nil {
 			return combined, err
 		}
+	}
+	if cfg.ReconcileBQ {
+		combined.BQReconciliation = aggregateBQReconciliations(cfg, combined.Results)
 	}
 	return combined, nil
 }
@@ -2831,6 +2944,28 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		fakeAddr = fakeSrv.Addr()
 	}
 
+	var (
+		faultSched *FaultSchedule
+		err        error
+	)
+	if strings.TrimSpace(cfg.FaultSchedule) != "" {
+		faultSched, err = ParseFaultSchedule(cfg.FaultSchedule)
+		if err != nil {
+			return SignalResult{}, nil, fmt.Errorf("parsing fault_schedule: %w", err)
+		}
+	}
+
+	var credSource *rotatingOAuthTokenSource
+	if fakeSrv != nil && faultSched != nil && faultSched.HasKind(FaultKindCredRefresh) {
+		credSource = newRotatingOAuthTokenSource(nil)
+		authProxy, proxyErr := startBQFakeAuthProxy(fakeAddr, credSource)
+		if proxyErr != nil {
+			return SignalResult{}, nil, proxyErr
+		}
+		defer authProxy.Close()
+		fakeAddr = authProxy.Addr()
+	}
+
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	defer func() { _ = mp.Shutdown(context.Background()) }()
@@ -2845,6 +2980,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	// allocation panic cannot leak started exporter background goroutines.
 	var (
 		localOffloader      *offload.Offloader
+		faultBlobStore      *faultingBlobStore
 		localRedactor       *redact.Redactor
 		offloadPayloads     atomic.Int64
 		offloadBytes        atomic.Int64
@@ -2853,7 +2989,11 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		localRedactedValues atomic.Int64
 	)
 	if cfg.OffloadDir != "" {
-		store := &localDirBlobStore{rootDir: cfg.OffloadDir}
+		var store offload.BlobStore = &localDirBlobStore{rootDir: cfg.OffloadDir}
+		if faultSched != nil {
+			faultBlobStore = newFaultingBlobStore(store)
+			store = faultBlobStore
+		}
 		localOffloader, err = offload.New(store, offload.Options{
 			Bucket:         "local-offload-bench",
 			Prefix:         "otel-offload",
@@ -3049,8 +3189,12 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	if expCfg.Redaction.Enabled {
 		keyRedactor, keyPredictOK = buildBenchRedactor(expCfg.Redaction)
 	}
+	effectiveLimits := transformLimitsFromExporterConfig(expCfg.Limits)
+	digestOffloader := newDigestOnlyPayloadOffloader(expCfg.Offload)
 	traceKeyOpts := traceKeyRecordOptions{
-		redactor: keyRedactor,
+		redactor:         keyRedactor,
+		limits:           effectiveLimits,
+		payloadOffloader: digestOffloader,
 	}
 	logKeyOpts := logKeyRecordOptions{
 		logNameAttr:        expCfg.Logs.LogNameAttribute,
@@ -3058,13 +3202,16 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		synthesizeInsertID: expCfg.Logs.SynthesizeInsertID,
 		predictDerivedTag:  keyPredictOK,
 		redactor:           keyRedactor,
+		limits:             effectiveLimits,
+		payloadOffloader:   digestOffloader,
 	}
 	metricKeyOpts := metricKeyRecordOptions{
 		predictDerivedTag: keyPredictOK,
 		redactor:          keyRedactor,
+		limits:            effectiveLimits,
 	}
 
-	runWorkers := func(windowDuration time.Duration, maxWindowBatches int, epochOffset uint64, phaseSubmitted *bqfake.SubmittedKeySet) {
+	runWorkers := func(windowDuration time.Duration, maxWindowBatches int, epochOffset uint64, phaseSubmitted *bqfake.SubmittedKeySet, phaseSamples *reconcileSampleTracker) {
 		runCtx, cancelRun := context.WithTimeout(ctx, windowDuration)
 		defer cancelRun()
 
@@ -3179,6 +3326,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 						dispatchedTraces  ptrace.Traces
 						dispatchedLogs    plog.Logs
 						dispatchedMetrics pmetric.Metrics
+						pendingSamples    []pendingSampleSlot
 					)
 					d := uint64(wSeq - 1)
 					switch signal {
@@ -3215,7 +3363,11 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								localRedactedKeys.Add(int64(keys))
 								localRedactedValues.Add(int64(vals))
 							}
-							consumeErr = offloadTraceBatch(callCtx, localOffloader, cloned)
+							if faultBlobStore != nil {
+								consumeErr = offloadTraceBatchWithFaultRetry(callCtx, localOffloader, cloned)
+							} else {
+								consumeErr = offloadTraceBatch(callCtx, localOffloader, cloned)
+							}
 							td = cloned
 						} else if !cfg.UniquePayloads && batchRecords > 0 {
 							epoch := d / uint64(len(mySlots))
@@ -3223,6 +3375,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							stampTracesTreeEpoch(td, genBaseTime, treeStride, treeDelta, &dispatchSeq)
 						}
 						if consumeErr == nil {
+							if phaseSamples != nil {
+								pendingSamples = prepareReconcileTraceSamples(phaseSamples, td, traceKeyOpts)
+							}
 							consumeDispatched = true
 							dispatchedTraces = td
 							consumeErr = tracesExp.ConsumeTraces(callCtx, td)
@@ -3261,7 +3416,11 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								localRedactedKeys.Add(int64(keys))
 								localRedactedValues.Add(int64(vals))
 							}
-							consumeErr = offloadLogBatch(callCtx, localOffloader, cloned)
+							if faultBlobStore != nil {
+								consumeErr = offloadLogBatchWithFaultRetry(callCtx, localOffloader, cloned)
+							} else {
+								consumeErr = offloadLogBatch(callCtx, localOffloader, cloned)
+							}
 							ld = cloned
 						} else if !cfg.UniquePayloads && batchRecords > 0 {
 							epoch := d / uint64(len(mySlots))
@@ -3269,6 +3428,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							stampLogsTreeEpoch(ld, genBaseTime, treeStride, treeDelta, &dispatchSeq, cfg.UpstreamInsertID)
 						}
 						if consumeErr == nil {
+							if phaseSamples != nil {
+								pendingSamples = prepareReconcileLogSamples(phaseSamples, ld, logKeyOpts)
+							}
 							consumeDispatched = true
 							dispatchedLogs = ld
 							consumeErr = logsExp.ConsumeLogs(callCtx, ld)
@@ -3292,6 +3454,9 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 								stampMetricsTreeEpoch(md, genBaseTime, treeStride, treeDelta, &dispatchSeq)
 							}
 						}
+						if phaseSamples != nil {
+							pendingSamples = prepareReconcileMetricSamples(phaseSamples, md, metricKeyOpts)
+						}
 						consumeDispatched = true
 						dispatchedMetrics = md
 						consumeErr = metricsExp.ConsumeMetrics(callCtx, md)
@@ -3300,6 +3465,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 					elapsedMs := float64(time.Since(t0).Microseconds()) / 1000.0
 
 					if consumeErr != nil {
+						phaseSamples.DiscardPending(pendingSamples)
 						if ctx.Err() != nil && (errors.Is(consumeErr, context.DeadlineExceeded) || errors.Is(consumeErr, context.Canceled)) {
 							return
 						}
@@ -3325,6 +3491,17 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 							recordDispatchedLogsKeys(workerSubmitted, dispatchedLogs, logKeyOpts)
 						case "metrics":
 							recordDispatchedMetricsKeys(workerSubmitted, dispatchedMetrics, metricKeyOpts)
+						}
+					}
+					if phaseSamples != nil {
+						phaseSamples.CommitPending(pendingSamples)
+						switch signal {
+						case "traces":
+							recordTracesEventBounds(phaseSamples, dispatchedTraces)
+						case "logs":
+							recordLogsEventBounds(phaseSamples, dispatchedLogs)
+						case "metrics":
+							recordMetricsEventBounds(phaseSamples, dispatchedMetrics)
 						}
 					}
 
@@ -3365,7 +3542,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			warmupSubmitted = bqfake.NewSubmittedKeySet()
 		}
 		dispatchSeq.Store(warmupAccessLogSeqOffset)
-		runWorkers(cfg.WarmupDuration, cfg.warmupMaxBatches, warmupEpochOffset, warmupSubmitted)
+		runWorkers(cfg.WarmupDuration, cfg.warmupMaxBatches, warmupEpochOffset, warmupSubmitted, nil)
 		if panicErr != nil {
 			_ = shutdownExporter()
 			return SignalResult{}, firstConsumeErr, panicErr
@@ -3486,13 +3663,97 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	}
 
 	var (
-		beforeSnap      bqfake.TableStatsSnapshot
-		steadySubmitted *bqfake.SubmittedKeySet
+		beforeSnap           bqfake.TableStatsSnapshot
+		quarantineBeforeSnap bqfake.TableStatsSnapshot
+		steadySubmitted      *bqfake.SubmittedKeySet
+		sampleTracker        *reconcileSampleTracker
+		quarantineTable      = strings.TrimSpace(expCfg.Quarantine.Table)
+		quarantineTableKey   string
 	)
+	if quarantineTable == "" {
+		quarantineTable = "otel_quarantine"
+	}
+	quarantineTableKey = bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, quarantineTable)
 	if fakeSrv != nil {
 		fakeSrv.BeginUniqueAckedPhase(targetTableKey)
 		beforeSnap = fakeSrv.TableStatsSnapshotForTable(targetTableKey)
+		quarantineBeforeSnap = fakeSrv.TableStatsSnapshotForTable(quarantineTableKey)
 		steadySubmitted = bqfake.NewSubmittedKeySet()
+	}
+	if cfg.ReconcileBQ {
+		sampleTracker = newReconcileSampleTrackerForSignal(signal, targetTableKey, defaultReconcileMaxSamples)
+		if fakeSrv != nil {
+			fakeSrv.SetOnRowCommitted(sampleTracker.ObserveCommittedRow)
+			defer fakeSrv.SetOnRowCommitted(nil)
+		}
+	}
+
+	var (
+		faultRunner      *faultScheduleRunner
+		stopFaults       = func() {}
+		faultPhaseCtx    context.Context
+		cancelFaultPhase context.CancelFunc
+	)
+	if faultSched != nil {
+		if cfg.Duration > 0 {
+			faultPhaseCtx, cancelFaultPhase = context.WithTimeout(signalCtx, cfg.Duration)
+		} else {
+			faultPhaseCtx, cancelFaultPhase = context.WithCancel(signalCtx)
+		}
+		defer cancelFaultPhase()
+		cb := faultScheduleCallbacks{}
+		if credSource != nil {
+			cb.onCredRefresh = credSource.Rotate
+		}
+		if fakeSrv != nil {
+			cb.onWrite429 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
+				}
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultResourceExhausted,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
+			}
+			cb.onWrite503 = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
+				}
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultUnavailable,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
+			}
+			cb.onStreamDrop = func(context.Context) (bool, error) {
+				if fakeSrv.PendingFaultsForTable(targetTableKey) != 0 {
+					return false, nil
+				}
+				fakeSrv.EnqueueFault(bqfake.Fault{
+					Mode:  bqfake.FaultStreamClosed,
+					Table: targetTableKey,
+					Ctx:   faultPhaseCtx,
+				})
+				return true, nil
+			}
+		}
+		if faultBlobStore != nil {
+			// GCS faults are recorded only when actually consumed by WriteObject
+			// (synced via faultRunner.SetObservedInjected after runWorkers), not
+			// when merely queued.
+			cb.onGCS429 = func(context.Context) (bool, error) {
+				faultBlobStore.EnqueueHTTPFault(http.StatusTooManyRequests)
+				return false, nil
+			}
+			cb.onGCS503 = func(context.Context) (bool, error) {
+				faultBlobStore.EnqueueHTTPFault(http.StatusServiceUnavailable)
+				return false, nil
+			}
+		}
+		faultRunner = newFaultScheduleRunner(faultSched, cb)
 	}
 
 	runtime.GC()
@@ -3501,7 +3762,27 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	cpuBefore, _ := readProcessCPUAndRSS()
 
 	startWall := time.Now()
-	runWorkers(cfg.Duration, cfg.maxBatches, 0, steadySubmitted)
+	if faultRunner != nil {
+		stopFaults = faultRunner.Start(faultPhaseCtx)
+		defer stopFaults()
+	}
+	runWorkers(cfg.Duration, cfg.maxBatches, 0, steadySubmitted, sampleTracker)
+	stopFaults()
+	if cancelFaultPhase != nil {
+		cancelFaultPhase()
+	}
+	if faultBlobStore != nil {
+		faultBlobStore.ClearPending()
+		if faultRunner != nil && faultSched != nil {
+			c429, c503 := faultBlobStore.ConsumedCounts()
+			if faultSched.HasKind(FaultKindGCS429) {
+				faultRunner.SetObservedInjected(FaultKindGCS429, c429)
+			}
+			if faultSched.HasKind(FaultKindGCS503) {
+				faultRunner.SetObservedInjected(FaultKindGCS503, c503)
+			}
+		}
+	}
 	if panicErr != nil {
 		_ = shutdownExporter()
 		return SignalResult{}, firstConsumeErr, panicErr
@@ -3591,12 +3872,16 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 	if ackedRows > 0 {
 		attemptedBytesPerAckedRow = float64(telem.AppendBytesTotal) / float64(ackedRows)
 	}
+	var faultSummary *FaultScheduleSummary
+	if faultRunner != nil {
+		faultSummary = faultRunner.Summary()
+	}
 	if fakeSrv != nil {
-		faultSimConfigured := cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0
+		faultSimConfigured := cfg.SimulateThrottleEvery > 0 || cfg.SimulateAckDelay > 0 || faultSched != nil
 		observedUncertainCommitFaults = max(int64(0), afterSnap.TriggeredUncertainCommitFaults-beforeSnap.TriggeredUncertainCommitFaults)
 		observedUncertainCommitRows = max(int64(0), afterSnap.TriggeredUncertainCommitRows-beforeSnap.TriggeredUncertainCommitRows)
 		observedDelayedAckFaults = max(int64(0), afterSnap.TriggeredDelayedAckFaults-beforeSnap.TriggeredDelayedAckFaults)
-		replayTolerance := faultSimConfigured && (telem.Retries > 0 || observedUncertainCommitFaults > 0)
+		replayTolerance := faultSimConfigured && (telem.Retries > 0 || observedUncertainCommitFaults > 0 || (faultSummary != nil && faultSummary.TotalInjected > 0))
 		committedRows := max(int64(0), afterSnap.AckedRows-beforeSnap.AckedRows)
 		rawUniqueRows := max(int64(0), afterSnap.UniqueAckedRows-beforeSnap.UniqueAckedRows)
 		rawUniqueBytes := max(int64(0), afterSnap.UniqueAckedBytes-beforeSnap.UniqueAckedBytes)
@@ -3674,6 +3959,60 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		numGCDelta = memAfter.NumGC - memBefore.NumGC
 	}
 
+	var bqRec *BQReconciliationSummary
+	if cfg.ReconcileBQ {
+		if fakeSrv != nil {
+			quarantineAfterSnap := fakeSrv.TableStatsSnapshotForTable(quarantineTableKey)
+			observedQuarantined := max(int64(0), quarantineAfterSnap.AckedRows-quarantineBeforeSnap.AckedRows)
+			samples, matchedSamples := sampleTracker.VerifyObservedChecksums()
+			bqRec = buildBQFakeReconciliationSummary(
+				cfg, signal, targetTable, expCfg.Quarantine.Table,
+				submitted, deliveredRows, missingRows, unexpectedRows,
+				telem.QuarantinedRows, observedQuarantined,
+				samples, matchedSamples,
+				nil, false,
+				telem.UnresolvedResults,
+			)
+		} else {
+			winStart := startWall.UTC().Add(-5 * time.Minute)
+			winEnd := time.Now().UTC().Add(5 * time.Minute)
+			if minTS, maxTS, ok := sampleTracker.EventTimeBounds(); ok {
+				winStart = minTS.Add(-time.Second)
+				winEnd = maxTS.Add(time.Second)
+			}
+			recSum, recErr := reconcileBigQueryREST(ctx, cfg, []bqReconcileSignalInput{
+				{
+					Signal:                  signal,
+					Table:                   targetTable,
+					QuarantineTable:         expCfg.Quarantine.Table,
+					QuarantineEnabled:       expCfg.Quarantine.Enabled,
+					ExpectedAdmittedRows:    submitted,
+					ExpectedQuarantinedRows: telem.QuarantinedRows,
+					Samples:                 sampleTracker.Samples(),
+					WindowStart:             winStart,
+					WindowEnd:               winEnd,
+					UnresolvedResults:       telem.UnresolvedResults,
+				},
+			}, startWall.UTC(), time.Now().UTC().Add(5*time.Minute))
+			if recErr != nil {
+				bqRec = &BQReconciliationSummary{
+					Enabled:   true,
+					Passed:    false,
+					Source:    "bigquery",
+					ProjectID: cfg.ProjectID,
+					DatasetID: cfg.DatasetID,
+					Failures:  []string{ensureSanitizedAdminError(recErr, "BigQuery reconciliation query failed").Error()},
+				}
+			} else {
+				bqRec = recSum
+			}
+		}
+		if bqRec != nil && sampleTracker.HasWarmupCollision() {
+			bqRec.Passed = false
+			bqRec.Failures = append(bqRec.Failures, fmt.Sprintf("%s steady-state event timestamps collided with warmup substep boundary (seq >= %d)", signal, warmupSeqOffset))
+		}
+	}
+
 	res := SignalResult{
 		Signal:                        signal,
 		Mode:                          cfg.Mode,
@@ -3721,9 +4060,15 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 			CPUCoresUsed:         round2(cpuCoresUsed),
 			CPUCoresPer10kRowsS:  round2(cpuCoresPer10k),
 		},
-		Telemetry:        telem,
-		ByteLayers:       byteLayers,
-		FieldFamilyBytes: fieldBreakdown,
+		Telemetry:            telem,
+		ByteLayers:           byteLayers,
+		FieldFamilyBytes:     fieldBreakdown,
+		FaultScheduleSummary: faultSummary,
+		BQReconciliation:     bqRec,
+	}
+	if faultRunner != nil && faultRunner.FirstError() != nil && !cfg.AllowPartialFailures {
+		fErr := faultRunner.FirstError()
+		return res, errors.Join(firstConsumeErr, fErr), fErr
 	}
 	if satErr != nil {
 		return res, errors.Join(firstConsumeErr, satErr), satErr
@@ -3834,8 +4179,10 @@ type collectorAttrOp struct {
 }
 
 type traceKeyRecordOptions struct {
-	redactor *redact.Redactor
-	attrOps  []collectorAttrOp
+	redactor         *redact.Redactor
+	attrOps          []collectorAttrOp
+	limits           *transform.Limits
+	payloadOffloader transform.PayloadOffloader
 }
 
 type logKeyRecordOptions struct {
@@ -3845,12 +4192,15 @@ type logKeyRecordOptions struct {
 	predictDerivedTag  bool
 	redactor           *redact.Redactor
 	attrOps            []collectorAttrOp
+	limits             *transform.Limits
+	payloadOffloader   transform.PayloadOffloader
 }
 
 type metricKeyRecordOptions struct {
 	predictDerivedTag bool
 	redactor          *redact.Redactor
 	attrOps           []collectorAttrOp
+	limits            *transform.Limits
 }
 
 func putCollectorAttrScalar(attrs pcommon.Map, key string, val any) {
@@ -4292,6 +4642,14 @@ func (s *localDirBlobStore) WriteObject(ctx context.Context, bucket, object, _ s
 }
 
 func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Traces) error {
+	return offloadTraceBatchWithOptions(ctx, o, td, false)
+}
+
+func offloadTraceBatchWithFaultRetry(ctx context.Context, o *offload.Offloader, td ptrace.Traces) error {
+	return offloadTraceBatchWithOptions(ctx, o, td, true)
+}
+
+func offloadTraceBatchWithOptions(ctx context.Context, o *offload.Offloader, td ptrace.Traces, retryFaults bool) error {
 	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
 	defer releaseCache()
 	rss := td.ResourceSpans()
@@ -4302,7 +4660,17 @@ func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Trac
 			scope := sss.At(j).Scope()
 			spans := sss.At(j).Spans()
 			for k := 0; k < spans.Len(); k++ {
-				if _, err := o.OffloadSpan(ctx, spans.At(k), res, scope); err != nil {
+				sp := spans.At(k)
+				var err error
+				if retryFaults {
+					err = offloadWithFaultRetry(ctx, func() error {
+						_, offErr := o.OffloadSpan(ctx, sp, res, scope)
+						return offErr
+					})
+				} else {
+					_, err = o.OffloadSpan(ctx, sp, res, scope)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -4312,6 +4680,14 @@ func offloadTraceBatch(ctx context.Context, o *offload.Offloader, td ptrace.Trac
 }
 
 func offloadLogBatch(ctx context.Context, o *offload.Offloader, ld plog.Logs) error {
+	return offloadLogBatchWithOptions(ctx, o, ld, false)
+}
+
+func offloadLogBatchWithFaultRetry(ctx context.Context, o *offload.Offloader, ld plog.Logs) error {
+	return offloadLogBatchWithOptions(ctx, o, ld, true)
+}
+
+func offloadLogBatchWithOptions(ctx context.Context, o *offload.Offloader, ld plog.Logs, retryFaults bool) error {
 	ctx, releaseCache := transform.WithScopedBatchUploadCache(ctx)
 	defer releaseCache()
 	rls := ld.ResourceLogs()
@@ -4322,7 +4698,17 @@ func offloadLogBatch(ctx context.Context, o *offload.Offloader, ld plog.Logs) er
 			scope := sls.At(j).Scope()
 			lrs := sls.At(j).LogRecords()
 			for k := 0; k < lrs.Len(); k++ {
-				if _, err := o.OffloadLog(ctx, lrs.At(k), res, scope); err != nil {
+				lr := lrs.At(k)
+				var err error
+				if retryFaults {
+					err = offloadWithFaultRetry(ctx, func() error {
+						_, offErr := o.OffloadLog(ctx, lr, res, scope)
+						return offErr
+					})
+				} else {
+					_, err = o.OffloadLog(ctx, lr, res, scope)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -4829,6 +5215,50 @@ func FormatMarkdown(report *BenchmarkReport) string {
 				ff.OtherBytes, ff.OtherPct,
 				ff.TotalBytesPerRow,
 			)
+		}
+	}
+	var hasFaultSched bool
+	for _, r := range report.Results {
+		if r.FaultScheduleSummary != nil {
+			hasFaultSched = true
+			break
+		}
+	}
+	if hasFaultSched {
+		sb.WriteString("\n#### Fault-Injection Schedule Summary\n\n")
+		sb.WriteString("| Signal | Schedule | Total Injected | Restarts | Credential Refreshes |\n")
+		sb.WriteString("|---|---|---:|---:|---:|\n")
+		for _, r := range report.Results {
+			if r.FaultScheduleSummary == nil {
+				continue
+			}
+			fs := r.FaultScheduleSummary
+			fmt.Fprintf(&sb, "| `%s` | `%s` | %d | %d | %d |\n",
+				r.Signal, fs.Schedule, fs.TotalInjected, fs.RestartsCompleted, fs.CredentialRefreshes)
+		}
+	}
+	if report.BQReconciliation != nil {
+		rec := report.BQReconciliation
+		statusLabel := "PASS"
+		if !rec.Passed {
+			statusLabel = "FAIL"
+		}
+		unresLabel := "unchecked"
+		if rec.UnresolvedResults != nil {
+			unresLabel = fmt.Sprintf("%d", *rec.UnresolvedResults)
+		}
+		sb.WriteString("\n#### BigQuery End-of-Run Reconciliation\n\n")
+		fmt.Fprintf(&sb, "- **Status:** %s (source=`%s`, dataset=`%s.%s`, unresolved_results=%s, checksums=%d/%d)\n\n",
+			statusLabel, rec.Source, rec.ProjectID, rec.DatasetID, unresLabel, rec.MatchedChecksumCount, rec.SampledChecksumCount)
+		sb.WriteString("| Signal | Table / View | Expected Rows | Observed Rows | Checksums | Status |\n")
+		sb.WriteString("|---|---|---:|---:|---:|---|\n")
+		for _, tbl := range rec.Tables {
+			tStatus := "PASS"
+			if !tbl.Passed {
+				tStatus = "FAIL"
+			}
+			fmt.Fprintf(&sb, "| `%s` | `%s` | %d | %d | %d/%d | %s |\n",
+				tbl.Signal, tbl.Table, tbl.ExpectedRows, tbl.ObservedRows, tbl.MatchedChecksums, tbl.SampledChecksums, tStatus)
 		}
 	}
 	return sb.String()

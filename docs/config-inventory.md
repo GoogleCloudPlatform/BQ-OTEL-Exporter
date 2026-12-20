@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **110 keys**: 97 stable and **13 experimental**. Keys
+The exporter declares **111 keys**: 98 stable and **13 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -56,6 +56,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `location` | `string` | `""` | v0.0.1 | stable | Dataset location; used only when `auto_create.dataset` creates the dataset. |
 | `kms_key_name` | `string` | `""` | v0.0.1 | stable | Default Cloud KMS key (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) for auto-created datasets and tables. |
 | `labels` | `map[string]string` | `unset` | v0.0.1 | stable | Default resource labels for auto-created datasets, tables and views; up to 60 custom table labels after merging per-table labels (BigQuery's 64-label limit minus 4 reserved `otel_schema_*` labels). |
+| `user_agent` | `string` | `""` | v0.4.0 | stable | Optional RFC 9110 product/comment suffix (up to 128 printable ASCII bytes, no CR/LF/NUL/control characters or leading/trailing whitespace) appended after `otel-bigqueryexporter[/<version>]` in outbound Storage Write, BigQuery REST, and GCS offload `User-Agent` headers and `AppendRowsRequest.trace_id` values. |
 | `traces.table` | `string` | `"otel_spans"` | v0.0.1 | stable | Spans table ID in the dataset. |
 | `traces.partition_granularity` | `string` | `"HOUR"` | v0.2.0 | stable | Creation-time partitioning granularity for the auto-created spans table (`HOUR` or `DAY`). Existing tables are never repartitioned in place. |
 | `traces.clustering` | `[]string` | `unset` | v0.2.0 | stable | Optional 1–4 clustering columns for the auto-created spans table, bounded to the `otel_spans_dedup` `PARTITION BY` window (`service_name`, `trace_id`, `span_id`, `name`); defaults to `[service_name, trace_id, name]`. |

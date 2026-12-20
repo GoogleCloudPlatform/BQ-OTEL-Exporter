@@ -5,6 +5,7 @@ package testbench
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1374,9 +1375,35 @@ type fakeCollectorHelperServer struct {
 	logNameAttr          string
 	insertIDAttr         string
 	synthesizeInsertID   bool
+	storageDir           string
 	warmupMu             sync.Mutex
 	warmupRows           []transform.Row
 	steadyWarmupReplayed bool
+	pendingSigtermMu     sync.Mutex
+	pendingSigtermRows   [][]byte
+	lazyBackendAddr      string
+	lazyBackendOnce      sync.Once
+	lazyBackendMu        sync.Mutex
+	lazyBackendConn      net.Conn
+	leakFDTargetAfter    time.Duration
+	leakFDCount          int
+	firstExportAtMu      sync.Mutex
+	firstExportAt        time.Time
+	leakFDOnce           sync.Once
+	leakedFilesMu        sync.Mutex
+	leakedFilesClosed    bool
+	leakedFiles          []*os.File
+}
+
+func (s *fakeCollectorHelperServer) closeLeakedFiles() {
+	s.leakedFilesMu.Lock()
+	s.leakedFilesClosed = true
+	leaked := s.leakedFiles
+	s.leakedFiles = nil
+	s.leakedFilesMu.Unlock()
+	for _, f := range leaked {
+		_ = f.Close()
+	}
 }
 
 func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Context, rawPayload string) error {
@@ -1434,27 +1461,27 @@ func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Cont
 	return nil
 }
 
-func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Context, rows []transform.Row) (int64, error) {
-	if s.bqWriteCli == nil || len(rows) == 0 {
+func (s *fakeCollectorHelperServer) appendSerializedRowsToBQFake(ctx context.Context, serialized [][]byte) (int64, error) {
+	if s.bqWriteCli == nil || len(serialized) == 0 {
 		return 0, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	serialized := make([][]byte, 0, len(rows))
 	var totalBytes int64
-	for _, r := range rows {
-		raw, err := s.enc.Encode(r)
-		if err != nil {
-			return 0, err
-		}
-		serialized = append(serialized, raw)
+	for _, raw := range serialized {
 		totalBytes += int64(len(raw))
 	}
 
-	for attempt := range 6 {
+	const maxAttempts = 16
+	for attempt := range maxAttempts {
 		stream, err := s.bqWriteCli.AppendRows(ctx)
 		if err != nil {
+			if attempt < maxAttempts-1 {
+				s.retries.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
 			return 0, err
 		}
 		req := &storagepb.AppendRowsRequest{
@@ -1468,16 +1495,21 @@ func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Contex
 		}
 		if sendErr := stream.Send(req); sendErr != nil {
 			_ = stream.CloseSend()
+			if attempt < maxAttempts-1 {
+				s.retries.Add(1)
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
 			return 0, sendErr
 		}
 		_ = stream.CloseSend()
 		resp, recvErr := stream.Recv()
 		if recvErr == nil && resp.GetError() == nil {
-			s.ackedRows.Add(int64(len(rows)))
+			s.ackedRows.Add(int64(len(serialized)))
 			s.appendBytes.Add(totalBytes)
 			return totalBytes, nil
 		}
-		if attempt < 5 {
+		if attempt < maxAttempts-1 {
 			s.retries.Add(1)
 			time.Sleep(5 * time.Millisecond)
 			continue
@@ -1488,6 +1520,21 @@ func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Contex
 		return 0, fmt.Errorf("bqfake status %d: %s", resp.GetError().GetCode(), resp.GetError().GetMessage())
 	}
 	return 0, nil
+}
+
+func (s *fakeCollectorHelperServer) appendEncodedRowsToBQFake(ctx context.Context, rows []transform.Row) (int64, error) {
+	if s.bqWriteCli == nil || len(rows) == 0 {
+		return 0, nil
+	}
+	serialized := make([][]byte, 0, len(rows))
+	for _, r := range rows {
+		raw, err := s.enc.Encode(r)
+		if err != nil {
+			return 0, err
+		}
+		serialized = append(serialized, raw)
+	}
+	return s.appendSerializedRowsToBQFake(ctx, serialized)
 }
 
 func (s *fakeCollectorHelperServer) appendRowsToBQFake(ctx context.Context, ids []string) (int64, error) {
@@ -1513,6 +1560,44 @@ func (s *fakeCollectorHelperServer) appendRowsToBQFake(ctx context.Context, ids 
 }
 
 func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	if s.lazyBackendAddr != "" {
+		s.lazyBackendOnce.Do(func() {
+			var d net.Dialer
+			if c, err := d.DialContext(ctx, "tcp", s.lazyBackendAddr); err == nil {
+				s.lazyBackendMu.Lock()
+				s.lazyBackendConn = c
+				s.lazyBackendMu.Unlock()
+			}
+		})
+	}
+	if s.leakFDCount > 0 {
+		s.firstExportAtMu.Lock()
+		if s.firstExportAt.IsZero() {
+			s.firstExportAt = time.Now()
+		}
+		elapsed := time.Since(s.firstExportAt)
+		s.firstExportAtMu.Unlock()
+		if elapsed >= s.leakFDTargetAfter {
+			s.leakFDOnce.Do(func() {
+				var created []*os.File
+				for range s.leakFDCount {
+					if r, w, err := os.Pipe(); err == nil {
+						created = append(created, r, w)
+					}
+				}
+				s.leakedFilesMu.Lock()
+				if s.leakedFilesClosed {
+					s.leakedFilesMu.Unlock()
+					for _, f := range created {
+						_ = f.Close()
+					}
+					return
+				}
+				s.leakedFiles = append(s.leakedFiles, created...)
+				s.leakedFilesMu.Unlock()
+			})
+		}
+	}
 	n := req.Logs().LogRecordCount()
 	seq := s.batchSeq.Add(1)
 	resp := plogotlp.NewExportResponse()
@@ -1686,6 +1771,51 @@ func (s *fakeCollectorHelperServer) Export(ctx context.Context, req plogotlp.Exp
 	case "live_missing_append_bytes":
 		s.ackedRows.Add(int64(n))
 		return resp, nil
+	case "restart_storage_replay":
+		if seq == 1 && s.storageDir != "" {
+			replayedMarker := filepath.Join(s.storageDir, "replayed.marker")
+			pendingPath := filepath.Join(s.storageDir, "pending_queue.json")
+			if _, statErr := os.Stat(replayedMarker); errors.Is(statErr, os.ErrNotExist) {
+				serialized := make([][]byte, 0, len(rows))
+				for _, r := range rows {
+					raw, encErr := s.enc.Encode(r)
+					if encErr != nil {
+						return resp, encErr
+					}
+					serialized = append(serialized, raw)
+				}
+				payload, mErr := json.Marshal(serialized)
+				if mErr != nil {
+					return resp, mErr
+				}
+				if wErr := os.WriteFile(pendingPath, payload, 0o600); wErr != nil {
+					return resp, wErr
+				}
+				return resp, nil
+			}
+		}
+		_, err := s.appendEncodedRowsToBQFake(ctx, rows)
+		return resp, err
+	case "restart_sigterm_flush":
+		if seq == 1 && s.storageDir != "" {
+			flushedMarker := filepath.Join(s.storageDir, "sigterm_flushed.marker")
+			if _, statErr := os.Stat(flushedMarker); errors.Is(statErr, os.ErrNotExist) {
+				serialized := make([][]byte, 0, len(rows))
+				for _, r := range rows {
+					raw, encErr := s.enc.Encode(r)
+					if encErr != nil {
+						return resp, encErr
+					}
+					serialized = append(serialized, raw)
+				}
+				s.pendingSigtermMu.Lock()
+				s.pendingSigtermRows = append(s.pendingSigtermRows, serialized...)
+				s.pendingSigtermMu.Unlock()
+				return resp, nil
+			}
+		}
+		_, err := s.appendEncodedRowsToBQFake(ctx, rows)
+		return resp, err
 	case "live_ok":
 		s.ackedRows.Add(int64(n))
 		s.appendBytes.Add(int64(n) * 640)
@@ -1746,11 +1876,14 @@ func runFakeCollectorHelperMain(mode string) {
 	grpcMap, _ := protos["grpc"].(map[string]any)
 	otlpEndpoint, _ := grpcMap["endpoint"].(string)
 
-	var hcEndpoint, hcPath string
+	var hcEndpoint, hcPath, fileStorageDir string
 	if exts, ok := doc["extensions"].(map[string]any); ok {
 		if hc, ok := exts["health_check"].(map[string]any); ok {
 			hcEndpoint, _ = hc["endpoint"].(string)
 			hcPath, _ = hc["path"].(string)
+		}
+		if fsExt, ok := exts["file_storage"].(map[string]any); ok {
+			fileStorageDir, _ = fsExt["directory"].(string)
 		}
 	}
 	if hcPath == "" {
@@ -1915,6 +2048,7 @@ func runFakeCollectorHelperMain(mode string) {
 		logNameAttr:          logNameAttr,
 		insertIDAttr:         insertIDAttr,
 		synthesizeInsertID:   synthesizeInsertID,
+		storageDir:           fileStorageDir,
 	}
 	if bqFakeURL != "" {
 		conn, dialErr := grpc.NewClient(bqFakeURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -1923,6 +2057,20 @@ func runFakeCollectorHelperMain(mode string) {
 			os.Exit(2)
 		}
 		helper.bqWriteCli = storagepb.NewBigQueryWriteClient(conn)
+	}
+	if mode == "restart_storage_replay" && fileStorageDir != "" {
+		pendingPath := filepath.Join(fileStorageDir, "pending_queue.json")
+		if rawPending, readErr := os.ReadFile(pendingPath); readErr == nil {
+			var pending [][]byte
+			if uErr := json.Unmarshal(rawPending, &pending); uErr == nil && len(pending) > 0 {
+				if _, repErr := helper.appendSerializedRowsToBQFake(context.Background(), pending); repErr != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "replay pending_queue.json: %v\n", repErr)
+					os.Exit(2)
+				}
+			}
+			_ = os.Remove(pendingPath)
+			_ = os.WriteFile(filepath.Join(fileStorageDir, "replayed.marker"), []byte("ok\n"), 0o600)
+		}
 	}
 
 	listenOutcome := func(listenErr error) string {
@@ -1940,11 +2088,12 @@ func runFakeCollectorHelperMain(mode string) {
 		_, _ = fmt.Fprintf(os.Stderr, "listen otlp: %v\n", err)
 		os.Exit(2)
 	}
-	grpcSrv := grpc.NewServer()
-	plogotlp.RegisterGRPCServer(grpcSrv, helper)
-	go func() { _ = grpcSrv.Serve(otlpLis) }()
 
-	var hcLis net.Listener
+	var (
+		hcLis      net.Listener
+		hcSrv      *http.Server
+		metricsLis net.Listener
+	)
 	if hcEndpoint != "" {
 		var simulatedRealHold net.Listener
 		if holdAttempt, _ := strconv.Atoi(os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_LISTEN_COLLIDE_ATTEMPT")); holdAttempt > 0 && attemptNum == holdAttempt {
@@ -1969,12 +2118,11 @@ func runFakeCollectorHelperMain(mode string) {
 		hcMux.HandleFunc(hcPath, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		hcSrv := &http.Server{Handler: hcMux, ReadHeaderTimeout: 2 * time.Second}
-		go func() { _ = hcSrv.Serve(hcLis) }()
+		hcSrv = &http.Server{Handler: hcMux, ReadHeaderTimeout: 2 * time.Second}
 	}
-
 	if metricsAddr != "" {
-		mLis, mErr := net.Listen("tcp", metricsAddr)
+		var mErr error
+		metricsLis, mErr = net.Listen("tcp", metricsAddr)
 		if mErr != nil {
 			_ = otlpLis.Close()
 			if hcLis != nil {
@@ -1986,6 +2134,100 @@ func runFakeCollectorHelperMain(mode string) {
 			_, _ = fmt.Fprintf(os.Stderr, "listen metrics: %v\n", mErr)
 			os.Exit(2)
 		}
+	}
+
+	// Complete all generation tracking, helper.* field initialization, and
+	// /metrics wiring BEFORE serving OTLP gRPC, /metrics, or health_check so
+	// handlers never race with startup writes and readiness is never advertised
+	// before all endpoints are wired.
+	fakeGen := 0
+	if genFile := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE")); genFile != "" {
+		if rawGen, rErr := os.ReadFile(genFile); rErr == nil {
+			if n, pErr := strconv.Atoi(strings.TrimSpace(string(rawGen))); pErr == nil && n >= 0 {
+				fakeGen = n
+			}
+		}
+		if failGenRaw := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_FAIL_ON_GEN")); failGenRaw != "" {
+			if failGen, fgErr := strconv.Atoi(failGenRaw); fgErr == nil && fakeGen == failGen {
+				_ = otlpLis.Close()
+				if hcLis != nil {
+					_ = hcLis.Close()
+				}
+				if metricsLis != nil {
+					_ = metricsLis.Close()
+				}
+				_, _ = fmt.Fprintf(os.Stderr, "simulated startup failure on generation %d\n", fakeGen)
+				os.Exit(2)
+			}
+		}
+		_ = os.WriteFile(genFile, []byte(strconv.Itoa(fakeGen+1)), 0o600)
+	}
+	helper.lazyBackendAddr = strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_LAZY_BACKEND_ADDR"))
+	if leakSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_LEAK_FD_ON_GEN")); leakSpec != "" {
+		parts := strings.Split(leakSpec, ":")
+		if len(parts) == 3 {
+			targetGen, gErr := strconv.Atoi(strings.TrimSpace(parts[0]))
+			afterMs, aErr := strconv.Atoi(strings.TrimSpace(parts[1]))
+			count, cErr := strconv.Atoi(strings.TrimSpace(parts[2]))
+			if gErr == nil && aErr == nil && cErr == nil && fakeGen == targetGen && count > 0 {
+				helper.leakFDTargetAfter = time.Duration(afterMs) * time.Millisecond
+				helper.leakFDCount = count
+			}
+		}
+	}
+	realGoroutines := os.Getenv("GO_WANT_FAKE_COLLECTOR_REAL_GOROUTINES") == "1"
+	var (
+		hasGenGoroutines                bool
+		genGoroutinesStart              int
+		genGoroutinesAfterAck           int
+		hasGenUnresolved                bool
+		genUnresolvedOmitAll            bool
+		genUnresolvedDispatchWithoutRow bool
+		genUnresolvedVal                int64
+	)
+	if rawSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_GOROUTINES_BY_GEN")); rawSpec != "" {
+		parts := strings.Split(rawSpec, ",")
+		idx := min(fakeGen, len(parts)-1)
+		entry := strings.TrimSpace(parts[idx])
+		if entry != "" && entry != "omit" {
+			pair := strings.SplitN(entry, ":", 2)
+			if startN, pErr := strconv.Atoi(strings.TrimSpace(pair[0])); pErr == nil {
+				afterN := startN
+				if len(pair) == 2 {
+					if v, pErr2 := strconv.Atoi(strings.TrimSpace(pair[1])); pErr2 == nil {
+						afterN = v
+					}
+				}
+				hasGenGoroutines = true
+				genGoroutinesStart = startN
+				genGoroutinesAfterAck = afterN
+			}
+		}
+	}
+	if rawSpec := strings.TrimSpace(os.Getenv("GO_WANT_FAKE_COLLECTOR_UNRESOLVED_BY_GEN")); rawSpec != "" {
+		parts := strings.Split(rawSpec, ",")
+		idx := min(fakeGen, len(parts)-1)
+		entry := strings.TrimSpace(parts[idx])
+		switch entry {
+		case "":
+		case "no_exporter_series":
+			genUnresolvedOmitAll = true
+		case "dispatch_without_unresolved":
+			genUnresolvedDispatchWithoutRow = true
+		default:
+			if v, pErr := strconv.ParseInt(entry, 10, 64); pErr == nil {
+				hasGenUnresolved = true
+				genUnresolvedVal = v
+			}
+		}
+	}
+
+	grpcSrv := grpc.NewServer()
+	plogotlp.RegisterGRPCServer(grpcSrv, helper)
+	go func() { _ = grpcSrv.Serve(otlpLis) }()
+
+	if metricsLis != nil {
+		mLis := metricsLis
 		mMux := http.NewServeMux()
 		mMux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 			acked := helper.ackedRows.Load()
@@ -1993,6 +2235,59 @@ func runFakeCollectorHelperMain(mode string) {
 			appendBytesLine := fmt.Sprintf("otelcol_exporter_bigquery_append_bytes{exporter=%q,signal=\"logs\"} %d\n", activeExpID, helper.appendBytes.Load())
 			if mode == "live_missing_append_bytes" {
 				appendBytesLine = fmt.Sprintf("otelcol_exporter_sent_log_records{exporter=%q} %d\n", activeExpID, acked)
+			}
+			extraMetrics := ""
+			if mode == "metrics_rss_and_goroutines" {
+				rssBytes := int64(100 * 1024 * 1024)
+				goroutines := 40
+				if acked > 0 {
+					rssBytes = int64(102 * 1024 * 1024)
+					goroutines = 43
+				}
+				extraMetrics = fmt.Sprintf(
+					"otelcol_process_memory_rss %d\n"+
+						"go_goroutines %d\n",
+					rssBytes, goroutines,
+				)
+			}
+			if realGoroutines {
+				extraMetrics += fmt.Sprintf("go_goroutines %d\n", runtime.NumGoroutine())
+			} else if hasGenGoroutines {
+				gVal := genGoroutinesStart
+				if acked > 0 {
+					gVal = genGoroutinesAfterAck
+				}
+				extraMetrics += fmt.Sprintf("go_goroutines %d\n", gVal)
+			}
+			if hasGenUnresolved {
+				extraMetrics += fmt.Sprintf(
+					"otelcol_exporter_bigquery_unresolved_results{exporter=%q,signal=\"logs\"} %d\n",
+					activeExpID, genUnresolvedVal,
+				)
+			}
+			if genUnresolvedOmitAll {
+				_, _ = fmt.Fprintf(w,
+					"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
+						"otelcol_exporter_queue_size{exporter=%q} 0\n"+
+						"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
+					activeExpID, helper.enqueueFailed.Load(),
+					activeExpID,
+					extraMetrics,
+				)
+				return
+			}
+			if genUnresolvedDispatchWithoutRow {
+				_, _ = fmt.Fprintf(w,
+					"%s"+
+						"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
+						"otelcol_exporter_queue_size{exporter=%q} 0\n"+
+						"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
+					appendBytesLine,
+					activeExpID, helper.enqueueFailed.Load(),
+					activeExpID,
+					extraMetrics,
+				)
+				return
 			}
 			_, _ = fmt.Fprintf(w,
 				"otelcol_exporter_bigquery_acknowledged_rows{exporter=%q,signal=\"logs\"} %d\n"+
@@ -2003,7 +2298,7 @@ func runFakeCollectorHelperMain(mode string) {
 					"otelcol_exporter_enqueue_failed_log_records{exporter=%q} %d\n"+
 					"otelcol_exporter_queue_size{exporter=%q} 0\n"+
 					"otelcol_exporter_bigquery_inflight_requests{exporter=%q,signal=\"logs\"} 0\n"+
-					"otelcol_process_runtime_heap_alloc_bytes 1048576\n",
+					"otelcol_process_runtime_heap_alloc_bytes 1048576\n%s",
 				activeExpID, acked,
 				activeExpID, helper.rejectedRows.Load(),
 				activeExpID, helper.quarantinedRows.Load(),
@@ -2011,10 +2306,14 @@ func runFakeCollectorHelperMain(mode string) {
 				activeExpID, helper.retries.Load(),
 				activeExpID, helper.enqueueFailed.Load(),
 				activeExpID, activeExpID,
+				extraMetrics,
 			)
 		})
 		mSrv := &http.Server{Handler: mMux, ReadHeaderTimeout: 2 * time.Second}
 		go func() { _ = mSrv.Serve(mLis) }()
+	}
+	if hcSrv != nil && hcLis != nil {
+		go func() { _ = hcSrv.Serve(hcLis) }()
 	}
 
 	if recordCollideAttempt != nil {
@@ -2034,7 +2333,28 @@ func runFakeCollectorHelperMain(mode string) {
 		// Flush extra rows during shutdown AFTER drain cutoff to verify pre-shutdown byte snapshot.
 		_, _ = helper.appendRowsToBQFake(context.Background(), []string{"post-cutoff-1", "post-cutoff-2", "post-cutoff-3", "post-cutoff-4"})
 	}
+	if mode == "restart_sigterm_flush" {
+		helper.pendingSigtermMu.Lock()
+		pending := helper.pendingSigtermRows
+		helper.pendingSigtermRows = nil
+		helper.pendingSigtermMu.Unlock()
+		if len(pending) > 0 {
+			if _, flushErr := helper.appendSerializedRowsToBQFake(context.Background(), pending); flushErr != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "sigterm flush to bqfake: %v\n", flushErr)
+				os.Exit(2)
+			}
+			if fileStorageDir != "" {
+				_ = os.WriteFile(filepath.Join(fileStorageDir, "sigterm_flushed.marker"), []byte("ok\n"), 0o600)
+			}
+		}
+	}
 	grpcSrv.Stop()
+	helper.lazyBackendMu.Lock()
+	if helper.lazyBackendConn != nil {
+		_ = helper.lazyBackendConn.Close()
+	}
+	helper.lazyBackendMu.Unlock()
+	helper.closeLeakedFiles()
 	if mode == "exit_error_on_sigterm" || mode == "drain_stall_exit_error_on_sigterm" {
 		_, _ = os.Stderr.WriteString("post-drain fatal exit\n")
 		os.Exit(3)

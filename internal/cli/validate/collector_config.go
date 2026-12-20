@@ -527,7 +527,7 @@ func (s *ExporterSettings) checkEndpointAuthenticates() error {
 // echoed.
 func (s *ExporterSettings) checkEndpointTLS() error {
 	tlsErr := func() error {
-		return fmt.Errorf("%s is set, which bq-otel-validate does not support; pass -bigquery-endpoint to override the endpoint block", s.keyName("endpoint", "tls"))
+		return fmt.Errorf("%s is set, which bq-otel-validate does not support", s.keyName("endpoint", "tls"))
 	}
 	v, err := s.raw("endpoint", "tls")
 	if err != nil {

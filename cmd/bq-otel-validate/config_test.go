@@ -1011,6 +1011,11 @@ func TestConfigUsageErrors(t *testing.T) {
 			config: bigqueryExporterConfig("project: "+testProject, "dataset: bad.dataset"),
 			want:   "invalid BigQuery dataset ID \"bad.dataset\"\nbq-otel-validate: -config supplied -project, -dataset, -quarantine from exporter \"bigquery\"; an explicit flag overrides it\n",
 		},
+		{
+			name:   "endpoint.tls rejected with single -bigquery-endpoint hint",
+			config: bigqueryExporterConfig("project: "+testProject, "dataset: "+testDataset, "endpoint:", "  tls:", "    ca_file: /etc/ssl/private-ca.pem"),
+			want:   "exporters::bigquery::endpoint::tls is set, which bq-otel-validate does not support; fix it or pass -bigquery-endpoint",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := startFake(t)
@@ -1021,6 +1026,9 @@ func TestConfigUsageErrors(t *testing.T) {
 			code, stdout, stderr := runCommand(t, append(args, "-checks=schema")...)
 			if code != 2 || stdout != "" || !strings.Contains(stderr, tc.want) {
 				t.Errorf("exit %d, stdout %q, stderr %q; want exit 2 and %q", code, stdout, stderr, tc.want)
+			}
+			if tc.name == "endpoint.tls rejected with single -bigquery-endpoint hint" && strings.Count(stderr, "-bigquery-endpoint") != 1 {
+				t.Errorf("stderr %q mentions -bigquery-endpoint %d times, want 1", stderr, strings.Count(stderr, "-bigquery-endpoint"))
 			}
 			if !strings.HasPrefix(stderr, "bq-otel-validate: ") {
 				t.Errorf("stderr %q does not start with the command name", stderr)

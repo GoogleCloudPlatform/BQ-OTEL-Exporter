@@ -79,20 +79,31 @@ flowchart LR
 
 | Destination | Spans/s | Logs/s | Metric points/s |
 | --- | ---: | ---: | ---: |
-| In-process Storage Write API fake (`bqfake`) | 27,896 | 28,983 | 23,544 |
-| Live BigQuery | 10,404 | 9,594 | 9,185 |
+| In-process Storage Write API fake (`bqfake`, pre-`v0.4.0` `02b5055`) | 65,737 | 39,853 | 35,450 |
+| Live BigQuery (`v0.1.0`) | 10,404 | 9,594 | 9,185 |
 
-Against live BigQuery the exporter used 1.24–1.66 vCPU cores per 10,000
-rows/s, with an 86.8 MiB process peak RSS and `companion_views` disabled during
-the throughput runs. Across `write.stream_pool_size=1..16` in `bqfake`,
-throughput ranged from 18,791 to 29,459 spans/s, 22,650 to 28,983 logs/s, and
-15,876 to 23,544 metric points/s. Under fault injection in `bqfake`, with every
-second batch throttled and acknowledgements delayed by 25 ms, every throttled
-batch succeeded on retry, and payload offload reached a 99.92% SHA-256
-deduplication hit rate on the benchmark's repeated 8 KiB payloads. The live
-integration test suite (`-tags=integration`) exercises `auto_create` view
-provisioning, timeout recovery, and the deduplication views. Methodology and
-raw results are in
+In offline `bqfake` loopback on the pre-`v0.4.0` snapshot `02b5055` (`pool=4`:
+`0.72`–`1.43` whole-process vCPU cores per `10,000` rows/s, `42.3`–`52.0 MiB` heap
+snapshot, `p50 = 29.3–41.2 ms`), sweeping `write.stream_pool_size=1..16` ranged
+from `33,049` to `70,056` spans/s (peaking at `pool=16`), `32,678` to `41,174`
+logs/s (peaking at `pool=2`), and `23,477` to `35,450` metric points/s (peaking
+at `pool=4`). Under fault injection in `bqfake` (`pool=4`), with every second
+batch throttled and acknowledgements delayed by 25 ms, every throttled batch
+succeeded on retry (`24,892` spans/s, `0` failed batches), and payload offload
+reached a 99.91% SHA-256 deduplication hit rate on repeated 8 KiB payloads. Note
+that `bqfake` loopback and Go microbenchmarks do not measure live BigQuery
+network latency, IAM/TLS overhead, or Storage Write API server throughput, and
+wall-clock `bqfake` comparisons against `v0.1.0` reflect the post-`v0.1.0`
+schema cutover (`-22%` to `-27%` `B/row`), harness-side `bqfake` key
+reconciliation (`recordDispatched*Keys`), and cross-host `go1.27.3` vs. `go1.27.5`
+differences. Against live BigQuery in the historical `v0.1.0` run (with
+`companion_views` disabled), the exporter used 1.24–1.66 vCPU cores per 10,000
+rows/s and an 86.8 MiB process peak RSS. The live integration test suite
+(`-tags=integration`) exercises `auto_create` view provisioning, timeout
+recovery, and the deduplication views. Pre-`v0.4.0` (`02b5055`) microbenchmark
+and `bqfake` methodology and results are in
+[`docs/benchmarks/v0.4.0-performance-envelope.md`](docs/benchmarks/v0.4.0-performance-envelope.md),
+historical live BigQuery measurements are in
 [`docs/benchmarks/v0.1.0-performance-envelope.md`](docs/benchmarks/v0.1.0-performance-envelope.md),
 and [`docs/cost-estimation.md`](docs/cost-estimation.md) models BigQuery and
 Cloud Storage cost.
@@ -147,6 +158,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `location`                      | —                     | Dataset location. Required only when creating a dataset. |
 | `kms_key_name`                  | —                     | Default Cloud KMS CryptoKey resource name (`projects/{p}/locations/{l}/keyRings/{kr}/cryptoKeys/{ck}`) applied when creating the dataset, signal tables, or quarantine table unless overridden per signal/quarantine. |
 | `labels`                        | —                     | Default Google Cloud resource labels (`map[string]string`, up to 60 custom table labels — BigQuery's 64-label limit minus 4 reserved `otel_schema_*` labels) applied when creating the dataset, signal tables, quarantine table, and views. |
+| `user_agent`                    | —                     | Optional RFC 9110 product/comment suffix (at most 128 bytes) appended after the exporter's primary `otel-bigqueryexporter` token on Storage Write `trace_id` and gRPC `User-Agent`, BigQuery REST `User-Agent`, and GCS offload `User-Agent` headers. |
 | `traces.table`                  | `otel_spans`          | Destination table for OTLP spans. |
 | `traces.partition_granularity`  | `HOUR`                | Creation-time partitioning granularity when creating `traces.table` (`HOUR` or `DAY`). Existing tables are not repartitioned in place. |
 | `traces.clustering`             | `[service_name, trace_id, name]` | Optional 1–4 clustering columns when creating `traces.table`, bounded to `otel_spans_dedup`'s `PARTITION BY` window (`service_name`, `trace_id`, `span_id`, `name`). |
@@ -1154,18 +1166,24 @@ every acknowledgement.
 managedwriter client against an in-process Storage Write service. With ten
 concurrent senders on an eight-slot stream that never acknowledges and a 300 ms
 deadline, every sender returns at its deadline, only eight requests reach the
-stream, and the next append recovers on a new stream without a restart. The
-`cmd/bq-otel-testbench` load harness (`make bench-envelope`) validates both
-in-process `bqfake` pipeline scaling (`write.stream_pool_size` `1..16`, reaching
-`27,896` spans/s, `28,983` logs/s, and `23,544` metric points/s at
-`stream_pool_size: 4`, and peaking at `29,459` spans/s and `28,983` logs/s) and
-live BigQuery Storage Write API throughput (`10,404` spans/s / `28.72 MiB/s`
+stream, and the next append recovers on a new stream without a restart. On the pre-`v0.4.0` baseline `02b5055` (`go1.27.5`), the `cmd/bq-otel-testbench`
+load harness (`make bench-envelope`) validates in-process `bqfake` pipeline
+scaling (`write.stream_pool_size` `1..16`, reaching `65,737` spans/s, `39,853`
+logs/s, and `35,450` metric points/s at `stream_pool_size: 4`, with ranges
+`33,049–70,056` spans/s peaking at `pool=16` and `32,678–41,174` logs/s peaking
+at `pool=2`), alongside `0 B/op` no-match dry-run redaction (`keys-only` and
+`patterns-only`) and streaming `protowire` encoders (`20.1x` faster than
+`dynamicpb` on 100-row span transform+encode). Historical live BigQuery
+Storage Write API throughput (`v0.1.0`: `10,404` spans/s / `28.72 MiB/s`
 encoded-row payload, `9,594` logs/s / `21.81 MiB/s` encoded-row payload, and
 `9,185` metric points/s / `10.97 MiB/s` encoded-row payload at
 `stream_pool_size: 4`, `p50 = 114.9–129.9 ms`,
-`1.24–1.66` vCPU cores per `10,000` rows/s, `86.8 MiB` process peak RSS). Full
-tables and reproduction commands are recorded in
+`1.24–1.66` vCPU cores per `10,000` rows/s, `86.8 MiB` process peak RSS) is
+recorded separately in
 [`docs/benchmarks/v0.1.0-performance-envelope.md`](docs/benchmarks/v0.1.0-performance-envelope.md),
+while the pre-`v0.4.0` (`02b5055`) offline microbenchmark and `bqfake` results,
+cross-baseline confounders, and reproduction commands are in
+[`docs/benchmarks/v0.4.0-performance-envelope.md`](docs/benchmarks/v0.4.0-performance-envelope.md),
 high-volume sizing and 5-layer byte accounting (`20 TB/day = 231.5 MB/s = 600 TB/mo`
 vs. `300 MB/s = 25.92 TB/day`) in
 [`docs/operator-guides/load-testbench-and-sizing.md`](docs/operator-guides/load-testbench-and-sizing.md),

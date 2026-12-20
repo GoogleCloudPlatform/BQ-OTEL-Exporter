@@ -23,6 +23,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1634,6 +1635,362 @@ func TestWithTLSConfig(t *testing.T) {
 		cleanup2()
 		if explicitCalls.Load() != 1 || sourceCalls.Load() != 0 {
 			t.Fatalf("calls explicit=%d source=%d, want 1 and 0", explicitCalls.Load(), sourceCalls.Load())
+		}
+	})
+
+	t.Run("explicit_mtls_cert_skips_broken_ambient_certificate_config", func(t *testing.T) {
+		if os.Getenv("BQ_TEST_EXPLICIT_MTLS_SUBPROCESS") == "" {
+			badCfg := filepath.Join(t.TempDir(), "broken-cert-config.json")
+			if err := os.WriteFile(badCfg, []byte("{not-valid-json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(
+				t.Context(),
+				os.Args[0],
+				"-test.run=^TestWithTLSConfig/explicit_mtls_cert_skips_broken_ambient_certificate_config$",
+				"-test.v",
+				"-test.timeout=25s",
+			)
+			cmd.Env = append(os.Environ(),
+				"BQ_TEST_EXPLICIT_MTLS_SUBPROCESS=1",
+				"GOOGLE_API_USE_CLIENT_CERTIFICATE=true",
+				"GOOGLE_API_CERTIFICATE_CONFIG="+badCfg,
+				"GOOGLE_API_USE_MTLS_ENDPOINT=never",
+				"GOOGLE_CLOUD_UNIVERSE_DOMAIN=",
+			)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("subprocess failed: %v\n%s", err, output)
+			}
+			if !strings.Contains(string(output), "--- PASS: TestWithTLSConfig/explicit_mtls_cert_skips_broken_ambient_certificate_config") {
+				t.Fatalf("subprocess did not execute test:\n%s", output)
+			}
+			return
+		}
+
+		srv, _, peerCN := startMTLSServer(t, tls.RequireAndVerifyClientCert)
+		creds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "test-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+		})
+		for _, tc := range []struct {
+			name    string
+			authOpt option.ClientOption
+			tlsCfg  *tls.Config
+		}{
+			{
+				name:    "static_certificates_unauth",
+				authOpt: option.WithoutAuthentication(),
+				tlsCfg: &tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				},
+			},
+			{
+				name:    "get_client_certificate_unauth",
+				authOpt: option.WithoutAuthentication(),
+				tlsCfg: &tls.Config{
+					RootCAs:    pki.caPool,
+					MinVersion: tls.VersionTLS12,
+					GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						return &pki.clientCert, nil
+					},
+				},
+			},
+			{
+				name:    "static_certificates_with_auth_credentials",
+				authOpt: option.WithAuthCredentials(creds),
+				tlsCfg: &tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				peerCN.Store("")
+				opts := []option.ClientOption{
+					tc.authOpt,
+					option.WithEndpoint(srv.URL),
+					WithTLSConfig(tc.tlsCfg),
+				}
+				client, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+				if err != nil {
+					t.Fatalf("NewClient() with explicit client cert + broken ambient config error = %v", err)
+				}
+				resp, reqErr := client.Get(srv.URL)
+				if resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				cleanup()
+				if reqErr != nil {
+					t.Fatalf("GET() error = %v", reqErr)
+				}
+				if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+					t.Fatalf("server observed client CN = %q, want %q", gotCN, pki.clientCN)
+				}
+
+				base := &http.Transport{}
+				defer base.CloseIdleConnections()
+				if err := ConfigureAPICertificate(base, opts); err != nil {
+					t.Fatalf("ConfigureAPICertificate() with explicit client cert + broken ambient config error = %v", err)
+				}
+			})
+		}
+
+		t.Run("non_gdu_empty_endpoint_explicit_mtls_does_not_fail", func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "auto")
+			client, endpoint, cleanup, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				option.WithUniverseDomain("partner.example"),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, empty endpoint, explicit mTLS) error = %v", err)
+			}
+			cleanup()
+			if client == nil || endpoint != "" {
+				t.Fatalf("NewClient(non-GDU, empty endpoint) = (%v, %q), want non-nil client and empty endpoint", client, endpoint)
+			}
+
+			client2, endpoint2, cleanup2, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				option.WithUniverseDomain("partner.example"),
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+				internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, default template, explicit mTLS) error = %v", err)
+			}
+			cleanup2()
+			if client2 == nil || endpoint2 != "https://storage.partner.example/storage/v1/" {
+				t.Fatalf("NewClient(non-GDU, default template) = (%v, %q), want non-nil client and %q",
+					client2, endpoint2, "https://storage.partner.example/storage/v1/")
+			}
+		})
+
+		t.Run("gdu_and_non_gdu_always_mtls_endpoint_selection", func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+			tlsOpt := WithTLSConfig(&tls.Config{
+				RootCAs:      pki.caPool,
+				Certificates: []tls.Certificate{pki.clientCert},
+				MinVersion:   tls.VersionTLS12,
+			})
+			clientGDU, endpointGDU, cleanupGDU, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+				internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+				tlsOpt,
+			)
+			if err != nil {
+				t.Fatalf("NewClient(GDU, always mTLS, explicit mTLS) error = %v", err)
+			}
+			cleanupGDU()
+			if clientGDU == nil || endpointGDU != "https://storage.mtls.googleapis.com/storage/v1/" {
+				t.Fatalf("NewClient(GDU, always mTLS) = (%v, %q), want %q",
+					clientGDU, endpointGDU, "https://storage.mtls.googleapis.com/storage/v1/")
+			}
+
+			clientPartner, endpointPartner, cleanupPartner, err := NewClient(
+				context.Background(), nil,
+				option.WithoutAuthentication(),
+				option.WithUniverseDomain("partner.example"),
+				internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+				internaloption.WithDefaultMTLSEndpoint("https://storage.mtls.googleapis.com/storage/v1/"),
+				tlsOpt,
+			)
+			if err != nil {
+				t.Fatalf("NewClient(non-GDU, always mTLS, explicit mTLS) error = %v", err)
+			}
+			cleanupPartner()
+			if clientPartner == nil || endpointPartner != "https://storage.partner.example/storage/v1/" {
+				t.Fatalf("NewClient(non-GDU, always mTLS) = (%v, %q), want %q",
+					clientPartner, endpointPartner, "https://storage.partner.example/storage/v1/")
+			}
+		})
+
+		t.Run("credentials_without_ambient_client_cert_and_adc_new_client", func(t *testing.T) {
+			t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+			rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				t.Fatal(err)
+			}
+			der, err := x509.MarshalPKCS8PrivateKey(rsaKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saBytes, err := json.Marshal(map[string]string{
+				"type":           "service_account",
+				"project_id":     "my-project",
+				"private_key_id": "k",
+				"private_key":    string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+				"client_email":   "sa@my-project.iam.gserviceaccount.com",
+				"client_id":      "1",
+				"token_uri":      "http://127.0.0.1:1/token",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			origAuthClient := newAuthHTTPClient
+			t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
+			var authClientCalls atomic.Int32
+			newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
+				authClientCalls.Add(1)
+				return origAuthClient(opts)
+			}
+
+			creds, closeAuth, err := CredentialsForUniverseWithoutAmbientClientCert(
+				credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}, UseSelfSignedJWT: true},
+				saBytes, nil, "",
+			)
+			if err != nil {
+				t.Fatalf("CredentialsForUniverseWithoutAmbientClientCert() error = %v", err)
+			}
+			tok, err := creds.Token(context.Background())
+			if err != nil {
+				closeAuth()
+				t.Fatalf("creds.Token() error = %v", err)
+			}
+			if tok == nil || tok.Value == "" {
+				closeAuth()
+				t.Fatal("creds.Token() returned empty token")
+			}
+			closeAuth()
+			if got := authClientCalls.Load(); got != 0 {
+				t.Fatalf("newAuthHTTPClient calls = %d, want 0", got)
+			}
+
+			// Prove NewClient with ADC (!hasAuthOption) and explicit WithTLSConfig
+			// bypasses broken GOOGLE_API_CERTIFICATE_CONFIG on the token plane
+			// and sends a real mTLS request with a Bearer token.
+			saPath := filepath.Join(t.TempDir(), "sa.json")
+			if err := os.WriteFile(saPath, saBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saPath)
+			peerCN.Store("")
+			adcClient, _, adcCleanup, err := NewClient(
+				context.Background(),
+				[]string{"https://www.googleapis.com/auth/bigquery"},
+				option.WithEndpoint(srv.URL),
+				WithTLSConfig(&tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				}),
+			)
+			if err != nil {
+				t.Fatalf("NewClient(ADC + explicit mTLS + broken ambient config) error = %v", err)
+			}
+			resp, reqErr := adcClient.Get(srv.URL)
+			if resp != nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			adcCleanup()
+			if reqErr != nil {
+				t.Fatalf("adcClient.Get() error = %v", reqErr)
+			}
+			if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+				t.Fatalf("ADC server observed client CN = %q, want %q", gotCN, pki.clientCN)
+			}
+			if got := authClientCalls.Load(); got != 0 {
+				t.Fatalf("NewClient(ADC + explicit mTLS) newAuthHTTPClient calls = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("transport_options_with_explicit_client_cert_exclusions", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		tlsOpt := WithTLSConfig(&tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		})
+		creds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "tok", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+		})
+		withCreds := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			tlsOpt,
+		})
+		if len(withCreds) != 3 {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(WithAuthCredentials) len = %d, want 3 (appended ClientCertSource)", len(withCreds))
+		}
+
+		withWithoutAmbient := TransportOptionsWithExplicitClientCert([]option.ClientOption{
+			option.WithAuthCredentials(creds),
+			WithoutAmbientClientCert(),
+		})
+		if len(withWithoutAmbient) != 3 {
+			t.Fatalf("TransportOptionsWithExplicitClientCert(WithoutAmbientClientCert) len = %d, want 3", len(withWithoutAmbient))
+		}
+		baseNoAmbient := &http.Transport{}
+		defer baseNoAmbient.CloseIdleConnections()
+		t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+		t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", filepath.Join(t.TempDir(), "missing-cert-config.json"))
+		if err := ConfigureAPICertificate(baseNoAmbient, []option.ClientOption{WithoutAmbientClientCert()}); err != nil {
+			t.Fatalf("ConfigureAPICertificate(WithoutAmbientClientCert) error = %v", err)
+		}
+		emptyCert, emptyCertErr := noClientCertSource(nil)
+		if emptyCertErr != nil || emptyCert == nil || len(emptyCert.Certificate) != 0 {
+			t.Fatalf("noClientCertSource(nil) = (%#v, %v), want non-nil empty &tls.Certificate{}, nil", emptyCert, emptyCertErr)
+		}
+		reqClientSrv, _, _ := startMTLSServer(t, tls.RequestClientCert)
+		noCertClient := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:              pki.caPool,
+					GetClientCertificate: noClientCertSource,
+					MinVersion:           tls.VersionTLS12,
+				},
+			},
+		}
+		defer noCertClient.CloseIdleConnections()
+		noCertResp, noCertReqErr := noCertClient.Get(reqClientSrv.URL)
+		if noCertResp != nil {
+			_, _ = io.Copy(io.Discard, noCertResp.Body)
+			_ = noCertResp.Body.Close()
+		}
+		if noCertReqErr != nil {
+			t.Fatalf("GET with noClientCertSource against RequestClientCert server error = %v", noCertReqErr)
+		}
+
+		for _, tc := range []struct {
+			name string
+			opt  option.ClientOption
+		}{
+			{name: "with_auth_credentials_json", opt: option.WithAuthCredentialsJSON(option.ServiceAccount, []byte(`{}`))},
+			{name: "with_auth_credentials_file", opt: option.WithAuthCredentialsFile(option.ServiceAccount, "/nonexistent/sa.json")},
+			//nolint:staticcheck // SA1019: intentionally verifying deprecated credential detect option exclusions.
+			{name: "with_credentials_json", opt: option.WithCredentialsJSON([]byte(`{}`))},
+			//nolint:staticcheck // SA1019: intentionally verifying deprecated credential detect option exclusions.
+			{name: "with_credentials_file", opt: option.WithCredentialsFile("/nonexistent/sa.json")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				in := []option.ClientOption{tc.opt, tlsOpt}
+				out := TransportOptionsWithExplicitClientCert(in)
+				if len(out) != len(in) {
+					t.Fatalf("TransportOptionsWithExplicitClientCert(%s) len = %d, want %d (must exclude raw detect option)", tc.name, len(out), len(in))
+				}
+			})
 		}
 	})
 }

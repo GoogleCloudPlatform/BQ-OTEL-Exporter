@@ -27,6 +27,7 @@ import (
 	"go.opentelemetry.io/collector/exporter/exporterhelper"
 	"golang.org/x/oauth2/google"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
@@ -120,6 +121,10 @@ type Config struct {
 	// Labels are default Google Cloud resource labels applied to auto-created
 	// datasets, tables, and views, merged with any per-table labels.
 	Labels map[string]string `mapstructure:"labels"`
+	// UserAgent is an optional RFC 9110 product/comment suffix appended after
+	// the primary otel-bigqueryexporter[/<version>] token in outbound
+	// User-Agent headers and Storage Write API trace_id values.
+	UserAgent string `mapstructure:"user_agent"`
 
 	// Traces, Logs, and Metrics configure the three signal pipelines.
 	Traces  SignalConfig `mapstructure:"traces"`
@@ -582,6 +587,9 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 
 	if cfg.Location != "" && (strings.TrimSpace(cfg.Location) == "" || strings.ContainsAny(cfg.Location, " \t\r\n")) {
 		errs = append(errs, fmt.Errorf("location %q must not be blank or contain whitespace", cfg.Location))
+	}
+	if err := clientinfo.ValidateUserAgent(cfg.UserAgent); err != nil {
+		errs = append(errs, fmt.Errorf("user_agent %q %w", cfg.UserAgent, err))
 	}
 
 	signalTables := []struct {

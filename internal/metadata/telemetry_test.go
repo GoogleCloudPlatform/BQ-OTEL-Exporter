@@ -385,6 +385,41 @@ func TestTelemetryViewsMatchLevels(t *testing.T) {
 	}
 }
 
+var wantMetricUnits = map[string]string{
+	nameAcknowledgedRows:      "{row}",
+	nameAppendBytes:           "By",
+	nameAppendResultWait:      "s",
+	nameBackpressureEvents:    "{event}",
+	nameBackpressureLevel:     "1",
+	nameEffectiveRequestBytes: "By",
+	nameInflightRequests:      "{request}",
+	nameOffloadDedupHits:      "{hit}",
+	nameOffloadErrors:         "{error}",
+	nameOffloadedBytes:        "By",
+	nameOffloadedPayloads:     "{payload}",
+	nameQuarantineFailedRows:  "{row}",
+	nameQuarantinedRows:       "{row}",
+	nameRedactedValues:        "{value}",
+	nameRejectedRows:          "{row}",
+	nameRetries:               "{failure}",
+	nameStreamRetirements:     "{retirement}",
+	nameTimeoutsAfterDispatch: "{timeout}",
+	nameTransformDuration:     "s",
+	nameUncertainAckReplays:   "{replay}",
+	nameUnresolvedResults:     "{result}",
+}
+
+func validateMetricUnit(name, unit string) string {
+	wantUnit, declared := wantMetricUnits[name]
+	if !declared {
+		return "no expected UCUM unit configured"
+	}
+	if unit != wantUnit {
+		return "unit mismatch"
+	}
+	return ""
+}
+
 // The instrument names in code must match the ones metadata.yaml documents.
 // A mismatch means an operator builds a dashboard on a metric that is never
 // emitted, and nothing fails loudly.
@@ -416,6 +451,9 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 	levels := MetricLevels()
 	if len(levels) != len(doc.Telemetry.Metrics) {
 		t.Fatalf("MetricLevels() declares %d metrics, metadata.yaml declares %d", len(levels), len(doc.Telemetry.Metrics))
+	}
+	if len(wantMetricUnits) != len(levels) {
+		t.Fatalf("wantMetricUnits declares %d metrics, MetricLevels() declares %d", len(wantMetricUnits), len(levels))
 	}
 
 	for name, lvl := range levels {
@@ -449,14 +487,54 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 		if meta.Stability != wantStability {
 			t.Errorf("metadata.yaml metric %q has stability %q, want %q", key, meta.Stability, wantStability)
 		}
-		if meta.Unit == "" {
-			t.Errorf("metadata.yaml metric %q declares empty UCUM unit", key)
+		if reason := validateMetricUnit(name, meta.Unit); reason != "" {
+			t.Errorf("metadata.yaml metric %q invalid UCUM unit %q (%s, want %q)", key, meta.Unit, reason, wantMetricUnits[name])
 		}
 	}
 	for key := range doc.Telemetry.Metrics {
 		full := mdatagenPrefix + key
 		if _, ok := levels[full]; !ok {
 			t.Errorf("metadata.yaml declares %q, but MetricLevels() omits %q", key, full)
+		}
+	}
+
+	// Verify emitted instruments in telemetry.go carry the exact same declared UCUM units.
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	tel, err := NewTelemetry(mp)
+	if err != nil {
+		t.Fatalf("NewTelemetry: %v", err)
+	}
+	ctx := context.Background()
+	recordAllInstruments(ctx, tel)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &rm); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	collected := metricsByName(rm)
+	if len(collected) != len(levels) {
+		t.Fatalf("collected %d instruments, want %d", len(collected), len(levels))
+	}
+	for name, m := range collected {
+		if reason := validateMetricUnit(name, m.Unit); reason != "" {
+			t.Errorf("emitted instrument %q invalid UCUM unit %q (%s, want %q)", name, m.Unit, reason, wantMetricUnits[name])
+		}
+	}
+
+	// Self-check fail-closed unit validation.
+	for _, bad := range []struct {
+		name string
+		unit string
+	}{
+		{name: nameAcknowledgedRows, unit: ""},
+		{name: nameAcknowledgedRows, unit: "rows"},
+		{name: nameAppendBytes, unit: "bytes"},
+		{name: "otelcol_exporter_bigquery_unknown_metric", unit: "{row}"},
+	} {
+		if validateMetricUnit(bad.name, bad.unit) == "" {
+			t.Errorf("validateMetricUnit(%q, %q) unexpectedly accepted invalid unit", bad.name, bad.unit)
 		}
 	}
 }

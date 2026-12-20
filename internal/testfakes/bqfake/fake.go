@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -178,6 +179,9 @@ type Server struct {
 	maxPhaseNullIDLogKeys                 int
 	onUniqueAckedSaturated                func(table string)
 	beforeCommitHook                      func(table string, serialized [][]byte) [][]byte
+	onRowCommitted                        func(table string, msg protoreflect.Message)
+	observedAuthTokens                    []string
+	observedAuthTokenSet                  map[string]struct{}
 	periodicThrottlesInjected             map[string]int64
 	throttlesInjectedByTable              map[string]int64
 	delayedAcksInjectedByTable            map[string]int64
@@ -2501,6 +2505,116 @@ func (s *Server) SetBeforeCommitHook(fn func(table string, serialized [][]byte) 
 	s.beforeCommitHook = fn
 }
 
+// SetOnRowCommitted registers an optional callback invoked with each decoded
+// protobuf message committed to a table (after BeforeCommitHook and row
+// validation), even when discardRows is enabled.
+func (s *Server) SetOnRowCommitted(fn func(table string, msg protoreflect.Message)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRowCommitted = fn
+}
+
+// recordObservedAuthToken records an observed bearer/OAuth token received via
+// incoming gRPC authorization metadata on AppendRows RPCs. Duplicate tokens are
+// deduplicated while preserving first-seen order.
+func (s *Server) recordObservedAuthToken(token string) {
+	tok := strings.TrimSpace(token)
+	if tok == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.observedAuthTokenSet == nil {
+		s.observedAuthTokenSet = make(map[string]struct{})
+	}
+	if _, seen := s.observedAuthTokenSet[tok]; seen {
+		return
+	}
+	s.observedAuthTokenSet[tok] = struct{}{}
+	s.observedAuthTokens = append(s.observedAuthTokens, tok)
+}
+
+// ObservedAuthTokens returns a copy of all distinct auth tokens observed via
+// incoming gRPC authorization metadata on AppendRows RPCs.
+func (s *Server) ObservedAuthTokens() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.observedAuthTokens)
+}
+
+// CreditUncertainSubmittedKeys credits the logical identities in submitted as
+// uncertain-commit replays on table (for example, when a Collector rolling
+// restart interrupts an in-flight OTLP batch that may already have been
+// forwarded to bqfake before the OTLP connection closed).
+func (s *Server) CreditUncertainSubmittedKeys(table string, submitted *SubmittedKeySet) {
+	if s == nil || submitted == nil || table == "" {
+		return
+	}
+	// Lock s.mu before submitted.mu to match reconcileTablePhaseLocked lock order.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	submitted.mu.Lock()
+	defer submitted.mu.Unlock()
+	capRows := s.maxUniqueAckedRows
+	if capRows <= 0 || (!s.customMaxUniqueAcked && capRows > DefaultMaxUniqueAckedRows) {
+		capRows = DefaultMaxUniqueAckedRows
+	}
+	creditTier1 := func(ck sequenceChunkKey, slot uint16, tag string) {
+		rk := phaseRowIdentityKey{
+			kind:         phaseIdentityKindTier1,
+			domain:       ck.domain,
+			identityHash: ck.identityHash,
+			seq:          (ck.chunk << 16) | uint64(slot),
+			tag:          tag,
+		}
+		s.recordPhaseIdentityCountLocked(&s.phaseUncertainCreditsByTable, table, rk, capRows)
+	}
+	for ck, ch := range submitted.chunks {
+		if ch == nil {
+			continue
+		}
+		if ch.bits != nil {
+			for wIdx, word := range ch.bits {
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					slot := uint16((wIdx << 6) | tz)
+					var tag string
+					if ch.tags != nil {
+						tag = ch.tags[slot]
+					}
+					creditTier1(ck, slot, tag)
+					if extra := submitted.multiTags[seqSlotKey{ck: ck, slot: slot}]; len(extra) > 0 {
+						for et := range extra {
+							creditTier1(ck, slot, et)
+						}
+					}
+					word &= word - 1
+				}
+			}
+		} else {
+			for slot, tag := range ch.sparseSlots {
+				creditTier1(ck, slot, tag)
+				if extra := submitted.multiTags[seqSlotKey{ck: ck, slot: slot}]; len(extra) > 0 {
+					for et := range extra {
+						creditTier1(ck, slot, et)
+					}
+				}
+			}
+		}
+	}
+	for h := range submitted.tier2 {
+		rk := phaseRowIdentityKey{kind: phaseIdentityKindTier2, hash: h}
+		s.recordPhaseIdentityCountLocked(&s.phaseUncertainCreditsByTable, table, rk, capRows)
+	}
+	for h, cnt := range submitted.nullIDLogCounts {
+		rk := phaseRowIdentityKey{kind: phaseIdentityKindNullID, hash: h}
+		for range cnt {
+			s.recordPhaseIdentityCountLocked(&s.phaseUncertainCreditsByTable, table, rk, capRows)
+		}
+	}
+}
+
 // UniqueAckedSaturated reports whether the global seen-row hash map reached
 // the configured SetMaxUniqueAckedRows cap while SetTrackUniqueAcked(true) was
 // active.
@@ -2841,8 +2955,17 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		discardRows := s.discardRows
 		trackUnique := s.trackUniqueAcked
 		beforeCommit := s.beforeCommitHook
+		onRowCommitted := s.onRowCommitted
 		fault := s.popMatchingFaultWithDescLocked(streamTable, streamDesc, batchKey, batchKeyComputed, serialized, ignoreFields)
 		s.mu.Unlock()
+
+		if md, ok := metadata.FromIncomingContext(srv.Context()); ok {
+			for _, hdr := range md.Get("authorization") {
+				if tok := strings.TrimSpace(hdr); tok != "" {
+					s.recordObservedAuthToken(tok)
+				}
+			}
+		}
 
 		if protoDescErr != nil {
 			if err := srv.Send(errorResponse(codes.InvalidArgument, protoDescErr.Error(), nil)); err != nil {
@@ -2999,6 +3122,10 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		if !discardRows {
 			decodedBatch = make([]map[string]any, 0, len(serialized))
 		}
+		var committedMsgs []protoreflect.Message
+		if onRowCommitted != nil && len(serialized) > 0 {
+			committedMsgs = make([]protoreflect.Message, 0, len(serialized))
+		}
 		var (
 			rowSeqKeys   []extractedSequenceKey
 			rowHashes    [][16]byte
@@ -3036,6 +3163,9 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			}
 			if !discardRows {
 				decodedBatch = append(decodedBatch, messageToMap(msg))
+			}
+			if onRowCommitted != nil {
+				committedMsgs = append(committedMsgs, msg)
 			}
 		}
 		if len(rowErrs) > 0 {
@@ -3369,6 +3499,11 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		s.mu.Unlock()
 		if saturatedCB != nil {
 			saturatedCB(saturatedTable)
+		}
+		if onRowCommitted != nil && len(committedMsgs) > 0 {
+			for _, cMsg := range committedMsgs {
+				onRowCommitted(streamTable, cMsg)
+			}
 		}
 
 		if fault.Mode == FaultCommitThenStreamClosed {

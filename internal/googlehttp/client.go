@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,6 +75,17 @@ func CredentialsWithPolicy(
 	return CredentialsForUniverse(detect, data, policy, "")
 }
 
+// CredentialsForUniverseWithoutAmbientClientCert is CredentialsForUniverse with
+// ambient GOOGLE_API_USE_CLIENT_CERTIFICATE / GOOGLE_API_CERTIFICATE_CONFIG
+// resolution disabled on the token exchange transport, so OAuth2 token
+// endpoints keep system trust roots and standard token URLs when endpoint.tls
+// supplies an explicit client certificate.
+func CredentialsForUniverseWithoutAmbientClientCert(
+	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
+) (*auth.Credentials, func(), error) {
+	return credentialsForUniverse(detect, data, policy, clientUniverse, false)
+}
+
 // CredentialsForUniverse is CredentialsWithPolicy for clients whose universe
 // domain is configured: clientUniverse is their option.WithUniverseDomain, or
 // else GOOGLE_CLOUD_UNIVERSE_DOMAIN. The auth transports do not check the
@@ -83,28 +95,36 @@ func CredentialsWithPolicy(
 func CredentialsForUniverse(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
 ) (*auth.Credentials, func(), error) {
+	return credentialsForUniverse(detect, data, policy, clientUniverse, true)
+}
+
+func credentialsForUniverse(
+	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string, resolveAmbientClientCert bool,
+) (*auth.Credentials, func(), error) {
 	base, err := newBase()
 	if err != nil {
 		return nil, nil, err
 	}
-	// Let the auth library resolve ambient certificate configuration, then
-	// retain the pool ourselves rather than letting credential detection
-	// allocate an inaccessible token transport.
-	opts := &httptransport.Options{
-		DisableAuthentication: true,
-		BaseRoundTripper:      base,
-		UniverseDomain:        detect.UniverseDomain,
-	}
-	if _, err := newAuthHTTPClient(opts); err != nil {
-		base.CloseIdleConnections()
-		return nil, nil, err
-	}
-	if opts.ClientCertProvider != nil {
-		if base.TLSClientConfig == nil {
-			base.TLSClientConfig = &tls.Config{}
+	if resolveAmbientClientCert {
+		// Let the auth library resolve ambient certificate configuration, then
+		// retain the pool ourselves rather than letting credential detection
+		// allocate an inaccessible token transport.
+		opts := &httptransport.Options{
+			DisableAuthentication: true,
+			BaseRoundTripper:      base,
+			UniverseDomain:        detect.UniverseDomain,
 		}
-		base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
-		detect.TokenURL = credentials.GoogleMTLSTokenURL
+		if _, err := newAuthHTTPClient(opts); err != nil {
+			base.CloseIdleConnections()
+			return nil, nil, err
+		}
+		if opts.ClientCertProvider != nil {
+			if base.TLSClientConfig == nil {
+				base.TLSClientConfig = &tls.Config{}
+			}
+			base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
+			detect.TokenURL = credentials.GoogleMTLSTokenURL
+		}
 	}
 	detect.Client = &http.Client{Transport: base, Timeout: 30 * time.Second}
 	// Keep refreshes on the RPC context so shutdown can cancel all token
@@ -346,10 +366,13 @@ func (l *lazyCredentials) property(get func(*auth.Credentials, context.Context) 
 	})
 }
 
-// configuredUniverseDomain returns the universe domain that the API transport
-// checks credentials against, when one is configured: the last
-// option.WithUniverseDomain, or else GOOGLE_CLOUD_UNIVERSE_DOMAIN. It returns
-// "" when neither is set.
+// ConfiguredUniverseDomain returns the universe domain configured via the
+// last option.WithUniverseDomain in opts, or GOOGLE_CLOUD_UNIVERSE_DOMAIN when
+// unset. It returns "" when neither is set.
+func ConfiguredUniverseDomain(opts []option.ClientOption) string {
+	return configuredUniverseDomain(opts)
+}
+
 func configuredUniverseDomain(opts []option.ClientOption) string {
 	universe := ""
 	for _, opt := range opts {
@@ -374,6 +397,27 @@ func hasAuthOption(opts []option.ClientOption) bool {
 				"withAuthCredentialsJSON", "withCredentials", "withAPIKey":
 				return true
 			}
+		}
+	}
+	return false
+}
+
+type withoutAmbientClientCert struct {
+	internaloption.EmbeddableAdapter
+}
+
+// WithoutAmbientClientCert suppresses ambient GOOGLE_API_USE_CLIENT_CERTIFICATE
+// / GOOGLE_API_CERTIFICATE_CONFIG resolution on HTTP transports that do not
+// carry an explicit endpoint.tls client certificate (such as internal
+// impersonation source-credential HTTP clients).
+func WithoutAmbientClientCert() option.ClientOption {
+	return &withoutAmbientClientCert{}
+}
+
+func hasWithoutAmbientClientCert(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if w, ok := opt.(*withoutAmbientClientCert); ok && w != nil {
+			return true
 		}
 	}
 	return false
@@ -448,8 +492,11 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		// before sending a token, when it differs from the configured universe.
 		// The credentials check metadata server tokens, which the transport
 		// sends unchecked, against a configured universe domain themselves.
-		creds, cleanup, err := CredentialsForUniverse(
-			credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true}, nil, nil, configuredUniverseDomain(opts))
+		creds, cleanup, err := credentialsForUniverse(
+			credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true},
+			nil, nil, configuredUniverseDomain(opts),
+			explicitClientCertSource(opts) == nil && !hasWithoutAmbientClientCert(opts),
+		)
 		if err != nil {
 			return nil, "", nil, err
 		}
@@ -465,13 +512,18 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		base.CloseIdleConnections()
 		closeAuth()
 	}
+	certSrc := explicitClientCertSource(opts)
 	if err := configureAPICertificate(base, opts); err != nil {
 		cleanup()
 		return nil, "", nil, err
 	}
 	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
-	rt, err := newAPITransport(ctx, base, allOpts...)
+	transportOpts := allOpts
+	if certSrc != nil && !hasCredentialDetectOption(opts) {
+		transportOpts = append(append([]option.ClientOption(nil), allOpts...), option.WithClientCertSource(certSrc))
+	}
+	rt, err := newAPITransport(ctx, base, transportOpts...)
 	if err != nil {
 		cleanup()
 		return nil, "", nil, err
@@ -482,6 +534,22 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	// client conflicts with options (such as certificate sources or quota project)
 	// that already applied to rt; endpoint resolution does not allocate a pool.
 	endpointOpts := append([]option.ClientOption{}, allOpts...)
+	if certSrc != nil {
+		endpoint, resolvedDefault := inspectEndpointDialSettings(allOpts)
+		if endpoint == "" && resolvedDefault == "" {
+			return client, "", cleanup, nil
+		}
+		// Suppress ambient GOOGLE_API_CERTIFICATE_CONFIG resolution in
+		// htransport.NewClient when WithTLSConfig already supplies a client
+		// certificate (and pin the non-mTLS default endpoint when empty so
+		// non-default universes do not hit errUniverseNotSupportedMTLS or
+		// rewrite to *.mtls.googleapis.com); WithHTTPClient prevents any
+		// transport or token use.
+		if endpoint == "" {
+			endpointOpts = append(endpointOpts, option.WithEndpoint(resolvedDefault))
+		}
+		endpointOpts = append(endpointOpts, option.WithClientCertSource(certSrc))
+	}
 	endpointOpts = append(endpointOpts, option.WithHTTPClient(client), internaloption.SkipDialSettingsValidation())
 	_, endpoint, err := newAPIClient(ctx, endpointOpts...)
 	if err != nil {
@@ -513,9 +581,148 @@ func ResolveClientCertProvider(opts []option.ClientOption) (func(*tls.Certificat
 	return base.TLSClientConfig.GetClientCertificate, nil
 }
 
+// IsMTLSAlwaysMode reports whether GOOGLE_API_USE_MTLS_ENDPOINT (or the
+// deprecated GOOGLE_API_USE_MTLS fallback) is set to "always"
+// (case-insensitive).
+func IsMTLSAlwaysMode() bool {
+	mode := os.Getenv("GOOGLE_API_USE_MTLS_ENDPOINT")
+	if mode == "" {
+		mode = os.Getenv("GOOGLE_API_USE_MTLS")
+	}
+	return strings.EqualFold(mode, "always")
+}
+
+func inspectEndpointDialSettings(opts []option.ClientOption) (endpoint, resolvedDefault string) {
+	applyRef := reflect.ValueOf(internaloption.SkipDialSettingsValidation()).MethodByName("Apply")
+	if !applyRef.IsValid() || applyRef.Type().NumIn() != 1 || applyRef.Type().In(0).Kind() != reflect.Pointer {
+		return "", ""
+	}
+	dsPtr := reflect.New(applyRef.Type().In(0).Elem())
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if m := reflect.ValueOf(opt).MethodByName("Apply"); m.IsValid() && m.Type().NumIn() == 1 && m.Type().In(0) == dsPtr.Type() {
+			m.Call([]reflect.Value{dsPtr})
+		}
+	}
+	dsVal := dsPtr.Elem()
+	strField := func(name string) string {
+		f := dsVal.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.String {
+			return f.String()
+		}
+		return ""
+	}
+	endpoint = strField("Endpoint")
+	defaultEndpoint := strField("DefaultEndpoint")
+	defaultTemplate := strField("DefaultEndpointTemplate")
+	defaultMTLS := strField("DefaultMTLSEndpoint")
+	universe := strField("UniverseDomain")
+	if universe == "" {
+		universe = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	}
+	if universe == "" {
+		universe = "googleapis.com"
+	}
+	resolvedDefault = defaultEndpoint
+	if defaultTemplate != "" {
+		resolvedDefault = strings.Replace(defaultTemplate, "UNIVERSE_DOMAIN", universe, 1)
+	}
+	if universe == "googleapis.com" && IsMTLSAlwaysMode() && defaultMTLS != "" {
+		resolvedDefault = defaultMTLS
+	}
+	return endpoint, resolvedDefault
+}
+
+// ExplicitClientCertSourceFromTLS returns an option.ClientCertSource backed by
+// tlsCfg's GetClientCertificate callback or first static certificate, or nil
+// when tlsCfg supplies neither.
+func ExplicitClientCertSourceFromTLS(tlsCfg *tls.Config) option.ClientCertSource {
+	if tlsCfg == nil {
+		return nil
+	}
+	if tlsCfg.GetClientCertificate != nil {
+		return tlsCfg.GetClientCertificate
+	}
+	if len(tlsCfg.Certificates) > 0 {
+		cert := tlsCfg.Certificates[0]
+		return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		}
+	}
+	return nil
+}
+
+// ExplicitClientCertSource returns an option.ClientCertSource derived from the
+// last WithTLSConfig option in opts when it supplies a client certificate.
+func ExplicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
+	return explicitClientCertSource(opts)
+}
+
+func explicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
+	return ExplicitClientCertSourceFromTLS(extractTLSConfig(opts))
+}
+
+// HasCredentialDetectOption reports whether opts configures raw JSON or file
+// credentials via option.WithCredentialsFile/JSON or
+// option.WithAuthCredentialsFile/JSON.
+func HasCredentialDetectOption(opts []option.ClientOption) bool {
+	return hasCredentialDetectOption(opts)
+}
+
+func hasCredentialDetectOption(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if typ := reflect.TypeOf(opt); typ != nil {
+			switch typ.Name() {
+			case "withCredFile", "withAuthCredentialsFile",
+				"withCredentialsJSON", "withAuthCredentialsJSON":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasExplicitClientCert reports whether opts includes a WithTLSConfig option
+// that already configures an explicit client certificate via Certificates or
+// GetClientCertificate.
+func HasExplicitClientCert(opts []option.ClientOption) bool {
+	return explicitClientCertSource(opts) != nil
+}
+
+func noClientCertSource(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	return &tls.Certificate{}, nil
+}
+
+// TransportOptionsWithExplicitClientCert appends a synthetic
+// option.WithClientCertSource derived from WithTLSConfig when opts already
+// configures an explicit client certificate and does not rely on raw credential
+// detection options, preventing htransport.NewTransport from resolving ambient
+// GOOGLE_API_CERTIFICATE_CONFIG in the new auth transport path. When
+// WithoutAmbientClientCert is set without raw credential detection options, an
+// empty-certificate ClientCertSource suppresses ambient discovery without
+// sending a client certificate or violating crypto/tls's non-nil contract.
+func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option.ClientOption {
+	certSrc := explicitClientCertSource(opts)
+	if certSrc != nil {
+		if hasCredentialDetectOption(opts) {
+			return opts
+		}
+		return append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(certSrc))
+	}
+	if hasWithoutAmbientClientCert(opts) && !hasCredentialDetectOption(opts) {
+		return append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(noClientCertSource))
+	}
+	return opts
+}
+
 // configureAPICertificate resolves the provider before auth middleware wraps the
 // retained pool. NewTransport leaves this step to callers supplying a base.
 func configureAPICertificate(base *http.Transport, opts []option.ClientOption) error {
+	if HasExplicitClientCert(opts) || hasWithoutAmbientClientCert(opts) {
+		return nil
+	}
 	config := &httptransport.Options{DisableAuthentication: true, BaseRoundTripper: base}
 	for _, opt := range opts {
 		if opt == nil {

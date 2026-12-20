@@ -421,7 +421,7 @@ service:
 		t.Fatal(err)
 	}
 
-	runWithProbes := func(t *testing.T, rssSeries []float64, fdBefore, fdAfter int) SignalResult {
+	runWithProbes := func(t *testing.T, rssFn func(step int) float64, fdBefore, fdAfter int) SignalResult {
 		t.Helper()
 		var rssIdx atomic.Int64
 		var fdIdx atomic.Int64
@@ -433,10 +433,7 @@ service:
 			},
 			readMemMB: func(int) (float64, float64, bool) {
 				i := int(rssIdx.Add(1) - 1)
-				if i >= len(rssSeries) {
-					i = len(rssSeries) - 1
-				}
-				v := rssSeries[i]
+				v := rssFn(i)
 				return v, v, true
 			},
 			readFDs: func(int) (int, bool) {
@@ -472,7 +469,7 @@ service:
 		return res
 	}
 
-	zeroLeakRes := runWithProbes(t, []float64{128.0, 128.0, 128.0, 128.0}, 24, 24)
+	zeroLeakRes := runWithProbes(t, func(int) float64 { return 128.0 }, 24, 24)
 	if zeroLeakRes.Memory.RSSStartMB == nil || *zeroLeakRes.Memory.RSSStartMB != 128.0 {
 		t.Fatalf("zeroLeak RSSStartMB = %v, want 128.0", zeroLeakRes.Memory.RSSStartMB)
 	}
@@ -495,7 +492,7 @@ service:
 		t.Fatalf("zeroLeak UnresolvedResults = %v, want 0", zeroLeakRes.Telemetry.UnresolvedResults)
 	}
 
-	leakingRes := runWithProbes(t, []float64{100.0, 105.0, 110.0, 115.0}, 24, 27)
+	leakingRes := runWithProbes(t, func(i int) float64 { return 100.0 + 5.0*float64(i) }, 24, 27)
 	if leakingRes.Memory.RSSSlopeMBPerHr == nil || *leakingRes.Memory.RSSSlopeMBPerHr <= 5.0 {
 		t.Fatalf("leaking RSSSlopeMBPerHr = %v, want > 5.0", leakingRes.Memory.RSSSlopeMBPerHr)
 	}
@@ -786,6 +783,25 @@ service:
 		t.Fatalf("resolved numeric storage_url = %v (%T), want preserved string \"12345\"", resolvedNumeric, resolvedNumeric)
 	}
 
+	// Credentialed storage_url in YAML flows end-to-end into meta.rawCredentialSecrets.
+	credYAML := strings.Replace(liveYAML, "storage_url: https://storage.example.test/", "storage_url: "+storageURL, 1)
+	_, credMeta, err := rewriteCollectorLoopbackConfig([]byte(credYAML), cfg, "logs", override)
+	if err != nil {
+		t.Fatalf("rewriteCollectorLoopbackConfig with credentialed endpoint.storage_url failed: %v", err)
+	}
+	for _, want := range []string{storageURL, "storage-user", "super-secret-pass", "storage-query-secret-999"} {
+		found := false
+		for _, s := range credMeta.rawCredentialSecrets {
+			if s == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("meta.rawCredentialSecrets missing %q in %v", want, credMeta.rawCredentialSecrets)
+		}
+	}
+
 	// CollectEndpointURLSecrets extracts raw storage_url credentials and query values.
 	secrets := diagredact.CollectEndpointURLSecrets(bigqueryexporter.EndpointConfig{
 		StorageURL: storageURL,
@@ -802,6 +818,129 @@ service:
 			t.Errorf("CollectEndpointURLSecrets missing %q in %v", want, secrets)
 		}
 	}
+}
+
+func TestCollectorSoakExtendedProbeEdgeCases(t *testing.T) {
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+	const collectorYAML = `extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("otelcol_process_memory_rss_fallback_and_goroutine_delta", func(t *testing.T) {
+		t.Setenv("GO_WANT_FAKE_COLLECTOR", "metrics_rss_and_goroutines")
+		var nowStep atomic.Int64
+		baseTime := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		probes := collectorProcessSampler{
+			now: func() time.Time {
+				return baseTime.Add(time.Duration(nowStep.Add(1)) * 30 * time.Minute)
+			},
+			readMemMB: func(int) (float64, float64, bool) {
+				// Simulate /proc/<pid>/status unavailable so Prometheus
+				// otelcol_process_memory_rss fallback is exercised end-to-end.
+				return 0, 0, false
+			},
+			readFDs: func(int) (int, bool) { return 0, false },
+		}
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    binPath,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       8,
+			Duration:        150 * time.Millisecond,
+			CallTimeout:     5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+		res, softErr, hardErr := runCollectorSingleSignalWithProbes(t.Context(), cfg, "logs", nil, probes)
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runCollectorSingleSignalWithProbes hardErr=%v softErr=%v", hardErr, softErr)
+		}
+		if res.Memory.RSSStartMB == nil || *res.Memory.RSSStartMB != 100.0 {
+			t.Fatalf("fallback RSSStartMB = %v, want 100.0", res.Memory.RSSStartMB)
+		}
+		if res.Memory.RSSEndMB == nil || *res.Memory.RSSEndMB != 102.0 {
+			t.Fatalf("fallback RSSEndMB = %v, want 102.0", res.Memory.RSSEndMB)
+		}
+		if res.Memory.RSSDriftPct == nil || *res.Memory.RSSDriftPct != 2.0 {
+			t.Fatalf("fallback RSSDriftPct = %v, want 2.0", res.Memory.RSSDriftPct)
+		}
+		if res.Memory.PeakRSSUnavailable || res.Memory.PeakRSSMB != 102.0 {
+			t.Fatalf("fallback PeakRSSMB=%v unavailable=%v, want 102.0/false", res.Memory.PeakRSSMB, res.Memory.PeakRSSUnavailable)
+		}
+		if res.Memory.Goroutines <= 0 {
+			t.Fatalf("Goroutines = %d, want > 0", res.Memory.Goroutines)
+		}
+		if res.Memory.GoroutineDelta == nil || *res.Memory.GoroutineDelta != 3 {
+			t.Fatalf("GoroutineDelta = %v, want 3", res.Memory.GoroutineDelta)
+		}
+	})
+
+	t.Run("warmup_duration_emits_extended_metrics_with_default_probes", func(t *testing.T) {
+		t.Setenv("GO_WANT_FAKE_COLLECTOR", "metrics_rss_and_goroutines")
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    binPath,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			Workers:         1,
+			BatchSize:       8,
+			WarmupDuration:  120 * time.Millisecond,
+			Duration:        260 * time.Millisecond,
+			CallTimeout:     5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+		res, softErr, hardErr := runCollectorSingleSignalWithFake(t.Context(), cfg, "logs", nil)
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runCollectorSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+		}
+		if res.Memory.RSSStartMB == nil || res.Memory.RSSEndMB == nil || res.Memory.RSSDriftPct == nil {
+			t.Fatalf("WarmupDuration>0 default probes missing RSS metrics: %+v", res.Memory)
+		}
+		if res.Memory.GoroutineDelta == nil {
+			t.Fatalf("WarmupDuration>0 default probes missing GoroutineDelta: %+v", res.Memory)
+		}
+		if runtime.GOOS == "linux" && res.Memory.FDDelta == nil {
+			t.Fatalf("WarmupDuration>0 default probes on linux missing FDDelta: %+v", res.Memory)
+		}
+	})
 }
 
 func TestReadBoundedRegularFileDeduplication(t *testing.T) {
