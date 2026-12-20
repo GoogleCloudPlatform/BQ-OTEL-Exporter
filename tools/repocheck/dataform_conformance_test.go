@@ -80,12 +80,20 @@ const (
 	dfxSpansDedupSource        = "otel_spans_dedup"
 	dfxOpenInferenceToggleExpr = dfxVarExpr + `enable_openinference_normalization !== "true"`
 	dfxSpansDedupViewExpr      = dfxVarExpr + `otel_spans_dedup_view || "otel_spans_dedup"`
-	dfxStaging                 = "stg_spans_dedup"
-	dfxModelPricing            = "dim_gen_ai_model_pricing"
-	dfxModelCosts              = "m_gen_ai_model_costs_hourly"
-	dfxTraj                    = "m_gen_ai_agent_trajectory"
-	dfxTrajView                = "v_gen_ai_agent_trajectory"
-	dfxSpansView               = "v_gen_ai_spans"
+
+	// Opt-in BigQuery Property Graph views and DDL operation: their own tag and
+	// disabled toggle projecting m_gen_ai_agent_trajectory for GQL traversals.
+	dfxGraphTag        = "otel_graph"
+	dfxGraphNodesView  = "v_graph_agent_nodes"
+	dfxGraphEdgesView  = "v_graph_invocation_edges"
+	dfxGraphAction     = "otel_agent_trajectory_graph"
+	dfxGraphToggleExpr = dfxVarExpr + `enable_property_graph !== "true"`
+	dfxStaging         = "stg_spans_dedup"
+	dfxModelPricing    = "dim_gen_ai_model_pricing"
+	dfxModelCosts      = "m_gen_ai_model_costs_hourly"
+	dfxTraj            = "m_gen_ai_agent_trajectory"
+	dfxTrajView        = "v_gen_ai_agent_trajectory"
+	dfxSpansView       = "v_gen_ai_spans"
 
 	// dfxSharedWindowExpr is the incremental window_start expression that every
 	// staging table, mart and assertion reads from stg_run_window.
@@ -272,6 +280,18 @@ var dfxPlan = []dfxActionPlan{
 		tag: dfxMetricTag, window: dfxMetricExemplarsRunWindow, disabled: dfxMetricExemplarsToggleExpr,
 	},
 	{
+		file: "graph/v_graph_agent_nodes.sqlx", name: dfxGraphNodesView, typ: "view",
+		reads: []string{dfxTraj}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
+		file: "graph/v_graph_invocation_edges.sqlx", name: dfxGraphEdgesView, typ: "view",
+		reads: []string{dfxTraj}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
+		file: "graph/otel_agent_trajectory_graph.sqlx", name: dfxGraphAction, typ: "operations",
+		reads: []string{dfxGraphNodesView, dfxGraphEdgesView}, tag: dfxGraphTag, disabled: dfxGraphToggleExpr,
+	},
+	{
 		file: "assertions/assert_no_orphan_tokens.sqlx", name: "assert_no_orphan_tokens", typ: "assertion",
 		reads: []string{dfxRunWindow, dfxStaging, dfxTraj}, deps: []string{dfxRunWindow},
 	},
@@ -414,6 +434,7 @@ func dfxValidateSettings(files dashFileSet) []string {
 		{"vars.enable_log_volume_rollup", s.Vars["enable_log_volume_rollup"], "false"},
 		{"vars.enable_metric_exemplars_rollup", s.Vars["enable_metric_exemplars_rollup"], "false"},
 		{"vars.enable_openinference_normalization", s.Vars["enable_openinference_normalization"], "false"},
+		{"vars.enable_property_graph", s.Vars["enable_property_graph"], "false"},
 	} {
 		if f.got != f.want {
 			p.addf("workflow_settings.yaml: %s is %q, want the placeholder %s", f.name, f.got, f.want)
@@ -964,6 +985,7 @@ type dfxConfig struct {
 	database, schema       string // the bare expressions of a declaration
 	nameExpr               string // the bare expression of a declaration's name, such as a variable
 	disabled               string // the bare expression of the disabled key
+	hasOutput              bool   // whether an operations action sets hasOutput: true
 	tags, deps             []string
 	partitionBy            string
 	clusterBy              []string
@@ -976,6 +998,7 @@ var dfxConfigKeys = map[string][]string{
 	"declaration": {"type", "database", "schema", "name", "description"},
 	"table":       {"type", "tags", "description"},
 	"view":        {"type", "tags", "disabled", "description"},
+	"operations":  {"type", "hasOutput", "tags", "disabled", "dependencies", "description"},
 	"incremental": {"type", "tags", "disabled", "dependencies", "description", "bigquery"},
 	"assertion":   {"type", "tags", "dependencies", "description"},
 }
@@ -1039,7 +1062,7 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 	}
 	allowed, known := dfxConfigKeys[typ]
 	if !known {
-		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, view, incremental, assertion)", typ)}
+		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, view, operations, incremental, assertion)", typ)}
 	}
 	for _, key := range dashSortedKeys(obj) {
 		if !slices.Contains(allowed, key) {
@@ -1057,6 +1080,16 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 		cfg.name = f.str("name")
 	}
 	cfg.disabled = f.expr("disabled")
+	if v, ok := obj["hasOutput"]; ok {
+		switch e, isExpr := v.(dfxExpr); {
+		case isExpr && string(e) == "true":
+			cfg.hasOutput = true
+		case isExpr && string(e) == "false":
+			cfg.hasOutput = false
+		default:
+			probs = append(probs, "config key hasOutput must be a boolean literal (true or false)")
+		}
+	}
 	cfg.description = f.str("description")
 	cfg.database = f.expr("database")
 	cfg.schema = f.expr("schema")
@@ -2119,7 +2152,7 @@ func dfxValidateRefresh(files dashFileSet) []string {
 			p.addf("%s: an incremental run: %v", a.name, err)
 			continue
 		}
-		if e.typ == "table" || e.typ == "view" {
+		if e.typ == "table" || e.typ == "view" || e.typ == "operations" {
 			full, err := dfxRender(a, false)
 			if err != nil {
 				p.addf("%s: a full refresh: %v", a.name, err)
@@ -2135,8 +2168,11 @@ func dfxValidateRefresh(files dashFileSet) []string {
 				p.addf("%s: incremental and full-refresh bodies differ", a.name)
 			}
 			label := "static dimension table"
-			if e.typ == "view" {
+			switch e.typ {
+			case "view":
 				label = "view action"
+			case "operations":
+				label = "operations action"
 			}
 			if toks, err := dashTokenize(inc.body); err == nil {
 				joined := dashJoin(toks)
@@ -3329,6 +3365,10 @@ func dfxValidateMarts(files dashFileSet) []string {
 	if err != nil {
 		p.addf("%v", err)
 	}
+	trajCols, err := dfxMartColumns(files, dfxTraj)
+	if err != nil {
+		p.addf("%v", err)
+	}
 	for _, e := range dfxPlan {
 		a := pkg.byFile[dfxDefs+e.file]
 		if a == nil || (e.typ != "incremental" && e.typ != "table" && e.typ != "view") || dfxIsRunWindow(e.name) {
@@ -3355,6 +3395,10 @@ func dfxValidateMarts(files dashFileSet) []string {
 			p = append(p, dfxCheckStaging(a, e, q, view, spansCols)...)
 		case dfxOpenInferenceView:
 			p = append(p, dfxCheckOpenInference(a, q)...)
+		case dfxGraphNodesView, dfxGraphEdgesView:
+			for _, msg := range dfxResolve(q, map[string][]string{"ref." + dfxTraj: trajCols}) {
+				p.addf("%s: %s", a.name, msg)
+			}
 		case dfxTraj:
 			p = append(p, dfxCheckTrajectory(pkg, a, run, q, view, stagingCols)...)
 		case dfxLogRollup:
@@ -3503,6 +3547,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"C . RAW_INPUT_TOKENS IS NOT NULL AS HAS_INPUT",
 				"C . RAW_OUTPUT_TOKENS IS NOT NULL AS HAS_OUTPUT",
 				"C . RAW_REASONING_TOKENS IS NOT NULL AS HAS_REASONING",
+				"C . RAW_CACHE_READ_TOKENS IS NOT NULL AS HAS_CACHE_READ",
+				"C . RAW_CACHE_CREATION_TOKENS IS NOT NULL AS HAS_CACHE_CREATION",
 				"P . SPAN_ID AS ANCESTOR_SPAN_ID",
 				"P . PARENT_SPAN_ID AS ANCESTOR_PARENT_SPAN_ID",
 				"P . START_TIME AS ANCESTOR_START_TIME",
@@ -3528,6 +3574,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"EA . HAS_INPUT",
 				"EA . HAS_OUTPUT",
 				"EA . HAS_REASONING",
+				"EA . HAS_CACHE_READ",
+				"EA . HAS_CACHE_CREATION",
 				"P . SPAN_ID AS ANCESTOR_SPAN_ID",
 				"P . PARENT_SPAN_ID AS ANCESTOR_PARENT_SPAN_ID",
 				"P . START_TIME AS ANCESTOR_START_TIME",
@@ -3554,6 +3602,8 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 				"LOGICAL_OR ( EA . HAS_INPUT ) AS HAS_INPUT",
 				"LOGICAL_OR ( EA . HAS_OUTPUT ) AS HAS_OUTPUT",
 				"LOGICAL_OR ( EA . HAS_REASONING ) AS HAS_REASONING",
+				"LOGICAL_OR ( EA . HAS_CACHE_READ ) AS HAS_CACHE_READ",
+				"LOGICAL_OR ( EA . HAS_CACHE_CREATION ) AS HAS_CACHE_CREATION",
 			}
 			if d := dfxDiffSeq(dfxItemSigs(cov.branches[0]), wantItems); d != "" {
 				p.addf("%s: token_parent_coverage select items: %s", a.name, d)
@@ -3562,7 +3612,7 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			if gotCovFrom := dashJoin(cov.branches[0].clauses["FROM"]); gotCovFrom != wantCovFrom {
 				p.addf("%s: token_parent_coverage FROM is %q, want %q", a.name, gotCovFrom, wantCovFrom)
 			}
-			wantCovWhere := "( EA . HAS_INPUT OR EA . HAS_OUTPUT OR EA . HAS_REASONING ) AND ( REVERSE_PATH . ANCESTOR_SPAN_ID IS NULL OR EA . DESCENDANT_START_TIME > EA . ANCESTOR_START_TIME OR ( EA . DESCENDANT_START_TIME = EA . ANCESTOR_START_TIME AND EA . DESCENDANT_SPAN_ID > EA . ANCESTOR_SPAN_ID ) )"
+			wantCovWhere := "( EA . HAS_INPUT OR EA . HAS_OUTPUT OR EA . HAS_REASONING OR EA . HAS_CACHE_READ OR EA . HAS_CACHE_CREATION ) AND ( REVERSE_PATH . ANCESTOR_SPAN_ID IS NULL OR EA . DESCENDANT_START_TIME > EA . ANCESTOR_START_TIME OR ( EA . DESCENDANT_START_TIME = EA . ANCESTOR_START_TIME AND EA . DESCENDANT_SPAN_ID > EA . ANCESTOR_SPAN_ID ) )"
 			if gotCovWhere := dashJoin(cov.branches[0].clauses["WHERE"]); gotCovWhere != wantCovWhere {
 				p.addf("%s: token_parent_coverage WHERE is %q, want %q", a.name, gotCovWhere, wantCovWhere)
 			}
@@ -3594,7 +3644,7 @@ func dfxCheckAssertion(a *dfxAction, rule dfxAssertionRule, run *dfxRun, tables 
 			}
 		}
 		if missing := dfxCTE(q, "missing"); missing != nil && len(missing.branches) == 1 {
-			wantMissingWhere := repl.Replace("( S . RAW_INPUT_TOKENS IS NOT NULL OR S . RAW_OUTPUT_TOKENS IS NOT NULL OR S . RAW_REASONING_TOKENS IS NOT NULL ) AND NOT EXISTS ( SELECT 1 FROM ref.m_gen_ai_agent_trajectory AS M WHERE M . START_TIME >= %R AND M . TRACE_ID = S . TRACE_ID AND M . SERVICE_NAME IS NOT DISTINCT FROM S . SERVICE_NAME AND M . SPAN_ID = S . SPAN_ID )")
+			wantMissingWhere := repl.Replace("( S . RAW_INPUT_TOKENS IS NOT NULL OR S . RAW_OUTPUT_TOKENS IS NOT NULL OR S . RAW_REASONING_TOKENS IS NOT NULL OR S . RAW_CACHE_READ_TOKENS IS NOT NULL OR S . RAW_CACHE_CREATION_TOKENS IS NOT NULL ) AND NOT EXISTS ( SELECT 1 FROM ref.m_gen_ai_agent_trajectory AS M WHERE M . START_TIME >= %R AND M . TRACE_ID = S . TRACE_ID AND M . SERVICE_NAME IS NOT DISTINCT FROM S . SERVICE_NAME AND M . SPAN_ID = S . SPAN_ID )")
 			if gotMissingWhere := dashJoin(missing.branches[0].clauses["WHERE"]); gotMissingWhere != wantMissingWhere {
 				p.addf("%s: the WHERE of the WITH table missing is %q, want %q", a.name, gotMissingWhere, wantMissingWhere)
 			}
@@ -4032,16 +4082,21 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"The log rollup actions `" + dfxLogsRunWindow + "` and `" + dfxLogRollup + "` carry the tag `" + dfxLogTag + "` instead",
 		"The metric exemplars actions `" + dfxMetricExemplarsRunWindow + "` and `" + dfxMetricExemplarsMart + "` carry the tag `" + dfxMetricTag + "`",
 		"The opt-in OpenInference normalization view `" + dfxOpenInferenceView + "` carries the tag `" + dfxOpenInferenceTag + "`",
+		"The opt-in BigQuery Property Graph actions `" + dfxGraphNodesView + "`, `" + dfxGraphEdgesView + "`, and `" + dfxGraphAction + "` carry the tag `" + dfxGraphTag + "`",
 		"dataform run --tags " + dfxLogTag, "--vars=enable_log_volume_rollup=true",
 		"dataform run --tags " + dfxMetricTag, "--vars=enable_metric_exemplars_rollup=true",
 		"dataform run --tags " + dfxOpenInferenceTag, "--vars=enable_openinference_normalization=true",
+		"dataform run --tags " + dfxGraphTag, "--vars=enable_property_graph=true",
 		"### OpenInference normalization",
+		"### Agent Trajectory Property Graph (GQL)",
+		"passes through as-is",
+		"invoker-rights view",
 		"`llm.model_name`", "`llm.token_count.prompt`", "`llm.token_count.completion`", "`llm.token_count.total`",
 		"`llm.invocation_parameters`", "`openinference.span.kind`", "`input.value`", "`output.value`", "`tool.name`",
 		"never mutates raw `otel_spans` or `otel_logs`",
 		"mirror `v_gen_ai_spans` precedence",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
-		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
+		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/`, `graph/` and `assertions/`.",
 		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
 		"`input_usd_per_1m_tokens`", "`cached_input_usd_per_1m_tokens`", "`output_usd_per_1m_tokens`",
 		"`input_tokens_include_cached`", "`effective_from`",
@@ -4075,6 +4130,11 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"**Clustering changes** can be applied in place via `bq update --clustering_fields=col1,col2 project:dataset.table` or the BigQuery `tables.update` / `tables.patch` API (matching how Terraform updates raw-table clustering in `deploy/README.md`), preserving expired mart history, and updating the mart's SQLX `bigquery.clusterBy` config to match (existing rows can be reclustered with `UPDATE ... SET col = col WHERE true` if desired).",
 		"**Partitioning changes** (changing the partitioning column, granularity, or kind) cannot be applied in place or through `CREATE OR REPLACE TABLE`: `--full-refresh` fails on an existing unprotected table with a different partitioning spec, while on an existing `protected: true` incremental table Dataform runs incremental DML without re-creating the table or checking the changed partitioning spec (so the old partitioning remains). Changing partitioning on either unprotected or protected tables therefore requires creating a new table",
 		"ALTER TABLE ... ADD COLUMN IF NOT EXISTS",
+		"**Upgrading `m_gen_ai_agent_trajectory` for cache-token columns.**",
+		"ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_read_input_tokens INT64",
+		"ADD COLUMN IF NOT EXISTS gen_ai_usage_cache_creation_input_tokens INT64",
+		"ALTER TABLE `<project>.<dataset>.stg_spans_dedup`",
+		"ALTER TABLE `<project>.<dataset>.m_gen_ai_agent_trajectory`",
 		"provider-agnostic",
 		"and `m_gen_ai_model_costs_hourly` appends the four `estimated_*_cost_usd` columns",
 		"npm install -g @dataform/cli", "dataform init-creds bigquery", "`.df-credentials.json`",
@@ -4428,6 +4488,9 @@ const (
 	dfxFMetricExemplarsSrc       = dfxDefs + "sources/v_gen_ai_metric_exemplars.sqlx"
 	dfxFMetricExemplarsRunWindow = dfxDefs + "staging/stg_metric_exemplars_run_window.sqlx"
 	dfxFMetricExemplarsMart      = dfxDefs + "marts/m_gen_ai_metric_exemplars.sqlx"
+	dfxFGraphNodes               = dfxDefs + "graph/v_graph_agent_nodes.sqlx"
+	dfxFGraphEdges               = dfxDefs + "graph/v_graph_invocation_edges.sqlx"
+	dfxFGraphDDL                 = dfxDefs + "graph/otel_agent_trajectory_graph.sqlx"
 	dfxFOrphans                  = dfxDefs + "assertions/assert_no_orphan_tokens.sqlx"
 	dfxFCycles                   = dfxDefs + "assertions/assert_no_unhandled_cycles.sqlx"
 	dfxFTerra                    = dfxVariables
@@ -4464,6 +4527,8 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("enable_metric_exemplars_rollup: \"false\"", "enable_metric_exemplars_rollup: \"true\""), want: "vars.enable_metric_exemplars_rollup is \"true\", want the placeholder false"},
 	{area: "settings", name: "openinference_enabled_by_default", file: dfxFSettings,
 		edit: dashReplaceFirst("enable_openinference_normalization: \"false\"", "enable_openinference_normalization: \"true\""), want: "vars.enable_openinference_normalization is \"true\", want the placeholder false"},
+	{area: "settings", name: "property_graph_enabled_by_default", file: dfxFSettings,
+		edit: dashReplaceFirst("enable_property_graph: \"false\"", "enable_property_graph: \"true\""), want: "vars.enable_property_graph is \"true\", want the placeholder false"},
 	{area: "settings", name: "core_version_2x", file: dfxFSettings,
 		edit: dashReplaceFirst("dataformCoreVersion: 3.1.2", "dataformCoreVersion: 2.9.0"), want: `dataformCoreVersion is "2.9.0", want a pinned 3.x.y release`},
 	{area: "settings", name: "core_version_floating", file: dfxFSettings,
@@ -4544,6 +4609,12 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("carries the tag `otel_openinference`", "carries the tag `otel_marts`"), want: "carries the tag `otel_openinference`"},
 	{area: "docs", name: "openinference_action_row_missing", file: dfxDoc,
 		edit: dfxDropLine("| `stg_openinference_gen_ai_spans` | view"), want: "the action table has no row for stg_openinference_gen_ai_spans"},
+	{area: "actions", name: "property_graph_tagged_otel_marts", file: dfxFGraphDDL,
+		edit: dashReplaceFirst("tags: [\"otel_graph\"]", "tags: [\"otel_marts\"]"), want: "otel_agent_trajectory_graph: tags are [otel_marts], want [otel_graph]"},
+	{area: "actions", name: "property_graph_always_enabled", file: dfxFGraphNodes,
+		edit: dfxDropLine("  disabled: "), want: "v_graph_agent_nodes: disabled is \"\", want dataform.projectConfig.vars.enable_property_graph !== \"true\""},
+	{area: "docs", name: "property_graph_action_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `otel_agent_trajectory_graph` | operations"), want: "the action table has no row for otel_agent_trajectory_graph"},
 	{area: "docs", name: "run_window_stale_three_marts_reintroduced", file: dfxFRunWindow,
 		edit: dfxReplaceProse("four trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_tool_usage_hourly, m_gen_ai_sessions_daily)", "three trace aggregate marts (m_gen_ai_model_costs_hourly, m_mcp_tool_usage_hourly, m_gen_ai_sessions_daily)"), want: "still contains stale \"three trace aggregate marts\" wording"},
 	{area: "docs", name: "sources_stale_three_views_reintroduced", file: dfxFSources,
@@ -4786,7 +4857,7 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "tool_usage_mart_columns_reordered", file: dfxFToolUsageMart,
 		edit: dashReplaceFirst("  usage_hour,\n  service_name,\n", "  service_name,\n  usage_hour,\n"), want: "m_gen_ai_tool_usage_hourly: the columns differ from those of v_gen_ai_tool_usage, in its order: column 1 is service_name, want usage_hour"},
 	{area: "marts", name: "trajectory_loses_its_last_column", file: dfxFTraj,
-		edit: dashReplaceFirst("  is_leaf,\n  is_token_leaf\nFROM trajectory_rows", "  is_leaf\nFROM trajectory_rows"), want: "lacks is_token_leaf"},
+		edit: dashReplaceFirst("  gen_ai_usage_cache_read_input_tokens,\n  gen_ai_usage_cache_creation_input_tokens\nFROM trajectory_rows", "  gen_ai_usage_cache_read_input_tokens\nFROM trajectory_rows"), want: "lacks gen_ai_usage_cache_creation_input_tokens"},
 	{area: "marts", name: "trajectory_depth_limit_changed", file: dfxFTraj,
 		edit: dashReplaceFirst("ON cov.anc_idx = n_idx\n      WHERE ti.depth <= 16", "ON cov.anc_idx = n_idx\n      WHERE ti.depth <= 15"), want: "the WITH table resolved_topology differs from the one of v_gen_ai_agent_trajectory, apart from status_message"},
 	{area: "marts", name: "trajectory_spans_ignore_the_context", file: dfxFTraj,
@@ -4800,7 +4871,7 @@ var dfxMutations = []dfxMutation{
 	{area: "marts", name: "trajectory_query_reads_another_table", file: dfxFTraj,
 		edit: dashReplaceFirst("FROM trajectory_rows\n", "FROM touched_traces\n"), want: `FROM is "TOUCHED_TRACES", want TRAJECTORY_ROWS`},
 	{area: "marts", name: "trajectory_reads_a_column_the_staging_table_lacks", file: dfxFTraj,
-		edit: dashReplaceFirst("        s.agent_path_name\n", "        s.agent_path_label\n"), want: "agent_path_label"},
+		edit: dashReplaceFirst("        s.agent_path_name,\n", "        s.agent_path_label,\n"), want: "agent_path_label"},
 	{area: "marts", name: "trajectory_post_assert_cycles_drifted", file: dfxFTraj,
 		edit: dashReplaceFirst("WHERE emitted.emitted_rows IS NULL\n      OR emitted.emitted_rows != 1", "WHERE emitted.emitted_rows IS NULL"), want: "m_gen_ai_agent_trajectory: assert no_unhandled_cycles final SELECT differs from assert_no_unhandled_cycles"},
 	{area: "marts", name: "trajectory_post_assert_orphans_drifted", file: dfxFTraj,
@@ -4834,9 +4905,9 @@ var dfxMutations = []dfxMutation{
 		},
 		want: "assert_no_orphan_tokens: token_parent_coverage FROM is"},
 	{area: "assertions", name: "orphans_coverage_where_false_and_paired", file: dfxFOrphans,
-		edit: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning)"),
+		edit: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)"),
 		also: map[string]func(string) (string, error){
-			dfxFTraj: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning)"),
+			dfxFTraj: dashReplaceFirst("WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)"),
 		},
 		want: "assert_no_orphan_tokens: token_parent_coverage WHERE is"},
 	{area: "assertions", name: "orphans_coverage_group_by_broken_paired", file: dfxFOrphans,

@@ -1,0 +1,205 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Opt-in BigQuery Property Graph node view: projects trace-scoped agent and
+ * tool nodes from m_gen_ai_agent_trajectory for otel_agent_trajectory_graph.
+ *
+ * Trace-scoped vertices: nodes are grouped by (trace_id, service_name,
+ * node_name) so multi-hop GQL traversals never cross-wire unrelated traces
+ * that happen to share the same (service_name, node_name).
+ *
+ * Injective keys: node_id uses disjoint prefixes ('agent:' and 'tool:') with
+ * TO_JSON_STRING([trace_id, service_name, node_name]) so arbitrary colons,
+ * quotes, or delimiters in service or agent/tool names can never collide.
+ * Blank or NULL service_name normalizes to 'unknown', matching the companion
+ * trajectory views and v_graph_invocation_edges.
+ *
+ * Span deduplication and aggregation: normalized spans drop NULL/empty
+ * trace_id or span_id and deduplicate per (trace_id, service_name, span_id)
+ * via QUALIFY ROW_NUMBER(). agent_nodes includes all trajectory spans
+ * attributed to an agent (so traces that record only tool or LLM spans with
+ * gen_ai_agent_name still emit a referent TrajectoryNode for every edge),
+ * while avg_duration_ms prefers non-tool spans when present and token sums
+ * aggregate only is_token_leaf = TRUE spans to avoid double-counting.
+ *
+ * CLS-safe: reads only m_gen_ai_agent_trajectory (which omits status_message
+ * and raw attribute, event, and link bags).
+ */
+config {
+  type: "view",
+  tags: ["otel_graph"],
+  disabled: dataform.projectConfig.vars.enable_property_graph !== "true",
+  description: "Opt-in trace-scoped agent and tool node projection over m_gen_ai_agent_trajectory for the BigQuery Property Graph otel_agent_trajectory_graph."
+}
+
+WITH
+  normalized_spans AS (
+    SELECT
+      TRIM(trace_id) AS trace_id,
+      TRIM(span_id) AS span_id,
+      NULLIF(TRIM(parent_span_id), '') AS parent_span_id,
+      COALESCE(NULLIF(TRIM(service_name), ''), 'unknown') AS service_name,
+      COALESCE(
+        NULLIF(TRIM(agent_path[SAFE_OFFSET(ARRAY_LENGTH(agent_path) - 1)]), ''),
+        NULLIF(TRIM(nearest_agent_name), ''),
+        NULLIF(TRIM(gen_ai_agent_name), '')
+      ) AS resolved_agent_name,
+      NULLIF(TRIM(gen_ai_tool_name), '') AS resolved_tool_name,
+      NULLIF(TRIM(gen_ai_agent_id), '') AS agent_id,
+      NULLIF(TRIM(gen_ai_agent_version), '') AS agent_version,
+      status_code,
+      NULLIF(TRIM(error_type), '') AS error_type,
+      duration_ms,
+      is_token_leaf,
+      gen_ai_usage_input_tokens,
+      gen_ai_usage_output_tokens,
+      gen_ai_usage_reasoning_tokens,
+      start_time
+    FROM ${ref("m_gen_ai_agent_trajectory")}
+    WHERE trace_id IS NOT NULL
+      AND TRIM(trace_id) != ''
+      AND span_id IS NOT NULL
+      AND TRIM(span_id) != ''
+  ),
+  base_spans AS (
+    SELECT
+      trace_id,
+      span_id,
+      service_name,
+      resolved_agent_name,
+      resolved_tool_name,
+      agent_id,
+      agent_version,
+      status_code,
+      error_type,
+      duration_ms,
+      is_token_leaf,
+      gen_ai_usage_input_tokens,
+      gen_ai_usage_output_tokens,
+      gen_ai_usage_reasoning_tokens,
+      start_time
+    FROM normalized_spans
+    QUALIFY ROW_NUMBER() OVER (
+      PARTITION BY trace_id, service_name, span_id
+      ORDER BY
+        start_time DESC,
+        duration_ms DESC,
+        resolved_agent_name IS NULL ASC,
+        resolved_agent_name ASC,
+        resolved_tool_name IS NULL ASC,
+        resolved_tool_name ASC,
+        parent_span_id IS NULL ASC,
+        parent_span_id ASC
+    ) = 1
+  ),
+  agent_spans AS (
+    SELECT
+      trace_id,
+      service_name,
+      resolved_agent_name AS node_name,
+      resolved_tool_name,
+      agent_id,
+      agent_version,
+      status_code,
+      error_type,
+      duration_ms,
+      is_token_leaf,
+      gen_ai_usage_input_tokens,
+      gen_ai_usage_output_tokens,
+      gen_ai_usage_reasoning_tokens,
+      start_time
+    FROM base_spans
+    WHERE resolved_agent_name IS NOT NULL
+  ),
+  agent_nodes AS (
+    SELECT
+      CONCAT('agent:', TO_JSON_STRING([trace_id, service_name, node_name])) AS node_id,
+      'agent' AS node_type,
+      trace_id,
+      service_name,
+      node_name,
+      MAX(NULLIF(TRIM(agent_id), '')) AS agent_id,
+      MAX(NULLIF(TRIM(agent_version), '')) AS agent_version,
+      COUNT(*) AS span_count,
+      COUNTIF(status_code = 2 OR error_type IS NOT NULL) AS error_count,
+      COALESCE(AVG(IF(resolved_tool_name IS NULL, duration_ms, NULL)), AVG(duration_ms)) AS avg_duration_ms,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_input_tokens, 0), 0)), 0) AS total_input_tokens,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_output_tokens, 0), 0)), 0) AS total_output_tokens,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_reasoning_tokens, 0), 0)), 0) AS total_reasoning_tokens,
+      MIN(start_time) AS first_seen_time,
+      MAX(start_time) AS last_seen_time
+    FROM agent_spans
+    GROUP BY trace_id, service_name, node_name
+  ),
+  tool_spans AS (
+    SELECT
+      trace_id,
+      service_name,
+      resolved_tool_name AS node_name,
+      status_code,
+      error_type,
+      duration_ms,
+      is_token_leaf,
+      gen_ai_usage_input_tokens,
+      gen_ai_usage_output_tokens,
+      gen_ai_usage_reasoning_tokens,
+      start_time
+    FROM base_spans
+    WHERE resolved_tool_name IS NOT NULL
+  ),
+  tool_nodes AS (
+    SELECT
+      CONCAT('tool:', TO_JSON_STRING([trace_id, service_name, node_name])) AS node_id,
+      'tool' AS node_type,
+      trace_id,
+      service_name,
+      node_name,
+      CAST(NULL AS STRING) AS agent_id,
+      CAST(NULL AS STRING) AS agent_version,
+      COUNT(*) AS span_count,
+      COUNTIF(status_code = 2 OR error_type IS NOT NULL) AS error_count,
+      AVG(duration_ms) AS avg_duration_ms,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_input_tokens, 0), 0)), 0) AS total_input_tokens,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_output_tokens, 0), 0)), 0) AS total_output_tokens,
+      COALESCE(SUM(IF(is_token_leaf, COALESCE(gen_ai_usage_reasoning_tokens, 0), 0)), 0) AS total_reasoning_tokens,
+      MIN(start_time) AS first_seen_time,
+      MAX(start_time) AS last_seen_time
+    FROM tool_spans
+    GROUP BY trace_id, service_name, node_name
+  )
+SELECT
+  node_id,
+  node_type,
+  trace_id,
+  service_name,
+  node_name,
+  agent_id,
+  agent_version,
+  span_count,
+  error_count,
+  avg_duration_ms,
+  total_input_tokens,
+  total_output_tokens,
+  total_reasoning_tokens,
+  first_seen_time,
+  last_seen_time
+FROM agent_nodes
+UNION ALL
+SELECT
+  node_id,
+  node_type,
+  trace_id,
+  service_name,
+  node_name,
+  agent_id,
+  agent_version,
+  span_count,
+  error_count,
+  avg_duration_ms,
+  total_input_tokens,
+  total_output_tokens,
+  total_reasoning_tokens,
+  first_seen_time,
+  last_seen_time
+FROM tool_nodes

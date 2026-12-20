@@ -36,7 +36,12 @@ Both `deploy/terraform/` and the release-aligned deployment manifests
 (`deploy/helm/bigquery-otel-collector/Chart.yaml` `appVersion: "0.2.0"`,
 `values.yaml` `image.tag: "0.2.0"`, and `deploy/cloudrun/service.yaml`
 `:0.2.0`) target the **`v1.0.0`** BigQuery table contract (`otel_schema_*`
-labels `1.0.0/default`). If upgrading from a historical `0.1.0` (`v0alpha2`)
+labels `1.0.0/default`) by default (`schema_version = "1.0.0"` in Terraform;
+set `-var="schema_version=1.1.0"` to opt into the additive `v1.1.0` contract
+appending nullable `is_truncated BOOL` to `otel_spans`, `otel_logs`, and
+`otel_metrics` and advancing `otel_schema_minor = "1"` on all four base tables
+per [`docs/migration.md#v100--v110`](../docs/migration.md#v100--v110)). If
+upgrading from a historical `0.1.0` (`v0alpha2`)
 deployment, follow [`docs/migration.md#v0alpha2--v100`](../docs/migration.md#v0alpha2--v100)
 before pointing collectors at `v1.0.0` tables.
 
@@ -572,7 +577,7 @@ bucket in `deploy/terraform/offload_bucket.tf`:
 | `create_offload_bucket` | `false` | Provision and harden `google_storage_bucket.offload` (`uniform_bucket_level_access = true`, `public_access_prevention = "enforced"`) instead of referencing an existing bucket |
 | `offload_bucket_location` | `""` | GCS location for the managed bucket (multi-regions such as `US`/`EU`, dual-regions such as `NAM4`/`EUR4`/`ASIA1`, or regions such as `us-central1`; defaults to `var.location` so objects stay co-located with the BigQuery dataset) |
 | `offload_bucket_kms_key_name` | `""` | Cloud KMS key for managed bucket CMEK (defaults to `var.kms_key_name`, or Google-managed encryption when both are empty; `locations/global` is rejected) |
-| `offload_bucket_retention_days` | `0` | Managed bucket lifecycle `Delete` age in whole days (`0` derives retention safely from offload-referencing tables `spans`, `logs`, and `quarantine`—excluding `metrics`: no lifecycle rule is created if any of those three is `0`/indefinite; otherwise `max(spans, logs, quarantine) + 1`) |
+| `offload_bucket_retention_days` | `0` | Managed bucket lifecycle `Delete` age in whole days (`0` derives retention safely from offload-referencing tables `spans`, `logs`, and `quarantine`—excluding `metrics`: no lifecycle rule is created if any of those three is `0`/indefinite; otherwise `max(spans, logs, quarantine) + 1`; any positive value overrides derived retention and requires operators to keep it `>=` every offload-referencing table's expiration) |
 | `offload_bucket_force_destroy` | `false` | Allow `terraform destroy` to delete non-empty managed buckets (keep `false` in production; set `true` only in ephemeral environments) |
 | `offload_object_reader_members` | `[]` | Non-public IAM principals granted `roles/storage.objectViewer` on the offload bucket (for BigQuery `ObjectRef` / BigLake object-table readers; `allUsers`, `allAuthenticatedUsers`, and `principalSet://goog/public:all` are rejected) |
 
@@ -604,13 +609,13 @@ Outputs:
 
 Operational notes:
 
-- **Default-off zero-resource-change upgrades.** Keeping `create_offload_bucket = false` creates zero buckets, zero `google_storage_project_service_account` data sources, and zero resource changes on existing `offload_bucket` deployments (`otel_collector_offload_creator` and `otel_collector_offload_viewer` keep their state addresses unchanged).
+- **Default-off zero-resource-change upgrades (and opting back out safely).** Keeping `create_offload_bucket = false` creates zero buckets, zero `google_storage_project_service_account` data sources, and zero resource changes on existing `offload_bucket` deployments (`otel_collector_offload_creator` and `otel_collector_offload_viewer` keep their state addresses unchanged). If you later switch an already-managed bucket back to out-of-band management (`create_offload_bucket = false`), detach the bucket from Terraform state first (`terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'`) so Terraform does not plan bucket deletion. If CMEK was enabled on that managed bucket, also detach its KMS IAM binding (`terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'`) so Terraform does not revoke `roles/cloudkms.cryptoKeyEncrypterDecrypter` from the Cloud Storage service agent and break reads/writes of encrypted objects; verify `terraform -chdir=deploy/terraform plan` shows zero unexpected destroys before applying.
 - **Hardening & CMEK.** Managed buckets always set `uniform_bucket_level_access = true` and `public_access_prevention = "enforced"`. When an effective CMEK key (`offload_bucket_kms_key_name` or inherited `kms_key_name`) is set, Terraform resolves `data.google_storage_project_service_account.gcs_account` and grants the GCS service agent `roles/cloudkms.cryptoKeyEncrypterDecrypter` (`google_kms_crypto_key_iam_member.offload_gcs_cmek`) before bucket creation. Cloud Storage CMEK rejects `locations/global`; use a key in the bucket's location—if `offload_bucket_location` differs from the BigQuery dataset's `kms_key_name` location, override `offload_bucket_kms_key_name` to a key in the bucket's location. Prefer Cloud KMS key version rotation on the same key rather than switching `offload_bucket_kms_key_name` to a different key resource: changing the key resource replaces `google_kms_crypto_key_iam_member.offload_gcs_cmek`, which can revoke decrypt access to existing objects encrypted under the old key.
-- **Partition-aligned lifecycle retention.** When `offload_bucket_retention_days = 0`, Terraform derives bucket deletion strictly from the offload-referencing tables (`spans_partition_expiration_days`, `logs_partition_expiration_days`, `quarantine_partition_expiration_days`; `metrics_partition_expiration_days` is excluded because metrics never offload). If **any** of those three tables is `0` (indefinite retention, including module defaults where spans and logs are `0` while `quarantine_partition_expiration_days` is `30`), Terraform creates **no** lifecycle `Delete` rule so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the `Delete` rule age equals `max(spans, logs, quarantine) + 1`. The `+ 1` day margin accounts for BigQuery computing `DAY`/`HOUR` partition expiration from the partition's upper UTC boundary while Cloud Storage measures `age` from object creation and the collector reuses one content-addressed object per UTC upload day (future-dated/clock-skewed telemetry timestamps or cross-midnight quarantine retries can still exceed a fixed `+ 1` day margin, so raise `offload_bucket_retention_days` explicitly if your workload needs extra headroom). Warning: setting a positive `offload_bucket_retention_days` shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes GCS objects while BigQuery rows still reference them (dangling `ObjectRef`s). Note also that Cloud Storage default soft-delete retention still retains and bills deleted objects unless `soft_delete_policy` is configured.
+- **Partition-aligned lifecycle retention.** When `offload_bucket_retention_days = 0`, Terraform derives bucket deletion strictly from the offload-referencing tables (`spans_partition_expiration_days`, `logs_partition_expiration_days`, `quarantine_partition_expiration_days`; `metrics_partition_expiration_days` is excluded because metrics never offload). If **any** of those three tables is `0` (indefinite retention, including module defaults where spans and logs are `0` while `quarantine_partition_expiration_days` is `30`), Terraform creates **no** lifecycle `Delete` rule so live BigQuery rows never lose referenced GCS objects; when all three have positive expirations, the `Delete` rule age equals `max(spans, logs, quarantine) + 1`. The `+ 1` day margin accounts for BigQuery computing `DAY`/`HOUR` partition expiration from the partition's upper UTC boundary while Cloud Storage measures `age` from object creation and the collector reuses one content-addressed object per UTC upload day (future-dated/clock-skewed telemetry timestamps or cross-midnight quarantine retries can still exceed a fixed `+ 1` day margin, so raise `offload_bucket_retention_days` explicitly if your workload needs extra headroom). Warning: setting a positive `offload_bucket_retention_days` shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes GCS objects while BigQuery rows still reference them (dangling `ObjectRef`s). Note also that `soft_delete_policy` is left unset (using Cloud Storage's default 7-day soft-delete retention), so deleted objects remain retained and billed during the soft-delete window unless `soft_delete_policy` is configured out of band.
 - **Adopting an existing bucket (dedicated buckets only).** To keep managing an existing bucket out of band (IAM-only), leave `create_offload_bucket = false`. To bring an existing bucket under Terraform management without recreating it, set `create_offload_bucket = true`, run `terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]' <bucket-name>`, and carefully review `terraform -chdir=deploy/terraform plan` before applying:
   1. **Dedicated bucket only:** the managed `Delete` lifecycle rule has no `matches_prefix` filter and applies bucket-wide; importing a shared bucket will delete unrelated objects older than `age` days.
-  2. **Overwritten rules and labels:** Terraform replaces existing bucket lifecycle rules and labels with the module's configuration.
-  3. **Location mismatch forces replacement (`ForceNew`):** if the imported bucket's location does not match `offload_bucket_location` (or inherited `location`), Terraform plans bucket replacement (destroy and recreate).
+  2. **Overwritten lifecycle rules and non-authoritative labels:** Terraform replaces existing bucket lifecycle rules with the module's configuration; `labels` on `google_storage_bucket` is non-authoritative in `hashicorp/google >= 6.36.0`, so Terraform overwrites only keys declared in `var.labels` and leaves unrelated out-of-band labels intact.
+  3. **Project or location mismatch forces replacement (`ForceNew`):** if the imported bucket's `project` or `location` does not match `var.project_id` or `offload_bucket_location` (or inherited `location`), Terraform plans bucket replacement (destroy and recreate).
   4. **UBLA and PAP enforcement:** enabling `uniform_bucket_level_access = true` and `public_access_prevention = "enforced"` can break existing legacy-ACL or public readers, and Uniform Bucket-Level Access becomes irreversible after 90 days.
 - **API & IAM prerequisites.** Enable `storage.googleapis.com` (and `cloudkms.googleapis.com` for CMEK) in the target project; the Terraform execution identity needs `roles/storage.admin` on the project (or bucket creation + IAM admin) and `roles/cloudkms.admin` on the KMS key when CMEK is enabled.
 
@@ -1009,3 +1014,53 @@ Prerequisites and operational notes:
   not carry a `dataset_id` label, PromQL queries evaluate project-wide GMP
   Collector metrics; enable alerts and dashboard in only one workspace per GCP
   project or metrics scope unless you intentionally want duplicate policies.
+
+### Agent Trajectory Property Graph (GQL)
+
+Set `enable_property_graph_ddl = true` in the Terraform module to render
+BigQuery Property Graph DDL (`CREATE OR REPLACE PROPERTY GRAPH ... otel_agent_trajectory_graph`)
+and sample multi-hop `GRAPH_TABLE(...)` GQL query templates targeting the
+Dataform marts dataset (where `deploy/dataform/definitions/graph/` defines
+`v_graph_agent_nodes`, `v_graph_invocation_edges`, and
+`otel_agent_trajectory_graph` under `--tags otel_graph --vars=enable_property_graph=true`):
+
+| Variable | Default | Purpose |
+|:---|:---|:---|
+| `enable_property_graph_ddl` | `false` | Render `property_graph_ddl` and `property_graph_sample_queries` outputs; creates zero Terraform resources and produces zero plan diff when `false` |
+| `property_graph_marts_dataset_id` | `otel_marts` | BigQuery dataset ID hosting the Dataform marts and opt-in graph views (`v_graph_agent_nodes`, `v_graph_invocation_edges`) |
+
+Apply and inspect the rendered DDL or sample queries:
+
+```bash
+terraform -chdir=deploy/terraform apply \
+  -var="project_id=my-project" \
+  -var="enable_property_graph_ddl=true"
+
+terraform -chdir=deploy/terraform output -raw property_graph_ddl | \
+  bq query --project_id=my-project --location=<LOCATION> --use_legacy_sql=false
+
+terraform -chdir=deploy/terraform output -json property_graph_sample_queries | \
+  jq -r '.multi_hop_agent_delegation_paths'
+```
+
+Outputs:
+
+- `property_graph_ddl`: rendered `CREATE OR REPLACE PROPERTY GRAPH` DDL for
+  `otel_agent_trajectory_graph` with explicit CLS-safe `PROPERTIES (...)` lists
+  over trace-scoped `v_graph_agent_nodes` (`TrajectoryNode`, including
+  `trace_id`) and `v_graph_invocation_edges` (`InvocationEdge`), or `null` when
+  `enable_property_graph_ddl = false`.
+- `property_graph_sample_queries`: map of ready-to-run `GRAPH_TABLE(...)` GQL
+  queries (`multi_hop_agent_delegation_paths`, `agent_to_failing_tool_paths`,
+  and `top_agent_tool_fanout`), or `null` when
+  `enable_property_graph_ddl = false`. Multi-hop templates use `MATCH TRAIL`
+  over trace-scoped `TrajectoryNode` vertices to prevent cross-trace path
+  fabrication and edge-repeat loops, and include 7-day `first_seen_time` /
+  `start_time` predicates to narrow the `GRAPH_TABLE` traversal working set and
+  result rows (note: these outer predicates do not push down below `GROUP BY` /
+  `QUALIFY` to prune `DATE(start_time)` partitions on
+  `m_gen_ai_agent_trajectory`, so bytes scanned grow with
+  mart retention unless you bound mart partition expiration or apply an
+  identical `start_time` lookback predicate inside `normalized_spans` in both
+  `v_graph_agent_nodes.sqlx` and `v_graph_invocation_edges.sqlx` (so edges
+  never reference filtered-out nodes)).

@@ -77,9 +77,19 @@ type Verdict struct {
 	// Label is the bounded metric label for this failure kind. It must never
 	// carry anything derived from telemetry content.
 	Label string
-	// StreamRecreate indicates the stream is unusable and should be rebuilt
-	// once before the batch is failed.
+	// StreamRecreate indicates the stream is unusable: Writer retires it and
+	// the batch is replayed on a fresh stream. Writer paces consecutive
+	// recreations with a cooldown and, once a sustained outage outlives
+	// WriterOptions.RetryHorizon, fails the batch instead.
 	StreamRecreate bool
+	// SingleRecreate narrows StreamRecreate for a FailedPrecondition that
+	// names no stream-scoped cause. The failed precondition may belong to the
+	// project, the dataset, or an encryption key rather than the stream, so
+	// Writer grants one fresh stream per failure streak. When that stream
+	// fails the same way, Writer keeps it rather than recreating it, and
+	// WriterOptions.QuarantineEnabled describes whether the batch then fails
+	// permanently or goes back for retry.
+	SingleRecreate bool
 }
 
 // Metric labels. Bounded by construction: this list is the whole domain.
@@ -150,7 +160,7 @@ func isSchemaMismatchMessage(msg string) bool {
 // component that owns the reaction, and a bounded metric label.
 func Classify(err error) Verdict {
 	if err == nil {
-		return Verdict{Permanent, OwnerExporter, LabelUnknown, false}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
 
 	s, ok := status.FromError(err)
@@ -158,15 +168,15 @@ func Classify(err error) Verdict {
 		switch {
 		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 			// Connection close is expected under normal operation.
-			return Verdict{Retryable, OwnerExporterHelper, LabelConnection, false}
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 		case errors.Is(err, context.DeadlineExceeded):
 			// The server may have applied the append before the deadline
 			// fired, so a replay can duplicate.
-			return Verdict{Uncertain, OwnerExporterHelper, LabelUncertainAck, false}
+			return Verdict{Class: Uncertain, Owner: OwnerExporterHelper, Label: LabelUncertainAck}
 		case errors.Is(err, context.Canceled):
-			return Verdict{Retryable, OwnerExporterHelper, LabelCanceled, false}
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 		default:
-			return Verdict{Permanent, OwnerExporter, LabelUnknown, false}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 		}
 	}
 
@@ -177,24 +187,24 @@ func Classify(err error) Verdict {
 		}
 		switch se.GetCode() {
 		case storagepb.StorageError_SCHEMA_MISMATCH_EXTRA_FIELDS:
-			return Verdict{Permanent, OwnerExporter, LabelSchemaMismatch, true}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelSchemaMismatch, StreamRecreate: true}
 		case storagepb.StorageError_STREAM_NOT_FOUND,
 			storagepb.StorageError_INVALID_STREAM_STATE,
 			storagepb.StorageError_INVALID_STREAM_TYPE,
 			storagepb.StorageError_STREAM_ALREADY_COMMITTED,
 			storagepb.StorageError_STREAM_FINALIZED,
 			storagepb.StorageError_TABLE_NOT_FOUND:
-			return Verdict{Permanent, OwnerExporter, LabelInvalidStream, true}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidStream, StreamRecreate: true}
 		case storagepb.StorageError_OFFSET_ALREADY_EXISTS,
 			storagepb.StorageError_OFFSET_OUT_OF_RANGE,
 			storagepb.StorageError_CMEK_NOT_PROVIDED,
 			storagepb.StorageError_INVALID_CMEK_PROVIDED,
 			storagepb.StorageError_CMEK_ENCRYPTION_ERROR:
-			return Verdict{Permanent, OwnerExporter, LabelInvalidArgument, false}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 		case storagepb.StorageError_KMS_PERMISSION_DENIED:
-			return Verdict{Permanent, OwnerExporter, LabelPermission, false}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 		case storagepb.StorageError_KMS_SERVICE_ERROR:
-			return Verdict{Retryable, OwnerExporterHelper, LabelUnavailable, false}
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 		}
 	}
 
@@ -204,47 +214,49 @@ func Classify(err error) Verdict {
 		// the same payload. All other ResourceExhausted statuses (throughput
 		// quota, concurrent connection quota, rate limits) are transient.
 		if isOversizeResourceExhausted(s.Message()) {
-			return Verdict{Permanent, OwnerExporter, LabelQuota, false}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelQuota}
 		}
-		return Verdict{Retryable, OwnerExporterHelper, LabelQuota, false}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 
 	case codes.Unavailable:
-		return Verdict{Retryable, OwnerExporterHelper, LabelUnavailable, false}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 
 	case codes.Internal, codes.Aborted:
-		return Verdict{Retryable, OwnerExporterHelper, LabelInternal, false}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal}
 
 	case codes.DeadlineExceeded:
-		return Verdict{Uncertain, OwnerExporterHelper, LabelUncertainAck, false}
+		return Verdict{Class: Uncertain, Owner: OwnerExporterHelper, Label: LabelUncertainAck}
 
 	case codes.Canceled:
-		return Verdict{Retryable, OwnerExporterHelper, LabelCanceled, false}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 
 	case codes.PermissionDenied:
 		// Fail fast and name the permission: an operator cannot fix this by
 		// waiting, and burning retries hides the real problem.
-		return Verdict{Permanent, OwnerExporter, LabelPermission, false}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 
 	case codes.Unauthenticated:
 		// Credential refresh is bounded-retryable at the auth layer.
-		return Verdict{Retryable, OwnerExporterHelper, LabelAuth, false}
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelAuth}
 
 	case codes.NotFound:
-		return Verdict{Permanent, OwnerExporter, LabelInvalidStream, true}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidStream, StreamRecreate: true}
 
 	case codes.FailedPrecondition:
-		// Typically an invalid or finalized stream; one recreate attempt is
-		// worth making before failing the batch.
-		return Verdict{Permanent, OwnerExporter, LabelInvalidStream, true}
+		// Often an invalid or finalized stream, but with no stream-scoped
+		// StorageError the precondition may be the project's, the dataset's,
+		// or an encryption key's, which no fresh stream fixes. One recreation
+		// per failure streak tells the two apart.
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidStream, StreamRecreate: true, SingleRecreate: true}
 
 	case codes.InvalidArgument:
 		if isSchemaMismatchMessage(s.Message()) {
-			return Verdict{Permanent, OwnerExporter, LabelSchemaMismatch, true}
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelSchemaMismatch, StreamRecreate: true}
 		}
-		return Verdict{Permanent, OwnerExporter, LabelInvalidArgument, false}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 
 	default:
-		return Verdict{Permanent, OwnerExporter, LabelUnknown, false}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
 }
 
@@ -259,7 +271,7 @@ func ClassifySubRequest(err error, rowCount int, canSplitSmaller bool) Verdict {
 	v := Classify(err)
 	if canSplitSmaller && rowCount > 1 && v.Class == Permanent && v.Label == LabelQuota {
 		if s, ok := status.FromError(err); ok && s.Code() == codes.ResourceExhausted && isOversizeResourceExhausted(s.Message()) {
-			return Verdict{Retryable, OwnerExporterHelper, LabelOversizeRequest, false}
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelOversizeRequest}
 		}
 	}
 	return v

@@ -44,6 +44,18 @@ variable "quarantine_table" {
   default     = "otel_quarantine"
 }
 
+variable "schema_version" {
+  description = "BigQuery table schema contract version provisioned by this module (\"1.0.0\" default, or \"1.1.0\" opt-in additive minor bump appending nullable is_truncated BOOL to otel_spans, otel_logs, and otel_metrics and setting otel_schema_minor = \"1\" on all four base tables while leaving otel_quarantine at 11 columns)."
+  type        = string
+  default     = "1.0.0"
+  nullable    = false
+
+  validation {
+    condition     = contains(["1.0.0", "1.1.0"], var.schema_version)
+    error_message = "schema_version must be \"1.0.0\" or \"1.1.0\"."
+  }
+}
+
 variable "service_account_id" {
   description = "Service account ID for the collector (6 to 30 characters; at most 27 when enable_continuous_queries is true so -cq fits within 30). Deployments sharing a GCP project side by side must each pass a distinct ID (for example \"otel-collector-v1\")."
   type        = string
@@ -208,7 +220,7 @@ variable "offload_bucket_kms_key_name" {
 }
 
 variable "offload_bucket_retention_days" {
-  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine) + 1 to cover BigQuery's upper-UTC-boundary partition expiration and same-day content-addressed object reuse (future-dated/clock-skewed timestamps or cross-midnight quarantine retries can still exceed a fixed +1 day margin). Setting a positive value shorter than any offload-referencing table's expiration (or on a non-expiring table) deletes objects while BigQuery rows still reference them (dangling ObjectRefs). Cloud Storage default soft-delete retention still retains and bills deleted objects unless soft_delete_policy is configured."
+  description = "Object lifecycle Delete age in whole days for the managed offload bucket when create_offload_bucket is true. Set to 0 (default) to derive retention safely from the offload-referencing tables (spans, logs, quarantine; metrics never offload): if any of those three tables has expiration 0 (never expire), no lifecycle Delete rule is created; when all three have positive expirations, the Delete rule uses max(spans, logs, quarantine) + 1 to cover BigQuery's upper-UTC-boundary partition expiration and same-day content-addressed object reuse (future-dated/clock-skewed timestamps or cross-midnight quarantine retries can still exceed a fixed +1 day margin). Setting a positive value overrides derived retention and, if shorter than any offload-referencing table's expiration (or on a non-expiring table), deletes objects while BigQuery rows still reference them (dangling ObjectRefs). soft_delete_policy is left unset (using Cloud Storage's default 7-day soft-delete retention), so deleted objects remain retained and billed during that window unless configured out of band."
   type        = number
   default     = 0
   nullable    = false
@@ -853,5 +865,31 @@ variable "monitoring_notification_channels" {
   validation {
     condition     = length(distinct(var.monitoring_notification_channels)) == length(var.monitoring_notification_channels)
     error_message = "monitoring_notification_channels must not contain duplicate channel IDs."
+  }
+}
+
+# --- BigQuery Property Graph DDL (GQL) ---
+#
+# Off by default. property_graph.tf renders the CREATE OR REPLACE PROPERTY GRAPH
+# DDL and sample multi-hop GRAPH_TABLE(...) GQL queries targeting the Dataform
+# marts dataset (v_graph_agent_nodes and v_graph_invocation_edges) with zero
+# Terraform resources created or modified when enable_property_graph_ddl is false.
+
+variable "enable_property_graph_ddl" {
+  description = "Render opt-in BigQuery Property Graph DDL (otel_agent_trajectory_graph) and sample multi-hop GRAPH_TABLE(...) GQL query templates via outputs. Creates zero Terraform resources; default false produces null outputs and zero plan diff."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "property_graph_marts_dataset_id" {
+  description = "BigQuery dataset ID hosting the Dataform marts and opt-in property graph views (v_graph_agent_nodes, v_graph_invocation_edges) referenced by the rendered property_graph_ddl and property_graph_sample_queries outputs."
+  type        = string
+  default     = "otel_marts"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_]+$", var.property_graph_marts_dataset_id))
+    error_message = "property_graph_marts_dataset_id must be a non-empty BigQuery dataset ID containing only letters, digits, and underscores."
   }
 }

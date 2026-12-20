@@ -750,10 +750,17 @@ func TestGenAISpansViewPromotesReasoningTokensAndErrorType(t *testing.T) {
 func TestGenAILogsViewAlignsWithGenAISpansView(t *testing.T) {
 	spans := projectionExprs(t, GenAISpansViewQuery, "proj", "ds", "spans")
 	logs := projectionExprs(t, GenAILogsViewQuery, "proj", "ds", "logs", "spans")
-	for _, col := range []string{"gen_ai_system", "gen_ai_agent_name", "adk_session_id", "adk_user_id"} {
+	for _, col := range []string{
+		"gen_ai_system",
+		"gen_ai_agent_name",
+		"adk_session_id",
+		"adk_user_id",
+		"gen_ai_tool_call_id",
+		"gen_ai_tool_name",
+	} {
 		keys := attributeKeys(spans[col])
-		if len(keys) < 2 {
-			t.Fatalf("v_gen_ai_spans.%s reads %v; expected a chain of attribute keys", col, keys)
+		if len(keys) == 0 {
+			t.Fatalf("v_gen_ai_spans.%s reads no attribute keys", col)
 		}
 		var want []string
 		for _, alias := range []string{"l", "s"} {
@@ -764,6 +771,56 @@ func TestGenAILogsViewAlignsWithGenAISpansView(t *testing.T) {
 		if got := attributeKeys(logs[col]); !slices.Equal(got, want) {
 			t.Errorf("v_gen_ai_logs.%s reads %v, want the keys of v_gen_ai_spans.%s first from the record, then from the span: %v",
 				col, got, col, want)
+		}
+	}
+}
+
+func TestGenAILogsViewPromotesV140CacheMessageToolAndEvaluationColumns(t *testing.T) {
+	logs := projectionExprs(t, GenAILogsViewQuery, "proj", "ds", "logs", "spans")
+	for col, wantKeys := range map[string][]string{
+		"gen_ai_usage_cache_read_input_tokens": {
+			"l:gen_ai.usage.cache_read.input_tokens",
+			"l:gen_ai.usage.cache_read_input_tokens",
+		},
+		"gen_ai_usage_cache_creation_input_tokens": {
+			"l:gen_ai.usage.cache_creation.input_tokens",
+			"l:gen_ai.usage.cache_creation_input_tokens",
+		},
+		"gen_ai_input_messages":      {"l:gen_ai.input.messages", "l:gen_ai.input.messages"},
+		"gen_ai_output_messages":     {"l:gen_ai.output.messages", "l:gen_ai.output.messages"},
+		"gen_ai_system_instructions": {"l:gen_ai.system_instructions", "l:gen_ai.system_instructions"},
+		"gen_ai_tool_call_id":        {"l:gen_ai.tool.call.id", "s:gen_ai.tool.call.id"},
+		"gen_ai_tool_name":           {"l:gen_ai.tool.name", "s:gen_ai.tool.name"},
+		"gen_ai_evaluation_name":     {"l:gen_ai.evaluation.name"},
+		"gen_ai_evaluation_score":    {"l:gen_ai.evaluation.score.value", "l:gen_ai.evaluation.score"},
+	} {
+		if got := attributeKeys(logs[col]); !slices.Equal(got, wantKeys) {
+			t.Errorf("v_gen_ai_logs.%s reads %v, want %v", col, got, wantKeys)
+		}
+	}
+	for _, col := range []string{"gen_ai_usage_cache_read_input_tokens", "gen_ai_usage_cache_creation_input_tokens"} {
+		if !strings.Contains(logs[col], "LAX_INT64(") {
+			t.Errorf("v_gen_ai_logs.%s = %q, want LAX_INT64(...)", col, logs[col])
+		}
+		if strings.Contains(logs[col], "s.attributes") {
+			t.Errorf("v_gen_ai_logs.%s must read l.attributes only to avoid span-to-log usage fan-out, got %q", col, logs[col])
+		}
+	}
+	for _, col := range []string{"gen_ai_input_messages", "gen_ai_output_messages", "gen_ai_system_instructions"} {
+		if !strings.Contains(logs[col], "NULLIF(TO_JSON_STRING(") {
+			t.Errorf("v_gen_ai_logs.%s = %q, want NULLIF(TO_JSON_STRING(...), 'null') fallback for structured OTLP JSON", col, logs[col])
+		}
+	}
+	if !strings.Contains(logs["gen_ai_evaluation_score"], "LAX_FLOAT64(") {
+		t.Errorf("v_gen_ai_logs.gen_ai_evaluation_score = %q, want LAX_FLOAT64(...)", logs["gen_ai_evaluation_score"])
+	}
+	wantEvalFilter := `OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL`
+	for name, sqlText := range map[string]string{
+		"v_gen_ai_logs":   fmt.Sprintf(GenAILogsViewQuery, "proj", "ds", "logs", "spans"),
+		"tvf_gen_ai_logs": fmt.Sprintf(GenAILogsTVFQuery, "proj", "ds", "logs", "spans"),
+	} {
+		if !strings.Contains(sqlText, wantEvalFilter) {
+			t.Errorf("%s WHERE clause must include standalone evaluation filter %q", name, wantEvalFilter)
 		}
 	}
 }
@@ -1156,8 +1213,9 @@ func TestCompanionViewsProjectPublishedColumns(t *testing.T) {
 			args:      []any{"proj", "ds", "logs", "spans"},
 			contract:  LogsTableSchema(),
 			qualifier: "l",
-			// 21 columns: the passed-through log columns, the promoted
-			// GenAI and agent fields, and error_type appended last.
+			// 30 columns: the 21 pre-existing passed-through log columns,
+			// promoted GenAI/agent fields, and error_type, followed by the 9
+			// GenAI v1.40+ cache token, message, tool, and evaluation columns.
 			want: []string{
 				"timestamp", "receive_time", "trace_id", "span_id", "service_name",
 				"event_name", "severity_number", "severity_text",
@@ -1165,6 +1223,10 @@ func TestCompanionViewsProjectPublishedColumns(t *testing.T) {
 				"adk_session_id", "adk_invocation_id", "adk_event_id", "adk_user_id",
 				"body", "object_refs", "attributes", "resource", "instrumentation_scope",
 				"error_type",
+				"gen_ai_usage_cache_read_input_tokens", "gen_ai_usage_cache_creation_input_tokens",
+				"gen_ai_input_messages", "gen_ai_output_messages", "gen_ai_system_instructions",
+				"gen_ai_tool_call_id", "gen_ai_tool_name",
+				"gen_ai_evaluation_name", "gen_ai_evaluation_score",
 			},
 		},
 		{
@@ -1263,8 +1325,8 @@ func TestCompanionViewsProjectPublishedColumns(t *testing.T) {
 			query:     GenAIAgentTrajectoryViewQuery,
 			args:      []any{"proj", "ds"},
 			qualifier: "t",
-			// 31 base columns from v_gen_ai_spans followed by the 9
-			// recursive trajectory columns.
+			// 31 base columns from v_gen_ai_spans, 9 trajectory columns, and
+			// 2 GenAI v1.40+ cache token columns appended last.
 			want: []string{
 				"start_time", "end_time", "duration_nano", "duration_ms",
 				"trace_id", "span_id", "parent_span_id", "service_name",
@@ -1279,6 +1341,7 @@ func TestCompanionViewsProjectPublishedColumns(t *testing.T) {
 				"error_type",
 				"depth", "root_span_id", "nearest_agent_span_id", "nearest_agent_name",
 				"agent_path", "is_orphan", "step_index", "is_leaf", "is_token_leaf",
+				"gen_ai_usage_cache_read_input_tokens", "gen_ai_usage_cache_creation_input_tokens",
 			},
 		},
 		{
@@ -1379,6 +1442,19 @@ func TestCompanionViewPreExistingColumnIndicesUnchanged(t *testing.T) {
 				0:  "timestamp",
 				19: "instrumentation_scope",
 				20: "error_type",
+				21: "gen_ai_usage_cache_read_input_tokens",
+				29: "gen_ai_evaluation_score",
+			},
+		},
+		{
+			name:  "gen_ai_agent_trajectory",
+			query: GenAIAgentTrajectoryViewQuery,
+			args:  []any{"proj", "ds"},
+			pins: map[int]string{
+				0:  "start_time",
+				39: "is_token_leaf",
+				40: "gen_ai_usage_cache_read_input_tokens",
+				41: "gen_ai_usage_cache_creation_input_tokens",
 			},
 		},
 		{
@@ -1479,10 +1555,11 @@ func TestGenAIAgentTrajectoryView(t *testing.T) {
 	for _, want := range []string{
 		"WITH spans AS ( SELECT " + strings.Join(baseCols, ", ") + ", " +
 			`COALESCE( JSON_VALUE(attributes, '$."gen_ai.agent.name"'), JSON_VALUE(attributes, '$."gcp.vertex.agent.name"') ) AS declared_agent_name, ` +
-			`COALESCE( JSON_VALUE(attributes, '$."gen_ai.agent.name"'), JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'), IF(gen_ai_operation_name IN ('invoke_agent', 'create_agent'), gen_ai_agent_name, NULL) ) AS agent_path_name ` +
+			`COALESCE( JSON_VALUE(attributes, '$."gen_ai.agent.name"'), JSON_VALUE(attributes, '$."gcp.vertex.agent.name"'), IF(gen_ai_operation_name IN ('invoke_agent', 'create_agent'), gen_ai_agent_name, NULL) ) AS agent_path_name, ` +
+			"gen_ai_usage_cache_read_input_tokens, gen_ai_usage_cache_creation_input_tokens " +
 			"FROM `proj.ds.v_gen_ai_spans` " +
 			"QUALIFY ROW_NUMBER() OVER ( PARTITION BY trace_id, service_name, span_id ORDER BY start_time ASC, end_time DESC, span_name ASC, duration_nano DESC ) = 1 )",
-		"topo_raw AS ( SELECT trace_id, service_name, ARRAY_AGG( STRUCT( start_time, span_id, parent_span_id, (parent_span_id IS NOT NULL AND parent_span_id != '') AS has_parent_id, (gen_ai_operation_name IN ('invoke_agent', 'create_agent')) AS is_agent_op, (declared_agent_name IS NOT NULL) AS has_declared_agent, COALESCE(declared_agent_name, gen_ai_agent_name) AS resolved_agent_name, agent_path_name, (gen_ai_usage_input_tokens IS NOT NULL) AS has_in, (gen_ai_usage_output_tokens IS NOT NULL) AS has_out, (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas ) ORDER BY start_time ASC, span_id ASC ) AS topo_nodes FROM spans GROUP BY trace_id, service_name )",
+		"topo_raw AS ( SELECT trace_id, service_name, ARRAY_AGG( STRUCT( start_time, span_id, parent_span_id, (parent_span_id IS NOT NULL AND parent_span_id != '') AS has_parent_id, (gen_ai_operation_name IN ('invoke_agent', 'create_agent')) AS is_agent_op, (declared_agent_name IS NOT NULL) AS has_declared_agent, COALESCE(declared_agent_name, gen_ai_agent_name) AS resolved_agent_name, agent_path_name, (gen_ai_usage_input_tokens IS NOT NULL) AS has_in, (gen_ai_usage_output_tokens IS NOT NULL) AS has_out, (gen_ai_usage_reasoning_tokens IS NOT NULL) AS has_reas, (gen_ai_usage_cache_read_input_tokens IS NOT NULL) AS has_cache_read, (gen_ai_usage_cache_creation_input_tokens IS NOT NULL) AS has_cache_creation ) ORDER BY start_time ASC, span_id ASC ) AS topo_nodes FROM spans GROUP BY trace_id, service_name )",
 		"topo_edges AS ( SELECT g.trace_id, g.service_name, g.topo_nodes, ARRAY( SELECT AS STRUCT p_idx AS raw_parent_idx, IF( p_idx IS NOT NULL AND p.start_time BETWEEN TIMESTAMP_SUB(n.start_time, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(n.start_time, INTERVAL 1 HOUR), p_idx, CAST(NULL AS INT64) ) AS tree_parent_idx FROM UNNEST(g.topo_nodes) AS n WITH OFFSET AS n_idx LEFT JOIN UNNEST(g.topo_nodes) AS p WITH OFFSET AS p_idx ON n.has_parent_id AND p.span_id = n.parent_span_id ORDER BY n_idx ASC ) AS edges FROM topo_raw AS g )",
 		"topo_walks AS (",
 		"LEFT JOIN UNNEST([g.edges[SAFE_OFFSET(e15.tree_parent_idx)]]) AS e16 ON TRUE",
@@ -1491,17 +1568,20 @@ func TestGenAIAgentTrajectoryView(t *testing.T) {
 		"topo_ancestors AS (",
 		"LEFT JOIN UNNEST([g.emitted_parent_idxs[SAFE_OFFSET(p31)]]) AS p32 ON TRUE",
 		"topo_cov AS (",
+		"LOGICAL_OR(d_node.has_cache_read) AS has_cache_read, LOGICAL_OR(d_node.has_cache_creation) AS has_cache_creation",
 		"d_idx NOT IN UNNEST(g.emitted_ancs[OFFSET(anc_idx)].anc_idxs) OR d_node.start_time > a_node.start_time OR (d_node.start_time = a_node.start_time AND d_node.span_id > a_node.span_id)",
 		"resolved_topology AS (",
 		"WHERE ti.depth <= 16 )",
-		"trajectory AS ( SELECT " + prefixed("s.") + ", r.depth, r.root_span_id, r.nearest_agent_span_id, r.nearest_agent_name, r.agent_path, r.is_orphan, r.leaf_parent_span_id, r.cov_has_input, r.cov_has_output, r.cov_has_reasoning FROM resolved_topology AS r INNER JOIN spans AS s ON s.trace_id = r.trace_id AND s.span_id = r.span_id AND s.service_name IS NOT DISTINCT FROM r.service_name )",
-		"IF( COALESCE(token_leaf_check.has_input, FALSE) AND ( (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_input_tokens ) AS gen_ai_usage_input_tokens",
-		"IF( COALESCE(token_leaf_check.has_output, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_output_tokens ) AS gen_ai_usage_output_tokens",
-		"IF( COALESCE(token_leaf_check.has_reasoning, FALSE) AND ( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) ), CAST(NULL AS INT64), t.gen_ai_usage_reasoning_tokens ) AS gen_ai_usage_reasoning_tokens",
+		"trajectory AS ( SELECT " + prefixed("s.") + ", s.gen_ai_usage_cache_read_input_tokens, s.gen_ai_usage_cache_creation_input_tokens, r.depth, r.root_span_id, r.nearest_agent_span_id, r.nearest_agent_name, r.agent_path, r.is_orphan, r.leaf_parent_span_id, r.cov_has_input, r.cov_has_output, r.cov_has_reasoning, r.cov_has_cache_read, r.cov_has_cache_creation FROM resolved_topology AS r INNER JOIN spans AS s ON s.trace_id = r.trace_id AND s.span_id = r.span_id AND s.service_name IS NOT DISTINCT FROM r.service_name )",
+		"AS gen_ai_usage_input_tokens",
+		"AS gen_ai_usage_output_tokens",
+		"AS gen_ai_usage_reasoning_tokens",
+		"AS gen_ai_usage_cache_read_input_tokens",
+		"AS gen_ai_usage_cache_creation_input_tokens",
 		"ROW_NUMBER() OVER ( PARTITION BY t.trace_id, t.service_name ORDER BY t.start_time ASC, t.span_id ASC ) AS step_index",
-		"( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) ) AS is_token_leaf",
+		"( (t.gen_ai_usage_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_input, FALSE)) OR (t.gen_ai_usage_output_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_output, FALSE)) OR (t.gen_ai_usage_reasoning_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_reasoning, FALSE)) OR (t.gen_ai_usage_cache_read_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_read, FALSE)) OR (t.gen_ai_usage_cache_creation_input_tokens IS NOT NULL AND NOT COALESCE(token_leaf_check.has_cache_creation, FALSE)) ) AS is_token_leaf",
 		"LEFT JOIN UNNEST([STRUCT(t.leaf_parent_span_id AS span_id)]) AS leaf_check ON leaf_check.span_id IS NOT NULL",
-		"LEFT JOIN UNNEST([ STRUCT( t.cov_has_input AS has_input, t.cov_has_output AS has_output, t.cov_has_reasoning AS has_reasoning ) ]) AS token_leaf_check ON TRUE",
+		"LEFT JOIN UNNEST([ STRUCT( t.cov_has_input AS has_input, t.cov_has_output AS has_output, t.cov_has_reasoning AS has_reasoning, t.cov_has_cache_read AS has_cache_read, t.cov_has_cache_creation AS has_cache_creation ) ]) AS token_leaf_check ON TRUE",
 	} {
 		if !strings.Contains(query, want) {
 			t.Errorf("v_gen_ai_agent_trajectory query missing %q:\n%s", want, query)

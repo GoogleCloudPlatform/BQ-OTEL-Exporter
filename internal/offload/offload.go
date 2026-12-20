@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -585,10 +586,11 @@ func sanitizeTransportMultiError(parts []error) error {
 // *url.Error wrappers are stripped, single and multi-error wrappers are
 // unwrapped so cancellation and timeout causes survive, allowlisted causes
 // (context.Canceled, context.DeadlineExceeded, io.EOF, io.ErrUnexpectedEOF,
-// and non-*url.Error net.Error implementations) are preserved with safe error
-// text, and all other transport or wire protocol errors (including
-// textproto.ProtocolError, malformed HTTP status lines, and malformed redirect
-// Location headers) are replaced with fixed safe messages.
+// *tls.CertificateVerificationError, and non-*url.Error net.Error
+// implementations) are preserved with safe error text, and all other transport
+// or wire protocol errors (including textproto.ProtocolError, malformed HTTP
+// status lines, and malformed redirect Location headers) are replaced with
+// fixed safe messages.
 func sanitizeTransportCause(err error) error {
 	for err != nil {
 		if multi, ok := err.(interface{ Unwrap() []error }); ok {
@@ -606,6 +608,20 @@ func sanitizeTransportCause(err error) error {
 		}
 		if err == context.Canceled || err == context.DeadlineExceeded || err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			return err
+		}
+		// Preserve *tls.CertificateVerificationError (including OS-verifier
+		// untyped x509 errors on macOS/Windows) behind a fixed outer Error()
+		// string ("TLS certificate verification failed") so default log strings
+		// omit cert subjects, DNS names, and request URLs while Unwrap() still
+		// exposes *tls.CertificateVerificationError for errors.As callers.
+		if certErr, ok := err.(*tls.CertificateVerificationError); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
+			if certErr == nil {
+				return errors.New("TLS certificate verification failed")
+			}
+			var nestedURL *url.Error
+			if !errors.As(certErr, &nestedURL) {
+				return &redactedLeafError{msg: "TLS certificate verification failed", cause: certErr}
+			}
 		}
 		if ne, ok := err.(net.Error); ok { //nolint:errorlint // Inspecting current unwrapped layer explicitly in walk loop.
 			// Ensure a nested *url.Error cannot hide inside a custom net.Error.

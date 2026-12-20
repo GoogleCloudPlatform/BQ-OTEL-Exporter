@@ -703,19 +703,23 @@ func TestDataformSharedRunWindowAcrossHourBoundary(t *testing.T) {
 // dfxSpanRow models a staged/emitted trajectory span row for testing the
 // relational semantics of assert_no_orphan_tokens.sqlx.
 type dfxSpanRow struct {
-	traceID         string
-	serviceName     string
-	spanID          string
-	parentSpanID    string
-	startTime       time.Time
-	inMart          bool
-	isTokenLeaf     bool
-	inputTokens     *int64
-	outputTokens    *int64
-	reasoningTokens *int64
-	rawInput        *int64
-	rawOutput       *int64
-	rawReasoning    *int64
+	traceID             string
+	serviceName         string
+	spanID              string
+	parentSpanID        string
+	startTime           time.Time
+	inMart              bool
+	isTokenLeaf         bool
+	inputTokens         *int64
+	outputTokens        *int64
+	reasoningTokens     *int64
+	cacheReadTokens     *int64
+	cacheCreationTokens *int64
+	rawInput            *int64
+	rawOutput           *int64
+	rawReasoning        *int64
+	rawCacheRead        *int64
+	rawCacheCreation    *int64
 }
 
 func dfxInt64(v int64) *int64 { return &v }
@@ -1284,9 +1288,13 @@ func dfxEvalUnhandledCyclesAssertion(sqlText string, rows []dfxSpanRow, windowSt
 		env[prefix+"input_tokens"] = r.inputTokens
 		env[prefix+"output_tokens"] = r.outputTokens
 		env[prefix+"reasoning_tokens"] = r.reasoningTokens
+		env[prefix+"cache_read_tokens"] = r.cacheReadTokens
+		env[prefix+"cache_creation_tokens"] = r.cacheCreationTokens
 		env[prefix+"raw_input_tokens"] = r.rawInput
 		env[prefix+"raw_output_tokens"] = r.rawOutput
 		env[prefix+"raw_reasoning_tokens"] = r.rawReasoning
+		env[prefix+"raw_cache_read_tokens"] = r.rawCacheRead
+		env[prefix+"raw_cache_creation_tokens"] = r.rawCacheCreation
 	}
 
 	// 1. Parse and evaluate staged CTE (SELECT DISTINCT ... FROM ref.stg_spans_dedup WHERE ...).
@@ -1695,9 +1703,13 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 		env[prefix+"input_tokens"] = r.inputTokens
 		env[prefix+"output_tokens"] = r.outputTokens
 		env[prefix+"reasoning_tokens"] = r.reasoningTokens
+		env[prefix+"cache_read_tokens"] = r.cacheReadTokens
+		env[prefix+"cache_creation_tokens"] = r.cacheCreationTokens
 		env[prefix+"raw_input_tokens"] = r.rawInput
 		env[prefix+"raw_output_tokens"] = r.rawOutput
 		env[prefix+"raw_reasoning_tokens"] = r.rawReasoning
+		env[prefix+"raw_cache_read_tokens"] = r.rawCacheRead
+		env[prefix+"raw_cache_creation_tokens"] = r.rawCacheCreation
 	}
 
 	// Parse staged CTE and evaluate its WHERE predicate on rows.
@@ -1766,6 +1778,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				merged.rawInput = s.rawInput
 				merged.rawOutput = s.rawOutput
 				merged.rawReasoning = s.rawReasoning
+				merged.rawCacheRead = s.rawCacheRead
+				merged.rawCacheCreation = s.rawCacheCreation
 				context = append(context, merged)
 			}
 		}
@@ -1800,7 +1814,7 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 	for _, it := range eaCTE.branches[1].items {
 		eaRecExprs[strings.ToLower(it.name)] = it.body
 	}
-	for _, need := range []string{"has_input", "has_output", "has_reasoning", "path_span_ids"} {
+	for _, need := range []string{"has_input", "has_output", "has_reasoning", "has_cache_read", "has_cache_creation", "path_span_ids"} {
 		if len(eaSeedExprs[need]) == 0 {
 			return nil, fmt.Errorf("emitted_ancestors seed branch missing item %s", need)
 		}
@@ -1893,7 +1907,7 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 	for _, it := range covCTE.branches[0].items {
 		joined := dashJoin(it.body)
 		matchedAgg := false
-		for _, srcField := range []string{"HAS_INPUT", "HAS_OUTPUT", "HAS_REASONING"} {
+		for _, srcField := range []string{"HAS_INPUT", "HAS_OUTPUT", "HAS_REASONING", "HAS_CACHE_READ", "HAS_CACHE_CREATION"} {
 			if joined == "LOGICAL_OR ( EA . "+srcField+" )" {
 				covSourceField[strings.ToLower(it.name)] = strings.ToLower(srcField)
 				matchedAgg = true
@@ -1903,7 +1917,7 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			covKeySourceField[strings.ToLower(it.name)] = strings.ToLower(strings.ReplaceAll(joined, " ", ""))
 		}
 	}
-	for _, need := range []string{"has_input", "has_output", "has_reasoning"} {
+	for _, need := range []string{"has_input", "has_output", "has_reasoning", "has_cache_read", "has_cache_creation"} {
 		if covSourceField[need] == "" {
 			return nil, fmt.Errorf("token_parent_coverage missing LOGICAL_OR mapping for %s", need)
 		}
@@ -1936,7 +1950,7 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 	for _, it := range emittedCTE.branches[0].items {
 		emittedExprs[strings.ToLower(it.name)] = it.body
 	}
-	for _, need := range []string{"cov_input", "cov_output", "cov_reasoning", "expected_is_token_leaf"} {
+	for _, need := range []string{"cov_input", "cov_output", "cov_reasoning", "cov_cache_read", "cov_cache_creation", "expected_is_token_leaf"} {
 		if len(emittedExprs[need]) == 0 {
 			return nil, fmt.Errorf("emitted CTE missing item %s", need)
 		}
@@ -2011,6 +2025,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 		hasInput            bool
 		hasOutput           bool
 		hasReasoning        bool
+		hasCacheRead        bool
+		hasCacheCreation    bool
 		ancestorSpanID      string
 		ancestorParentID    string
 		ancestorStartTime   time.Time
@@ -2050,6 +2066,14 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			if err != nil {
 				return nil, fmt.Errorf("evaluating emitted_ancestors seed has_reasoning: %w", err)
 			}
+			curCacheRead, err := dfxEvalBoolToks(eaSeedExprs["has_cache_read"], seedEnv)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating emitted_ancestors seed has_cache_read: %w", err)
+			}
+			curCacheCreation, err := dfxEvalBoolToks(eaSeedExprs["has_cache_creation"], seedEnv)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating emitted_ancestors seed has_cache_creation: %w", err)
+			}
 			seedPath, err := dfxEvalStringArrayToks(eaSeedExprs["path_span_ids"], seedEnv)
 			if err != nil {
 				return nil, fmt.Errorf("evaluating emitted_ancestors seed path_span_ids: %w", err)
@@ -2062,6 +2086,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				hasInput:            curIn,
 				hasOutput:           curOut,
 				hasReasoning:        curReas,
+				hasCacheRead:        curCacheRead,
+				hasCacheCreation:    curCacheCreation,
 				ancestorSpanID:      p.spanID,
 				ancestorParentID:    p.parentSpanID,
 				ancestorStartTime:   p.startTime,
@@ -2085,6 +2111,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				recEnv["ea.has_input"] = ea.hasInput
 				recEnv["ea.has_output"] = ea.hasOutput
 				recEnv["ea.has_reasoning"] = ea.hasReasoning
+				recEnv["ea.has_cache_read"] = ea.hasCacheRead
+				recEnv["ea.has_cache_creation"] = ea.hasCacheCreation
 				recEnv["ea.ancestor_span_id"] = ea.ancestorSpanID
 				recEnv["ea.ancestor_parent_span_id"] = ea.ancestorParentID
 				recEnv["ea.ancestor_start_time"] = ea.ancestorStartTime
@@ -2117,6 +2145,14 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				if err != nil {
 					return nil, fmt.Errorf("evaluating emitted_ancestors recursive has_reasoning: %w", err)
 				}
+				curCacheRead, err := dfxEvalBoolToks(eaRecExprs["has_cache_read"], recEnv)
+				if err != nil {
+					return nil, fmt.Errorf("evaluating emitted_ancestors recursive has_cache_read: %w", err)
+				}
+				curCacheCreation, err := dfxEvalBoolToks(eaRecExprs["has_cache_creation"], recEnv)
+				if err != nil {
+					return nil, fmt.Errorf("evaluating emitted_ancestors recursive has_cache_creation: %w", err)
+				}
 				nextPath, err := dfxEvalStringArrayToks(eaRecExprs["path_span_ids"], recEnv)
 				if err != nil {
 					return nil, fmt.Errorf("evaluating emitted_ancestors recursive path_span_ids: %w", err)
@@ -2129,6 +2165,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 					hasInput:            curIn,
 					hasOutput:           curOut,
 					hasReasoning:        curReas,
+					hasCacheRead:        curCacheRead,
+					hasCacheCreation:    curCacheCreation,
 					ancestorSpanID:      p.spanID,
 					ancestorParentID:    p.parentSpanID,
 					ancestorStartTime:   p.startTime,
@@ -2145,8 +2183,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 	// 4. token_parent_coverage evaluated from its parsed LEFT JOIN ON, WHERE,
 	// GROUP BY, key items, and LOGICAL_OR(ea.<col>) select items.
 	type covRow struct {
-		traceID, serviceName, spanID      string
-		hasInput, hasOutput, hasReasoning bool
+		traceID, serviceName, spanID                                    string
+		hasInput, hasOutput, hasReasoning, hasCacheRead, hasCacheCreate bool
 	}
 	edgeFlag := func(ea ancEdge, field string) bool {
 		switch field {
@@ -2156,6 +2194,10 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			return ea.hasOutput
 		case "has_reasoning":
 			return ea.hasReasoning
+		case "has_cache_read":
+			return ea.hasCacheRead
+		case "has_cache_creation":
+			return ea.hasCacheCreation
 		default:
 			return false
 		}
@@ -2169,6 +2211,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			env[prefix+"has_input"] = nil
 			env[prefix+"has_output"] = nil
 			env[prefix+"has_reasoning"] = nil
+			env[prefix+"has_cache_read"] = nil
+			env[prefix+"has_cache_creation"] = nil
 			env[prefix+"ancestor_span_id"] = nil
 			env[prefix+"ancestor_parent_span_id"] = nil
 			env[prefix+"ancestor_start_time"] = nil
@@ -2183,6 +2227,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 		env[prefix+"has_input"] = e.hasInput
 		env[prefix+"has_output"] = e.hasOutput
 		env[prefix+"has_reasoning"] = e.hasReasoning
+		env[prefix+"has_cache_read"] = e.hasCacheRead
+		env[prefix+"has_cache_creation"] = e.hasCacheCreation
 		env[prefix+"ancestor_span_id"] = e.ancestorSpanID
 		env[prefix+"ancestor_parent_span_id"] = e.ancestorParentID
 		env[prefix+"ancestor_start_time"] = e.ancestorStartTime
@@ -2243,6 +2289,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			cr.hasInput = cr.hasInput || edgeFlag(*ea, covSourceField["has_input"])
 			cr.hasOutput = cr.hasOutput || edgeFlag(*ea, covSourceField["has_output"])
 			cr.hasReasoning = cr.hasReasoning || edgeFlag(*ea, covSourceField["has_reasoning"])
+			cr.hasCacheRead = cr.hasCacheRead || edgeFlag(*ea, covSourceField["has_cache_read"])
+			cr.hasCacheCreate = cr.hasCacheCreate || edgeFlag(*ea, covSourceField["has_cache_creation"])
 		}
 	}
 
@@ -2269,6 +2317,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			joinEnv["cov.has_input"] = cr.hasInput
 			joinEnv["cov.has_output"] = cr.hasOutput
 			joinEnv["cov.has_reasoning"] = cr.hasReasoning
+			joinEnv["cov.has_cache_read"] = cr.hasCacheRead
+			joinEnv["cov.has_cache_creation"] = cr.hasCacheCreate
 			matched, err := dfxEvalBoolToks(emittedJoinOn, joinEnv)
 			if err != nil {
 				return nil, fmt.Errorf("evaluating emitted LEFT JOIN ON: %w", err)
@@ -2290,6 +2340,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				emittedEnv["cov.has_input"] = cr.hasInput
 				emittedEnv["cov.has_output"] = cr.hasOutput
 				emittedEnv["cov.has_reasoning"] = cr.hasReasoning
+				emittedEnv["cov.has_cache_read"] = cr.hasCacheRead
+				emittedEnv["cov.has_cache_creation"] = cr.hasCacheCreate
 			} else {
 				emittedEnv["cov.trace_id"] = nil
 				emittedEnv["cov.service_name"] = nil
@@ -2297,6 +2349,8 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 				emittedEnv["cov.has_input"] = nil
 				emittedEnv["cov.has_output"] = nil
 				emittedEnv["cov.has_reasoning"] = nil
+				emittedEnv["cov.has_cache_read"] = nil
+				emittedEnv["cov.has_cache_creation"] = nil
 			}
 			keepEmitted, err := dfxEvalBoolToks(emittedWhere, emittedEnv)
 			if err != nil {
@@ -2317,23 +2371,37 @@ func dfxEvalOrphanTokensAssertion(sqlText string, rows []dfxSpanRow, windowStart
 			if err != nil {
 				return nil, fmt.Errorf("evaluating emitted.cov_reasoning: %w", err)
 			}
+			covCacheRead, err := dfxEvalBoolToks(emittedExprs["cov_cache_read"], emittedEnv)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating emitted.cov_cache_read: %w", err)
+			}
+			covCacheCreation, err := dfxEvalBoolToks(emittedExprs["cov_cache_creation"], emittedEnv)
+			if err != nil {
+				return nil, fmt.Errorf("evaluating emitted.cov_cache_creation: %w", err)
+			}
 			expectedLeaf, err := dfxEvalBoolToks(emittedExprs["expected_is_token_leaf"], emittedEnv)
 			if err != nil {
 				return nil, fmt.Errorf("evaluating emitted.expected_is_token_leaf: %w", err)
 			}
 
 			rowEnv := map[string]any{
-				"e.is_token_leaf":          m.isTokenLeaf,
-				"e.input_tokens":           m.inputTokens,
-				"e.output_tokens":          m.outputTokens,
-				"e.reasoning_tokens":       m.reasoningTokens,
-				"e.raw_input_tokens":       m.rawInput,
-				"e.raw_output_tokens":      m.rawOutput,
-				"e.raw_reasoning_tokens":   m.rawReasoning,
-				"e.cov_input":              covInput,
-				"e.cov_output":             covOutput,
-				"e.cov_reasoning":          covReasoning,
-				"e.expected_is_token_leaf": expectedLeaf,
+				"e.is_token_leaf":             m.isTokenLeaf,
+				"e.input_tokens":              m.inputTokens,
+				"e.output_tokens":             m.outputTokens,
+				"e.reasoning_tokens":          m.reasoningTokens,
+				"e.cache_read_tokens":         m.cacheReadTokens,
+				"e.cache_creation_tokens":     m.cacheCreationTokens,
+				"e.raw_input_tokens":          m.rawInput,
+				"e.raw_output_tokens":         m.rawOutput,
+				"e.raw_reasoning_tokens":      m.rawReasoning,
+				"e.raw_cache_read_tokens":     m.rawCacheRead,
+				"e.raw_cache_creation_tokens": m.rawCacheCreation,
+				"e.cov_input":                 covInput,
+				"e.cov_output":                covOutput,
+				"e.cov_reasoning":             covReasoning,
+				"e.cov_cache_read":            covCacheRead,
+				"e.cov_cache_creation":        covCacheCreation,
+				"e.expected_is_token_leaf":    expectedLeaf,
 			}
 
 			rvMatchedViolation := ""
@@ -2561,6 +2629,29 @@ func TestDataformOrphanTokensAssertionSemantics(t *testing.T) {
 		}
 	})
 
+	t.Run("partial leaf that keeps a covered cache token family triggers token_double_counted_with_child", func(t *testing.T) {
+		rows := []dfxSpanRow{
+			{
+				traceID: "t4c", serviceName: "svc", spanID: "partial_cache_parent", parentSpanID: "",
+				startTime: ts, inMart: true, isTokenLeaf: true,
+				reasoningTokens: dfxInt64(3), cacheReadTokens: dfxInt64(80),
+				rawReasoning: dfxInt64(3), rawCacheRead: dfxInt64(80),
+			},
+			{
+				traceID: "t4c", serviceName: "svc", spanID: "cache_child", parentSpanID: "partial_cache_parent",
+				startTime: ts, inMart: true, isTokenLeaf: true,
+				cacheReadTokens: dfxInt64(80), rawCacheRead: dfxInt64(80),
+			},
+		}
+		got, err := dfxEvalOrphanTokensAssertion(run.body, rows, windowStart)
+		if err != nil {
+			t.Fatalf("dfxEvalOrphanTokensAssertion: %v", err)
+		}
+		if !slices.Equal(got["partial_cache_parent"], []string{"token_double_counted_with_child"}) {
+			t.Errorf("got violations %v, want map[partial_cache_parent:[token_double_counted_with_child]]", got)
+		}
+	})
+
 	t.Run("staged token span absent from trajectory triggers span_missing_from_trajectory", func(t *testing.T) {
 		rows := []dfxSpanRow{
 			{
@@ -2761,7 +2852,7 @@ func TestDataformOrphanTokensAssertionSemantics(t *testing.T) {
 
 	t.Run("SQL mutation prepending FALSE AND to token_parent_coverage WHERE or appending AND FALSE to emitted LEFT JOIN ON is caught by AST evaluator on both copies", func(t *testing.T) {
 		for _, sqlSrc := range []string{run.body, postOrphansSQL} {
-			mutCovWhere := strings.Replace(sqlSrc, "WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning)", 1)
+			mutCovWhere := strings.Replace(sqlSrc, "WHERE (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", "WHERE FALSE AND (ea.has_input OR ea.has_output OR ea.has_reasoning OR ea.has_cache_read OR ea.has_cache_creation)", 1)
 			if mutCovWhere == sqlSrc {
 				t.Fatal("failed to mutate token_parent_coverage WHERE in rendered SQL")
 			}

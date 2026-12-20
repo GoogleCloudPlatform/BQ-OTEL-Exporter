@@ -298,6 +298,52 @@ run "managed_bucket_google_managed_encryption_and_all_bounded_retention" {
   }
 }
 
+run "managed_bucket_derived_retention_logs_largest" {
+  command = plan
+
+  variables {
+    create_offload_bucket                = true
+    offload_bucket                       = "my-otel-offload-logs-max"
+    spans_partition_expiration_days      = 30
+    logs_partition_expiration_days       = 120
+    metrics_partition_expiration_days    = 365
+    quarantine_partition_expiration_days = 45
+  }
+
+  assert {
+    condition = (
+      length(google_storage_bucket.offload) == 1 &&
+      length(google_storage_bucket.offload[0].lifecycle_rule) == 1 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 121 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete"
+    )
+    error_message = "Managed offload bucket derived retention must align lifecycle Delete age to max(spans=30, logs=120, quarantine=45) + 1 == 121 while excluding metrics=365."
+  }
+}
+
+run "managed_bucket_derived_retention_quarantine_largest" {
+  command = plan
+
+  variables {
+    create_offload_bucket                = true
+    offload_bucket                       = "my-otel-offload-quarantine-max"
+    spans_partition_expiration_days      = 30
+    logs_partition_expiration_days       = 60
+    metrics_partition_expiration_days    = 365
+    quarantine_partition_expiration_days = 180
+  }
+
+  assert {
+    condition = (
+      length(google_storage_bucket.offload) == 1 &&
+      length(google_storage_bucket.offload[0].lifecycle_rule) == 1 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].condition).age == 181 &&
+      one(google_storage_bucket.offload[0].lifecycle_rule[0].action).type == "Delete"
+    )
+    error_message = "Managed offload bucket derived retention must align lifecycle Delete age to max(spans=30, logs=60, quarantine=180) + 1 == 181 while excluding metrics=365."
+  }
+}
+
 run "managed_bucket_no_lifecycle_rule_under_defaults_non_expiring_tables" {
   command = plan
 

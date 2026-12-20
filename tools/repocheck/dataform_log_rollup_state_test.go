@@ -75,6 +75,8 @@ func (s *dfxSim) disabled(a *dfxAction) bool {
 		return s.vars["enable_metric_exemplars_rollup"] != "true"
 	case dfxOpenInferenceToggleExpr:
 		return s.vars["enable_openinference_normalization"] != "true"
+	case dfxGraphToggleExpr:
+		return s.vars["enable_property_graph"] != "true"
 	}
 	s.t.Fatalf("%s: the simulation does not know disabled: %s", a.name, a.cfg.disabled)
 	return false
@@ -644,6 +646,62 @@ func TestDataformOptInUntaggedCompilationAndTagIsolation(t *testing.T) {
 		}
 		if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxMetricExemplarsMart) {
 			t.Fatalf("disabled log/metric actions should stay skipped: %+v", ru)
+		}
+	})
+
+	t.Run("property_graph_tag_and_untagged_toggle_isolation", func(t *testing.T) {
+		wantGraph := []string{dfxGraphAction, dfxGraphNodesView, dfxGraphEdgesView}
+		// Disabled by default: --tags otel_graph skips all three graph actions.
+		disabledSim := newDfxSim(t, files, nil)
+		gSel := disabledSim.byTag(dfxGraphTag)
+		if !slices.Equal(gSel, wantGraph) {
+			t.Fatalf("--tags %s selects %v, want %v", dfxGraphTag, gSel, wantGraph)
+		}
+		rd := disabledSim.run(dfxAt(10), gSel)
+		if len(rd.executed) != 0 || len(rd.skipped) != len(wantGraph) {
+			t.Fatalf("disabled --tags %s run = %+v, want all %v skipped", dfxGraphTag, rd, wantGraph)
+		}
+
+		// Enabled: --tags otel_graph runs views before graph DDL and touches no run windows.
+		enabledSim := newDfxSim(t, files, map[string]string{
+			"enable_property_graph": "true",
+		})
+		for _, a := range wantGraph {
+			if slices.Contains(enabledSim.byTag(dfxTag), a) {
+				t.Fatalf("--tags %s leaked %s when enabled", dfxTag, a)
+			}
+		}
+		re := enabledSim.run(dfxAt(10), enabledSim.byTag(dfxGraphTag))
+		if len(re.executed) != len(wantGraph) || len(re.failed)+len(re.skipped) != 0 {
+			t.Fatalf("enabled --tags %s run = %+v, want all %v executed", dfxGraphTag, re, wantGraph)
+		}
+		if re.executed[len(re.executed)-1] != dfxGraphAction {
+			t.Fatalf("enabled --tags %s executed %v, want %s last after graph views", dfxGraphTag, re.executed, dfxGraphAction)
+		}
+		if len(enabledSim.windows) != 0 {
+			t.Fatalf("--tags %s unexpectedly touched run windows: %+v", dfxGraphTag, enabledSim.windows)
+		}
+
+		// Untagged with enable_property_graph=true runs graph actions after m_gen_ai_agent_trajectory.
+		untaggedSim := newDfxSim(t, files, map[string]string{
+			"enable_property_graph": "true",
+		})
+		ru := untaggedSim.run(dfxAt(10), untaggedSim.all())
+		if len(ru.failed) != 0 {
+			t.Fatalf("untagged run with property graph enabled failed: %+v", ru)
+		}
+		trajIdx := slices.Index(ru.executed, dfxTraj)
+		nodesIdx := slices.Index(ru.executed, dfxGraphNodesView)
+		edgesIdx := slices.Index(ru.executed, dfxGraphEdgesView)
+		ddlIdx := slices.Index(ru.executed, dfxGraphAction)
+		if trajIdx < 0 || nodesIdx <= trajIdx || edgesIdx <= trajIdx || ddlIdx <= nodesIdx || ddlIdx <= edgesIdx {
+			t.Fatalf("unexpected topological execution order %v (traj=%d nodes=%d edges=%d ddl=%d)", ru.executed, trajIdx, nodesIdx, edgesIdx, ddlIdx)
+		}
+		if !untaggedSim.windows[dfxRunWindow].committed {
+			t.Fatalf("untagged run with property graph enabled did not commit %s", dfxRunWindow)
+		}
+		if !slices.Contains(ru.skipped, dfxLogRollup) || !slices.Contains(ru.skipped, dfxMetricExemplarsMart) || !slices.Contains(ru.skipped, dfxOpenInferenceView) {
+			t.Fatalf("disabled opt-in actions should stay skipped: %+v", ru)
 		}
 	})
 }
