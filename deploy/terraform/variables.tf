@@ -867,3 +867,29 @@ variable "monitoring_notification_channels" {
     error_message = "monitoring_notification_channels must not contain duplicate channel IDs."
   }
 }
+
+# --- BigQuery Property Graph DDL (GQL) ---
+#
+# Off by default. property_graph.tf renders the CREATE OR REPLACE PROPERTY GRAPH
+# DDL and sample multi-hop GRAPH_TABLE(...) GQL queries targeting the Dataform
+# marts dataset (v_graph_agent_nodes and v_graph_invocation_edges) with zero
+# Terraform resources created or modified when enable_property_graph_ddl is false.
+
+variable "enable_property_graph_ddl" {
+  description = "Render opt-in BigQuery Property Graph DDL (otel_agent_trajectory_graph) and sample multi-hop GRAPH_TABLE(...) GQL query templates via outputs. Creates zero Terraform resources; default false produces null outputs and zero plan diff."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "property_graph_marts_dataset_id" {
+  description = "BigQuery dataset ID hosting the Dataform marts and opt-in property graph views (v_graph_agent_nodes, v_graph_invocation_edges) referenced by the rendered property_graph_ddl and property_graph_sample_queries outputs."
+  type        = string
+  default     = "otel_marts"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_]+$", var.property_graph_marts_dataset_id))
+    error_message = "property_graph_marts_dataset_id must be a non-empty BigQuery dataset ID containing only letters, digits, and underscores."
+  }
+}

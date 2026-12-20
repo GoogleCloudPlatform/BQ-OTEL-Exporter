@@ -77,12 +77,19 @@ retryable/uncertain errors) so retries are never multiplied across layers.
   or renamed out-of-band, or an incompatible table recreation),
   `SCHEMA_MISMATCH_EXTRA_FIELDS` sets `StreamRecreate: true`: the writer
   retires the dead stream generation so the next attempt opens a fresh stream
-  with the same startup descriptor, skips permanent drop/quarantine, and
-  returns a retryable error to `exporterhelper`. There is no single-rebuild
-  drop cap: if the table stays schema-incompatible, `exporterhelper` retries
-  with backoff (retiring and reopening the stream) until the table is repaired
-  to match the exporter schema or `retry_on_failure.max_elapsed_time` (`900s`
-  default) expires and drops the batch.
+  with the same startup descriptor, and returns a retryable error to
+  `exporterhelper`. There is no single-rebuild drop cap: if the table stays
+  schema-incompatible, `exporterhelper` retries with backoff (retiring and
+  reopening the stream) until the table is repaired to match the exporter
+  schema or the retries run out. When `quarantine.enabled` is `true`, a batch
+  still failing once the outage outlives the writer's retry horizon fails
+  permanently and its rows go to `otel_quarantine`. The horizon is derived
+  from the `retry_on_failure` settings and `timeout` to end inside
+  `retry_on_failure.max_elapsed_time` (`845s` with the defaults); with
+  `retry_on_failure.enabled` set to `false`, the batch is quarantined on its
+  first failure. With quarantine disabled, retries continue until
+  `retry_on_failure.max_elapsed_time` (`900s` default) expires and drops the
+  batch.
 - **Remediation:**
   1. Run `bq-otel-validate -project=my-project -dataset=otel -checks=schema` to
      pinpoint every missing or mismatched column.
@@ -104,12 +111,23 @@ retryable/uncertain errors) so retries are never multiplied across layers.
 - **Root cause:** BigQuery invalidated a default stream handle or a destination
   table (`traces.table`, `logs.table`, `metrics.table`) was dropped or
   recreated. Because these errors set `StreamRecreate: true`, the writer
-  retires the unhealthy stream generation, skips permanent drop/quarantine, and
-  returns a retryable error to `exporterhelper` so the next attempt opens a
-  fresh stream with the startup protobuf descriptor. If a missing table is not
-  recreated before `retry_on_failure.max_elapsed_time` (`900s` default)
-  expires, `exporterhelper` keeps retrying (retiring and reopening streams)
-  until the horizon expires and drops the batch.
+  retires the unhealthy stream generation and returns a retryable error to
+  `exporterhelper` so the next attempt opens a fresh stream with the startup
+  protobuf descriptor. While a missing table is not recreated,
+  `exporterhelper` keeps retrying (retiring and reopening streams). When
+  `quarantine.enabled` is `true`, a batch still failing once the outage
+  outlives the writer's retry horizon (`845s` with the defaults, as for schema
+  mismatches above) fails permanently and its rows go to `otel_quarantine`;
+  with quarantine disabled, the batch is dropped when
+  `retry_on_failure.max_elapsed_time` (`900s` default) expires. A bare
+  `FailedPrecondition`, without a stream error such as `STREAM_FINALIZED`,
+  gets one fresh stream per outage: if that stream fails the same way, the
+  writer keeps it instead of opening more. With `quarantine.enabled` set to
+  `true`, the batch is quarantined at once; with quarantine disabled and
+  `retry_on_failure.enabled` set to `true`, retries continue on that kept
+  stream until `retry_on_failure.max_elapsed_time` (`900s` default) expires and
+  drops the batch (with `retry_on_failure.enabled` set to `false`, the batch
+  fails immediately without retrying).
 - **Remediation:**
   1. Confirm the table still exists and Terraform `deletion_protection` is
      enabled in production.
@@ -121,16 +139,20 @@ retryable/uncertain errors) so retries are never multiplied across layers.
      balancers, configure `write.keepalive.time`, `write.keepalive.timeout`,
      and `write.keepalive.permit_without_stream`.
 
-### The `900s` retry horizon and uncertain acknowledgements
+### The `900s` retry horizon (`~845s` quarantine horizon) and uncertain acknowledgements
 
-- **Symptom:** Batches begin dropping after ~15 minutes of a BigQuery outage,
+- **Symptom:** Batches begin dropping after ~15 minutes of a BigQuery outage
+  (or move to `otel_quarantine` after `~845s` with `quarantine.enabled: true`),
   or `otelcol_exporter_bigquery_timeouts_after_dispatch` and
   `otelcol_exporter_bigquery_uncertain_ack_replays` rise while
   `otelcol_exporter_bigquery_append_result_wait` stretches toward `timeout`.
 - **Root cause:** The exporter defaults `retry_on_failure.max_elapsed_time` to
   `900s` (15 minutes) so a 10-minute destination outage does not expire queued
   telemetry while keeping the retry horizon finite (preserving the at-most-`N+1`
-  duplicate bound). When an `AppendRows` RPC times out after dispatch
+  duplicate bound). When `quarantine.enabled` is `true`, the writer derives an
+  earlier quarantine horizon (`845s` with default `retry_on_failure` and
+  `timeout`) so stream-recreation failures quarantine inside the `900s` retry
+  window rather than being dropped at expiry. When an `AppendRows` RPC times out after dispatch
   (`DeadlineExceeded`, `class="uncertain_ack"`), the server may already have
   committed the rows; replaying can write duplicates that the `*_dedup` views
   collapse. If a drain outlives the caller context,

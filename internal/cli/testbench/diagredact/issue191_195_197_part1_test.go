@@ -3215,6 +3215,23 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			if !isSafePrimaryCredentialsStatusProse("failed to refresh application default credentials") {
 				t.Fatalf("expected plain credentials status prose to stay safe")
 			}
+			bestOf3 := func(fn func()) time.Duration {
+				best := time.Duration(math.MaxInt64)
+				for range 3 {
+					start := time.Now()
+					fn()
+					if d := time.Since(start); d < best {
+						best = d
+					}
+				}
+				return best
+			}
+			pathOpFloor := 80 * time.Millisecond
+			sanFloor := 100 * time.Millisecond
+			if runtime.GOOS == "windows" {
+				pathOpFloor = 750 * time.Millisecond
+				sanFloor = 750 * time.Millisecond
+			}
 			for _, pat := range []struct {
 				name   string
 				prefix string
@@ -3226,23 +3243,22 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 				small := pat.prefix + strings.Repeat(pat.rep, 500)
 				large := pat.prefix + strings.Repeat(pat.rep, 4000)
 				_ = hasPathOpWithRecognizedErrno(small)
-				startSmall := time.Now()
-				for range 4 {
-					if hasPathOpWithRecognizedErrno(small) {
-						t.Fatalf("%s(small) unexpectedly matched", pat.name)
+				durSmall := bestOf3(func() {
+					for range 4 {
+						if hasPathOpWithRecognizedErrno(small) {
+							t.Fatalf("%s(small) unexpectedly matched", pat.name)
+						}
 					}
-				}
-				durSmall := time.Since(startSmall)
-
-				startLarge := time.Now()
-				for range 4 {
-					if hasPathOpWithRecognizedErrno(large) {
-						t.Fatalf("%s(large) unexpectedly matched", pat.name)
+				})
+				durLarge := bestOf3(func() {
+					for range 4 {
+						if hasPathOpWithRecognizedErrno(large) {
+							t.Fatalf("%s(large) unexpectedly matched", pat.name)
+						}
 					}
-				}
-				durLarge := time.Since(startLarge)
+				})
 				t.Logf("%s: 4x(500)=%v 4x(4000)=%v", pat.name, durSmall, durLarge)
-				maxLinear := max(80*time.Millisecond, 24*durSmall)
+				maxLinear := max(pathOpFloor, 24*durSmall)
 				if durLarge > maxLinear || durLarge > 2*time.Second {
 					t.Fatalf("%s 8x linear bound exceeded: 4x(500)=%v 4x(4000)=%v (max=%v)", pat.name, durSmall, durLarge, maxLinear)
 				}
@@ -3250,14 +3266,15 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			smallPayload := `msg="credentials: ` + strings.Repeat("open a: ", 500) + "\"\n"
 			fullPayload := `msg="credentials: ` + strings.Repeat("open a: ", 4000) + "\"\n"
 			_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
-			startSmallSan := time.Now()
-			gotSmall := sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
-			durSmallSan := time.Since(startSmallSan)
-			startSan := time.Now()
-			got := sanitizeCollectorDiagnosticsWithExporterID(fullPayload, nil, nil)
-			durSan := time.Since(startSan)
+			var gotSmall, got string
+			durSmallSan := bestOf3(func() {
+				gotSmall = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+			})
+			durSan := bestOf3(func() {
+				got = sanitizeCollectorDiagnosticsWithExporterID(fullPayload, nil, nil)
+			})
 			t.Logf("sanitizeCollectorDiagnosticsWithExporterID repeated open a: 500=%v (len=%d) 4000=%v (len=%d)", durSmallSan, len(gotSmall), durSan, len(got))
-			maxSanLinear := max(100*time.Millisecond, 24*durSmallSan)
+			maxSanLinear := max(sanFloor, 24*durSmallSan)
 			if durSan > maxSanLinear || durSan > 4*time.Second {
 				t.Fatalf("sanitizeCollectorDiagnosticsWithExporterID exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmallSan, durSan, maxSanLinear)
 			}

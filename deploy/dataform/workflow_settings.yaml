@@ -49,3 +49,8 @@ vars:
   # otel_spans_dedup). Any other value disables it so default deployments never
   # create or run it.
   enable_openinference_normalization: "false"
+  # "true" enables the opt-in BigQuery Property Graph views and DDL operation
+  # (tag otel_graph: v_graph_agent_nodes, v_graph_invocation_edges, and
+  # otel_agent_trajectory_graph over m_gen_ai_agent_trajectory). Any other
+  # value disables them so default deployments never create or run them.
+  enable_property_graph: "false"

@@ -2475,6 +2475,9 @@ func TestDeployReadmeDocumentsOffloadBucket(t *testing.T) {
 		"principalSet://goog/public:all",
 		"terraform -chdir=deploy/terraform import 'google_storage_bucket.offload[0]'",
 		"terraform -chdir=deploy/terraform state rm 'google_storage_bucket.offload[0]'",
+		"terraform -chdir=deploy/terraform state rm 'google_kms_crypto_key_iam_member.offload_gcs_cmek[0]'",
+		"does not revoke `roles/cloudkms.cryptoKeyEncrypterDecrypter` from the Cloud Storage service agent",
+		"verify `terraform -chdir=deploy/terraform plan` shows zero unexpected destroys before applying",
 		"non-authoritative",
 		"+ 1",
 		"matches_prefix",
@@ -2511,6 +2514,16 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 	type tfTopCol struct {
 		name, typ, mode string
 	}
+	v11FieldBlock := testsupport.FirstCapture(`(?s)v1_1_is_truncated_field\s*=\s*\((.*?)\n  \)`, mainTF)
+	if v11FieldBlock == "" {
+		t.Fatal("main.tf missing local.v1_1_is_truncated_field")
+	}
+	v11FieldMatch := regexp.MustCompile(`\{\s*name\s*=\s*"(\w+)",\s*type\s*=\s*"(\w+)",\s*mode\s*=\s*"(\w+)"\s*\}`).FindStringSubmatch(v11FieldBlock)
+	if v11FieldMatch == nil {
+		t.Fatalf("main.tf local.v1_1_is_truncated_field missing field definition:\n%s", v11FieldBlock)
+	}
+	v11FieldCol := tfTopCol{name: v11FieldMatch[1], typ: v11FieldMatch[2], mode: v11FieldMatch[3]}
+
 	extractTopCols := func(table string, v11 bool) []tfTopCol {
 		t.Helper()
 		block := testsupport.TerraformBlock(mainTF, `resource "google_bigquery_table" "`+table+`"`)
@@ -2540,7 +2553,7 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 		}
 		hasV11Concat := strings.Contains(block, "], local.v1_1_is_truncated_field))")
 		if v11 && hasV11Concat {
-			cols = append(cols, tfTopCol{name: "is_truncated", typ: "BOOL", mode: "NULLABLE"})
+			cols = append(cols, v11FieldCol)
 		}
 		return cols
 	}
@@ -2620,7 +2633,87 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 	if strings.Contains(tfTest, "concat(") {
 		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert module-rendered schema_version = \"1.1.0\" schemas rather than test-side concat(...)")
 	}
+	if tfHasVacuousPolicyTagsTry(tfTest) {
+		t.Error("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl must assert policyTags omission directly via !contains(keys(...), \"policyTags\") rather than try(..., null)")
+	}
+	t.Run("rejects_vacuous_try_policyTags_forms", func(t *testing.T) {
+		cases := []struct {
+			name string
+			src  string
+			want bool
+		}{
+			{
+				name: "single_line_try_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = try(one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags, null) == null
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "multiline_try_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = (
+      try(
+        one([
+          for f in jsondecode(google_bigquery_table.otel_spans.schema) : f
+          if f.name == "is_truncated"
+        ]).policyTags,
+        null
+      ) == null
+    )
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "assert_block_mixing_try_and_policyTags",
+				src: `run "x" {
+  assert {
+    condition = try(length(a), 0) == 1 && !contains(keys(b), "policyTags")
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "negated_can_one_policyTags",
+				src: `run "x" {
+  assert {
+    condition = !can(one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags)
+  }
+}`,
+				want: true,
+			},
+			{
+				name: "standalone_try_outside_assert_block",
+				src: `locals {
+  has_policy_tags = try(
+    one([for f in jsondecode(s) : f if f.name == "is_truncated"]).policyTags,
+    null
+  ) == null
+}`,
+				want: true,
+			},
+			{
+				name: "direct_contains_keys_without_try",
+				src: `run "x" {
+  assert {
+    condition = !contains(keys(one([for f in jsondecode(s) : f if f.name == "is_truncated"])), "policyTags")
+  }
+}`,
+				want: false,
+			},
+		}
+		for _, tc := range cases {
+			if got := tfHasVacuousPolicyTagsTry(tc.src); got != tc.want {
+				t.Errorf("%s: tfHasVacuousPolicyTagsTry() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
 	for _, want := range []string{
+		`!contains(keys(`,
 		`mock_provider "google"`,
 		`mock_resource "google_data_catalog_taxonomy"`,
 		`mock_resource "google_data_catalog_policy_tag"`,
@@ -2656,4 +2749,68 @@ func TestTerraformSchemaV1_1NoopContract(t *testing.T) {
 			t.Errorf("deploy/terraform/tests/schema_v1_1_noop.tftest.hcl does not cover %s", want)
 		}
 	}
+}
+
+// tfHasVacuousPolicyTagsTry returns true if an HCL test file either passes
+// policyTags inside any balanced try(...) or can(...) invocation (single- or
+// multi-line) or uses try( / can( anywhere inside an assert { ... } block that
+// checks policyTags.
+func tfHasVacuousPolicyTagsTry(tfTest string) bool {
+	code := terraformCode(tfTest)
+	tryOrCanRE := regexp.MustCompile(`\b(?:try|can)\s*\(`)
+	for _, loc := range tryOrCanRE.FindAllStringIndex(code, -1) {
+		openIdx := loc[1] - 1
+		if body, ok := tfBalancedBody(code, openIdx, '(', ')'); ok && strings.Contains(body, "policyTags") {
+			return true
+		}
+	}
+	assertRE := regexp.MustCompile(`\bassert\s*\{`)
+	for _, loc := range assertRE.FindAllStringIndex(code, -1) {
+		openIdx := loc[1] - 1
+		if body, ok := tfBalancedBody(code, openIdx, '{', '}'); ok {
+			if strings.Contains(body, "policyTags") && tryOrCanRE.MatchString(body) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tfBalancedBody returns the slice inside the balanced open/close delimiters
+// starting at openIdx, ignoring delimiters inside double-quoted HCL strings.
+func tfBalancedBody(src string, openIdx int, openCh, closeCh byte) (string, bool) {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := openIdx; i < len(src); i++ {
+		c := src[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			continue
+		}
+		switch c {
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return src[openIdx+1 : i], true
+			}
+		}
+	}
+	return "", false
 }

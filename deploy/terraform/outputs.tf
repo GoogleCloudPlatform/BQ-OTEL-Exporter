@@ -271,3 +271,13 @@ output "cloud_monitoring_dashboard_id" {
   description = "Cloud Monitoring dashboard resource ID for BigQuery exporter self-telemetry, or null unless enable_cloud_monitoring_dashboard is true"
   value       = var.enable_cloud_monitoring_dashboard ? google_monitoring_dashboard.exporter[0].id : null
 }
+
+output "property_graph_ddl" {
+  description = "Rendered BigQuery CREATE OR REPLACE PROPERTY GRAPH DDL for otel_agent_trajectory_graph, or null unless enable_property_graph_ddl is true"
+  value       = var.enable_property_graph_ddl ? local.property_graph_ddl : null
+}
+
+output "property_graph_sample_queries" {
+  description = "Sample multi-hop BigQuery GQL GRAPH_TABLE(...) queries against otel_agent_trajectory_graph keyed by scenario, or null unless enable_property_graph_ddl is true"
+  value       = var.enable_property_graph_ddl ? local.property_graph_sample_queries : null
+}
