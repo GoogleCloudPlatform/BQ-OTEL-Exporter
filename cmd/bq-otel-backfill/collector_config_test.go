@@ -1657,6 +1657,20 @@ exporters:
     endpoint::tls: *pod_tls
 `,
 			},
+			{
+				name: "yaml_alias_endpoint_mapping_with_tls",
+				cfgYAML: `
+x-ep: &pod_ep
+  url: psc.example.internal:443
+  tls:
+    ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint: *pod_ep
+`,
+			},
 		}
 		for _, tc := range rejected {
 			t.Run(tc.name, func(t *testing.T) {

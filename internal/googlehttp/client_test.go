@@ -23,6 +23,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1634,6 +1635,110 @@ func TestWithTLSConfig(t *testing.T) {
 		cleanup2()
 		if explicitCalls.Load() != 1 || sourceCalls.Load() != 0 {
 			t.Fatalf("calls explicit=%d source=%d, want 1 and 0", explicitCalls.Load(), sourceCalls.Load())
+		}
+	})
+
+	t.Run("explicit_mtls_cert_skips_broken_ambient_certificate_config", func(t *testing.T) {
+		if os.Getenv("BQ_TEST_EXPLICIT_MTLS_SUBPROCESS") == "" {
+			badCfg := filepath.Join(t.TempDir(), "broken-cert-config.json")
+			if err := os.WriteFile(badCfg, []byte("{not-valid-json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(
+				t.Context(),
+				os.Args[0],
+				"-test.run=^TestWithTLSConfig/explicit_mtls_cert_skips_broken_ambient_certificate_config$",
+				"-test.v",
+				"-test.timeout=25s",
+			)
+			cmd.Env = append(os.Environ(),
+				"BQ_TEST_EXPLICIT_MTLS_SUBPROCESS=1",
+				"GOOGLE_API_USE_CLIENT_CERTIFICATE=true",
+				"GOOGLE_API_CERTIFICATE_CONFIG="+badCfg,
+				"GOOGLE_API_USE_MTLS_ENDPOINT=never",
+				"GOOGLE_CLOUD_UNIVERSE_DOMAIN=",
+			)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("subprocess failed: %v\n%s", err, output)
+			}
+			if !strings.Contains(string(output), "--- PASS: TestWithTLSConfig/explicit_mtls_cert_skips_broken_ambient_certificate_config") {
+				t.Fatalf("subprocess did not execute test:\n%s", output)
+			}
+			return
+		}
+
+		srv, _, peerCN := startMTLSServer(t, tls.RequireAndVerifyClientCert)
+		creds := auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: tokenProviderFunc(func(context.Context) (*auth.Token, error) {
+				return &auth.Token{Value: "test-token", Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+			}),
+		})
+		for _, tc := range []struct {
+			name    string
+			authOpt option.ClientOption
+			tlsCfg  *tls.Config
+		}{
+			{
+				name:    "static_certificates_unauth",
+				authOpt: option.WithoutAuthentication(),
+				tlsCfg: &tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				},
+			},
+			{
+				name:    "get_client_certificate_unauth",
+				authOpt: option.WithoutAuthentication(),
+				tlsCfg: &tls.Config{
+					RootCAs:    pki.caPool,
+					MinVersion: tls.VersionTLS12,
+					GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						return &pki.clientCert, nil
+					},
+				},
+			},
+			{
+				name:    "static_certificates_with_auth_credentials",
+				authOpt: option.WithAuthCredentials(creds),
+				tlsCfg: &tls.Config{
+					RootCAs:      pki.caPool,
+					Certificates: []tls.Certificate{pki.clientCert},
+					MinVersion:   tls.VersionTLS12,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				peerCN.Store("")
+				opts := []option.ClientOption{
+					tc.authOpt,
+					option.WithEndpoint(srv.URL),
+					WithTLSConfig(tc.tlsCfg),
+				}
+				client, _, cleanup, err := NewClient(context.Background(), nil, opts...)
+				if err != nil {
+					t.Fatalf("NewClient() with explicit client cert + broken ambient config error = %v", err)
+				}
+				resp, reqErr := client.Get(srv.URL)
+				if resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				cleanup()
+				if reqErr != nil {
+					t.Fatalf("GET() error = %v", reqErr)
+				}
+				if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+					t.Fatalf("server observed client CN = %q, want %q", gotCN, pki.clientCN)
+				}
+
+				base := &http.Transport{}
+				defer base.CloseIdleConnections()
+				if err := ConfigureAPICertificate(base, opts); err != nil {
+					t.Fatalf("ConfigureAPICertificate() with explicit client cert + broken ambient config error = %v", err)
+				}
+			})
 		}
 	})
 }

@@ -465,13 +465,20 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		base.CloseIdleConnections()
 		closeAuth()
 	}
-	if err := configureAPICertificate(base, opts); err != nil {
-		cleanup()
-		return nil, "", nil, err
+	certSrc := explicitClientCertSource(opts)
+	if certSrc == nil {
+		if err := configureAPICertificate(base, opts); err != nil {
+			cleanup()
+			return nil, "", nil, err
+		}
 	}
 	ApplyTLSConfig(base, opts)
 	allOpts := append([]option.ClientOption{option.WithScopes(scopes...)}, opts...)
-	rt, err := newAPITransport(ctx, base, allOpts...)
+	transportOpts := allOpts
+	if certSrc != nil && !hasCredentialDetectOption(opts) {
+		transportOpts = append(append([]option.ClientOption(nil), allOpts...), option.WithClientCertSource(certSrc))
+	}
+	rt, err := newAPITransport(ctx, base, transportOpts...)
 	if err != nil {
 		cleanup()
 		return nil, "", nil, err
@@ -482,6 +489,12 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 	// client conflicts with options (such as certificate sources or quota project)
 	// that already applied to rt; endpoint resolution does not allocate a pool.
 	endpointOpts := append([]option.ClientOption{}, allOpts...)
+	if certSrc != nil {
+		// Suppress ambient GOOGLE_API_CERTIFICATE_CONFIG resolution in
+		// htransport.NewClient when WithTLSConfig already supplies a client
+		// certificate; WithHTTPClient prevents any transport or token use.
+		endpointOpts = append(endpointOpts, option.WithClientCertSource(certSrc))
+	}
 	endpointOpts = append(endpointOpts, option.WithHTTPClient(client), internaloption.SkipDialSettingsValidation())
 	_, endpoint, err := newAPIClient(ctx, endpointOpts...)
 	if err != nil {
@@ -513,9 +526,63 @@ func ResolveClientCertProvider(opts []option.ClientOption) (func(*tls.Certificat
 	return base.TLSClientConfig.GetClientCertificate, nil
 }
 
+func explicitClientCertSource(opts []option.ClientOption) option.ClientCertSource {
+	tlsCfg := extractTLSConfig(opts)
+	if tlsCfg == nil {
+		return nil
+	}
+	if tlsCfg.GetClientCertificate != nil {
+		return tlsCfg.GetClientCertificate
+	}
+	if len(tlsCfg.Certificates) > 0 {
+		cert := tlsCfg.Certificates[0]
+		return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		}
+	}
+	return nil
+}
+
+func hasCredentialDetectOption(opts []option.ClientOption) bool {
+	for _, opt := range opts {
+		if typ := reflect.TypeOf(opt); typ != nil {
+			switch typ.Name() {
+			case "withCredFile", "withAuthCredentialsFile",
+				"withCredentialsJSON", "withAuthCredentialsJSON",
+				"withCredentials":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasExplicitClientCert reports whether opts includes a WithTLSConfig option
+// that already configures an explicit client certificate via Certificates or
+// GetClientCertificate.
+func HasExplicitClientCert(opts []option.ClientOption) bool {
+	return explicitClientCertSource(opts) != nil
+}
+
+// TransportOptionsWithExplicitClientCert appends a synthetic
+// option.WithClientCertSource derived from WithTLSConfig when opts already
+// configures an explicit client certificate and does not rely on raw credential
+// detection options, preventing htransport.NewTransport from resolving ambient
+// GOOGLE_API_CERTIFICATE_CONFIG in the new auth transport path.
+func TransportOptionsWithExplicitClientCert(opts []option.ClientOption) []option.ClientOption {
+	certSrc := explicitClientCertSource(opts)
+	if certSrc == nil || hasCredentialDetectOption(opts) {
+		return opts
+	}
+	return append(append([]option.ClientOption(nil), opts...), option.WithClientCertSource(certSrc))
+}
+
 // configureAPICertificate resolves the provider before auth middleware wraps the
 // retained pool. NewTransport leaves this step to callers supplying a base.
 func configureAPICertificate(base *http.Transport, opts []option.ClientOption) error {
+	if HasExplicitClientCert(opts) {
+		return nil
+	}
 	config := &httptransport.Options{DisableAuthentication: true, BaseRoundTripper: base}
 	for _, opt := range opts {
 		if opt == nil {

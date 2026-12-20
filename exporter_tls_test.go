@@ -46,7 +46,9 @@ import (
 	"google.golang.org/grpc/peer"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
@@ -284,10 +286,6 @@ func errorTreeMatchesTLS(err error) bool {
 	if err == nil {
 		return false
 	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate") || strings.Contains(lower, "tls:") {
-		return true
-	}
 	if multi, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, child := range multi.Unwrap() {
 			if errorTreeMatchesTLS(child) {
@@ -296,7 +294,29 @@ func errorTreeMatchesTLS(err error) bool {
 		}
 		return false
 	}
-	return errorTreeMatchesTLS(errors.Unwrap(err))
+	if child := errors.Unwrap(err); child != nil {
+		if errorTreeMatchesTLS(child) {
+			return true
+		}
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"x509:",
+		"remote error: tls:",
+		"tls: failed to verify certificate",
+		"tls: server selected unsupported protocol version",
+		"tls: protocol version",
+		"tls: client didn't provide a certificate",
+		"tls: bad certificate",
+		"tls: handshake",
+		"tls: unrecognized name",
+		"tls: first record does not look like a tls handshake",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 type countingServerCreds struct {
@@ -1631,6 +1651,16 @@ func TestEndpointTLS_SanitizedCertificateVerificationError(t *testing.T) {
 	if errorTreeMatchesTLS(&wrappedMsgError{msg: "HTTP request failed", cause: errors.New("connection refused")}) {
 		t.Fatal("errorTreeMatchesTLS() matched unrelated non-TLS error")
 	}
+	for _, nonTLS := range []error{
+		errors.New("invalid client certificate file path"),
+		errors.New("permission denied reading certificate"),
+		errors.New("tls: invalid configuration flag"),
+		&wrappedMsgError{msg: "HTTP request failed", cause: errors.New("certificate path missing")},
+	} {
+		if errorTreeMatchesTLS(nonTLS) {
+			t.Fatalf("errorTreeMatchesTLS(%v) = true, want false for non-TLS error", nonTLS)
+		}
+	}
 }
 
 type stubErrServerCreds struct {
@@ -1720,9 +1750,19 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	adminSrv.StartTLS()
 	t.Cleanup(adminSrv.Close)
 
+	grpcAddr, rec := startTLSWriteGRPCServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	})
+
 	cfg := validConfig()
-	cfg.Endpoint.URL = "127.0.0.1:19050"
+	cfg.Endpoint.URL = grpcAddr
 	cfg.Endpoint.AdminURL = adminSrv.URL
+	cfg.Endpoint.WithoutAuthentication = true
+	cfg.Write.ConnectionPoolSize = 1
+	cfg.Write.EnableMultiplexing = false
 	cfg.Endpoint.TLS = configtls.ClientConfig{
 		Config: configtls.Config{
 			CAFile:         pki.caFile,
@@ -1735,6 +1775,10 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 		t.Fatalf("cfg.Validate() error = %v", err)
 	}
 
+	enc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New() error = %v", err)
+	}
 	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
 	callMetadata := func(t *testing.T) string {
 		t.Helper()
@@ -1742,7 +1786,7 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 		if err != nil {
 			t.Fatalf("metadataClientOptions() error = %v", err)
 		}
-		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, append(metaOpts, option.WithoutAuthentication())...)
+		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin() error = %v", err)
 		}
@@ -1753,9 +1797,49 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 		got, _ := peerCN.Load().(string)
 		return got
 	}
+	callGRPCWrite := func(t *testing.T) string {
+		t.Helper()
+		rec.mu.Lock()
+		rec.peerCNs = nil
+		rec.mu.Unlock()
+		opts, err := e.writerClientOptions(context.Background())
+		if err != nil {
+			t.Fatalf("writerClientOptions() error = %v", err)
+		}
+		client, err := managedwriter.NewClient(context.Background(), cfg.Project, opts...)
+		if err != nil {
+			t.Fatalf("managedwriter.NewClient() error = %v", err)
+		}
+		defer func() { _ = client.Close() }()
+		stream, err := client.NewManagedStream(
+			context.Background(),
+			managedwriter.WithDestinationTable(managedwriter.TableParentFromParts(cfg.Project, cfg.Dataset, cfg.Traces.Table)),
+			managedwriter.WithSchemaDescriptor(enc.Descriptor()),
+		)
+		if err != nil {
+			t.Fatalf("NewManagedStream() error = %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		res, err := stream.AppendRows(context.Background(), [][]byte{{}})
+		if err != nil {
+			t.Fatalf("AppendRows() error = %v", err)
+		}
+		if _, err := res.GetResult(context.Background()); err != nil {
+			t.Fatalf("AppendRows GetResult() error = %v", err)
+		}
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.peerCNs) == 0 {
+			return ""
+		}
+		return rec.peerCNs[len(rec.peerCNs)-1]
+	}
 
 	if got := callMetadata(t); got != cnV1 {
-		t.Fatalf("initial handshake peer CN = %q, want %q", got, cnV1)
+		t.Fatalf("initial REST handshake peer CN = %q, want %q", got, cnV1)
+	}
+	if got := callGRPCWrite(t); got != cnV1 {
+		t.Fatalf("initial gRPC handshake peer CN = %q, want %q", got, cnV1)
 	}
 
 	// Rotate client certificate and key on disk and wait past reload_interval.
@@ -1766,15 +1850,99 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var gotV2 string
+	var gotRESTV2, gotGRPCV2 string
 	for range 10 {
 		time.Sleep(120 * time.Millisecond)
-		gotV2 = callMetadata(t)
-		if gotV2 == cnV2 {
+		if gotRESTV2 != cnV2 {
+			gotRESTV2 = callMetadata(t)
+		}
+		if gotGRPCV2 != cnV2 {
+			gotGRPCV2 = callGRPCWrite(t)
+		}
+		if gotRESTV2 == cnV2 && gotGRPCV2 == cnV2 {
 			break
 		}
 	}
-	if gotV2 != cnV2 {
-		t.Fatalf("post-rotation handshake peer CN = %q, want %q after reload_interval", gotV2, cnV2)
+	if gotRESTV2 != cnV2 {
+		t.Fatalf("post-rotation REST handshake peer CN = %q, want %q after reload_interval", gotRESTV2, cnV2)
+	}
+	if gotGRPCV2 != cnV2 {
+		t.Fatalf("post-rotation gRPC handshake peer CN = %q, want %q after reload_interval", gotGRPCV2, cnV2)
+	}
+}
+
+func TestEndpointTLS_NewBigQueryHTTPClientExplicitCertIgnoresBrokenAmbientConfig(t *testing.T) {
+	if os.Getenv("BQ_TEST_BQ_HTTP_CLIENT_EXPLICIT_MTLS") == "" {
+		badCfg := filepath.Join(t.TempDir(), "broken-cert-config.json")
+		if err := os.WriteFile(badCfg, []byte("{not-valid-json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(
+			t.Context(),
+			os.Args[0],
+			"-test.run=^TestEndpointTLS_NewBigQueryHTTPClientExplicitCertIgnoresBrokenAmbientConfig$",
+			"-test.v",
+			"-test.timeout=25s",
+		)
+		cmd.Env = append(os.Environ(),
+			"BQ_TEST_BQ_HTTP_CLIENT_EXPLICIT_MTLS=1",
+			"BQ_TEST_BAD_CERT_CONFIG="+badCfg,
+		)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("subprocess failed: %v\n%s", err, output)
+		}
+		if !strings.Contains(string(output), "--- PASS: TestEndpointTLS_NewBigQueryHTTPClientExplicitCertIgnoresBrokenAmbientConfig") {
+			t.Fatalf("subprocess did not execute test:\n%s", output)
+		}
+		return
+	}
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+	t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", os.Getenv("BQ_TEST_BAD_CERT_CONFIG"))
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	pki := newEndpointTLSPKI(t)
+	var peerCN atomic.Value
+	adminSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			peerCN.Store(r.TLS.PeerCertificates[0].Subject.CommonName)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+	}))
+	adminSrv.EnableHTTP2 = true
+	adminSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    pki.caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		MinVersion:   tls.VersionTLS12,
+	}
+	adminSrv.StartTLS()
+	t.Cleanup(adminSrv.Close)
+
+	httpClient, httpBase, err := newBigQueryHTTPClient(
+		context.Background(),
+		option.WithoutAuthentication(),
+		option.WithEndpoint(adminSrv.URL),
+		googlehttp.WithTLSConfig(&tls.Config{
+			RootCAs:      pki.caPool,
+			Certificates: []tls.Certificate{pki.clientCert},
+			MinVersion:   tls.VersionTLS12,
+		}),
+	)
+	if err != nil {
+		t.Fatalf("newBigQueryHTTPClient() error = %v", err)
+	}
+	defer httpBase.CloseIdleConnections()
+
+	resp, err := httpClient.Get(adminSrv.URL)
+	if err != nil {
+		t.Fatalf("GET() error = %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
+		t.Fatalf("server observed peer CN = %q, want %q", gotCN, pki.clientCN)
 	}
 }
