@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/collector/confmap"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/cliauth"
 )
 
 func TestLoadCollectorConfigSingleExporterFullFidelity(t *testing.T) {
@@ -1528,6 +1529,204 @@ exporters:
 `
 		if _, err := LoadCollectorConfigReader(strings.NewReader(typoYAML), "whole-block-typo.yaml", ""); err == nil || !strings.Contains(err.Error(), "bogus_write_field") {
 			t.Fatalf("expected bogus_write_field error, got %v", err)
+		}
+	})
+
+	t.Run("endpoint.tls fails closed unless -bigquery-endpoint overrides endpoint block", func(t *testing.T) {
+		rejected := []struct {
+			name    string
+			cfgYAML string
+		}{
+			{
+				name: "tls_insecure_true",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: 127.0.0.1:9050
+      tls:
+        insecure: true
+`,
+			},
+			{
+				name: "custom_ca_file",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: psc.example.internal:443
+      tls:
+        ca_file: /etc/ssl/private-ca.pem
+`,
+			},
+			{
+				name: "delimited_tls_key",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls::ca_file: /etc/ssl/private-ca.pem
+`,
+			},
+			{
+				name: "unset_pod_env_var_in_nested_tls",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: psc.example.internal:443
+      tls:
+        ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+        key_pem: "${env:BQ_BACKFILL_UNSET_POD_TLS_KEY}"
+`,
+			},
+			{
+				name: "unset_pod_env_var_in_delimited_tls",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls::ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+`,
+			},
+			{
+				name: "delimited_nested_under_endpoint_with_unset_env",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      url: psc.example.internal:443
+      tls::key_pem: "${env:BQ_BACKFILL_UNSET_POD_TLS_KEY}"
+`,
+			},
+			{
+				name: "external_provider_ref_in_tls_not_expanded",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      tls:
+        ca_file: "${file:/run/secrets/private-ca.pem}"
+`,
+			},
+			{
+				name: "yaml_alias_tls_with_unset_env",
+				cfgYAML: `
+x-tls: &pod_tls
+  ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      tls: *pod_tls
+`,
+			},
+			{
+				name: "delimited_tls_mapping_block",
+				cfgYAML: `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls:
+      ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+`,
+			},
+			{
+				name: "yaml_alias_under_delimited_tls",
+				cfgYAML: `
+x-tls: &pod_tls
+  ca_file: "${env:BQ_BACKFILL_UNSET_POD_CA_FILE}"
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls: *pod_tls
+`,
+			},
+		}
+		for _, tc := range rejected {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := LoadCollectorConfigReader(strings.NewReader(tc.cfgYAML), "tls.yaml", "")
+				if err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
+					t.Fatalf("LoadCollectorConfigReader() error = %v, want endpoint.tls fail-closed error", err)
+				}
+				if strings.Contains(err.Error(), "BQ_BACKFILL_UNSET_POD") || strings.Contains(err.Error(), "unsupported config provider") {
+					t.Fatalf("LoadCollectorConfigReader() expanded endpoint.tls before rejecting: %v", err)
+				}
+				// When -bigquery-endpoint overrides the whole endpoint block, endpoint.tls is ignored.
+				loaded, err := LoadCollectorConfigReaderWithOptions(
+					strings.NewReader(tc.cfgYAML),
+					"tls.yaml",
+					"",
+					LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{"bigquery-endpoint": true}},
+				)
+				if err != nil {
+					t.Fatalf("LoadCollectorConfigReaderWithOptions(bigquery-endpoint override) error = %v", err)
+				}
+				if loaded.Exporter.Endpoint.HasTLSConfig() {
+					t.Errorf("expected endpoint.tls not to be decoded when -bigquery-endpoint overrides endpoint")
+				}
+			})
+		}
+
+		// Set secret env var referenced by endpoint.tls is never read or echoed.
+		t.Run("secret_env_in_tls_not_leaked", func(t *testing.T) {
+			const secretMarker = "BACKFILL_TLS_SECRET_PEM_MATERIAL"
+			t.Setenv("BQ_BACKFILL_TLS_SECRET", secretMarker)
+			secretYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint::tls::key_pem: "${env:BQ_BACKFILL_TLS_SECRET}"
+`
+			_, err := LoadCollectorConfigReader(strings.NewReader(secretYAML), "tls-secret.yaml", "")
+			if err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
+				t.Fatalf("LoadCollectorConfigReader() error = %v, want endpoint.tls fail-closed error", err)
+			}
+			if strings.Contains(err.Error(), secretMarker) {
+				t.Fatalf("LoadCollectorConfigReader() leaked secret env value in error: %v", err)
+			}
+		})
+
+		// Empty / zero-default endpoint.tls is accepted.
+		zeroYAML := `
+exporters:
+  bigquery:
+    project: my-proj
+    dataset: my_ds
+    endpoint:
+      tls:
+        insecure: false
+        reload_interval: 0s
+`
+		if _, err := LoadCollectorConfigReader(strings.NewReader(zeroYAML), "tls-zero.yaml", ""); err != nil {
+			t.Fatalf("LoadCollectorConfigReader(zero endpoint.tls) error = %v, want nil", err)
+		}
+
+		// Defense-in-depth check in applyYAMLAuthAndEndpoint directly.
+		exp := bigqueryexporter.NewFactory().CreateDefaultConfig().(*bigqueryexporter.Config)
+		exp.Endpoint.TLS.CAFile = "/etc/ssl/private-ca.pem"
+		var authFlags cliauth.Config
+		if _, err := applyYAMLAuthAndEndpoint(exp, &authFlags, map[string]bool{}); err == nil || !strings.Contains(err.Error(), "endpoint.tls") {
+			t.Fatalf("applyYAMLAuthAndEndpoint(endpoint.tls) error = %v, want endpoint.tls fail-closed error", err)
+		}
+		if _, err := applyYAMLAuthAndEndpoint(exp, &authFlags, map[string]bool{"bigquery-endpoint": true}); err != nil {
+			t.Fatalf("applyYAMLAuthAndEndpoint(with bigquery-endpoint override) error = %v, want nil", err)
 		}
 	})
 }

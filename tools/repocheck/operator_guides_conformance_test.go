@@ -619,10 +619,11 @@ var configInventoryValueValidators = map[string]func(val string) bool{
 		return strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
 	},
 	"map[string]string": isYAMLFlowMapping,
-	// Upstream Collector blocks (sending_queue, retry_on_failure) are
-	// mappings: a scalar such as `sending_queue: true` is never valid.
+	// Upstream Collector blocks (sending_queue, retry_on_failure, endpoint.tls)
+	// are mappings: a scalar such as `sending_queue: true` is never valid.
 	"configoptional.Optional[queuebatch.Config]": isYAMLFlowMapping,
 	"configretry.BackOffConfig":                  isYAMLFlowMapping,
+	"configtls.ClientConfig":                     isYAMLFlowMapping,
 }
 
 func validateConfigValueForType(rawVal, goType string) bool {
