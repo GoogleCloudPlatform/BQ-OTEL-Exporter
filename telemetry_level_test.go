@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -46,6 +47,9 @@ func newSimpleTestLogs(n int) plog.Logs {
 		lr := sl.LogRecords().AppendEmpty()
 		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
 		lr.Body().SetStr("hello")
+		if i == 0 {
+			lr.Attributes().PutStr("password", "secret")
+		}
 	}
 	return ld
 }
@@ -60,14 +64,24 @@ func newSimpleTestMetrics(n int) pmetric.Metrics {
 		dp := g.DataPoints().AppendEmpty()
 		dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000 + int64(i)))
 		dp.SetDoubleValue(float64(i + 1))
+		if i == 0 {
+			dp.Attributes().PutStr("password", "secret")
+		}
 	}
 	return md
+}
+
+func newRedactedTestTraces(n int) ptrace.Traces {
+	td := newTestTraces(n)
+	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("password", "secret")
+	return td
 }
 
 func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 	const (
 		metricAckRows          = "otelcol_exporter_bigquery_acknowledged_rows"
 		metricAppendBytes      = "otelcol_exporter_bigquery_append_bytes"
+		metricRedactedValues   = "otelcol_exporter_bigquery_redacted_values"
 		metricTransformDur     = "otelcol_exporter_bigquery_transform_duration"
 		metricOffloadDedupHits = "otelcol_exporter_bigquery_offload_dedup_hits"
 	)
@@ -75,12 +89,13 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 	levels := []struct {
 		level        configtelemetry.Level
 		wantBasic    bool
+		wantNormal   bool
 		wantDetailed bool
 	}{
-		{level: configtelemetry.LevelNone, wantBasic: false, wantDetailed: false},
-		{level: configtelemetry.LevelBasic, wantBasic: true, wantDetailed: false},
-		{level: configtelemetry.LevelNormal, wantBasic: true, wantDetailed: false},
-		{level: configtelemetry.LevelDetailed, wantBasic: true, wantDetailed: true},
+		{level: configtelemetry.LevelNone, wantBasic: false, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelBasic, wantBasic: true, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelNormal, wantBasic: true, wantNormal: true, wantDetailed: false},
+		{level: configtelemetry.LevelDetailed, wantBasic: true, wantNormal: true, wantDetailed: true},
 	}
 
 	signals := []struct {
@@ -100,7 +115,7 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 				}
 				exp.enc = enc
 				exp.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 2}}
-				if err := exp.pushTraceData(context.Background(), newTestTraces(2)); err != nil {
+				if err := exp.pushTraceData(context.Background(), newRedactedTestTraces(2)); err != nil {
 					t.Fatalf("pushTraceData: %v", err)
 				}
 			},
@@ -154,11 +169,14 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 					Logger:        zap.NewNop(),
 					MeterProvider: mp,
 				}
-				sig.run(t, set, validConfig(), tc.level)
+				cfg := validConfig()
+				cfg.Redaction.Enabled = true
+				sig.run(t, set, cfg, tc.level)
 
 				got := collectMetricsByName(t, reader)
 				_, hasAck := got[metricAckRows]
 				_, hasBytes := got[metricAppendBytes]
+				redactedMetric, hasRedacted := got[metricRedactedValues]
 				txMetric, hasTx := got[metricTransformDur]
 				_, hasDedup := got[metricOffloadDedupHits]
 
@@ -168,11 +186,24 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 				if hasBytes != tc.wantBasic {
 					t.Errorf("%s emitted=%t, want %t", metricAppendBytes, hasBytes, tc.wantBasic)
 				}
+				if hasRedacted != tc.wantNormal {
+					t.Errorf("%s emitted=%t, want %t", metricRedactedValues, hasRedacted, tc.wantNormal)
+				}
 				if hasTx != tc.wantDetailed {
 					t.Errorf("%s emitted=%t, want %t", metricTransformDur, hasTx, tc.wantDetailed)
 				}
 				if hasDedup {
 					t.Errorf("%s unexpectedly emitted without offload enabled", metricOffloadDedupHits)
+				}
+				if tc.wantNormal {
+					sum, ok := redactedMetric.Data.(metricdata.Sum[int64])
+					if !ok || len(sum.DataPoints) != 1 {
+						t.Fatalf("%s data = %#v, want 1 sum point", metricRedactedValues, redactedMetric.Data)
+					}
+					dp := sum.DataPoints[0]
+					if dp.Value < 1 {
+						t.Errorf("%s value = %d, want >= 1", metricRedactedValues, dp.Value)
+					}
 				}
 				if tc.wantDetailed {
 					hist, ok := txMetric.Data.(metricdata.Histogram[float64])
@@ -314,12 +345,13 @@ func TestExporterTelemetryViewsSDKFiltering(t *testing.T) {
 	for _, tc := range []struct {
 		level        configtelemetry.Level
 		wantAck      bool
+		wantNormal   bool
 		wantDetailed bool
 	}{
-		{level: configtelemetry.LevelNone, wantAck: false, wantDetailed: false},
-		{level: configtelemetry.LevelBasic, wantAck: true, wantDetailed: false},
-		{level: configtelemetry.LevelNormal, wantAck: true, wantDetailed: false},
-		{level: configtelemetry.LevelDetailed, wantAck: true, wantDetailed: true},
+		{level: configtelemetry.LevelNone, wantAck: false, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelBasic, wantAck: true, wantNormal: false, wantDetailed: false},
+		{level: configtelemetry.LevelNormal, wantAck: true, wantNormal: true, wantDetailed: false},
+		{level: configtelemetry.LevelDetailed, wantAck: true, wantNormal: true, wantDetailed: true},
 	} {
 		t.Run(tc.level.String(), func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
@@ -333,7 +365,9 @@ func TestExporterTelemetryViewsSDKFiltering(t *testing.T) {
 				Logger:        zap.NewNop(),
 				MeterProvider: mp,
 			}
-			exp, err := newTracesExporter(set, validConfig())
+			cfg := validConfig()
+			cfg.Redaction.Enabled = true
+			exp, err := newTracesExporter(set, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -344,12 +378,15 @@ func TestExporterTelemetryViewsSDKFiltering(t *testing.T) {
 			exp.enc = enc
 			exp.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
 
-			if err := exp.pushTraceData(context.Background(), newTestTraces(1)); err != nil {
+			if err := exp.pushTraceData(context.Background(), newRedactedTestTraces(1)); err != nil {
 				t.Fatalf("pushTraceData: %v", err)
 			}
 			got := collectMetricsByName(t, reader)
 			if _, ok := got["otelcol_exporter_bigquery_acknowledged_rows"]; ok != tc.wantAck {
 				t.Errorf("acknowledged_rows emitted=%t, want %t", ok, tc.wantAck)
+			}
+			if _, ok := got["otelcol_exporter_bigquery_redacted_values"]; ok != tc.wantNormal {
+				t.Errorf("redacted_values emitted=%t, want %t", ok, tc.wantNormal)
 			}
 			if _, ok := got["otelcol_exporter_bigquery_transform_duration"]; ok != tc.wantDetailed {
 				t.Errorf("transform_duration emitted=%t, want %t", ok, tc.wantDetailed)
