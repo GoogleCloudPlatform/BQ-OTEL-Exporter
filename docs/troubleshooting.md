@@ -603,10 +603,12 @@ exporters:
   `GOOGLE_API_USE_CLIENT_CERTIFICATE` and `GOOGLE_API_CERTIFICATE_CONFIG`
   discovery: when endpoint overrides are omitted, Google Default Universe
   endpoints stay on standard hostnames under `GOOGLE_API_USE_MTLS_ENDPOINT=auto`
-  or `never` and switch to `*.mtls.googleapis.com` only under
-  `GOOGLE_API_USE_MTLS_ENDPOINT=always`, while non-default
-  `credentials.universe_domain` deployments stay pinned to their partner
-  universe endpoints rather than rewriting to `*.mtls.googleapis.com`.
+  or `never`; under `GOOGLE_API_USE_MTLS_ENDPOINT=always`, BigQuery Storage
+  Write and REST metadata switch to `*.mtls.googleapis.com` while GCS offload
+  stays on `https://storage.googleapis.com` unless `endpoint.storage_url` is
+  set. Non-default `credentials.universe_domain` deployments stay pinned to
+  their partner universe endpoints rather than rewriting to
+  `*.mtls.googleapis.com`.
   `reload_interval` lazily reloads client cert/key files on handshake so
   long-lived gRPC connections pick up rotated client certificates on reconnect.
 - **Do not mix `auto_create.tables: true` with Terraform-managed production tables.**
