@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 // This file is the configuration-surface gate for the beta stability level.
@@ -147,14 +148,14 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"write.max_row_bytes":         {Since: "v0.0.1", Stability: stabilityStable},
 	"write.max_inflight_requests": {Since: "v0.0.1", Stability: stabilityStable},
 	"write.max_inflight_bytes":    {Since: "v0.0.1", Stability: stabilityStable},
-	"write.stream_pool_size":      {Since: "v0.0.1", Stability: stabilityExperimental},
-	"write.enable_multiplexing":   {Since: "v0.0.1", Stability: stabilityExperimental},
-	"write.connection_pool_size":  {Since: "v0.0.1", Stability: stabilityExperimental},
-	"write.compression":           {Since: "v0.0.1", Stability: stabilityExperimental},
+	"write.stream_pool_size":      {Since: "v0.0.1", Stability: stabilityStable},
+	"write.enable_multiplexing":   {Since: "v0.0.1", Stability: stabilityStable},
+	"write.connection_pool_size":  {Since: "v0.0.1", Stability: stabilityStable},
+	"write.compression":           {Since: "v0.0.1", Stability: stabilityStable},
 
-	"write.keepalive.time":                  {Since: "v0.0.1", Stability: stabilityExperimental},
-	"write.keepalive.timeout":               {Since: "v0.0.1", Stability: stabilityExperimental},
-	"write.keepalive.permit_without_stream": {Since: "v0.0.1", Stability: stabilityExperimental},
+	"write.keepalive.time":                  {Since: "v0.0.1", Stability: stabilityStable},
+	"write.keepalive.timeout":               {Since: "v0.0.1", Stability: stabilityStable},
+	"write.keepalive.permit_without_stream": {Since: "v0.0.1", Stability: stabilityStable},
 
 	"write.backpressure.enabled":               {Since: "v0.0.1", Stability: stabilityExperimental},
 	"write.backpressure.min_request_bytes":     {Since: "v0.0.1", Stability: stabilityExperimental},
@@ -213,16 +214,272 @@ func TestConfigInventoryGate(t *testing.T) {
 	anchors := markdownAnchors(readRepoFile(t, migrationGuideDoc))
 	require.NoError(t, errors.Join(checkConfigInventoryDoc(doc, liveByPath, configInventoryGolden, deprecatedConfigKeys, anchors)...))
 
-	// The counts in the prose must match the table they describe.
+	// The counts in the prose must match the live table they describe.
 	text := string(readRepoFile(t, configInventoryDoc))
 	assert.Contains(t, text, fmt.Sprintf("%d keys", len(live)), "docs/config-inventory.md must state the key count")
-	var experimental int
-	for _, g := range configInventoryGolden {
-		if g.Stability == stabilityExperimental {
+	stable, experimental := countLiveStability(liveByPath, configInventoryGolden)
+	assert.Contains(t, text, fmt.Sprintf("%d stable", stable), "docs/config-inventory.md must state the stable count")
+	assert.Contains(t, text, fmt.Sprintf("%d experimental", experimental), "docs/config-inventory.md must state the experimental count")
+}
+
+func countLiveStability(live map[string]configKeyInfo, golden map[string]configKeyGolden) (stable, experimental int) {
+	for path := range live {
+		if golden[path].Stability == stabilityExperimental {
 			experimental++
+		} else {
+			stable++
 		}
 	}
-	assert.Contains(t, text, fmt.Sprintf("%d experimental", experimental), "docs/config-inventory.md must state the experimental count")
+	return stable, experimental
+}
+
+// TestConfigInventoryBetaStabilitySettled enforces the pre-freeze beta
+// configuration inventory settlement: the 7 write.* transport, pooling, and
+// keepalive keys are stable, only the 6 write.backpressure.* AIMD keys remain
+// experimental among pre-v0.5.0 keys, docs/config-inventory.md records the
+// explicit tuning rationale against metadata.yaml AIMD metrics inside the
+// experimental bullet, and no doc still labels the 7 graduated keys as
+// experimental.
+func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
+	invText := string(readRepoFile(t, configInventoryDoc))
+	metaYAML := string(readRepoFile(t, "metadata.yaml"))
+	require.NoError(t, errors.Join(checkSettledExperimentalPolicy(configInventoryGolden, invText, metaYAML)...))
+
+	docBodies := map[string]string{
+		"README.md":               string(readRepoFile(t, "README.md")),
+		"docs/troubleshooting.md": string(readRepoFile(t, "docs/troubleshooting.md")),
+		"docs/upstream/contrib-alpha-and-releases.md": string(readRepoFile(t, "docs/upstream/contrib-alpha-and-releases.md")),
+		"docs/upstream/contrib-pr-staging.md":         string(readRepoFile(t, "docs/upstream/contrib-pr-staging.md")),
+	}
+	for name, body := range docBodies {
+		require.NoError(t, errors.Join(checkNoGraduatedExperimentalLabels(name, body)...))
+	}
+
+	t.Run("rejects_mutations", func(t *testing.T) {
+		ungraduated := maps.Clone(configInventoryGolden)
+		ungraduated["write.compression"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
+		errs := checkSettledExperimentalPolicy(ungraduated, invText, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
+
+		extraPreFreezeExperimental := maps.Clone(configInventoryGolden)
+		extraPreFreezeExperimental["write.max_row_bytes"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
+
+		futureExperimental := maps.Clone(configInventoryGolden)
+		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML))
+
+		// Mutate only inside the "- `experimental`:" bullet so table rows and
+		// intro prose cannot mask missing rationale or migration clauses.
+		bulletDroppedAIMD := mutateExperimentalBullet(t, invText, "AIMD", "adaptive")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedAIMD, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "AIMD")
+
+		bulletDroppedMigration := mutateExperimentalBullet(t, invText, "docs/migration.md", "CHANGELOG.md")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedMigration, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "docs/migration.md")
+
+		bulletDroppedNPlus2 := mutateExperimentalBullet(t, invText, "N+2", "N+1")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedNPlus2, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "N+2")
+
+		bulletCorruptedMetric := mutateExperimentalBullet(t, invText, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletCorruptedMetric, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
+
+		metaBeta := strings.Replace(metaYAML, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
+		require.NotEqual(t, metaYAML, metaBeta)
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, invText, metaBeta)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
+
+		staleReadme := strings.Replace(docBodies["README.md"], "`write.stream_pool_size` (`1..16`, default `1`)", "`write.stream_pool_size` (`1..16`, default `1`, experimental)", 1)
+		if staleReadme == docBodies["README.md"] {
+			staleReadme = docBodies["README.md"] + "\n- `write.stream_pool_size` (`1..16`, default `1`, experimental)\n"
+		}
+		errs = checkNoGraduatedExperimentalLabels("README.md", staleReadme)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.stream_pool_size")
+	})
+
+	t.Run("countLiveStability_ignores_retired_golden_keys", func(t *testing.T) {
+		live := indexConfigKeys(liveConfigKeys(t))
+		goldenWithRetired := maps.Clone(configInventoryGolden)
+		goldenWithRetired["write.retired_experimental"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
+		stable, experimental := countLiveStability(live, goldenWithRetired)
+		assert.Equal(t, 6, experimental)
+		assert.Equal(t, len(live)-6, stable)
+	})
+}
+
+var graduatedTransportKeys = []string{
+	"write.stream_pool_size",
+	"write.enable_multiplexing",
+	"write.connection_pool_size",
+	"write.compression",
+	"write.keepalive.time",
+	"write.keepalive.timeout",
+	"write.keepalive.permit_without_stream",
+}
+
+var graduatedTransportExperimentalLabelRe = regexp.MustCompile(
+	"(?i)`?(?:write\\.(?:stream_pool_size|enable_multiplexing|connection_pool_size|compression|keepalive\\.(?:time|timeout|permit_without_stream)))`?\\s*\\([^)]*\\bexperimental\\b",
+)
+
+func checkNoGraduatedExperimentalLabels(docName, content string) []error {
+	var errs []error
+	for idx, line := range strings.Split(normalizeEOL(content), "\n") {
+		if m := graduatedTransportExperimentalLabelRe.FindString(line); m != "" {
+			errs = append(errs, fmt.Errorf("%s:%d: graduated transport key still labeled experimental (%q)", docName, idx+1, m))
+		}
+	}
+	return errs
+}
+
+func extractExperimentalStabilityBullet(inventoryDoc string) (string, bool) {
+	lines := strings.Split(normalizeEOL(inventoryDoc), "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "  - `experimental`:") {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || !strings.HasPrefix(lines[i], "  ") || strings.HasPrefix(lines[i], "  - ") {
+			end = i
+			break
+		}
+	}
+	return strings.Join(lines[start:end], "\n"), true
+}
+
+func mutateExperimentalBullet(t *testing.T, inventoryDoc, old, rep string) string {
+	t.Helper()
+	bullet, ok := extractExperimentalStabilityBullet(inventoryDoc)
+	require.True(t, ok, "docs/config-inventory.md missing - `experimental`: bullet")
+	mutatedBullet := strings.ReplaceAll(bullet, old, rep)
+	require.NotEqual(t, bullet, mutatedBullet, "mutation %q -> %q did not change experimental bullet", old, rep)
+	return strings.Replace(normalizeEOL(inventoryDoc), bullet, mutatedBullet, 1)
+}
+
+func isPreV050Since(since string) bool {
+	ver, ok := strings.CutPrefix(since, "v")
+	if !ok {
+		return true
+	}
+	parts := strings.Split(ver, ".")
+	if len(parts) < 2 {
+		return true
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return major == 0 && minor < 5
+}
+
+func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventoryDoc, metadataYAML string) []error {
+	settledExperimentalKeys := map[string]bool{
+		"write.backpressure.enabled":               true,
+		"write.backpressure.min_request_bytes":     true,
+		"write.backpressure.min_inflight_requests": true,
+		"write.backpressure.decrease_factor":       true,
+		"write.backpressure.recovery_interval":     true,
+		"write.backpressure.latency_threshold":     true,
+	}
+	aimdMetrics := []string{
+		"exporter_bigquery_backpressure_events",
+		"exporter_bigquery_backpressure_level",
+		"exporter_bigquery_effective_request_bytes",
+	}
+
+	var errs []error
+	for _, key := range graduatedTransportKeys {
+		g, ok := golden[key]
+		if !ok {
+			errs = append(errs, fmt.Errorf("settled transport key %s missing from configInventoryGolden", key))
+			continue
+		}
+		if g.Stability != stabilityStable {
+			errs = append(errs, fmt.Errorf("transport key %s must have stability %q, got %q", key, stabilityStable, g.Stability))
+		}
+	}
+	for key := range settledExperimentalKeys {
+		g, ok := golden[key]
+		if !ok {
+			errs = append(errs, fmt.Errorf("settled AIMD key %s missing from configInventoryGolden", key))
+			continue
+		}
+		if g.Stability != stabilityExperimental {
+			errs = append(errs, fmt.Errorf("AIMD key %s must retain stability %q, got %q", key, stabilityExperimental, g.Stability))
+		}
+	}
+	for _, path := range sortedPaths(golden) {
+		g := golden[path]
+		if g.Stability == stabilityExperimental && !settledExperimentalKeys[path] && isPreV050Since(g.Since) {
+			errs = append(errs, fmt.Errorf("unexpected pre-v0.5.0 experimental key %s (since %s); only the 6 write.backpressure.* AIMD keys may remain experimental at beta freeze", path, g.Since))
+		}
+	}
+
+	bullet, ok := extractExperimentalStabilityBullet(inventoryDoc)
+	if !ok {
+		errs = append(errs, fmt.Errorf("%s missing - `experimental`: bullet under Stability", configInventoryDoc))
+		return errs
+	}
+	bulletNorm := strings.Join(strings.Fields(bullet), " ")
+	for _, want := range append([]string{
+		"write.backpressure.*",
+		"AIMD",
+		"development",
+		"metadata.yaml",
+		"docs/migration.md",
+		"N+2",
+		"six months",
+	}, aimdMetrics...) {
+		if !strings.Contains(bulletNorm, want) {
+			errs = append(errs, fmt.Errorf("%s - `experimental`: bullet missing %q", configInventoryDoc, want))
+		}
+	}
+	if strings.Contains(strings.ToLower(bulletNorm), "minor release") {
+		errs = append(errs, fmt.Errorf("%s - `experimental`: bullet must not promise minor-release floor (policy counts releases per config_deprecation.go)", configInventoryDoc))
+	}
+
+	var meta struct {
+		Telemetry struct {
+			Metrics map[string]struct {
+				Stability string `yaml:"stability"`
+			} `yaml:"metrics"`
+		} `yaml:"telemetry"`
+	}
+	if err := yaml.Unmarshal([]byte(metadataYAML), &meta); err != nil {
+		errs = append(errs, fmt.Errorf("parse metadata.yaml: %w", err))
+		return errs
+	}
+	for _, metric := range aimdMetrics {
+		m, exists := meta.Telemetry.Metrics[metric]
+		if !exists {
+			errs = append(errs, fmt.Errorf("metadata.yaml missing AIMD metric %s", metric))
+			continue
+		}
+		if m.Stability != "development" {
+			errs = append(errs, fmt.Errorf("metadata.yaml metric %s has stability %q, want %q", metric, m.Stability, "development"))
+		}
+	}
+	return errs
 }
 
 // TestConfigInventoryGateRejectsRemovalWithoutDeprecation proves the gate can

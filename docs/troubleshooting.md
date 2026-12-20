@@ -218,7 +218,7 @@ retryable/uncertain errors) so retries are never multiplied across layers.
      BigQuery throttling from insufficient local writer concurrency.
   2. If BigQuery is **not** throttling (`class="quota_exhausted"` is zero and
      `otelcol_exporter_bigquery_backpressure_level` is `0`), raise throughput
-     by increasing `write.stream_pool_size` (`1..16`, experimental),
+     by increasing `write.stream_pool_size` (`1..16`),
      `write.max_inflight_requests`, `write.max_inflight_bytes`, and
      `sending_queue.num_consumers`, and consider `write.compression: gzip` on
      bandwidth-constrained links. When `write.enable_multiplexing` is `false`
