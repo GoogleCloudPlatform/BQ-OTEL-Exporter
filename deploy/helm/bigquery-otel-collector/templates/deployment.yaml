@@ -2,6 +2,101 @@
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
 {{- $autoscaling := .Values.autoscaling | default dict -}}
+{{- $credentials := .Values.credentials | default dict -}}
+{{- $endpoint := .Values.endpoint | default dict -}}
+{{- $endpointTLS := $endpoint.tls | default dict -}}
+{{- $_credCheck := include "bigquery-otel-collector.credentialsFile" . -}}
+{{- $_tlsCACheck := include "bigquery-otel-collector.tlsCAFile" . -}}
+{{- $_tlsClientCertCheck := include "bigquery-otel-collector.tlsClientCertFile" . -}}
+{{- $_tlsClientKeyCheck := include "bigquery-otel-collector.tlsClientKeyFile" . -}}
+{{- $credSecretName := "" -}}
+{{- if hasKey $credentials "secretName" -}}
+{{- if ne (printf "%T" $credentials.secretName) "<nil>" -}}
+{{- $credSecretName = trim (printf "%v" $credentials.secretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $credSecretKey := "credentials.json" -}}
+{{- if hasKey $credentials "secretKey" -}}
+{{- if ne (printf "%T" $credentials.secretKey) "<nil>" -}}
+{{- $credSecretKey = trim (printf "%v" $credentials.secretKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $credMountPath := "/var/run/secrets/gcp" -}}
+{{- if hasKey $credentials "mountPath" -}}
+{{- if ne (printf "%T" $credentials.mountPath) "<nil>" -}}
+{{- $credMountPath = trim (printf "%v" $credentials.mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsCASecretName := "" -}}
+{{- if hasKey $endpointTLS "caSecretName" -}}
+{{- if ne (printf "%T" $endpointTLS.caSecretName) "<nil>" -}}
+{{- $tlsCASecretName = trim (printf "%v" $endpointTLS.caSecretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsCASecretKey := "ca.crt" -}}
+{{- if hasKey $endpointTLS "caSecretKey" -}}
+{{- if ne (printf "%T" $endpointTLS.caSecretKey) "<nil>" -}}
+{{- $tlsCASecretKey = trim (printf "%v" $endpointTLS.caSecretKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsCAMountPath := "/etc/otel-tls/ca" -}}
+{{- if hasKey $endpointTLS "caMountPath" -}}
+{{- if ne (printf "%T" $endpointTLS.caMountPath) "<nil>" -}}
+{{- $tlsCAMountPath = trim (printf "%v" $endpointTLS.caMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsClientSecretName := "" -}}
+{{- if hasKey $endpointTLS "clientSecretName" -}}
+{{- if ne (printf "%T" $endpointTLS.clientSecretName) "<nil>" -}}
+{{- $tlsClientSecretName = trim (printf "%v" $endpointTLS.clientSecretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsClientCertKey := "tls.crt" -}}
+{{- if hasKey $endpointTLS "clientCertKey" -}}
+{{- if ne (printf "%T" $endpointTLS.clientCertKey) "<nil>" -}}
+{{- $tlsClientCertKey = trim (printf "%v" $endpointTLS.clientCertKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsClientKeyKey := "tls.key" -}}
+{{- if hasKey $endpointTLS "clientKeyKey" -}}
+{{- if ne (printf "%T" $endpointTLS.clientKeyKey) "<nil>" -}}
+{{- $tlsClientKeyKey = trim (printf "%v" $endpointTLS.clientKeyKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $tlsClientMountPath := "/etc/otel-tls/client" -}}
+{{- if hasKey $endpointTLS "clientMountPath" -}}
+{{- if ne (printf "%T" $endpointTLS.clientMountPath) "<nil>" -}}
+{{- $tlsClientMountPath = trim (printf "%v" $endpointTLS.clientMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $credSecretName "") (ne $tlsCASecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $credMountPath "b" $tlsCAMountPath)) "true") -}}
+{{- fail (printf "credentials.mountPath (%q) and endpoint.tls.caMountPath (%q) must not collide or overlap" $credMountPath $tlsCAMountPath) -}}
+{{- end -}}
+{{- if and (ne $credSecretName "") (ne $tlsClientSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $credMountPath "b" $tlsClientMountPath)) "true") -}}
+{{- fail (printf "credentials.mountPath (%q) and endpoint.tls.clientMountPath (%q) must not collide or overlap" $credMountPath $tlsClientMountPath) -}}
+{{- end -}}
+{{- if and (ne $tlsCASecretName "") (ne $tlsClientSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $tlsCAMountPath "b" $tlsClientMountPath)) "true") -}}
+{{- fail (printf "endpoint.tls.caMountPath (%q) and endpoint.tls.clientMountPath (%q) must not collide or overlap" $tlsCAMountPath $tlsClientMountPath) -}}
+{{- end -}}
+{{- if or $persistentQueue.enabled $persistence.enabled -}}
+{{- $pqMountPath := "" -}}
+{{- if hasKey $persistentQueue "mountPath" -}}
+{{- if ne (printf "%T" $persistentQueue.mountPath) "<nil>" -}}
+{{- $pqMountPath = trim (printf "%v" $persistentQueue.mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $pqMountPath "" -}}
+{{- if and (ne $credSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $credMountPath "b" $pqMountPath)) "true") -}}
+{{- fail (printf "credentials.mountPath (%q) must not collide or overlap with persistentQueue.mountPath (%q)" $credMountPath $pqMountPath) -}}
+{{- end -}}
+{{- if and (ne $tlsCASecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $tlsCAMountPath "b" $pqMountPath)) "true") -}}
+{{- fail (printf "endpoint.tls.caMountPath (%q) must not collide or overlap with persistentQueue.mountPath (%q)" $tlsCAMountPath $pqMountPath) -}}
+{{- end -}}
+{{- if and (ne $tlsClientSecretName "") (eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $tlsClientMountPath "b" $pqMountPath)) "true") -}}
+{{- fail (printf "endpoint.tls.clientMountPath (%q) must not collide or overlap with persistentQueue.mountPath (%q)" $tlsClientMountPath $pqMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- $healthEnabled := eq (include "bigquery-otel-collector.healthCheckEnabled" .) "true" -}}
 {{- $healthPort := include "bigquery-otel-collector.healthCheckPort" . -}}
 {{- $grpcPort := include "bigquery-otel-collector.grpcPort" . -}}
@@ -145,6 +240,21 @@ spec:
             - name: file-storage
               mountPath: {{ $persistentQueue.mountPath | quote }}
             {{- end }}
+            {{- if ne $credSecretName "" }}
+            - name: gcp-credentials
+              mountPath: {{ $credMountPath | quote }}
+              readOnly: true
+            {{- end }}
+            {{- if ne $tlsCASecretName "" }}
+            - name: tls-ca
+              mountPath: {{ $tlsCAMountPath | quote }}
+              readOnly: true
+            {{- end }}
+            {{- if ne $tlsClientSecretName "" }}
+            - name: tls-client
+              mountPath: {{ $tlsClientMountPath | quote }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
@@ -153,6 +263,32 @@ spec:
         - name: file-storage
           persistentVolumeClaim:
             claimName: {{ $persistence.existingClaim | default (printf "%s-queue" .Release.Name) | quote }}
+        {{- end }}
+        {{- if ne $credSecretName "" }}
+        - name: gcp-credentials
+          secret:
+            secretName: {{ $credSecretName | quote }}
+            items:
+              - key: {{ $credSecretKey | quote }}
+                path: {{ $credSecretKey | quote }}
+        {{- end }}
+        {{- if ne $tlsCASecretName "" }}
+        - name: tls-ca
+          secret:
+            secretName: {{ $tlsCASecretName | quote }}
+            items:
+              - key: {{ $tlsCASecretKey | quote }}
+                path: {{ $tlsCASecretKey | quote }}
+        {{- end }}
+        {{- if ne $tlsClientSecretName "" }}
+        - name: tls-client
+          secret:
+            secretName: {{ $tlsClientSecretName | quote }}
+            items:
+              - key: {{ $tlsClientCertKey | quote }}
+                path: {{ $tlsClientCertKey | quote }}
+              - key: {{ $tlsClientKeyKey | quote }}
+                path: {{ $tlsClientKeyKey | quote }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -164,6 +300,10 @@ spec:
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
   {{- if $persistentQueue.enabled }}

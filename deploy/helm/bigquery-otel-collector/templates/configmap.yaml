@@ -14,6 +14,15 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $traces := $bigquery.traces | default dict -}}
 {{- $logs := $bigquery.logs | default dict -}}
 {{- $metrics := $bigquery.metrics | default dict -}}
+{{- $credentials := .Values.credentials | default dict -}}
+{{- $credentialsFile := include "bigquery-otel-collector.credentialsFile" . -}}
+{{- $endpoint := .Values.endpoint | default dict -}}
+{{- $endpointTLS := $endpoint.tls | default dict -}}
+{{- $tlsCAFile := include "bigquery-otel-collector.tlsCAFile" . -}}
+{{- $tlsClientCertFile := include "bigquery-otel-collector.tlsClientCertFile" . -}}
+{{- $tlsClientKeyFile := include "bigquery-otel-collector.tlsClientKeyFile" . -}}
+{{- $tlsIncludeSystemCA := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "endpoint.tls.includeSystemCACertsPool" "block" $endpointTLS "key" "includeSystemCACertsPool" "default" false)) "true" -}}
+{{- $limits := .Values.limits | default dict -}}
 {{- $offload := .Values.offload | default dict -}}
 {{- $quarantine := .Values.quarantine | default dict -}}
 {{- $redaction := .Values.redaction | default dict -}}
@@ -23,12 +32,32 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- $httpPort := include "bigquery-otel-collector.httpPort" . -}}
 {{- $metricsEnabled := eq (include "bigquery-otel-collector.metricsEnabled" .) "true" -}}
 {{- $metricsPort := include "bigquery-otel-collector.metricsPort" . -}}
+{{- $tracesPipelineEnabled := eq (include "bigquery-otel-collector.pipelineEnabled" (dict "root" . "signal" "traces")) "true" -}}
+{{- $logsPipelineEnabled := eq (include "bigquery-otel-collector.pipelineEnabled" (dict "root" . "signal" "logs")) "true" -}}
+{{- $metricsPipelineEnabled := eq (include "bigquery-otel-collector.pipelineEnabled" (dict "root" . "signal" "metrics")) "true" -}}
+{{- $trimAccessLogsEnabled := eq (include "bigquery-otel-collector.trimAccessLogsEnabled" .) "true" -}}
 {{- $write := .Values.write | default dict -}}
+{{- $keepalive := $write.keepalive | default dict -}}
 {{- $backpressure := $write.backpressure | default dict -}}
+{{- $enableMultiplexing := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.enableMultiplexing" "block" $write "key" "enableMultiplexing" "default" true)) "true" -}}
+{{- $permitWithoutStream := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.keepalive.permitWithoutStream" "block" $keepalive "key" "permitWithoutStream" "default" false)) "true" -}}
+{{- $autoCreateCompanionTVFs := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "bigquery.autoCreateCompanionTVFs" "block" $bigquery "key" "autoCreateCompanionTVFs" "default" false)) "true" -}}
+{{- $impersonateSA := "" -}}
+{{- if hasKey $credentials "impersonateServiceAccount" -}}
+{{- if ne (printf "%T" $credentials.impersonateServiceAccount) "<nil>" -}}
+{{- $impersonateSA = trim (printf "%v" $credentials.impersonateServiceAccount) -}}
+{{- end -}}
+{{- end -}}
 {{- $sendingQueue := .Values.sendingQueue | default dict -}}
 {{- $batch := $sendingQueue.batch | default dict -}}
 {{- $persistence := .Values.persistence | default dict -}}
 {{- $persistentQueue := .Values.persistentQueue | default dict -}}
+{{- if not (or $tracesPipelineEnabled $logsPipelineEnabled $metricsPipelineEnabled) -}}
+{{- fail "at least one pipeline (pipelines.traces.enabled, pipelines.logs.enabled, or pipelines.metrics.enabled) must be true" -}}
+{{- end -}}
+{{- if and $trimAccessLogsEnabled (not $logsPipelineEnabled) -}}
+{{- fail "trimAccessLogs.enabled requires pipelines.logs.enabled to be true" -}}
+{{- end -}}
 {{- /* Only a case-insensitive "false" turns synthesis off, here and where synthesize_insert_id is rendered below. */ -}}
 {{- $synthLogID := not (and (hasKey $logs "synthesizeInsertID") (eq (lower (printf "%v" $logs.synthesizeInsertID)) "false")) -}}
 {{- if and (or $persistentQueue.enabled $persistence.enabled) (not $persistentQueue.mountPath) -}}
@@ -79,6 +108,35 @@ data:
         check_interval: 1s
         limit_percentage: 80
         spike_limit_percentage: 25
+      {{- if $trimAccessLogsEnabled }}
+      resource/trim_access_logs:
+        attributes:
+          - action: delete
+            key: process.command_args
+          - action: delete
+            key: process.command_line
+          - action: delete
+            key: process.executable.path
+          - action: delete
+            pattern: ^k8s\.pod\.labels?\..*
+          - action: delete
+            pattern: ^host\.ip$
+      attributes/trim_access_logs:
+        actions:
+          - action: delete
+            key: log.file.path
+          - action: delete
+            pattern: ^http\.request\.header\.x_forwarded_.*
+      transform/trim_access_logs:
+        error_mode: ignore
+        log_statements:
+          - context: resource
+            statements:
+              - delete_matching_keys(attributes, "^os\\.")
+          - context: log
+            statements:
+              - delete_matching_keys(attributes, "^tmp\\.")
+      {{- end }}
       batch:
         timeout: 5s
         send_batch_size: 1000
@@ -88,6 +146,12 @@ data:
         project: ${env:BQ_PROJECT}
         dataset: ${env:BQ_DATASET}
         location: ${env:BQ_LOCATION}
+        {{- if $bigquery.timeout }}
+        timeout: {{ $bigquery.timeout | quote }}
+        {{- end }}
+        {{- if $bigquery.userAgent }}
+        user_agent: {{ $bigquery.userAgent | quote }}
+        {{- end }}
         auto_create:
           dataset: {{ $bigquery.autoCreateDataset }}
           tables: {{ $bigquery.autoCreateTables }}
@@ -96,6 +160,9 @@ data:
           {{- end }}
           {{- if $bigquery.autoCreateAllowUnprunableViews }}
           allow_unprunable_views: {{ $bigquery.autoCreateAllowUnprunableViews }}
+          {{- end }}
+          {{- if $autoCreateCompanionTVFs }}
+          companion_tvfs: true
           {{- end }}
           {{- if $bigquery.autoCreateSearchIndexes }}
           search_indexes: {{ $bigquery.autoCreateSearchIndexes }}
@@ -241,6 +308,107 @@ data:
           {{ $k | quote }}: {{ $v | quote }}
           {{- end }}
         {{- end }}
+        {{- $hasCredentials := false }}
+        {{- if or (ne $credentialsFile "") (ne $impersonateSA "") $credentials.impersonateDelegates $credentials.quotaProject $credentials.universeDomain $credentials.stsAudience }}
+        {{- $hasCredentials = true }}
+        {{- end }}
+        {{- if $hasCredentials }}
+        credentials:
+          {{- if ne $credentialsFile "" }}
+          file: {{ $credentialsFile | quote }}
+          {{- end }}
+          {{- if ne $impersonateSA "" }}
+          impersonate_service_account: {{ $impersonateSA | quote }}
+          {{- end }}
+          {{- with $credentials.impersonateDelegates }}
+          impersonate_delegates:
+            {{- range . }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- end }}
+          {{- if $credentials.quotaProject }}
+          quota_project: {{ $credentials.quotaProject | quote }}
+          {{- end }}
+          {{- if $credentials.universeDomain }}
+          universe_domain: {{ $credentials.universeDomain | quote }}
+          {{- end }}
+          {{- if $credentials.stsAudience }}
+          sts_audience: {{ $credentials.stsAudience | quote }}
+          {{- end }}
+        {{- end }}
+        {{- $hasTLS := false }}
+        {{- if or (ne $tlsCAFile "") (ne $tlsClientCertFile "") (ne $tlsClientKeyFile "") $tlsIncludeSystemCA $endpointTLS.minVersion $endpointTLS.maxVersion $endpointTLS.cipherSuites $endpointTLS.reloadInterval $endpointTLS.serverNameOverride }}
+        {{- $hasTLS = true }}
+        {{- end }}
+        {{- if or $endpoint.url $endpoint.adminURL $endpoint.storageURL $hasTLS }}
+        endpoint:
+          {{- if $endpoint.url }}
+          url: {{ $endpoint.url | quote }}
+          {{- end }}
+          {{- if $endpoint.adminURL }}
+          admin_url: {{ $endpoint.adminURL | quote }}
+          {{- end }}
+          {{- if $endpoint.storageURL }}
+          storage_url: {{ $endpoint.storageURL | quote }}
+          {{- end }}
+          {{- if $hasTLS }}
+          tls:
+            {{- if ne $tlsCAFile "" }}
+            ca_file: {{ $tlsCAFile | quote }}
+            {{- end }}
+            {{- if $tlsIncludeSystemCA }}
+            include_system_ca_certs_pool: true
+            {{- end }}
+            {{- if ne $tlsClientCertFile "" }}
+            cert_file: {{ $tlsClientCertFile | quote }}
+            {{- end }}
+            {{- if ne $tlsClientKeyFile "" }}
+            key_file: {{ $tlsClientKeyFile | quote }}
+            {{- end }}
+            {{- if $endpointTLS.minVersion }}
+            min_version: {{ $endpointTLS.minVersion | quote }}
+            {{- end }}
+            {{- if $endpointTLS.maxVersion }}
+            max_version: {{ $endpointTLS.maxVersion | quote }}
+            {{- end }}
+            {{- with $endpointTLS.cipherSuites }}
+            cipher_suites:
+              {{- range . }}
+              - {{ . | quote }}
+              {{- end }}
+            {{- end }}
+            {{- if $endpointTLS.reloadInterval }}
+            reload_interval: {{ $endpointTLS.reloadInterval | quote }}
+            {{- end }}
+            {{- if $endpointTLS.serverNameOverride }}
+            server_name_override: {{ $endpointTLS.serverNameOverride | quote }}
+            {{- end }}
+          {{- end }}
+        {{- end }}
+        {{- if or $limits.maxAttributeCount $limits.maxEventCount $limits.maxLinkCount $limits.maxNestingDepth $limits.maxCollectionSize $limits.maxAttributeKeyBytes $limits.maxValueBytes }}
+        limits:
+          {{- if $limits.maxAttributeCount }}
+          max_attribute_count: {{ int $limits.maxAttributeCount }}
+          {{- end }}
+          {{- if $limits.maxEventCount }}
+          max_event_count: {{ int $limits.maxEventCount }}
+          {{- end }}
+          {{- if $limits.maxLinkCount }}
+          max_link_count: {{ int $limits.maxLinkCount }}
+          {{- end }}
+          {{- if $limits.maxNestingDepth }}
+          max_nesting_depth: {{ int $limits.maxNestingDepth }}
+          {{- end }}
+          {{- if $limits.maxCollectionSize }}
+          max_collection_size: {{ int $limits.maxCollectionSize }}
+          {{- end }}
+          {{- if $limits.maxAttributeKeyBytes }}
+          max_attribute_key_bytes: {{ int $limits.maxAttributeKeyBytes }}
+          {{- end }}
+          {{- if $limits.maxValueBytes }}
+          max_value_bytes: {{ int $limits.maxValueBytes }}
+          {{- end }}
+        {{- end }}
         {{- if $offload.enabled }}
         offload:
           enabled: true
@@ -250,6 +418,9 @@ data:
           {{- end }}
           {{- if $offload.authorizer }}
           authorizer: {{ $offload.authorizer | quote }}
+          {{- end }}
+          {{- if $offload.kmsKeyName }}
+          kms_key_name: {{ $offload.kmsKeyName | quote }}
           {{- end }}
           {{- if $offload.minBytes }}
           min_bytes: {{ $offload.minBytes }}
@@ -326,14 +497,76 @@ data:
           redact_log_body: {{ $redaction.redactLogBody }}
           {{- end }}
         {{- end }}
-        {{- if or $write.streamPoolSize (hasKey $backpressure "enabled") }}
+        {{- $hasKeepalive := or $keepalive.time $keepalive.timeout $permitWithoutStream }}
+        {{- $hasBackpressureEnabled := false }}
+        {{- $backpressureEnabled := false }}
+        {{- if hasKey $backpressure "enabled" }}
+        {{- if ne (printf "%T" $backpressure.enabled) "<nil>" }}
+        {{- if ne (trim (printf "%v" $backpressure.enabled)) "" }}
+        {{- $hasBackpressureEnabled = true }}
+        {{- $backpressureEnabled = eq (include "bigquery-otel-collector.boolFlag" (dict "name" "write.backpressure.enabled" "block" $backpressure "key" "enabled" "default" false)) "true" }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- $hasBackpressure := or $hasBackpressureEnabled $backpressure.minRequestBytes $backpressure.minInflightRequests $backpressure.decreaseFactor $backpressure.recoveryInterval $backpressure.latencyThreshold }}
+        {{- if or $write.maxRequestBytes $write.maxRowBytes $write.maxInflightRequests $write.maxInflightBytes $write.streamPoolSize (not $enableMultiplexing) $write.connectionPoolSize $write.compression $hasKeepalive $hasBackpressure }}
         write:
-          {{- if $write.streamPoolSize }}
-          stream_pool_size: {{ $write.streamPoolSize }}
+          {{- if $write.maxRequestBytes }}
+          max_request_bytes: {{ int $write.maxRequestBytes }}
           {{- end }}
-          {{- if hasKey $backpressure "enabled" }}
+          {{- if $write.maxRowBytes }}
+          max_row_bytes: {{ int $write.maxRowBytes }}
+          {{- end }}
+          {{- if $write.maxInflightRequests }}
+          max_inflight_requests: {{ int $write.maxInflightRequests }}
+          {{- end }}
+          {{- if $write.maxInflightBytes }}
+          max_inflight_bytes: {{ int $write.maxInflightBytes }}
+          {{- end }}
+          {{- if $write.streamPoolSize }}
+          stream_pool_size: {{ int $write.streamPoolSize }}
+          {{- end }}
+          {{- if not $enableMultiplexing }}
+          enable_multiplexing: false
+          {{- end }}
+          {{- if $write.connectionPoolSize }}
+          connection_pool_size: {{ int $write.connectionPoolSize }}
+          {{- end }}
+          {{- if $write.compression }}
+          compression: {{ $write.compression | quote }}
+          {{- end }}
+          {{- if $hasKeepalive }}
+          keepalive:
+            {{- if $keepalive.time }}
+            time: {{ $keepalive.time | quote }}
+            {{- end }}
+            {{- if $keepalive.timeout }}
+            timeout: {{ $keepalive.timeout | quote }}
+            {{- end }}
+            {{- if $permitWithoutStream }}
+            permit_without_stream: true
+            {{- end }}
+          {{- end }}
+          {{- if $hasBackpressure }}
           backpressure:
-            enabled: {{ $backpressure.enabled }}
+            {{- if $hasBackpressureEnabled }}
+            enabled: {{ $backpressureEnabled }}
+            {{- end }}
+            {{- if $backpressure.minRequestBytes }}
+            min_request_bytes: {{ int $backpressure.minRequestBytes }}
+            {{- end }}
+            {{- if $backpressure.minInflightRequests }}
+            min_inflight_requests: {{ int $backpressure.minInflightRequests }}
+            {{- end }}
+            {{- if $backpressure.decreaseFactor }}
+            decrease_factor: {{ $backpressure.decreaseFactor }}
+            {{- end }}
+            {{- if $backpressure.recoveryInterval }}
+            recovery_interval: {{ $backpressure.recoveryInterval | quote }}
+            {{- end }}
+            {{- if $backpressure.latencyThreshold }}
+            latency_threshold: {{ $backpressure.latencyThreshold | quote }}
+            {{- end }}
           {{- end }}
         {{- end }}
         retry_on_failure:
@@ -419,15 +652,30 @@ data:
           level: none
           {{- end }}
       pipelines:
+        {{- if $tracesPipelineEnabled }}
         traces:
           receivers: [otlp]
           processors: [memory_limiter, batch]
           exporters: [bigquery]
+        {{- end }}
+        {{- if $logsPipelineEnabled }}
         logs:
           receivers: [otlp]
+          {{- if $trimAccessLogsEnabled }}
+          processors:
+            - memory_limiter
+            - resource/trim_access_logs
+            - attributes/trim_access_logs
+            - transform/trim_access_logs
+            - batch
+          {{- else }}
           processors: [memory_limiter, batch]
+          {{- end }}
           exporters: [bigquery]
+        {{- end }}
+        {{- if $metricsPipelineEnabled }}
         metrics:
           receivers: [otlp]
           processors: [memory_limiter, batch]
           exporters: [bigquery]
+        {{- end }}

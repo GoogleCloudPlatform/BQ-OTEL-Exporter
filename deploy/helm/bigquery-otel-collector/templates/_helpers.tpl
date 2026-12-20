@@ -239,3 +239,338 @@ Resolve the StatefulSet spec.serviceName when persistentQueue.enabled is true:
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+Parse a boolean flag from a mapping with an explicit default ("true" or "false")
+when the key is missing, null, or empty. Accepts booleans and case-insensitive
+"true"/"false" strings; fails closed on invalid values including "<nil>".
+*/ -}}
+{{- define "bigquery-otel-collector.boolFlag" -}}
+{{- $name := .name -}}
+{{- $block := .block | default dict -}}
+{{- $key := .key -}}
+{{- $def := "false" -}}
+{{- if .default -}}
+{{- $def = "true" -}}
+{{- end -}}
+{{- if hasKey $block $key -}}
+{{- $val := index $block $key -}}
+{{- if eq (printf "%T" $val) "<nil>" -}}
+{{- $def -}}
+{{- else -}}
+{{- $raw := trim (lower (printf "%v" $val)) -}}
+{{- if eq $raw "" -}}
+{{- $def -}}
+{{- else if eq $raw "true" -}}
+true
+{{- else if eq $raw "false" -}}
+false
+{{- else -}}
+{{- fail (printf "%s (%q) must be a boolean (true or false)" $name (printf "%v" $val)) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- $def -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolve whether a Collector signal pipeline (`pipelines.<signal>.enabled`) is
+enabled. Missing or null `pipelines` / `pipelines.<signal>` default to "true";
+non-map blocks or non-boolean enabled values fail closed.
+*/ -}}
+{{- define "bigquery-otel-collector.pipelineEnabled" -}}
+{{- $root := .root -}}
+{{- $signal := .signal -}}
+{{- $pipelines := dict -}}
+{{- $rawPipelines := $root.Values.pipelines -}}
+{{- if ne (printf "%T" $rawPipelines) "<nil>" -}}
+{{- if not (kindIs "map" $rawPipelines) -}}
+{{- fail (printf "pipelines must be a mapping when set (got %T)" $rawPipelines) -}}
+{{- end -}}
+{{- $pipelines = $rawPipelines -}}
+{{- end -}}
+{{- $sigBlock := dict -}}
+{{- if hasKey $pipelines $signal -}}
+{{- $rawSig := index $pipelines $signal -}}
+{{- if ne (printf "%T" $rawSig) "<nil>" -}}
+{{- if not (kindIs "map" $rawSig) -}}
+{{- fail (printf "pipelines.%s must be a mapping when set (got %T)" $signal $rawSig) -}}
+{{- end -}}
+{{- $sigBlock = $rawSig -}}
+{{- end -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.boolFlag" (dict "name" (printf "pipelines.%s.enabled" $signal) "block" $sigBlock "key" "enabled" "default" true) -}}
+{{- end -}}
+
+{{- /*
+Resolve whether the high-volume access-log trimming processor preset is enabled.
+Defaults to "false" when `trimAccessLogs` / `enabled` is missing, null, or empty.
+*/ -}}
+{{- define "bigquery-otel-collector.trimAccessLogsEnabled" -}}
+{{- $trimBlock := dict -}}
+{{- $rawTrim := .Values.trimAccessLogs -}}
+{{- if ne (printf "%T" $rawTrim) "<nil>" -}}
+{{- if not (kindIs "map" $rawTrim) -}}
+{{- fail (printf "trimAccessLogs must be a mapping when set (got %T)" $rawTrim) -}}
+{{- end -}}
+{{- $trimBlock = $rawTrim -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.boolFlag" (dict "name" "trimAccessLogs.enabled" "block" $trimBlock "key" "enabled" "default" false) -}}
+{{- end -}}
+
+{{- /*
+Report "true" when two normalized absolute mount paths are identical or one is
+an ancestor directory of the other. Uses a newline prefix anchor with `contains`
+so regex metacharacters in path names never alter the match.
+*/ -}}
+{{- define "bigquery-otel-collector.pathsOverlap" -}}
+{{- $a := .a -}}
+{{- $b := .b -}}
+{{- if or (eq $a "") (eq $b "") -}}
+false
+{{- else if or (eq $a "/") (eq $b "/") (eq $a $b) -}}
+true
+{{- else if or (contains (printf "\n%s/" $a) (printf "\n%s" $b)) (contains (printf "\n%s/" $b) (printf "\n%s" $a)) -}}
+true
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Validate a Secret key filename (non-empty, single path segment without '/' or '..')
+and a Secret mountPath (absolute path without trailing '/', not colliding with,
+nesting under, or masking /etc/otel where the read-only ConfigMap is mounted).
+*/ -}}
+{{- define "bigquery-otel-collector.validateSecretMount" -}}
+{{- $keyField := .keyField -}}
+{{- $keyVal := .keyVal -}}
+{{- $mountField := .mountField -}}
+{{- $mountVal := .mountVal -}}
+{{- if or (eq $keyVal "") (contains "/" $keyVal) (eq $keyVal ".") (eq $keyVal "..") -}}
+{{- fail (printf "%s (%q) must be a non-empty single filename without path separators" $keyField $keyVal) -}}
+{{- end -}}
+{{- if not (regexMatch "^/(.+[^/])$" $mountVal) -}}
+{{- fail (printf "%s (%q) must be an absolute directory path without a trailing slash" $mountField $mountVal) -}}
+{{- end -}}
+{{- if eq (include "bigquery-otel-collector.pathsOverlap" (dict "a" $mountVal "b" "/etc/otel")) "true" -}}
+{{- fail (printf "%s (%q) must not collide with, nest under, or mask /etc/otel (the read-only ConfigMap mount)" $mountField $mountVal) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate `credentials.file` (either derived from `credentials.secretName`
+or passed explicitly as `credentials.file`), reject whitespace-only
+`impersonateServiceAccount`, enforce `impersonateDelegates` requires
+`impersonateServiceAccount`, and enforce mutual exclusion with
+`credentials.impersonateServiceAccount`. Returns the resolved file path or "".
+*/ -}}
+{{- define "bigquery-otel-collector.credentialsFile" -}}
+{{- $creds := dict -}}
+{{- $rawCreds := .Values.credentials -}}
+{{- if ne (printf "%T" $rawCreds) "<nil>" -}}
+{{- if not (kindIs "map" $rawCreds) -}}
+{{- fail (printf "credentials must be a mapping when set (got %T)" $rawCreds) -}}
+{{- end -}}
+{{- $creds = $rawCreds -}}
+{{- end -}}
+{{- $secretName := "" -}}
+{{- if hasKey $creds "secretName" -}}
+{{- if ne (printf "%T" $creds.secretName) "<nil>" -}}
+{{- $secretName = trim (printf "%v" $creds.secretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $explicitFile := "" -}}
+{{- if hasKey $creds "file" -}}
+{{- if ne (printf "%T" $creds.file) "<nil>" -}}
+{{- $explicitFile = trim (printf "%v" $creds.file) -}}
+{{- end -}}
+{{- end -}}
+{{- $impersonateRaw := "" -}}
+{{- $impersonate := "" -}}
+{{- if hasKey $creds "impersonateServiceAccount" -}}
+{{- if ne (printf "%T" $creds.impersonateServiceAccount) "<nil>" -}}
+{{- $impersonateRaw = printf "%v" $creds.impersonateServiceAccount -}}
+{{- $impersonate = trim $impersonateRaw -}}
+{{- if and (ne $impersonateRaw "") (eq $impersonate "") -}}
+{{- fail "credentials.impersonateServiceAccount must not be whitespace-only" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $creds "impersonateDelegates" -}}
+{{- if ne (printf "%T" $creds.impersonateDelegates) "<nil>" -}}
+{{- if not (kindIs "slice" $creds.impersonateDelegates) -}}
+{{- fail (printf "credentials.impersonateDelegates must be a list when set (got %T)" $creds.impersonateDelegates) -}}
+{{- end -}}
+{{- if and (gt (len $creds.impersonateDelegates) 0) (eq $impersonate "") -}}
+{{- fail "credentials.impersonateDelegates requires credentials.impersonateServiceAccount" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $secretName "") (ne $explicitFile "") -}}
+{{- fail "credentials.secretName and credentials.file are mutually exclusive; set only one" -}}
+{{- end -}}
+{{- $resolved := $explicitFile -}}
+{{- if ne $secretName "" -}}
+{{- $secretKey := "credentials.json" -}}
+{{- if hasKey $creds "secretKey" -}}
+{{- if ne (printf "%T" $creds.secretKey) "<nil>" -}}
+{{- $secretKey = trim (printf "%v" $creds.secretKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $mountPath := "/var/run/secrets/gcp" -}}
+{{- if hasKey $creds "mountPath" -}}
+{{- if ne (printf "%T" $creds.mountPath) "<nil>" -}}
+{{- $mountPath = trim (printf "%v" $creds.mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.validateSecretMount" (dict "keyField" "credentials.secretKey" "keyVal" $secretKey "mountField" "credentials.mountPath" "mountVal" $mountPath) -}}
+{{- $resolved = printf "%s/%s" $mountPath $secretKey -}}
+{{- end -}}
+{{- if and (ne $resolved "") (ne $impersonate "") -}}
+{{- fail "credentials.file (or credentials.secretName) and credentials.impersonateServiceAccount are mutually exclusive" -}}
+{{- end -}}
+{{- $resolved -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate `endpoint.tls.ca_file` (from `caSecretName` or `caFile`).
+Returns the resolved CA file path or "".
+*/ -}}
+{{- define "bigquery-otel-collector.tlsCAFile" -}}
+{{- $endpoint := .Values.endpoint | default dict -}}
+{{- $tls := $endpoint.tls | default dict -}}
+{{- $secretName := "" -}}
+{{- if hasKey $tls "caSecretName" -}}
+{{- if ne (printf "%T" $tls.caSecretName) "<nil>" -}}
+{{- $secretName = trim (printf "%v" $tls.caSecretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $explicitFile := "" -}}
+{{- if hasKey $tls "caFile" -}}
+{{- if ne (printf "%T" $tls.caFile) "<nil>" -}}
+{{- $explicitFile = trim (printf "%v" $tls.caFile) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $secretName "") (ne $explicitFile "") -}}
+{{- fail "endpoint.tls.caSecretName and endpoint.tls.caFile are mutually exclusive; set only one" -}}
+{{- end -}}
+{{- if ne $secretName "" -}}
+{{- $secretKey := "ca.crt" -}}
+{{- if hasKey $tls "caSecretKey" -}}
+{{- if ne (printf "%T" $tls.caSecretKey) "<nil>" -}}
+{{- $secretKey = trim (printf "%v" $tls.caSecretKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $mountPath := "/etc/otel-tls/ca" -}}
+{{- if hasKey $tls "caMountPath" -}}
+{{- if ne (printf "%T" $tls.caMountPath) "<nil>" -}}
+{{- $mountPath = trim (printf "%v" $tls.caMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.validateSecretMount" (dict "keyField" "endpoint.tls.caSecretKey" "keyVal" $secretKey "mountField" "endpoint.tls.caMountPath" "mountVal" $mountPath) -}}
+{{- printf "%s/%s" $mountPath $secretKey -}}
+{{- else -}}
+{{- $explicitFile -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate `endpoint.tls.cert_file` (from `clientSecretName` or
+`certFile`) and enforce paired `certFile`/`keyFile` rules. Returns path or "".
+*/ -}}
+{{- define "bigquery-otel-collector.tlsClientCertFile" -}}
+{{- $endpoint := .Values.endpoint | default dict -}}
+{{- $tls := $endpoint.tls | default dict -}}
+{{- $secretName := "" -}}
+{{- if hasKey $tls "clientSecretName" -}}
+{{- if ne (printf "%T" $tls.clientSecretName) "<nil>" -}}
+{{- $secretName = trim (printf "%v" $tls.clientSecretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $certFile := "" -}}
+{{- if hasKey $tls "certFile" -}}
+{{- if ne (printf "%T" $tls.certFile) "<nil>" -}}
+{{- $certFile = trim (printf "%v" $tls.certFile) -}}
+{{- end -}}
+{{- end -}}
+{{- $keyFile := "" -}}
+{{- if hasKey $tls "keyFile" -}}
+{{- if ne (printf "%T" $tls.keyFile) "<nil>" -}}
+{{- $keyFile = trim (printf "%v" $tls.keyFile) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $secretName "") (or (ne $certFile "") (ne $keyFile "")) -}}
+{{- fail "endpoint.tls.clientSecretName cannot be combined with endpoint.tls.certFile or endpoint.tls.keyFile" -}}
+{{- end -}}
+{{- if ne $secretName "" -}}
+{{- $certKey := "tls.crt" -}}
+{{- if hasKey $tls "clientCertKey" -}}
+{{- if ne (printf "%T" $tls.clientCertKey) "<nil>" -}}
+{{- $certKey = trim (printf "%v" $tls.clientCertKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $keyKey := "tls.key" -}}
+{{- if hasKey $tls "clientKeyKey" -}}
+{{- if ne (printf "%T" $tls.clientKeyKey) "<nil>" -}}
+{{- $keyKey = trim (printf "%v" $tls.clientKeyKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $mountPath := "/etc/otel-tls/client" -}}
+{{- if hasKey $tls "clientMountPath" -}}
+{{- if ne (printf "%T" $tls.clientMountPath) "<nil>" -}}
+{{- $mountPath = trim (printf "%v" $tls.clientMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- include "bigquery-otel-collector.validateSecretMount" (dict "keyField" "endpoint.tls.clientCertKey" "keyVal" $certKey "mountField" "endpoint.tls.clientMountPath" "mountVal" $mountPath) -}}
+{{- include "bigquery-otel-collector.validateSecretMount" (dict "keyField" "endpoint.tls.clientKeyKey" "keyVal" $keyKey "mountField" "endpoint.tls.clientMountPath" "mountVal" $mountPath) -}}
+{{- if eq $certKey $keyKey -}}
+{{- fail (printf "endpoint.tls.clientCertKey and endpoint.tls.clientKeyKey must be distinct (both are %q)" $certKey) -}}
+{{- end -}}
+{{- printf "%s/%s" $mountPath $certKey -}}
+{{- else -}}
+{{- if or (and (ne $certFile "") (eq $keyFile "")) (and (eq $certFile "") (ne $keyFile "")) -}}
+{{- fail "endpoint.tls.certFile and endpoint.tls.keyFile must be set together" -}}
+{{- end -}}
+{{- $certFile -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Resolve and validate `endpoint.tls.key_file` (from `clientSecretName` or `keyFile`).
+Returns path or "".
+*/ -}}
+{{- define "bigquery-otel-collector.tlsClientKeyFile" -}}
+{{- $endpoint := .Values.endpoint | default dict -}}
+{{- $tls := $endpoint.tls | default dict -}}
+{{- $secretName := "" -}}
+{{- if hasKey $tls "clientSecretName" -}}
+{{- if ne (printf "%T" $tls.clientSecretName) "<nil>" -}}
+{{- $secretName = trim (printf "%v" $tls.clientSecretName) -}}
+{{- end -}}
+{{- end -}}
+{{- $keyFile := "" -}}
+{{- if hasKey $tls "keyFile" -}}
+{{- if ne (printf "%T" $tls.keyFile) "<nil>" -}}
+{{- $keyFile = trim (printf "%v" $tls.keyFile) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $secretName "" -}}
+{{- $keyKey := "tls.key" -}}
+{{- if hasKey $tls "clientKeyKey" -}}
+{{- if ne (printf "%T" $tls.clientKeyKey) "<nil>" -}}
+{{- $keyKey = trim (printf "%v" $tls.clientKeyKey) -}}
+{{- end -}}
+{{- end -}}
+{{- $mountPath := "/etc/otel-tls/client" -}}
+{{- if hasKey $tls "clientMountPath" -}}
+{{- if ne (printf "%T" $tls.clientMountPath) "<nil>" -}}
+{{- $mountPath = trim (printf "%v" $tls.clientMountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%s/%s" $mountPath $keyKey -}}
+{{- else -}}
+{{- $keyFile -}}
+{{- end -}}
+{{- end -}}
