@@ -291,12 +291,44 @@ never retries internally: `exporterhelper` remains the single retry owner.
 
 ## Partition pruning, `allow_unprunable_views`, and bounded-window TVFs
 
-Seven of the ten GenAI and MCP semantic views (`v_gen_ai_spans`, `v_gen_ai_metrics`,
+Ten of the thirteen semantic companion views (`v_gen_ai_spans`, `v_gen_ai_metrics`,
 `v_gen_ai_model_costs`, `v_gen_ai_sessions`, `v_gen_ai_tool_usage`,
-`v_mcp_spans`, and `v_mcp_tool_usage`, alongside `otel_spans_as_allspans`,
+`v_mcp_spans`, `v_mcp_tool_usage`, `v_service_spans`, `v_http_requests`, and
+`v_error_summary`, alongside `otel_spans_as_allspans`,
 `otel_logs_as_alllogs`, and the three `*_dedup` views) preserve static
 partition pruning when queried with a filter on `start_time`, `timestamp`,
 `usage_hour`, or `session_start_date`.
+
+The three standard service RED companion views read `otel_spans_dedup` directly
+and align to OTel Semantic Conventions `v1.45.0`:
+
+- `v_service_spans`: projects every deduplicated span with `start_time`
+  pass-through, promoted HTTP/URL/server attributes (`http.request.method`,
+  `http.response.status_code`, `http.route`, `url.path`, `url.scheme`,
+  `url.full`, `server.address`, `server.port`), promoted RPC attributes
+  (`rpc.system.name` with pre-`v1.39` `rpc.system` fallback, legacy pre-`v1.39`
+  `rpc.service`, `rpc.method`, `rpc.status_code` with `v1.39`–`v1.44`
+  `rpc.response.status_code` and pre-`v1.39` numeric `rpc.grpc.status_code`
+  fallbacks; note that `rpc.grpc.status_code` yields stringified gRPC integers
+  such as `"14"` whereas `v1.39+` conventions emit status names such as
+  `"UNAVAILABLE"`), `error.type`, and a non-NULL boolean `is_error` flag
+  (`status.code = 2`, or when `status.code` is not explicitly `1` (`Ok`) per the
+  OTel Trace API `Ok`-suppression rule, non-NULL `error.type` or HTTP status
+  `500`–`599`).
+- `v_http_requests`: filters `otel_spans_dedup` to HTTP spans carrying
+  `http.request.method`, `http.route`, or `http.response.status_code`, adding
+  an `http_status_class` bucket (`1xx`–`5xx`) and the same `StatusCodeOk`-aware
+  non-NULL `is_error` flag while preserving direct `start_time` partition
+  pruning.
+- `v_error_summary`: computes hourly RED rollups (`TIMESTAMP_TRUNC(start_time,
+  HOUR) AS usage_hour`) over `otel_spans_dedup` grouped by
+  `(usage_hour, service_name, span_name, span_kind, http_request_method,
+  http_route, rpc_system, rpc_method)` with `HAVING COUNTIF(is_error) > 0`,
+  returning total `span_count`, `error_count`, `typed_error_count` (gated on
+  `is_error`), `http_5xx_count` (HTTP `500`–`599` gated on `is_error`),
+  `top_error_types` (gated on `is_error`), `error_rate`, `avg_duration_ms`, and
+  `p50`/`p95`/`p99_duration_ms`. Filtering on `usage_hour` pushes partition
+  pruning through to `otel_spans.start_time`.
 
 `otel_logs_as_alllogs` intentionally reads **raw `otel_logs`** rather than
 `otel_logs_dedup` (unlike `otel_spans_as_allspans`, which reads

@@ -417,7 +417,9 @@ Sample multi-hop GQL queries (replace project and dataset; kept in exact parity
 with `property_graph_sample_queries` in `deploy/terraform/property_graph.tf`):
 
 1. Multi-hop agent delegation paths (`LET` + `RETURN` computes horizontal
-   `SUM(e.duration_ms)` over the quantified edge group variable `e`):
+   `SUM(e.duration_ms)` over the quantified edge group variable `e`; note that
+   `total_path_duration_ms` sums cumulative nested hop span durations rather
+   than wall-clock latency):
 
 ```sql
 SELECT
@@ -476,6 +478,41 @@ FROM GRAPH_TABLE(
 )
 GROUP BY ancestor_agent, target_tool, service_name
 ORDER BY failing_paths DESC
+LIMIT 20;
+```
+
+3. Top agent-to-tool invocation fanout (note that `execute_tool` attribution is
+   same-service because `agent_path` and `nearest_agent_name` are computed per
+   `(trace_id, service_name)`; cross-service `execute_tool` spans whose parent
+   agent span lives in a different service fall back to `service_name` as the
+   owning agent node):
+
+```sql
+SELECT
+  agent_name,
+  tool_name,
+  service_name,
+  COUNT(*) AS call_count,
+  COUNTIF(status_code = 2 OR error_type IS NOT NULL) AS error_count,
+  AVG(duration_ms) AS avg_duration_ms
+FROM GRAPH_TABLE(
+  `my-project.otel_marts.otel_agent_trajectory_graph`
+  MATCH (src:TrajectoryNode)-[call:InvocationEdge WHERE call.edge_type = 'agent_tool']->(dst:TrajectoryNode)
+  WHERE src.node_type = 'agent'
+    AND dst.node_type = 'tool'
+    AND call.start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+  COLUMNS (
+    src.trace_id AS trace_id,
+    src.node_name AS agent_name,
+    dst.node_name AS tool_name,
+    src.service_name AS service_name,
+    call.status_code AS status_code,
+    call.error_type AS error_type,
+    call.duration_ms AS duration_ms
+  )
+)
+GROUP BY agent_name, tool_name, service_name
+ORDER BY call_count DESC
 LIMIT 20;
 ```
 
