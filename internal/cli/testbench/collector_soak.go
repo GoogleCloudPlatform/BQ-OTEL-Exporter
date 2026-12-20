@@ -547,10 +547,6 @@ func startCollectorWithLoopbackRetryWithMaxAttempts(ctx context.Context, spec co
 	return nil, fmt.Errorf("collector startup port-bind retries exhausted (maxAttempts=%d)", maxAttempts)
 }
 
-func signalTableSchema(signal string) *storagepb.TableSchema {
-	return signalTableSchemaForContract(signal, schema.ContractV1)
-}
-
 func signalTableSchemaForContract(signal string, contract schema.Contract) *storagepb.TableSchema {
 	switch signal {
 	case "traces":
