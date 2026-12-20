@@ -1,0 +1,59 @@
+{{- $pdb := .Values.podDisruptionBudget | default dict -}}
+{{- $pdbEnabled := eq (include "bigquery-otel-collector.boolFlag" (dict "name" "podDisruptionBudget.enabled" "block" $pdb "key" "enabled" "default" false)) "true" -}}
+{{- if $pdbEnabled }}
+{{- $minAvail := "" -}}
+{{- if hasKey $pdb "minAvailable" -}}
+{{- if ne (printf "%T" $pdb.minAvailable) "<nil>" -}}
+{{- $minAvail = trim (printf "%v" $pdb.minAvailable) -}}
+{{- end -}}
+{{- end -}}
+{{- $maxUnavail := "" -}}
+{{- if hasKey $pdb "maxUnavailable" -}}
+{{- if ne (printf "%T" $pdb.maxUnavailable) "<nil>" -}}
+{{- $maxUnavail = trim (printf "%v" $pdb.maxUnavailable) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $minAvail "") (ne $maxUnavail "") -}}
+{{- fail "podDisruptionBudget.minAvailable and podDisruptionBudget.maxUnavailable are mutually exclusive; set only one (clear the other to \"\" or null)" -}}
+{{- end -}}
+{{- if and (eq $minAvail "") (eq $maxUnavail "") -}}
+{{- fail "podDisruptionBudget.minAvailable or podDisruptionBudget.maxUnavailable must be set when podDisruptionBudget.enabled is true" -}}
+{{- end -}}
+{{- if ne $minAvail "" -}}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)$|^([0-9]|[1-9][0-9]|100)%$" $minAvail) -}}
+{{- fail (printf "podDisruptionBudget.minAvailable (%q) must be a non-negative integer or percentage string (for example 1 or \"50%%\")" $minAvail) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne $maxUnavail "" -}}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)$|^([0-9]|[1-9][0-9]|100)%$" $maxUnavail) -}}
+{{- fail (printf "podDisruptionBudget.maxUnavailable (%q) must be a non-negative integer or percentage string (for example 1 or \"25%%\")" $maxUnavail) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/name: bigquery-otel-collector
+    app.kubernetes.io/instance: {{ .Release.Name | quote }}
+spec:
+  {{- if ne $minAvail "" }}
+  {{- if contains "%" $minAvail }}
+  minAvailable: {{ $minAvail | quote }}
+  {{- else }}
+  minAvailable: {{ int $minAvail }}
+  {{- end }}
+  {{- end }}
+  {{- if ne $maxUnavail "" }}
+  {{- if contains "%" $maxUnavail }}
+  maxUnavailable: {{ $maxUnavail | quote }}
+  {{- else }}
+  maxUnavailable: {{ int $maxUnavail }}
+  {{- end }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: bigquery-otel-collector
+      app.kubernetes.io/instance: {{ .Release.Name | quote }}
+{{- end }}

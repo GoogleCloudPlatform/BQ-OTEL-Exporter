@@ -15,6 +15,13 @@ bigquery:
   project: ""
   dataset: "otel"
   location: "US"
+  # Optional per-export request timeout (e.g. "60s"). Empty omits `timeout` so
+  # the exporter default applies.
+  timeout: ""
+  # Optional custom User-Agent product token appended to outbound BigQuery and
+  # GCS client requests (requires a v0.4.0+ Collector image; empty omits it so
+  # default installs remain compatible with Chart.yaml appVersion 0.2.0).
+  userAgent: ""
   tracesTable: "otel_spans"
   logsTable: "otel_logs"
   metricsTable: "otel_metrics"
@@ -22,6 +29,10 @@ bigquery:
   autoCreateTables: false
   autoCreateCompanionViews: false
   autoCreateAllowUnprunableViews: false
+  # Opt-in bounded-window companion Table-Valued Functions for
+  # require_partition_filter tables (requires a post-v0.2.0 Collector image and
+  # autoCreateTables: true; false omits it from the rendered ConfigMap).
+  autoCreateCompanionTVFs: false
   autoCreateSearchIndexes: false
   # Enterprise governance: CMEK key and labels for the dataset and tables.
   # These and the table options below, quarantine's included, take effect only
@@ -86,6 +97,9 @@ offload:
   bucket: ""
   prefix: ""
   authorizer: ""
+  # Optional Cloud KMS CryptoKey resource path applied to offloaded GCS objects
+  # (requires a v0.4.0+ Collector image; empty omits it from the ConfigMap).
+  kmsKeyName: ""
   minBytes: 0
   maxObjectBytes: 0
   maxConcurrency: 0
@@ -114,13 +128,113 @@ redaction:
   maskReplacement: ""
   redactLogBody: false
 
-# Storage Write API stream pool and adaptive backpressure tuning.
+# Optional authentication and sovereign/enterprise credential overrides.
+# When all fields are empty, the `credentials` block is omitted and the pod uses
+# ambient Workload Identity Federation / Application Default Credentials.
+# Inline credential JSON (`credentials.json`) is intentionally not exposed so
+# private keys are never rendered into a plaintext ConfigMap; mount a Kubernetes
+# Secret via `credentials.secretName` instead.
+credentials:
+  # Existing Kubernetes Secret containing a Google credentials JSON file.
+  # Mutually exclusive with `credentials.file` and `impersonateServiceAccount`.
+  secretName: ""
+  secretKey: "credentials.json"
+  mountPath: "/var/run/secrets/gcp"
+  # Explicit credentials file path already present in the container (for example
+  # via CSI or Vault sidecar injection). Mutually exclusive with `secretName`
+  # and `impersonateServiceAccount`.
+  file: ""
+  impersonateServiceAccount: ""
+  impersonateDelegates: []
+  quotaProject: ""
+  universeDomain: ""
+  stsAudience: ""
+
+# Optional Private Service Connect (PSC), Private Google Access, Sovereign Cloud,
+# and custom TLS / mTLS endpoint overrides. When all fields are empty/false, the
+# `endpoint` block is omitted so default installs remain compatible with
+# Chart.yaml appVersion 0.2.0 (`storageURL` and `tls` require v0.4.0+ images).
+endpoint:
+  url: ""
+  adminURL: ""
+  storageURL: ""
+  tls:
+    # Existing Kubernetes Secret containing a PEM CA bundle mounted read-only at
+    # `caMountPath`. Mutually exclusive with `caFile`.
+    caSecretName: ""
+    caSecretKey: "ca.crt"
+    caMountPath: "/etc/otel-tls/ca"
+    caFile: ""
+    includeSystemCACertsPool: false
+    # Existing Kubernetes Secret containing mTLS client certificate and private
+    # key mounted read-only at `clientMountPath`. Mutually exclusive with
+    # `certFile`/`keyFile`.
+    clientSecretName: ""
+    clientCertKey: "tls.crt"
+    clientKeyKey: "tls.key"
+    clientMountPath: "/etc/otel-tls/client"
+    certFile: ""
+    keyFile: ""
+    minVersion: ""
+    maxVersion: ""
+    cipherSuites: []
+    reloadInterval: ""
+    serverNameOverride: ""
+
+# Optional structural transform limits. Zero omits each key (and the entire
+# `limits` block when all fields are 0) so the exporter defaults apply.
+limits:
+  maxAttributeCount: 0
+  maxEventCount: 0
+  maxLinkCount: 0
+  maxNestingDepth: 0
+  maxCollectionSize: 0
+  maxAttributeKeyBytes: 0
+  maxValueBytes: 0
+
+# Storage Write API stream pool, gRPC transport, and adaptive backpressure tuning.
 # When streamPoolSize > 1, each table's writer pool opens N dedicated per-stream
 # AppendRows connections and sizes its gRPC connection pool to at least N.
+# Optional fields default to 0 / "" / false (or true for enableMultiplexing) and
+# are omitted from the rendered ConfigMap until explicitly overridden.
 write:
+  maxRequestBytes: 0
+  maxRowBytes: 0
+  maxInflightRequests: 0
+  maxInflightBytes: 0
   streamPoolSize: 1
+  enableMultiplexing: true
+  connectionPoolSize: 0
+  compression: ""
+  keepalive:
+    time: ""
+    timeout: ""
+    permitWithoutStream: false
   backpressure:
     enabled: false
+    minRequestBytes: 0
+    minInflightRequests: 0
+    decreaseFactor: 0
+    recoveryInterval: ""
+    latencyThreshold: ""
+
+# Collector signal pipelines. All three pipelines are enabled by default; disable
+# unused signals (for example traces and metrics in a logs-only deployment). At
+# least one pipeline must remain enabled.
+pipelines:
+  traces:
+    enabled: true
+  logs:
+    enabled: true
+  metrics:
+    enabled: true
+
+# Optional high-volume access-log trimming processor preset. When enabled, wires
+# `resource/trim_access_logs`, `attributes/trim_access_logs`, and
+# `transform/trim_access_logs` into `service.pipelines.logs.processors` between
+# `memory_limiter` and `batch`. Requires `pipelines.logs.enabled: true`.
+trimAccessLogs:
+  enabled: false
 
 # Collector exporterhelper sending_queue tuning.
 # Queue batching (sending_queue.batch) is disabled by default; enable
@@ -305,10 +419,38 @@ serviceAccount:
   # annotations:
   #   iam.gke.io/gcp-service-account: "otel-collector@my-project.iam.gserviceaccount.com"
 
-# Node selector, tolerations, affinity.
+# Node selector, tolerations, affinity, and pod topology spread constraints.
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
+
+# Optional PodDisruptionBudget (policy/v1, templates/pdb.yaml).
+# Disabled by default. When enabled, exactly one of `minAvailable` or
+# `maxUnavailable` must be set (integer or percentage string such as "50%");
+# clear the other to "" or null.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: ""
+  maxUnavailable: 1
+
+# Optional NetworkPolicy (networking.k8s.io/v1, templates/networkpolicy.yaml).
+# Disabled by default. When enabled, allows Ingress on the configured OTLP
+# gRPC/HTTP ports (plus Prometheus metrics and healthCheck ports when enabled)
+# and Egress for DNS (UDP/TCP 53), HTTPS/gRPC (TCP 443), and (by default) the
+# GKE Workload Identity metadata server endpoints.
+networkPolicy:
+  enabled: false
+  # Allow egress to the GKE Workload Identity metadata server endpoints
+  # (169.254.169.254/32 TCP 80 on Dataplane V2 and 169.254.169.252/32 TCP 988
+  # on Calico) so ambient Workload Identity / ADC token minting succeeds.
+  # Set to false on static key-file or non-GKE deployments that do not contact
+  # the GKE metadata server.
+  allowMetadataServer: true
+  ingressFrom: []
+  metricsIngressFrom: []
+  additionalIngress: []
+  additionalEgress: []
 
 # Security context.
 securityContext:
