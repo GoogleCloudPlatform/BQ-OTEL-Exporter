@@ -527,10 +527,10 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			ch := r.waitCh
 			hook := r.onCapacityWait
 			unlockMu()
+			waitedForCapacity = true
 			if hook != nil {
 				hook(dest)
 			}
-			waitedForCapacity = true
 			select {
 			case <-ch:
 				continue
@@ -929,6 +929,14 @@ func (r *Router) Append(ctx context.Context, dest DestinationKey, rows [][]byte)
 // Close drains and closes all routed writers and stops the idle janitor.
 func (r *Router) Close() error {
 	return r.CloseContext(context.Background())
+}
+
+// SetOnCapacityWait registers an optional callback invoked whenever Acquire
+// enters a pool-capacity wait for a destination.
+func (r *Router) SetOnCapacityWait(fn func(DestinationKey)) {
+	r.mu.Lock()
+	r.onCapacityWait = fn
+	r.mu.Unlock()
 }
 
 // CloseContext stops the idle janitor, detaches all resident destination

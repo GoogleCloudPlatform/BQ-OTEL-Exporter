@@ -2726,22 +2726,34 @@ func TestRouterAcquireCapacityWaitWrapsSentinel(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.NotErrorIs(t, err, ErrRouterPoolCapacityWait)
 
-	// Hold the single writer slot so destB blocks in capacity wait and times out.
+	// Hold the single writer slot so destB blocks in capacity wait and is canceled
+	// deterministically via onCapacityWait.
 	leaseA, err := r.Acquire(context.Background(), destA)
 	require.NoError(t, err)
 	defer leaseA.Release()
 
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer waitCancel()
+	r.SetOnCapacityWait(func(d DestinationKey) {
+		if d == destB {
+			waitCancel()
+		}
+	})
 	_, err = r.Acquire(waitCtx, destB)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.ErrorIs(t, err, ErrRouterPoolCapacityWait)
 
-	appendCtx, appendCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	appendCtx, appendCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer appendCancel()
+	r.SetOnCapacityWait(func(d DestinationKey) {
+		if d == destB {
+			appendCancel()
+		}
+	})
 	out := r.Append(appendCtx, destB, [][]byte{{1}})
-	require.ErrorIs(t, out.Err, context.DeadlineExceeded)
+	require.ErrorIs(t, out.Err, context.Canceled)
 	assert.ErrorIs(t, out.Err, ErrRouterPoolCapacityWait)
 	assert.Equal(t, Retryable, out.Verdict.Class)
-	assert.Equal(t, LabelUnavailable, out.Verdict.Label)
+	assert.Equal(t, LabelCanceled, out.Verdict.Label)
+	r.SetOnCapacityWait(nil)
 }
