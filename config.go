@@ -556,11 +556,11 @@ type RedactionConfig struct {
 	// blocked glob and a pseudonymize glob both match is masked.
 	PseudonymizeKeys []string `mapstructure:"pseudonymize_keys"`
 	// ParseJSONStrings parses string values whose trimmed content starts with
-	// '{' or '[' as bounded JSON and applies BlockedKeys, PseudonymizeKeys,
-	// and BlockedValuePatterns inside the decoded tree (including nested JSON
-	// strings within the remaining depth budget). Oversized, over-depth, or
-	// malformed strings fall back to BlockedValuePatterns regex scrubbing on
-	// the raw string.
+	// '{' or '[' and ends with the matching '}' or ']' as bounded JSON and
+	// applies BlockedKeys, PseudonymizeKeys, and BlockedValuePatterns inside
+	// the decoded tree (including nested JSON strings within the remaining
+	// depth budget). Oversized, over-depth, or malformed strings fall back to
+	// BlockedValuePatterns regex scrubbing on the raw string.
 	ParseJSONStrings bool `mapstructure:"parse_json_strings"`
 	// MaxJSONParseBytes bounds the raw byte length of a string decoded when
 	// ParseJSONStrings is enabled. Defaults to 65536 (64 KiB) with an upper

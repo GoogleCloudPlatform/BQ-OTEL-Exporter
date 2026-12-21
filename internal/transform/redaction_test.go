@@ -1578,6 +1578,34 @@ func TestNestedJSONLogRedactionPreservesDistinctRowIDs(t *testing.T) {
 			wantNotContains: "secret-tok",
 			wantContains:    `\\\"authorization\\\": \\\"[REDACTED]\\\"`,
 		},
+		{
+			name: "array of nested JSON strings with greedy non-space pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"logs": ["{\"email\":\"a@example.org\", \"n\": %d}"]}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "leading whitespace before nested JSON string with whitespace-prefixed pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`(?:^|\s)\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log": "{\"email\":\"a@example.org\", \"n\": %d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
 	}
 
 	for _, tc := range cases {

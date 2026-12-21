@@ -3725,6 +3725,58 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 			t.Fatalf("1 MiB leading whitespace spanning protected keys took %v (> %v)", elapsed, limit)
 		}
 	})
+
+	t.Run("1 MiB leading delimiters and whitespace before nested JSON strings", func(t *testing.T) {
+		var b strings.Builder
+		b.Grow(MaxAllowedJSONParseBytes)
+		b.WriteString(`{"logs": [`)
+		unit := `{"email":"a@example.org", "n": 1}`
+		encUnit, _ := json.Marshal(unit)
+		entry := string(encUnit)
+		nestedCount := 0
+		for b.Len()+len(entry)+3 <= MaxAllowedJSONParseBytes {
+			if nestedCount > 0 {
+				b.WriteString(`, `)
+			}
+			b.WriteString(entry)
+			nestedCount++
+		}
+		b.WriteString(`]}`)
+		payload := b.String()
+
+		r := mustNew(t, Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`(?:^|\s|\[|,)\s*\S+@\S+`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", payload)
+		start := time.Now()
+		keys, vals := r.RedactMap(m)
+		elapsed := time.Since(start)
+
+		if keys != nestedCount || vals != 0 {
+			t.Fatalf("counts = (%d, %d), want (%d, 0)", keys, vals, nestedCount)
+		}
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatal("invalid JSON output")
+		}
+		if strings.Contains(got.Str(), "a@example.org") {
+			t.Fatal("leaked email in 1 MiB nested JSON array payload")
+		}
+		limit := time.Second
+		if raceEnabled {
+			limit *= 15
+		}
+		t.Logf("1 MiB leading delimiters before nested JSON strings: payload=%dB, nested=%d, elapsed=%v (limit=%v, race=%v)", len(payload), nestedCount, elapsed, limit, raceEnabled)
+		if elapsed > limit {
+			t.Fatalf("1 MiB leading delimiters before nested JSON strings took %v (> %v)", elapsed, limit)
+		}
+	})
 }
 
 func TestJSONScrubEscapedCrossMemberPatterns(t *testing.T) {
@@ -4393,6 +4445,62 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 				wantKeys: 1,
 				wantVals: 0,
 			},
+			{
+				name: "array element nested JSON string with leading bracket",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"logs": ["{\"email\":\"a@example.org\", \"n\": 41}"]}`,
+				want:     `{"logs": ["{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"]}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "nested array of nested JSON strings with leading brackets",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `[["{\"email\":\"a@example.org\", \"n\": 41}"]]`,
+				want:     `[["{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"]]`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "leading whitespace before nested JSON string",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`(?:^|\s)\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log": "{\"email\":\"a@example.org\", \"n\": 41}"}`,
+				want:     `{"log": "{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "top-level array nested JSON string with whitespace-prefixed pattern",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`(?:^|\s)\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `["{\"email\":\"a@example.org\", \"n\": 41}"]`,
+				want:     `["{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"]`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
 		}
 
 		for _, tc := range cases {
@@ -4501,6 +4609,51 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 				},
 				input: `{"log":"{\"email\": \"a@example.org\"}","other":1}`,
 				want:  `{"log":"[REDACTED]","[REDACTED]":"[REDACTED]"}`,
+			},
+			{
+				name: "leading match crossing empty object sibling before nested JSON string",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\{\},\s*"\{\\"email\\":\\"a@example\.org\\"`},
+					ParseJSONStrings:     true,
+				},
+				input: `[{}, "{\"email\":\"a@example.org\", \"n\": 41}"]`,
+				want:  `["[REDACTED]", "[REDACTED]"]`,
+			},
+			{
+				name: "leading match crossing compact outer key before array nested JSON string",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"logs":["{\"email\":\"a@example.org\", \"n\": 41}"]}`,
+				want:  `{"[REDACTED]":["[REDACTED]"]}`,
+			},
+			{
+				name: "outer match spanning unprotected prefix before escaped newline in partial leaf",
+				cfg: Config{
+					BlockedValuePatterns: []string{`yo a@x\.org\\"|a@x\.org`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"{\"msg\": \"hi\\nyo a@x.org\"}"}`,
+				want:  `{"log":"[REDACTED]"}`,
+			},
+			{
+				name: "three-level nested JSON fails closed when outer match touches unprotected sibling key",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`a@x\.org\\\\\\", \\\\\\"n`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"a":"{\"b\":\"{\\\"email\\\": \\\"a@x.org\\\", \\\"n\\\": 41}\"}"}`,
+				want:  `{"a":"[REDACTED]"}`,
 			},
 		}
 
@@ -4612,6 +4765,71 @@ func TestJSONScrubProtectedKeyLeadingDelimiterExemption(t *testing.T) {
 			t.Fatalf("got %s, want %s", got.Str(), want)
 		}
 	})
+
+	t.Run("array-leading protected keys stay intact", func(t *testing.T) {
+		rEmail := mustNew(t, Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`\S+@\S+`},
+			ParseJSONStrings:     true,
+		})
+		ref := pcommon.NewMap()
+		ref.PutStr("email", "a@example.org")
+		rEmail.RedactMap(ref)
+		wantEmail, _ := ref.Get("email")
+
+		m := pcommon.NewMap()
+		m.PutStr("p", `[{"email":"a@example.org", "n":41}]`)
+		keys, vals := rEmail.RedactMap(m)
+		got, _ := m.Get("p")
+		want := `[{"email":"` + wantEmail.Str() + `", "n":41}]`
+		if got.Str() != want || keys != 1 || vals != 0 {
+			t.Fatalf("got (%s, %d,%d), want (%s, 1,0)", got.Str(), keys, vals, want)
+		}
+
+		rNested := mustNew(t, Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email", "phone"},
+			BlockedValuePatterns: []string{`[,{\[]\s*"(?:email|phone)"\s*:\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m2 := pcommon.NewMap()
+		m2.PutStr("p", `[[ {"email":"a@example.org", "phone":"5550123"} ]]`)
+		keys2, vals2 := rNested.RedactMap(m2)
+		got2, _ := m2.Get("p")
+		var parsed [][]map[string]string
+		if err := json.Unmarshal([]byte(got2.Str()), &parsed); err != nil {
+			t.Fatalf("unmarshal: %v (%s)", err, got2.Str())
+		}
+		if len(parsed) != 1 || len(parsed[0]) != 1 || len(parsed[0][0]) != 2 ||
+			!strings.HasPrefix(parsed[0][0]["email"], "hmac-sha256:k1:") ||
+			!strings.HasPrefix(parsed[0][0]["phone"], "hmac-sha256:k1:") ||
+			keys2 != 2 || vals2 != 0 {
+			t.Fatalf("unexpected nested array output (%s, %d,%d)", got2.Str(), keys2, vals2)
+		}
+	})
+
+	t.Run("unprotected empty object before array protected key still fails closed", func(t *testing.T) {
+		r := mustNew(t, Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`\{\},\s*\{\s*"email":\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `[{}, {"email":"a@example.org"}]`)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		if strings.Contains(got.Str(), `{}`) || strings.Contains(got.Str(), `"email"`) {
+			t.Fatalf("expected both unprotected {} and crossed key to be masked, got %s", got.Str())
+		}
+		if !strings.Contains(got.Str(), `"hmac-sha256:k1:`) {
+			t.Fatalf("expected protected pseudonym preserved, got %s", got.Str())
+		}
+	})
 }
 
 func TestJSONScrubPseudonymNegativeZeroParity(t *testing.T) {
@@ -4681,5 +4899,56 @@ func TestJSONScrubPseudonymNegativeZeroParity(t *testing.T) {
 	}
 	if parsedObj["obj"] != wantObj.Str() {
 		t.Fatalf("nested object -0 pseudonym = %q, want %q", parsedObj["obj"], wantObj.Str())
+	}
+}
+
+func TestJSONScrubPseudonymWideIntegerPrecision(t *testing.T) {
+	r := mustNew(t, Config{
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+		PseudonymizeKeys: []string{"id", "obj"},
+		ParseJSONStrings: true,
+	})
+
+	pseudonymFor := func(input, key string) string {
+		t.Helper()
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(got.Str()), &parsed); err != nil {
+			t.Fatalf("unmarshal %q: %v", got.Str(), err)
+		}
+		if !strings.HasPrefix(parsed[key], "hmac-sha256:k1:") {
+			t.Fatalf("key %q = %q, want HMAC pseudonym", key, parsed[key])
+		}
+		return parsed[key]
+	}
+
+	pos1 := pseudonymFor(`{"id":100000000000000000001}`, "id")
+	pos2 := pseudonymFor(`{"id":100000000000000000002}`, "id")
+	if pos1 == pos2 {
+		t.Fatalf("distinct wide positive integers collided on pseudonym %q", pos1)
+	}
+
+	neg1 := pseudonymFor(`{"id":-100000000000000000001}`, "id")
+	neg2 := pseudonymFor(`{"id":-100000000000000000002}`, "id")
+	if neg1 == neg2 {
+		t.Fatalf("distinct wide negative integers collided on pseudonym %q", neg1)
+	}
+
+	obj1 := pseudonymFor(`{"obj":{"n":100000000000000000001}}`, "obj")
+	obj2 := pseudonymFor(`{"obj":{"n":100000000000000000002}}`, "obj")
+	if obj1 == obj2 {
+		t.Fatalf("distinct nested wide integers collided on pseudonym %q", obj1)
+	}
+
+	// Verify existing float/zero normalization invariants still hold.
+	if pseudonymFor(`{"id":1.0}`, "id") != pseudonymFor(`{"id":1}`, "id") {
+		t.Fatalf("expected 1.0 and 1 to share the same pseudonym")
+	}
+	if pseudonymFor(`{"id":-0}`, "id") != pseudonymFor(`{"id":-0.0}`, "id") {
+		t.Fatalf("expected -0 and -0.0 to share the same pseudonym")
 	}
 }

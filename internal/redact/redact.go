@@ -186,11 +186,12 @@ type Config struct {
 	MaxNestingDepth int
 	// ParseJSONStrings enables bounded JSON parsing of string attribute values,
 	// span/event/log string fields, and (when RedactLogBody is set) string log
-	// bodies whose trimmed content starts with '{' or '['. BlockedKeys,
-	// PseudonymizeKeys, and BlockedValuePatterns are applied inside decoded
-	// JSON trees (including nested JSON strings within the remaining depth
-	// budget); oversized, over-depth, or malformed inputs fall back to
-	// BlockedValuePatterns regex scrubbing on the raw string.
+	// bodies whose trimmed content starts with '{' or '[' and ends with the
+	// matching '}' or ']'. BlockedKeys, PseudonymizeKeys, and
+	// BlockedValuePatterns are applied inside decoded JSON trees (including
+	// nested JSON strings within the remaining depth budget); oversized,
+	// over-depth, or malformed inputs fall back to BlockedValuePatterns regex
+	// scrubbing on the raw string.
 	ParseJSONStrings bool
 	// MaxJSONParseBytes bounds the raw byte length of strings decoded when
 	// ParseJSONStrings is enabled. Zero defaults to DefaultMaxJSONParseBytes;

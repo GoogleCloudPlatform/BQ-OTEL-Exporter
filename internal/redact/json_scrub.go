@@ -1570,20 +1570,20 @@ func spansOverlapMatches(spans []intRange, matches [][]int) bool {
 	return false
 }
 
-// leadingProtectedKeyPrefixEnd returns the first offset in [mStart, limit]
-// after an optional leading JSON whitespace run, an optional single '{' or ','
-// structural delimiter, and an optional second JSON whitespace run. Computing
-// it at most once per match via *cache preserves strict O(N + M + T) time.
-func leadingProtectedKeyPrefixEnd(text string, mStart, limit int, cache *int) int {
+// leadingOuterSyntaxEnd returns the first offset in [mStart, limit] after a
+// leading run of verified RFC 8259 JSON structural delimiters and whitespace
+// ('{', '}', '[', ']', ',', ':', and JSON spaces). Computing it at most once
+// per match via *cache preserves strict O(N + M + T) time.
+func leadingOuterSyntaxEnd(text string, mStart, limit int, cache *int) int {
 	if *cache < 0 {
 		i := mStart
-		for i < limit && isJSONSpace(text[i]) {
-			i++
-		}
-		if i < limit && (text[i] == '{' || text[i] == ',') {
-			i++
-			for i < limit && isJSONSpace(text[i]) {
+		for i < limit {
+			switch text[i] {
+			case '{', '}', '[', ']', ',', ':', ' ', '\t', '\r', '\n':
 				i++
+			default:
+				*cache = i
+				return i
 			}
 		}
 		*cache = i
@@ -1677,19 +1677,27 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 		return int(ctx.targets[idx].start), int(ctx.targets[idx].end)
 	}
 
-	targetHandled := func(j int, t *jsonSpanTarget, cStart, cEnd, mStart, mEnd int) bool {
+	targetHandled := func(j int, t *jsonSpanTarget, cStart, cEnd, mStart, mEnd int, prefixEnd *int) bool {
 		if t.isString {
 			litStart, litEnd := cStart+1, cEnd-1
 			effStart, effEnd := mStart, mEnd
 			hasAllow := t.allowEnd > t.allowStart
 			if hasAllow {
 				// For a parsed nested JSON string with redacted data, allow the
-				// match to include the outer string's own quotes and trailing
-				// outer closing delimiters/commas/whitespace provided no other
-				// target is overlapped (checked in O(1) via nextTargetStart so
-				// onlyTrailingOuterSyntax runs at most once per match).
+				// match to include leading/trailing outer structural delimiters,
+				// whitespace, and the outer string's own quotes provided no
+				// earlier or later target is overlapped (checked in O(1) via
+				// adjacent target spans and a lazy once-per-match prefix scan).
 				if mStart < cStart {
-					return false
+					if j > 0 {
+						_, prevEnd := spanOf(j - 1)
+						if mStart < prevEnd {
+							return false
+						}
+					}
+					if cStart > leadingOuterSyntaxEnd(text, mStart, mEnd, prefixEnd) {
+						return false
+					}
 				}
 				if mEnd > cEnd {
 					if j+1 < len(ctx.targets) {
@@ -1785,12 +1793,23 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 			}
 			if t.protectedKey && t.editState == targetUnedited &&
 				strings.IndexByte(text[cStart:cEnd], '\\') < 0 &&
-				((mStart <= cStart && cStart <= leadingProtectedKeyPrefixEnd(text, mStart, mEnd, &prefixEnd)) || mStart == cStart+1) &&
 				mEnd > cEnd &&
 				!ctx.r.valuePatternMatches(text[cStart:cEnd]) {
-				continue
+				if mStart == cStart+1 {
+					continue
+				}
+				if mStart <= cStart {
+					noPriorTarget := true
+					if j > 0 {
+						_, prevEnd := spanOf(j - 1)
+						noPriorTarget = mStart >= prevEnd
+					}
+					if noPriorTarget && cStart <= leadingOuterSyntaxEnd(text, mStart, mEnd, &prefixEnd) {
+						continue
+					}
+				}
 			}
-			if t.editState == targetPartial && targetHandled(j, t, cStart, cEnd, mStart, mEnd) {
+			if t.editState == targetPartial && targetHandled(j, t, cStart, cEnd, mStart, mEnd, &prefixEnd) {
 				continue
 			}
 			if ctx.upgradeTargetToFullMask(j) {
@@ -1929,10 +1948,11 @@ func (r *Redactor) digestJSONNodeInput(s string, arena *jsonParseArena, nodeIdx 
 }
 
 // canonicalizeJSONNumber normalizes a JSON number token to match hmac.go's
-// scalar and nested-tree number encoding: exact int64/uint64 integers preserve
-// full precision without float rounding, finite floats/exponents (such as
-// 42.0, 1e6, 1.50) normalize via appendNumber, and values overflowing float64
-// fall back to the raw JSON token.
+// scalar and nested-tree number encoding: exact int64/uint64 integers and
+// arbitrary-precision decimal integers outside 64-bit bounds preserve full
+// precision without float rounding, finite floats/exponents (such as 42.0,
+// 1e6, 1.50, -0.0) and "-0" normalize via appendNumber, and values overflowing
+// float64 fall back to the raw JSON token.
 func canonicalizeJSONNumber(n json.Number) []byte {
 	s := string(n)
 	if s != "-0" {
@@ -1941,6 +1961,9 @@ func canonicalizeJSONNumber(n json.Number) []byte {
 		}
 		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
 			return strconv.AppendUint(nil, u, 10)
+		}
+		if !strings.ContainsAny(s, ".eE") {
+			return []byte(s)
 		}
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
