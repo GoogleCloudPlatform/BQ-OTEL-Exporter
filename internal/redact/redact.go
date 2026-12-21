@@ -1286,14 +1286,31 @@ func (r *Redactor) valuePatternMatches(s string) bool {
 }
 
 func (r *Redactor) findValuePatternMatchesBounded(s string, arena *jsonParseArena) ([][]int, bool) {
+	return r.findValuePatternMatchesBoundedWithCredit(s, arena, 0)
+}
+
+// findValuePatternMatchesBoundedWithCredit runs a bounded FindAllStringIndex
+// scan on s, crediting precharged bytes (already reserved from arena for an
+// earlier probe on the same leaf) against the conservative jsonMatchAllocBytes
+// per-match charge so fallback rescans do not double-charge arena budget.
+func (r *Redactor) findValuePatternMatchesBoundedWithCredit(s string, arena *jsonParseArena, precharged int) ([][]int, bool) {
 	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
 		return nil, false
 	}
 	if arena == nil || arena.maxAllocBytes <= 0 {
 		return r.valuePattern.FindAllStringIndex(s, -1), false
 	}
-	rem := arena.remainingAlloc()
-	maxMatches := rem / jsonMatchAllocBytes
+	if arena.exhausted {
+		return nil, true
+	}
+	if precharged < 0 {
+		precharged = 0
+	}
+	if precharged > arena.allocBytes {
+		precharged = arena.allocBytes
+	}
+	avail := arena.remainingAlloc() + precharged
+	maxMatches := avail / jsonMatchAllocBytes
 	if maxMatches <= 0 {
 		if r.valuePattern.MatchString(s) {
 			arena.exhausted = true
@@ -1306,8 +1323,11 @@ func (r *Redactor) findValuePatternMatchesBounded(s string, arena *jsonParseAren
 		arena.exhausted = true
 		return nil, true
 	}
-	if len(matches) > 0 && !arena.reserveAlloc(len(matches)*jsonMatchAllocBytes) {
-		return nil, true
+	if len(matches) > 0 {
+		extra := len(matches)*jsonMatchAllocBytes - precharged
+		if extra > 0 && !arena.reserveAlloc(extra) {
+			return nil, true
+		}
 	}
 	return matches, false
 }
@@ -1358,9 +1378,10 @@ func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bo
 // FindStringIndex (16 B arena charge) instead of FindAllStringIndex (128 B per
 // match) and reuse r.maskText() on full-string matches; anchor-free non-empty
 // multi-match leaves continue scanning from the first match's end, while
-// anchored or empty-matching multi-match leaves fall back to a bounded
-// FindAllStringIndex rescan of s (after charging the initial FindStringIndex
-// allocation). matched reports whether r.valuePattern matched s even when
+// anchored or empty-matching leaves whose first match does not end s fall back
+// to a bounded FindAllStringIndex rescan of s (reserving 16 B up front and
+// crediting it against the conservative 128 B/match rescan charge, which covers
+// both allocations). matched reports whether r.valuePattern matched s even when
 // replacement was idempotent (out == s), so JSON coverage sweeps preserve
 // surrounding text. When arena is non-nil, match slices and rewritten output
 // are charged against arena's allocation budget and fail closed on overflow.
@@ -1463,7 +1484,7 @@ func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c 
 			copy(rawMatches[1:], suffix)
 		}
 	} else {
-		rawMatches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+		rawMatches, exceeded = r.findValuePatternMatchesBoundedWithCredit(s, arena, jsonSingleMatchAllocBytes)
 		if exceeded {
 			return "", true, true, jsonRegexMatches{}, true
 		}

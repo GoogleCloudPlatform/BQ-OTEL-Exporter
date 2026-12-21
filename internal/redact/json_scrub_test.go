@@ -6607,18 +6607,55 @@ func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
 					exceeded, arenaPartialOut.exhausted)
 			}
 
-			// Fallback path on anchored multi-match must charge the initial
-			// FindStringIndex result (16 B) before calling FindAllStringIndex.
+			// Anchor-free multi-match continuation charges 16 B (loc) +
+			// (k-1)*128 B (suffix) + rewritten output: for "afoofoo" with
+			// pattern "foo" and mask "x", exact budget is 16 + 128 + 3 = 147 B.
+			rAnchorFree := mustNew(t, Config{
+				BlockedValuePatterns: []string{`foo`},
+				MaskReplacement:      "x",
+				ParseJSONStrings:     true,
+			})
+			exactCont := jsonSingleMatchAllocBytes + jsonMatchAllocBytes + len("axx")
+			arenaContFit := jsonParseArena{maxAllocBytes: exactCont}
+			outCont, changedCont, matchedCont, _, exceeded := rAnchorFree.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaContFit)
+			if exceeded || !changedCont || !matchedCont || outCont != "axx" || arenaContFit.allocBytes != exactCont {
+				t.Fatalf("anchor-free continuation exact budget failed: out=%q changed=%v matched=%v exceeded=%v alloc=%d want=%d",
+					outCont, changedCont, matchedCont, exceeded, arenaContFit.allocBytes, exactCont)
+			}
+			arenaContTight := jsonParseArena{maxAllocBytes: exactCont - 1}
+			_, _, _, _, exceeded = rAnchorFree.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaContTight)
+			if !exceeded || !arenaContTight.exhausted {
+				t.Fatalf("anchor-free continuation below exact budget must fail closed: exceeded=%v exhausted=%v alloc=%d",
+					exceeded, arenaContTight.exhausted, arenaContTight.allocBytes)
+			}
+
+			// Anchored multi-match fallback reserves 16 B up front (so <16 B
+			// fails closed before FindAllStringIndex) and credits that 16 B
+			// against the 128 B/match rescan charge, keeping total charge at
+			// k*128 B + outLen (2*128 + 3 = 259 B) without regressing base.
 			rAnchored := mustNew(t, Config{
 				BlockedValuePatterns: []string{`\Bfoo`},
 				MaskReplacement:      "x",
 				ParseJSONStrings:     true,
 			})
-			arenaFallback := jsonParseArena{maxAllocBytes: 2*jsonMatchAllocBytes + len("axx")}
-			_, _, _, _, exceeded = rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaFallback)
-			if !exceeded || !arenaFallback.exhausted {
-				t.Fatalf("anchored multi-match fallback must charge initial FindStringIndex allocation: exceeded=%v exhausted=%v alloc=%d",
-					exceeded, arenaFallback.exhausted, arenaFallback.allocBytes)
+			arenaAnchoredLow := jsonParseArena{maxAllocBytes: jsonSingleMatchAllocBytes - 1}
+			_, _, _, _, exceeded = rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaAnchoredLow)
+			if !exceeded || !arenaAnchoredLow.exhausted {
+				t.Fatalf("anchored fallback with <16B remaining must fail closed: exceeded=%v exhausted=%v",
+					exceeded, arenaAnchoredLow.exhausted)
+			}
+			exactAnchored := 2*jsonMatchAllocBytes + len("axx")
+			arenaAnchoredTight := jsonParseArena{maxAllocBytes: exactAnchored - 1}
+			_, _, _, _, exceeded = rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaAnchoredTight)
+			if !exceeded || !arenaAnchoredTight.exhausted {
+				t.Fatalf("anchored fallback below exact budget must fail closed: exceeded=%v exhausted=%v alloc=%d",
+					exceeded, arenaAnchoredTight.exhausted, arenaAnchoredTight.allocBytes)
+			}
+			arenaAnchoredFit := jsonParseArena{maxAllocBytes: exactAnchored}
+			outAnc, changedAnc, matchedAnc, _, exceeded := rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaAnchoredFit)
+			if exceeded || !changedAnc || !matchedAnc || outAnc != "axx" || arenaAnchoredFit.allocBytes != exactAnchored {
+				t.Fatalf("anchored fallback must credit initial 16B against 128B/match rescan: out=%q changed=%v matched=%v exceeded=%v alloc=%d want=%d",
+					outAnc, changedAnc, matchedAnc, exceeded, arenaAnchoredFit.allocBytes, exactAnchored)
 			}
 		})
 	})
@@ -6676,6 +6713,30 @@ func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
 				wantDecoded: "[REDACTED]-[REDACTED]",
 				count:       3426,
 				pattern:     `\d+`,
+			},
+			{
+				name:        "4KiB_401_anchored_mid_leaf_single_match",
+				maxParse:    4096,
+				elem:        `"a 1 b"`,
+				wantDecoded: "a [REDACTED] b",
+				count:       401,
+				pattern:     `\b\d+\b`,
+			},
+			{
+				name:        "64KiB_6432_anchored_mid_leaf_single_match",
+				maxParse:    DefaultMaxJSONParseBytes,
+				elem:        `"a 1 b"`,
+				wantDecoded: "a [REDACTED] b",
+				count:       6432,
+				pattern:     `\b\d+\b`,
+			},
+			{
+				name:        "64KiB_3472_anchored_two_match_compact_strings",
+				maxParse:    DefaultMaxJSONParseBytes,
+				elem:        `"1-2"`,
+				wantDecoded: "[REDACTED]-[REDACTED]",
+				count:       3472,
+				pattern:     `\b\d+\b`,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -6792,6 +6853,40 @@ func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
 					t.Fatalf("total=%d: expected %d preserved keep siblings, got %d", total, total, strings.Count(out, `"keep":"ok"`))
 				}
 				assertCOWParity(t, cfg, input, out, inKeys, inVals)
+			}
+
+			// Pin exact continuation match count and arena charge (no duplicate
+			// 257th match or extra 128 B charge when resuming from lastEnd).
+			const exactTotal = jsonSparsePrecomputeMaxMatches + 10
+			var sb strings.Builder
+			sb.WriteByte('[')
+			for i := range exactTotal {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString(`{"a":1,"b":2}`)
+			}
+			sb.WriteByte(']')
+			s := sb.String()
+			rExact := mustNew(t, Config{
+				BlockedValuePatterns: []string{`"a":1,"b":2`},
+				ParseJSONStrings:     true,
+			})
+			prefix := rExact.valuePattern.FindAllStringIndex(s, jsonSparsePrecomputeMaxMatches+1)
+			arenaExact := jsonParseArena{
+				allocBytes:    len(prefix) * jsonMatchAllocBytes,
+				maxAllocBytes: exactTotal * jsonMatchAllocBytes,
+			}
+			ctxExact := jsonScrubCtx{
+				r:              rExact,
+				s:              s,
+				arena:          &arenaExact,
+				rawProbePrefix: prefix,
+			}
+			hasRaw, exceeded := ctxExact.ensureRawMatches()
+			if exceeded || !hasRaw || len(ctxExact.rawMatches) != exactTotal || arenaExact.allocBytes != exactTotal*jsonMatchAllocBytes {
+				t.Fatalf("ensureRawMatches continuation exactness failed: hasRaw=%v exceeded=%v len=%d want=%d alloc=%d wantAlloc=%d",
+					hasRaw, exceeded, len(ctxExact.rawMatches), exactTotal, arenaExact.allocBytes, exactTotal*jsonMatchAllocBytes)
 			}
 		})
 
