@@ -548,7 +548,12 @@ exporters:
   permanently rejected with `reason="unmatched_route"` and, when
   `quarantine.enabled` is `true`, written to the exporter's single configured
   `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
-  intended-destination metadata in `raw_attributes`.
+  intended-destination metadata in `raw_attributes` (when
+  `quarantine.metadata_only` is `false` and the serialized attributes or
+  minimal intended-destination JSON tag fit within the remaining
+  `write.max_row_bytes` quarantine row budget after `raw_payload`; when
+  `quarantine.metadata_only` is `true`, `raw_attributes` is omitted and
+  operators should inspect upstream Collector routing metadata or logs).
 - **Bounded per-signal LRU writer pool, dedicated per-destination clients, concurrent partitioning, and lazy preparation.**
   Each enabled signal (traces, logs, metrics) maintains its own LRU router
   capped at `routing.max_destinations` live writers (at most
@@ -567,7 +572,10 @@ exporters:
   preparation failures (such as `PERMISSION_DENIED`, missing table/dataset with
   `auto_create` disabled, or incompatible schema) are negative-cached for `30s`,
   quarantined (when `quarantine.enabled` is `true`) with
-  `error_code="REQUEST_PERMANENT"` and sanitized intended destination metadata,
+  `error_code="REQUEST_PERMANENT"` and sanitized intended-destination metadata
+  (in `raw_attributes` when `quarantine.metadata_only` is `false` and it fits
+  within the remaining `write.max_row_bytes` row budget after `raw_payload`, or
+  in `error_message` when `quarantine.metadata_only` is `true`),
   and never latch the shared exporter into a permanent error state.
   `auto_create.companion_views` and `auto_create.companion_tvfs`
   are rejected when dynamic routing is enabled.

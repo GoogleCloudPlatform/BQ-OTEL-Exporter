@@ -370,7 +370,9 @@ func isPermanentClientCredentialError(err error) bool {
 		strings.Contains(lower, "could not find default credentials")
 }
 
-func isClientQuotaReason(reason string) bool {
+// IsQuotaAPIReason reports whether a BigQuery legacy or AIP-193 error reason
+// indicates retryable quota or rate-limit throttling.
+func IsQuotaAPIReason(reason string) bool {
 	r := strings.ToLower(strings.TrimSpace(reason))
 	r = strings.ReplaceAll(r, "_", "")
 	r = strings.ReplaceAll(r, "-", "")
@@ -380,6 +382,7 @@ func isClientQuotaReason(reason string) bool {
 		"userratelimitexceeded",
 		"jobratelimitexceeded",
 		"quotaexceeded",
+		"resourcequotaexceeded",
 		"resourceexhausted":
 		return true
 	default:
@@ -387,33 +390,57 @@ func isClientQuotaReason(reason string) bool {
 	}
 }
 
-func hasClientQuotaReason(
+// HasRetryableQuotaDetail reports whether an HTTP 403 or gRPC PermissionDenied
+// error carries a retryable quota/rate-limit signal: either a known quota
+// reason (in googleapi.Error.Errors, apierror.APIError.Reason, or gRPC
+// errdetails.ErrorInfo) or a typed google.rpc.QuotaFailure paired with
+// google.rpc.RetryInfo. Plain IAM permission denials and QuotaFailure details
+// without RetryInfo return false.
+func HasRetryableQuotaDetail(
 	googleErr *googleapi.Error,
 	apiErr *apierror.APIError,
-	hasAPIErr bool,
 	grpcStatus *status.Status,
-	hasGRPC bool,
 ) bool {
 	if googleErr != nil {
 		for _, item := range googleErr.Errors {
-			if isClientQuotaReason(item.Reason) {
+			if IsQuotaAPIReason(item.Reason) {
 				return true
 			}
 		}
 	}
-	if hasAPIErr && apiErr != nil && isClientQuotaReason(apiErr.Reason()) {
-		return true
+	hasQuotaFailure := false
+	hasRetryInfo := false
+	if apiErr != nil {
+		if IsQuotaAPIReason(apiErr.Reason()) {
+			return true
+		}
+		details := apiErr.Details()
+		if details.QuotaFailure != nil {
+			hasQuotaFailure = true
+		}
+		if details.RetryInfo != nil {
+			hasRetryInfo = true
+		}
 	}
-	if hasGRPC && grpcStatus != nil {
+	if grpcStatus != nil {
 		for _, detail := range grpcStatus.Details() {
-			if info, ok := detail.(*errdetails.ErrorInfo); ok && info != nil {
-				if isClientQuotaReason(info.GetReason()) {
+			switch d := detail.(type) {
+			case *errdetails.ErrorInfo:
+				if d != nil && IsQuotaAPIReason(d.GetReason()) {
 					return true
+				}
+			case *errdetails.QuotaFailure:
+				if d != nil {
+					hasQuotaFailure = true
+				}
+			case *errdetails.RetryInfo:
+				if d != nil {
+					hasRetryInfo = true
 				}
 			}
 		}
 	}
-	return false
+	return hasQuotaFailure && hasRetryInfo
 }
 
 // extractMetadataHTTPCode reads the HTTP status code from a GCE compute
@@ -605,9 +632,17 @@ func ClassifyClientError(err error) Verdict {
 	case httpCode >= 500 && httpCode < 600:
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal}
 	case httpCode == http.StatusUnauthorized:
+		// Unlike runtime RPCs on an already-constructed client (Classify and
+		// destination preparation), NewClient 401 failures occur during fresh
+		// credential or token-endpoint initialization (e.g. revoked keys or
+		// invalid OAuth client credentials) and fail fast as permanent.
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	case httpCode == http.StatusForbidden:
-		if hasClientQuotaReason(googleErr, apiErr, hasAPIErr, grpcStatus, hasGRPC) {
+		var st *status.Status
+		if hasGRPC {
+			st = grpcStatus
+		}
+		if HasRetryableQuotaDetail(googleErr, apiErr, st) {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
@@ -629,11 +664,14 @@ func ClassifyClientError(err error) Verdict {
 		case codes.Canceled:
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 		case codes.PermissionDenied:
-			if hasClientQuotaReason(googleErr, apiErr, hasAPIErr, grpcStatus, hasGRPC) {
+			if HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) {
 				return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 			}
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 		case codes.Unauthenticated:
+			// NewClient credential-initialization Unauthenticated fails fast
+			// as permanent; runtime AppendRows Unauthenticated stays retryable
+			// in Classify for bearer-token refresh.
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 		case codes.InvalidArgument,
 			codes.FailedPrecondition,

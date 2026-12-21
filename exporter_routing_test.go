@@ -1520,6 +1520,46 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			wantLabel: bqi.LabelUnavailable,
 		},
 		{
+			name: "gensupport_wrapped_http_403_aip193_errorinfo_resource_quota_exceeded_transient_quota",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "resource quota exceeded",
+				Body:    `{"error":{"code":403,"message":"resource quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RESOURCE_QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_aip193_quota_failure_with_retry_info_transient_quota",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "quota exceeded",
+				Body:    `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"project:123","description":"Too many table updates"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s"}]}}`,
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_aip193_quota_failure_without_retry_info_permanent_permission",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "quota exceeded",
+				Body:    `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"project:123","description":"Hard quota limit"}]}]}}`,
+			}),
+			wantPerm:  true,
+			wantLabel: bqi.LabelPermission,
+		},
+		{
+			name: "gensupport_wrapped_http_403_aip193_iam_permission_denied_permanent_permission",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "permission denied",
+				Body:    `{"error":{"code":403,"message":"permission denied","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED","domain":"bigquery.googleapis.com"}]}}`,
+			}),
+			wantPerm:  true,
+			wantLabel: bqi.LabelPermission,
+		},
+		{
 			name:      "http_403_aip193_json_errorinfo_user_rate_limit_exceeded_transient_quota",
 			err:       &googleapi.Error{Code: 403, Message: "user rate limit", Body: `{"error":{"code":403,"message":"user rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"USER_RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`},
 			wantPerm:  false,
@@ -4855,6 +4895,26 @@ func TestDynamicRoutingGensupportWrappedTransientPrepareErrorsNotNegativeCached(
 					Code:    400,
 					Message: "table unavailable",
 					Body:    `{"error":{"code":400,"message":"table unavailable","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TABLE_UNAVAILABLE","domain":"bigquery.googleapis.com"}]}}`,
+				})
+			},
+		},
+		{
+			name: "http_403_resource_quota_exceeded",
+			err: func(t *testing.T) error {
+				return wrapGensupportError(t, &googleapi.Error{
+					Code:    403,
+					Message: "resource quota exceeded",
+					Body:    `{"error":{"code":403,"message":"resource quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RESOURCE_QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+				})
+			},
+		},
+		{
+			name: "http_403_quota_failure_with_retry_info",
+			err: func(t *testing.T) error {
+				return wrapGensupportError(t, &googleapi.Error{
+					Code:    403,
+					Message: "quota exceeded",
+					Body:    `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"project:123","description":"Too many table updates"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s"}]}}`,
 				})
 			},
 		},

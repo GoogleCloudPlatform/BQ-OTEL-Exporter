@@ -687,3 +687,27 @@ func TestValidateRoutingRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateRoutingSkipsStaticConnectionPoolGuard(t *testing.T) {
+	routed := validConfig()
+	routed.Write.EnableMultiplexing = false
+	routed.Write.ConnectionPoolSize = 1
+	routed.Write.StreamPoolSize = 4
+	routed.Routing = RoutingConfig{
+		FromResourceAttribute: "tenant.id",
+		AllowedDestinations: []RoutingDestination{
+			{Alias: "tenant-a", Project: "tenant-a-proj", Dataset: "otel_a"},
+		},
+		MaxDestinations: 16,
+		IdleTTL:         5 * time.Minute,
+	}
+	require.NoError(t, routed.Validate(), "routed mode sizes each destination client to stream_pool_size and must not require static connection_pool_size >= stream_pool_size")
+
+	static := validConfig()
+	static.Write.EnableMultiplexing = false
+	static.Write.ConnectionPoolSize = 1
+	static.Write.StreamPoolSize = 4
+	err := static.Validate()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "write.connection_pool_size (1) must be at least write.stream_pool_size (4) when write.enable_multiplexing is false")
+}

@@ -31,6 +31,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type fakeRoutedWriter struct {
@@ -2385,6 +2386,115 @@ func TestRouterAppendClassifiesNewClientErrors(t *testing.T) {
 			wantClass: Retryable,
 			wantOwner: OwnerExporterHelper,
 			wantLabel: LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_errorinfo_resource_quota_exceeded_is_retryable_quota",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "resource quota exceeded",
+					Body:    `{"error":{"code":403,"message":"resource quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RESOURCE_QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_quota_failure_with_retry_info_is_retryable_quota",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "quota exhausted",
+					Body:    `{"error":{"code":403,"message":"quota exhausted","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"project:123","description":"Too many table updates"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"5s"}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_quota_failure_without_retry_info_is_permanent_permission",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "quota exhausted",
+					Body:    `{"error":{"code":403,"message":"quota exhausted","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"subject":"project:123","description":"Hard quota cap"}]}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
+		},
+		{
+			name: "gensupport_wrapped_http_403_iam_permission_denied_is_permanent_permission",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "permission denied",
+					Body:    `{"error":{"code":403,"message":"permission denied","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED","domain":"bigquery.googleapis.com"}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
+		},
+		{
+			name: "grpc_permission_denied_resource_quota_exceeded_is_retryable_quota",
+			clientErr: func() error {
+				st, err := status.New(codes.PermissionDenied, "resource quota exceeded").WithDetails(&errdetails.ErrorInfo{
+					Reason: "RESOURCE_QUOTA_EXCEEDED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", st.Err())
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_quota_failure_with_retry_info_is_retryable_quota",
+			clientErr: func() error {
+				st, err := status.New(codes.PermissionDenied, "quota exhausted").WithDetails(
+					&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:123", Description: "quota"}}},
+					&errdetails.RetryInfo{RetryDelay: durationpb.New(5 * time.Second)},
+				)
+				require.NoError(t, err)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", st.Err())
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_quota_failure_without_retry_info_is_permanent_permission",
+			clientErr: func() error {
+				st, err := status.New(codes.PermissionDenied, "quota exhausted").WithDetails(
+					&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:123", Description: "hard limit"}}},
+				)
+				require.NoError(t, err)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", st.Err())
+			}(),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
 		},
 		{
 			name:      "googleapi_501_not_implemented_is_permanent",

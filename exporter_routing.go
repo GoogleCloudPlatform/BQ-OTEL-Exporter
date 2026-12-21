@@ -307,22 +307,8 @@ func normalizeAPIReason(reason string) string {
 	return r
 }
 
-func isQuotaAPIReason(reason string) bool {
-	switch normalizeAPIReason(reason) {
-	case "apilimitexceeded",
-		"ratelimitexceeded",
-		"userratelimitexceeded",
-		"jobratelimitexceeded",
-		"quotaexceeded",
-		"resourceexhausted":
-		return true
-	default:
-		return false
-	}
-}
-
 func isRetryableBQJobOrStorageReason(reason string) (label string, ok bool) {
-	if isQuotaAPIReason(reason) {
+	if bqi.IsQuotaAPIReason(reason) {
 		return bqi.LabelQuota, true
 	}
 	switch normalizeAPIReason(reason) {
@@ -432,7 +418,15 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	if errors.As(inner, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
-	grpcCode := status.Code(inner)
+	var grpcStatus *status.Status
+	grpcCode := codes.Unknown
+	if st, ok := status.FromError(inner); ok {
+		grpcStatus = st
+		grpcCode = st.Code()
+	} else if st, ok := status.FromError(err); ok {
+		grpcStatus = st
+		grpcCode = st.Code()
+	}
 	apiErr, hasAPIErr := bqi.ExtractAPIError(inner)
 	if !hasAPIErr {
 		apiErr, hasAPIErr = bqi.ExtractAPIError(err)
@@ -443,6 +437,7 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		}
 		if grpcCode == codes.Unknown {
 			if st := apiErr.GRPCStatus(); st != nil {
+				grpcStatus = st
 				grpcCode = st.Code()
 			}
 		}
@@ -456,16 +451,13 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case httpCode == stdhttp.StatusTooManyRequests:
 		return false, bqi.LabelQuota
 	case httpCode == stdhttp.StatusUnauthorized:
+		// Runtime BigQuery REST preparation RPCs treat HTTP 401 as retryable
+		// (matching bqi.Classify on AppendRows) so transient bearer-token
+		// expiry, ADC refresh races, or clock skew recover without poisoning
+		// destNegCache.
 		return false, bqi.LabelAuth
 	case httpCode == stdhttp.StatusForbidden:
-		if googleErr != nil {
-			for _, item := range googleErr.Errors {
-				if isQuotaAPIReason(item.Reason) {
-					return false, bqi.LabelQuota
-				}
-			}
-		}
-		if hasAPIErr && isQuotaAPIReason(apiErr.Reason()) {
+		if bqi.HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) {
 			return false, bqi.LabelQuota
 		}
 		return true, bqi.LabelPermission
@@ -503,11 +495,13 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	case codes.Internal, codes.Aborted:
 		return false, bqi.LabelInternal
 	case codes.Unauthenticated:
+		// Runtime preparation RPCs treat Unauthenticated as retryable (matching
+		// bqi.Classify) so cached bearer-token refresh recovers cleanly.
 		return false, bqi.LabelAuth
 	case codes.Canceled:
 		return false, bqi.LabelCanceled
 	case codes.PermissionDenied:
-		if hasAPIErr && isQuotaAPIReason(apiErr.Reason()) {
+		if bqi.HasRetryableQuotaDetail(googleErr, apiErr, grpcStatus) {
 			return false, bqi.LabelQuota
 		}
 		return true, bqi.LabelPermission
