@@ -121,9 +121,9 @@ type jsonMember struct {
 }
 
 type jsonSpanEdit struct {
-	start int
-	end   int
 	repl  string
+	start int32
+	end   int32
 }
 
 type targetEditState uint8
@@ -181,6 +181,14 @@ const (
 	// jsonParseArena. Go's regexp.FindAllStringIndex allocates a [2]int per
 	// match plus amortized [][]int slice growth (~112-140 B/match total).
 	jsonMatchAllocBytes = 128
+	// jsonSingleMatchAllocBytes charges a single regexp.FindStringIndex result
+	// ([2]int) against jsonParseArena without FindAllStringIndex's [][]int
+	// slice allocation.
+	jsonSingleMatchAllocBytes = 16
+	// jsonSparsePrecomputeMaxMatches bounds the optional pre-Pass-A raw match
+	// probe on anchor-free patterns so sparse-match arrays keep O(1) Pass A
+	// skips without allocating megabytes of [][]int upfront on dense arrays.
+	jsonSparsePrecomputeMaxMatches = 256
 	// jsonNodeAllocBytes charges each parsed AST node or object member and its
 	// corresponding Pass B/C target metadata against jsonParseArena.
 	jsonNodeAllocBytes = 32
@@ -362,28 +370,40 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 				skipValuePattern = true
 			}
 		} else if r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty && p.unescapedTokens >= 16 {
-			// Precompute rawMatches only when this level has enough unescaped
-			// leaves/keys to benefit from O(1) skip checks in Pass A; wrapper
-			// containers (e.g. ["..."] or {"payload":"..."}) defer rawMatches
-			// until Pass C so ancestor match slices never accumulate across
-			// nested recursion.
-			var exceeded bool
-			rawMatches, exceeded = r.findValuePatternMatchesBounded(s, arena)
-			if exceeded {
-				arena.nodes = arena.nodes[:nodeMark]
-				arena.members = arena.members[:memberMark]
-				return "", true, true, innerJSONCoverage{}, true
-			}
-			rawMatchesComputed = true
-			if len(rawMatches) == 0 {
-				rawNoMatch = true
-				if !p.hasEscapes {
-					skipValuePattern = true
+			// Probe up to jsonSparsePrecomputeMaxMatches raw matches so sparse
+			// arrays (e.g. a single match in thousands of numeric tokens) keep
+			// O(1) skip checks in Pass A while dense flat arrays avoid
+			// allocating megabytes of [][]int upfront before Pass A masks
+			// leaves in place. Wrapper containers (< 16 unescaped tokens) defer
+			// rawMatches until Pass C so ancestor match slices never accumulate
+			// across nested recursion.
+			probeBudget := (jsonSparsePrecomputeMaxMatches + 1) * jsonMatchAllocBytes
+			if arena.remainingAlloc() >= probeBudget {
+				matches := r.valuePattern.FindAllStringIndex(s, jsonSparsePrecomputeMaxMatches+1)
+				if len(matches) > 0 && !arena.reserveAlloc(len(matches)*jsonMatchAllocBytes) {
+					arena.nodes = arena.nodes[:nodeMark]
+					arena.members = arena.members[:memberMark]
+					return "", true, true, innerJSONCoverage{}, true
+				}
+				if len(matches) <= jsonSparsePrecomputeMaxMatches {
+					rawMatches = matches
+					rawMatchesComputed = true
+					if len(rawMatches) == 0 {
+						rawNoMatch = true
+						if !p.hasEscapes {
+							skipValuePattern = true
+						}
+					}
 				}
 			}
 		}
 	}
 
+	collectTargets := apply && (!rawNoMatch || p.hasNonCanonEscapes || needInnerCov)
+	var targets []jsonSpanTarget
+	if collectTargets && astEntries > 0 {
+		targets = make([]jsonSpanTarget, 0, astEntries)
+	}
 	ctx := jsonScrubCtx{
 		r:                  r,
 		s:                  s,
@@ -396,11 +416,12 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		canSkipUnescaped:   !rawNoMatch && rawMatchesComputed && r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty,
 		rawMatches:         rawMatches,
 		rawMatchesComputed: rawMatchesComputed,
-		collectTargets:     apply && (!rawNoMatch || p.hasNonCanonEscapes || needInnerCov),
+		collectTargets:     collectTargets,
 		needInnerCov:       apply && needInnerCov,
 		maxOutBytes:        maxOutBytes,
 		nestedMaxOut:       nestedMaxOut,
 		projectedLen:       len(s),
+		targets:            targets,
 	}
 	rawMatches = nil
 
@@ -1178,7 +1199,7 @@ func (ctx *jsonScrubCtx) mayMatchUnescapedSpan(start, end int) bool {
 
 func (ctx *jsonScrubCtx) addEdit(start, end int, repl string) int {
 	idx := len(ctx.edits)
-	ctx.edits = append(ctx.edits, jsonSpanEdit{start: start, end: end, repl: repl})
+	ctx.edits = append(ctx.edits, jsonSpanEdit{start: int32(start), end: int32(end), repl: repl})
 	ctx.projectedLen += len(repl) - (end - start)
 	if ctx.apply && ctx.projectedLen > ctx.maxOutBytes {
 		ctx.budgetExceeded = true
@@ -1201,6 +1222,13 @@ func (ctx *jsonScrubCtx) rollbackAndCountMask(preKeys, preVals int) {
 }
 
 func (ctx *jsonScrubCtx) encodeWithinBudget(start, end int, out string) (string, bool) {
+	if out == ctx.r.maskText() {
+		encLen := len(ctx.jsonMask)
+		if encLen > ctx.maxOutBytes || ctx.projectedLen-(end-start)+encLen > ctx.maxOutBytes {
+			return ctx.jsonMask, true
+		}
+		return ctx.jsonMask, false
+	}
 	encLen := encodedJSONStringLen(out)
 	if encLen > ctx.maxOutBytes || ctx.projectedLen-(end-start)+encLen > ctx.maxOutBytes {
 		return ctx.jsonMask, true
@@ -1212,13 +1240,34 @@ func (ctx *jsonScrubCtx) encodeWithinBudget(start, end int, out string) (string,
 	return encodeJSONStringWithCap(out, encLen), false
 }
 
-func (ctx *jsonScrubCtx) appendCoveredMatches(matches [][]int) (int32, int32) {
-	if len(matches) > 0 && !ctx.arena.reserveAlloc(len(matches)*jsonRangeAllocBytes) {
+// jsonRegexMatches holds non-overlapping regex match intervals returned by
+// scrubStringRegexMatches, avoiding [][]int slice allocations for the common
+// single-match leaf case.
+type jsonRegexMatches struct {
+	single    intRange
+	hasSingle bool
+	multi     [][]int
+}
+
+func (ctx *jsonScrubCtx) appendCoveredMatches(matches jsonRegexMatches) (int32, int32) {
+	if matches.hasSingle {
+		if matches.single.hi <= matches.single.lo {
+			return int32(len(ctx.covered)), int32(len(ctx.covered))
+		}
+		if !ctx.arena.reserveAlloc(jsonRangeAllocBytes) {
+			ctx.budgetExceeded = true
+			return 0, 0
+		}
+		start := int32(len(ctx.covered))
+		ctx.covered = append(ctx.covered, matches.single)
+		return start, int32(len(ctx.covered))
+	}
+	if len(matches.multi) > 0 && !ctx.arena.reserveAlloc(len(matches.multi)*jsonRangeAllocBytes) {
 		ctx.budgetExceeded = true
 		return 0, 0
 	}
 	start := int32(len(ctx.covered))
-	for _, m := range matches {
+	for _, m := range matches.multi {
 		lo, hi := int32(m[0]), int32(m[1])
 		if hi <= lo {
 			continue
@@ -2314,18 +2363,19 @@ func applySpanEdits(s string, edits []jsonSpanEdit, maxOutBytes int, isNested bo
 	pos := 0
 	delta := 0
 	for _, e := range edits {
+		eStart, eEnd := int(e.start), int(e.end)
 		if len(dedup) > 0 && e.start == dedup[len(dedup)-1].start && e.end == dedup[len(dedup)-1].end {
 			prev := &dedup[len(dedup)-1]
 			delta += len(e.repl) - len(prev.repl)
 			prev.repl = e.repl
 			continue
 		}
-		if e.start < pos {
+		if eStart < pos {
 			continue
 		}
 		dedup = append(dedup, e)
-		delta += len(e.repl) - (e.end - e.start)
-		pos = e.end
+		delta += len(e.repl) - (eEnd - eStart)
+		pos = eEnd
 	}
 	total := len(s) + delta
 	if total > maxOutBytes {
@@ -2342,7 +2392,7 @@ func applySpanEdits(s string, edits []jsonSpanEdit, maxOutBytes int, isNested bo
 	for _, e := range dedup {
 		b.WriteString(s[pos:e.start])
 		b.WriteString(e.repl)
-		pos = e.end
+		pos = int(e.end)
 	}
 	b.WriteString(s[pos:])
 	return b.String(), true

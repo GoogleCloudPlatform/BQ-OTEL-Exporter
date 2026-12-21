@@ -6215,3 +6215,585 @@ func BenchmarkJSONScrubSparseMatchNumericArray(b *testing.B) {
 		}
 	}
 }
+
+func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
+	assertCOWParity := func(t *testing.T, cfg Config, input, wantOut string, wantKeys, wantVals int) {
+		t.Helper()
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		if tdOut == td {
+			t.Fatalf("COW Traces failed to clone modified payload")
+		}
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != wantOut || cowKeys != wantKeys || cowVals != wantVals {
+			t.Fatalf("COW (%dB, %d,%d) != in-place (%dB, %d,%d)", len(gotCOW.Str()), cowKeys, cowVals, len(wantOut), wantKeys, wantVals)
+		}
+	}
+
+	buildSeqIntArray := func(n int) string {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := 1; i <= n; i++ {
+			if i > 1 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(i))
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+
+	t.Run("issue_654_repro_12000_ints_word_boundary_pattern", func(t *testing.T) {
+		input := buildSeqIntArray(12000)
+		if len(input) != 60895 {
+			t.Fatalf("test setup: len(input) = %d, want 60895", len(input))
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b\d+\b`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		inKeys, inVals := r.RedactMap(m)
+		runtime.ReadMemStats(&after)
+		applyAlloc := after.TotalAlloc - before.TotalAlloc
+
+		got, _ := m.Get("p")
+		out := got.Str()
+
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, dryChanged, dryHandled := r.scrubJSON(input, false, nil)
+		runtime.ReadMemStats(&after)
+		dryAlloc := after.TotalAlloc - before.TotalAlloc
+
+		t.Logf("12000 ints \\b\\d+\\b: in=%dB out=%dB counts=(%d,%d) applyAlloc=%dB (%.2f MiB) dryAlloc=%dB (%.2f MiB)",
+			len(input), len(out), inKeys, inVals, applyAlloc, float64(applyAlloc)/(1<<20), dryAlloc, float64(dryAlloc)/(1<<20))
+
+		if !dryChanged || !dryHandled {
+			t.Fatalf("dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+		}
+		if out == `"[REDACTED]"` {
+			t.Fatalf("dense flat array failed closed to whole-value mask; counts=(%d,%d)", inKeys, inVals)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		var decoded []string
+		if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+			t.Fatalf("expected JSON array of masked strings, got unmarshal error: %v", err)
+		}
+		if len(decoded) != 12000 {
+			t.Fatalf("decoded len = %d, want 12000", len(decoded))
+		}
+		for i, elem := range decoded {
+			if elem != DefaultMaskReplacement {
+				t.Fatalf("decoded[%d] = %q, want %q", i, elem, DefaultMaskReplacement)
+			}
+		}
+		if inKeys != 0 || inVals != 12000 {
+			t.Fatalf("counts = (%d,%d), want (0,12000)", inKeys, inVals)
+		}
+		if !raceEnabled && applyAlloc > 16<<20 {
+			t.Fatalf("apply TotalAlloc=%dB exceeds 16 MiB bound", applyAlloc)
+		}
+		if !raceEnabled && dryAlloc > 8<<20 {
+			t.Fatalf("dry-run TotalAlloc=%dB exceeds 8 MiB bound", dryAlloc)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("12000_ints_anchor_free_pattern", func(t *testing.T) {
+		input := buildSeqIntArray(12000)
+		cfg := Config{
+			BlockedValuePatterns: []string{`\d+`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		inKeys, inVals := r.RedactMap(m)
+		runtime.ReadMemStats(&after)
+		applyAlloc := after.TotalAlloc - before.TotalAlloc
+
+		got, _ := m.Get("p")
+		out := got.Str()
+		t.Logf("12000 ints \\d+: in=%dB out=%dB counts=(%d,%d) applyAlloc=%dB (%.2f MiB)",
+			len(input), len(out), inKeys, inVals, applyAlloc, float64(applyAlloc)/(1<<20))
+
+		if out == `"[REDACTED]"` || inKeys != 0 || inVals != 12000 {
+			t.Fatalf("expected in-place redaction of 12000 ints, got (outLen=%d, %d,%d)", len(out), inKeys, inVals)
+		}
+		if !raceEnabled && applyAlloc > 16<<20 {
+			t.Fatalf("apply TotalAlloc=%dB exceeds 16 MiB bound", applyAlloc)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("max_dense_64KiB_flat_single_digit_array", func(t *testing.T) {
+		// 32,767 single-digit integers = 65,535 bytes (1 byte below 64 KiB cap);
+		// rewritten output is 32,767*13 + 1 = 425,972 bytes (< 512 KiB rootMaxOut).
+		input := `[` + strings.Repeat(`1,`, 32766) + `1]`
+		if len(input) != DefaultMaxJSONParseBytes-1 {
+			t.Fatalf("test setup: len(input) = %d, want %d", len(input), DefaultMaxJSONParseBytes-1)
+		}
+		for _, tc := range []struct {
+			name    string
+			pattern string
+		}{
+			{name: "word_boundary", pattern: `\b\d+\b`},
+			{name: "anchor_free", pattern: `1`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{
+					BlockedValuePatterns: []string{tc.pattern},
+					ParseJSONStrings:     true,
+				}
+				r := mustNew(t, cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", input)
+
+				var before, after runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				inKeys, inVals := r.RedactMap(m)
+				runtime.ReadMemStats(&after)
+				applyAlloc := after.TotalAlloc - before.TotalAlloc
+
+				got, _ := m.Get("p")
+				out := got.Str()
+
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				_, dryChanged, dryHandled := r.scrubJSON(input, false, nil)
+				runtime.ReadMemStats(&after)
+				dryAlloc := after.TotalAlloc - before.TotalAlloc
+
+				t.Logf("32767 ones (%s): in=%dB out=%dB counts=(%d,%d) applyAlloc=%dB (%.2f MiB) dryAlloc=%dB (%.2f MiB)",
+					tc.name, len(input), len(out), inKeys, inVals, applyAlloc, float64(applyAlloc)/(1<<20), dryAlloc, float64(dryAlloc)/(1<<20))
+
+				if !dryChanged || !dryHandled {
+					t.Fatalf("dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+				}
+				if out == `"[REDACTED]"` || inKeys != 0 || inVals != 32767 {
+					t.Fatalf("expected in-place redaction of 32767 ints, got (outLen=%d, %d,%d)", len(out), inKeys, inVals)
+				}
+				if !json.Valid([]byte(out)) {
+					t.Fatalf("invalid JSON output")
+				}
+				if strings.Contains(out, "1") {
+					t.Fatalf("leaked matched token '1'")
+				}
+				if !raceEnabled && applyAlloc > 16<<20 {
+					t.Fatalf("apply TotalAlloc=%dB exceeds 16 MiB bound", applyAlloc)
+				}
+				if !raceEnabled && dryAlloc > 8<<20 {
+					t.Fatalf("dry-run TotalAlloc=%dB exceeds 8 MiB bound", dryAlloc)
+				}
+				assertCOWParity(t, cfg, input, out, inKeys, inVals)
+			})
+		}
+	})
+
+	t.Run("dense_64KiB_flat_email_array", func(t *testing.T) {
+		// 8,000 email strings = 64,001 bytes (< 64 KiB cap); rewritten output ~104 KiB.
+		input := `["a@b.c"` + strings.Repeat(`,"a@b.c"`, 7999) + `]`
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: len(input) = %d > %d", len(input), DefaultMaxJSONParseBytes)
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`[a-z]+@[a-z]+\.[a-z]+`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		inKeys, inVals := r.RedactMap(m)
+		runtime.ReadMemStats(&after)
+		applyAlloc := after.TotalAlloc - before.TotalAlloc
+
+		got, _ := m.Get("p")
+		out := got.Str()
+		t.Logf("8000 emails: in=%dB out=%dB counts=(%d,%d) applyAlloc=%dB (%.2f MiB)",
+			len(input), len(out), inKeys, inVals, applyAlloc, float64(applyAlloc)/(1<<20))
+
+		if out == `"[REDACTED]"` || inKeys != 0 || inVals != 8000 {
+			t.Fatalf("expected in-place redaction of 8000 emails, got (outLen=%d, %d,%d)", len(out), inKeys, inVals)
+		}
+		if !json.Valid([]byte(out)) || strings.Contains(out, "a@b.c") {
+			t.Fatalf("invalid or leaking output")
+		}
+		if !raceEnabled && applyAlloc > 16<<20 {
+			t.Fatalf("apply TotalAlloc=%dB exceeds 16 MiB bound", applyAlloc)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("dense_flat_partial_match_strings", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := 1; i <= 5000; i++ {
+			if i > 1 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`"id=`)
+			b.WriteString(strconv.Itoa(i))
+			b.WriteByte('"')
+		}
+		b.WriteByte(']')
+		input := b.String()
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: len(input) = %d > %d", len(input), DefaultMaxJSONParseBytes)
+		}
+		for _, tc := range []struct {
+			name    string
+			pattern string
+		}{
+			{name: "word_boundary", pattern: `\b\d+\b`},
+			{name: "anchor_free", pattern: `\d+`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{
+					BlockedValuePatterns: []string{tc.pattern},
+					ParseJSONStrings:     true,
+				}
+				r := mustNew(t, cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", input)
+
+				var before, after runtime.MemStats
+				runtime.GC()
+				runtime.ReadMemStats(&before)
+				inKeys, inVals := r.RedactMap(m)
+				runtime.ReadMemStats(&after)
+				applyAlloc := after.TotalAlloc - before.TotalAlloc
+
+				got, _ := m.Get("p")
+				out := got.Str()
+				t.Logf("5000 partial strings (%s): in=%dB out=%dB counts=(%d,%d) applyAlloc=%dB (%.2f MiB)",
+					tc.name, len(input), len(out), inKeys, inVals, applyAlloc, float64(applyAlloc)/(1<<20))
+
+				if out == `"[REDACTED]"` || inKeys != 0 || inVals != 5000 {
+					t.Fatalf("expected in-place partial redaction of 5000 strings, got (outLen=%d, %d,%d)", len(out), inKeys, inVals)
+				}
+				var decoded []string
+				if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+					t.Fatalf("unmarshal output: %v", err)
+				}
+				if len(decoded) != 5000 {
+					t.Fatalf("decoded len = %d, want 5000", len(decoded))
+				}
+				for i, elem := range decoded {
+					if elem != "id=[REDACTED]" {
+						t.Fatalf("decoded[%d] = %q, want %q", i, elem, "id=[REDACTED]")
+					}
+				}
+				if !raceEnabled && applyAlloc > 16<<20 {
+					t.Fatalf("apply TotalAlloc=%dB exceeds 16 MiB bound", applyAlloc)
+				}
+				assertCOWParity(t, cfg, input, out, inKeys, inVals)
+			})
+		}
+	})
+
+	t.Run("single_match_fast_path_regex_semantics_parity", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			pattern string
+			input   string
+		}{
+			{name: "full_token_word_boundary_alt", pattern: `foo|\b`, input: "foo"},
+			{name: "zero_width_word_boundary_only", pattern: `\b`, input: "a"},
+			{name: "full_token_start_end_anchors", pattern: `^foo$`, input: "foo"},
+			{name: "word_boundary_alt_multi_match", pattern: `foo|\b`, input: "a foo"},
+			{name: "partial_suffix_anchored", pattern: `\b\d+\b`, input: "id=42"},
+			{name: "partial_middle_anchored_single", pattern: `\b\d+\b`, input: "id=42!"},
+			{name: "partial_middle_anchor_free_single", pattern: `\d+`, input: "id=42!"},
+			{name: "partial_middle_anchor_free_multi", pattern: `\d+`, input: "a=1 b=2"},
+			{name: "idempotent_full_mask", pattern: `\[REDACTED\]`, input: "[REDACTED]"},
+			{name: "idempotent_partial_mask", pattern: `\[REDACTED\]`, input: "pre:[REDACTED]"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := mustNew(t, Config{
+					BlockedValuePatterns: []string{tc.pattern},
+					ParseJSONStrings:     true,
+				})
+				wantOut := r.valuePattern.ReplaceAllLiteralString(tc.input, r.maskText())
+				wantChanged := wantOut != tc.input
+				wantMatches := r.valuePattern.FindAllStringIndex(tc.input, -1)
+				wantMatched := len(wantMatches) > 0
+
+				arena := jsonParseArena{maxAllocBytes: 1 << 20}
+				var c counts
+				gotOut, gotChanged, gotMatched, gotMatches, exceeded := r.scrubStringRegexMatches(tc.input, true, true, &c, &arena)
+				if exceeded {
+					t.Fatalf("unexpected budgetExceeded")
+				}
+				if gotMatched != wantMatched || gotChanged != wantChanged {
+					t.Fatalf("got (changed=%v, matched=%v), want (%v, %v)", gotChanged, gotMatched, wantChanged, wantMatched)
+				}
+				if gotChanged && gotOut != wantOut {
+					t.Fatalf("got out=%q, want %q", gotOut, wantOut)
+				}
+				var flat [][]int
+				if gotMatches.hasSingle {
+					flat = [][]int{{int(gotMatches.single.lo), int(gotMatches.single.hi)}}
+				} else {
+					flat = gotMatches.multi
+				}
+				if len(flat) != len(wantMatches) {
+					t.Fatalf("match count = %d (%v), want %d (%v)", len(flat), flat, len(wantMatches), wantMatches)
+				}
+				for i := range wantMatches {
+					if flat[i][0] != wantMatches[i][0] || flat[i][1] != wantMatches[i][1] {
+						t.Fatalf("match[%d] = %v, want %v", i, flat[i], wantMatches[i])
+					}
+				}
+			})
+		}
+
+		t.Run("remaining_alloc_below_single_match_fails_closed_only_on_match", func(t *testing.T) {
+			r := mustNew(t, Config{
+				BlockedValuePatterns: []string{`\b\d+\b`},
+				ParseJSONStrings:     true,
+			})
+			arenaNoMatch := jsonParseArena{maxAllocBytes: jsonSingleMatchAllocBytes - 1}
+			var c counts
+			_, changed, matched, _, exceeded := r.scrubStringRegexMatches("no_digits", true, true, &c, &arenaNoMatch)
+			if changed || matched || exceeded || arenaNoMatch.exhausted {
+				t.Fatalf("non-matching string should not exhaust arena: changed=%v matched=%v exceeded=%v exhausted=%v",
+					changed, matched, exceeded, arenaNoMatch.exhausted)
+			}
+
+			arenaMatch := jsonParseArena{maxAllocBytes: jsonSingleMatchAllocBytes - 1}
+			_, _, _, _, exceeded = r.scrubStringRegexMatches("42", true, true, &c, &arenaMatch)
+			if !exceeded || !arenaMatch.exhausted {
+				t.Fatalf("matching string with <16B remaining must fail closed: exceeded=%v exhausted=%v", exceeded, arenaMatch.exhausted)
+			}
+
+			arenaPartialOut := jsonParseArena{maxAllocBytes: jsonSingleMatchAllocBytes + 4}
+			_, _, _, _, exceeded = r.scrubStringRegexMatches("id=42", true, true, &c, &arenaPartialOut)
+			if !exceeded || !arenaPartialOut.exhausted {
+				t.Fatalf("partial single match whose rewritten output exceeds remaining arena must fail closed: exceeded=%v exhausted=%v",
+					exceeded, arenaPartialOut.exhausted)
+			}
+		})
+	})
+}
+
+func TestJSONScrubArenaDryRunAndChildExceededPaths(t *testing.T) {
+	assertCOWParityAndUntouchedOriginal := func(t *testing.T, cfg Config, input, wantOut string, wantKeys, wantVals int) {
+		t.Helper()
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		if tdOut == td {
+			t.Fatalf("COW Traces failed to clone payload")
+		}
+		origAttr, _ := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if origAttr.Str() != input {
+			t.Fatalf("COW Traces mutated original batch")
+		}
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != wantOut || cowKeys != wantKeys || cowVals != wantVals {
+			t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, wantOut, wantKeys, wantVals)
+		}
+	}
+
+	t.Run("dry_run_ensureRawMatches_exceeded_COW_and_alloc_bounded", func(t *testing.T) {
+		// 25,001 numeric tokens (~50 KiB < 64 KiB cap): Pass A sees zero
+		// single-token matches for anchored `\b1,1\b`, so dry-run (apply=false)
+		// falls into ensureRawMatches() where ~12,500 matches * 128 B plus the
+		// 25,002-node AST charge (~800 KiB) exceeds the 2 MiB arena budget.
+		input := `[` + strings.Repeat(`1,`, 25000) + `1]`
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: len(input) = %d > %d", len(input), DefaultMaxJSONParseBytes)
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b1,1\b`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+
+		// Directly verify dry-run takes the ensureRawMatches exceeded branch
+		// with bounded TotalAlloc.
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, dryChanged, dryHandled := r.scrubJSON(input, false, nil)
+		runtime.ReadMemStats(&after)
+		dryAlloc := after.TotalAlloc - before.TotalAlloc
+
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+
+		t.Logf("dry-run ensureRawMatches exceeded: in=%dB out=%q counts=(%d,%d) dryAlloc=%dB (%.2f MiB)",
+			len(input), out, inKeys, inVals, dryAlloc, float64(dryAlloc)/(1<<20))
+
+		if !dryChanged || !dryHandled {
+			t.Fatalf("dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+		}
+		if out != `"[REDACTED]"` || inKeys != 0 || inVals != 1 {
+			t.Fatalf("expected whole-value fail-closed mask, got (%q, %d,%d)", out, inKeys, inVals)
+		}
+		if !raceEnabled && dryAlloc > 16<<20 {
+			t.Fatalf("dry-run TotalAlloc=%dB exceeds 16 MiB bound", dryAlloc)
+		}
+		assertCOWParityAndUntouchedOriginal(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("childExceeded_output_budget_preserves_outer_sibling", func(t *testing.T) {
+		// Depth-2 nested JSON object with 400 pseudonymized members expands
+		// past childMaxOut (~32 KiB) without exhausting the 128 KiB arena, so
+		// scrubStringNode receives childExceeded=true with !arena.exhausted,
+		// masks only "nested", rolls back child counts to (1,0), and preserves
+		// the sibling "keep":"ok".
+		var inner strings.Builder
+		inner.WriteByte('{')
+		for i := range 400 {
+			if i > 0 {
+				inner.WriteByte(',')
+			}
+			fmt.Fprintf(&inner, `"u%d":1`, i)
+		}
+		inner.WriteByte('}')
+		nestedEnc, err := json.Marshal(inner.String())
+		if err != nil {
+			t.Fatalf("marshal inner: %v", err)
+		}
+		input := `{"nested":` + string(nestedEnc) + `,"keep":"ok"}`
+		cfg := Config{
+			HMACKey:           testHMACKey,
+			HMACKeyID:         "k1",
+			PseudonymizeKeys:  []string{"u*"},
+			ParseJSONStrings:  true,
+			MaxJSONParseBytes: len(input),
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		want := `{"nested":"[REDACTED]","keep":"ok"}`
+		if out != want || inKeys != 1 || inVals != 0 {
+			t.Fatalf("got (%s, %d,%d), want (%s, 1,0)", out, inKeys, inVals, want)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output: %s", out)
+		}
+		assertCOWParityAndUntouchedOriginal(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("childExceeded_arena_exhausted_fails_closed_root", func(t *testing.T) {
+		// Depth-2 nested JSON array triggers arena exhaustion inside
+		// scrubJSONAtDepth (ensureRawMatches), so scrubStringNode receives
+		// childExceeded=true with arena.exhausted=true and fails closed on the
+		// entire root JSON (discarding sibling "keep":"ok").
+		inner := `[` + strings.Repeat(`1,`, 25000) + `1]`
+		nestedEnc, err := json.Marshal(inner)
+		if err != nil {
+			t.Fatalf("marshal inner: %v", err)
+		}
+		input := `{"nested":` + string(nestedEnc) + `,"keep":"ok"}`
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: len(input) = %d > %d", len(input), DefaultMaxJSONParseBytes)
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b1,1\b`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, dryChanged, dryHandled := r.scrubJSON(input, false, nil)
+		runtime.ReadMemStats(&after)
+		dryAlloc := after.TotalAlloc - before.TotalAlloc
+
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+
+		t.Logf("childExceeded arena exhausted: in=%dB out=%q counts=(%d,%d) dryAlloc=%dB (%.2f MiB)",
+			len(input), out, inKeys, inVals, dryAlloc, float64(dryAlloc)/(1<<20))
+
+		if !dryChanged || !dryHandled {
+			t.Fatalf("dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+		}
+		if out != `"[REDACTED]"` || inKeys != 0 || inVals != 1 {
+			t.Fatalf("expected root fail-closed mask, got (%q, %d,%d)", out, inKeys, inVals)
+		}
+		if !raceEnabled && dryAlloc > 16<<20 {
+			t.Fatalf("dry-run TotalAlloc=%dB exceeds 16 MiB bound", dryAlloc)
+		}
+		assertCOWParityAndUntouchedOriginal(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("dry_run_adversarial_nested_TotalAlloc_bounded", func(t *testing.T) {
+		inner := `[` + strings.Repeat(`1,`, 32200) + `1]`
+		input := wrapMinimalEscape(inner, 15)
+		cfg := Config{
+			BlockedValuePatterns: []string{`1`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, dryChanged, dryHandled := r.scrubJSON(input, false, nil)
+		runtime.ReadMemStats(&after)
+		dryAlloc := after.TotalAlloc - before.TotalAlloc
+
+		t.Logf("dry-run default 64KiB d16 pattern '1': in=%dB dryAlloc=%dB (%.2f MiB) changed=%v handled=%v",
+			len(input), dryAlloc, float64(dryAlloc)/(1<<20), dryChanged, dryHandled)
+		if !dryChanged || !dryHandled {
+			t.Fatalf("dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+		}
+		if !raceEnabled && dryAlloc > 16<<20 {
+			t.Fatalf("dry-run TotalAlloc=%dB exceeds 16 MiB bound", dryAlloc)
+		}
+	})
+}

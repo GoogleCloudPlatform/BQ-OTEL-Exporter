@@ -1354,62 +1354,114 @@ func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bo
 
 // scrubStringRegexMatches runs value-pattern scrubbing on s and, when
 // needMatches is true and apply is true, returns the non-overlapping match
-// intervals in s in a single bounded FindAllStringIndex pass without
-// rescanning. matched reports whether r.valuePattern matched s even when
-// replacement was idempotent (out == s), so JSON coverage sweeps preserve
+// intervals in s without rescanning. Single-match leaves use FindStringIndex
+// (16 B) instead of FindAllStringIndex (~256 B) and reuse r.maskText() on
+// full-string matches. matched reports whether r.valuePattern matched s even
+// when replacement was idempotent (out == s), so JSON coverage sweeps preserve
 // surrounding text. When arena is non-nil, match slices and rewritten output
 // are charged against arena's allocation budget and fail closed on overflow.
-func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts, arena *jsonParseArena) (out string, changed, matched bool, matches [][]int, budgetExceeded bool) {
+func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts, arena *jsonParseArena) (out string, changed, matched bool, matches jsonRegexMatches, budgetExceeded bool) {
 	if !apply {
 		if !r.valuePatternMatches(s) {
-			return "", false, false, nil, false
+			return "", false, false, jsonRegexMatches{}, false
 		}
-		return "", true, true, nil, false
+		return "", true, true, jsonRegexMatches{}, false
 	}
 	if !needMatches && arena == nil {
 		if !r.valuePatternMatches(s) {
-			return "", false, false, nil, false
+			return "", false, false, jsonRegexMatches{}, false
 		}
 		out = r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
 		if out == s {
-			return "", false, true, nil, false
+			return "", false, true, jsonRegexMatches{}, false
 		}
 		if c != nil {
 			c.values++
 		}
-		return out, true, true, nil, false
+		return out, true, true, jsonRegexMatches{}, false
 	}
-	var exceeded bool
-	matches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
+		return "", false, false, jsonRegexMatches{}, false
+	}
+	if arena != nil && arena.remainingAlloc() < jsonSingleMatchAllocBytes {
+		if r.valuePattern.MatchString(s) {
+			arena.exhausted = true
+			return "", true, true, jsonRegexMatches{}, true
+		}
+		return "", false, false, jsonRegexMatches{}, false
+	}
+	if loc := r.valuePattern.FindStringIndex(s); loc == nil {
+		return "", false, false, jsonRegexMatches{}, false
+	} else if loc[1] > loc[0] && (loc[1] == len(s) || (r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty && !r.valuePatternMatches(s[loc[1]:]))) {
+		if arena != nil && !arena.reserveAlloc(jsonSingleMatchAllocBytes) {
+			return "", true, true, jsonRegexMatches{}, true
+		}
+		if needMatches {
+			matches = jsonRegexMatches{
+				single:    intRange{lo: int32(loc[0]), hi: int32(loc[1])},
+				hasSingle: true,
+			}
+		}
+		mask := r.maskText()
+		if loc[0] == 0 && loc[1] == len(s) {
+			if mask == s {
+				return "", false, true, matches, false
+			}
+			if c != nil {
+				c.values++
+			}
+			return mask, true, true, matches, false
+		}
+		outLen := len(s) - (loc[1] - loc[0]) + len(mask)
+		if arena != nil && !arena.reserveAlloc(outLen) {
+			return "", true, true, jsonRegexMatches{}, true
+		}
+		var b strings.Builder
+		if outLen > 0 {
+			b.Grow(outLen)
+		}
+		b.WriteString(s[:loc[0]])
+		b.WriteString(mask)
+		b.WriteString(s[loc[1]:])
+		out = b.String()
+		if out == s {
+			return "", false, true, matches, false
+		}
+		if c != nil {
+			c.values++
+		}
+		return out, true, true, matches, false
+	}
+	rawMatches, exceeded := r.findValuePatternMatchesBounded(s, arena)
 	if exceeded {
-		return "", true, true, nil, true
+		return "", true, true, jsonRegexMatches{}, true
 	}
-	if len(matches) == 0 {
-		return "", false, false, nil, false
+	if len(rawMatches) == 0 {
+		return "", false, false, jsonRegexMatches{}, false
 	}
 	mask := r.maskText()
 	matchedBytes := 0
-	for _, m := range matches {
+	for _, m := range rawMatches {
 		matchedBytes += m[1] - m[0]
 	}
-	outLen := len(s) - matchedBytes + len(matches)*len(mask)
+	outLen := len(s) - matchedBytes + len(rawMatches)*len(mask)
 	if arena != nil && !arena.reserveAlloc(outLen) {
-		return "", true, true, nil, true
+		return "", true, true, jsonRegexMatches{}, true
 	}
 	var b strings.Builder
 	if outLen > 0 {
 		b.Grow(outLen)
 	}
 	pos := 0
-	for _, m := range matches {
+	for _, m := range rawMatches {
 		b.WriteString(s[pos:m[0]])
 		b.WriteString(mask)
 		pos = m[1]
 	}
 	b.WriteString(s[pos:])
 	out = b.String()
-	if !needMatches {
-		matches = nil
+	if needMatches {
+		matches = jsonRegexMatches{multi: rawMatches}
 	}
 	if out == s {
 		return "", false, true, matches, false
