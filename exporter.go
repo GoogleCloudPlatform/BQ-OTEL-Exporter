@@ -1320,6 +1320,18 @@ func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.C
 	return e.writerOptions(target, authOpts, connPool, e.primaryEnableMultiplexing())
 }
 
+func (e *signalExporter) routedWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
+	// Each routed destination owns a dedicated managedwriter.Client so one
+	// cold destination's stalled GetWriteStream RPC cannot hold a shared
+	// client mutex across sibling destinations. Size each per-destination
+	// gRPC connection pool to its stream pool size (default 1) instead of
+	// multiplying write.connection_pool_size across up to max_destinations
+	// clients, and disable multiplexing so every stream slot uses an
+	// independent simplex connection.
+	connPool := max(1, e.cfg.Write.StreamPoolSize)
+	return e.writerOptions(target, authOpts, connPool, false)
+}
+
 func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
 	// The quarantine writer opens strictly one stream slot, so right-size its
 	// gRPC connection pool to 1 and honor write.enable_multiplexing directly.
@@ -1505,12 +1517,15 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	if err != nil {
 		return err
 	}
-	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
-	if err != nil {
-		return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
-	}
-	if client != nil {
-		e.client = client
+	var client *managedwriter.Client
+	if !e.routingEnabled() {
+		client, err = newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
+		if err != nil {
+			return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
+		}
+		if client != nil {
+			e.client = client
+		}
 	}
 
 	enc, err := protoenc.New(e.schema)
@@ -1575,12 +1590,20 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		for _, dest := range e.routeTable {
 			allowedDests = append(allowedDests, dest)
 		}
-		routedPool := bqi.NewRouter(lifetimeCtx, client, bqi.RouterOptions{
+		clientFactory := newManagedWriterClient
+		routedPool := bqi.NewRouter(lifetimeCtx, nil, bqi.RouterOptions{
 			Base:                baseWriterOpts,
 			MaxDestinations:     e.cfg.Routing.MaxDestinations,
 			IdleTTL:             e.cfg.Routing.IdleTTL,
 			AllowedDestinations: allowedDests,
 			Now:                 e.writerNow,
+			NewClient: func(wCtx context.Context, _ bqi.DestinationKey) (*managedwriter.Client, error) {
+				c, cErr := clientFactory(wCtx, e.cfg.Project, e.routedWriterOptions(writerTarget, writerAuth)...)
+				if cErr != nil {
+					return nil, fmt.Errorf("creating BigQuery Storage Write client: %w", cErr)
+				}
+				return c, nil
+			},
 		})
 		e.writerMu.Lock()
 		e.router = routedPool
@@ -1920,11 +1943,11 @@ type appendDecision struct {
 func (e *signalExporter) appendEncoded(
 	ctx context.Context, encoded [][]byte, keptIndex []int, opID string,
 ) appendDecision {
-	return e.appendEncodedWith(ctx, e.activeWriter(), e.tableID(), encoded, keptIndex, opID)
+	return e.appendEncodedWith(ctx, e.activeWriter(), e.tableID(), "", encoded, keptIndex, opID)
 }
 
 func (e *signalExporter) appendEncodedWith(
-	ctx context.Context, w rowAppender, destID string, encoded [][]byte, keptIndex []int, opID string,
+	ctx context.Context, w rowAppender, destID, intendedDest string, encoded [][]byte, keptIndex []int, opID string,
 ) appendDecision {
 	if len(encoded) == 0 {
 		return appendDecision{}
@@ -2025,6 +2048,21 @@ func (e *signalExporter) appendEncodedWith(
 			if len(retryable) > 0 {
 				e.tel.RecordRejected(ctx, signal, string(transform.ReasonRequestPermanent), len(retryable), routeMode)
 				detail := v.Label + ": " + out.Err.Error()
+				if e.routingEnabled() || intendedDest != "" {
+					// Never copy raw out.Err.Error() into quarantine error_message on
+					// routed destinations: stream-open and append errors embed the raw
+					// project.dataset.table path, which can leak a blocked or
+					// pseudonymized routing attribute. Use the bounded error label and
+					// the already-sanitized intendedDest instead.
+					errLabel := v.Label
+					if errLabel == "" {
+						errLabel = bqi.LabelUnknown
+					}
+					detail = "permanent write failure (" + errLabel + ")"
+					if intendedDest != "" {
+						detail += ": " + intendedDest
+					}
+				}
 				for _, origIdx := range retryable {
 					rowErrors = append(rowErrors, transform.QuarantineEntry{
 						Rejection: transform.Rejection{Index: origIdx, Reason: transform.ReasonRequestPermanent},

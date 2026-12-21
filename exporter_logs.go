@@ -121,7 +121,7 @@ func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender 
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalLogs, time.Since(transformStart))
 
-	decision := e.appendEncodedWith(ctx, appender, destID, encoded, recordIndex, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, recordIndex, opID)
 	decision, retryableOffloadIndices := e.mergeOutcomeWithOffloadFailures(ctx, destID, decision, offloadFailures, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {

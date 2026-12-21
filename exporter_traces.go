@@ -105,7 +105,7 @@ func (e *tracesExporter) pushTraceBatch(ctx context.Context, td ptrace.Traces, a
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalSpans, time.Since(transformStart))
 
-	decision := e.appendEncodedWith(ctx, appender, destID, encoded, spanIndex, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, spanIndex, opID)
 	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, destID, decision, offloadFailures, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {

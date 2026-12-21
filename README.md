@@ -210,7 +210,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.hmac_key_id`         | —                     | Experimental. Optional label (1 to 32 ASCII letters, digits, `_`, or `-`) written into every pseudonym, so a key rotation is visible in the data. |
 | `routing.from_resource_attribute` | —                   | Experimental. Resource attribute key selecting an allowlisted destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants (`route_mode="dynamic"`). Empty disables routing. See [Dynamic routing](#dynamic-routing). |
 | `routing.allowed_destinations`  | —                     | Experimental. Explicit allowlist of destination datasets (`alias`, `project`, `dataset`, and optional `traces_table`, `logs_table`, `metrics_table`) required when `routing.from_resource_attribute` is set; wildcards are rejected. |
-| `routing.max_destinations`      | `64`                  | Experimental. Upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool, capping open streams at `max_destinations * write.stream_pool_size` over one shared `managedwriter.Client`. |
+| `routing.max_destinations`      | `64`                  | Experimental. Per-signal upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool; each active destination owns a dedicated simplex `managedwriter.Client` (closed on eviction or shutdown), capping open streams at `max_destinations * write.stream_pool_size` per enabled signal. |
 | `routing.idle_ttl`              | `15m`                 | Experimental. Idle window after which unused dynamic routing writers are evicted and closed. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
@@ -484,7 +484,11 @@ exporters:
 ```
 
 - **Match key, trust boundary, and per-signal tables.** Each entry matches `alias` when set, or
-  `project.dataset` otherwise. Wildcards (`*`) are rejected. Ensure the routing
+  `project.dataset` otherwise. Wildcards (`*`) and case-only destination
+  collisions (within the same signal, across signals, or against
+  `quarantine.table`) are rejected at validation time, while exact identical
+  `(project, dataset, table)` aliases for the same signal share a single pooled
+  writer. Ensure the routing
   resource attribute (`routing.from_resource_attribute`) is stamped or verified
   by a trusted collector processor or ingress gateway rather than untrusted
   client telemetry so one tenant cannot steer its rows into another allowlisted
@@ -497,15 +501,17 @@ exporters:
   `quarantine.enabled` is `true`, written to the exporter's single configured
   `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
   intended-destination metadata in `raw_attributes`.
-- **Bounded per-signal LRU writer pool, simplex per-destination streams, concurrent partitioning, and lazy preparation.**
-  Each enabled signal (traces, logs, metrics) maintains its own shared
-  `managedwriter.Client` (with connection multiplexing disabled so destinations
-  in the same BigQuery location use independent simplex streams and cannot
-  share a stalled multiplexed connection) and LRU router capped at
-  `routing.max_destinations` live writers (at most
+- **Bounded per-signal LRU writer pool, dedicated per-destination clients, concurrent partitioning, and lazy preparation.**
+  Each enabled signal (traces, logs, metrics) maintains its own LRU router
+  capped at `routing.max_destinations` live writers (at most
   `max_destinations * write.stream_pool_size` streams per enabled signal),
   evicting only idle writers and expiring unused entries after
-  `routing.idle_ttl`. Within a multi-tenant batch, distinct destination
+  `routing.idle_ttl`. Each active destination owns a dedicated simplex
+  `managedwriter.Client` (connection multiplexing disabled, gRPC connection pool
+  sized to `write.stream_pool_size`, closed automatically on eviction or
+  shutdown) so neither a stalled `AppendRows` stream nor a stalled cold
+  `GetWriteStream` RPC for one destination can block sibling destinations.
+  Within a multi-tenant batch, distinct destination
   partitions are pushed concurrently (bounded concurrency) so one stalled or
   failing destination does not head-of-line block healthy co-batched tenants.
   Each physical destination table is lazily validated (or reconciled when

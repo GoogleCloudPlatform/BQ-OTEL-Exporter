@@ -5,6 +5,7 @@ package bigquery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -1000,9 +1001,9 @@ func TestRouterGovernorBoundsAndPruning(t *testing.T) {
 	})
 }
 
-// NB2 (R4): Three simultaneous Acquire calls for the SAME uncached destination
-// on a full idle pool must coalesce behind one in-flight opener and evict at
-// most 1 idle writer (instead of evicting 3 idle writers).
+// Three simultaneous Acquire calls for the SAME uncached destination on a full
+// idle pool must coalesce behind one in-flight opener and evict at most 1 idle
+// writer (instead of evicting 3 idle writers).
 func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
@@ -1134,9 +1135,9 @@ func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 	assert.Equal(t, 3, r.Len())
 }
 
-// P2-1 (R4b): When the opener for an uncached destination exits on ctx.Done()
-// while its LRU victim's CloseContext is still running, the promoted waiter
-// must inherit the in-flight eviction rather than evicting a second idle writer.
+// When the opener for an uncached destination exits on ctx.Done() while its
+// LRU victim's CloseContext is still running, the promoted waiter must inherit
+// the in-flight eviction rather than evicting a second idle writer.
 func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 	t.Run("promoted_waiter_does_not_over_evict", func(t *testing.T) {
 		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
@@ -1375,4 +1376,254 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 		assert.Equal(t, 0, r.liveWriters, "liveWriters must drain to 0 on Close")
 		r.mu.Unlock()
 	})
+}
+
+// Router.CloseContext must surface close errors from writers that were held by
+// active leases when CloseContext started and closed asynchronously on Release.
+func TestRouterCloseContextSurfacesActiveLeaseCloseError(t *testing.T) {
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	sentinel := errors.New("deferred active-lease close boom")
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+			return &fakeRoutedWriter{
+				key: k,
+				onCloseCt: func(context.Context) error {
+					return sentinel
+				},
+			}
+		},
+	})
+
+	lease, err := r.Acquire(context.Background(), destA)
+	require.NoError(t, err)
+
+	closeErrCh := make(chan error, 1)
+	go func() {
+		closeErrCh <- r.CloseContext(context.Background())
+	}()
+
+	// Wait until CloseContext marks the router closed, then release the active lease.
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed
+	}, 2*time.Second, time.Millisecond)
+	lease.Release()
+
+	select {
+	case closeErr := <-closeErrCh:
+		require.ErrorIs(t, closeErr, sentinel)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Router.CloseContext")
+	}
+}
+
+// Acquire with an already-canceled context must return ctx.Err() immediately
+// without mutating LRU recency on cache hit or evicting idle writers on miss.
+func TestRouterAcquireWithCanceledContextDoesNotMutateLRUOrEvict(t *testing.T) {
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+	destC := DestinationKey{Project: "p", Dataset: "c", Table: "spans"}
+
+	var closeCountA, closeCountB atomic.Int32
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+			return &fakeRoutedWriter{
+				key: k,
+				onCloseCt: func(context.Context) error {
+					switch k {
+					case destA:
+						closeCountA.Add(1)
+					case destB:
+						closeCountB.Add(1)
+					}
+					return nil
+				},
+			}
+		},
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+
+	// Populate pool so destA is oldest (LRU back) and destB is newest (LRU front).
+	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+	require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Cache hit with canceled ctx must fail without promoting destA ahead of destB.
+	l, err := r.Acquire(canceledCtx, destA)
+	assert.Nil(t, l)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	r.mu.Lock()
+	backKey := r.lru.Back().Value.(*routerEntry).key
+	r.mu.Unlock()
+	assert.Equal(t, destA, backKey, "canceled Acquire on cache hit must not mutate LRU order")
+
+	// Cache miss on full pool with canceled ctx must fail without evicting any idle writer.
+	l, err = r.Acquire(canceledCtx, destC)
+	assert.Nil(t, l)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), closeCountA.Load(), "canceled Acquire on full pool must not evict destA")
+	assert.Equal(t, int32(0), closeCountB.Load(), "canceled Acquire on full pool must not evict destB")
+	assert.Equal(t, 2, r.Len())
+}
+
+// When SweepIdle is already closing an expired destination writer in the
+// background, an Acquire for a new uncached destination on a full pool must
+// wait for that pending TTL close rather than over-evicting a healthy idle writer.
+func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+	destC := DestinationKey{Project: "p", Dataset: "c", Table: "spans"}
+
+	now := time.Unix(1_700_000_000, 0)
+	var clockMu sync.Mutex
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	closeAStarted := make(chan struct{}, 1)
+	releaseCloseA := make(chan struct{})
+	var closeOnce sync.Once
+	var closeCountB atomic.Int32
+	capWaitHit := make(chan struct{}, 1)
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		IdleTTL:         10 * time.Second,
+		SweepInterval:   time.Hour,
+		Now:             nowFn,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+			return &fakeRoutedWriter{
+				key: k,
+				onCloseCt: func(context.Context) error {
+					switch k {
+					case destA:
+						select {
+						case closeAStarted <- struct{}{}:
+						default:
+						}
+						<-releaseCloseA
+					case destB:
+						closeCountB.Add(1)
+					}
+					return nil
+				},
+			}
+		},
+	})
+	r.onCapacityWait = func(dest DestinationKey) {
+		if dest == destC {
+			select {
+			case capWaitHit <- struct{}{}:
+			default:
+			}
+		}
+	}
+	defer func() {
+		closeOnce.Do(func() { close(releaseCloseA) })
+		require.NoError(t, r.Close())
+	}()
+
+	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+	advance(6 * time.Second)
+	require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+	advance(5 * time.Second) // destA is idle 11s (>= 10s IdleTTL), destB is idle 5s (< 10s).
+
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		r.SweepIdle(context.Background())
+	}()
+	select {
+	case <-closeAStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SweepIdle did not start closing expired destA")
+	}
+
+	cDone := make(chan error, 1)
+	go func() {
+		lease, err := r.Acquire(context.Background(), destC)
+		if lease != nil {
+			lease.Release()
+		}
+		cDone <- err
+	}()
+	select {
+	case <-capWaitHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("destC Acquire did not wait on pending TTL close")
+	}
+	assert.Equal(t, int32(0), closeCountB.Load(), "healthy non-expired destB must not be over-evicted while destA TTL close is in flight")
+
+	closeOnce.Do(func() { close(releaseCloseA) })
+	<-sweepDone
+	require.NoError(t, <-cDone)
+	assert.Equal(t, int32(0), closeCountB.Load(), "healthy destB must remain resident after destC acquires the freed slot")
+	assert.Equal(t, 2, r.Len())
+}
+
+// When RouterOptions.NewClient fails on a cache miss, Router must remove the
+// placeholder entry, release its liveWriters slot, propagate the error to any
+// concurrent waiter, and allow subsequent retries to succeed cleanly.
+func TestRouterNewClientErrorCleansUpEntryAndWakesWaiters(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	boom := errors.New("client dial boom")
+	var attempts atomic.Int32
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 1,
+		NewClient: func(_ context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+			if attempts.Add(1) == 1 {
+				return nil, boom
+			}
+			return nil, nil
+		},
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{
+				key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
+			}
+		},
+	})
+	defer func() { require.NoError(t, r.Close()) }()
+
+	lease, err := r.Acquire(context.Background(), destA)
+	require.Nil(t, lease)
+	require.ErrorIs(t, err, boom)
+
+	r.mu.Lock()
+	assert.Empty(t, r.entries)
+	assert.Empty(t, r.opening)
+	assert.Equal(t, 0, r.liveWriters)
+	r.mu.Unlock()
+
+	// Subsequent Acquire for destA must succeed using the freed capacity slot.
+	lease2, err := r.Acquire(context.Background(), destA)
+	require.NoError(t, err)
+	require.NotNil(t, lease2)
+	lease2.Release()
+	assert.Equal(t, 1, r.Len())
 }

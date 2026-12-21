@@ -145,6 +145,12 @@ type WriterOptions struct {
 	// run long outages in virtual time.
 	Now func() time.Time
 
+	// OwnedClient instructs Writer to close client when CloseContext finishes
+	// draining all stream generations, constructors, and pending results.
+	// Router sets this for per-destination managedwriter.Client instances so
+	// eviction and shutdown never leak gRPC connection pools.
+	OwnedClient bool
+
 	// recreate optionally supplies an externally owned recreation governor so a
 	// destination's cooldown, single-recreate allowance, and RetryHorizon
 	// survive LRU/idle writer eviction in Router.
@@ -210,6 +216,7 @@ type appendResult interface {
 type Writer struct {
 	opts        WriterOptions
 	factory     streamFactory
+	ownedClient io.Closer
 	lifetimeCtx context.Context
 	ownedCtx    context.Context
 	ownedCancel context.CancelFunc
@@ -437,8 +444,13 @@ func NewWriter(
 	if opts.Descriptor != nil {
 		descriptorWireBytes = descriptorProtoSize(opts.Descriptor)
 	}
+	var ownedClient io.Closer
+	if opts.OwnedClient && client != nil {
+		ownedClient = client
+	}
 	w := &Writer{
 		opts:                      opts,
+		ownedClient:               ownedClient,
 		lifetimeCtx:               lifetimeCtx,
 		multiplexed:               multiplexed,
 		descriptorWireBytes:       descriptorWireBytes,
@@ -3812,6 +3824,11 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 		w.appendWG.Wait()
 		w.drainWG.Wait()
 		w.teardownWG.Wait()
+		if w.ownedClient != nil {
+			if err := w.ownedClient.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		err := errors.Join(errs...)
 		w.mu.Lock()
 		w.closeErr = err

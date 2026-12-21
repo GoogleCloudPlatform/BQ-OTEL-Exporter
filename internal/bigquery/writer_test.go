@@ -11624,7 +11624,7 @@ func TestSharedBackpressureRecoveryWakesSiblingWriterPromptly(t *testing.T) {
 				waiterDone <- wB.Append(waiterCtx, [][]byte{row})
 			}()
 
-			// Let Writer B's second append enter its slot wait on the reduced window.
+			// Let Writer B's waiter append enter its slot wait on the reduced window.
 			time.Sleep(30 * time.Millisecond)
 
 			// Advance past RecoveryInterval and record a clean ack on Writer A.
@@ -11638,22 +11638,34 @@ func TestSharedBackpressureRecoveryWakesSiblingWriterPromptly(t *testing.T) {
 			}
 
 			// Writer B's parked waiter must wake up promptly while Writer B's
-			// original in-flight requests are STILL blocked.
+			// original in-flight requests are STILL blocked. Because the fake
+			// stream acknowledges synchronously after closing wokenDispatched,
+			// waiterDone can become ready alongside wokenDispatched; check
+			// wokenDispatched first when waiterDone wins the select tie.
+			var outB AppendOutcome
+			var gotOutB bool
 			select {
 			case <-wokenDispatched:
-			case outB := <-waiterDone:
-				t.Fatalf("Writer B waiter exited without dispatching (outcome=%+v)", outB)
+			case outB = <-waiterDone:
+				gotOutB = true
+				select {
+				case <-wokenDispatched:
+				default:
+					t.Fatalf("Writer B waiter exited without dispatching (outcome=%+v)", outB)
+				}
 			case <-time.After(400 * time.Millisecond):
 				t.Fatal("Writer B waiter did not wake promptly on sibling Writer A backpressure recovery")
 			}
 
-			select {
-			case outB := <-waiterDone:
-				if outB.Err != nil || outB.AcknowledgedRows != 1 {
-					t.Fatalf("Writer B woken append outcome = %+v, want acknowledged 1 row", outB)
+			if !gotOutB {
+				select {
+				case outB = <-waiterDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for woken Writer B append to complete")
 				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for woken Writer B append to complete")
+			}
+			if outB.Err != nil || outB.AcknowledgedRows != 1 {
+				t.Fatalf("Writer B woken append outcome = %+v, want acknowledged 1 row", outB)
 			}
 
 			releaseOnce()

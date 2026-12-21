@@ -111,7 +111,7 @@ func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metric
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalMetrics, time.Since(transformStart))
 
-	decision := e.appendEncodedWith(ctx, appender, destID, encoded, pointIndex, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, pointIndex, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
 		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToPoint, decision.rowErrors, intendedDest, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {

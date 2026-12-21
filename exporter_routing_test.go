@@ -2455,19 +2455,42 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 	cfg.Endpoint.WithoutAuthentication = true
 	require.NoError(t, cfg.Validate())
 
+	origNewClient := newManagedWriterClient
+	t.Cleanup(func() { newManagedWriterClient = origNewClient })
+	var (
+		clientsMu      sync.Mutex
+		createdClients []*managedwriter.Client
+	)
+	newManagedWriterClient = func(ctx context.Context, projectID string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+		c, cErr := origNewClient(ctx, projectID, opts...)
+		if cErr == nil && c != nil {
+			clientsMu.Lock()
+			createdClients = append(createdClients, c)
+			clientsMu.Unlock()
+		}
+		return c, cErr
+	}
+
 	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	t.Cleanup(func() { require.NoError(t, exp.shutdown(context.Background())) })
 
-	primaryClient, ok := exp.client.(*managedwriter.Client)
-	require.True(t, ok, "primary client = %T, want *managedwriter.Client", exp.client)
-	assert.False(t, unexportedBool(t, primaryClient, "cfg", "useMultiplex"),
-		"dynamic routing must disable multiplexing on the shared primary managedwriter.Client")
+	assert.Nil(t, exp.client, "dynamic routing must not open an unused shared primary client")
 
 	// Warm both same-location tenants.
 	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
 	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-b-proj.otel_b", 2)))
+
+	clientsMu.Lock()
+	gotClients := append([]*managedwriter.Client(nil), createdClients...)
+	clientsMu.Unlock()
+	require.Len(t, gotClients, 2, "each active routed destination must own a dedicated managedwriter.Client")
+	assert.NotSame(t, gotClients[0], gotClients[1], "distinct destinations must not share one managedwriter.Client")
+	for _, c := range gotClients {
+		assert.False(t, unexportedBool(t, c, "cfg", "useMultiplex"),
+			"dynamic routing must disable multiplexing on each per-destination managedwriter.Client")
+	}
 
 	// Stall tenant-a's current stream while keeping tenant-b warm and idle on the same location.
 	fakeSrv.stallTenantA.Store(true)
@@ -2499,9 +2522,9 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 		"tenant-a must recover on a fresh stream even while idle tenant-b remains warm on the same location")
 }
 
-// Blocking #3 (i): A transient dataset GET 503 under auto_create must be
-// returned as retryable without proceeding to table DDL (which would 404 on
-// the missing dataset and poison destNegCache / permanently drop rows).
+// A transient dataset GET 503 under auto_create must be returned as retryable
+// without proceeding to table DDL (which would 404 on the missing dataset and
+// poison destNegCache / permanently drop rows).
 func TestDynamicRoutingTransientDatasetGet503RetriesAndSucceedsUnderAutoCreate(t *testing.T) {
 	origAdmin := newDestinationAdmin
 	t.Cleanup(func() { newDestinationAdmin = origAdmin })
@@ -3452,10 +3475,10 @@ func mustBQSchemaForTest(t *testing.T, ts *storagepb.TableSchema) bq.Schema {
 
 var _ = (*storagepb.TableSchema)(nil)
 
-// Blocking #1 (R4): Retryable HTTP 400 BigQuery job/storage errors (such as
-// jobBackendError and storageUnusable from search-index DDL / jobs.getQueryResults)
-// must stay transient, bypass destNegCache, and succeed on retry, while genuine
-// HTTP 400 invalid errors remain permanent and enter destNegCache.
+// Retryable HTTP 400 BigQuery job/storage errors (such as jobBackendError and
+// storageUnusable from search-index DDL / jobs.getQueryResults) must stay
+// transient, bypass destNegCache, and succeed on retry, while genuine HTTP 400
+// invalid errors remain permanent and enter destNegCache.
 func TestDynamicRoutingHTTP400JobBackendAndStorageUnusableRetryOnSearchIndex(t *testing.T) {
 	retryCases := []struct {
 		name   string
@@ -3574,11 +3597,10 @@ func TestDynamicRoutingHTTP400JobBackendAndStorageUnusableRetryOnSearchIndex(t *
 	})
 }
 
-// Blocking #2 (R4): With quarantine.metadata_only=true and redaction OFF,
-// raw unmatched resource attribute values must NEVER be persisted into
-// error_message, raw_payload, or raw_attributes across spans, logs, and metrics,
-// while operator-config matched destinations on permanent prep errors retain
-// their config destination safely.
+// With quarantine.metadata_only=true and redaction OFF, raw unmatched resource
+// attribute values must never be persisted into error_message, raw_payload, or
+// raw_attributes across spans, logs, and metrics, while operator-config matched
+// destinations on permanent prep errors retain their config destination safely.
 func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *testing.T) {
 	const sensitiveVal = "customer-ssn-123-45-6789"
 	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
@@ -3708,7 +3730,7 @@ func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *tes
 	})
 }
 
-// NB1 (R4): When redaction.blocked_keys masks the route attribute or
+// When redaction.blocked_keys masks the route attribute or
 // routing.intended_destination, permanent destination-preparation quarantine
 // rows must not repeat the unredacted project.dataset.table in error_message
 // or raw_attributes.
@@ -3772,9 +3794,9 @@ func TestDynamicRoutingMaskedRouteKeyDoesNotLeakDestinationInQuarantineDetail(t 
 	}
 }
 
-// NB3 (R4): When quarantine is disabled, unmatched resource groups are dropped
-// and accounted for without copying unmatched pdata, while matched partitions
-// still deliver cleanly across spans, logs, and metrics.
+// When quarantine is disabled, unmatched resource groups are dropped and
+// accounted for without copying unmatched pdata, while matched partitions still
+// deliver cleanly across spans, logs, and metrics.
 func TestDynamicRoutingSkipsUnmatchedCopyWhenQuarantineDisabled(t *testing.T) {
 	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
 	cfg := routingTestConfig(false, false)
@@ -3841,7 +3863,7 @@ func TestDynamicRoutingSkipsUnmatchedCopyWhenQuarantineDisabled(t *testing.T) {
 	assert.Equal(t, int64(1), unmatchedRejected)
 }
 
-// P1-1 (R4b): Exact identical (project, dataset, table) aliases share a single
+// Exact identical (project, dataset, table) aliases share a single
 // DestinationKey/writer, while case-only collisions are rejected at Validate()
 // and never silently case-folded across tenants at runtime.
 func TestDynamicRoutingExactDuplicateAllowlistSharesSingleWriterAndNeverFoldsCase(t *testing.T) {
@@ -3936,4 +3958,357 @@ func TestDynamicRoutingExactDuplicateAllowlistSharesSingleWriterAndNeverFoldsCas
 		assert.Equal(t, "acme", exp.routeTable["shared-proj.acme"].Dataset)
 		assert.NotEqual(t, exp.routeTable["shared-proj.Acme"], exp.routeTable["shared-proj.acme"])
 	})
+}
+
+// Routed permanent write/stream-open failures must never copy raw out.Err.Error()
+// (which embeds project.dataset.table) into quarantine error_message, so a
+// blocked or pseudonymized routing attribute cannot leak into any quarantine
+// field across traces, logs, or metrics in either structured or metadata_only mode.
+func TestDynamicRoutingPermanentWriteFailureDoesNotLeakBlockedRouteInQuarantineErrorMessage(t *testing.T) {
+	const (
+		secretProj = "tenant-secret-proj"
+		secretDS   = "secret_acme_ds"
+		routeVal   = secretProj + "." + secretDS
+	)
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+
+	modes := []struct {
+		name         string
+		metadataOnly bool
+		pseudonymize bool
+	}{
+		{name: "structured_blocked_key", metadataOnly: false, pseudonymize: false},
+		{name: "metadata_only_blocked_key", metadataOnly: true, pseudonymize: false},
+		{name: "structured_pseudonymize_key", metadataOnly: false, pseudonymize: true},
+		{name: "metadata_only_pseudonymize_key", metadataOnly: true, pseudonymize: true},
+	}
+
+	errCases := []struct {
+		name  string
+		label string
+		err   error
+	}{
+		{
+			name:  "permanent_stream_open",
+			label: bqi.LabelPermission,
+			err:   fmt.Errorf("creating stream for projects/%s/datasets/%s/tables/otel_spans: rpc error: code = PermissionDenied desc = permission denied on %s.%s", secretProj, secretDS, secretProj, secretDS),
+		},
+		{
+			name:  "permanent_append",
+			label: bqi.LabelInvalidArgument,
+			err:   fmt.Errorf("append to projects/%s/datasets/%s/tables/otel_spans failed: invalid request for %s.%s.otel_spans", secretProj, secretDS, secretProj, secretDS),
+		},
+	}
+
+	buildCfg := func(metadataOnly, pseudonymize bool) *Config {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Quarantine.Enabled = true
+		cfg.Quarantine.MetadataOnly = metadataOnly
+		cfg.Redaction.Enabled = true
+		if pseudonymize {
+			cfg.Redaction.PseudonymizeKeys = []string{"tenant.id"}
+			cfg.Redaction.HMACKey = "0123456789abcdef0123456789abcdef"
+		} else {
+			cfg.Redaction.BlockedKeys = []string{"tenant.id"}
+		}
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       4,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{
+					Project: secretProj,
+					Dataset: secretDS,
+				},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		return cfg
+	}
+
+	assertNoLeak := func(t *testing.T, qCap *capturingAppender, qDesc *descriptorpb.DescriptorProto) {
+		t.Helper()
+		qCap.mu.Lock()
+		batches := append([][][]byte(nil), qCap.batches...)
+		qCap.mu.Unlock()
+		require.NotEmpty(t, batches, "expected quarantined row")
+		for _, batch := range batches {
+			for _, wire := range batch {
+				row := decodeDynamicRow(t, qDesc, wire)
+				assert.Equal(t, "REQUEST_PERMANENT", row["error_code"])
+				for fieldName, val := range row {
+					s, ok := val.(string)
+					if !ok {
+						continue
+					}
+					assert.NotContains(t, s, secretProj, "quarantine field %s must not leak secret project", fieldName)
+					assert.NotContains(t, s, secretDS, "quarantine field %s must not leak secret dataset", fieldName)
+				}
+			}
+		}
+	}
+
+	for _, mode := range modes {
+		for _, ec := range errCases {
+			t.Run("traces_"+mode.name+"_"+ec.name, func(t *testing.T) {
+				cfg := buildCfg(mode.metadataOnly, mode.pseudonymize)
+				exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				require.NoError(t, err)
+				enc, err := protoenc.New(exp.schema)
+				require.NoError(t, err)
+				exp.enc = enc
+				qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+				require.NoError(t, err)
+				qCap := &capturingAppender{}
+				exp.quarantineEnc = qEnc
+				exp.quarantine = qCap
+				fr := newFakeSignalRouter()
+				dest := bqi.DestinationKey{Project: secretProj, Dataset: secretDS, Table: cfg.Traces.Table}
+				fr.onAppend = func(_ context.Context, gotDest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+					if gotDest == dest {
+						return bqi.AppendOutcome{
+							Err:     ec.err,
+							Verdict: bqi.Verdict{Class: bqi.Permanent, Owner: bqi.OwnerExporterHelper, Label: ec.label},
+						}
+					}
+					return bqi.AppendOutcome{}
+				}
+				exp.router = fr
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+				td := ptrace.NewTraces()
+				rs := td.ResourceSpans().AppendEmpty()
+				rs.Resource().Attributes().PutStr("tenant.id", routeVal)
+				sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				sp.SetTraceID([16]byte{1})
+				sp.SetSpanID([8]byte{1})
+				sp.SetStartTimestamp(now)
+				sp.SetEndTimestamp(now)
+				sp.SetName("perm-fail-span")
+
+				err = exp.pushTraceData(context.Background(), td)
+				require.Error(t, err)
+				assert.True(t, consumererror.IsPermanent(err))
+				assertNoLeak(t, qCap, qEnc.Descriptor())
+			})
+
+			t.Run("logs_"+mode.name+"_"+ec.name, func(t *testing.T) {
+				cfg := buildCfg(mode.metadataOnly, mode.pseudonymize)
+				exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				require.NoError(t, err)
+				enc, err := protoenc.New(exp.schema)
+				require.NoError(t, err)
+				exp.enc = enc
+				qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+				require.NoError(t, err)
+				qCap := &capturingAppender{}
+				exp.quarantineEnc = qEnc
+				exp.quarantine = qCap
+				fr := newFakeSignalRouter()
+				dest := bqi.DestinationKey{Project: secretProj, Dataset: secretDS, Table: cfg.Logs.Table}
+				fr.onAppend = func(_ context.Context, gotDest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+					if gotDest == dest {
+						return bqi.AppendOutcome{
+							Err:     ec.err,
+							Verdict: bqi.Verdict{Class: bqi.Permanent, Owner: bqi.OwnerExporterHelper, Label: ec.label},
+						}
+					}
+					return bqi.AppendOutcome{}
+				}
+				exp.router = fr
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+				ld := plog.NewLogs()
+				rl := ld.ResourceLogs().AppendEmpty()
+				rl.Resource().Attributes().PutStr("tenant.id", routeVal)
+				lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				lr.SetTimestamp(now)
+				lr.Body().SetStr("perm-fail-log")
+
+				err = exp.pushLogData(context.Background(), ld)
+				require.Error(t, err)
+				assert.True(t, consumererror.IsPermanent(err))
+				assertNoLeak(t, qCap, qEnc.Descriptor())
+			})
+
+			t.Run("metrics_"+mode.name+"_"+ec.name, func(t *testing.T) {
+				cfg := buildCfg(mode.metadataOnly, mode.pseudonymize)
+				exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				require.NoError(t, err)
+				enc, err := protoenc.New(exp.schema)
+				require.NoError(t, err)
+				exp.enc = enc
+				qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+				require.NoError(t, err)
+				qCap := &capturingAppender{}
+				exp.quarantineEnc = qEnc
+				exp.quarantine = qCap
+				fr := newFakeSignalRouter()
+				dest := bqi.DestinationKey{Project: secretProj, Dataset: secretDS, Table: cfg.Metrics.Table}
+				fr.onAppend = func(_ context.Context, gotDest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+					if gotDest == dest {
+						return bqi.AppendOutcome{
+							Err:     ec.err,
+							Verdict: bqi.Verdict{Class: bqi.Permanent, Owner: bqi.OwnerExporterHelper, Label: ec.label},
+						}
+					}
+					return bqi.AppendOutcome{}
+				}
+				exp.router = fr
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+				md := pmetric.NewMetrics()
+				rm := md.ResourceMetrics().AppendEmpty()
+				rm.Resource().Attributes().PutStr("tenant.id", routeVal)
+				m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+				m.SetName("perm_fail_metric")
+				dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+				dp.SetTimestamp(now)
+				dp.SetIntValue(1)
+
+				err = exp.pushMetricsData(context.Background(), md)
+				require.Error(t, err)
+				assert.True(t, consumererror.IsPermanent(err))
+				assertNoLeak(t, qCap, qEnc.Descriptor())
+			})
+		}
+	}
+}
+
+type coldStreamStallFakeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	tenantAGetStreamStarted chan struct{}
+	tenantAStartOnce        sync.Once
+	releaseTenantA          chan struct{}
+	tenantBAppends          atomic.Int32
+}
+
+func (s *coldStreamStallFakeServer) GetWriteStream(
+	ctx context.Context, req *storagepb.GetWriteStreamRequest,
+) (*storagepb.WriteStream, error) {
+	if strings.Contains(req.GetName(), "spans_a") {
+		s.tenantAStartOnce.Do(func() { close(s.tenantAGetStreamStarted) })
+		select {
+		case <-s.releaseTenantA:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &storagepb.WriteStream{
+		Name:     req.GetName(),
+		Location: "us",
+	}, nil
+}
+
+func (s *coldStreamStallFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	var streamTable string
+	for {
+		req, err := srv.Recv()
+		if err != nil {
+			return nil
+		}
+		if ws := req.GetWriteStream(); ws != "" {
+			streamTable = ws
+		}
+		if strings.Contains(streamTable, "otel_b") {
+			s.tenantBAppends.Add(1)
+		}
+		if err := srv.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+// Each routed destination owns a dedicated managedwriter.Client so a stalled
+// GetWriteStream RPC for one cold tenant cannot hold a shared client mutex and
+// block a healthy co-batched cold tenant from opening its stream and appending.
+func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatchedTenant(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fakeSrv := &coldStreamStallFakeServer{
+		tenantAGetStreamStarted: make(chan struct{}),
+		releaseTenantA:          make(chan struct{}),
+	}
+	grpcSrv := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = grpcSrv.Serve(lis)
+	}()
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
+		grpcSrv.Stop()
+		<-served
+		_ = lis.Close()
+	})
+
+	cfg := routingTestConfig(false, false)
+	cfg.Endpoint.URL = lis.Addr().String()
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	require.NoError(t, cfg.Validate())
+
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
+		require.NoError(t, exp.shutdown(context.Background()))
+	})
+
+	// Push cold tenant-a first in a goroutine so its GetWriteStream RPC is
+	// demonstrably in flight and stalled before cold tenant-b arrives.
+	aCtx, aCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer aCancel()
+	aDone := make(chan error, 1)
+	go func() {
+		aDone <- exp.pushTraceData(aCtx, makeSingleTenantSpan("tenant-a", 1))
+	}()
+	select {
+	case <-fakeSrv.tenantAGetStreamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tenant-a GetWriteStream did not reach fake server")
+	}
+
+	// While tenant-a is stalled inside GetWriteStream, push a co-batched batch
+	// targeting cold tenant-b alongside tenant-a: tenant-b must open its cold
+	// stream and acknowledge immediately without waiting on tenant-a.
+	bCtx, bCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer bCancel()
+	require.NoError(t, exp.pushTraceData(bCtx, makeSingleTenantSpan("tenant-b-proj.otel_b", 2)),
+		"cold healthy tenant-b must not block behind tenant-a's stalled GetWriteStream")
+	assert.Equal(t, int32(1), fakeSrv.tenantBAppends.Load(),
+		"tenant-b append must be acknowledged while tenant-a GetWriteStream is still stalled")
+
+	// Also verify a single co-batched push containing both stalled tenant-a and
+	// healthy tenant-b delivers tenant-b and only returns tenant-a for retry.
+	mixCtx, mixCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer mixCancel()
+	mixed := ptrace.NewTraces()
+	makeSingleTenantSpan("tenant-a", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+	makeSingleTenantSpan("tenant-b-proj.otel_b", 4).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+	mixErr := exp.pushTraceData(mixCtx, mixed)
+	require.Error(t, mixErr)
+	var te consumererror.Traces
+	require.True(t, errors.As(mixErr, &te), "expected partial retry consumererror.Traces")
+	assert.Equal(t, 1, te.Data().SpanCount(), "only stalled tenant-a should be returned for retry")
+	assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "co-batched tenant-b must succeed")
+
+	require.Error(t, <-aDone)
+
+	// Unblock tenant-a and verify shutdown closes all per-destination clients cleanly.
+	releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
 }
