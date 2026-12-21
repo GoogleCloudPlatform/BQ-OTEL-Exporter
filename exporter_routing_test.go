@@ -1039,6 +1039,7 @@ type routingFakeAdmin struct {
 	onTableMetadata    func(id string) (*bq.TableMetadata, error)
 	onTableMetadataCtx func(ctx context.Context, id string) (*bq.TableMetadata, error)
 	onCreateTable      func(id string, md *bq.TableMetadata) error
+	onRunDDL           func(ctx context.Context, ddl string) error
 	onClose            func() error
 }
 
@@ -1075,7 +1076,12 @@ func (a *routingFakeAdmin) UpdateTable(context.Context, string, bq.TableMetadata
 func (a *routingFakeAdmin) RoutineMetadata(context.Context, string) (*bq.RoutineMetadata, error) {
 	return nil, &googleapi.Error{Code: 404, Message: "not found"}
 }
-func (a *routingFakeAdmin) RunDDL(context.Context, string) error { return nil }
+func (a *routingFakeAdmin) RunDDL(ctx context.Context, ddl string) error {
+	if a.onRunDDL != nil {
+		return a.onRunDDL(ctx, ddl)
+	}
+	return nil
+}
 func (a *routingFakeAdmin) Close() error {
 	if a.onClose != nil {
 		return a.onClose()
@@ -1624,6 +1630,72 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			err:       status.Error(codes.PermissionDenied, "Access Denied: Table p:d.t"),
 			wantPerm:  true,
 			wantLabel: bqi.LabelPermission,
+		},
+		{
+			name: "http_400_jobBackendError_is_transient_unavailable",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Backend error during job execution",
+				Errors:  []googleapi.ErrorItem{{Reason: "jobBackendError", Message: "Backend error"}},
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "http_400_storageUnusable_is_transient_unavailable",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Storage temporarily unusable",
+				Errors:  []googleapi.ErrorItem{{Reason: "storageUnusable", Message: "Storage temporarily unusable"}},
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "http_400_jobInternalError_is_transient_internal",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Internal job error",
+				Errors:  []googleapi.ErrorItem{{Reason: "jobInternalError", Message: "Internal job error"}},
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelInternal,
+		},
+		{
+			name: "http_400_tableUnavailable_is_transient_unavailable",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Table temporarily unavailable",
+				Errors:  []googleapi.ErrorItem{{Reason: "tableUnavailable", Message: "Table temporarily unavailable"}},
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
+		},
+		{
+			name: "http_400_invalid_remains_permanent",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Invalid table schema",
+				Errors:  []googleapi.ErrorItem{{Reason: "invalid", Message: "Invalid table schema"}},
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name: "http_400_invalidQuery_remains_permanent",
+			err: &googleapi.Error{
+				Code:    400,
+				Message: "Syntax error in DDL",
+				Errors:  []googleapi.ErrorItem{{Reason: "invalidQuery", Message: "Syntax error in DDL"}},
+			},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_400_bare_remains_permanent",
+			err:       &googleapi.Error{Code: 400, Message: "Bad Request"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
 		},
 	}
 
@@ -3379,3 +3451,489 @@ func mustBQSchemaForTest(t *testing.T, ts *storagepb.TableSchema) bq.Schema {
 }
 
 var _ = (*storagepb.TableSchema)(nil)
+
+// Blocking #1 (R4): Retryable HTTP 400 BigQuery job/storage errors (such as
+// jobBackendError and storageUnusable from search-index DDL / jobs.getQueryResults)
+// must stay transient, bypass destNegCache, and succeed on retry, while genuine
+// HTTP 400 invalid errors remain permanent and enter destNegCache.
+func TestDynamicRoutingHTTP400JobBackendAndStorageUnusableRetryOnSearchIndex(t *testing.T) {
+	retryCases := []struct {
+		name   string
+		reason string
+	}{
+		{name: "jobBackendError", reason: "jobBackendError"},
+		{name: "storageUnusable", reason: "storageUnusable"},
+	}
+
+	for _, tc := range retryCases {
+		t.Run("retryable_"+tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			var ddlCalls atomic.Int32
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+						return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+					},
+					onRunDDL: func(_ context.Context, _ string) error {
+						if ddlCalls.Add(1) == 1 {
+							return &googleapi.Error{
+								Code:    400,
+								Message: "transient job failure: " + tc.reason,
+								Errors:  []googleapi.ErrorItem{{Reason: tc.reason, Message: "transient job failure"}},
+							}
+						}
+						return nil
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, true)
+			cfg.AutoCreate.Dataset = false
+			cfg.AutoCreate.Tables = true
+			cfg.AutoCreate.SearchIndexes = true
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			fr := newFakeSignalRouter()
+			exp.router = fr
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			// Attempt 1: HTTP 400 with retryable job/storage reason must stay retryable and not poison destNegCache.
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.False(t, consumererror.IsPermanent(err), "HTTP 400 %s must be retryable", tc.reason)
+			assert.Equal(t, 0, fr.rowCount(destA))
+
+			exp.destReadyMu.Lock()
+			_, negCached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.False(t, negCached, "HTTP 400 %s must not poison destNegCache", tc.reason)
+
+			// Attempt 2: DDL succeeds -> destination becomes ready and rows deliver.
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+			assert.Equal(t, int32(2), ddlCalls.Load())
+			assert.Equal(t, 1, fr.rowCount(destA))
+		})
+	}
+
+	t.Run("permanent_http_400_invalid", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+				},
+				onRunDDL: func(_ context.Context, _ string) error {
+					return &googleapi.Error{
+						Code:    400,
+						Message: "invalid DDL syntax",
+						Errors:  []googleapi.ErrorItem{{Reason: "invalid", Message: "invalid DDL syntax"}},
+					}
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(false, true)
+		cfg.AutoCreate.Dataset = false
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.SearchIndexes = true
+		require.NoError(t, cfg.Validate())
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		exp.router = newFakeSignalRouter()
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+		err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+		require.Error(t, err)
+		assert.True(t, consumererror.IsPermanent(err), "HTTP 400 invalid must stay permanent")
+
+		exp.destReadyMu.Lock()
+		_, negCached := exp.destNegCache[destA]
+		exp.destReadyMu.Unlock()
+		assert.True(t, negCached, "HTTP 400 invalid must enter destNegCache")
+	})
+}
+
+// Blocking #2 (R4): With quarantine.metadata_only=true and redaction OFF,
+// raw unmatched resource attribute values must NEVER be persisted into
+// error_message, raw_payload, or raw_attributes across spans, logs, and metrics,
+// while operator-config matched destinations on permanent prep errors retain
+// their config destination safely.
+func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *testing.T) {
+	const sensitiveVal = "customer-ssn-123-45-6789"
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+
+	newCfg := func(t *testing.T) *Config {
+		t.Helper()
+		cfg := routingTestConfig(true, false)
+		cfg.Quarantine.MetadataOnly = true
+		cfg.Redaction.Enabled = false
+		require.NoError(t, cfg.Validate())
+		return cfg
+	}
+
+	assertUnmatchedRowClean := func(t *testing.T, qEnc *protoenc.Encoder, qCap *capturingAppender) {
+		t.Helper()
+		qCap.mu.Lock()
+		defer qCap.mu.Unlock()
+		require.Len(t, qCap.batches, 1)
+		require.Len(t, qCap.batches[0], 1)
+		row := decodeDynamicRow(t, qEnc.Descriptor(), qCap.batches[0][0])
+		msg, _ := row["error_message"].(string)
+		assert.NotContains(t, msg, sensitiveVal, "metadata_only quarantine must not leak raw unmatched telemetry attribute in error_message")
+		assert.Contains(t, msg, "unmatched_route")
+		_, hasPayload := row["raw_payload"]
+		_, hasAttrs := row["raw_attributes"]
+		assert.False(t, hasPayload, "raw_payload must be omitted in metadata_only mode")
+		assert.False(t, hasAttrs, "raw_attributes must be omitted in metadata_only mode")
+	}
+
+	t.Run("spans_unmatched_and_matched_perm_prep", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(string) (*bq.TableMetadata, error) {
+					return nil, &googleapi.Error{Code: 404, Message: "table missing raw secret"}
+				},
+			}, nil
+		}
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), newCfg(t))
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qCap := &capturingAppender{}
+		exp.quarantine = qCap
+		exp.router = newFakeSignalRouter()
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan(sensitiveVal, 1)))
+		assertUnmatchedRowClean(t, qEnc, qCap)
+
+		qCap.mu.Lock()
+		qCap.batches = nil
+		qCap.mu.Unlock()
+
+		err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2))
+		require.Error(t, err)
+		assert.True(t, consumererror.IsPermanent(err))
+		qCap.mu.Lock()
+		require.Len(t, qCap.batches, 1)
+		row := decodeDynamicRow(t, qEnc.Descriptor(), qCap.batches[0][0])
+		qCap.mu.Unlock()
+		msg, _ := row["error_message"].(string)
+		assert.Contains(t, msg, "intended_destination=tenant-a-proj.otel_a.spans_a")
+		assert.NotContains(t, msg, "table missing raw secret")
+	})
+
+	t.Run("logs_unmatched", func(t *testing.T) {
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), newCfg(t))
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qCap := &capturingAppender{}
+		exp.quarantine = qCap
+		exp.router = newFakeSignalRouter()
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("tenant.id", sensitiveVal)
+		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(now)
+		lr.Body().SetStr("log-body")
+
+		require.NoError(t, exp.pushLogData(context.Background(), ld))
+		assertUnmatchedRowClean(t, qEnc, qCap)
+	})
+
+	t.Run("metrics_unmatched", func(t *testing.T) {
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), newCfg(t))
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qCap := &capturingAppender{}
+		exp.quarantine = qCap
+		exp.router = newFakeSignalRouter()
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("tenant.id", sensitiveVal)
+		m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("unmatched.gauge")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(now)
+		dp.SetIntValue(1)
+
+		require.NoError(t, exp.pushMetricsData(context.Background(), md))
+		assertUnmatchedRowClean(t, qEnc, qCap)
+	})
+}
+
+// NB1 (R4): When redaction.blocked_keys masks the route attribute or
+// routing.intended_destination, permanent destination-preparation quarantine
+// rows must not repeat the unredacted project.dataset.table in error_message
+// or raw_attributes.
+func TestDynamicRoutingMaskedRouteKeyDoesNotLeakDestinationInQuarantineDetail(t *testing.T) {
+	for _, blockedKey := range []string{"tenant.id", "routing.intended_destination"} {
+		t.Run("blocked_key_"+blockedKey, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+						return nil, &googleapi.Error{
+							Code:    404,
+							Message: fmt.Sprintf("Not found: Table %s:%s.%s", project, dataset, id),
+						}
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(true, false)
+			cfg.Redaction.Enabled = true
+			cfg.Redaction.BlockedKeys = []string{blockedKey}
+			cfg.Redaction.MaskReplacement = "[MASKED]"
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+			require.NoError(t, err)
+			exp.quarantineEnc = qEnc
+			qCap := &capturingAppender{}
+			exp.quarantine = qCap
+			exp.router = newFakeSignalRouter()
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.True(t, consumererror.IsPermanent(err))
+
+			qCap.mu.Lock()
+			require.Len(t, qCap.batches, 1)
+			require.Len(t, qCap.batches[0], 1)
+			row := decodeDynamicRow(t, qEnc.Descriptor(), qCap.batches[0][0])
+			qCap.mu.Unlock()
+
+			msg, _ := row["error_message"].(string)
+			assert.NotContains(t, msg, "tenant-a-proj", "masked route destination must not leak in error_message: %q", msg)
+			assert.NotContains(t, msg, "otel_a", "masked route dataset must not leak in error_message: %q", msg)
+			assert.Contains(t, msg, "[MASKED]", "expected masked destination in error_message: %q", msg)
+
+			attrsStr, _ := row["raw_attributes"].(string)
+			assert.NotContains(t, attrsStr, "tenant-a-proj", "masked route destination must not leak in raw_attributes: %q", attrsStr)
+			assert.Contains(t, attrsStr, "[MASKED]")
+		})
+	}
+}
+
+// NB3 (R4): When quarantine is disabled, unmatched resource groups are dropped
+// and accounted for without copying unmatched pdata, while matched partitions
+// still deliver cleanly across spans, logs, and metrics.
+func TestDynamicRoutingSkipsUnmatchedCopyWhenQuarantineDisabled(t *testing.T) {
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	cfg := routingTestConfig(false, false)
+	cfg.Endpoint.URL = "localhost:19050"
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	require.NoError(t, cfg.Validate())
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	set := componenttest.NewNopTelemetrySettings()
+	set.MeterProvider = mp
+
+	exp, err := newTracesExporter(set, cfg)
+	require.NoError(t, err)
+	enc, err := protoenc.New(exp.schema)
+	require.NoError(t, err)
+	exp.enc = enc
+	fr := newFakeSignalRouter()
+	exp.router = fr
+	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+	td := ptrace.NewTraces()
+	rsUnm := td.ResourceSpans().AppendEmpty()
+	rsUnm.Resource().Attributes().PutStr("tenant.id", "unknown-tenant")
+	spUnm := rsUnm.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spUnm.SetTraceID([16]byte{1})
+	spUnm.SetSpanID([8]byte{1})
+	spUnm.SetStartTimestamp(now)
+	spUnm.SetEndTimestamp(now)
+	spUnm.SetName("unm")
+
+	rsA := td.ResourceSpans().AppendEmpty()
+	rsA.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+	spA := rsA.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	spA.SetTraceID([16]byte{2})
+	spA.SetSpanID([8]byte{2})
+	spA.SetStartTimestamp(now)
+	spA.SetEndTimestamp(now)
+	spA.SetName("matched")
+
+	require.NoError(t, exp.pushTraceData(context.Background(), td))
+	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+	assert.Equal(t, 1, fr.rowCount(destA))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	var unmatchedRejected int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != "otelcol_exporter_bigquery_rejected_rows" {
+				continue
+			}
+			sum, ok := m.Data.(metricdata.Sum[int64])
+			require.True(t, ok)
+			for _, dp := range sum.DataPoints {
+				if v, ok := dp.Attributes.Value("reason"); ok && v.AsString() == "unmatched_route" {
+					unmatchedRejected += dp.Value
+				}
+			}
+		}
+	}
+	assert.Equal(t, int64(1), unmatchedRejected)
+}
+
+// P1-1 (R4b): Exact identical (project, dataset, table) aliases share a single
+// DestinationKey/writer, while case-only collisions are rejected at Validate()
+// and never silently case-folded across tenants at runtime.
+func TestDynamicRoutingExactDuplicateAllowlistSharesSingleWriterAndNeverFoldsCase(t *testing.T) {
+	t.Run("exact_identical_aliases_share_single_writer", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       4,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{
+					Alias:       "tenant-primary",
+					Project:     "shared-proj",
+					Dataset:     "otel_shared",
+					TracesTable: "spans_shared",
+				},
+				{
+					Alias:       "tenant-alias",
+					Project:     "shared-proj",
+					Dataset:     "otel_shared",
+					TracesTable: "spans_shared",
+				},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+		td := ptrace.NewTraces()
+		for idx, alias := range []string{"tenant-primary", "tenant-alias"} {
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("tenant.id", alias)
+			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID([16]byte{byte(idx + 1)})
+			sp.SetSpanID([8]byte{byte(idx + 1)})
+			sp.SetStartTimestamp(now)
+			sp.SetEndTimestamp(now)
+			sp.SetName(alias)
+		}
+		require.NoError(t, exp.pushTraceData(context.Background(), td))
+
+		assert.Equal(t, exp.routeTable["tenant-primary"], exp.routeTable["tenant-alias"],
+			"exact identical allowlist destinations must share one DestinationKey")
+		fr.mu.Lock()
+		numDistinctDests := len(fr.batches)
+		fr.mu.Unlock()
+		assert.Equal(t, 1, numDistinctDests, "exact identical allowlist destinations must share one writer")
+	})
+
+	t.Run("case_only_difference_rejected_at_validate_and_never_folded_at_runtime", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       4,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{
+					Project: "shared-proj",
+					Dataset: "Acme",
+				},
+				{
+					Project: "shared-proj",
+					Dataset: "acme",
+				},
+			},
+		}
+		err := cfg.Validate()
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "differs only by case")
+
+		// Even if constructed directly without Validate(), routeTable must
+		// preserve exact case-sensitive DestinationKey values and never fold
+		// tenant "shared-proj.acme" into "shared-proj.Acme".
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "Acme", exp.routeTable["shared-proj.Acme"].Dataset)
+		assert.Equal(t, "acme", exp.routeTable["shared-proj.acme"].Dataset)
+		assert.NotEqual(t, exp.routeTable["shared-proj.Acme"], exp.routeTable["shared-proj.acme"])
+	})
+}

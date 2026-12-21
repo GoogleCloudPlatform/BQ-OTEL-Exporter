@@ -1564,9 +1564,15 @@ func (cfg *Config) validateRouting() []error {
 		table   string
 	}
 	type physicalTableOwner struct {
-		signal string
-		index  int
-		raw    string
+		signal  string
+		index   int
+		dataset string
+		raw     string
+	}
+	defaultTables := map[string]string{
+		schema.SignalSpans:   cfg.Traces.Table,
+		schema.SignalLogs:    cfg.Logs.Table,
+		schema.SignalMetrics: cfg.Metrics.Table,
 	}
 	seenKeys := make(map[string]int, len(r.AllowedDestinations))
 	seenPhysical := make(map[physicalTableKey]physicalTableOwner, len(r.AllowedDestinations)*3)
@@ -1660,13 +1666,35 @@ func (cfg *Config) validateRouting() []error {
 						dataset: strings.ToLower(d.Dataset),
 						table:   strings.ToLower(sig.table),
 					}
-					if prev, exists := seenPhysical[pk]; exists && prev.signal != sig.signal {
-						errs = append(errs, fmt.Errorf(
-							"%s.%s (%q) resolves to the same destination table in %s.%s as %s at routing.allowed_destinations[%d] (%q)",
-							prefix, sig.field, sig.table, d.Project, d.Dataset, prev.signal, prev.index, prev.raw))
-					} else if !exists {
-						seenPhysical[pk] = physicalTableOwner{signal: sig.signal, index: i, raw: sig.table}
+					if prev, exists := seenPhysical[pk]; exists {
+						if prev.signal != sig.signal {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) resolves to the same destination table in %s.%s as %s at routing.allowed_destinations[%d] (%q)",
+								prefix, sig.field, sig.table, d.Project, d.Dataset, prev.signal, prev.index, prev.raw))
+						} else if prev.dataset != d.Dataset || prev.raw != sig.table {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%s.%s.%s) differs only by case from routing.allowed_destinations[%d] (%s.%s.%s) for %s; use identical casing if targeting the same table or choose distinct names",
+								prefix, sig.field, d.Project, d.Dataset, sig.table,
+								prev.index, d.Project, prev.dataset, prev.raw, sig.signal))
+						}
+					} else {
+						seenPhysical[pk] = physicalTableOwner{
+							signal:  sig.signal,
+							index:   i,
+							dataset: d.Dataset,
+							raw:     sig.table,
+						}
 					}
+				}
+				if defaultTable := defaultTables[sig.signal]; defaultTable != "" &&
+					d.Project == cfg.Project &&
+					strings.EqualFold(d.Dataset, cfg.Dataset) &&
+					tableNamesCollide(sig.table, defaultTable) &&
+					(d.Dataset != cfg.Dataset || sig.table != defaultTable) {
+					errs = append(errs, fmt.Errorf(
+						"%s.%s (%s.%s.%s) differs only by case from default %s destination (%s.%s.%s); use identical casing if targeting the same table or choose distinct names",
+						prefix, sig.field, d.Project, d.Dataset, sig.table,
+						sig.signal, cfg.Project, cfg.Dataset, defaultTable))
 				}
 				if cfg.Quarantine.Enabled &&
 					d.Project == cfg.Project &&

@@ -152,12 +152,17 @@ func (e *signalExporter) resolveRoute(res pcommon.Resource) (dest bqi.Destinatio
 func (e *signalExporter) sanitizeIntendedDestination(raw string) string {
 	val := raw
 	if e.opts.Redactor != nil {
-		src := pcommon.NewMap()
-		src.PutStr(e.cfg.Routing.FromResourceAttribute, raw)
-		dst := pcommon.NewMap()
-		e.opts.Redactor.CopyMap(dst, src)
-		if v, ok := dst.Get(e.cfg.Routing.FromResourceAttribute); ok {
-			val = v.AsString()
+		for _, attrKey := range []string{e.cfg.Routing.FromResourceAttribute, "routing.intended_destination"} {
+			if attrKey == "" {
+				continue
+			}
+			src := pcommon.NewMap()
+			src.PutStr(attrKey, val)
+			dst := pcommon.NewMap()
+			e.opts.Redactor.CopyMap(dst, src)
+			if v, ok := dst.Get(attrKey); ok {
+				val = v.AsString()
+			}
 		}
 	}
 	val = strings.ToValidUTF8(val, "\uFFFD")
@@ -317,13 +322,25 @@ func isQuotaAPIReason(reason string) bool {
 	}
 }
 
-func classifyBQReason(reason string) (permanent bool, label string, matched bool) {
+func isRetryableBQJobOrStorageReason(reason string) (label string, ok bool) {
 	if isQuotaAPIReason(reason) {
-		return false, bqi.LabelQuota, true
+		return bqi.LabelQuota, true
 	}
 	switch normalizeAPIReason(reason) {
-	case "backenderror", "internalerror":
-		return false, bqi.LabelInternal, true
+	case "jobbackenderror", "storageunusable", "tableunavailable":
+		return bqi.LabelUnavailable, true
+	case "backenderror", "internalerror", "jobinternalerror":
+		return bqi.LabelInternal, true
+	default:
+		return "", false
+	}
+}
+
+func classifyBQReason(reason string) (permanent bool, label string, matched bool) {
+	if lbl, ok := isRetryableBQJobOrStorageReason(reason); ok {
+		return false, lbl, true
+	}
+	switch normalizeAPIReason(reason) {
 	case "conflict", "duplicate", "aborted":
 		return false, bqi.LabelUnavailable, true
 	case "stopped":
@@ -450,8 +467,21 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		return true, bqi.LabelPermission
 	case httpCode == stdhttp.StatusNotFound:
 		return true, bqi.LabelInvalidStream
-	case httpCode == stdhttp.StatusBadRequest,
-		httpCode == stdhttp.StatusNotImplemented:
+	case httpCode == stdhttp.StatusBadRequest:
+		if googleErr != nil {
+			for _, item := range googleErr.Errors {
+				if lbl, ok := isRetryableBQJobOrStorageReason(item.Reason); ok {
+					return false, lbl
+				}
+			}
+		}
+		if hasAPIErr {
+			if lbl, ok := isRetryableBQJobOrStorageReason(apiErr.Reason()); ok {
+				return false, lbl
+			}
+		}
+		return true, bqi.LabelInvalidArgument
+	case httpCode == stdhttp.StatusNotImplemented:
 		return true, bqi.LabelInvalidArgument
 	case httpCode == stdhttp.StatusBadGateway,
 		httpCode == stdhttp.StatusServiceUnavailable,
@@ -727,18 +757,22 @@ func countTotalMetricDataPoints(md pmetric.Metrics) int {
 	return n
 }
 
-func buildPermanentPrepareEntries(n int, errLabel string, err error, intended string) []transform.QuarantineEntry {
+func buildPermanentPrepareEntries(n int, errLabel, intended string) []transform.QuarantineEntry {
 	entries := make([]transform.QuarantineEntry, n)
-	detail := errLabel + ": " + err.Error()
+	detail := "destination preparation failed permanently (" + errLabel + ")"
+	if intended != "" {
+		detail += ": " + intended
+	}
 	for i := range n {
 		entries[i] = transform.QuarantineEntry{
 			Rejection: transform.Rejection{
 				Index:  i,
 				Reason: transform.ReasonRequestPermanent,
 			},
-			Detail:                 detail,
-			IntendedDestination:    intended,
-			HasIntendedDestination: true,
+			Detail:                                 detail,
+			IntendedDestination:                    intended,
+			HasIntendedDestination:                 true,
+			IntendedDestinationSafeForMetadataOnly: true,
 		}
 	}
 	return entries
@@ -746,6 +780,7 @@ func buildPermanentPrepareEntries(n int, errLabel string, err error, intended st
 
 func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces) error {
 	opID := diag.OperationID()
+	quarantineActive := e.quarantineEnabled() || e.activeQuarantine() != nil
 
 	type partition struct {
 		dest bqi.DestinationKey
@@ -754,28 +789,102 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 	var (
 		order     []bqi.DestinationKey
 		byDest    = make(map[bqi.DestinationKey]*partition)
-		unmatched = ptrace.NewTraces()
+		unmatched ptrace.Traces
 		unmEnts   []transform.QuarantineEntry
-		unmIdx    = 0
+		unmCount  int
 	)
+	if quarantineActive {
+		unmatched = ptrace.NewTraces()
+	}
+
+	// Fast path: if every resource in the batch resolves to the same matched
+	// destination, avoid copying pdata on the happy path.
+	var (
+		singleDest    bqi.DestinationKey
+		hasSingleDest bool
+		allSameDest   = td.ResourceSpans().Len() > 0
+	)
+	for _, rs := range td.ResourceSpans().All() {
+		dest, ok, _, _ := e.resolveRoute(rs.Resource())
+		if !ok {
+			allSameDest = false
+			break
+		}
+		if !hasSingleDest {
+			singleDest = dest
+			hasSingleDest = true
+		} else if dest != singleDest {
+			allSameDest = false
+			break
+		}
+	}
+	if allSameDest && hasSingleDest {
+		router := e.activeRouter()
+		destID := singleDest.TableID()
+		intended := e.intendedDestinationFor(singleDest)
+		if err := e.ensureRoutedDestination(ctx, singleDest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := td.SpanCount()
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.SpanQuarantineRows(td, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				return consumererror.NewPermanent(err)
+			}
+			e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning spans for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryTD := ptrace.NewTraces()
+			td.CopyTo(retryTD)
+			return consumererror.NewTraces(err, retryTD)
+		}
+		appender := routedRowAppender{router: router, dest: singleDest}
+		err := e.pushTraceBatch(ctx, td, appender, destID, intended)
+		if err == nil || consumererror.IsPermanent(err) {
+			return err
+		}
+		var te consumererror.Traces
+		if errors.As(err, &te) {
+			return err
+		}
+		retryTD := ptrace.NewTraces()
+		td.CopyTo(retryTD)
+		return consumererror.NewTraces(err, retryTD)
+	}
+
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rs := range td.ResourceSpans().All() {
 		dest, ok, intended, detail := e.resolveRoute(rs.Resource())
 		if !ok {
-			rs.CopyTo(unmatched.ResourceSpans().AppendEmpty())
+			if quarantineActive {
+				rs.CopyTo(unmatched.ResourceSpans().AppendEmpty())
+			}
 			for _, ss := range rs.ScopeSpans().All() {
-				for range ss.Spans().Len() {
-					unmEnts = append(unmEnts, transform.QuarantineEntry{
-						Rejection: transform.Rejection{
-							Index:     unmIdx,
-							Reason:    transform.ReasonUnmatchedRoute,
-							FieldPath: fieldPath,
-						},
-						Detail:                 detail,
-						IntendedDestination:    intended,
-						HasIntendedDestination: true,
-					})
-					unmIdx++
+				spanCount := ss.Spans().Len()
+				if quarantineActive {
+					for range spanCount {
+						unmEnts = append(unmEnts, transform.QuarantineEntry{
+							Rejection: transform.Rejection{
+								Index:     unmCount,
+								Reason:    transform.ReasonUnmatchedRoute,
+								FieldPath: fieldPath,
+							},
+							Detail:                 detail,
+							IntendedDestination:    intended,
+							HasIntendedDestination: true,
+						})
+						unmCount++
+					}
+				} else {
+					unmCount += spanCount
 				}
 			}
 			continue
@@ -790,11 +899,11 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 	}
 
 	var unmWG sync.WaitGroup
-	if len(unmEnts) > 0 {
-		e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+	if unmCount > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonUnmatchedRoute), unmCount, metadata.RouteModeDynamic)
 		e.logger.Debug("dropping spans with unmatched routing destination",
-			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
-		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", unmCount))...)
+		if quarantineActive && len(unmEnts) > 0 {
 			runUnmatched := func() {
 				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 					return transform.SpanQuarantineRows(unmatched, entries, qOpts)
@@ -831,8 +940,8 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 				n := part.data.SpanCount()
 				if n > 0 {
 					e.tel.RecordRejected(ctx, schema.SignalSpans, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
-					if e.quarantineEnabled() || e.activeQuarantine() != nil {
-						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
 						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 							return transform.SpanQuarantineRows(part.data, entries, qOpts)
 						})
@@ -901,6 +1010,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 
 func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 	opID := diag.OperationID()
+	quarantineActive := e.quarantineEnabled() || e.activeQuarantine() != nil
 
 	type partition struct {
 		dest bqi.DestinationKey
@@ -909,28 +1019,100 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 	var (
 		order     []bqi.DestinationKey
 		byDest    = make(map[bqi.DestinationKey]*partition)
-		unmatched = plog.NewLogs()
+		unmatched plog.Logs
 		unmEnts   []transform.QuarantineEntry
-		unmIdx    = 0
+		unmCount  int
 	)
+	if quarantineActive {
+		unmatched = plog.NewLogs()
+	}
+
+	var (
+		singleDest    bqi.DestinationKey
+		hasSingleDest bool
+		allSameDest   = ld.ResourceLogs().Len() > 0
+	)
+	for _, rl := range ld.ResourceLogs().All() {
+		dest, ok, _, _ := e.resolveRoute(rl.Resource())
+		if !ok {
+			allSameDest = false
+			break
+		}
+		if !hasSingleDest {
+			singleDest = dest
+			hasSingleDest = true
+		} else if dest != singleDest {
+			allSameDest = false
+			break
+		}
+	}
+	if allSameDest && hasSingleDest {
+		router := e.activeRouter()
+		destID := singleDest.TableID()
+		intended := e.intendedDestinationFor(singleDest)
+		if err := e.ensureRoutedDestination(ctx, singleDest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := ld.LogRecordCount()
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.LogQuarantineRows(ld, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				return consumererror.NewPermanent(err)
+			}
+			e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning logs for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryLD := plog.NewLogs()
+			ld.CopyTo(retryLD)
+			return consumererror.NewLogs(err, retryLD)
+		}
+		appender := routedRowAppender{router: router, dest: singleDest}
+		err := e.pushLogBatch(ctx, ld, appender, destID, intended)
+		if err == nil || consumererror.IsPermanent(err) {
+			return err
+		}
+		var le consumererror.Logs
+		if errors.As(err, &le) {
+			return err
+		}
+		retryLD := plog.NewLogs()
+		ld.CopyTo(retryLD)
+		return consumererror.NewLogs(err, retryLD)
+	}
+
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rl := range ld.ResourceLogs().All() {
 		dest, ok, intended, detail := e.resolveRoute(rl.Resource())
 		if !ok {
-			rl.CopyTo(unmatched.ResourceLogs().AppendEmpty())
+			if quarantineActive {
+				rl.CopyTo(unmatched.ResourceLogs().AppendEmpty())
+			}
 			for _, sl := range rl.ScopeLogs().All() {
-				for range sl.LogRecords().Len() {
-					unmEnts = append(unmEnts, transform.QuarantineEntry{
-						Rejection: transform.Rejection{
-							Index:     unmIdx,
-							Reason:    transform.ReasonUnmatchedRoute,
-							FieldPath: fieldPath,
-						},
-						Detail:                 detail,
-						IntendedDestination:    intended,
-						HasIntendedDestination: true,
-					})
-					unmIdx++
+				logCount := sl.LogRecords().Len()
+				if quarantineActive {
+					for range logCount {
+						unmEnts = append(unmEnts, transform.QuarantineEntry{
+							Rejection: transform.Rejection{
+								Index:     unmCount,
+								Reason:    transform.ReasonUnmatchedRoute,
+								FieldPath: fieldPath,
+							},
+							Detail:                 detail,
+							IntendedDestination:    intended,
+							HasIntendedDestination: true,
+						})
+						unmCount++
+					}
+				} else {
+					unmCount += logCount
 				}
 			}
 			continue
@@ -945,11 +1127,11 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 	}
 
 	var unmWG sync.WaitGroup
-	if len(unmEnts) > 0 {
-		e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+	if unmCount > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonUnmatchedRoute), unmCount, metadata.RouteModeDynamic)
 		e.logger.Debug("dropping log records with unmatched routing destination",
-			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
-		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", unmCount))...)
+		if quarantineActive && len(unmEnts) > 0 {
 			runUnmatched := func() {
 				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 					return transform.LogQuarantineRows(unmatched, entries, qOpts)
@@ -986,8 +1168,8 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 				n := part.data.LogRecordCount()
 				if n > 0 {
 					e.tel.RecordRejected(ctx, schema.SignalLogs, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
-					if e.quarantineEnabled() || e.activeQuarantine() != nil {
-						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
 						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 							return transform.LogQuarantineRows(part.data, entries, qOpts)
 						})
@@ -1056,6 +1238,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 
 func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metrics) error {
 	opID := diag.OperationID()
+	quarantineActive := e.quarantineEnabled() || e.activeQuarantine() != nil
 
 	type partition struct {
 		dest bqi.DestinationKey
@@ -1064,27 +1247,99 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 	var (
 		order     []bqi.DestinationKey
 		byDest    = make(map[bqi.DestinationKey]*partition)
-		unmatched = pmetric.NewMetrics()
+		unmatched pmetric.Metrics
 		unmEnts   []transform.QuarantineEntry
-		unmIdx    = 0
+		unmCount  int
 	)
+	if quarantineActive {
+		unmatched = pmetric.NewMetrics()
+	}
+
+	var (
+		singleDest    bqi.DestinationKey
+		hasSingleDest bool
+		allSameDest   = md.ResourceMetrics().Len() > 0
+	)
+	for _, rm := range md.ResourceMetrics().All() {
+		dest, ok, _, _ := e.resolveRoute(rm.Resource())
+		if !ok {
+			allSameDest = false
+			break
+		}
+		if !hasSingleDest {
+			singleDest = dest
+			hasSingleDest = true
+		} else if dest != singleDest {
+			allSameDest = false
+			break
+		}
+	}
+	if allSameDest && hasSingleDest {
+		router := e.activeRouter()
+		destID := singleDest.TableID()
+		intended := e.intendedDestinationFor(singleDest)
+		if err := e.ensureRoutedDestination(ctx, singleDest); err != nil {
+			perm, errLabel := classifyDestinationPrepareError(err)
+			if perm {
+				n := countTotalMetricDataPoints(md)
+				if n > 0 {
+					e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
+						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+							return transform.MetricQuarantineRows(md, entries, qOpts)
+						})
+					}
+				}
+				e.logger.Error("routed destination preparation failed permanently",
+					append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+				return consumererror.NewPermanent(err)
+			}
+			e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
+			e.logger.Warn("routed destination preparation failed transiently; returning metrics for retry",
+				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
+			retryMD := pmetric.NewMetrics()
+			md.CopyTo(retryMD)
+			return consumererror.NewMetrics(err, retryMD)
+		}
+		appender := routedRowAppender{router: router, dest: singleDest}
+		err := e.pushMetricBatch(ctx, md, appender, destID, intended)
+		if err == nil || consumererror.IsPermanent(err) {
+			return err
+		}
+		var me consumererror.Metrics
+		if errors.As(err, &me) {
+			return err
+		}
+		retryMD := pmetric.NewMetrics()
+		md.CopyTo(retryMD)
+		return consumererror.NewMetrics(err, retryMD)
+	}
+
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rm := range md.ResourceMetrics().All() {
 		dest, ok, intended, detail := e.resolveRoute(rm.Resource())
 		if !ok {
-			rm.CopyTo(unmatched.ResourceMetrics().AppendEmpty())
-			for range countMetricDataPoints(rm) {
-				unmEnts = append(unmEnts, transform.QuarantineEntry{
-					Rejection: transform.Rejection{
-						Index:     unmIdx,
-						Reason:    transform.ReasonUnmatchedRoute,
-						FieldPath: fieldPath,
-					},
-					Detail:                 detail,
-					IntendedDestination:    intended,
-					HasIntendedDestination: true,
-				})
-				unmIdx++
+			if quarantineActive {
+				rm.CopyTo(unmatched.ResourceMetrics().AppendEmpty())
+			}
+			dpCount := countMetricDataPoints(rm)
+			if quarantineActive {
+				for range dpCount {
+					unmEnts = append(unmEnts, transform.QuarantineEntry{
+						Rejection: transform.Rejection{
+							Index:     unmCount,
+							Reason:    transform.ReasonUnmatchedRoute,
+							FieldPath: fieldPath,
+						},
+						Detail:                 detail,
+						IntendedDestination:    intended,
+						HasIntendedDestination: true,
+					})
+					unmCount++
+				}
+			} else {
+				unmCount += dpCount
 			}
 			continue
 		}
@@ -1098,11 +1353,11 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 	}
 
 	var unmWG sync.WaitGroup
-	if len(unmEnts) > 0 {
-		e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonUnmatchedRoute), len(unmEnts), metadata.RouteModeDynamic)
+	if unmCount > 0 {
+		e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonUnmatchedRoute), unmCount, metadata.RouteModeDynamic)
 		e.logger.Debug("dropping metric data points with unmatched routing destination",
-			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", len(unmEnts)))...)
-		if e.quarantineEnabled() || e.activeQuarantine() != nil {
+			append(diag.Fields(metadata.RoutedTableSentinel, opID), zap.Int("rows", unmCount))...)
+		if quarantineActive && len(unmEnts) > 0 {
 			runUnmatched := func() {
 				e.quarantineOrRecordDetached(ctx, nil, nil, nil, unmEnts, "", opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 					return transform.MetricQuarantineRows(unmatched, entries, qOpts)
@@ -1139,8 +1394,8 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 				n := countTotalMetricDataPoints(part.data)
 				if n > 0 {
 					e.tel.RecordRejected(ctx, schema.SignalMetrics, string(transform.ReasonRequestPermanent), n, metadata.RouteModeDynamic)
-					if e.quarantineEnabled() || e.activeQuarantine() != nil {
-						ents := buildPermanentPrepareEntries(n, errLabel, err, intended)
+					if quarantineActive {
+						ents := buildPermanentPrepareEntries(n, errLabel, intended)
 						e.quarantineOrRecordDetached(ctx, nil, nil, nil, ents, intended, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 							return transform.MetricQuarantineRows(part.data, entries, qOpts)
 						})

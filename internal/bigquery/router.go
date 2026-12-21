@@ -74,15 +74,15 @@ var (
 )
 
 type routerEntry struct {
-	key       DestinationKey
-	writer    routedWriter
-	ready     chan struct{}
-	closeDone chan struct{}
-	elem      *list.Element
-	lastUsed  time.Time
-	inFlight  int
-	evicted   bool
-	closed    bool
+	key      DestinationKey
+	writer   routedWriter
+	ready    chan struct{}
+	elem     *list.Element
+	lastUsed time.Time
+	inFlight int
+	evicted  bool
+	evicting bool
+	closed   bool
 }
 
 // WriterLease pins a routed destination writer for the duration of an Append
@@ -145,16 +145,22 @@ type Router struct {
 	now             func() time.Time
 	newWriter       func(ctx context.Context, client *managedwriter.Client, opts WriterOptions) routedWriter
 
-	mu           sync.Mutex
-	entries      map[DestinationKey]*routerEntry
-	closingCount map[DestinationKey]int
-	allowedDests map[DestinationKey]struct{}
-	governors    map[DestinationKey]*recreateGovernor
-	lru          *list.List
-	liveWriters  int
-	waitCh       chan struct{}
-	closed       bool
-	shutdownCtx  context.Context
+	mu                sync.Mutex
+	entries           map[DestinationKey]*routerEntry
+	opening           map[DestinationKey]chan struct{}
+	closingCount      map[DestinationKey]int
+	allowedDests      map[DestinationKey]struct{}
+	governors         map[DestinationKey]*recreateGovernor
+	lru               *list.List
+	liveWriters       int
+	inFlightEvictions int
+	waitCh            chan struct{}
+	closed            bool
+	shutdownCtx       context.Context
+
+	// Test-only hooks for deterministic synchronization without sleeps.
+	onCoalesceWait func(DestinationKey)
+	onCapacityWait func(DestinationKey)
 
 	activeLeases sync.WaitGroup
 	closeWG      sync.WaitGroup
@@ -199,6 +205,7 @@ func NewRouter(ctx context.Context, client *managedwriter.Client, opts RouterOpt
 		now:             nowFn,
 		newWriter:       factory,
 		entries:         make(map[DestinationKey]*routerEntry, min(maxDest, 64)),
+		opening:         make(map[DestinationKey]chan struct{}),
 		closingCount:    make(map[DestinationKey]int),
 		governors:       make(map[DestinationKey]*recreateGovernor, len(opts.AllowedDestinations)),
 		lru:             list.New(),
@@ -303,6 +310,8 @@ func (r *Router) collectExpiredLocked(now time.Time) []*routerEntry {
 			e.evicted = true
 			if !e.closed {
 				e.closed = true
+				e.evicting = true
+				r.inFlightEvictions++
 				r.closingCount[e.key]++
 				r.closeWG.Add(1)
 				toClose = append(toClose, e)
@@ -322,21 +331,57 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var pendingClose <-chan struct{}
-	for {
+	var (
+		amOpener bool
+		myOpenCh chan struct{}
+		muHeld   bool
+	)
+	lockMu := func() {
 		r.mu.Lock()
-		if r.closed {
+		muHeld = true
+	}
+	unlockMu := func() {
+		muHeld = false
+		r.mu.Unlock()
+	}
+	releaseOpenerLocked := func() {
+		if amOpener {
+			delete(r.opening, dest)
+			close(myOpenCh)
+			amOpener = false
+			myOpenCh = nil
+		}
+	}
+	defer func() {
+		if amOpener {
+			if !muHeld {
+				r.mu.Lock()
+				muHeld = true
+			}
+			releaseOpenerLocked()
+		}
+		if muHeld {
+			muHeld = false
 			r.mu.Unlock()
+		}
+	}()
+
+	for {
+		lockMu()
+		if r.closed {
+			releaseOpenerLocked()
+			unlockMu()
 			return nil, errRouterClosed
 		}
 		now := r.now()
 
 		if e, ok := r.entries[dest]; ok {
+			releaseOpenerLocked()
 			r.lru.MoveToFront(e.elem)
 			e.inFlight++
 			e.lastUsed = now
 			r.activeLeases.Add(1)
-			r.mu.Unlock()
+			unlockMu()
 			select {
 			case <-e.ready:
 				return &WriterLease{router: r, entry: e}, nil
@@ -346,11 +391,30 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			}
 		}
 
+		// Coalesce concurrent misses for the same uncached destination behind
+		// one in-flight opener so N simultaneous Acquires evict at most 1 idle
+		// writer instead of N idle writers.
+		if !amOpener {
+			if openCh, inProgress := r.opening[dest]; inProgress {
+				hook := r.onCoalesceWait
+				unlockMu()
+				if hook != nil {
+					hook(dest)
+				}
+				select {
+				case <-openCh:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+		}
+
 		// Never open a second concurrent writer for the same destination while
 		// a previous writer for dest is still finishing CloseContext.
 		if r.closingCount[dest] > 0 {
 			ch := r.waitCh
-			r.mu.Unlock()
+			unlockMu()
 			select {
 			case <-ch:
 				continue
@@ -359,19 +423,22 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			}
 		}
 
+		if !amOpener {
+			myOpenCh = make(chan struct{})
+			r.opening[dest] = myOpenCh
+			amOpener = true
+		}
+
 		if r.liveWriters >= r.maxDestinations {
-			if pendingClose != nil {
-				select {
-				case <-pendingClose:
-					pendingClose = nil
-				default:
-				}
-			}
-			if pendingClose == nil {
+			// Only start a new eviction when in-flight evictions will not
+			// already free enough slots for all active openers. This prevents
+			// both wakeups from unrelated releases and abandoned-opener
+			// handoffs from evicting additional healthy idle writers.
+			freeAfterEvictions := r.maxDestinations - (r.liveWriters - r.inFlightEvictions)
+			if freeAfterEvictions < len(r.opening) {
 				if expired := r.collectExpiredLocked(now); len(expired) > 0 {
-					pendingClose = expired[0].closeDone
 					ch := r.waitCh
-					r.mu.Unlock()
+					unlockMu()
 					for _, exp := range expired {
 						go r.closeOne(r.evictCtx, exp, "idle_ttl")
 					}
@@ -387,12 +454,13 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					delete(r.entries, victim.key)
 					victim.elem = nil
 					victim.evicted = true
+					victim.evicting = true
 					victim.closed = true
+					r.inFlightEvictions++
 					r.closingCount[victim.key]++
 					r.closeWG.Add(1)
-					pendingClose = victim.closeDone
 					ch := r.waitCh
-					r.mu.Unlock()
+					unlockMu()
 					go r.closeOne(r.evictCtx, victim, "lru_capacity")
 					select {
 					case <-ch:
@@ -403,7 +471,11 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 				}
 			}
 			ch := r.waitCh
-			r.mu.Unlock()
+			hook := r.onCapacityWait
+			unlockMu()
+			if hook != nil {
+				hook(dest)
+			}
 			select {
 			case <-ch:
 				continue
@@ -413,11 +485,10 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		}
 
 		entry := &routerEntry{
-			key:       dest,
-			ready:     make(chan struct{}),
-			closeDone: make(chan struct{}),
-			lastUsed:  now,
-			inFlight:  1,
+			key:      dest,
+			ready:    make(chan struct{}),
+			lastUsed: now,
+			inFlight: 1,
 		}
 		entry.elem = r.lru.PushFront(entry)
 		r.entries[dest] = entry
@@ -425,7 +496,8 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		liveAfter := r.liveWriters
 		gov := r.governorForLocked(dest)
 		r.activeLeases.Add(1)
-		r.mu.Unlock()
+		releaseOpenerLocked()
+		unlockMu()
 
 		wOpts := r.baseOpts
 		wOpts.Project = dest.Project
@@ -434,10 +506,10 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wOpts.recreate = gov
 		w := r.newWriter(r.lifetimeCtx, r.client, wOpts)
 
-		r.mu.Lock()
+		lockMu()
 		entry.writer = w
 		close(entry.ready)
-		r.mu.Unlock()
+		unlockMu()
 
 		if r.baseOpts.Logger != nil {
 			r.baseOpts.Logger.Info("activated routed destination writer",
@@ -514,6 +586,10 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 	}
 	r.mu.Lock()
 	r.liveWriters--
+	if e.evicting {
+		r.inFlightEvictions--
+		e.evicting = false
+	}
 	remaining := r.liveWriters
 	r.closingCount[e.key]--
 	if r.closingCount[e.key] <= 0 {
@@ -526,7 +602,6 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 			}
 		}
 	}
-	close(e.closeDone)
 	r.notifyLocked()
 	r.mu.Unlock()
 

@@ -4543,10 +4543,11 @@ func TestQuarantineIntendedDestinationMetadataOnlyAndTightBudget(t *testing.T) {
 		opts.QuarantineMetadataOnly = true
 		td, _ := newTraces()
 		entry := QuarantineEntry{
-			Rejection:              Rejection{Index: 0, Reason: ReasonRequestPermanent},
-			Detail:                 "secret raw error detail should be stripped",
-			IntendedDestination:    "tenant-a-proj.otel_a.spans_a",
-			HasIntendedDestination: true,
+			Rejection:                              Rejection{Index: 0, Reason: ReasonRequestPermanent},
+			Detail:                                 "secret raw error detail should be stripped",
+			IntendedDestination:                    "tenant-a-proj.otel_a.spans_a",
+			HasIntendedDestination:                 true,
+			IntendedDestinationSafeForMetadataOnly: true,
 		}
 		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
 		if len(rows) != 1 {
@@ -4680,10 +4681,11 @@ func TestQuarantineIntendedDestinationMetadataOnlyAndTightBudget(t *testing.T) {
 		td, _ := newTraces()
 		rawIntended := "ten\nant\x01\r\t\x7f\xff-" + strings.Repeat("z", 320)
 		entry := QuarantineEntry{
-			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
-			Detail:                 "raw detail must stay hidden",
-			IntendedDestination:    rawIntended,
-			HasIntendedDestination: true,
+			Rejection:                              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+			Detail:                                 "raw detail must stay hidden",
+			IntendedDestination:                    rawIntended,
+			HasIntendedDestination:                 true,
+			IntendedDestinationSafeForMetadataOnly: true,
 		}
 		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
 		if len(rows) != 1 {
@@ -4709,6 +4711,32 @@ func TestQuarantineIntendedDestinationMetadataOnlyAndTightBudget(t *testing.T) {
 		}
 		if !strings.HasPrefix(gotIntended, "ten ant    \uFFFD-") {
 			t.Fatalf("intended_destination = %q, want scrubbed prefix %q", gotIntended, "ten ant    \uFFFD-")
+		}
+	})
+
+	t.Run("metadata_only_omits_telemetry_intended_destination_by_default", func(t *testing.T) {
+		opts := testOpts()
+		opts.QuarantineMetadataOnly = true
+		td, _ := newTraces()
+		entry := QuarantineEntry{
+			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute, FieldPath: "resource.attributes.tenant.id"},
+			Detail:                 "destination not in routing.allowed_destinations: customer-ssn-123-45-6789",
+			IntendedDestination:    "customer-ssn-123-45-6789",
+			HasIntendedDestination: true,
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		if strings.Contains(msg, "customer-ssn-123-45-6789") {
+			t.Fatalf("metadata_only mode leaked telemetry IntendedDestination into error_message: %q", msg)
+		}
+		if _, hasPayload := rows[0]["raw_payload"]; hasPayload {
+			t.Fatal("raw_payload must be omitted in metadata_only mode")
+		}
+		if _, hasAttrs := rows[0]["raw_attributes"]; hasAttrs {
+			t.Fatal("raw_attributes must be omitted in metadata_only mode")
 		}
 	})
 }

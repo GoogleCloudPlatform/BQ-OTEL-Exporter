@@ -2650,8 +2650,15 @@ type QuarantineEntry struct {
 	// QuarantineMetadataOnly is false, it authoritatively sets (or clears when
 	// empty) "routing.intended_destination" in raw_attributes so a pre-existing
 	// record attribute cannot spoof the routed destination.
-	IntendedDestination    string
-	HasIntendedDestination bool
+	//
+	// IntendedDestinationSafeForMetadataOnly marks IntendedDestination as
+	// derived from operator configuration (for example, an entry from
+	// routing.allowed_destinations after redaction) rather than raw incoming
+	// telemetry. It defaults to false (fail-closed) so QuarantineMetadataOnly
+	// never persists untrusted telemetry attribute values into error_message.
+	IntendedDestination                    string
+	HasIntendedDestination                 bool
+	IntendedDestinationSafeForMetadataOnly bool
 }
 
 const maxRoutingIntendedDestinationBytes = 256
@@ -3115,10 +3122,12 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	if opts.QuarantineMetadataOnly {
 		// Strip e.Detail in metadata-only mode so raw encoder or service error
 		// strings cannot leak sensitive telemetry content into error_message.
-		// Preserve sanitized intended_destination so routed DLQ rows remain
-		// attributable and replayable without raw_attributes.
+		// Preserve sanitized intended_destination only when the caller marks it
+		// as operator-config-derived (IntendedDestinationSafeForMetadataOnly);
+		// raw incoming telemetry values (such as unmatched routing attributes)
+		// are never persisted into metadata-only error_message.
 		metaEntry := QuarantineEntry{Rejection: e.Rejection}
-		if intended != "" {
+		if e.IntendedDestinationSafeForMetadataOnly && intended != "" {
 			metaEntry.Detail = "intended_destination=" + intended
 		}
 		r["error_message"] = quarantineMessage(metaEntry)

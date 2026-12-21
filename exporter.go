@@ -2282,6 +2282,7 @@ func (e *signalExporter) quarantineOrRecordDetached(
 			if !entries[i].HasIntendedDestination && entries[i].IntendedDestination == "" {
 				entries[i].IntendedDestination = intendedDest
 				entries[i].HasIntendedDestination = true
+				entries[i].IntendedDestinationSafeForMetadataOnly = true
 			}
 		}
 	}

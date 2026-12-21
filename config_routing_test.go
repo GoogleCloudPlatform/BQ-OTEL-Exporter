@@ -4,6 +4,7 @@
 package bigqueryexporter
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,12 @@ func TestValidateRoutingAcceptsExplicitAllowlist(t *testing.T) {
 				// and inherits cfg.{traces,logs,metrics}.table defaults.
 				Project: "tenant-b-proj",
 				Dataset: "otel_b",
+			},
+			{
+				// Exact identical match to the default destination is allowed.
+				Alias:   "default-exact",
+				Project: cfg.Project,
+				Dataset: cfg.Dataset,
 			},
 		},
 		MaxDestinations: 16,
@@ -292,6 +299,69 @@ func TestValidateRoutingRejects(t *testing.T) {
 				}
 			},
 			want: "to the same destination table",
+		},
+		"same-signal case-only dataset collision between allowlist entries": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Project: "shared-proj",
+						Dataset: "Acme",
+					},
+					{
+						Project: "shared-proj",
+						Dataset: "acme",
+					},
+				}
+			},
+			want: "differs only by case",
+		},
+		"same-signal case-only table collision between allowlist entries": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:       "tenant-upper",
+						Project:     "shared-proj",
+						Dataset:     "otel_shared",
+						TracesTable: "Spans_Shared",
+					},
+					{
+						Alias:       "tenant-lower",
+						Project:     "shared-proj",
+						Dataset:     "otel_shared",
+						TracesTable: "spans_shared",
+					},
+				}
+			},
+			want: "differs only by case",
+		},
+		"same-signal case-only dataset collision against default destination": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:   "default-upper",
+						Project: c.Project,
+						Dataset: strings.ToUpper(c.Dataset),
+					},
+				}
+			},
+			want: "differs only by case from default",
+		},
+		"same-signal case-only table collision against default destination": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:       "default-table-upper",
+						Project:     c.Project,
+						Dataset:     c.Dataset,
+						TracesTable: strings.ToUpper(c.Traces.Table),
+					},
+				}
+			},
+			want: "differs only by case from default",
 		},
 		"zero max_destinations when enabled": {
 			mutate: func(c *Config) {

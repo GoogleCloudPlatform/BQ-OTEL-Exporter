@@ -999,3 +999,380 @@ func TestRouterGovernorBoundsAndPruning(t *testing.T) {
 		assert.False(t, hasB, "clean evicted governor must be pruned when AllowedDestinations is empty")
 	})
 }
+
+// NB2 (R4): Three simultaneous Acquire calls for the SAME uncached destination
+// on a full idle pool must coalesce behind one in-flight opener and evict at
+// most 1 idle writer (instead of evicting 3 idle writers).
+func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
+	destB := DestinationKey{Project: "p", Dataset: "d", Table: "b"}
+	destC := DestinationKey{Project: "p", Dataset: "d", Table: "c"}
+	destD := DestinationKey{Project: "p", Dataset: "d", Table: "d"}
+
+	closeAStarted := make(chan struct{}, 1)
+	releaseCloseA := make(chan struct{})
+	var (
+		closeOnce   sync.Once
+		createdD    atomic.Int32
+		closeCountA atomic.Int32
+		closeCountB atomic.Int32
+		closeCountC atomic.Int32
+	)
+	defer closeOnce.Do(func() { close(releaseCloseA) })
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 3,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+			if k == destD {
+				createdD.Add(1)
+			}
+			return &fakeRoutedWriter{
+				key: k,
+				onCloseCt: func(ctx context.Context) error {
+					switch k {
+					case destA:
+						closeCountA.Add(1)
+						select {
+						case closeAStarted <- struct{}{}:
+						default:
+						}
+						select {
+						case <-releaseCloseA:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					case destB:
+						closeCountB.Add(1)
+					case destC:
+						closeCountC.Add(1)
+					}
+					return nil
+				},
+			}
+		},
+	})
+	defer func() {
+		closeOnce.Do(func() { close(releaseCloseA) })
+		require.NoError(t, r.Close())
+	}()
+
+	// Fill all 3 slots with idle writers: destA (oldest), destB, destC.
+	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+	require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+	require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c")}).Err)
+
+	// Start 3 simultaneous Acquires for the SAME uncached destination destD.
+	const callers = 3
+	coalesced := make(chan struct{}, callers+2)
+	r.mu.Lock()
+	r.onCoalesceWait = func(d DestinationKey) {
+		if d == destD {
+			coalesced <- struct{}{}
+		}
+	}
+	r.mu.Unlock()
+
+	type res struct {
+		lease *WriterLease
+		err   error
+	}
+	resCh := make(chan res, callers)
+	for range callers {
+		go func() {
+			l, err := r.Acquire(context.Background(), destD)
+			resCh <- res{lease: l, err: err}
+		}()
+	}
+
+	// Deterministically wait until the single opener starts evicting destA AND
+	// the other 2 callers have entered Acquire and coalesced on r.opening[destD].
+	select {
+	case <-closeAStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for destA eviction to start")
+	}
+	for range callers - 1 {
+		select {
+		case <-coalesced:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for coalesced caller")
+		}
+	}
+
+	// A 4th caller with a short timeout must respect ctx.Done() while coalesced.
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer shortCancel()
+	l4, err := r.Acquire(shortCtx, destD)
+	if l4 != nil {
+		l4.Release()
+	}
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+	assert.Equal(t, int32(1), closeCountA.Load(), "only oldest idle victim destA should be evicted")
+	assert.Equal(t, int32(0), closeCountB.Load(), "concurrent misses for destD must not evict destB")
+	assert.Equal(t, int32(0), closeCountC.Load(), "concurrent misses for destD must not evict destC")
+
+	// Release destA's close -> all 3 coalesced callers receive leases on the single destD writer.
+	closeOnce.Do(func() { close(releaseCloseA) })
+	for range callers {
+		got := <-resCh
+		if got.lease != nil {
+			got.lease.Release()
+		}
+		assert.NoError(t, got.err)
+		assert.NotNil(t, got.lease)
+	}
+
+	assert.Equal(t, int32(1), createdD.Load(), "destD must be opened exactly once")
+	assert.Equal(t, int32(0), closeCountB.Load(), "destB must never have been evicted")
+	assert.Equal(t, int32(0), closeCountC.Load(), "destC must never have been evicted")
+	assert.Equal(t, 3, r.Len())
+}
+
+// P2-1 (R4b): When the opener for an uncached destination exits on ctx.Done()
+// while its LRU victim's CloseContext is still running, the promoted waiter
+// must inherit the in-flight eviction rather than evicting a second idle writer.
+func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
+	t.Run("promoted_waiter_does_not_over_evict", func(t *testing.T) {
+		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+		destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+		destC := DestinationKey{Project: "p", Dataset: "c", Table: "spans"}
+		destD := DestinationKey{Project: "p", Dataset: "d", Table: "spans"}
+
+		closeAStarted := make(chan struct{}, 1)
+		releaseCloseA := make(chan struct{})
+		var (
+			closeOnce   sync.Once
+			createdD    atomic.Int32
+			closeCountA atomic.Int32
+			closeCountB atomic.Int32
+			closeCountC atomic.Int32
+		)
+		defer closeOnce.Do(func() { close(releaseCloseA) })
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 3,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+				if k == destD {
+					createdD.Add(1)
+				}
+				return &fakeRoutedWriter{
+					key: k,
+					onCloseCt: func(ctx context.Context) error {
+						switch k {
+						case destA:
+							closeCountA.Add(1)
+							select {
+							case closeAStarted <- struct{}{}:
+							default:
+							}
+							select {
+							case <-releaseCloseA:
+								return nil
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						case destB:
+							closeCountB.Add(1)
+						case destC:
+							closeCountC.Add(1)
+						}
+						return nil
+					},
+				}
+			},
+		})
+		defer func() {
+			closeOnce.Do(func() { close(releaseCloseA) })
+			require.NoError(t, r.Close())
+		}()
+
+		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+		require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c")}).Err)
+
+		coalesced := make(chan struct{}, 2)
+		capacityWaits := make(chan struct{}, 8)
+		r.mu.Lock()
+		r.onCoalesceWait = func(d DestinationKey) {
+			if d == destD {
+				coalesced <- struct{}{}
+			}
+		}
+		r.onCapacityWait = func(d DestinationKey) {
+			if d == destD {
+				select {
+				case capacityWaits <- struct{}{}:
+				default:
+				}
+			}
+		}
+		r.mu.Unlock()
+
+		// Opener 1 starts evicting destA and blocks on releaseCloseA.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		errCh1 := make(chan error, 1)
+		go func() {
+			l, err := r.Acquire(ctx1, destD)
+			if l != nil {
+				l.Release()
+			}
+			errCh1 <- err
+		}()
+		select {
+		case <-closeAStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for destA close to start")
+		}
+
+		// Waiter 2 coalesces behind Opener 1.
+		type leaseRes struct {
+			lease *WriterLease
+			err   error
+		}
+		resCh2 := make(chan leaseRes, 1)
+		go func() {
+			l, err := r.Acquire(context.Background(), destD)
+			resCh2 <- leaseRes{lease: l, err: err}
+		}()
+		select {
+		case <-coalesced:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for waiter 2 to coalesce behind opener 1")
+		}
+
+		// Abandon Opener 1 while destA's close is still blocked.
+		cancel1()
+		select {
+		case err1 := <-errCh1:
+			assert.ErrorIs(t, err1, context.Canceled)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for canceled opener 1")
+		}
+
+		// Wait deterministically until promoted Waiter 2 parks waiting on the
+		// inherited in-flight eviction, then also fire an unrelated destC release.
+		select {
+		case <-capacityWaits:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for promoted waiter 2 to park on inherited eviction")
+		}
+		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c2")}).Err)
+		select {
+		case <-capacityWaits:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for promoted waiter 2 to re-park after unrelated release")
+		}
+
+		// Release destA's close and verify Waiter 2 succeeds without ever evicting destB.
+		closeOnce.Do(func() { close(releaseCloseA) })
+		select {
+		case got := <-resCh2:
+			if got.lease != nil {
+				got.lease.Release()
+			}
+			assert.NoError(t, got.err)
+			assert.NotNil(t, got.lease)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for promoted waiter 2")
+		}
+
+		assert.Equal(t, int32(1), closeCountA.Load(), "only oldest idle victim destA should be evicted")
+		assert.Equal(t, int32(0), closeCountB.Load(), "abandoned opener handoff must not evict destB")
+		assert.Equal(t, int32(0), closeCountC.Load(), "abandoned opener handoff must not evict destC")
+		assert.Equal(t, int32(1), createdD.Load(), "destD must be opened once")
+		assert.Equal(t, 3, r.Len(), "pool must stay at capacity 3 after single eviction")
+	})
+
+	t.Run("all_callers_cancel_leaves_zero_leaks", func(t *testing.T) {
+		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+		destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+		destC := DestinationKey{Project: "p", Dataset: "c", Table: "spans"}
+		destD := DestinationKey{Project: "p", Dataset: "d", Table: "spans"}
+
+		closeAStarted := make(chan struct{}, 1)
+		releaseCloseA := make(chan struct{})
+		var closeOnce sync.Once
+		defer closeOnce.Do(func() { close(releaseCloseA) })
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 3,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+				return &fakeRoutedWriter{
+					key: k,
+					onCloseCt: func(ctx context.Context) error {
+						if k == destA {
+							select {
+							case closeAStarted <- struct{}{}:
+							default:
+							}
+							select {
+							case <-releaseCloseA:
+								return nil
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						return nil
+					},
+				}
+			},
+		})
+		defer func() {
+			closeOnce.Do(func() { close(releaseCloseA) })
+			require.NoError(t, r.Close())
+		}()
+
+		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
+		require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
+		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c")}).Err)
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel1()
+		defer cancel2()
+		errCh1 := make(chan error, 1)
+		errCh2 := make(chan error, 1)
+		go func() {
+			l, err := r.Acquire(ctx1, destD)
+			if l != nil {
+				l.Release()
+			}
+			errCh1 <- err
+		}()
+		select {
+		case <-closeAStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for destA close to start")
+		}
+		go func() {
+			l, err := r.Acquire(ctx2, destD)
+			if l != nil {
+				l.Release()
+			}
+			errCh2 <- err
+		}()
+
+		cancel1()
+		cancel2()
+		assert.ErrorIs(t, <-errCh1, context.Canceled)
+		assert.ErrorIs(t, <-errCh2, context.Canceled)
+
+		closeOnce.Do(func() { close(releaseCloseA) })
+		require.NoError(t, r.Close())
+		r.mu.Lock()
+		assert.Empty(t, r.opening, "opening map must have zero leaked entries")
+		assert.Equal(t, 0, r.liveWriters, "liveWriters must drain to 0 on Close")
+		r.mu.Unlock()
+	})
+}
