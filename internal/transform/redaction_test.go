@@ -1311,3 +1311,375 @@ func TestSharedAttributesExactMaxDepthBoundaryEmittedIntact(t *testing.T) {
 		}
 	})
 }
+
+func TestParseJSONStringsRunsBeforeOffloadFingerprintAndQuarantine(t *testing.T) {
+	rd, err := redact.New(redact.Config{
+		BlockedKeys:          redact.DefaultBlockedKeys(),
+		BlockedValuePatterns: []string{`Bearer [A-Za-z0-9._-]+`},
+		HMACKey:              "0123456789abcdef0123456789abcdef",
+		HMACKeyID:            "k1",
+		PseudonymizeKeys:     []string{"user.id"},
+		RedactLogBody:        true,
+		ParseJSONStrings:     true,
+	})
+	if err != nil {
+		t.Fatalf("redact.New: %v", err)
+	}
+
+	t.Run("spans: JSON string attribute scrubbed before GCS offload", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", "agent")
+		span := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		padding := strings.Repeat("x", 180)
+		span.Attributes().PutStr("gen_ai.input.messages", `{"password":"span-secret","user.id":"alice","big":9007199254740993,"text":"`+padding+` Bearer tok-span"}`)
+
+		off := newContentOffloader()
+		opts := testOpts()
+		opts.PayloadOffloader = off
+		opts.Redactor = rd
+		rows, rejects := SpanRows(td, opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("SpanRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if len(off.uploads) != 1 {
+			t.Fatalf("uploads = %d, want 1", len(off.uploads))
+		}
+		for _, uploaded := range off.uploads {
+			s := string(uploaded)
+			for _, secret := range []string{"span-secret", "alice", "tok-span"} {
+				if strings.Contains(s, secret) {
+					t.Fatalf("uploaded JSON leaked %q: %s", secret, s)
+				}
+			}
+			if !strings.Contains(s, "9007199254740993") || !strings.Contains(s, `"password":"[REDACTED]"`) || !strings.Contains(s, "hmac-sha256:k1:") {
+				t.Fatalf("uploaded JSON missing expected scrubbed fields: %s", s)
+			}
+		}
+	})
+
+	t.Run("logs: JSON string body scrubbed before insert_id fingerprint", func(t *testing.T) {
+		build := func() plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "agent")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr(`{"password":"log-secret","user.id":"bob","note":"Bearer tok-log"}`)
+			return ld
+		}
+		plain, _ := LogRows(build(), testOpts())
+		opts := testOpts()
+		opts.Redactor = rd
+		rows, rejects := LogRows(build(), opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("LogRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if rows[0]["insert_id"] == plain[0]["insert_id"] {
+			t.Fatal("insert_id matched cleartext digest instead of scrubbed JSON body")
+		}
+		body := asString(rows[0]["body"])
+		for _, secret := range []string{"log-secret", "bob", "tok-log"} {
+			if strings.Contains(body, secret) {
+				t.Fatalf("log body leaked %q: %s", secret, body)
+			}
+		}
+		if !strings.Contains(body, "hmac-sha256:k1:") {
+			t.Fatalf("log body missing pseudonym: %s", body)
+		}
+	})
+
+	t.Run("metrics: JSON string attribute scrubbed before point_fingerprint", func(t *testing.T) {
+		build := func() pmetric.Metrics {
+			md := pmetric.NewMetrics()
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("service.name", "agent")
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("agent.calls")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			dp.SetIntValue(1)
+			dp.Attributes().PutStr("payload", `{"password":"metric-secret","user.id":"carol"}`)
+			return md
+		}
+		plain, _ := MetricRows(build(), testOpts())
+		opts := testOpts()
+		opts.Redactor = rd
+		rows, rejects := MetricRows(build(), opts)
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("MetricRows = (rows=%d, rejects=%+v)", len(rows), rejects)
+		}
+		if rows[0]["point_fingerprint"] == plain[0]["point_fingerprint"] {
+			t.Fatal("point_fingerprint matched cleartext digest instead of scrubbed JSON attribute")
+		}
+		flat := flattenRow(rows[0])
+		if strings.Contains(flat, "metric-secret") || strings.Contains(flat, "carol") {
+			t.Fatalf("metric row leaked secret: %s", flat)
+		}
+	})
+
+	t.Run("spans: JSON string attribute scrubbed before SpanQuarantineRows inline and offload", func(t *testing.T) {
+		buildQuarantineSpan := func() ptrace.Traces {
+			td := ptrace.NewTraces()
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("service.name", "agent")
+			sp := validSpan(rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+			sp.SetTraceID(pcommon.NewTraceIDEmpty()) // force quarantine rejection
+			sp.Attributes().PutStr("payload", `{"password":"span-q-secret","user.id":"alice-q","note":"Bearer tok-q-span"}`)
+			return td
+		}
+
+		inlineOpts := quarantineOpts()
+		inlineOpts.QuarantinePayloadOffloader = nil
+		inlineOpts.Redactor = rd
+		td := buildQuarantineSpan()
+		before := marshalTracesJSON(t, td)
+		_, rejects := SpanRows(td, inlineOpts)
+		qRows := SpanQuarantineRows(td, entriesFor(rejects), inlineOpts)
+		if len(qRows) != 1 {
+			t.Fatalf("inline span qRows=%d, want 1", len(qRows))
+		}
+		if after := marshalTracesJSON(t, td); after != before {
+			t.Fatal("SpanQuarantineRows mutated caller's batch")
+		}
+		assertQuarantineRedacted(t, "spans", qRows[0], []string{"span-q-secret", "alice-q", "tok-q-span"})
+		if !strings.Contains(asString(qRows[0]["raw_payload"]), "hmac-sha256:k1:") {
+			t.Fatalf("span quarantine raw_payload missing pseudonym: %s", asString(qRows[0]["raw_payload"]))
+		}
+
+		offOpts := quarantineOpts()
+		offOpts.Redactor = rd
+		var uploaded []byte
+		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			uploaded = append([]byte(nil), payload...)
+			return ObjectRef{URI: "gs://bucket/span-q.json"}
+		}
+		tdOff := buildQuarantineSpan()
+		_, offRejects := SpanRows(tdOff, offOpts)
+		offRows := SpanQuarantineRows(tdOff, entriesFor(offRejects), offOpts)
+		if len(offRows) != 1 || uploaded == nil {
+			t.Fatalf("offRows=%d uploaded=%v", len(offRows), uploaded != nil)
+		}
+		for _, secret := range []string{"span-q-secret", "alice-q", "tok-q-span"} {
+			if strings.Contains(string(uploaded), secret) {
+				t.Fatalf("offloaded span quarantine payload leaked %q: %s", secret, uploaded)
+			}
+		}
+		if !strings.Contains(string(uploaded), "hmac-sha256:k1:") {
+			t.Fatalf("offloaded span quarantine payload missing pseudonym: %s", uploaded)
+		}
+	})
+
+	t.Run("logs: JSON string body and attribute scrubbed before LogQuarantineRows inline and offload", func(t *testing.T) {
+		buildQuarantineLog := func(maxAttrs int) plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("service.name", "agent")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+			lr.Body().SetStr(`{"password":"log-q-body-secret","user.id":"bob-q","note":"Bearer tok-q-log"}`)
+			lr.Attributes().PutStr("ctx", `{"api_key":"log-q-attr-secret"}`)
+			// Force a structural-limit rejection into quarantine.
+			for i := 0; i < maxAttrs+1; i++ {
+				lr.Attributes().PutStr("k"+strconv.Itoa(i), "v")
+			}
+			return ld
+		}
+
+		inlineOpts := quarantineOpts()
+		inlineOpts.QuarantinePayloadOffloader = nil
+		inlineOpts.Limits.MaxAttributeCount = 4
+		inlineOpts.Redactor = rd
+		ld := buildQuarantineLog(inlineOpts.Limits.MaxAttributeCount)
+		before := marshalLogsJSON(t, ld)
+		_, rejects := LogRows(ld, inlineOpts)
+		qRows := LogQuarantineRows(ld, entriesFor(rejects), inlineOpts)
+		if len(qRows) != 1 {
+			t.Fatalf("inline log qRows=%d, want 1", len(qRows))
+		}
+		if after := marshalLogsJSON(t, ld); after != before {
+			t.Fatal("LogQuarantineRows mutated caller's batch")
+		}
+		assertQuarantineRedacted(t, "logs", qRows[0], []string{"log-q-body-secret", "bob-q", "tok-q-log", "log-q-attr-secret"})
+		if !strings.Contains(asString(qRows[0]["raw_payload"]), "hmac-sha256:k1:") {
+			t.Fatalf("log quarantine raw_payload missing pseudonym: %s", asString(qRows[0]["raw_payload"]))
+		}
+
+		offOpts := quarantineOpts()
+		offOpts.Limits.MaxAttributeCount = 4
+		offOpts.Redactor = rd
+		var uploaded []byte
+		offOpts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+			uploaded = append([]byte(nil), payload...)
+			return ObjectRef{URI: "gs://bucket/log-q.json"}
+		}
+		ldOff := buildQuarantineLog(offOpts.Limits.MaxAttributeCount)
+		_, offRejects := LogRows(ldOff, offOpts)
+		offRows := LogQuarantineRows(ldOff, entriesFor(offRejects), offOpts)
+		if len(offRows) != 1 || uploaded == nil {
+			t.Fatalf("offRows=%d uploaded=%v", len(offRows), uploaded != nil)
+		}
+		for _, secret := range []string{"log-q-body-secret", "bob-q", "tok-q-log", "log-q-attr-secret"} {
+			if strings.Contains(string(uploaded), secret) {
+				t.Fatalf("offloaded log quarantine payload leaked %q: %s", secret, uploaded)
+			}
+		}
+		if !strings.Contains(string(uploaded), "hmac-sha256:k1:") {
+			t.Fatalf("offloaded log quarantine payload missing pseudonym: %s", uploaded)
+		}
+	})
+}
+
+func TestNestedJSONLogRedactionPreservesDistinctRowIDs(t *testing.T) {
+	cases := []struct {
+		name            string
+		cfg             redact.Config
+		bodyFmt         string
+		wantNotContains string
+		wantContains    string
+	}{
+		{
+			name: "compact email with non-quote pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`[^\s"]+@[^\s"]+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"email\":\"a@example.org\",\"n\":%d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "spaced comma email with greedy non-space pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"email\": \"a@example.org\", \"n\": %d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "spaced comma blocked authorization with greedy bearer pattern",
+			cfg: redact.Config{
+				BlockedKeys:          []string{"authorization"},
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"authorization\": \"Bearer secret-tok\", \"n\": %d}"}`,
+			wantNotContains: "secret-tok",
+			wantContains:    `\\\"authorization\\\": \\\"[REDACTED]\\\"`,
+		},
+		{
+			name: "array of nested JSON strings with greedy non-space pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"logs": ["{\"email\":\"a@example.org\", \"n\": %d}"]}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "leading whitespace before nested JSON string with whitespace-prefixed pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`(?:^|\s)\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log": "{\"email\":\"a@example.org\", \"n\": %d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "compact container log envelope with greedy bearer pattern spilling into sibling",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				BlockedKeys:          []string{"authorization"},
+				PseudonymizeKeys:     []string{"user.id"},
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"user.id\":\"alice\",\"seq\":%d,\"authorization\":\"Bearer example\"}","stream":"stdout"}`,
+			wantNotContains: "Bearer example",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "flat partial message with greedy bearer pattern crossing closing quote",
+			cfg: redact.Config{
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"message":"request %d failed with Bearer example"}`,
+			wantNotContains: "Bearer example",
+			wantContains:    "failed with [REDACTED]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rd, err := redact.New(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			makeBatch := func(n int) plog.Logs {
+				ld := plog.NewLogs()
+				rl := ld.ResourceLogs().AppendEmpty()
+				rl.Resource().Attributes().PutStr("service.name", "agent")
+				lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+				lr.Body().SetStr(fmt.Sprintf(tc.bodyFmt, n))
+				return ld
+			}
+
+			opts := Options{
+				Redactor:           rd,
+				Limits:             DefaultLimits(),
+				SynthesizeInsertID: true,
+			}
+			rowsA, rejA := LogRows(makeBatch(41), opts)
+			rowsB, rejB := LogRows(makeBatch(42), opts)
+			if len(rejA) != 0 || len(rowsA) != 1 || len(rejB) != 0 || len(rowsB) != 1 {
+				t.Fatalf("unexpected row counts: A=(%d,%+v) B=(%d,%+v)", len(rowsA), rejA, len(rowsB), rejB)
+			}
+
+			idA := asString(rowsA[0]["insert_id"])
+			idB := asString(rowsB[0]["insert_id"])
+			if !strings.HasPrefix(idA, "id1:") || !strings.HasPrefix(idB, "id1:") {
+				t.Fatalf("expected synthesized id1: insert_ids: A=%q B=%q", idA, idB)
+			}
+			if idA == idB {
+				t.Fatalf("distinct nested-JSON log records collapsed to identical insert_id %q (bodyA=%v bodyB=%v)",
+					idA, rowsA[0]["body"], rowsB[0]["body"])
+			}
+			for i, row := range []Row{rowsA[0], rowsB[0]} {
+				bodyStr := asString(row["body"])
+				if strings.Contains(bodyStr, tc.wantNotContains) {
+					t.Fatalf("row %d leaked secret %q: %s", i, tc.wantNotContains, bodyStr)
+				}
+				if !strings.Contains(bodyStr, tc.wantContains) {
+					t.Fatalf("row %d missing %q (collapsed?): %s", i, tc.wantContains, bodyStr)
+				}
+			}
+		})
+	}
+}

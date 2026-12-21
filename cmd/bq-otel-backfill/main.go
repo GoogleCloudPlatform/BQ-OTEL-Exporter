@@ -305,17 +305,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	effMaskReplacement := *redactMaskReplacement
 	effRedactLogBody := *redactLogBody
 	var (
-		effHMACKey          configopaque.String
-		effHMACKeyID        string
-		effPseudonymizeKeys []string
+		effHMACKey           configopaque.String
+		effHMACKeyID         string
+		effPseudonymizeKeys  []string
+		effParseJSONStrings  bool
+		effMaxJSONParseBytes int
+		effMaxJSONParseDepth int
 	)
 	redactOn := *redactEnabled
 	if yamlExp != nil && !cliDisableRedact {
-		// No flag sets the pseudonymization settings, so the YAML ones
-		// always apply.
+		// No flag sets the pseudonymization or JSON-string scrubbing settings,
+		// so the YAML ones always apply.
 		effHMACKey = yamlExp.Redaction.HMACKey
 		effHMACKeyID = yamlExp.Redaction.HMACKeyID
 		effPseudonymizeKeys = append([]string(nil), yamlExp.Redaction.PseudonymizeKeys...)
+		effParseJSONStrings = yamlExp.Redaction.ParseJSONStrings
+		effMaxJSONParseBytes = yamlExp.Redaction.MaxJSONParseBytes
+		effMaxJSONParseDepth = yamlExp.Redaction.MaxJSONParseDepth
 		if !visited["redact-keys"] {
 			effBlockedKeys = append([]string(nil), yamlExp.Redaction.BlockedKeys...)
 		}
@@ -374,6 +380,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		HMACKey:              effHMACKey,
 		HMACKeyID:            effHMACKeyID,
 		PseudonymizeKeys:     effPseudonymizeKeys,
+		ParseJSONStrings:     effParseJSONStrings,
+		MaxJSONParseBytes:    effMaxJSONParseBytes,
+		MaxJSONParseDepth:    effMaxJSONParseDepth,
 		LogNameAttribute:     effLogNameAttribute,
 		InsertIDAttribute:    effInsertIDAttribute,
 		MaxAttempts:          *maxAttempts,

@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **115 keys**: 105 stable and **10 experimental**. Keys
+The exporter declares **118 keys**: 105 stable and **13 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -54,10 +54,11 @@ history before tagging is in `git log -S` over `config.go`.
     locked under the `N+2` release and six months deprecation protection in
     [`docs/migration.md`](migration.md#configuration-keys).
     A key added in `v0.5.0` or later may also start as `experimental`, as
-    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`, and
-    `redaction.pseudonymize_keys` do: its default, bounds, or output format
-    may change in any release, with a `CHANGELOG.md` entry, until it is
-    marked `stable`.
+    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
+    `redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
+    `redaction.max_json_parse_bytes`, and `redaction.max_json_parse_depth` do:
+    its default, bounds, or output format may change in any release, with a
+    `CHANGELOG.md` entry, until it is marked `stable`.
 
 ## Keys
 
@@ -178,6 +179,9 @@ history before tagging is in `git log -S` over `config.go`.
 | `redaction.hmac_key` | `configopaque.String` | `""` | v0.5.0 | experimental | Secret key for `redaction.pseudonymize_keys`, required when that list is set: at least 16 bytes, with no NUL bytes and no leading or trailing whitespace, and masked in configuration dumps. Use a printable key stored without a trailing newline, such as the output of `openssl rand -hex 32`. A new key gives every value a new pseudonym, so groups and joins do not span a key change. |
 | `redaction.hmac_key_id` | `string` | `""` | v0.5.0 | experimental | Optional key label (1 to 32 ASCII letters, digits, `_` or `-`) written into every pseudonym as `hmac-sha256:<hmac_key_id>:<hex>`, so a key rotation is visible in the data. |
 | `redaction.pseudonymize_keys` | `[]string` | `unset` | v0.5.0 | experimental | Attribute keys (case-insensitive, `*` globs) whose whole value is replaced by `hmac-sha256:` and the lowercase hex HMAC-SHA256 of the value under `redaction.hmac_key`, so equal values still group and join. Must not overlap the built-in or configured blocked keys, `logs.insert_id_attribute`, or `logs.log_name_attribute`; a key that a blocked glob also matches is masked. Counted as `match_type=key`. Not idempotent: replay quarantined records through a pipeline with this list unset or empty, since they already hold pseudonyms. |
+| `redaction.parse_json_strings` | `bool` | `false` | v0.5.0 | experimental | Parses string values whose trimmed content starts with `{` or `[` and ends with the matching `}` or `]` as bounded JSON and applies `redaction.blocked_keys`, `redaction.pseudonymize_keys`, and `redaction.blocked_value_patterns` inside the decoded tree (including nested JSON strings within the remaining depth budget); oversized, over-depth, or malformed inputs fall back to `redaction.blocked_value_patterns` regex scrubbing on the raw string. |
+| `redaction.max_json_parse_bytes` | `int` | `65536` | v0.5.0 | experimental | Maximum raw byte length of a string decoded by `redaction.parse_json_strings` (default 64 KiB, upper bound 1 MiB); `0` uses the default `65536`. Longer strings fall back to `redaction.blocked_value_patterns`. |
+| `redaction.max_json_parse_depth` | `int` | `16` | v0.5.0 | experimental | Maximum JSON container nesting depth decoded by `redaction.parse_json_strings` (default `16`, upper bound `64`); `0` uses the default `16`. Deeper inputs fall back to `redaction.blocked_value_patterns`. |
 
 ## Deprecated keys
 

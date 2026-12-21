@@ -854,3 +854,66 @@ func TestFallbackIdentityWarningOnStderr(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectorConfigYAMLForwardsJSONStringScrubbing(t *testing.T) {
+	e := startEnv(t)
+	spanLine := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"agent"}}]},"scopeSpans":[{"spans":[` +
+		`{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"op",` +
+		`"startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000001000000000","attributes":[` +
+		`{"key":"within_bounds","value":{"stringValue":"{\"a\":{\"password\":\"pw-ok\",\"user.id\":\"alice\"}}"}},` +
+		`{"key":"over_depth","value":{"stringValue":"{\"a\":{\"b\":{\"password\":\"pw-deep\",\"t\":\"Bearer tok-deep\"}}}"}},` +
+		`{"key":"over_bytes","value":{"stringValue":"{\"password\":\"pw-big\",\"pad\":\"123456789012345678901234567890\",\"t\":\"Bearer tok-big\"}"}}` +
+		`]}]}]}]}`
+	e.gcs.put("exports/json_scrub.jsonl", jsonl(spanLine))
+
+	cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+	cfgYAML := `
+exporters:
+  bigquery:
+    project: test-project
+    dataset: telemetry
+    redaction:
+      enabled: true
+      blocked_value_patterns:
+        - "Bearer [A-Za-z0-9._-]+"
+      hmac_key: "0123456789abcdef0123456789abcdef"
+      hmac_key_id: "yaml1"
+      pseudonymize_keys:
+        - "user.id"
+      parse_json_strings: true
+      max_json_parse_bytes: 72
+      max_json_parse_depth: 2
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, stdout, stderr := runCommand(t,
+		"-source-gcs-prefix="+testSource,
+		"-config="+cfgPath,
+		"-progress=false",
+	)
+	if code != 0 || stderr != "" {
+		t.Fatalf("exit %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+	}
+	rows := e.bq.Rows("otel_spans")
+	if len(rows) != 1 {
+		t.Fatalf("otel_spans rows = %d, want 1", len(rows))
+	}
+	dump := fmt.Sprint(rows[0])
+	for _, secret := range []string{"pw-ok", "alice", "tok-deep", "tok-big"} {
+		if strings.Contains(dump, secret) {
+			t.Errorf("span row leaked %q: %s", secret, dump)
+		}
+	}
+	if !strings.Contains(dump, "hmac-sha256:yaml1:") {
+		t.Errorf("span row missing HMAC pseudonym from JSON string: %s", dump)
+	}
+	// Verify YAML max_json_parse_depth=2 and max_json_parse_bytes=72 were forwarded.
+	if !strings.Contains(dump, "pw-deep") {
+		t.Errorf("expected depth-3 JSON to exceed YAML max_json_parse_depth=2: %s", dump)
+	}
+	if !strings.Contains(dump, "pw-big") {
+		t.Errorf("expected >72-byte JSON to exceed YAML max_json_parse_bytes=72: %s", dump)
+	}
+}
