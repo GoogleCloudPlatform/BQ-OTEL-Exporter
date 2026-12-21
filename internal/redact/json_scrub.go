@@ -361,6 +361,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	skipValuePattern := r.valuePattern == nil
 	rawNoMatch := skipValuePattern
 	var rawMatches [][]int
+	var rawProbePrefix [][]int
 	rawMatchesComputed := skipValuePattern
 	if !skipValuePattern {
 		if !r.valuePatternMatches(s) {
@@ -374,11 +375,16 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 			// arrays (e.g. a single match in thousands of numeric tokens) keep
 			// O(1) skip checks in Pass A while dense flat arrays avoid
 			// allocating megabytes of [][]int upfront before Pass A masks
-			// leaves in place. Wrapper containers (< 16 unescaped tokens) defer
-			// rawMatches until Pass C so ancestor match slices never accumulate
-			// across nested recursion.
+			// leaves in place. Only run the speculative probe when its worst-
+			// case charge is a small share (<= 1/8) of remaining arena budget,
+			// so tight budgets (small max_json_parse_bytes or deep nested
+			// levels) never starve Pass A. If the probe overflows, retain the
+			// charged prefix in rawProbePrefix so Pass C (or dry-run) continues
+			// from its end without double-charging. Wrapper containers (< 16
+			// unescaped tokens) defer rawMatches until Pass C so ancestor match
+			// slices never accumulate across nested recursion.
 			probeBudget := (jsonSparsePrecomputeMaxMatches + 1) * jsonMatchAllocBytes
-			if arena.remainingAlloc() >= probeBudget {
+			if arena.remainingAlloc() >= probeBudget*8 {
 				matches := r.valuePattern.FindAllStringIndex(s, jsonSparsePrecomputeMaxMatches+1)
 				if len(matches) > 0 && !arena.reserveAlloc(len(matches)*jsonMatchAllocBytes) {
 					arena.nodes = arena.nodes[:nodeMark]
@@ -394,6 +400,8 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 							skipValuePattern = true
 						}
 					}
+				} else {
+					rawProbePrefix = matches
 				}
 			}
 		}
@@ -415,6 +423,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		rawNoMatch:         rawNoMatch,
 		canSkipUnescaped:   !rawNoMatch && rawMatchesComputed && r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty,
 		rawMatches:         rawMatches,
+		rawProbePrefix:     rawProbePrefix,
 		rawMatchesComputed: rawMatchesComputed,
 		collectTargets:     collectTargets,
 		needInnerCov:       apply && needInnerCov,
@@ -424,6 +433,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		targets:            targets,
 	}
 	rawMatches = nil
+	rawProbePrefix = nil
 
 	// Pass A: single O(N) AST walk applying BlockedKeys, PseudonymizeKeys,
 	// leaf regex / nested JSON scrubbing, while collecting unprotected leaf,
@@ -431,13 +441,13 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	modified := ctx.scrubNode(rootIdx, remDepth)
 	if !apply {
 		if ctx.budgetExceeded || arena.exhausted {
-			ctx.rawMatches = nil
+			ctx.clearRawMatches()
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, true
 		}
 		if modified {
-			ctx.rawMatches = nil
+			ctx.clearRawMatches()
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, false
@@ -445,19 +455,19 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		if !ctx.rawNoMatch {
 			hasRaw, exceeded := ctx.ensureRawMatches()
 			if exceeded {
-				ctx.rawMatches = nil
+				ctx.clearRawMatches()
 				arena.nodes = arena.nodes[:nodeMark]
 				arena.members = arena.members[:memberMark]
 				return "", true, true, innerJSONCoverage{}, true
 			}
 			if hasRaw && ctx.hasRawCoverageHit(rootIdx) {
-				ctx.rawMatches = nil
+				ctx.clearRawMatches()
 				arena.nodes = arena.nodes[:nodeMark]
 				arena.members = arena.members[:memberMark]
 				return "", true, true, innerJSONCoverage{}, false
 			}
 		}
-		ctx.rawMatches = nil
+		ctx.clearRawMatches()
 		if !ctx.skipValuePattern && p.hasNonCanonEscapes {
 			if !arena.reserveAlloc(len(ctx.s) + astEntries*jsonRangeAllocBytes) {
 				arena.nodes = arena.nodes[:nodeMark]
@@ -490,7 +500,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	}
 
 	if ctx.budgetExceeded || arena.exhausted {
-		ctx.rawMatches = nil
+		ctx.clearRawMatches()
 		arena.nodes = arena.nodes[:nodeMark]
 		arena.members = arena.members[:memberMark]
 		return "", true, true, innerJSONCoverage{}, true
@@ -505,14 +515,14 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	// escape-artifact matches without double-counting counts.values.
 	if !ctx.skipValuePattern && p.hasNonCanonEscapes && hasActiveTarget {
 		if !arena.reserveAlloc(len(ctx.s) + astEntries*jsonRangeAllocBytes) {
-			ctx.rawMatches = nil
+			ctx.clearRawMatches()
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, true
 		}
 		canon, canonSpans, canonValid, canonChanged := ctx.buildCanonicalJSON(rootIdx, true)
 		if len(canon) > len(ctx.s) && !arena.reserveAlloc(len(canon)-len(ctx.s)) {
-			ctx.rawMatches = nil
+			ctx.clearRawMatches()
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, true
@@ -520,7 +530,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		if canonChanged {
 			canonMatches, exceeded := r.findValuePatternMatchesBounded(canon, arena)
 			if exceeded {
-				ctx.rawMatches = nil
+				ctx.clearRawMatches()
 				arena.nodes = arena.nodes[:nodeMark]
 				arena.members = arena.members[:memberMark]
 				return "", true, true, innerJSONCoverage{}, true
@@ -542,7 +552,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	if !ctx.rawNoMatch && hasActiveTarget {
 		hasRaw, exceeded := ctx.ensureRawMatches()
 		if exceeded {
-			ctx.rawMatches = nil
+			ctx.clearRawMatches()
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, true
@@ -551,7 +561,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 			modified = true
 		}
 	}
-	ctx.rawMatches = nil
+	ctx.clearRawMatches()
 
 	arena.nodes = arena.nodes[:nodeMark]
 	arena.members = arena.members[:memberMark]
@@ -1146,6 +1156,7 @@ type jsonScrubCtx struct {
 	rawNoMatch         bool
 	canSkipUnescaped   bool
 	rawMatches         [][]int
+	rawProbePrefix     [][]int
 	rawMatchesComputed bool
 	rawMatchIdx        int
 	collectTargets     bool
@@ -1159,6 +1170,11 @@ type jsonScrubCtx struct {
 	covered            []intRange
 	allowCovered       []intRange
 	protectedSpans     []intRange
+}
+
+func (ctx *jsonScrubCtx) clearRawMatches() {
+	ctx.rawMatches = nil
+	ctx.rawProbePrefix = nil
 }
 
 func (ctx *jsonScrubCtx) hasActiveTarget() bool {
@@ -1175,6 +1191,39 @@ func (ctx *jsonScrubCtx) ensureRawMatches() (hasMatches, budgetExceeded bool) {
 		return false, false
 	}
 	if !ctx.rawMatchesComputed {
+		if len(ctx.rawProbePrefix) > 0 {
+			// rawProbePrefix is only populated for anchor-free, non-empty
+			// patterns, so continuing from the end of the last probed match on
+			// ctx.s[lastEnd:] with +lastEnd offset adjustment matches
+			// FindAllStringIndex(ctx.s, -1) without double-charging the prefix.
+			prefix := ctx.rawProbePrefix
+			ctx.rawProbePrefix = nil
+			lastEnd := prefix[len(prefix)-1][1]
+			if lastEnd >= len(ctx.s) {
+				ctx.rawMatches = prefix
+				ctx.rawMatchesComputed = true
+				return len(ctx.rawMatches) > 0, false
+			}
+			suffix, exceeded := ctx.r.findValuePatternMatchesBounded(ctx.s[lastEnd:], ctx.arena)
+			ctx.rawMatchesComputed = true
+			if exceeded {
+				ctx.budgetExceeded = true
+				return false, true
+			}
+			if len(suffix) == 0 {
+				ctx.rawMatches = prefix
+				return true, false
+			}
+			for i := range suffix {
+				suffix[i][0] += lastEnd
+				suffix[i][1] += lastEnd
+			}
+			combined := make([][]int, len(prefix)+len(suffix))
+			copy(combined, prefix)
+			copy(combined[len(prefix):], suffix)
+			ctx.rawMatches = combined
+			return true, false
+		}
 		matches, exceeded := ctx.r.findValuePatternMatchesBounded(ctx.s, ctx.arena)
 		ctx.rawMatchesComputed = true
 		if exceeded {

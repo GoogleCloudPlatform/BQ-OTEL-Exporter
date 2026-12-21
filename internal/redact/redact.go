@@ -1354,10 +1354,14 @@ func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bo
 
 // scrubStringRegexMatches runs value-pattern scrubbing on s and, when
 // needMatches is true and apply is true, returns the non-overlapping match
-// intervals in s without rescanning. Single-match leaves use FindStringIndex
-// (16 B) instead of FindAllStringIndex (~256 B) and reuse r.maskText() on
-// full-string matches. matched reports whether r.valuePattern matched s even
-// when replacement was idempotent (out == s), so JSON coverage sweeps preserve
+// intervals in s for Pass B/C coverage sweeps. Single-match leaves use
+// FindStringIndex (16 B arena charge) instead of FindAllStringIndex (128 B per
+// match) and reuse r.maskText() on full-string matches; anchor-free non-empty
+// multi-match leaves continue scanning from the first match's end, while
+// anchored or empty-matching multi-match leaves fall back to a bounded
+// FindAllStringIndex rescan of s (after charging the initial FindStringIndex
+// allocation). matched reports whether r.valuePattern matched s even when
+// replacement was idempotent (out == s), so JSON coverage sweeps preserve
 // surrounding text. When arena is non-nil, match slices and rewritten output
 // are charged against arena's allocation budget and fail closed on overflow.
 func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts, arena *jsonParseArena) (out string, changed, matched bool, matches jsonRegexMatches, budgetExceeded bool) {
@@ -1390,12 +1394,16 @@ func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c 
 		}
 		return "", false, false, jsonRegexMatches{}, false
 	}
-	if loc := r.valuePattern.FindStringIndex(s); loc == nil {
+	loc := r.valuePattern.FindStringIndex(s)
+	if loc == nil {
 		return "", false, false, jsonRegexMatches{}, false
-	} else if loc[1] > loc[0] && (loc[1] == len(s) || (r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty && !r.valuePatternMatches(s[loc[1]:]))) {
-		if arena != nil && !arena.reserveAlloc(jsonSingleMatchAllocBytes) {
-			return "", true, true, jsonRegexMatches{}, true
-		}
+	}
+	if arena != nil && !arena.reserveAlloc(jsonSingleMatchAllocBytes) {
+		return "", true, true, jsonRegexMatches{}, true
+	}
+	nonEmpty := loc[1] > loc[0]
+	anchorFreeNonEmpty := nonEmpty && r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty
+	if nonEmpty && (loc[1] == len(s) || (anchorFreeNonEmpty && !r.valuePatternMatches(s[loc[1]:]))) {
 		if needMatches {
 			matches = jsonRegexMatches{
 				single:    intRange{lo: int32(loc[0]), hi: int32(loc[1])},
@@ -1432,12 +1440,36 @@ func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c 
 		}
 		return out, true, true, matches, false
 	}
-	rawMatches, exceeded := r.findValuePatternMatchesBounded(s, arena)
-	if exceeded {
-		return "", true, true, jsonRegexMatches{}, true
-	}
-	if len(rawMatches) == 0 {
-		return "", false, false, jsonRegexMatches{}, false
+	var rawMatches [][]int
+	var exceeded bool
+	if anchorFreeNonEmpty {
+		var suffix [][]int
+		suffix, exceeded = r.findValuePatternMatchesBounded(s[loc[1]:], arena)
+		if exceeded {
+			return "", true, true, jsonRegexMatches{}, true
+		}
+		for i := range suffix {
+			suffix[i][0] += loc[1]
+			suffix[i][1] += loc[1]
+		}
+		if cap(suffix) > len(suffix) {
+			suffix = append(suffix, nil)
+			copy(suffix[1:], suffix)
+			suffix[0] = loc
+			rawMatches = suffix
+		} else {
+			rawMatches = make([][]int, len(suffix)+1)
+			rawMatches[0] = loc
+			copy(rawMatches[1:], suffix)
+		}
+	} else {
+		rawMatches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+		if exceeded {
+			return "", true, true, jsonRegexMatches{}, true
+		}
+		if len(rawMatches) == 0 {
+			return "", false, false, jsonRegexMatches{}, false
+		}
 	}
 	mask := r.maskText()
 	matchedBytes := 0
