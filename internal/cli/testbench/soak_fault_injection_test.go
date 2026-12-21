@@ -5149,3 +5149,67 @@ func TestRecordAcceptedGenerationGuard(t *testing.T) {
 		t.Fatal("current-generation RecordAccepted did not notify trafficCh")
 	}
 }
+
+func TestBQReconciliationUnresolvedResultsPreservesNegativeAnomalies(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		values []*int64
+		want   *int64
+	}{
+		{name: "zero_and_negative", values: []*int64{int64Ptr(0), int64Ptr(-2)}, want: int64Ptr(-2)},
+		{name: "multiple_negatives_picks_most_negative", values: []*int64{int64Ptr(-1), int64Ptr(-3)}, want: int64Ptr(-3)},
+		{name: "nil_and_negative", values: []*int64{nil, int64Ptr(-2)}, want: int64Ptr(-2)},
+		{name: "negative_and_positive_prefers_positive_leak", values: []*int64{int64Ptr(-2), int64Ptr(4)}, want: int64Ptr(4)},
+		{name: "all_zero", values: []*int64{int64Ptr(0), int64Ptr(0)}, want: int64Ptr(0)},
+		{name: "nil_and_zero_stays_nil", values: []*int64{nil, int64Ptr(0)}, want: nil},
+	}
+
+	for _, tc := range cases {
+		t.Run("apply/"+tc.name, func(t *testing.T) {
+			inputs := make([]bqReconcileSignalInput, len(tc.values))
+			for i, v := range tc.values {
+				inputs[i] = bqReconcileSignalInput{
+					Signal:            fmt.Sprintf("sig%d", i),
+					UnresolvedResults: v,
+				}
+			}
+			summary := &BQReconciliationSummary{Enabled: true}
+			applyReconcileStabilityAssertions(summary, inputs)
+			if tc.want == nil {
+				if summary.UnresolvedResults != nil {
+					t.Fatalf("UnresolvedResults = %d, want nil", *summary.UnresolvedResults)
+				}
+				return
+			}
+			if summary.UnresolvedResults == nil || *summary.UnresolvedResults != *tc.want {
+				t.Fatalf("UnresolvedResults = %v, want %d", summary.UnresolvedResults, *tc.want)
+			}
+		})
+
+		t.Run("aggregate/"+tc.name, func(t *testing.T) {
+			results := make([]SignalResult, len(tc.values))
+			for i, v := range tc.values {
+				results[i] = SignalResult{
+					Signal: fmt.Sprintf("sig%d", i),
+					BQReconciliation: &BQReconciliationSummary{
+						Enabled:           true,
+						Source:            "bigquery",
+						UnresolvedResults: v,
+					},
+				}
+			}
+			agg := aggregateBQReconciliations(RunnerConfig{ProjectID: "p", DatasetID: "d"}, results)
+			if tc.want == nil {
+				if agg.UnresolvedResults != nil {
+					t.Fatalf("UnresolvedResults = %d, want nil", *agg.UnresolvedResults)
+				}
+				return
+			}
+			if agg.UnresolvedResults == nil || *agg.UnresolvedResults != *tc.want {
+				t.Fatalf("UnresolvedResults = %v, want %d", agg.UnresolvedResults, *tc.want)
+			}
+		})
+	}
+}

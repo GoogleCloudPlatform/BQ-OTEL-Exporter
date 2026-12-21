@@ -162,9 +162,9 @@ The promise is deliberately narrow: **the views remove retry duplicates**.
   `otel_logs_dedup`:
   `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
   `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`) and under
-  `v1.1.0` (staged for `v0.5.0` truncate-and-flag, prepending
-  `COALESCE(is_truncated, FALSE) ASC` so untruncated `NULL`/`FALSE` copies
-  always outrank truncated `TRUE` copies —
+  `v1.1.0` (added in `v0.5.0` for opt-in `limits.on_oversize: truncate`,
+  prepending `COALESCE(is_truncated, FALSE) ASC` so untruncated `NULL`/`FALSE`
+  copies always outrank truncated `TRUE` copies —
   `otel_spans_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, end_time_unix_nano DESC, receive_time_unix_nano DESC`;
   `otel_logs_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC, receive_time DESC`;
   `otel_metrics_dedup` (`v1.1.0`): `ORDER BY COALESCE(is_truncated, FALSE) ASC, receive_time_unix_nano DESC`),
@@ -481,8 +481,8 @@ WHERE service_name = 'checkout-agent';
   `otel_logs_dedup`:
   `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
   `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`). Under
-  `v1.1.0` (staged for `v0.5.0` truncate-and-flag; `v1.0.0` views omit
-  `is_truncated` so tables without the column remain valid),
+  `v1.1.0` (added in `v0.5.0` for opt-in `limits.on_oversize: truncate`;
+  `v1.0.0` views omit `is_truncated` so tables without the column remain valid),
   `COALESCE(is_truncated, FALSE) ASC` leads each `ORDER BY` clause so an
   untruncated copy (`NULL` from `v1.0.0` writers or `FALSE` from `v1.1.0`
   writers) always outranks a truncated copy (`TRUE`) before timestamp

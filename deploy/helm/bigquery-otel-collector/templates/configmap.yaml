@@ -8,7 +8,7 @@ release installed before it existed, upgraded with `helm upgrade
 nil pointer. Helm v3.4.1 evaluates every argument of `and`/`or`, so a `hasKey`
 guard in front of a lookup in the same `and` does not protect it. receivers
 ports are resolved via _helpers.tpl (missing/null defaults, non-map blocks fail closed), and
-persistentQueue.mountPath is read through .Values only behind the guard below.
+persistentQueue.mountPath is validated and bound via _helpers.tpl behind the guard below.
 */ -}}
 {{- $bigquery := .Values.bigquery | default dict -}}
 {{- $traces := $bigquery.traces | default dict -}}
@@ -117,8 +117,9 @@ persistentQueue.mountPath is read through .Values only behind the guard below.
 {{- end -}}
 {{- /* Only a case-insensitive "false" turns synthesis off, here and where synthesize_insert_id is rendered below. */ -}}
 {{- $synthLogID := not (and (hasKey $logs "synthesizeInsertID") (eq (lower (printf "%v" $logs.synthesizeInsertID)) "false")) -}}
+{{- $pqMountPath := "" -}}
 {{- if or $persistentQueue.enabled $persistence.enabled -}}
-{{- $_pqMountCheck := include "bigquery-otel-collector.validatePersistentQueueMountPath" . -}}
+{{- $pqMountPath = include "bigquery-otel-collector.validatePersistentQueueMountPath" . -}}
 {{- end -}}
 {{- if $batch.enabled -}}
 {{- $batchMinSize := 0 -}}
@@ -664,26 +665,26 @@ data:
     extensions:
       {{- if or $persistentQueue.enabled $persistence.enabled }}
       file_storage:
-        directory: {{ .Values.persistentQueue.mountPath }}
+        directory: {{ $pqMountPath | quote }}
         timeout: 1s
         compaction:
           on_start: true
           # filestorage otherwise compacts in its default directory,
           # /var/lib/otelcol/file_storage, which the read-only image lacks.
-          directory: {{ .Values.persistentQueue.mountPath }}
+          directory: {{ $pqMountPath | quote }}
       {{- end }}
       health_check:
         endpoint: 0.0.0.0:{{ $healthPort }}
     {{- else if or $persistentQueue.enabled $persistence.enabled }}
     extensions:
       file_storage:
-        directory: {{ .Values.persistentQueue.mountPath }}
+        directory: {{ $pqMountPath | quote }}
         timeout: 1s
         compaction:
           on_start: true
           # filestorage otherwise compacts in its default directory,
           # /var/lib/otelcol/file_storage, which the read-only image lacks.
-          directory: {{ .Values.persistentQueue.mountPath }}
+          directory: {{ $pqMountPath | quote }}
     {{- end }}
 
     service:

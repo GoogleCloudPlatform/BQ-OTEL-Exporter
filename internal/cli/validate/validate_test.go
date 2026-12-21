@@ -2381,4 +2381,41 @@ func TestRunContractV1_1Validation(t *testing.T) {
 			t.Errorf("SchemaVersion = %q, want %q", r.SchemaVersion, schema.VersionV1_1)
 		}
 	})
+
+	t.Run("rejects unknown programmatic contract without panicking", func(t *testing.T) {
+		f := newFake(t)
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Contract = schema.Contract(99)
+		_, err := Run(context.Background(), cfg)
+		if err == nil || !strings.Contains(err.Error(), "unknown schema contract") {
+			t.Fatalf("Run(Contract(99)) err = %v, want error mentioning unknown schema contract", err)
+		}
+	})
+
+	t.Run("remediation messages cite configured contract version", func(t *testing.T) {
+		f := newFake(t)
+		tvfName := companionTVFs[0].name
+		f.addRoutine(tvfName)
+		f.edit(func() {
+			f.dryRunFailures[DefaultTracesTable+"_dedup"] = apiFailure{code: 400, message: "Table not found"}
+			f.dryRunFailures[schema.GenAISpansViewName] = apiFailure{code: 400, message: "Table not found"}
+			f.dryRunFailures[tvfName] = apiFailure{code: 400, message: "Routine failed to compile"}
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategoryViews}
+		cfg.Signals = []Signal{SignalTraces, SignalLogs}
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+
+		for _, target := range []string{DefaultTracesTable + "_dedup", schema.GenAISpansViewName, tvfName} {
+			chk := expectCheck(t, r, CategoryViews, target, StatusFail, "")
+			if !strings.Contains(chk.Remediation, schema.VersionV1_1) {
+				t.Errorf("%s remediation = %q, want %q", target, chk.Remediation, schema.VersionV1_1)
+			}
+			if strings.Contains(chk.Remediation, schema.Version) {
+				t.Errorf("%s remediation = %q, must not hardcode %q", target, chk.Remediation, schema.Version)
+			}
+		}
+	})
 }

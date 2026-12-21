@@ -2696,6 +2696,50 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestGCSBlobStoreGDUStaysOnNonMTLSEndpointWhenMTLSAlways(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+
+	const (
+		wantBase = "https://storage.googleapis.com"
+		wantHost = "storage.googleapis.com"
+	)
+
+	realStore, err := NewGCSBlobStore(context.Background(), option.WithoutAuthentication())
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore(real transport, MTLS=always) error = %v", err)
+	}
+	t.Cleanup(func() { _ = realStore.Close() })
+	if realStore.baseURL != wantBase {
+		t.Fatalf("realStore.baseURL = %q, want %q (must stay on non-mTLS GCS host on GDU)", realStore.baseURL, wantBase)
+	}
+
+	var gotHost string
+	captureClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotHost = req.URL.Host
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"generation":"9"}`)),
+			}, nil
+		}),
+	}
+	store, err := NewGCSBlobStore(context.Background(), option.WithHTTPClient(captureClient))
+	if err != nil {
+		t.Fatalf("NewGCSBlobStore(capture, MTLS=always) error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.WriteObject(context.Background(), "gdu-bucket", "spans/obj", "application/octet-stream", []byte("payload")); err != nil {
+		t.Fatalf("WriteObject() error = %v", err)
+	}
+	if gotHost != wantHost {
+		t.Errorf("WriteObject host = %q, want %q under GOOGLE_API_USE_MTLS_ENDPOINT=always on GDU", gotHost, wantHost)
+	}
+}
+
 func TestGCSBlobStoreUniverseDomainEndpointRouting(t *testing.T) {
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")

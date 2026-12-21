@@ -201,8 +201,12 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 						t.Fatalf("%s data = %#v, want 1 sum point", metricRedactedValues, redactedMetric.Data)
 					}
 					dp := sum.DataPoints[0]
-					if dp.Value < 1 {
-						t.Errorf("%s value = %d, want >= 1", metricRedactedValues, dp.Value)
+					wantAttrs := attribute.NewSet(
+						attribute.String(metadata.AttrSignal, sig.name),
+						attribute.String(metadata.AttrMatchType, "key"),
+					)
+					if dp.Value < 1 || !dp.Attributes.Equals(&wantAttrs) {
+						t.Errorf("%s point = %#v, want value>=1 attrs=%v", metricRedactedValues, dp, wantAttrs.ToSlice())
 					}
 				}
 				if tc.wantDetailed {
