@@ -1957,6 +1957,29 @@ exporters:
 `,
 		},
 		{
+			name:       "root_delimited_exporters_named_bigquery_routing",
+			exporterID: "bigquery/prod",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery/prod:
+    project: static-proj
+    dataset: static_ds
+"exporters::bigquery/prod::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "selected_exporter_deep_delimited_routing_key",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::allowed_destinations::0::project": prod-tenant-a
+`,
+		},
+		{
 			name:       "exporters_merged_delimited_routing_key",
 			wantSubstr: "::",
 			yaml: `
@@ -1991,6 +2014,29 @@ exporters:
 			name: "absent_routing",
 			yaml: `
 exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "unrelated_root_confmap_delimiter_keys",
+			yaml: `
+"receivers::otlp::protocols::grpc::endpoint": 0.0.0.0:4317
+"processors::batch::timeout": 5s
+"service::telemetry::logs::level": info
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "unrelated_exporters_confmap_delimiter_keys",
+			yaml: `
+exporters:
+  "debug::verbosity": detailed
+  "otlp::endpoint": 127.0.0.1:4317
   bigquery:
     project: static-proj
     dataset: static_ds

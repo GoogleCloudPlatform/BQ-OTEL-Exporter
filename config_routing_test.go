@@ -73,6 +73,47 @@ func TestValidateRoutingAcceptsExplicitAllowlist(t *testing.T) {
 	assert.Equal(t, cfg.Traces.Table, d2.TableForSignal(schema.SignalSpans, cfg))
 	assert.Equal(t, cfg.Logs.Table, d2.TableForSignal(schema.SignalLogs, cfg))
 	assert.Equal(t, cfg.Metrics.Table, d2.TableForSignal(schema.SignalMetrics, cfg))
+
+	// When auto_create.tables is false, no dedup views are created so a table
+	// ending in _dedup is allowed even in the same dataset.
+	cfgNoAuto := validConfig()
+	cfgNoAuto.AutoCreate.Tables = false
+	cfgNoAuto.Routing = RoutingConfig{
+		FromResourceAttribute: "tenant.id",
+		AllowedDestinations: []RoutingDestination{
+			{
+				Alias:       "tenant-a",
+				Project:     "tenant-a-proj",
+				Dataset:     "otel_a",
+				TracesTable: "otel_spans",
+				LogsTable:   "otel_spans_dedup",
+			},
+		},
+		MaxDestinations: 4,
+		IdleTTL:         time.Minute,
+	}
+	require.NoError(t, cfgNoAuto.Validate())
+
+	// When auto_create.tables is true, a _dedup table name in a distinct
+	// (project, dataset) does not collide with the default dataset's dedup views.
+	cfgOtherDS := validConfig()
+	cfgOtherDS.AutoCreate.Tables = true
+	cfgOtherDS.Routing = RoutingConfig{
+		FromResourceAttribute: "tenant.id",
+		AllowedDestinations: []RoutingDestination{
+			{
+				Alias:        "tenant-other",
+				Project:      "other-proj",
+				Dataset:      "other_ds",
+				TracesTable:  "other_spans",
+				LogsTable:    "otel_spans_dedup",
+				MetricsTable: "other_metrics",
+			},
+		},
+		MaxDestinations: 4,
+		IdleTTL:         time.Minute,
+	}
+	require.NoError(t, cfgOtherDS.Validate())
 }
 
 func TestValidateRoutingRejects(t *testing.T) {
@@ -482,6 +523,141 @@ func TestValidateRoutingRejects(t *testing.T) {
 				c.Routing.AllowedDestinations = []RoutingDestination{d}
 			},
 			want: "whitespace or control characters",
+		},
+		"auto_create dedup view collides with sibling signal table on same destination": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:       "tenant-a",
+						Project:     "tenant-a-proj",
+						Dataset:     "otel_a",
+						TracesTable: "otel_spans",
+						LogsTable:   "OTEL_SPANS_DEDUP",
+					},
+				}
+			},
+			want: `auto-created dedup view "otel_spans_dedup" collides case-insensitively with logs table "OTEL_SPANS_DEDUP"`,
+		},
+		"auto_create dedup view collides with another destination table in same dataset": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-a",
+						Project:      "shared-proj",
+						Dataset:      "shared_ds",
+						TracesTable:  "a_spans",
+						LogsTable:    "a_logs",
+						MetricsTable: "a_metrics",
+					},
+					{
+						Alias:        "tenant-b",
+						Project:      "shared-proj",
+						Dataset:      "shared_ds",
+						TracesTable:  "b_spans",
+						LogsTable:    "A_SPANS_DEDUP",
+						MetricsTable: "b_metrics",
+					},
+				}
+			},
+			want: `auto-created dedup view "a_spans_dedup" collides case-insensitively with logs table "A_SPANS_DEDUP" at routing.allowed_destinations[1]`,
+		},
+		"auto_create dedup view collides with earlier destination table in reverse order": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-b",
+						Project:      "shared-proj",
+						Dataset:      "shared_ds",
+						TracesTable:  "b_spans",
+						LogsTable:    "A_SPANS_DEDUP",
+						MetricsTable: "b_metrics",
+					},
+					{
+						Alias:        "tenant-a",
+						Project:      "shared-proj",
+						Dataset:      "shared_ds",
+						TracesTable:  "a_spans",
+						LogsTable:    "a_logs",
+						MetricsTable: "a_metrics",
+					},
+				}
+			},
+			want: `auto-created dedup view "a_spans_dedup" collides case-insensitively with logs table "A_SPANS_DEDUP" at routing.allowed_destinations[0]`,
+		},
+		"auto_create routed dedup view collides with quarantine table": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Quarantine.Enabled = true
+				c.Quarantine.Table = "OTEL_SPANS_DEDUP"
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:       "tenant-default",
+						Project:     c.Project,
+						Dataset:     c.Dataset,
+						TracesTable: "otel_spans",
+					},
+				}
+			},
+			want: `auto-created dedup view "otel_spans_dedup" collides case-insensitively with quarantine.table "OTEL_SPANS_DEDUP"`,
+		},
+		"auto_create routed dedup view collides with default signal table": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Logs.Table = "custom_spans_dedup"
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-default",
+						Project:      c.Project,
+						Dataset:      c.Dataset,
+						TracesTable:  "custom_spans",
+						LogsTable:    "custom_logs",
+						MetricsTable: "custom_metrics",
+					},
+				}
+			},
+			want: `auto-created dedup view "custom_spans_dedup" collides case-insensitively with default logs table "custom_spans_dedup"`,
+		},
+		"auto_create routed table collides with default signal dedup view": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-default",
+						Project:      c.Project,
+						Dataset:      c.Dataset,
+						TracesTable:  "custom_spans",
+						LogsTable:    "otel_spans_dedup",
+						MetricsTable: "custom_metrics",
+					},
+				}
+			},
+			want: `collides case-insensitively with default spans auto-created dedup view "otel_spans_dedup"`,
+		},
+		"auto_create routed table collides case-insensitively with default signal dedup view": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-default",
+						Project:      c.Project,
+						Dataset:      c.Dataset,
+						TracesTable:  "custom_spans",
+						LogsTable:    "OTEL_SPANS_DEDUP",
+						MetricsTable: "custom_metrics",
+					},
+				}
+			},
+			want: `collides case-insensitively with default spans auto-created dedup view "otel_spans_dedup"`,
 		},
 	}
 

@@ -754,7 +754,7 @@ func makeRoutedHorizonTraces(tenant string, n int) ptrace.Traces {
 	return td
 }
 
-// Blocking #1: Evicting a routed destination writer under capacity pressure
+// Evicting a routed destination writer under capacity pressure
 // (max_destinations=1 with competing healthy traffic) or short idle_ttl must
 // NOT wipe the per-destination outage start, failure count, or single-recreate
 // allowance needed to transition sustained outages to quarantine before the

@@ -2422,7 +2422,7 @@ func (s *twoTenantSameLocationFakeServer) AppendRows(srv storagepb.BigQueryWrite
 	}
 }
 
-// Blocking #2: Dynamic routing disables multiplexing on the shared primary
+// Dynamic routing disables multiplexing on each dedicated per-destination
 // client so an idle same-location tenant cannot pin a stalled multiplexed
 // connection and stalling tenant A does not time out healthy tenant B.
 func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *testing.T) {
@@ -2602,8 +2602,8 @@ func TestDynamicRoutingTransientDatasetGet503RetriesAndSucceedsUnderAutoCreate(t
 	assert.Equal(t, 1, fr.rowCount(destA))
 }
 
-// Blocking #3 (ii): A transient table GET 503 with auto_create.tables=false
-// must be retried and must NOT mark destReady[dest]=true.
+// A transient table GET 503 with auto_create.tables=false must be retried and
+// must NOT mark destReady[dest]=true.
 func TestDynamicRoutingTransientTableGet503DoesNotPoisonDestReady(t *testing.T) {
 	origAdmin := newDestinationAdmin
 	t.Cleanup(func() { newDestinationAdmin = origAdmin })
@@ -2655,9 +2655,9 @@ func TestDynamicRoutingTransientTableGet503DoesNotPoisonDestReady(t *testing.T) 
 	assert.Equal(t, int32(2), tblGetCalls.Load())
 }
 
-// Blocking #4: Slow unmatched-route quarantine must not consume the primary
-// attempt deadline before matched healthy partitions in the same batch run
-// across all three signals (traces, logs, metrics).
+// Slow unmatched-route quarantine must not consume the primary attempt
+// deadline before matched healthy partitions in the same batch run across all
+// three signals (traces, logs, metrics).
 func TestDynamicRoutingSlowUnmatchedQuarantineDoesNotStarveMatchedPartitions(t *testing.T) {
 	newSlowQuarantine := func(qRows *atomic.Int32) *slowFuncAppender {
 		return &slowFuncAppender{
@@ -2973,8 +2973,8 @@ func TestDynamicRoutingCanceledCallerDoesNotStartProbesAndBoundsConcurrency(t *t
 	releaseOnce.Do(func() { close(releaseGate) })
 }
 
-// Blocking #3 (iii): Write-only 403 on TableMetadata with auto_create.tables=false
-// defers authorization to the real append without falsely marking destReady, and
+// Write-only 403 on TableMetadata with auto_create.tables=false defers
+// authorization to the real append without falsely marking destReady, and
 // unresolved DatasetMetadata 403 + CreateTable 404 under auto_create.tables=true
 // stays retryable rather than poisoning destNegCache.
 func TestDynamicRoutingWriteOnly403AndUnresolvedDatasetCreateTable404(t *testing.T) {
@@ -3242,8 +3242,8 @@ func TestDynamicRoutingEmptyRejectedRouteOverridesPreExistingAttribute(t *testin
 		"pre-existing routing.intended_destination attribute must not survive an empty rejected route")
 }
 
-// Blocking #1: Retryable BigQuery apiLimitExceeded / resourceExhausted 403 /
-// gRPC PermissionDenied / bq.Error errors must be classified as transient quota
+// Retryable BigQuery apiLimitExceeded / resourceExhausted 403 / gRPC
+// PermissionDenied / bq.Error errors must be classified as transient quota
 // errors across both metadata GET (auto_create=false, must not set destDeferred)
 // and CreateTable (auto_create=true, must not poison destNegCache), retrying and
 // succeeding, while real gRPC PermissionDenied errors remain permanent.
@@ -4311,4 +4311,236 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 
 	// Unblock tenant-a and verify shutdown closes all per-destination clients cleanly.
 	releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
+}
+
+type stalledSendCreditFakeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+	stallTenantA        atomic.Bool
+	tenantAStallEntered chan struct{}
+	stallEnteredOnce    sync.Once
+	releaseStall        chan struct{}
+	tenantAAppends      atomic.Int32
+	tenantBAppends      atomic.Int32
+	tenantCAppends      atomic.Int32
+}
+
+func (s *stalledSendCreditFakeServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
+	return &storagepb.WriteStream{
+		Name:     req.GetName(),
+		Location: "US",
+	}, nil
+}
+
+func (s *stalledSendCreditFakeServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsServer) error {
+	var streamName string
+	for {
+		if strings.Contains(streamName, "tenant-a-proj") && s.stallTenantA.Load() {
+			// Stop reading from the HTTP/2 stream without acknowledging so
+			// multiple large client requests exhaust HTTP/2 flow-control send
+			// credit and block managedwriter's (*arc).Send while holding co.mu.
+			s.stallEnteredOnce.Do(func() { close(s.tenantAStallEntered) })
+			select {
+			case <-s.releaseStall:
+				return status.Error(codes.Unavailable, "stalled stream released")
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+		}
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if req.GetWriteStream() != "" {
+			streamName = req.GetWriteStream()
+		}
+		switch {
+		case strings.Contains(streamName, "tenant-a-proj"):
+			if s.stallTenantA.Load() {
+				s.stallEnteredOnce.Do(func() { close(s.tenantAStallEntered) })
+				select {
+				case <-s.releaseStall:
+					return status.Error(codes.Unavailable, "stalled stream released")
+				case <-stream.Context().Done():
+					return stream.Context().Err()
+				}
+			}
+			s.tenantAAppends.Add(1)
+		case strings.Contains(streamName, "tenant-b-proj"):
+			s.tenantBAppends.Add(1)
+		case strings.Contains(streamName, "tenant-c-proj"):
+			s.tenantCAppends.Add(1)
+		}
+		if err := stream.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func makeHeavyTenantSpans(tenant string, count int, attrValBytes int) ptrace.Traces {
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("tenant.id", tenant)
+	rs.Resource().Attributes().PutStr("service.name", "svc-"+tenant)
+	ss := rs.ScopeSpans().AppendEmpty()
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	payload := strings.Repeat("x", attrValBytes)
+	for i := range count {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetName(fmt.Sprintf("heavy-span-%d", i))
+		var tid pcommon.TraceID
+		tid[0] = byte(i + 1)
+		tid[15] = 1
+		sp.SetTraceID(tid)
+		var sid pcommon.SpanID
+		sid[0] = byte(i + 1)
+		sid[7] = 1
+		sp.SetSpanID(sid)
+		sp.SetStartTimestamp(now)
+		sp.SetEndTimestamp(now + 1000)
+		for k := range 16 {
+			sp.Attributes().PutStr(fmt.Sprintf("blob_%02d", k), payload)
+		}
+	}
+	return td
+}
+
+// When one routed destination stops reading from its AppendRows stream and
+// exhausts HTTP/2 send credit across multiple requests, expiring the export
+// timeout must interrupt that destination's transport, return only its
+// uncertain rows as retryable within the timeout budget, preserve liveWriters
+// slot accounting until teardown completes, allow co-batched and subsequent
+// healthy destinations to proceed immediately, and shut down without leaks.
+func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealthyTenants(t *testing.T) {
+	defer goleak.VerifyNone(
+		t,
+		goleak.IgnoreCurrent(),
+		// managedwriter.connection.getStream schedules a fixed 20s sleep to
+		// cancel the initial context on first open (upstream library behavior).
+		goleak.IgnoreAnyFunction("cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"),
+	)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fakeSrv := &stalledSendCreditFakeServer{
+		tenantAStallEntered: make(chan struct{}),
+		releaseStall:        make(chan struct{}),
+	}
+	grpcSrv := grpc.NewServer(
+		grpc.InitialWindowSize(64*1024),
+		grpc.InitialConnWindowSize(64*1024),
+		grpc.ReadBufferSize(4*1024),
+	)
+	storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = grpcSrv.Serve(lis)
+	}()
+	var releaseOnce sync.Once
+	defer func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		grpcSrv.Stop()
+		<-served
+		_ = lis.Close()
+	}()
+
+	cfg := routingTestConfig(false, false)
+	cfg.Routing.MaxDestinations = 2
+	cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+		Alias:   "tenant-c",
+		Project: "tenant-c-proj",
+		Dataset: "otel_c",
+	})
+	cfg.Write.MaxRequestBytes = 64 * 1024
+	cfg.Write.MaxRowBytes = 64 * 1024
+	cfg.Write.MaxInflightRequests = 8
+	cfg.Write.StreamPoolSize = 1
+	cfg.Endpoint.URL = lis.Addr().String()
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	require.NoError(t, cfg.Validate())
+
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		require.NoError(t, exp.shutdown(shutCtx))
+	}()
+
+	// Warm both tenant-a and tenant-b so both live writers are open.
+	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
+	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-b-proj.otel_b", 2)))
+
+	// Stall tenant-a without reading from its AppendRows stream and push a
+	// mixed batch whose tenant-a partition (~640 KiB across ~16 sub-requests)
+	// exhausts the 64 KiB HTTP/2 send window while tenant-b stays healthy.
+	fakeSrv.stallTenantA.Store(true)
+	mixed := ptrace.NewTraces()
+	makeHeavyTenantSpans("tenant-a", 16, 2048).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+	makeSingleTenantSpan("tenant-b-proj.otel_b", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+
+	mixDone := make(chan error, 1)
+	go func() {
+		mixCtx, mixCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer mixCancel()
+		mixDone <- exp.pushTraceData(mixCtx, mixed)
+	}()
+
+	select {
+	case <-fakeSrv.tenantAStallEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tenant-a stalled stream did not enter server handler")
+	}
+
+	var mixErr error
+	select {
+	case mixErr = <-mixDone:
+	case <-time.After(1500 * time.Millisecond):
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		grpcSrv.Stop()
+		errAfterStop := <-mixDone
+		t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
+	}
+
+	require.Error(t, mixErr)
+	assert.False(t, consumererror.IsPermanent(mixErr), "interrupted stalled tenant-a rows must be retryable, not permanently dropped")
+	var te consumererror.Traces
+	require.True(t, errors.As(mixErr, &te), "expected partial retry consumererror.Traces")
+	assert.Equal(t, 16, te.Data().SpanCount(), "all uncertain tenant-a spans must be returned for retry")
+	for _, rs := range te.Data().ResourceSpans().All() {
+		tv, _ := rs.Resource().Attributes().Get("tenant.id")
+		assert.Equal(t, "tenant-a", tv.AsString(), "healthy tenant-b spans must not be returned in retry batch")
+	}
+	assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "co-batched healthy tenant-b must be acknowledged")
+	router, ok := exp.activeRouter().(*bqi.Router)
+	require.True(t, ok, "expected concrete *bqi.Router")
+	assert.LessOrEqual(t, router.ActiveStreamCount(), cfg.Routing.MaxDestinations,
+		"router liveWriters must stay within max_destinations during teardown")
+
+	// Subsequent healthy traffic for tenant-b and cold tenant-c must proceed
+	// immediately without stalling behind tenant-a's teardown.
+	bCtx, bCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer bCancel()
+	require.NoError(t, exp.pushTraceData(bCtx, makeSingleTenantSpan("tenant-b-proj.otel_b", 4)))
+	assert.Equal(t, int32(3), fakeSrv.tenantBAppends.Load())
+
+	cCtx, cCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cCancel()
+	require.NoError(t, exp.pushTraceData(cCtx, makeSingleTenantSpan("tenant-c", 5)))
+	assert.Equal(t, int32(1), fakeSrv.tenantCAppends.Load())
+	assert.LessOrEqual(t, router.ActiveStreamCount(), cfg.Routing.MaxDestinations)
+
+	// Once tenant-a stops stalling, a retry must recover cleanly on a fresh client.
+	fakeSrv.stallTenantA.Store(false)
+	releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+	aRetryCtx, aRetryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer aRetryCancel()
+	require.NoError(t, exp.pushTraceData(aRetryCtx, makeSingleTenantSpan("tenant-a", 6)))
+	assert.Equal(t, int32(2), fakeSrv.tenantAAppends.Load())
 }

@@ -155,6 +155,12 @@ type WriterOptions struct {
 	// destination's cooldown, single-recreate allowance, and RetryHorizon
 	// survive LRU/idle writer eviction in Router.
 	recreate *recreateGovernor
+
+	// onTransportInterrupt, when set by Router for a writer that owns a
+	// dedicated per-destination client, detaches and cancels that destination's
+	// transport context when retiring a stream on an expired attempt or when
+	// stream teardown would otherwise block on managedwriter's connection lock.
+	onTransportInterrupt func()
 }
 
 // UpdatedSchemaEvent describes a distinct server-reported BigQuery table schema
@@ -1045,13 +1051,27 @@ func (w *Writer) waitGenerationTeardown(ctx context.Context, gen *streamGenerati
 	}
 }
 
-func (w *Writer) retireSlotGeneration(slot *streamSlot, gen *streamGeneration) {
+// stalledRetireInterruptGrace bounds how long a non-timeout stream retirement
+// waits for managedwriter.ManagedStream.Close before interrupting a routed
+// destination's owned transport context (breaking co.close/lockingAppend lock
+// inversion if another send on that stream exhausted HTTP/2 flow-control credit).
+const stalledRetireInterruptGrace = 50 * time.Millisecond
+
+func (w *Writer) retireSlotGenerationWithInterrupt(slot *streamSlot, gen *streamGeneration, immediateInterrupt bool) {
 	if slot == nil || gen == nil {
 		return
 	}
 	slot.mu.Lock()
 	if slot.ms != gen {
 		slot.mu.Unlock()
+		if immediateInterrupt && w.opts.onTransportInterrupt != nil {
+			gen.teardownMu.Lock()
+			inProgress := gen.teardownStarted && !gen.teardownCompleted
+			gen.teardownMu.Unlock()
+			if inProgress {
+				w.opts.onTransportInterrupt()
+			}
+		}
 		return
 	}
 	slot.ms = nil
@@ -1059,6 +1079,14 @@ func (w *Writer) retireSlotGeneration(slot *streamSlot, gen *streamGeneration) {
 	slot.releaseGenerationSlotLocked(gen)
 	slot.notifyGenerationChangeLocked()
 	slot.mu.Unlock()
+	if interrupt := w.opts.onTransportInterrupt; interrupt != nil {
+		if immediateInterrupt {
+			interrupt()
+		} else {
+			timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
+			defer timer.Stop()
+		}
+	}
 	_ = gen.Close()
 	w.completeGenerationTeardown(gen)
 	if w.opts.Observer != nil {
@@ -1096,18 +1124,22 @@ func (w *Writer) generationUnresolved(slot *streamSlot, gen *streamGeneration) i
 // attached slot together so multiConn closes, and releases the barrier once
 // tracked unresolved results on the retired generation finish draining.
 func (w *Writer) retireStream(slot *streamSlot, gen *streamGeneration) {
+	w.retireStreamWithInterrupt(slot, gen, false)
+}
+
+func (w *Writer) retireStreamWithInterrupt(slot *streamSlot, gen *streamGeneration, immediateInterrupt bool) {
 	if slot == nil || gen == nil {
 		return
 	}
 	if !w.multiplexed {
-		w.retireSlotGeneration(slot, gen)
+		w.retireSlotGenerationWithInterrupt(slot, gen, immediateInterrupt)
 		return
 	}
 	w.mu.Lock()
 	slots := w.ensureSlotsLocked()
 	w.mu.Unlock()
 	if len(slots) <= 1 {
-		w.retireSlotGeneration(slot, gen)
+		w.retireSlotGenerationWithInterrupt(slot, gen, immediateInterrupt)
 		return
 	}
 	w.retireSharedMultiplexedPool(slots, slot, gen)
@@ -2853,10 +2885,10 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	// batch has requests in flight that the retirement would cut off: each
 	// would come back uncertain, which outranks the permanent verdict and
 	// sends the batch back for a replay instead of to the quarantine table.
-	retire := func(slot *streamSlot, gen *streamGeneration, v Verdict) bool {
+	retire := func(slot *streamSlot, gen *streamGeneration, v Verdict, immediateInterrupt bool) bool {
 		stopDispatch = true
 		if v.Class != Permanent || v.StreamRecreate || !w.retirementTearsDown(gen, inflight, len(slots)) {
-			w.retireStream(slot, gen)
+			w.retireStreamWithInterrupt(slot, gen, immediateInterrupt)
 			return true
 		}
 		for _, r := range deferred {
@@ -2918,7 +2950,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 				if _, ok := doomedVerdict(p.gen); !ok && v.Class == Permanent && !v.StreamRecreate {
 					doomed = append(doomed, doomedStream{gen: p.gen, v: v})
 				}
-				retire(p.slot, p.gen, v)
+				retire(p.slot, p.gen, v, attemptEnded)
 			}
 			if attemptEnded {
 				w.observeTimeoutAfterDispatch()
@@ -3066,7 +3098,7 @@ dispatch:
 			// A terminal verdict instead waits while the batch has requests
 			// in flight on the stream (see retire).
 			v, attemptEnded, siblingTeardown, shouldRetire := w.classifyDispatchFailure(ctx, aerr, slot, gen, req)
-			if shouldRetire && retire(slot, gen, v) {
+			if shouldRetire && retire(slot, gen, v, attemptEnded) {
 				w.waitGenerationTeardown(ctx, gen)
 			}
 			if attemptEnded {

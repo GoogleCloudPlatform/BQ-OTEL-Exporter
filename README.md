@@ -1237,12 +1237,13 @@ every acknowledgement.
   `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least
   `write.stream_pool_size` so simplex `AppendRows` streams do not share fewer
   gRPC channels than configured stream slots. When dynamic routing is enabled,
-  each signal's primary client disables multiplexing and can hold up to
-  `routing.max_destinations * write.stream_pool_size` live simplex `AppendRows`
-  stream slots (with brief retirement overlap while a retiring stream finishes
-  closing) across `max(write.connection_pool_size, write.stream_pool_size)` gRPC
-  channels; raise `write.connection_pool_size` when configuring a large
-  `routing.max_destinations` to avoid per-connection HTTP/2 stream limits.
+  each resident destination owns a dedicated simplex `managedwriter.Client`
+  sized to `max(1, write.stream_pool_size)` gRPC channels (up to
+  `routing.max_destinations * max(1, write.stream_pool_size)` connections and
+  live simplex `AppendRows` stream slots per enabled signal, default 64, with
+  brief retirement overlap while a retiring stream finishes closing),
+  independent of `write.connection_pool_size`; each client is closed when its
+  destination is evicted or on shutdown.
 - **Adaptive backpressure (`write.backpressure.enabled`).** When enabled, AIMD
   congestion control steps the per-request byte split threshold down toward
   `write.backpressure.min_request_bytes` and the concurrent dispatch window down

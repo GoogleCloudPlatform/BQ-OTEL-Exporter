@@ -1707,6 +1707,71 @@ func (cfg *Config) validateRouting() []error {
 			}
 		}
 	}
+	if cfg.AutoCreate.Tables {
+		// When auto_create.tables is enabled, each signal creates a dedup view
+		// named "<table>_dedup" in the destination dataset. Reject any routed
+		// destination whose generated dedup view collides case-insensitively
+		// with a routed table, default signal table, or quarantine.table in the
+		// same (project, dataset).
+		defaultSignalOrder := []struct {
+			signal string
+			table  string
+		}{
+			{schema.SignalSpans, cfg.Traces.Table},
+			{schema.SignalLogs, cfg.Logs.Table},
+			{schema.SignalMetrics, cfg.Metrics.Table},
+		}
+		for i, d := range r.AllowedDestinations {
+			if d.Project == "" || d.Dataset == "" || !projectPattern.MatchString(d.Project) || !idPattern.MatchString(d.Dataset) {
+				continue
+			}
+			prefix := fmt.Sprintf("routing.allowed_destinations[%d]", i)
+			resolved := []struct {
+				signal string
+				field  string
+				table  string
+			}{
+				{schema.SignalSpans, "traces_table", d.TableForSignal(schema.SignalSpans, cfg)},
+				{schema.SignalLogs, "logs_table", d.TableForSignal(schema.SignalLogs, cfg)},
+				{schema.SignalMetrics, "metrics_table", d.TableForSignal(schema.SignalMetrics, cfg)},
+			}
+			for _, sig := range resolved {
+				if !idPattern.MatchString(sig.table) {
+					continue
+				}
+				dedupView := sig.table + "_dedup"
+				dedupPK := physicalTableKey{
+					project: d.Project,
+					dataset: strings.ToLower(d.Dataset),
+					table:   strings.ToLower(dedupView),
+				}
+				if owner, exists := seenPhysical[dedupPK]; exists {
+					errs = append(errs, fmt.Errorf(
+						"%s.%s (%q) auto-created dedup view %q collides case-insensitively with %s table %q at routing.allowed_destinations[%d] in %s.%s",
+						prefix, sig.field, sig.table, dedupView, owner.signal, owner.raw, owner.index, d.Project, d.Dataset))
+				}
+				if d.Project == cfg.Project && strings.EqualFold(d.Dataset, cfg.Dataset) {
+					for _, def := range defaultSignalOrder {
+						if tableNamesCollide(dedupView, def.table) {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) auto-created dedup view %q collides case-insensitively with default %s table %q in %s.%s",
+								prefix, sig.field, sig.table, dedupView, def.signal, def.table, cfg.Project, cfg.Dataset))
+						}
+						if idPattern.MatchString(def.table) && tableNamesCollide(sig.table, def.table+"_dedup") {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) collides case-insensitively with default %s auto-created dedup view %q in %s.%s",
+								prefix, sig.field, sig.table, def.signal, def.table+"_dedup", cfg.Project, cfg.Dataset))
+						}
+					}
+					if cfg.Quarantine.Enabled && tableNamesCollide(dedupView, cfg.Quarantine.Table) {
+						errs = append(errs, fmt.Errorf(
+							"%s.%s (%q) auto-created dedup view %q collides case-insensitively with quarantine.table %q in %s.%s",
+							prefix, sig.field, sig.table, dedupView, cfg.Quarantine.Table, cfg.Project, cfg.Dataset))
+					}
+				}
+			}
+		}
+	}
 	return errs
 }
 

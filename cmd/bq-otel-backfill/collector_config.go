@@ -291,7 +291,10 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: top-level YAML node must be a mapping", sourceName)
 	}
 	root := doc.Content[0]
-	if err := rejectConfmapDelimiterKeys(root, "top-level config"); err != nil {
+	if err := rejectConfmapDelimiterKeys(root, "top-level config", func(key string) bool {
+		seg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
+		return ok && seg == "exporters"
+	}); err != nil {
 		return nil, fmt.Errorf("parsing -config %q: %w", sourceName, err)
 	}
 
@@ -305,7 +308,13 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 	if exportersNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("parsing -config %q: exporters must be a mapping", sourceName)
 	}
-	if err := rejectConfmapDelimiterKeys(exportersNode, "exporters"); err != nil {
+	if err := rejectConfmapDelimiterKeys(exportersNode, "exporters", func(key string) bool {
+		seg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
+		if !ok {
+			return false
+		}
+		return isBigQueryComponentID(seg) || (exporterID != "" && seg == exporterID)
+	}); err != nil {
 		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
 
@@ -746,14 +755,14 @@ func checkRawEndpointTLS(selectedNode *yaml.Node, selectedID string) error {
 // through YAML merge/alias keys). Those keys can inject routing, project, or
 // TLS settings into the selected exporter in Collector confmap resolution while
 // bypassing the selected-exporter block inspection performed by backfill.
-func rejectConfmapDelimiterKeys(mappingNode *yaml.Node, scope string) error {
+func rejectConfmapDelimiterKeys(mappingNode *yaml.Node, scope string, shouldReject func(key string) bool) error {
 	budget := maxExpandedYAMLNodes
 	entries, err := flattenMappingEntries(mappingNode, scope, map[*yaml.Node]struct{}{}, &budget)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		if strings.Contains(entry.keyNode.Value, confmap.KeyDelimiter) {
+		if shouldReject(entry.keyNode.Value) {
 			return fmt.Errorf("%s contains unsupported confmap path delimiter %q at line %d; write nested YAML mappings instead", scope, confmap.KeyDelimiter, entry.keyNode.Line)
 		}
 	}
@@ -858,7 +867,16 @@ func checkRawRouting(selectedNode *yaml.Node, selectedID string) error {
 					if hasNonEmptyAllowed(rawVal) {
 						return routingErr()
 					}
+				default:
+					if strings.HasPrefix(subKey, "from_resource_attribute"+confmap.KeyDelimiter) ||
+						strings.HasPrefix(subKey, "allowed_destinations"+confmap.KeyDelimiter) {
+						return routingErr()
+					}
 				}
+			}
+		default:
+			if strings.HasPrefix(key, "routing"+confmap.KeyDelimiter) {
+				return routingErr()
 			}
 		}
 	}

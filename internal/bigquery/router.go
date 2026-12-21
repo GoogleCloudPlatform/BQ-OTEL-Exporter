@@ -80,16 +80,20 @@ var (
 )
 
 type routerEntry struct {
-	key      DestinationKey
-	writer   routedWriter
-	initErr  error
-	ready    chan struct{}
-	elem     *list.Element
-	lastUsed time.Time
-	inFlight int
-	evicted  bool
-	evicting bool
-	closed   bool
+	key             DestinationKey
+	clientCtx       context.Context
+	clientCancel    context.CancelFunc
+	writer          routedWriter
+	initErr         error
+	ready           chan struct{}
+	elem            *list.Element
+	lastUsed        time.Time
+	inFlight        int
+	evicted         bool
+	evicting        bool
+	closingReserved bool
+	closed          bool
+	closeReason     string
 }
 
 // WriterLease pins a routed destination writer for the duration of an Append
@@ -170,6 +174,7 @@ type Router struct {
 
 	// Test-only hooks for deterministic synchronization without sleeps.
 	onCoalesceWait func(DestinationKey)
+	onClosingWait  func(DestinationKey)
 	onCapacityWait func(DestinationKey)
 
 	activeLeases sync.WaitGroup
@@ -321,9 +326,14 @@ func (r *Router) collectExpiredLocked(now time.Time) []*routerEntry {
 			e.evicted = true
 			if !e.closed {
 				e.closed = true
-				e.evicting = true
-				r.inFlightEvictions++
-				r.closingCount[e.key]++
+				if !e.evicting {
+					e.evicting = true
+					r.inFlightEvictions++
+				}
+				if !e.closingReserved {
+					e.closingReserved = true
+					r.closingCount[e.key]++
+				}
 				r.closeWG.Add(1)
 				toClose = append(toClose, e)
 			}
@@ -434,7 +444,11 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		// a previous writer for dest is still finishing CloseContext.
 		if r.closingCount[dest] > 0 {
 			ch := r.waitCh
+			hook := r.onClosingWait
 			unlockMu()
+			if hook != nil {
+				hook(dest)
+			}
 			select {
 			case <-ch:
 				continue
@@ -474,10 +488,15 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					delete(r.entries, victim.key)
 					victim.elem = nil
 					victim.evicted = true
-					victim.evicting = true
 					victim.closed = true
-					r.inFlightEvictions++
-					r.closingCount[victim.key]++
+					if !victim.evicting {
+						victim.evicting = true
+						r.inFlightEvictions++
+					}
+					if !victim.closingReserved {
+						victim.closingReserved = true
+						r.closingCount[victim.key]++
+					}
 					r.closeWG.Add(1)
 					ch := r.waitCh
 					unlockMu()
@@ -504,11 +523,14 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			}
 		}
 
+		clientCtx, clientCancel := context.WithCancel(r.evictCtx)
 		entry := &routerEntry{
-			key:      dest,
-			ready:    make(chan struct{}),
-			lastUsed: now,
-			inFlight: 1,
+			key:          dest,
+			clientCtx:    clientCtx,
+			clientCancel: clientCancel,
+			ready:        make(chan struct{}),
+			lastUsed:     now,
+			inFlight:     1,
 		}
 		entry.elem = r.lru.PushFront(entry)
 		r.entries[dest] = entry
@@ -522,8 +544,20 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wClient := r.client
 		ownedClient := false
 		if r.newClient != nil {
-			c, cErr := r.newClient(r.lifetimeCtx, dest)
+			stopDialCancel := context.AfterFunc(ctx, clientCancel)
+			c, cErr := r.newClient(clientCtx, dest)
+			dialCtxFired := !stopDialCancel()
+			if cErr == nil && dialCtxFired {
+				cErr = ctx.Err()
+				if cErr == nil {
+					cErr = context.Canceled
+				}
+			}
 			if cErr != nil {
+				clientCancel()
+				if c != nil {
+					_ = c.Close()
+				}
 				lockMu()
 				if entry.elem != nil {
 					r.lru.Remove(entry.elem)
@@ -549,7 +583,10 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wOpts.Table = dest.Table
 		wOpts.OwnedClient = ownedClient
 		wOpts.recreate = gov
-		w := r.newWriter(r.lifetimeCtx, wClient, wOpts)
+		wOpts.onTransportInterrupt = func() {
+			r.interruptEntry(entry)
+		}
+		w := r.newWriter(clientCtx, wClient, wOpts)
 
 		lockMu()
 		entry.writer = w
@@ -596,20 +633,94 @@ func (r *Router) pickIdleEvictionVictimLocked() *routerEntry {
 	return nil
 }
 
+// interruptEntry detaches e from the resident pool (keeping its liveWriters
+// slot reserved until teardown completes) and cancels e's per-destination
+// transport context so a stalled managedwriter Send or Close unblocks promptly
+// without affecting any sibling destination.
+func (r *Router) interruptEntry(e *routerEntry) {
+	if e == nil {
+		return
+	}
+	r.mu.Lock()
+	var (
+		closeNow bool
+		reason   string
+	)
+	if r.entries[e.key] == e {
+		if e.elem != nil {
+			r.lru.Remove(e.elem)
+			e.elem = nil
+		}
+		delete(r.entries, e.key)
+	}
+	e.evicted = true
+	if e.closeReason == "" {
+		e.closeReason = "transport_interrupt"
+	}
+	if !e.closed {
+		if !e.evicting {
+			e.evicting = true
+			r.inFlightEvictions++
+		}
+		if !e.closingReserved {
+			e.closingReserved = true
+			r.closingCount[e.key]++
+		}
+		if e.inFlight == 0 {
+			e.closed = true
+			r.closeWG.Add(1)
+			closeNow = true
+			reason = e.closeReason
+		}
+	}
+	r.notifyLocked()
+	r.mu.Unlock()
+
+	if e.clientCancel != nil {
+		e.clientCancel()
+	}
+	if closeNow {
+		go r.closeOne(r.evictCtx, e, reason)
+	}
+}
+
 func (r *Router) release(e *routerEntry) {
 	defer r.activeLeases.Done()
 	r.mu.Lock()
 	e.inFlight--
 	e.lastUsed = r.now()
-	shouldClose := false
-	var closeCtx context.Context
+	var (
+		shouldClose bool
+		asyncClose  bool
+		closeCtx    context.Context
+		reason      string
+	)
 	if e.inFlight == 0 {
 		if e.evicted && !e.closed {
 			e.closed = true
-			r.closingCount[e.key]++
+			if !e.closingReserved {
+				e.closingReserved = true
+				r.closingCount[e.key]++
+			}
 			r.closeWG.Add(1)
 			shouldClose = true
-			closeCtx = r.shutdownCtx
+			if r.closed {
+				closeCtx = r.shutdownCtx
+				reason = "shutdown"
+			} else {
+				closeCtx = r.evictCtx
+				reason = e.closeReason
+				if reason == "" {
+					reason = "evicted"
+				}
+				if e.writer != nil {
+					if !e.evicting {
+						e.evicting = true
+						r.inFlightEvictions++
+					}
+					asyncClose = true
+				}
+			}
 		}
 		r.notifyLocked()
 	}
@@ -619,7 +730,11 @@ func (r *Router) release(e *routerEntry) {
 		if closeCtx == nil {
 			closeCtx = r.evictCtx
 		}
-		if err := r.closeOneErr(closeCtx, e, "shutdown"); err != nil {
+		if asyncClose {
+			go r.closeOne(closeCtx, e, reason)
+			return
+		}
+		if err := r.closeOneErr(closeCtx, e, reason); err != nil {
 			r.mu.Lock()
 			if r.closed {
 				r.shutdownCloseErrs = append(r.shutdownCloseErrs, err)
@@ -636,6 +751,9 @@ func (r *Router) closeOne(ctx context.Context, e *routerEntry, reason string) {
 func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string) error {
 	defer r.closeWG.Done()
 	<-e.ready
+	if e.clientCancel != nil {
+		e.clientCancel()
+	}
 	var closeErr error
 	if e.writer != nil {
 		closeErr = e.writer.CloseContext(ctx)
@@ -647,13 +765,16 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 		e.evicting = false
 	}
 	remaining := r.liveWriters
-	r.closingCount[e.key]--
-	if r.closingCount[e.key] <= 0 {
-		delete(r.closingCount, e.key)
-		if len(r.allowedDests) == 0 {
-			if _, resident := r.entries[e.key]; !resident {
-				if gov := r.governors[e.key]; gov != nil && !gov.recreateStreak.Load() {
-					delete(r.governors, e.key)
+	if e.closingReserved {
+		e.closingReserved = false
+		r.closingCount[e.key]--
+		if r.closingCount[e.key] <= 0 {
+			delete(r.closingCount, e.key)
+			if len(r.allowedDests) == 0 {
+				if _, resident := r.entries[e.key]; !resident {
+					if gov := r.governors[e.key]; gov != nil && !gov.recreateStreak.Load() {
+						delete(r.governors, e.key)
+					}
 				}
 			}
 		}
@@ -742,7 +863,10 @@ func (r *Router) CloseContext(ctx context.Context) error {
 		e.evicted = true
 		if e.inFlight == 0 && !e.closed {
 			e.closed = true
-			r.closingCount[e.key]++
+			if !e.closingReserved {
+				e.closingReserved = true
+				r.closingCount[e.key]++
+			}
 			r.closeWG.Add(1)
 			toClose = append(toClose, e)
 		}

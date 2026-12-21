@@ -1627,3 +1627,423 @@ func TestRouterNewClientErrorCleansUpEntryAndWakesWaiters(t *testing.T) {
 	lease2.Release()
 	assert.Equal(t, 1, r.Len())
 }
+
+// When RouterOptions.NewClient hangs dialing a cold destination, expiring the
+// caller's Acquire context must cancel the context passed to NewClient, roll
+// back the placeholder entry and liveWriters slot, and allow a subsequent
+// Acquire with a healthy context to succeed.
+func TestRouterAcquireColdDialCancelsNewClientOnCallerTimeout(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	dialStarted := make(chan struct{}, 1)
+	dialCtxCanceled := make(chan struct{}, 1)
+	unblockFallback := make(chan struct{})
+	var unblockOnce sync.Once
+	var attempts atomic.Int32
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 1,
+		NewClient: func(wCtx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+			if attempts.Add(1) == 1 {
+				select {
+				case dialStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-wCtx.Done():
+					select {
+					case dialCtxCanceled <- struct{}{}:
+					default:
+					}
+					return nil, wCtx.Err()
+				case <-unblockFallback:
+					return nil, errors.New("fallback unblock")
+				}
+			}
+			return nil, nil
+		},
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{
+				key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
+			}
+		},
+	})
+	defer func() {
+		unblockOnce.Do(func() { close(unblockFallback) })
+		require.NoError(t, r.Close())
+	}()
+
+	type acquireRes struct {
+		lease *WriterLease
+		err   error
+	}
+	resCh := make(chan acquireRes, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		l, err := r.Acquire(ctx, destA)
+		resCh <- acquireRes{lease: l, err: err}
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NewClient did not start")
+	}
+
+	var res acquireRes
+	select {
+	case res = <-resCh:
+	case <-time.After(1 * time.Second):
+		unblockOnce.Do(func() { close(unblockFallback) })
+		<-resCh
+		t.Fatal("Acquire hung past caller context timeout while NewClient was dialing")
+	}
+
+	require.Nil(t, res.lease)
+	require.Error(t, res.err)
+	select {
+	case <-dialCtxCanceled:
+	default:
+		t.Fatal("NewClient context was not canceled when Acquire caller context expired")
+	}
+
+	r.mu.Lock()
+	assert.Empty(t, r.entries)
+	assert.Empty(t, r.opening)
+	assert.Equal(t, 0, r.liveWriters)
+	r.mu.Unlock()
+
+	// Subsequent Acquire with a live context must succeed cleanly.
+	lease2, err := r.Acquire(context.Background(), destA)
+	require.NoError(t, err)
+	require.NotNil(t, lease2)
+	lease2.Release()
+	assert.Equal(t, 1, r.Len())
+}
+
+// Interrupting a destination while its lease is still in flight must reserve
+// both eviction capacity (inFlightEvictions) and the per-destination closing
+// guard (closingCount[dest]) immediately under r.mu so neither a newcomer for
+// a different destination nor a newcomer for the same destination evicts a
+// healthy idle sibling or opens a concurrent duplicate writer before the
+// interrupted writer finishes teardown, and concurrent shutdown must keep all
+// counters balanced and surface close errors.
+func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
+	t.Run("different destination waits for interrupted writer without evicting healthy idle sibling", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+		destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+		destC := DestinationKey{Project: "p", Dataset: "c", Table: "spans"}
+
+		closeAStarted := make(chan struct{}, 1)
+		allowCloseA := make(chan struct{})
+		var closeCountB atomic.Int32
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 2,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+				fw := &fakeRoutedWriter{key: k}
+				switch k {
+				case destA:
+					fw.onCloseCt = func(_ context.Context) error {
+						select {
+						case closeAStarted <- struct{}{}:
+						default:
+						}
+						<-allowCloseA
+						return nil
+					}
+				case destB:
+					fw.onCloseCt = func(_ context.Context) error {
+						closeCountB.Add(1)
+						return nil
+					}
+				}
+				return fw
+			},
+		})
+		defer func() { require.NoError(t, r.Close()) }()
+
+		leaseA, err := r.Acquire(context.Background(), destA)
+		require.NoError(t, err)
+		leaseB, err := r.Acquire(context.Background(), destB)
+		require.NoError(t, err)
+		leaseB.Release()
+
+		capWait := make(chan struct{}, 1)
+		r.onCapacityWait = func(d DestinationKey) {
+			if d == destC {
+				select {
+				case capWait <- struct{}{}:
+				default:
+				}
+			}
+		}
+
+		// Interrupt A while leaseA is still active; a duplicate call must be a no-op.
+		r.interruptEntry(leaseA.entry)
+		r.interruptEntry(leaseA.entry)
+
+		type acqRes struct {
+			lease *WriterLease
+			err   error
+		}
+		acqC := make(chan acqRes, 1)
+		go func() {
+			l, acqErr := r.Acquire(context.Background(), destC)
+			acqC <- acqRes{lease: l, err: acqErr}
+		}()
+
+		select {
+		case <-capWait:
+		case res := <-acqC:
+			if res.lease != nil {
+				res.lease.Release()
+			}
+			close(allowCloseA)
+			leaseA.Release()
+			t.Fatalf("Acquire(C) completed prematurely while interrupted A was still leased (closeCountB=%d, err=%v)", closeCountB.Load(), res.err)
+		case <-time.After(2 * time.Second):
+			close(allowCloseA)
+			leaseA.Release()
+			t.Fatal("Acquire(C) did not reach capacity wait")
+		}
+
+		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must not be evicted while interrupted A is draining")
+
+		leaseA.Release()
+		select {
+		case <-closeAStarted:
+		case <-time.After(2 * time.Second):
+			close(allowCloseA)
+			t.Fatal("interrupted A teardown did not start after lease release")
+		}
+
+		// C must still wait while A's CloseContext is in flight, and B must remain untouched.
+		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must stay intact while interrupted A closes")
+		select {
+		case res := <-acqC:
+			if res.lease != nil {
+				res.lease.Release()
+			}
+			close(allowCloseA)
+			t.Fatalf("Acquire(C) opened before interrupted A finished CloseContext (err=%v)", res.err)
+		default:
+		}
+
+		close(allowCloseA)
+		select {
+		case res := <-acqC:
+			require.NoError(t, res.err)
+			require.NotNil(t, res.lease)
+			res.lease.Release()
+		case <-time.After(2 * time.Second):
+			t.Fatal("Acquire(C) did not succeed after interrupted A finished closing")
+		}
+
+		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must never have been evicted")
+		assert.Equal(t, 2, r.Len(), "pool must hold B and C")
+		r.mu.Lock()
+		assert.Equal(t, 2, r.liveWriters)
+		assert.Zero(t, r.inFlightEvictions)
+		assert.Empty(t, r.closingCount)
+		_, hasB := r.entries[destB]
+		_, hasC := r.entries[destC]
+		r.mu.Unlock()
+		assert.True(t, hasB)
+		assert.True(t, hasC)
+	})
+
+	t.Run("same destination waits until interrupted writer releases and finishes CloseContext", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+		destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+
+		closeOldAStarted := make(chan struct{}, 1)
+		allowCloseOldA := make(chan struct{})
+		var openCountA atomic.Int32
+		var closeCountB atomic.Int32
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 2,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+				fw := &fakeRoutedWriter{key: k}
+				switch k {
+				case destA:
+					if openCountA.Add(1) == 1 {
+						fw.onCloseCt = func(_ context.Context) error {
+							select {
+							case closeOldAStarted <- struct{}{}:
+							default:
+							}
+							<-allowCloseOldA
+							return nil
+						}
+					}
+				case destB:
+					fw.onCloseCt = func(_ context.Context) error {
+						closeCountB.Add(1)
+						return nil
+					}
+				}
+				return fw
+			},
+		})
+		defer func() { require.NoError(t, r.Close()) }()
+
+		leaseA, err := r.Acquire(context.Background(), destA)
+		require.NoError(t, err)
+		leaseB, err := r.Acquire(context.Background(), destB)
+		require.NoError(t, err)
+		leaseB.Release()
+
+		closingWait := make(chan struct{}, 1)
+		r.onClosingWait = func(d DestinationKey) {
+			if d == destA {
+				select {
+				case closingWait <- struct{}{}:
+				default:
+				}
+			}
+		}
+
+		r.interruptEntry(leaseA.entry)
+
+		type acqRes struct {
+			lease *WriterLease
+			err   error
+		}
+		acqA := make(chan acqRes, 1)
+		go func() {
+			l, acqErr := r.Acquire(context.Background(), destA)
+			acqA <- acqRes{lease: l, err: acqErr}
+		}()
+
+		select {
+		case <-closingWait:
+		case res := <-acqA:
+			if res.lease != nil {
+				res.lease.Release()
+			}
+			close(allowCloseOldA)
+			leaseA.Release()
+			t.Fatalf("Acquire(A) reopened while old A was still leased (openCountA=%d, closeCountB=%d, err=%v)", openCountA.Load(), closeCountB.Load(), res.err)
+		case <-time.After(2 * time.Second):
+			close(allowCloseOldA)
+			leaseA.Release()
+			t.Fatal("Acquire(A) did not enter closing wait")
+		}
+
+		assert.Equal(t, int32(1), openCountA.Load(), "replacement writer for A must not open while old A is leased")
+		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must not be evicted")
+
+		leaseA.Release()
+		select {
+		case <-closeOldAStarted:
+		case <-time.After(2 * time.Second):
+			close(allowCloseOldA)
+			t.Fatal("old A CloseContext did not start after lease release")
+		}
+
+		select {
+		case res := <-acqA:
+			if res.lease != nil {
+				res.lease.Release()
+			}
+			close(allowCloseOldA)
+			t.Fatalf("Acquire(A) reopened while old A CloseContext was still running (openCountA=%d, err=%v)", openCountA.Load(), res.err)
+		case <-time.After(40 * time.Millisecond):
+		}
+		assert.Equal(t, int32(1), openCountA.Load(), "replacement writer for A must wait until old A finishes CloseContext")
+		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must remain intact")
+
+		close(allowCloseOldA)
+		select {
+		case res := <-acqA:
+			require.NoError(t, res.err)
+			require.NotNil(t, res.lease)
+			res.lease.Release()
+		case <-time.After(2 * time.Second):
+			t.Fatal("Acquire(A) did not succeed after old A finished CloseContext")
+		}
+
+		assert.Equal(t, int32(2), openCountA.Load())
+		assert.Zero(t, closeCountB.Load())
+		assert.Equal(t, 2, r.Len())
+		r.mu.Lock()
+		assert.Equal(t, 2, r.liveWriters)
+		assert.Zero(t, r.inFlightEvictions)
+		assert.Empty(t, r.closingCount)
+		r.mu.Unlock()
+	})
+
+	t.Run("interrupt while leased plus concurrent CloseContext stays balanced and surfaces close error", func(t *testing.T) {
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+		destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+		closeErrA := errors.New("interrupted writer shutdown error")
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 2,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+				fw := &fakeRoutedWriter{key: k}
+				if k == destA {
+					fw.onCloseCt = func(_ context.Context) error {
+						return closeErrA
+					}
+				}
+				return fw
+			},
+		})
+
+		leaseA, err := r.Acquire(context.Background(), destA)
+		require.NoError(t, err)
+		leaseB, err := r.Acquire(context.Background(), destB)
+		require.NoError(t, err)
+		leaseB.Release()
+
+		// Interrupt A twice while leased, then start CloseContext before A releases.
+		r.interruptEntry(leaseA.entry)
+		r.interruptEntry(leaseA.entry)
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- r.CloseContext(context.Background())
+		}()
+
+		// Wait until CloseContext marks the router closed before releasing leaseA.
+		require.Eventually(t, func() bool {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return r.closed
+		}, 2*time.Second, time.Millisecond)
+
+		leaseA.Release()
+
+		select {
+		case err := <-closeDone:
+			require.ErrorIs(t, err, closeErrA)
+		case <-time.After(2 * time.Second):
+			t.Fatal("CloseContext hung waiting for interrupted leased writer")
+		}
+
+		r.mu.Lock()
+		assert.Zero(t, r.liveWriters)
+		assert.Zero(t, r.inFlightEvictions)
+		assert.Empty(t, r.closingCount)
+		assert.Empty(t, r.entries)
+		r.mu.Unlock()
+	})
+}
