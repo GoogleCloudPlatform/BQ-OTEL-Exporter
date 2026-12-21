@@ -482,14 +482,17 @@ exporters:
 - **Valid JSON output.** Rewritten JSON strings remain valid JSON with original
   formatting, key order, and 64-bit integer lexemes preserved wherever tokens
   are unmodified. Malformed, oversized, or over-depth strings fall back to
-  `redaction.blocked_value_patterns` on the raw string.
+  `redaction.blocked_value_patterns` on the raw string; re-encoded nested JSON
+  strings whose serialized output would exceed the fail-closed output-size
+  budget are masked to `redaction.mask` as valid JSON strings.
 - **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
   `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
   keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,
   and exact unescaped configured key names intact against cross-field value
-  patterns (a `blocked_value_patterns` regex that directly matches the key name
-  itself still masks it). Malformed, oversized, or over-depth strings fall back
-  to whole-string `redaction.blocked_value_patterns` scrubbing.
+  patterns that start at the key or at the JSON syntax before it (a
+  `blocked_value_patterns` regex that directly matches the key name itself
+  still masks it). Malformed, oversized, or over-depth strings fall back to
+  whole-string `redaction.blocked_value_patterns` scrubbing.
 - **Backfill and Helm.** `bq-otel-backfill` has no CLI flags for these keys and
   reads them from `-config` YAML; the Helm chart does not expose them yet.
 

@@ -5032,6 +5032,17 @@ func TestJSONScrubCrossBoundaryIntersectionCoverage(t *testing.T) {
 			wantKeys: 0,
 			wantVals: 2,
 		},
+		{
+			name: "unescaped nested JSON fails closed when outer match overlaps only allowed syntax without redacted data",
+			cfg: Config{
+				BlockedValuePatterns: []string{`\d{3}`, `,`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"msg":"[123,4]"}`,
+			want:     `{"msg":"[REDACTED]"}`,
+			wantKeys: 0,
+			wantVals: 1,
+		},
 	}
 
 	for _, tc := range cases {
@@ -5094,6 +5105,18 @@ func TestJSONScrubQuoteFreeNumericArrayAnchoredPattern(t *testing.T) {
 		if got2.Str() != `[false, "[REDACTED]", null]` || keys2 != 0 || vals2 != 1 {
 			t.Fatalf("got (%s, %d,%d), want ([false, \"[REDACTED]\", null], 0,1)", got2.Str(), keys2, vals2)
 		}
+
+		rNull := mustNew(t, Config{
+			BlockedValuePatterns: []string{`^null$`},
+			ParseJSONStrings:     true,
+		})
+		m3 := pcommon.NewMap()
+		m3.PutStr("p", `[false, true, null]`)
+		keys3, vals3 := rNull.RedactMap(m3)
+		got3, _ := m3.Get("p")
+		if got3.Str() != `[false, true, "[REDACTED]"]` || keys3 != 0 || vals3 != 1 {
+			t.Fatalf("got (%s, %d,%d), want ([false, true, \"[REDACTED]\"], 0,1)", got3.Str(), keys3, vals3)
+		}
 	})
 
 	t.Run("65 KiB numeric array with README anchored SSN pattern allocates zero AST nodes", func(t *testing.T) {
@@ -5136,6 +5159,483 @@ func TestJSONScrubQuoteFreeNumericArrayAnchoredPattern(t *testing.T) {
 		t.Logf("65 KiB numeric array with anchored SSN pattern: payload=%dB, bytes/op=%d", len(payload), bytesPerOp)
 		if bytesPerOp > 4096 {
 			t.Fatalf("65 KiB numeric array allocated %d B/op (> 4096 B/op)", bytesPerOp)
+		}
+	})
+}
+
+// wrapMinimalEscape nests s as a JSON string inside `["..."]` depth times
+// using \u005c and \u0022 so each nesting layer grows linearly in input bytes
+// rather than doubling backslashes.
+func wrapMinimalEscape(s string, depth int) string {
+	cur := s
+	for range depth {
+		var b strings.Builder
+		b.Grow(len(cur) + 64)
+		b.WriteString(`["`)
+		for i := 0; i < len(cur); i++ {
+			switch cur[i] {
+			case '\\':
+				b.WriteString(`\u005c`)
+			case '"':
+				b.WriteString(`\u0022`)
+			default:
+				b.WriteByte(cur[i])
+			}
+		}
+		b.WriteString(`"]`)
+		cur = b.String()
+	}
+	return cur
+}
+
+func TestJSONScrubNestedReencodeAmplificationBounded(t *testing.T) {
+	assertCOWParity := func(t *testing.T, cfg Config, input, wantOut string, wantKeys, wantVals int) {
+		t.Helper()
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		if tdOut == td {
+			t.Fatalf("COW Traces failed to clone modified nested payload")
+		}
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != wantOut || cowKeys != wantKeys || cowVals != wantVals {
+			t.Fatalf("COW (%dB, %d,%d) != in-place (%dB, %d,%d)", len(gotCOW.Str()), cowKeys, cowVals, len(wantOut), wantKeys, wantVals)
+		}
+	}
+
+	t.Run("Vector1_d15_minimal_escape_0xFF_default_blocked_keys", func(t *testing.T) {
+		inner := `{"password":"x","pad":"` + strings.Repeat("\xff", 1000) + `"}`
+		input := wrapMinimalEscape(inner, 15)
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds default limit", len(input))
+		}
+		cfg := Config{
+			BlockedKeys:      DefaultBlockedKeys(),
+			ParseJSONStrings: true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := DefaultMaxJSONParseBytes * 8
+		t.Logf("Vector1: in=%dB out=%dB (limit=%dB) counts=(%d,%d)", len(input), len(out), maxAllowed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `"x"`) {
+			t.Fatalf("leaked password value")
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector2a_d12_U2028_U2029_do_not_amplify_across_nesting", func(t *testing.T) {
+		inner := `{"token":1,"p":"` + strings.Repeat("\u2028", 5445) + strings.Repeat("\u2029", 5445) + `"}`
+		input := wrapMinimalEscape(inner, 12)
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds default limit", len(input))
+		}
+		cfg := Config{
+			BlockedKeys:      DefaultBlockedKeys(),
+			ParseJSONStrings: true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		// Raw U+2028 and U+2029 emit verbatim with no backslash escaping, so the
+		// 10,890 runes stay 32,670 B rather than amplifying to 22.4 MB.
+		maxAllowed := len(input) * 3
+		t.Logf("Vector2a (U+2028/U+2029): in=%dB out=%dB (limit=%dB) counts=(%d,%d)", len(input), len(out), maxAllowed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("U+2028/U+2029 output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `\u2028`) || strings.Contains(out, `\u2029`) {
+			t.Fatalf("expected raw U+2028/U+2029 without backslash escaping")
+		}
+		if strings.Count(out, "\u2028") != 5445 || strings.Count(out, "\u2029") != 5445 {
+			t.Fatalf("expected raw U+2028/U+2029 runes preserved verbatim")
+		}
+		if strings.Contains(out, `token\":1`) || strings.Contains(out, `"token":1`) {
+			t.Fatalf("leaked token:1")
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector2b_d12_0xFF_default_blocked_keys", func(t *testing.T) {
+		inner := `{"token":1,"p":"` + strings.Repeat("\xff", 30000) + `"}`
+		input := wrapMinimalEscape(inner, 12)
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds default limit", len(input))
+		}
+		cfg := Config{
+			BlockedKeys:      DefaultBlockedKeys(),
+			ParseJSONStrings: true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := DefaultMaxJSONParseBytes * 8
+		t.Logf("Vector2b (0xFF): in=%dB out=%dB (limit=%dB) counts=(%d,%d)", len(input), len(out), maxAllowed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("0xFF output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `token\":1`) || strings.Contains(out, `"token":1`) {
+			t.Fatalf("leaked token:1")
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector3_d15_dense_empty_members_default_blocked_keys", func(t *testing.T) {
+		inner := `{"password":"x"` + strings.Repeat(`,"":""`, 200) + `}`
+		input := wrapMinimalEscape(inner, 15)
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds default limit", len(input))
+		}
+		cfg := Config{
+			BlockedKeys:      DefaultBlockedKeys(),
+			ParseJSONStrings: true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := DefaultMaxJSONParseBytes * 8
+		t.Logf("Vector3 (200 empty members): in=%dB out=%dB (limit=%dB) counts=(%d,%d)", len(input), len(out), maxAllowed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `"x"`) {
+			t.Fatalf("leaked password value")
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector4a_d15_numeric_value_pattern_default_limits", func(t *testing.T) {
+		inner := `[` + strings.Repeat(`1,`, 16000) + `1]`
+		input := wrapMinimalEscape(inner, 15)
+		if len(input) > DefaultMaxJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds default limit", len(input))
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b\d+\b`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		start := time.Now()
+		inKeys, inVals := r.RedactMap(m)
+		elapsed := time.Since(start)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := DefaultMaxJSONParseBytes * 8
+		t.Logf("Vector4a (d=15 \\b\\d+\\b): in=%dB out=%dB (limit=%dB) elapsed=%v counts=(%d,%d)", len(input), len(out), maxAllowed, elapsed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `1`) {
+			t.Fatalf("leaked numeric token")
+		}
+		limit := 2 * time.Second
+		if raceEnabled {
+			limit *= 10
+		}
+		if elapsed > limit {
+			t.Fatalf("Vector4a took %v (> %v)", elapsed, limit)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector4b_d32_numeric_value_pattern_max_limits", func(t *testing.T) {
+		inner := `[` + strings.Repeat(`1,`, 100) + `1]`
+		input := wrapMinimalEscape(inner, 32)
+		if len(input) > MaxAllowedJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds max limit", len(input))
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b\d+\b`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
+			MaxJSONParseDepth:    MaxAllowedJSONParseDepth,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		start := time.Now()
+		inKeys, inVals := r.RedactMap(m)
+		elapsed := time.Since(start)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := MaxAllowedJSONParseBytes * 8
+		t.Logf("Vector4b (d=32 \\b\\d+\\b max limits): in=%dB out=%dB (limit=%dB) elapsed=%v counts=(%d,%d)", len(input), len(out), maxAllowed, elapsed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `1`) {
+			t.Fatalf("leaked numeric token")
+		}
+		limit := 500 * time.Millisecond
+		if raceEnabled {
+			limit *= 10
+		}
+		if elapsed > limit {
+			t.Fatalf("Vector4b took %v (> %v)", elapsed, limit)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("Vector4c_multi_sibling_d32_cumulative_alloc_bounded", func(t *testing.T) {
+		leaf := wrapMinimalEscape(`[1,2,3,4,5,6,7,8,9,10]`, 32)
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range 20 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(leaf)
+		}
+		b.WriteByte(']')
+		input := b.String()
+		if len(input) > MaxAllowedJSONParseBytes {
+			t.Fatalf("test setup: input %dB exceeds max limit", len(input))
+		}
+		cfg := Config{
+			BlockedValuePatterns: []string{`\b\d+\b`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
+			MaxJSONParseDepth:    MaxAllowedJSONParseDepth,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		start := time.Now()
+		inKeys, inVals := r.RedactMap(m)
+		elapsed := time.Since(start)
+		got, _ := m.Get("p")
+		out := got.Str()
+		maxAllowed := MaxAllowedJSONParseBytes * 8
+		t.Logf("Vector4c (20x d=32 siblings): in=%dB out=%dB (limit=%dB) elapsed=%v counts=(%d,%d)", len(input), len(out), maxAllowed, elapsed, inKeys, inVals)
+		if len(out) > maxAllowed {
+			t.Fatalf("output amplified to %dB (> %dB)", len(out), maxAllowed)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("invalid JSON output (len=%d)", len(out))
+		}
+		if strings.Contains(out, `1`) {
+			t.Fatalf("leaked numeric token")
+		}
+		limit := 2 * time.Second
+		if raceEnabled {
+			limit *= 10
+		}
+		if elapsed > limit {
+			t.Fatalf("Vector4c took %v (> %v)", elapsed, limit)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("root_level_output_budget_fails_closed_as_valid_JSON_with_COW_parity", func(t *testing.T) {
+		// Small MaxJSONParseBytes with many single-digit pseudonymized members
+		// overflows rootMaxOut (max(8*maxJSONBytes, rootLen+4096)) and must fail
+		// closed to jsonMask rather than falling back to raw regex or emitting
+		// invalid JSON.
+		var b strings.Builder
+		b.WriteByte('{')
+		for i := range 200 {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `"u%d":1`, i)
+		}
+		b.WriteByte('}')
+		input := b.String()
+		cfg := Config{
+			HMACKey:           testHMACKey,
+			HMACKeyID:         "k1",
+			PseudonymizeKeys:  []string{"u*"},
+			ParseJSONStrings:  true,
+			MaxJSONParseBytes: len(input),
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		out := got.Str()
+		if out != `"[REDACTED]"` || inKeys != 1 || inVals != 0 {
+			t.Fatalf("root budget fail-closed got=(%s, %d,%d), want=(\"[REDACTED]\", 1,0)", out, inKeys, inVals)
+		}
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("root fail-closed output is not valid JSON: %s", out)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("encodedJSONStringLen matches encodeJSONString exactly", func(t *testing.T) {
+		samples := []string{
+			"",
+			"plain ascii",
+			"\"quotes\" and \\backslashes\\",
+			"ctrl:\x00\x01\x08\x0c\n\r\t\x1f",
+			"line\u2028and\u2029separators",
+			"invalid utf8: \xff\xfe\x80 and valid 😀",
+			strings.Repeat("\u2028\xff\"\\\x07", 64),
+		}
+		for _, s := range samples {
+			enc := encodeJSONString(s)
+			if got := encodedJSONStringLen(s); got != len(enc) {
+				t.Fatalf("encodedJSONStringLen(%q) = %d, want len(encodeJSONString) = %d (%q)", s, got, len(enc), enc)
+			}
+			if !json.Valid([]byte(enc)) {
+				t.Fatalf("encodeJSONString(%q) produced invalid JSON: %q", s, enc)
+			}
+		}
+	})
+}
+
+func TestJSONScrubNestedArrayUneditedLeafGuards(t *testing.T) {
+	cases := []struct {
+		name  string
+		cfg   Config
+		input string
+		want  string
+	}{
+		{
+			name: "scalar leaf guard under skipValuePattern and needInnerCov fails closed on outer syntax-spanning match",
+			cfg: Config{
+				BlockedKeys:          []string{"password"},
+				BlockedValuePatterns: []string{`pw\\"\},42`},
+				ParseJSONStrings:     true,
+			},
+			input: `{"k":"[{\"password\":\"pw\"},42]"}`,
+			want:  `{"k":"[REDACTED]"}`,
+		},
+		{
+			name: "string leaf guard under skipValuePattern and needInnerCov fails closed on outer syntax-spanning match",
+			cfg: Config{
+				BlockedKeys:          []string{"password"},
+				BlockedValuePatterns: []string{`pw\\"\},\\"keep\\"`},
+				ParseJSONStrings:     true,
+			},
+			input: `{"k":"[{\"password\":\"pw\"},\"keep\"]"}`,
+			want:  `{"k":"[REDACTED]"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustNew(t, tc.cfg)
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			inKeys, inVals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatalf("invalid JSON: %s", got.Str())
+			}
+			if got.Str() != tc.want {
+				t.Fatalf("got %s, want %s", got.Str(), tc.want)
+			}
+
+			var cowKeys, cowVals int
+			cfgCOW := tc.cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+			td := ptrace.NewTraces()
+			td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+			tdOut := rCOW.Traces(td)
+			gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+			if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+			}
+		})
+	}
+}
+
+func TestJSONScrubLeadingOuterSyntaxEndPrecision(t *testing.T) {
+	t.Run("stops at first non-syntax byte rather than returning limit", func(t *testing.T) {
+		text := `{"password":"pw","email":"a@example.org"}`
+		cache := -1
+		if got := leadingOuterSyntaxEnd(text, 0, len(text), &cache); got != 1 {
+			t.Fatalf("leadingOuterSyntaxEnd at 0 = %d, want 1", got)
+		}
+		// Match starting at non-syntax byte 'p' inside "pw" must stop immediately.
+		mStart := strings.Index(text, `pw"`)
+		cache = -1
+		if got := leadingOuterSyntaxEnd(text, mStart, len(text), &cache); got != mStart {
+			t.Fatalf("leadingOuterSyntaxEnd at non-syntax %d = %d, want %d", mStart, got, mStart)
+		}
+		// Match starting at delimiter `","` stops at opening quote of `"email"`.
+		commaPos := strings.Index(text, `,"email"`)
+		cache = -1
+		if got := leadingOuterSyntaxEnd(text, commaPos, len(text), &cache); got != commaPos+1 {
+			t.Fatalf("leadingOuterSyntaxEnd at comma %d = %d, want %d", commaPos, got, commaPos+1)
+		}
+	})
+
+	t.Run("end-to-end match starting inside prior protected value masks crossed protected key", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password"},
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`pw","email":"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"password":"pw","email":"a@example.org"}`)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		if !json.Valid([]byte(got.Str())) {
+			t.Fatalf("invalid JSON: %s", got.Str())
+		}
+		if strings.Contains(got.Str(), `"email"`) {
+			t.Fatalf("expected crossed key \"email\" to be masked when match begins inside prior non-syntax token, got %s", got.Str())
+		}
+		if !strings.Contains(got.Str(), `"password":"[REDACTED]"`) || !strings.Contains(got.Str(), `"hmac-sha256:k1:`) {
+			t.Fatalf("expected protected password mask and email pseudonym preserved, got %s", got.Str())
 		}
 	})
 }
