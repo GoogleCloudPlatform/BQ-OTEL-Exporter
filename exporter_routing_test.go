@@ -25,6 +25,7 @@ import (
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"github.com/googleapis/gax-go/v2/apierror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
@@ -60,6 +61,7 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 const routingTestDummyCredsJSON = `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`
@@ -133,6 +135,26 @@ func (c *capturingAppender) Append(_ context.Context, rows [][]byte) bqi.AppendO
 
 func (c *capturingAppender) Close() error                       { return nil }
 func (c *capturingAppender) CloseContext(context.Context) error { return nil }
+
+func (c *capturingAppender) rowCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	total := 0
+	for _, b := range c.batches {
+		total += len(b)
+	}
+	return total
+}
+
+func (c *capturingAppender) allRows() [][]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out [][]byte
+	for _, b := range c.batches {
+		out = append(out, b...)
+	}
+	return out
+}
 
 func decodeDynamicRow(t *testing.T, desc *descriptorpb.DescriptorProto, wire []byte) map[string]any {
 	t.Helper()
@@ -1466,6 +1488,36 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			err:       &googleapi.Error{Code: 403, Message: "quota exceeded", Body: `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`},
 			wantPerm:  false,
 			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_aip193_errorinfo_rate_limit_exceeded_transient_quota",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "rate limit",
+				Body:    `{"error":{"code":403,"message":"rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_aip193_errorinfo_quota_exceeded_transient_quota",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    403,
+				Message: "quota exceeded",
+				Body:    `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_400_aip193_errorinfo_table_unavailable_transient",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    400,
+				Message: "table unavailable",
+				Body:    `{"error":{"code":400,"message":"table unavailable","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TABLE_UNAVAILABLE","domain":"bigquery.googleapis.com"}]}}`,
+			}),
+			wantPerm:  false,
+			wantLabel: bqi.LabelUnavailable,
 		},
 		{
 			name:      "http_403_aip193_json_errorinfo_user_rate_limit_exceeded_transient_quota",
@@ -4771,4 +4823,392 @@ func TestDynamicRoutingNewClientUsesDestinationProject(t *testing.T) {
 	got := append([]string(nil), projects...)
 	mu.Unlock()
 	require.Equal(t, []string{"tenant-a-proj"}, got)
+}
+
+func wrapGensupportError(t *testing.T, ge *googleapi.Error) error {
+	t.Helper()
+	parsed, ok := apierror.ParseError(ge, false)
+	require.True(t, ok, "apierror.ParseError should parse googleapi.Error")
+	ge.Wrap(parsed)
+	return ge
+}
+
+func TestDynamicRoutingGensupportWrappedTransientPrepareErrorsNotNegativeCached(t *testing.T) {
+	cases := []struct {
+		name string
+		err  func(t *testing.T) error
+	}{
+		{
+			name: "http_403_rate_limit_exceeded",
+			err: func(t *testing.T) error {
+				return wrapGensupportError(t, &googleapi.Error{
+					Code:    403,
+					Message: "rate limit",
+					Body:    `{"error":{"code":403,"message":"rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+				})
+			},
+		},
+		{
+			name: "http_400_table_unavailable",
+			err: func(t *testing.T) error {
+				return wrapGensupportError(t, &googleapi.Error{
+					Code:    400,
+					Message: "table unavailable",
+					Body:    `{"error":{"code":400,"message":"table unavailable","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TABLE_UNAVAILABLE","domain":"bigquery.googleapis.com"}]}}`,
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			var probeCalls atomic.Int32
+			prepareErr := tc.err(t)
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onDatasetMetadata: func(context.Context) (*bq.DatasetMetadata, error) {
+						return &bq.DatasetMetadata{}, nil
+					},
+					onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+						if probeCalls.Add(1) == 1 {
+							return nil, prepareErr
+						}
+						return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, false)
+			cfg.AutoCreate.Dataset = false
+			cfg.AutoCreate.Tables = false
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			fr := newFakeSignalRouter()
+			exp.router = fr
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.False(t, consumererror.IsPermanent(err), "gensupport-wrapped transient error must be retryable")
+			assert.Equal(t, 0, fr.rowCount(destA))
+
+			exp.destReadyMu.Lock()
+			ready := exp.destReady[destA]
+			_, negCached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.False(t, ready, "transient error must not mark destReady")
+			assert.False(t, negCached, "gensupport-wrapped transient error must not populate destNegCache")
+
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+			assert.Equal(t, int32(2), probeCalls.Load())
+			assert.Equal(t, 1, fr.rowCount(destA))
+		})
+	}
+}
+
+func putDeepNestedMap(dst pcommon.Map, key string, depth int, leaf string) {
+	cur := dst.PutEmptyMap(key)
+	for range depth - 1 {
+		cur = cur.PutEmptyMap("n")
+	}
+	cur.PutStr("leaf", leaf)
+}
+
+func measureValueDepth(v pcommon.Value) int {
+	switch v.Type() {
+	case pcommon.ValueTypeMap:
+		maxChild := 0
+		for _, child := range v.Map().All() {
+			if d := measureValueDepth(child); d > maxChild {
+				maxChild = d
+			}
+		}
+		return 1 + maxChild
+	case pcommon.ValueTypeSlice:
+		maxChild := 0
+		for i := range v.Slice().Len() {
+			if d := measureValueDepth(v.Slice().At(i)); d > maxChild {
+				maxChild = d
+			}
+		}
+		return 1 + maxChild
+	default:
+		return 0
+	}
+}
+
+func TestDynamicRoutingOverDepthPayloadsBoundedCopyAndPreservedRejection(t *testing.T) {
+	const (
+		inputDepth   = 200
+		leafSentinel = "deep-leaf-sentinel"
+	)
+	maxDepth := transform.DefaultLimits().MaxNestingDepth
+
+	t.Run("traces_transient_retry_and_mixed_partition", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		var failA atomic.Bool
+		failA.Store(true)
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					if project == "tenant-a-proj" && failA.Load() {
+						return nil, &googleapi.Error{Code: 503, Message: "backend unavailable"}
+					}
+					return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(true, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qa := &capturingAppender{}
+		exp.quarantine = qa
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		// 1. Single-destination transient prepare retry must return depth-bounded retry payload.
+		td := makeSingleTenantSpan("tenant-a", 1)
+		putDeepNestedMap(td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes(), "deep", inputDepth, leafSentinel)
+
+		err = exp.pushTraceData(context.Background(), td)
+		require.Error(t, err)
+		require.False(t, consumererror.IsPermanent(err))
+		var te consumererror.Traces
+		require.ErrorAs(t, err, &te)
+		retryTD := te.Data()
+		require.Equal(t, 1, retryTD.ResourceSpans().Len())
+		tenantVal, ok := retryTD.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "tenant-a", tenantVal.Str())
+		deepVal, ok := retryTD.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("deep")
+		require.True(t, ok)
+		gotDepth := measureValueDepth(deepVal)
+		assert.LessOrEqual(t, gotDepth, maxDepth+2, "retry copy must cap nesting depth near maxDepth instead of copying all %d levels", inputDepth)
+		retryRows, retryRejects := transform.SpanRows(retryTD, exp.opts)
+		assert.Empty(t, retryRows, "bounded retry copy must preserve over-depth condition so retry still rejects")
+		require.Len(t, retryRejects, 1)
+		assert.Equal(t, transform.ReasonNestingDepth, retryRejects[0].Reason)
+		rawRetry, err := (&ptrace.JSONMarshaler{}).MarshalTraces(retryTD)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawRetry), leafSentinel)
+
+		// 2. Mixed batch with over-depth tenant-a + healthy tenant-b + over-depth unmatched.
+		failA.Store(false)
+		mixed := ptrace.NewTraces()
+		overA := makeSingleTenantSpan("tenant-a", 2)
+		putDeepNestedMap(overA.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes(), "deep", inputDepth, leafSentinel)
+		overA.ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+		makeSingleTenantSpan("tenant-b-proj.otel_b", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+		unm := makeSingleTenantSpan("unknown-tenant", 4)
+		putDeepNestedMap(unm.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes(), "deep", inputDepth, leafSentinel)
+		unm.ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+
+		require.NoError(t, exp.pushTraceData(context.Background(), mixed))
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: exp.table}
+		assert.Equal(t, 0, fr.rowCount(destA), "over-depth tenant-a span must still be rejected")
+		assert.Equal(t, 1, fr.rowCount(destB), "healthy tenant-b span must succeed")
+		assert.Equal(t, 2, qa.rowCount(), "both over-depth and unmatched spans must quarantine")
+		for _, row := range qa.allRows() {
+			assert.NotContains(t, string(row), leafSentinel)
+		}
+	})
+
+	t.Run("logs_transient_retry_and_mixed_partition", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		var failA atomic.Bool
+		failA.Store(true)
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					if project == "tenant-a-proj" && failA.Load() {
+						return nil, &googleapi.Error{Code: 503, Message: "backend unavailable"}
+					}
+					return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(true, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qa := &capturingAppender{}
+		exp.quarantine = qa
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		makeLog := func(tenant string, overDepth bool) plog.Logs {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("tenant.id", tenant)
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+			if overDepth {
+				putDeepNestedMap(lr.Body().SetEmptyMap(), "deep", inputDepth, leafSentinel)
+			} else {
+				lr.Body().SetStr("ok")
+			}
+			return ld
+		}
+
+		err = exp.pushLogData(context.Background(), makeLog("tenant-a", true))
+		require.Error(t, err)
+		require.False(t, consumererror.IsPermanent(err))
+		var le consumererror.Logs
+		require.ErrorAs(t, err, &le)
+		retryLD := le.Data()
+		tenantVal, ok := retryLD.ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "tenant-a", tenantVal.Str())
+		gotDepth := measureValueDepth(retryLD.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body())
+		assert.LessOrEqual(t, gotDepth, maxDepth+2)
+		retryRows, retryRejects := transform.LogRows(retryLD, exp.opts)
+		assert.Empty(t, retryRows, "bounded retry copy must preserve over-depth condition so retry still rejects")
+		require.Len(t, retryRejects, 1)
+		assert.Equal(t, transform.ReasonNestingDepth, retryRejects[0].Reason)
+		rawRetry, err := (&plog.JSONMarshaler{}).MarshalLogs(retryLD)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawRetry), leafSentinel)
+
+		failA.Store(false)
+		mixed := plog.NewLogs()
+		makeLog("tenant-a", true).ResourceLogs().MoveAndAppendTo(mixed.ResourceLogs())
+		makeLog("tenant-b-proj.otel_b", false).ResourceLogs().MoveAndAppendTo(mixed.ResourceLogs())
+		makeLog("unknown-tenant", true).ResourceLogs().MoveAndAppendTo(mixed.ResourceLogs())
+
+		require.NoError(t, exp.pushLogData(context.Background(), mixed))
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "logs_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: exp.table}
+		assert.Equal(t, 0, fr.rowCount(destA))
+		assert.Equal(t, 1, fr.rowCount(destB))
+		assert.Equal(t, 2, qa.rowCount())
+		for _, row := range qa.allRows() {
+			assert.NotContains(t, string(row), leafSentinel)
+		}
+	})
+
+	t.Run("metrics_transient_retry_and_mixed_partition", func(t *testing.T) {
+		origAdmin := newDestinationAdmin
+		t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+		var failA atomic.Bool
+		failA.Store(true)
+		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+			return &routingFakeAdmin{
+				key: project + "." + dataset,
+				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+					if project == "tenant-a-proj" && failA.Load() {
+						return nil, &googleapi.Error{Code: 503, Message: "backend unavailable"}
+					}
+					return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+				},
+			}, nil
+		}
+
+		cfg := routingTestConfig(true, false)
+		require.NoError(t, cfg.Validate())
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		exp.quarantineEnc = qEnc
+		qa := &capturingAppender{}
+		exp.quarantine = qa
+		fr := newFakeSignalRouter()
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		makeMetric := func(tenant string, overDepth bool) pmetric.Metrics {
+			md := pmetric.NewMetrics()
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("tenant.id", tenant)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("cpu.usage")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+			dp.SetDoubleValue(1.5)
+			if overDepth {
+				putDeepNestedMap(dp.Attributes(), "deep", inputDepth, leafSentinel)
+			}
+			return md
+		}
+
+		err = exp.pushMetricsData(context.Background(), makeMetric("tenant-a", true))
+		require.Error(t, err)
+		require.False(t, consumererror.IsPermanent(err))
+		var me consumererror.Metrics
+		require.ErrorAs(t, err, &me)
+		retryMD := me.Data()
+		tenantVal, ok := retryMD.ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "tenant-a", tenantVal.Str())
+		deepVal, ok := retryMD.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0).Attributes().Get("deep")
+		require.True(t, ok)
+		gotDepth := measureValueDepth(deepVal)
+		assert.LessOrEqual(t, gotDepth, maxDepth+2)
+		retryRows, retryRejects := transform.MetricRows(retryMD, exp.opts)
+		assert.Empty(t, retryRows, "bounded retry copy must preserve over-depth condition so retry still rejects")
+		require.Len(t, retryRejects, 1)
+		assert.Equal(t, transform.ReasonNestingDepth, retryRejects[0].Reason)
+		rawRetry, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(retryMD)
+		require.NoError(t, err)
+		assert.NotContains(t, string(rawRetry), leafSentinel)
+
+		failA.Store(false)
+		mixed := pmetric.NewMetrics()
+		makeMetric("tenant-a", true).ResourceMetrics().MoveAndAppendTo(mixed.ResourceMetrics())
+		makeMetric("tenant-b-proj.otel_b", false).ResourceMetrics().MoveAndAppendTo(mixed.ResourceMetrics())
+		makeMetric("unknown-tenant", true).ResourceMetrics().MoveAndAppendTo(mixed.ResourceMetrics())
+
+		require.NoError(t, exp.pushMetricsData(context.Background(), mixed))
+		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "metrics_a"}
+		destB := bqi.DestinationKey{Project: "tenant-b-proj", Dataset: "otel_b", Table: exp.table}
+		assert.Equal(t, 0, fr.rowCount(destA))
+		assert.Equal(t, 1, fr.rowCount(destB))
+		assert.Equal(t, 2, qa.rowCount())
+		for _, row := range qa.allRows() {
+			assert.NotContains(t, string(row), leafSentinel)
+		}
+	})
 }

@@ -473,12 +473,30 @@ func extractMetadataHTTPCode(err error) int {
 	return 0
 }
 
+// ExtractAPIError returns a structured *apierror.APIError from err, preferring
+// an already-parsed *apierror.APIError in the unwrap chain (such as one
+// attached by gensupport.WrapError via googleapi.Error.Wrap) over
+// apierror.FromError, which otherwise inspects the wrapped gRPC status first
+// and drops HTTP ErrorInfo details.
+func ExtractAPIError(err error) (*apierror.APIError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	var apiErr *apierror.APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		return apiErr, true
+	}
+	return apierror.FromError(err)
+}
+
 // ClassifyClientError maps a Storage Write client-creation error onto the
-// exporter error matrix. Transient network, DNS, dial, EOF, context timeout/
-// cancellation, and retryable gRPC/HTTP status errors stay retryable so a
-// temporary dial outage never drops telemetry permanently, while configuration,
-// local file, TLS verification, credential-syntax, InvalidArgument,
-// PermissionDenied (non-quota), and Unauthenticated errors remain permanent.
+// exporter error matrix. Known configuration, local file, TLS verification,
+// credential-syntax, non-transient OS errno, HTTP 4xx/501, and permanent gRPC
+// errors (InvalidArgument, FailedPrecondition, NotFound, AlreadyExists,
+// OutOfRange, Unimplemented, DataLoss, Unauthenticated, and non-quota
+// PermissionDenied) remain permanent, while transient network/DNS/dial/EOF/
+// context/HTTP/gRPC errors and unrecognized failures default to retryable so
+// novel transient failures never drop telemetry permanently.
 func ClassifyClientError(err error) Verdict {
 	if err == nil {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
@@ -556,7 +574,10 @@ func ClassifyClientError(err error) Verdict {
 	if !hasGRPC {
 		grpcStatus, hasGRPC = status.FromError(err)
 	}
-	apiErr, hasAPIErr := apierror.FromError(inner)
+	apiErr, hasAPIErr := ExtractAPIError(inner)
+	if !hasAPIErr {
+		apiErr, hasAPIErr = ExtractAPIError(err)
+	}
 	if hasAPIErr {
 		if httpCode == 0 {
 			httpCode = apiErr.HTTPCode()
@@ -579,7 +600,9 @@ func ClassifyClientError(err error) Verdict {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 	case httpCode == http.StatusTooManyRequests:
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
-	case httpCode >= 500:
+	case httpCode == http.StatusNotImplemented:
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+	case httpCode >= 500 && httpCode < 600:
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal}
 	case httpCode == http.StatusUnauthorized:
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
@@ -588,9 +611,7 @@ func ClassifyClientError(err error) Verdict {
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
 		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
-	case httpCode == http.StatusBadRequest,
-		httpCode == http.StatusNotFound,
-		httpCode == http.StatusNotImplemented:
+	case httpCode >= 400 && httpCode < 500:
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 	}
 	if authTemp {
@@ -614,15 +635,24 @@ func ClassifyClientError(err error) Verdict {
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 		case codes.Unauthenticated:
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
-		case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound, codes.Unimplemented:
+		case codes.InvalidArgument,
+			codes.FailedPrecondition,
+			codes.NotFound,
+			codes.AlreadyExists,
+			codes.OutOfRange,
+			codes.Unimplemented,
+			codes.DataLoss:
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 		default:
-			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
 		}
 	}
 
 	if isPermanentClientCredentialError(inner) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	}
-	return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+	if hasErrno {
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+	}
+	return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}
 }

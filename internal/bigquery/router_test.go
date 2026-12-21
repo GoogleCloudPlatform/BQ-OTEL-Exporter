@@ -22,6 +22,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"github.com/googleapis/gax-go/v2/apierror"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -2350,6 +2351,54 @@ func TestRouterAppendClassifiesNewClientErrors(t *testing.T) {
 			wantClass: Permanent,
 			wantOwner: OwnerExporter,
 			wantLabel: LabelAuth,
+		},
+		{
+			name: "gensupport_wrapped_http_403_errorinfo_rate_limit_exceeded_is_retryable_quota",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "rate limit",
+					Body:    `{"error":{"code":403,"message":"rate limit","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "gensupport_wrapped_http_403_errorinfo_quota_exceeded_is_retryable_quota",
+			clientErr: func() error {
+				ge := &googleapi.Error{
+					Code:    http.StatusForbidden,
+					Message: "quota exceeded",
+					Body:    `{"error":{"code":403,"message":"quota exceeded","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXCEEDED","domain":"bigquery.googleapis.com"}]}}`,
+				}
+				parsed, ok := apierror.ParseError(ge, false)
+				require.True(t, ok)
+				ge.Wrap(parsed)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", ge)
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name:      "googleapi_501_not_implemented_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &googleapi.Error{Code: http.StatusNotImplemented, Message: "not implemented"}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelInvalidArgument,
+		},
+		{
+			name:      "unrecognized_untyped_client_error_defaults_to_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("unexpected upstream handshake glitch")),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnknown,
 		},
 	}
 

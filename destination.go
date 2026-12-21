@@ -17,7 +17,6 @@ import (
 
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
-	"github.com/googleapis/gax-go/v2/apierror"
 	"go.uber.org/zap"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -1680,6 +1679,6 @@ func errorCodeIs(err error, httpCode int, grpcCode codes.Code) bool {
 	if status.Code(err) == grpcCode {
 		return true
 	}
-	apiErr, ok := apierror.FromError(err)
-	return ok && (apiErr.HTTPCode() == httpCode || apiErr.GRPCStatus().Code() == grpcCode)
+	apiErr, ok := bqi.ExtractAPIError(err)
+	return ok && (apiErr.HTTPCode() == httpCode || (apiErr.GRPCStatus() != nil && apiErr.GRPCStatus().Code() == grpcCode))
 }

@@ -20,7 +20,6 @@ import (
 	"unicode/utf8"
 
 	bq "cloud.google.com/go/bigquery"
-	"github.com/googleapis/gax-go/v2/apierror"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -434,13 +433,18 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 		httpCode = googleErr.Code
 	}
 	grpcCode := status.Code(inner)
-	apiErr, hasAPIErr := apierror.FromError(inner)
+	apiErr, hasAPIErr := bqi.ExtractAPIError(inner)
+	if !hasAPIErr {
+		apiErr, hasAPIErr = bqi.ExtractAPIError(err)
+	}
 	if hasAPIErr {
 		if httpCode == 0 {
 			httpCode = apiErr.HTTPCode()
 		}
 		if grpcCode == codes.Unknown {
-			grpcCode = apiErr.GRPCStatus().Code()
+			if st := apiErr.GRPCStatus(); st != nil {
+				grpcCode = st.Code()
+			}
 		}
 	}
 
@@ -842,9 +846,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 			e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning spans for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryTD := ptrace.NewTraces()
-			td.CopyTo(retryTD)
-			return consumererror.NewTraces(err, retryTD)
+			return consumererror.NewTraces(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyTraces(td))
 		}
 		appender := routedRowAppender{router: router, dest: singleDest}
 		err := e.pushTraceBatch(ctx, td, appender, destID, intended)
@@ -855,17 +857,16 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		if errors.As(err, &te) {
 			return err
 		}
-		retryTD := ptrace.NewTraces()
-		td.CopyTo(retryTD)
-		return consumererror.NewTraces(err, retryTD)
+		return consumererror.NewTraces(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyTraces(td))
 	}
 
+	copier := transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth)
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rs := range td.ResourceSpans().All() {
 		dest, ok, intended, detail := e.resolveRoute(rs.Resource())
 		if !ok {
 			if quarantineActive {
-				rs.CopyTo(unmatched.ResourceSpans().AppendEmpty())
+				copier.CopyResourceSpans(unmatched.ResourceSpans().AppendEmpty(), rs)
 			}
 			for _, ss := range rs.ScopeSpans().All() {
 				spanCount := ss.Spans().Len()
@@ -895,7 +896,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 			byDest[dest] = p
 			order = append(order, dest)
 		}
-		rs.CopyTo(p.data.ResourceSpans().AppendEmpty())
+		copier.CopyResourceSpans(p.data.ResourceSpans().AppendEmpty(), rs)
 	}
 
 	var unmWG sync.WaitGroup
@@ -1070,9 +1071,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 			e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning logs for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryLD := plog.NewLogs()
-			ld.CopyTo(retryLD)
-			return consumererror.NewLogs(err, retryLD)
+			return consumererror.NewLogs(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyLogs(ld))
 		}
 		appender := routedRowAppender{router: router, dest: singleDest}
 		err := e.pushLogBatch(ctx, ld, appender, destID, intended)
@@ -1083,17 +1082,16 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		if errors.As(err, &le) {
 			return err
 		}
-		retryLD := plog.NewLogs()
-		ld.CopyTo(retryLD)
-		return consumererror.NewLogs(err, retryLD)
+		return consumererror.NewLogs(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyLogs(ld))
 	}
 
+	copier := transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth)
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rl := range ld.ResourceLogs().All() {
 		dest, ok, intended, detail := e.resolveRoute(rl.Resource())
 		if !ok {
 			if quarantineActive {
-				rl.CopyTo(unmatched.ResourceLogs().AppendEmpty())
+				copier.CopyResourceLogs(unmatched.ResourceLogs().AppendEmpty(), rl)
 			}
 			for _, sl := range rl.ScopeLogs().All() {
 				logCount := sl.LogRecords().Len()
@@ -1123,7 +1121,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 			byDest[dest] = p
 			order = append(order, dest)
 		}
-		rl.CopyTo(p.data.ResourceLogs().AppendEmpty())
+		copier.CopyResourceLogs(p.data.ResourceLogs().AppendEmpty(), rl)
 	}
 
 	var unmWG sync.WaitGroup
@@ -1298,9 +1296,7 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 			e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning metrics for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			retryMD := pmetric.NewMetrics()
-			md.CopyTo(retryMD)
-			return consumererror.NewMetrics(err, retryMD)
+			return consumererror.NewMetrics(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyMetrics(md))
 		}
 		appender := routedRowAppender{router: router, dest: singleDest}
 		err := e.pushMetricBatch(ctx, md, appender, destID, intended)
@@ -1311,17 +1307,16 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		if errors.As(err, &me) {
 			return err
 		}
-		retryMD := pmetric.NewMetrics()
-		md.CopyTo(retryMD)
-		return consumererror.NewMetrics(err, retryMD)
+		return consumererror.NewMetrics(err, transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth).CopyMetrics(md))
 	}
 
+	copier := transform.NewDepthCopier(e.opts.Limits.MaxNestingDepth)
 	fieldPath := "resource.attributes." + e.cfg.Routing.FromResourceAttribute
 	for _, rm := range md.ResourceMetrics().All() {
 		dest, ok, intended, detail := e.resolveRoute(rm.Resource())
 		if !ok {
 			if quarantineActive {
-				rm.CopyTo(unmatched.ResourceMetrics().AppendEmpty())
+				copier.CopyResourceMetrics(unmatched.ResourceMetrics().AppendEmpty(), rm)
 			}
 			dpCount := countMetricDataPoints(rm)
 			if quarantineActive {
@@ -1349,7 +1344,7 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 			byDest[dest] = p
 			order = append(order, dest)
 		}
-		rm.CopyTo(p.data.ResourceMetrics().AppendEmpty())
+		copier.CopyResourceMetrics(p.data.ResourceMetrics().AppendEmpty(), rm)
 	}
 
 	var unmWG sync.WaitGroup

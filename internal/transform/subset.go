@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
@@ -30,6 +31,108 @@ func depthCopier(maxDepth int) *redact.Redactor {
 		return defaultDepthCopier
 	}
 	return mustDepthCopier(maxDepth)
+}
+
+// DepthCopier copies OTLP pdata batches and resource groups while capping
+// nested maps and slices at maxDepth+1 (matching Limits.MaxNestingDepth).
+// Values at depth <= maxDepth are copied verbatim without redacting keys or
+// values, so routing attributes remain intact and over-depth payloads still
+// trigger nesting-depth rejection during downstream transformation without
+// recursing unboundedly.
+type DepthCopier struct {
+	r *redact.Redactor
+}
+
+// NewDepthCopier returns a DepthCopier enforcing maxDepth. Values <= 0 fall
+// back to DefaultLimits().MaxNestingDepth.
+func NewDepthCopier(maxDepth int) DepthCopier {
+	return DepthCopier{r: depthCopier(maxDepth)}
+}
+
+func (c DepthCopier) redactor() *redact.Redactor {
+	if c.r != nil {
+		return c.r
+	}
+	return defaultDepthCopier
+}
+
+// CopyTraces returns a depth-bounded deep copy of td.
+func (c DepthCopier) CopyTraces(td ptrace.Traces) ptrace.Traces {
+	out := ptrace.NewTraces()
+	for _, rs := range td.ResourceSpans().All() {
+		c.CopyResourceSpans(out.ResourceSpans().AppendEmpty(), rs)
+	}
+	return out
+}
+
+// CopyResourceSpans copies src into dst while capping nested attribute depth.
+func (c DepthCopier) CopyResourceSpans(dst, src ptrace.ResourceSpans) {
+	r := c.redactor()
+	r.CopyResource(dst.Resource(), src.Resource())
+	dst.SetSchemaUrl(src.SchemaUrl())
+	for _, ss := range src.ScopeSpans().All() {
+		dstSS := dst.ScopeSpans().AppendEmpty()
+		r.CopyScope(dstSS.Scope(), ss.Scope())
+		dstSS.SetSchemaUrl(ss.SchemaUrl())
+		for _, span := range ss.Spans().All() {
+			r.CopySpan(dstSS.Spans().AppendEmpty(), span)
+		}
+	}
+}
+
+// CopyLogs returns a depth-bounded deep copy of ld.
+func (c DepthCopier) CopyLogs(ld plog.Logs) plog.Logs {
+	out := plog.NewLogs()
+	for _, rl := range ld.ResourceLogs().All() {
+		c.CopyResourceLogs(out.ResourceLogs().AppendEmpty(), rl)
+	}
+	return out
+}
+
+// CopyResourceLogs copies src into dst while capping nested attribute and body
+// depth.
+func (c DepthCopier) CopyResourceLogs(dst, src plog.ResourceLogs) {
+	r := c.redactor()
+	r.CopyResource(dst.Resource(), src.Resource())
+	dst.SetSchemaUrl(src.SchemaUrl())
+	for _, sl := range src.ScopeLogs().All() {
+		dstSL := dst.ScopeLogs().AppendEmpty()
+		r.CopyScope(dstSL.Scope(), sl.Scope())
+		dstSL.SetSchemaUrl(sl.SchemaUrl())
+		for _, lr := range sl.LogRecords().All() {
+			r.CopyLogRecord(dstSL.LogRecords().AppendEmpty(), lr)
+		}
+	}
+}
+
+// CopyMetrics returns a depth-bounded deep copy of md.
+func (c DepthCopier) CopyMetrics(md pmetric.Metrics) pmetric.Metrics {
+	out := pmetric.NewMetrics()
+	for _, rm := range md.ResourceMetrics().All() {
+		c.CopyResourceMetrics(out.ResourceMetrics().AppendEmpty(), rm)
+	}
+	return out
+}
+
+// CopyResourceMetrics copies src into dst while capping nested attribute and
+// metadata depth.
+func (c DepthCopier) CopyResourceMetrics(dst, src pmetric.ResourceMetrics) {
+	r := c.redactor()
+	r.CopyResource(dst.Resource(), src.Resource())
+	dst.SetSchemaUrl(src.SchemaUrl())
+	for _, sm := range src.ScopeMetrics().All() {
+		dstSM := dst.ScopeMetrics().AppendEmpty()
+		r.CopyScope(dstSM.Scope(), sm.Scope())
+		dstSM.SetSchemaUrl(sm.SchemaUrl())
+		for _, m := range sm.Metrics().All() {
+			dstM := dstSM.Metrics().AppendEmpty()
+			copyMetricHeader(m, dstM, r)
+			visitMetricPoints(m, func(_ int, pt metricPointRef) bool {
+				pt.copyInto(dstM, r)
+				return true
+			})
+		}
+	}
 }
 
 // quarantineCopier returns opts.Redactor when it enforces redaction or depth
