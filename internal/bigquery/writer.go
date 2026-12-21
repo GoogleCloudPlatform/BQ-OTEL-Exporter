@@ -1403,6 +1403,7 @@ func (w *Writer) waitForDispatchSlot(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		bpSig := w.opts.Backpressure.RecoverySignal()
 		slot.mu.Lock()
 		if slot.closed {
 			slot.mu.Unlock()
@@ -1434,6 +1435,7 @@ func (w *Writer) waitForDispatchSlot(
 		case <-gen.retiredDone:
 			return streamRetiredOrClosedErr(slot)
 		case <-sig:
+		case <-bpSig:
 		}
 	}
 }
@@ -2564,6 +2566,7 @@ func (w *Writer) waitForAnySlotOrBytes(
 
 	var sigBuf [8]<-chan struct{}
 	signals := sigBuf[:0]
+	bpSig := w.opts.Backpressure.RecoverySignal()
 	allClosed := true
 	// cold records a slot that may start a stream if the governor lets it,
 	// and live a slot holding a live stream. Outside a streak the governor
@@ -2626,6 +2629,9 @@ func (w *Writer) waitForAnySlotOrBytes(
 	}
 	if len(signals) == 0 && wake == nil {
 		return nil
+	}
+	if bpSig != nil {
+		signals = append(signals, bpSig)
 	}
 	if w.onSlotWait != nil {
 		w.onSlotWait()

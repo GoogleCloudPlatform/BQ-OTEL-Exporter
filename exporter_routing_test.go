@@ -1577,6 +1577,54 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			wantPerm:  false,
 			wantLabel: bqi.LabelShutdown,
 		},
+		{
+			name: "http_403_resourceExhausted_is_transient_quota",
+			err: &googleapi.Error{
+				Code:    403,
+				Message: "Resource exhausted",
+				Errors:  []googleapi.ErrorItem{{Reason: "resourceExhausted", Message: "Resource exhausted"}},
+			},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name:      "bq_error_resourceExhausted_is_transient_quota",
+			err:       &bq.Error{Reason: "resourceExhausted", Message: "Resource exhausted"},
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_RESOURCE_EXHAUSTED_is_transient_quota",
+			err: func() error {
+				st, err := status.New(codes.PermissionDenied, "resource exhausted").WithDetails(&errdetails.ErrorInfo{
+					Reason: "RESOURCE_EXHAUSTED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return st.Err()
+			}(),
+			wantPerm:  false,
+			wantLabel: bqi.LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_IAM_PERMISSION_DENIED_is_permanent_permission",
+			err: func() error {
+				st, err := status.New(codes.PermissionDenied, "IAM permission denied").WithDetails(&errdetails.ErrorInfo{
+					Reason: "IAM_PERMISSION_DENIED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return st.Err()
+			}(),
+			wantPerm:  true,
+			wantLabel: bqi.LabelPermission,
+		},
+		{
+			name:      "grpc_permission_denied_no_error_info_is_permanent_permission",
+			err:       status.Error(codes.PermissionDenied, "Access Denied: Table p:d.t"),
+			wantPerm:  true,
+			wantLabel: bqi.LabelPermission,
+		},
 	}
 
 	for _, tc := range tests {
@@ -3097,6 +3145,228 @@ func TestDynamicRoutingEmptyRejectedRouteOverridesPreExistingAttribute(t *testin
 	assert.Equal(t, "yes", attrs["keep"])
 	assert.NotEqual(t, "spoofed-tenant", attrs["routing.intended_destination"],
 		"pre-existing routing.intended_destination attribute must not survive an empty rejected route")
+}
+
+// Blocking #1: Retryable BigQuery apiLimitExceeded / resourceExhausted 403 /
+// gRPC PermissionDenied / bq.Error errors must be classified as transient quota
+// errors across both metadata GET (auto_create=false, must not set destDeferred)
+// and CreateTable (auto_create=true, must not poison destNegCache), retrying and
+// succeeding, while real gRPC PermissionDenied errors remain permanent.
+func TestDynamicRoutingAPILimitExceeded403RetriesOnGetAndCreateTable(t *testing.T) {
+	grpcErrWithReason := func(reason, msg string) error {
+		st, err := status.New(codes.PermissionDenied, msg).WithDetails(&errdetails.ErrorInfo{
+			Reason: reason,
+			Domain: "bigquery.googleapis.com",
+		})
+		require.NoError(t, err)
+		return st.Err()
+	}
+
+	errCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "http_403_apiLimitExceeded",
+			err: &googleapi.Error{
+				Code:    403,
+				Message: "Exceeded rate limits: too many api requests per user per method",
+				Errors:  []googleapi.ErrorItem{{Reason: "apiLimitExceeded", Message: "Exceeded rate limits"}},
+			},
+		},
+		{
+			name: "grpc_permission_denied_API_LIMIT_EXCEEDED",
+			err:  grpcErrWithReason("API_LIMIT_EXCEEDED", "API limit exceeded"),
+		},
+		{
+			name: "bq_error_apiLimitExceeded",
+			err:  &bq.Error{Reason: "apiLimitExceeded", Message: "Exceeded rate limits"},
+		},
+		{
+			name: "http_403_resourceExhausted",
+			err: &googleapi.Error{
+				Code:    403,
+				Message: "Resource exhausted",
+				Errors:  []googleapi.ErrorItem{{Reason: "resourceExhausted", Message: "Resource exhausted"}},
+			},
+		},
+		{
+			name: "grpc_permission_denied_RESOURCE_EXHAUSTED",
+			err:  grpcErrWithReason("RESOURCE_EXHAUSTED", "Resource exhausted"),
+		},
+		{
+			name: "bq_error_resourceExhausted",
+			err:  &bq.Error{Reason: "resourceExhausted", Message: "Resource exhausted"},
+		},
+	}
+
+	for _, tc := range errCases {
+		t.Run("get_table/"+tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			var getCalls atomic.Int32
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+						if getCalls.Add(1) == 1 {
+							return nil, tc.err
+						}
+						return validTableMetadataForTable(t, schema.ContractV1Candidate, id), nil
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, false)
+			cfg.AutoCreate.Dataset = false
+			cfg.AutoCreate.Tables = false
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			fr := newFakeSignalRouter()
+			exp.router = fr
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.False(t, consumererror.IsPermanent(err), "apiLimitExceeded on metadata GET must be retryable")
+			assert.Equal(t, 0, fr.rowCount(destA))
+
+			exp.destReadyMu.Lock()
+			ready := exp.destReady[destA]
+			deferred := exp.destDeferred[destA]
+			_, negCached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.False(t, ready, "apiLimitExceeded must not mark destReady")
+			assert.False(t, deferred, "apiLimitExceeded must not set destDeferred")
+			assert.False(t, negCached, "apiLimitExceeded must not poison destNegCache")
+
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+			assert.Equal(t, int32(2), getCalls.Load(), "attempt 2 must re-probe after apiLimitExceeded")
+			assert.Equal(t, 1, fr.rowCount(destA))
+		})
+
+		t.Run("create_table/"+tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			var createCalls atomic.Int32
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(string) (*bq.TableMetadata, error) {
+						return nil, &googleapi.Error{Code: 404, Message: "table not found"}
+					},
+					onCreateTable: func(id string, _ *bq.TableMetadata) error {
+						if id == "spans_a" && createCalls.Add(1) == 1 {
+							return tc.err
+						}
+						return nil
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, true)
+			cfg.AutoCreate.Dataset = false
+			cfg.AutoCreate.Tables = true
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			fr := newFakeSignalRouter()
+			exp.router = fr
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.False(t, consumererror.IsPermanent(err), "apiLimitExceeded on CreateTable must be retryable")
+			assert.Equal(t, 0, fr.rowCount(destA))
+
+			exp.destReadyMu.Lock()
+			_, negCached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.False(t, negCached, "apiLimitExceeded on CreateTable must not poison destNegCache")
+
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
+			assert.Equal(t, int32(2), createCalls.Load(), "attempt 2 must retry CreateTable after apiLimitExceeded")
+			assert.Equal(t, 1, fr.rowCount(destA))
+		})
+	}
+
+	// Real gRPC PermissionDenied errors (IAM_PERMISSION_DENIED or bare status
+	// without quota ErrorInfo) must remain permanent permission denials.
+	permCases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "grpc_permission_denied_IAM_PERMISSION_DENIED",
+			err:  grpcErrWithReason("IAM_PERMISSION_DENIED", "IAM permission denied"),
+		},
+		{
+			name: "grpc_permission_denied_no_error_info",
+			err:  status.Error(codes.PermissionDenied, "Access Denied: Table tenant-a-proj:otel_a.spans_a"),
+		},
+	}
+	for _, tc := range permCases {
+		t.Run("create_table_permanent/"+tc.name, func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(string) (*bq.TableMetadata, error) {
+						return nil, &googleapi.Error{Code: 404, Message: "table not found"}
+					},
+					onCreateTable: func(string, *bq.TableMetadata) error {
+						return tc.err
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, true)
+			cfg.AutoCreate.Dataset = false
+			cfg.AutoCreate.Tables = true
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			fr := newFakeSignalRouter()
+			exp.router = fr
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.True(t, consumererror.IsPermanent(err), "real gRPC PermissionDenied on CreateTable must be permanent")
+			assert.Equal(t, 0, fr.rowCount(destA))
+
+			exp.destReadyMu.Lock()
+			_, negCached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.True(t, negCached, "real gRPC PermissionDenied on CreateTable must enter destNegCache")
+		})
+	}
 }
 
 func mustBQSchemaForTest(t *testing.T, ts *storagepb.TableSchema) bq.Schema {

@@ -256,21 +256,24 @@ spec:
         - alert: BigQueryExporterPermanentRequestRejections
           expr: |-
             sum by (job, instance, reason) (
-              rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?", reason=~"request_permanent|offload_permanent"}[5m])
+              rate({__name__=~"otelcol_exporter_bigquery_rejected_rows(_total)?", reason=~"request_permanent|offload_permanent|unmatched_route"}[5m])
             ) > 0
           for: 2m
           labels:
             severity: critical
           annotations:
-            summary: "Permanent BigQuery or GCS offload rejections ({{ "{{ $labels.reason }}" }}) on {{ "{{ $labels.instance }}" }}"
+            summary: "Permanent BigQuery, GCS offload, or routing rejections ({{ "{{ $labels.reason }}" }}) on {{ "{{ $labels.instance }}" }}"
             description: >-
               Collector {{ "{{ $labels.instance }}" }} (job {{ "{{ $labels.job }}" }}) is
               dropping batches with permanent reason={{ "{{ $labels.reason }}" }}
               (request_permanent covers non-retryable Storage Write API failures
               such as PermissionDenied, KMS/CMEK errors, InvalidArgument, or
               static oversize requests; offload_permanent covers permanent GCS
-              offload errors). Verify BigQuery dataset/table IAM, KMS and
-              request limits, and GCS offload bucket permissions.
+              offload errors; unmatched_route covers dynamic routing records
+              whose routing attribute is missing or not in
+              routing.allowed_destinations). Verify BigQuery dataset/table IAM,
+              KMS and request limits, GCS offload bucket permissions, and
+              routing.allowed_destinations.
             runbook_url: "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/operator-guides/quarantine-replay-and-dlq.md#error-triage"
 
         - alert: BigQueryExporterOffloadErrors

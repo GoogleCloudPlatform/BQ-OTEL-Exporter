@@ -594,6 +594,48 @@ func TestStaticStartDefersTransientAndNonPermissionMetadataErrors(t *testing.T) 
 			t.Fatalf("error = %v, want context.DeadlineExceeded", err)
 		}
 	})
+
+	t.Run("routed_start_quarantine_dataset_get_503", func(t *testing.T) {
+		originalAdmin := newDestinationAdmin
+		originalWriter := newManagedWriterClient
+		t.Cleanup(func() {
+			newDestinationAdmin = originalAdmin
+			newManagedWriterClient = originalWriter
+		})
+
+		admin := &fakeDestinationAdmin{
+			datasetMetadataErr: &googleapi.Error{Code: stdhttp.StatusServiceUnavailable, Message: "backend unavailable"},
+			tableMetadata: &bq.TableMetadata{
+				Schema: testsupport.MustBigQuerySchema(t, schema.QuarantineTableSchema()),
+			},
+		}
+		newDestinationAdmin = func(context.Context, string, string, ...option.ClientOption) (destinationAdmin, error) {
+			return admin, nil
+		}
+		newManagedWriterClient = func(context.Context, string, ...option.ClientOption) (*managedwriter.Client, error) {
+			return &managedwriter.Client{}, nil
+		}
+
+		cfg := validConfig()
+		cfg.Quarantine.Enabled = true
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			AllowedDestinations: []RoutingDestination{
+				{Alias: "tenant-a", Project: "tenant-a-proj", Dataset: "otel_a"},
+			},
+			MaxDestinations: 16,
+			IdleTTL:         5 * time.Minute,
+		}
+		e := newSignalExporter(componentTelemetryForTest(), cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.start(context.Background(), nil); err != nil {
+			t.Fatalf("routed start() with quarantine must warn and defer on dataset GET 503, got: %v", err)
+		}
+		e.client = nil
+		e.quarantineClient = nil
+		if err := e.shutdown(context.Background()); err != nil {
+			t.Fatalf("shutdown() error = %v", err)
+		}
+	})
 }
 
 func TestPrepareDestinationUnreadableTableAttemptsEnabledCreation(t *testing.T) {

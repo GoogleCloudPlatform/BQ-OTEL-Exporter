@@ -317,3 +317,124 @@ func TestLookupEnvConfmapProvider_EnvProviderV173ParityAndCollisionGuards(t *tes
 		}
 	})
 }
+
+func TestCollectorPreflightAndRewriteRejectsDynamicRouting(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ep := collectorEndpointOverride{
+		otlpAddr:    "127.0.0.1:4317",
+		healthAddr:  "127.0.0.1:13133",
+		storageRoot: t.TempDir(),
+		useBQFake:   true,
+		fakeGRPCURL: "127.0.0.1:50051",
+		fakeRESTURL: "http://127.0.0.1:8080",
+	}
+
+	const routedYAML = `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - alias: tenant-a
+          project: prod-tenant-a
+          dataset: prod_otel_a
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	const allowedOnlyYAML = `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      allowed_destinations:
+        - project: prod-tenant-a
+          dataset: prod_otel_a
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+	const staticYAML = `
+receivers:
+  otlp: {}
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: {}
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+
+	for _, tc := range []struct {
+		name      string
+		yaml      string
+		allowLive bool
+	}{
+		{name: "routed_live", yaml: routedYAML, allowLive: true},
+		{name: "routed_fake", yaml: routedYAML, allowLive: false},
+		{name: "allowed_destinations_only_live", yaml: allowedOnlyYAML, allowLive: true},
+	} {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+			if err := os.WriteFile(cfgPath, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg := RunnerConfig{
+				Mode:               ModeCollector,
+				CollectorBin:       exe,
+				CollectorConfig:    cfgPath,
+				CollectorAllowLive: tc.allowLive,
+				ProjectID:          "bench-proj",
+				DatasetID:          "bench_ds",
+				Location:           "US",
+				Signals:            []string{"traces"},
+			}
+			if _, _, err := rewriteCollectorLoopbackConfig([]byte(tc.yaml), cfg, "traces", ep); err == nil || !strings.Contains(err.Error(), "routing") {
+				t.Fatalf("rewriteCollectorLoopbackConfig(%s) err = %v, want dynamic routing rejection", tc.name, err)
+			}
+			if err := validateCollectorPreflightConfig(cfg, "traces"); err == nil || !strings.Contains(err.Error(), "routing") {
+				t.Fatalf("validateCollectorPreflightConfig(%s) err = %v, want dynamic routing rejection", tc.name, err)
+			}
+		})
+	}
+
+	t.Run("allow_static_with_empty_routing", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "collector.yaml")
+		if err := os.WriteFile(cfgPath, []byte(staticYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		cfg := RunnerConfig{
+			Mode:            ModeCollector,
+			CollectorBin:    exe,
+			CollectorConfig: cfgPath,
+			ProjectID:       "bench-proj",
+			DatasetID:       "bench_ds",
+			Location:        "US",
+			Signals:         []string{"traces"},
+		}
+		if _, _, err := rewriteCollectorLoopbackConfig([]byte(staticYAML), cfg, "traces", ep); err != nil {
+			t.Fatalf("rewriteCollectorLoopbackConfig(static) unexpected error: %v", err)
+		}
+		if err := validateCollectorPreflightConfig(cfg, "traces"); err != nil {
+			t.Fatalf("validateCollectorPreflightConfig(static) unexpected error: %v", err)
+		}
+	})
+}

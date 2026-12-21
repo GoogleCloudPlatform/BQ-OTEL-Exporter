@@ -2341,6 +2341,7 @@ var bigQueryConfigTopLevelSections = map[string]struct{}{
 	"quarantine":       {},
 	"redaction":        {},
 	"retry_on_failure": {},
+	"routing":          {},
 	"sending_queue":    {},
 	"timeout":          {},
 	"traces":           {},

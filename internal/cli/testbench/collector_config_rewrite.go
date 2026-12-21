@@ -32,6 +32,29 @@ func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal 
 		lookupEnv = collectorEnvLookup(cfg.MaxProcs)
 	}
 	exporterPath := "exporters." + exporterID
+	routingMap, err := optionalInlineYAMLSubmap(bq, "routing", exporterPath+".routing")
+	if err != nil {
+		return err
+	}
+	if routingMap != nil {
+		resolvedRoutingAny, resErr := resolveCollectorEnvYAMLValueWithOptions(routingMap, exporterPath+".routing", lookupEnv, true)
+		if resErr != nil {
+			return resErr
+		}
+		resolvedRoutingRaw, normErr := normalizeNestedMapsToStringKeys(resolvedRoutingAny)
+		if normErr != nil {
+			return normErr
+		}
+		if resolvedRoutingMap, ok := resolvedRoutingRaw.(map[string]any); ok && resolvedRoutingMap != nil {
+			var routingCfg bigqueryexporter.RoutingConfig
+			if err := confmap.NewFromStringMap(resolvedRoutingMap).Unmarshal(&routingCfg); err != nil {
+				return fmt.Errorf("decoding collector exporter %q routing config: %w", exporterID, scrubInterpolatedErrorWithScopeAndForceLookup([]string{"routing"}, routingMap, resolvedRoutingMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+			}
+			if strings.TrimSpace(routingCfg.FromResourceAttribute) != "" || len(routingCfg.AllowedDestinations) > 0 {
+				return fmt.Errorf("collector exporter %q configures dynamic routing (routing.from_resource_attribute / routing.allowed_destinations), which testbench collector mode does not support because it only rewrites static project/dataset destinations", exporterID)
+			}
+		}
+	}
 	bq["project"] = cfg.ProjectID
 	bq["dataset"] = cfg.DatasetID
 	bq["location"] = cfg.Location
@@ -2187,6 +2210,9 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 	}
 	if err := confmap.NewFromStringMap(resolvedBQMap).Unmarshal(expCfg); err != nil {
 		return emptyMeta, fmt.Errorf("decoding collector exporter %q config: %w", diagExporterID, scrubInterpolatedErrorWithScopeAndForceLookup(nil, bqForDecode, resolvedBQMap, err, meta.activeExporterBodyEnvSourced, lookupEnv))
+	}
+	if strings.TrimSpace(expCfg.Routing.FromResourceAttribute) != "" || len(expCfg.Routing.AllowedDestinations) > 0 {
+		return emptyMeta, fmt.Errorf("collector exporter %q configures dynamic routing (routing.from_resource_attribute / routing.allowed_destinations), which testbench collector mode does not support because it only rewrites static project/dataset destinations", diagExporterID)
 	}
 	applyConfmapNullSizersToQueue(&expCfg.QueueSettings, resolvedBQMap["sending_queue"], sqNullSizers)
 	rawWriteMap, _ := bqForDecode["write"].(map[string]any)

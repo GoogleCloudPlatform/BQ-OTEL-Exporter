@@ -291,6 +291,9 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: top-level YAML node must be a mapping", sourceName)
 	}
 	root := doc.Content[0]
+	if err := rejectConfmapDelimiterKeys(root, "top-level config"); err != nil {
+		return nil, fmt.Errorf("parsing -config %q: %w", sourceName, err)
+	}
 
 	exportersNode, ok, err := findMappingValue(root, "exporters")
 	if err != nil {
@@ -301,6 +304,9 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 	}
 	if exportersNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("parsing -config %q: exporters must be a mapping", sourceName)
+	}
+	if err := rejectConfmapDelimiterKeys(exportersNode, "exporters"); err != nil {
+		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
 
 	selectedID, selectedNode, err := selectBigQueryExporter(exportersNode, exporterID)
@@ -327,6 +333,9 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 			if err := checkRawEndpointTLS(selectedNode, selectedID); err != nil {
 				return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 			}
+		}
+		if err := checkRawRouting(selectedNode, selectedID); err != nil {
+			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 		}
 		yamlRedactEnabled, err := resolveYAMLRedactionEnabled(selectedNode, selectedID, opts)
 		if err != nil {
@@ -724,6 +733,130 @@ func checkRawEndpointTLS(selectedNode *yaml.Node, selectedID string) error {
 				case strings.HasPrefix(subKey, subTLSPrefix):
 					if err := checkTLSLeaf(sub.valNode, selectedID+".endpoint."+subKey); err != nil {
 						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// rejectConfmapDelimiterKeys fails closed when a YAML mapping at the root or
+// exporters level contains any confmap "::" path delimiter key (directly or
+// through YAML merge/alias keys). Those keys can inject routing, project, or
+// TLS settings into the selected exporter in Collector confmap resolution while
+// bypassing the selected-exporter block inspection performed by backfill.
+func rejectConfmapDelimiterKeys(mappingNode *yaml.Node, scope string) error {
+	budget := maxExpandedYAMLNodes
+	entries, err := flattenMappingEntries(mappingNode, scope, map[*yaml.Node]struct{}{}, &budget)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.keyNode.Value, confmap.KeyDelimiter) {
+			return fmt.Errorf("%s contains unsupported confmap path delimiter %q at line %d; write nested YAML mappings instead", scope, confmap.KeyDelimiter, entry.keyNode.Line)
+		}
+	}
+	return nil
+}
+
+// checkRawRouting inspects the raw YAML of the selected bigquery exporter block
+// (including confmap "::"-delimited keys, YAML aliases, and merge keys) for
+// configured dynamic routing BEFORE ${env:...} expansion so bq-otel-backfill
+// fails closed rather than silently writing multi-tenant records into the
+// single static destination table.
+func checkRawRouting(selectedNode *yaml.Node, selectedID string) error {
+	budget := maxExpandedYAMLNodes
+	activeAliases := map[*yaml.Node]struct{}{}
+	entries, err := flattenMappingEntries(selectedNode, selectedID, activeAliases, &budget)
+	if err != nil {
+		return err
+	}
+	routingErr := func() error {
+		return fmt.Errorf("exporters.%s.routing is configured, which bq-otel-backfill does not support; remove routing from the Collector config or backfill each destination explicitly with -project/-dataset and signal table flags", selectedID)
+	}
+	delimFromAttr := "routing" + confmap.KeyDelimiter + "from_resource_attribute"
+	delimAllowed := "routing" + confmap.KeyDelimiter + "allowed_destinations"
+
+	hasNonEmptyAttr := func(v any) bool {
+		switch val := v.(type) {
+		case nil:
+			return false
+		case string:
+			return strings.TrimSpace(val) != ""
+		default:
+			return true
+		}
+	}
+	hasNonEmptyAllowed := func(v any) bool {
+		switch val := v.(type) {
+		case nil:
+			return false
+		case []any:
+			return len(val) > 0
+		case string:
+			return strings.TrimSpace(val) != ""
+		default:
+			return true
+		}
+	}
+
+	for _, entry := range entries {
+		key := entry.keyNode.Value
+		switch key {
+		case delimFromAttr:
+			rawVal, err := decodeAndExpandScopedNode(entry.valNode, nil, consumedFieldScope{leaf: true}, selectedID+"."+key, activeAliases, &budget, false)
+			if err != nil {
+				return err
+			}
+			if hasNonEmptyAttr(rawVal) {
+				return routingErr()
+			}
+		case delimAllowed:
+			rawVal, err := decodeAndExpandScopedNode(entry.valNode, nil, consumedFieldScope{leaf: true}, selectedID+"."+key, activeAliases, &budget, false)
+			if err != nil {
+				return err
+			}
+			if hasNonEmptyAllowed(rawVal) {
+				return routingErr()
+			}
+		case "routing":
+			valNode := entry.valNode
+			if valNode != nil && valNode.Kind == yaml.AliasNode {
+				unwrapped, uerr := unwrapAlias(valNode)
+				if uerr != nil {
+					return fmt.Errorf("%s.routing: %w", selectedID, uerr)
+				}
+				valNode = unwrapped
+			}
+			if valNode == nil || (valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null") {
+				continue
+			}
+			if valNode.Kind != yaml.MappingNode {
+				return routingErr()
+			}
+			subEntries, err := flattenMappingEntries(valNode, selectedID+".routing", activeAliases, &budget)
+			if err != nil {
+				return err
+			}
+			for _, sub := range subEntries {
+				subKey := sub.keyNode.Value
+				switch subKey {
+				case "from_resource_attribute":
+					rawVal, err := decodeAndExpandScopedNode(sub.valNode, nil, consumedFieldScope{leaf: true}, selectedID+".routing.from_resource_attribute", activeAliases, &budget, false)
+					if err != nil {
+						return err
+					}
+					if hasNonEmptyAttr(rawVal) {
+						return routingErr()
+					}
+				case "allowed_destinations":
+					rawVal, err := decodeAndExpandScopedNode(sub.valNode, nil, consumedFieldScope{leaf: true}, selectedID+".routing.allowed_destinations", activeAliases, &budget, false)
+					if err != nil {
+						return err
+					}
+					if hasNonEmptyAllowed(rawVal) {
+						return routingErr()
 					}
 				}
 			}

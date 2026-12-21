@@ -1835,3 +1835,230 @@ exporters:
 		t.Fatalf("Limits = %+v, want on_oversize=truncate max_value_bytes=512", loaded.Exporter.Limits)
 	}
 }
+
+func TestLoadCollectorConfigRejectsDynamicRouting(t *testing.T) {
+	rejectCases := []struct {
+		name       string
+		exporterID string
+		yaml       string
+		wantSubstr string
+	}{
+		{
+			name:       "nested_routing_block",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - alias: tenant-a
+          project: prod-tenant-a
+          dataset: otel_a
+`,
+		},
+		{
+			name:       "delimited_from_resource_attribute",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "delimited_allowed_destinations_only",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::allowed_destinations":
+      - project: prod-tenant-a
+        dataset: otel_a
+`,
+		},
+		{
+			name:       "allowed_destinations_only",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      allowed_destinations:
+        - project: prod-tenant-a
+          dataset: otel_a
+`,
+		},
+		{
+			name:       "env_placeholder_from_resource_attribute",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: "${env:UNSET_ROUTING_ATTR}"
+`,
+		},
+		{
+			name:       "exporters_sibling_delimited_from_resource_attribute",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  "bigquery::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "exporters_sibling_delimited_allowed_destinations",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  "bigquery::routing::allowed_destinations":
+    - project: prod-tenant-a
+      dataset: otel_a
+`,
+		},
+		{
+			name:       "exporters_named_sibling_delimited_from_resource_attribute",
+			exporterID: "bigquery/x",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery/x:
+    project: static-proj
+    dataset: static_ds
+  "bigquery/x::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "root_delimited_exporters_routing_from_resource_attribute",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+"exporters::bigquery::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "exporters_merged_delimited_routing_key",
+			wantSubstr: "::",
+			yaml: `
+x_overrides: &ovr
+  "bigquery::routing::from_resource_attribute": tenant.id
+exporters:
+  <<: *ovr
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			_, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", tc.exporterID, LoadCollectorConfigOptions{})
+			if err == nil {
+				t.Fatalf("LoadCollectorConfigReaderWithOptions(%s) succeeded, want rejection error containing %q", tc.name, tc.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error = %q, want message containing %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "absent_routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "empty_routing_map",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: {}
+`,
+		},
+		{
+			name: "blank_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+`,
+		},
+		{
+			name: "null_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: null
+`,
+		},
+		{
+			name: "tilde_null_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: ~
+`,
+		},
+		{
+			name: "explicitly_disabled_routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: ""
+      allowed_destinations: []
+`,
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", "", LoadCollectorConfigOptions{})
+			if err != nil {
+				t.Fatalf("LoadCollectorConfigReaderWithOptions(%s) unexpected error: %v", tc.name, err)
+			}
+			if loaded.Exporter.Project != "static-proj" || loaded.Exporter.Dataset != "static_ds" {
+				t.Fatalf("loaded destination = %s.%s, want static-proj.static_ds", loaded.Exporter.Project, loaded.Exporter.Dataset)
+			}
+		})
+	}
+}

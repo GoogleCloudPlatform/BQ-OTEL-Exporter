@@ -297,12 +297,20 @@ func isTLSCertVerificationError(err error) bool {
 }
 
 func normalizeAPIReason(reason string) string {
-	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(reason)), "_", "")
+	r := strings.ToLower(strings.TrimSpace(reason))
+	r = strings.ReplaceAll(r, "_", "")
+	r = strings.ReplaceAll(r, "-", "")
+	return r
 }
 
 func isQuotaAPIReason(reason string) bool {
 	switch normalizeAPIReason(reason) {
-	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
+	case "apilimitexceeded",
+		"ratelimitexceeded",
+		"userratelimitexceeded",
+		"jobratelimitexceeded",
+		"quotaexceeded",
+		"resourceexhausted":
 		return true
 	default:
 		return false
@@ -310,9 +318,10 @@ func isQuotaAPIReason(reason string) bool {
 }
 
 func classifyBQReason(reason string) (permanent bool, label string, matched bool) {
-	switch normalizeAPIReason(reason) {
-	case "ratelimitexceeded", "userratelimitexceeded", "jobratelimitexceeded", "quotaexceeded":
+	if isQuotaAPIReason(reason) {
 		return false, bqi.LabelQuota, true
+	}
+	switch normalizeAPIReason(reason) {
 	case "backenderror", "internalerror":
 		return false, bqi.LabelInternal, true
 	case "conflict", "duplicate", "aborted":

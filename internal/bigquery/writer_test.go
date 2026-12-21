@@ -11508,6 +11508,160 @@ func TestWriterUsesWallClock(t *testing.T) {
 	}
 }
 
+// TestSharedBackpressureRecoveryWakesSiblingWriterPromptly verifies that when
+// multiple writers share one BackpressureController (as in dynamic routing), a
+// clean recovery ack on Writer A immediately wakes a caller parked on Writer B's
+// reduced in-flight window without waiting for Writer B's in-flight request to
+// complete.
+func TestSharedBackpressureRecoveryWakesSiblingWriterPromptly(t *testing.T) {
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pool_%d", poolSize), func(t *testing.T) {
+			clock := newRecreateClock()
+			bp := NewBackpressureController(BackpressureOptions{
+				MinRequestBytes:     1024,
+				MaxRequestBytes:     4096,
+				MinInflightRequests: 1,
+				MaxInflightRequests: 2,
+				DecreaseFactor:      0.5,
+				RecoveryInterval:    10 * time.Millisecond,
+				LatencyThreshold:    time.Minute,
+				Now:                 clock.Now,
+			})
+			if !bp.OnThrottle() {
+				t.Fatal("OnThrottle() = false, want true")
+			}
+			if got := bp.EffectiveInflightRequests(); got != 1 {
+				t.Fatalf("EffectiveInflightRequests() = %d, want 1", got)
+			}
+
+			// Writer A: completes appends immediately to drive recovery.
+			sA := &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					return fakeResult{}, nil
+				},
+			}
+			wA := &Writer{
+				opts: WriterOptions{
+					Project:             "proj-a",
+					Dataset:             "ds_a",
+					Table:               "spans_a",
+					Signal:              "spans",
+					MaxRequestBytes:     4096,
+					MaxInflightRequests: 2,
+					StreamPoolSize:      poolSize,
+					Backpressure:        bp,
+					Now:                 clock.Now,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					return sA, nil
+				},
+			}
+			defer func() { _ = wA.Close() }()
+
+			// Writer B: first poolSize requests block until released; the next
+			// request completes immediately once woken by backpressure recovery.
+			releaseBlocked := make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(releaseBlocked) })
+
+			var bStarted atomic.Int32
+			allSlotsOccupied := make(chan struct{})
+			var occupiedOnce sync.Once
+			wokenDispatched := make(chan struct{})
+			var wokenOnce sync.Once
+
+			sB := &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					n := bStarted.Add(1)
+					if int(n) <= poolSize {
+						if int(n) == poolSize {
+							occupiedOnce.Do(func() { close(allSlotsOccupied) })
+						}
+						return &blockingAppendResult{release: releaseBlocked}, nil
+					}
+					wokenOnce.Do(func() { close(wokenDispatched) })
+					return fakeResult{}, nil
+				},
+			}
+			wB := &Writer{
+				opts: WriterOptions{
+					Project:             "proj-b",
+					Dataset:             "ds_b",
+					Table:               "spans_b",
+					Signal:              "spans",
+					MaxRequestBytes:     4096,
+					MaxInflightRequests: 2,
+					StreamPoolSize:      poolSize,
+					Backpressure:        bp,
+					Now:                 clock.Now,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					return sB, nil
+				},
+			}
+			defer func() { _ = wB.Close() }()
+
+			row := []byte("row")
+			var blockerWG sync.WaitGroup
+			defer blockerWG.Wait()
+			defer releaseOnce()
+			for range poolSize {
+				blockerWG.Add(1)
+				go func() {
+					defer blockerWG.Done()
+					_ = wB.Append(context.Background(), [][]byte{row})
+				}()
+			}
+			select {
+			case <-allSlotsOccupied:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Writer B slots to fill")
+			}
+
+			waiterCtx, waiterCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer waiterCancel()
+			waiterDone := make(chan AppendOutcome, 1)
+			go func() {
+				waiterDone <- wB.Append(waiterCtx, [][]byte{row})
+			}()
+
+			// Let Writer B's second append enter its slot wait on the reduced window.
+			time.Sleep(30 * time.Millisecond)
+
+			// Advance past RecoveryInterval and record a clean ack on Writer A.
+			clock.Advance(20 * time.Millisecond)
+			outA := wA.Append(context.Background(), [][]byte{row})
+			if outA.Err != nil || outA.AcknowledgedRows != 1 {
+				t.Fatalf("Writer A recovery append failed: %+v", outA)
+			}
+			if got := bp.EffectiveInflightRequests(); got != 2 {
+				t.Fatalf("EffectiveInflightRequests() after Writer A ack = %d, want 2", got)
+			}
+
+			// Writer B's parked waiter must wake up promptly while Writer B's
+			// original in-flight requests are STILL blocked.
+			select {
+			case <-wokenDispatched:
+			case outB := <-waiterDone:
+				t.Fatalf("Writer B waiter exited without dispatching (outcome=%+v)", outB)
+			case <-time.After(400 * time.Millisecond):
+				t.Fatal("Writer B waiter did not wake promptly on sibling Writer A backpressure recovery")
+			}
+
+			select {
+			case outB := <-waiterDone:
+				if outB.Err != nil || outB.AcknowledgedRows != 1 {
+					t.Fatalf("Writer B woken append outcome = %+v, want acknowledged 1 row", outB)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for woken Writer B append to complete")
+			}
+
+			releaseOnce()
+			blockerWG.Wait()
+		})
+	}
+}
+
 // creationRefusalWait returns retryAfter == 0 whenever a probe is already in
 // flight on a probe-gated streak, even while a cooldown deadline is still in
 // the future, so waitForAnySlotOrBytes never arms a pointless or zero-duration
