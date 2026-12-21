@@ -1606,6 +1606,32 @@ func TestNestedJSONLogRedactionPreservesDistinctRowIDs(t *testing.T) {
 			wantNotContains: "a@example.org",
 			wantContains:    "hmac-sha256:k1:",
 		},
+		{
+			name: "compact container log envelope with greedy bearer pattern spilling into sibling",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				BlockedKeys:          []string{"authorization"},
+				PseudonymizeKeys:     []string{"user.id"},
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"user.id\":\"alice\",\"seq\":%d,\"authorization\":\"Bearer example\"}","stream":"stdout"}`,
+			wantNotContains: "Bearer example",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "flat partial message with greedy bearer pattern crossing closing quote",
+			cfg: redact.Config{
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"message":"request %d failed with Bearer example"}`,
+			wantNotContains: "Bearer example",
+			wantContains:    "failed with [REDACTED]",
+		},
 	}
 
 	for _, tc := range cases {

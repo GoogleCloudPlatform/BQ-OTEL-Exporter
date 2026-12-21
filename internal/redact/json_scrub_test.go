@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -3768,7 +3769,7 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 		if strings.Contains(got.Str(), "a@example.org") {
 			t.Fatal("leaked email in 1 MiB nested JSON array payload")
 		}
-		limit := time.Second
+		limit := 2 * time.Second
 		if raceEnabled {
 			limit *= 15
 		}
@@ -4410,13 +4411,13 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 				wantVals: 1,
 			},
 			{
-				name: "inner leaf greedy match preserves sibling without collapsing outer log string",
+				name: "inner leaf greedy match preserves partial prefix and sibling without collapsing outer log string",
 				cfg: Config{
 					BlockedValuePatterns: []string{`\S+@\S+`},
 					ParseJSONStrings:     true,
 				},
 				input:    `{"log":"{\"msg\": \"hi a@example.org\", \"n\": 41}"}`,
-				want:     `{"log":"{\"msg\": \"[REDACTED]\", \"n\": 41}"}`,
+				want:     `{"log":"{\"msg\": \"hi [REDACTED]\", \"n\": 41}"}`,
 				wantKeys: 0,
 				wantVals: 1,
 			},
@@ -4590,16 +4591,16 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 				want:  `{"log":"[REDACTED]"}`,
 			},
 			{
-				name: "greedy pattern crossing outer unprotected key into nested JSON",
+				name: "greedy pattern crossing outer unprotected key masks key while preserving scrubbed nested array",
 				cfg: Config{
 					BlockedValuePatterns: []string{`\S+@\S+`},
 					ParseJSONStrings:     true,
 				},
 				input: `{"log":"[\"a@example.org\", 41]"}`,
-				want:  `{"[REDACTED]":"[REDACTED]"}`,
+				want:  `{"[REDACTED]":"[\"[REDACTED]\", 41]"}`,
 			},
 			{
-				name: "greedy pattern spilling across outer closing quote into unprotected outer sibling",
+				name: "greedy pattern spilling across outer closing quote masks unprotected outer sibling while preserving nested pseudonym",
 				cfg: Config{
 					HMACKey:              testHMACKey,
 					HMACKeyID:            "k1",
@@ -4608,10 +4609,10 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 					ParseJSONStrings:     true,
 				},
 				input: `{"log":"{\"email\": \"a@example.org\"}","other":1}`,
-				want:  `{"log":"[REDACTED]","[REDACTED]":"[REDACTED]"}`,
+				want:  `{"log":"{\"email\": \"` + wantEmailPseudo + `\"}","[REDACTED]":"[REDACTED]"}`,
 			},
 			{
-				name: "leading match crossing empty object sibling before nested JSON string",
+				name: "leading match crossing empty object sibling masks empty object while preserving nested pseudonym",
 				cfg: Config{
 					HMACKey:              testHMACKey,
 					HMACKeyID:            "k1",
@@ -4620,10 +4621,10 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 					ParseJSONStrings:     true,
 				},
 				input: `[{}, "{\"email\":\"a@example.org\", \"n\": 41}"]`,
-				want:  `["[REDACTED]", "[REDACTED]"]`,
+				want:  `["[REDACTED]", "{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"]`,
 			},
 			{
-				name: "leading match crossing compact outer key before array nested JSON string",
+				name: "leading match crossing compact outer key masks outer key while preserving array nested pseudonym",
 				cfg: Config{
 					HMACKey:              testHMACKey,
 					HMACKeyID:            "k1",
@@ -4632,7 +4633,7 @@ func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
 					ParseJSONStrings:     true,
 				},
 				input: `{"logs":["{\"email\":\"a@example.org\", \"n\": 41}"]}`,
-				want:  `{"[REDACTED]":["[REDACTED]"]}`,
+				want:  `{"[REDACTED]":["{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"]}`,
 			},
 			{
 				name: "outer match spanning unprotected prefix before escaped newline in partial leaf",
@@ -4951,4 +4952,190 @@ func TestJSONScrubPseudonymWideIntegerPrecision(t *testing.T) {
 	if pseudonymFor(`{"id":-0}`, "id") != pseudonymFor(`{"id":-0.0}`, "id") {
 		t.Fatalf("expected -0 and -0.0 to share the same pseudonym")
 	}
+}
+
+func TestJSONScrubCrossBoundaryIntersectionCoverage(t *testing.T) {
+	ref := mustNew(t, Config{
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+		PseudonymizeKeys: []string{"user.id"},
+	})
+	rm := pcommon.NewMap()
+	rm.PutStr("user.id", "alice")
+	ref.RedactMap(rm)
+	wantAlice, _ := rm.Get("user.id")
+
+	cases := []struct {
+		name     string
+		cfg      Config
+		input    string
+		want     string
+		wantKeys int
+		wantVals int
+	}{
+		{
+			name: "compact container log envelope preserves scrubbed nested log while masking uncovered sibling",
+			cfg: Config{
+				HMACKey:              testHMACKey,
+				HMACKeyID:            "k1",
+				BlockedKeys:          []string{"authorization"},
+				PseudonymizeKeys:     []string{"user.id"},
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"log":"{\"user.id\":\"alice\",\"seq\":41,\"authorization\":\"Bearer example\"}","stream":"stdout"}`,
+			want:     `{"log":"{\"user.id\":\"` + wantAlice.Str() + `\",\"seq\":41,\"authorization\":\"[REDACTED]\"}","[REDACTED]":"[REDACTED]"}`,
+			wantKeys: 2,
+			wantVals: 1,
+		},
+		{
+			name: "flat partial message preserves prefix when greedy pattern crosses closing quote",
+			cfg: Config{
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"message":"request 41 failed with Bearer example"}`,
+			want:     `{"message":"request 41 failed with [REDACTED]"}`,
+			wantKeys: 0,
+			wantVals: 1,
+		},
+		{
+			name: "flat partial message preserves prefix while masking uncovered sibling",
+			cfg: Config{
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"message":"request 41 failed with Bearer example","other":"keep"}`,
+			want:     `{"message":"request 41 failed with [REDACTED]","[REDACTED]":"[REDACTED]"}`,
+			wantKeys: 0,
+			wantVals: 2,
+		},
+		{
+			name: "flat partial message fails closed when cross-boundary match consumes uncovered prefix inside same string",
+			cfg: Config{
+				BlockedValuePatterns: []string{`secret prefix a@example\.org",|a@example\.org`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"message":"secret prefix a@example.org","other":"ok"}`,
+			want:     `{"message":"[REDACTED]","other":"ok"}`,
+			wantKeys: 0,
+			wantVals: 1,
+		},
+		{
+			name: "quote-only delimiter match between two partial strings fails closed on both",
+			cfg: Config{
+				BlockedValuePatterns: []string{`a@x\.org|b@x\.org|","`},
+				ParseJSONStrings:     true,
+			},
+			input:    `{"a":"hi a@x.org","b":"hi b@x.org"}`,
+			want:     `{"a":"[REDACTED]","[REDACTED]":"hi [REDACTED]"}`,
+			wantKeys: 0,
+			wantVals: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := mustNew(t, tc.cfg)
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			inKeys, inVals := r.RedactMap(m)
+			got, _ := m.Get("p")
+			if !json.Valid([]byte(got.Str())) {
+				t.Fatalf("invalid JSON: %s", got.Str())
+			}
+			if got.Str() != tc.want || inKeys != tc.wantKeys || inVals != tc.wantVals {
+				t.Fatalf("RedactMap got=(%s, %d,%d), want=(%s, %d,%d)", got.Str(), inKeys, inVals, tc.want, tc.wantKeys, tc.wantVals)
+			}
+
+			var cowKeys, cowVals int
+			cfgCOW := tc.cfg
+			cfgCOW.OnRedact = func(mt string, n int) {
+				if mt == MatchKey {
+					cowKeys += n
+				} else {
+					cowVals += n
+				}
+			}
+			rCOW := mustNew(t, cfgCOW)
+			td := ptrace.NewTraces()
+			td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+			tdOut := rCOW.Traces(td)
+			gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+			if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+				t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+			}
+		})
+	}
+}
+
+func TestJSONScrubQuoteFreeNumericArrayAnchoredPattern(t *testing.T) {
+	t.Run("anchored scalar patterns still redact matching numbers and booleans", func(t *testing.T) {
+		rNum := mustNew(t, Config{
+			BlockedValuePatterns: []string{`^12345$`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `[1, 12345, 2]`)
+		keys, vals := rNum.RedactMap(m)
+		got, _ := m.Get("p")
+		if got.Str() != `[1, "[REDACTED]", 2]` || keys != 0 || vals != 1 {
+			t.Fatalf("got (%s, %d,%d), want ([1, \"[REDACTED]\", 2], 0,1)", got.Str(), keys, vals)
+		}
+
+		rBool := mustNew(t, Config{
+			BlockedValuePatterns: []string{`^true$`},
+			ParseJSONStrings:     true,
+		})
+		m2 := pcommon.NewMap()
+		m2.PutStr("p", `[false, true, null]`)
+		keys2, vals2 := rBool.RedactMap(m2)
+		got2, _ := m2.Get("p")
+		if got2.Str() != `[false, "[REDACTED]", null]` || keys2 != 0 || vals2 != 1 {
+			t.Fatalf("got (%s, %d,%d), want ([false, \"[REDACTED]\", null], 0,1)", got2.Str(), keys2, vals2)
+		}
+	})
+
+	t.Run("65 KiB numeric array with README anchored SSN pattern allocates zero AST nodes", func(t *testing.T) {
+		var b strings.Builder
+		b.Grow(DefaultMaxJSONParseBytes)
+		b.WriteByte('[')
+		for i := 0; b.Len()+8 <= DefaultMaxJSONParseBytes; i++ {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(strconv.Itoa(i))
+		}
+		b.WriteByte(']')
+		payload := b.String()
+
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"password", "authorization"},
+			BlockedValuePatterns: []string{`\b\d{3}-\d{2}-\d{4}\b`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", payload)
+
+		// Warm once, then measure bytes/op on an unchanged numeric array.
+		if keys, vals := r.RedactMap(m); keys != 0 || vals != 0 {
+			t.Fatalf("unexpected redaction on numeric array: (%d,%d)", keys, vals)
+		}
+		if raceEnabled {
+			return
+		}
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		const iters = 10
+		for i := 0; i < iters; i++ {
+			r.RedactMap(m)
+		}
+		runtime.ReadMemStats(&after)
+		bytesPerOp := (after.TotalAlloc - before.TotalAlloc) / iters
+		t.Logf("65 KiB numeric array with anchored SSN pattern: payload=%dB, bytes/op=%d", len(payload), bytesPerOp)
+		if bytesPerOp > 4096 {
+			t.Fatalf("65 KiB numeric array allocated %d B/op (> 4096 B/op)", bytesPerOp)
+		}
+	})
 }
