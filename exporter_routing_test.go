@@ -5488,13 +5488,11 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 type stalledTailFakeServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
 
-	stalledActive   atomic.Int32
-	all16Stalled    chan struct{}
-	all16Once       sync.Once
-	releaseStalled  chan struct{}
-	releaseOnce     sync.Once
-	healthyDelivery chan struct{}
-	healthyOnce     sync.Once
+	stalledActive  atomic.Int32
+	all16Stalled   chan struct{}
+	all16Once      sync.Once
+	releaseStalled chan struct{}
+	releaseOnce    sync.Once
 
 	mu           sync.Mutex
 	healthyRows  [][]byte
@@ -5503,9 +5501,8 @@ type stalledTailFakeServer struct {
 
 func newStalledTailFakeServer() *stalledTailFakeServer {
 	return &stalledTailFakeServer{
-		all16Stalled:    make(chan struct{}),
-		releaseStalled:  make(chan struct{}),
-		healthyDelivery: make(chan struct{}),
+		all16Stalled:   make(chan struct{}),
+		releaseStalled: make(chan struct{}),
 	}
 }
 
@@ -5550,7 +5547,6 @@ func (s *stalledTailFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRow
 				s.healthyRows = append(s.healthyRows, append([]byte(nil), r...))
 			}
 			s.mu.Unlock()
-			s.healthyOnce.Do(func() { close(s.healthyDelivery) })
 		}
 		if err := srv.Send(&storagepb.AppendRowsResponse{
 			Response: &storagepb.AppendRowsResponse_AppendResult_{
@@ -5568,6 +5564,33 @@ func (s *stalledTailFakeServer) snapshotHealthy() (calls int, rows [][]byte) {
 	out := make([][]byte, len(s.healthyRows))
 	copy(out, s.healthyRows)
 	return s.healthyCalls, out
+}
+
+type ackNotifyRouter struct {
+	signalRouter
+	healthyProject string
+	acked          chan struct{}
+	ackOnce        sync.Once
+}
+
+func wrapHealthyAckRouter(exp *signalExporter, healthyProject string) *ackNotifyRouter {
+	w := &ackNotifyRouter{
+		healthyProject: healthyProject,
+		acked:          make(chan struct{}),
+	}
+	exp.writerMu.Lock()
+	w.signalRouter = exp.router
+	exp.router = w
+	exp.writerMu.Unlock()
+	return w
+}
+
+func (r *ackNotifyRouter) Append(ctx context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+	out := r.signalRouter.Append(ctx, dest, rows)
+	if dest.Project == r.healthyProject && out.Err == nil {
+		r.ackOnce.Do(func() { close(r.acked) })
+	}
+	return out
 }
 
 func buildStalledTailRoutingConfig(t *testing.T, endpoint string) *Config {
@@ -5632,6 +5655,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 		require.NoError(t, err)
 		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
 		require.NoError(t, err)
 		qa := &capturingAppender{}
@@ -5671,7 +5695,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			select {
 			case <-fakeSrv.all16Stalled:
 				cancel1()
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				cancel1()
 			}
 		}()
@@ -5685,14 +5709,17 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		firstTenant, ok := retry1.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
 		require.True(t, ok)
 		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+		for i := range maxRoutedBatchConcurrency {
+			stalledTenant, ok := retry1.ResourceSpans().At(i + 2).Resource().Attributes().Get("tenant.id")
+			require.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
+		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel2()
 		go func() {
 			select {
-			case <-fakeSrv.healthyDelivery:
-				// Allow Attempt 2's healthy AppendRows response to complete before canceling stalled peers.
-				time.Sleep(15 * time.Millisecond)
+			case <-ack.acked:
 				cancel2()
 			case <-ctx2.Done():
 			}
@@ -5721,6 +5748,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
 		require.NoError(t, err)
 		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
 		require.NoError(t, err)
 		qa := &capturingAppender{}
@@ -5754,7 +5782,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			select {
 			case <-fakeSrv.all16Stalled:
 				cancel1()
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				cancel1()
 			}
 		}()
@@ -5768,13 +5796,17 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		firstTenant, ok := retry1.ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
 		require.True(t, ok)
 		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+		for i := range maxRoutedBatchConcurrency {
+			stalledTenant, ok := retry1.ResourceLogs().At(i + 2).Resource().Attributes().Get("tenant.id")
+			require.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
+		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel2()
 		go func() {
 			select {
-			case <-fakeSrv.healthyDelivery:
-				time.Sleep(15 * time.Millisecond)
+			case <-ack.acked:
 				cancel2()
 			case <-ctx2.Done():
 			}
@@ -5803,6 +5835,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
 		require.NoError(t, err)
 		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
 		require.NoError(t, err)
 		qa := &capturingAppender{}
@@ -5840,7 +5873,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			select {
 			case <-fakeSrv.all16Stalled:
 				cancel1()
-			case <-time.After(5 * time.Second):
+			case <-time.After(10 * time.Second):
 				cancel1()
 			}
 		}()
@@ -5854,13 +5887,17 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		firstTenant, ok := retry1.ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
 		require.True(t, ok)
 		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+		for i := range maxRoutedBatchConcurrency {
+			stalledTenant, ok := retry1.ResourceMetrics().At(i + 2).Resource().Attributes().Get("tenant.id")
+			require.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
+		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel2()
 		go func() {
 			select {
-			case <-fakeSrv.healthyDelivery:
-				time.Sleep(15 * time.Millisecond)
+			case <-ack.acked:
 				cancel2()
 			case <-ctx2.Done():
 			}
