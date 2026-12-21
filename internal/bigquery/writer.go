@@ -1052,11 +1052,13 @@ func (w *Writer) waitGenerationTeardown(ctx context.Context, gen *streamGenerati
 	}
 }
 
-// stalledRetireInterruptGrace bounds how long stream retirement waits for
-// managedwriter.ManagedStream.Close before interrupting a writer's owned
-// transport context (breaking co.close/lockingAppend lock inversion if a send
-// on that stream exhausted HTTP/2 flow-control credit). Keeping normal ack
-// timeouts scoped to the affected stream's createCancel + Close preserves
+// stalledRetireInterruptGrace bounds how long stream retirement or shutdown
+// waits for managedwriter.ManagedStream.Close before interrupting a writer's
+// owned transport context (breaking co.close/lockingAppend lock inversion if a
+// send on that stream exhausted HTTP/2 flow-control credit). Keeping normal
+// ack timeouts scoped to closing the affected stream generation (leaving
+// createCancel to post-Close completeGenerationTeardown so concurrent
+// AppendRows callers on static writers do not block on ms.mu) preserves
 // healthy sibling slots on multi-slot routed pools while preserving a bounded
 // escape when Close genuinely blocks on managedwriter's connection lock.
 const stalledRetireInterruptGrace = 50 * time.Millisecond
@@ -1064,11 +1066,6 @@ const stalledRetireInterruptGrace = 50 * time.Millisecond
 func (w *Writer) closeGenerationsWithInterrupt(gens ...*streamGeneration) {
 	if len(gens) == 0 {
 		return
-	}
-	for _, g := range gens {
-		if g.createCancel != nil {
-			g.createCancel()
-		}
 	}
 	if interrupt := w.opts.OnTransportInterrupt; interrupt != nil {
 		timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
@@ -3845,24 +3842,32 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 
 	finishClose := func() {
 		var errs []error
-		if len(gens) == 1 {
-			if err := gens[0].Close(); err != nil {
-				errs = append(errs, err)
-			}
-			w.completeGenerationTeardown(gens[0])
-		} else if len(gens) > 1 {
-			genErrs := make([]error, len(gens))
-			var genWG sync.WaitGroup
-			genWG.Add(len(gens))
-			for i, gen := range gens {
-				go func(idx int, g *streamGeneration) {
-					defer genWG.Done()
-					genErrs[idx] = g.Close()
-					w.completeGenerationTeardown(g)
-				}(i, gen)
-			}
-			genWG.Wait()
-			errs = genErrs
+		if len(gens) > 0 {
+			func() {
+				if interrupt := w.opts.OnTransportInterrupt; interrupt != nil {
+					timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
+					defer timer.Stop()
+				}
+				if len(gens) == 1 {
+					if err := gens[0].Close(); err != nil {
+						errs = append(errs, err)
+					}
+					w.completeGenerationTeardown(gens[0])
+				} else {
+					genErrs := make([]error, len(gens))
+					var genWG sync.WaitGroup
+					genWG.Add(len(gens))
+					for i, gen := range gens {
+						go func(idx int, g *streamGeneration) {
+							defer genWG.Done()
+							genErrs[idx] = g.Close()
+							w.completeGenerationTeardown(g)
+						}(i, gen)
+					}
+					genWG.Wait()
+					errs = genErrs
+				}
+			}()
 		}
 		w.constructorWG.Wait()
 		// All Append calls must finish registering any asynchronous result owner

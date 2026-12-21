@@ -1233,3 +1233,201 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 		}
 	}
 }
+
+type stalledSendCreditProbeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	stall        atomic.Bool
+	stallOnce    sync.Once
+	stallEntered chan struct{}
+	releaseStall chan struct{}
+}
+
+func (s *stalledSendCreditProbeServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
+	return &storagepb.WriteStream{Name: req.GetName(), Location: "us"}, nil
+}
+
+func (s *stalledSendCreditProbeServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsServer) error {
+	for {
+		if s.stall.Load() {
+			s.stallOnce.Do(func() { close(s.stallEntered) })
+			select {
+			case <-s.releaseStall:
+				return nil
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+		}
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		if s.stall.Load() {
+			s.stallOnce.Do(func() { close(s.stallEntered) })
+			select {
+			case <-s.releaseStall:
+				return nil
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+		}
+		if err := stream.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+// Regression test for static-mode writers (OnTransportInterrupt == nil): when
+// one caller times out on a send-credit-stalled stream and enters
+// ManagedStream.Close (holding ms.mu while waiting for co.mu), a concurrent
+// caller already inside AppendRows on the same stream must still return at its
+// own context deadline rather than waking on a pre-Close ms.ctx cancellation
+// and hanging indefinitely on ms.mu.Lock().
+func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	backend := &stalledSendCreditProbeServer{
+		stallEntered: make(chan struct{}),
+		releaseStall: make(chan struct{}),
+	}
+	server := grpc.NewServer(
+		grpc.InitialWindowSize(64*1024),
+		grpc.InitialConnWindowSize(64*1024),
+		grpc.ReadBufferSize(4*1024),
+	)
+	storagepb.RegisterBigQueryWriteServer(server, backend)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.Serve(lis)
+	}()
+
+	clientCtx, clientCancel := context.WithCancel(context.Background())
+	conn, err := grpc.NewClient("passthrough:///static-stalled-close",
+		grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dialCtx, "tcp", lis.Addr().String())
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		clientCancel()
+		server.Stop()
+		<-served
+		_ = lis.Close()
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	client, err := managedwriter.NewClient(clientCtx, "p",
+		option.WithGRPCConn(conn),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		clientCancel()
+		_ = conn.Close()
+		server.Stop()
+		<-served
+		_ = lis.Close()
+		t.Fatalf("managedwriter.NewClient: %v", err)
+	}
+
+	w := NewWriter(context.Background(), client, WriterOptions{
+		Project:             "p",
+		Dataset:             "d",
+		Table:               "t",
+		Signal:              "spans",
+		Descriptor:          testRowDescriptor(),
+		MaxRequestBytes:     64 * 1024,
+		MaxInflightRequests: 16,
+		MaxInflightBytes:    4 << 20,
+		StreamPoolSize:      1,
+		TraceID:             "static-stalled-close-test",
+	})
+
+	releaseOnce := sync.OnceFunc(func() { close(backend.releaseStall) })
+	dDone := make(chan AppendOutcome, 1)
+	eDone := make(chan AppendOutcome, 1)
+	dStarted := false
+	eStarted := false
+	eDrained := false
+
+	t.Cleanup(func() {
+		// Cancel the client context first to unwind co.mu / openWithRetry so
+		// D's blocked Close and Writer.CloseContext finish without leaking.
+		clientCancel()
+		releaseOnce()
+		if dStarted {
+			<-dDone
+		}
+		if eStarted && !eDrained {
+			<-eDone
+		}
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = w.CloseContext(shutCtx)
+		_ = client.Close()
+		_ = conn.Close()
+		server.Stop()
+		<-served
+		_ = lis.Close()
+	})
+
+	// Warm slot 0 so D and E share the same live ManagedStream.
+	warmRow := []byte{0x0a, 0x01, 'a'}
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer warmCancel()
+	if out := w.Append(warmCtx, [][]byte{warmRow}); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("warmup append = %+v, want 1 acked row", out)
+	}
+
+	// Arm server stall and send ~720 KiB from D across 12 sub-requests to
+	// exhaust HTTP/2 flow-control credit and pin co.mu in lockingAppend.
+	backend.stall.Store(true)
+	heavyRow := make([]byte, 60*1024)
+	heavyRow[0] = 0x0a
+	heavyRow[1] = 0x01
+	heavyRow[2] = 'b'
+	heavyRows := make([][]byte, 12)
+	for i := range heavyRows {
+		heavyRows[i] = heavyRow
+	}
+
+	dStarted = true
+	go func() {
+		dCtx, dCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer dCancel()
+		dDone <- w.Append(dCtx, heavyRows)
+	}()
+
+	select {
+	case <-backend.stallEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled server handler was never entered")
+	}
+
+	// Start concurrent caller E on the same stream with a 500ms deadline while
+	// D is exhausting send credit and about to enter stalled Close at 200ms.
+	eStarted = true
+	go func() {
+		eCtx, eCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer eCancel()
+		eDone <- w.Append(eCtx, [][]byte{warmRow})
+	}()
+
+	select {
+	case outE := <-eDone:
+		eDrained = true
+		if !errors.Is(outE.Err, context.DeadlineExceeded) {
+			t.Fatalf("concurrent caller E err = %v (verdict=%+v), want context.DeadlineExceeded", outE.Err, outE.Verdict)
+		}
+		if outE.Verdict.Class != Uncertain {
+			t.Fatalf("concurrent caller E verdict = %+v, want Uncertain", outE.Verdict)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent caller E hung past its 500ms deadline while retiring caller D was stalled in ManagedStream.Close")
+	}
+}

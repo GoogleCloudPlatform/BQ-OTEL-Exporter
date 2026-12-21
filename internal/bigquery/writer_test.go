@@ -12327,6 +12327,7 @@ func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
 			})
 			defer completeStalled()
 
+			multiplexed := tc.multiplexed
 			w := NewWriter(context.Background(), nil, WriterOptions{
 				Project:             "p",
 				Dataset:             "d",
@@ -12335,12 +12336,12 @@ func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
 				MaxInflightRequests: 2,
 				MaxInflightBytes:    64 * 1024,
 				StreamPoolSize:      2,
+				Multiplexed:         &multiplexed,
 				OnTransportInterrupt: func() {
 					interrupts.Add(1)
 					intOnce.Do(func() { close(interrupted) })
 				},
 			})
-			w.multiplexed = tc.multiplexed
 			w.factory = func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
 				idx := int(streamSeq.Add(1) - 1)
 				if idx < 2 {
@@ -12408,6 +12409,145 @@ func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
 			}
 			if !tc.multiplexed && ctx1.Err() != nil {
 				t.Fatalf("simplex slot 1 createCtx.Err() = %v, want nil", ctx1.Err())
+			}
+		})
+	}
+}
+
+func TestWriterCloseContextStalledCloseTriggersTransportInterrupt(t *testing.T) {
+	t.Run("unstalled_close_context_does_not_fire_transport_interrupt", func(t *testing.T) {
+		var interrupts atomic.Int32
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 2,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      2,
+			OnTransportInterrupt: func() {
+				interrupts.Add(1)
+			},
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{
+				appendFn: func(context.Context, [][]byte) (appendResult, error) {
+					return fakeResult{}, nil
+				},
+			}, nil
+		}
+		for i := range 2 {
+			if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+				t.Fatalf("warmup %d = %+v", i, out)
+			}
+		}
+		if err := w.CloseContext(context.Background()); err != nil {
+			t.Fatalf("CloseContext() = %v, want nil", err)
+		}
+		if got := interrupts.Load(); got != 0 {
+			t.Fatalf("OnTransportInterrupt called %d times on unstalled CloseContext, want 0", got)
+		}
+	})
+
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("deadline_less_close_context_escapes_stalled_close_pool_%d", poolSize), func(t *testing.T) {
+			var (
+				interrupts   atomic.Int32
+				streamSeq    atomic.Int32
+				armStall     atomic.Bool
+				closeEntered = make(chan struct{})
+				closeOnce    sync.Once
+				interrupted  = make(chan struct{})
+				intOnce      sync.Once
+				stalledRes   = newControlledResult()
+			)
+			completeStalled := sync.OnceFunc(func() {
+				stalledRes.complete(status.Error(codes.Canceled, "transport interrupted"))
+			})
+			defer completeStalled()
+
+			w := NewWriter(context.Background(), nil, WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     64 * 1024,
+				MaxInflightRequests: 2,
+				MaxInflightBytes:    64 * 1024,
+				StreamPoolSize:      poolSize,
+				OnTransportInterrupt: func() {
+					interrupts.Add(1)
+					intOnce.Do(func() { close(interrupted) })
+				},
+			})
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				idx := int(streamSeq.Add(1) - 1)
+				return &funcStream{
+					appendFn: func(context.Context, [][]byte) (appendResult, error) {
+						if idx == 0 && armStall.Load() {
+							return stalledRes, nil
+						}
+						return fakeResult{}, nil
+					},
+					closeFn: func() error {
+						if idx == 0 {
+							closeOnce.Do(func() { close(closeEntered) })
+							<-interrupted
+							completeStalled()
+						}
+						return nil
+					},
+				}, nil
+			}
+
+			for i := range poolSize {
+				if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+					t.Fatalf("warmup %d = %+v", i, out)
+				}
+			}
+
+			// Start an in-flight append on slot 0 and a concurrent deadline-less
+			// CloseContext (matching quarantine shutdown with context.Background()).
+			armStall.Store(true)
+			w.nextSlot.Store(0)
+			appendDone := make(chan AppendOutcome, 1)
+			go func() {
+				aCtx, aCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer aCancel()
+				appendDone <- w.Append(aCtx, [][]byte{{9}})
+			}()
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- w.CloseContext(context.Background())
+			}()
+
+			select {
+			case <-closeEntered:
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				t.Fatal("CloseContext did not enter slot 0 Close")
+			}
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("CloseContext() = %v, want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				closeErr := <-closeDone
+				<-appendDone
+				t.Fatalf("deadline-less CloseContext hung on stalled Close instead of firing OnTransportInterrupt after grace (after interrupt: %v)", closeErr)
+			}
+
+			select {
+			case <-appendDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("concurrent append did not finish after CloseContext interrupted transport")
+			}
+
+			if got := interrupts.Load(); got != 1 {
+				t.Fatalf("OnTransportInterrupt count = %d, want 1", got)
 			}
 		})
 	}
