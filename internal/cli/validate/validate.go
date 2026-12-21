@@ -389,6 +389,9 @@ func (c Config) Validate() error {
 }
 
 func (c *Config) normalize() error {
+	if _, _, _, _, ok := c.Contract.VersionCoordinates(); !ok {
+		return fmt.Errorf("unknown schema contract %q", c.Contract)
+	}
 	if !projectIDPattern.MatchString(c.Project) {
 		return fmt.Errorf("invalid BigQuery project ID %q", c.Project)
 	}
@@ -920,7 +923,7 @@ func (v *validator) checkViews(ctx context.Context) {
 		allViews = append(allViews, viewCheckTarget{
 			view:                 dv,
 			missingRemediation:   createDedupViewRemediation,
-			recreateRemediation:  recreateDedupViewRemediation,
+			recreateRemediation:  v.recreateDedupViewRemediation(),
 			wrongTypeRemediation: wrongTypeDedupViewRemediation,
 		})
 	}
@@ -928,7 +931,7 @@ func (v *validator) checkViews(ctx context.Context) {
 		allViews = append(allViews, viewCheckTarget{
 			view:                 cv,
 			missingRemediation:   createViewsRemediation,
-			recreateRemediation:  recreateViewRemediation,
+			recreateRemediation:  v.recreateViewRemediation(),
 			wrongTypeRemediation: wrongTypeViewRemediation,
 		})
 	}
@@ -1099,15 +1102,15 @@ func (v *validator) checkTVF(ctx context.Context, tvf companionTVF, jobsOK bool)
 	}
 	switch {
 	case isPartitionFilterError(e):
-		add(StatusFail, "require_partition_filter conflict: "+e.message, recreateTVFRemediation)
+		add(StatusFail, "require_partition_filter conflict: "+e.message, v.recreateTVFRemediation())
 	case e.code == http.StatusForbidden && metadataForbidden:
 		add(StatusSkip, "not checked: reading or dry-running this optional table function requires bigquery.routines.get", "")
 	case e.code == http.StatusForbidden:
 		add(StatusFail, "dry run denied: "+e.message, dryRunAccessRemediation)
 	case e.code == http.StatusNotFound:
-		add(StatusFail, "the table function reads a table or view that does not exist: "+e.message, recreateTVFRemediation)
+		add(StatusFail, "the table function reads a table or view that does not exist: "+e.message, v.recreateTVFRemediation())
 	case e.code == http.StatusBadRequest:
-		add(StatusFail, "the table function does not compile: "+e.message, recreateTVFRemediation)
+		add(StatusFail, "the table function does not compile: "+e.message, v.recreateTVFRemediation())
 	default:
 		add(StatusFail, "dry run failed: "+e.message, "")
 	}
@@ -1430,22 +1433,29 @@ const createDedupViewRemediation = "Create the _dedup view: start the exporter w
 	"(needs bigquery.tables.create and bigquery.tables.update), or apply deploy/terraform / internal/schema " +
 	"SpansDedupViewDDL, LogsDedupViewDDL, and MetricsDedupViewDDL."
 
-const recreateDedupViewRemediation = "Recreate the _dedup view: restart the exporter with auto_create.tables set to true, " +
-	"which reconciles existing _dedup views to the current query, or re-apply deploy/terraform / internal/schema " +
-	"SpansDedupViewDDL, LogsDedupViewDDL, and MetricsDedupViewDDL. The underlying table must exist and match schema " + schema.Version + "."
+func (v *validator) recreateDedupViewRemediation() string {
+	return "Recreate the _dedup view: restart the exporter with auto_create.tables set to true, " +
+		"which reconciles existing _dedup views to the current query, or re-apply deploy/terraform / internal/schema " +
+		"SpansDedupViewDDL, LogsDedupViewDDL, and MetricsDedupViewDDL. The underlying table must exist and match schema " +
+		v.cfg.Contract.String() + "."
+}
 
 const wrongTypeDedupViewRemediation = "Drop it and let the exporter (auto_create.tables) or deploy/terraform create the view."
 
 const wrongTypeViewRemediation = "Drop it and let the exporter (auto_create.companion_views) or deploy/terraform create the view."
 
-const recreateTVFRemediation = "Recreate the companion table function: restart the exporter with auto_create.tables and " +
-	"auto_create.companion_tvfs set to true (needs bigquery.jobs.create, bigquery.routines.create, and bigquery.routines.update), " +
-	"or re-apply deploy/terraform / internal/schema CompanionTVFDDLs. " +
-	"The underlying _dedup views and companion views must exist and match schema " + schema.Version + "."
+func (v *validator) recreateTVFRemediation() string {
+	return "Recreate the companion table function: restart the exporter with auto_create.tables and " +
+		"auto_create.companion_tvfs set to true (needs bigquery.jobs.create, bigquery.routines.create, and bigquery.routines.update), " +
+		"or re-apply deploy/terraform / internal/schema CompanionTVFDDLs. " +
+		"The underlying _dedup views and companion views must exist and match schema " + v.cfg.Contract.String() + "."
+}
 
-const recreateViewRemediation = "Recreate the view from the current definition: restart the exporter with " +
-	"auto_create.companion_views, which reconciles existing views to the current query, or re-apply " +
-	"deploy/terraform. The tables and _dedup views it reads must exist and match schema " + schema.Version + "."
+func (v *validator) recreateViewRemediation() string {
+	return "Recreate the view from the current definition: restart the exporter with " +
+		"auto_create.companion_views, which reconciles existing views to the current query, or re-apply " +
+		"deploy/terraform. The tables and _dedup views it reads must exist and match schema " + v.cfg.Contract.String() + "."
+}
 
 const dryRunAccessRemediation = "Dry runs need bigquery.tables.getData on every table and view the query reads, " +
 	"for the identity running this command (for example roles/bigquery.dataViewer on the dataset). The collector " +

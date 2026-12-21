@@ -1232,11 +1232,35 @@ func isBQNotFoundError(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Code == http.StatusNotFound
 }
 
+// mergeUnresolvedResults aggregates per-signal unresolved_results measurements
+// without masking negative anomalies behind 0: positive leaks (>0) take highest
+// priority (keeping the largest positive leak), followed by negative anomalies
+// (<0, keeping the most negative value), followed by 0.
+func mergeUnresolvedResults(cur int64, hasCur bool, candidate int64) (int64, bool) {
+	if !hasCur {
+		return candidate, true
+	}
+	if candidate > 0 {
+		if cur <= 0 || candidate > cur {
+			return candidate, true
+		}
+		return cur, true
+	}
+	if candidate < 0 {
+		if cur == 0 || (cur < 0 && candidate < cur) {
+			return candidate, true
+		}
+		return cur, true
+	}
+	return cur, true
+}
+
 func applyReconcileStabilityAssertions(summary *BQReconciliationSummary, inputs []bqReconcileSignalInput) {
 	var (
 		maxDrift             float64
 		hasDrift             bool
-		maxUnresolved        int64
+		worstUnresolved      int64
+		hasUnresolved        bool
 		allHaveUnresolved    = len(inputs) > 0
 		anyNonZeroUnresolved bool
 	)
@@ -1259,9 +1283,7 @@ func applyReconcileStabilityAssertions(summary *BQReconciliationSummary, inputs 
 		}
 		if in.UnresolvedResults != nil {
 			u := *in.UnresolvedResults
-			if u > maxUnresolved {
-				maxUnresolved = u
-			}
+			worstUnresolved, hasUnresolved = mergeUnresolvedResults(worstUnresolved, hasUnresolved, u)
 			if u != 0 {
 				anyNonZeroUnresolved = true
 				summary.Failures = append(summary.Failures, fmt.Sprintf("%s: unresolved_results=%d, want 0", in.Signal, u))
@@ -1274,8 +1296,8 @@ func applyReconcileStabilityAssertions(summary *BQReconciliationSummary, inputs 
 	if hasDrift {
 		summary.RSSDriftPct = float64Ptr(round2(maxDrift))
 	}
-	if allHaveUnresolved || anyNonZeroUnresolved {
-		summary.UnresolvedResults = int64Ptr(maxUnresolved)
+	if hasUnresolved && (allHaveUnresolved || anyNonZeroUnresolved) {
+		summary.UnresolvedResults = int64Ptr(worstUnresolved)
 	}
 }
 
@@ -1580,7 +1602,8 @@ func aggregateBQReconciliations(cfg RunnerConfig, results []SignalResult) *BQRec
 		hasQ                 bool
 		maxDrift             float64
 		hasDrift             bool
-		maxUnres             int64
+		worstUnres           int64
+		hasUnres             bool
 		allHaveUnresolved    = true
 		anyNonZeroUnresolved bool
 	)
@@ -1594,9 +1617,7 @@ func aggregateBQReconciliations(cfg RunnerConfig, results []SignalResult) *BQRec
 			hasDrift = true
 		}
 		if s.UnresolvedResults != nil {
-			if *s.UnresolvedResults > maxUnres {
-				maxUnres = *s.UnresolvedResults
-			}
+			worstUnres, hasUnres = mergeUnresolvedResults(worstUnres, hasUnres, *s.UnresolvedResults)
 			if *s.UnresolvedResults != 0 {
 				anyNonZeroUnresolved = true
 			}
@@ -1633,8 +1654,8 @@ func aggregateBQReconciliations(cfg RunnerConfig, results []SignalResult) *BQRec
 	if hasDrift {
 		agg.RSSDriftPct = float64Ptr(round2(maxDrift))
 	}
-	if allHaveUnresolved || anyNonZeroUnresolved {
-		agg.UnresolvedResults = int64Ptr(maxUnres)
+	if hasUnres && (allHaveUnresolved || anyNonZeroUnresolved) {
+		agg.UnresolvedResults = int64Ptr(worstUnres)
 	}
 	agg.Passed = len(agg.Failures) == 0
 	return agg

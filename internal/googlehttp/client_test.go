@@ -2152,6 +2152,20 @@ func TestWithTLSConfig(t *testing.T) {
 				if len(out) != len(in) {
 					t.Fatalf("TransportOptionsWithExplicitClientCert(%s) len = %d, want %d (must exclude raw detect option)", tc.name, len(out), len(in))
 				}
+
+				inNonGDU := []option.ClientOption{
+					tc.opt,
+					tlsOpt,
+					option.WithUniverseDomain("partner.example"),
+					internaloption.WithDefaultEndpointTemplate("https://storage.UNIVERSE_DOMAIN/storage/v1/"),
+				}
+				outNonGDU := TransportOptionsWithExplicitClientCert(inNonGDU)
+				if len(outNonGDU) != len(inNonGDU)+1 {
+					t.Fatalf("TransportOptionsWithExplicitClientCert(%s, non-GDU) len = %d, want %d (pin endpoint without appending ClientCertSource)", tc.name, len(outNonGDU), len(inNonGDU)+1)
+				}
+				if gotEP, _ := inspectEndpointDialSettings(outNonGDU); gotEP != "https://storage.partner.example/storage/v1/" {
+					t.Fatalf("TransportOptionsWithExplicitClientCert(%s, non-GDU) endpoint = %q, want %q", tc.name, gotEP, "https://storage.partner.example/storage/v1/")
+				}
 			})
 		}
 	})

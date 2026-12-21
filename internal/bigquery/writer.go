@@ -482,24 +482,29 @@ const (
 	slotLive
 )
 
-func slotReadinessOf(slot *streamSlot, effectiveInflight int) slotReadiness {
+func slotReadinessAndCreation(slot *streamSlot, effectiveInflight int) (slotReadiness, *streamCreation) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	switch {
 	case slot.closed || slot.retiring:
-		return slotBlocked
+		return slotBlocked, nil
 	case slot.ms != nil:
 		if slot.ms.retired || slot.ms.dispatched >= effectiveInflight {
-			return slotBlocked
+			return slotBlocked, nil
 		}
-		return slotLive
+		return slotLive, nil
 	case slot.activeGenerations >= maxActiveStreamGenerations:
-		return slotBlocked
+		return slotBlocked, nil
 	case slot.creation != nil:
-		return slotCreating
+		return slotCreating, slot.creation
 	default:
-		return slotCold
+		return slotCold, nil
 	}
+}
+
+func slotReadinessOf(slot *streamSlot, effectiveInflight int) slotReadiness {
+	readiness, _ := slotReadinessAndCreation(slot, effectiveInflight)
+	return readiness
 }
 
 // slotHasOpenWindow reports whether slot can take a dispatch now, or can start
@@ -573,7 +578,7 @@ func anyLiveStream(slots []*streamSlot) bool {
 // below cold slots so waiting callers get the refusal instead of parking behind
 // it.
 func (w *Writer) selectSlot(
-	slots []*streamSlot, start int, waitOn *streamSlot,
+	slots []*streamSlot, start int, waitOn *streamCreation,
 ) *streamSlot {
 	if len(slots) == 1 {
 		return slots[0]
@@ -592,8 +597,8 @@ func (w *Writer) selectSlot(
 	effectiveInflight := w.EffectiveMaxInflightRequests()
 	var liveKnown, anyLive, govKnown, govRefused, hasLive bool
 	rank := func(s *streamSlot) int {
-		readiness := slotReadinessOf(s, effectiveInflight)
-		if readiness == slotLive || (readiness == slotCreating && s == waitOn) {
+		readiness, creation := slotReadinessAndCreation(s, effectiveInflight)
+		if readiness == slotLive || (readiness == slotCreating && waitOn != nil && creation == waitOn) {
 			return rankOpen
 		}
 		if !govKnown {
@@ -669,46 +674,51 @@ func (w *Writer) ensureSlotStream(
 //
 // When waitForGenerationSlot is false the call never blocks. A slot without a
 // live generation starts creating one if it may, and the call returns
-// (nil, false, nil) rather than waiting on that creation or on a generation
-// slot held by a draining retired stream, so a caller with in-flight work
-// drains one result and reselects. Waiting would leave those results unread
-// past the attempt deadline, where an acknowledgement is indistinguishable
-// from a lost one. The creation belongs to the slot, not to the caller: it
-// outlives the call and is reused by whoever needs the slot next.
+// (nil, creation, nil) — where creation is the active *streamCreation if one is
+// in progress — rather than waiting on that creation or on a generation slot
+// held by a draining retired stream, so a caller with in-flight work drains one
+// result and reselects. Waiting would leave those results unread past the
+// attempt deadline, where an acknowledgement is indistinguishable from a lost
+// one. The creation belongs to the slot, not to the caller: it outlives the
+// call and is reused by whoever needs the slot next.
 //
 // Starting a creation is subject to the stream recreation governor. While it
 // refuses, the call returns the refusal, whether or not it would have waited.
 func (w *Writer) acquireSlotStream(
 	ctx context.Context, slot *streamSlot, waitForGenerationSlot bool,
-) (*streamGeneration, bool, error) {
+) (*streamGeneration, *streamCreation, error) {
 	for {
 		slot.mu.Lock()
 		if slot.closed {
 			slot.mu.Unlock()
-			return nil, false, errWriterClosed
+			return nil, nil, errWriterClosed
 		}
 		if err := ctx.Err(); err != nil {
 			slot.mu.Unlock()
-			return nil, false, err
+			return nil, nil, err
 		}
 		if !slot.retiring && slot.ms != nil {
 			gen := slot.ms
 			gen.users++
 			slot.mu.Unlock()
-			return gen, true, nil
+			return gen, nil, nil
 		}
 
 		if !slot.retiring && slot.creation == nil && slot.activeGenerations < maxActiveStreamGenerations {
 			admission, refusal := w.admitStreamCreation()
 			if refusal != nil {
 				slot.mu.Unlock()
-				return nil, false, refusal
+				return nil, nil, refusal
 			}
 			w.startSlotStreamCreationLocked(slot, admission)
 		}
 		if !waitForGenerationSlot {
+			var creation *streamCreation
+			if !slot.retiring {
+				creation = slot.creation
+			}
 			slot.mu.Unlock()
-			return nil, false, nil
+			return nil, creation, nil
 		}
 		if !slot.retiring && slot.creation != nil {
 			creation := slot.creation
@@ -716,7 +726,7 @@ func (w *Writer) acquireSlotStream(
 			slot.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return nil, false, ctx.Err()
+				return nil, nil, ctx.Err()
 			case <-done:
 				slot.mu.Lock()
 				err, verdict := creation.err, creation.verdict
@@ -725,7 +735,7 @@ func (w *Writer) acquireSlotStream(
 					if errors.Is(err, errStreamRetired) {
 						continue
 					}
-					return nil, false, &streamCreationError{
+					return nil, nil, &streamCreationError{
 						table: w.opts.TableID(), verdict: verdict, err: err,
 					}
 				}
@@ -737,7 +747,7 @@ func (w *Writer) acquireSlotStream(
 		slot.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, nil, ctx.Err()
 		case <-signal:
 		}
 	}
@@ -2892,11 +2902,13 @@ dispatch:
 			// drawn once, so a retry after draining reconsiders the slot the
 			// first pass chose instead of advancing the rotation.
 			slotStart = -1
-			// kicked is the last slot this sub-request found without a live
-			// stream and could not wait for because results were in flight.
-			// Once those are drained the caller has nothing left to lose by
-			// waiting on it.
-			kicked *streamSlot
+			// kicked is the specific creation this sub-request started or
+			// observed on a slot without a live stream and could not wait for
+			// because results were in flight. Pinning the *streamCreation
+			// (rather than just the *streamSlot) ensures an unrelated
+			// replacement creation started later on the same slot cannot
+			// inherit the pin once in-flight results drain.
+			kicked *streamCreation
 		)
 		for {
 			if stopDispatch || replayOwed() {
@@ -2906,7 +2918,7 @@ dispatch:
 			if slotStart < 0 {
 				slotStart = w.nextSlotStart(len(slots))
 			}
-			var waitOn *streamSlot
+			var waitOn *streamCreation
 			if len(inflight) == 0 {
 				waitOn = kicked
 			}
@@ -2917,10 +2929,10 @@ dispatch:
 					w.beforeAcquireSlotStream(slot)
 				}
 				var (
-					ensured bool
-					serr    error
+					kickedCreation *streamCreation
+					serr           error
 				)
-				gen, ensured, serr = w.acquireSlotStream(ctx, slot, len(inflight) == 0)
+				gen, kickedCreation, serr = w.acquireSlotStream(ctx, slot, len(inflight) == 0)
 				if serr != nil {
 					var refusal *recreateRefusal
 					if errors.As(serr, &refusal) {
@@ -2937,8 +2949,8 @@ dispatch:
 					fail(w.classifyPreDispatchFailure(ctx, serr), serr)
 					break dispatch
 				}
-				if !ensured {
-					kicked = slot
+				if gen == nil {
+					kicked = kickedCreation
 					w.releaseRetiredSlotGens(slots, slotGens)
 					var p pendingAppend
 					p, inflight = popNextReadyOrWait(ctx, inflight, w.now)
