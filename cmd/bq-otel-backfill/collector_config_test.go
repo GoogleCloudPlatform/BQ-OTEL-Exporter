@@ -2056,6 +2056,85 @@ exporters:
     dataset: static_ds
 `,
 		},
+		{
+			name:       "root_whitespace_padded_bigquery_extra_delimiter",
+			wantSubstr: "::",
+			yaml: `
+"exporters:: bigquery/extra ::project": other-proj
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_whitespace_around_slash_bigquery_routing_delimiter",
+			exporterID: "bigquery/prod",
+			wantSubstr: "::",
+			yaml: `
+"exporters:: bigquery / prod ::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/prod:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_whitespace_padded_bigquery_routing_delimiter",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  " bigquery ::routing::from_resource_attribute": tenant.id
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_whitespace_padded_second_bigquery_exporter",
+			wantSubstr: "multiple bigquery exporters",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  " bigquery / extra ":
+    project: other-proj
+    dataset: other_ds
+`,
+		},
+		{
+			name:       "exporters_merge_key_hiding_second_bigquery_exporter",
+			wantSubstr: "multiple bigquery exporters",
+			yaml: `
+x_shared_exporters: &shared_exporters
+  bigquery/extra:
+    project: other-proj
+    dataset: other_ds
+exporters:
+  <<: *shared_exporters
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_merge_key_defining_routed_bigquery_exporter",
+			wantSubstr: "routing",
+			yaml: `
+x_shared_exporters: &shared_exporters
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - project: prod-a
+          dataset: otel_a
+exporters:
+  <<: *shared_exporters
+`,
+		},
 	}
 
 	for _, tc := range rejectCases {

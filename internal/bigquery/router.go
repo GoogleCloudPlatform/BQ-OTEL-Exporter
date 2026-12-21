@@ -542,12 +542,65 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		releaseOpenerLocked()
 		unlockMu()
 
+		var (
+			createdClient  *managedwriter.Client
+			clientOwned    bool
+			readyClosed    bool
+			entrySettled   bool
+			stopDialCancel func() bool
+		)
+		defer func() {
+			if entrySettled {
+				return
+			}
+			if stopDialCancel != nil {
+				stopDialCancel()
+			}
+			clientCancel()
+			if createdClient != nil && !clientOwned {
+				_ = createdClient.Close()
+			}
+			if !muHeld {
+				lockMu()
+			}
+			if !entry.closed {
+				if !entry.evicting {
+					entry.evicting = true
+					r.inFlightEvictions++
+				}
+				if !entry.closingReserved {
+					entry.closingReserved = true
+					r.closingCount[dest]++
+				}
+			}
+			if entry.elem != nil {
+				r.lru.Remove(entry.elem)
+				entry.elem = nil
+			}
+			if r.entries[dest] == entry {
+				delete(r.entries, dest)
+			}
+			entry.evicted = true
+			if entry.closeReason == "" {
+				entry.closeReason = "client_init_error"
+			}
+			if !readyClosed {
+				entry.initErr = errors.New("router destination initialization panicked")
+				close(entry.ready)
+				readyClosed = true
+			}
+			r.notifyLocked()
+			unlockMu()
+			r.release(entry)
+		}()
+
 		wClient := r.client
 		ownedClient := false
 		if r.newClient != nil {
-			stopDialCancel := context.AfterFunc(ctx, clientCancel)
+			stopDialCancel = context.AfterFunc(ctx, clientCancel)
 			c, cErr := r.newClient(clientCtx, dest)
 			dialCtxFired := !stopDialCancel()
+			stopDialCancel = nil
 			if cErr == nil && dialCtxFired {
 				cErr = ctx.Err()
 				if cErr == nil {
@@ -583,15 +636,18 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 				}
 				entry.initErr = cErr
 				close(entry.ready)
+				readyClosed = true
 				r.notifyLocked()
 				hook := r.onBeforeInitFailRelease
 				unlockMu()
 				if hook != nil {
 					hook(dest)
 				}
+				entrySettled = true
 				r.release(entry)
 				return nil, cErr
 			}
+			createdClient = c
 			wClient = c
 			ownedClient = c != nil
 		}
@@ -606,12 +662,15 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			r.interruptEntry(entry)
 		}
 		w := r.newWriter(clientCtx, wClient, wOpts)
+		clientOwned = ownedClient
 
 		lockMu()
 		entry.writer = w
 		close(entry.ready)
+		readyClosed = true
 		wasClosed := r.closed
 		unlockMu()
+		entrySettled = true
 		if wasClosed {
 			r.release(entry)
 			return nil, errRouterClosed
@@ -772,6 +831,7 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 	var remaining int
 	defer func() {
 		r.mu.Lock()
+		hadWriter := e.writer != nil
 		r.liveWriters--
 		if e.evicting {
 			r.inFlightEvictions--
@@ -794,7 +854,7 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 		}
 		r.notifyLocked()
 		r.mu.Unlock()
-		if r.baseOpts.Logger != nil && reason != "shutdown" {
+		if r.baseOpts.Logger != nil && reason != "shutdown" && hadWriter {
 			r.baseOpts.Logger.Info("evicted routed destination writer",
 				zap.String("destination", e.key.TableID()),
 				zap.String("reason", reason),

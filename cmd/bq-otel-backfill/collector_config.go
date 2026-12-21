@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.yaml.in/yaml/v3"
 
@@ -294,14 +295,19 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: top-level YAML node must be a mapping", sourceName)
 	}
 	root := doc.Content[0]
+	normExporterID := ""
+	if exporterID != "" {
+		normExporterID, _ = normalizeComponentID(exporterID)
+	}
 	affectsSelectedExporter := func(exporterSeg string) bool {
-		if exporterSeg == "" {
+		normSeg, _ := normalizeComponentID(exporterSeg)
+		if normSeg == "" {
 			return true
 		}
-		if exporterID != "" {
-			return exporterSeg == exporterID
+		if normExporterID != "" {
+			return normSeg == normExporterID
 		}
-		return isBigQueryComponentID(exporterSeg)
+		return isBigQueryComponentID(normSeg)
 	}
 	if err := rejectConfmapDelimiterKeys(root, "top-level config", func(key string) bool {
 		seg, rest, ok := strings.Cut(key, confmap.KeyDelimiter)
@@ -419,8 +425,17 @@ func validateBigQueryComponentID(id string) error {
 	return nil
 }
 
+func normalizeComponentID(raw string) (string, bool) {
+	var cid component.ID
+	if err := cid.UnmarshalText([]byte(raw)); err == nil {
+		return cid.String(), true
+	}
+	return strings.TrimSpace(raw), false
+}
+
 func isBigQueryComponentID(id string) bool {
-	return id == "bigquery" || strings.HasPrefix(id, "bigquery/")
+	norm, _ := normalizeComponentID(id)
+	return norm == "bigquery" || strings.HasPrefix(norm, "bigquery/")
 }
 
 func findMappingValue(m *yaml.Node, key string) (*yaml.Node, bool, error) {
@@ -443,19 +458,19 @@ func findMappingValue(m *yaml.Node, key string) (*yaml.Node, bool, error) {
 }
 
 func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string, *yaml.Node, error) {
+	budget := maxExpandedYAMLNodes
+	entries, err := flattenMappingEntries(exportersNode, "exporters", map[*yaml.Node]struct{}{}, &budget)
+	if err != nil {
+		return "", nil, err
+	}
+
 	seen := map[string]struct{}{}
 	candidates := map[string]*yaml.Node{}
 	var ids []string
 
-	for i := 0; i+1 < len(exportersNode.Content); i += 2 {
-		kNode, vNode := exportersNode.Content[i], exportersNode.Content[i+1]
-		if kNode.Kind != yaml.ScalarNode {
-			return "", nil, fmt.Errorf("non-scalar key in exporters at line %d", kNode.Line)
-		}
-		if kNode.Tag != "" && kNode.Tag != "!!str" && kNode.Tag != "!!merge" {
-			return "", nil, fmt.Errorf("exporters: unsupported YAML key tag %q at line %d", kNode.Tag, kNode.Line)
-		}
-		id := kNode.Value
+	for _, entry := range entries {
+		kNode, vNode := entry.keyNode, entry.valNode
+		id, _ := normalizeComponentID(kNode.Value)
 		if _, dup := seen[id]; dup {
 			return "", nil, fmt.Errorf("duplicate exporter key %q at line %d", id, kNode.Line)
 		}
@@ -468,14 +483,15 @@ func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string
 	slices.Sort(ids)
 
 	if exporterID != "" {
-		node, ok := candidates[exporterID]
+		normTarget, _ := normalizeComponentID(exporterID)
+		node, ok := candidates[normTarget]
 		if !ok {
 			if len(ids) == 0 {
 				return "", nil, fmt.Errorf("exporter %q not found (no bigquery exporters configured)", exporterID)
 			}
 			return "", nil, fmt.Errorf("exporter %q not found (available bigquery exporters: %s)", exporterID, strings.Join(ids, ", "))
 		}
-		return exporterID, node, nil
+		return normTarget, node, nil
 	}
 
 	switch len(ids) {

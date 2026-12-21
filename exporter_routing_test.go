@@ -4698,10 +4698,21 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 	// Still WITHOUT releasing the original stuck stream, a follow-up quarantine
 	// write must lazily reconnect on a fresh transport and succeed.
 	nextCtx, nextCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer nextCancel()
 	require.NoError(t, exp.pushTraceData(nextCtx, makeSingleTenantSpan("unmatched-after-reconnect", 4)))
+	// Explicitly cancel the reconnect attempt's per-call context and verify the
+	// reconnected quarantine handle remains healthy for subsequent pushes on the
+	// same stream (proving stopDial()/stopShut() unbound the dial context).
+	nextCancel()
 	assert.Equal(t, int32(2), fakeSrv.quarantineAppends.Load(), "follow-up quarantine write must reconnect and succeed on fresh transport")
-	assert.GreaterOrEqual(t, fakeSrv.quarantineStreamSeq.Load(), int32(2), "quarantine must have opened a fresh stream after interrupt")
+	assert.Equal(t, int32(2), fakeSrv.quarantineStreamSeq.Load(), "quarantine must have opened a fresh stream after interrupt")
+
+	for i := byte(5); i <= 6; i++ {
+		followCtx, followCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, exp.pushTraceData(followCtx, makeSingleTenantSpan("unmatched-post-cancel", i)))
+		followCancel()
+	}
+	assert.Equal(t, int32(4), fakeSrv.quarantineAppends.Load(), "subsequent quarantine writes must succeed after reconnect attempt context is canceled")
+	assert.Equal(t, int32(2), fakeSrv.quarantineStreamSeq.Load(), "reconnected quarantine handle must stay alive across subsequent pushes")
 }
 
 // Routed Storage Write clients must be created with the destination's target

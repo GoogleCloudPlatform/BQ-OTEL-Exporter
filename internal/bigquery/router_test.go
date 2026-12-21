@@ -5,22 +5,29 @@ package bigquery
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"net/http"
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -2181,6 +2188,169 @@ func TestRouterAppendClassifiesNewClientErrors(t *testing.T) {
 			wantOwner: OwnerExporter,
 			wantLabel: LabelAuth,
 		},
+		{
+			name: "missing_credentials_file_path_error_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &fs.PathError{
+				Op:   "open",
+				Path: "/nonexistent/creds.json",
+				Err:  syscall.ENOENT,
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name: "net_op_wrapped_tls_record_header_error_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &net.OpError{
+				Op:  "remote error",
+				Net: "tcp",
+				Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name:      "pointer_x509_unknown_authority_error_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &x509.UnknownAuthorityError{}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name:      "bare_non_network_syscall_einval_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", syscall.EINVAL),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelUnknown,
+		},
+		{
+			name: "oauth2_retrieve_error_503_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusServiceUnavailable},
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name: "oauth2_retrieve_error_429_is_retryable_quota",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusTooManyRequests},
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "oauth2_retrieve_error_400_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: http.StatusBadRequest},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelInvalidArgument,
+		},
+		{
+			name: "auth_error_503_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusServiceUnavailable},
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name: "auth_error_401_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &auth.Error{
+				Response: &http.Response{StatusCode: http.StatusUnauthorized},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name:      "compute_metadata_error_503_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("compute: Received 503 `backend unavailable`")),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name:      "compute_metadata_error_429_is_retryable_quota",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("compute: Received 429 `rate limit`")),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name:      "compute_metadata_error_404_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("compute: Received 404 `not found`")),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelInvalidArgument,
+		},
+		{
+			name: "googleapi_403_rate_limit_exceeded_is_retryable_quota",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &googleapi.Error{
+				Code: http.StatusForbidden,
+				Errors: []googleapi.ErrorItem{
+					{Reason: "rateLimitExceeded", Message: "rate limit exceeded"},
+				},
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "googleapi_403_forbidden_is_permanent_permission",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &googleapi.Error{
+				Code: http.StatusForbidden,
+				Errors: []googleapi.ErrorItem{
+					{Reason: "forbidden", Message: "access denied"},
+				},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
+		},
+		{
+			name: "grpc_permission_denied_quota_reason_is_retryable_quota",
+			clientErr: func() error {
+				st, err := status.New(codes.PermissionDenied, "quota exceeded").WithDetails(&errdetails.ErrorInfo{
+					Reason: "quotaExceeded",
+				})
+				require.NoError(t, err)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", st.Err())
+			}(),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelQuota,
+		},
+		{
+			name: "grpc_permission_denied_iam_reason_is_permanent_permission",
+			clientErr: func() error {
+				st, err := status.New(codes.PermissionDenied, "permission denied").WithDetails(&errdetails.ErrorInfo{
+					Reason: "IAM_PERMISSION_DENIED",
+				})
+				require.NoError(t, err)
+				return fmt.Errorf("creating BigQuery Storage Write client: %w", st.Err())
+			}(),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
+		},
+		{
+			name: "url_error_wrapping_missing_file_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &url.Error{
+				Op:  "Get",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: &fs.PathError{Op: "open", Path: "/nonexistent/ca.pem", Err: syscall.ENOENT},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
 	}
 
 	for _, tc := range tests {
@@ -2317,4 +2487,56 @@ func TestRouterNewClientFailureReservesClosingCountBeforeRelease(t *testing.T) {
 	assert.Zero(t, r.inFlightEvictions)
 	assert.Empty(t, r.closingCount)
 	r.mu.Unlock()
+}
+
+// If NewClient panics after Router.Acquire has published a placeholder entry,
+// Router must clean up its counters, release the lease, and close entry.ready
+// so subsequent Acquire calls and Router.CloseContext do not leak or deadlock.
+func TestRouterAcquireNewClientPanicCleansUpWithoutLeakOrDeadlock(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	var clientCalls atomic.Int32
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewClient: func(_ context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+			if clientCalls.Add(1) == 1 {
+				panic("simulated client init panic")
+			}
+			return nil, nil
+		},
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+		},
+	})
+	defer func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cCancel()
+		require.NoError(t, r.CloseContext(cCtx))
+	}()
+
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		_, _ = r.Acquire(context.Background(), destA)
+	}()
+	require.Equal(t, "simulated client init panic", recovered)
+
+	// Wait briefly for the async closeOne teardown spawned by release(entry).
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.liveWriters == 0 && r.inFlightEvictions == 0 && len(r.closingCount) == 0 && len(r.entries) == 0
+	}, 2*time.Second, 5*time.Millisecond)
+
+	acqCtx, acqCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer acqCancel()
+	lease, err := r.Acquire(acqCtx, destA)
+	require.NoError(t, err)
+	require.NotNil(t, lease)
+	lease.Release()
+	assert.Equal(t, int32(2), clientCalls.Load())
 }

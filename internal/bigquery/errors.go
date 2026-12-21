@@ -10,14 +10,22 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"reflect"
+	"strconv"
 	"strings"
+	"syscall"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/googleapis/gax-go/v2/apierror"
+	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -306,23 +314,41 @@ func unwrapClientURLErrors(err error) error {
 
 func isClientTLSCertVerificationError(err error) bool {
 	var (
-		certVerifyErr *tls.CertificateVerificationError
-		unknownAuth   x509.UnknownAuthorityError
-		certInvalid   x509.CertificateInvalidError
-		hostErr       x509.HostnameError
-		sysRootsErr   x509.SystemRootsError
-		insecureAlg   x509.InsecureAlgorithmError
-		constraintErr x509.ConstraintViolationError
-		unhandledExt  x509.UnhandledCriticalExtension
+		certVerifyErr    *tls.CertificateVerificationError
+		recordHeaderVal  tls.RecordHeaderError
+		recordHeaderPtr  *tls.RecordHeaderError
+		unknownAuthVal   x509.UnknownAuthorityError
+		unknownAuthPtr   *x509.UnknownAuthorityError
+		certInvalidVal   x509.CertificateInvalidError
+		certInvalidPtr   *x509.CertificateInvalidError
+		hostErrVal       x509.HostnameError
+		hostErrPtr       *x509.HostnameError
+		sysRootsErrVal   x509.SystemRootsError
+		sysRootsErrPtr   *x509.SystemRootsError
+		insecureAlgVal   x509.InsecureAlgorithmError
+		insecureAlgPtr   *x509.InsecureAlgorithmError
+		constraintErrVal x509.ConstraintViolationError
+		constraintErrPtr *x509.ConstraintViolationError
+		unhandledExtVal  x509.UnhandledCriticalExtension
+		unhandledExtPtr  *x509.UnhandledCriticalExtension
 	)
 	return errors.As(err, &certVerifyErr) ||
-		errors.As(err, &unknownAuth) ||
-		errors.As(err, &certInvalid) ||
-		errors.As(err, &hostErr) ||
-		errors.As(err, &sysRootsErr) ||
-		errors.As(err, &insecureAlg) ||
-		errors.As(err, &constraintErr) ||
-		errors.As(err, &unhandledExt)
+		errors.As(err, &recordHeaderVal) ||
+		errors.As(err, &recordHeaderPtr) ||
+		errors.As(err, &unknownAuthVal) ||
+		errors.As(err, &unknownAuthPtr) ||
+		errors.As(err, &certInvalidVal) ||
+		errors.As(err, &certInvalidPtr) ||
+		errors.As(err, &hostErrVal) ||
+		errors.As(err, &hostErrPtr) ||
+		errors.As(err, &sysRootsErrVal) ||
+		errors.As(err, &sysRootsErrPtr) ||
+		errors.As(err, &insecureAlgVal) ||
+		errors.As(err, &insecureAlgPtr) ||
+		errors.As(err, &constraintErrVal) ||
+		errors.As(err, &constraintErrPtr) ||
+		errors.As(err, &unhandledExtVal) ||
+		errors.As(err, &unhandledExtPtr)
 }
 
 func isPermanentClientCredentialError(err error) bool {
@@ -344,20 +370,123 @@ func isPermanentClientCredentialError(err error) bool {
 		strings.Contains(lower, "could not find default credentials")
 }
 
+func isClientQuotaReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	r = strings.ReplaceAll(r, "_", "")
+	r = strings.ReplaceAll(r, "-", "")
+	switch r {
+	case "apilimitexceeded",
+		"ratelimitexceeded",
+		"userratelimitexceeded",
+		"jobratelimitexceeded",
+		"quotaexceeded",
+		"resourceexhausted":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasClientQuotaReason(
+	googleErr *googleapi.Error,
+	apiErr *apierror.APIError,
+	hasAPIErr bool,
+	grpcStatus *status.Status,
+	hasGRPC bool,
+) bool {
+	if googleErr != nil {
+		for _, item := range googleErr.Errors {
+			if isClientQuotaReason(item.Reason) {
+				return true
+			}
+		}
+	}
+	if hasAPIErr && apiErr != nil && isClientQuotaReason(apiErr.Reason()) {
+		return true
+	}
+	if hasGRPC && grpcStatus != nil {
+		for _, detail := range grpcStatus.Details() {
+			if info, ok := detail.(*errdetails.ErrorInfo); ok && info != nil {
+				if isClientQuotaReason(info.GetReason()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// extractMetadataHTTPCode reads the HTTP status code from a GCE compute
+// metadata error without promoting the indirect cloud.google.com/go/compute/metadata
+// dependency to a direct module requirement.
+func extractMetadataHTTPCode(err error) int {
+	const maxDepth = 32
+	var walk func(cur error, depth int) int
+	walk = func(cur error, depth int) int {
+		if cur == nil || depth >= maxDepth {
+			return 0
+		}
+		rv := reflect.ValueOf(cur)
+		if rv.Kind() == reflect.Pointer {
+			if !rv.IsNil() {
+				rv = rv.Elem()
+			}
+		}
+		if rv.Kind() == reflect.Struct {
+			rt := rv.Type()
+			if rt.PkgPath() == "cloud.google.com/go/compute/metadata" && rt.Name() == "Error" {
+				if f := rv.FieldByName("Code"); f.IsValid() && f.Kind() == reflect.Int {
+					if code := int(f.Int()); code >= 100 && code <= 599 {
+						return code
+					}
+				}
+			}
+		}
+		if u, ok := cur.(interface{ Unwrap() error }); ok {
+			if code := walk(u.Unwrap(), depth+1); code != 0 {
+				return code
+			}
+		}
+		if u, ok := cur.(interface{ Unwrap() []error }); ok {
+			for _, child := range u.Unwrap() {
+				if code := walk(child, depth+1); code != 0 {
+					return code
+				}
+			}
+		}
+		return 0
+	}
+	if code := walk(err, 0); code != 0 {
+		return code
+	}
+	// Fallback for wrapped metadata.Error formatted as "compute: Received <NNN> `...`".
+	msg := err.Error()
+	const prefix = "compute: Received "
+	if idx := strings.Index(msg, prefix); idx >= 0 {
+		rest := msg[idx+len(prefix):]
+		if len(rest) >= 4 && rest[3] == ' ' {
+			if code, parseErr := strconv.Atoi(rest[:3]); parseErr == nil && code >= 100 && code <= 599 {
+				return code
+			}
+		}
+	}
+	return 0
+}
+
 // ClassifyClientError maps a Storage Write client-creation error onto the
 // exporter error matrix. Transient network, DNS, dial, EOF, context timeout/
 // cancellation, and retryable gRPC/HTTP status errors stay retryable so a
 // temporary dial outage never drops telemetry permanently, while configuration,
-// TLS verification, credential-syntax, InvalidArgument, PermissionDenied, and
-// Unauthenticated errors remain permanent.
+// local file, TLS verification, credential-syntax, InvalidArgument,
+// PermissionDenied (non-quota), and Unauthenticated errors remain permanent.
 func ClassifyClientError(err error) Verdict {
 	if err == nil {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 	}
 
 	// Unwrap *url.Error before checking net.Error so *url.Error-wrapped TLS
-	// verification or credential errors are not masked as transient network
-	// failures.
+	// verification, filesystem, or credential errors are not masked as
+	// transient network failures.
 	inner := unwrapClientURLErrors(err)
 
 	if errors.Is(inner, context.Canceled) {
@@ -369,12 +498,38 @@ func ClassifyClientError(err error) Verdict {
 	if isClientTLSCertVerificationError(inner) {
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	}
+	// Check *fs.PathError before network checks because local filesystem errors
+	// (such as ENOENT/EACCES on credential or CA files) wrap syscall.Errno,
+	// which satisfies net.Error.
+	var pathErr *fs.PathError
+	if errors.As(inner, &pathErr) && pathErr != nil {
+		if errors.Is(pathErr, os.ErrDeadlineExceeded) {
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+		}
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	}
 	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
 	}
-	var netErr net.Error
-	if errors.As(inner, &netErr) {
+	var dnsErr *net.DNSError
+	if errors.As(inner, &dnsErr) {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+	}
+	var opErr *net.OpError
+	if errors.As(inner, &opErr) {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+	}
+	var errno syscall.Errno
+	hasErrno := errors.As(inner, &errno)
+	if hasErrno {
+		if errno.Timeout() || isTransientSocketErrno(errno) {
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+		}
+	} else {
+		var netErr net.Error
+		if errors.As(inner, &netErr) && netErr.Timeout() {
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+		}
 	}
 
 	httpCode := 0
@@ -382,11 +537,27 @@ func ClassifyClientError(err error) Verdict {
 	if errors.As(inner, &googleErr) && googleErr != nil {
 		httpCode = googleErr.Code
 	}
+	var oauthErr *oauth2.RetrieveError
+	if httpCode == 0 && errors.As(inner, &oauthErr) && oauthErr != nil && oauthErr.Response != nil {
+		httpCode = oauthErr.Response.StatusCode
+	}
+	var authErr *auth.Error
+	authTemp := false
+	if errors.As(inner, &authErr) && authErr != nil {
+		if httpCode == 0 && authErr.Response != nil {
+			httpCode = authErr.Response.StatusCode
+		}
+		authTemp = authErr.Temporary()
+	}
+	if httpCode == 0 {
+		httpCode = extractMetadataHTTPCode(inner)
+	}
 	grpcStatus, hasGRPC := status.FromError(inner)
 	if !hasGRPC {
 		grpcStatus, hasGRPC = status.FromError(err)
 	}
-	if apiErr, ok := apierror.FromError(inner); ok {
+	apiErr, hasAPIErr := apierror.FromError(inner)
+	if hasAPIErr {
 		if httpCode == 0 {
 			httpCode = apiErr.HTTPCode()
 		}
@@ -413,11 +584,17 @@ func ClassifyClientError(err error) Verdict {
 	case httpCode == http.StatusUnauthorized:
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
 	case httpCode == http.StatusForbidden:
+		if hasClientQuotaReason(googleErr, apiErr, hasAPIErr, grpcStatus, hasGRPC) {
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+		}
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 	case httpCode == http.StatusBadRequest,
 		httpCode == http.StatusNotFound,
 		httpCode == http.StatusNotImplemented:
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+	}
+	if authTemp {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
 	}
 
 	if hasGRPC {
@@ -431,6 +608,9 @@ func ClassifyClientError(err error) Verdict {
 		case codes.Canceled:
 			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 		case codes.PermissionDenied:
+			if hasClientQuotaReason(googleErr, apiErr, hasAPIErr, grpcStatus, hasGRPC) {
+				return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+			}
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
 		case codes.Unauthenticated:
 			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}

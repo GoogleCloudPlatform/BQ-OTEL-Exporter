@@ -1844,14 +1844,16 @@ func (e *signalExporter) acquireQuarantine(ctx context.Context) (rowAppender, fu
 			return nil, nil, dialErr
 		}
 		if e.quarantineClosed {
-			e.writerMu.Unlock()
 			qh.interrupted = true
+			qh.closed = true
+			e.writerMu.Unlock()
 			_ = closeQuarantineHandleSync(context.Background(), qh)
 			return nil, nil, nil
 		}
 		if e.quarantine != nil {
-			e.writerMu.Unlock()
 			qh.interrupted = true
+			qh.closed = true
+			e.writerMu.Unlock()
 			_ = closeQuarantineHandleSync(context.Background(), qh)
 			continue
 		}
