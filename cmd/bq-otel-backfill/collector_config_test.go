@@ -1762,6 +1762,9 @@ func TestBackfillConsumesEveryRedactionSetting(t *testing.T) {
 		"hmac_key",
 		"hmac_key_id",
 		"pseudonymize_keys",
+		"parse_json_strings",
+		"max_json_parse_bytes",
+		"max_json_parse_depth",
 	}
 	rt := reflect.TypeFor[bigqueryexporter.RedactionConfig]()
 	if got := rt.NumField(); got != len(consumed) {
@@ -1778,9 +1781,12 @@ func TestBackfillConsumesEveryRedactionSetting(t *testing.T) {
 		}
 	}
 	// A flag that overrides a setting stops -config from reading it; no flag
-	// overrides the pseudonymization settings.
+	// overrides the pseudonymization or JSON-string scrubbing settings.
 	cliScope := backfillConsumedScope(LoadCollectorConfigOptions{OverriddenFlags: map[string]bool{"redact": true}}, false).children["redaction"]
-	for _, key := range []string{"hmac_key", "hmac_key_id", "pseudonymize_keys"} {
+	for _, key := range []string{
+		"hmac_key", "hmac_key_id", "pseudonymize_keys",
+		"parse_json_strings", "max_json_parse_bytes", "max_json_parse_depth",
+	} {
 		if _, ok := cliScope.children[key]; !ok {
 			t.Errorf("backfillConsumedScope does not read redaction.%s when -redact enables redaction", key)
 		}
@@ -2106,5 +2112,27 @@ exporters:
 				t.Fatalf("loaded destination = %s.%s, want static-proj.static_ds", loaded.Exporter.Project, loaded.Exporter.Dataset)
 			}
 		})
+	}
+}
+
+func TestLoadCollectorConfigJSONScrubbing(t *testing.T) {
+	yamlText := `
+exporters:
+  bigquery:
+    project: proj-a
+    dataset: otel_ds
+    redaction:
+      enabled: true
+      parse_json_strings: true
+      max_json_parse_bytes: 4096
+      max_json_parse_depth: 8
+`
+	loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(yamlText), "config.yaml", "", LoadCollectorConfigOptions{})
+	if err != nil {
+		t.Fatalf("LoadCollectorConfigReaderWithOptions() = %v", err)
+	}
+	r := loaded.Exporter.Redaction
+	if !r.Enabled || !r.ParseJSONStrings || r.MaxJSONParseBytes != 4096 || r.MaxJSONParseDepth != 8 {
+		t.Fatalf("Redaction = %+v, want enabled=true parse_json_strings=true bytes=4096 depth=8", r)
 	}
 }

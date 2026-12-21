@@ -19,8 +19,9 @@
 // exceeds MaxNestingDepth; only when a key, value, or over-depth node triggers
 // redaction is the batch copied and redacted in a single depth-bounded pass,
 // replacing blocked keys and over-depth subtrees without recursing deeper.
-// That keeps the no-match hot path allocation-free, and a matching batch costs
-// one bounded copy rather than one per record. Resource and
+// That keeps the no-match hot path allocation-free (with opt-in
+// ParseJSONStrings allocating only when parsing quoted JSON string payloads),
+// and a matching batch costs one bounded copy rather than one per record. Resource and
 // InstrumentationScope attributes are shared by every record in their group,
 // so they are scanned and masked once per group, not once per record.
 //
@@ -35,6 +36,7 @@ import (
 	"hash"
 	"io"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"sync"
 
@@ -183,6 +185,23 @@ type Config struct {
 	// nesting cannot overflow the stack or leak deep cleartext while still
 	// preserving the depth > MaxNestingDepth violation for downstream Limits.
 	MaxNestingDepth int
+	// ParseJSONStrings enables bounded JSON parsing of string attribute values,
+	// span/event/log string fields, and (when RedactLogBody is set) string log
+	// bodies whose trimmed content starts with '{' or '[' and ends with the
+	// matching '}' or ']'. BlockedKeys, PseudonymizeKeys, and
+	// BlockedValuePatterns are applied inside decoded JSON trees (including
+	// nested JSON strings within the remaining depth budget); oversized,
+	// over-depth, or malformed inputs fall back to BlockedValuePatterns regex
+	// scrubbing on the raw string.
+	ParseJSONStrings bool
+	// MaxJSONParseBytes bounds the raw byte length of strings decoded when
+	// ParseJSONStrings is enabled. Zero defaults to DefaultMaxJSONParseBytes;
+	// negative values and values above MaxAllowedJSONParseBytes are rejected.
+	MaxJSONParseBytes int
+	// MaxJSONParseDepth bounds the container nesting depth decoded when
+	// ParseJSONStrings is enabled. Zero defaults to DefaultMaxJSONParseDepth;
+	// negative values and values above MaxAllowedJSONParseDepth are rejected.
+	MaxJSONParseDepth int
 	// OnRedact, when set, is called once per redacted batch and match type
 	// with the number of keys or values replaced. It never receives key names
 	// or values.
@@ -204,11 +223,18 @@ type Redactor struct {
 	// valuePattern is every configured value pattern folded into one
 	// alternation, so each string value is scanned once however many
 	// patterns are configured. Nil when there are none.
-	valuePattern    *regexp.Regexp
-	mask            string
-	logBody         bool
-	maxNestingDepth int
-	onRedact        func(matchType string, n int)
+	valuePattern             *regexp.Regexp
+	valuePatternAnchorFree   bool
+	valuePatternMatchesEmpty bool
+	valuePrefixes            []string
+	mask                     string
+	jsonMask                 string
+	logBody                  bool
+	maxNestingDepth          int
+	parseJSONStrings         bool
+	maxJSONParseBytes        int
+	maxJSONParseDepth        int
+	onRedact                 func(matchType string, n int)
 	// memo is set only on a Redactor that Remembering returned.
 	memo *memo
 }
@@ -297,8 +323,9 @@ func (r *Redactor) String() string {
 		key = redactedHMACKey
 	}
 	return fmt.Sprintf(
-		"redact.Redactor{blocked_keys:%d pseudonymize_keys:%d value_patterns:%t mask:%q redact_log_body:%t max_nesting_depth:%d pseudonym_prefix:%q hmac_key:%s}",
-		r.blocked.size(), r.pseudonymize.size(), r.valuePattern != nil, r.mask, r.logBody, r.maxNestingDepth, r.pseudonymPrefix, key)
+		"redact.Redactor{blocked_keys:%d pseudonymize_keys:%d value_patterns:%t mask:%q redact_log_body:%t max_nesting_depth:%d parse_json_strings:%t max_json_parse_bytes:%d max_json_parse_depth:%d pseudonym_prefix:%q hmac_key:%s}",
+		r.blocked.size(), r.pseudonymize.size(), r.valuePattern != nil, r.mask, r.logBody, r.maxNestingDepth,
+		r.parseJSONStrings, r.maxJSONParseBytes, r.maxJSONParseDepth, r.pseudonymPrefix, key)
 }
 
 // GoString returns String prefixed with &, so %#v does not print the key
@@ -348,7 +375,8 @@ func CompilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 func New(cfg Config) (*Redactor, error) {
 	// Compile individually first so an invalid entry is reported by position,
 	// then fold them into one alternation for execution.
-	if _, err := CompilePatterns(cfg.BlockedValuePatterns); err != nil {
+	compiledPatterns, err := CompilePatterns(cfg.BlockedValuePatterns)
+	if err != nil {
 		return nil, err
 	}
 	blocked, err := newKeyMatcher("blocked_keys", cfg.BlockedKeys)
@@ -362,32 +390,60 @@ func New(cfg Config) (*Redactor, error) {
 	if err := checkPseudonymization(cfg); err != nil {
 		return nil, err
 	}
+	if err := checkJSONScrub(cfg); err != nil {
+		return nil, err
+	}
 	maxDepth := cfg.MaxNestingDepth
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxNestingDepth
 	}
+	maxJSONBytes := cfg.MaxJSONParseBytes
+	if maxJSONBytes == 0 {
+		maxJSONBytes = DefaultMaxJSONParseBytes
+	}
+	maxJSONDepth := cfg.MaxJSONParseDepth
+	if maxJSONDepth == 0 {
+		maxJSONDepth = DefaultMaxJSONParseDepth
+	}
 	r := &Redactor{
-		blocked:         blocked,
-		pseudonymize:    pseudonymize,
-		mask:            cfg.MaskReplacement,
-		logBody:         cfg.RedactLogBody,
-		maxNestingDepth: maxDepth,
-		onRedact:        cfg.OnRedact,
+		blocked:           blocked,
+		pseudonymize:      pseudonymize,
+		mask:              cfg.MaskReplacement,
+		logBody:           cfg.RedactLogBody,
+		maxNestingDepth:   maxDepth,
+		parseJSONStrings:  cfg.ParseJSONStrings,
+		maxJSONParseBytes: maxJSONBytes,
+		maxJSONParseDepth: maxJSONDepth,
+		onRedact:          cfg.OnRedact,
 	}
 	if len(cfg.BlockedValuePatterns) > 0 {
 		parts := make([]string, 0, len(cfg.BlockedValuePatterns))
-		for _, p := range cfg.BlockedValuePatterns {
+		prefixes := make([]string, 0, len(compiledPatterns))
+		allHavePrefix := true
+		for i, p := range cfg.BlockedValuePatterns {
 			parts = append(parts, "(?:"+p+")")
+			if pre, _ := compiledPatterns[i].LiteralPrefix(); pre != "" {
+				prefixes = append(prefixes, pre)
+			} else {
+				allHavePrefix = false
+			}
 		}
-		combined, err := regexp.Compile(strings.Join(parts, "|"))
+		combinedExpr := strings.Join(parts, "|")
+		combined, err := regexp.Compile(combinedExpr)
 		if err != nil {
 			return nil, fmt.Errorf("blocked_value_patterns cannot be combined: %w", err)
 		}
 		r.valuePattern = combined
+		r.valuePatternAnchorFree = isRegexAnchorFree(combinedExpr)
+		r.valuePatternMatchesEmpty = combined.MatchString("")
+		if allHavePrefix {
+			r.valuePrefixes = prefixes
+		}
 	}
 	if r.mask == "" {
 		r.mask = DefaultMaskReplacement
 	}
+	r.jsonMask = encodeJSONString(r.mask)
 	if !pseudonymize.empty() {
 		r.newMAC = keyedMAC(cfg.HMACKey)
 		r.pseudonymPrefix = pseudonymScheme
@@ -504,6 +560,25 @@ func (r *Redactor) KeyBlocked(key string) bool {
 	return r.blocked.match(normalizeKey(key))
 }
 
+// isExactProtectedKey reports whether key matches an exact (non-glob) entry in
+// the configured BlockedKeys or PseudonymizeKeys list corresponding to action.
+func (r *Redactor) isExactProtectedKey(key string, action keyAction) bool {
+	if r == nil {
+		return false
+	}
+	k := normalizeKey(key)
+	switch action {
+	case maskKey:
+		_, ok := r.blocked.exact[k]
+		return ok
+	case pseudonymizeKey:
+		_, ok := r.pseudonymize.exact[k]
+		return ok
+	default:
+		return false
+	}
+}
+
 // wildcardMatch reports whether s matches pattern, where '*' matches any
 // (possibly empty) run of bytes and every other byte matches itself. Both
 // arguments are expected to be lower-cased already.
@@ -555,6 +630,10 @@ func (r *Redactor) isNoOp() bool {
 
 func (r *Redactor) hasContentRules() bool {
 	return r != nil && (!r.blocked.empty() || !r.pseudonymize.empty() || r.valuePattern != nil)
+}
+
+func (r *Redactor) canScrubStrings() bool {
+	return r != nil && (r.valuePattern != nil || (r.parseJSONStrings && r.hasContentRules()))
 }
 
 func (r *Redactor) maskText() string {
@@ -921,7 +1000,7 @@ func (r *Redactor) walkTraces(td ptrace.Traces, apply bool, c *counts) (hit bool
 }
 
 func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) {
-	if r.valuePattern != nil {
+	if r.canScrubStrings() {
 		if out, ok := r.scrubString(span.Name(), apply, c); ok {
 			if !apply {
 				return true
@@ -944,7 +1023,7 @@ func (r *Redactor) walkSpan(span ptrace.Span, apply bool, c *counts) (hit bool) 
 		hit = true
 	}
 	for _, ev := range span.Events().All() {
-		if r.valuePattern != nil {
+		if r.canScrubStrings() {
 			if out, ok := r.scrubString(ev.Name(), apply, c); ok {
 				if !apply {
 					return true
@@ -1000,7 +1079,7 @@ func (r *Redactor) walkLogs(ld plog.Logs, apply bool, c *counts) (hit bool) {
 }
 
 func (r *Redactor) walkLogRecord(lr plog.LogRecord, apply bool, c *counts) (hit bool) {
-	if r.valuePattern != nil {
+	if r.canScrubStrings() {
 		if out, ok := r.scrubString(lr.EventName(), apply, c); ok {
 			if !apply {
 				return true
@@ -1169,10 +1248,94 @@ func (r *Redactor) walkMapAtDepth(m pcommon.Map, valueDepth int, redactContent, 
 }
 
 func (r *Redactor) scrubString(s string, apply bool, c *counts) (string, bool) {
-	if r.valuePattern == nil || s == "" {
+	if s == "" {
 		return "", false
 	}
-	if !r.valuePattern.MatchString(s) {
+	if r.parseJSONStrings && r.hasContentRules() {
+		if out, ok, handled := r.scrubJSON(s, apply, c); handled {
+			return out, ok
+		}
+	}
+	return r.scrubStringRegex(s, apply, c)
+}
+
+func (r *Redactor) jsonMaskText() string {
+	if r != nil && r.jsonMask != "" {
+		return r.jsonMask
+	}
+	return encodeJSONString(r.maskText())
+}
+
+func (r *Redactor) hasValuePrefix(s string) bool {
+	if len(r.valuePrefixes) == 0 {
+		return true
+	}
+	for _, pre := range r.valuePrefixes {
+		if strings.Contains(s, pre) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Redactor) valuePatternMatches(s string) bool {
+	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
+		return false
+	}
+	return r.valuePattern.MatchString(s)
+}
+
+func (r *Redactor) findValuePatternMatchesBounded(s string, arena *jsonParseArena) ([][]int, bool) {
+	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
+		return nil, false
+	}
+	if arena == nil || arena.maxAllocBytes <= 0 {
+		return r.valuePattern.FindAllStringIndex(s, -1), false
+	}
+	rem := arena.remainingAlloc()
+	maxMatches := rem / jsonMatchAllocBytes
+	if maxMatches <= 0 {
+		if r.valuePattern.MatchString(s) {
+			arena.exhausted = true
+			return nil, true
+		}
+		return nil, false
+	}
+	matches := r.valuePattern.FindAllStringIndex(s, maxMatches+1)
+	if len(matches) > maxMatches {
+		arena.exhausted = true
+		return nil, true
+	}
+	if len(matches) > 0 && !arena.reserveAlloc(len(matches)*jsonMatchAllocBytes) {
+		return nil, true
+	}
+	return matches, false
+}
+
+func isRegexAnchorFree(expr string) bool {
+	parsed, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	return !regexHasZeroWidthAssertion(parsed)
+}
+
+func regexHasZeroWidthAssertion(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		return true
+	}
+	for _, sub := range re.Sub {
+		if regexHasZeroWidthAssertion(sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bool) {
+	if !r.valuePatternMatches(s) {
 		return "", false
 	}
 	if !apply {
@@ -1187,6 +1350,74 @@ func (r *Redactor) scrubString(s string, apply bool, c *counts) (string, bool) {
 		c.values++
 	}
 	return out, true
+}
+
+// scrubStringRegexMatches runs value-pattern scrubbing on s and, when
+// needMatches is true and apply is true, returns the non-overlapping match
+// intervals in s in a single bounded FindAllStringIndex pass without
+// rescanning. matched reports whether r.valuePattern matched s even when
+// replacement was idempotent (out == s), so JSON coverage sweeps preserve
+// surrounding text. When arena is non-nil, match slices and rewritten output
+// are charged against arena's allocation budget and fail closed on overflow.
+func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts, arena *jsonParseArena) (out string, changed, matched bool, matches [][]int, budgetExceeded bool) {
+	if !apply {
+		if !r.valuePatternMatches(s) {
+			return "", false, false, nil, false
+		}
+		return "", true, true, nil, false
+	}
+	if !needMatches && arena == nil {
+		if !r.valuePatternMatches(s) {
+			return "", false, false, nil, false
+		}
+		out = r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
+		if out == s {
+			return "", false, true, nil, false
+		}
+		if c != nil {
+			c.values++
+		}
+		return out, true, true, nil, false
+	}
+	var exceeded bool
+	matches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+	if exceeded {
+		return "", true, true, nil, true
+	}
+	if len(matches) == 0 {
+		return "", false, false, nil, false
+	}
+	mask := r.maskText()
+	matchedBytes := 0
+	for _, m := range matches {
+		matchedBytes += m[1] - m[0]
+	}
+	outLen := len(s) - matchedBytes + len(matches)*len(mask)
+	if arena != nil && !arena.reserveAlloc(outLen) {
+		return "", true, true, nil, true
+	}
+	var b strings.Builder
+	if outLen > 0 {
+		b.Grow(outLen)
+	}
+	pos := 0
+	for _, m := range matches {
+		b.WriteString(s[pos:m[0]])
+		b.WriteString(mask)
+		pos = m[1]
+	}
+	b.WriteString(s[pos:])
+	out = b.String()
+	if !needMatches {
+		matches = nil
+	}
+	if out == s {
+		return "", false, true, matches, false
+	}
+	if c != nil {
+		c.values++
+	}
+	return out, true, true, matches, false
 }
 
 func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, apply bool, c *counts) (hit bool) {

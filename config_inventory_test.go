@@ -204,6 +204,9 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"redaction.hmac_key":               {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.hmac_key_id":            {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.pseudonymize_keys":      {Since: "v0.5.0", Stability: stabilityExperimental},
+	"redaction.parse_json_strings":     {Since: "v0.5.0", Stability: stabilityExperimental},
+	"redaction.max_json_parse_bytes":   {Since: "v0.5.0", Stability: stabilityExperimental},
+	"redaction.max_json_parse_depth":   {Since: "v0.5.0", Stability: stabilityExperimental},
 
 	"routing.from_resource_attribute": {Since: "v0.5.0", Stability: stabilityExperimental},
 	"routing.allowed_destinations":    {Since: "v0.5.0", Stability: stabilityExperimental},

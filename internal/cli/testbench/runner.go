@@ -4371,6 +4371,9 @@ func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig) (*redact.Redactor
 		HMACKey:              string(rCfg.HMACKey),
 		HMACKeyID:            rCfg.HMACKeyID,
 		PseudonymizeKeys:     rCfg.PseudonymizeKeys,
+		ParseJSONStrings:     rCfg.ParseJSONStrings,
+		MaxJSONParseBytes:    rCfg.MaxJSONParseBytes,
+		MaxJSONParseDepth:    rCfg.MaxJSONParseDepth,
 	})
 	if err != nil {
 		return nil, false

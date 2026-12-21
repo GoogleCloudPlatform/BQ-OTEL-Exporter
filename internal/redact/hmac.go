@@ -151,6 +151,10 @@ func (r *Redactor) pseudonym(v pcommon.Value, depth int) string {
 	if err != nil {
 		return r.maskText()
 	}
+	return r.hmacDigest(input)
+}
+
+func (r *Redactor) hmacDigest(input []byte) string {
 	mac := r.newMAC()
 	mac.Write(input)
 	var sum [sha256.Size]byte

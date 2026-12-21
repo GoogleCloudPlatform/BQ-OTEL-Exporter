@@ -5455,3 +5455,48 @@ func TestBuildBenchRedactorForwardsPseudonymization(t *testing.T) {
 		t.Fatalf("user.id = %q, want %q", got.Str(), want)
 	}
 }
+
+func TestBuildBenchRedactorForwardsJSONScrubSettings(t *testing.T) {
+	t.Parallel()
+
+	rd, ok := buildBenchRedactor(bigqueryexporter.RedactionConfig{
+		Enabled:              true,
+		BlockedValuePatterns: []string{`Bearer [A-Za-z0-9._-]+`},
+		HMACKey:              configopaque.String("0123456789abcdef0123456789abcdef"),
+		HMACKeyID:            "tb1",
+		PseudonymizeKeys:     []string{"user.id"},
+		ParseJSONStrings:     true,
+		MaxJSONParseBytes:    64,
+		MaxJSONParseDepth:    2,
+	})
+	if !ok || rd == nil {
+		t.Fatalf("buildBenchRedactor() = (%v, %v), want non-nil, true", rd, ok)
+	}
+
+	m := pcommon.NewMap()
+	m.PutStr("ok", `{"a":{"password":"pw-ok","user.id":"alice"}}`)
+	m.PutStr("deep", `{"a":{"b":{"password":"pw-deep","t":"Bearer tok-deep"}}}`)
+	m.PutStr("big", `{"password":"pw-big","pad":"123456789012345678901234567890","t":"Bearer tok-big"}`)
+	rd.RedactMap(m)
+
+	okVal, _ := m.Get("ok")
+	if strings.Contains(okVal.Str(), "pw-ok") || strings.Contains(okVal.Str(), "alice") || !strings.Contains(okVal.Str(), "hmac-sha256:tb1:") {
+		t.Fatalf("ok attr = %q, want masked password and pseudonymized user.id", okVal.Str())
+	}
+	deepVal, _ := m.Get("deep")
+	if strings.Contains(deepVal.Str(), "tok-deep") || !strings.Contains(deepVal.Str(), "pw-deep") {
+		t.Fatalf("deep attr = %q, want depth=2 cap enforced with regex fallback", deepVal.Str())
+	}
+	bigVal, _ := m.Get("big")
+	if strings.Contains(bigVal.Str(), "tok-big") || !strings.Contains(bigVal.Str(), "pw-big") {
+		t.Fatalf("big attr = %q, want bytes=64 cap enforced with regex fallback", bigVal.Str())
+	}
+
+	if bad, badOK := buildBenchRedactor(bigqueryexporter.RedactionConfig{
+		Enabled:           true,
+		ParseJSONStrings:  true,
+		MaxJSONParseDepth: 65,
+	}); badOK || bad != nil {
+		t.Fatalf("buildBenchRedactor(depth=65) = (%v, %v), want (nil, false)", bad, badOK)
+	}
+}

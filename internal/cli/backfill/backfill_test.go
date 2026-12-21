@@ -641,12 +641,14 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 		sAttrs.PutStr("authorization", "Bearer secret")
 		sAttrs.PutStr("x-custom", "custom value")
 		sAttrs.PutStr("note", "card 4111-1111-1111-1111 on file")
+		sAttrs.PutStr("payload_json", `{"password":"json-secret","x-custom":"json-custom","big":9007199254740993}`)
 
 		ld, records := newLogs(1, "login token hunter2-body accepted", logTime)
 		lAttrs := records.At(0).Attributes()
 		lAttrs.PutStr("authorization", "Bearer secret")
 		lAttrs.PutStr("x-custom", "custom value")
 		lAttrs.PutStr("note", "card 4111-1111-1111-1111 on file")
+		lAttrs.PutStr("payload_json", `{"password":"json-secret","x-custom":"json-custom","big":9007199254740993}`)
 		return td, ld
 	}
 
@@ -729,6 +731,20 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			wantAuthKept: true,
 			wantCustKept: false,
 		},
+		{
+			name: "enabled JSON-string scrubbing with built-ins and pseudonymization",
+			configure: func(rc *bigqueryexporter.RedactionConfig) {
+				rc.Enabled = true
+				rc.HMACKey = testHMACKey
+				rc.HMACKeyID = "json-parity"
+				rc.PseudonymizeKeys = []string{"x-custom"}
+				rc.ParseJSONStrings = true
+				rc.MaxJSONParseBytes = 4096
+				rc.MaxJSONParseDepth = 8
+			},
+			wantAuthKept: false,
+			wantCustKept: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -798,6 +814,9 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			bfCfg.HMACKey = expCfg.Redaction.HMACKey
 			bfCfg.HMACKeyID = expCfg.Redaction.HMACKeyID
 			bfCfg.PseudonymizeKeys = slices.Clone(expCfg.Redaction.PseudonymizeKeys)
+			bfCfg.ParseJSONStrings = expCfg.Redaction.ParseJSONStrings
+			bfCfg.MaxJSONParseBytes = expCfg.Redaction.MaxJSONParseBytes
+			bfCfg.MaxJSONParseDepth = expCfg.Redaction.MaxJSONParseDepth
 			bfCfg.LogNameAttribute = expCfg.Logs.LogNameAttribute
 			bfCfg.InsertIDAttribute = expCfg.Logs.InsertIDAttribute
 
@@ -849,6 +868,14 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 					t.Errorf("x-custom is not the pseudonym %q (row=%s)", want, dump)
 				}
 			}
+			if expCfg.Redaction.ParseJSONStrings {
+				if strings.Contains(dump, "json-secret") || strings.Contains(dump, "json-custom") {
+					t.Errorf("JSON string secrets leaked when ParseJSONStrings=true (row=%s)", dump)
+				}
+				if !strings.Contains(dump, "9007199254740993") {
+					t.Errorf("64-bit integer precision lost in JSON string (row=%s)", dump)
+				}
+			}
 		})
 	}
 }
@@ -880,6 +907,9 @@ var backfillRedactionFields = map[string]string{
 	"HMACKey":              "HMACKey",
 	"HMACKeyID":            "HMACKeyID",
 	"PseudonymizeKeys":     "PseudonymizeKeys",
+	"ParseJSONStrings":     "ParseJSONStrings",
+	"MaxJSONParseBytes":    "MaxJSONParseBytes",
+	"MaxJSONParseDepth":    "MaxJSONParseDepth",
 }
 
 // TestConfigCarriesEveryExporterRedactionSetting fails when the exporter
@@ -1081,6 +1111,158 @@ func TestFallbackWarningNamesOnlyNonEmptyAttributeLists(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRedactionValidatesJSONScrubbing(t *testing.T) {
+	base := Config{
+		Source:           testSource,
+		Project:          testProject,
+		Dataset:          testDataset,
+		Redact:           true,
+		ParseJSONStrings: true,
+	}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{
+			name: "negative max_json_parse_bytes when disabled",
+			edit: func(c *Config) { c.Redact = false; c.MaxJSONParseBytes = -1 },
+			want: "redaction: max_json_parse_bytes must be between 0 and 1048576",
+		},
+		{
+			name: "over-max max_json_parse_bytes when disabled",
+			edit: func(c *Config) { c.Redact = false; c.MaxJSONParseBytes = 1048577 },
+			want: "redaction: max_json_parse_bytes must be between 0 and 1048576",
+		},
+		{
+			name: "negative max_json_parse_depth when disabled",
+			edit: func(c *Config) { c.Redact = false; c.MaxJSONParseDepth = -1 },
+			want: "redaction: max_json_parse_depth must be between 0 and 64",
+		},
+		{
+			name: "over-max max_json_parse_depth when disabled",
+			edit: func(c *Config) { c.Redact = false; c.MaxJSONParseDepth = 65 },
+			want: "redaction: max_json_parse_depth must be between 0 and 64",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			tc.edit(&c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want %q", err, tc.want)
+			}
+			e := newTestEnv(t)
+			ld, _ := newLogs(1, "event", logTime)
+			e.gcs.put("exports/logs.jsonl", jsonl(logsJSON(t, ld)))
+			runCfg := e.config()
+			runCfg.Redact = c.Redact
+			runCfg.ParseJSONStrings = c.ParseJSONStrings
+			runCfg.MaxJSONParseBytes = c.MaxJSONParseBytes
+			runCfg.MaxJSONParseDepth = c.MaxJSONParseDepth
+			if _, err := Run(context.Background(), runCfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Run() error = %v, want %q", err, tc.want)
+			}
+			if got := e.bq.RowCount(DefaultLogsTable); got != 0 {
+				t.Errorf("otel_logs holds %d rows after rejected config, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRunScrubsJSONStringsBeforeAppending(t *testing.T) {
+	e := newTestEnv(t)
+	td, spans := newSpans(1, "json-scrub", spanStart)
+	spans.At(0).Attributes().PutStr("payload", `{"password":"span-pw","user.id":"alice","big":9007199254740993}`)
+	spans.At(0).Attributes().PutStr("malformed", `{"password":"kept-in-malformed", "note": "Bearer tok-malformed"`)
+	ld, records := newLogs(1, "event", logTime)
+	records.At(0).Body().SetStr(`{"password":"body-pw","user.id":"bob","note":"Bearer tok-body"}`)
+	md, points := newMetrics(1, metricTime)
+	points.At(0).Attributes().PutStr("payload", `{"password":"metric-pw","user.id":"carol"}`)
+	e.gcs.put("exports/json_scrub.jsonl", jsonl(tracesJSON(t, td), logsJSON(t, ld), metricsJSON(t, md)))
+
+	cfg := e.config()
+	cfg.Redact = true
+	cfg.RedactLogBody = true
+	cfg.BlockedValuePatterns = []string{`Bearer [A-Za-z0-9._-]+`}
+	cfg.HMACKey = testHMACKey
+	cfg.HMACKeyID = "bf"
+	cfg.PseudonymizeKeys = []string{"user.id"}
+	cfg.ParseJSONStrings = true
+	if rep := mustRun(t, cfg); !rep.Complete() {
+		t.Fatalf("Complete() = false: %+v", rep.Failures)
+	}
+
+	spanDump := fmt.Sprint(e.bq.Rows(DefaultTracesTable)[0])
+	for _, secret := range []string{"span-pw", "alice", "tok-malformed"} {
+		if strings.Contains(spanDump, secret) {
+			t.Errorf("span row leaked %q: %s", secret, spanDump)
+		}
+	}
+	if !strings.Contains(spanDump, "9007199254740993") || !strings.Contains(spanDump, wantPseudonym("bf", "alice")) {
+		t.Errorf("span row missing preserved integer or pseudonym: %s", spanDump)
+	}
+
+	logDump := fmt.Sprint(e.bq.Rows(DefaultLogsTable)[0])
+	for _, secret := range []string{"body-pw", "bob", "tok-body"} {
+		if strings.Contains(logDump, secret) {
+			t.Errorf("log row leaked %q: %s", secret, logDump)
+		}
+	}
+	if !strings.Contains(logDump, wantPseudonym("bf", "bob")) {
+		t.Errorf("log row missing pseudonym: %s", logDump)
+	}
+
+	metricDump := fmt.Sprint(e.bq.Rows(DefaultMetricsTable)[0])
+	for _, secret := range []string{"metric-pw", "carol"} {
+		if strings.Contains(metricDump, secret) {
+			t.Errorf("metric row leaked %q: %s", secret, metricDump)
+		}
+	}
+	if !strings.Contains(metricDump, wantPseudonym("bf", "carol")) {
+		t.Errorf("metric row missing pseudonym: %s", metricDump)
+	}
+
+	t.Run("max_json_parse_bytes and max_json_parse_depth bounds forwarded", func(t *testing.T) {
+		e2 := newTestEnv(t)
+		td2, spans2 := newSpans(1, "json-bounds", spanStart)
+		// Depth 2: parsed under MaxJSONParseDepth=2.
+		spans2.At(0).Attributes().PutStr("shallow", `{"a":{"password":"shallow-pw"}}`)
+		// Depth 3: exceeds MaxJSONParseDepth=2 -> falls back to value patterns.
+		spans2.At(0).Attributes().PutStr("deep", `{"a":{"b":{"password":"deep-pw","note":"Bearer tok-depth"}}}`)
+		// Exceeds MaxJSONParseBytes=48 -> falls back to value patterns.
+		spans2.At(0).Attributes().PutStr("oversized", `{"password":"over-pw","pad":"12345678901234567890","note":"Bearer tok-over"}`)
+		e2.gcs.put("exports/bounds.jsonl", jsonl(tracesJSON(t, td2)))
+
+		cfg2 := e2.config()
+		cfg2.Redact = true
+		cfg2.BlockedValuePatterns = []string{`Bearer [A-Za-z0-9._-]+`}
+		cfg2.ParseJSONStrings = true
+		cfg2.MaxJSONParseBytes = 64
+		cfg2.MaxJSONParseDepth = 2
+		if rep := mustRun(t, cfg2); !rep.Complete() {
+			t.Fatalf("Complete() = false: %+v", rep.Failures)
+		}
+
+		dump := fmt.Sprint(e2.bq.Rows(DefaultTracesTable)[0])
+		if strings.Contains(dump, "shallow-pw") {
+			t.Errorf("depth-2 blocked key leaked: %s", dump)
+		}
+		if strings.Contains(dump, "tok-depth") || strings.Contains(dump, "tok-over") {
+			t.Errorf("fallback value pattern leaked: %s", dump)
+		}
+		// Prove depth and byte bounds were actually forwarded (not silently left at defaults 16 / 65536).
+		if !strings.Contains(dump, "deep-pw") {
+			t.Errorf("expected depth-3 JSON to exceed MaxJSONParseDepth=2 and fall back to pattern-only scrubbing: %s", dump)
+		}
+		if !strings.Contains(dump, "over-pw") {
+			t.Errorf("expected >64-byte JSON to exceed MaxJSONParseBytes=64 and fall back to pattern-only scrubbing: %s", dump)
+		}
+	})
 }
 
 func TestRunPseudonymizesBeforeAppending(t *testing.T) {

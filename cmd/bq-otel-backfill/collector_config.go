@@ -180,6 +180,9 @@ func backfillConsumedScope(opts LoadCollectorConfigOptions, yamlRedactionEnabled
 			redactChildren["hmac_key"] = consumedFieldScope{leaf: true}
 			redactChildren["hmac_key_id"] = consumedFieldScope{leaf: true}
 			redactChildren["pseudonymize_keys"] = consumedFieldScope{leaf: true}
+			redactChildren["parse_json_strings"] = consumedFieldScope{leaf: true}
+			redactChildren["max_json_parse_bytes"] = consumedFieldScope{leaf: true}
+			redactChildren["max_json_parse_depth"] = consumedFieldScope{leaf: true}
 		}
 		if len(redactChildren) > 0 {
 			top["redaction"] = consumedFieldScope{children: redactChildren}

@@ -29,6 +29,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/metadata"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
@@ -143,6 +144,9 @@ func TestLoadConfig(t *testing.T) {
 					HMACKey:              "placeholder-hmac-key",
 					HMACKeyID:            "k2026-01",
 					PseudonymizeKeys:     []string{"enduser.id"},
+					ParseJSONStrings:     true,
+					MaxJSONParseBytes:    65536,
+					MaxJSONParseDepth:    16,
 				}
 				cfg.Credentials = CredentialsConfig{
 					ImpersonateServiceAccount: "writer@my-project.iam.gserviceaccount.com",
@@ -1605,6 +1609,9 @@ func TestRedactionConfigKeys(t *testing.T) {
 		"HMACKey":              "hmac_key",
 		"HMACKeyID":            "hmac_key_id",
 		"PseudonymizeKeys":     "pseudonymize_keys",
+		"ParseJSONStrings":     "parse_json_strings",
+		"MaxJSONParseBytes":    "max_json_parse_bytes",
+		"MaxJSONParseDepth":    "max_json_parse_depth",
 	}
 	rt := reflect.TypeOf(RedactionConfig{})
 	if rt.NumField() != len(want) {
@@ -1616,6 +1623,110 @@ func TestRedactionConfigKeys(t *testing.T) {
 			t.Errorf("RedactionConfig.%s mapstructure tag = %q, want %q", field, f.Tag.Get("mapstructure"), key)
 		}
 	}
+}
+
+func TestValidateRedactionJSONScrubbing(t *testing.T) {
+	t.Run("defaults", func(t *testing.T) {
+		cfg := validConfig()
+		if cfg.Redaction.ParseJSONStrings {
+			t.Fatal("default redaction.parse_json_strings must be false")
+		}
+		if cfg.Redaction.MaxJSONParseBytes != redact.DefaultMaxJSONParseBytes {
+			t.Fatalf("default redaction.max_json_parse_bytes = %d, want %d",
+				cfg.Redaction.MaxJSONParseBytes, redact.DefaultMaxJSONParseBytes)
+		}
+		if cfg.Redaction.MaxJSONParseDepth != redact.DefaultMaxJSONParseDepth {
+			t.Fatalf("default redaction.max_json_parse_depth = %d, want %d",
+				cfg.Redaction.MaxJSONParseDepth, redact.DefaultMaxJSONParseDepth)
+		}
+	})
+
+	accepts := map[string]func(*Config){
+		"enabled with defaults": func(c *Config) {
+			c.Redaction.Enabled = true
+			c.Redaction.ParseJSONStrings = true
+		},
+		"zero bounds accepted as defaults": func(c *Config) {
+			c.Redaction.Enabled = true
+			c.Redaction.ParseJSONStrings = true
+			c.Redaction.MaxJSONParseBytes = 0
+			c.Redaction.MaxJSONParseDepth = 0
+		},
+		"maximum bounds": func(c *Config) {
+			c.Redaction.Enabled = true
+			c.Redaction.ParseJSONStrings = true
+			c.Redaction.MaxJSONParseBytes = redact.MaxAllowedJSONParseBytes
+			c.Redaction.MaxJSONParseDepth = redact.MaxAllowedJSONParseDepth
+		},
+		"minimum positive bounds": func(c *Config) {
+			c.Redaction.Enabled = true
+			c.Redaction.ParseJSONStrings = true
+			c.Redaction.MaxJSONParseBytes = 1
+			c.Redaction.MaxJSONParseDepth = 1
+		},
+	}
+	for name, mutate := range accepts {
+		t.Run("accepts/"+name, func(t *testing.T) {
+			cfg := validConfig()
+			mutate(cfg)
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+
+	rejects := map[string]struct {
+		mutate func(*Config)
+		want   string
+	}{
+		"negative max_json_parse_bytes even when redaction disabled": {
+			func(c *Config) { c.Redaction.MaxJSONParseBytes = -1 },
+			"redaction.max_json_parse_bytes must be between 0 and 1048576",
+		},
+		"over-max max_json_parse_bytes even when redaction disabled": {
+			func(c *Config) { c.Redaction.MaxJSONParseBytes = redact.MaxAllowedJSONParseBytes + 1 },
+			"redaction.max_json_parse_bytes must be between 0 and 1048576",
+		},
+		"negative max_json_parse_depth even when redaction disabled": {
+			func(c *Config) { c.Redaction.MaxJSONParseDepth = -1 },
+			"redaction.max_json_parse_depth must be between 0 and 64",
+		},
+		"over-max max_json_parse_depth even when redaction disabled": {
+			func(c *Config) { c.Redaction.MaxJSONParseDepth = redact.MaxAllowedJSONParseDepth + 1 },
+			"redaction.max_json_parse_depth must be between 0 and 64",
+		},
+		"negative bounds when enabled": {
+			func(c *Config) {
+				c.Redaction.Enabled = true
+				c.Redaction.ParseJSONStrings = true
+				c.Redaction.MaxJSONParseBytes = -5
+			},
+			"redaction.max_json_parse_bytes must be between 0 and 1048576",
+		},
+	}
+	for name, tc := range rejects {
+		t.Run("rejects/"+name, func(t *testing.T) {
+			cfg := validConfig()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("toRedact forwards JSON scrubbing fields", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Redaction.Enabled = true
+		cfg.Redaction.ParseJSONStrings = true
+		cfg.Redaction.MaxJSONParseBytes = 8192
+		cfg.Redaction.MaxJSONParseDepth = 12
+		rc := cfg.Redaction.toRedact(nil)
+		if !rc.ParseJSONStrings || rc.MaxJSONParseBytes != 8192 || rc.MaxJSONParseDepth != 12 {
+			t.Fatalf("toRedact = (parse=%v, bytes=%d, depth=%d), want (true, 8192, 12)",
+				rc.ParseJSONStrings, rc.MaxJSONParseBytes, rc.MaxJSONParseDepth)
+		}
+	})
 }
 
 func TestValidateOffloadCacheSize(t *testing.T) {

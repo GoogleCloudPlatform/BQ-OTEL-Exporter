@@ -560,6 +560,21 @@ type RedactionConfig struct {
 	// and must not overlap them (built-in or configured); a key that a
 	// blocked glob and a pseudonymize glob both match is masked.
 	PseudonymizeKeys []string `mapstructure:"pseudonymize_keys"`
+	// ParseJSONStrings parses string values whose trimmed content starts with
+	// '{' or '[' and ends with the matching '}' or ']' as bounded JSON and
+	// applies BlockedKeys, PseudonymizeKeys, and BlockedValuePatterns inside
+	// the decoded tree (including nested JSON strings within the remaining
+	// depth budget). Oversized, over-depth, or malformed strings fall back to
+	// BlockedValuePatterns regex scrubbing on the raw string.
+	ParseJSONStrings bool `mapstructure:"parse_json_strings"`
+	// MaxJSONParseBytes bounds the raw byte length of a string decoded when
+	// ParseJSONStrings is enabled. Defaults to 65536 (64 KiB) with an upper
+	// bound of 1048576 (1 MiB); 0 uses the default.
+	MaxJSONParseBytes int `mapstructure:"max_json_parse_bytes"`
+	// MaxJSONParseDepth bounds the container nesting depth decoded when
+	// ParseJSONStrings is enabled. Defaults to 16 with an upper bound of 64;
+	// 0 uses the default.
+	MaxJSONParseDepth int `mapstructure:"max_json_parse_depth"`
 }
 
 // RoutingConfig configures optional bounded dynamic multi-destination routing
@@ -661,6 +676,9 @@ func (r RedactionConfig) toRedact(onRedact func(matchType string, n int)) redact
 		HMACKey:              string(r.HMACKey),
 		HMACKeyID:            r.HMACKeyID,
 		PseudonymizeKeys:     r.PseudonymizeKeys,
+		ParseJSONStrings:     r.ParseJSONStrings,
+		MaxJSONParseBytes:    r.MaxJSONParseBytes,
+		MaxJSONParseDepth:    r.MaxJSONParseDepth,
 		OnRedact:             onRedact,
 	}
 }
@@ -1480,6 +1498,14 @@ func (cfg *Config) validateRedaction() []error {
 	}
 	if redact.HMACKeyMalformed(string(r.HMACKey)) {
 		errs = append(errs, errors.New("redaction.hmac_key must not contain NUL bytes or start or end with whitespace"))
+	}
+	if r.MaxJSONParseBytes < 0 || r.MaxJSONParseBytes > redact.MaxAllowedJSONParseBytes {
+		errs = append(errs, fmt.Errorf("redaction.max_json_parse_bytes must be between 0 and %d (got %d)",
+			redact.MaxAllowedJSONParseBytes, r.MaxJSONParseBytes))
+	}
+	if r.MaxJSONParseDepth < 0 || r.MaxJSONParseDepth > redact.MaxAllowedJSONParseDepth {
+		errs = append(errs, fmt.Errorf("redaction.max_json_parse_depth must be between 0 and %d (got %d)",
+			redact.MaxAllowedJSONParseDepth, r.MaxJSONParseDepth))
 	}
 	if !r.Enabled || len(errs) > 0 {
 		return errs

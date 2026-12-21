@@ -170,7 +170,9 @@ func createDefaultConfig() component.Config {
 			IdleTTL:         defaultRoutingIdleTTL,
 		},
 		Redaction: RedactionConfig{
-			MaskReplacement: redact.DefaultMaskReplacement,
+			MaskReplacement:   redact.DefaultMaskReplacement,
+			MaxJSONParseBytes: redact.DefaultMaxJSONParseBytes,
+			MaxJSONParseDepth: redact.DefaultMaxJSONParseDepth,
 		},
 		redactionFallbackWarn: &redactionFallbackWarnState{},
 	}

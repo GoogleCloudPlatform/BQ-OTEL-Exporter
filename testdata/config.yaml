@@ -107,6 +107,9 @@ bigquery/full:
     hmac_key_id: k2026-01
     pseudonymize_keys:
       - enduser.id
+    parse_json_strings: true
+    max_json_parse_bytes: 65536
+    max_json_parse_depth: 16
   credentials:
     impersonate_service_account: writer@my-project.iam.gserviceaccount.com
     impersonate_delegates:
