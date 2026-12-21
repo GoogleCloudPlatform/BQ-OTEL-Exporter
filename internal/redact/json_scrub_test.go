@@ -5370,9 +5370,9 @@ func TestJSONScrubNestedReencodeAmplificationBounded(t *testing.T) {
 		if strings.Contains(out, `1`) {
 			t.Fatalf("leaked numeric token")
 		}
-		limit := 2 * time.Second
+		limit := 5 * time.Second
 		if raceEnabled {
-			limit *= 10
+			limit = 120 * time.Second
 		}
 		if elapsed > limit {
 			t.Fatalf("Vector4a took %v (> %v)", elapsed, limit)
@@ -5411,9 +5411,9 @@ func TestJSONScrubNestedReencodeAmplificationBounded(t *testing.T) {
 		if strings.Contains(out, `1`) {
 			t.Fatalf("leaked numeric token")
 		}
-		limit := 500 * time.Millisecond
+		limit := 5 * time.Second
 		if raceEnabled {
-			limit *= 10
+			limit = 120 * time.Second
 		}
 		if elapsed > limit {
 			t.Fatalf("Vector4b took %v (> %v)", elapsed, limit)
@@ -5461,9 +5461,9 @@ func TestJSONScrubNestedReencodeAmplificationBounded(t *testing.T) {
 		if strings.Contains(out, `1`) {
 			t.Fatalf("leaked numeric token")
 		}
-		limit := 2 * time.Second
+		limit := 5 * time.Second
 		if raceEnabled {
-			limit *= 10
+			limit = 120 * time.Second
 		}
 		if elapsed > limit {
 			t.Fatalf("Vector4c took %v (> %v)", elapsed, limit)

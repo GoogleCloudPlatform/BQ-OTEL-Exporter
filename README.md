@@ -481,10 +481,12 @@ exporters:
 
 - **Valid JSON output.** Rewritten JSON strings remain valid JSON with original
   formatting, key order, and 64-bit integer lexemes preserved wherever tokens
-  are unmodified. Malformed, oversized, or over-depth strings fall back to
-  `redaction.blocked_value_patterns` on the raw string; re-encoded nested JSON
-  strings whose serialized output would exceed the fail-closed output-size
-  budget are masked to `redaction.mask` as valid JSON strings.
+  are unmodified (`U+2028`/`U+2029` and replacement `U+FFFD` are written as raw
+  UTF-8). Malformed, oversized, or over-depth strings fall back to
+  `redaction.blocked_value_patterns` on the raw string; nested re-encoded JSON
+  strings (capped at 8x root input, minimum 16 KiB) or root JSON values whose
+  serialized output would exceed the fail-closed output-size budget are masked
+  to `redaction.mask_replacement` as valid JSON strings.
 - **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
   `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
   keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,

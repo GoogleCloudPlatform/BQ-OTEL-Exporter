@@ -874,7 +874,8 @@ func unescapeJSONString(raw string, scratch *[]byte) (string, bool) {
 }
 
 // encodeJSONString formats s as a compact RFC 8259 JSON string literal without
-// HTML escaping (matching json.Encoder with SetEscapeHTML(false)).
+// HTML escaping, emitting U+2028/U+2029 and invalid-UTF-8 U+FFFD replacements
+// as raw UTF-8 so nested re-encoding does not introduce extra backslashes.
 func encodeJSONString(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
