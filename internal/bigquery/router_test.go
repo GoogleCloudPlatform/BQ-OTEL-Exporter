@@ -2757,3 +2757,186 @@ func TestRouterAcquireCapacityWaitWrapsSentinel(t *testing.T) {
 	assert.Equal(t, LabelCanceled, out.Verdict.Label)
 	r.SetOnCapacityWait(nil)
 }
+
+func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+
+	t.Run("coalesced_behind_capacity_wait_opener_wraps_sentinel", func(t *testing.T) {
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 1,
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+			},
+		})
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
+
+		// Pin the single slot with destA.
+		leaseA, err := r.Acquire(context.Background(), destA)
+		require.NoError(t, err)
+		defer leaseA.Release()
+
+		openerWaiting := make(chan struct{})
+		var openerOnce sync.Once
+		r.SetOnCapacityWait(func(d DestinationKey) {
+			if d == destB {
+				openerOnce.Do(func() { close(openerWaiting) })
+			}
+		})
+
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel1()
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, acqErr := r.Acquire(ctx1, destB)
+			err1Ch <- acqErr
+		}()
+		<-openerWaiting
+
+		// Second caller coalesces on r.opening[destB] while opener waits for pool capacity.
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel2()
+		r.mu.Lock()
+		r.onCoalesceWait = func(d DestinationKey) {
+			if d == destB {
+				cancel2()
+			}
+		}
+		r.mu.Unlock()
+
+		_, err2 := r.Acquire(ctx2, destB)
+		require.ErrorIs(t, err2, context.Canceled)
+		assert.ErrorIs(t, err2, ErrRouterPoolCapacityWait,
+			"coalesced caller waiting behind a capacity-blocked opener must wrap ErrRouterPoolCapacityWait")
+
+		cancel1()
+		err1 := <-err1Ch
+		require.ErrorIs(t, err1, context.Canceled)
+		assert.ErrorIs(t, err1, ErrRouterPoolCapacityWait)
+	})
+
+	t.Run("coalesced_behind_non_full_slow_client_dial_does_not_wrap_sentinel", func(t *testing.T) {
+		dialEntered := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var dialOnce sync.Once
+
+		r := NewRouter(context.Background(), nil, RouterOptions{
+			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+			MaxDestinations: 4,
+			NewClient: func(ctx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+				dialOnce.Do(func() { close(dialEntered) })
+				select {
+				case <-releaseDial:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+			NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+			},
+		})
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
+
+		err1Ch := make(chan error, 1)
+		lease1Ch := make(chan *WriterLease, 1)
+		go func() {
+			l, acqErr := r.Acquire(context.Background(), destA)
+			lease1Ch <- l
+			err1Ch <- acqErr
+		}()
+		<-dialEntered
+
+		// Pool has capacity (1/4); second caller waits on entry.ready (not capacity).
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel2()
+		_, err2 := r.Acquire(ctx2, destA)
+		require.ErrorIs(t, err2, context.DeadlineExceeded)
+		assert.NotErrorIs(t, err2, ErrRouterPoolCapacityWait,
+			"non-full slow NewClient dial coalesce must NOT wrap ErrRouterPoolCapacityWait")
+
+		close(releaseDial)
+		require.NoError(t, <-err1Ch)
+		(<-lease1Ch).Release()
+	})
+
+	for _, tc := range []struct {
+		name    string
+		idleTTL time.Duration
+		advance time.Duration
+	}{
+		{name: "idle_ttl_eviction_wait_wraps_sentinel", idleTTL: time.Minute, advance: 2 * time.Minute},
+		{name: "lru_eviction_wait_wraps_sentinel", idleTTL: 0, advance: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				clockMu sync.Mutex
+				now     = time.Unix(1_700_000_000, 0)
+			)
+			closeEntered := make(chan struct{})
+			releaseClose := make(chan struct{})
+			var closeOnce sync.Once
+
+			r := NewRouter(context.Background(), nil, RouterOptions{
+				Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+				MaxDestinations: 1,
+				IdleTTL:         tc.idleTTL,
+				SweepInterval:   time.Hour,
+				Now: func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return now
+				},
+				NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+					return &fakeRoutedWriter{
+						key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
+						onCloseCt: func(_ context.Context) error {
+							closeOnce.Do(func() { close(closeEntered) })
+							<-releaseClose
+							return nil
+						},
+					}
+				},
+			})
+			defer func() {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cCancel()
+				require.NoError(t, r.CloseContext(cCtx))
+			}()
+
+			// Populate destA and make it idle so destB triggers eviction.
+			leaseA, err := r.Acquire(context.Background(), destA)
+			require.NoError(t, err)
+			leaseA.Release()
+
+			if tc.advance > 0 {
+				clockMu.Lock()
+				now = now.Add(tc.advance)
+				clockMu.Unlock()
+			}
+
+			ctxB, cancelB := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelB()
+			go func() {
+				<-closeEntered
+				cancelB()
+			}()
+
+			_, errB := r.Acquire(ctxB, destB)
+			close(releaseClose)
+			require.ErrorIs(t, errB, context.Canceled)
+			assert.ErrorIs(t, errB, ErrRouterPoolCapacityWait)
+		})
+	}
+}

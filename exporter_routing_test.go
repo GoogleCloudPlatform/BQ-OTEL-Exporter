@@ -6721,6 +6721,25 @@ func TestRoutedBatchConcurrency(t *testing.T) {
 	}
 }
 
+func TestRunRoutedPartitionsSingleWorkerMultiSkip(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		ran      []int
+		canceled []int
+	)
+	runRoutedPartitions(ctx, 4, 1, func(i int) {
+		ran = append(ran, i)
+		cancel()
+	}, func(i int) {
+		canceled = append(canceled, i)
+	})
+
+	assert.Equal(t, []int{0}, ran, "only partition 0 should run before ctx cancellation")
+	assert.Equal(t, []int{1, 2, 3}, canceled, "single-worker loop must invoke onCanceled for every remaining partition")
+}
+
 // sanitizeIntendedDestination must evaluate both routing.from_resource_attribute
 // and routing.intended_destination against the original raw value in a single
 // pass: masking takes precedence over pseudonymization, pseudonymization runs

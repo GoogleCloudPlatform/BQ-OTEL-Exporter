@@ -12220,3 +12220,195 @@ func TestWriterAbortedProbeCanceledDoesNotRestartCooldown(t *testing.T) {
 		}
 	})
 }
+
+func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
+	t.Run("simplex_unstalled_close_cancels_stream_without_transport_interrupt", func(t *testing.T) {
+		var (
+			interrupts  atomic.Int32
+			streamSeq   atomic.Int32
+			slot1Closed atomic.Bool
+			createCtxs  [2]context.Context
+			ctxMu       sync.Mutex
+			armStall    atomic.Bool
+			stalledRes  = newControlledResult()
+		)
+		defer stalledRes.complete(status.Error(codes.Canceled, "cleanup"))
+
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 2,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      2,
+			OnTransportInterrupt: func() {
+				interrupts.Add(1)
+			},
+		})
+		w.factory = func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+			idx := int(streamSeq.Add(1) - 1)
+			if idx < 2 {
+				ctxMu.Lock()
+				createCtxs[idx] = ctx
+				ctxMu.Unlock()
+			}
+			return &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					if idx == 0 && armStall.Load() {
+						return stalledRes, nil
+					}
+					return fakeResult{}, nil
+				},
+				closeFn: func() error {
+					if idx == 1 {
+						slot1Closed.Store(true)
+					}
+					return nil
+				},
+			}, nil
+		}
+		defer func() { _ = w.Close() }()
+
+		// Warm both slots.
+		for i := range 2 {
+			if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+				t.Fatalf("warmup %d = %+v, want nil err", i, out)
+			}
+		}
+
+		// Force an ack timeout on slot 0 while Close returns immediately.
+		armStall.Store(true)
+		w.nextSlot.Store(0)
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		out := w.Append(timeoutCtx, [][]byte{{9}})
+		if out.Verdict.Class != Uncertain {
+			t.Fatalf("slot 0 timeout verdict = %+v, want Uncertain", out.Verdict)
+		}
+
+		ctxMu.Lock()
+		ctx0, ctx1 := createCtxs[0], createCtxs[1]
+		ctxMu.Unlock()
+		if !errors.Is(ctx0.Err(), context.Canceled) {
+			t.Fatalf("slot 0 createCtx.Err() = %v, want context.Canceled", ctx0.Err())
+		}
+		if ctx1.Err() != nil {
+			t.Fatalf("slot 1 createCtx.Err() = %v, want nil (healthy sibling untouched)", ctx1.Err())
+		}
+		if slot1Closed.Load() {
+			t.Fatal("healthy sibling slot 1 was closed on slot 0 timeout")
+		}
+		if got := interrupts.Load(); got != 0 {
+			t.Fatalf("OnTransportInterrupt called %d times on unstalled Close, want 0", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		multiplexed bool
+	}{
+		{name: "simplex_stalled_close_triggers_transport_interrupt", multiplexed: false},
+		{name: "multiplexed_stalled_close_triggers_transport_interrupt", multiplexed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				interrupts  atomic.Int32
+				streamSeq   atomic.Int32
+				createCtxs  [2]context.Context
+				ctxMu       sync.Mutex
+				armStall    atomic.Bool
+				stalledRes  = newControlledResult()
+				interrupted = make(chan struct{})
+				intOnce     sync.Once
+			)
+			completeStalled := sync.OnceFunc(func() {
+				stalledRes.complete(status.Error(codes.Canceled, "transport interrupted"))
+			})
+			defer completeStalled()
+
+			w := NewWriter(context.Background(), nil, WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     64 * 1024,
+				MaxInflightRequests: 2,
+				MaxInflightBytes:    64 * 1024,
+				StreamPoolSize:      2,
+				OnTransportInterrupt: func() {
+					interrupts.Add(1)
+					intOnce.Do(func() { close(interrupted) })
+				},
+			})
+			w.multiplexed = tc.multiplexed
+			w.factory = func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				idx := int(streamSeq.Add(1) - 1)
+				if idx < 2 {
+					ctxMu.Lock()
+					createCtxs[idx] = ctx
+					ctxMu.Unlock()
+				}
+				return &funcStream{
+					appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+						if idx == 0 && armStall.Load() {
+							return stalledRes, nil
+						}
+						return fakeResult{}, nil
+					},
+					closeFn: func() error {
+						if idx == 0 {
+							<-interrupted
+							// Unblock the in-flight result once transport cancel fires,
+							// matching managedwriter's co.ctx cancellation.
+							completeStalled()
+						}
+						return nil
+					},
+				}, nil
+			}
+			defer func() { _ = w.Close() }()
+
+			for i := range 2 {
+				if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+					t.Fatalf("warmup %d = %+v, want nil err", i, out)
+				}
+			}
+
+			armStall.Store(true)
+			w.nextSlot.Store(0)
+			done := make(chan AppendOutcome, 1)
+			go func() {
+				timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				done <- w.Append(timeoutCtx, [][]byte{{9}})
+			}()
+
+			select {
+			case out := <-done:
+				if out.Verdict.Class != Uncertain {
+					t.Fatalf("verdict = %+v, want Uncertain", out.Verdict)
+				}
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				<-done
+				t.Fatal("Append hung on stalled Close instead of firing OnTransportInterrupt after grace")
+			}
+
+			if got := interrupts.Load(); got != 1 {
+				t.Fatalf("OnTransportInterrupt count = %d, want 1", got)
+			}
+			ctxMu.Lock()
+			ctx0, ctx1 := createCtxs[0], createCtxs[1]
+			ctxMu.Unlock()
+			if !errors.Is(ctx0.Err(), context.Canceled) {
+				t.Fatalf("slot 0 createCtx.Err() = %v, want context.Canceled", ctx0.Err())
+			}
+			if tc.multiplexed && !errors.Is(ctx1.Err(), context.Canceled) {
+				t.Fatalf("multiplexed slot 1 createCtx.Err() = %v, want context.Canceled", ctx1.Err())
+			}
+			if !tc.multiplexed && ctx1.Err() != nil {
+				t.Fatalf("simplex slot 1 createCtx.Err() = %v, want nil", ctx1.Err())
+			}
+		})
+	}
+}

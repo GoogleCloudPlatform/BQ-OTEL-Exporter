@@ -221,9 +221,11 @@ retryable/uncertain errors) so retries are never multiplied across layers.
      by increasing `write.stream_pool_size` (`1..16`),
      `write.max_inflight_requests`, `write.max_inflight_bytes`, and
      `sending_queue.num_consumers`, and consider `write.compression: gzip` on
-     bandwidth-constrained links. When `write.enable_multiplexing` is `false`
-     and `write.stream_pool_size > 1`, set `write.connection_pool_size` to at
-     least `write.stream_pool_size`.
+     bandwidth-constrained links. In static mode (`routing.from_resource_attribute`
+     unset), when `write.enable_multiplexing` is `false` and
+     `write.stream_pool_size > 1`, set `write.connection_pool_size` to at least
+     `write.stream_pool_size` (dynamic routing sizes each destination's
+     dedicated simplex client to `max(1, write.stream_pool_size)` independently).
   3. For multi-replica durable queues on Kubernetes, always use a `StatefulSet`
      with per-pod `volumeClaimTemplates` rather than a shared `ReadWriteOnce`
      `Deployment` PVC. Size each PVC for peak pod ingress bytes over the full

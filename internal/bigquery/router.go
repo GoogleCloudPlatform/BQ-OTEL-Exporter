@@ -430,6 +430,9 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 				return &WriterLease{router: r, entry: e}, nil
 			case <-ctx.Done():
 				r.release(e)
+				if waitedForCapacity {
+					return nil, capacityWaitErr(ctx.Err())
+				}
 				return nil, ctx.Err()
 			}
 		}
@@ -441,6 +444,10 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			if openCh, inProgress := r.opening[dest]; inProgress {
 				hook := r.onCoalesceWait
 				unlockMu()
+				// r.opening[dest] is only visible across an unlock while the
+				// opener is blocked waiting for pool capacity, so coalescing
+				// here is a capacity wait.
+				waitedForCapacity = true
 				if hook != nil {
 					hook(dest)
 				}
@@ -448,7 +455,7 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 				case <-openCh:
 					continue
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return nil, capacityWaitErr(ctx.Err())
 				}
 			}
 		}
@@ -466,6 +473,9 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			case <-ch:
 				continue
 			case <-ctx.Done():
+				if waitedForCapacity {
+					return nil, capacityWaitErr(ctx.Err())
+				}
 				return nil, ctx.Err()
 			}
 		}

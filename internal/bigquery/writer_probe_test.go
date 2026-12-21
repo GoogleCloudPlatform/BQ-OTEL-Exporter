@@ -856,6 +856,272 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	}
 }
 
+// TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling proves
+// that on a routed destination with write.stream_pool_size=2 (simplex), an ack
+// timeout on slot 0 retires only slot 0's stream without invoking Router's
+// OnTransportInterrupt / clientCancel: a healthy sibling append on slot 1 still
+// acknowledges on its original stream, the destination stays resident in Router,
+// and a follow-up append on slot 0 opens a clean replacement stream on the same
+// managedwriter.Client.
+func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *testing.T) {
+	lis := bufconn.Listen(1 << 20)
+	backend := &perStreamStallServer{
+		firstSeen:   make(chan struct{}),
+		secondSeen:  make(chan struct{}),
+		allowSecond: make(chan struct{}),
+	}
+	releaseSecondOnce := sync.OnceFunc(func() { close(backend.allowSecond) })
+	server := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(server, backend)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		releaseSecondOnce()
+		server.Stop()
+		<-served
+	})
+
+	var (
+		clientCalls atomic.Int32
+		connsMu     sync.Mutex
+		conns       []*grpc.ClientConn
+	)
+	t.Cleanup(func() {
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+
+	obs := &fakeObserver{}
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base: WriterOptions{
+			Signal:              "spans",
+			Descriptor:          testRowDescriptor(),
+			MaxRequestBytes:     1200,
+			MaxInflightRequests: 8,
+			MaxInflightBytes:    4096,
+			StreamPoolSize:      2,
+			TraceID:             "router-sibling-test",
+			Observer:            obs,
+		},
+		MaxDestinations: 4,
+		IdleTTL:         10 * time.Minute,
+		NewClient: func(ctx context.Context, d DestinationKey) (*managedwriter.Client, error) {
+			clientCalls.Add(1)
+			conn, err := grpc.NewClient("passthrough:///router-simplex-sibling-isolation",
+				grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+					return lis.DialContext(dialCtx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			if err != nil {
+				return nil, err
+			}
+			connsMu.Lock()
+			conns = append(conns, conn)
+			connsMu.Unlock()
+			return managedwriter.NewClient(ctx, d.Project,
+				option.WithGRPCConn(conn),
+				option.WithoutAuthentication(),
+			)
+		},
+	})
+	t.Cleanup(func() {
+		releaseSecondOnce()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := r.CloseContext(shutCtx); err != nil {
+			t.Errorf("router CloseContext() = %v", err)
+		}
+	})
+
+	row := []byte{0x0a, 0x01, 'a'}
+
+	// Warm slot 0 via Router.Append so the destination entry and client are created.
+	warmCtx0, warmCancel0 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer warmCancel0()
+	outWarm0 := r.Append(warmCtx0, dest, [][]byte{row})
+	if outWarm0.Err != nil || outWarm0.AcknowledgedRows != 1 {
+		t.Fatalf("warmup slot 0 append = %+v, want 1 acknowledged row", outWarm0)
+	}
+
+	r.mu.Lock()
+	entry := r.entries[dest]
+	r.mu.Unlock()
+	if entry == nil {
+		t.Fatal("expected resident router entry after warmup")
+	}
+	w, ok := entry.writer.(*Writer)
+	if !ok {
+		t.Fatalf("entry.writer = %T, want *Writer", entry.writer)
+	}
+	if w.multiplexed {
+		t.Fatal("w.multiplexed = true on non-multiplexed routed client, want false")
+	}
+
+	// Warm slot 1 so both simplex streams are open before testing timeout isolation.
+	w.nextSlot.Store(1)
+	warmCtx1, warmCancel1 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer warmCancel1()
+	outWarm1 := r.Append(warmCtx1, dest, [][]byte{row})
+	if outWarm1.Err != nil || outWarm1.AcknowledgedRows != 1 {
+		t.Fatalf("warmup slot 1 append = %+v, want 1 acknowledged row", outWarm1)
+	}
+	if got := backend.streamOpens.Load(); got != 2 {
+		t.Fatalf("warmup streamOpens = %d, want 2 (one simplex stream per slot)", got)
+	}
+	if got := clientCalls.Load(); got != 1 {
+		t.Fatalf("warmup clientCalls = %d, want 1", got)
+	}
+
+	var appendWG sync.WaitGroup
+	t.Cleanup(appendWG.Wait)
+
+	waitForSignal := func(name string, seen <-chan struct{}, done <-chan AppendOutcome, timeout time.Duration) {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-seen:
+		case out := <-done:
+			t.Fatalf("%s append finished before reaching server: %+v", name, out)
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for %s append to reach server", timeout, name)
+		}
+	}
+	waitForInflight := func(name string, want int64, done <-chan AppendOutcome, timeout time.Duration) {
+		t.Helper()
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if inflight, _, _, _, _ := obs.snapshot(); inflight == want {
+				return
+			}
+			select {
+			case out := <-done:
+				t.Fatalf("%s append finished while waiting for inflight=%d: %+v", name, want, out)
+			case <-deadline.C:
+				inflight, _, _, _, _ := obs.snapshot()
+				t.Fatalf("timed out after %v waiting for %s inflight=%d (got %d)", timeout, name, want, inflight)
+			case <-ticker.C:
+			}
+		}
+	}
+	waitForOutcome := func(name string, done <-chan AppendOutcome, timeout time.Duration) AppendOutcome {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case out := <-done:
+			return out
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for %s append outcome", timeout, name)
+			return AppendOutcome{}
+		}
+	}
+
+	backend.holdSecond.Store(true)
+	backend.stallFirst.Store(true)
+
+	// Start healthy sibling append on slot 1 first and wait until it is active on the server.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel1()
+	w.nextSlot.Store(1)
+	done1 := make(chan AppendOutcome, 1)
+	appendWG.Add(1)
+	go func() {
+		defer appendWG.Done()
+		done1 <- r.Append(ctx1, dest, [][]byte{row})
+	}()
+	waitForSignal("slot 1", backend.secondSeen, done1, 3*time.Second)
+	waitForInflight("slot 1", 1, done1, 2*time.Second)
+
+	// Start slot 0 append, wait until it reaches the stalled server, then fire its deadline.
+	parent0, cancelParent0 := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelParent0()
+	ctx0, expire0, cancel0 := newTriggeredDeadlineContext(parent0)
+	defer cancel0()
+	w.nextSlot.Store(0)
+	done0 := make(chan AppendOutcome, 1)
+	appendWG.Add(1)
+	go func() {
+		defer appendWG.Done()
+		done0 <- r.Append(ctx0, dest, [][]byte{row})
+	}()
+	waitForSignal("slot 0", backend.firstSeen, done0, 3*time.Second)
+	waitForInflight("slot 0", 2, done0, 2*time.Second)
+
+	expire0()
+	out0 := waitForOutcome("slot 0", done0, 5*time.Second)
+	if !errors.Is(out0.Err, context.DeadlineExceeded) {
+		t.Fatalf("slot 0 timed-out append = %+v, want context.DeadlineExceeded", out0)
+	}
+	if out0.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("slot 0 timed-out verdict = %+v, want %s", out0.Verdict, LabelUncertainAck)
+	}
+	if _, _, _, timeouts, retirements := obs.snapshot(); timeouts != 1 || retirements != 1 {
+		t.Fatalf("after slot 0 timeout: timeouts=%d retirements=%d, want 1 and 1", timeouts, retirements)
+	}
+
+	// Verify the destination remains resident in Router (NOT interrupted/evicted).
+	r.mu.Lock()
+	curEntry := r.entries[dest]
+	r.mu.Unlock()
+	if curEntry != entry {
+		t.Fatalf("router entry was evicted/replaced on single-slot ack timeout: got %p, want %p", curEntry, entry)
+	}
+	if entry.clientCtx.Err() != nil {
+		t.Fatalf("entry.clientCtx canceled unexpectedly on non-stalled single-slot timeout: %v", entry.clientCtx.Err())
+	}
+
+	// Keep slot 1 held past the interrupt grace window to confirm the retirement
+	// timer was stopped and slot 1 was never torn down.
+	holdTimer := time.NewTimer(150 * time.Millisecond)
+	select {
+	case out1 := <-done1:
+		holdTimer.Stop()
+		t.Fatalf("slot 1 completed while held on server after slot 0 retired: %+v", out1)
+	case <-holdTimer.C:
+	}
+	releaseSecondOnce()
+
+	out1 := waitForOutcome("slot 1", done1, 5*time.Second)
+	if out1.Err != nil || out1.AcknowledgedRows != 1 {
+		t.Fatalf("slot 1 healthy sibling outcome = %+v, want 1 acknowledged row and nil error", out1)
+	}
+	if _, _, _, timeouts, retirements := obs.snapshot(); timeouts != 1 || retirements != 1 {
+		t.Fatalf("stream timeouts=%d retirements=%d, want 1 and 1 (only slot 0)", timeouts, retirements)
+	}
+	if got := backend.streamOpens.Load(); got != 2 {
+		t.Fatalf("streamOpens = %d, want 2 (healthy sibling must stay on its original stream)", got)
+	}
+
+	// Follow-up append on retired slot 0 must open a clean replacement stream on
+	// the SAME resident Router entry and managedwriter.Client.
+	backend.stallFirst.Store(false)
+	w.nextSlot.Store(0)
+	followCtx, followCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer followCancel()
+	outFollow := r.Append(followCtx, dest, [][]byte{row})
+	if outFollow.Err != nil || outFollow.AcknowledgedRows != 1 {
+		t.Fatalf("follow-up slot 0 append = %+v, want 1 acknowledged row", outFollow)
+	}
+	if got := backend.streamOpens.Load(); got != 3 {
+		t.Fatalf("after slot 0 recovery streamOpens = %d, want 3", got)
+	}
+	if got := clientCalls.Load(); got != 1 {
+		t.Fatalf("after slot 0 recovery clientCalls = %d, want 1 (same destination client)", got)
+	}
+}
+
 func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing.T) {
 	lis := bufconn.Listen(1 << 20)
 	backend := &storageWriteFake{mode: fakeAck}
