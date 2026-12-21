@@ -1247,6 +1247,9 @@ func TestHelmChartExposesExporterOptions(t *testing.T) {
 		if !slices.Contains(exporterConfigKeys(), key) {
 			t.Errorf("helmUnexposedExporterKeys lists %q, which is not an exporter option", key)
 		}
+		if strings.TrimSpace(helmUnexposedExporterKeys[key]) == "" {
+			t.Errorf("helmUnexposedExporterKeys[%q] must document why the key is not exposed in the Helm chart", key)
+		}
 	}
 }
 

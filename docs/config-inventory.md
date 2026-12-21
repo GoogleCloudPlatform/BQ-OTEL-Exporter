@@ -35,32 +35,34 @@ history before tagging is in `git log -S` over `config.go`.
   to an upstream Collector package.
 - **Since** is the first tagged release that accepted the key.
 - **Stability** is one of:
-  - `stable`: the key keeps its meaning and its default within the beta line.
-    A rename or removal goes through the deprecation mechanism described in
+  - `stable`: the key keeps its meaning and its default within the `v1.x` line
+    (additive-only changes). A rename or removal goes through the deprecation
+    mechanism described in
     [`docs/migration.md`](migration.md#configuration-keys): the old key keeps
     working with a startup `WARN` for at least one more release and is
     removed no earlier than two releases and six months later.
-  - `experimental`: a write-path tuning knob. Its default or bounds may be
-    retuned in any release, with a `CHANGELOG.md` entry; its name still follows
-    the deprecation path above (`N+2` releases and six months) if it is renamed
-    or removed. In the pre-freeze beta inventory, only the six
-    `write.backpressure.*` AIMD backpressure keys remain `experimental` so
-    their defaults and bounds can continue to be tuned against real Storage Write
-    API congestion telemetry alongside the `development`-stability AIMD
-    self-telemetry instruments in `metadata.yaml`
-    (`exporter_bigquery_backpressure_events`,
+  - `experimental`: a tuning knob or recently introduced opt-in feature whose
+    default, bounds, or output format may change in any release (recorded in
+    `CHANGELOG.md`) until it graduates to `stable`; its name still follows the
+    deprecation path above (`N+2` releases and six months) if it is renamed or
+    removed. Exactly 17 keys remain `experimental` at `v1.0.0`:
+    the six `write.backpressure.*` AIMD backpressure keys (retained so their
+    defaults and bounds can continue to be tuned against real Storage Write API
+    congestion telemetry alongside the `development`-stability AIMD
+    self-telemetry instruments in `metadata.yaml` —
+    `exporter_bigquery_backpressure_events`,
     `exporter_bigquery_backpressure_level`, and
-    `exporter_bigquery_effective_request_bytes`), while their key names remain
-    locked under the `N+2` release and six months deprecation protection in
-    [`docs/migration.md`](migration.md#configuration-keys).
-    A key added in `v0.5.0` or later may also start as `experimental`, as
-    `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
-    `redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
-    `redaction.max_json_parse_bytes`, `redaction.max_json_parse_depth`,
-    `routing.from_resource_attribute`, `routing.allowed_destinations`,
-    `routing.max_destinations`, and `routing.idle_ttl` do: its default, bounds,
-    or output format may change in any release, with a `CHANGELOG.md` entry,
-    until it is marked `stable`.
+    `exporter_bigquery_effective_request_bytes`), plus the 11 `v0.5.0` opt-in
+    keys that require real-world `v0.5.0`/`v1.0.0` production bake before
+    graduating to `stable` (`limits.on_oversize`, `redaction.hmac_key`,
+    `redaction.hmac_key_id`, `redaction.pseudonymize_keys`,
+    `redaction.parse_json_strings`, `redaction.max_json_parse_bytes`,
+    `redaction.max_json_parse_depth`, `routing.from_resource_attribute`,
+    `routing.allowed_destinations`, `routing.max_destinations`, and
+    `routing.idle_ttl`). All 17 key names remain locked under the `N+2` release
+    and six months deprecation protection in
+    [`docs/migration.md`](migration.md#configuration-keys); additive keys
+    introduced after `v1.0.0` may also start as `experimental`.
 
 ## Keys
 
@@ -194,7 +196,9 @@ history before tagging is in `git log -S` over `config.go`.
 Keys that have been renamed or removed. Each row corresponds to one entry in
 `deprecatedConfigKeys` (`config_deprecation.go`) and one section in
 [`docs/migration.md`](migration.md); the old key is accepted, with a startup
-`WARN`, until at least the release in the "Earliest removal" column.
+`WARN`, until at least the release in the "Earliest removal" column. At the
+`v1.0.0` GA freeze, 0 keys are deprecated or eligible for retirement under the
+`N+2` release and six months calendar floor.
 
 | Old key | Replacement | Deprecated in | Earliest removal | Migration anchor |
 | --- | --- | --- | --- | --- |

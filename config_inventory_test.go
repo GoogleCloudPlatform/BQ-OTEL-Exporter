@@ -226,10 +226,12 @@ func TestConfigInventoryGate(t *testing.T) {
 	anchors := markdownAnchors(readRepoFile(t, migrationGuideDoc))
 	require.NoError(t, errors.Join(checkConfigInventoryDoc(doc, liveByPath, configInventoryGolden, deprecatedConfigKeys, anchors)...))
 
-	// The count sentence in the prose must match the live table it describes.
+	// The count sentence in the prose must match the live table it describes,
+	// and every backticked config key in prose must exist on Config.
 	text := string(readRepoFile(t, configInventoryDoc))
 	stable, experimental := countLiveStability(liveByPath, configInventoryGolden)
 	require.NoError(t, checkConfigInventoryCounts(text, len(live), stable, experimental))
+	require.NoError(t, errors.Join(checkDocumentedConfigKeys(liveByPath, configInventoryDoc, text)...))
 
 	t.Run("rejects_stale_count_sentence", func(t *testing.T) {
 		// The live figures still appear elsewhere in the mutated document;
@@ -301,31 +303,64 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
 
+		extraV050Experimental := maps.Clone(configInventoryGolden)
+		extraV050Experimental["write.unlisted_v050_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, invText, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
+
+		extraV100Experimental := maps.Clone(configInventoryGolden)
+		extraV100Experimental["write.unlisted_v100_knob"] = configKeyGolden{Since: "v1.0.0", Stability: stabilityExperimental}
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, invText, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
+
+		silentlyGraduatedRouting := maps.Clone(configInventoryGolden)
+		silentlyGraduatedRouting["routing.max_destinations"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
+		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "routing.max_destinations")
+
 		futureExperimental := maps.Clone(configInventoryGolden)
-		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
+		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v1.1.0", Stability: stabilityExperimental}
 		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML))
 
-		// Mutate only inside the "- `experimental`:" bullet so table rows and
-		// intro prose cannot mask missing rationale or migration clauses.
-		bulletDroppedAIMD := mutateExperimentalBullet(t, invText, "AIMD", "adaptive")
+		// Mutate only inside the "- `experimental`:" and "- `stable`:" bullets so
+		// table rows and intro prose cannot mask missing rationale or migration clauses.
+		bulletDroppedAIMD := mutateStabilityBullet(t, invText, stabilityExperimental, "AIMD", "adaptive")
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedAIMD, metaYAML)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "AIMD")
 
-		bulletDroppedMigration := mutateExperimentalBullet(t, invText, "docs/migration.md", "CHANGELOG.md")
+		bulletDroppedMigration := mutateStabilityBullet(t, invText, stabilityExperimental, "docs/migration.md", "CHANGELOG.md")
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedMigration, metaYAML)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "docs/migration.md")
 
-		bulletDroppedNPlus2 := mutateExperimentalBullet(t, invText, "N+2", "N+1")
+		bulletDroppedNPlus2 := mutateStabilityBullet(t, invText, stabilityExperimental, "N+2", "N+1")
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedNPlus2, metaYAML)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "N+2")
 
-		bulletCorruptedMetric := mutateExperimentalBullet(t, invText, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
+		bulletDroppedRoutingKey := mutateStabilityBullet(t, invText, stabilityExperimental, "`routing.idle_ttl`", "`routing.removed`")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedRoutingKey, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "routing.idle_ttl")
+
+		bulletReintroducedOnlySix := mutateStabilityBullet(t, invText, stabilityExperimental, "17 keys remain `experimental` at `v1.0.0`", "only the six `write.backpressure.*` AIMD keys remain `experimental`")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletReintroducedOnlySix, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "only the six")
+
+		bulletCorruptedMetric := mutateStabilityBullet(t, invText, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletCorruptedMetric, metaYAML)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
+
+		stableRevertedToBeta := mutateStabilityBullet(t, invText, stabilityStable, "within the `v1.x` line", "within the beta line")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, stableRevertedToBeta, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "within the beta line")
 
 		metaBeta := strings.Replace(metaYAML, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
 		require.NotEqual(t, metaYAML, metaBeta)
@@ -390,11 +425,12 @@ func checkNoGraduatedExperimentalLabels(docName, content string) []error {
 	return errs
 }
 
-func extractExperimentalStabilityBullet(inventoryDoc string) (string, bool) {
+func extractStabilityBullet(inventoryDoc, label string) (string, bool) {
 	lines := strings.Split(normalizeEOL(inventoryDoc), "\n")
+	prefix := fmt.Sprintf("  - `%s`:", label)
 	start := -1
 	for i, line := range lines {
-		if strings.HasPrefix(line, "  - `experimental`:") {
+		if strings.HasPrefix(line, prefix) {
 			start = i
 			break
 		}
@@ -413,40 +449,61 @@ func extractExperimentalStabilityBullet(inventoryDoc string) (string, bool) {
 	return strings.Join(lines[start:end], "\n"), true
 }
 
-func mutateExperimentalBullet(t *testing.T, inventoryDoc, old, rep string) string {
+func mutateStabilityBullet(t *testing.T, inventoryDoc, label, old, rep string) string {
 	t.Helper()
-	bullet, ok := extractExperimentalStabilityBullet(inventoryDoc)
-	require.True(t, ok, "docs/config-inventory.md missing - `experimental`: bullet")
+	bullet, ok := extractStabilityBullet(inventoryDoc, label)
+	require.Truef(t, ok, "docs/config-inventory.md missing - `%s`: bullet", label)
 	mutatedBullet := strings.ReplaceAll(bullet, old, rep)
-	require.NotEqual(t, bullet, mutatedBullet, "mutation %q -> %q did not change experimental bullet", old, rep)
+	require.NotEqual(t, bullet, mutatedBullet, "mutation %q -> %q did not change %s bullet", old, rep, label)
 	return strings.Replace(normalizeEOL(inventoryDoc), bullet, mutatedBullet, 1)
 }
 
-func isPreV050Since(since string) bool {
+func isAtOrBeforeV100Since(since string) bool {
 	ver, ok := strings.CutPrefix(since, "v")
 	if !ok {
 		return true
 	}
 	parts := strings.Split(ver, ".")
-	if len(parts) < 2 {
+	if len(parts) != 3 {
 		return true
 	}
 	major, err1 := strconv.Atoi(parts[0])
 	minor, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil {
 		return true
 	}
-	return major == 0 && minor < 5
+	return major < 1 || (major == 1 && minor == 0 && patch == 0)
 }
 
 func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventoryDoc, metadataYAML string) []error {
-	settledExperimentalKeys := map[string]bool{
-		"write.backpressure.enabled":               true,
-		"write.backpressure.min_request_bytes":     true,
-		"write.backpressure.min_inflight_requests": true,
-		"write.backpressure.decrease_factor":       true,
-		"write.backpressure.recovery_interval":     true,
-		"write.backpressure.latency_threshold":     true,
+	settledAIMDExperimentalKeys := []string{
+		"write.backpressure.enabled",
+		"write.backpressure.min_request_bytes",
+		"write.backpressure.min_inflight_requests",
+		"write.backpressure.decrease_factor",
+		"write.backpressure.recovery_interval",
+		"write.backpressure.latency_threshold",
+	}
+	settledV050ExperimentalKeys := []string{
+		"limits.on_oversize",
+		"redaction.hmac_key",
+		"redaction.hmac_key_id",
+		"redaction.pseudonymize_keys",
+		"redaction.parse_json_strings",
+		"redaction.max_json_parse_bytes",
+		"redaction.max_json_parse_depth",
+		"routing.from_resource_attribute",
+		"routing.allowed_destinations",
+		"routing.max_destinations",
+		"routing.idle_ttl",
+	}
+	settledExperimentalKeys := make(map[string]bool, len(settledAIMDExperimentalKeys)+len(settledV050ExperimentalKeys))
+	for _, k := range settledAIMDExperimentalKeys {
+		settledExperimentalKeys[k] = true
+	}
+	for _, k := range settledV050ExperimentalKeys {
+		settledExperimentalKeys[k] = true
 	}
 	aimdMetrics := []string{
 		"exporter_bigquery_backpressure_events",
@@ -465,30 +522,45 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 			errs = append(errs, fmt.Errorf("transport key %s must have stability %q, got %q", key, stabilityStable, g.Stability))
 		}
 	}
-	for key := range settledExperimentalKeys {
+	for _, key := range append(slices.Clone(settledAIMDExperimentalKeys), settledV050ExperimentalKeys...) {
 		g, ok := golden[key]
 		if !ok {
-			errs = append(errs, fmt.Errorf("settled AIMD key %s missing from configInventoryGolden", key))
+			errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s missing from configInventoryGolden", key))
 			continue
 		}
 		if g.Stability != stabilityExperimental {
-			errs = append(errs, fmt.Errorf("AIMD key %s must retain stability %q, got %q", key, stabilityExperimental, g.Stability))
+			errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s must retain stability %q, got %q", key, stabilityExperimental, g.Stability))
 		}
 	}
 	for _, path := range sortedPaths(golden) {
 		g := golden[path]
-		if g.Stability == stabilityExperimental && !settledExperimentalKeys[path] && isPreV050Since(g.Since) {
-			errs = append(errs, fmt.Errorf("unexpected pre-v0.5.0 experimental key %s (since %s); only the 6 write.backpressure.* AIMD keys may remain experimental at beta freeze", path, g.Since))
+		if g.Stability == stabilityExperimental && !settledExperimentalKeys[path] && isAtOrBeforeV100Since(g.Since) {
+			errs = append(errs, fmt.Errorf("unexpected <=v1.0.0 experimental key %s (since %s); only the 17 settled v1.0.0 experimental keys may remain experimental at GA freeze", path, g.Since))
 		}
 	}
 
-	bullet, ok := extractExperimentalStabilityBullet(inventoryDoc)
+	stableBullet, ok := extractStabilityBullet(inventoryDoc, stabilityStable)
+	if !ok {
+		errs = append(errs, fmt.Errorf("%s missing - `stable`: bullet under Stability", configInventoryDoc))
+	} else {
+		stableNorm := strings.Join(strings.Fields(stableBullet), " ")
+		if !strings.Contains(stableNorm, "v1.x") {
+			errs = append(errs, fmt.Errorf("%s - `stable`: bullet must state the v1.x compatibility guarantee", configInventoryDoc))
+		}
+		if strings.Contains(strings.ToLower(stableNorm), "within the beta line") {
+			errs = append(errs, fmt.Errorf("%s - `stable`: bullet must not retain stale \"within the beta line\" wording", configInventoryDoc))
+		}
+	}
+
+	bullet, ok := extractStabilityBullet(inventoryDoc, stabilityExperimental)
 	if !ok {
 		errs = append(errs, fmt.Errorf("%s missing - `experimental`: bullet under Stability", configInventoryDoc))
 		return errs
 	}
 	bulletNorm := strings.Join(strings.Fields(bullet), " ")
-	for _, want := range append([]string{
+	wantTokens := []string{
+		"v1.0.0",
+		"17",
 		"write.backpressure.*",
 		"AIMD",
 		"development",
@@ -496,13 +568,23 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 		"docs/migration.md",
 		"N+2",
 		"six months",
-	}, aimdMetrics...) {
+	}
+	wantTokens = append(wantTokens, aimdMetrics...)
+	wantTokens = append(wantTokens, settledV050ExperimentalKeys...)
+	for _, want := range wantTokens {
 		if !strings.Contains(bulletNorm, want) {
 			errs = append(errs, fmt.Errorf("%s - `experimental`: bullet missing %q", configInventoryDoc, want))
 		}
 	}
-	if strings.Contains(strings.ToLower(bulletNorm), "minor release") {
+	lowerBullet := strings.ToLower(bulletNorm)
+	if strings.Contains(lowerBullet, "minor release") {
 		errs = append(errs, fmt.Errorf("%s - `experimental`: bullet must not promise minor-release floor (policy counts releases per config_deprecation.go)", configInventoryDoc))
+	}
+	if strings.Contains(lowerBullet, "a write-path tuning knob.") {
+		errs = append(errs, fmt.Errorf("%s - `experimental`: bullet must not retain stale narrow \"a write-path tuning knob.\" definition", configInventoryDoc))
+	}
+	if strings.Contains(lowerBullet, "only the six") {
+		errs = append(errs, fmt.Errorf("%s - `experimental`: bullet must not contradict the v1.0.0 17-key inventory with \"only the six\"", configInventoryDoc))
 	}
 
 	var meta struct {

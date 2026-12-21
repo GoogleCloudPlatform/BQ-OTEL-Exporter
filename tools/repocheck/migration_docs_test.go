@@ -406,6 +406,26 @@ func experimentalKeyDeprecationProblems(doc string) []string {
 	if strings.Contains(strings.ToLower(paraNorm), "without deprecation") {
 		problems = append(problems, "docs/migration.md ### Policy experimental paragraph must not allow removal without deprecation")
 	}
+	if strings.Contains(strings.ToLower(policyNorm), "only the six aimd backpressure keys") {
+		problems = append(problems, `docs/migration.md ### Policy must not contradict the 17-key v1.0.0 experimental inventory with "only the six AIMD backpressure keys"`)
+	}
+	for _, key := range []string{
+		"`limits.on_oversize`",
+		"`redaction.hmac_key`",
+		"`redaction.hmac_key_id`",
+		"`redaction.pseudonymize_keys`",
+		"`redaction.parse_json_strings`",
+		"`redaction.max_json_parse_bytes`",
+		"`redaction.max_json_parse_depth`",
+		"`routing.from_resource_attribute`",
+		"`routing.allowed_destinations`",
+		"`routing.max_destinations`",
+		"`routing.idle_ttl`",
+	} {
+		if !strings.Contains(policyNorm, key) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md ### Policy missing v0.5.0 experimental key %s", key))
+		}
+	}
 	return problems
 }
 
@@ -459,10 +479,22 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			rep:      "counts minor releases",
 			wantSubs: "minor releases",
 		},
+		{
+			name:     "missing_routing_from_resource_attribute",
+			old:      "`routing.from_resource_attribute`",
+			rep:      "`routing.removed`",
+			wantSubs: "`routing.from_resource_attribute`",
+		},
+		{
+			name:     "reintroduced_only_six_contradiction",
+			old:      "six AIMD backpressure keys",
+			rep:      "only the six AIMD backpressure keys",
+			wantSubs: "only the six AIMD backpressure keys",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mutated string
-			if tc.name == "reintroduced_minor_releases_wording" {
+			if tc.name == "reintroduced_minor_releases_wording" || tc.name == "missing_routing_from_resource_attribute" || tc.name == "reintroduced_only_six_contradiction" {
 				mutated = strings.Replace(doc, tc.old, tc.rep, 1)
 			} else {
 				_, expPara, errMsg := extractPolicySectionAndExperimentalPara(doc)
@@ -515,4 +547,236 @@ func extractSQLCodeBlocks(md string) []string {
 		buf.WriteByte('\n')
 	}
 	return blocks
+}
+
+var (
+	migrationHeadingRe        = regexp.MustCompile(`^#{1,6}\s+(.*?)\s*$`)
+	migrationAnchorDropRe     = regexp.MustCompile(`[^a-z0-9 _-]`)
+	migrationAnchorSpaceRe    = regexp.MustCompile(` `)
+)
+
+func extractH3Section(doc, heading string) (string, bool) {
+	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	marker := heading + "\n"
+	idx := strings.Index(doc, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := doc[idx+len(marker):]
+	if nextH3 := strings.Index(rest, "\n### "); nextH3 >= 0 {
+		rest = rest[:nextH3]
+	}
+	if nextH2 := strings.Index(rest, "\n## "); nextH2 >= 0 {
+		rest = rest[:nextH2]
+	}
+	return rest, true
+}
+
+func markdownHeadingAnchors(doc string) map[string]struct{} {
+	out := make(map[string]struct{})
+	seen := make(map[string]int)
+	inFence := false
+	for line := range strings.SplitSeq(strings.ReplaceAll(doc, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		m := migrationHeadingRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		title := strings.ReplaceAll(m[1], "`", "")
+		slug := migrationAnchorDropRe.ReplaceAllString(strings.ToLower(title), "")
+		slug = migrationAnchorSpaceRe.ReplaceAllString(slug, "-")
+		if n := seen[slug]; n > 0 {
+			out[fmt.Sprintf("%s-%d", slug, n)] = struct{}{}
+		} else {
+			out[slug] = struct{}{}
+		}
+		seen[slug]++
+	}
+	return out
+}
+
+func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, contribDoc, stagingDoc string) []string {
+	var problems []string
+
+	gaSec, ok := extractH3Section(migrationDoc, "### v1.0.0 GA configuration freeze and deprecation audit")
+	if !ok {
+		problems = append(problems, `docs/migration.md missing heading "### v1.0.0 GA configuration freeze and deprecation audit"`)
+	} else {
+		gaNorm := strings.Join(strings.Fields(gaSec), " ")
+		for _, want := range []string{
+			"122",
+			"105",
+			"17",
+			"0",
+			"`deprecatedConfigKeys`",
+			"N+2",
+			"six months",
+			"(config-inventory.md)",
+		} {
+			if !strings.Contains(gaNorm, want) {
+				problems = append(problems, fmt.Sprintf("docs/migration.md GA freeze section missing %q", want))
+			}
+		}
+		if strings.Contains(strings.ToLower(gaNorm), "minor release") {
+			problems = append(problems, `docs/migration.md GA freeze section must not say "minor release"`)
+		}
+	}
+
+	embedSec, ok := extractH3Section(migrationDoc, "### Upstream 0.x Collector pass-through boundary")
+	if !ok {
+		problems = append(problems, `docs/migration.md missing heading "### Upstream 0.x Collector pass-through boundary"`)
+	} else {
+		embedNorm := strings.Join(strings.Fields(embedSec), " ")
+		for _, want := range []string{
+			"`TimeoutSettings`",
+			"`exporterhelper.TimeoutConfig`",
+			"`QueueSettings`",
+			"`configoptional.Optional[exporterhelper.QueueBatchConfig]`",
+			"`BackOffConfig`",
+			"`configretry.BackOffConfig`",
+			"0.x",
+			"v1.x",
+			"`./scripts/check_apidiff.sh`",
+		} {
+			if !strings.Contains(embedNorm, want) {
+				problems = append(problems, fmt.Sprintf("docs/migration.md upstream pass-through boundary section missing %q", want))
+			}
+		}
+		type crossLink struct {
+			targetFile string
+			link       string
+			anchor     string
+			anchors    map[string]struct{}
+		}
+		contribAnchors := markdownHeadingAnchors(contribDoc)
+		stagingAnchors := markdownHeadingAnchors(stagingDoc)
+		for _, cl := range []crossLink{
+			{
+				targetFile: "CONTRIBUTING.md",
+				link:       "(../CONTRIBUTING.md#go-module-api-and-0x-collector-embeds)",
+				anchor:     "go-module-api-and-0x-collector-embeds",
+				anchors:    contribAnchors,
+			},
+			{
+				targetFile: "CONTRIBUTING.md",
+				link:       "(../CONTRIBUTING.md#upstream-collector-pass-through-boundary)",
+				anchor:     "upstream-collector-pass-through-boundary",
+				anchors:    contribAnchors,
+			},
+			{
+				targetFile: "docs/upstream/contrib-pr-staging.md",
+				link:       "(upstream/contrib-pr-staging.md#design-of-the-wrapper)",
+				anchor:     "design-of-the-wrapper",
+				anchors:    stagingAnchors,
+			},
+			{
+				targetFile: "docs/upstream/contrib-pr-staging.md",
+				link:       "(upstream/contrib-pr-staging.md#risks)",
+				anchor:     "risks",
+				anchors:    stagingAnchors,
+			},
+		} {
+			if !strings.Contains(embedNorm, cl.link) {
+				problems = append(problems, fmt.Sprintf("docs/migration.md upstream pass-through boundary section missing cross-link %q", cl.link))
+			}
+			if _, exists := cl.anchors[cl.anchor]; !exists {
+				problems = append(problems, fmt.Sprintf("cross-link target %s missing heading anchor #%s", cl.targetFile, cl.anchor))
+			}
+		}
+	}
+
+	return problems
+}
+
+func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
+	migrationDoc := testsupport.ReadRepoText(t, filepath.Join("docs", "migration.md"))
+	contribDoc := testsupport.ReadRepoText(t, "CONTRIBUTING.md")
+	stagingDoc := testsupport.ReadRepoText(t, filepath.Join("docs", "upstream", "contrib-pr-staging.md"))
+
+	for _, p := range v1_0_0GAFreezeAndEmbedProblems(migrationDoc, contribDoc, stagingDoc) {
+		t.Error(p)
+	}
+
+	t.Run("rejects_mutations", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			target   string // "migration", "contrib", or "staging"
+			old, rep string
+			wantSubs string
+		}{
+			{
+				name:     "missing_ga_freeze_heading",
+				target:   "migration",
+				old:      "### v1.0.0 GA configuration freeze and deprecation audit",
+				rep:      "### Legacy configuration notes",
+				wantSubs: "### v1.0.0 GA configuration freeze and deprecation audit",
+			},
+			{
+				name:     "missing_timeout_embed_type",
+				target:   "migration",
+				old:      "`exporterhelper.TimeoutConfig`",
+				rep:      "`Timeout`",
+				wantSubs: "`exporterhelper.TimeoutConfig`",
+			},
+			{
+				name:     "missing_contrib_boundary_link",
+				target:   "migration",
+				old:      "(../CONTRIBUTING.md#upstream-collector-pass-through-boundary)",
+				rep:      "(../CONTRIBUTING.md#policy)",
+				wantSubs: "../CONTRIBUTING.md#upstream-collector-pass-through-boundary",
+			},
+			{
+				name:     "broken_contrib_target_heading",
+				target:   "contrib",
+				old:      "#### Upstream Collector pass-through boundary",
+				rep:      "#### Upstream Collector renamed section",
+				wantSubs: "#upstream-collector-pass-through-boundary",
+			},
+			{
+				name:     "broken_staging_target_heading",
+				target:   "staging",
+				old:      "## Design of the wrapper",
+				rep:      "## Wrapper overview",
+				wantSubs: "#design-of-the-wrapper",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mDoc, cDoc, sDoc := migrationDoc, contribDoc, stagingDoc
+				switch tc.target {
+				case "migration":
+					mDoc = strings.Replace(mDoc, tc.old, tc.rep, 1)
+					if mDoc == migrationDoc {
+						t.Fatalf("mutation %s did not change docs/migration.md", tc.name)
+					}
+				case "contrib":
+					cDoc = strings.Replace(cDoc, tc.old, tc.rep, 1)
+					if cDoc == contribDoc {
+						t.Fatalf("mutation %s did not change CONTRIBUTING.md", tc.name)
+					}
+				case "staging":
+					sDoc = strings.Replace(sDoc, tc.old, tc.rep, 1)
+					if sDoc == stagingDoc {
+						t.Fatalf("mutation %s did not change docs/upstream/contrib-pr-staging.md", tc.name)
+					}
+				}
+				problems := v1_0_0GAFreezeAndEmbedProblems(mDoc, cDoc, sDoc)
+				found := false
+				for _, p := range problems {
+					if strings.Contains(p, tc.wantSubs) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+				}
+			})
+		}
+	})
 }

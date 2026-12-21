@@ -5,8 +5,12 @@ package bigqueryexporter
 
 import (
 	"context"
+	"fmt"
+	"go/parser"
+	"go/token"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -552,4 +556,165 @@ func TestNestedStringMap(t *testing.T) {
 	_, err = lookupConfigField(root, "write.no_such_field")
 	require.Error(t, err)
 	assert.Equal(t, "write::keepalive::time", confmapKey("write.keepalive.time"))
+}
+
+func compareReleases(a, b string) (int, error) {
+	pa, err := parseRelease(a)
+	if err != nil {
+		return 0, fmt.Errorf("release %q: %w", a, err)
+	}
+	pb, err := parseRelease(b)
+	if err != nil {
+		return 0, fmt.Errorf("release %q: %w", b, err)
+	}
+	for i := range pa {
+		if pa[i] < pb[i] {
+			return -1, nil
+		}
+		if pa[i] > pb[i] {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func isCalendarFloorMet(deprecatedAt, targetAt time.Time) bool {
+	return !targetAt.Before(deprecatedAt.AddDate(0, 6, 0))
+}
+
+func evaluateDeprecationRemovals(rules []deprecatedConfigKey, targetRelease string, targetDate time.Time, releaseDates map[string]time.Time) ([]deprecatedConfigKey, error) {
+	if err := validateDeprecationRules(rules); err != nil {
+		return nil, err
+	}
+	if _, err := parseRelease(targetRelease); err != nil {
+		return nil, fmt.Errorf("targetRelease %q: %w", targetRelease, err)
+	}
+	var eligible []deprecatedConfigKey
+	for _, r := range rules {
+		cmp, err := compareReleases(targetRelease, r.RemovalEarliest)
+		if err != nil {
+			return nil, err
+		}
+		if cmp < 0 {
+			continue
+		}
+		depDate, ok := releaseDates[r.DeprecatedIn]
+		if !ok {
+			return nil, fmt.Errorf("deprecation rule %q: missing release date for DeprecatedIn %s", r.OldPath, r.DeprecatedIn)
+		}
+		if isCalendarFloorMet(depDate, targetDate) {
+			eligible = append(eligible, r)
+		}
+	}
+	return eligible, nil
+}
+
+func findDeprecatedDocComments(filename string, src any) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+	var hits []string
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			pos := fset.Position(c.Pos())
+			for offset, rawLine := range strings.Split(c.Text, "\n") {
+				line := strings.TrimSpace(rawLine)
+				line = strings.TrimPrefix(line, "//")
+				line = strings.TrimPrefix(line, "/*")
+				line = strings.TrimSuffix(line, "*/")
+				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*"))
+				if strings.HasPrefix(strings.ToLower(line), "deprecated:") {
+					hits = append(hits, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line+offset, line))
+				}
+			}
+		}
+	}
+	slices.Sort(hits)
+	return hits, nil
+}
+
+// TestV1_0_0GADeprecationRetirementAudit certifies that no configuration key
+// in deprecatedConfigKeys or config.go is eligible for removal at v1.0.0 under
+// the N+2 release and six-month calendar deprecation floor, and proves the
+// evaluator fails closed on eligible or under-specified rules.
+func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
+	v1ReleaseDate := time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)
+
+	require.Empty(t, deprecatedConfigKeys, "v1.0.0 GA audit expects zero registered deprecated config keys")
+	eligible, err := evaluateDeprecationRemovals(deprecatedConfigKeys, "v1.0.0", v1ReleaseDate, nil)
+	require.NoError(t, err)
+	assert.Empty(t, eligible, "zero keys are eligible for retirement at v1.0.0")
+
+	hits, err := findDeprecatedDocComments("config.go", nil)
+	require.NoError(t, err)
+	assert.Empty(t, hits, "config.go must have zero unretired Deprecated: comments at v1.0.0")
+
+	v040ToV100 := deprecatedConfigKey{
+		OldPath:         "write.legacy_pool_size",
+		NewPath:         "write.stream_pool_size",
+		DeprecatedIn:    "v0.4.0",
+		RemovalEarliest: "v1.0.0",
+		Anchor:          "writelegacy_pool_size--writestream_pool_size-deprecated-in-v040",
+	}
+
+	t.Run("eligible_at_v1_0_0_when_both_floors_met", func(t *testing.T) {
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, dates)
+		require.NoError(t, err)
+		assert.Equal(t, []deprecatedConfigKey{v040ToV100}, got)
+	})
+
+	t.Run("retained_when_calendar_floor_under_six_months", func(t *testing.T) {
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.July, 15, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("retained_before_removal_earliest", func(t *testing.T) {
+		later := v040ToV100
+		later.RemovalEarliest = "v1.1.0"
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{later}, "v1.0.0", v1ReleaseDate, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("missing_release_date_fails_closed", func(t *testing.T) {
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, map[string]time.Time{})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "v0.4.0")
+	})
+
+	t.Run("enforces_n_plus_2_rule_before_evaluating", func(t *testing.T) {
+		tooSoon := v040ToV100
+		tooSoon.DeprecatedIn = "v0.5.0"
+		tooSoon.RemovalEarliest = "v0.5.1"
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{tooSoon}, "v1.0.0", v1ReleaseDate, map[string]time.Time{
+			"v0.5.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "at least 2 required")
+	})
+
+	t.Run("detects_deprecated_doc_comment_in_config_ast", func(t *testing.T) {
+		src := `package bigqueryexporter
+type syntheticConfig struct {
+	// Deprecated: use StreamPoolSize instead.
+	LegacyPoolSize int
+}
+`
+		got, err := findDeprecatedDocComments("synthetic_config.go", src)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], "Deprecated: use StreamPoolSize instead.")
+	})
 }
