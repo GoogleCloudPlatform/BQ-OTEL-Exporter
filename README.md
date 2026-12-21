@@ -493,8 +493,7 @@ exporters:
   and exact unescaped configured key names intact against cross-field value
   patterns that start at the key or at the JSON syntax before it (a
   `blocked_value_patterns` regex that directly matches the key name itself
-  still masks it). Malformed, oversized, or over-depth strings fall back to
-  whole-string `redaction.blocked_value_patterns` scrubbing.
+  still masks it).
 - **Backfill and Helm.** `bq-otel-backfill` has no CLI flags for these keys and
   reads them from `-config` YAML; the Helm chart does not expose them yet.
 

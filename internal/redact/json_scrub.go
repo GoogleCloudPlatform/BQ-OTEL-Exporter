@@ -176,22 +176,51 @@ type jsonSpanTarget struct {
 	protectedKey bool
 }
 
+const (
+	// jsonMatchAllocBytes charges each regexp match interval against
+	// jsonParseArena. Go's regexp.FindAllStringIndex allocates a [2]int per
+	// match plus amortized [][]int slice growth (~112-140 B/match total).
+	jsonMatchAllocBytes = 128
+	// jsonNodeAllocBytes charges each parsed AST node or object member and its
+	// corresponding Pass B/C target metadata against jsonParseArena.
+	jsonNodeAllocBytes = 32
+	// jsonRangeAllocBytes charges each intRange coverage or canonical span entry
+	// (2 x int32) against jsonParseArena.
+	jsonRangeAllocBytes = 8
+)
+
 // jsonParseArena holds flat slices reused across nested JSON string parses
 // within a single root scrubJSON call so nested string arrays avoid per-leaf
-// decoder allocations, plus a cumulative allocation budget for nested re-encodes.
+// decoder allocations, plus a cumulative allocation budget covering decoded
+// strings, AST/target metadata, bounded regex matches, canonical copies,
+// coverage slices, and nested re-encodes.
 type jsonParseArena struct {
-	nodes         []jsonNode
-	members       []jsonMember
-	scratch       []byte
-	allocBytes    int
-	maxAllocBytes int
+	nodes           []jsonNode
+	members         []jsonMember
+	scratch         []byte
+	rawCovScratch   []intRange
+	rawAllowScratch []intRange
+	allocBytes      int
+	maxAllocBytes   int
+	exhausted       bool
+}
+
+func (a *jsonParseArena) remainingAlloc() int {
+	if a == nil || a.maxAllocBytes <= 0 {
+		return math.MaxInt
+	}
+	if a.exhausted || a.allocBytes >= a.maxAllocBytes {
+		return 0
+	}
+	return a.maxAllocBytes - a.allocBytes
 }
 
 func (a *jsonParseArena) reserveAlloc(n int) bool {
 	if a == nil || a.maxAllocBytes <= 0 || n <= 0 {
 		return true
 	}
-	if n > a.maxAllocBytes-a.allocBytes {
+	if a.exhausted || n > a.maxAllocBytes-a.allocBytes {
+		a.exhausted = true
 		return false
 	}
 	a.allocBytes += n
@@ -272,6 +301,9 @@ func isJSONSpace(b byte) bool {
 }
 
 func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply, needInnerCov, isNested bool, maxOutBytes, nestedMaxOut int, c *counts, arena *jsonParseArena) (out string, changed, handled bool, innerCov innerJSONCoverage, budgetExceeded bool) {
+	if arena != nil && arena.exhausted {
+		return "", true, true, innerJSONCoverage{}, true
+	}
 	// Zero-allocation fast path for empty containers "{}" / "[]" (only when no
 	// value pattern matches them) and quote-free JSON containers (no object
 	// keys, no string leaves, no escapes).
@@ -306,61 +338,125 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	if !ok {
 		arena.nodes = arena.nodes[:nodeMark]
 		arena.members = arena.members[:memberMark]
+		if p.budgetExceeded {
+			return "", true, true, innerJSONCoverage{}, true
+		}
 		return "", false, false, innerJSONCoverage{}, false
+	}
+	astEntries := (len(arena.nodes) - nodeMark) + (len(arena.members) - memberMark)
+	if !arena.reserveAlloc(astEntries * jsonNodeAllocBytes) {
+		arena.nodes = arena.nodes[:nodeMark]
+		arena.members = arena.members[:memberMark]
+		return "", true, true, innerJSONCoverage{}, true
 	}
 
 	skipValuePattern := r.valuePattern == nil
 	rawNoMatch := skipValuePattern
 	var rawMatches [][]int
+	rawMatchesComputed := skipValuePattern
 	if !skipValuePattern {
-		rawMatches = r.findValuePatternMatches(s)
-		if len(rawMatches) == 0 {
+		if !r.valuePatternMatches(s) {
 			rawNoMatch = true
+			rawMatchesComputed = true
 			if r.valuePatternAnchorFree && !p.hasEscapes {
 				skipValuePattern = true
+			}
+		} else if r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty && p.unescapedTokens >= 16 {
+			// Precompute rawMatches only when this level has enough unescaped
+			// leaves/keys to benefit from O(1) skip checks in Pass A; wrapper
+			// containers (e.g. ["..."] or {"payload":"..."}) defer rawMatches
+			// until Pass C so ancestor match slices never accumulate across
+			// nested recursion.
+			var exceeded bool
+			rawMatches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+			if exceeded {
+				arena.nodes = arena.nodes[:nodeMark]
+				arena.members = arena.members[:memberMark]
+				return "", true, true, innerJSONCoverage{}, true
+			}
+			rawMatchesComputed = true
+			if len(rawMatches) == 0 {
+				rawNoMatch = true
+				if !p.hasEscapes {
+					skipValuePattern = true
+				}
 			}
 		}
 	}
 
 	ctx := jsonScrubCtx{
-		r:                r,
-		s:                s,
-		apply:            apply,
-		counts:           c,
-		arena:            arena,
-		jsonMask:         r.jsonMaskText(),
-		skipValuePattern: skipValuePattern,
-		rawNoMatch:       rawNoMatch,
-		canSkipUnescaped: !rawNoMatch && r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty,
-		rawMatches:       rawMatches,
-		collectTargets:   apply && (!rawNoMatch || p.hasNonCanonEscapes || needInnerCov),
-		needInnerCov:     apply && needInnerCov,
-		maxOutBytes:      maxOutBytes,
-		nestedMaxOut:     nestedMaxOut,
-		projectedLen:     len(s),
+		r:                  r,
+		s:                  s,
+		apply:              apply,
+		counts:             c,
+		arena:              arena,
+		jsonMask:           r.jsonMaskText(),
+		skipValuePattern:   skipValuePattern,
+		rawNoMatch:         rawNoMatch,
+		canSkipUnescaped:   !rawNoMatch && rawMatchesComputed && r.valuePatternAnchorFree && !r.valuePatternMatchesEmpty,
+		rawMatches:         rawMatches,
+		rawMatchesComputed: rawMatchesComputed,
+		collectTargets:     apply && (!rawNoMatch || p.hasNonCanonEscapes || needInnerCov),
+		needInnerCov:       apply && needInnerCov,
+		maxOutBytes:        maxOutBytes,
+		nestedMaxOut:       nestedMaxOut,
+		projectedLen:       len(s),
 	}
+	rawMatches = nil
 
 	// Pass A: single O(N) AST walk applying BlockedKeys, PseudonymizeKeys,
 	// leaf regex / nested JSON scrubbing, while collecting unprotected leaf,
 	// key, and empty-container spans in source order.
 	modified := ctx.scrubNode(rootIdx, remDepth)
 	if !apply {
+		if ctx.budgetExceeded || arena.exhausted {
+			ctx.rawMatches = nil
+			arena.nodes = arena.nodes[:nodeMark]
+			arena.members = arena.members[:memberMark]
+			return "", true, true, innerJSONCoverage{}, true
+		}
 		if modified {
+			ctx.rawMatches = nil
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
 			return "", true, true, innerJSONCoverage{}, false
 		}
-		if !ctx.rawNoMatch && len(ctx.rawMatches) > 0 {
-			if ctx.hasRawCoverageHit(rootIdx) {
+		if !ctx.rawNoMatch {
+			hasRaw, exceeded := ctx.ensureRawMatches()
+			if exceeded {
+				ctx.rawMatches = nil
+				arena.nodes = arena.nodes[:nodeMark]
+				arena.members = arena.members[:memberMark]
+				return "", true, true, innerJSONCoverage{}, true
+			}
+			if hasRaw && ctx.hasRawCoverageHit(rootIdx) {
+				ctx.rawMatches = nil
 				arena.nodes = arena.nodes[:nodeMark]
 				arena.members = arena.members[:memberMark]
 				return "", true, true, innerJSONCoverage{}, false
 			}
 		}
+		ctx.rawMatches = nil
 		if !ctx.skipValuePattern && p.hasNonCanonEscapes {
+			if !arena.reserveAlloc(len(ctx.s) + astEntries*jsonRangeAllocBytes) {
+				arena.nodes = arena.nodes[:nodeMark]
+				arena.members = arena.members[:memberMark]
+				return "", true, true, innerJSONCoverage{}, true
+			}
 			canon, canonSpans, _, canonChanged := ctx.buildCanonicalJSON(rootIdx, false)
+			if len(canon) > len(ctx.s) && !arena.reserveAlloc(len(canon)-len(ctx.s)) {
+				arena.nodes = arena.nodes[:nodeMark]
+				arena.members = arena.members[:memberMark]
+				return "", true, true, innerJSONCoverage{}, true
+			}
 			if canonChanged {
-				if canonMatches := r.findValuePatternMatches(canon); len(canonMatches) > 0 && spansOverlapMatches(canonSpans, canonMatches) {
+				canonMatches, exceeded := r.findValuePatternMatchesBounded(canon, arena)
+				if exceeded {
+					arena.nodes = arena.nodes[:nodeMark]
+					arena.members = arena.members[:memberMark]
+					return "", true, true, innerJSONCoverage{}, true
+				}
+				if len(canonMatches) > 0 && spansOverlapMatches(canonSpans, canonMatches) {
 					arena.nodes = arena.nodes[:nodeMark]
 					arena.members = arena.members[:memberMark]
 					return "", true, true, innerJSONCoverage{}, false
@@ -372,19 +468,14 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		return "", false, true, innerJSONCoverage{}, false
 	}
 
-	if ctx.budgetExceeded {
+	if ctx.budgetExceeded || arena.exhausted {
+		ctx.rawMatches = nil
 		arena.nodes = arena.nodes[:nodeMark]
 		arena.members = arena.members[:memberMark]
 		return "", true, true, innerJSONCoverage{}, true
 	}
 
-	hasActiveTarget := false
-	for i := range ctx.targets {
-		if ctx.targets[i].editState != targetFullMask {
-			hasActiveTarget = true
-			break
-		}
-	}
+	hasActiveTarget := ctx.hasActiveTarget()
 
 	// Pass B: single O(N + M + T) canonical decoded JSON coverage sweep when s
 	// contains non-canonical escapes (such as \uXXXX or \/), catching patterns
@@ -392,11 +483,31 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	// before the raw sweep lets a wider canonical match subsume narrower raw
 	// escape-artifact matches without double-counting counts.values.
 	if !ctx.skipValuePattern && p.hasNonCanonEscapes && hasActiveTarget {
+		if !arena.reserveAlloc(len(ctx.s) + astEntries*jsonRangeAllocBytes) {
+			ctx.rawMatches = nil
+			arena.nodes = arena.nodes[:nodeMark]
+			arena.members = arena.members[:memberMark]
+			return "", true, true, innerJSONCoverage{}, true
+		}
 		canon, canonSpans, canonValid, canonChanged := ctx.buildCanonicalJSON(rootIdx, true)
+		if len(canon) > len(ctx.s) && !arena.reserveAlloc(len(canon)-len(ctx.s)) {
+			ctx.rawMatches = nil
+			arena.nodes = arena.nodes[:nodeMark]
+			arena.members = arena.members[:memberMark]
+			return "", true, true, innerJSONCoverage{}, true
+		}
 		if canonChanged {
-			if canonMatches := r.findValuePatternMatches(canon); len(canonMatches) > 0 {
+			canonMatches, exceeded := r.findValuePatternMatchesBounded(canon, arena)
+			if exceeded {
+				ctx.rawMatches = nil
+				arena.nodes = arena.nodes[:nodeMark]
+				arena.members = arena.members[:memberMark]
+				return "", true, true, innerJSONCoverage{}, true
+			}
+			if len(canonMatches) > 0 {
 				if ctx.applyCoverageSweep(canon, canonMatches, canonSpans, canonValid) {
 					modified = true
+					hasActiveTarget = ctx.hasActiveTarget()
 				}
 			}
 		}
@@ -407,16 +518,31 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	// spans already fully covered by Pass A or Pass B) is upgraded to
 	// ctx.jsonMask while BlockedKeys masks and PseudonymizeKeys HMAC digests
 	// remain protected.
-	if !ctx.rawNoMatch && hasActiveTarget && len(ctx.rawMatches) > 0 {
-		if ctx.applyCoverageSweep(ctx.s, ctx.rawMatches, nil, nil) {
+	if !ctx.rawNoMatch && hasActiveTarget {
+		hasRaw, exceeded := ctx.ensureRawMatches()
+		if exceeded {
+			ctx.rawMatches = nil
+			arena.nodes = arena.nodes[:nodeMark]
+			arena.members = arena.members[:memberMark]
+			return "", true, true, innerJSONCoverage{}, true
+		}
+		if hasRaw && ctx.applyCoverageSweep(ctx.s, ctx.rawMatches, nil, nil) {
 			modified = true
 		}
 	}
+	ctx.rawMatches = nil
 
 	arena.nodes = arena.nodes[:nodeMark]
 	arena.members = arena.members[:memberMark]
+	if ctx.budgetExceeded || arena.exhausted {
+		return "", true, true, innerJSONCoverage{}, true
+	}
 	if ctx.needInnerCov {
-		innerCov = ctx.collectInnerCovered()
+		var covOK bool
+		innerCov, covOK = ctx.collectInnerCovered()
+		if !covOK {
+			return "", true, true, innerJSONCoverage{}, true
+		}
 	}
 	if !modified {
 		return "", false, true, innerCov, false
@@ -434,10 +560,12 @@ type jsonParser struct {
 	pos                 int
 	end                 int
 	maxDepth            int
+	unescapedTokens     int
 	hasEscapes          bool
 	hasNonCanonEscapes  bool
 	validateOnly        bool
 	scalarMatched       bool
+	budgetExceeded      bool
 	checkScalarRedactor *Redactor
 	arena               *jsonParseArena
 }
@@ -509,6 +637,9 @@ func (p *jsonParser) addNode(n jsonNode) int {
 		}
 		return 0
 	}
+	if n.kind == jsonNumber || n.kind == jsonBool || n.kind == jsonNull || (n.kind == jsonString && !n.hasEscape) {
+		p.unescapedTokens++
+	}
 	idx := len(p.arena.nodes)
 	p.arena.nodes = append(p.arena.nodes, n)
 	return idx
@@ -553,6 +684,9 @@ func (p *jsonParser) parseObject(depth int) (int, bool) {
 		}
 
 		if !p.validateOnly {
+			if !keyEscaped {
+				p.unescapedTokens++
+			}
 			mIdx := len(p.arena.members)
 			p.arena.members = append(p.arena.members, jsonMember{
 				keyStart:          int32(keyStart),
@@ -682,6 +816,10 @@ func (p *jsonParser) scanString() (start, end int, decoded string, hasEsc, nonCa
 					p.hasNonCanonEscapes = true
 				}
 				return start, end, "", true, nonCanonEsc, true
+			}
+			if p.arena != nil && !p.arena.reserveAlloc(end-start-2) {
+				p.budgetExceeded = true
+				return 0, 0, "", false, false, false
 			}
 			var scratch *[]byte
 			if p.arena != nil {
@@ -877,8 +1015,17 @@ func unescapeJSONString(raw string, scratch *[]byte) (string, bool) {
 // HTML escaping, emitting U+2028/U+2029 and invalid-UTF-8 U+FFFD replacements
 // as raw UTF-8 so nested re-encoding does not introduce extra backslashes.
 func encodeJSONString(s string) string {
+	return encodeJSONStringWithCap(s, len(s)+2)
+}
+
+func encodeJSONStringWithCap(s string, capHint int) string {
 	var b strings.Builder
-	b.Grow(len(s) + 2)
+	b.Grow(capHint)
+	writeEncodedJSONString(&b, s)
+	return b.String()
+}
+
+func writeEncodedJSONString(b *strings.Builder, s string) {
 	b.WriteByte('"')
 	start := 0
 	for i := 0; i < len(s); {
@@ -934,7 +1081,6 @@ func encodeJSONString(s string) string {
 		b.WriteString(s[start:])
 	}
 	b.WriteByte('"')
-	return b.String()
 }
 
 // encodedJSONStringLen returns the exact byte length encodeJSONString(s) would
@@ -969,28 +1115,54 @@ func encodedJSONStringLen(s string) int {
 }
 
 type jsonScrubCtx struct {
-	r                *Redactor
-	s                string
-	apply            bool
-	counts           *counts
-	arena            *jsonParseArena
-	jsonMask         string
-	skipValuePattern bool
-	rawNoMatch       bool
-	canSkipUnescaped bool
-	rawMatches       [][]int
-	rawMatchIdx      int
-	collectTargets   bool
-	needInnerCov     bool
-	maxOutBytes      int
-	nestedMaxOut     int
-	projectedLen     int
-	budgetExceeded   bool
-	edits            []jsonSpanEdit
-	targets          []jsonSpanTarget
-	covered          []intRange
-	allowCovered     []intRange
-	protectedSpans   []intRange
+	r                  *Redactor
+	s                  string
+	apply              bool
+	counts             *counts
+	arena              *jsonParseArena
+	jsonMask           string
+	skipValuePattern   bool
+	rawNoMatch         bool
+	canSkipUnescaped   bool
+	rawMatches         [][]int
+	rawMatchesComputed bool
+	rawMatchIdx        int
+	collectTargets     bool
+	needInnerCov       bool
+	maxOutBytes        int
+	nestedMaxOut       int
+	projectedLen       int
+	budgetExceeded     bool
+	edits              []jsonSpanEdit
+	targets            []jsonSpanTarget
+	covered            []intRange
+	allowCovered       []intRange
+	protectedSpans     []intRange
+}
+
+func (ctx *jsonScrubCtx) hasActiveTarget() bool {
+	for i := range ctx.targets {
+		if ctx.targets[i].editState != targetFullMask {
+			return true
+		}
+	}
+	return false
+}
+
+func (ctx *jsonScrubCtx) ensureRawMatches() (hasMatches, budgetExceeded bool) {
+	if ctx.rawNoMatch {
+		return false, false
+	}
+	if !ctx.rawMatchesComputed {
+		matches, exceeded := ctx.r.findValuePatternMatchesBounded(ctx.s, ctx.arena)
+		ctx.rawMatchesComputed = true
+		if exceeded {
+			ctx.budgetExceeded = true
+			return false, true
+		}
+		ctx.rawMatches = matches
+	}
+	return len(ctx.rawMatches) > 0, false
 }
 
 // mayMatchUnescapedSpan reports whether any precomputed raw-text match in
@@ -1033,10 +1205,18 @@ func (ctx *jsonScrubCtx) encodeWithinBudget(start, end int, out string) (string,
 	if encLen > ctx.maxOutBytes || ctx.projectedLen-(end-start)+encLen > ctx.maxOutBytes {
 		return ctx.jsonMask, true
 	}
-	return encodeJSONString(out), false
+	if !ctx.arena.reserveAlloc(encLen) {
+		ctx.budgetExceeded = true
+		return ctx.jsonMask, true
+	}
+	return encodeJSONStringWithCap(out, encLen), false
 }
 
 func (ctx *jsonScrubCtx) appendCoveredMatches(matches [][]int) (int32, int32) {
+	if len(matches) > 0 && !ctx.arena.reserveAlloc(len(matches)*jsonRangeAllocBytes) {
+		ctx.budgetExceeded = true
+		return 0, 0
+	}
 	start := int32(len(ctx.covered))
 	for _, m := range matches {
 		lo, hi := int32(m[0]), int32(m[1])
@@ -1055,12 +1235,20 @@ func (ctx *jsonScrubCtx) appendCoveredMatches(matches [][]int) (int32, int32) {
 }
 
 func (ctx *jsonScrubCtx) appendCoveredRanges(ranges []intRange) (int32, int32) {
+	if len(ranges) > 0 && !ctx.arena.reserveAlloc(len(ranges)*jsonRangeAllocBytes) {
+		ctx.budgetExceeded = true
+		return 0, 0
+	}
 	start := int32(len(ctx.covered))
 	ctx.covered = append(ctx.covered, ranges...)
 	return start, int32(len(ctx.covered))
 }
 
 func (ctx *jsonScrubCtx) appendAllowRanges(ranges []intRange) (int32, int32) {
+	if len(ranges) > 0 && !ctx.arena.reserveAlloc(len(ranges)*jsonRangeAllocBytes) {
+		ctx.budgetExceeded = true
+		return 0, 0
+	}
 	start := int32(len(ctx.allowCovered))
 	ctx.allowCovered = append(ctx.allowCovered, ranges...)
 	return start, int32(len(ctx.allowCovered))
@@ -1184,7 +1372,11 @@ func (ctx *jsonScrubCtx) scrubScalarToken(n jsonNode) bool {
 	raw := ctx.s[start:end]
 	needTargetCov := ctx.collectTargets
 	preKeys, preVals := snapshotCounts(ctx.counts)
-	out, changed, matched, matches := ctx.r.scrubStringRegexMatches(raw, ctx.apply, needTargetCov, ctx.counts)
+	out, changed, matched, matches, exceeded := ctx.r.scrubStringRegexMatches(raw, ctx.apply, needTargetCov, ctx.counts, ctx.arena)
+	if exceeded {
+		ctx.budgetExceeded = true
+		return true
+	}
 	if !matched {
 		ctx.recordTarget(start, end, false, false, false, targetUnedited, -1, 0, 0)
 		return false
@@ -1203,12 +1395,18 @@ func (ctx *jsonScrubCtx) scrubScalarToken(n jsonNode) bool {
 		hasCov := false
 		if needTargetCov {
 			covStart, covEnd = ctx.appendCoveredMatches(matches)
+			if ctx.budgetExceeded {
+				return true
+			}
 			hasCov = true
 		}
 		ctx.recordTargetWithCov(start, end, false, false, false, hasCov, covStart, covEnd, targetPartial, -1, 0, 0)
 		return false
 	}
 	repl, budgetMasked := ctx.encodeWithinBudget(start, end, out)
+	if ctx.budgetExceeded {
+		return true
+	}
 	if budgetMasked {
 		ctx.rollbackAndCountMask(preKeys, preVals)
 	}
@@ -1222,6 +1420,9 @@ func (ctx *jsonScrubCtx) scrubScalarToken(n jsonNode) bool {
 	hasCov := false
 	if state == targetPartial && needTargetCov {
 		covStart, covEnd = ctx.appendCoveredMatches(matches)
+		if ctx.budgetExceeded {
+			return true
+		}
 		hasCov = true
 	}
 	ctx.recordTargetWithCov(start, end, false, false, false, hasCov, covStart, covEnd, state, editIdx, dk, dv)
@@ -1245,6 +1446,10 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 		}
 		if out, innerChanged, handled, innerCov, childExceeded := ctx.r.scrubJSONAtDepth(n.str, remDepth, ctx.apply, ctx.collectTargets, childMaxOut, ctx.nestedMaxOut, ctx.counts, ctx.arena); handled {
 			if childExceeded {
+				if ctx.arena != nil && ctx.arena.exhausted {
+					ctx.budgetExceeded = true
+					return true
+				}
 				if !ctx.apply {
 					return true
 				}
@@ -1259,18 +1464,25 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 				}
 				encLen := encodedJSONStringLen(out)
 				if encLen > capLimit || ctx.projectedLen-(end-start)+encLen > capLimit || !ctx.arena.reserveAlloc(encLen) {
+					if ctx.arena != nil && ctx.arena.exhausted {
+						ctx.budgetExceeded = true
+						return true
+					}
 					ctx.rollbackAndCountMask(preKeys, preVals)
 					editIdx := ctx.addEdit(start, end, ctx.jsonMask)
 					ctx.recordTarget(start, end, true, n.hasEscape, false, targetFullMask, editIdx, 0, 0)
 					return true
 				}
-				editIdx := ctx.addEdit(start, end, encodeJSONString(out))
+				editIdx := ctx.addEdit(start, end, encodeJSONStringWithCap(out, encLen))
 				dk, dv := countDelta(ctx.counts, preKeys, preVals)
 				var covStart, covEnd, allowStart, allowEnd int32
 				hasCov := false
 				if ctx.collectTargets {
 					covStart, covEnd = ctx.appendCoveredRanges(innerCov.data)
 					allowStart, allowEnd = ctx.appendAllowRanges(innerCov.allow)
+					if ctx.budgetExceeded {
+						return true
+					}
 					hasCov = true
 				}
 				ctx.recordTargetWithAllow(start, end, true, n.hasEscape, false, hasCov, covStart, covEnd, allowStart, allowEnd, targetPartial, editIdx, dk, dv)
@@ -1279,6 +1491,9 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 			if ctx.collectTargets && len(innerCov.data) > 0 {
 				covStart, covEnd := ctx.appendCoveredRanges(innerCov.data)
 				allowStart, allowEnd := ctx.appendAllowRanges(innerCov.allow)
+				if ctx.budgetExceeded {
+					return true
+				}
 				ctx.recordTargetWithAllow(start, end, true, n.hasEscape, false, true, covStart, covEnd, allowStart, allowEnd, targetPartial, -1, 0, 0)
 				return false
 			}
@@ -1299,7 +1514,11 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 	}
 	needTargetCov := ctx.collectTargets
 	preKeys, preVals := snapshotCounts(ctx.counts)
-	out, changed, matched, matches := ctx.r.scrubStringRegexMatches(n.str, ctx.apply, needTargetCov, ctx.counts)
+	out, changed, matched, matches, exceeded := ctx.r.scrubStringRegexMatches(n.str, ctx.apply, needTargetCov, ctx.counts, ctx.arena)
+	if exceeded {
+		ctx.budgetExceeded = true
+		return true
+	}
 	if !matched {
 		ctx.recordTarget(start, end, true, n.hasEscape, false, targetUnedited, -1, 0, 0)
 		return false
@@ -1318,12 +1537,18 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 		hasCov := false
 		if needTargetCov {
 			covStart, covEnd = ctx.appendCoveredMatches(matches)
+			if ctx.budgetExceeded {
+				return true
+			}
 			hasCov = true
 		}
 		ctx.recordTargetWithCov(start, end, true, n.hasEscape, false, hasCov, covStart, covEnd, targetPartial, -1, 0, 0)
 		return false
 	}
 	repl, budgetMasked := ctx.encodeWithinBudget(start, end, out)
+	if ctx.budgetExceeded {
+		return true
+	}
 	if budgetMasked {
 		ctx.rollbackAndCountMask(preKeys, preVals)
 	}
@@ -1337,6 +1562,9 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 	hasCov := false
 	if state == targetPartial && needTargetCov {
 		covStart, covEnd = ctx.appendCoveredMatches(matches)
+		if ctx.budgetExceeded {
+			return true
+		}
 		hasCov = true
 	}
 	ctx.recordTargetWithCov(start, end, true, n.hasEscape, false, hasCov, covStart, covEnd, state, editIdx, dk, dv)
@@ -1433,7 +1661,7 @@ func appendMergedRange(out *[]intRange, lo, hi int32) {
 //   - allow holds data plus verified JSON structural syntax outside unprotected
 //     tokens (delimiters, whitespace, exact protected keys, and delimiters of
 //     partially-redacted string leaves).
-func (ctx *jsonScrubCtx) collectInnerCovered() innerJSONCoverage {
+func (ctx *jsonScrubCtx) collectInnerCovered() (innerJSONCoverage, bool) {
 	hasData := len(ctx.protectedSpans) > 0
 	if !hasData {
 		for i := range ctx.targets {
@@ -1444,11 +1672,15 @@ func (ctx *jsonScrubCtx) collectInnerCovered() innerJSONCoverage {
 		}
 	}
 	if !hasData {
-		return innerJSONCoverage{}
+		return innerJSONCoverage{}, true
+	}
+	estRanges := len(ctx.protectedSpans) + 2*len(ctx.targets) + len(ctx.covered) + len(ctx.allowCovered) + 2
+	if !ctx.arena.reserveAlloc(estRanges * jsonRangeAllocBytes) {
+		return innerJSONCoverage{}, false
 	}
 
-	data := make([]intRange, 0, len(ctx.protectedSpans)+len(ctx.targets))
-	allow := make([]intRange, 0, len(ctx.targets)+2)
+	data := make([]intRange, 0, len(ctx.protectedSpans)+len(ctx.targets)+len(ctx.covered))
+	allow := make([]intRange, 0, len(ctx.targets)+len(ctx.allowCovered)+2)
 	cursor := int32(0)
 
 	for i := range ctx.targets {
@@ -1518,7 +1750,7 @@ func (ctx *jsonScrubCtx) collectInnerCovered() innerJSONCoverage {
 		}
 		data = merged
 	}
-	return innerJSONCoverage{data: data, allow: allow}
+	return innerJSONCoverage{data: data, allow: allow}, true
 }
 
 func (ctx *jsonScrubCtx) scrubKeyTarget(m jsonMember, protectedKey bool) (keyChanged, dryHit bool) {
@@ -1535,7 +1767,11 @@ func (ctx *jsonScrubCtx) scrubKeyTarget(m jsonMember, protectedKey bool) (keyCha
 	}
 	needTargetCov := ctx.collectTargets
 	preKeys, preVals := snapshotCounts(ctx.counts)
-	scrubbedKey, changed, matched, matches := ctx.r.scrubStringRegexMatches(m.keyDecoded, ctx.apply, needTargetCov, ctx.counts)
+	scrubbedKey, changed, matched, matches, exceeded := ctx.r.scrubStringRegexMatches(m.keyDecoded, ctx.apply, needTargetCov, ctx.counts, ctx.arena)
+	if exceeded {
+		ctx.budgetExceeded = true
+		return false, true
+	}
 	if !matched {
 		ctx.recordTarget(keyStart, keyEnd, true, m.keyEscaped, protectedKey, targetUnedited, -1, 0, 0)
 		return false, false
@@ -1552,12 +1788,18 @@ func (ctx *jsonScrubCtx) scrubKeyTarget(m jsonMember, protectedKey bool) (keyCha
 		hasCov := false
 		if needTargetCov {
 			covStart, covEnd = ctx.appendCoveredMatches(matches)
+			if ctx.budgetExceeded {
+				return false, true
+			}
 			hasCov = true
 		}
 		ctx.recordTargetWithCov(keyStart, keyEnd, true, m.keyEscaped, protectedKey, hasCov, covStart, covEnd, targetPartial, -1, 0, 0)
 		return false, false
 	}
 	repl, budgetMasked := ctx.encodeWithinBudget(keyStart, keyEnd, scrubbedKey)
+	if ctx.budgetExceeded {
+		return false, true
+	}
 	if budgetMasked {
 		ctx.rollbackAndCountMask(preKeys, preVals)
 	}
@@ -1571,6 +1813,9 @@ func (ctx *jsonScrubCtx) scrubKeyTarget(m jsonMember, protectedKey bool) (keyCha
 	hasCov := false
 	if state == targetPartial && needTargetCov {
 		covStart, covEnd = ctx.appendCoveredMatches(matches)
+		if ctx.budgetExceeded {
+			return false, true
+		}
 		hasCov = true
 	}
 	ctx.recordTargetWithCov(keyStart, keyEnd, true, m.keyEscaped, protectedKey, hasCov, covStart, covEnd, state, editIdx, dk, dv)
@@ -1600,6 +1845,9 @@ func (ctx *jsonScrubCtx) scrubObject(objIdx, childDepth int) bool {
 			// Only exact (non-glob) configured key names may be preserved when
 			// a member-scoped regex spans from the key into its protected value.
 			ctx.scrubKeyTarget(m, ctx.r.isExactProtectedKey(m.keyDecoded, action))
+			if ctx.budgetExceeded {
+				return true
+			}
 
 			if action == maskKey {
 				ctx.addEdit(valStart, valEnd, ctx.jsonMask)
@@ -1689,11 +1937,11 @@ func (ctx *jsonScrubCtx) buildCanonicalJSON(rootIdx int, mapTargets bool) (canon
 				cStart := b.Len()
 				valid := true
 				if m.keyNonCanonEscape {
-					enc := encodeJSONString(m.keyDecoded)
-					if enc != ctx.s[m.keyStart:m.keyEnd] {
+					writeEncodedJSONString(&b, m.keyDecoded)
+					raw := ctx.s[m.keyStart:m.keyEnd]
+					if !canonChanged && (b.Len()-cStart != len(raw) || b.String()[cStart:] != raw) {
 						canonChanged = true
 					}
-					b.WriteString(enc)
 					valid = utf8.ValidString(m.keyDecoded)
 				} else {
 					b.WriteString(ctx.s[m.keyStart:m.keyEnd])
@@ -1721,11 +1969,11 @@ func (ctx *jsonScrubCtx) buildCanonicalJSON(rootIdx int, mapTargets bool) (canon
 			cStart := b.Len()
 			valid := true
 			if n.nonCanonEscape {
-				enc := encodeJSONString(n.str)
-				if enc != ctx.s[n.start:n.end] {
+				writeEncodedJSONString(&b, n.str)
+				raw := ctx.s[n.start:n.end]
+				if !canonChanged && (b.Len()-cStart != len(raw) || b.String()[cStart:] != raw) {
 					canonChanged = true
 				}
-				b.WriteString(enc)
 				valid = utf8.ValidString(n.str)
 			} else {
 				b.WriteString(ctx.s[n.start:n.end])
@@ -1844,8 +2092,12 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 	cachedCur := 0
 	cachedAllowCur := 0
 	cachedHasBackslash := false
-	var cachedRawCov []intRange
-	var cachedRawAllow []intRange
+	cachedRawCov := ctx.arena.rawCovScratch[:0]
+	cachedRawAllow := ctx.arena.rawAllowScratch[:0]
+	defer func() {
+		ctx.arena.rawCovScratch = cachedRawCov[:0]
+		ctx.arena.rawAllowScratch = cachedRawAllow[:0]
+	}()
 
 	spanOf := func(idx int) (int, int) {
 		if spans != nil {
@@ -2043,18 +2295,25 @@ func applySpanEdits(s string, edits []jsonSpanEdit, maxOutBytes int, isNested bo
 	if len(edits) == 0 {
 		return s, true
 	}
-	cp := make([]jsonSpanEdit, len(edits))
-	copy(cp, edits)
-	sort.SliceStable(cp, func(i, j int) bool {
-		if cp[i].start != cp[j].start {
-			return cp[i].start < cp[j].start
+	sorted := true
+	for i := 1; i < len(edits); i++ {
+		if edits[i].start < edits[i-1].start || (edits[i].start == edits[i-1].start && edits[i].end > edits[i-1].end) {
+			sorted = false
+			break
 		}
-		return cp[i].end > cp[j].end
-	})
-	dedup := cp[:0]
+	}
+	if !sorted {
+		sort.SliceStable(edits, func(i, j int) bool {
+			if edits[i].start != edits[j].start {
+				return edits[i].start < edits[j].start
+			}
+			return edits[i].end > edits[j].end
+		})
+	}
+	dedup := edits[:0]
 	pos := 0
 	delta := 0
-	for _, e := range cp {
+	for _, e := range edits {
 		if len(dedup) > 0 && e.start == dedup[len(dedup)-1].start && e.end == dedup[len(dedup)-1].end {
 			prev := &dedup[len(dedup)-1]
 			delta += len(e.repl) - len(prev.repl)

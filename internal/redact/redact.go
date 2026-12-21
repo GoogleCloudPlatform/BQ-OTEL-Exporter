@@ -19,8 +19,9 @@
 // exceeds MaxNestingDepth; only when a key, value, or over-depth node triggers
 // redaction is the batch copied and redacted in a single depth-bounded pass,
 // replacing blocked keys and over-depth subtrees without recursing deeper.
-// That keeps the no-match hot path allocation-free, and a matching batch costs
-// one bounded copy rather than one per record. Resource and
+// That keeps the no-match hot path allocation-free (with opt-in
+// ParseJSONStrings allocating only when parsing quoted JSON string payloads),
+// and a matching batch costs one bounded copy rather than one per record. Resource and
 // InstrumentationScope attributes are shared by every record in their group,
 // so they are scanned and masked once per group, not once per record.
 //
@@ -1284,11 +1285,31 @@ func (r *Redactor) valuePatternMatches(s string) bool {
 	return r.valuePattern.MatchString(s)
 }
 
-func (r *Redactor) findValuePatternMatches(s string) [][]int {
+func (r *Redactor) findValuePatternMatchesBounded(s string, arena *jsonParseArena) ([][]int, bool) {
 	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
-		return nil
+		return nil, false
 	}
-	return r.valuePattern.FindAllStringIndex(s, -1)
+	if arena == nil || arena.maxAllocBytes <= 0 {
+		return r.valuePattern.FindAllStringIndex(s, -1), false
+	}
+	rem := arena.remainingAlloc()
+	maxMatches := rem / jsonMatchAllocBytes
+	if maxMatches <= 0 {
+		if r.valuePattern.MatchString(s) {
+			arena.exhausted = true
+			return nil, true
+		}
+		return nil, false
+	}
+	matches := r.valuePattern.FindAllStringIndex(s, maxMatches+1)
+	if len(matches) > maxMatches {
+		arena.exhausted = true
+		return nil, true
+	}
+	if len(matches) > 0 && !arena.reserveAlloc(len(matches)*jsonMatchAllocBytes) {
+		return nil, true
+	}
+	return matches, false
 }
 
 func isRegexAnchorFree(expr string) bool {
@@ -1333,39 +1354,52 @@ func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bo
 
 // scrubStringRegexMatches runs value-pattern scrubbing on s and, when
 // needMatches is true and apply is true, returns the non-overlapping match
-// intervals in s in a single FindAllStringIndex pass without rescanning.
-// matched reports whether r.valuePattern matched s even when replacement was
-// idempotent (out == s), so JSON coverage sweeps preserve surrounding text.
-func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts) (out string, changed, matched bool, matches [][]int) {
-	if !needMatches {
+// intervals in s in a single bounded FindAllStringIndex pass without
+// rescanning. matched reports whether r.valuePattern matched s even when
+// replacement was idempotent (out == s), so JSON coverage sweeps preserve
+// surrounding text. When arena is non-nil, match slices and rewritten output
+// are charged against arena's allocation budget and fail closed on overflow.
+func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c *counts, arena *jsonParseArena) (out string, changed, matched bool, matches [][]int, budgetExceeded bool) {
+	if !apply {
 		if !r.valuePatternMatches(s) {
-			return "", false, false, nil
+			return "", false, false, nil, false
 		}
-		if !apply {
-			return "", true, true, nil
+		return "", true, true, nil, false
+	}
+	if !needMatches && arena == nil {
+		if !r.valuePatternMatches(s) {
+			return "", false, false, nil, false
 		}
 		out = r.valuePattern.ReplaceAllLiteralString(s, r.maskText())
 		if out == s {
-			return "", false, true, nil
+			return "", false, true, nil, false
 		}
 		if c != nil {
 			c.values++
 		}
-		return out, true, true, nil
+		return out, true, true, nil, false
 	}
-	if r.valuePattern == nil || s == "" || !r.hasValuePrefix(s) {
-		return "", false, false, nil
+	var exceeded bool
+	matches, exceeded = r.findValuePatternMatchesBounded(s, arena)
+	if exceeded {
+		return "", true, true, nil, true
 	}
-	matches = r.valuePattern.FindAllStringIndex(s, -1)
 	if len(matches) == 0 {
-		return "", false, false, nil
-	}
-	if !apply {
-		return "", true, true, nil
+		return "", false, false, nil, false
 	}
 	mask := r.maskText()
+	matchedBytes := 0
+	for _, m := range matches {
+		matchedBytes += m[1] - m[0]
+	}
+	outLen := len(s) - matchedBytes + len(matches)*len(mask)
+	if arena != nil && !arena.reserveAlloc(outLen) {
+		return "", true, true, nil, true
+	}
 	var b strings.Builder
-	b.Grow(len(s))
+	if outLen > 0 {
+		b.Grow(outLen)
+	}
 	pos := 0
 	for _, m := range matches {
 		b.WriteString(s[pos:m[0]])
@@ -1374,13 +1408,16 @@ func (r *Redactor) scrubStringRegexMatches(s string, apply, needMatches bool, c 
 	}
 	b.WriteString(s[pos:])
 	out = b.String()
+	if !needMatches {
+		matches = nil
+	}
 	if out == s {
-		return "", false, true, matches
+		return "", false, true, matches, false
 	}
 	if c != nil {
 		c.values++
 	}
-	return out, true, true, matches
+	return out, true, true, matches, false
 }
 
 func (r *Redactor) walkValueAtDepth(v pcommon.Value, depth int, redactContent, apply bool, c *counts) (hit bool) {
