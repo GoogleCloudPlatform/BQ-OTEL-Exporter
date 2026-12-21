@@ -247,6 +247,12 @@ func Classify(err error) Verdict {
 		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
 
 	case codes.PermissionDenied:
+		var googleErr *googleapi.Error
+		_ = errors.As(err, &googleErr)
+		apiErr, _ := ExtractAPIError(err)
+		if HasRetryableQuotaDetail(googleErr, apiErr, s) {
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+		}
 		// Fail fast and name the permission: an operator cannot fix this by
 		// waiting, and burning retries hides the real problem.
 		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}

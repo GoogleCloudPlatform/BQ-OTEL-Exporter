@@ -2251,6 +2251,30 @@ exporters:
       allowed_destinations: []
 `,
 		},
+		{
+			name: "flat_delimited_routing_pool_tuning_only",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::max_destinations": 32
+    "routing::idle_ttl": 10m
+`,
+		},
+		{
+			name: "flat_delimited_routing_disabled_with_pool_tuning",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::from_resource_attribute": ""
+    "routing::allowed_destinations": []
+    "routing::max_destinations": 32
+    "routing::idle_ttl": 10m
+`,
+		},
 	}
 
 	for _, tc := range allowCases {

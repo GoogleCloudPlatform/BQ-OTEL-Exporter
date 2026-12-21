@@ -1586,6 +1586,8 @@ func (cfg *Config) validateRouting() []error {
 		if cfg.AutoCreate.CompanionTVFs {
 			errs = append(errs, errors.New("auto_create.companion_tvfs is not supported when routing.from_resource_attribute is set"))
 		}
+	} else if len(r.AllowedDestinations) > 0 {
+		errs = append(errs, errors.New("routing.allowed_destinations requires routing.from_resource_attribute to be set"))
 	}
 
 	type physicalTableKey struct {

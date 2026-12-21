@@ -139,6 +139,13 @@ func TestValidateRoutingRejects(t *testing.T) {
 			},
 			want: "routing.allowed_destinations must not be empty",
 		},
+		"allowed_destinations without from_resource_attribute": {
+			mutate: func(c *Config) {
+				c.Routing.FromResourceAttribute = ""
+				c.Routing.AllowedDestinations = []RoutingDestination{validDest()}
+			},
+			want: "routing.allowed_destinations requires routing.from_resource_attribute to be set",
+		},
 		"blank from_resource_attribute": {
 			mutate: func(c *Config) {
 				c.Routing.FromResourceAttribute = "   "
@@ -710,4 +717,11 @@ func TestValidateRoutingSkipsStaticConnectionPoolGuard(t *testing.T) {
 	err := static.Validate()
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "write.connection_pool_size (1) must be at least write.stream_pool_size (4) when write.enable_multiplexing is false")
+
+	poolTuningOnly := validConfig()
+	poolTuningOnly.Routing = RoutingConfig{
+		MaxDestinations: 32,
+		IdleTTL:         10 * time.Minute,
+	}
+	require.NoError(t, poolTuningOnly.Validate(), "pool-tuning routing fields without from_resource_attribute or allowed_destinations remain valid in static mode")
 }

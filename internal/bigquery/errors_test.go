@@ -9,11 +9,24 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func mustStatusWithDetails(t *testing.T, c codes.Code, msg string, details ...protoadapt.MessageV1) error {
+	t.Helper()
+	st, err := status.New(c, msg).WithDetails(details...)
+	if err != nil {
+		t.Fatalf("WithDetails: %v", err)
+	}
+	return st.Err()
+}
 
 func mustStatusWithStorageError(t *testing.T, c codes.Code, msg string, seCode storagepb.StorageError_StorageErrorCode) error {
 	t.Helper()
@@ -73,6 +86,33 @@ func TestClassifyMatrix(t *testing.T) {
 		},
 		"permission denied fails fast": {
 			status.Error(codes.PermissionDenied, "nope"),
+			Permanent, OwnerExporter, LabelPermission, false,
+		},
+		"permission denied with RESOURCE_QUOTA_EXCEEDED is retryable quota": {
+			mustStatusWithDetails(t, codes.PermissionDenied, "quota exceeded", &errdetails.ErrorInfo{
+				Reason: "RESOURCE_QUOTA_EXCEEDED",
+				Domain: "bigquery.googleapis.com",
+			}),
+			Retryable, OwnerExporterHelper, LabelQuota, false,
+		},
+		"permission denied with QuotaFailure and RetryInfo is retryable quota": {
+			mustStatusWithDetails(t, codes.PermissionDenied, "quota exhausted",
+				&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:123", Description: "rate limit"}}},
+				&errdetails.RetryInfo{RetryDelay: durationpb.New(5 * time.Second)},
+			),
+			Retryable, OwnerExporterHelper, LabelQuota, false,
+		},
+		"permission denied with QuotaFailure without RetryInfo stays permanent": {
+			mustStatusWithDetails(t, codes.PermissionDenied, "quota exhausted",
+				&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:123", Description: "hard limit"}}},
+			),
+			Permanent, OwnerExporter, LabelPermission, false,
+		},
+		"permission denied with IAM_PERMISSION_DENIED stays permanent": {
+			mustStatusWithDetails(t, codes.PermissionDenied, "denied", &errdetails.ErrorInfo{
+				Reason: "IAM_PERMISSION_DENIED",
+				Domain: "bigquery.googleapis.com",
+			}),
 			Permanent, OwnerExporter, LabelPermission, false,
 		},
 		"credential failure is retryable": {

@@ -824,6 +824,8 @@ func checkRawRouting(selectedNode *yaml.Node, selectedID string) error {
 	}
 	delimFromAttr := "routing" + confmap.KeyDelimiter + "from_resource_attribute"
 	delimAllowed := "routing" + confmap.KeyDelimiter + "allowed_destinations"
+	delimMaxDest := "routing" + confmap.KeyDelimiter + "max_destinations"
+	delimIdleTTL := "routing" + confmap.KeyDelimiter + "idle_ttl"
 
 	hasNonEmptyAttr := func(v any) bool {
 		switch val := v.(type) {
@@ -867,6 +869,9 @@ func checkRawRouting(selectedNode *yaml.Node, selectedID string) error {
 			if hasNonEmptyAllowed(rawVal) {
 				return routingErr()
 			}
+		case delimMaxDest, delimIdleTTL:
+			// Pool-tuning defaults are inactive when dynamic routing is disabled;
+			// allow flat confmap-delimited keys to match nested routing: parity.
 		case "routing":
 			valNode := entry.valNode
 			if valNode != nil && valNode.Kind == yaml.AliasNode {

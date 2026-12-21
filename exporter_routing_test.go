@@ -54,6 +54,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
@@ -5271,4 +5272,215 @@ func TestDynamicRoutingOverDepthPayloadsBoundedCopyAndPreservedRejection(t *test
 			assert.NotContains(t, string(row), leafSentinel)
 		}
 	})
+}
+
+type evictedGetWriteStreamFakeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	mu            sync.Mutex
+	failSpansAErr error
+
+	tenantAAppends atomic.Int32
+	tenantBAppends atomic.Int32
+}
+
+func (s *evictedGetWriteStreamFakeServer) setFailSpansA(err error) {
+	s.mu.Lock()
+	s.failSpansAErr = err
+	s.mu.Unlock()
+}
+
+func (s *evictedGetWriteStreamFakeServer) GetWriteStream(
+	_ context.Context, req *storagepb.GetWriteStreamRequest,
+) (*storagepb.WriteStream, error) {
+	if strings.Contains(req.GetName(), "spans_a") {
+		s.mu.Lock()
+		err := s.failSpansAErr
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &storagepb.WriteStream{
+		Name:     req.GetName(),
+		Location: "us",
+	}, nil
+}
+
+func (s *evictedGetWriteStreamFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	var streamTable string
+	for {
+		req, err := srv.Recv()
+		if err != nil {
+			return nil
+		}
+		if ws := req.GetWriteStream(); ws != "" {
+			streamTable = ws
+		}
+		switch {
+		case strings.Contains(streamTable, "spans_a"):
+			s.tenantAAppends.Add(1)
+		case strings.Contains(streamTable, "otel_b"):
+			s.tenantBAppends.Add(1)
+		}
+		if err := srv.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetriesOnlyEvictedTenant(t *testing.T) {
+	cases := []struct {
+		name      string
+		streamErr func(t *testing.T) error
+		wantPerm  bool
+	}{
+		{
+			name: "errorinfo_resource_quota_exceeded_retries_only_evicted_tenant",
+			streamErr: func(t *testing.T) error {
+				st, err := status.New(codes.PermissionDenied, "resource quota exceeded").WithDetails(&errdetails.ErrorInfo{
+					Reason: "RESOURCE_QUOTA_EXCEEDED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return st.Err()
+			},
+			wantPerm: false,
+		},
+		{
+			name: "quota_failure_with_retry_info_retries_only_evicted_tenant",
+			streamErr: func(t *testing.T) error {
+				st, err := status.New(codes.PermissionDenied, "quota exhausted").WithDetails(
+					&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:tenant-a-proj", Description: "stream creation rate"}}},
+					&errdetails.RetryInfo{RetryDelay: durationpb.New(5 * time.Second)},
+				)
+				require.NoError(t, err)
+				return st.Err()
+			},
+			wantPerm: false,
+		},
+		{
+			name: "iam_permission_denied_remains_permanent",
+			streamErr: func(t *testing.T) error {
+				st, err := status.New(codes.PermissionDenied, "access denied").WithDetails(&errdetails.ErrorInfo{
+					Reason: "IAM_PERMISSION_DENIED",
+					Domain: "bigquery.googleapis.com",
+				})
+				require.NoError(t, err)
+				return st.Err()
+			},
+			wantPerm: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			fakeSrv := &evictedGetWriteStreamFakeServer{}
+			grpcSrv := grpc.NewServer()
+			storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = grpcSrv.Serve(lis)
+			}()
+			t.Cleanup(func() {
+				grpcSrv.Stop()
+				<-served
+				_ = lis.Close()
+			})
+
+			cfg := routingTestConfig(false, false)
+			cfg.Routing.MaxDestinations = 1
+			cfg.Write.StreamPoolSize = 1
+			cfg.Endpoint.URL = lis.Addr().String()
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			require.NoError(t, cfg.Validate())
+
+			reader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			ts := componenttest.NewNopTelemetrySettings()
+			ts.MeterProvider = mp
+
+			exp, err := newTracesExporter(ts, cfg)
+			require.NoError(t, err)
+			require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+			qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+			require.NoError(t, err)
+			qa := &capturingAppender{}
+			exp.quarantineEnc = qEnc
+			exp.quarantine = qa
+			t.Cleanup(func() {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer shutCancel()
+				require.NoError(t, exp.shutdown(shutCtx))
+			})
+
+			// 1. Warm tenant-a (opens stream #1).
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
+			require.Equal(t, int32(1), fakeSrv.tenantAAppends.Load())
+
+			// 2. Push tenant-b with max_destinations=1 to evict tenant-a's idle writer.
+			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-b-proj.otel_b", 2)))
+			require.Equal(t, int32(1), fakeSrv.tenantBAppends.Load())
+
+			// 3. Inject GetWriteStream PermissionDenied on tenant-a's reopen and push mixed batch.
+			fakeSrv.setFailSpansA(tc.streamErr(t))
+			mixed := ptrace.NewTraces()
+			makeSingleTenantSpan("tenant-a", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+			makeSingleTenantSpan("tenant-b-proj.otel_b", 4).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+
+			err = exp.pushTraceData(context.Background(), mixed)
+			require.Error(t, err)
+			assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "healthy tenant-b must deliver immediately")
+			assert.Equal(t, int32(1), fakeSrv.tenantAAppends.Load(), "failing tenant-a must not append during fault")
+
+			if tc.wantPerm {
+				assert.True(t, consumererror.IsPermanent(err), "IAM PermissionDenied must remain permanent")
+				assert.Equal(t, 1, qa.rowCount(), "permanent IAM PermissionDenied must quarantine tenant-a")
+				return
+			}
+
+			assert.False(t, consumererror.IsPermanent(err), "quota PermissionDenied on GetWriteStream must be retryable")
+			assert.Equal(t, 0, qa.rowCount(), "retryable quota PermissionDenied must not quarantine tenant-a")
+
+			var rm metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &rm))
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if m.Name == "otelcol_exporter_bigquery_rejected_rows" || m.Name == "otelcol_exporter_bigquery_quarantined_rows" {
+						sum, ok := m.Data.(metricdata.Sum[int64])
+						if ok {
+							for _, dp := range sum.DataPoints {
+								assert.Zero(t, dp.Value, "metric %s must remain zero on retryable quota PermissionDenied", m.Name)
+							}
+						}
+					}
+				}
+			}
+
+			var te consumererror.Traces
+			require.ErrorAs(t, err, &te)
+			retryTD := te.Data()
+			require.Equal(t, 1, retryTD.ResourceSpans().Len(), "retry payload must contain only evicted tenant-a")
+			require.Equal(t, 1, retryTD.SpanCount())
+			tenantVal, ok := retryTD.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+			require.True(t, ok)
+			assert.Equal(t, "tenant-a", tenantVal.Str())
+
+			// 4. Clear fault and replay retry payload -> tenant-a succeeds, tenant-b unchanged.
+			fakeSrv.setFailSpansA(nil)
+			require.NoError(t, exp.pushTraceData(context.Background(), retryTD))
+			assert.Equal(t, int32(2), fakeSrv.tenantAAppends.Load(), "replayed tenant-a must deliver cleanly")
+			assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "tenant-b must not be duplicated on replay")
+			assert.Equal(t, 0, qa.rowCount())
+		})
+	}
 }
