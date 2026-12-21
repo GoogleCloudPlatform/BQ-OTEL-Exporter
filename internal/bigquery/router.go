@@ -7,6 +7,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,8 +76,12 @@ const (
 )
 
 var (
-	errRouterClosed  = errors.New("writer is closed")
-	errLeaseReleased = errors.New("writer lease is released")
+	// ErrRouterPoolCapacityWait is wrapped around context cancellation or
+	// deadline errors when Router.Acquire times out waiting for pool capacity
+	// (liveWriters at maxDestinations) without obtaining a writer lease.
+	ErrRouterPoolCapacityWait = errors.New("bigquery router: timed out waiting for writer pool capacity")
+	errRouterClosed           = errors.New("writer is closed")
+	errLeaseReleased          = errors.New("writer lease is released")
 )
 
 type routerEntry struct {
@@ -354,10 +359,14 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		ctx = context.Background()
 	}
 	var (
-		amOpener bool
-		myOpenCh chan struct{}
-		muHeld   bool
+		amOpener          bool
+		myOpenCh          chan struct{}
+		muHeld            bool
+		waitedForCapacity bool
 	)
+	capacityWaitErr := func(ctxErr error) error {
+		return fmt.Errorf("%w: %w", ErrRouterPoolCapacityWait, ctxErr)
+	}
 	lockMu := func() {
 		r.mu.Lock()
 		muHeld = true
@@ -398,6 +407,9 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		if err := ctx.Err(); err != nil {
 			releaseOpenerLocked()
 			unlockMu()
+			if waitedForCapacity {
+				return nil, capacityWaitErr(err)
+			}
 			return nil, err
 		}
 		now := r.now()
@@ -477,11 +489,12 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					for _, exp := range expired {
 						go r.closeOne(r.evictCtx, exp, "idle_ttl")
 					}
+					waitedForCapacity = true
 					select {
 					case <-ch:
 						continue
 					case <-ctx.Done():
-						return nil, ctx.Err()
+						return nil, capacityWaitErr(ctx.Err())
 					}
 				}
 				if victim := r.pickIdleEvictionVictimLocked(); victim != nil {
@@ -502,11 +515,12 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					ch := r.waitCh
 					unlockMu()
 					go r.closeOne(r.evictCtx, victim, "lru_capacity")
+					waitedForCapacity = true
 					select {
 					case <-ch:
 						continue
 					case <-ctx.Done():
-						return nil, ctx.Err()
+						return nil, capacityWaitErr(ctx.Err())
 					}
 				}
 			}
@@ -516,11 +530,12 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 			if hook != nil {
 				hook(dest)
 			}
+			waitedForCapacity = true
 			select {
 			case <-ch:
 				continue
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, capacityWaitErr(ctx.Err())
 			}
 		}
 

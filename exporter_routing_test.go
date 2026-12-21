@@ -5488,6 +5488,7 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 type stalledTailFakeServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
 
+	stallThreshold int32
 	stalledActive  atomic.Int32
 	all16Stalled   chan struct{}
 	all16Once      sync.Once
@@ -5500,7 +5501,12 @@ type stalledTailFakeServer struct {
 }
 
 func newStalledTailFakeServer() *stalledTailFakeServer {
+	return newStalledTailFakeServerWithThreshold(int32(maxRoutedBatchConcurrency))
+}
+
+func newStalledTailFakeServerWithThreshold(threshold int32) *stalledTailFakeServer {
 	return &stalledTailFakeServer{
+		stallThreshold: threshold,
 		all16Stalled:   make(chan struct{}),
 		releaseStalled: make(chan struct{}),
 	}
@@ -5530,7 +5536,7 @@ func (s *stalledTailFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRow
 			streamName = ws
 		}
 		if strings.Contains(streamName, "stalled-proj-") {
-			if s.stalledActive.Add(1) >= int32(maxRoutedBatchConcurrency) {
+			if s.stalledActive.Add(1) >= s.stallThreshold {
 				s.all16Once.Do(func() { close(s.all16Stalled) })
 			}
 			select {
@@ -6014,9 +6020,421 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			var te consumererror.Traces
 			require.ErrorAs(t, pushErr, &te)
 			cur = te.Data()
+			if attempt == 1 {
+				gotOrder := make([]string, 0, cur.ResourceSpans().Len())
+				for i := range cur.ResourceSpans().Len() {
+					v, ok := cur.ResourceSpans().At(i).Resource().Attributes().Get("tenant.id")
+					require.True(t, ok)
+					gotOrder = append(gotOrder, v.Str())
+				}
+				wantOrder := make([]string, 0, stalledCount+1)
+				for i := maxRoutedBatchConcurrency; i < stalledCount; i++ {
+					wantOrder = append(wantOrder, fmt.Sprintf("stalled-%02d", i))
+				}
+				wantOrder = append(wantOrder, "healthy-tail")
+				for i := range maxRoutedBatchConcurrency {
+					wantOrder = append(wantOrder, fmt.Sprintf("stalled-%02d", i))
+				}
+				assert.Equal(t, wantOrder, gotOrder, "Attempt 1 retry must place skipped tail before attempted stalled partitions in relative order")
+			}
 		}
 		assert.Equal(t, int32(1), healthyCount.Load(), "healthy tail behind 32 stalled destinations must deliver by Attempt 3")
 		assert.Equal(t, stalledCount, cur.SpanCount(), "only the 32 stalled spans must remain after Attempt 3")
+	})
+}
+
+// When routing.max_destinations is small (e.g. 1 or 2), capping per-batch
+// dispatch width to min(maxRoutedBatchConcurrency, max_destinations) prevents
+// small stalled leading partitions from racing ahead of a larger healthy tail
+// partition (512 records), occupying all writer slots, and starving the healthy
+// tail across every retry attempt.
+func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
+	const healthyCount = 512
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+
+	startServer := func(t *testing.T, stallThreshold int32) (string, *stalledTailFakeServer) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		fakeSrv := newStalledTailFakeServerWithThreshold(stallThreshold)
+		grpcSrv := grpc.NewServer()
+		storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			_ = grpcSrv.Serve(lis)
+		}()
+		t.Cleanup(func() {
+			fakeSrv.release()
+			grpcSrv.Stop()
+			<-served
+			_ = lis.Close()
+		})
+		return lis.Addr().String(), fakeSrv
+	}
+
+	buildSmallPoolCfg := func(t *testing.T, endpoint string, maxDest int) *Config {
+		t.Helper()
+		cfg := validConfig()
+		cfg.Endpoint.URL = endpoint
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Write.StreamPoolSize = 1
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       maxDest,
+			IdleTTL:               10 * time.Minute,
+		}
+		for i := range maxDest {
+			cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+				Alias:   fmt.Sprintf("stalled-%02d", i),
+				Project: fmt.Sprintf("stalled-proj-%02d", i),
+				Dataset: "otel",
+			})
+		}
+		cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+			Alias:   "healthy-tail",
+			Project: "healthy-tail-proj",
+			Dataset: "otel",
+		})
+		require.NoError(t, cfg.Validate())
+		return cfg
+	}
+
+	for _, maxDest := range []int{1, 2} {
+		t.Run(fmt.Sprintf("traces_max_destinations_%d", maxDest), func(t *testing.T) {
+			addr, fakeSrv := startServer(t, int32(maxDest))
+			cfg := buildSmallPoolCfg(t, addr, maxDest)
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+			ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
+			t.Cleanup(func() {
+				fakeSrv.release()
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer shutCancel()
+				require.NoError(t, exp.shutdown(shutCtx))
+			})
+
+			td := ptrace.NewTraces()
+			for i := range maxDest {
+				rs := td.ResourceSpans().AppendEmpty()
+				rs.Resource().Attributes().PutStr("tenant.id", fmt.Sprintf("stalled-%02d", i))
+				sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				sp.SetTraceID([16]byte{byte(i + 1)})
+				sp.SetSpanID([8]byte{byte(i + 1)})
+				sp.SetStartTimestamp(now)
+				sp.SetEndTimestamp(now)
+				sp.SetName(fmt.Sprintf("stalled-span-%02d", i))
+			}
+			hrs := td.ResourceSpans().AppendEmpty()
+			hrs.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+			hSpans := hrs.ScopeSpans().AppendEmpty().Spans()
+			for i := range healthyCount {
+				sp := hSpans.AppendEmpty()
+				sp.SetTraceID([16]byte{0xdd, byte(i >> 8), byte(i)})
+				sp.SetSpanID([8]byte{0xdd, byte(i >> 8), byte(i)})
+				sp.SetStartTimestamp(now)
+				sp.SetEndTimestamp(now)
+				sp.SetName(fmt.Sprintf("healthy-span-%03d", i))
+			}
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			go func() {
+				select {
+				case <-fakeSrv.all16Stalled:
+					cancel1()
+				case <-time.After(10 * time.Second):
+					cancel1()
+				}
+			}()
+			err1 := exp.pushTraceData(ctx1, td)
+			require.Error(t, err1)
+			assert.False(t, consumererror.IsPermanent(err1))
+			var te1 consumererror.Traces
+			require.ErrorAs(t, err1, &te1)
+			retry1 := te1.Data()
+			require.Equal(t, maxDest+healthyCount, retry1.SpanCount())
+			firstTenant, ok := retry1.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+			require.True(t, ok)
+			assert.Equal(t, "healthy-tail", firstTenant.Str(),
+				"unacquired healthy partition must move ahead of stalled partition(s) on retry")
+
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel2()
+			go func() {
+				select {
+				case <-ack.acked:
+					cancel2()
+				case <-ctx2.Done():
+				}
+			}()
+			err2 := exp.pushTraceData(ctx2, retry1)
+			require.Error(t, err2)
+			var te2 consumererror.Traces
+			require.ErrorAs(t, err2, &te2)
+			assert.Equal(t, maxDest, te2.Data().SpanCount(), "all 512 healthy spans must be drained on Attempt 2")
+
+			calls, rows := fakeSrv.snapshotHealthy()
+			require.Equal(t, 1, calls, "healthy tenant must deliver in a single append on Attempt 2")
+			require.Len(t, rows, healthyCount)
+			rowEnc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			firstRow := decodeDynamicRow(t, rowEnc.Descriptor(), rows[0])
+			lastRow := decodeDynamicRow(t, rowEnc.Descriptor(), rows[healthyCount-1])
+			assert.Equal(t, "healthy-span-000", firstRow["name"])
+			assert.Equal(t, fmt.Sprintf("healthy-span-%03d", healthyCount-1), lastRow["name"])
+		})
+	}
+
+	t.Run("logs_max_destinations_1", func(t *testing.T) {
+		addr, fakeSrv := startServer(t, 1)
+		cfg := buildSmallPoolCfg(t, addr, 1)
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
+		t.Cleanup(func() {
+			fakeSrv.release()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			require.NoError(t, exp.shutdown(shutCtx))
+		})
+
+		ld := plog.NewLogs()
+		srl := ld.ResourceLogs().AppendEmpty()
+		srl.Resource().Attributes().PutStr("tenant.id", "stalled-00")
+		slr := srl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		slr.SetTimestamp(now)
+		slr.Body().SetStr("stalled-log-00")
+
+		hrl := ld.ResourceLogs().AppendEmpty()
+		hrl.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+		hLogs := hrl.ScopeLogs().AppendEmpty().LogRecords()
+		for i := range healthyCount {
+			lr := hLogs.AppendEmpty()
+			lr.SetTimestamp(now)
+			lr.Body().SetStr(fmt.Sprintf("healthy-log-%03d", i))
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-fakeSrv.all16Stalled:
+				cancel1()
+			case <-time.After(10 * time.Second):
+				cancel1()
+			}
+		}()
+		err1 := exp.pushLogData(ctx1, ld)
+		require.Error(t, err1)
+		var le1 consumererror.Logs
+		require.ErrorAs(t, err1, &le1)
+		retry1 := le1.Data()
+		require.Equal(t, 1+healthyCount, retry1.LogRecordCount())
+		firstTenant, ok := retry1.ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", firstTenant.Str())
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel2()
+		go func() {
+			select {
+			case <-ack.acked:
+				cancel2()
+			case <-ctx2.Done():
+			}
+		}()
+		err2 := exp.pushLogData(ctx2, retry1)
+		require.Error(t, err2)
+		var le2 consumererror.Logs
+		require.ErrorAs(t, err2, &le2)
+		assert.Equal(t, 1, le2.Data().LogRecordCount())
+		calls, rows := fakeSrv.snapshotHealthy()
+		require.Equal(t, 1, calls)
+		require.Len(t, rows, healthyCount)
+	})
+
+	t.Run("metrics_max_destinations_1", func(t *testing.T) {
+		addr, fakeSrv := startServer(t, 1)
+		cfg := buildSmallPoolCfg(t, addr, 1)
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
+		t.Cleanup(func() {
+			fakeSrv.release()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			require.NoError(t, exp.shutdown(shutCtx))
+		})
+
+		md := pmetric.NewMetrics()
+		srm := md.ResourceMetrics().AppendEmpty()
+		srm.Resource().Attributes().PutStr("tenant.id", "stalled-00")
+		sm := srm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		sm.SetName("stalled_metric_00")
+		sdp := sm.SetEmptyGauge().DataPoints().AppendEmpty()
+		sdp.SetTimestamp(now)
+		sdp.SetIntValue(1)
+
+		hrm := md.ResourceMetrics().AppendEmpty()
+		hrm.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+		hm := hrm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		hm.SetName("healthy_metric")
+		hDPs := hm.SetEmptyGauge().DataPoints()
+		for i := range healthyCount {
+			dp := hDPs.AppendEmpty()
+			dp.SetTimestamp(now)
+			dp.SetIntValue(int64(i))
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-fakeSrv.all16Stalled:
+				cancel1()
+			case <-time.After(10 * time.Second):
+				cancel1()
+			}
+		}()
+		err1 := exp.pushMetricsData(ctx1, md)
+		require.Error(t, err1)
+		var me1 consumererror.Metrics
+		require.ErrorAs(t, err1, &me1)
+		retry1 := me1.Data()
+		require.Equal(t, 1+healthyCount, countTotalMetricDataPoints(retry1))
+		firstTenant, ok := retry1.ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", firstTenant.Str())
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel2()
+		go func() {
+			select {
+			case <-ack.acked:
+				cancel2()
+			case <-ctx2.Done():
+			}
+		}()
+		err2 := exp.pushMetricsData(ctx2, retry1)
+		require.Error(t, err2)
+		var me2 consumererror.Metrics
+		require.ErrorAs(t, err2, &me2)
+		assert.Equal(t, 1, countTotalMetricDataPoints(me2.Data()))
+		calls, rows := fakeSrv.snapshotHealthy()
+		require.Equal(t, 1, calls)
+		require.Len(t, rows, healthyCount)
+	})
+
+	t.Run("capacity_wait_sentinel_promotes_unacquired_partition_all_signals", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       64,
+			IdleTTL:               10 * time.Minute,
+			AllowedDestinations: []RoutingDestination{
+				{Alias: "stalled-00", Project: "stalled-proj-00", Dataset: "otel"},
+				{Alias: "healthy-tail", Project: "healthy-tail-proj", Dataset: "otel"},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+
+		capWaitErr := fmt.Errorf("%w: %w", bqi.ErrRouterPoolCapacityWait, context.DeadlineExceeded)
+		newCapWaitRouter := func() *fakeSignalRouter {
+			fr := newFakeSignalRouter()
+			fr.onAppend = func(_ context.Context, dest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+				if dest.Project == "healthy-tail-proj" {
+					return bqi.AppendOutcome{
+						Err:     capWaitErr,
+						Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+					}
+				}
+				return bqi.AppendOutcome{
+					Err:     context.DeadlineExceeded,
+					Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+				}
+			}
+			return fr
+		}
+
+		// Traces
+		tExp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		tEnc, err := protoenc.New(tExp.schema)
+		require.NoError(t, err)
+		tExp.enc = tEnc
+		tExp.router = newCapWaitRouter()
+		tExp.lifetimeCtx, tExp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = tExp.shutdown(context.Background()) })
+
+		td := ptrace.NewTraces()
+		makeSingleTenantSpan("stalled-00", 1).ResourceSpans().MoveAndAppendTo(td.ResourceSpans())
+		makeSingleTenantSpan("healthy-tail", 2).ResourceSpans().MoveAndAppendTo(td.ResourceSpans())
+		err = tExp.pushTraceData(context.Background(), td)
+		require.Error(t, err)
+		var te consumererror.Traces
+		require.ErrorAs(t, err, &te)
+		v, ok := te.Data().ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", v.Str(), "traces capacity-wait partition must be placed ahead of writer-acquired failure")
+
+		// Logs
+		lExp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		lEnc, err := protoenc.New(lExp.schema)
+		require.NoError(t, err)
+		lExp.enc = lEnc
+		lExp.router = newCapWaitRouter()
+		lExp.lifetimeCtx, lExp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = lExp.shutdown(context.Background()) })
+
+		ld := plog.NewLogs()
+		for _, tenant := range []string{"stalled-00", "healthy-tail"} {
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("tenant.id", tenant)
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(now)
+			lr.Body().SetStr(tenant)
+		}
+		err = lExp.pushLogData(context.Background(), ld)
+		require.Error(t, err)
+		var le consumererror.Logs
+		require.ErrorAs(t, err, &le)
+		v, ok = le.Data().ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", v.Str(), "logs capacity-wait partition must be placed ahead of writer-acquired failure")
+
+		// Metrics
+		mExp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		mEnc, err := protoenc.New(mExp.schema)
+		require.NoError(t, err)
+		mExp.enc = mEnc
+		mExp.router = newCapWaitRouter()
+		mExp.lifetimeCtx, mExp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = mExp.shutdown(context.Background()) })
+
+		md := pmetric.NewMetrics()
+		for _, tenant := range []string{"stalled-00", "healthy-tail"} {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("tenant.id", tenant)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName("cap_wait_metric")
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(now)
+			dp.SetIntValue(1)
+		}
+		err = mExp.pushMetricsData(context.Background(), md)
+		require.Error(t, err)
+		var me consumererror.Metrics
+		require.ErrorAs(t, err, &me)
+		v, ok = me.Data().ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", v.Str(), "metrics capacity-wait partition must be placed ahead of writer-acquired failure")
 	})
 }
 

@@ -2699,3 +2699,49 @@ func TestRouterAcquireNewClientPanicCleansUpWithoutLeakOrDeadlock(t *testing.T) 
 	lease.Release()
 	assert.Equal(t, int32(2), clientCalls.Load())
 }
+
+func TestRouterAcquireCapacityWaitWrapsSentinel(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	destB := DestinationKey{Project: "p", Dataset: "b", Table: "spans"}
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 1,
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+		},
+	})
+	defer func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cCancel()
+		require.NoError(t, r.CloseContext(cCtx))
+	}()
+
+	// Pre-canceled Acquire before waiting for capacity must NOT wrap ErrRouterPoolCapacityWait.
+	preCanceled, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	_, err := r.Acquire(preCanceled, destA)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, ErrRouterPoolCapacityWait)
+
+	// Hold the single writer slot so destB blocks in capacity wait and times out.
+	leaseA, err := r.Acquire(context.Background(), destA)
+	require.NoError(t, err)
+	defer leaseA.Release()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer waitCancel()
+	_, err = r.Acquire(waitCtx, destB)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorIs(t, err, ErrRouterPoolCapacityWait)
+
+	appendCtx, appendCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer appendCancel()
+	out := r.Append(appendCtx, destB, [][]byte{{1}})
+	require.ErrorIs(t, out.Err, context.DeadlineExceeded)
+	assert.ErrorIs(t, out.Err, ErrRouterPoolCapacityWait)
+	assert.Equal(t, Retryable, out.Verdict.Class)
+	assert.Equal(t, LabelUnavailable, out.Verdict.Label)
+}

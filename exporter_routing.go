@@ -201,25 +201,39 @@ func (e *signalExporter) intendedDestinationFor(dest bqi.DestinationKey) string 
 	return e.sanitizeIntendedDestination(dest.TableID())
 }
 
-// runRoutedPartitions executes fn(0..n-1) inline for a single destination or
-// across a bounded worker pool for multi-destination batches so one slow or
-// stalled tenant cannot head-of-line block healthy co-batched tenants. When
-// ctx is already canceled before a queued partition starts, onCanceled(i) runs
-// instead of fn(i) so queued partitions are returned for retry without starting
-// new background metadata probes or appends.
-func runRoutedPartitions(ctx context.Context, n int, fn func(i int), onCanceled func(i int)) {
+func (e *signalExporter) routedBatchConcurrency() int {
+	if e.cfg != nil && e.cfg.Routing.MaxDestinations > 0 && e.cfg.Routing.MaxDestinations < maxRoutedBatchConcurrency {
+		return e.cfg.Routing.MaxDestinations
+	}
+	return maxRoutedBatchConcurrency
+}
+
+// runRoutedPartitions executes fn(0..n-1) inline when bounded to a single
+// worker or across a bounded worker pool (at most maxWorkers, capped by
+// routing.max_destinations) for multi-destination batches so one slow or
+// stalled tenant cannot head-of-line block healthy co-batched tenants or race
+// for a saturated small writer pool. When ctx is already canceled before a
+// queued partition starts, onCanceled(i) runs instead of fn(i) so queued
+// partitions are returned for retry without starting new background metadata
+// probes or appends.
+func runRoutedPartitions(ctx context.Context, n, maxWorkers int, fn func(i int), onCanceled func(i int)) {
 	if n <= 0 {
 		return
 	}
-	if n == 1 {
-		if ctx != nil && ctx.Err() != nil && onCanceled != nil {
-			onCanceled(0)
-			return
+	if maxWorkers <= 0 {
+		maxWorkers = maxRoutedBatchConcurrency
+	}
+	workers := min(n, maxWorkers)
+	if workers == 1 {
+		for i := range n {
+			if ctx != nil && ctx.Err() != nil && onCanceled != nil {
+				onCanceled(i)
+				continue
+			}
+			fn(i)
 		}
-		fn(0)
 		return
 	}
-	workers := min(n, maxRoutedBatchConcurrency)
 	var (
 		nextIdx atomic.Int64
 		wg      sync.WaitGroup
@@ -933,14 +947,14 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr              error
-		permErr               error
-		retryData             ptrace.Traces
-		hasRetry              bool
-		skippedBeforeDispatch bool
+		retryErr        error
+		permErr         error
+		retryData       ptrace.Traces
+		hasRetry        bool
+		prioritizeRetry bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(ctx, len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), e.routedBatchConcurrency(), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -978,21 +992,22 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 			results[i].permErr = err
 			return
 		}
+		prioritize := errors.Is(err, bqi.ErrRouterPoolCapacityWait)
 		var te consumererror.Traces
 		if errors.As(err, &te) {
-			results[i] = partitionResult{retryErr: err, retryData: te.Data(), hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: te.Data(), hasRetry: true, prioritizeRetry: prioritize}
 		} else {
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true, prioritizeRetry: prioritize}
 		}
 	}, func(i int) {
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
 		results[i] = partitionResult{
-			retryErr:              err,
-			retryData:             byDest[order[i]].data,
-			hasRetry:              true,
-			skippedBeforeDispatch: true,
+			retryErr:        err,
+			retryData:       byDest[order[i]].data,
+			hasRetry:        true,
+			prioritizeRetry: true,
 		}
 	})
 	unmWG.Wait()
@@ -1003,15 +1018,16 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		retryTD   = ptrace.NewTraces()
 		hasRetry  bool
 	)
-	// Place partitions skipped before dispatch ahead of attempted-and-failed
-	// partitions so stalled leading destinations cannot starve a healthy tail
+	// Place partitions that never obtained a writer (skipped before dispatch or
+	// timed out waiting for pool capacity) ahead of partitions that obtained a
+	// writer and failed, so stalled destinations cannot starve a healthy tail
 	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry && res.skippedBeforeDispatch {
+		if res.hasRetry && res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
 			hasRetry = true
@@ -1019,7 +1035,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 	}
 	for i := range results {
 		res := &results[i]
-		if res.hasRetry && !res.skippedBeforeDispatch {
+		if res.hasRetry && !res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
 			hasRetry = true
@@ -1175,14 +1191,14 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr              error
-		permErr               error
-		retryData             plog.Logs
-		hasRetry              bool
-		skippedBeforeDispatch bool
+		retryErr        error
+		permErr         error
+		retryData       plog.Logs
+		hasRetry        bool
+		prioritizeRetry bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(ctx, len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), e.routedBatchConcurrency(), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -1220,21 +1236,22 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 			results[i].permErr = err
 			return
 		}
+		prioritize := errors.Is(err, bqi.ErrRouterPoolCapacityWait)
 		var le consumererror.Logs
 		if errors.As(err, &le) {
-			results[i] = partitionResult{retryErr: err, retryData: le.Data(), hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: le.Data(), hasRetry: true, prioritizeRetry: prioritize}
 		} else {
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true, prioritizeRetry: prioritize}
 		}
 	}, func(i int) {
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
 		results[i] = partitionResult{
-			retryErr:              err,
-			retryData:             byDest[order[i]].data,
-			hasRetry:              true,
-			skippedBeforeDispatch: true,
+			retryErr:        err,
+			retryData:       byDest[order[i]].data,
+			hasRetry:        true,
+			prioritizeRetry: true,
 		}
 	})
 	unmWG.Wait()
@@ -1245,15 +1262,16 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		retryLD   = plog.NewLogs()
 		hasRetry  bool
 	)
-	// Place partitions skipped before dispatch ahead of attempted-and-failed
-	// partitions so stalled leading destinations cannot starve a healthy tail
+	// Place partitions that never obtained a writer (skipped before dispatch or
+	// timed out waiting for pool capacity) ahead of partitions that obtained a
+	// writer and failed, so stalled destinations cannot starve a healthy tail
 	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry && res.skippedBeforeDispatch {
+		if res.hasRetry && res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
 			hasRetry = true
@@ -1261,7 +1279,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 	}
 	for i := range results {
 		res := &results[i]
-		if res.hasRetry && !res.skippedBeforeDispatch {
+		if res.hasRetry && !res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
 			hasRetry = true
@@ -1415,14 +1433,14 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr              error
-		permErr               error
-		retryData             pmetric.Metrics
-		hasRetry              bool
-		skippedBeforeDispatch bool
+		retryErr        error
+		permErr         error
+		retryData       pmetric.Metrics
+		hasRetry        bool
+		prioritizeRetry bool
 	}
 	results := make([]partitionResult, len(order))
-	runRoutedPartitions(ctx, len(order), func(i int) {
+	runRoutedPartitions(ctx, len(order), e.routedBatchConcurrency(), func(i int) {
 		dest := order[i]
 		part := byDest[dest]
 		destID := dest.TableID()
@@ -1460,21 +1478,22 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 			results[i].permErr = err
 			return
 		}
+		prioritize := errors.Is(err, bqi.ErrRouterPoolCapacityWait)
 		var me consumererror.Metrics
 		if errors.As(err, &me) {
-			results[i] = partitionResult{retryErr: err, retryData: me.Data(), hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: me.Data(), hasRetry: true, prioritizeRetry: prioritize}
 		} else {
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true, prioritizeRetry: prioritize}
 		}
 	}, func(i int) {
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
 		results[i] = partitionResult{
-			retryErr:              err,
-			retryData:             byDest[order[i]].data,
-			hasRetry:              true,
-			skippedBeforeDispatch: true,
+			retryErr:        err,
+			retryData:       byDest[order[i]].data,
+			hasRetry:        true,
+			prioritizeRetry: true,
 		}
 	})
 	unmWG.Wait()
@@ -1485,15 +1504,16 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		retryMD   = pmetric.NewMetrics()
 		hasRetry  bool
 	)
-	// Place partitions skipped before dispatch ahead of attempted-and-failed
-	// partitions so stalled leading destinations cannot starve a healthy tail
+	// Place partitions that never obtained a writer (skipped before dispatch or
+	// timed out waiting for pool capacity) ahead of partitions that obtained a
+	// writer and failed, so stalled destinations cannot starve a healthy tail
 	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry && res.skippedBeforeDispatch {
+		if res.hasRetry && res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
 			hasRetry = true
@@ -1501,7 +1521,7 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 	}
 	for i := range results {
 		res := &results[i]
-		if res.hasRetry && !res.skippedBeforeDispatch {
+		if res.hasRetry && !res.prioritizeRetry {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
 			hasRetry = true
