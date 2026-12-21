@@ -1998,6 +1998,64 @@ exporters:
     dataset: static_ds
 `,
 		},
+		{
+			name:       "root_bare_exporters_delimiter_key",
+			wantSubstr: "::",
+			yaml: `
+"exporters::":
+  routing:
+    from_resource_attribute: tenant.id
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_delimited_exporters_extra_bigquery_auto_select_ambiguous",
+			wantSubstr: "::",
+			yaml: `
+"exporters::bigquery/extra::project": other-proj
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_delimited_exporters_custom_named_routing",
+			exporterID: "bigquery/custom",
+			wantSubstr: "::",
+			yaml: `
+"exporters::bigquery/custom::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/custom:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_binary_tag_smuggling_key",
+			wantSubstr: "unsupported YAML key tag",
+			yaml: `
+exporters:
+  !!binary YmlncXVlcnk6OnJvdXRpbmc6OmZyb21fcmVzb3VyY2VfYXR0cmlidXRl: tenant.id
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_binary_tag_smuggling_key",
+			wantSubstr: "unsupported YAML key tag",
+			yaml: `
+!!binary ZXhwb3J0ZXJzOjpiaWdxdWVyeTo6cm91dGluZzo6ZnJvbV9yZXNvdXJjZV9hdHRyaWJ1dGU=: tenant.id
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
 	}
 
 	for _, tc := range rejectCases {
@@ -2013,8 +2071,9 @@ exporters:
 	}
 
 	allowCases := []struct {
-		name string
-		yaml string
+		name       string
+		exporterID string
+		yaml       string
 	}{
 		{
 			name: "absent_routing",
@@ -2031,8 +2090,21 @@ exporters:
 "receivers::otlp::protocols::grpc::endpoint": 0.0.0.0:4317
 "processors::batch::timeout": 5s
 "service::telemetry::logs::level": info
+"exporters::debug::verbosity": detailed
 exporters:
   bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "unrelated_other_bigquery_root_delimiter_when_explicit_exporter_selected",
+			exporterID: "bigquery/custom",
+			yaml: `
+"exporters::debug::verbosity": detailed
+"exporters::bigquery/other::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/custom:
     project: static-proj
     dataset: static_ds
 `,
@@ -2104,7 +2176,7 @@ exporters:
 
 	for _, tc := range allowCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
-			loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", "", LoadCollectorConfigOptions{})
+			loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", tc.exporterID, LoadCollectorConfigOptions{})
 			if err != nil {
 				t.Fatalf("LoadCollectorConfigReaderWithOptions(%s) unexpected error: %v", tc.name, err)
 			}

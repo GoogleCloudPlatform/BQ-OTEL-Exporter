@@ -156,11 +156,12 @@ type WriterOptions struct {
 	// survive LRU/idle writer eviction in Router.
 	recreate *recreateGovernor
 
-	// onTransportInterrupt, when set by Router for a writer that owns a
-	// dedicated per-destination client, detaches and cancels that destination's
-	// transport context when retiring a stream on an expired attempt or when
-	// stream teardown would otherwise block on managedwriter's connection lock.
-	onTransportInterrupt func()
+	// OnTransportInterrupt, when set for a writer that owns an independently
+	// cancellable managedwriter.Client (such as routed destination writers or
+	// the quarantine writer), detaches and cancels that writer's transport
+	// context when retiring a stream on an expired attempt or when stream
+	// teardown would otherwise block on managedwriter's connection lock.
+	OnTransportInterrupt func()
 }
 
 // UpdatedSchemaEvent describes a distinct server-reported BigQuery table schema
@@ -1064,12 +1065,12 @@ func (w *Writer) retireSlotGenerationWithInterrupt(slot *streamSlot, gen *stream
 	slot.mu.Lock()
 	if slot.ms != gen {
 		slot.mu.Unlock()
-		if immediateInterrupt && w.opts.onTransportInterrupt != nil {
+		if immediateInterrupt && w.opts.OnTransportInterrupt != nil {
 			gen.teardownMu.Lock()
 			inProgress := gen.teardownStarted && !gen.teardownCompleted
 			gen.teardownMu.Unlock()
 			if inProgress {
-				w.opts.onTransportInterrupt()
+				w.opts.OnTransportInterrupt()
 			}
 		}
 		return
@@ -1079,7 +1080,7 @@ func (w *Writer) retireSlotGenerationWithInterrupt(slot *streamSlot, gen *stream
 	slot.releaseGenerationSlotLocked(gen)
 	slot.notifyGenerationChangeLocked()
 	slot.mu.Unlock()
-	if interrupt := w.opts.onTransportInterrupt; interrupt != nil {
+	if interrupt := w.opts.OnTransportInterrupt; interrupt != nil {
 		if immediateInterrupt {
 			interrupt()
 		} else {

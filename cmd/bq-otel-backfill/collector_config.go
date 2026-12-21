@@ -294,9 +294,22 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: top-level YAML node must be a mapping", sourceName)
 	}
 	root := doc.Content[0]
+	affectsSelectedExporter := func(exporterSeg string) bool {
+		if exporterSeg == "" {
+			return true
+		}
+		if exporterID != "" {
+			return exporterSeg == exporterID
+		}
+		return isBigQueryComponentID(exporterSeg)
+	}
 	if err := rejectConfmapDelimiterKeys(root, "top-level config", func(key string) bool {
-		seg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
-		return ok && seg == "exporters"
+		seg, rest, ok := strings.Cut(key, confmap.KeyDelimiter)
+		if !ok || seg != "exporters" {
+			return false
+		}
+		exporterSeg, _, _ := strings.Cut(rest, confmap.KeyDelimiter)
+		return affectsSelectedExporter(exporterSeg)
 	}); err != nil {
 		return nil, fmt.Errorf("parsing -config %q: %w", sourceName, err)
 	}
@@ -312,11 +325,11 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: exporters must be a mapping", sourceName)
 	}
 	if err := rejectConfmapDelimiterKeys(exportersNode, "exporters", func(key string) bool {
-		seg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
+		exporterSeg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
 		if !ok {
 			return false
 		}
-		return isBigQueryComponentID(seg) || (exporterID != "" && seg == exporterID)
+		return affectsSelectedExporter(exporterSeg)
 	}); err != nil {
 		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
@@ -439,6 +452,9 @@ func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string
 		if kNode.Kind != yaml.ScalarNode {
 			return "", nil, fmt.Errorf("non-scalar key in exporters at line %d", kNode.Line)
 		}
+		if kNode.Tag != "" && kNode.Tag != "!!str" && kNode.Tag != "!!merge" {
+			return "", nil, fmt.Errorf("exporters: unsupported YAML key tag %q at line %d", kNode.Tag, kNode.Line)
+		}
 		id := kNode.Value
 		if _, dup := seen[id]; dup {
 			return "", nil, fmt.Errorf("duplicate exporter key %q at line %d", id, kNode.Line)
@@ -517,6 +533,9 @@ func flattenMappingEntries(
 		kNode, vNode := m.Content[i], m.Content[i+1]
 		if kNode.Kind != yaml.ScalarNode {
 			return nil, fmt.Errorf("%s: non-scalar mapping key at line %d", fieldPath, kNode.Line)
+		}
+		if kNode.Tag != "" && kNode.Tag != "!!str" && kNode.Tag != "!!merge" {
+			return nil, fmt.Errorf("%s: unsupported YAML key tag %q at line %d", fieldPath, kNode.Tag, kNode.Line)
 		}
 		if kNode.Tag == "!!merge" {
 			if sawMerge {

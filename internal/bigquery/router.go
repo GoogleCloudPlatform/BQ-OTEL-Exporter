@@ -173,9 +173,10 @@ type Router struct {
 	shutdownCloseErrs []error
 
 	// Test-only hooks for deterministic synchronization without sleeps.
-	onCoalesceWait func(DestinationKey)
-	onClosingWait  func(DestinationKey)
-	onCapacityWait func(DestinationKey)
+	onCoalesceWait          func(DestinationKey)
+	onClosingWait           func(DestinationKey)
+	onCapacityWait          func(DestinationKey)
+	onBeforeInitFailRelease func(DestinationKey)
 
 	activeLeases sync.WaitGroup
 	closeWG      sync.WaitGroup
@@ -559,6 +560,16 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					_ = c.Close()
 				}
 				lockMu()
+				if !entry.closed {
+					if !entry.evicting {
+						entry.evicting = true
+						r.inFlightEvictions++
+					}
+					if !entry.closingReserved {
+						entry.closingReserved = true
+						r.closingCount[dest]++
+					}
+				}
 				if entry.elem != nil {
 					r.lru.Remove(entry.elem)
 					entry.elem = nil
@@ -567,9 +578,17 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 					delete(r.entries, dest)
 				}
 				entry.evicted = true
+				if entry.closeReason == "" {
+					entry.closeReason = "client_init_error"
+				}
 				entry.initErr = cErr
 				close(entry.ready)
+				r.notifyLocked()
+				hook := r.onBeforeInitFailRelease
 				unlockMu()
+				if hook != nil {
+					hook(dest)
+				}
 				r.release(entry)
 				return nil, cErr
 			}
@@ -583,7 +602,7 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wOpts.Table = dest.Table
 		wOpts.OwnedClient = ownedClient
 		wOpts.recreate = gov
-		wOpts.onTransportInterrupt = func() {
+		wOpts.OnTransportInterrupt = func() {
 			r.interruptEntry(entry)
 		}
 		w := r.newWriter(clientCtx, wClient, wOpts)
@@ -750,6 +769,40 @@ func (r *Router) closeOne(ctx context.Context, e *routerEntry, reason string) {
 
 func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string) error {
 	defer r.closeWG.Done()
+	var remaining int
+	defer func() {
+		r.mu.Lock()
+		r.liveWriters--
+		if e.evicting {
+			r.inFlightEvictions--
+			e.evicting = false
+		}
+		remaining = r.liveWriters
+		if e.closingReserved {
+			e.closingReserved = false
+			r.closingCount[e.key]--
+			if r.closingCount[e.key] <= 0 {
+				delete(r.closingCount, e.key)
+				if len(r.allowedDests) == 0 {
+					if _, resident := r.entries[e.key]; !resident {
+						if gov := r.governors[e.key]; gov != nil && !gov.recreateStreak.Load() {
+							delete(r.governors, e.key)
+						}
+					}
+				}
+			}
+		}
+		r.notifyLocked()
+		r.mu.Unlock()
+		if r.baseOpts.Logger != nil && reason != "shutdown" {
+			r.baseOpts.Logger.Info("evicted routed destination writer",
+				zap.String("destination", e.key.TableID()),
+				zap.String("reason", reason),
+				zap.Int("active_destinations", remaining),
+				zap.Int("max_destinations", r.maxDestinations),
+			)
+		}
+	}()
 	<-e.ready
 	if e.clientCancel != nil {
 		e.clientCancel()
@@ -757,38 +810,6 @@ func (r *Router) closeOneErr(ctx context.Context, e *routerEntry, reason string)
 	var closeErr error
 	if e.writer != nil {
 		closeErr = e.writer.CloseContext(ctx)
-	}
-	r.mu.Lock()
-	r.liveWriters--
-	if e.evicting {
-		r.inFlightEvictions--
-		e.evicting = false
-	}
-	remaining := r.liveWriters
-	if e.closingReserved {
-		e.closingReserved = false
-		r.closingCount[e.key]--
-		if r.closingCount[e.key] <= 0 {
-			delete(r.closingCount, e.key)
-			if len(r.allowedDests) == 0 {
-				if _, resident := r.entries[e.key]; !resident {
-					if gov := r.governors[e.key]; gov != nil && !gov.recreateStreak.Load() {
-						delete(r.governors, e.key)
-					}
-				}
-			}
-		}
-	}
-	r.notifyLocked()
-	r.mu.Unlock()
-
-	if r.baseOpts.Logger != nil && reason != "shutdown" {
-		r.baseOpts.Logger.Info("evicted routed destination writer",
-			zap.String("destination", e.key.TableID()),
-			zap.String("reason", reason),
-			zap.Int("active_destinations", remaining),
-			zap.Int("max_destinations", r.maxDestinations),
-		)
 	}
 	return closeErr
 }
@@ -822,7 +843,7 @@ func (r *Router) Append(ctx context.Context, dest DestinationKey, rows [][]byte)
 		default:
 			return AppendOutcome{
 				Err:     err,
-				Verdict: Classify(err),
+				Verdict: ClassifyClientError(err),
 			}
 		}
 	}

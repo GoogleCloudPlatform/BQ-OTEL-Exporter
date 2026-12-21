@@ -4315,13 +4315,19 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 
 type stalledSendCreditFakeServer struct {
 	storagepb.UnimplementedBigQueryWriteServer
-	stallTenantA        atomic.Bool
-	tenantAStallEntered chan struct{}
-	stallEnteredOnce    sync.Once
-	releaseStall        chan struct{}
-	tenantAAppends      atomic.Int32
-	tenantBAppends      atomic.Int32
-	tenantCAppends      atomic.Int32
+	stallTenantA             atomic.Bool
+	tenantAStallEntered      chan struct{}
+	stallEnteredOnce         sync.Once
+	stallQuarantine          atomic.Bool
+	stallQuarantineFirstOnly bool
+	quarantineStreamSeq      atomic.Int32
+	quarantineStallEntered   chan struct{}
+	quarantineStallOnce      sync.Once
+	releaseStall             chan struct{}
+	tenantAAppends           atomic.Int32
+	tenantBAppends           atomic.Int32
+	tenantCAppends           atomic.Int32
+	quarantineAppends        atomic.Int32
 }
 
 func (s *stalledSendCreditFakeServer) GetWriteStream(_ context.Context, req *storagepb.GetWriteStreamRequest) (*storagepb.WriteStream, error) {
@@ -4333,6 +4339,16 @@ func (s *stalledSendCreditFakeServer) GetWriteStream(_ context.Context, req *sto
 
 func (s *stalledSendCreditFakeServer) AppendRows(stream storagepb.BigQueryWrite_AppendRowsServer) error {
 	var streamName string
+	var quarantineStreamID int32
+	shouldStallQuarantine := func() bool {
+		if !s.stallQuarantine.Load() {
+			return false
+		}
+		if s.stallQuarantineFirstOnly {
+			return quarantineStreamID == 1
+		}
+		return true
+	}
 	for {
 		if strings.Contains(streamName, "tenant-a-proj") && s.stallTenantA.Load() {
 			// Stop reading from the HTTP/2 stream without acknowledging so
@@ -4346,14 +4362,45 @@ func (s *stalledSendCreditFakeServer) AppendRows(stream storagepb.BigQueryWrite_
 				return stream.Context().Err()
 			}
 		}
+		if strings.Contains(streamName, "otel_quarantine") && shouldStallQuarantine() {
+			s.quarantineStallOnce.Do(func() {
+				if s.quarantineStallEntered != nil {
+					close(s.quarantineStallEntered)
+				}
+			})
+			select {
+			case <-s.releaseStall:
+				return status.Error(codes.Unavailable, "stalled quarantine stream released")
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+		}
 		req, err := stream.Recv()
 		if err != nil {
 			return err
 		}
 		if req.GetWriteStream() != "" {
 			streamName = req.GetWriteStream()
+			if strings.Contains(streamName, "otel_quarantine") && quarantineStreamID == 0 {
+				quarantineStreamID = s.quarantineStreamSeq.Add(1)
+			}
 		}
 		switch {
+		case strings.Contains(streamName, "otel_quarantine"):
+			if shouldStallQuarantine() {
+				s.quarantineStallOnce.Do(func() {
+					if s.quarantineStallEntered != nil {
+						close(s.quarantineStallEntered)
+					}
+				})
+				select {
+				case <-s.releaseStall:
+					return status.Error(codes.Unavailable, "stalled quarantine stream released")
+				case <-stream.Context().Done():
+					return stream.Context().Err()
+				}
+			}
+			s.quarantineAppends.Add(1)
 		case strings.Contains(streamName, "tenant-a-proj"):
 			if s.stallTenantA.Load() {
 				s.stallEnteredOnce.Do(func() { close(s.tenantAStallEntered) })
@@ -4543,4 +4590,174 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	defer aRetryCancel()
 	require.NoError(t, exp.pushTraceData(aRetryCtx, makeSingleTenantSpan("tenant-a", 6)))
 	assert.Equal(t, int32(2), fakeSrv.tenantAAppends.Load())
+}
+
+// When the quarantine AppendRows stream stops reading and exhausts HTTP/2
+// send credit during a mixed routed batch, expiring quarantine.timeout must
+// cancel the quarantine transport independently without holding unmWG.Wait()
+// or affecting healthy routed destinations, and a subsequent quarantine write
+// must lazily reconnect on a fresh transport without releasing the stuck stream.
+func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndReconnects(t *testing.T) {
+	defer goleak.VerifyNone(
+		t,
+		goleak.IgnoreCurrent(),
+		// managedwriter.connection.getStream schedules a fixed 20s sleep to
+		// cancel the initial context on first open (upstream library behavior).
+		goleak.IgnoreAnyFunction("cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"),
+	)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fakeSrv := &stalledSendCreditFakeServer{
+		stallQuarantineFirstOnly: true,
+		quarantineStallEntered:   make(chan struct{}),
+		releaseStall:             make(chan struct{}),
+	}
+	grpcSrv := grpc.NewServer(
+		grpc.InitialWindowSize(64*1024),
+		grpc.InitialConnWindowSize(64*1024),
+		grpc.ReadBufferSize(4*1024),
+	)
+	storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = grpcSrv.Serve(lis)
+	}()
+	var releaseOnce sync.Once
+	defer func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		grpcSrv.Stop()
+		<-served
+		_ = lis.Close()
+	}()
+
+	cfg := routingTestConfig(false, false)
+	cfg.Quarantine.Enabled = true
+	cfg.Quarantine.Table = "otel_quarantine"
+	cfg.Quarantine.Timeout = 200 * time.Millisecond
+	cfg.Write.MaxRequestBytes = 64 * 1024
+	cfg.Write.MaxRowBytes = 64 * 1024
+	cfg.Write.MaxInflightRequests = 8
+	cfg.Write.StreamPoolSize = 1
+	cfg.Endpoint.URL = lis.Addr().String()
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	require.NoError(t, cfg.Validate())
+
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		require.NoError(t, exp.shutdown(shutCtx))
+	}()
+
+	// Warm both the healthy tenant-b stream and quarantine stream #1.
+	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-b-proj.otel_b", 1)))
+	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("unmatched-warm", 2)))
+	require.Equal(t, int32(1), fakeSrv.tenantBAppends.Load())
+	require.Equal(t, int32(1), fakeSrv.quarantineAppends.Load())
+
+	// Stall quarantine stream #1 without reading and push a mixed batch with
+	// heavy unmatched spans (~640 KiB across ~16 quarantine sub-requests) plus
+	// a healthy tenant-b span.
+	fakeSrv.stallQuarantine.Store(true)
+	mixed := ptrace.NewTraces()
+	makeHeavyTenantSpans("unmatched-stalled", 16, 2048).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+	makeSingleTenantSpan("tenant-b-proj.otel_b", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
+
+	mixDone := make(chan error, 1)
+	go func() {
+		mixCtx, mixCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer mixCancel()
+		mixDone <- exp.pushTraceData(mixCtx, mixed)
+	}()
+
+	select {
+	case <-fakeSrv.quarantineStallEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("quarantine stalled stream did not enter server handler")
+	}
+
+	var mixErr error
+	select {
+	case mixErr = <-mixDone:
+	case <-time.After(1500 * time.Millisecond):
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		grpcSrv.Stop()
+		errAfterStop := <-mixDone
+		t.Fatalf("mixed routed batch hung past quarantine and export deadlines when quarantine stream exhausted send credit (after stop: %v)", errAfterStop)
+	}
+
+	// Best-effort quarantine failure must not fail the healthy tenant-b write.
+	require.NoError(t, mixErr)
+	assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "co-batched healthy tenant-b must be acknowledged")
+
+	// Still WITHOUT releasing the original stuck stream, a follow-up quarantine
+	// write must lazily reconnect on a fresh transport and succeed.
+	nextCtx, nextCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer nextCancel()
+	require.NoError(t, exp.pushTraceData(nextCtx, makeSingleTenantSpan("unmatched-after-reconnect", 4)))
+	assert.Equal(t, int32(2), fakeSrv.quarantineAppends.Load(), "follow-up quarantine write must reconnect and succeed on fresh transport")
+	assert.GreaterOrEqual(t, fakeSrv.quarantineStreamSeq.Load(), int32(2), "quarantine must have opened a fresh stream after interrupt")
+}
+
+// Routed Storage Write clients must be created with the destination's target
+// project rather than the exporter's static fallback project.
+func TestDynamicRoutingNewClientUsesDestinationProject(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	fakeSrv := &stalledSendCreditFakeServer{
+		releaseStall: make(chan struct{}),
+	}
+	grpcSrv := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = grpcSrv.Serve(lis)
+	}()
+	defer func() {
+		close(fakeSrv.releaseStall)
+		grpcSrv.Stop()
+		<-served
+		_ = lis.Close()
+	}()
+
+	var (
+		mu       sync.Mutex
+		projects []string
+	)
+	origNewClient := newManagedWriterClient
+	t.Cleanup(func() { newManagedWriterClient = origNewClient })
+	newManagedWriterClient = func(ctx context.Context, projectID string, opts ...option.ClientOption) (*managedwriter.Client, error) {
+		mu.Lock()
+		projects = append(projects, projectID)
+		mu.Unlock()
+		return origNewClient(ctx, projectID, opts...)
+	}
+
+	cfg := routingTestConfig(false, false)
+	cfg.Project = "default-static-proj"
+	cfg.Endpoint.URL = lis.Addr().String()
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	require.NoError(t, cfg.Validate())
+
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		require.NoError(t, exp.shutdown(shutCtx))
+	}()
+
+	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
+	mu.Lock()
+	got := append([]string(nil), projects...)
+	mu.Unlock()
+	require.Equal(t, []string{"tenant-a-proj"}, got)
 }

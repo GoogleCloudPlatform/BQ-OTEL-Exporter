@@ -5,11 +5,19 @@ package bigquery // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/inte
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
 
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"github.com/googleapis/gax-go/v2/apierror"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -283,4 +291,158 @@ func PermissionHint(table string) string {
 	return "append denied on " + table +
 		": the writing identity needs bigquery.tables.updateData on this table" +
 		" (the write-only custom role, or roles/bigquery.dataEditor)"
+}
+
+func unwrapClientURLErrors(err error) error {
+	cur := err
+	for {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) || urlErr == nil || urlErr.Err == nil {
+			return cur
+		}
+		cur = urlErr.Err
+	}
+}
+
+func isClientTLSCertVerificationError(err error) bool {
+	var (
+		certVerifyErr *tls.CertificateVerificationError
+		unknownAuth   x509.UnknownAuthorityError
+		certInvalid   x509.CertificateInvalidError
+		hostErr       x509.HostnameError
+		sysRootsErr   x509.SystemRootsError
+		insecureAlg   x509.InsecureAlgorithmError
+		constraintErr x509.ConstraintViolationError
+		unhandledExt  x509.UnhandledCriticalExtension
+	)
+	return errors.As(err, &certVerifyErr) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &insecureAlg) ||
+		errors.As(err, &constraintErr) ||
+		errors.As(err, &unhandledExt)
+}
+
+func isPermanentClientCredentialError(err error) bool {
+	var (
+		syntaxErr    *json.SyntaxError
+		unmarshalErr *json.UnmarshalTypeError
+	)
+	if errors.As(err, &syntaxErr) || errors.As(err, &unmarshalErr) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "gdch_service_account") ||
+		strings.Contains(lower, "does not match the universe domain") ||
+		strings.Contains(lower, "universe_domain") ||
+		strings.Contains(lower, "unsupported credentials type") ||
+		strings.Contains(lower, "missing 'type' field in credentials") ||
+		strings.Contains(lower, "parsing credentials json") ||
+		strings.Contains(lower, "has unsupported type") ||
+		strings.Contains(lower, "could not find default credentials")
+}
+
+// ClassifyClientError maps a Storage Write client-creation error onto the
+// exporter error matrix. Transient network, DNS, dial, EOF, context timeout/
+// cancellation, and retryable gRPC/HTTP status errors stay retryable so a
+// temporary dial outage never drops telemetry permanently, while configuration,
+// TLS verification, credential-syntax, InvalidArgument, PermissionDenied, and
+// Unauthenticated errors remain permanent.
+func ClassifyClientError(err error) Verdict {
+	if err == nil {
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+	}
+
+	// Unwrap *url.Error before checking net.Error so *url.Error-wrapped TLS
+	// verification or credential errors are not masked as transient network
+	// failures.
+	inner := unwrapClientURLErrors(err)
+
+	if errors.Is(inner, context.Canceled) {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
+	}
+	if errors.Is(inner, context.DeadlineExceeded) {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	}
+	if isClientTLSCertVerificationError(inner) {
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	}
+	if errors.Is(inner, io.EOF) || errors.Is(inner, io.ErrUnexpectedEOF) {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+	}
+	var netErr net.Error
+	if errors.As(inner, &netErr) {
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelConnection}
+	}
+
+	httpCode := 0
+	var googleErr *googleapi.Error
+	if errors.As(inner, &googleErr) && googleErr != nil {
+		httpCode = googleErr.Code
+	}
+	grpcStatus, hasGRPC := status.FromError(inner)
+	if !hasGRPC {
+		grpcStatus, hasGRPC = status.FromError(err)
+	}
+	if apiErr, ok := apierror.FromError(inner); ok {
+		if httpCode == 0 {
+			httpCode = apiErr.HTTPCode()
+		}
+		if !hasGRPC || grpcStatus.Code() == codes.Unknown {
+			if st := apiErr.GRPCStatus(); st != nil && st.Code() != codes.Unknown {
+				grpcStatus = st
+				hasGRPC = true
+			}
+		}
+	}
+
+	switch {
+	case httpCode == http.StatusRequestTimeout,
+		httpCode == http.StatusConflict,
+		httpCode == http.StatusPreconditionFailed,
+		httpCode == http.StatusBadGateway,
+		httpCode == http.StatusServiceUnavailable,
+		httpCode == http.StatusGatewayTimeout:
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+	case httpCode == http.StatusTooManyRequests:
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+	case httpCode >= 500:
+		return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal}
+	case httpCode == http.StatusUnauthorized:
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	case httpCode == http.StatusForbidden:
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
+	case httpCode == http.StatusBadRequest,
+		httpCode == http.StatusNotFound,
+		httpCode == http.StatusNotImplemented:
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+	}
+
+	if hasGRPC {
+		switch grpcStatus.Code() {
+		case codes.Unavailable, codes.DeadlineExceeded:
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+		case codes.ResourceExhausted:
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelQuota}
+		case codes.Internal, codes.Aborted:
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelInternal}
+		case codes.Canceled:
+			return Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}
+		case codes.PermissionDenied:
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission}
+		case codes.Unauthenticated:
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+		case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound, codes.Unimplemented:
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+		default:
+			return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
+		}
+	}
+
+	if isPermanentClientCredentialError(inner) {
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	}
+	return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelUnknown}
 }

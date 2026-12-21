@@ -540,6 +540,22 @@ func TestValidateRoutingRejects(t *testing.T) {
 			},
 			want: `auto-created dedup view "otel_spans_dedup" collides case-insensitively with logs table "OTEL_SPANS_DEDUP"`,
 		},
+		"auto_create dedup view collides case-insensitively with mixed-case metrics table in same destination": {
+			mutate: func(c *Config) {
+				c.AutoCreate.Tables = true
+				c.Routing.FromResourceAttribute = "tenant.id"
+				c.Routing.AllowedDestinations = []RoutingDestination{
+					{
+						Alias:        "tenant-a",
+						Project:      "tenant-a-proj",
+						Dataset:      "otel_a",
+						TracesTable:  "Spans",
+						MetricsTable: "sPaNs_DeDuP",
+					},
+				}
+			},
+			want: `auto-created dedup view "Spans_dedup" collides case-insensitively with metrics table "sPaNs_DeDuP"`,
+		},
 		"auto_create dedup view collides with another destination table in same dataset": {
 			mutate: func(c *Config) {
 				c.AutoCreate.Tables = true

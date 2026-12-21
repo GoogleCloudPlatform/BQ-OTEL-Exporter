@@ -5,8 +5,12 @@ package bigquery
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +20,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type fakeRoutedWriter struct {
@@ -950,7 +957,11 @@ func TestRouterGovernorBoundsAndPruning(t *testing.T) {
 				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
 			},
 		})
-		defer func() { require.NoError(t, r.Close()) }()
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
 
 		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a1")}).Err)
 		require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b1")}).Err)
@@ -976,7 +987,11 @@ func TestRouterGovernorBoundsAndPruning(t *testing.T) {
 				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
 			},
 		})
-		defer func() { require.NoError(t, r.Close()) }()
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
 
 		// destA has an active outage streak; destB is clean.
 		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a1")}).Err)
@@ -1768,7 +1783,11 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 				return fw
 			},
 		})
-		defer func() { require.NoError(t, r.Close()) }()
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
 
 		leaseA, err := r.Acquire(context.Background(), destA)
 		require.NoError(t, err)
@@ -1794,9 +1813,11 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			lease *WriterLease
 			err   error
 		}
+		acqCtx, acqCancel := context.WithCancel(context.Background())
+		defer acqCancel()
 		acqC := make(chan acqRes, 1)
 		go func() {
-			l, acqErr := r.Acquire(context.Background(), destC)
+			l, acqErr := r.Acquire(acqCtx, destC)
 			acqC <- acqRes{lease: l, err: acqErr}
 		}()
 
@@ -1810,8 +1831,12 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			leaseA.Release()
 			t.Fatalf("Acquire(C) completed prematurely while interrupted A was still leased (closeCountB=%d, err=%v)", closeCountB.Load(), res.err)
 		case <-time.After(2 * time.Second):
+			acqCancel()
 			close(allowCloseA)
 			leaseA.Release()
+			if res := <-acqC; res.lease != nil {
+				res.lease.Release()
+			}
 			t.Fatal("Acquire(C) did not reach capacity wait")
 		}
 
@@ -1898,7 +1923,11 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 				return fw
 			},
 		})
-		defer func() { require.NoError(t, r.Close()) }()
+		defer func() {
+			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cCancel()
+			require.NoError(t, r.CloseContext(cCtx))
+		}()
 
 		leaseA, err := r.Acquire(context.Background(), destA)
 		require.NoError(t, err)
@@ -1922,9 +1951,11 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			lease *WriterLease
 			err   error
 		}
+		acqCtx, acqCancel := context.WithCancel(context.Background())
+		defer acqCancel()
 		acqA := make(chan acqRes, 1)
 		go func() {
-			l, acqErr := r.Acquire(context.Background(), destA)
+			l, acqErr := r.Acquire(acqCtx, destA)
 			acqA <- acqRes{lease: l, err: acqErr}
 		}()
 
@@ -1938,8 +1969,12 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			leaseA.Release()
 			t.Fatalf("Acquire(A) reopened while old A was still leased (openCountA=%d, closeCountB=%d, err=%v)", openCountA.Load(), closeCountB.Load(), res.err)
 		case <-time.After(2 * time.Second):
+			acqCancel()
 			close(allowCloseOldA)
 			leaseA.Release()
+			if res := <-acqA; res.lease != nil {
+				res.lease.Release()
+			}
 			t.Fatal("Acquire(A) did not enter closing wait")
 		}
 
@@ -2046,4 +2081,240 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 		assert.Empty(t, r.entries)
 		r.mu.Unlock()
 	})
+}
+
+func TestRouterAppendClassifiesNewClientErrors(t *testing.T) {
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "spans"}
+	tests := []struct {
+		name      string
+		clientErr error
+		wantClass Class
+		wantOwner Owner
+		wantLabel string
+	}{
+		{
+			name: "wrapped_dns_error_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &net.DNSError{
+				Err:         "server misbehaving",
+				Name:        "bigquerystorage.googleapis.com",
+				IsTemporary: true,
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelConnection,
+		},
+		{
+			name: "wrapped_dial_op_error_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &net.OpError{
+				Op:  "dial",
+				Net: "tcp",
+				Err: errors.New("connection refused"),
+			}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelConnection,
+		},
+		{
+			name:      "wrapped_eof_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", io.EOF),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelConnection,
+		},
+		{
+			name:      "wrapped_deadline_exceeded_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", context.DeadlineExceeded),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name:      "wrapped_googleapi_503_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &googleapi.Error{Code: 503, Message: "unavailable"}),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name:      "wrapped_grpc_unavailable_is_retryable",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", status.Error(codes.Unavailable, "transient")),
+			wantClass: Retryable,
+			wantOwner: OwnerExporterHelper,
+			wantLabel: LabelUnavailable,
+		},
+		{
+			name:      "wrapped_grpc_invalid_argument_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", status.Error(codes.InvalidArgument, "bad project")),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelInvalidArgument,
+		},
+		{
+			name:      "wrapped_grpc_permission_denied_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", status.Error(codes.PermissionDenied, "denied")),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelPermission,
+		},
+		{
+			name:      "wrapped_grpc_unauthenticated_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", status.Error(codes.Unauthenticated, "bad creds")),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name: "url_wrapped_tls_cert_error_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", &url.Error{
+				Op:  "Get",
+				URL: "https://oauth2.googleapis.com/token",
+				Err: x509.UnknownAuthorityError{},
+			}),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+		{
+			name:      "malformed_credentials_config_error_is_permanent",
+			clientErr: fmt.Errorf("creating BigQuery Storage Write client: %w", errors.New("parsing credentials JSON: unexpected end of JSON input")),
+			wantClass: Permanent,
+			wantOwner: OwnerExporter,
+			wantLabel: LabelAuth,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(context.Background(), nil, RouterOptions{
+				Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+				MaxDestinations: 2,
+				NewClient: func(_ context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+					return nil, tc.clientErr
+				},
+			})
+			defer func() {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cCancel()
+				require.NoError(t, r.CloseContext(cCtx))
+			}()
+
+			out := r.Append(context.Background(), dest, [][]byte{[]byte("row")})
+			require.Error(t, out.Err)
+			assert.Equal(t, tc.wantClass, out.Verdict.Class)
+			assert.Equal(t, tc.wantOwner, out.Verdict.Owner)
+			assert.Equal(t, tc.wantLabel, out.Verdict.Label)
+		})
+	}
+}
+
+// When NewClient fails for destA, Router must reserve closingCount[destA] under
+// r.mu before deleting destA from r.entries and releasing r.mu so no concurrent
+// Acquire for destA can slip in and open a duplicate writer before the failing
+// entry completes its release/teardown.
+func TestRouterNewClientFailureReservesClosingCountBeforeRelease(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	beforeReleaseEntered := make(chan struct{})
+	allowRelease := make(chan struct{})
+	closingWaitEntered := make(chan struct{}, 1)
+	var clientCalls atomic.Int32
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 2,
+		NewClient: func(_ context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+			if clientCalls.Add(1) == 1 {
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			}
+			return nil, nil
+		},
+		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
+		},
+	})
+	defer func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cCancel()
+		require.NoError(t, r.CloseContext(cCtx))
+	}()
+
+	r.onBeforeInitFailRelease = func(d DestinationKey) {
+		if d == destA {
+			close(beforeReleaseEntered)
+			<-allowRelease
+		}
+	}
+	r.onClosingWait = func(d DestinationKey) {
+		if d == destA {
+			select {
+			case closingWaitEntered <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := r.Acquire(context.Background(), destA)
+		firstErrCh <- err
+	}()
+
+	select {
+	case <-beforeReleaseEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Acquire did not reach onBeforeInitFailRelease")
+	}
+
+	type acqRes struct {
+		lease *WriterLease
+		err   error
+	}
+	acq2Ctx, acq2Cancel := context.WithCancel(context.Background())
+	defer acq2Cancel()
+	secondCh := make(chan acqRes, 1)
+	go func() {
+		l, err := r.Acquire(acq2Ctx, destA)
+		secondCh <- acqRes{lease: l, err: err}
+	}()
+
+	select {
+	case <-closingWaitEntered:
+	case res := <-secondCh:
+		if res.lease != nil {
+			res.lease.Release()
+		}
+		close(allowRelease)
+		firstErr := <-firstErrCh
+		t.Fatalf("second Acquire(destA) raced into a duplicate open before failing opener released (clientCalls=%d, firstErr=%v, secondErr=%v)", clientCalls.Load(), firstErr, res.err)
+	case <-time.After(2 * time.Second):
+		acq2Cancel()
+		close(allowRelease)
+		firstErr := <-firstErrCh
+		if res := <-secondCh; res.lease != nil {
+			res.lease.Release()
+		}
+		t.Fatalf("second Acquire(destA) did not enter closing wait while failing opener held entry (firstErr=%v)", firstErr)
+	}
+
+	assert.Equal(t, int32(1), clientCalls.Load(), "second Acquire must not call NewClient while failing entry is unreleased")
+
+	close(allowRelease)
+	require.Error(t, <-firstErrCh)
+
+	select {
+	case res := <-secondCh:
+		require.NoError(t, res.err)
+		require.NotNil(t, res.lease)
+		res.lease.Release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Acquire(destA) did not complete after failing opener finished release")
+	}
+
+	assert.Equal(t, int32(2), clientCalls.Load())
+	r.mu.Lock()
+	assert.Equal(t, 1, r.liveWriters)
+	assert.Zero(t, r.inFlightEvictions)
+	assert.Empty(t, r.closingCount)
+	r.mu.Unlock()
 }
