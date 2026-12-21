@@ -1531,55 +1531,101 @@ func TestParseJSONStringsRunsBeforeOffloadFingerprintAndQuarantine(t *testing.T)
 }
 
 func TestNestedJSONLogRedactionPreservesDistinctRowIDs(t *testing.T) {
-	rd, err := redact.New(redact.Config{
-		HMACKey:              "0123456789abcdef0123456789abcdef",
-		HMACKeyID:            "k1",
-		PseudonymizeKeys:     []string{"email"},
-		BlockedValuePatterns: []string{`[^\s"]+@[^\s"]+`},
-		RedactLogBody:        true,
-		ParseJSONStrings:     true,
-	})
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name            string
+		cfg             redact.Config
+		bodyFmt         string
+		wantNotContains string
+		wantContains    string
+	}{
+		{
+			name: "compact email with non-quote pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`[^\s"]+@[^\s"]+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"email\":\"a@example.org\",\"n\":%d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "spaced comma email with greedy non-space pattern",
+			cfg: redact.Config{
+				HMACKey:              "0123456789abcdef0123456789abcdef",
+				HMACKeyID:            "k1",
+				PseudonymizeKeys:     []string{"email"},
+				BlockedValuePatterns: []string{`\S+@\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"email\": \"a@example.org\", \"n\": %d}"}`,
+			wantNotContains: "a@example.org",
+			wantContains:    "hmac-sha256:k1:",
+		},
+		{
+			name: "spaced comma blocked authorization with greedy bearer pattern",
+			cfg: redact.Config{
+				BlockedKeys:          []string{"authorization"},
+				BlockedValuePatterns: []string{`Bearer\s+\S+`},
+				RedactLogBody:        true,
+				ParseJSONStrings:     true,
+			},
+			bodyFmt:         `{"log":"{\"authorization\": \"Bearer secret-tok\", \"n\": %d}"}`,
+			wantNotContains: "secret-tok",
+			wantContains:    `\\\"authorization\\\": \\\"[REDACTED]\\\"`,
+		},
 	}
 
-	makeBatch := func(n int) plog.Logs {
-		ld := plog.NewLogs()
-		rl := ld.ResourceLogs().AppendEmpty()
-		rl.Resource().Attributes().PutStr("service.name", "agent")
-		lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
-		lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
-		lr.Body().SetStr(fmt.Sprintf(`{"log":"{\"email\":\"a@example.org\",\"n\":%d}"}`, n))
-		return ld
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rd, err := redact.New(tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	opts := Options{
-		Redactor:           rd,
-		Limits:             DefaultLimits(),
-		SynthesizeInsertID: true,
-	}
-	rowsA, rejA := LogRows(makeBatch(41), opts)
-	rowsB, rejB := LogRows(makeBatch(42), opts)
-	if len(rejA) != 0 || len(rowsA) != 1 || len(rejB) != 0 || len(rowsB) != 1 {
-		t.Fatalf("unexpected row counts: A=(%d,%+v) B=(%d,%+v)", len(rowsA), rejA, len(rowsB), rejB)
-	}
+			makeBatch := func(n int) plog.Logs {
+				ld := plog.NewLogs()
+				rl := ld.ResourceLogs().AppendEmpty()
+				rl.Resource().Attributes().PutStr("service.name", "agent")
+				lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+				lr.SetTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+				lr.Body().SetStr(fmt.Sprintf(tc.bodyFmt, n))
+				return ld
+			}
 
-	idA := asString(rowsA[0]["insert_id"])
-	idB := asString(rowsB[0]["insert_id"])
-	if !strings.HasPrefix(idA, "id1:") || !strings.HasPrefix(idB, "id1:") {
-		t.Fatalf("expected synthesized id1: insert_ids: A=%q B=%q", idA, idB)
-	}
-	if idA == idB {
-		t.Fatalf("distinct nested-JSON log records collapsed to identical insert_id %q (bodyA=%v bodyB=%v)",
-			idA, rowsA[0]["body"], rowsB[0]["body"])
-	}
-	for i, row := range []Row{rowsA[0], rowsB[0]} {
-		bodyStr := asString(row["body"])
-		if strings.Contains(bodyStr, "a@example.org") {
-			t.Fatalf("row %d leaked email: %s", i, bodyStr)
-		}
-		if !strings.Contains(bodyStr, "hmac-sha256:k1:") {
-			t.Fatalf("row %d lost nested HMAC pseudonym: %s", i, bodyStr)
-		}
+			opts := Options{
+				Redactor:           rd,
+				Limits:             DefaultLimits(),
+				SynthesizeInsertID: true,
+			}
+			rowsA, rejA := LogRows(makeBatch(41), opts)
+			rowsB, rejB := LogRows(makeBatch(42), opts)
+			if len(rejA) != 0 || len(rowsA) != 1 || len(rejB) != 0 || len(rowsB) != 1 {
+				t.Fatalf("unexpected row counts: A=(%d,%+v) B=(%d,%+v)", len(rowsA), rejA, len(rowsB), rejB)
+			}
+
+			idA := asString(rowsA[0]["insert_id"])
+			idB := asString(rowsB[0]["insert_id"])
+			if !strings.HasPrefix(idA, "id1:") || !strings.HasPrefix(idB, "id1:") {
+				t.Fatalf("expected synthesized id1: insert_ids: A=%q B=%q", idA, idB)
+			}
+			if idA == idB {
+				t.Fatalf("distinct nested-JSON log records collapsed to identical insert_id %q (bodyA=%v bodyB=%v)",
+					idA, rowsA[0]["body"], rowsB[0]["body"])
+			}
+			for i, row := range []Row{rowsA[0], rowsB[0]} {
+				bodyStr := asString(row["body"])
+				if strings.Contains(bodyStr, tc.wantNotContains) {
+					t.Fatalf("row %d leaked secret %q: %s", i, tc.wantNotContains, bodyStr)
+				}
+				if !strings.Contains(bodyStr, tc.wantContains) {
+					t.Fatalf("row %d missing %q (collapsed?): %s", i, tc.wantContains, bodyStr)
+				}
+			}
+		})
 	}
 }

@@ -4254,3 +4254,432 @@ func TestJSONParserValidateOnlyNilArenaWithEscapedString(t *testing.T) {
 		t.Fatal("validateOnly parseRoot() on invalid escape = true, want false")
 	}
 }
+
+func TestJSONScrubNestedJSONStructuralSyntaxCoverage(t *testing.T) {
+	wantEmailPseudo := wantDigest(testHMACKey, "k1", []byte("a@example.org"))
+
+	t.Run("preserves nested JSON when raw match includes adjacent verified structural syntax", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			cfg      Config
+			input    string
+			want     string
+			wantKeys int
+			wantVals int
+		}{
+			{
+				name: "spaced comma after pseudonymized email",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"email\": \"a@example.org\", \"n\": 41}"}`,
+				want:     `{"log":"{\"email\": \"` + wantEmailPseudo + `\", \"n\": 41}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "spaced comma after blocked authorization bearer token",
+				cfg: Config{
+					BlockedKeys:          []string{"authorization"},
+					BlockedValuePatterns: []string{`Bearer\s+\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"authorization\": \"Bearer secret-tok\", \"n\": 41}"}`,
+				want:     `{"log":"{\"authorization\": \"[REDACTED]\", \"n\": 41}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "closing brace after pseudonymized email",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"email\": \"a@example.org\"}"}`,
+				want:     `{"log":"{\"email\": \"` + wantEmailPseudo + `\"}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "closing brace and outer sibling comma after pseudonymized email",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"email\": \"a@example.org\"}", "other": 1}`,
+				want:     `{"log":"{\"email\": \"` + wantEmailPseudo + `\"}", "other": 1}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "compact colon with spaced outer key and spaced comma after pseudonymized email",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log": "{\"email\":\"a@example.org\", \"n\": 41}"}`,
+				want:     `{"log": "{\"email\":\"` + wantEmailPseudo + `\", \"n\": 41}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+			{
+				name: "nested array comma and closing bracket",
+				cfg: Config{
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log": "[\"a@example.org\", 41]"}`,
+				want:     `{"log": "[\"[REDACTED]\", 41]"}`,
+				wantKeys: 0,
+				wantVals: 1,
+			},
+			{
+				name: "nested array single element closing bracket",
+				cfg: Config{
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log": "[\"a@example.org\"]"}`,
+				want:     `{"log": "[\"[REDACTED]\"]"}`,
+				wantKeys: 0,
+				wantVals: 1,
+			},
+			{
+				name: "inner leaf greedy match preserves sibling without collapsing outer log string",
+				cfg: Config{
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"msg\": \"hi a@example.org\", \"n\": 41}"}`,
+				want:     `{"log":"{\"msg\": \"[REDACTED]\", \"n\": 41}"}`,
+				wantKeys: 0,
+				wantVals: 1,
+			},
+			{
+				name: "partial leaf match followed by escaped closing quote and comma",
+				cfg: Config{
+					BlockedValuePatterns: []string{`a@example\.org(?:\\",)?`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"log":"{\"msg\": \"hi a@example.org\", \"n\": 41}"}`,
+				want:     `{"log":"{\"msg\": \"hi [REDACTED]\", \"n\": 41}"}`,
+				wantKeys: 0,
+				wantVals: 1,
+			},
+			{
+				name: "three-level nested JSON preserves inner pseudonym and sibling",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input:    `{"a":"{\"b\":\"{\\\"email\\\": \\\"a@example.org\\\", \\\"n\\\": 41}\"}"}`,
+				want:     `{"a":"{\"b\":\"{\\\"email\\\": \\\"` + wantEmailPseudo + `\\\", \\\"n\\\": 41}\"}"}`,
+				wantKeys: 1,
+				wantVals: 0,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := mustNew(t, tc.cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				inKeys, inVals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatalf("invalid JSON: %s", got.Str())
+				}
+				if got.Str() != tc.want || inKeys != tc.wantKeys || inVals != tc.wantVals {
+					t.Fatalf("RedactMap got=(%s, %d,%d), want=(%s, %d,%d)", got.Str(), inKeys, inVals, tc.want, tc.wantKeys, tc.wantVals)
+				}
+
+				var cowKeys, cowVals int
+				cfgCOW := tc.cfg
+				cfgCOW.OnRedact = func(mt string, n int) {
+					if mt == MatchKey {
+						cowKeys += n
+					} else {
+						cowVals += n
+					}
+				}
+				rCOW := mustNew(t, cfgCOW)
+				td := ptrace.NewTraces()
+				td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("p", tc.input)
+				tdOut := rCOW.Traces(td)
+				gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+				if gotCOW.Str() != got.Str() || cowKeys != inKeys || cowVals != inVals {
+					t.Fatalf("COW (%q, %d,%d) != in-place (%q, %d,%d)", gotCOW.Str(), cowKeys, cowVals, got.Str(), inKeys, inVals)
+				}
+			})
+		}
+	})
+
+	t.Run("fails closed when raw match touches unprotected sibling or pure syntax", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			cfg   Config
+			input string
+			want  string
+		}{
+			{
+				name: "greedy pattern spilling past compact comma masks inner sibling while preserving pseudonym",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log": "{\"email\":\"a@example.org\",\"n\":41}"}`,
+				want:  `{"log": "{\"email\":\"` + wantEmailPseudo + `\",\"[REDACTED]\":\"[REDACTED]\"}"}`,
+			},
+			{
+				name: "raw pattern spans protected value into unprotected sibling key",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`a@example\.org\\",\s*\\"note\\"`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"{\"email\": \"a@example.org\", \"note\": \"keep\"}"}`,
+			},
+			{
+				name: "pure syntax match with zero covered data bytes",
+				cfg: Config{
+					BlockedKeys:          []string{"password"},
+					BlockedValuePatterns: []string{`,\s*`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"{\"password\": \"pw\", \"n\": 41}"}`,
+			},
+			{
+				name: "escaped outer pattern matching only protected key without its value",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\\"email\\"`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"{\"email\":\"a@example.org\",\"n\":41}"}`,
+				want:  `{"log":"[REDACTED]"}`,
+			},
+			{
+				name: "greedy pattern crossing outer unprotected key into nested JSON",
+				cfg: Config{
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"[\"a@example.org\", 41]"}`,
+				want:  `{"[REDACTED]":"[REDACTED]"}`,
+			},
+			{
+				name: "greedy pattern spilling across outer closing quote into unprotected outer sibling",
+				cfg: Config{
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     []string{"email"},
+					BlockedValuePatterns: []string{`\S+@\S+`},
+					ParseJSONStrings:     true,
+				},
+				input: `{"log":"{\"email\": \"a@example.org\"}","other":1}`,
+				want:  `{"log":"[REDACTED]","[REDACTED]":"[REDACTED]"}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := mustNew(t, tc.cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				r.RedactMap(m)
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatalf("invalid JSON: %s", got.Str())
+				}
+				want := tc.want
+				if want == "" {
+					want = `{"log":"[REDACTED]"}`
+				}
+				if got.Str() != want {
+					t.Fatalf("expected fail-closed full mask %s, got %s", want, got.Str())
+				}
+			})
+		}
+	})
+}
+
+func TestJSONScrubProtectedKeyLeadingDelimiterExemption(t *testing.T) {
+	pat := `[,{]\s*"(?:email|phone)"\s*:\s*"[^"]+"`
+	inputs := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "compact JSON",
+			input: `{"email":"a@example.org","phone":"5550123"}`,
+		},
+		{
+			name:  "single-line spaced JSON",
+			input: `{ "email": "a@example.org", "phone": "5550123" }`,
+		},
+		{
+			name:  "multi-line indented JSON",
+			input: "{\n  \"email\": \"a@example.org\",\n  \"phone\": \"5550123\"\n}",
+		},
+	}
+
+	for _, mode := range []struct {
+		name             string
+		blockedKeys      []string
+		pseudonymizeKeys []string
+	}{
+		{name: "pseudonymized keys", pseudonymizeKeys: []string{"email", "phone"}},
+		{name: "blocked keys", blockedKeys: []string{"email", "phone"}},
+	} {
+		for _, tc := range inputs {
+			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
+				r := mustNew(t, Config{
+					BlockedKeys:          mode.blockedKeys,
+					HMACKey:              testHMACKey,
+					HMACKeyID:            "k1",
+					PseudonymizeKeys:     mode.pseudonymizeKeys,
+					BlockedValuePatterns: []string{pat},
+					ParseJSONStrings:     true,
+				})
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				keys, vals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatalf("invalid JSON: %s", got.Str())
+				}
+				var parsed map[string]string
+				if err := json.Unmarshal([]byte(got.Str()), &parsed); err != nil {
+					t.Fatalf("unmarshal: %v (%s)", err, got.Str())
+				}
+				if len(parsed) != 2 {
+					t.Fatalf("expected 2 unique preserved keys, got %d in %s", len(parsed), got.Str())
+				}
+				for _, k := range []string{"email", "phone"} {
+					v, ok := parsed[k]
+					if !ok {
+						t.Fatalf("missing protected key %q in %s", k, got.Str())
+					}
+					if len(mode.pseudonymizeKeys) > 0 && !strings.HasPrefix(v, "hmac-sha256:k1:") {
+						t.Fatalf("key %q = %q, want HMAC pseudonym", k, v)
+					}
+					if len(mode.blockedKeys) > 0 && v != DefaultMaskReplacement {
+						t.Fatalf("key %q = %q, want %q", k, v, DefaultMaskReplacement)
+					}
+				}
+				if keys != 2 || vals != 0 {
+					t.Fatalf("counts = (%d, %d), want (2, 0)", keys, vals)
+				}
+			})
+		}
+	}
+
+	t.Run("unprotected sibling before comma is still masked", func(t *testing.T) {
+		r := mustNew(t, Config{
+			BlockedKeys:          []string{"phone"},
+			BlockedValuePatterns: []string{`"note"\s*:\s*"ok"\s*,\s*"phone"\s*:\s*"[^"]+"`},
+			ParseJSONStrings:     true,
+		})
+		m := pcommon.NewMap()
+		m.PutStr("p", `{"note":"ok","phone":"5550123"}`)
+		r.RedactMap(m)
+		got, _ := m.Get("p")
+		want := `{"[REDACTED]":"[REDACTED]","[REDACTED]":"[REDACTED]"}`
+		if got.Str() != want {
+			t.Fatalf("got %s, want %s", got.Str(), want)
+		}
+	})
+}
+
+func TestJSONScrubPseudonymNegativeZeroParity(t *testing.T) {
+	r := mustNew(t, Config{
+		HMACKey:          testHMACKey,
+		HMACKeyID:        "k1",
+		PseudonymizeKeys: []string{"v", "obj"},
+		ParseJSONStrings: true,
+	})
+
+	negZero := math.Copysign(0, -1)
+
+	// Reference structured pdata double -0.0 and +0.0 pseudonyms.
+	ref := pcommon.NewMap()
+	ref.PutDouble("v", negZero)
+	r.RedactMap(ref)
+	wantNegZero, _ := ref.Get("v")
+
+	refPos := pcommon.NewMap()
+	refPos.PutDouble("v", 0.0)
+	r.RedactMap(refPos)
+	wantPosZero, _ := refPos.Get("v")
+
+	if wantNegZero.Str() == wantPosZero.Str() {
+		t.Fatalf("expected pdata -0.0 and +0.0 to have distinct pseudonyms, both got %q", wantNegZero.Str())
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "JSON -0", input: `{"v":-0}`, want: wantNegZero.Str()},
+		{name: "JSON -0.0", input: `{"v":-0.0}`, want: wantNegZero.Str()},
+		{name: "JSON -0e0", input: `{"v":-0e0}`, want: wantNegZero.Str()},
+		{name: "JSON 0", input: `{"v":0}`, want: wantPosZero.Str()},
+		{name: "JSON 0.0", input: `{"v":0.0}`, want: wantPosZero.Str()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := pcommon.NewMap()
+			m.PutStr("p", tc.input)
+			r.RedactMap(m)
+			got, _ := m.Get("p")
+			var parsed map[string]string
+			if err := json.Unmarshal([]byte(got.Str()), &parsed); err != nil {
+				t.Fatalf("unmarshal: %v (%s)", err, got.Str())
+			}
+			if parsed["v"] != tc.want {
+				t.Fatalf("%s pseudonym = %q, want %q", tc.name, parsed["v"], tc.want)
+			}
+		})
+	}
+
+	// Nested object parity: JSON {"obj":{"x":-0}} matches structured pdata map {"x": -0.0}.
+	refObj := pcommon.NewMap()
+	refObj.PutEmptyMap("obj").PutDouble("x", negZero)
+	r.RedactMap(refObj)
+	wantObj, _ := refObj.Get("obj")
+
+	mObj := pcommon.NewMap()
+	mObj.PutStr("p", `{"obj":{"x":-0}}`)
+	r.RedactMap(mObj)
+	gotObj, _ := mObj.Get("p")
+	var parsedObj map[string]string
+	if err := json.Unmarshal([]byte(gotObj.Str()), &parsedObj); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, gotObj.Str())
+	}
+	if parsedObj["obj"] != wantObj.Str() {
+		t.Fatalf("nested object -0 pseudonym = %q, want %q", parsedObj["obj"], wantObj.Str())
+	}
+}

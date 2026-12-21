@@ -116,9 +116,24 @@ type intRange struct {
 	hi int32
 }
 
+// innerJSONCoverage carries decoded byte intervals from a parsed nested JSON
+// string to its enclosing outer string literal:
+//   - data holds spans whose content was actually redacted (protected key
+//     values, full masks, or partial regex redactions);
+//   - allow holds data plus verified JSON structural syntax outside unprotected
+//     tokens (delimiters, inter-token whitespace, exact protected keys, and
+//     string delimiters of redacted leaves).
+//
+// An outer match is covered only when every byte lies inside one interval of
+// allow AND the match overlaps at least one byte of data.
+type innerJSONCoverage struct {
+	data  []intRange
+	allow []intRange
+}
+
 // jsonSpanTarget is an unprotected leaf or object-key span recorded in source
-// order during Pass A so Pass B can run a single O(M + T) two-pointer sweep
-// against raw-text value-pattern matches without re-walking or sorting.
+// order during Pass A so Pass B/C can run a single O(M + T) two-pointer sweep
+// against value-pattern matches without re-walking or sorting.
 type jsonSpanTarget struct {
 	start        int32
 	end          int32
@@ -127,6 +142,8 @@ type jsonSpanTarget struct {
 	deltaVals    int32
 	covStart     int32
 	covEnd       int32
+	allowStart   int32
+	allowEnd     int32
 	editState    targetEditState
 	isString     bool
 	hasEscape    bool
@@ -161,13 +178,13 @@ func (r *Redactor) scrubJSON(s string, apply bool, c *counts) (out string, chang
 	return out, changed, handled
 }
 
-func (r *Redactor) scrubJSONAtDepth(s string, remDepth int, apply, needInnerCov bool, c *counts, arena *jsonParseArena) (out string, changed, handled bool, innerCov []intRange) {
+func (r *Redactor) scrubJSONAtDepth(s string, remDepth int, apply, needInnerCov bool, c *counts, arena *jsonParseArena) (out string, changed, handled bool, innerCov innerJSONCoverage) {
 	if remDepth <= 0 || len(s) > r.maxJSONBytes() {
-		return "", false, false, nil
+		return "", false, false, innerJSONCoverage{}
 	}
 	trimmedStart, trimmedEnd, ok := jsonContainerBounds(s)
 	if !ok {
-		return "", false, false, nil
+		return "", false, false, innerJSONCoverage{}
 	}
 	return r.scrubJSONWithArena(s, trimmedStart, trimmedEnd, remDepth, apply, needInnerCov, c, arena)
 }
@@ -197,12 +214,12 @@ func isJSONSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply, needInnerCov bool, c *counts, arena *jsonParseArena) (out string, changed, handled bool, innerCov []intRange) {
+func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply, needInnerCov bool, c *counts, arena *jsonParseArena) (out string, changed, handled bool, innerCov innerJSONCoverage) {
 	// Zero-allocation fast path for empty containers "{}" / "[]" (only when no
 	// value pattern matches them) and quote-free JSON containers (no object
 	// keys, no string leaves, no escapes).
 	if end-start == 2 && (r.valuePattern == nil || !r.valuePatternMatches(s)) {
-		return "", false, true, nil
+		return "", false, true, innerJSONCoverage{}
 	}
 	if strings.IndexByte(s[start:end], '"') < 0 {
 		if r.valuePattern == nil || (r.valuePatternAnchorFree && !r.valuePatternMatches(s)) {
@@ -211,7 +228,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 			// back cleanly while large numeric arrays allocate zero nodes.
 			p := jsonParser{s: s, pos: start, end: end, maxDepth: remDepth, validateOnly: true}
 			_, ok := p.parseRoot()
-			return "", false, ok, nil
+			return "", false, ok, innerJSONCoverage{}
 		}
 	}
 
@@ -221,7 +238,7 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 	if !ok {
 		arena.nodes = arena.nodes[:nodeMark]
 		arena.members = arena.members[:memberMark]
-		return "", false, false, nil
+		return "", false, false, innerJSONCoverage{}
 	}
 
 	skipValuePattern := r.valuePattern == nil
@@ -260,13 +277,13 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 		if modified {
 			arena.nodes = arena.nodes[:nodeMark]
 			arena.members = arena.members[:memberMark]
-			return "", true, true, nil
+			return "", true, true, innerJSONCoverage{}
 		}
 		if !ctx.rawNoMatch && len(ctx.rawMatches) > 0 {
 			if ctx.hasRawCoverageHit(rootIdx) {
 				arena.nodes = arena.nodes[:nodeMark]
 				arena.members = arena.members[:memberMark]
-				return "", true, true, nil
+				return "", true, true, innerJSONCoverage{}
 			}
 		}
 		if !ctx.skipValuePattern && p.hasNonCanonEscapes {
@@ -275,13 +292,13 @@ func (r *Redactor) scrubJSONWithArena(s string, start, end, remDepth int, apply,
 				if canonMatches := r.findValuePatternMatches(canon); len(canonMatches) > 0 && spansOverlapMatches(canonSpans, canonMatches) {
 					arena.nodes = arena.nodes[:nodeMark]
 					arena.members = arena.members[:memberMark]
-					return "", true, true, nil
+					return "", true, true, innerJSONCoverage{}
 				}
 			}
 		}
 		arena.nodes = arena.nodes[:nodeMark]
 		arena.members = arena.members[:memberMark]
-		return "", false, true, nil
+		return "", false, true, innerJSONCoverage{}
 	}
 
 	// Pass B: single O(N + M + T) canonical decoded JSON coverage sweep when s
@@ -850,6 +867,7 @@ type jsonScrubCtx struct {
 	edits            []jsonSpanEdit
 	targets          []jsonSpanTarget
 	covered          []intRange
+	allowCovered     []intRange
 	protectedSpans   []intRange
 }
 
@@ -894,11 +912,21 @@ func (ctx *jsonScrubCtx) appendCoveredRanges(ranges []intRange) (int32, int32) {
 	return start, int32(len(ctx.covered))
 }
 
+func (ctx *jsonScrubCtx) appendAllowRanges(ranges []intRange) (int32, int32) {
+	start := int32(len(ctx.allowCovered))
+	ctx.allowCovered = append(ctx.allowCovered, ranges...)
+	return start, int32(len(ctx.allowCovered))
+}
+
 func (ctx *jsonScrubCtx) recordTarget(start, end int, isString, hasEscape, protectedKey bool, state targetEditState, editIdx, dk, dv int) int {
 	return ctx.recordTargetWithCov(start, end, isString, hasEscape, protectedKey, false, 0, 0, state, editIdx, dk, dv)
 }
 
 func (ctx *jsonScrubCtx) recordTargetWithCov(start, end int, isString, hasEscape, protectedKey, hasCov bool, covStart, covEnd int32, state targetEditState, editIdx, dk, dv int) int {
+	return ctx.recordTargetWithAllow(start, end, isString, hasEscape, protectedKey, hasCov, covStart, covEnd, 0, 0, state, editIdx, dk, dv)
+}
+
+func (ctx *jsonScrubCtx) recordTargetWithAllow(start, end int, isString, hasEscape, protectedKey, hasCov bool, covStart, covEnd, allowStart, allowEnd int32, state targetEditState, editIdx, dk, dv int) int {
 	if !ctx.collectTargets {
 		return -1
 	}
@@ -911,6 +939,8 @@ func (ctx *jsonScrubCtx) recordTargetWithCov(start, end int, isString, hasEscape
 		deltaVals:    int32(dv),
 		covStart:     covStart,
 		covEnd:       covEnd,
+		allowStart:   allowStart,
+		allowEnd:     allowEnd,
 		editState:    state,
 		isString:     isString,
 		hasEscape:    hasEscape,
@@ -991,10 +1021,13 @@ func countDelta(c *counts, preKeys, preVals int) (dk, dv int) {
 }
 
 func (ctx *jsonScrubCtx) scrubScalarToken(n jsonNode) bool {
+	start, end := int(n.start), int(n.end)
 	if ctx.skipValuePattern {
+		if ctx.needInnerCov {
+			ctx.recordTarget(start, end, false, false, false, targetUnedited, -1, 0, 0)
+		}
 		return false
 	}
-	start, end := int(n.start), int(n.end)
 	if !ctx.mayMatchUnescapedSpan(start, end) {
 		ctx.recordTarget(start, end, false, false, false, targetUnedited, -1, 0, 0)
 		return false
@@ -1056,18 +1089,20 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 				}
 				editIdx := ctx.addEdit(start, end, encodeJSONString(out))
 				dk, dv := countDelta(ctx.counts, preKeys, preVals)
-				var covStart, covEnd int32
+				var covStart, covEnd, allowStart, allowEnd int32
 				hasCov := false
 				if ctx.collectTargets {
-					covStart, covEnd = ctx.appendCoveredRanges(innerCov)
+					covStart, covEnd = ctx.appendCoveredRanges(innerCov.data)
+					allowStart, allowEnd = ctx.appendAllowRanges(innerCov.allow)
 					hasCov = true
 				}
-				ctx.recordTargetWithCov(start, end, true, n.hasEscape, false, hasCov, covStart, covEnd, targetPartial, editIdx, dk, dv)
+				ctx.recordTargetWithAllow(start, end, true, n.hasEscape, false, hasCov, covStart, covEnd, allowStart, allowEnd, targetPartial, editIdx, dk, dv)
 				return true
 			}
-			if ctx.collectTargets && len(innerCov) > 0 {
-				covStart, covEnd := ctx.appendCoveredRanges(innerCov)
-				ctx.recordTargetWithCov(start, end, true, n.hasEscape, false, true, covStart, covEnd, targetPartial, -1, 0, 0)
+			if ctx.collectTargets && len(innerCov.data) > 0 {
+				covStart, covEnd := ctx.appendCoveredRanges(innerCov.data)
+				allowStart, allowEnd := ctx.appendAllowRanges(innerCov.allow)
+				ctx.recordTargetWithAllow(start, end, true, n.hasEscape, false, true, covStart, covEnd, allowStart, allowEnd, targetPartial, -1, 0, 0)
 				return false
 			}
 			ctx.recordTarget(start, end, true, n.hasEscape, false, targetUnedited, -1, 0, 0)
@@ -1076,6 +1111,9 @@ func (ctx *jsonScrubCtx) scrubStringNode(n jsonNode, remDepth int) bool {
 	}
 
 	if ctx.skipValuePattern {
+		if ctx.needInnerCov {
+			ctx.recordTarget(start, end, true, n.hasEscape, false, targetUnedited, -1, 0, 0)
+		}
 		return false
 	}
 	if !n.hasEscape && !ctx.mayMatchUnescapedSpan(start, end) {
@@ -1194,61 +1232,120 @@ func appendMappedEscapedCovered(s string, litStart, litEnd int, cov []intRange, 
 	}
 }
 
-// collectInnerCovered builds the merged source-byte intervals of ctx.s that
-// were actually masked or pseudonymized during Pass A + Pass B, so an enclosing
-// double-encoded JSON string only exempts outer raw matches whose decoded bytes
-// were completely covered by inner redactions.
-func (ctx *jsonScrubCtx) collectInnerCovered() []intRange {
-	out := make([]intRange, 0, len(ctx.protectedSpans)+len(ctx.targets))
-	out = append(out, ctx.protectedSpans...)
+func appendMergedRange(out *[]intRange, lo, hi int32) {
+	if hi <= lo {
+		return
+	}
+	if n := len(*out); n > 0 && lo <= (*out)[n-1].hi {
+		if hi > (*out)[n-1].hi {
+			(*out)[n-1].hi = hi
+		}
+		return
+	}
+	*out = append(*out, intRange{lo: lo, hi: hi})
+}
+
+// collectInnerCovered builds the merged source-byte intervals of ctx.s for an
+// enclosing double-encoded JSON string:
+//   - data holds spans whose bytes were actually redacted (protected key
+//     values, full masks, or partial regex redactions);
+//   - allow holds data plus verified JSON structural syntax outside unprotected
+//     tokens (delimiters, whitespace, exact protected keys, and delimiters of
+//     partially-redacted string leaves).
+func (ctx *jsonScrubCtx) collectInnerCovered() innerJSONCoverage {
+	hasData := len(ctx.protectedSpans) > 0
+	if !hasData {
+		for i := range ctx.targets {
+			if ctx.targets[i].editState != targetUnedited {
+				hasData = true
+				break
+			}
+		}
+	}
+	if !hasData {
+		return innerJSONCoverage{}
+	}
+
+	data := make([]intRange, 0, len(ctx.protectedSpans)+len(ctx.targets))
+	allow := make([]intRange, 0, len(ctx.targets)+2)
+	cursor := int32(0)
+
 	for i := range ctx.targets {
 		t := ctx.targets[i]
+		// Every byte in [cursor, t.start) is either a protected key value
+		// (masked or pseudonymized) or verified JSON structural syntax.
+		appendMergedRange(&allow, cursor, t.start)
 		switch t.editState {
 		case targetFullMask:
-			out = append(out, intRange{lo: t.start, hi: t.end})
+			appendMergedRange(&data, t.start, t.end)
+			appendMergedRange(&allow, t.start, t.end)
+		case targetUnedited:
+			if t.protectedKey && !t.hasEscape {
+				appendMergedRange(&allow, t.start, t.end)
+			}
 		case targetPartial:
 			cov := ctx.covered[t.covStart:t.covEnd]
+			tAllow := cov
+			if t.allowEnd > t.allowStart {
+				tAllow = ctx.allowCovered[t.allowStart:t.allowEnd]
+			}
 			switch {
 			case !t.isString:
 				for _, r := range cov {
-					out = append(out, intRange{lo: t.start + r.lo, hi: t.start + r.hi})
+					appendMergedRange(&data, t.start+r.lo, t.start+r.hi)
+					appendMergedRange(&allow, t.start+r.lo, t.start+r.hi)
 				}
 			case !t.hasEscape:
+				appendMergedRange(&allow, t.start, t.start+1)
 				base := t.start + 1
 				for _, r := range cov {
-					out = append(out, intRange{lo: base + r.lo, hi: base + r.hi})
+					appendMergedRange(&data, base+r.lo, base+r.hi)
 				}
+				for _, r := range tAllow {
+					appendMergedRange(&allow, base+r.lo, base+r.hi)
+				}
+				appendMergedRange(&allow, t.end-1, t.end)
 			default:
-				appendMappedEscapedCovered(ctx.s, int(t.start)+1, int(t.end)-1, cov, &out)
+				appendMergedRange(&allow, t.start, t.start+1)
+				appendMappedEscapedCovered(ctx.s, int(t.start)+1, int(t.end)-1, cov, &data)
+				appendMappedEscapedCovered(ctx.s, int(t.start)+1, int(t.end)-1, tAllow, &allow)
+				appendMergedRange(&allow, t.end-1, t.end)
 			}
 		}
+		cursor = t.end
 	}
-	if len(out) <= 1 {
-		return out
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].lo != out[j].lo {
-			return out[i].lo < out[j].lo
-		}
-		return out[i].hi < out[j].hi
-	})
-	merged := out[:1]
-	for _, r := range out[1:] {
-		last := &merged[len(merged)-1]
-		if r.lo <= last.hi {
-			if r.hi > last.hi {
-				last.hi = r.hi
+	appendMergedRange(&allow, cursor, int32(len(ctx.s)))
+
+	data = append(data, ctx.protectedSpans...)
+	if len(data) > 1 {
+		sort.Slice(data, func(i, j int) bool {
+			if data[i].lo != data[j].lo {
+				return data[i].lo < data[j].lo
 			}
-			continue
+			return data[i].hi < data[j].hi
+		})
+		merged := data[:1]
+		for _, r := range data[1:] {
+			last := &merged[len(merged)-1]
+			if r.lo <= last.hi {
+				if r.hi > last.hi {
+					last.hi = r.hi
+				}
+				continue
+			}
+			merged = append(merged, r)
 		}
-		merged = append(merged, r)
+		data = merged
 	}
-	return merged
+	return innerJSONCoverage{data: data, allow: allow}
 }
 
 func (ctx *jsonScrubCtx) scrubKeyTarget(m jsonMember, protectedKey bool) (keyChanged, dryHit bool) {
 	keyStart, keyEnd := int(m.keyStart), int(m.keyEnd)
 	if ctx.skipValuePattern {
+		if ctx.needInnerCov {
+			ctx.recordTarget(keyStart, keyEnd, true, m.keyEscaped, protectedKey, targetUnedited, -1, 0, 0)
+		}
 		return false, false
 	}
 	if !m.keyEscaped && !ctx.mayMatchUnescapedSpan(keyStart, keyEnd) {
@@ -1473,17 +1570,51 @@ func spansOverlapMatches(spans []intRange, matches [][]int) bool {
 	return false
 }
 
-// leadingJSONSpaceEnd returns the first offset in [mStart, limit] that is not
-// JSON whitespace, computing it at most once per match via *cache.
-func leadingJSONSpaceEnd(text string, mStart, limit int, cache *int) int {
+// leadingProtectedKeyPrefixEnd returns the first offset in [mStart, limit]
+// after an optional leading JSON whitespace run, an optional single '{' or ','
+// structural delimiter, and an optional second JSON whitespace run. Computing
+// it at most once per match via *cache preserves strict O(N + M + T) time.
+func leadingProtectedKeyPrefixEnd(text string, mStart, limit int, cache *int) int {
 	if *cache < 0 {
 		i := mStart
 		for i < limit && isJSONSpace(text[i]) {
 			i++
 		}
+		if i < limit && (text[i] == '{' || text[i] == ',') {
+			i++
+			for i < limit && isJSONSpace(text[i]) {
+				i++
+			}
+		}
 		*cache = i
 	}
 	return *cache
+}
+
+func onlyTrailingOuterSyntax(text string, lo, hi int) bool {
+	for i := lo; i < hi; i++ {
+		switch text[i] {
+		case ',', '}', ']', ' ', '\t', '\n', '\r':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func intervalOverlapsAt(cov []intRange, cur *int, lo, hi int) bool {
+	i := *cur
+	for i < len(cov) && int(cov[i].hi) <= lo {
+		i++
+	}
+	*cur = i
+	if i >= len(cov) {
+		return false
+	}
+	if lo == hi {
+		return int(cov[i].lo) <= lo
+	}
+	return int(cov[i].lo) < hi
 }
 
 func intervalCoveredAt(cov []intRange, cur *int, lo, hi int) bool {
@@ -1534,8 +1665,10 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 	// lazy mapping runs at most once per target (strict O(N + M + T) total).
 	cachedIdx := -1
 	cachedCur := 0
+	cachedAllowCur := 0
 	cachedHasBackslash := false
 	var cachedRawCov []intRange
+	var cachedRawAllow []intRange
 
 	spanOf := func(idx int) (int, int) {
 		if spans != nil {
@@ -1547,7 +1680,38 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 	targetHandled := func(j int, t *jsonSpanTarget, cStart, cEnd, mStart, mEnd int) bool {
 		if t.isString {
 			litStart, litEnd := cStart+1, cEnd-1
-			if mStart < litStart || mEnd > litEnd {
+			effStart, effEnd := mStart, mEnd
+			hasAllow := t.allowEnd > t.allowStart
+			if hasAllow {
+				// For a parsed nested JSON string with redacted data, allow the
+				// match to include the outer string's own quotes and trailing
+				// outer closing delimiters/commas/whitespace provided no other
+				// target is overlapped (checked in O(1) via nextTargetStart so
+				// onlyTrailingOuterSyntax runs at most once per match).
+				if mStart < cStart {
+					return false
+				}
+				if mEnd > cEnd {
+					if j+1 < len(ctx.targets) {
+						nextStart, _ := spanOf(j + 1)
+						if mEnd > nextStart {
+							return false
+						}
+					}
+					if !onlyTrailingOuterSyntax(text, cEnd, mEnd) {
+						return false
+					}
+				}
+				if effStart < litStart {
+					effStart = litStart
+				}
+				if effEnd > litEnd {
+					effEnd = litEnd
+				}
+				if effStart >= effEnd {
+					return false
+				}
+			} else if mStart < litStart || mEnd > litEnd {
 				return false
 			}
 			if !t.hasCov {
@@ -1556,21 +1720,34 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 			if j != cachedIdx {
 				cachedIdx = j
 				cachedCur = 0
+				cachedAllowCur = 0
 				cachedHasBackslash = strings.IndexByte(text[litStart:litEnd], '\\') >= 0
 				if cachedHasBackslash {
 					cachedRawCov = cachedRawCov[:0]
+					cachedRawAllow = cachedRawAllow[:0]
 					if validUTF8 == nil || validUTF8[j] {
 						appendMappedEscapedCovered(text, litStart, litEnd, ctx.covered[t.covStart:t.covEnd], &cachedRawCov)
+						if hasAllow {
+							appendMappedEscapedCovered(text, litStart, litEnd, ctx.allowCovered[t.allowStart:t.allowEnd], &cachedRawAllow)
+						}
 					}
 				}
 			}
 			if cachedHasBackslash {
-				return escapedIntervalCoveredAt(text, litEnd, cachedRawCov, &cachedCur, mStart, mEnd)
+				if hasAllow {
+					return escapedIntervalCoveredAt(text, litEnd, cachedRawAllow, &cachedAllowCur, effStart, effEnd) &&
+						intervalOverlapsAt(cachedRawCov, &cachedCur, effStart, effEnd)
+				}
+				return escapedIntervalCoveredAt(text, litEnd, cachedRawCov, &cachedCur, effStart, effEnd)
 			}
 			if validUTF8 != nil && !validUTF8[j] {
 				return false
 			}
-			return intervalCoveredAt(ctx.covered[t.covStart:t.covEnd], &cachedCur, mStart-litStart, mEnd-litStart)
+			if hasAllow {
+				return intervalCoveredAt(ctx.allowCovered[t.allowStart:t.allowEnd], &cachedAllowCur, effStart-litStart, effEnd-litStart) &&
+					intervalOverlapsAt(ctx.covered[t.covStart:t.covEnd], &cachedCur, effStart-litStart, effEnd-litStart)
+			}
+			return intervalCoveredAt(ctx.covered[t.covStart:t.covEnd], &cachedCur, effStart-litStart, effEnd-litStart)
 		}
 		if mStart < cStart || mEnd > cEnd {
 			return false
@@ -1581,13 +1758,14 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 		if j != cachedIdx {
 			cachedIdx = j
 			cachedCur = 0
+			cachedAllowCur = 0
 		}
 		return intervalCoveredAt(ctx.covered[t.covStart:t.covEnd], &cachedCur, mStart-cStart, mEnd-cStart)
 	}
 
 	for _, m := range matches {
 		mStart, mEnd := m[0], m[1]
-		wsEnd := -1
+		prefixEnd := -1
 		for ti < len(ctx.targets) {
 			_, tEnd := spanOf(ti)
 			if tEnd > mStart {
@@ -1607,7 +1785,7 @@ func (ctx *jsonScrubCtx) applyCoverageSweep(text string, matches [][]int, spans 
 			}
 			if t.protectedKey && t.editState == targetUnedited &&
 				strings.IndexByte(text[cStart:cEnd], '\\') < 0 &&
-				((mStart <= cStart && cStart <= leadingJSONSpaceEnd(text, mStart, mEnd, &wsEnd)) || mStart == cStart+1) &&
+				((mStart <= cStart && cStart <= leadingProtectedKeyPrefixEnd(text, mStart, mEnd, &prefixEnd)) || mStart == cStart+1) &&
 				mEnd > cEnd &&
 				!ctx.r.valuePatternMatches(text[cStart:cEnd]) {
 				continue
@@ -1757,11 +1935,13 @@ func (r *Redactor) digestJSONNodeInput(s string, arena *jsonParseArena, nodeIdx 
 // fall back to the raw JSON token.
 func canonicalizeJSONNumber(n json.Number) []byte {
 	s := string(n)
-	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return strconv.AppendInt(nil, i, 10)
-	}
-	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
-		return strconv.AppendUint(nil, u, 10)
+	if s != "-0" {
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return strconv.AppendInt(nil, i, 10)
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return strconv.AppendUint(nil, u, 10)
+		}
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		return appendNumber(nil, f)
