@@ -150,18 +150,33 @@ func (e *signalExporter) resolveRoute(res pcommon.Resource) (dest bqi.Destinatio
 // before it is written to quarantine metadata.
 func (e *signalExporter) sanitizeIntendedDestination(raw string) string {
 	val := raw
-	if e.opts.Redactor != nil {
-		for _, attrKey := range []string{e.cfg.Routing.FromResourceAttribute, "routing.intended_destination"} {
-			if attrKey == "" {
-				continue
-			}
-			src := pcommon.NewMap()
-			src.PutStr(attrKey, val)
-			dst := pcommon.NewMap()
-			e.opts.Redactor.CopyMap(dst, src)
-			if v, ok := dst.Get(attrKey); ok {
-				val = v.AsString()
-			}
+	if r := e.opts.Redactor; r != nil {
+		const intendedKey = "routing.intended_destination"
+		var routeKey string
+		if e.cfg != nil {
+			routeKey = e.cfg.Routing.FromResourceAttribute
+		}
+		// Evaluate both the source routing attribute and the synthetic quarantine
+		// tag against the original raw value in a single pass: masking takes
+		// precedence over pseudonymization, and pseudonymization runs at most
+		// once so the quarantine tag correlates with the pseudonymized payload.
+		chosenKey := intendedKey
+		switch {
+		case routeKey != "" && r.KeyBlocked(routeKey):
+			chosenKey = routeKey
+		case r.KeyBlocked(intendedKey):
+			chosenKey = intendedKey
+		case routeKey != "" && r.KeyPseudonymized(routeKey):
+			chosenKey = routeKey
+		case r.KeyPseudonymized(intendedKey):
+			chosenKey = intendedKey
+		}
+		src := pcommon.NewMap()
+		src.PutStr(chosenKey, raw)
+		dst := pcommon.NewMap()
+		r.CopyMap(dst, src)
+		if v, ok := dst.Get(chosenKey); ok {
+			val = v.AsString()
 		}
 	}
 	val = strings.ToValidUTF8(val, "\uFFFD")
@@ -918,10 +933,11 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr  error
-		permErr   error
-		retryData ptrace.Traces
-		hasRetry  bool
+		retryErr              error
+		permErr               error
+		retryData             ptrace.Traces
+		hasRetry              bool
+		skippedBeforeDispatch bool
 	}
 	results := make([]partitionResult, len(order))
 	runRoutedPartitions(ctx, len(order), func(i int) {
@@ -972,7 +988,12 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
-		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
+		results[i] = partitionResult{
+			retryErr:              err,
+			retryData:             byDest[order[i]].data,
+			hasRetry:              true,
+			skippedBeforeDispatch: true,
+		}
 	})
 	unmWG.Wait()
 
@@ -982,12 +1003,23 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		retryTD   = ptrace.NewTraces()
 		hasRetry  bool
 	)
+	// Place partitions skipped before dispatch ahead of attempted-and-failed
+	// partitions so stalled leading destinations cannot starve a healthy tail
+	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry {
+		if res.hasRetry && res.skippedBeforeDispatch {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
+			hasRetry = true
+		}
+	}
+	for i := range results {
+		res := &results[i]
+		if res.hasRetry && !res.skippedBeforeDispatch {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceSpans().MoveAndAppendTo(retryTD.ResourceSpans())
 			hasRetry = true
@@ -1143,10 +1175,11 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr  error
-		permErr   error
-		retryData plog.Logs
-		hasRetry  bool
+		retryErr              error
+		permErr               error
+		retryData             plog.Logs
+		hasRetry              bool
+		skippedBeforeDispatch bool
 	}
 	results := make([]partitionResult, len(order))
 	runRoutedPartitions(ctx, len(order), func(i int) {
@@ -1197,7 +1230,12 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
-		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
+		results[i] = partitionResult{
+			retryErr:              err,
+			retryData:             byDest[order[i]].data,
+			hasRetry:              true,
+			skippedBeforeDispatch: true,
+		}
 	})
 	unmWG.Wait()
 
@@ -1207,12 +1245,23 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		retryLD   = plog.NewLogs()
 		hasRetry  bool
 	)
+	// Place partitions skipped before dispatch ahead of attempted-and-failed
+	// partitions so stalled leading destinations cannot starve a healthy tail
+	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry {
+		if res.hasRetry && res.skippedBeforeDispatch {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
+			hasRetry = true
+		}
+	}
+	for i := range results {
+		res := &results[i]
+		if res.hasRetry && !res.skippedBeforeDispatch {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceLogs().MoveAndAppendTo(retryLD.ResourceLogs())
 			hasRetry = true
@@ -1366,10 +1415,11 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 
 	router := e.activeRouter()
 	type partitionResult struct {
-		retryErr  error
-		permErr   error
-		retryData pmetric.Metrics
-		hasRetry  bool
+		retryErr              error
+		permErr               error
+		retryData             pmetric.Metrics
+		hasRetry              bool
+		skippedBeforeDispatch bool
 	}
 	results := make([]partitionResult, len(order))
 	runRoutedPartitions(ctx, len(order), func(i int) {
@@ -1420,7 +1470,12 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		err := ctx.Err()
 		_, errLabel := classifyDestinationPrepareError(err)
 		e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
-		results[i] = partitionResult{retryErr: err, retryData: byDest[order[i]].data, hasRetry: true}
+		results[i] = partitionResult{
+			retryErr:              err,
+			retryData:             byDest[order[i]].data,
+			hasRetry:              true,
+			skippedBeforeDispatch: true,
+		}
 	})
 	unmWG.Wait()
 
@@ -1430,12 +1485,23 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		retryMD   = pmetric.NewMetrics()
 		hasRetry  bool
 	)
+	// Place partitions skipped before dispatch ahead of attempted-and-failed
+	// partitions so stalled leading destinations cannot starve a healthy tail
+	// across bounded retries.
 	for i := range results {
 		res := &results[i]
 		if res.permErr != nil {
 			permErrs = append(permErrs, res.permErr)
 		}
-		if res.hasRetry {
+		if res.hasRetry && res.skippedBeforeDispatch {
+			retryErrs = append(retryErrs, res.retryErr)
+			res.retryData.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
+			hasRetry = true
+		}
+	}
+	for i := range results {
+		res := &results[i]
+		if res.hasRetry && !res.skippedBeforeDispatch {
 			retryErrs = append(retryErrs, res.retryErr)
 			res.retryData.ResourceMetrics().MoveAndAppendTo(retryMD.ResourceMetrics())
 			hasRetry = true

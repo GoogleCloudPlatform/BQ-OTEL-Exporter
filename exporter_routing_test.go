@@ -5484,3 +5484,642 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 		})
 	}
 }
+
+type stalledTailFakeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	stalledActive   atomic.Int32
+	all16Stalled    chan struct{}
+	all16Once       sync.Once
+	releaseStalled  chan struct{}
+	releaseOnce     sync.Once
+	healthyDelivery chan struct{}
+	healthyOnce     sync.Once
+
+	mu           sync.Mutex
+	healthyRows  [][]byte
+	healthyCalls int
+}
+
+func newStalledTailFakeServer() *stalledTailFakeServer {
+	return &stalledTailFakeServer{
+		all16Stalled:    make(chan struct{}),
+		releaseStalled:  make(chan struct{}),
+		healthyDelivery: make(chan struct{}),
+	}
+}
+
+func (s *stalledTailFakeServer) release() {
+	s.releaseOnce.Do(func() { close(s.releaseStalled) })
+}
+
+func (s *stalledTailFakeServer) GetWriteStream(
+	_ context.Context, req *storagepb.GetWriteStreamRequest,
+) (*storagepb.WriteStream, error) {
+	return &storagepb.WriteStream{
+		Name:     req.GetName(),
+		Location: "us",
+	}, nil
+}
+
+func (s *stalledTailFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	var streamName string
+	for {
+		req, err := srv.Recv()
+		if err != nil {
+			return nil
+		}
+		if ws := req.GetWriteStream(); ws != "" {
+			streamName = ws
+		}
+		if strings.Contains(streamName, "stalled-proj-") {
+			if s.stalledActive.Add(1) >= int32(maxRoutedBatchConcurrency) {
+				s.all16Once.Do(func() { close(s.all16Stalled) })
+			}
+			select {
+			case <-s.releaseStalled:
+			case <-srv.Context().Done():
+				return srv.Context().Err()
+			}
+		}
+		if strings.Contains(streamName, "healthy-tail-proj") {
+			rows := req.GetProtoRows().GetRows().GetSerializedRows()
+			s.mu.Lock()
+			s.healthyCalls++
+			for _, r := range rows {
+				s.healthyRows = append(s.healthyRows, append([]byte(nil), r...))
+			}
+			s.mu.Unlock()
+			s.healthyOnce.Do(func() { close(s.healthyDelivery) })
+		}
+		if err := srv.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *stalledTailFakeServer) snapshotHealthy() (calls int, rows [][]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]byte, len(s.healthyRows))
+	copy(out, s.healthyRows)
+	return s.healthyCalls, out
+}
+
+func buildStalledTailRoutingConfig(t *testing.T, endpoint string) *Config {
+	t.Helper()
+	cfg := validConfig()
+	cfg.Endpoint.URL = endpoint
+	cfg.Endpoint.Insecure = true
+	cfg.Endpoint.WithoutAuthentication = true
+	cfg.Write.StreamPoolSize = 1
+	cfg.Routing = RoutingConfig{
+		FromResourceAttribute: "tenant.id",
+		MaxDestinations:       64,
+		IdleTTL:               10 * time.Minute,
+	}
+	for i := range maxRoutedBatchConcurrency {
+		cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+			Alias:   fmt.Sprintf("stalled-%02d", i),
+			Project: fmt.Sprintf("stalled-proj-%02d", i),
+			Dataset: "otel",
+		})
+	}
+	cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+		Alias:   "healthy-tail",
+		Project: "healthy-tail-proj",
+		Dataset: "otel",
+	})
+	require.NoError(t, cfg.Validate())
+	return cfg
+}
+
+// Rebuilding a routed retry payload must place partitions that were skipped
+// before dispatch (due to maxRoutedBatchConcurrency saturation and attempt
+// deadline) ahead of attempted-and-failed partitions, across all three signals,
+// while preserving relative partition order and within-destination record order.
+func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+
+	startServer := func(t *testing.T) (string, *stalledTailFakeServer) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		fakeSrv := newStalledTailFakeServer()
+		grpcSrv := grpc.NewServer()
+		storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			_ = grpcSrv.Serve(lis)
+		}()
+		t.Cleanup(func() {
+			fakeSrv.release()
+			grpcSrv.Stop()
+			<-served
+			_ = lis.Close()
+		})
+		return lis.Addr().String(), fakeSrv
+	}
+
+	t.Run("traces", func(t *testing.T) {
+		addr, fakeSrv := startServer(t)
+		cfg := buildStalledTailRoutingConfig(t, addr)
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		qa := &capturingAppender{}
+		exp.quarantineEnc = qEnc
+		exp.quarantine = qa
+		t.Cleanup(func() {
+			fakeSrv.release()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutCancel()
+			require.NoError(t, exp.shutdown(shutCtx))
+		})
+
+		td := ptrace.NewTraces()
+		for i := range maxRoutedBatchConcurrency {
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("tenant.id", fmt.Sprintf("stalled-%02d", i))
+			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID([16]byte{byte(i + 1)})
+			sp.SetSpanID([8]byte{byte(i + 1)})
+			sp.SetStartTimestamp(now)
+			sp.SetEndTimestamp(now)
+			sp.SetName(fmt.Sprintf("stalled-span-%02d", i))
+		}
+		for seq, name := range []string{"tail-span-0", "tail-span-1"} {
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID([16]byte{0xee, byte(seq + 1)})
+			sp.SetSpanID([8]byte{0xee, byte(seq + 1)})
+			sp.SetStartTimestamp(now)
+			sp.SetEndTimestamp(now)
+			sp.SetName(name)
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-fakeSrv.all16Stalled:
+				cancel1()
+			case <-time.After(5 * time.Second):
+				cancel1()
+			}
+		}()
+		err1 := exp.pushTraceData(ctx1, td)
+		require.Error(t, err1)
+		assert.False(t, consumererror.IsPermanent(err1))
+		var te1 consumererror.Traces
+		require.ErrorAs(t, err1, &te1)
+		retry1 := te1.Data()
+		require.Equal(t, maxRoutedBatchConcurrency+2, retry1.SpanCount())
+		firstTenant, ok := retry1.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel2()
+		go func() {
+			select {
+			case <-fakeSrv.healthyDelivery:
+				// Allow Attempt 2's healthy AppendRows response to complete before canceling stalled peers.
+				time.Sleep(15 * time.Millisecond)
+				cancel2()
+			case <-ctx2.Done():
+			}
+		}()
+		err2 := exp.pushTraceData(ctx2, retry1)
+		require.Error(t, err2)
+		var te2 consumererror.Traces
+		require.ErrorAs(t, err2, &te2)
+		assert.Equal(t, maxRoutedBatchConcurrency, te2.Data().SpanCount(), "healthy tail must be drained on Attempt 2")
+
+		calls, rows := fakeSrv.snapshotHealthy()
+		require.Equal(t, 1, calls, "healthy tail must deliver in a single append on Attempt 2")
+		require.Len(t, rows, 2)
+		rowEnc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		row0 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[0])
+		row1 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[1])
+		assert.Equal(t, []any{"tail-span-0", "tail-span-1"}, []any{row0["name"], row1["name"]},
+			"within-destination span order must be preserved")
+		assert.Equal(t, 0, qa.rowCount())
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		addr, fakeSrv := startServer(t)
+		cfg := buildStalledTailRoutingConfig(t, addr)
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		qa := &capturingAppender{}
+		exp.quarantineEnc = qEnc
+		exp.quarantine = qa
+		t.Cleanup(func() {
+			fakeSrv.release()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutCancel()
+			require.NoError(t, exp.shutdown(shutCtx))
+		})
+
+		ld := plog.NewLogs()
+		for i := range maxRoutedBatchConcurrency {
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("tenant.id", fmt.Sprintf("stalled-%02d", i))
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(now)
+			lr.Body().SetStr(fmt.Sprintf("stalled-log-%02d", i))
+		}
+		for _, body := range []string{"tail-log-0", "tail-log-1"} {
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(now)
+			lr.Body().SetStr(body)
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-fakeSrv.all16Stalled:
+				cancel1()
+			case <-time.After(5 * time.Second):
+				cancel1()
+			}
+		}()
+		err1 := exp.pushLogData(ctx1, ld)
+		require.Error(t, err1)
+		assert.False(t, consumererror.IsPermanent(err1))
+		var le1 consumererror.Logs
+		require.ErrorAs(t, err1, &le1)
+		retry1 := le1.Data()
+		require.Equal(t, maxRoutedBatchConcurrency+2, retry1.LogRecordCount())
+		firstTenant, ok := retry1.ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel2()
+		go func() {
+			select {
+			case <-fakeSrv.healthyDelivery:
+				time.Sleep(15 * time.Millisecond)
+				cancel2()
+			case <-ctx2.Done():
+			}
+		}()
+		err2 := exp.pushLogData(ctx2, retry1)
+		require.Error(t, err2)
+		var le2 consumererror.Logs
+		require.ErrorAs(t, err2, &le2)
+		assert.Equal(t, maxRoutedBatchConcurrency, le2.Data().LogRecordCount(), "healthy tail must be drained on Attempt 2")
+
+		calls, rows := fakeSrv.snapshotHealthy()
+		require.Equal(t, 1, calls, "healthy tail must deliver in a single append on Attempt 2")
+		require.Len(t, rows, 2)
+		rowEnc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		row0 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[0])
+		row1 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[1])
+		assert.Contains(t, fmt.Sprint(row0["body"]), "tail-log-0")
+		assert.Contains(t, fmt.Sprint(row1["body"]), "tail-log-1")
+		assert.Equal(t, 0, qa.rowCount())
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		addr, fakeSrv := startServer(t)
+		cfg := buildStalledTailRoutingConfig(t, addr)
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
+		qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+		require.NoError(t, err)
+		qa := &capturingAppender{}
+		exp.quarantineEnc = qEnc
+		exp.quarantine = qa
+		t.Cleanup(func() {
+			fakeSrv.release()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer shutCancel()
+			require.NoError(t, exp.shutdown(shutCtx))
+		})
+
+		md := pmetric.NewMetrics()
+		for i := range maxRoutedBatchConcurrency {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("tenant.id", fmt.Sprintf("stalled-%02d", i))
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(fmt.Sprintf("stalled_metric_%02d", i))
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(now)
+			dp.SetIntValue(int64(i + 1))
+		}
+		for seq, name := range []string{"tail_metric_0", "tail_metric_1"} {
+			rm := md.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("tenant.id", "healthy-tail")
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(name)
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(now)
+			dp.SetIntValue(int64((seq + 1) * 100))
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-fakeSrv.all16Stalled:
+				cancel1()
+			case <-time.After(5 * time.Second):
+				cancel1()
+			}
+		}()
+		err1 := exp.pushMetricsData(ctx1, md)
+		require.Error(t, err1)
+		assert.False(t, consumererror.IsPermanent(err1))
+		var me1 consumererror.Metrics
+		require.ErrorAs(t, err1, &me1)
+		retry1 := me1.Data()
+		require.Equal(t, maxRoutedBatchConcurrency+2, countTotalMetricDataPoints(retry1))
+		firstTenant, ok := retry1.ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
+		require.True(t, ok)
+		assert.Equal(t, "healthy-tail", firstTenant.Str(), "skipped healthy tail must be moved ahead of attempted stalled partitions")
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel2()
+		go func() {
+			select {
+			case <-fakeSrv.healthyDelivery:
+				time.Sleep(15 * time.Millisecond)
+				cancel2()
+			case <-ctx2.Done():
+			}
+		}()
+		err2 := exp.pushMetricsData(ctx2, retry1)
+		require.Error(t, err2)
+		var me2 consumererror.Metrics
+		require.ErrorAs(t, err2, &me2)
+		assert.Equal(t, maxRoutedBatchConcurrency, countTotalMetricDataPoints(me2.Data()), "healthy tail must be drained on Attempt 2")
+
+		calls, rows := fakeSrv.snapshotHealthy()
+		require.Equal(t, 1, calls, "healthy tail must deliver in a single append on Attempt 2")
+		require.Len(t, rows, 2)
+		rowEnc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		row0 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[0])
+		row1 := decodeDynamicRow(t, rowEnc.Descriptor(), rows[1])
+		assert.Equal(t, []any{"tail_metric_0", "tail_metric_1"}, []any{row0["metric_name"], row1["metric_name"]},
+			"within-destination metric order must be preserved")
+		assert.Equal(t, 0, qa.rowCount())
+	})
+
+	t.Run("rotates_over_32_stalled_partitions", func(t *testing.T) {
+		const stalledCount = 2 * maxRoutedBatchConcurrency
+		cfg := validConfig()
+		cfg.Endpoint.URL = "localhost:19050"
+		cfg.Endpoint.Insecure = true
+		cfg.Endpoint.WithoutAuthentication = true
+		cfg.Routing = RoutingConfig{
+			FromResourceAttribute: "tenant.id",
+			MaxDestinations:       64,
+			IdleTTL:               10 * time.Minute,
+		}
+		for i := range stalledCount {
+			cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+				Alias:   fmt.Sprintf("stalled-%02d", i),
+				Project: fmt.Sprintf("stalled-proj-%02d", i),
+				Dataset: "otel",
+			})
+		}
+		cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations, RoutingDestination{
+			Alias:   "healthy-tail",
+			Project: "healthy-tail-proj",
+			Dataset: "otel",
+		})
+		require.NoError(t, cfg.Validate())
+
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		enc, err := protoenc.New(exp.schema)
+		require.NoError(t, err)
+		exp.enc = enc
+
+		var (
+			attemptActive atomic.Int32
+			attemptSatCh  chan struct{}
+			attemptSatMu  sync.Mutex
+			healthyCount  atomic.Int32
+		)
+		resetWave := func() chan struct{} {
+			ch := make(chan struct{})
+			attemptActive.Store(0)
+			attemptSatMu.Lock()
+			attemptSatCh = ch
+			attemptSatMu.Unlock()
+			return ch
+		}
+
+		fr := newFakeSignalRouter()
+		fr.onAppend = func(ctx context.Context, dest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+			if dest.Project == "healthy-tail-proj" {
+				healthyCount.Add(1)
+				return bqi.AppendOutcome{}
+			}
+			if attemptActive.Add(1) == int32(maxRoutedBatchConcurrency) {
+				attemptSatMu.Lock()
+				select {
+				case <-attemptSatCh:
+				default:
+					close(attemptSatCh)
+				}
+				attemptSatMu.Unlock()
+			}
+			<-ctx.Done()
+			return bqi.AppendOutcome{
+				Err:     ctx.Err(),
+				Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelCanceled},
+			}
+		}
+		exp.router = fr
+		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+		td := ptrace.NewTraces()
+		for i := range stalledCount {
+			makeSingleTenantSpan(fmt.Sprintf("stalled-%02d", i), byte(i+1)).ResourceSpans().MoveAndAppendTo(td.ResourceSpans())
+		}
+		makeSingleTenantSpan("healthy-tail", 0xff).ResourceSpans().MoveAndAppendTo(td.ResourceSpans())
+
+		cur := td
+		for attempt := 1; attempt <= 3; attempt++ {
+			satCh := resetWave()
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				select {
+				case <-satCh:
+					cancel()
+				case <-time.After(3 * time.Second):
+					cancel()
+				}
+			}()
+			pushErr := exp.pushTraceData(ctx, cur)
+			require.Error(t, pushErr)
+			var te consumererror.Traces
+			require.ErrorAs(t, pushErr, &te)
+			cur = te.Data()
+		}
+		assert.Equal(t, int32(1), healthyCount.Load(), "healthy tail behind 32 stalled destinations must deliver by Attempt 3")
+		assert.Equal(t, stalledCount, cur.SpanCount(), "only the 32 stalled spans must remain after Attempt 3")
+	})
+}
+
+// sanitizeIntendedDestination must evaluate both routing.from_resource_attribute
+// and routing.intended_destination against the original raw value in a single
+// pass: masking takes precedence over pseudonymization, pseudonymization runs
+// at most once (correlating with raw_payload), and value patterns apply cleanly
+// when neither key is blocked or pseudonymized.
+func TestDynamicRoutingQuarantineRouteTagSinglePassRedaction(t *testing.T) {
+	const hmacKey = "0123456789abcdef0123456789abcdef"
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+
+	cases := []struct {
+		name             string
+		rawTenant        string
+		blockedKeys      []string
+		pseudonymizeKeys []string
+		valuePatterns    []string
+		disableDefaults  bool
+		check            func(t *testing.T, exp *tracesExporter, rawTenant, intendedTag, rawPayload, errMsg string)
+	}{
+		{
+			name:             "both_keys_pseudonymized_no_double_hmac",
+			rawTenant:        "unlisted-secret-tenant",
+			pseudonymizeKeys: []string{"tenant.id", "routing.intended_destination"},
+			check: func(t *testing.T, exp *tracesExporter, rawTenant, intendedTag, rawPayload, errMsg string) {
+				t.Helper()
+				src := pcommon.NewMap()
+				src.PutStr("tenant.id", rawTenant)
+				dst := pcommon.NewMap()
+				exp.opts.Redactor.CopyMap(dst, src)
+				v, ok := dst.Get("tenant.id")
+				require.True(t, ok)
+				wantDigest := v.AsString()
+
+				assert.Equal(t, wantDigest, intendedTag,
+					"quarantine tag must equal single-pass HMAC(raw) and never be double-pseudonymized")
+				assert.Contains(t, rawPayload, wantDigest,
+					"quarantine tag must correlate with single-pass pseudonymized raw_payload")
+				assert.NotContains(t, errMsg, rawTenant)
+				assert.Contains(t, errMsg, wantDigest)
+			},
+		},
+		{
+			name:             "route_pseudonymized_intended_blocked_masks",
+			rawTenant:        "unlisted-secret-tenant",
+			pseudonymizeKeys: []string{"tenant.id"},
+			blockedKeys:      []string{"routing.intended_destination"},
+			check: func(t *testing.T, _ *tracesExporter, rawTenant, intendedTag, _, errMsg string) {
+				t.Helper()
+				assert.Equal(t, "[REDACTED]", intendedTag, "blocked routing.intended_destination must mask over pseudonymized route key")
+				assert.NotContains(t, errMsg, rawTenant)
+			},
+		},
+		{
+			name:             "route_blocked_intended_pseudonymized_masks",
+			rawTenant:        "unlisted-secret-tenant",
+			blockedKeys:      []string{"tenant.id"},
+			pseudonymizeKeys: []string{"routing.intended_destination"},
+			check: func(t *testing.T, _ *tracesExporter, rawTenant, intendedTag, _, errMsg string) {
+				t.Helper()
+				assert.Equal(t, "[REDACTED]", intendedTag, "blocked route key must mask over pseudonymized routing.intended_destination")
+				assert.NotContains(t, errMsg, rawTenant)
+			},
+		},
+		{
+			name:            "value_pattern_redaction_without_key_rules",
+			rawTenant:       "tenant-secret-42-prod",
+			valuePatterns:   []string{`secret-[0-9]+`},
+			disableDefaults: true,
+			check: func(t *testing.T, _ *tracesExporter, _, intendedTag, _, errMsg string) {
+				t.Helper()
+				assert.Equal(t, "tenant-[REDACTED]-prod", intendedTag)
+				assert.NotContains(t, errMsg, "secret-42")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Endpoint.URL = "localhost:19050"
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			cfg.Quarantine.Enabled = true
+			cfg.Redaction.Enabled = true
+			cfg.Redaction.DisableDefaultKeys = tc.disableDefaults
+			cfg.Redaction.BlockedKeys = tc.blockedKeys
+			cfg.Redaction.PseudonymizeKeys = tc.pseudonymizeKeys
+			cfg.Redaction.BlockedValuePatterns = tc.valuePatterns
+			if len(tc.pseudonymizeKeys) > 0 {
+				cfg.Redaction.HMACKey = hmacKey
+			}
+			cfg.Routing = RoutingConfig{
+				FromResourceAttribute: "tenant.id",
+				MaxDestinations:       4,
+				IdleTTL:               10 * time.Minute,
+				AllowedDestinations: []RoutingDestination{
+					{Alias: "allowed-tenant", Project: "allowed-proj", Dataset: "otel"},
+				},
+			}
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			qEnc, err := protoenc.New(schema.QuarantineTableSchema())
+			require.NoError(t, err)
+			qa := &capturingAppender{}
+			exp.quarantineEnc = qEnc
+			exp.quarantine = qa
+			exp.router = newFakeSignalRouter()
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+
+			td := ptrace.NewTraces()
+			rs := td.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("tenant.id", tc.rawTenant)
+			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID([16]byte{1})
+			sp.SetSpanID([8]byte{1})
+			sp.SetStartTimestamp(now)
+			sp.SetEndTimestamp(now)
+			sp.SetName("unmatched-span")
+
+			require.NoError(t, exp.pushTraceData(context.Background(), td))
+			require.Equal(t, 1, qa.rowCount())
+			qrow := decodeDynamicRow(t, qEnc.Descriptor(), qa.allRows()[0])
+			rawAttrsStr, ok := qrow["raw_attributes"].(string)
+			require.True(t, ok && rawAttrsStr != "")
+			var attrs map[string]any
+			require.NoError(t, json.Unmarshal([]byte(rawAttrsStr), &attrs))
+			intendedTag, ok := attrs["routing.intended_destination"].(string)
+			require.True(t, ok)
+			rawPayload, _ := qrow["raw_payload"].(string)
+			errMsg, _ := qrow["error_message"].(string)
+
+			tc.check(t, exp, tc.rawTenant, intendedTag, rawPayload, errMsg)
+		})
+	}
+}
