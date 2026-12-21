@@ -1192,7 +1192,7 @@ var helmUnexposedExporterKeys = map[string]string{
 	"endpoint.without_authentication": "disabling authentication is loopback emulator test configuration, not a Kubernetes deployment option",
 
 	"logs.log_name_attribute":  "the exporter falls back to well-known attributes, then the service name",
-	"logs.insert_id_attribute": "the exporter falls back to well-known attributes, then the record fingerprint",
+	"logs.insert_id_attribute": "the exporter falls back to well-known attributes, then a synthesized content-hash insert_id when logs.synthesize_insert_id is enabled",
 
 	"limits.on_oversize": "experimental opt-in v1.1.0 truncate-and-flag policy not yet surfaced as a Helm chart value",
 

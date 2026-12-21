@@ -68,12 +68,13 @@ type configKeyGolden struct {
 // line, add a deprecatedConfigKeys entry, and delete both together once the
 // removal release has shipped.
 //
-// Since values come from the tagged history of config.go (every key below was
-// present at v0.0.1, the first tagged release). Stability: "stable" keys keep
-// their meaning and default within the beta line; "experimental" keys are
-// write-path tuning knobs or newly added options whose defaults, bounds, or
-// output format may change in any release with a CHANGELOG entry. Both
-// classes go through the deprecation mechanism when renamed or removed.
+// Since values come from the tagged history of config.go (v0.0.1 was the first
+// tagged release). Stability: "stable" keys keep their meaning and default
+// within the v1.x line (never silently broken or removed; breaking Go struct
+// removals wait for v2.0.0); "experimental" keys are tuning knobs or newly
+// added opt-in options whose defaults, bounds, or output format may change in
+// any release with a CHANGELOG entry. Both classes go through the deprecation
+// mechanism when renamed or removed.
 var configInventoryGolden = map[string]configKeyGolden{
 	"timeout":          {Since: "v0.0.1", Stability: stabilityStable},
 	"sending_queue":    {Since: "v0.0.1", Stability: stabilityStable},
@@ -321,6 +322,10 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.max_destinations")
 
+		futurePatchExperimental := maps.Clone(configInventoryGolden)
+		futurePatchExperimental["write.future_patch_knob"] = configKeyGolden{Since: "v1.0.1", Stability: stabilityExperimental}
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML))
+
 		futureExperimental := maps.Clone(configInventoryGolden)
 		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v1.1.0", Stability: stabilityExperimental}
 		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML))
@@ -351,6 +356,11 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletReintroducedOnlySix, metaYAML)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "only the six")
+
+		bulletWrongCount18 := mutateStabilityBullet(t, invText, stabilityExperimental, "Exactly 17 keys remain `experimental` at `v1.0.0`", "Exactly 18 keys remain `experimental` at `v1.0.0`")
+		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletWrongCount18, metaYAML)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "Exactly 17 keys remain `experimental` at `v1.0.0`")
 
 		bulletCorruptedMetric := mutateStabilityBullet(t, invText, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
 		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletCorruptedMetric, metaYAML)
@@ -559,8 +569,7 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 	}
 	bulletNorm := strings.Join(strings.Fields(bullet), " ")
 	wantTokens := []string{
-		"v1.0.0",
-		"17",
+		"Exactly 17 keys remain `experimental` at `v1.0.0`",
 		"write.backpressure.*",
 		"AIMD",
 		"development",

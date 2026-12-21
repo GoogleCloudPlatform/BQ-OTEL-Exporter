@@ -6,11 +6,13 @@ package bigqueryexporter
 import (
 	"context"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -582,12 +584,22 @@ func isCalendarFloorMet(deprecatedAt, targetAt time.Time) bool {
 	return !targetAt.Before(deprecatedAt.AddDate(0, 6, 0))
 }
 
-func evaluateDeprecationRemovals(rules []deprecatedConfigKey, targetRelease string, targetDate time.Time, releaseDates map[string]time.Time) ([]deprecatedConfigKey, error) {
+func evaluateDeprecationRemovals(
+	rules []deprecatedConfigKey,
+	targetRelease string,
+	targetDate time.Time,
+	releaseSchedule []string,
+	releaseDates map[string]time.Time,
+) ([]deprecatedConfigKey, error) {
 	if err := validateDeprecationRules(rules); err != nil {
 		return nil, err
 	}
 	if _, err := parseRelease(targetRelease); err != nil {
 		return nil, fmt.Errorf("targetRelease %q: %w", targetRelease, err)
+	}
+	scheduleIndex := make(map[string]int, len(releaseSchedule))
+	for i, tag := range releaseSchedule {
+		scheduleIndex[tag] = i
 	}
 	var eligible []deprecatedConfigKey
 	for _, r := range rules {
@@ -596,6 +608,17 @@ func evaluateDeprecationRemovals(rules []deprecatedConfigKey, targetRelease stri
 			return nil, err
 		}
 		if cmp < 0 {
+			continue
+		}
+		depIdx, okDep := scheduleIndex[r.DeprecatedIn]
+		if !okDep {
+			return nil, fmt.Errorf("deprecation rule %q: DeprecatedIn %s missing from release schedule", r.OldPath, r.DeprecatedIn)
+		}
+		targetIdx, okTarget := scheduleIndex[targetRelease]
+		if !okTarget {
+			return nil, fmt.Errorf("deprecation rule %q: targetRelease %s missing from release schedule", r.OldPath, targetRelease)
+		}
+		if targetIdx-depIdx < minimumReleasesBeforeRemoval {
 			continue
 		}
 		depDate, ok := releaseDates[r.DeprecatedIn]
@@ -609,47 +632,157 @@ func evaluateDeprecationRemovals(rules []deprecatedConfigKey, targetRelease stri
 	return eligible, nil
 }
 
-func findDeprecatedDocComments(filename string, src any) ([]string, error) {
+func commentHasDeprecatedPrefix(cg *ast.CommentGroup) (string, int, bool) {
+	if cg == nil {
+		return "", 0, false
+	}
+	for _, c := range cg.List {
+		for offset, rawLine := range strings.Split(c.Text, "\n") {
+			line := strings.TrimSpace(rawLine)
+			line = strings.TrimPrefix(line, "//")
+			line = strings.TrimPrefix(line, "/*")
+			line = strings.TrimSuffix(line, "*/")
+			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*"))
+			if strings.HasPrefix(strings.ToLower(line), "deprecated:") {
+				return line, offset, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+// findUnregisteredDeprecatedDocComments scans filename (or src) for Deprecated:
+// doc comments, allowing comments on struct fields whose dotted mapstructure
+// path matches a registered post-cutoff deprecation rule (DeprecatedIn > cutoff).
+func findUnregisteredDeprecatedDocComments(filename string, src any, registered []deprecatedConfigKey, cutoff string) ([]string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
 		return nil, err
 	}
-	var hits []string
-	for _, cg := range file.Comments {
-		for _, c := range cg.List {
-			pos := fset.Position(c.Pos())
-			for offset, rawLine := range strings.Split(c.Text, "\n") {
-				line := strings.TrimSpace(rawLine)
-				line = strings.TrimPrefix(line, "//")
-				line = strings.TrimPrefix(line, "/*")
-				line = strings.TrimSuffix(line, "*/")
-				line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*"))
-				if strings.HasPrefix(strings.ToLower(line), "deprecated:") {
-					hits = append(hits, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line+offset, line))
+
+	allowedKeys := make(map[string]struct{})
+	for _, r := range registered {
+		cmp, err := compareReleases(r.DeprecatedIn, cutoff)
+		if err != nil {
+			return nil, err
+		}
+		if cmp > 0 {
+			allowedKeys[r.OldPath] = struct{}{}
+		}
+	}
+
+	structs := make(map[string]*ast.StructType)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			if st, ok := ts.Type.(*ast.StructType); ok {
+				structs[ts.Name.Name] = st
+			}
+		}
+	}
+
+	allowedGroups := make(map[*ast.CommentGroup]struct{})
+	var walkStruct func(st *ast.StructType, prefix string)
+	walkStruct = func(st *ast.StructType, prefix string) {
+		if st == nil || st.Fields == nil {
+			return
+		}
+		for _, f := range st.Fields.List {
+			if f.Tag == nil {
+				continue
+			}
+			rawTag, err := strconv.Unquote(f.Tag.Value)
+			if err != nil {
+				continue
+			}
+			msTag, ok := reflect.StructTag(rawTag).Lookup("mapstructure")
+			if !ok {
+				continue
+			}
+			tagName, opts, _ := strings.Cut(msTag, ",")
+			if tagName == "-" {
+				continue
+			}
+			isSquash := slices.Contains(strings.Split(opts, ","), "squash")
+			keyPath := prefix + tagName
+			if isSquash {
+				keyPath = prefix
+			}
+			if _, allowed := allowedKeys[keyPath]; allowed {
+				if f.Doc != nil {
+					allowedGroups[f.Doc] = struct{}{}
+				}
+				if f.Comment != nil {
+					allowedGroups[f.Comment] = struct{}{}
 				}
 			}
+			if id, ok := f.Type.(*ast.Ident); ok {
+				if nested, exists := structs[id.Name]; exists {
+					nextPrefix := keyPath
+					if !isSquash && nextPrefix != "" {
+						nextPrefix += "."
+					}
+					walkStruct(nested, nextPrefix)
+				}
+			}
+		}
+	}
+	if root, ok := structs["Config"]; ok {
+		walkStruct(root, "")
+	} else {
+		for _, st := range structs {
+			walkStruct(st, "")
+		}
+	}
+
+	var hits []string
+	for _, cg := range file.Comments {
+		if _, allowed := allowedGroups[cg]; allowed {
+			continue
+		}
+		if line, offset, found := commentHasDeprecatedPrefix(cg); found {
+			pos := fset.Position(cg.Pos())
+			hits = append(hits, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line+offset, line))
 		}
 	}
 	slices.Sort(hits)
 	return hits, nil
 }
 
-// TestV1_0_0GADeprecationRetirementAudit certifies that no configuration key
-// in deprecatedConfigKeys or config.go is eligible for removal at v1.0.0 under
-// the N+2 release and six-month calendar deprecation floor, and proves the
-// evaluator fails closed on eligible or under-specified rules.
+// TestV1_0_0GADeprecationRetirementAudit certifies that no pre-GA/v1.0.0
+// configuration key in deprecatedConfigKeys or config.go is eligible for
+// removal at v1.0.0 under the N+2 release and six-month calendar deprecation
+// floor (without blocking future post-v1.0.0 deprecations), and proves the
+// evaluator enforces exact calendar-month and cross-major release boundaries.
 func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
-	v1ReleaseDate := time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)
+	auditDate := time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)
+	schedule := []string{"v0.4.0", "v0.5.0", "v1.0.0", "v1.1.0"}
 
-	require.Empty(t, deprecatedConfigKeys, "v1.0.0 GA audit expects zero registered deprecated config keys")
-	eligible, err := evaluateDeprecationRemovals(deprecatedConfigKeys, "v1.0.0", v1ReleaseDate, nil)
+	var preOrAtV1Rules []deprecatedConfigKey
+	for _, r := range deprecatedConfigKeys {
+		cmp, err := compareReleases(r.DeprecatedIn, "v1.0.0")
+		require.NoError(t, err)
+		if cmp <= 0 {
+			preOrAtV1Rules = append(preOrAtV1Rules, r)
+		}
+	}
+	require.Empty(t, preOrAtV1Rules, "v1.0.0 GA audit expects zero pre-GA/v1.0.0 deprecated config keys")
+
+	eligible, err := evaluateDeprecationRemovals(preOrAtV1Rules, "v1.0.0", auditDate, schedule, nil)
 	require.NoError(t, err)
 	assert.Empty(t, eligible, "zero keys are eligible for retirement at v1.0.0")
 
-	hits, err := findDeprecatedDocComments("config.go", nil)
+	hits, err := findUnregisteredDeprecatedDocComments("config.go", nil, deprecatedConfigKeys, "v1.0.0")
 	require.NoError(t, err)
-	assert.Empty(t, hits, "config.go must have zero unretired Deprecated: comments at v1.0.0")
+	assert.Empty(t, hits, "config.go must have zero unregistered or pre-v1.0.0 Deprecated: comments")
 
 	v040ToV100 := deprecatedConfigKey{
 		OldPath:         "write.legacy_pool_size",
@@ -659,20 +792,39 @@ func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
 		Anchor:          "writelegacy_pool_size--writestream_pool_size-deprecated-in-v040",
 	}
 
-	t.Run("eligible_at_v1_0_0_when_both_floors_met", func(t *testing.T) {
+	t.Run("exact_six_calendar_months_and_n_plus_2_eligible", func(t *testing.T) {
 		dates := map[string]time.Time{
-			"v0.4.0": time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC),
+			"v0.4.0": time.Date(2026, time.June, 21, 0, 0, 0, 0, time.UTC),
 		}
-		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, dates)
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, dates)
 		require.NoError(t, err)
 		assert.Equal(t, []deprecatedConfigKey{v040ToV100}, got)
 	})
 
-	t.Run("retained_when_calendar_floor_under_six_months", func(t *testing.T) {
+	t.Run("one_day_short_of_six_calendar_months_retained", func(t *testing.T) {
 		dates := map[string]time.Time{
-			"v0.4.0": time.Date(2026, time.July, 15, 0, 0, 0, 0, time.UTC),
+			"v0.4.0": time.Date(2026, time.June, 22, 0, 0, 0, 0, time.UTC),
 		}
-		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, dates)
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("end_of_month_calendar_floor_boundary", func(t *testing.T) {
+		jan31 := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+		assert.False(t, isCalendarFloorMet(jan31, time.Date(2026, time.July, 30, 0, 0, 0, 0, time.UTC)))
+		assert.True(t, isCalendarFloorMet(jan31, time.Date(2026, time.July, 31, 0, 0, 0, 0, time.UTC)))
+	})
+
+	t.Run("cross_major_n_plus_1_retained_even_after_six_months", func(t *testing.T) {
+		// In schedule [v0.4.0, v0.5.0, v1.0.0], v0.5.0 -> v1.0.0 is only N+1
+		// releases even though releaseDistance across a major boundary is permissive.
+		v050ToV100 := v040ToV100
+		v050ToV100.DeprecatedIn = "v0.5.0"
+		dates := map[string]time.Time{
+			"v0.5.0": time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v050ToV100}, "v1.0.0", auditDate, schedule, dates)
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
@@ -683,38 +835,63 @@ func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
 		dates := map[string]time.Time{
 			"v0.4.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
 		}
-		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{later}, "v1.0.0", v1ReleaseDate, dates)
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{later}, "v1.0.0", auditDate, schedule, dates)
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})
 
 	t.Run("missing_release_date_fails_closed", func(t *testing.T) {
-		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", v1ReleaseDate, map[string]time.Time{})
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, map[string]time.Time{})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "v0.4.0")
+	})
+
+	t.Run("missing_release_in_schedule_fails_closed", func(t *testing.T) {
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, []string{"v0.5.0", "v1.0.0"}, map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC),
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "release schedule")
 	})
 
 	t.Run("enforces_n_plus_2_rule_before_evaluating", func(t *testing.T) {
 		tooSoon := v040ToV100
 		tooSoon.DeprecatedIn = "v0.5.0"
 		tooSoon.RemovalEarliest = "v0.5.1"
-		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{tooSoon}, "v1.0.0", v1ReleaseDate, map[string]time.Time{
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{tooSoon}, "v1.0.0", auditDate, schedule, map[string]time.Time{
 			"v0.5.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
 		})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "at least 2 required")
 	})
 
-	t.Run("detects_deprecated_doc_comment_in_config_ast", func(t *testing.T) {
+	t.Run("config_ast_deprecated_comment_enforcement", func(t *testing.T) {
 		src := `package bigqueryexporter
-type syntheticConfig struct {
+type Config struct {
+	Write WriteConfig ` + "`mapstructure:\"write\"`" + `
+}
+type WriteConfig struct {
 	// Deprecated: use StreamPoolSize instead.
-	LegacyPoolSize int
+	LegacyPoolSize int ` + "`mapstructure:\"legacy_pool_size\"`" + `
 }
 `
-		got, err := findDeprecatedDocComments("synthetic_config.go", src)
+		// Unregistered Deprecated: comment fails.
+		got, err := findUnregisteredDeprecatedDocComments("synthetic_config.go", src, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Contains(t, got[0], "Deprecated: use StreamPoolSize instead.")
+
+		// Pre-v1.0.0 registered rule still fails the v1.0.0 GA audit.
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{v040ToV100}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+
+		// Post-v1.0.0 registered deprecation is allowed (does not block v1.x deprecations).
+		postGA := v040ToV100
+		postGA.DeprecatedIn = "v1.1.0"
+		postGA.RemovalEarliest = "v1.3.0"
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{postGA}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got)
 	})
 }

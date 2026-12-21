@@ -35,9 +35,11 @@ history before tagging is in `git log -S` over `config.go`.
   to an upstream Collector package.
 - **Since** is the first tagged release that accepted the key.
 - **Stability** is one of:
-  - `stable`: the key keeps its meaning and its default within the `v1.x` line
-    (additive-only changes). A rename or removal goes through the deprecation
-    mechanism described in
+  - `stable`: the key keeps its meaning and its default within the `v1.x` line;
+    keys are never silently broken or removed (changes are additive or
+    deprecate-first, with breaking Go struct-field removals deferred to a new
+    major version `v2.0.0`). A YAML rename or removal goes through the
+    deprecation mechanism described in
     [`docs/migration.md`](migration.md#configuration-keys): the old key keeps
     working with a startup `WARN` for at least one more release and is
     removed no earlier than two releases and six months later.

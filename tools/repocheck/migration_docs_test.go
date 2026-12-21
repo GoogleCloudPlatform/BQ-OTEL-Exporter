@@ -550,19 +550,20 @@ func extractSQLCodeBlocks(md string) []string {
 }
 
 var (
-	migrationHeadingRe        = regexp.MustCompile(`^#{1,6}\s+(.*?)\s*$`)
-	migrationAnchorDropRe     = regexp.MustCompile(`[^a-z0-9 _-]`)
-	migrationAnchorSpaceRe    = regexp.MustCompile(` `)
+	migrationHeadingRe     = regexp.MustCompile(`^#{1,6}\s+(.*?)\s*$`)
+	migrationAnchorDropRe  = regexp.MustCompile(`[^a-z0-9 _-]`)
+	migrationAnchorSpaceRe = regexp.MustCompile(` `)
 )
 
 func extractH3Section(doc, heading string) (string, bool) {
 	doc = strings.ReplaceAll(doc, "\r\n", "\n")
-	marker := heading + "\n"
-	idx := strings.Index(doc, marker)
+	padded := "\n" + doc
+	marker := "\n" + heading + "\n"
+	idx := strings.Index(padded, marker)
 	if idx < 0 {
 		return "", false
 	}
-	rest := doc[idx+len(marker):]
+	rest := padded[idx+len(marker):]
 	if nextH3 := strings.Index(rest, "\n### "); nextH3 >= 0 {
 		rest = rest[:nextH3]
 	}
@@ -572,16 +573,43 @@ func extractH3Section(doc, heading string) (string, bool) {
 	return rest, true
 }
 
+func leadingFenceRun(s string) (byte, int) {
+	if s == "" || (s[0] != '`' && s[0] != '~') {
+		return 0, 0
+	}
+	ch := s[0]
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0
+	}
+	return ch, n
+}
+
 func markdownHeadingAnchors(doc string) map[string]struct{} {
 	out := make(map[string]struct{})
 	seen := make(map[string]int)
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 	for line := range strings.SplitSeq(strings.ReplaceAll(doc, "\r\n", "\n"), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "```") {
-			inFence = !inFence
-			continue
-		}
-		if inFence {
+		trimmed := strings.TrimSpace(line)
+		ch, n := leadingFenceRun(trimmed)
+		if fenceLen == 0 {
+			if n >= 3 {
+				// Backtick info strings cannot contain backticks per CommonMark.
+				if ch != '`' || !strings.ContainsRune(trimmed[n:], '`') {
+					fenceChar = ch
+					fenceLen = n
+					continue
+				}
+			}
+		} else {
+			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+				fenceChar = 0
+				fenceLen = 0
+			}
 			continue
 		}
 		m := migrationHeadingRe.FindStringSubmatch(line)
@@ -610,13 +638,15 @@ func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, contribDoc, stagingDoc string)
 	} else {
 		gaNorm := strings.Join(strings.Fields(gaSec), " ")
 		for _, want := range []string{
-			"122",
-			"105",
-			"17",
-			"0",
+			"**122** configuration keys",
+			"**105** `stable` keys",
+			"**17** `experimental` keys",
+			"**0** configuration keys",
+			"**0** keys are eligible",
 			"`deprecatedConfigKeys`",
 			"N+2",
 			"six months",
+			"`v2.0.0`",
 			"(config-inventory.md)",
 		} {
 			if !strings.Contains(gaNorm, want) {
@@ -633,21 +663,57 @@ func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, contribDoc, stagingDoc string)
 		problems = append(problems, `docs/migration.md missing heading "### Upstream 0.x Collector pass-through boundary"`)
 	} else {
 		embedNorm := strings.Join(strings.Fields(embedSec), " ")
+		const (
+			heading0x = "Upstream `0.x` Collector pass-throughs"
+			heading1x = "Upstream `1.x` Collector pass-throughs"
+		)
 		for _, want := range []string{
-			"`TimeoutSettings`",
+			heading0x,
+			heading1x,
+			"`Config.TimeoutSettings`",
 			"`exporterhelper.TimeoutConfig`",
-			"`QueueSettings`",
+			"squash-embedded",
+			"`Config.QueueSettings`",
 			"`configoptional.Optional[exporterhelper.QueueBatchConfig]`",
-			"`BackOffConfig`",
+			"`TelemetryViews(level configtelemetry.Level)`",
+			"`Config.BackOffConfig`",
 			"`configretry.BackOffConfig`",
-			"0.x",
-			"v1.x",
+			"`EndpointConfig.TLS`",
+			"`configtls.ClientConfig`",
+			"`CredentialsConfig.JSON`",
+			"`configopaque.String`",
 			"`./scripts/check_apidiff.sh`",
+			"`--baseline HEAD`",
+			"treats imported named types as opaque",
+			"will not fail `./scripts/check_apidiff.sh`",
+			"release notes",
 		} {
 			if !strings.Contains(embedNorm, want) {
 				problems = append(problems, fmt.Sprintf("docs/migration.md upstream pass-through boundary section missing %q", want))
 			}
 		}
+		idx0x := strings.Index(embedNorm, heading0x)
+		idx1x := strings.Index(embedNorm, heading1x)
+		if idx0x >= 0 && idx1x > idx0x {
+			part0x := embedNorm[idx0x:idx1x]
+			part1x := embedNorm[idx1x:]
+			for _, tok := range []string{"`Config.TimeoutSettings`", "`Config.QueueSettings`", "`TelemetryViews(level configtelemetry.Level)`"} {
+				if !strings.Contains(part0x, tok) {
+					problems = append(problems, fmt.Sprintf("docs/migration.md must classify %s under 0.x pass-throughs", tok))
+				}
+			}
+			for _, tok := range []string{"`Config.BackOffConfig`", "`EndpointConfig.TLS`", "`CredentialsConfig.JSON`"} {
+				if !strings.Contains(part1x, tok) {
+					problems = append(problems, fmt.Sprintf("docs/migration.md must classify %s under 1.x pass-throughs", tok))
+				}
+				if strings.Contains(part0x, tok) {
+					problems = append(problems, fmt.Sprintf("docs/migration.md must not misclassify 1.x type %s under 0.x pass-throughs", tok))
+				}
+			}
+		} else if idx0x >= 0 && idx1x >= 0 {
+			problems = append(problems, fmt.Sprintf("docs/migration.md must list %q before %q", heading0x, heading1x))
+		}
+
 		type crossLink struct {
 			targetFile string
 			link       string
@@ -703,6 +769,49 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 		t.Error(p)
 	}
 
+	t.Run("extractH3Section_rejects_h4_heading", func(t *testing.T) {
+		doc := "#### v1.0.0 GA configuration freeze and deprecation audit\n\nbody\n"
+		if _, ok := extractH3Section(doc, "### v1.0.0 GA configuration freeze and deprecation audit"); ok {
+			t.Fatal("extractH3Section must not match an H4 heading for an H3 query")
+		}
+	})
+
+	t.Run("markdownHeadingAnchors_handles_four_backtick_and_tilde_fences", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"## Real Heading",
+			"",
+			"````markdown",
+			"## Fenced Heading Inside Four Backticks",
+			"```yaml",
+			"# comment",
+			"```",
+			"## Still Inside Four Backticks",
+			"````",
+			"",
+			"~~~markdown",
+			"## Fenced Heading Inside Tildes",
+			"~~~",
+			"",
+			"## After Fences",
+		}, "\n")
+		anchors := markdownHeadingAnchors(doc)
+		if _, ok := anchors["real-heading"]; !ok {
+			t.Fatalf("missing real-heading in %v", anchors)
+		}
+		if _, ok := anchors["after-fences"]; !ok {
+			t.Fatalf("missing after-fences in %v", anchors)
+		}
+		for _, leaked := range []string{
+			"fenced-heading-inside-four-backticks",
+			"still-inside-four-backticks",
+			"fenced-heading-inside-tildes",
+		} {
+			if _, ok := anchors[leaked]; ok {
+				t.Fatalf("fenced heading %q leaked into anchors %v", leaked, anchors)
+			}
+		}
+	})
+
 	t.Run("rejects_mutations", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
@@ -718,11 +827,32 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 				wantSubs: "### v1.0.0 GA configuration freeze and deprecation audit",
 			},
 			{
+				name:     "non_zero_retired_count",
+				target:   "migration",
+				old:      "**0** keys are eligible",
+				rep:      "**3** keys are eligible",
+				wantSubs: "**0** keys are eligible",
+			},
+			{
 				name:     "missing_timeout_embed_type",
 				target:   "migration",
 				old:      "`exporterhelper.TimeoutConfig`",
 				rep:      "`Timeout`",
 				wantSubs: "`exporterhelper.TimeoutConfig`",
+			},
+			{
+				name:     "misclassified_backoff_as_0x",
+				target:   "migration",
+				old:      "  - `TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`,\n    `0.x` self-telemetry level filter)",
+				rep:      "  - `TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`,\n    `0.x` self-telemetry level filter)\n  - `Config.BackOffConfig` (`configretry.BackOffConfig`)",
+				wantSubs: "must not misclassify 1.x type `Config.BackOffConfig`",
+			},
+			{
+				name:     "dropped_opaque_apidiff_caveat",
+				target:   "migration",
+				old:      "treats imported named types as opaque",
+				rep:      "inspects imported struct fields",
+				wantSubs: "treats imported named types as opaque",
 			},
 			{
 				name:     "missing_contrib_boundary_link",
@@ -778,5 +908,27 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("swapped_list_labels", func(t *testing.T) {
+			swapped := strings.NewReplacer(
+				"Upstream `0.x` Collector pass-throughs", "Upstream `1.x` Collector pass-throughs",
+				"Upstream `1.x` Collector pass-throughs", "Upstream `0.x` Collector pass-throughs",
+			).Replace(migrationDoc)
+			if swapped == migrationDoc {
+				t.Fatal("mutation swapped_list_labels did not change docs/migration.md")
+			}
+			problems := v1_0_0GAFreezeAndEmbedProblems(swapped, contribDoc, stagingDoc)
+			want := `must list "Upstream ` + "`0.x`" + ` Collector pass-throughs" before "Upstream ` + "`1.x`" + ` Collector pass-throughs"`
+			found := false
+			for _, p := range problems {
+				if strings.Contains(p, want) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected problem containing %q, got %v", want, problems)
+			}
+		})
 	})
 }

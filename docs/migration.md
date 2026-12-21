@@ -34,10 +34,11 @@ mechanism in `config_deprecation.go`:
 New keys always carry a default that keeps existing deployments unchanged, so
 upgrading never requires editing the configuration. Keys classified as
 `experimental` in [`docs/config-inventory.md`](config-inventory.md) may have
-their *defaults or bounds* retuned in any release (recorded in `CHANGELOG.md`);
-their *names* follow the same `deprecatedConfigKeys` deprecation path as stable
-keys (startup `WARN` in release N, continued acceptance in release N+1, and
-removal no earlier than release N+2 and six months after release N).
+their *defaults, bounds, or output format* retuned in any release (recorded in
+`CHANGELOG.md`); their *names* follow the same `deprecatedConfigKeys`
+deprecation path as stable keys (startup `WARN` in release N, continued
+acceptance in release N+1, and removal no earlier than release N+2 and six
+months after release N).
 
 At the `v1.0.0` GA freeze, 17 keys remain classified as `experimental`: the
 six AIMD backpressure keys (`write.backpressure.enabled`,
@@ -136,10 +137,11 @@ None yet. Sections are added here, newest first, as keys are deprecated.
 
 At the `v1.0.0` GA configuration freeze, the exporter declares **122**
 configuration keys in [`docs/config-inventory.md`](config-inventory.md):
-**105** `stable` keys carrying the `v1.x` additive-only compatibility guarantee
-and **17** `experimental` keys (the 6 `write.backpressure.*` AIMD keys and the
-11 `v0.5.0` opt-in keys under `limits.on_oversize`, `redaction.*`, and
-`routing.*`).
+**105** `stable` keys (never silently broken or removed within `v1.x`: changes
+are additive or deprecate-first under the N+2 release and six months calendar
+floor, with breaking Go struct-field removals deferred to `v2.0.0`) and **17**
+`experimental` keys (the 6 `write.backpressure.*` AIMD keys and the 11 `v0.5.0`
+opt-in keys under `limits.on_oversize`, `redaction.*`, and `routing.*`).
 
 The `v1.0.0` GA deprecation audit verified that **0** configuration keys are
 registered in `deprecatedConfigKeys` (`config_deprecation.go`) or marked
@@ -149,22 +151,38 @@ registered in `deprecatedConfigKeys` (`config_deprecation.go`) or marked
 ### Upstream 0.x Collector pass-through boundary
 
 While this exporter freezes its own configuration keys and Go API under the
-`v1.x` compatibility contract, three fields on `Config` embed upstream
-OpenTelemetry Collector `0.x` configuration structs directly:
+`v1.x` compatibility contract, its public surface passes through upstream
+OpenTelemetry Collector configuration and telemetry-filter types across both
+`0.x` and `1.x` Collector module lines:
 
-- `TimeoutSettings` (`exporterhelper.TimeoutConfig`, YAML key `timeout`)
-- `QueueSettings` (`configoptional.Optional[exporterhelper.QueueBatchConfig]`,
-  YAML key `sending_queue`)
-- `BackOffConfig` (`configretry.BackOffConfig`, YAML key `retry_on_failure`)
+- **Upstream `0.x` Collector pass-throughs (unstable upstream modules):**
+  - `Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`, squash-embedded
+    with `mapstructure:",squash"`, YAML key `timeout`)
+  - `Config.QueueSettings`
+    (`configoptional.Optional[exporterhelper.QueueBatchConfig]`, named field
+    wrapping `0.x` `exporterhelper.QueueBatchConfig` inside `1.x`
+    `configoptional.Optional`, YAML key `sending_queue`)
+  - `TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`,
+    `0.x` self-telemetry level filter)
+- **Upstream `1.x` Collector pass-throughs (stable upstream modules):**
+  - `Config.BackOffConfig` (`configretry.BackOffConfig`, named field, YAML key
+    `retry_on_failure`)
+  - `EndpointConfig.TLS` (`configtls.ClientConfig`, YAML key `endpoint.tls`)
+  - `CredentialsConfig.JSON` (`configopaque.String`, YAML key
+    `credentials.json`)
 
-Those embedded types follow the pinned upstream Collector `0.x` module line
-rather than this repository's `v1.x` Go-API promise; breaking changes inside
-those upstream structs are governed by the boundary and release rules in
+`./scripts/check_apidiff.sh` enforces root-package exported Go API signature
+stability (catching field or type removals, renames, and module relocations;
+pre-`v1.0.0` CI runs `--baseline HEAD` until a stable `v1.0.0` tag exists).
+Because `apidiff` treats imported named types as opaque, internal field
+additions or changes inside upstream `0.x` Collector structs will not fail
+`./scripts/check_apidiff.sh` and are instead documented in release notes on
+coordinated Collector upgrades. See
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#go-module-api-and-0x-collector-embeds)
-(see
-[Upstream Collector pass-through boundary](../CONTRIBUTING.md#upstream-collector-pass-through-boundary))
-and checked on every PR via `./scripts/check_apidiff.sh`. For how this
-pass-through boundary interacts with staging the thin wrapper in
+and
+[Upstream Collector pass-through boundary](../CONTRIBUTING.md#upstream-collector-pass-through-boundary)
+for the full symbol audit and boundary rules. For how this pass-through
+boundary interacts with staging the thin wrapper in
 `opentelemetry-collector-contrib`, see
 [Design of the wrapper](upstream/contrib-pr-staging.md#design-of-the-wrapper)
 and [Risks](upstream/contrib-pr-staging.md#risks) in
