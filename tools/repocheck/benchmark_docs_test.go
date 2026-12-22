@@ -122,7 +122,7 @@ func benchmarkVisibleProse(doc string) string {
 
 // benchmarkVisibleProseWithoutInlineCode returns Markdown prose outside fenced
 // and indented code blocks, CommonMark HTML comments, and Markdown inline code
-// spans (`...`, ``...``, etc.) in a single dfxWalkComments pass. Grouping
+// spans (single- or multi-backtick) in a single dfxWalkComments pass. Grouping
 // paragraphs using the first pass's own block-parser steps preserves wrapped
 // inline code spans across blockquote `>` continuation lines while preventing
 // space-padded Type 2 HTML comment tails (`<!-- c --> tail`) from being
