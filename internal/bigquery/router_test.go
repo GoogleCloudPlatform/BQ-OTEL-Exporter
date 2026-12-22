@@ -2941,6 +2941,20 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 	}
 }
 
+// awaitDialStopped holds a fake client constructor until its context ends and
+// returns that context's error. If cancellation stops reaching the constructor
+// it gives up with another error, so the test fails instead of hanging.
+func awaitDialStopped(ctx context.Context) error {
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-watchdog.C:
+		return errors.New("constructor context still live long after the attempt ended")
+	}
+}
+
 // An attempt that ends inside Router.Acquire never reached a stream, whether it
 // was opening the destination's client or waiting for another caller to.
 func TestRouterAppendMarksAttemptEndedBeforeSend(t *testing.T) {
@@ -2953,8 +2967,7 @@ func TestRouterAppendMarksAttemptEndedBeforeSend(t *testing.T) {
 		MaxDestinations: 1,
 		NewClient: func(ctx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
 			dialing <- struct{}{}
-			<-ctx.Done()
-			return nil, fmt.Errorf("creating client: %w", ctx.Err())
+			return nil, fmt.Errorf("creating client: %w", awaitDialStopped(ctx))
 		},
 		NewWriter: func(context.Context, *managedwriter.Client, WriterOptions) routedWriter {
 			return &fakeRoutedWriter{key: dest}
@@ -2998,22 +3011,28 @@ func TestRouterAppendMarksDialStoppedByDeadline(t *testing.T) {
 		{
 			name: "constructor_stopped",
 			dial: func(ctx context.Context) error {
-				<-ctx.Done()
-				return fmt.Errorf("creating client: %w", ctx.Err())
+				return fmt.Errorf("creating client: %w", awaitDialStopped(ctx))
 			},
 			wantUnsent:  true,
 			wantVerdict: unavailable,
 		},
 		{
-			name:        "constructor_finishes_too_late",
-			dial:        func(ctx context.Context) error { <-ctx.Done(); return nil },
+			name: "constructor_finishes_too_late",
+			dial: func(ctx context.Context) error {
+				if err := awaitDialStopped(ctx); ctx.Err() == nil {
+					return err
+				}
+				return nil
+			},
 			wantUnsent:  true,
 			wantVerdict: unavailable,
 		},
 		{
 			name: "constructor_denied_after_deadline",
 			dial: func(ctx context.Context) error {
-				<-ctx.Done()
+				if err := awaitDialStopped(ctx); ctx.Err() == nil {
+					return err
+				}
 				return status.Error(codes.PermissionDenied, "denied")
 			},
 			wantVerdict: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},

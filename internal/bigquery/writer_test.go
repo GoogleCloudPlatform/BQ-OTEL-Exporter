@@ -12648,26 +12648,40 @@ func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
 
 			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
 			defer cancel()
-			go func() {
-				defer expire()
+			// isWaiting reports whether the append below is blocked on a dispatch
+			// window. With several slots it calls onSlotWait. With only one it
+			// leaves its wake-up signal on the stream instead.
+			isWaiting := func() bool {
 				if poolSize > 1 {
-					<-waiting
-					return
-				}
-				// A caller waiting on the only slot leaves its wake-up signal
-				// on the stream.
-				slot := w.slots[0]
-				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-					slot.mu.Lock()
-					blocked := slot.ms != nil && slot.ms.slotSignal != nil
-					slot.mu.Unlock()
-					if blocked {
-						return
+					select {
+					case <-waiting:
+						return true
+					default:
+						return false
 					}
 				}
-				t.Error("the append never waited for a dispatch window")
+				slot := w.slots[0]
+				slot.mu.Lock()
+				defer slot.mu.Unlock()
+				return slot.ms != nil && slot.ms.slotSignal != nil
+			}
+			sawWait := make(chan bool, 1)
+			go func() {
+				defer expire()
+				deadline := time.Now().Add(5 * time.Second)
+				for !isWaiting() {
+					if time.Now().After(deadline) {
+						sawWait <- false
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				sawWait <- true
 			}()
 			out := w.Append(ctx, [][]byte{{2}})
+			if !<-sawWait {
+				t.Fatalf("the append never waited for a dispatch window: %+v", out)
+			}
 			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
 				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend", out.Err)
 			}

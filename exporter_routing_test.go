@@ -7331,6 +7331,21 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 	}
 }
 
+// awaitContextEnd holds a fake's work until ctx ends and returns ctx's error. If
+// the end of the attempt stops reaching ctx it gives up with another error, so
+// the test fails instead of hanging. It takes no testing.T because the work may
+// outlive the test.
+func awaitContextEnd(ctx context.Context) error {
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-watchdog.C:
+		return errors.New("context still live long after the attempt's deadline")
+	}
+}
+
 // A late partition can run out of time before it even has a client. The client is
 // dialed under the router's own context, so the attempt's deadline reaches the
 // constructor as a cancellation; the partition has still sent nothing and must
@@ -7369,8 +7384,7 @@ func TestDynamicRoutingClientCreationDeadlineRetriesAheadOfSentPartitions(t *tes
 				fakeSrv.mu.Unlock()
 				if project == "healthy-proj" && late {
 					stoppedDials.Add(1)
-					<-ctx.Done()
-					return nil, ctx.Err()
+					return nil, awaitContextEnd(ctx)
 				}
 				return origClient(ctx, project, opts...)
 			}
@@ -7479,8 +7493,14 @@ func TestDynamicRoutingOffloadDeadlineRetriesAheadOfSentPartitions(t *testing.T)
 				h.exp.enc = enc
 
 				// The slow tenant spends the attempt's time, and an upload that
-				// starts after that cannot finish before the deadline.
-				var budgetSpent atomic.Bool
+				// starts after that cannot finish before the deadline. An upload
+				// has a deadline timer of its own, which can fire just before
+				// the attempt's. It fails only once both have, or the next
+				// partition could still start in between.
+				var (
+					budgetSpent atomic.Bool
+					attemptCtx  atomic.Pointer[context.Context]
+				)
 				fr := newFakeSignalRouter()
 				fr.onAppend = func(_ context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
 					if dest.Project != "slow-proj" {
@@ -7495,11 +7515,11 @@ func TestDynamicRoutingOffloadDeadlineRetriesAheadOfSentPartitions(t *testing.T)
 				h.exp.router = fr
 				h.exp.offloader.SetStore(funcBlobStore{
 					writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
-						if budgetSpent.Load() {
-							<-ctx.Done()
-							return "", ctx.Err()
+						if !budgetSpent.Load() {
+							return "1", nil
 						}
-						return "1", nil
+						attempt := *attemptCtx.Load()
+						return "", errors.Join(awaitContextEnd(ctx), awaitContextEnd(attempt))
 					},
 				})
 				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
@@ -7510,6 +7530,7 @@ func TestDynamicRoutingOffloadDeadlineRetriesAheadOfSentPartitions(t *testing.T)
 				for ; fr.rowCount(healthy) < 2 && attempts < maxAttempts; attempts++ {
 					budgetSpent.Store(false)
 					ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+					attemptCtx.Store(&ctx)
 					pushErr := h.push(ctx)
 					cancel()
 					require.Error(t, pushErr, "the slow tenant never succeeds")
