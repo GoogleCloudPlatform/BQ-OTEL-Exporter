@@ -256,7 +256,8 @@ values below (derived from permanent rejection reasons in
 | `UNMATCHED_ROUTE` | Dynamic routing (`routing.from_resource_attribute`) could not resolve a resource's route attribute against `routing.allowed_destinations` (missing, non-string, or disallowed value); when `quarantine.metadata_only` is `false`, the redacted, length-bounded intended destination is recorded in `raw_attributes` if it fits within the remaining `write.max_row_bytes` row budget after `raw_payload` (when `quarantine.metadata_only` is `true`, `raw_payload`, `payload_ref`, and `raw_attributes` are omitted — inspect upstream Collector routing metadata or logs). | When `quarantine.metadata_only` is `true`, neither `raw_payload` nor `payload_ref` is written to `otel_quarantine`, so those records cannot be replayed from `otel_quarantine` and must be recovered from upstream; when a replayable payload exists (`quarantine.metadata_only: false`), add the intended destination to `routing.allowed_destinations` (or fix missing/non-string routing resource attributes on replay) before replaying from `otel_quarantine`. |
 
 > **Note on quota and transient Write API errors:** Throughput and
-> concurrent-connection quota throttling (`ResourceExhausted`), `Unavailable`,
+> concurrent-connection quota throttling (`ResourceExhausted`, or a
+> `PermissionDenied` that carries retryable quota detail), `Unavailable`,
 > `Internal`, `Aborted`, `Canceled`, and `DeadlineExceeded` are classified as
 > retryable/uncertain and backed off via `retry_on_failure` and `sending_queue`
 > rather than written to `otel_quarantine` (there is no `QUOTA_EXCEEDED`

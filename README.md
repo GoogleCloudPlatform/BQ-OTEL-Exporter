@@ -213,7 +213,7 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.max_json_parse_depth` | `16`                 | Experimental. Maximum container nesting depth parsed inside a JSON string when `redaction.parse_json_strings` is `true` (`1`..`64`; `0` uses the default `16`). Deeper strings fall back to `redaction.blocked_value_patterns` on the raw string. |
 | `routing.from_resource_attribute` | —                   | Experimental. Resource attribute key selecting an allowlisted destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants (`route_mode="dynamic"`). Empty disables routing. See [Dynamic routing](#dynamic-routing). |
 | `routing.allowed_destinations`  | —                     | Experimental. Explicit allowlist of destination datasets (`alias`, `project`, `dataset`, and optional `traces_table`, `logs_table`, `metrics_table`) required when `routing.from_resource_attribute` is set; wildcards are rejected. |
-| `routing.max_destinations`      | `64`                  | Experimental. Per-signal upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool; each active destination owns a dedicated simplex `managedwriter.Client` (closed on eviction or shutdown), capping open streams at `max_destinations * write.stream_pool_size` per enabled signal and per-batch destination dispatch concurrency at `min(16, routing.max_destinations)` (setting `1` also serializes destination metadata probes within a batch). |
+| `routing.max_destinations`      | `64`                  | Experimental. Per-signal upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool; each active destination owns one dedicated simplex `managedwriter.Client` per stream slot (closed on eviction or shutdown), capping open streams at `max_destinations * write.stream_pool_size` per enabled signal and per-batch destination dispatch concurrency at `min(16, routing.max_destinations)` (setting `1` also serializes destination metadata probes within a batch). |
 | `routing.idle_ttl`              | `15m`                 | Experimental. Idle window after which unused dynamic routing writers are evicted and closed. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
@@ -559,11 +559,13 @@ exporters:
   capped at `routing.max_destinations` live writers (at most
   `max_destinations * write.stream_pool_size` streams per enabled signal),
   evicting only idle writers and expiring unused entries after
-  `routing.idle_ttl`. Each active destination owns a dedicated simplex
-  `managedwriter.Client` (connection multiplexing disabled, gRPC connection pool
-  sized to `write.stream_pool_size`, closed automatically on eviction or
+  `routing.idle_ttl`. Each active destination owns one dedicated simplex
+  `managedwriter.Client` per stream slot in use (connection multiplexing
+  disabled, one gRPC connection each, closed automatically on eviction or
   shutdown) so neither a stalled `AppendRows` stream nor a stalled cold
-  `GetWriteStream` RPC for one destination can block sibling destinations.
+  `GetWriteStream` RPC for one destination can block sibling destinations, and
+  breaking off a blocked send on one slot leaves the destination's other slots
+  running.
   Within a multi-tenant batch, distinct destination
   partitions are pushed concurrently (bounded by `min(16, routing.max_destinations)`;
   setting `routing.max_destinations: 1` also serializes destination metadata
@@ -1296,12 +1298,12 @@ every acknowledgement.
   `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least
   `write.stream_pool_size` so simplex `AppendRows` streams do not share fewer
   gRPC channels than configured stream slots. When dynamic routing is enabled,
-  each resident destination owns a dedicated simplex `managedwriter.Client`
-  sized to `max(1, write.stream_pool_size)` gRPC channels (up to
+  each resident destination owns one dedicated simplex `managedwriter.Client`,
+  with a single gRPC connection, per stream slot in use (up to
   `routing.max_destinations * max(1, write.stream_pool_size)` connections and
   live simplex `AppendRows` stream slots per enabled signal, default 64, with
   brief retirement overlap while a retiring stream finishes closing),
-  independent of `write.connection_pool_size`; each client is closed when its
+  independent of `write.connection_pool_size`; the clients are closed when their
   destination is evicted or on shutdown.
 - **Adaptive backpressure (`write.backpressure.enabled`).** When enabled, AIMD
   congestion control steps the per-request byte split threshold down toward

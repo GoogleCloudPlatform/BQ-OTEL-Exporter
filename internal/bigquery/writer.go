@@ -145,10 +145,11 @@ type WriterOptions struct {
 	// run long outages in virtual time.
 	Now func() time.Time
 
-	// OwnedClient instructs Writer to close client when CloseContext finishes
-	// draining all stream generations, constructors, and pending results.
-	// Router sets this for per-destination managedwriter.Client instances so
-	// eviction and shutdown never leak gRPC connection pools.
+	// OwnedClient instructs Writer to close its client, and every client it
+	// dialed for a stream slot, when CloseContext finishes draining all stream
+	// generations, constructors, and pending results. Router sets this when
+	// RouterOptions.NewClient dials the clients, so eviction and shutdown never
+	// leak gRPC connection pools.
 	OwnedClient bool
 
 	// recreate optionally supplies an externally owned recreation governor so a
@@ -157,12 +158,26 @@ type WriterOptions struct {
 	recreate *recreateGovernor
 
 	// OnTransportInterrupt, when set for a writer that owns an independently
-	// cancellable managedwriter.Client (such as routed destination writers or
-	// the quarantine writer), detaches and cancels that writer's transport
-	// context when stream teardown stalls past stalledRetireInterruptGrace on
-	// managedwriter's connection lock.
+	// cancellable managedwriter.Client (such as the quarantine writer),
+	// detaches and cancels that writer's whole transport when stream teardown
+	// stalls past stalledRetireInterruptGrace on managedwriter's connection
+	// lock. It ends every stream of the writer, so a writer whose slots each
+	// own a client (see dialSlotClient) never calls it.
 	OnTransportInterrupt func()
+
+	// dialSlotClient and cancelClient, set by Router for simplex writers that
+	// own their client, give every stream slot a managedwriter.Client of its
+	// own, so that a stalled teardown on one slot can be interrupted without
+	// touching the others. Slot 0 uses the client passed to NewWriter, whose
+	// context cancelClient cancels. dialSlotClient opens the client of every
+	// other slot, and of a slot whose client was interrupted, under the context
+	// it is given.
+	dialSlotClient func(ctx context.Context) (*managedwriter.Client, error)
+	cancelClient   context.CancelFunc
 }
+
+// isolatesSlots reports whether every stream slot owns its client.
+func (w *Writer) isolatesSlots() bool { return w.dialSlotClient != nil }
 
 // UpdatedSchemaEvent describes a distinct server-reported BigQuery table schema
 // update observed on an acknowledged AppendRowsResponse.
@@ -228,6 +243,9 @@ type Writer struct {
 	ownedCtx    context.Context
 	ownedCancel context.CancelFunc
 	multiplexed bool
+	// dialSlotClient is WriterOptions.dialSlotClient when every slot owns its
+	// client, and nil otherwise.
+	dialSlotClient func(ctx context.Context) (*managedwriter.Client, error)
 
 	// sharedRetireMu serializes shared-connection retirement when a caller
 	// constructs a multiplexed managedwriter.Client with StreamPoolSize > 1.
@@ -347,9 +365,26 @@ type updatedSchemaState struct {
 const maxActiveStreamGenerations = 2
 
 var (
+	// ErrAttemptEndedBeforeSend is wrapped around the context error of an
+	// Append whose context ended before any of its rows were handed to a
+	// stream, for example while it waited for a writer, for its stream to open,
+	// or for a free dispatch window. An Append that sent even one request never
+	// returns it.
+	ErrAttemptEndedBeforeSend = errors.New("attempt ended before any rows were sent")
+
 	errStreamRetired = errors.New("write stream generation is retired")
 	errWriterClosed  = errors.New("writer is closed")
 )
+
+// markEndedBeforeSend wraps err in ErrAttemptEndedBeforeSend when it reports
+// that ctx ended, and returns every other error unchanged. Callers use it only
+// for an Append that has sent nothing.
+func markEndedBeforeSend(ctx context.Context, err error) error {
+	if ctx == nil || ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrAttemptEndedBeforeSend, err)
+}
 
 type streamCreation struct {
 	done   chan struct{}
@@ -378,8 +413,9 @@ type streamSlot struct {
 	pending  atomic.Int64
 
 	// mu guards this slot's stream lifecycle (ms, creation, generationSignal,
-	// activeGenerations, retiring, closed) and every streamGeneration created
-	// on it. It is never held at the same time as Writer.mu.
+	// activeGenerations, retiring, closed, transport, closing) and every
+	// streamGeneration created on it. It is never held at the same time as
+	// Writer.mu.
 	mu                sync.Mutex
 	ms                *streamGeneration
 	creation          *streamCreation
@@ -387,14 +423,54 @@ type streamSlot struct {
 	activeGenerations int
 	retiring          bool
 	closed            bool
+
+	// transport is the client this slot owns when the writer isolates its
+	// slots. It is nil until the slot first needs one, and again after an
+	// interrupt.
+	transport *slotTransport
+	// closing is set while a generation's stream closes on transport. No other
+	// stream opens on the slot meanwhile, so an interrupt can only reach the
+	// stream that is closing.
+	closing *transportClose
 }
+
+// slotTransport is a managedwriter.Client owned by one stream slot, with the
+// cancellation of the context it was dialed under. Only that context ends a send
+// blocked on HTTP/2 flow control, and canceling it ends every stream of the
+// client.
+type slotTransport struct {
+	client *managedwriter.Client
+	cancel context.CancelFunc
+}
+
+func (t *slotTransport) close() error {
+	defer t.cancel()
+	return t.client.Close()
+}
+
+// transportClose tracks one stream closing on its slot's transport.
+type transportClose struct {
+	done        chan struct{}
+	interrupted bool
+}
+
+// slotDialError marks a stream creation that failed because its slot could not
+// open a client, which is classified like any other client creation failure
+// rather than as an append error.
+type slotDialError struct{ err error }
+
+func (e *slotDialError) Error() string { return e.err.Error() }
+func (e *slotDialError) Unwrap() error { return e.err }
 
 // streamGeneration binds an append result to the exact stream that dispatched
 // it. Pointer identity is the generation token: a late failure can retire this
 // generation only while it is still its slot's current stream.
 type streamGeneration struct {
 	stream
-	slot           *streamSlot
+	slot *streamSlot
+	// transport is the slot-owned client the stream runs on, or nil when the
+	// writer's slots share one. It never changes.
+	transport      *slotTransport
 	createCancel   context.CancelFunc
 	users          int
 	pending        int
@@ -451,8 +527,10 @@ func NewWriter(
 	if opts.Descriptor != nil {
 		descriptorWireBytes = descriptorProtoSize(opts.Descriptor)
 	}
+	isolated := opts.dialSlotClient != nil && opts.cancelClient != nil &&
+		opts.OwnedClient && client != nil && !multiplexed
 	var ownedClient io.Closer
-	if opts.OwnedClient && client != nil {
+	if opts.OwnedClient && client != nil && !isolated {
 		ownedClient = client
 	}
 	w := &Writer{
@@ -463,16 +541,25 @@ func NewWriter(
 		descriptorWireBytes:       descriptorWireBytes,
 		descriptorWireBytesCached: true,
 		recreate:                  opts.recreate,
-		factory: func(ctx context.Context, wopts ...managedwriter.WriterOption) (stream, error) {
-			ms, err := client.NewManagedStream(ctx, wopts...)
-			if err != nil {
-				return nil, err
-			}
-			return realStream{ms}, nil
-		},
+		factory:                   managedStreamFactory(client),
 	}
 	w.ensureSlotsLocked()
+	if isolated {
+		w.dialSlotClient = opts.dialSlotClient
+		w.slots[0].transport = &slotTransport{client: client, cancel: opts.cancelClient}
+	}
 	return w
+}
+
+// managedStreamFactory opens streams on client.
+func managedStreamFactory(client *managedwriter.Client) streamFactory {
+	return func(ctx context.Context, opts ...managedwriter.WriterOption) (stream, error) {
+		ms, err := client.NewManagedStream(ctx, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return realStream{ms}, nil
+	}
 }
 
 func (w *Writer) ensureSlotsLocked() []*streamSlot {
@@ -831,7 +918,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 	w.constructorWG.Add(1)
 	go func() {
 		defer w.constructorWG.Done()
-		ms, err := w.factory(createCtx, w.writerOptions()...)
+		ms, transport, err := w.openSlotStream(createCtx, slot)
 		// Settle with the governor before taking slot.mu and checking for an
 		// abort: a failure counts and a probe makes way for the next creation
 		// even when the slot no longer waits for this one.
@@ -871,6 +958,7 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 			slot.ms = &streamGeneration{
 				stream:        ms,
 				slot:          slot,
+				transport:     transport,
 				createCancel:  createCancel,
 				slotHeld:      true,
 				retiredDone:   make(chan struct{}),
@@ -892,6 +980,76 @@ func (w *Writer) startSlotStreamCreationLocked(slot *streamSlot, admission strea
 			_ = discard.Close()
 		}
 	}()
+}
+
+// openSlotStream opens slot's next stream, on the slot's own client when the
+// writer isolates its slots.
+func (w *Writer) openSlotStream(
+	ctx context.Context, slot *streamSlot,
+) (stream, *slotTransport, error) {
+	if !w.isolatesSlots() {
+		ms, err := w.factory(ctx, w.writerOptions()...)
+		return ms, nil, err
+	}
+	transport, err := w.acquireSlotTransport(ctx, slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	ms, err := managedStreamFactory(transport.client)(ctx, w.writerOptions()...)
+	return ms, transport, err
+}
+
+// acquireSlotTransport returns the client slot owns, dialing one if it has none.
+// It first waits for a stream still closing on the slot: until that settles, the
+// client may yet be interrupted, and dialing another would hold more
+// connections than the destination has slots. The wait is bounded by
+// stalledRetireInterruptGrace. A slot creates one stream at a time, so nothing
+// else installs a transport meanwhile.
+func (w *Writer) acquireSlotTransport(ctx context.Context, slot *streamSlot) (*slotTransport, error) {
+	slot.mu.Lock()
+	for slot.closing != nil {
+		done := slot.closing.done
+		slot.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		slot.mu.Lock()
+	}
+	transport := slot.transport
+	slot.mu.Unlock()
+	if transport != nil {
+		return transport, nil
+	}
+
+	// The client outlives this stream, so its context descends from the
+	// writer's, and ctx ends only the dial.
+	parent := w.lifetimeCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	clientCtx, cancel := context.WithCancel(parent)
+	stopDialCancel := context.AfterFunc(ctx, cancel)
+	client, err := w.dialSlotClient(clientCtx)
+	if !stopDialCancel() && err == nil {
+		err = ctx.Err()
+	}
+	if err == nil && client == nil {
+		err = errors.New("no client for stream slot")
+	}
+	if err != nil {
+		cancel()
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, &slotDialError{err: err}
+	}
+	transport = &slotTransport{client: client, cancel: cancel}
+	slot.mu.Lock()
+	slot.transport = transport
+	slot.mu.Unlock()
+	return transport, nil
 }
 
 func (w *Writer) ownedContextLocked() context.Context {
@@ -1053,26 +1211,102 @@ func (w *Writer) waitGenerationTeardown(ctx context.Context, gen *streamGenerati
 }
 
 // stalledRetireInterruptGrace bounds how long stream retirement or shutdown
-// waits for managedwriter.ManagedStream.Close before interrupting a writer's
-// owned transport context (breaking co.close/lockingAppend lock inversion if a
-// send on that stream exhausted HTTP/2 flow-control credit). Keeping normal
-// ack timeouts scoped to closing the affected stream generation (leaving
-// createCancel to post-Close completeGenerationTeardown so concurrent
-// AppendRows callers on static writers do not block on ms.mu) preserves
-// healthy sibling slots on multi-slot routed pools while preserving a bounded
-// escape when Close genuinely blocks on managedwriter's connection lock.
-const stalledRetireInterruptGrace = 50 * time.Millisecond
+// waits for managedwriter.ManagedStream.Close before breaking the transport
+// under it. A send that has exhausted its HTTP/2 flow-control credit holds the
+// connection lock Close needs, and only the client's context ends that send.
+//
+// A Close that is not blocked returns at once, so the grace only has to outlast
+// a process that is not being scheduled. It spans several 100 ms CPU quota
+// periods, because a container can be throttled for most of each one, and stays
+// short enough that a caller stuck behind a blocked send soon gets its result.
+const stalledRetireInterruptGrace = 500 * time.Millisecond
+
+// armWriterInterrupt schedules OnTransportInterrupt for a teardown that is
+// about to start, and returns the function that calls it off. A writer that
+// isolates its slots breaks only the closing slot's transport instead (see
+// closeGeneration).
+func (w *Writer) armWriterInterrupt() (disarm func()) {
+	interrupt := w.opts.OnTransportInterrupt
+	if interrupt == nil || w.isolatesSlots() {
+		return func() {}
+	}
+	timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
+	return func() { timer.Stop() }
+}
+
+// beginTransportCloseLocked records that gen, just detached from s, is about to
+// close on the slot's transport.
+func (s *streamSlot) beginTransportCloseLocked(gen *streamGeneration) {
+	if gen.transport != nil {
+		s.closing = &transportClose{done: make(chan struct{})}
+	}
+}
+
+// interruptTransport breaks transport under the stream closing on it as c. It
+// does nothing once that close has settled, because the slot's next stream may
+// already be using the transport.
+func (s *streamSlot) interruptTransport(transport *slotTransport, c *transportClose) {
+	s.mu.Lock()
+	if s.closing != c {
+		s.mu.Unlock()
+		return
+	}
+	c.interrupted = true
+	s.transport = nil
+	s.mu.Unlock()
+	transport.cancel()
+}
+
+// closeGeneration closes a detached generation's stream. When the stream runs on
+// a client its slot owns and the close stalls, it interrupts that client alone
+// and closes it, leaving the slot to dial another.
+func (w *Writer) closeGeneration(gen *streamGeneration) error {
+	if gen.transport == nil {
+		return gen.Close()
+	}
+	slot, transport := gen.slot, gen.transport
+	slot.mu.Lock()
+	closing := slot.closing
+	slot.mu.Unlock()
+
+	timer := time.AfterFunc(stalledRetireInterruptGrace, func() {
+		slot.interruptTransport(transport, closing)
+	})
+	err := gen.Close()
+	timer.Stop()
+
+	slot.mu.Lock()
+	if closing.interrupted {
+		// Release the connection before the slot may dial its replacement.
+		slot.mu.Unlock()
+		_ = transport.close()
+		slot.mu.Lock()
+	}
+	slot.closing = nil
+	close(closing.done)
+	slot.mu.Unlock()
+	return err
+}
+
+// closeTransport closes the client the slot still owns, if any.
+func (s *streamSlot) closeTransport() error {
+	s.mu.Lock()
+	transport := s.transport
+	s.transport = nil
+	s.mu.Unlock()
+	if transport == nil {
+		return nil
+	}
+	return transport.close()
+}
 
 func (w *Writer) closeGenerationsWithInterrupt(gens ...*streamGeneration) {
 	if len(gens) == 0 {
 		return
 	}
-	if interrupt := w.opts.OnTransportInterrupt; interrupt != nil {
-		timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
-		defer timer.Stop()
-	}
+	defer w.armWriterInterrupt()()
 	for _, g := range gens {
-		_ = g.Close()
+		_ = w.closeGeneration(g)
 	}
 }
 
@@ -1086,6 +1320,7 @@ func (w *Writer) retireSlotGeneration(slot *streamSlot, gen *streamGeneration) {
 		return
 	}
 	slot.ms = nil
+	slot.beginTransportCloseLocked(gen)
 	w.startGenerationTeardownLocked(gen)
 	slot.releaseGenerationSlotLocked(gen)
 	slot.notifyGenerationChangeLocked()
@@ -2294,8 +2529,14 @@ func (w *Writer) governRecreateLocked(g *recreateGovernor, v Verdict, genEpoch u
 // newer news of the outage, and the streak's latest counted failure already
 // set the cooldown. It returns the verdict for a non-nil err.
 func (w *Writer) settleStreamCreation(creation *streamCreation, err error) Verdict {
-	var v Verdict
-	if err != nil {
+	var (
+		v       Verdict
+		dialErr *slotDialError
+	)
+	switch {
+	case errors.As(err, &dialErr):
+		v = ClassifyClientError(dialErr.err)
+	case err != nil:
 		v = Classify(err)
 	}
 	if !v.StreamRecreate && !creation.probe {
@@ -2815,7 +3056,10 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	if len(slots) == 1 {
 		gen, serr := w.ensureSlotStream(ctx, slots[0])
 		if serr != nil {
-			return AppendOutcome{Verdict: w.classifyPreDispatchFailure(ctx, serr), Err: serr}
+			return AppendOutcome{
+				Verdict: w.classifyPreDispatchFailure(ctx, serr),
+				Err:     markEndedBeforeSend(ctx, serr),
+			}
 		}
 		slotGens[0] = gen
 	}
@@ -2970,6 +3214,8 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 	}
 
 	offset := 0
+	// sent records that a request of the batch was handed to a stream.
+	sent := false
 dispatch:
 	for _, req := range requests {
 		start := offset
@@ -3074,6 +3320,7 @@ dispatch:
 		}
 		pollInflightReady(inflight, w.now)
 		dispatched := w.now()
+		sent = true
 		res, aerr := gen.AppendRows(ctx, req.rows)
 		pollInflightReady(inflight, w.now)
 		if aerr == nil {
@@ -3130,6 +3377,9 @@ dispatch:
 		if !w.isRetired(r.slot, r.gen) {
 			w.retireStream(r.slot, r.gen)
 		}
+	}
+	if !sent {
+		out.Err = markEndedBeforeSend(ctx, out.Err)
 	}
 	return out
 }
@@ -3822,6 +4072,7 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 		slot.abortStreamCreationLocked(errWriterClosed)
 		if gen := slot.ms; gen != nil {
 			slot.ms = nil
+			slot.beginTransportCloseLocked(gen)
 			w.startGenerationTeardownLocked(gen)
 			slot.releaseGenerationSlotLocked(gen)
 			gens = append(gens, gen)
@@ -3844,12 +4095,9 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 		var errs []error
 		if len(gens) > 0 {
 			func() {
-				if interrupt := w.opts.OnTransportInterrupt; interrupt != nil {
-					timer := time.AfterFunc(stalledRetireInterruptGrace, interrupt)
-					defer timer.Stop()
-				}
+				defer w.armWriterInterrupt()()
 				if len(gens) == 1 {
-					if err := gens[0].Close(); err != nil {
+					if err := w.closeGeneration(gens[0]); err != nil {
 						errs = append(errs, err)
 					}
 					w.completeGenerationTeardown(gens[0])
@@ -3860,7 +4108,7 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 					for i, gen := range gens {
 						go func(idx int, g *streamGeneration) {
 							defer genWG.Done()
-							genErrs[idx] = g.Close()
+							genErrs[idx] = w.closeGeneration(g)
 							w.completeGenerationTeardown(g)
 						}(i, gen)
 					}
@@ -3875,6 +4123,11 @@ func (w *Writer) CloseContext(ctx context.Context) error {
 		w.appendWG.Wait()
 		w.drainWG.Wait()
 		w.teardownWG.Wait()
+		for _, slot := range slots {
+			if err := slot.closeTransport(); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if w.ownedClient != nil {
 			if err := w.ownedClient.Close(); err != nil {
 				errs = append(errs, err)

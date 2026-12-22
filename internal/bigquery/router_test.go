@@ -2940,3 +2940,42 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 		})
 	}
 }
+
+// An attempt that ends inside Router.Acquire never reached a stream, whether it
+// was opening the destination's client or waiting for another caller to.
+func TestRouterAppendMarksAttemptEndedBeforeSend(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	dest := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+
+	dialing := make(chan struct{}, 1)
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+		MaxDestinations: 1,
+		NewClient: func(ctx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+			dialing <- struct{}{}
+			<-ctx.Done()
+			return nil, fmt.Errorf("creating client: %w", ctx.Err())
+		},
+		NewWriter: func(context.Context, *managedwriter.Client, WriterOptions) routedWriter {
+			return &fakeRoutedWriter{key: dest}
+		},
+	})
+	defer func() {
+		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cCancel()
+		require.NoError(t, r.CloseContext(cCtx))
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { <-dialing; cancel() }()
+	out := r.Append(ctx, dest, [][]byte{{1}})
+	require.ErrorIs(t, out.Err, context.Canceled)
+	assert.ErrorIs(t, out.Err, ErrAttemptEndedBeforeSend)
+	assert.NotErrorIs(t, out.Err, ErrRouterPoolCapacityWait)
+	assert.Equal(t, Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}, out.Verdict)
+
+	// The context was already over: nothing was sent either.
+	out = r.Append(ctx, dest, [][]byte{{1}})
+	assert.ErrorIs(t, out.Err, ErrAttemptEndedBeforeSend)
+}

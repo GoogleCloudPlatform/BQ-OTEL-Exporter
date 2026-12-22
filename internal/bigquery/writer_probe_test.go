@@ -19,6 +19,7 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
@@ -858,11 +859,11 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 
 // TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling proves
 // that on a routed destination with write.stream_pool_size=2 (simplex), an ack
-// timeout on slot 0 retires only slot 0's stream without invoking Router's
-// OnTransportInterrupt / clientCancel: a healthy sibling append on slot 1 still
-// acknowledges on its original stream, the destination stays resident in Router,
-// and a follow-up append on slot 0 opens a clean replacement stream on the same
-// managedwriter.Client.
+// timeout on slot 0 retires only slot 0's stream without interrupting any
+// transport: a healthy sibling append on slot 1 still acknowledges on its
+// original stream, the destination stays resident in Router, and a follow-up
+// append on slot 0 opens a clean replacement stream on the managedwriter.Client
+// slot 0 already owns.
 func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *testing.T) {
 	lis := bufconn.Listen(1 << 20)
 	backend := &perStreamStallServer{
@@ -976,8 +977,8 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	if got := backend.streamOpens.Load(); got != 2 {
 		t.Fatalf("warmup streamOpens = %d, want 2 (one simplex stream per slot)", got)
 	}
-	if got := clientCalls.Load(); got != 1 {
-		t.Fatalf("warmup clientCalls = %d, want 1", got)
+	if got := clientCalls.Load(); got != 2 {
+		t.Fatalf("warmup clientCalls = %d, want 2 (one client per slot)", got)
 	}
 
 	var appendWG sync.WaitGroup
@@ -1084,7 +1085,7 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 
 	// Keep slot 1 held past the interrupt grace window to confirm the retirement
 	// timer was stopped and slot 1 was never torn down.
-	holdTimer := time.NewTimer(150 * time.Millisecond)
+	holdTimer := time.NewTimer(stalledRetireInterruptGrace + 100*time.Millisecond)
 	select {
 	case out1 := <-done1:
 		holdTimer.Stop()
@@ -1117,8 +1118,8 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	if got := backend.streamOpens.Load(); got != 3 {
 		t.Fatalf("after slot 0 recovery streamOpens = %d, want 3", got)
 	}
-	if got := clientCalls.Load(); got != 1 {
-		t.Fatalf("after slot 0 recovery clientCalls = %d, want 1 (same destination client)", got)
+	if got := clientCalls.Load(); got != 2 {
+		t.Fatalf("after slot 0 recovery clientCalls = %d, want 2 (slot 0 keeps its client)", got)
 	}
 }
 
@@ -1429,5 +1430,478 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("concurrent caller E hung past its 500ms deadline while retiring caller D was stalled in ManagedStream.Close")
+	}
+}
+
+// blockedSendServer scripts the two streams of a two-slot destination. It
+// answers nothing until ackFirst or ackSecond is closed for that stream, and
+// once stallFirst is set it stops reading the first stream after one more
+// request, so the client runs out of send credit on it. Later streams are
+// answered at once.
+type blockedSendServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	streamOpens atomic.Int32
+	hold        atomic.Bool
+	stallFirst  atomic.Bool
+	ackFirst    chan struct{}
+	ackSecond   chan struct{}
+}
+
+func (s *blockedSendServer) GetWriteStream(
+	_ context.Context, req *storagepb.GetWriteStreamRequest,
+) (*storagepb.WriteStream, error) {
+	return &storagepb.WriteStream{Name: req.GetName(), Location: "us"}, nil
+}
+
+func (s *blockedSendServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	streamNum := s.streamOpens.Add(1)
+	gate := s.ackFirst
+	if streamNum == 2 {
+		gate = s.ackSecond
+	}
+	for {
+		if _, err := srv.Recv(); err != nil {
+			return nil
+		}
+		if streamNum == 1 && s.stallFirst.Load() {
+			<-srv.Context().Done()
+			return nil
+		}
+		if streamNum <= 2 && s.hold.Load() {
+			select {
+			case <-gate:
+			case <-srv.Context().Done():
+				return nil
+			}
+		}
+		if err := srv.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return nil
+		}
+	}
+}
+
+// sendCountingStream reports every send that starts on an AppendRows stream.
+type sendCountingStream struct {
+	grpc.ClientStream
+	onSend func()
+}
+
+func (s sendCountingStream) SendMsg(m any) error {
+	s.onSend()
+	return s.ClientStream.SendMsg(m)
+}
+
+// A send that has run out of HTTP/2 credit holds the managedwriter connection
+// lock its stream's Close needs, so retiring that slot has to break the
+// transport under it. Only that slot's transport may break: the destination
+// stays resident, and requests in flight on the other slot are acknowledged on
+// their original stream.
+func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
+	const (
+		slots  = 2
+		window = 4
+	)
+	lis := bufconn.Listen(1 << 20)
+	backend := &blockedSendServer{
+		ackFirst:  make(chan struct{}),
+		ackSecond: make(chan struct{}),
+	}
+	releaseFirst := sync.OnceFunc(func() { close(backend.ackFirst) })
+	releaseSecond := sync.OnceFunc(func() { close(backend.ackSecond) })
+	server := grpc.NewServer(
+		grpc.InitialWindowSize(64*1024),
+		grpc.InitialConnWindowSize(64*1024),
+	)
+	storagepb.RegisterBigQueryWriteServer(server, backend)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		releaseFirst()
+		releaseSecond()
+		server.Stop()
+		<-served
+	})
+
+	var (
+		clientStreams atomic.Int32
+		heavySends    atomic.Int32
+		sendBlocked   = make(chan struct{})
+
+		connsMu  sync.Mutex
+		conns    []*grpc.ClientConn
+		maxConns int
+	)
+	// The server reads the first heavy request and then stops. The second
+	// overruns the 64 KiB window and the transport's 64 KiB write quota, so
+	// the third cannot be sent until the server reads again, which it never
+	// does.
+	countSends := func(
+		ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string,
+		streamer grpc.Streamer, opts ...grpc.CallOption,
+	) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		if err != nil || clientStreams.Add(1) != 1 {
+			return cs, err
+		}
+		return sendCountingStream{ClientStream: cs, onSend: func() {
+			if backend.stallFirst.Load() && heavySends.Add(1) == 3 {
+				close(sendBlocked)
+			}
+		}}, nil
+	}
+
+	obs := &fakeObserver{}
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base: WriterOptions{
+			Signal:              "spans",
+			Descriptor:          testRowDescriptor(),
+			MaxRequestBytes:     300 * 1024,
+			MaxInflightRequests: window,
+			MaxInflightBytes:    8 << 20,
+			StreamPoolSize:      slots,
+			TraceID:             "router-blocked-send-test",
+			Observer:            obs,
+		},
+		MaxDestinations: 4,
+		IdleTTL:         10 * time.Minute,
+		NewClient: func(ctx context.Context, d DestinationKey) (*managedwriter.Client, error) {
+			conn, err := grpc.NewClient("passthrough:///router-blocked-send",
+				grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+					return lis.DialContext(dialCtx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithStreamInterceptor(countSends),
+			)
+			if err != nil {
+				return nil, err
+			}
+			connsMu.Lock()
+			conns = append(conns, conn)
+			live := 0
+			for _, c := range conns {
+				if c.GetState() != connectivity.Shutdown {
+					live++
+				}
+			}
+			maxConns = max(maxConns, live)
+			connsMu.Unlock()
+			return managedwriter.NewClient(ctx, d.Project,
+				option.WithGRPCConn(conn),
+				option.WithoutAuthentication(),
+			)
+		},
+	})
+	t.Cleanup(func() {
+		releaseFirst()
+		releaseSecond()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := r.CloseContext(shutCtx); err != nil {
+			t.Errorf("router CloseContext() = %v", err)
+		}
+		connsMu.Lock()
+		defer connsMu.Unlock()
+		for i, c := range conns {
+			if state := c.GetState(); state != connectivity.Shutdown {
+				t.Errorf("connection %d is %v after the router closed, want SHUTDOWN", i, state)
+				_ = c.Close()
+			}
+		}
+	})
+
+	testCtx, testCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(testCancel)
+	wait := func(name string, ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", name)
+		}
+	}
+	waitInflight := func(want int64) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			got, _, _, _, _ := obs.snapshot()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %d requests in flight, have %d", want, got)
+			}
+		}
+	}
+	row := []byte{0x0a, 0x01, 'a'}
+
+	// Open slot 0's stream first, then slot 1's.
+	if out := r.Append(testCtx, dest, [][]byte{row}); out.Err != nil {
+		t.Fatalf("slot 0 warmup = %+v", out)
+	}
+	r.mu.Lock()
+	entry := r.entries[dest]
+	r.mu.Unlock()
+	w := entry.writer.(*Writer)
+	w.nextSlot.Store(1)
+	if out := r.Append(testCtx, dest, [][]byte{row}); out.Err != nil {
+		t.Fatalf("slot 1 warmup = %+v", out)
+	}
+	if got := backend.streamOpens.Load(); got != slots {
+		t.Fatalf("streams opened during warmup = %d, want %d", got, slots)
+	}
+
+	// Fill both dispatch windows, then answer slot 0 only. Slot 1 is left with a
+	// full window of unanswered requests, so the next batch goes to slot 0 alone.
+	backend.hold.Store(true)
+	var appendWG sync.WaitGroup
+	t.Cleanup(appendWG.Wait)
+	small := make(chan AppendOutcome, slots*window)
+	for i := range slots * window {
+		appendWG.Add(1)
+		go func() {
+			defer appendWG.Done()
+			small <- r.Append(testCtx, dest, [][]byte{row})
+		}()
+		waitInflight(int64(i + 1))
+	}
+	for i, s := range w.slots {
+		if got := s.pending.Load(); got != window {
+			t.Fatalf("slot %d pending = %d, want a full window of %d", i, got, window)
+		}
+	}
+	releaseFirst()
+	for range window {
+		if out := <-small; out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("slot 0 small append = %+v, want 1 acknowledged row", out)
+		}
+	}
+	waitInflight(window)
+
+	backend.stallFirst.Store(true)
+	heavyRow := make([]byte, 256*1024)
+	copy(heavyRow, []byte{0x0a, 0xfc, 0xff, 0x0f}) // field 1, 262140 bytes
+	heavy := [][]byte{heavyRow, heavyRow, heavyRow, heavyRow}
+	ctx0, expire0, cancel0 := newTriggeredDeadlineContext(testCtx)
+	defer cancel0()
+	done0 := make(chan AppendOutcome, 1)
+	appendWG.Add(1)
+	go func() {
+		defer appendWG.Done()
+		done0 <- r.Append(ctx0, dest, heavy)
+	}()
+	wait("slot 0 to run out of send credit", sendBlocked)
+	expire0()
+
+	var out0 AppendOutcome
+	select {
+	case out0 = <-done0:
+	case <-time.After(10 * time.Second):
+		t.Fatal("retiring slot 0 never escaped its blocked send")
+	}
+	if !errors.Is(out0.Err, context.DeadlineExceeded) || out0.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("slot 0 blocked append = %+v, want an uncertain context.DeadlineExceeded", out0)
+	}
+
+	r.mu.Lock()
+	current := r.entries[dest]
+	r.mu.Unlock()
+	if current != entry {
+		t.Error("retiring slot 0 detached the destination from the router")
+	}
+	if err := entry.clientCtx.Err(); err != nil {
+		t.Errorf("retiring slot 0 canceled the destination's context: %v", err)
+	}
+	select {
+	case out := <-small:
+		t.Fatalf("slot 1 append ended before the server answered it: %+v", out)
+	default:
+	}
+	releaseSecond()
+	for range window {
+		select {
+		case out := <-small:
+			if out.Err != nil || out.AcknowledgedRows != 1 {
+				t.Fatalf("slot 1 append = %+v, want 1 acknowledged row", out)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for slot 1's acknowledgements")
+		}
+	}
+	if _, _, _, _, retirements := obs.snapshot(); retirements != 1 {
+		t.Errorf("retirements = %d, want 1 (slot 0's stream only)", retirements)
+	}
+
+	// Slot 0 reopens on a fresh connection, slot 1 keeps its stream, and the
+	// destination never holds more connections than it has slots.
+	for i := range uint64(slots) {
+		w.nextSlot.Store(i)
+		if out := r.Append(testCtx, dest, [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("slot %d append after recovery = %+v, want 1 acknowledged row", i, out)
+		}
+	}
+	if got := backend.streamOpens.Load(); got != slots+1 {
+		t.Errorf("streams opened = %d, want %d (only slot 0 reopened)", got, slots+1)
+	}
+	connsMu.Lock()
+	defer connsMu.Unlock()
+	if len(conns) != slots+1 || maxConns > slots {
+		t.Errorf("connections dialed=%d, at most %d at once; want %d dialed and at most %d at once",
+			len(conns), maxConns, slots+1, slots)
+	}
+}
+
+// newSlotClientRouter returns a Router over a two-slot destination whose clients
+// come from dial, which is given the call number, starting at 1.
+func newSlotClientRouter(
+	t *testing.T, backend storagepb.BigQueryWriteServer, dial func(call int32) error,
+) (*Router, *atomic.Int32) {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(server, backend)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		server.Stop()
+		<-served
+	})
+	calls := new(atomic.Int32)
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base: WriterOptions{
+			Signal:              "spans",
+			Descriptor:          testRowDescriptor(),
+			MaxRequestBytes:     1200,
+			MaxInflightRequests: 8,
+			MaxInflightBytes:    4096,
+			StreamPoolSize:      2,
+			TraceID:             "router-slot-client-test",
+		},
+		MaxDestinations: 1,
+		NewClient: func(ctx context.Context, d DestinationKey) (*managedwriter.Client, error) {
+			if err := dial(calls.Add(1)); err != nil {
+				return nil, err
+			}
+			conn, err := grpc.NewClient("passthrough:///router-slot-client",
+				grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+					return lis.DialContext(dialCtx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			if err != nil {
+				return nil, err
+			}
+			return managedwriter.NewClient(ctx, d.Project,
+				option.WithGRPCConn(conn),
+				option.WithoutAuthentication(),
+			)
+		},
+	})
+	t.Cleanup(func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := r.CloseContext(shutCtx); err != nil {
+			t.Errorf("router CloseContext() = %v", err)
+		}
+	})
+	return r, calls
+}
+
+// A slot whose client cannot be dialed fails like a destination whose first
+// client cannot: an unrecognized error is retryable. Classified as an append
+// error it would be permanent, and the batch dropped.
+func TestRouterSlotClientDialFailureIsRetryable(t *testing.T) {
+	r, calls := newSlotClientRouter(t, &storageWriteFake{mode: fakeAck}, func(call int32) error {
+		if call == 2 {
+			return errors.New("novel dial failure")
+		}
+		return nil
+	})
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	row := [][]byte{{0x0a, 0x01, 'a'}}
+
+	if out := r.Append(ctx, dest, row); out.Err != nil {
+		t.Fatalf("slot 0 append = %+v, want acknowledged", out)
+	}
+	r.mu.Lock()
+	w := r.entries[dest].writer.(*Writer)
+	r.mu.Unlock()
+
+	w.nextSlot.Store(1)
+	out := r.Append(ctx, dest, row)
+	if want := (Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown}); out.Err == nil || out.Verdict != want {
+		t.Fatalf("append on a slot whose dial failed = %+v, want verdict %+v", out, want)
+	}
+	w.nextSlot.Store(1)
+	if out := r.Append(ctx, dest, row); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append after the dial recovered = %+v, want 1 acknowledged row", out)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("client dials = %d, want 3 (slot 0, slot 1's failure, slot 1)", got)
+	}
+}
+
+// The grace timer can fire just as a slow Close returns. By then the slot's next
+// stream may be running on the same client, so a late interrupt must do nothing.
+func TestSlotTransportLateInterruptIsIgnored(t *testing.T) {
+	r, calls := newSlotClientRouter(t, &storageWriteFake{mode: fakeAck}, func(int32) error { return nil })
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	row := [][]byte{{0x0a, 0x01, 'a'}}
+
+	if out := r.Append(ctx, dest, row); out.Err != nil {
+		t.Fatalf("append = %+v, want acknowledged", out)
+	}
+	r.mu.Lock()
+	w := r.entries[dest].writer.(*Writer)
+	r.mu.Unlock()
+	slot := w.slots[0]
+	slot.mu.Lock()
+	gen, transport := slot.ms, slot.transport
+	slot.mu.Unlock()
+
+	// Retire the stream as an append would, keeping hold of its close.
+	slot.mu.Lock()
+	slot.ms = nil
+	slot.beginTransportCloseLocked(gen)
+	closing := slot.closing
+	w.startGenerationTeardownLocked(gen)
+	slot.releaseGenerationSlotLocked(gen)
+	slot.mu.Unlock()
+	if err := w.closeGeneration(gen); err != nil {
+		t.Fatalf("closeGeneration() = %v", err)
+	}
+	w.completeGenerationTeardown(gen)
+
+	w.nextSlot.Store(0)
+	if out := r.Append(ctx, dest, row); out.Err != nil {
+		t.Fatalf("append on the replacement stream = %+v, want acknowledged", out)
+	}
+	slot.interruptTransport(transport, closing)
+	slot.mu.Lock()
+	kept := slot.transport == transport
+	slot.mu.Unlock()
+	if !kept {
+		t.Fatal("a late interrupt took the client away from the replacement stream")
+	}
+	w.nextSlot.Store(0)
+	if out := r.Append(ctx, dest, row); out.Err != nil || out.AcknowledgedRows != 1 {
+		t.Fatalf("append after a late interrupt = %+v, want 1 acknowledged row", out)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("client dials = %d, want 1", got)
 	}
 }

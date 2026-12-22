@@ -202,16 +202,46 @@ func (e *signalExporter) intendedDestinationFor(dest bqi.DestinationKey) string 
 }
 
 // routedRetryTier orders failed routed partitions when rebuilding a retry
-// payload: partitions skipped before dispatch (highest priority) come ahead of
-// partitions that timed out waiting for pool capacity, which come ahead of
-// partitions that acquired a writer or failed prepare/push (lowest priority).
+// payload. The later a partition got its turn in the failed attempt, the earlier
+// it goes in the next one: partitions skipped before dispatch come first, then
+// those that timed out waiting for pool capacity, then those that ran out of
+// time before sending anything (for example while opening a stream), and last
+// those that sent rows or failed on their own account.
 type routedRetryTier uint8
 
 const (
-	retryTierAttempted    routedRetryTier = iota // obtained writer or failed prepare/push (lowest priority)
+	retryTierAttempted    routedRetryTier = iota // sent rows, or prepare/push failed with time left (lowest priority)
+	retryTierUnsent                              // attempt ended before any rows were sent
 	retryTierCapacityWait                        // timed out waiting in Router.Acquire without writer
 	retryTierSkipped                             // skipped before dispatch in onCanceled (highest priority)
 )
+
+// routedRetryTierOrder lists every tier from highest to lowest priority.
+var routedRetryTierOrder = [...]routedRetryTier{
+	retryTierSkipped, retryTierCapacityWait, retryTierUnsent, retryTierAttempted,
+}
+
+// pushRetryTier ranks a partition by its retryable push failure.
+func pushRetryTier(err error) routedRetryTier {
+	switch {
+	case errors.Is(err, bqi.ErrRouterPoolCapacityWait):
+		return retryTierCapacityWait
+	case errors.Is(err, bqi.ErrAttemptEndedBeforeSend):
+		return retryTierUnsent
+	default:
+		return retryTierAttempted
+	}
+}
+
+// prepareRetryTier ranks a partition by its transient preparation failure. One
+// that only ran out of time while the destination was being prepared has sent
+// nothing, like one whose stream was still opening.
+func prepareRetryTier(ctx context.Context, err error) routedRetryTier {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return retryTierUnsent
+	}
+	return retryTierAttempted
+}
 
 func (e *signalExporter) routedBatchConcurrency() int {
 	if e.cfg != nil && e.cfg.Routing.MaxDestinations > 0 && e.cfg.Routing.MaxDestinations < maxRoutedBatchConcurrency {
@@ -992,7 +1022,9 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 			e.tel.RecordRetry(ctx, schema.SignalSpans, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning spans for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{
+				retryErr: err, retryData: part.data, hasRetry: true, retryTier: prepareRetryTier(ctx, err),
+			}
 			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
@@ -1004,10 +1036,7 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 			results[i].permErr = err
 			return
 		}
-		tier := retryTierAttempted
-		if errors.Is(err, bqi.ErrRouterPoolCapacityWait) {
-			tier = retryTierCapacityWait
-		}
+		tier := pushRetryTier(err)
 		var te consumererror.Traces
 		if errors.As(err, &te) {
 			results[i] = partitionResult{retryErr: err, retryData: te.Data(), hasRetry: true, retryTier: tier}
@@ -1033,16 +1062,15 @@ func (e *tracesExporter) pushRoutedTraces(ctx context.Context, td ptrace.Traces)
 		retryTD   = ptrace.NewTraces()
 		hasRetry  bool
 	)
-	// Emit failed partitions in strict 3-tier priority order
-	// (skipped before dispatch -> waited for pool capacity -> attempted),
+	// Emit failed partitions in strict tier order (see routedRetryTier),
 	// preserving relative partition order within each tier so stalled or
-	// capacity-blocked destinations cannot starve a resident healthy tail.
+	// capacity-blocked destinations cannot starve a healthy tail.
 	for i := range results {
 		if results[i].permErr != nil {
 			permErrs = append(permErrs, results[i].permErr)
 		}
 	}
-	for _, tier := range [3]routedRetryTier{retryTierSkipped, retryTierCapacityWait, retryTierAttempted} {
+	for _, tier := range routedRetryTierOrder {
 		for i := range results {
 			res := &results[i]
 			if res.hasRetry && res.retryTier == tier {
@@ -1235,7 +1263,9 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 			e.tel.RecordRetry(ctx, schema.SignalLogs, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning logs for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{
+				retryErr: err, retryData: part.data, hasRetry: true, retryTier: prepareRetryTier(ctx, err),
+			}
 			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
@@ -1247,10 +1277,7 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 			results[i].permErr = err
 			return
 		}
-		tier := retryTierAttempted
-		if errors.Is(err, bqi.ErrRouterPoolCapacityWait) {
-			tier = retryTierCapacityWait
-		}
+		tier := pushRetryTier(err)
 		var le consumererror.Logs
 		if errors.As(err, &le) {
 			results[i] = partitionResult{retryErr: err, retryData: le.Data(), hasRetry: true, retryTier: tier}
@@ -1276,16 +1303,15 @@ func (e *logsExporter) pushRoutedLogs(ctx context.Context, ld plog.Logs) error {
 		retryLD   = plog.NewLogs()
 		hasRetry  bool
 	)
-	// Emit failed partitions in strict 3-tier priority order
-	// (skipped before dispatch -> waited for pool capacity -> attempted),
+	// Emit failed partitions in strict tier order (see routedRetryTier),
 	// preserving relative partition order within each tier so stalled or
-	// capacity-blocked destinations cannot starve a resident healthy tail.
+	// capacity-blocked destinations cannot starve a healthy tail.
 	for i := range results {
 		if results[i].permErr != nil {
 			permErrs = append(permErrs, results[i].permErr)
 		}
 	}
-	for _, tier := range [3]routedRetryTier{retryTierSkipped, retryTierCapacityWait, retryTierAttempted} {
+	for _, tier := range routedRetryTierOrder {
 		for i := range results {
 			res := &results[i]
 			if res.hasRetry && res.retryTier == tier {
@@ -1476,7 +1502,9 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 			e.tel.RecordRetry(ctx, schema.SignalMetrics, errLabel, metadata.RouteModeDynamic)
 			e.logger.Warn("routed destination preparation failed transiently; returning metrics for retry",
 				append(diag.Fields(destID, opID), zap.String("error_code", errLabel), zap.Error(err))...)
-			results[i] = partitionResult{retryErr: err, retryData: part.data, hasRetry: true}
+			results[i] = partitionResult{
+				retryErr: err, retryData: part.data, hasRetry: true, retryTier: prepareRetryTier(ctx, err),
+			}
 			return
 		}
 		appender := routedRowAppender{router: router, dest: dest}
@@ -1488,10 +1516,7 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 			results[i].permErr = err
 			return
 		}
-		tier := retryTierAttempted
-		if errors.Is(err, bqi.ErrRouterPoolCapacityWait) {
-			tier = retryTierCapacityWait
-		}
+		tier := pushRetryTier(err)
 		var me consumererror.Metrics
 		if errors.As(err, &me) {
 			results[i] = partitionResult{retryErr: err, retryData: me.Data(), hasRetry: true, retryTier: tier}
@@ -1517,16 +1542,15 @@ func (e *metricsExporter) pushRoutedMetrics(ctx context.Context, md pmetric.Metr
 		retryMD   = pmetric.NewMetrics()
 		hasRetry  bool
 	)
-	// Emit failed partitions in strict 3-tier priority order
-	// (skipped before dispatch -> waited for pool capacity -> attempted),
+	// Emit failed partitions in strict tier order (see routedRetryTier),
 	// preserving relative partition order within each tier so stalled or
-	// capacity-blocked destinations cannot starve a resident healthy tail.
+	// capacity-blocked destinations cannot starve a healthy tail.
 	for i := range results {
 		if results[i].permErr != nil {
 			permErrs = append(permErrs, results[i].permErr)
 		}
 	}
-	for _, tier := range [3]routedRetryTier{retryTierSkipped, retryTierCapacityWait, retryTierAttempted} {
+	for _, tier := range routedRetryTierOrder {
 		for i := range results {
 			res := &results[i]
 			if res.hasRetry && res.retryTier == tier {

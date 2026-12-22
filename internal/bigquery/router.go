@@ -58,12 +58,19 @@ type RouterOptions struct {
 	AllowedDestinations []DestinationKey
 	// Now optionally replaces time.Now for LRU timestamps and idle expiration.
 	Now func() time.Time
-	// NewClient optionally constructs a dedicated managedwriter.Client per
-	// destination outside the router mutex. When non-nil, Router marks
-	// Base.OwnedClient=true so each destination Writer closes its own client
-	// upon eviction or router shutdown, preventing a stalled GetWriteStream
-	// RPC on one cold destination from holding a shared client mutex across
-	// sibling destinations. When nil, all writers share NewRouter's client.
+	// NewClient optionally constructs dedicated managedwriter.Clients outside
+	// the router mutex, preventing a stalled GetWriteStream RPC on one cold
+	// destination from holding a shared client mutex across sibling
+	// destinations. When non-nil, Router marks Base.OwnedClient=true so each
+	// destination Writer closes its own clients upon eviction or router
+	// shutdown. When nil, all writers share NewRouter's client.
+	//
+	// Router calls it once to open a destination. A simplex Writer then calls
+	// it once more for every further stream slot it uses, and again for a slot
+	// whose client it had to interrupt, always after closing the old one. A
+	// destination therefore never holds more than max(1, Base.StreamPoolSize)
+	// clients, and each client needs a single connection. The client must stop
+	// when ctx is canceled.
 	NewClient func(ctx context.Context, dest DestinationKey) (*managedwriter.Client, error)
 	// NewWriter optionally replaces NewWriter for unit testing.
 	NewWriter func(ctx context.Context, client *managedwriter.Client, opts WriterOptions) routedWriter
@@ -144,9 +151,9 @@ func (l *WriterLease) Release() {
 	}
 }
 
-// Router manages a bounded LRU pool of per-destination Writers (using either a
-// per-destination client via RouterOptions.NewClient or a shared client passed
-// to NewRouter). Evicted and idle writers are always closed outside the pool
+// Router manages a bounded LRU pool of per-destination Writers (using either
+// clients of their own via RouterOptions.NewClient or a shared client passed to
+// NewRouter). Evicted and idle writers are always closed outside the pool
 // mutex and only when no leases are in flight. The total number of live
 // (unclosed) writers — resident plus draining/closing — never exceeds
 // MaxDestinations, capping open streams at
@@ -621,9 +628,14 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 
 		wClient := r.client
 		ownedClient := false
+		var cancelSlotClient context.CancelFunc
 		if r.newClient != nil {
 			stopDialCancel = context.AfterFunc(ctx, clientCancel)
-			c, cErr := r.newClient(clientCtx, dest)
+			// The first client serves slot 0 only, so it gets a context of its
+			// own that can end without ending the destination's.
+			slotCtx, slotCancel := context.WithCancel(clientCtx)
+			cancelSlotClient = slotCancel
+			c, cErr := r.newClient(slotCtx, dest)
 			dialCtxFired := !stopDialCancel()
 			stopDialCancel = nil
 			if cErr == nil && dialCtxFired {
@@ -683,8 +695,18 @@ func (r *Router) Acquire(ctx context.Context, dest DestinationKey) (*WriterLease
 		wOpts.Table = dest.Table
 		wOpts.OwnedClient = ownedClient
 		wOpts.recreate = gov
-		wOpts.OnTransportInterrupt = func() {
-			r.interruptEntry(entry)
+		if ownedClient {
+			// Every slot of a simplex writer dials a client of its own, so a
+			// blocked send on one slot never costs the destination or its other
+			// slots. A multiplexed writer has one client for all of them, and
+			// can only be interrupted as a whole.
+			wOpts.cancelClient = cancelSlotClient
+			wOpts.dialSlotClient = func(dialCtx context.Context) (*managedwriter.Client, error) {
+				return r.newClient(dialCtx, dest)
+			}
+			wOpts.OnTransportInterrupt = func() {
+				r.interruptEntry(entry)
+			}
 		}
 		w := r.newWriter(clientCtx, wClient, wOpts)
 		clientOwned = ownedClient
@@ -739,7 +761,9 @@ func (r *Router) pickIdleEvictionVictimLocked() *routerEntry {
 // interruptEntry detaches e from the resident pool (keeping its liveWriters
 // slot reserved until teardown completes) and cancels e's per-destination
 // transport context so a stalled managedwriter Send or Close unblocks promptly
-// without affecting any sibling destination.
+// without affecting any sibling destination. It ends every stream of e's writer,
+// so it serves only multiplexed writers, whose streams share one client; a
+// simplex writer interrupts the stalled slot's own client instead.
 func (r *Router) interruptEntry(e *routerEntry) {
 	if e == nil {
 		return
@@ -909,6 +933,7 @@ func (r *Router) closeEntries(ctx context.Context, entries []*routerEntry, reaso
 func (r *Router) Append(ctx context.Context, dest DestinationKey, rows [][]byte) AppendOutcome {
 	lease, err := r.Acquire(ctx, dest)
 	if err != nil {
+		err = markEndedBeforeSend(ctx, err)
 		switch {
 		case errors.Is(err, errRouterClosed):
 			return AppendOutcome{

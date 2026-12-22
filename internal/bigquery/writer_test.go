@@ -12552,3 +12552,158 @@ func TestWriterCloseContextStalledCloseTriggersTransportInterrupt(t *testing.T) 
 		})
 	}
 }
+
+// readyHookResult is an acknowledged result that runs onReady when the writer
+// first looks at it, which is after the request was handed to the stream and
+// before the next one is dispatched.
+type readyHookResult struct {
+	fakeResult
+	onReady func()
+}
+
+func (r readyHookResult) Ready() <-chan struct{} {
+	r.onReady()
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+// ErrAttemptEndedBeforeSend tells routing that a batch never reached a stream,
+// so it must appear exactly when the attempt ended with nothing sent.
+func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
+	newTestWriter := func(poolSize int) *Writer {
+		return NewWriter(context.Background(), nil, WriterOptions{
+			Project: "p", Dataset: "d", Table: "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 1,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      poolSize,
+		})
+	}
+
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("stream_still_opening_pool_%d", poolSize), func(t *testing.T) {
+			w := newTestWriter(poolSize)
+			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+			defer cancel()
+			w.factory = func(createCtx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				expire()
+				<-createCtx.Done()
+				return nil, createCtx.Err()
+			}
+			defer func() { _ = w.Close() }()
+
+			out := w.Append(ctx, [][]byte{{1}})
+			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) || !errors.Is(out.Err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend wrapping context.DeadlineExceeded", out.Err)
+			}
+			if want := (Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}); out.Verdict != want {
+				t.Fatalf("verdict = %+v, want %+v", out.Verdict, want)
+			}
+		})
+
+		t.Run(fmt.Sprintf("dispatch_window_held_by_another_caller_pool_%d", poolSize), func(t *testing.T) {
+			w := newTestWriter(poolSize)
+			held := newControlledResult()
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+					return held, nil
+				}}, nil
+			}
+			releaseHeld := sync.OnceFunc(func() { held.complete(nil) })
+			defer func() { _ = w.Close() }()
+			defer releaseHeld()
+
+			holders := make(chan AppendOutcome, poolSize)
+			for range poolSize {
+				go func() { holders <- w.Append(context.Background(), [][]byte{{1}}) }()
+			}
+			waiting := make(chan struct{})
+			w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+				if total := func() (n int64) {
+					for _, s := range w.slots {
+						n += s.pending.Load()
+					}
+					return n
+				}(); total == int64(poolSize) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("holders never filled every dispatch window")
+				}
+			}
+
+			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+			defer cancel()
+			if poolSize > 1 {
+				go func() { <-waiting; expire() }()
+			} else {
+				time.AfterFunc(20*time.Millisecond, expire)
+			}
+			out := w.Append(ctx, [][]byte{{2}})
+			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend", out.Err)
+			}
+			releaseHeld()
+			for range poolSize {
+				if h := <-holders; h.Err != nil {
+					t.Fatalf("holder = %+v, want acknowledged", h)
+				}
+			}
+		})
+	}
+
+	t.Run("sent_but_unacknowledged", func(t *testing.T) {
+		w := newTestWriter(1)
+		res := newControlledResult()
+		ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+		defer cancel()
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+				time.AfterFunc(10*time.Millisecond, expire)
+				return res, nil
+			}}, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer res.complete(nil)
+
+		out := w.Append(ctx, [][]byte{{1}})
+		if !errors.Is(out.Err, context.DeadlineExceeded) || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want a plain context.DeadlineExceeded for rows that were sent", out.Err)
+		}
+	})
+
+	t.Run("later_request_unsent_after_one_was_sent", func(t *testing.T) {
+		w := newTestWriter(1)
+		ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+		defer cancel()
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+				return readyHookResult{onReady: expire}, nil
+			}}, nil
+		}
+		defer func() { _ = w.Close() }()
+
+		row := make([]byte, 40*1024)
+		out := w.Append(ctx, [][]byte{row, row})
+		if out.AcknowledgedRows != 1 {
+			t.Fatalf("outcome = %+v, want the first request acknowledged and the second unsent", out)
+		}
+		if !errors.Is(out.Err, context.DeadlineExceeded) || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want a plain context.DeadlineExceeded once any request was sent", out.Err)
+		}
+	})
+
+	t.Run("creation_failure_with_time_left", func(t *testing.T) {
+		w := newTestWriter(1)
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return nil, status.Error(codes.Unavailable, "lookup unavailable")
+		}
+		defer func() { _ = w.Close() }()
+		out := w.Append(context.Background(), [][]byte{{1}})
+		if out.Err == nil || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want the lookup failure without ErrAttemptEndedBeforeSend", out.Err)
+		}
+	})
+}

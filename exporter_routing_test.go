@@ -6880,3 +6880,456 @@ func TestDynamicRoutingQuarantineRouteTagSinglePassRedaction(t *testing.T) {
 		})
 	}
 }
+
+// routedRetryHarness drives one signal's push path the way exporterhelper
+// does: push sends the current payload and, on a retryable failure, replaces it
+// with the payload that failure carries.
+type routedRetryHarness struct {
+	exp     *signalExporter
+	push    func(ctx context.Context) error
+	records func() []string
+	// rowField names the column that holds a record's name.
+	rowField string
+}
+
+// newRoutedRetryHarness builds an exporter for signal whose first payload holds
+// one resource per record, in order. Each record is "tenant/name".
+func newRoutedRetryHarness(t *testing.T, signal string, cfg *Config, records ...string) *routedRetryHarness {
+	t.Helper()
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	tenantOf := func(res pcommon.Resource) string {
+		v, ok := res.Attributes().Get("tenant.id")
+		require.True(t, ok)
+		return v.Str()
+	}
+	switch signal {
+	case "traces":
+		exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		cur := ptrace.NewTraces()
+		for i, rec := range records {
+			tenant, name, _ := strings.Cut(rec, "/")
+			rs := cur.ResourceSpans().AppendEmpty()
+			rs.Resource().Attributes().PutStr("tenant.id", tenant)
+			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+			sp.SetTraceID([16]byte{byte(i + 1)})
+			sp.SetSpanID([8]byte{byte(i + 1)})
+			sp.SetStartTimestamp(now)
+			sp.SetEndTimestamp(now)
+			sp.SetName(name)
+		}
+		return &routedRetryHarness{
+			exp:      exp.signalExporter,
+			rowField: "name",
+			push: func(ctx context.Context) error {
+				err := exp.pushTraceData(ctx, cur)
+				var te consumererror.Traces
+				if errors.As(err, &te) {
+					cur = te.Data()
+				}
+				return err
+			},
+			records: func() []string {
+				var out []string
+				for _, rs := range cur.ResourceSpans().All() {
+					for _, ss := range rs.ScopeSpans().All() {
+						for _, sp := range ss.Spans().All() {
+							out = append(out, tenantOf(rs.Resource())+"/"+sp.Name())
+						}
+					}
+				}
+				return out
+			},
+		}
+	case "logs":
+		exp, err := newLogsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		cur := plog.NewLogs()
+		for _, rec := range records {
+			tenant, name, _ := strings.Cut(rec, "/")
+			rl := cur.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("tenant.id", tenant)
+			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			lr.SetTimestamp(now)
+			lr.Body().SetStr(name)
+		}
+		return &routedRetryHarness{
+			exp:      exp.signalExporter,
+			rowField: "body",
+			push: func(ctx context.Context) error {
+				err := exp.pushLogData(ctx, cur)
+				var le consumererror.Logs
+				if errors.As(err, &le) {
+					cur = le.Data()
+				}
+				return err
+			},
+			records: func() []string {
+				var out []string
+				for _, rl := range cur.ResourceLogs().All() {
+					for _, sl := range rl.ScopeLogs().All() {
+						for _, lr := range sl.LogRecords().All() {
+							out = append(out, tenantOf(rl.Resource())+"/"+lr.Body().Str())
+						}
+					}
+				}
+				return out
+			},
+		}
+	case "metrics":
+		exp, err := newMetricsExporter(componenttest.NewNopTelemetrySettings(), cfg)
+		require.NoError(t, err)
+		cur := pmetric.NewMetrics()
+		for i, rec := range records {
+			tenant, name, _ := strings.Cut(rec, "/")
+			rm := cur.ResourceMetrics().AppendEmpty()
+			rm.Resource().Attributes().PutStr("tenant.id", tenant)
+			m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+			m.SetName(name)
+			dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+			dp.SetTimestamp(now)
+			dp.SetIntValue(int64(i + 1))
+		}
+		return &routedRetryHarness{
+			exp:      exp.signalExporter,
+			rowField: "metric_name",
+			push: func(ctx context.Context) error {
+				err := exp.pushMetricsData(ctx, cur)
+				var me consumererror.Metrics
+				if errors.As(err, &me) {
+					cur = me.Data()
+				}
+				return err
+			},
+			records: func() []string {
+				var out []string
+				for _, rm := range cur.ResourceMetrics().All() {
+					for _, sm := range rm.ScopeMetrics().All() {
+						for _, m := range sm.Metrics().All() {
+							out = append(out, tenantOf(rm.Resource())+"/"+m.Name())
+						}
+					}
+				}
+				return out
+			},
+		}
+	default:
+		t.Fatalf("unknown signal %q", signal)
+		return nil
+	}
+}
+
+// lateStarterFakeServer scripts the time budget of each attempt instead of
+// measuring it. A slow tenant's append spends the budget and fails Unavailable.
+// A stream lookup for the healthy tenant that starts after that cannot finish
+// in time: it ends the attempt and completes only once the next one begins, as
+// a lookup that outlives its attempt completes during the retry backoff.
+type lateStarterFakeServer struct {
+	storagepb.UnimplementedBigQueryWriteServer
+
+	mu             sync.Mutex
+	budgetSpent    bool
+	endAttempt     context.CancelFunc
+	nextAttempt    chan struct{}
+	slowAppends    int
+	healthyLookups int
+	healthyRows    [][]byte
+}
+
+func (s *lateStarterFakeServer) beginAttempt(end context.CancelFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nextAttempt != nil {
+		close(s.nextAttempt)
+	}
+	s.nextAttempt = make(chan struct{})
+	s.budgetSpent = false
+	s.endAttempt = end
+}
+
+func (s *lateStarterFakeServer) GetWriteStream(
+	ctx context.Context, req *storagepb.GetWriteStreamRequest,
+) (*storagepb.WriteStream, error) {
+	resp := &storagepb.WriteStream{Name: req.GetName(), Location: "us"}
+	if !strings.Contains(req.GetName(), "healthy-proj") {
+		return resp, nil
+	}
+	s.mu.Lock()
+	s.healthyLookups++
+	late, end, next := s.budgetSpent, s.endAttempt, s.nextAttempt
+	s.mu.Unlock()
+	if late {
+		end()
+		select {
+		case <-next:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return resp, nil
+}
+
+func (s *lateStarterFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error {
+	var streamName string
+	for {
+		req, err := srv.Recv()
+		if err != nil {
+			return nil
+		}
+		if ws := req.GetWriteStream(); ws != "" {
+			streamName = ws
+		}
+		s.mu.Lock()
+		if strings.Contains(streamName, "slow-proj") {
+			s.slowAppends++
+			s.budgetSpent = true
+			s.mu.Unlock()
+			return status.Error(codes.Unavailable, "tenant backend unavailable")
+		}
+		for _, r := range req.GetProtoRows().GetRows().GetSerializedRows() {
+			s.healthyRows = append(s.healthyRows, append([]byte(nil), r...))
+		}
+		s.mu.Unlock()
+		if err := srv.Send(&storagepb.AppendRowsResponse{
+			Response: &storagepb.AppendRowsResponse_AppendResult_{
+				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
+			},
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+// A healthy tenant that starts late, gets a writer and runs out of time opening
+// its stream has sent nothing. Its retry must go ahead of the tenants that spent
+// the attempt sending: behind them it starts late every time, and the bounded
+// pool evicts its half-open writer, so its data is dropped once the retries run
+// out.
+func TestDynamicRoutingLateUnsentPartitionRetriesAheadOfSentPartitions(t *testing.T) {
+	const maxAttempts = 4
+	for _, signal := range []string{"traces", "logs", "metrics"} {
+		t.Run(signal, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			fakeSrv := &lateStarterFakeServer{}
+			grpcSrv := grpc.NewServer()
+			storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = grpcSrv.Serve(lis)
+			}()
+			t.Cleanup(func() {
+				grpcSrv.Stop()
+				<-served
+				_ = lis.Close()
+			})
+
+			cfg := validConfig()
+			cfg.Endpoint.URL = lis.Addr().String()
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			cfg.Routing = RoutingConfig{
+				FromResourceAttribute: "tenant.id",
+				MaxDestinations:       1,
+				IdleTTL:               10 * time.Minute,
+				AllowedDestinations: []RoutingDestination{
+					{Alias: "slow-0", Project: "slow-proj-0", Dataset: "otel"},
+					{Alias: "slow-1", Project: "slow-proj-1", Dataset: "otel"},
+					{Alias: "healthy", Project: "healthy-proj", Dataset: "otel"},
+				},
+			}
+			require.NoError(t, cfg.Validate())
+
+			h := newRoutedRetryHarness(t, signal, cfg,
+				"slow-0/a", "slow-1/a", "healthy/a", "slow-0/b", "healthy/b")
+			require.NoError(t, h.exp.start(context.Background(), componenttest.NewNopHost()))
+			t.Cleanup(func() {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer shutCancel()
+				require.NoError(t, h.exp.shutdown(shutCtx))
+			})
+
+			attempts := 0
+			for delivered := false; !delivered && attempts < maxAttempts; attempts++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				fakeSrv.beginAttempt(cancel)
+				pushErr := h.push(ctx)
+				cancel()
+				require.Error(t, pushErr, "the slow tenants never succeed")
+				require.False(t, consumererror.IsPermanent(pushErr))
+				if attempts == 0 {
+					assert.Equal(t, []string{"healthy/a", "healthy/b", "slow-0/a", "slow-0/b", "slow-1/a"}, h.records(),
+						"the unsent partition must lead the retry, with relative and per-destination order kept")
+				}
+				fakeSrv.mu.Lock()
+				delivered = len(fakeSrv.healthyRows) > 0
+				fakeSrv.mu.Unlock()
+			}
+
+			fakeSrv.mu.Lock()
+			lookups, slowAppends, rows := fakeSrv.healthyLookups, fakeSrv.slowAppends, fakeSrv.healthyRows
+			fakeSrv.mu.Unlock()
+			require.Len(t, rows, 2, "healthy tenant sent nothing in %d attempts (%d stream lookups, %d slow appends)",
+				attempts, lookups, slowAppends)
+			assert.Equal(t, 2, attempts, "healthy tenant must deliver on the first retry")
+			assert.Equal(t, 1, lookups, "the stream opened late on attempt 1 must survive to attempt 2")
+			rowEnc, err := protoenc.New(h.exp.schema)
+			require.NoError(t, err)
+			for i, want := range []string{"a", "b"} {
+				row := decodeDynamicRow(t, rowEnc.Descriptor(), rows[i])
+				assert.Contains(t, fmt.Sprint(row[h.rowField]), want, "within-destination order must be preserved")
+			}
+			assert.Equal(t, []string{"slow-0/a", "slow-0/b", "slow-1/a"}, h.records(),
+				"only the slow tenants may remain")
+		})
+	}
+}
+
+// One failed attempt can leave a partition in every retry tier. The rebuilt
+// payload must order them skipped, capacity wait, unsent, attempted, and keep
+// each destination's records in order.
+func TestDynamicRoutingRetryTierOrderAllSignals(t *testing.T) {
+	retryable := func(err error, label string) bqi.AppendOutcome {
+		return bqi.AppendOutcome{
+			Err:     err,
+			Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: label},
+		}
+	}
+	for _, signal := range []string{"traces", "logs", "metrics"} {
+		t.Run(signal, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Endpoint.URL = "localhost:19050"
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			cfg.Routing = RoutingConfig{
+				FromResourceAttribute: "tenant.id",
+				// One worker, so partitions run in payload order.
+				MaxDestinations: 1,
+				IdleTTL:         10 * time.Minute,
+			}
+			for _, alias := range []string{"sent", "unsent", "capwait", "skipped"} {
+				cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations,
+					RoutingDestination{Alias: alias, Project: alias + "-proj", Dataset: "otel"})
+			}
+			require.NoError(t, cfg.Validate())
+
+			h := newRoutedRetryHarness(t, signal, cfg,
+				"sent/a", "unsent/a", "capwait/a", "skipped/a", "unsent/b", "sent/b", "skipped/b")
+			enc, err := protoenc.New(h.exp.schema)
+			require.NoError(t, err)
+			h.exp.enc = enc
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fr := newFakeSignalRouter()
+			fr.onAppend = func(_ context.Context, dest bqi.DestinationKey, _ [][]byte) bqi.AppendOutcome {
+				switch dest.Project {
+				case "sent-proj":
+					return retryable(status.Error(codes.Unavailable, "unavailable"), bqi.LabelUnavailable)
+				case "unsent-proj":
+					return retryable(fmt.Errorf("%w: %w", bqi.ErrAttemptEndedBeforeSend, context.Canceled), bqi.LabelCanceled)
+				case "capwait-proj":
+					// A capacity wait ends before anything is sent too, and
+					// must still rank as a capacity wait.
+					cancel()
+					return retryable(fmt.Errorf("%w: %w: %w",
+						bqi.ErrAttemptEndedBeforeSend, bqi.ErrRouterPoolCapacityWait, context.Canceled), bqi.LabelCanceled)
+				default:
+					t.Errorf("partition %s dispatched after the attempt ended", dest.Project)
+					return bqi.AppendOutcome{}
+				}
+			}
+			h.exp.router = fr
+			h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+
+			require.Error(t, h.push(ctx))
+			assert.Equal(t, []string{
+				"skipped/a", "skipped/b", "capwait/a", "unsent/a", "unsent/b", "sent/a", "sent/b",
+			}, h.records())
+		})
+	}
+}
+
+// A late partition whose attempt ends while its destination is still being
+// prepared has sent nothing either, so it retries ahead of the partitions that
+// did. A preparation that fails on its own account stays behind them.
+func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing.T) {
+	origAdmin := newDestinationAdmin
+	t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+	for _, signal := range []string{"traces", "logs", "metrics"} {
+		for _, tc := range []struct {
+			name       string
+			attemptEnd bool
+			want       []string
+		}{
+			{name: "attempt_ends_during_prepare", attemptEnd: true, want: []string{"tenant-b-proj.otel_b/a", "tenant-a/a"}},
+			{name: "prepare_fails_with_time_left", attemptEnd: false, want: []string{"tenant-a/a", "tenant-b-proj.otel_b/a"}},
+		} {
+			t.Run(signal+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				release := make(chan struct{})
+				newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+					return &routingFakeAdmin{
+						key: project + "." + dataset,
+						onDatasetMetadata: func(context.Context) (*bq.DatasetMetadata, error) {
+							if tc.attemptEnd {
+								cancel()
+								<-release
+							}
+							return nil, &googleapi.Error{Code: 503, Message: "backend temporarily unavailable"}
+						},
+						onTableMetadata: func(string) (*bq.TableMetadata, error) {
+							return nil, &googleapi.Error{Code: 503, Message: "backend temporarily unavailable"}
+						},
+					}, nil
+				}
+
+				cfg := routingTestConfig(false, false)
+				cfg.Routing.MaxDestinations = 1
+				require.NoError(t, cfg.Validate())
+				h := newRoutedRetryHarness(t, signal, cfg, "tenant-a/a", "tenant-b-proj.otel_b/a")
+				enc, err := protoenc.New(h.exp.schema)
+				require.NoError(t, err)
+				h.exp.enc = enc
+				destA := h.exp.routeTable["tenant-a"]
+				h.exp.destReady = map[bqi.DestinationKey]bool{destA: true}
+				fr := newFakeSignalRouter()
+				fr.onAppend = func(context.Context, bqi.DestinationKey, [][]byte) bqi.AppendOutcome {
+					return bqi.AppendOutcome{
+						Err:     status.Error(codes.Unavailable, "unavailable"),
+						Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+					}
+				}
+				h.exp.router = fr
+				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+				t.Cleanup(func() { close(release) })
+
+				pushErr := h.push(ctx)
+				require.Error(t, pushErr)
+				require.False(t, consumererror.IsPermanent(pushErr))
+				require.Equal(t, 1, fr.batchCount(destA))
+				assert.Equal(t, tc.want, h.records())
+			})
+		}
+	}
+}
+
+// Router dials one client per stream slot, so each routed client must hold a
+// single connection: sizing it to write.stream_pool_size would square the
+// destination's connection count.
+func TestRoutedWriterOptionsUseOneConnectionPerSlotClient(t *testing.T) {
+	cfg := routingTestConfig(false, false)
+	cfg.Write.StreamPoolSize = 3
+	cfg.Write.ConnectionPoolSize = 8
+	require.NoError(t, cfg.Validate())
+	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+	require.NoError(t, err)
+
+	pool, ok := findGRPCConnectionPoolOption(exp.routedWriterOptions("", nil))
+	require.True(t, ok, "routed clients must set WithGRPCConnectionPool")
+	assert.Equal(t, 1, pool)
+}

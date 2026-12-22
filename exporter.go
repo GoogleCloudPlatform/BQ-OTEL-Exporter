@@ -1340,15 +1340,14 @@ func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.C
 }
 
 func (e *signalExporter) routedWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
-	// Each routed destination owns a dedicated managedwriter.Client so one
-	// cold destination's stalled GetWriteStream RPC cannot hold a shared
-	// client mutex across sibling destinations. Size each per-destination
-	// gRPC connection pool to its stream pool size (default 1) instead of
-	// multiplying write.connection_pool_size across up to max_destinations
-	// clients, and disable multiplexing so every stream slot uses an
-	// independent simplex connection.
-	connPool := max(1, e.cfg.Write.StreamPoolSize)
-	return e.writerOptions(target, authOpts, connPool, false)
+	// Router dials a dedicated managedwriter.Client for every stream slot of a
+	// routed destination, so neither one cold destination's stalled
+	// GetWriteStream RPC nor one slot's blocked send can hold a client shared
+	// with another. Each client carries one simplex stream and therefore needs
+	// one gRPC connection, which keeps a destination at write.stream_pool_size
+	// connections (default 1) instead of multiplying
+	// write.connection_pool_size across up to max_destinations destinations.
+	return e.writerOptions(target, authOpts, 1, false)
 }
 
 func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {

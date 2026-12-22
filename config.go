@@ -1029,9 +1029,9 @@ func (cfg *Config) validateStreamPool() []error {
 	// write.stream_pool_size > 1, requiring write.connection_pool_size >=
 	// write.stream_pool_size prevents multiple simplex AppendRows streams from
 	// sharing fewer gRPC channels than configured stream slots (including
-	// connection_pool_size == 0). Dynamic routing sizes each per-destination
-	// simplex client directly to max(1, write.stream_pool_size), so this check
-	// applies only when routing.from_resource_attribute is unset.
+	// connection_pool_size == 0). Dynamic routing opens one single-connection
+	// client per stream slot and ignores write.connection_pool_size, so this
+	// check applies only when routing.from_resource_attribute is unset.
 	if strings.TrimSpace(cfg.Routing.FromResourceAttribute) == "" &&
 		!w.EnableMultiplexing && w.StreamPoolSize > 1 &&
 		w.ConnectionPoolSize < w.StreamPoolSize {
