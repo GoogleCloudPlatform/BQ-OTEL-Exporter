@@ -817,7 +817,7 @@ func (v *validator) checkTableSchema(t *tableSpec) {
 			rems = append(rems, "Custom partitioning granularity or clustering is compatible with the exporter; ensure queries, dedup views, and search indexes match this layout.")
 		}
 		if len(labelWarnings) > 0 {
-			rems = append(rems, "Ensure otel_schema_* table labels match the target schema contract.")
+			rems = append(rems, labelWarningRemediation(t))
 		}
 		add(StatusWarn, detail, strings.Join(rems, " "))
 		return
@@ -1411,11 +1411,26 @@ func (v *validator) createTableRemediation(t *tableSpec) string {
 		t.ddl, "Leave a table this deployment does not use out of the run (--signals, --quarantine=false).")
 }
 
+func labelWarningRemediation(t *tableSpec) string {
+	const base = "Ensure otel_schema_* table labels match the target schema contract."
+	if t.contract == schema.ContractV1_1 && t.md != nil {
+		if _, promotable := schema.PromoteSchemaLabelsUpdate(t.md.Labels, t.contract); promotable {
+			return base + " For v1.0.0 to v1.1.0 label promotion, see docs/migration.md#v100--v110."
+		}
+	}
+	return base
+}
+
 func (v *validator) migrateRemediation(t *tableSpec) string {
-	return fmt.Sprintf("Missing NULLABLE or REPEATED columns are added by the exporter at startup when "+
-		"auto_create.tables is true (needs bigquery.tables.update), or by ALTER TABLE ... ADD COLUMN for "+
-		"top-level columns. Type, mode, and REQUIRED-column differences cannot be changed in place: create a "+
-		"new table from the current DDL (internal/schema %s), copy the rows, and point the exporter at it.", t.ddl)
+	const inPlaceStem = "Missing NULLABLE or REPEATED columns are added by the exporter at startup when " +
+		"auto_create.tables is true (needs bigquery.tables.update), or by ALTER TABLE ... ADD COLUMN for " +
+		"top-level columns"
+	inPlace := inPlaceStem + "."
+	if t.contract == schema.ContractV1_1 {
+		inPlace = inPlaceStem + " (see docs/migration.md#v100--v110 for the v1.0.0 to v1.1.0 upgrade steps)."
+	}
+	return fmt.Sprintf("%s Type, mode, and REQUIRED-column differences cannot be changed in place: create a "+
+		"new table from the current DDL (internal/schema %s), copy the rows, and point the exporter at it.", inPlace, t.ddl)
 }
 
 // legacyMigrateRemediation is the remediation for a table that still has a
