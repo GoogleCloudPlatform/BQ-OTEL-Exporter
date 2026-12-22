@@ -406,7 +406,7 @@ func TestCheckPromotion(t *testing.T) {
 	}{
 		{"display name changes", before, replaceOnce(t, after, "display_name: BigQuery Exporter\n", "display_name: BigQuery\n"), []string{otherKeys}},
 		{"codeowners change", before, replaceOnce(t, after, "schan1031]", "example-owner]"), []string{otherKeys}},
-		{"telemetry metric changes", before, replaceOnce(t, after, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), []string{otherKeys}},
+		{"telemetry metric changes", before, replaceOnce(t, after, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: stable\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), []string{otherKeys}},
 		{"compared with pull request 1", stagedTree(t, files, 1)["metadata.yaml"], after, []string{otherKeys}},
 		{"stays in development", before, replaceOnce(t, after, "    alpha: [traces, logs, metrics]\n", "    development: [traces, logs, metrics]\n"), []string{"after: status.stability level development; want alpha"}},
 		{"one signal promoted", before, replaceOnce(t, after, "    alpha: [traces, logs, metrics]\n", "    alpha: [traces]\n    development: [logs, metrics]\n"), []string{"after: status.stability declares 2 levels"}},
@@ -458,7 +458,7 @@ func TestStagedMetadataTelemetryParity(t *testing.T) {
 		},
 		{
 			name:    "drifted metric stability fails parity",
-			staged:  replaceOnce(t, pr2, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"),
+			staged:  replaceOnce(t, pr2, "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: stable\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"),
 			wantSub: "telemetry section differs",
 		},
 		{
@@ -650,7 +650,7 @@ func TestCheckTreePR2OfflineLifecycleMutations(t *testing.T) {
 		{"managedwriter goleak ignore omitted", edit("metadata.yaml", "      any:\n        # managedwriter cancels a connection's previous context after a fixed\n        # 20 s grace period, including on first open; the goroutine exits on its own.\n        - \"cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1\"\n", ""), "metadata", "tests.goleak.ignore.any", false},
 		{"telemetry section omitted", dropSection("telemetry"), "metadata", "telemetry.metrics is not declared", false},
 		{"attributes section omitted", dropSection("attributes"), "metadata", "attributes section is not declared", false},
-		{"telemetry parity drift against root metadata", edit("metadata.yaml", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), "telemetry", "telemetry section differs from root metadata.yaml", true},
+		{"telemetry parity drift against root metadata", edit("metadata.yaml", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: stable\n", "    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: development\n"), "telemetry", "telemetry section differs from root metadata.yaml", true},
 	}
 	files := stagedFiles(t)
 	for _, tt := range tests {
