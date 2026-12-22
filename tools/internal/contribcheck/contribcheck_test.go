@@ -927,8 +927,8 @@ func TestIssueDraft(t *testing.T) {
 		t.Errorf("body headings = %q; want the form labels %q", headings, labels)
 	}
 	for _, s := range []string{
-		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.2.0",
-		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/benchmarks/v0.1.0-performance-envelope.md",
+		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/tag/v0.3.0",
+		"https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/benchmarks/v0.1.0-performance-envelope.md",
 		"exporter/googlecloudexporter",
 		"`" + ComponentDir + "`",
 		"`" + ModulePath + "`",
@@ -1858,16 +1858,16 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 		{
 			name:    "staged_readme_blob_url_library_version_drift",
 			doc:     "contrib-alpha-and-releases.md",
-			mutate:  func(s string) string { return strings.Replace(s, "blob/"+LibraryVersion+"/", "blob/v0.3.0/", 1) },
-			wantErr: "staged PR 3 exporter/bigqueryexporter/README.md requires v0.3.0",
+			mutate:  func(s string) string { return strings.Replace(s, "blob/"+LibraryVersion+"/", "blob/v0.4.0/", 1) },
+			wantErr: "staged PR 3 exporter/bigqueryexporter/README.md requires v0.4.0",
 		},
 		{
 			name: "prose_blob_url_library_version_drift",
 			doc:  "outreach-and-governance.md",
 			mutate: func(s string) string {
-				return s + "\n## Active docs link\n\nSee https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/README.md.\n"
+				return s + "\n## Active docs link\n\nSee https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.4.0/README.md.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.4.0 outside explicit historical record",
 		},
 		{
 			name: "cross_doc_pinned_sha_mismatch",
@@ -1881,33 +1881,33 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 			name: "V1_go_get_at_version_drift",
 			doc:  "contrib-pr-staging.md",
 			mutate: func(s string) string {
-				return s + "\n## Active install check\n\nRun `go get github.com/GoogleCloudPlatform/BQ-OTEL-Exporter@v0.3.0`.\n"
+				return s + "\n## Active install check\n\nRun `go get github.com/GoogleCloudPlatform/BQ-OTEL-Exporter@v0.4.0`.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.4.0 outside explicit historical record",
 		},
 		{
 			name: "V2_prose_library_version_drift",
 			doc:  "outreach-and-governance.md",
 			mutate: func(s string) string {
-				return s + "\n## Active prose check\n\nThis release wraps BQ-OTEL-Exporter v0.3.0 directly.\n"
+				return s + "\n## Active prose check\n\nThis release wraps BQ-OTEL-Exporter v0.4.0 directly.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.4.0 outside explicit historical record",
 		},
 		{
 			name: "V3_releases_download_url_version_drift",
 			doc:  "new-component-issue-draft.md",
 			mutate: func(s string) string {
-				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/download/v0.3.0/checksums.txt.\n"
+				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/releases/download/v0.4.0/checksums.txt.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.4.0 outside explicit historical record",
 		},
 		{
 			name: "V4_archive_refs_tags_url_version_drift",
 			doc:  "new-component-issue-draft.md",
 			mutate: func(s string) string {
-				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/archive/refs/tags/v0.3.0.tar.gz.\n"
+				return s + "\nDownload https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/archive/refs/tags/v0.4.0.tar.gz.\n"
 			},
-			wantErr: "cites BQ-OTEL-Exporter v0.3.0 outside explicit historical record",
+			wantErr: "cites BQ-OTEL-Exporter v0.4.0 outside explicit historical record",
 		},
 		{
 			name: "active_releases_tag_prerelease_url_rejected",
@@ -1920,7 +1920,7 @@ func TestUpstreamDocsLibraryVersionAndContribSHAParity(t *testing.T) {
 		{
 			name:    "doc_drops_target_library_version",
 			doc:     "contrib-testbed-staging.md",
-			mutate:  func(s string) string { return strings.ReplaceAll(s, LibraryVersion, "v0.3.0") },
+			mutate:  func(s string) string { return strings.ReplaceAll(s, LibraryVersion, "v0.4.0") },
 			wantErr: "does not reference target LibraryVersion " + LibraryVersion,
 		},
 		{

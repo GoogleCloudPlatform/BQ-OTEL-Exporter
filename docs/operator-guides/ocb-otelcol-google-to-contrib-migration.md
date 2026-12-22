@@ -16,7 +16,7 @@ OpenTelemetry Collector Builder (`ocb`).
 
 In a local checkout of this repository, [`example/otelcol-builder.yaml`](../../example/otelcol-builder.yaml)
 builds directly from source (`v0.0.0` with `path: .`). When building outside a
-local clone, replace that entry with the published module version (`v0.2.0`):
+local clone, replace that entry with the published module version (`v0.3.0`):
 
 ```yaml
 # otelcol-builder.yaml (remote module build without a local checkout)
@@ -24,8 +24,8 @@ receivers:
   - gomod: go.opentelemetry.io/collector/receiver/otlpreceiver v0.165.0
 exporters:
   # Replace example/otelcol-builder.yaml's local v0.0.0 + path: . entry
-  # with the published v0.2.0 library tag.
-  - gomod: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0
+  # with the published v0.3.0 library tag.
+  - gomod: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.3.0
     name: bigqueryexporter
     import: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
 processors:
@@ -119,7 +119,7 @@ when switching binaries.
 
 1. **Today (Pre-Contrib Alpha)**: Deploy with a custom OCB build
    (`example/otelcol-builder.yaml` for a local source checkout, or pinned to
-   published `v0.2.0` for remote module builds) or the Cloud Run, GKE, and Helm
+   published `v0.3.0` for remote module builds) or the Cloud Run, GKE, and Helm
    deployment templates in `deploy/`.
 2. **Post-Contrib Alpha**: Switch the collector image or binary to upstream
    `otelcol-contrib` — or to standalone `otelcol-google` if accepted through its

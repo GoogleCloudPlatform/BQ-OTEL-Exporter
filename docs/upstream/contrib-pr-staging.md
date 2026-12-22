@@ -12,7 +12,7 @@ contrib's `docs/new-components.md` (lines 187-225):
 | Pull request | Content | Stability | Staged in |
 | --- | --- | --- | --- |
 | 1 | Structure: README, configuration, factory, and metadata. Creating an exporter returns an error. | development | this page |
-| 2 | Implementation: the create functions delegate to this library at `v0.2.0`. | development | this page |
+| 2 | Implementation: the create functions delegate to this library at `v0.3.0`. | development | this page |
 | 3 | Alpha promotion, `contrib` in `status.distributions`, and the `cmd/otelcontribcol` builder config. | alpha | [contrib-alpha-and-releases.md](contrib-alpha-and-releases.md) |
 
 The donation issue must be accepted before pull request 1 is opened. It is
@@ -28,8 +28,8 @@ before filing.
 
 ## Before pull request 1 is opened
 
-1. The library tag `v0.2.0` exists. Every staged `go.mod` requires
-   `github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0`, so no contrib gate
+1. The library tag `v0.3.0` exists. Every staged `go.mod` requires
+   `github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.3.0`, so no contrib gate
    can resolve the module until the tag is pushed.
 2. The [go directive decision](#the-go-directive-decision) is made before
    that tag.
@@ -135,7 +135,7 @@ earlier one, and checks that:
 - the package root exports one function, `NewFactory() exporter.Factory`, and
   `doc.go` holds the only `//go:generate` directive;
 - `go.mod` declares the contrib module path and `go 1.26.0`, requires the
-  library at `v0.2.0`, and has no `toolchain` or `replace` line;
+  library at `v0.3.0`, and has no `toolchain` or `replace` line;
 - the Makefile is `include ../../Makefile.Common` and the README starts with
   the mdatagen status section;
 - `metadata.yaml` has the expected stability and distributions, three or more
@@ -248,7 +248,7 @@ module github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigque
 go 1.26.0
 
 require (
-	github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0
+	github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.3.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/collector/component v1.73.0
 	go.opentelemetry.io/collector/component/componenttest v0.167.0
@@ -588,10 +588,10 @@ exporters:
 The full option reference covers credentials, dataset and table creation,
 write tuning, structural limits, quarantine, payload offload to Cloud Storage,
 and redaction. See the
-[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md#configuration),
-the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/config-inventory.md)
+[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/README.md#configuration),
+the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/config-inventory.md)
 (stability levels and defaults), and the
-[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/migration.md)
+[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/migration.md)
 (deprecation rules and schema versions).
 
 ## Delivery semantics
@@ -609,7 +609,7 @@ library documents the read-time deduplication views for that case.
 - **Row and append request size limits.** Storage Write API enforces a `10 MB` (`10,000,000`-byte) `AppendRows` request limit. Validation requires `write.max_request_bytes` (default `8388608` / `8 MiB`) to remain below `10 MB`, `write.max_row_bytes <= write.max_request_bytes`, and `write.max_inflight_bytes >= write.max_request_bytes`. Individual serialized rows exceeding `write.max_row_bytes` are rejected; enable `offload.enabled: true` for large prompt or log payloads.
 - **Control-plane IAM for `auto_create` vs. steady-state least privilege.** Steady-state exporting with `auto_create.*` disabled needs only read metadata (`bigquery.datasets.get`, `bigquery.tables.get`, read scope) and `bigquery.tables.updateData`. Enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, or `auto_create.search_indexes` upgrades the metadata scope to full BigQuery and requires creation/update/index/job IAM (`bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, `bigquery.jobs.create`).
 - **Loopback guard on `endpoint.insecure` and `endpoint.without_authentication`.** Validation rejects `endpoint.insecure: true` and `endpoint.without_authentication: true` unless `endpoint.url` is set and resolves to a loopback address, and rejects combining `endpoint.without_authentication: true` with `auto_create.dataset`, `auto_create.tables`, or `auto_create.search_indexes`.
-- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/cost-estimation.md).
+- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/cost-estimation.md).
 - **Redaction is off by default.** Client-side PII/secret redaction (`redaction.enabled`) defaults to `false`; enable `redaction.enabled: true` before exporting unscreened prompts, secrets, or sensitive attributes.
 
 ## Feature gates
@@ -691,7 +691,7 @@ tool or gate ran in CI (where `CONTRIBCHECK_MDATAGEN` and upstream tools are
 unset). Any "In an author-reported scratch run (2026-10-25, not run in CI)"
 note in the last column records a historical pre-`v0.1.0` workstation check
 outside this repository and is not re-verified by `go test ./...`. Those
-2026-10-25 scratch checks did not run in a full contrib checkout; final `v0.2.0`
+2026-10-25 scratch checks did not run in a full contrib checkout; final `v0.3.0`
 post-tag verification before opening PR 1 awaits Step 7 in
 [outreach-and-governance.md](outreach-and-governance.md) and repeatable CI runs
 in `.github/workflows/contrib-verify.yml`
@@ -712,7 +712,7 @@ in `.github/workflows/contrib-verify.yml`
 | `make goporto` | `Makefile:273` | `$(PORTO) -w --include-internal --skip-dirs "^cmd$$" ./` | static precondition verified locally | Each non-test Go file that is not generated has `package <name> // import "<module path>"`. In an author-reported scratch run (2026-10-25, not run in CI), porto v0.7.0 changed nothing on all three trees under a root `go.mod`, as in a checkout, and `porto -l` listed a file of the pull request 3 tree whose import comment was removed. |
 | `make crosslink` | `Makefile:784` | `$(CROSSLINK) --root=$(shell pwd) --prune` | requires upstream checkout | It runs on the repository root. `docs/new-components.md` line 143 says it adds a `replace` directive to the `go.mod` of every intra-repository dependant. The staged `go.mod` files carry no `replace`; commit what crosslink writes. |
 | `make tidylist` | `Makefile:169` | `$(CROSSLINK) tidylist` | requires upstream checkout | It runs in `internal/tidylist` with `--validate`, `--allow-circular allow-circular.txt`, two `--skip` flags, and `tidylist.txt` (Makefile:167-174). Both files are outside the component. |
-| `make gotidy` | `Makefile:181` | `$(GOCMD) mod tidy -compat=$(GO_COMPAT_VERSION)` | static precondition verified locally | `go.mod` declares the module path and `go 1.26.0`, requires the library at `v0.2.0`, and has no `replace` and no `toolchain` line; the recipe runs `go get toolchain@none` (Makefile:182). In an author-reported scratch run (2026-10-25, not run in CI), `go mod tidy` with a local `replace` kept every direct requirement and raised the go line to 1.26.5 before this library's go.mod was lowered to 1.26.0 (with go 1.26.0 in the library, go mod tidy -compat=1.26.0 leaves the staged go line at 1.26.0; see the go directive decision). The recipe loops over `internal/tidylist/tidylist.txt`, so the module must be listed there first. |
+| `make gotidy` | `Makefile:181` | `$(GOCMD) mod tidy -compat=$(GO_COMPAT_VERSION)` | static precondition verified locally | `go.mod` declares the module path and `go 1.26.0`, requires the library at `v0.3.0`, and has no `replace` and no `toolchain` line; the recipe runs `go get toolchain@none` (Makefile:182). In an author-reported scratch run (2026-10-25, not run in CI), `go mod tidy` with a local `replace` kept every direct requirement and raised the go line to 1.26.5 before this library's go.mod was lowered to 1.26.0 (with go 1.26.0 in the library, go mod tidy -compat=1.26.0 leaves the staged go line at 1.26.0; see the go directive decision). The recipe loops over `internal/tidylist/tidylist.txt`, so the module must be listed there first. |
 | `make genotelcontribcol` | `Makefile:514` | `$(BUILDER) --skip-compilation --config cmd/otelcontribcol/builder-config-replaced.yaml` | requires upstream checkout | It runs `./internal/buildscripts/ocb-add-replaces.sh otelcontribcol` first (Makefile:512) and reads the builder config of `cmd/otelcontribcol`. The component enters that config in pull request 3 (`docs/new-components.md` line 219). |
 | `make generate` | `Makefile.Common:320` | `$(MAKE) for-all CMD="$(GOCMD) generate ./..."` | static precondition verified locally | `doc.go` holds the only `//go:generate make mdatagen`. In a component directory the target runs `go generate ./...`, `fmt`, and `gci` (Makefile.Common:327-329). In an author-reported scratch run (2026-10-25, not run in CI), `mdatagen metadata.yaml` (v0.164.0) exited 0 on all three trees and left each staged README unchanged; `go vet` and `go test -race` then passed with 100% statement coverage of the component package. |
 | `make multimod-verify` | `Makefile:768` | `$(MULTIMOD) verify` | requires upstream checkout | It runs on the repository root, whose `versions.yaml` pull request 1 changes (diff above). |
@@ -732,7 +732,7 @@ Description draft:
 > Adds the export path of the BigQuery exporter (#&lt;donation-issue&gt;). The
 > create functions delegate to the factory of the
 > [BQ-OTEL-Exporter](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter)
-> library at `v0.2.0`, which owns the Storage Write API client, the table
+> library at `v0.3.0`, which owns the Storage Write API client, the table
 > schemas, and the timeout, queue, and retry settings, following the pattern
 > of `exporter/googlecloudexporter`. Creating an exporter needs no
 > credentials, and `tests.config` points at an offline loopback endpoint
@@ -1397,10 +1397,10 @@ exporters:
 The full option reference covers credentials, dataset and table creation,
 write tuning, structural limits, quarantine, payload offload to Cloud Storage,
 and redaction. See the
-[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/README.md#configuration),
-the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/config-inventory.md)
+[library README](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/README.md#configuration),
+the [configuration inventory](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/config-inventory.md)
 (stability levels and defaults), and the
-[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/migration.md)
+[migration guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/migration.md)
 (deprecation rules and schema versions).
 
 ## Delivery semantics
@@ -1418,7 +1418,7 @@ library documents the read-time deduplication views for that case.
 - **Row and append request size limits.** Storage Write API enforces a `10 MB` (`10,000,000`-byte) `AppendRows` request limit. Validation requires `write.max_request_bytes` (default `8388608` / `8 MiB`) to remain below `10 MB`, `write.max_row_bytes <= write.max_request_bytes`, and `write.max_inflight_bytes >= write.max_request_bytes`. Individual serialized rows exceeding `write.max_row_bytes` are rejected; enable `offload.enabled: true` for large prompt or log payloads.
 - **Control-plane IAM for `auto_create` vs. steady-state least privilege.** Steady-state exporting with `auto_create.*` disabled needs only read metadata (`bigquery.datasets.get`, `bigquery.tables.get`, read scope) and `bigquery.tables.updateData`. Enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, or `auto_create.search_indexes` upgrades the metadata scope to full BigQuery and requires creation/update/index/job IAM (`bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, `bigquery.jobs.create`).
 - **Loopback guard on `endpoint.insecure` and `endpoint.without_authentication`.** Validation rejects `endpoint.insecure: true` and `endpoint.without_authentication: true` unless `endpoint.url` is set and resolves to a loopback address, and rejects combining `endpoint.without_authentication: true` with `auto_create.dataset`, `auto_create.tables`, or `auto_create.search_indexes`.
-- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.2.0/docs/cost-estimation.md).
+- **Cost drivers.** Primary cost drivers are Storage Write API ingestion bytes, BigQuery table and search-index storage, Cloud Storage operations/storage when `offload.enabled` is on, and unpruned scans missing partition filters (`start_time` on `otel_spans`, `timestamp` on `otel_logs` and `otel_metrics`, `ingest_time` on `otel_quarantine`). See the [cost estimation guide](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/v0.3.0/docs/cost-estimation.md).
 - **Redaction is off by default.** Client-side PII/secret redaction (`redaction.enabled`) defaults to `false`; enable `redaction.enabled: true` before exporting unscreened prompts, secrets, or sensitive attributes.
 
 ## Feature gates
@@ -1438,7 +1438,7 @@ module github.com/open-telemetry/opentelemetry-collector-contrib/exporter/bigque
 go 1.26.0
 
 require (
-	github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0
+	github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.3.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/collector/component v1.73.0
 	go.opentelemetry.io/collector/component/componenttest v0.167.0
@@ -1461,7 +1461,7 @@ component: exporter/bigquery
 note: Export traces, logs, and metrics to BigQuery through the Storage Write API.
 issues: [<donation-issue>]
 subtext: |
-  The exporter wraps the github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.2.0
+  The exporter wraps the github.com/GoogleCloudPlatform/BQ-OTEL-Exporter v0.3.0
   library, which defines the configuration, the table schemas, and the export path.
 change_logs: [user]
 ```
@@ -1585,11 +1585,11 @@ upstream contrib CI gates):
 > **Note (historical pre-`v0.1.0` dry-run record):** This `v0.0.2`
 > (`77dcaea05770`) run is an **author-reported workstation dry-run with no
 > retained CI log artifacts (unverified in CI)**; repeatable CI verification and
-> retained logs for `v0.2.0` are tracked by `.github/workflows/contrib-verify.yml`
+> retained logs for `v0.3.0` are tracked by `.github/workflows/contrib-verify.yml`
 > ([#36](https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/issues/36)).
 > Staged line citations and `contribcheck.PinnedCommit` are anchored at
 > `12e6ffebc669eb1ff62351328dc39b0fd1816791`, and staged `go.mod` files keep
-> `contribcheck.LibraryVersion` (`v0.2.0`) until final Step 7 post-tag
+> `contribcheck.LibraryVersion` (`v0.3.0`) until final Step 7 post-tag
 > verification. (Historical `CHANGELOG.md` `[0.0.3]` summarizes `19` gates prior
 > to counting `genoteltestbedcol` separately as the 16th Makefile gate alongside
 > `generate-chloggen-components`, `gendistributions`, `lint`, and `-race` tests
@@ -1672,7 +1672,7 @@ v0.0.2` from `proxy.golang.org`.
 > interim pre-`v0.1.0` check. Document line citations and
 > `contribcheck.PinnedCommit` are anchored at
 > `12e6ffebc669eb1ff62351328dc39b0fd1816791`, and staged `go.mod` files keep
-> `contribcheck.LibraryVersion` (`v0.2.0`) until final Step 7 post-tag
+> `contribcheck.LibraryVersion` (`v0.3.0`) until final Step 7 post-tag
 > verification.
 
 A fresh interim pre-`v0.1.0` dry-run against `open-telemetry/opentelemetry-collector-contrib` `main`

@@ -8,14 +8,14 @@
 # BQ_LOCATION environment variables.
 #
 # Prerequisites:
-# - Image tag (`0.2.0`) and `deploy/terraform/` both target the frozen
+# - Image tag (`0.3.0`) and `deploy/terraform/` both target the frozen
 #   `v1.0.0` schema contract (`otel_schema_*` labels `1.0.0/default`).
 #   Historical `0.1.0` images write `v0alpha2` and fail closed against `v1.0.0`
 #   tables; see docs/migration.md#v0alpha2--v100 when upgrading.
 # - Cloud Run pulls images only from Artifact Registry, Container Registry, or
-#   Docker Hub, not from GHCR. Copy the 0.2.0 release image with
-#   `gcrane cp ghcr.io/googlecloudplatform/bq-otel-collector:0.2.0
-#   us-central1-docker.pkg.dev/my-project/otel/bq-otel-collector:0.2.0` (or push
+#   Docker Hub, not from GHCR. Copy the 0.3.0 release image with
+#   `gcrane cp ghcr.io/googlecloudplatform/bq-otel-collector:0.3.0
+#   us-central1-docker.pkg.dev/my-project/otel/bq-otel-collector:0.3.0` (or push
 #   a same-revision custom build), and set `image` below.
 # - The service account from deploy/terraform/ must exist. By default it may
 #   only read metadata and append rows, so the dataset, tables, and views must
@@ -68,7 +68,7 @@ spec:
       containers:
         - name: otelcollector
           # Matches deploy/terraform/ v1.0.0 schema contract; copy to Artifact Registry before deploy.
-          image: us-central1-docker.pkg.dev/my-project/otel/bq-otel-collector:0.2.0
+          image: us-central1-docker.pkg.dev/my-project/otel/bq-otel-collector:0.3.0
           args:
             - "--config=/etc/otel/config.yml"
             - "--set=exporters.bigquery.auto_create.dataset=false"

@@ -1,13 +1,13 @@
 # Default values for the BigQuery OTel Collector Helm chart.
 # Override these with --set or values.yaml overrides.
 
-# `Chart.yaml` appVersion (`"0.2.0"`) and `image.tag` (`"0.2.0"`) target the
+# `Chart.yaml` appVersion (`"0.3.0"`) and `image.tag` (`"0.3.0"`) target the
 # frozen `v1.0.0` schema contract (`otel_schema_*` labels `1.0.0/default`),
 # matching `deploy/terraform/`. When upgrading from historical `0.1.0` images
 # (`v0alpha2`), see docs/migration.md#v0alpha2--v100.
 image:
   repository: ghcr.io/googlecloudplatform/bq-otel-collector
-  tag: "0.2.0"
+  tag: "0.3.0"
   pullPolicy: IfNotPresent
 
 # BigQuery destination.
@@ -20,7 +20,7 @@ bigquery:
   timeout: ""
   # Optional custom User-Agent product token appended to outbound BigQuery and
   # GCS client requests (requires a v0.4.0+ Collector image; empty omits it so
-  # default installs remain compatible with Chart.yaml appVersion 0.2.0).
+  # default installs remain compatible with Chart.yaml appVersion 0.3.0).
   userAgent: ""
   tracesTable: "otel_spans"
   logsTable: "otel_logs"
@@ -155,7 +155,7 @@ credentials:
 # Optional Private Service Connect (PSC), Private Google Access, Sovereign Cloud,
 # and custom TLS / mTLS endpoint overrides. When all fields are empty/false, the
 # `endpoint` block is omitted so default installs remain compatible with
-# Chart.yaml appVersion 0.2.0 (`storageURL` requires v0.3.0+ and `tls` requires
+# Chart.yaml appVersion 0.3.0 (`storageURL` requires v0.3.0+ and `tls` requires
 # v0.4.0+ images).
 endpoint:
   url: ""

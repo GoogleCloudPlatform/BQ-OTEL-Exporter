@@ -49,7 +49,7 @@ const (
 	// LibraryPath is the module that the component wraps.
 	LibraryPath = "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	// LibraryVersion is the library release that the component requires.
-	LibraryVersion = "v0.2.0"
+	LibraryVersion = "v0.3.0"
 	// PinnedCommit is the opentelemetry-collector-contrib commit whose
 	// Makefiles, configuration files, and templates the drafts cite.
 	PinnedCommit = "12e6ffebc669eb1ff62351328dc39b0fd1816791"
