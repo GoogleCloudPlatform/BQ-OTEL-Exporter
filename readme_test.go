@@ -2898,21 +2898,28 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 		{
 			name: "stale unit fails",
 			mutate: func(s string) string {
-				return strings.Replace(s, "| {row} | Sum | Int | true | Beta |", "| {item} | Sum | Int | true | Beta |", 1)
+				return strings.Replace(s, "| {row} | Sum | Int | true | Stable |", "| {item} | Sum | Int | true | Stable |", 1)
 			},
 			wantSubs: `otelcol_exporter_bigquery_acknowledged_rows unit = "{item}", metadata.yaml declares "{row}"`,
 		},
 		{
+			name: "stale stability fails",
+			mutate: func(s string) string {
+				return strings.Replace(s, "| {row} | Sum | Int | true | Stable |", "| {row} | Sum | Int | true | Beta |", 1)
+			},
+			wantSubs: `otelcol_exporter_bigquery_acknowledged_rows stability = "Beta", metadata.yaml declares "Stable"`,
+		},
+		{
 			name: "stale metric type fails",
 			mutate: func(s string) string {
-				return strings.Replace(s, "| s | Histogram | Double | Beta |", "| s | Gauge | Double | Beta |", 1)
+				return strings.Replace(s, "| s | Histogram | Double | Stable |", "| s | Gauge | Double | Stable |", 1)
 			},
 			wantSubs: `otelcol_exporter_bigquery_append_result_wait metric type = "Gauge", metadata.yaml declares "Histogram"`,
 		},
 		{
 			name: "stale monotonicity fails",
 			mutate: func(s string) string {
-				return strings.Replace(s, "| {request} | Sum | Int | false | Beta |", "| {request} | Sum | Int | true | Beta |", 1)
+				return strings.Replace(s, "| {request} | Sum | Int | false | Stable |", "| {request} | Sum | Int | true | Stable |", 1)
 			},
 			wantSubs: `otelcol_exporter_bigquery_inflight_requests monotonic = "true", metadata.yaml declares "false"`,
 		},
@@ -2933,8 +2940,8 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 			mutateMeta: func(s string) string {
 				return strings.Replace(
 					s,
-					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n      attributes: [route_mode, signal]\n",
-					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n",
+					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: stable\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n      attributes: [route_mode, signal]\n",
+					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: stable\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n",
 					1,
 				)
 			},

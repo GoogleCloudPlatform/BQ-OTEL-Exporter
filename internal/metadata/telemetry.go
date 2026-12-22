@@ -307,7 +307,7 @@ func NewTelemetryWithLevel(mp metric.MeterProvider, level configtelemetry.Level)
 	if t.TransformDuration, err = m.Float64Histogram(nameTransformDuration,
 		metric.WithDescription("Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch."),
 		metric.WithUnit("s"),
-		metric.WithExplicitBucketBoundaries(0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5)); err != nil {
+		metric.WithExplicitBucketBoundaries(0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120)); err != nil {
 		return nil, fmt.Errorf("creating %s: %w", nameTransformDuration, err)
 	}
 	return t, nil
