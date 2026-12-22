@@ -316,7 +316,9 @@ bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-pr
 **Unlabeled `v1.0.0` tables:** If a table has no `otel_schema_*` labels yet,
 set all four `otel_schema_*` labels instead of only `otel_schema_minor` and
 `otel_schema_patch` — setting only minor and patch leaves incomplete
-`otel_schema_*` labels that fail validation and exporter startup:
+`otel_schema_*` labels that fail validation and exporter startup. The same
+four-label commands also repair tables left with only `otel_schema_minor` and
+`otel_schema_patch`:
 
 ```bash
 bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'

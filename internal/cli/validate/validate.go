@@ -1410,9 +1410,13 @@ func (v *validator) createDatasetRemediation() string {
 }
 
 func (v *validator) createTableRemediation(t *tableSpec) string {
+	ddlRef := t.ddl
+	if t.contract == schema.ContractV1_1 {
+		ddlRef += "; see " + v11MigrationGuideURL
+	}
 	return fmt.Sprintf("Create the table before routing traffic: apply deploy/terraform, run the DDL in internal/schema "+
 		"(%s), or start the exporter with auto_create.tables: true (needs bigquery.tables.create). %s",
-		t.ddl, "Leave a table this deployment does not use out of the run (--signals, --quarantine=false).")
+		ddlRef, "Leave a table this deployment does not use out of the run (--signals, --quarantine=false).")
 }
 
 const v11MigrationGuideURL = schema.MigrationGuideURL + "#v100--v110"
