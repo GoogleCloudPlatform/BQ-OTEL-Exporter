@@ -52,17 +52,16 @@ var (
 		"./internal/transform",
 	}
 
-	benchmarkHTMLCommentRE          = regexp.MustCompile(`(?s)<!--.*?-->`)
-	benchmarkBlankLineRE            = regexp.MustCompile("\n[ \t]*\n")
-	benchmarkChangelogV100HeadingRE = regexp.MustCompile(`(?m)^##\s+\[1\.0\.0\](?:\s|$).*$`)
-	benchmarkChangelogV100DatedRE   = regexp.MustCompile(`^##\s+\[1\.0\.0\]\s+-\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s*$`)
+	benchmarkInlineBlockBreakRE     = regexp.MustCompile("\n(?:[ \t]*\n|[ \t]{0,3}(?:[-*+][ \t]|[0-9]+[.)][ \t]|#{1,6}[ \t]|>))")
+	benchmarkChangelogV100HeadingRE = regexp.MustCompile(`(?m)^##[ \t]+\[1\.0\.0\](?:[ \t].*)?$`)
+	benchmarkChangelogV100DatedRE   = regexp.MustCompile(`^##[ \t]+\[1\.0\.0\][ \t]+-[ \t]+([0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*$`)
 	benchmarkMeasurementDateRE      = regexp.MustCompile(`(?i)measurement\s+date[^0-9\n]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
 	benchmarkCoverageRowRE          = regexp.MustCompile("(?m)^\\|\\s*`([^`]+)`\\s*\\|\\s*`?([0-9]+(?:\\.[0-9]+)?)%`?\\s*\\|\\s*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\s*\\|")
 	benchmarkAggregateRowRE         = regexp.MustCompile("(?m)^\\|\\s*\\*\\*Aggregate[^|]*\\|\\s*\\*\\*`?([0-9]+(?:\\.[0-9]+)?)%`?\\*\\*\\s*\\|\\s*\\*\\*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\*\\*\\s*\\|")
 	benchmarkReadmeAggCovRE         = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?)%`\\s+aggregate")
 	benchmarkReadmeStmtCountRE      = regexp.MustCompile("`([0-9,]+)\\s*/\\s*([0-9,]+)`\\s+statements")
 	benchmarkReadmeCovRangeRE       = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?)%`[–-]`([0-9]+(?:\\.[0-9]+)?)%`")
-	benchmarkOutreachCovHeadingRE   = regexp.MustCompile(`(?m)^## Core library test coverage for contrib review\s*$`)
+	benchmarkOutreachCovHeadingRE   = regexp.MustCompile(`(?m)^## Core library test coverage for contrib review[ \t]*$`)
 	benchmarkMDLinkStripRE          = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 )
 
@@ -79,18 +78,53 @@ var benchmarkDocForbiddenPatterns = []struct {
 	{label: "local scratch or hidden directory", re: regexp.MustCompile(`(?i)/scratch/|/\.[a-z0-9_-]+/`)},
 }
 
-// benchmarkVisibleProse returns the Markdown prose outside both backtick and
-// tilde fenced code blocks and outside HTML comments so commented-out or
-// fenced snippets cannot spoof freshness dates, coverage tables, or links.
+// benchmarkStripHTMLComments removes CommonMark HTML comments outside fenced
+// code blocks, indented code blocks, and inline code spans by delegating to
+// package repocheck's CommonMark block/comment walker (dfxWalkComments):
+//   - Fenced code blocks (``` or ~~~, including inside blockquotes and lists)
+//     are preserved verbatim unless hidden by an enclosing HTML comment.
+//   - Line-start HTML comment blocks (up to 3 leading spaces before "<!--")
+//     hide subsequent lines until "-->" (or container close / EOF if unclosed),
+//     while self-closing "<!-->" and "<!--->" close on the opening line.
+//   - Mid-paragraph "<!--" outside matched (including multi-line) CommonMark
+//     backtick code spans strips only when closed by "-->" within the same
+//     CommonMark paragraph (never crossing ATX headings, lists, blockquotes,
+//     thematic breaks, fences, or blank lines).
+func benchmarkStripHTMLComments(doc string) string {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	walked := dfxWalkComments(lines, false, false, true)
+	out := make([]string, len(walked))
+	for i, w := range walked {
+		out[i] = w.visible
+	}
+	return strings.Join(out, "\n")
+}
+
+// benchmarkVisibleProse returns Markdown prose outside fenced and indented
+// code blocks and outside CommonMark HTML comments in a single pass via
+// dfxWalkComments, so commented-out or code-block snippets cannot spoof
+// freshness dates, coverage tables, or links and container-scoped fences
+// (blockquotes, list items) cannot hide prose or expose commented blocks.
 func benchmarkVisibleProse(doc string) string {
-	unfenced := markdownUnfencedText(docsNormalizeEOL(doc))
-	return benchmarkHTMLCommentRE.ReplaceAllString(unfenced, "")
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	walked := dfxWalkComments(lines, false, false, true)
+	out := make([]string, len(walked))
+	for i, w := range walked {
+		switch w.step.kind {
+		case dfxEventFenceOpen, dfxEventFenceLine, dfxEventFenceClose, dfxEventIndentedCode:
+			out[i] = ""
+		default:
+			out[i] = w.visible
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // stripInlineCodeSpans removes Markdown inline code spans (`...`, “...“, etc.)
-// per CommonMark backtick-run matching without pairing across blank lines
-// ("\n[ \t]*\n"), so backtick-wrapped link syntax is not counted as an active
-// link and an unclosed backtick cannot swallow later paragraphs.
+// per CommonMark backtick-run matching without pairing across blank lines or
+// block boundaries (adjacent list items, headings, blockquotes), so
+// backtick-wrapped link syntax is not counted as an active link and an
+// unclosed backtick cannot swallow later paragraphs or list items.
 func stripInlineCodeSpans(s string) string {
 	var out strings.Builder
 	out.Grow(len(s))
@@ -107,7 +141,7 @@ func stripInlineCodeSpans(s string) string {
 		}
 		delim := s[i:runEnd]
 		paraLimit := len(s)
-		if loc := benchmarkBlankLineRE.FindStringIndex(s[runEnd:]); loc != nil {
+		if loc := benchmarkInlineBlockBreakRE.FindStringIndex(s[runEnd:]); loc != nil {
 			paraLimit = runEnd + loc[0]
 		}
 		search := runEnd
@@ -290,6 +324,24 @@ type coverageSummary struct {
 	maxPctText string
 }
 
+// meetsCoverageFloor reports whether the exact statement ratio covered/total
+// meets floorPct (in [0, 100]), matching tools/internal/covercheck's raw-ratio
+// floor check rather than comparing rounded display percentages (e.g.,
+// 79,995 / 100,000 displays as 80.00% yet is strictly below an 80% floor).
+func meetsCoverageFloor(covered, total int, floorPct float64) bool {
+	if total <= 0 || covered < 0 || covered > total {
+		return false
+	}
+	if math.Trunc(floorPct) == floorPct && floorPct >= 0 && floorPct <= 100 {
+		floorInt := int64(floorPct)
+		c, t := int64(covered), int64(total)
+		if c <= math.MaxInt64/100 && t <= math.MaxInt64/100 {
+			return c*100 >= t*floorInt
+		}
+	}
+	return float64(covered)*100.0 >= float64(total)*floorPct
+}
+
 func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (coverageSummary, []string) {
 	visible := benchmarkVisibleProse(doc)
 	found := map[string]coverageRowStats{}
@@ -334,8 +386,8 @@ func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (cove
 			probs = append(probs, fmt.Sprintf("%s coverage table is missing canonical core package %q", relPath, pkg))
 			continue
 		}
-		if st.pct < ciCoverageFloorPercent {
-			probs = append(probs, fmt.Sprintf("%s reports %s coverage %.2f%%, below %.2f%% floor", relPath, pkg, st.pct, ciCoverageFloorPercent))
+		if !meetsCoverageFloor(st.covered, st.total, ciCoverageFloorPercent) || st.pct < ciCoverageFloorPercent {
+			probs = append(probs, fmt.Sprintf("%s reports %s coverage %.2f%%, below %.2f%% floor (%d / %d)", relPath, pkg, st.pct, ciCoverageFloorPercent, st.covered, st.total))
 		}
 		if st.pct < minPct {
 			minPct = st.pct
@@ -348,10 +400,15 @@ func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (cove
 		sumCovered += st.covered
 		sumTotal += st.total
 	}
+	var unexpected []string
 	for pkg := range found {
 		if !expectedSet[pkg] {
-			probs = append(probs, fmt.Sprintf("%s coverage table contains unexpected package %q", relPath, pkg))
+			unexpected = append(unexpected, pkg)
 		}
+	}
+	slices.Sort(unexpected)
+	for _, pkg := range unexpected {
+		probs = append(probs, fmt.Sprintf("%s coverage table contains unexpected package %q", relPath, pkg))
 	}
 
 	summary := coverageSummary{
@@ -383,8 +440,8 @@ func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (cove
 		probs = append(probs, fmt.Sprintf("%s has invalid Aggregate covered/total statements %s / %s", relPath, aggMatches[0][2], aggMatches[0][3]))
 		return summary, probs
 	}
-	if aggPct < ciCoverageFloorPercent {
-		probs = append(probs, fmt.Sprintf("%s reports Aggregate coverage %.2f%%, below %.2f%% floor", relPath, aggPct, ciCoverageFloorPercent))
+	if !meetsCoverageFloor(aggCovered, aggTotal, ciCoverageFloorPercent) || aggPct < ciCoverageFloorPercent {
+		probs = append(probs, fmt.Sprintf("%s reports Aggregate coverage %.2f%%, below %.2f%% floor (%d / %d)", relPath, aggPct, ciCoverageFloorPercent, aggCovered, aggTotal))
 	}
 	if sumTotal > 0 {
 		if aggCovered != sumCovered || aggTotal != sumTotal {
@@ -398,18 +455,18 @@ func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (cove
 	return summary, probs
 }
 
-// extractCovercheckCommands extracts every `go run ./tools/internal/covercheck ...`
-// command from uncommented fenced shell code blocks (joining trailing `\`
-// continuations).
-func extractCovercheckCommands(doc string) [][]string {
-	var cmds [][]string
-	uncommented := benchmarkHTMLCommentRE.ReplaceAllString(docsNormalizeEOL(doc), "")
+// extractFencedShellCommands extracts every shell command line (joining
+// trailing `\` continuations) from uncommented fenced code blocks whose
+// trimmed text starts with prefix.
+func extractFencedShellCommands(doc, prefix string) []string {
+	var cmds []string
+	uncommented := benchmarkStripHTMLComments(doc)
 	blocks, _ := tsExtractCodeBlocks(uncommented)
 	for _, block := range blocks {
 		lines := strings.Split(docsNormalizeEOL(block.body), "\n")
 		for i := 0; i < len(lines); i++ {
 			trimmed := strings.TrimSpace(lines[i])
-			if !strings.HasPrefix(trimmed, "go run ./tools/internal/covercheck") {
+			if !strings.HasPrefix(trimmed, prefix) {
 				continue
 			}
 			var combined strings.Builder
@@ -427,21 +484,72 @@ func extractCovercheckCommands(doc string) [][]string {
 					break
 				}
 			}
-			cmds = append(cmds, strings.Fields(combined.String()))
+			cmds = append(cmds, combined.String())
 		}
 	}
 	return cmds
 }
 
 func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []string {
-	cmds := extractCovercheckCommands(doc)
-	if len(cmds) == 0 {
-		return []string{fmt.Sprintf("%s is missing a fenced `go run ./tools/internal/covercheck ...` reproduction command", relPath)}
-	}
 	var probs []string
-	for idx, fields := range cmds {
+
+	// Validate the `go test ... -coverprofile=...` coverage producer command(s)
+	// so the producer covers every required package, uses literal "." / "./"
+	// paths, and writes to the same profile path that covercheck reads.
+	var producers []goTestInvocation
+	for _, raw := range extractFencedShellCommands(doc, "go test") {
+		inv, ok := parseGoTestInvocation(raw, false)
+		if !ok || strings.TrimSpace(inv.coverProfile) == "" {
+			continue
+		}
+		producers = append(producers, inv)
+	}
+	producerProfiles := map[string]bool{}
+	if len(producers) == 0 {
+		probs = append(probs, fmt.Sprintf("%s is missing a fenced `go test ... -coverprofile=...` coverage producer command", relPath))
+	}
+	for idx, inv := range producers {
+		profile := strings.TrimSpace(inv.coverProfile)
+		producerProfiles[profile] = true
+		if !inv.race {
+			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must pass -race", relPath, idx+1))
+		}
+		if inv.hasCoverPkg {
+			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must not pass -coverpkg", relPath, idx+1))
+		}
+		if inv.hasOutputDir {
+			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must not pass -outputdir", relPath, idx+1))
+		}
+		if inv.hasRun || inv.hasSkip || inv.disallowedFlag != "" {
+			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must run unfiltered tests (no -run, -skip, or disallowed flags)", relPath, idx+1))
+		}
+		for _, pkg := range inv.packages {
+			if pkg != "." && !strings.HasPrefix(pkg, "./") {
+				probs = append(probs, fmt.Sprintf("%s coverage producer command #%d package argument %q must be \".\" or start with \"./\"", relPath, idx+1, pkg))
+			}
+		}
+		for _, reqPkg := range expectedPkgs {
+			if !goPackagePatternsMatch(inv.packages, ciPackageDir(reqPkg)) {
+				probs = append(probs, fmt.Sprintf("%s coverage producer command #%d does not cover required core package %q", relPath, idx+1, reqPkg))
+			}
+		}
+	}
+
+	sortedProducerProfiles := make([]string, 0, len(producerProfiles))
+	for p := range producerProfiles {
+		sortedProducerProfiles = append(sortedProducerProfiles, p)
+	}
+	slices.Sort(sortedProducerProfiles)
+
+	cmds := extractFencedShellCommands(doc, "go run ./tools/internal/covercheck")
+	if len(cmds) == 0 {
+		probs = append(probs, fmt.Sprintf("%s is missing a fenced `go run ./tools/internal/covercheck ...` reproduction command", relPath))
+		return probs
+	}
+	for idx, raw := range cmds {
+		fields := shellWords(raw)
 		if len(fields) < 3 || fields[0] != "go" || fields[1] != "run" || fields[2] != "./tools/internal/covercheck" {
-			probs = append(probs, fmt.Sprintf("%s covercheck command #%d has unexpected prefix %q", relPath, idx+1, strings.Join(fields, " ")))
+			probs = append(probs, fmt.Sprintf("%s covercheck command #%d has unexpected prefix %q", relPath, idx+1, raw))
 			continue
 		}
 		flags, pkgs, err := parseCICoverageCheckArgs(fields[3:])
@@ -449,26 +557,32 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d has invalid arguments: %v", relPath, idx+1, err))
 			continue
 		}
-		if strings.TrimSpace(flags["profile"]) == "" {
+		profile := strings.TrimSpace(flags["profile"])
+		if profile == "" {
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d must set -profile", relPath, idx+1))
+		} else if len(producerProfiles) > 0 && !producerProfiles[profile] {
+			probs = append(probs, fmt.Sprintf("%s covercheck command #%d -profile=%q does not match go test -coverprofile (%s)", relPath, idx+1, profile, strings.Join(sortedProducerProfiles, ", ")))
 		}
 		minRaw, ok := flags["min"]
 		if !ok {
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d must set -min", relPath, idx+1))
 		} else {
 			minVal, err := strconv.ParseFloat(minRaw, 64)
-			if err != nil || minVal < ciCoverageFloorPercent {
+			if err != nil || math.IsNaN(minVal) || minVal < ciCoverageFloorPercent || minVal > 100 {
 				probs = append(probs, fmt.Sprintf("%s covercheck command #%d has -min=%q below %.2f", relPath, idx+1, minRaw, ciCoverageFloorPercent))
 			}
 		}
 		seen := map[string]bool{}
 		for _, pkg := range pkgs {
-			normPkg := normalizeCoreCoveragePkg(pkg)
-			if seen[normPkg] {
+			if pkg != "." && (!strings.HasPrefix(pkg, "./") || !isCleanPackageDir(pkg[2:])) {
+				probs = append(probs, fmt.Sprintf("%s covercheck command #%d package argument %q must be \".\" or a clean \"./\"-prefixed path", relPath, idx+1, pkg))
+				continue
+			}
+			if seen[pkg] {
 				probs = append(probs, fmt.Sprintf("%s covercheck command #%d repeats package %q", relPath, idx+1, pkg))
 				continue
 			}
-			seen[normPkg] = true
+			seen[pkg] = true
 		}
 		for _, reqPkg := range expectedPkgs {
 			if !seen[reqPkg] {
@@ -549,9 +663,9 @@ func bqfakeThreeSignalParityProblems(relPath, doc string) []string {
 	return probs
 }
 
-func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (coverageSummary, []string) {
+func v100BenchmarkDocProblems(doc string, freshnessRef time.Time, expectedPkgs []string) (coverageSummary, []string) {
 	norm := docsNormalizeEOL(doc)
-	uncommented := benchmarkHTMLCommentRE.ReplaceAllString(norm, "")
+	uncommented := benchmarkStripHTMLComments(norm)
 	visible := benchmarkVisibleProse(norm)
 	lowerVisible := strings.ToLower(visible)
 	var probs []string
@@ -605,9 +719,9 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (coverageSumma
 	}
 
 	probs = append(probs, benchmarkDocFreshnessProblems(v100BenchmarkDocRelPath, norm, freshnessRef)...)
-	summary, covProbs := coreCoverageTableProblems(v100BenchmarkDocRelPath, norm, v100MeasuredCoreCoveragePackages)
+	summary, covProbs := coreCoverageTableProblems(v100BenchmarkDocRelPath, norm, expectedPkgs)
 	probs = append(probs, covProbs...)
-	probs = append(probs, covercheckCommandProblems(v100BenchmarkDocRelPath, norm, v100MeasuredCoreCoveragePackages)...)
+	probs = append(probs, covercheckCommandProblems(v100BenchmarkDocRelPath, norm, expectedPkgs)...)
 	probs = append(probs, bqfakeThreeSignalParityProblems(v100BenchmarkDocRelPath, norm)...)
 
 	hasOfflineTerm := strings.Contains(lowerVisible, "offline") && (strings.Contains(lowerVisible, "microbenchmark") || strings.Contains(lowerVisible, "bqfake"))
@@ -725,7 +839,7 @@ func benchmarkRelativeLinkProblems(repoRoot, docRel, markdown string) []string {
 	return probs
 }
 
-func benchmarkOutreachCoverageProblems(outreach string, expected coverageSummary) []string {
+func benchmarkOutreachCoverageProblems(outreach string, expected coverageSummary, expectedPkgs []string) []string {
 	visible := benchmarkVisibleProse(outreach)
 	links := markdownLinksOutsideCodeFences(outreach)
 	var probs []string
@@ -735,9 +849,9 @@ func benchmarkOutreachCoverageProblems(outreach string, expected coverageSummary
 	if !links["../benchmarks/v1.0.0-performance-envelope.md"] {
 		probs = append(probs, fmt.Sprintf("%s must link ../benchmarks/v1.0.0-performance-envelope.md via Markdown link outside code fences", outreachGovernanceDocRelPath))
 	}
-	got, covProbs := coreCoverageTableProblems(outreachGovernanceDocRelPath, outreach, v100MeasuredCoreCoveragePackages)
+	got, covProbs := coreCoverageTableProblems(outreachGovernanceDocRelPath, outreach, expectedPkgs)
 	probs = append(probs, covProbs...)
-	for _, pkg := range v100MeasuredCoreCoveragePackages {
+	for _, pkg := range expectedPkgs {
 		wantRow, wantOK := expected.rows[pkg]
 		gotRow, gotOK := got.rows[pkg]
 		if !wantOK || !gotOK {
@@ -771,8 +885,8 @@ func benchmarkReadmeProblems(readme string, expected coverageSummary, expectedLi
 	if !links[v010BenchmarkDocRelPath] {
 		probs = append(probs, fmt.Sprintf("README.md must retain Markdown link to historical %s outside code fences", v010BenchmarkDocRelPath))
 	}
-	pkgToken := fmt.Sprintf("%d canonical core", expectedLivePkgCount)
-	if !strings.Contains(strings.ToLower(visible), pkgToken) {
+	pkgCountRE := regexp.MustCompile(fmt.Sprintf(`(?i)(?:^|[^0-9A-Za-z])%d[ \t]+canonical[ \t]+core\b`, expectedLivePkgCount))
+	if !pkgCountRE.MatchString(visible) {
 		probs = append(probs, fmt.Sprintf("README.md must document the %d canonical core library packages in visible prose", expectedLivePkgCount))
 	}
 	aggMatches := benchmarkReadmeAggCovRE.FindAllStringSubmatch(visible, -1)
@@ -835,7 +949,7 @@ func TestBenchmarkDocs(t *testing.T) {
 	}
 
 	v100Doc := testsupport.ReadRepoText(t, v100BenchmarkDocRelPath)
-	summary, v100Probs := v100BenchmarkDocProblems(v100Doc, freshnessRef)
+	summary, v100Probs := v100BenchmarkDocProblems(v100Doc, freshnessRef, v100MeasuredCoreCoveragePackages)
 	for _, p := range v100Probs {
 		t.Error(p)
 	}
@@ -852,11 +966,12 @@ func TestBenchmarkDocs(t *testing.T) {
 	}
 
 	outreach := testsupport.ReadRepoText(t, outreachGovernanceDocRelPath)
-	for _, p := range benchmarkOutreachCoverageProblems(outreach, summary) {
+	for _, p := range benchmarkOutreachCoverageProblems(outreach, summary, v100MeasuredCoreCoveragePackages) {
 		t.Error(p)
 	}
 	// Verify every relative link and GitHub heading anchor across the full
-	// outreach document in one pass (covering the coverage section as well).
+	// outreach document (using full-doc anchor resolution so valid intra-doc
+	// links to any heading in the file resolve cleanly).
 	for _, p := range benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, outreach) {
 		t.Error(p)
 	}
@@ -922,6 +1037,11 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `metrics` | 1 |",
 		"### 5.1 Reproduction Commands",
 		"```bash",
+		"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out \\",
+		"  . ./internal/bigquery ./internal/clientinfo ./internal/googlehttp \\",
+		"  ./internal/metadata ./internal/offload ./internal/otlpjson \\",
+		"  ./internal/protoenc ./internal/redact ./internal/schema ./internal/transform",
+		"",
 		"go run ./tools/internal/covercheck \\",
 		"  -profile=/tmp/core-coverage.out \\",
 		"  -min=80 \\",
@@ -942,12 +1062,12 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |",
 		"| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |",
 	}, "\n")
-	summary, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate)
+	summary, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages)
 	if len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc produced unexpected problems: %v", probs)
 	}
 	// Boundary check: 29 days old is strictly < 30 days and must pass.
-	if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate.AddDate(0, 0, 29)); len(probs) != 0 {
+	if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate.AddDate(0, 0, 29), v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc at 29-day boundary rejected unexpectedly: %v", probs)
 	}
 
@@ -963,7 +1083,22 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		}
 	})
 	t.Run("changelog/commented_and_fenced_v1.0.0_ignored", func(t *testing.T) {
-		untaggedChangelog := "# Changelog\n\n<!-- ## [1.0.0] -->\n```markdown\n## [1.0.0]\n```\n## [Unreleased]\n"
+		untaggedChangelog := strings.Join([]string{
+			"# Changelog",
+			"",
+			"<!-- ## [1.0.0] -->",
+			"<!--",
+			"## [1.0.0] - 2027-01-15",
+			"-->",
+			"```markdown",
+			"## [1.0.0] - 2027-01-16",
+			"```",
+			"~~~markdown",
+			"## [1.0.0] - 2027-01-17",
+			"~~~",
+			"## [Unreleased]",
+			"",
+		}, "\n")
 		ref, err := v100BenchmarkFreshnessRef(untaggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -972,13 +1107,52 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			t.Fatalf("got ref %s, want %s", ref.Format(time.DateOnly), v100BenchmarkReleaseRefDate.Format(time.DateOnly))
 		}
 	})
+	t.Run("changelog/multiline_split_heading_not_matched", func(t *testing.T) {
+		// "##\n[1.0.0] - 2027-02-01" is not a valid single-line H2 heading and
+		// must not spoof a release date.
+		splitHeading := "# Changelog\n\n##\n[1.0.0] - 2027-02-01\n"
+		ref, err := v100BenchmarkFreshnessRef(splitHeading)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ref.Equal(v100BenchmarkReleaseRefDate) {
+			t.Fatalf("got ref %s, want fallback %s", ref.Format(time.DateOnly), v100BenchmarkReleaseRefDate.Format(time.DateOnly))
+		}
+	})
+	t.Run("changelog/unclosed_mid_paragraph_comment_does_not_swallow_heading", func(t *testing.T) {
+		// In CommonMark, an ATX heading interrupts the preceding paragraph, so
+		// an unmatched mid-paragraph "<!--" must not pair with a later "-->"
+		// and hide the rendered ## [1.0.0] heading.
+		cl := "# Changelog\nIntro note with literal <!-- marker\n## [1.0.0] - 2027-03-01\n- Entry mentioning `-->` token.\n"
+		ref, err := v100BenchmarkFreshnessRef(cl)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC)
+		if !ref.Equal(want) {
+			t.Fatalf("got ref %s, want %s", ref.Format(time.DateOnly), want.Format(time.DateOnly))
+		}
+	})
+	t.Run("changelog/leading_html_comment_before_heading_not_atx_heading", func(t *testing.T) {
+		// CommonMark renders "<!-- c -->## [1.0.0] - 2027-03-01" as a Type 2
+		// HTML block rather than an ATX heading; column preservation keeps it
+		// from spoofing a column-0 release heading.
+		cl := "# Changelog\n\n<!-- c -->## [1.0.0] - 2027-03-01\n"
+		ref, err := v100BenchmarkFreshnessRef(cl)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ref.Equal(v100BenchmarkReleaseRefDate) {
+			t.Fatalf("got ref %s, want fallback %s", ref.Format(time.DateOnly), v100BenchmarkReleaseRefDate.Format(time.DateOnly))
+		}
+	})
 	t.Run("changelog/v1.0.0_within_30d_passes", func(t *testing.T) {
 		taggedChangelog := "# Changelog\n\n## [1.0.0] - 2027-01-20\n"
 		ref, err := v100BenchmarkFreshnessRef(taggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); len(probs) != 0 {
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected 29-day CHANGELOG release anchor to pass, got: %v", probs)
 		}
 	})
@@ -988,7 +1162,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); !hasProblemContaining(probs, "days old relative to 2027-02-01") {
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "days old relative to 2027-02-01") {
 			t.Fatalf("expected stale benchmark failure for 2027-02-01, got: %v", probs)
 		}
 	})
@@ -998,7 +1172,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); !hasProblemContaining(probs, "30 days old relative to 2027-01-21") {
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "30 days old relative to 2027-01-21") {
 			t.Fatalf("expected 30-day stale benchmark failure for 2027-01-21, got: %v", probs)
 		}
 	})
@@ -1006,8 +1180,12 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		name      string
 		changelog string
 		want      string
+		forbid    string
 	}{
 		{name: "missing_date", changelog: "# Changelog\n\n## [1.0.0]\n", want: "without a valid ' - YYYY-MM-DD'"},
+		{name: "missing_date_followed_by_subheading", changelog: "# Changelog\n\n## [1.0.0]\n### Added\n", want: "without a valid ' - YYYY-MM-DD'", forbid: "### Added"},
+		{name: "date_on_next_line", changelog: "# Changelog\n\n## [1.0.0]\n- 2026-12-22\n", want: "without a valid ' - YYYY-MM-DD'"},
+		{name: "date_on_next_line_lone_cr", changelog: "# Changelog\r## [1.0.0]\r- 2026-12-22\r", want: "without a valid ' - YYYY-MM-DD'"},
 		{name: "en_dash", changelog: "# Changelog\n\n## [1.0.0] – 2027-01-10\n", want: "without a valid ' - YYYY-MM-DD'"},
 		{name: "malformed_date", changelog: "# Changelog\n\n## [1.0.0] - 2027-13-40\n", want: "invalid 1.0.0 release date"},
 	} {
@@ -1015,6 +1193,9 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			_, err := v100BenchmarkFreshnessRef(badCL.changelog)
 			if err == nil || !strings.Contains(err.Error(), badCL.want) {
 				t.Fatalf("v100BenchmarkFreshnessRef(%s) = %v, want error containing %q", badCL.name, err, badCL.want)
+			}
+			if badCL.forbid != "" && strings.Contains(err.Error(), badCL.forbid) {
+				t.Fatalf("v100BenchmarkFreshnessRef(%s) error %q unexpectedly swallowed %q", badCL.name, err.Error(), badCL.forbid)
 			}
 		})
 	}
@@ -1044,22 +1225,130 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |",
 		"| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |",
 	}, "\n")
-	if probs := benchmarkOutreachCoverageProblems(validOutreach, summary); len(probs) != 0 {
+	if probs := benchmarkOutreachCoverageProblems(validOutreach, summary, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 		t.Fatalf("synthetic validOutreach produced unexpected problems: %v", probs)
 	}
 
-	// Verify dated 11-package snapshots stay green if live ciCoreCoveragePackages
-	// grows to 12 packages, while README's live package-count check catches drift.
+	// Verify dated 11-package snapshots stay green when validated against their
+	// pinned measured package list, fail closed if passed a larger future live
+	// list, and README's live package-count check catches drift to 12 packages.
 	t.Run("decoupled_dated_snapshots_from_live_core_packages", func(t *testing.T) {
 		futureLivePkgs := append(slices.Clone(v100MeasuredCoreCoveragePackages), "./internal/future")
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate); len(probs) != 0 {
-			t.Fatalf("dated v1.0.0 doc unexpectedly failed: %v", probs)
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("dated v1.0.0 doc unexpectedly failed for pinned measured packages: %v", probs)
 		}
-		if probs := benchmarkOutreachCoverageProblems(validOutreach, summary); len(probs) != 0 {
-			t.Fatalf("dated outreach snapshot unexpectedly failed: %v", probs)
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, futureLivePkgs); !hasProblemContaining(probs, `missing canonical core package "./internal/future"`) {
+			t.Fatalf("expected v1.0.0 doc check to fail when passed futureLivePkgs, got: %v", probs)
+		}
+		if probs := benchmarkOutreachCoverageProblems(validOutreach, summary, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("dated outreach snapshot unexpectedly failed for pinned measured packages: %v", probs)
+		}
+		if probs := benchmarkOutreachCoverageProblems(validOutreach, summary, futureLivePkgs); !hasProblemContaining(probs, `missing canonical core package "./internal/future"`) {
+			t.Fatalf("expected outreach snapshot check to fail when passed futureLivePkgs, got: %v", probs)
 		}
 		if probs := benchmarkReadmeProblems(validReadme, summary, len(futureLivePkgs)); !hasProblemContaining(probs, "12 canonical core library packages") {
 			t.Fatalf("expected README live package-count check to require 12 packages, got: %v", probs)
+		}
+	})
+
+	// Verify raw-ratio coverage floor enforcement (covered*100 >= total*floor),
+	// including boundary ratios whose rounded 2-decimal display equals 80.00%.
+	t.Run("coverage/raw_ratio_floor_boundaries", func(t *testing.T) {
+		onePkg := []string{"."}
+		makeTable := func(pct string, cov, tot string) string {
+			return fmt.Sprintf(
+				"| `.` | `%s%%` | `%s / %s` | `ok` |\n| **Aggregate (1 core package)** | **`%s%%`** | **`%s / %s`** | **`ok`** |\n",
+				pct, cov, tot, pct, cov, tot,
+			)
+		}
+		// 7,999 / 10,000 = 79.99% -> strictly below 80% floor.
+		if _, probs := coreCoverageTableProblems("boundary.md", makeTable("79.99", "7,999", "10,000"), onePkg); !hasProblemContaining(probs, "below 80.00% floor (7999 / 10000)") {
+			t.Fatalf("expected 7999/10000 to fail floor, got: %v", probs)
+		}
+		// 79,995 / 100,000 displays as 80.00% (within 0.02% tolerance) yet its
+		// raw ratio is 79.995% < 80% and must fail both per-package and Aggregate checks.
+		_, probs := coreCoverageTableProblems("boundary.md", makeTable("80.00", "79,995", "100,000"), onePkg)
+		if !hasProblemContaining(probs, "reports . coverage 80.00%, below 80.00% floor (79995 / 100000)") {
+			t.Fatalf("expected 79995/100000 per-package row to fail raw-ratio floor, got: %v", probs)
+		}
+		if !hasProblemContaining(probs, "reports Aggregate coverage 80.00%, below 80.00% floor (79995 / 100000)") {
+			t.Fatalf("expected 79995/100000 Aggregate row to fail raw-ratio floor, got: %v", probs)
+		}
+		// 80,000 / 100,000 = 80.00% exact boundary -> passes cleanly.
+		if _, probs := coreCoverageTableProblems("boundary.md", makeTable("80.00", "80,000", "100,000"), onePkg); len(probs) != 0 {
+			t.Fatalf("expected exact 80000/100000 boundary to pass, got: %v", probs)
+		}
+		// Standalone meetsCoverageFloor invariants (including covered > total).
+		for _, tc := range []struct {
+			name    string
+			covered int
+			total   int
+			floor   float64
+			want    bool
+		}{
+			{name: "covered_exceeds_total", covered: 101, total: 100, floor: 80, want: false},
+			{name: "negative_covered", covered: -1, total: 100, floor: 80, want: false},
+			{name: "zero_total", covered: 0, total: 0, floor: 80, want: false},
+			{name: "nan_floor", covered: 80, total: 100, floor: math.NaN(), want: false},
+			{name: "below_floor_rounds_to_80", covered: 79995, total: 100000, floor: 80, want: false},
+			{name: "exact_80_floor", covered: 80000, total: 100000, floor: 80, want: true},
+			{name: "max_int_no_overflow", covered: math.MaxInt, total: math.MaxInt, floor: 80, want: true},
+		} {
+			if got := meetsCoverageFloor(tc.covered, tc.total, tc.floor); got != tc.want {
+				t.Fatalf("meetsCoverageFloor(%d, %d, %v) [%s] = %v, want %v", tc.covered, tc.total, tc.floor, tc.name, got, tc.want)
+			}
+		}
+	})
+
+	// Verify unexpected coverage table package errors are reported in deterministic sorted order.
+	t.Run("coverage/unexpected_packages_sorted", func(t *testing.T) {
+		doc := strings.Join([]string{
+			"| `.` | `90.00%` | `90 / 100` | `ok` |",
+			"| `./internal/zeta` | `90.00%` | `90 / 100` | `ok` |",
+			"| `./internal/alpha` | `90.00%` | `90 / 100` | `ok` |",
+			"| **Aggregate (1 core package)** | **`90.00%`** | **`90 / 100`** | **`ok`** |",
+		}, "\n")
+		_, probs := coreCoverageTableProblems("unexpected.md", doc, []string{"."})
+		want := []string{
+			`unexpected.md coverage table contains unexpected package "./internal/alpha"`,
+			`unexpected.md coverage table contains unexpected package "./internal/zeta"`,
+		}
+		if !slices.Equal(probs, want) {
+			t.Fatalf("unexpected package order = %v, want sorted %v", probs, want)
+		}
+	})
+
+	// Verify HTML comments inside separate code fences do not swallow intervening
+	// prose or commands, while an unclosed line-start HTML comment hides the rest
+	// of the document.
+	t.Run("html_comments/fences_and_unclosed_block", func(t *testing.T) {
+		withFencedComments := validV100Doc + "\n```xml\n<!-- opening inside fence\n```\nVisible prose between fences.\n```xml\nclosing inside fence -->\n```\n"
+		if _, probs := v100BenchmarkDocProblems(withFencedComments, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected HTML comment markers inside separate fences not to break valid doc, got: %v", probs)
+		}
+		between := "```xml\n<!--\n```\nKeepThisToken\n```xml\n-->\n```\n"
+		if !strings.Contains(benchmarkVisibleProse(between), "KeepThisToken") {
+			t.Fatalf("benchmarkVisibleProse swallowed prose between fenced comment markers: %q", benchmarkVisibleProse(between))
+		}
+		unclosed := "# Title\n<!--\nMeasurement Date: `2026-12-22`\n"
+		if probs := benchmarkDocFreshnessProblems("unclosed.md", unclosed, v100BenchmarkReleaseRefDate); !hasProblemContaining(probs, "missing an ISO Measurement Date") {
+			t.Fatalf("expected unclosed line-start HTML comment to hide Measurement Date, got: %v", probs)
+		}
+		// An unclosed fenced block inside a list item closes when the list
+		// item ends, so a following top-level HTML comment must still hide a
+		// commented-out Aggregate row.
+		listFenceThenComment := strings.Join([]string{
+			"- Example snippet:",
+			"  ```bash",
+			"  echo hi",
+			"<!--",
+			"| **Aggregate (1 core package)** | **`90.00%`** | **`90 / 100`** | **`ok`** |",
+			"-->",
+			"| `.` | `90.00%` | `90 / 100` | `ok` |",
+			"",
+		}, "\n")
+		if _, probs := coreCoverageTableProblems("list-fence.md", listFenceThenComment, []string{"."}); !hasProblemContaining(probs, "missing an Aggregate row") {
+			t.Fatalf("expected commented-out Aggregate row after unclosed list-item fence to stay hidden, got: %v", probs)
 		}
 	})
 
@@ -1152,7 +1441,11 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range docMutants {
 		t.Run("doc/"+tc.name, func(t *testing.T) {
-			probs := benchmarkDocProblems(tc.mutate(validDoc))
+			mutated := tc.mutate(validDoc)
+			if mutated == validDoc {
+				t.Fatalf("benchmarkDocProblems mutant %q did not change fixture", tc.name)
+			}
+			probs := benchmarkDocProblems(mutated)
 			if !hasProblemContaining(probs, tc.wantSubstr) {
 				t.Fatalf("benchmarkDocProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
@@ -1232,8 +1525,8 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				s = strings.Replace(
 					s,
-					"### 5.1 Reproduction Commands\n```bash\ngo run ./tools/internal/covercheck",
-					"### 5.1 Reproduction Commands\n<!--\n```bash\ngo run ./tools/internal/covercheck",
+					"### 5.1 Reproduction Commands\n```bash\ngo test -race -cover",
+					"### 5.1 Reproduction Commands\n<!--\n```bash\ngo test -race -cover",
 					1,
 				)
 				return strings.Replace(
@@ -1245,14 +1538,87 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
+			name:       "coverage producer command missing -coverprofile",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "missing a fenced `go test ... -coverprofile=...` coverage producer command",
+			mutate: func(s string) string {
+				return strings.Replace(s, " -coverprofile=/tmp/core-coverage.out", "", 1)
+			},
+		},
+		{
+			name:       "coverage producer command drops -race",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "coverage producer command #1 must pass -race",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover", "go test -cover", 1)
+			},
+		},
+		{
+			name:       "coverage producer command passes -coverpkg",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "coverage producer command #1 must not pass -coverpkg",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover", "go test -race -cover -coverpkg=./...", 1)
+			},
+		},
+		{
+			name:       "coverage producer command passes -outputdir",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "coverage producer command #1 must not pass -outputdir",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover", "go test -race -cover -outputdir=/tmp", 1)
+			},
+		},
+		{
+			name:       "coverage producer command filters tests with -run",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "coverage producer command #1 must run unfiltered tests",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover", "go test -race -cover -run=TestSmoke", 1)
+			},
+		},
+		{
+			name:       "coverage producer command drops required core package",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `coverage producer command #1 does not cover required core package "./internal/protoenc"`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "./internal/protoenc ./internal/redact", "./internal/redact", 1)
+			},
+		},
+		{
+			name:       "coverage producer command drops ./ prefix",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `coverage producer command #1 package argument "internal/bigquery" must be "." or start with "./"`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-coverprofile=/tmp/core-coverage.out \\\n  . ./internal/bigquery", "-coverprofile=/tmp/core-coverage.out \\\n  . internal/bigquery", 1)
+			},
+		},
+		{
+			name:       "coverage producer and covercheck profile path mismatch",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `covercheck command #1 -profile="/tmp/other-coverage.out" does not match go test -coverprofile (/tmp/core-coverage.out)`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-profile=/tmp/core-coverage.out", "-profile=/tmp/other-coverage.out", 1)
+			},
+		},
+		{
+			name:       "covercheck drops ./ prefix required by CLI",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `covercheck command #1 package argument "internal/bigquery" must be "." or a clean "./"-prefixed path`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-min=80 \\\n  . ./internal/bigquery", "-min=80 \\\n  . internal/bigquery", 1)
+			},
+		},
+		{
 			name:       "covercheck uses unsupported -packages flag",
 			ref:        v100BenchmarkReleaseRefDate,
 			wantSubstr: "flag -packages is not one of",
 			mutate: func(s string) string {
-				return strings.ReplaceAll(
+				return strings.Replace(
 					s,
-					"  . ./internal/bigquery",
-					"  -packages=.,./internal/bigquery",
+					"-min=80 \\\n  . ./internal/bigquery",
+					"-min=80 \\\n  -packages=.,./internal/bigquery",
+					1,
 				)
 			},
 		},
@@ -1285,7 +1651,20 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			ref:        v100BenchmarkReleaseRefDate,
 			wantSubstr: `missing positional core package "./internal/protoenc"`,
 			mutate: func(s string) string {
-				return strings.ReplaceAll(s, "./internal/protoenc ./internal/redact", "./internal/redact")
+				return strings.Replace(
+					s,
+					"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```",
+					"./internal/redact ./internal/schema ./internal/transform\n```",
+					1,
+				)
+			},
+		},
+		{
+			name:       "unexpected package row in coverage table",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `coverage table contains unexpected package "./internal/extra"`,
+			mutate: func(s string) string {
+				return s + "\n| `./internal/extra` | `90.00%` | `90 / 100` | `ok` |\n"
 			},
 		},
 		{
@@ -1388,12 +1767,26 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range v100Mutants {
 		t.Run("v100/"+tc.name, func(t *testing.T) {
-			_, probs := v100BenchmarkDocProblems(tc.mutate(validV100Doc), tc.ref)
+			mutated := tc.mutate(validV100Doc)
+			if tc.ref.Equal(v100BenchmarkReleaseRefDate) && mutated == validV100Doc {
+				t.Fatalf("v100BenchmarkDocProblems mutant %q did not change fixture", tc.name)
+			}
+			_, probs := v100BenchmarkDocProblems(mutated, tc.ref, v100MeasuredCoreCoveragePackages)
 			if !hasProblemContaining(probs, tc.wantSubstr) {
 				t.Fatalf("v100BenchmarkDocProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
 		})
 	}
+	t.Run("v100/quoted_coverprofile_and_profile_paths_match", func(t *testing.T) {
+		quoted := strings.Replace(validV100Doc, "-coverprofile=/tmp/core-coverage.out", `-coverprofile="/tmp/core-coverage.out"`, 1)
+		quoted = strings.Replace(quoted, "-profile=/tmp/core-coverage.out", `-profile="/tmp/core-coverage.out"`, 1)
+		if quoted == validV100Doc {
+			t.Fatal("quoted profile test fixture did not change")
+		}
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, quoted, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected shell-quoted -coverprofile and -profile paths to match, got: %v", probs)
+		}
+	})
 
 	readmeMutants := []struct {
 		name       string
@@ -1463,6 +1856,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
+			name:       "missing README aggregate percentage",
+			wantSubstr: "must cite the aggregate core coverage percentage (`91.05%` aggregate)",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "`91.05%` aggregate", "high aggregate")
+			},
+		},
+		{
 			name:       "mismatched README aggregate percentage (99.99%)",
 			wantSubstr: `cites aggregate coverage "99.99"%`,
 			mutate: func(s string) string {
@@ -1505,6 +1905,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
+			name:       "prefix-digit substring canonical core package count (111)",
+			wantSubstr: "11 canonical core library packages",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "11 canonical core", "111 canonical core")
+			},
+		},
+		{
 			name:       "missing v0.4.0 link",
 			wantSubstr: "historical docs/benchmarks/v0.4.0-performance-envelope.md",
 			mutate: func(s string) string {
@@ -1521,7 +1928,11 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range readmeMutants {
 		t.Run("readme/"+tc.name, func(t *testing.T) {
-			probs := benchmarkReadmeProblems(tc.mutate(validReadme), summary, len(v100MeasuredCoreCoveragePackages))
+			mutated := tc.mutate(validReadme)
+			if mutated == validReadme {
+				t.Fatalf("benchmarkReadmeProblems mutant %q did not change fixture", tc.name)
+			}
+			probs := benchmarkReadmeProblems(mutated, summary, len(v100MeasuredCoreCoveragePackages))
 			if !hasProblemContaining(probs, tc.wantSubstr) {
 				t.Fatalf("benchmarkReadmeProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
@@ -1551,7 +1962,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			name:       "core package below 80% floor",
 			wantSubstr: "below 80.00% floor",
 			mutate: func(s string) string {
-				return strings.ReplaceAll(s, "`88.18%` | `2,178 / 2,470`", "`75.00%` | `1,853 / 2,470`")
+				return strings.ReplaceAll(s, "`88.18%` | `2,178 / 2,470`", "`75.00%` | `1,854 / 2,472`")
 			},
 		},
 		{
@@ -1578,7 +1989,11 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range outreachMutants {
 		t.Run("outreach/"+tc.name, func(t *testing.T) {
-			probs := benchmarkOutreachCoverageProblems(tc.mutate(validOutreach), summary)
+			mutated := tc.mutate(validOutreach)
+			if mutated == validOutreach {
+				t.Fatalf("benchmarkOutreachCoverageProblems mutant %q did not change fixture", tc.name)
+			}
+			probs := benchmarkOutreachCoverageProblems(mutated, summary, v100MeasuredCoreCoveragePackages)
 			if !hasProblemContaining(probs, tc.wantSubstr) {
 				t.Fatalf("benchmarkOutreachCoverageProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
@@ -1599,6 +2014,63 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, broken)
 		if !hasProblemContaining(probs, "missing heading anchor #nonexistent-heading") {
 			t.Fatalf("benchmarkRelativeLinkProblems accepted broken heading anchor: %v", probs)
+		}
+	})
+	t.Run("outreach/valid_intra_doc_heading_anchor_passes", func(t *testing.T) {
+		repoRoot := testsupport.RepoRoot(t)
+		withSelfAnchor := validOutreach + "\nSee [section top](#core-library-test-coverage-for-contrib-review).\n"
+		if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, withSelfAnchor); len(probs) != 0 {
+			t.Fatalf("benchmarkRelativeLinkProblems rejected valid intra-doc heading anchor: %v", probs)
+		}
+	})
+	t.Run("outreach/broken_links_across_comment_code_spans_and_list_items", func(t *testing.T) {
+		repoRoot := testsupport.RepoRoot(t)
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{
+				name: "between_inline_code_comment_delimiters",
+				body: "Use `<!--` and see [missing](../benchmarks/does-not-exist.md) before `-->`.\n",
+			},
+			{
+				name: "after_mid_paragraph_comment_closed_past_blank_line",
+				body: "Intro with unclosed <!-- marker.\n\nSee [missing](../benchmarks/does-not-exist.md) and --> later.\n",
+			},
+			{
+				name: "across_adjacent_list_items_with_dangling_backticks",
+				body: "- First item with dangling `backtick\n- Second item with [missing](../benchmarks/does-not-exist.md) and `backtick\n",
+			},
+			{
+				name: "across_adjacent_list_items_with_literal_comment_open",
+				body: "- First bullet with literal <!--\n- Second bullet with [missing](../benchmarks/does-not-exist.md) and `-->`\n",
+			},
+			{
+				name: "after_multiline_inline_code_span_comment_open",
+				body: "In Markdown, `<!--\ncode span` does not hide [missing](../benchmarks/does-not-exist.md) before `-->`.\n",
+			},
+			{
+				name: "after_self_closing_4char_comment",
+				body: "<!-->\nSee [missing](../benchmarks/does-not-exist.md).\n",
+			},
+			{
+				name: "after_self_closing_5char_comment",
+				body: "<!--->\nSee [missing](../benchmarks/does-not-exist.md).\n",
+			},
+			{
+				name: "after_inline_self_closing_comments",
+				body: "Note <!--> and <!---> before [missing](../benchmarks/does-not-exist.md).\n",
+			},
+			{
+				name: "inside_blockquote_containing_fenced_comment_delimiters",
+				body: "> ```\n> <!--\n> ```\n>\n> See [missing](../benchmarks/does-not-exist.md).\n>\n> ```\n> -->\n> ```\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, tc.body); !hasProblemContaining(probs, "broken link") {
+					t.Fatalf("benchmarkRelativeLinkProblems missed broken link in %s: %v", tc.name, probs)
+				}
+			})
 		}
 	})
 }
