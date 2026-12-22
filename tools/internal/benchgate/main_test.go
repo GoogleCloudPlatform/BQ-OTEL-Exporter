@@ -353,6 +353,10 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, tc.wantErr != "" || len(tc.wantErrs) > 0, "test case %s must set wantErr or wantErrs", tc.name)
+			for i, want := range tc.wantErrs {
+				require.NotEmpty(t, want, "test case %s has empty wantErrs[%d]", tc.name, i)
+			}
 			code, _, stderr := runGate(t, tc.csv, tc.args...)
 			assert.Equal(t, exitFail, code, "expected exitFail for %s; stderr=%s", tc.name, stderr)
 			if tc.wantErr != "" {
@@ -588,6 +592,10 @@ SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.050e-05,0%,+5.0
 
 	for _, tc := range blockingCases {
 		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, tc.wantErr != "" || len(tc.wantErrs) > 0, "test case %s must set wantErr or wantErrs", tc.name)
+			for i, want := range tc.wantErrs {
+				require.NotEmpty(t, want, "test case %s has empty wantErrs[%d]", tc.name, i)
+			}
 			args := append([]string{"-timing-warn-only=true"}, tc.args...)
 			code, _, stderr := runGate(t, tc.csv, args...)
 			assert.Equal(t, exitFail, code, "expected exitFail for %s; stderr=%s", tc.name, stderr)
@@ -618,6 +626,7 @@ func TestBenchgateFlagErrors(t *testing.T) {
 		{[]string{"-input=x", "-require-signals=traces,logs,traces"}, "duplicate signal"},
 	}
 	for _, tc := range cases {
+		require.NotEmpty(t, tc.wantErr, "args=%v must set wantErr", tc.args)
 		var stdout, stderr bytes.Buffer
 		assert.Equal(t, exitErr, run(tc.args, &stdout, &stderr), "args=%v", tc.args)
 		assert.Contains(t, stderr.String(), tc.wantErr)
