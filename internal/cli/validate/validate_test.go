@@ -2334,9 +2334,115 @@ func TestRunContractV1_1Validation(t *testing.T) {
 		if r.SchemaVersion != schema.VersionV1_1 {
 			t.Errorf("SchemaVersion = %q, want %q", r.SchemaVersion, schema.VersionV1_1)
 		}
-		expectCheck(t, r, CategorySchema, "traces table", StatusFail, "is_truncated")
-		expectCheck(t, r, CategorySchema, "logs table", StatusFail, "is_truncated")
-		expectCheck(t, r, CategorySchema, "metrics table", StatusFail, "is_truncated")
+		for _, label := range []string{"traces table", "logs table", "metrics table"} {
+			chk := expectCheck(t, r, CategorySchema, label, StatusFail, "is_truncated")
+			inPlace, _, found := strings.Cut(chk.Remediation, "Type, mode, and REQUIRED-column")
+			if !found {
+				t.Fatalf("%s remediation = %q, want Type, mode, and REQUIRED-column clause", label, chk.Remediation)
+			}
+			if !strings.Contains(inPlace, "docs/migration.md#v100--v110") {
+				t.Errorf("%s in-place ADD COLUMN remediation = %q, want docs/migration.md#v100--v110", label, inPlace)
+			}
+		}
+	})
+
+	t.Run("warns with v1.1 migration link only for promotable behind labels", func(t *testing.T) {
+		f := newFake(t)
+		f.addTable(DefaultTracesTable, schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultLogsTable, schema.LogsTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultMetricsTable, schema.MetricsTableSchemaForContract(schema.ContractV1_1))
+		f.addTable(DefaultQuarantineTable, schema.QuarantineTableSchemaForContract(schema.ContractV1_1))
+		v1Labels := schema.ContractLabels(schema.ContractV1)
+		v11Labels := schema.ContractLabels(schema.ContractV1_1)
+		f.edit(func() {
+			f.objects[DefaultTracesTable].Labels = maps.Clone(v1Labels)
+			f.objects[DefaultLogsTable].Labels = nil
+			f.objects[DefaultMetricsTable].Labels = maps.Clone(v11Labels)
+			f.objects[DefaultQuarantineTable].Labels = maps.Clone(v1Labels)
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+		if !r.Conforms || r.Summary.Warn != 3 {
+			t.Fatalf("expected Conforms=true Warn=3, got Conforms=%v Summary=%+v:\n%s", r.Conforms, r.Summary, listChecks(r))
+		}
+		for _, tc := range []struct {
+			label    string
+			detail   string
+			wantLink bool
+		}{
+			{"traces table", "behind writer " + schema.VersionV1_1, true},
+			{"logs table", "missing otel_schema_* labels", false},
+			{"quarantine table", "behind writer " + schema.VersionV1_1, true},
+		} {
+			chk := expectCheck(t, r, CategorySchema, tc.label, StatusWarn,
+				tc.detail,
+				"Ensure otel_schema_* table labels match the target schema contract.")
+			hasLink := strings.Contains(chk.Remediation, "docs/migration.md#v100--v110")
+			if hasLink != tc.wantLink {
+				t.Errorf("%s remediation = %q, contains docs/migration.md#v100--v110 = %v, want %v",
+					tc.label, chk.Remediation, hasLink, tc.wantLink)
+			}
+		}
+		expectCheck(t, r, CategorySchema, "metrics table", StatusPass, "matches schema "+schema.VersionV1_1)
+	})
+
+	t.Run("ahead-of-writer 1.2.0 labels warn without v1.1 migration link", func(t *testing.T) {
+		f := newFake(t)
+		f.addTable(DefaultTracesTable, schema.SpansTableSchemaForContract(schema.ContractV1_1))
+		f.edit(func() {
+			f.objects[DefaultTracesTable].Labels = map[string]string{
+				schema.LabelSchemaMajor:   "1",
+				schema.LabelSchemaMinor:   "2",
+				schema.LabelSchemaPatch:   "0",
+				schema.LabelSchemaVariant: schema.SchemaVariantDefault,
+			}
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Signals = []Signal{SignalTraces}
+		cfg.SkipQuarantine = true
+		cfg.Contract = schema.ContractV1_1
+		r := f.run(cfg)
+		if !r.Conforms || r.Summary.Warn != 1 {
+			t.Fatalf("expected Conforms=true Warn=1, got Conforms=%v Summary=%+v:\n%s", r.Conforms, r.Summary, listChecks(r))
+		}
+		chk := expectCheck(t, r, CategorySchema, "traces table", StatusWarn,
+			"ahead of writer "+schema.VersionV1_1,
+			"Ensure otel_schema_* table labels match the target schema contract.")
+		if strings.Contains(chk.Remediation, "docs/migration.md#v100--v110") {
+			t.Errorf("ahead-of-writer 1.2.0 remediation = %q, must not cite docs/migration.md#v100--v110", chk.Remediation)
+		}
+	})
+
+	t.Run("ContractV1 label warning and migrate remediation omit v1.1 migration link", func(t *testing.T) {
+		f := newFake(t)
+		f.edit(func() {
+			f.objects[DefaultLogsTable].Labels = nil
+			f.objects[DefaultTracesTable].Schema.Fields = slices.DeleteFunc(
+				f.objects[DefaultTracesTable].Schema.Fields,
+				func(fld *bigqueryapi.TableFieldSchema) bool { return fld.Name == "attributes" },
+			)
+		})
+		cfg := f.config()
+		cfg.Checks = []Category{CategorySchema}
+		cfg.Contract = schema.ContractV1
+		r := f.run(cfg)
+
+		warnChk := expectCheck(t, r, CategorySchema, "logs table", StatusWarn,
+			"missing otel_schema_* labels",
+			"Ensure otel_schema_* table labels match the target schema contract.")
+		if strings.Contains(warnChk.Remediation, "docs/migration.md#v100--v110") {
+			t.Errorf("ContractV1 logs warning remediation = %q, must not cite docs/migration.md#v100--v110", warnChk.Remediation)
+		}
+
+		failChk := expectCheck(t, r, CategorySchema, "traces table", StatusFail,
+			"attributes is missing",
+			"ALTER TABLE ... ADD COLUMN")
+		if strings.Contains(failChk.Remediation, "docs/migration.md#v100--v110") {
+			t.Errorf("ContractV1 traces migrate remediation = %q, must not cite docs/migration.md#v100--v110", failChk.Remediation)
+		}
 	})
 
 	t.Run("rejects unpromoted 0.3.x labels under ContractV1_1", func(t *testing.T) {
