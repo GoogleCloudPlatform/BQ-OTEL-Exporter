@@ -2222,12 +2222,9 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		}
 	})
 	t.Run("v100/non_shell_fences_ignored_for_reproduction_commands", func(t *testing.T) {
-		yamlOnly := strings.Replace(validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n```yaml\n", 1)
-		yamlOnly = strings.Replace(yamlOnly, "\ngo test -race", "\n  go test -race", 1)
-		yamlOnly = strings.Replace(yamlOnly, "\ngo run ./tools/internal/covercheck", "\n  go run ./tools/internal/covercheck", 1)
-		if yamlOnly == validV100Doc {
-			t.Fatal("yaml fence fixture did not change")
-		}
+		yamlOnly := mustReplace(t, validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n```yaml\n", 1)
+		yamlOnly = mustReplace(t, yamlOnly, "\ngo test -race", "\n  go test -race", 1)
+		yamlOnly = mustReplace(t, yamlOnly, "\ngo run ./tools/internal/covercheck", "\n  go run ./tools/internal/covercheck", 1)
 		probs := covercheckCommandProblems(v100BenchmarkDocRelPath, yamlOnly, v100MeasuredCoreCoveragePackages)
 		if !hasProblemContaining(probs, "missing a fenced `go test ... -coverprofile=...` coverage producer command") {
 			t.Fatalf("expected yaml fence not to satisfy coverage producer command, got: %v", probs)
@@ -2242,35 +2239,60 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		}
 	})
 	t.Run("v100/tilde_fenced_reproduction_commands", func(t *testing.T) {
-		tildeDoc := strings.Replace(validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n~~~bash\n", 1)
-		tildeDoc = strings.Replace(
+		tildeDoc := mustReplace(t, validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n~~~bash\n", 1)
+		tildeDoc = mustReplace(
+			t,
 			tildeDoc,
 			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```",
 			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~",
 			1,
 		)
-		if tildeDoc == validV100Doc {
-			t.Fatal("tilde fence fixture did not change")
-		}
 		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, tildeDoc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected tilde-fenced reproduction commands to pass, got: %v", probs)
 		}
-		// Longer tilde fence enclosing a shorter ~~~ line and backticks must not close early.
-		fourTilde := strings.Replace(tildeDoc, "~~~bash\n", "~~~~bash\n# ~~~\n# ```\n", 1)
-		fourTilde = strings.Replace(fourTilde, "\n~~~", "\n~~~~", 1)
-		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, fourTilde, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+		// Longer tilde fence enclosing a bare shorter ~~~ line and backticks must
+		// not close early, and must close at the matching ~~~~ fence before the
+		// coverage table.
+		fourTilde := mustReplace(t, tildeDoc, "### 5.1 Reproduction Commands\n~~~bash\n", "### 5.1 Reproduction Commands\n~~~~bash\n~~~\n```\n", 1)
+		fourTilde = mustReplace(
+			t,
+			fourTilde,
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~",
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~~",
+			1,
+		)
+		if _, probs := v100BenchmarkDocProblems(fourTilde, syntheticV100RefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected 4-tilde fenced reproduction commands to pass, got: %v", probs)
 		}
+		// Negative proof: the same bare ~~~ line inside a 3-tilde fence closes the
+		// fence before the commands, failing both producer and covercheck checks.
+		closedEarly := mustReplace(t, tildeDoc, "### 5.1 Reproduction Commands\n~~~bash\n", "### 5.1 Reproduction Commands\n~~~bash\n~~~\n", 1)
+		closedEarlyProbs := covercheckCommandProblems(v100BenchmarkDocRelPath, closedEarly, v100MeasuredCoreCoveragePackages)
+		if !hasProblemContaining(closedEarlyProbs, "missing a fenced `go test ... -coverprofile=...` coverage producer command") ||
+			!hasProblemContaining(closedEarlyProbs, "missing a fenced `go run ./tools/internal/covercheck ...`") {
+			t.Fatalf("expected bare ~~~ inside 3-tilde fence to close early, got: %v", closedEarlyProbs)
+		}
 		// Broken tilde-fenced producer (missing -race) must still be caught.
-		brokenTilde := strings.Replace(tildeDoc, "go test -race -cover", "go test -cover", 1)
+		brokenTilde := mustReplace(t, tildeDoc, "go test -race -cover", "go test -cover", 1)
 		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, brokenTilde, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass -race") {
 			t.Fatalf("expected tilde-fenced producer without -race to fail, got: %v", probs)
 		}
-		// Commented-out tilde fence must stay hidden.
-		commentedTilde := strings.Replace(tildeDoc, "~~~bash\n", "<!--\n~~~bash\n", 1)
-		commentedTilde = strings.Replace(commentedTilde, "\n~~~", "\n~~~\n-->", 1)
-		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, commentedTilde, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "missing a fenced `go run ./tools/internal/covercheck ...`") {
-			t.Fatalf("expected HTML-commented tilde fence to be ignored, got: %v", probs)
+		// Commented-out tilde fence must stay hidden without hiding following prose.
+		commentedTilde := mustReplace(t, tildeDoc, "### 5.1 Reproduction Commands\n~~~bash\n", "### 5.1 Reproduction Commands\n<!--\n~~~bash\n", 1)
+		commentedTilde = mustReplace(
+			t,
+			commentedTilde,
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~",
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~\n-->",
+			1,
+		)
+		commentedProbs := covercheckCommandProblems(v100BenchmarkDocRelPath, commentedTilde, v100MeasuredCoreCoveragePackages)
+		if !hasProblemContaining(commentedProbs, "missing a fenced `go test ... -coverprofile=...` coverage producer command") ||
+			!hasProblemContaining(commentedProbs, "missing a fenced `go run ./tools/internal/covercheck ...`") {
+			t.Fatalf("expected HTML-commented tilde fence to be ignored, got: %v", commentedProbs)
+		}
+		if _, covProbs := coreCoverageTableProblems(v100BenchmarkDocRelPath, commentedTilde, v100MeasuredCoreCoveragePackages); len(covProbs) != 0 {
+			t.Fatalf("expected coverage table after closed HTML-commented tilde fence to remain visible, got: %v", covProbs)
 		}
 	})
 
