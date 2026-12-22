@@ -238,7 +238,7 @@ Attribute keys and string values masked by the redaction step before the batch i
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
-| match_type | Whether a redaction matched an attribute key (counting both blocked_keys masks and pseudonymize_keys HMAC-SHA256 pseudonymizations as key) or a value (counting both blocked_value_patterns matches inside string values and values masked for exceeding limits.max_nesting_depth as value). Bounded by construction; this enumeration is the whole domain. | Str: ``key``, ``value`` | - |
+| match_type | Whether a redaction matched an attribute key (counting both blocked_keys masks and pseudonymize_keys HMAC-SHA256 pseudonymizations as key) or a value (counting both blocked_value_patterns matches inside string values and values masked for exceeding limits.max_nesting_depth as value). When redaction.parse_json_strings replaces a JSON string, or a string nested inside it, with the mask because the scrub output-size or allocation budget is exceeded, the replacement counts once: as key if only key rules matched inside it, otherwise as value, even when no rule matched. Bounded by construction; this enumeration is the whole domain. | Str: ``key``, ``value`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_rejected_rows

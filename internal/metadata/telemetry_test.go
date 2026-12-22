@@ -511,7 +511,7 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 		t.Errorf("metadata.yaml status.stability.development = %v, want [traces logs metrics]", got)
 	}
 	matchTypeDesc := doc.Attributes[AttrMatchType].Description
-	for _, want := range []string{"blocked_keys", "pseudonymize_keys", "max_nesting_depth"} {
+	for _, want := range []string{"blocked_keys", "pseudonymize_keys", "max_nesting_depth", "parse_json_strings"} {
 		if !strings.Contains(matchTypeDesc, want) {
 			t.Errorf("metadata.yaml attributes.%s.description = %q, want mention of %q", AttrMatchType, matchTypeDesc, want)
 		}

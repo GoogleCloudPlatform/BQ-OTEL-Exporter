@@ -576,7 +576,7 @@
           "refId": "A"
         }
       ],
-      "description": "match_type is key (a blocked_keys mask or pseudonymize_keys HMAC-SHA256 pseudonymization) or value (a blocked_value_patterns match or a value masked for exceeding limits.max_nesting_depth).",
+      "description": "match_type is key (a blocked_keys mask or pseudonymize_keys HMAC-SHA256 pseudonymization) or value (a blocked_value_patterns match or a value masked for exceeding limits.max_nesting_depth). When redaction.parse_json_strings masks a JSON string (or nested string) on output-size or allocation budget exhaustion, it counts once: key if only key rules matched inside it, otherwise value even when no rule matched.",
       "id": 9,
       "gridPos": {
         "h": 8,

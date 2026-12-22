@@ -1192,7 +1192,11 @@ attributes:
       Whether a redaction matched an attribute key (counting both blocked_keys
       masks and pseudonymize_keys HMAC-SHA256 pseudonymizations as key) or a
       value (counting both blocked_value_patterns matches inside string values
-      and values masked for exceeding limits.max_nesting_depth as value).
+      and values masked for exceeding limits.max_nesting_depth as value). When
+      redaction.parse_json_strings replaces a JSON string, or a string nested
+      inside it, with the mask because the scrub output-size or allocation
+      budget is exceeded, the replacement counts once: as key if only key
+      rules matched inside it, otherwise as value, even when no rule matched.
       Bounded by construction; this enumeration is the whole domain.
     type: string
     enum:
