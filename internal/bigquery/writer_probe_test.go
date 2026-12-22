@@ -1662,7 +1662,28 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	// full window of unanswered requests, so the next batch goes to slot 0 alone.
 	backend.hold.Store(true)
 	var appendWG sync.WaitGroup
-	t.Cleanup(appendWG.Wait)
+	t.Cleanup(func() {
+		// If the interrupt under test never fires, an append stays stuck behind
+		// the blocked send, and only breaking the transport frees it.
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			appendWG.Wait()
+		}()
+		select {
+		case <-returned:
+			return
+		case <-time.After(5 * time.Second):
+			t.Error("appends still running at cleanup; breaking their transport")
+		}
+		testCancel()
+		server.Stop()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Error("appends still running after their transport was broken")
+		}
+	})
 	small := make(chan AppendOutcome, slots*window)
 	for i := range slots * window {
 		appendWG.Add(1)

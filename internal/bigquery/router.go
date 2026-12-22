@@ -933,7 +933,7 @@ func (r *Router) closeEntries(ctx context.Context, entries []*routerEntry, reaso
 func (r *Router) Append(ctx context.Context, dest DestinationKey, rows [][]byte) AppendOutcome {
 	lease, err := r.Acquire(ctx, dest)
 	if err != nil {
-		err = markEndedBeforeSend(ctx, err)
+		err = MarkEndedBeforeSend(ctx, err)
 		switch {
 		case errors.Is(err, errRouterClosed):
 			return AppendOutcome{

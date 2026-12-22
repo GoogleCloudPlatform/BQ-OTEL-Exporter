@@ -205,8 +205,9 @@ func (e *signalExporter) intendedDestinationFor(dest bqi.DestinationKey) string 
 // payload. The later a partition got its turn in the failed attempt, the earlier
 // it goes in the next one: partitions skipped before dispatch come first, then
 // those that timed out waiting for pool capacity, then those that ran out of
-// time before sending anything (for example while opening a stream), and last
-// those that sent rows or failed on their own account.
+// time before sending anything (for example while uploading payloads or opening
+// a client or stream), and last those that sent rows or failed on their own
+// account.
 type routedRetryTier uint8
 
 const (
@@ -237,10 +238,7 @@ func pushRetryTier(err error) routedRetryTier {
 // that only ran out of time while the destination was being prepared has sent
 // nothing, like one whose stream was still opening.
 func prepareRetryTier(ctx context.Context, err error) routedRetryTier {
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-		return retryTierUnsent
-	}
-	return retryTierAttempted
+	return pushRetryTier(bqi.MarkEndedBeforeSend(ctx, err))
 }
 
 func (e *signalExporter) routedBatchConcurrency() int {

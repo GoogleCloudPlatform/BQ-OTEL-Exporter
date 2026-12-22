@@ -1305,10 +1305,12 @@ every acknowledgement.
   each resident destination owns one dedicated simplex `managedwriter.Client`,
   with a single gRPC connection, per stream slot in use (up to
   `routing.max_destinations * max(1, write.stream_pool_size)` connections and
-  live simplex `AppendRows` stream slots per enabled signal, default 64, with
-  brief retirement overlap while a retiring stream finishes closing),
-  independent of `write.connection_pool_size`; the clients are closed when their
-  destination is evicted or on shutdown.
+  live simplex `AppendRows` stream slots per enabled signal, default 64),
+  independent of `write.connection_pool_size`. A retiring stream finishes
+  closing before its slot opens another, and a closing destination keeps its
+  place in the pool until its clients are closed, so replacements stay within
+  that bound. The clients are closed when their destination is evicted or on
+  shutdown.
 - **Adaptive backpressure (`write.backpressure.enabled`).** When enabled, AIMD
   congestion control steps the per-request byte split threshold down toward
   `write.backpressure.min_request_bytes` and the concurrent dispatch window down

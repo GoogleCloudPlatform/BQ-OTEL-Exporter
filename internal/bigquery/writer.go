@@ -367,21 +367,39 @@ const maxActiveStreamGenerations = 2
 var (
 	// ErrAttemptEndedBeforeSend is wrapped around the context error of an
 	// Append whose context ended before any of its rows were handed to a
-	// stream, for example while it waited for a writer, for its stream to open,
-	// or for a free dispatch window. An Append that sent even one request never
-	// returns it.
+	// stream, for example while it waited for a writer, for its client or
+	// stream to open, or for a free dispatch window. An Append that sent even
+	// one request never returns it.
 	ErrAttemptEndedBeforeSend = errors.New("attempt ended before any rows were sent")
 
 	errStreamRetired = errors.New("write stream generation is retired")
 	errWriterClosed  = errors.New("writer is closed")
 )
 
-// markEndedBeforeSend wraps err in ErrAttemptEndedBeforeSend when it reports
-// that ctx ended, and returns every other error unchanged. Callers use it only
-// for an Append that has sent nothing.
-func markEndedBeforeSend(ctx context.Context, err error) error {
-	if ctx == nil || ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+// MarkEndedBeforeSend wraps err in ErrAttemptEndedBeforeSend when ctx, the
+// attempt's context, has ended and err reports work stopped by a context. It
+// returns every other error unchanged. Callers use it only for an attempt that
+// has sent nothing.
+//
+// err need not match ctx.Err(). Work that runs under a context of its own, such
+// as a client dial or a shared payload upload, is canceled when the attempt's
+// deadline passes and so reports context.Canceled. The result reports how the
+// attempt itself ended as well.
+func MarkEndedBeforeSend(ctx context.Context, err error) error {
+	if ctx == nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
 		return err
+	}
+	ended := ctx.Err()
+	if ended == nil {
+		// On a loaded machine the timer can lag the deadline by milliseconds,
+		// and some callers compare the clock instead of waiting for it.
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > 0 {
+			return err
+		}
+		ended = context.DeadlineExceeded
+	}
+	if !errors.Is(err, ended) {
+		err = fmt.Errorf("%w: %w", ended, err)
 	}
 	return fmt.Errorf("%w: %w", ErrAttemptEndedBeforeSend, err)
 }
@@ -3058,7 +3076,7 @@ func (w *Writer) Append(ctx context.Context, rows [][]byte) AppendOutcome {
 		if serr != nil {
 			return AppendOutcome{
 				Verdict: w.classifyPreDispatchFailure(ctx, serr),
-				Err:     markEndedBeforeSend(ctx, serr),
+				Err:     MarkEndedBeforeSend(ctx, serr),
 			}
 		}
 		slotGens[0] = gen
@@ -3379,7 +3397,7 @@ dispatch:
 		}
 	}
 	if !sent {
-		out.Err = markEndedBeforeSend(ctx, out.Err)
+		out.Err = MarkEndedBeforeSend(ctx, out.Err)
 	}
 	return out
 }

@@ -6892,8 +6892,17 @@ type routedRetryHarness struct {
 	rowField string
 }
 
+// putOffloadPayload gives a record whose name starts with "offload-" a value
+// large enough to be offloaded.
+func putOffloadPayload(cfg *Config, attrs pcommon.Map, name string) {
+	if strings.HasPrefix(name, "offload-") {
+		attrs.PutStr("gen_ai.prompt", name+strings.Repeat("x", cfg.Offload.MinBytes))
+	}
+}
+
 // newRoutedRetryHarness builds an exporter for signal whose first payload holds
-// one resource per record, in order. Each record is "tenant/name".
+// one resource per record, in order. Each record is "tenant/name"; see
+// putOffloadPayload for span and log names with a special meaning.
 func newRoutedRetryHarness(t *testing.T, signal string, cfg *Config, records ...string) *routedRetryHarness {
 	t.Helper()
 	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
@@ -6917,6 +6926,7 @@ func newRoutedRetryHarness(t *testing.T, signal string, cfg *Config, records ...
 			sp.SetStartTimestamp(now)
 			sp.SetEndTimestamp(now)
 			sp.SetName(name)
+			putOffloadPayload(cfg, sp.Attributes(), name)
 		}
 		return &routedRetryHarness{
 			exp:      exp.signalExporter,
@@ -6952,6 +6962,7 @@ func newRoutedRetryHarness(t *testing.T, signal string, cfg *Config, records ...
 			lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
 			lr.SetTimestamp(now)
 			lr.Body().SetStr(name)
+			putOffloadPayload(cfg, lr.Attributes(), name)
 		}
 		return &routedRetryHarness{
 			exp:      exp.signalExporter,
@@ -7086,8 +7097,10 @@ func (s *lateStarterFakeServer) AppendRows(srv storagepb.BigQueryWrite_AppendRow
 			s.mu.Unlock()
 			return status.Error(codes.Unavailable, "tenant backend unavailable")
 		}
-		for _, r := range req.GetProtoRows().GetRows().GetSerializedRows() {
-			s.healthyRows = append(s.healthyRows, append([]byte(nil), r...))
+		if strings.Contains(streamName, "healthy-proj") {
+			for _, r := range req.GetProtoRows().GetRows().GetSerializedRows() {
+				s.healthyRows = append(s.healthyRows, append([]byte(nil), r...))
+			}
 		}
 		s.mu.Unlock()
 		if err := srv.Send(&storagepb.AppendRowsResponse{
@@ -7315,6 +7328,254 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 				assert.Equal(t, tc.want, h.records())
 			})
 		}
+	}
+}
+
+// A late partition can run out of time before it even has a client. The client is
+// dialed under the router's own context, so the attempt's deadline reaches the
+// constructor as a cancellation; the partition has still sent nothing and must
+// retry ahead of the ones that did.
+func TestDynamicRoutingClientCreationDeadlineRetriesAheadOfSentPartitions(t *testing.T) {
+	const maxAttempts = 4
+	origClient := newManagedWriterClient
+	t.Cleanup(func() { newManagedWriterClient = origClient })
+
+	for _, signal := range []string{"traces", "logs", "metrics"} {
+		t.Run(signal, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			fakeSrv := &lateStarterFakeServer{}
+			grpcSrv := grpc.NewServer()
+			storagepb.RegisterBigQueryWriteServer(grpcSrv, fakeSrv)
+			served := make(chan struct{})
+			go func() {
+				defer close(served)
+				_ = grpcSrv.Serve(lis)
+			}()
+			t.Cleanup(func() {
+				grpcSrv.Stop()
+				<-served
+				_ = lis.Close()
+			})
+
+			// A client the healthy tenant asks for once the slow one has spent
+			// the attempt's time cannot be ready before the deadline.
+			var stoppedDials atomic.Int32
+			newManagedWriterClient = func(
+				ctx context.Context, project string, opts ...option.ClientOption,
+			) (*managedwriter.Client, error) {
+				fakeSrv.mu.Lock()
+				late := fakeSrv.budgetSpent
+				fakeSrv.mu.Unlock()
+				if project == "healthy-proj" && late {
+					stoppedDials.Add(1)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return origClient(ctx, project, opts...)
+			}
+
+			cfg := validConfig()
+			cfg.Endpoint.URL = lis.Addr().String()
+			cfg.Endpoint.Insecure = true
+			cfg.Endpoint.WithoutAuthentication = true
+			cfg.Routing = RoutingConfig{
+				FromResourceAttribute: "tenant.id",
+				// One worker, so partitions run in payload order.
+				MaxDestinations: 1,
+				IdleTTL:         10 * time.Minute,
+				AllowedDestinations: []RoutingDestination{
+					{Alias: "slow", Project: "slow-proj", Dataset: "otel"},
+					{Alias: "healthy", Project: "healthy-proj", Dataset: "otel"},
+					{Alias: "cold", Project: "cold-proj", Dataset: "otel"},
+				},
+			}
+			require.NoError(t, cfg.Validate())
+
+			h := newRoutedRetryHarness(t, signal, cfg, "slow/a", "healthy/a", "cold/a", "healthy/b")
+			require.NoError(t, h.exp.start(context.Background(), componenttest.NewNopHost()))
+			t.Cleanup(func() {
+				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer shutCancel()
+				require.NoError(t, h.exp.shutdown(shutCtx))
+			})
+
+			attempts, delivered := 0, 0
+			for ; delivered == 0 && attempts < maxAttempts; attempts++ {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				fakeSrv.beginAttempt(cancel)
+				pushErr := h.push(ctx)
+				cancel()
+				require.Error(t, pushErr, "the slow tenant never succeeds")
+				require.False(t, consumererror.IsPermanent(pushErr))
+				if attempts == 0 {
+					assert.Equal(t, []string{"cold/a", "healthy/a", "healthy/b", "slow/a"}, h.records(),
+						"want skipped, then unsent, then sent partitions, each in order")
+				}
+				fakeSrv.mu.Lock()
+				delivered = len(fakeSrv.healthyRows)
+				fakeSrv.mu.Unlock()
+			}
+			require.Equal(t, 2, delivered, "healthy tenant rows delivered in %d attempts (%d dials stopped by the deadline)",
+				attempts, stoppedDials.Load())
+			assert.Equal(t, 2, attempts, "healthy tenant must deliver on the first retry")
+			assert.EqualValues(t, 1, stoppedDials.Load())
+			assert.Equal(t, []string{"slow/a"}, h.records(), "only the slow tenant may remain")
+		})
+	}
+}
+
+// When every record of a partition is still uploading its payload as the
+// deadline passes, no row was encoded and the writer never ran, so the partition
+// is unsent. One that got any row out has had its turn and stays behind.
+func TestDynamicRoutingOffloadDeadlineRetriesAheadOfSentPartitions(t *testing.T) {
+	const maxAttempts = 4
+	for _, signal := range []string{"traces", "logs"} {
+		for _, tc := range []struct {
+			name         string
+			healthy      []string
+			wantRetry    []string
+			wantAttempts int
+		}{
+			{
+				name:         "nothing_sent",
+				healthy:      []string{"healthy/offload-a", "healthy/offload-b"},
+				wantRetry:    []string{"cold/a", "healthy/offload-a", "healthy/offload-b", "slow/a"},
+				wantAttempts: 2,
+			},
+			{
+				name:      "some_rows_sent",
+				healthy:   []string{"healthy/offload-a", "healthy/b"},
+				wantRetry: []string{"cold/a", "slow/a", "healthy/offload-a"},
+				// Behind the slow tenant once more, with nothing sent this
+				// time, it goes first on the third attempt.
+				wantAttempts: 3,
+			},
+		} {
+			t.Run(signal+"/"+tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Endpoint.URL = "localhost:19050"
+				cfg.Endpoint.Insecure = true
+				cfg.Endpoint.WithoutAuthentication = true
+				cfg.Offload.Enabled = true
+				cfg.Offload.Bucket = "otel-offload-bucket"
+				cfg.Offload.MinBytes = 1024
+				cfg.Routing = RoutingConfig{
+					FromResourceAttribute: "tenant.id",
+					// One worker, so partitions run in payload order.
+					MaxDestinations: 1,
+					IdleTTL:         10 * time.Minute,
+				}
+				for _, alias := range []string{"slow", "healthy", "cold"} {
+					cfg.Routing.AllowedDestinations = append(cfg.Routing.AllowedDestinations,
+						RoutingDestination{Alias: alias, Project: alias + "-proj", Dataset: "otel"})
+				}
+				require.NoError(t, cfg.Validate())
+
+				records := append([]string{"slow/a"}, tc.healthy...)
+				h := newRoutedRetryHarness(t, signal, cfg, append(records, "cold/a")...)
+				enc, err := protoenc.New(h.exp.schema)
+				require.NoError(t, err)
+				h.exp.enc = enc
+
+				// The slow tenant spends the attempt's time, and an upload that
+				// starts after that cannot finish before the deadline.
+				var budgetSpent atomic.Bool
+				fr := newFakeSignalRouter()
+				fr.onAppend = func(_ context.Context, dest bqi.DestinationKey, rows [][]byte) bqi.AppendOutcome {
+					if dest.Project != "slow-proj" {
+						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+					}
+					budgetSpent.Store(true)
+					return bqi.AppendOutcome{
+						Err:     status.Error(codes.Unavailable, "unavailable"),
+						Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUnavailable},
+					}
+				}
+				h.exp.router = fr
+				h.exp.offloader.SetStore(funcBlobStore{
+					writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
+						if budgetSpent.Load() {
+							<-ctx.Done()
+							return "", ctx.Err()
+						}
+						return "1", nil
+					},
+				})
+				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+
+				healthy := h.exp.routeTable["healthy"]
+				attempts := 0
+				for ; fr.rowCount(healthy) < 2 && attempts < maxAttempts; attempts++ {
+					budgetSpent.Store(false)
+					ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+					pushErr := h.push(ctx)
+					cancel()
+					require.Error(t, pushErr, "the slow tenant never succeeds")
+					require.False(t, consumererror.IsPermanent(pushErr))
+					if attempts == 0 {
+						assert.Equal(t, tc.wantRetry, h.records())
+					}
+				}
+				require.Equal(t, 2, fr.rowCount(healthy), "healthy tenant rows delivered in %d attempts", attempts)
+				assert.Equal(t, tc.wantAttempts, attempts)
+				assert.Equal(t, []string{"slow/a"}, h.records(), "only the slow tenant may remain")
+			})
+		}
+	}
+}
+
+// An offload failure marks a batch unsent only when the end of the attempt cut
+// an upload short and no row went to the writer.
+func TestOffloadFailuresMarkAttemptEndedBeforeSend(t *testing.T) {
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	unavailable := errors.New("simulated GCS 503")
+
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		encoded  [][]byte
+		outcome  bqi.AppendOutcome
+		failures []error
+		want     bool
+	}{
+		{name: "deadline", ctx: expired, failures: []error{context.DeadlineExceeded}, want: true},
+		{name: "deadline_reported_as_cancellation", ctx: expired, failures: []error{context.Canceled}, want: true},
+		{name: "deadline_after_another_failure", ctx: expired, failures: []error{unavailable, context.DeadlineExceeded}, want: true},
+		{name: "another_failure_only", ctx: expired, failures: []error{unavailable}},
+		{name: "upload_timeout_with_time_left", ctx: context.Background(), failures: []error{context.DeadlineExceeded}},
+		{
+			name: "other_rows_acknowledged", ctx: expired, encoded: [][]byte{{1}},
+			outcome: bqi.AppendOutcome{AcknowledgedRows: 1, AckedRanges: [][2]int{{0, 1}}}, failures: []error{context.DeadlineExceeded},
+		},
+		{
+			name: "other_rows_sent_and_failed", ctx: expired, encoded: [][]byte{{1}},
+			outcome: bqi.AppendOutcome{
+				Err:     context.DeadlineExceeded,
+				Verdict: bqi.Verdict{Class: bqi.Uncertain, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelUncertainAck},
+			},
+			failures: []error{context.DeadlineExceeded},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), validConfig())
+			require.NoError(t, err)
+			app := &fakeAppender{outcome: tc.outcome}
+			keptIndex := make([]int, len(tc.encoded))
+			var failures []offloadFailure
+			for i, ferr := range tc.failures {
+				failures = append(failures, offloadFailure{index: len(tc.encoded) + i, err: ferr})
+			}
+
+			decision := exp.appendEncodedWith(tc.ctx, app, "p.d.t", "", tc.encoded, keptIndex, "op")
+			decision, retry := exp.mergeOutcomeWithOffloadFailures(tc.ctx, "p.d.t", decision, failures, "op")
+			require.Error(t, decision.err)
+			assert.Len(t, retry, len(tc.failures))
+			assert.Equal(t, tc.want, errors.Is(decision.err, bqi.ErrAttemptEndedBeforeSend), "err = %v", decision.err)
+			assert.ErrorIs(t, decision.err, tc.failures[0], "the first failure must stay reachable")
+		})
 	}
 }
 

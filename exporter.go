@@ -2223,6 +2223,9 @@ type appendDecision struct {
 	err error
 	// permanent reports whether err is permanent.
 	permanent bool
+	// noRows reports that the batch had no encoded rows, so the writer was
+	// never called.
+	noRows bool
 	// rowErrors describes each record the service rejected, once per record
 	// and indexed like retryableIndices, for the quarantine table.
 	rowErrors []transform.QuarantineEntry
@@ -2243,7 +2246,7 @@ func (e *signalExporter) appendEncodedWith(
 	ctx context.Context, w rowAppender, destID, intendedDest string, encoded [][]byte, keptIndex []int, opID string,
 ) appendDecision {
 	if len(encoded) == 0 {
-		return appendDecision{}
+		return appendDecision{noRows: true}
 	}
 
 	signal := e.signalName()
@@ -2406,6 +2409,28 @@ type offloadFailure struct {
 	err   error
 }
 
+// offloadRetryErr returns the error that sends a batch back after the uploads
+// in errs failed: the first of them. When no row went to the writer and the end
+// of the attempt cut any upload short, the error also reports
+// bqi.ErrAttemptEndedBeforeSend, so routing ranks the batch as unsent.
+func offloadRetryErr(ctx context.Context, errs []error, noRows bool) error {
+	first := errs[0]
+	if !noRows {
+		return first
+	}
+	for i, err := range errs {
+		marked := bqi.MarkEndedBeforeSend(ctx, err)
+		if !errors.Is(marked, bqi.ErrAttemptEndedBeforeSend) {
+			continue
+		}
+		if i == 0 {
+			return marked
+		}
+		return errors.Join(marked, first)
+	}
+	return first
+}
+
 // mergeOutcomeWithOffloadFailures partitions records whose payload offload
 // failed into permanent failures (routed to quarantine/rejected_rows) and
 // retryable failures (returned to exporterhelper for retry).
@@ -2419,7 +2444,7 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 	signal := e.signalName()
 	routeMode := e.routeMode()
 	var retryableIndices []int
-	var retryableErr error
+	var retryableErrs []error
 	for _, f := range failures {
 		if errCode, permanent, errOp := offload.ClassifyOffloadFailure(f.err); permanent {
 			e.tel.RecordRejected(ctx, signal, string(transform.ReasonOffloadPermanent), 1, routeMode)
@@ -2437,9 +2462,7 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 			continue
 		}
 		retryableIndices = append(retryableIndices, f.index)
-		if retryableErr == nil {
-			retryableErr = f.err
-		}
+		retryableErrs = append(retryableErrs, f.err)
 	}
 
 	if len(retryableIndices) == 0 {
@@ -2447,6 +2470,7 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 	}
 	slices.Sort(retryableIndices)
 	retryableIndices = slices.Compact(retryableIndices)
+	retryableErr := offloadRetryErr(ctx, retryableErrs, decision.noRows)
 
 	e.logger.Warn("payload offload failed; returning affected records for retry",
 		append(diag.Fields(destID, opID), zap.Int("records", len(retryableIndices)))...)

@@ -12568,6 +12568,18 @@ func (r readyHookResult) Ready() <-chan struct{} {
 	return done
 }
 
+// unansweredHookResult calls onReady when the writer first checks for the answer
+// to a request it has sent, and leaves the request unanswered.
+type unansweredHookResult struct {
+	appendResult
+	onReady func()
+}
+
+func (r unansweredHookResult) Ready() <-chan struct{} {
+	r.onReady()
+	return r.appendResult.Ready()
+}
+
 // ErrAttemptEndedBeforeSend tells routing that a batch never reached a stream,
 // so it must appear exactly when the attempt ended with nothing sent.
 func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
@@ -12636,11 +12648,25 @@ func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
 
 			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
 			defer cancel()
-			if poolSize > 1 {
-				go func() { <-waiting; expire() }()
-			} else {
-				time.AfterFunc(20*time.Millisecond, expire)
-			}
+			go func() {
+				defer expire()
+				if poolSize > 1 {
+					<-waiting
+					return
+				}
+				// A caller waiting on the only slot leaves its wake-up signal
+				// on the stream.
+				slot := w.slots[0]
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+					slot.mu.Lock()
+					blocked := slot.ms != nil && slot.ms.slotSignal != nil
+					slot.mu.Unlock()
+					if blocked {
+						return
+					}
+				}
+				t.Error("the append never waited for a dispatch window")
+			}()
 			out := w.Append(ctx, [][]byte{{2}})
 			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
 				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend", out.Err)
@@ -12661,8 +12687,7 @@ func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
 		defer cancel()
 		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
 			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
-				time.AfterFunc(10*time.Millisecond, expire)
-				return res, nil
+				return unansweredHookResult{appendResult: res, onReady: expire}, nil
 			}}, nil
 		}
 		defer func() { _ = w.Close() }()

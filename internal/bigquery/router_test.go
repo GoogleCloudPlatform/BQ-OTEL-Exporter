@@ -2979,3 +2979,118 @@ func TestRouterAppendMarksAttemptEndedBeforeSend(t *testing.T) {
 	out = r.Append(ctx, dest, [][]byte{{1}})
 	assert.ErrorIs(t, out.Err, ErrAttemptEndedBeforeSend)
 }
+
+// The router dials a destination's first client under a context of its own, so a
+// constructor stopped by the attempt's deadline reports context.Canceled. The
+// attempt still ended before anything was sent, and must say so. A constructor
+// that fails for its own reasons, even once the deadline has passed, must not.
+func TestRouterAppendMarksDialStoppedByDeadline(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	dest := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
+	unavailable := Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable}
+
+	for _, tc := range []struct {
+		name        string
+		dial        func(ctx context.Context) error
+		wantUnsent  bool
+		wantVerdict Verdict
+	}{
+		{
+			name: "constructor_stopped",
+			dial: func(ctx context.Context) error {
+				<-ctx.Done()
+				return fmt.Errorf("creating client: %w", ctx.Err())
+			},
+			wantUnsent:  true,
+			wantVerdict: unavailable,
+		},
+		{
+			name:        "constructor_finishes_too_late",
+			dial:        func(ctx context.Context) error { <-ctx.Done(); return nil },
+			wantUnsent:  true,
+			wantVerdict: unavailable,
+		},
+		{
+			name: "constructor_denied_after_deadline",
+			dial: func(ctx context.Context) error {
+				<-ctx.Done()
+				return status.Error(codes.PermissionDenied, "denied")
+			},
+			wantVerdict: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelPermission},
+		},
+		{
+			name:        "constructor_fails_with_time_left",
+			dial:        func(context.Context) error { return status.Error(codes.Unavailable, "unavailable") },
+			wantVerdict: unavailable,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(context.Background(), nil, RouterOptions{
+				Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
+				MaxDestinations: 1,
+				NewClient: func(ctx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
+					return nil, tc.dial(ctx)
+				},
+				NewWriter: func(context.Context, *managedwriter.Client, WriterOptions) routedWriter {
+					return &fakeRoutedWriter{key: dest}
+				},
+			})
+			defer func() {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cCancel()
+				require.NoError(t, r.CloseContext(cCtx))
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			out := r.Append(ctx, dest, [][]byte{{1}})
+			require.Error(t, out.Err)
+			assert.Equal(t, tc.wantUnsent, errors.Is(out.Err, ErrAttemptEndedBeforeSend), "err = %v", out.Err)
+			assert.Equal(t, tc.wantUnsent, errors.Is(out.Err, context.DeadlineExceeded), "err = %v", out.Err)
+			assert.Equal(t, tc.wantVerdict, out.Verdict)
+		})
+	}
+}
+
+// lateTimerContext is past its deadline, but its timer has not fired yet.
+type lateTimerContext struct{ context.Context }
+
+func (lateTimerContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+func TestMarkEndedBeforeSend(t *testing.T) {
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	other := errors.New("bucket unavailable")
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		// want is the context error the marked error must also report, or nil
+		// when err must come back unchanged.
+		want error
+	}{
+		{"deadline", expired, context.DeadlineExceeded, context.DeadlineExceeded},
+		{"deadline_reported_as_cancellation", expired, fmt.Errorf("dial: %w", context.Canceled), context.DeadlineExceeded},
+		{"cancellation", canceled, context.Canceled, context.Canceled},
+		{"cancellation_reported_as_deadline", canceled, context.DeadlineExceeded, context.Canceled},
+		{"deadline_passed_before_its_timer_fired", lateTimerContext{context.Background()}, context.DeadlineExceeded, context.DeadlineExceeded},
+		{"other_failure_after_the_deadline", expired, other, nil},
+		{"own_timeout_with_time_left", context.Background(), context.DeadlineExceeded, nil},
+		{"no_context", nil, context.Canceled, nil},
+		{"no_error", expired, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MarkEndedBeforeSend(tc.ctx, tc.err)
+			if tc.want == nil {
+				assert.Equal(t, tc.err, got)
+				return
+			}
+			assert.ErrorIs(t, got, ErrAttemptEndedBeforeSend)
+			assert.ErrorIs(t, got, tc.want)
+			assert.ErrorIs(t, got, tc.err, "the original error must stay reachable")
+		})
+	}
+}
