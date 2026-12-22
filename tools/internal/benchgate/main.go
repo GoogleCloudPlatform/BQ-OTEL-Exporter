@@ -6,7 +6,7 @@
 //
 // Usage:
 //
-//	go run ./tools/internal/benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-summary=FILE]
+//	go run ./tools/internal/benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-timing-warn-only=false] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-require-signals=traces,logs,metrics] [-summary=FILE]
 //
 // benchgate validates every non-geomean benchmark row in the `sec/op` and
 // `allocs/op` tables:
@@ -14,12 +14,19 @@
 //     and -cand-col in that exact order so an inverted comparison fails closed.
 //   - sample count: parses the `n=<K>` or `n=<B>+<C>` token from benchstat's
 //     `P` column and requires both sides to have at least -min-samples samples.
-//   - sec/op: rejects any statistically significant timing slowdown >= max-ns-pct
-//     (strict `< max-ns-pct`), or any unverifiable `?` comparison.
-//     Non-significant deltas (`~`) pass once column order and sample counts pass.
-//   - allocs/op: rejects any candidate whose median allocation count exceeds
-//     base by more than max-extra-allocs (default 0, catching `0 -> 1` even
-//     when benchstat prints `?` in `vs base`), or any missing/unpaired column.
+//   - benchmark identity pairing: pairs sec/op and allocs/op rows 1-to-1 by
+//     canonical benchmark identity, rejecting duplicates and unpaired rows, and
+//     optionally verifies every signal listed in -require-signals is present in
+//     the paired set.
+//   - sec/op: flags any statistically significant timing slowdown >= max-ns-pct
+//     (strict `< max-ns-pct`) as a violation (or a `::warning::` when
+//     -timing-warn-only is set), while always failing closed on unverifiable
+//     `?` comparisons and structural preconditions. Non-significant deltas (`~`)
+//     pass once column order and sample counts pass.
+//   - allocs/op: always strictly rejects any candidate whose median allocation
+//     count exceeds base by more than max-extra-allocs (default 0, catching
+//     `0 -> 1` even when benchstat prints `?` in `vs base`), or any
+//     missing/unpaired column.
 //
 // Exit codes:
 //   - 0: all required tables and benchmark rows met the gate
@@ -46,7 +53,7 @@ const (
 	exitErr  = 2
 )
 
-const usageText = `usage: benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-summary=FILE]
+const usageText = `usage: benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-timing-warn-only=false] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-require-signals=traces,logs,metrics] [-summary=FILE]
 `
 
 type options struct {
@@ -55,9 +62,11 @@ type options struct {
 	candCol        string
 	minSamples     int
 	maxNsPct       float64
+	timingWarnOnly bool
 	maxExtraAllocs float64
 	minBenchmarks  int
 	requirePrefix  string
+	requireSignals []string
 	summary        string
 }
 
@@ -118,6 +127,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	for _, w := range eval.warnings {
+		_, _ = fmt.Fprintf(stderr, "::warning::benchgate: %s [%s]: %s\n", w.row.displayName(), w.row.unit, w.reason)
+	}
+
 	if len(eval.violations) > 0 {
 		for _, v := range eval.violations {
 			_, _ = fmt.Fprintf(stderr, "benchgate: FAIL: %s [%s]: %s\n", v.row.displayName(), v.row.unit, v.reason)
@@ -127,13 +140,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitFail
 	}
 
+	if opts.timingWarnOnly {
+		_, _ = fmt.Fprintf(stdout, "benchgate: PASS (%d timing warning(s)): %d timing rows (warn >= +%.2f%% ns/op) and %d alloc rows (<= %.2f extra allocs/op)\n",
+			len(eval.warnings), eval.timingCount, opts.maxNsPct, eval.allocCount, opts.maxExtraAllocs)
+		return exitOK
+	}
+
 	_, _ = fmt.Fprintf(stdout, "benchgate: PASS: %d timing rows (< %.2f%% ns/op) and %d alloc rows (<= %.2f extra allocs/op)\n",
 		eval.timingCount, opts.maxNsPct, eval.allocCount, opts.maxExtraAllocs)
 	return exitOK
 }
 
 func parseFlags(args []string) (options, error) {
-	var opts options
+	var (
+		opts              options
+		requireSignalsRaw string
+	)
 	fs := flag.NewFlagSet("benchgate", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.input, "input", "", "path to benchstat -format csv output")
@@ -141,9 +163,11 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&opts.candCol, "cand-col", "routing_disabled", "required candidate column header name in benchstat CSV")
 	fs.IntVar(&opts.minSamples, "min-samples", 6, "minimum required sample count per side parsed from benchstat P column")
 	fs.Float64Var(&opts.maxNsPct, "max-ns-pct", 2.0, "strict upper bound on statistically significant sec/op slowdown percentage")
+	fs.BoolVar(&opts.timingWarnOnly, "timing-warn-only", false, "report sec/op threshold exceedances as warnings while keeping allocations and structural checks blocking")
 	fs.Float64Var(&opts.maxExtraAllocs, "max-extra-allocs", 0.0, "maximum allowed candidate minus base allocs/op delta")
 	fs.IntVar(&opts.minBenchmarks, "min-benchmarks", 1, "minimum number of paired benchmarks required in both sec/op and allocs/op tables")
 	fs.StringVar(&opts.requirePrefix, "require-prefix", "", "optional required benchmark name prefix")
+	fs.StringVar(&requireSignalsRaw, "require-signals", "", "optional comma-separated list of signal=<name> values required in paired benchmarks")
 	fs.StringVar(&opts.summary, "summary", "", "optional path to append a Markdown summary table")
 
 	if err := fs.Parse(args); err != nil {
@@ -177,6 +201,20 @@ func parseFlags(args []string) (options, error) {
 	}
 	if opts.minBenchmarks < 1 {
 		return options{}, fmt.Errorf("-min-benchmarks must be >= 1 (got %d)", opts.minBenchmarks)
+	}
+	if requireSignalsRaw != "" {
+		seenSignals := make(map[string]struct{})
+		for _, rawSig := range strings.Split(requireSignalsRaw, ",") {
+			sig := strings.TrimSpace(rawSig)
+			if sig == "" {
+				return options{}, errors.New("-require-signals contains an empty entry")
+			}
+			if _, dup := seenSignals[sig]; dup {
+				return options{}, fmt.Errorf("-require-signals contains duplicate signal %q", sig)
+			}
+			seenSignals[sig] = struct{}{}
+			opts.requireSignals = append(opts.requireSignals, sig)
+		}
 	}
 	return opts, nil
 }
@@ -291,6 +329,7 @@ type evalResult struct {
 	allocRows   []benchRow
 	timingCount int
 	allocCount  int
+	warnings    []violation
 	violations  []violation
 }
 
@@ -301,22 +340,83 @@ func (r benchRow) displayName() string {
 	return r.name
 }
 
+// extractBenchmarkSignal extracts the value from a `/signal=<name>` segment in
+// a Go benchmark name after stripping any trailing `-<GOMAXPROCS>` suffix.
+func extractBenchmarkSignal(name string) (string, bool) {
+	trimmed := name
+	if dash := strings.LastIndexByte(trimmed, '-'); dash > 0 {
+		suffix := trimmed[dash+1:]
+		allDigits := len(suffix) > 0
+		for i := range len(suffix) {
+			if suffix[i] < '0' || suffix[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			trimmed = trimmed[:dash]
+		}
+	}
+	var found string
+	for _, seg := range strings.Split(trimmed, "/") {
+		val, ok := strings.CutPrefix(seg, "signal=")
+		if !ok {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val == "" || found != "" {
+			return "", false
+		}
+		found = val
+	}
+	return found, found != ""
+}
+
 func evaluateRows(rows []benchRow, opts options) evalResult {
 	var res evalResult
+	timingByKey := make(map[string]benchRow)
+	allocByKey := make(map[string]benchRow)
+	var (
+		timingOrder []string
+		allocOrder  []string
+	)
 	for _, r := range rows {
 		if opts.requirePrefix != "" && !strings.HasPrefix(r.name, opts.requirePrefix) {
 			continue
 		}
+		key := r.displayName()
 		switch r.unit {
 		case "sec/op":
 			res.timingRows = append(res.timingRows, r)
 			res.timingCount++
-			if reason := checkTimingRow(r, opts); reason != "" {
-				res.violations = append(res.violations, violation{row: r, reason: reason})
+			if _, dup := timingByKey[key]; dup {
+				res.violations = append(res.violations, violation{
+					row:    r,
+					reason: fmt.Sprintf("duplicate sec/op row for benchmark %q", key),
+				})
+			} else {
+				timingByKey[key] = r
+				timingOrder = append(timingOrder, key)
+			}
+			errReason, warnReason := checkTimingRow(r, opts)
+			if errReason != "" {
+				res.violations = append(res.violations, violation{row: r, reason: errReason})
+			}
+			if warnReason != "" {
+				res.warnings = append(res.warnings, violation{row: r, reason: warnReason})
 			}
 		case "allocs/op":
 			res.allocRows = append(res.allocRows, r)
 			res.allocCount++
+			if _, dup := allocByKey[key]; dup {
+				res.violations = append(res.violations, violation{
+					row:    r,
+					reason: fmt.Sprintf("duplicate allocs/op row for benchmark %q", key),
+				})
+			} else {
+				allocByKey[key] = r
+				allocOrder = append(allocOrder, key)
+			}
 			if reason := checkAllocRow(r, opts); reason != "" {
 				res.violations = append(res.violations, violation{row: r, reason: reason})
 			}
@@ -335,11 +435,48 @@ func evaluateRows(rows []benchRow, opts options) evalResult {
 			reason: fmt.Sprintf("evaluated %d allocs/op benchmarks, want >= %d", res.allocCount, opts.minBenchmarks),
 		})
 	}
-	if res.timingCount > 0 && res.allocCount > 0 && res.timingCount != res.allocCount {
+
+	var pairedKeys []string
+	for _, key := range timingOrder {
+		if _, ok := allocByKey[key]; !ok {
+			res.violations = append(res.violations, violation{
+				row:    timingByKey[key],
+				reason: "missing matching allocs/op row for benchmark",
+			})
+			continue
+		}
+		pairedKeys = append(pairedKeys, key)
+	}
+	for _, key := range allocOrder {
+		if _, ok := timingByKey[key]; !ok {
+			res.violations = append(res.violations, violation{
+				row:    allocByKey[key],
+				reason: "missing matching sec/op row for benchmark",
+			})
+		}
+	}
+	if res.timingCount >= opts.minBenchmarks && res.allocCount >= opts.minBenchmarks && len(pairedKeys) < opts.minBenchmarks {
 		res.violations = append(res.violations, violation{
 			row:    benchRow{name: "<gate>", unit: "pairing"},
-			reason: fmt.Sprintf("sec/op row count (%d) != allocs/op row count (%d)", res.timingCount, res.allocCount),
+			reason: fmt.Sprintf("paired %d unique benchmarks across sec/op and allocs/op, want >= %d", len(pairedKeys), opts.minBenchmarks),
 		})
+	}
+
+	if len(opts.requireSignals) > 0 {
+		pairedSignals := make(map[string]bool, len(pairedKeys))
+		for _, key := range pairedKeys {
+			if sig, ok := extractBenchmarkSignal(timingByKey[key].name); ok {
+				pairedSignals[sig] = true
+			}
+		}
+		for _, sig := range opts.requireSignals {
+			if !pairedSignals[sig] {
+				res.violations = append(res.violations, violation{
+					row:    benchRow{name: "<gate>", unit: "signal"},
+					reason: fmt.Sprintf("missing required signal %q in paired sec/op and allocs/op rows", sig),
+				})
+			}
+		}
 	}
 	return res
 }
@@ -398,21 +535,25 @@ func checkRowPreconditions(r benchRow, opts options) string {
 	return ""
 }
 
-func checkTimingRow(r benchRow, opts options) string {
+func checkTimingRow(r benchRow, opts options) (errReason, warnReason string) {
 	if reason := checkRowPreconditions(r, opts); reason != "" {
-		return reason
+		return reason, ""
 	}
 	if r.vsBase == "~" {
-		return ""
+		return "", ""
 	}
 	pct, ok := parseSignedPercent(r.vsBase)
 	if !ok {
-		return fmt.Sprintf("unverifiable sec/op delta %q (P=%q)", r.vsBase, r.pText)
+		return fmt.Sprintf("unverifiable sec/op delta %q (P=%q)", r.vsBase, r.pText), ""
 	}
 	if pct >= opts.maxNsPct {
-		return fmt.Sprintf("sec/op regression %s >= %.2f%% limit (%s)", r.vsBase, opts.maxNsPct, r.pText)
+		msg := fmt.Sprintf("sec/op regression %s >= %.2f%% limit (%s)", r.vsBase, opts.maxNsPct, r.pText)
+		if opts.timingWarnOnly {
+			return "", msg
+		}
+		return msg, ""
 	}
-	return ""
+	return "", ""
 }
 
 func checkAllocRow(r benchRow, opts options) string {
@@ -461,8 +602,12 @@ func writeReport(w io.Writer, eval evalResult, opts options) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
-	_, err := fmt.Fprintf(w, "limits: base=%s cand=%s min_samples=%d sec/op < +%.2f%%, extra allocs/op <= %.2f\n",
-		opts.baseCol, opts.candCol, opts.minSamples, opts.maxNsPct, opts.maxExtraAllocs)
+	timingLimit := fmt.Sprintf("sec/op < +%.2f%%", opts.maxNsPct)
+	if opts.timingWarnOnly {
+		timingLimit = fmt.Sprintf("sec/op warn >= +%.2f%%", opts.maxNsPct)
+	}
+	_, err := fmt.Fprintf(w, "limits: base=%s cand=%s min_samples=%d %s, extra allocs/op <= %.2f\n",
+		opts.baseCol, opts.candCol, opts.minSamples, timingLimit, opts.maxExtraAllocs)
 	return err
 }
 
@@ -474,12 +619,19 @@ func appendSummary(path string, eval evalResult, opts options) error {
 	defer func() { _ = f.Close() }()
 
 	status := "PASS"
-	if len(eval.violations) > 0 {
+	switch {
+	case len(eval.violations) > 0:
 		status = "FAIL"
+	case len(eval.warnings) > 0:
+		status = fmt.Sprintf("PASS (with %d timing warning(s))", len(eval.warnings))
+	}
+	timingDesc := fmt.Sprintf("`sec/op < +%.2f%%`", opts.maxNsPct)
+	if opts.timingWarnOnly {
+		timingDesc = fmt.Sprintf("`sec/op warn >= +%.2f%%`", opts.maxNsPct)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n#### Routing fast-path gate: %s (`%s` vs `%s`, `n >= %d`, `sec/op < +%.2f%%`, `extra allocs/op <= %.2f`)\n\n",
-		status, opts.baseCol, opts.candCol, opts.minSamples, opts.maxNsPct, opts.maxExtraAllocs)
+	fmt.Fprintf(&b, "\n#### Routing fast-path gate: %s (`%s` vs `%s`, `n >= %d`, %s, `extra allocs/op <= %.2f`)\n\n",
+		status, opts.baseCol, opts.candCol, opts.minSamples, timingDesc, opts.maxExtraAllocs)
 	b.WriteString("| Benchmark | Unit | Base | Candidate | vs base | P |\n")
 	b.WriteString("| --- | --- | ---: | ---: | ---: | --- |\n")
 	for _, r := range eval.timingRows {
@@ -489,6 +641,12 @@ func appendSummary(path string, eval evalResult, opts options) error {
 	for _, r := range eval.allocRows {
 		fmt.Fprintf(&b, "| `%s` | `%s` | %.6g | %.6g | %s | %s |\n",
 			r.displayName(), r.unit, r.baseVal, r.candVal, r.vsBase, r.pText)
+	}
+	if len(eval.warnings) > 0 {
+		b.WriteString("\n**Warnings (non-blocking):**\n")
+		for _, w := range eval.warnings {
+			fmt.Fprintf(&b, "- `%s` (`%s`): %s\n", w.row.displayName(), w.row.unit, w.reason)
+		}
 	}
 	if len(eval.violations) > 0 {
 		b.WriteString("\n**Violations:**\n")
