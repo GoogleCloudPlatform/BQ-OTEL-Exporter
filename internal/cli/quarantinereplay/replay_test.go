@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -5029,15 +5030,30 @@ func TestCheckpointOutputBytesRecovery(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		sink2, err := NewOTLPHTTPSink("http://127.0.0.1:54318", OTLPHTTPSinkOptions{})
+		// Keep a second server listening concurrently so the OS guarantees a
+		// distinct ephemeral loopback port on every platform (including Windows,
+		// where hardcoded ports in 49152-65535 can collide with srv).
+		var srv2Hits atomic.Int32
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv2Hits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv2.Close()
+		if srv2.URL == srv.URL {
+			t.Fatalf("expected distinct OTLP endpoints, both got %q", srv.URL)
+		}
+		sink2, err := NewOTLPHTTPSink(srv2.URL, OTLPHTTPSinkOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer sink2.Close()
-		if _, err := Replay(context.Background(), bytes.NewReader(marshalRecords(t, rec0)), sink2, Options{
+		if _, err := Replay(context.Background(), bytes.NewReader(marshalRecords(t, rec0, rec1)), sink2, Options{
 			Checkpoint: &CheckpointConfig{Path: cpOTLP, Source: "ndjson:otlp"},
 		}); err == nil || !strings.Contains(err.Error(), "was written for output") {
 			t.Fatalf("resume OTLP checkpoint against different endpoint err = %v, want output mismatch error", err)
+		}
+		if got := srv2Hits.Load(); got != 0 {
+			t.Fatalf("mismatched OTLP resume sent %d request(s) to different endpoint, want 0", got)
 		}
 	})
 
