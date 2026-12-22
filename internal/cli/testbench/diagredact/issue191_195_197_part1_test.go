@@ -3390,14 +3390,27 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 
 			smallLine := strings.Repeat("secret=[ a ", 200) + strings.Repeat("]x ", 200) + "\n"
 			largeLine := strings.Repeat("secret=[ a ", 1600) + strings.Repeat("]x ", 1600) + "\n"
+			minDuration := func(in string) (time.Duration, string) {
+				var best time.Duration
+				var out string
+				for trial := range 5 {
+					t0 := time.Now()
+					out = sanitizeCollectorDiagnosticsWithExporterID(in, nil, nil)
+					d := time.Since(t0)
+					if trial == 0 || d < best {
+						best = d
+					}
+				}
+				return best, out
+			}
 			_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
-			startSmall := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
-			durSmall := time.Since(startSmall)
-			startLarge := time.Now()
 			_ = sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
-			durLarge := time.Since(startLarge)
-			t.Logf("rejected containers scaling: 200=%v 1600=%v", durSmall, durLarge)
+			durSmall, outSmall := minDuration(smallLine)
+			durLarge, outLarge := minDuration(largeLine)
+			if !strings.Contains(outSmall, "secret=[REDACTED]") || !strings.Contains(outLarge, "secret=[REDACTED]") {
+				t.Fatalf("expected rejected-container redaction in both outputs: small_len=%d large_len=%d", len(outSmall), len(outLarge))
+			}
+			t.Logf("rejected containers scaling (min-of-5): 200=%v 1600=%v", durSmall, durLarge)
 			maxLinear := max(100*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 2*time.Second {
 				t.Fatalf("rejected container scan exceeded linear bound: 200=%v 1600=%v (max=%v)", durSmall, durLarge, maxLinear)
