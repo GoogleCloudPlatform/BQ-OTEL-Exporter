@@ -3017,6 +3017,28 @@ func TestRouterAppendMarksDialStoppedByDeadline(t *testing.T) {
 			wantVerdict: unavailable,
 		},
 		{
+			name: "constructor_stopped_grpc_canceled",
+			dial: func(ctx context.Context) error {
+				if err := awaitDialStopped(ctx); ctx.Err() == nil {
+					return err
+				}
+				return status.Error(codes.Canceled, "dial canceled")
+			},
+			wantUnsent:  true,
+			wantVerdict: unavailable,
+		},
+		{
+			name: "constructor_stopped_grpc_deadline_exceeded",
+			dial: func(ctx context.Context) error {
+				if err := awaitDialStopped(ctx); ctx.Err() == nil {
+					return err
+				}
+				return fmt.Errorf("creating client: %w", status.Error(codes.DeadlineExceeded, "dial deadline"))
+			},
+			wantUnsent:  true,
+			wantVerdict: unavailable,
+		},
+		{
 			name: "constructor_finishes_too_late",
 			dial: func(ctx context.Context) error {
 				if err := awaitDialStopped(ctx); ctx.Err() == nil {
@@ -3093,11 +3115,16 @@ func TestMarkEndedBeforeSend(t *testing.T) {
 	}{
 		{"deadline", expired, context.DeadlineExceeded, context.DeadlineExceeded},
 		{"deadline_reported_as_cancellation", expired, fmt.Errorf("dial: %w", context.Canceled), context.DeadlineExceeded},
+		{"deadline_reported_as_grpc_canceled", expired, status.Error(codes.Canceled, "dial canceled"), context.DeadlineExceeded},
+		{"deadline_reported_as_wrapped_grpc_canceled", expired, fmt.Errorf("dial: %w", status.Error(codes.Canceled, "dial canceled")), context.DeadlineExceeded},
+		{"deadline_reported_as_grpc_deadline", expired, status.Error(codes.DeadlineExceeded, "dial deadline"), context.DeadlineExceeded},
 		{"cancellation", canceled, context.Canceled, context.Canceled},
 		{"cancellation_reported_as_deadline", canceled, context.DeadlineExceeded, context.Canceled},
+		{"cancellation_reported_as_grpc_canceled", canceled, status.Error(codes.Canceled, "dial canceled"), context.Canceled},
 		{"deadline_passed_before_its_timer_fired", lateTimerContext{context.Background()}, context.DeadlineExceeded, context.DeadlineExceeded},
 		{"other_failure_after_the_deadline", expired, other, nil},
 		{"own_timeout_with_time_left", context.Background(), context.DeadlineExceeded, nil},
+		{"grpc_canceled_with_time_left", context.Background(), status.Error(codes.Canceled, "server canceled"), nil},
 		{"no_context", nil, context.Canceled, nil},
 		{"no_error", expired, nil, nil},
 	} {

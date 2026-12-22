@@ -5183,8 +5183,11 @@ func TestBQReconciliationUnresolvedResultsPreservesNegativeAnomalies(t *testing.
 				}
 				return
 			}
-			if summary.UnresolvedResults == nil || *summary.UnresolvedResults != *tc.want {
-				t.Fatalf("UnresolvedResults = %v, want %d", summary.UnresolvedResults, *tc.want)
+			if summary.UnresolvedResults == nil {
+				t.Fatalf("UnresolvedResults = nil, want %d", *tc.want)
+			}
+			if *summary.UnresolvedResults != *tc.want {
+				t.Fatalf("UnresolvedResults = %d, want %d", *summary.UnresolvedResults, *tc.want)
 			}
 		})
 
@@ -5207,8 +5210,11 @@ func TestBQReconciliationUnresolvedResultsPreservesNegativeAnomalies(t *testing.
 				}
 				return
 			}
-			if agg.UnresolvedResults == nil || *agg.UnresolvedResults != *tc.want {
-				t.Fatalf("UnresolvedResults = %v, want %d", agg.UnresolvedResults, *tc.want)
+			if agg.UnresolvedResults == nil {
+				t.Fatalf("UnresolvedResults = nil, want %d", *tc.want)
+			}
+			if *agg.UnresolvedResults != *tc.want {
+				t.Fatalf("UnresolvedResults = %d, want %d", *agg.UnresolvedResults, *tc.want)
 			}
 		})
 	}

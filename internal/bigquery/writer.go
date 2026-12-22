@@ -376,6 +376,20 @@ var (
 	errWriterClosed  = errors.New("writer is closed")
 )
 
+// isContextStoppedError reports whether err indicates work stopped by a context
+// cancellation or deadline, whether represented as a standard context error or
+// as a gRPC Canceled / DeadlineExceeded status.
+func isContextStoppedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	s, ok := status.FromError(err)
+	return ok && (s.Code() == codes.Canceled || s.Code() == codes.DeadlineExceeded)
+}
+
 // MarkEndedBeforeSend wraps err in ErrAttemptEndedBeforeSend when ctx, the
 // attempt's context, has ended and err reports work stopped by a context. It
 // returns every other error unchanged. Callers use it only for an attempt that
@@ -383,10 +397,10 @@ var (
 //
 // err need not match ctx.Err(). Work that runs under a context of its own, such
 // as a client dial or a shared payload upload, is canceled when the attempt's
-// deadline passes and so reports context.Canceled. The result reports how the
-// attempt itself ended as well.
+// deadline passes and so reports context.Canceled (or gRPC codes.Canceled). The
+// result reports how the attempt itself ended as well.
 func MarkEndedBeforeSend(ctx context.Context, err error) error {
-	if ctx == nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+	if ctx == nil || !isContextStoppedError(err) {
 		return err
 	}
 	ended := ctx.Err()

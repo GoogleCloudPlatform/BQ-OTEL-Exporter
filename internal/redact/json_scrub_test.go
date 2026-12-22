@@ -6657,6 +6657,23 @@ func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
 				t.Fatalf("anchored fallback must credit initial 16B against 128B/match rescan: out=%q changed=%v matched=%v exceeded=%v alloc=%d want=%d",
 					outAnc, changedAnc, matchedAnc, exceeded, arenaAnchoredFit.allocBytes, exactAnchored)
 			}
+
+			// Pin the same 259 B credit in findValuePatternMatchesBoundedWithCredit
+			// on a pre-filled arena (allocBytes = 1000) so doubled credit or
+			// max-vs-remaining bugs fail immediately.
+			const prefilled = 1000
+			arenaPrefillFit := jsonParseArena{allocBytes: prefilled, maxAllocBytes: prefilled + exactAnchored}
+			outPrefill, changedPrefill, matchedPrefill, _, exceeded := rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaPrefillFit)
+			if exceeded || !changedPrefill || !matchedPrefill || outPrefill != "axx" || arenaPrefillFit.allocBytes != prefilled+exactAnchored {
+				t.Fatalf("prefilled anchored fallback fit failed: out=%q changed=%v matched=%v exceeded=%v alloc=%d want=%d",
+					outPrefill, changedPrefill, matchedPrefill, exceeded, arenaPrefillFit.allocBytes, prefilled+exactAnchored)
+			}
+			arenaPrefillTight := jsonParseArena{allocBytes: prefilled, maxAllocBytes: prefilled + exactAnchored - 1}
+			_, _, _, _, exceeded = rAnchored.scrubStringRegexMatches("afoofoo", true, true, &c, &arenaPrefillTight)
+			if !exceeded || !arenaPrefillTight.exhausted {
+				t.Fatalf("prefilled anchored fallback below exact budget must fail closed: exceeded=%v exhausted=%v alloc=%d",
+					exceeded, arenaPrefillTight.exhausted, arenaPrefillTight.allocBytes)
+			}
 		})
 	})
 
@@ -6887,6 +6904,91 @@ func TestJSONScrubDenseFlatArrayInPlaceRedaction(t *testing.T) {
 			if exceeded || !hasRaw || len(ctxExact.rawMatches) != exactTotal || arenaExact.allocBytes != exactTotal*jsonMatchAllocBytes {
 				t.Fatalf("ensureRawMatches continuation exactness failed: hasRaw=%v exceeded=%v len=%d want=%d alloc=%d wantAlloc=%d",
 					hasRaw, exceeded, len(ctxExact.rawMatches), exactTotal, arenaExact.allocBytes, exactTotal*jsonMatchAllocBytes)
+			}
+
+			// Dry-run post-probe continuation when the first 257 matches are
+			// separator-only (matching `, ` between array elements without
+			// overlapping any AST value/key span) before a later real
+			// cross-sibling match `"a":1,"b":2` at match #258.
+			var sepBuf strings.Builder
+			sepBuf.WriteByte('[')
+			for i := range jsonSparsePrecomputeMaxMatches + 2 {
+				if i > 0 {
+					sepBuf.WriteString(", ")
+				}
+				sepBuf.WriteByte('1')
+			}
+			sepOnlyInput := sepBuf.String() + `]`
+			sepWithRealInput := sepBuf.String() + `,{"a":1,"b":2,"keep":"ok"}]`
+			sepCfg := Config{
+				BlockedValuePatterns: []string{`, |"a":1,"b":2`},
+				ParseJSONStrings:     true,
+				MaxJSONParseBytes:    DefaultMaxJSONParseBytes,
+			}
+			rSep := mustNew(t, sepCfg)
+			if _, dryChanged, dryHandled := rSep.scrubJSON(sepOnlyInput, false, nil); dryChanged || !dryHandled {
+				t.Fatalf("separator-only 257-match dry-run got (changed=%v, handled=%v), want (false, true)", dryChanged, dryHandled)
+			}
+			if _, dryChanged, dryHandled := rSep.scrubJSON(sepWithRealInput, false, nil); !dryChanged || !dryHandled {
+				t.Fatalf("separator-only prefix + match #258 dry-run got (changed=%v, handled=%v), want (true, true)", dryChanged, dryHandled)
+			}
+			mSep := pcommon.NewMap()
+			mSep.PutStr("p", sepWithRealInput)
+			sepKeys, sepVals := rSep.RedactMap(mSep)
+			sepGot, _ := mSep.Get("p")
+			if sepKeys != 0 || sepVals != 1 || strings.Contains(sepGot.Str(), `"a":1`) || !strings.Contains(sepGot.Str(), `"keep":"ok"`) {
+				t.Fatalf("separator-only prefix + real match apply got (%q, %d,%d), want 1 value match masking a/b and keeping keep", sepGot.Str(), sepKeys, sepVals)
+			}
+			assertCOWParity(t, sepCfg, sepWithRealInput, sepGot.Str(), sepKeys, sepVals)
+
+			// Explicitly assert arena.allocBytes includes the pre-Pass-A probe
+			// charge in scrubJSONWithArena. Because Pass A hits a matching
+			// leaf and exits dry-run before ensureRawMatches() ever runs, the
+			// match allocation charge comes strictly from the pre-Pass-A probe.
+			for _, probeCase := range []struct {
+				name        string
+				input       string
+				astEntries  int
+				wantMatches int
+			}{
+				{
+					name:        "sparse_probe_1_match",
+					input:       `[` + strings.Repeat(`0,`, 16) + `9]`,
+					astEntries:  18, // 1 array + 17 numbers
+					wantMatches: 1,
+				},
+				{
+					name:        "overflow_probe_257_matches",
+					input:       `[` + strings.Repeat(`9,`, 300) + `9]`,
+					astEntries:  302, // 1 array + 301 numbers
+					wantMatches: jsonSparsePrecomputeMaxMatches + 1,
+				},
+			} {
+				rProbe := mustNew(t, Config{
+					BlockedValuePatterns: []string{`9`},
+					ParseJSONStrings:     true,
+					MaxJSONParseBytes:    DefaultMaxJSONParseBytes,
+				})
+				rootMaxOut, nestedMaxOut := rProbe.jsonOutputBudgets(len(probeCase.input))
+				arenaProbe := jsonParseArena{maxAllocBytes: rootMaxOut * 4}
+				_, changed, handled, _, exceeded := rProbe.scrubJSONWithArena(
+					probeCase.input,
+					0,
+					len(probeCase.input),
+					DefaultMaxJSONParseDepth,
+					false,
+					false,
+					false,
+					rootMaxOut,
+					nestedMaxOut,
+					nil,
+					&arenaProbe,
+				)
+				wantAlloc := probeCase.astEntries*jsonNodeAllocBytes + probeCase.wantMatches*jsonMatchAllocBytes
+				if exceeded || !changed || !handled || arenaProbe.allocBytes != wantAlloc {
+					t.Fatalf("%s: got (changed=%v handled=%v exceeded=%v alloc=%d), want (true, true, false, %d)",
+						probeCase.name, changed, handled, exceeded, arenaProbe.allocBytes, wantAlloc)
+				}
 			}
 		})
 

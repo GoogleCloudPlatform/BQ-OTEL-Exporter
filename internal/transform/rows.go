@@ -747,6 +747,7 @@ type envResPlan struct {
 	workRes       pcommon.Resource
 	refs          []PayloadRef
 	hasValidChild bool
+	mutated       bool
 	truncated     bool
 }
 
@@ -760,6 +761,7 @@ type envScopePlan struct {
 	refs          []PayloadRef
 	envRefs       []PayloadRef
 	hasValidChild bool
+	mutated       bool
 	truncated     bool
 }
 
@@ -794,6 +796,7 @@ func offloadAndValidateEnvelopes(
 		if mutated {
 			rp.effRes = rp.workRes
 			rp.refs = refs
+			rp.mutated = true
 		}
 	})
 	for rIdx := range res {
@@ -803,7 +806,7 @@ func offloadAndValidateEnvelopes(
 		}
 		rp.postBad = opts.Limits.checkMap(rp.effRes.Attributes(), "resource.attributes")
 		if rp.postBad == nil && opts.Limits.truncateOversize() {
-			rp.effRes, rp.truncated = truncateResource(rp.effRes, opts.Limits, len(rp.refs) > 0)
+			rp.effRes, rp.truncated = truncateResource(rp.effRes, opts.Limits, rp.mutated)
 		}
 	}
 
@@ -832,6 +835,7 @@ func offloadAndValidateEnvelopes(
 		if mutated {
 			sp.effScope = sp.workScope
 			sp.refs = refs
+			sp.mutated = true
 		}
 	})
 	for sIdx := range scopes {
@@ -846,7 +850,7 @@ func offloadAndValidateEnvelopes(
 		sp.postBad = opts.Limits.checkMap(sp.effScope.Attributes(), "instrumentation_scope.attributes")
 		if sp.postBad == nil {
 			if opts.Limits.truncateOversize() {
-				sp.effScope, sp.truncated = truncateScope(sp.effScope, opts.Limits, len(sp.refs) > 0)
+				sp.effScope, sp.truncated = truncateScope(sp.effScope, opts.Limits, sp.mutated)
 			}
 			sp.envRefs = combineSpanRefs(rp.refs, sp.refs, nil)
 		}

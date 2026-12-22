@@ -1048,3 +1048,122 @@ func TestOffloadServiceNameTwoUTCDatesInsertIDInvariantAndPathParity(t *testing.
 		t.Fatalf("expected distinct UTC-dated span resource.attributes[service.name] placeholders across midnight, both got %q", outcomes[0].spanResSvc)
 	}
 }
+
+type mutatedNoRefsEnvelopeOffloader struct {
+	mu               sync.Mutex
+	recordedRes      pcommon.Resource
+	recordedScope    pcommon.InstrumentationScope
+	hasRecordedRes   bool
+	hasRecordedScope bool
+}
+
+var _ transform.EnvelopePayloadOffloader = (*mutatedNoRefsEnvelopeOffloader)(nil)
+
+func (*mutatedNoRefsEnvelopeOffloader) OffloadSpan(context.Context, ptrace.Span, pcommon.Resource, pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return nil, nil
+}
+func (*mutatedNoRefsEnvelopeOffloader) OffloadLog(context.Context, plog.LogRecord, pcommon.Resource, pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return nil, nil
+}
+func (*mutatedNoRefsEnvelopeOffloader) HasEligibleResource(res pcommon.Resource) bool {
+	_, ok := res.Attributes().Get("res_mark")
+	return ok
+}
+func (*mutatedNoRefsEnvelopeOffloader) HasEligibleScope(scope pcommon.InstrumentationScope) bool {
+	_, ok := scope.Attributes().Get("scope_mark")
+	return ok
+}
+func (*mutatedNoRefsEnvelopeOffloader) HasEligibleSpanRecord(ptrace.Span) bool   { return false }
+func (*mutatedNoRefsEnvelopeOffloader) HasEligibleLogRecord(plog.LogRecord) bool { return false }
+func (o *mutatedNoRefsEnvelopeOffloader) OffloadResource(_ context.Context, _ string, res pcommon.Resource) ([]transform.PayloadRef, bool, error) {
+	res.Attributes().PutStr("res_mark", "rewritten")
+	o.mu.Lock()
+	o.recordedRes = res
+	o.hasRecordedRes = true
+	o.mu.Unlock()
+	return nil, true, nil
+}
+func (o *mutatedNoRefsEnvelopeOffloader) OffloadScope(_ context.Context, _ string, scope pcommon.InstrumentationScope) ([]transform.PayloadRef, bool, error) {
+	scope.Attributes().PutStr("scope_mark", "rewritten")
+	o.mu.Lock()
+	o.recordedScope = scope
+	o.hasRecordedScope = true
+	o.mu.Unlock()
+	return nil, true, nil
+}
+func (*mutatedNoRefsEnvelopeOffloader) OffloadSpanRecordTracked(context.Context, ptrace.Span) (transform.OffloadReport, error) {
+	return transform.OffloadReport{}, nil
+}
+func (*mutatedNoRefsEnvelopeOffloader) OffloadLogRecordTracked(context.Context, plog.LogRecord) (transform.OffloadReport, error) {
+	return transform.OffloadReport{}, nil
+}
+
+func TestEnvelopeOffloadMutatedWithoutRefsUnderTruncate(t *testing.T) {
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 16
+	lim.OnOversize = transform.OnOversizeTruncate
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("res_mark", "orig")
+	rs.Resource().Attributes().PutStr("res_long", strings.Repeat("r", 40))
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().Attributes().PutStr("scope_mark", "orig")
+	ss.Scope().Attributes().PutStr("scope_long", strings.Repeat("s", 40))
+	sp := ss.Spans().AppendEmpty()
+	sp.SetTraceID([16]byte{1})
+	sp.SetSpanID([8]byte{2})
+	sp.SetName("op")
+	sp.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+	sp.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_001, 0)))
+
+	off := &mutatedNoRefsEnvelopeOffloader{}
+	opts := transform.Options{
+		Limits:           lim,
+		PayloadOffloader: off,
+		Contract:         schema.ContractV1_1,
+	}
+	rows, rej := transform.SpanRows(td, opts)
+	if len(rej) != 0 || len(rows) != 1 {
+		t.Fatalf("SpanRows: len(rows)=%d len(rej)=%d (%+v), want 1 and 0", len(rows), len(rej), rej)
+	}
+	if trunc, _ := rows[0]["is_truncated"].(bool); !trunc {
+		t.Fatalf("SpanRows is_truncated = %v, want true", rows[0]["is_truncated"])
+	}
+	resJSON, _ := rows[0]["resource"].(transform.Row)["attributes"].(string)
+	scopeJSON, _ := rows[0]["instrumentation_scope"].(transform.Row)["attributes"].(string)
+	if !strings.Contains(resJSON, `"res_mark":"rewritten"`) || strings.Contains(resJSON, strings.Repeat("r", 40)) {
+		t.Fatalf("unexpected resource.attributes = %s", resJSON)
+	}
+	if !strings.Contains(scopeJSON, `"scope_mark":"rewritten"`) || strings.Contains(scopeJSON, strings.Repeat("s", 40)) {
+		t.Fatalf("unexpected instrumentation_scope.attributes = %s", scopeJSON)
+	}
+	// Verify truncateResource/truncateScope reused the offload-owned clones in
+	// place rather than allocating a second clone because len(refs) == 0.
+	off.mu.Lock()
+	hasRes, recRes := off.hasRecordedRes, off.recordedRes
+	hasScope, recScope := off.hasRecordedScope, off.recordedScope
+	off.mu.Unlock()
+	if !hasRes || !hasScope {
+		t.Fatalf("expected OffloadResource and OffloadScope to run (hasRes=%v, hasScope=%v)", hasRes, hasScope)
+	}
+	if v, ok := recRes.Attributes().Get("res_long"); !ok || len(v.Str()) >= 40 {
+		t.Fatalf("offload-owned resource was not truncated in place: ok=%v len(res_long)=%d (want < 40)", ok, len(v.Str()))
+	}
+	if v, ok := recScope.Attributes().Get("scope_long"); !ok || len(v.Str()) >= 40 {
+		t.Fatalf("offload-owned scope was not truncated in place: ok=%v len(scope_long)=%d (want < 40)", ok, len(v.Str()))
+	}
+	// Original caller-owned batch must remain untouched.
+	if v, _ := rs.Resource().Attributes().Get("res_mark"); v.Str() != "orig" {
+		t.Fatalf("original resource mutated: res_mark = %q", v.Str())
+	}
+	if v, _ := rs.Resource().Attributes().Get("res_long"); v.Str() != strings.Repeat("r", 40) {
+		t.Fatalf("original resource truncated in place: len(res_long) = %d", len(v.Str()))
+	}
+	if v, _ := ss.Scope().Attributes().Get("scope_mark"); v.Str() != "orig" {
+		t.Fatalf("original scope mutated: scope_mark = %q", v.Str())
+	}
+	if v, _ := ss.Scope().Attributes().Get("scope_long"); v.Str() != strings.Repeat("s", 40) {
+		t.Fatalf("original scope truncated in place: len(scope_long) = %d", len(v.Str()))
+	}
+}

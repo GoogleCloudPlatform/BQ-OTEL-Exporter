@@ -568,8 +568,23 @@ func mustQuarantineDestinationMetadataForContract(c schema.Contract) *bq.TableMe
 	return md
 }
 
+func (v *validator) dedupViewDDLNames() (spans, logs, metrics string) {
+	if v.cfg.Contract == schema.ContractV1_1 {
+		return "SpansDedupViewDDLV1_1", "LogsDedupViewDDLV1_1", "MetricsDedupViewDDLV1_1"
+	}
+	return "SpansDedupViewDDL", "LogsDedupViewDDL", "MetricsDedupViewDDL"
+}
+
+func (v *validator) tableDDLRef(baseDDL, dedupDDL string) string {
+	if v.cfg.Contract == schema.ContractV1_1 {
+		return fmt.Sprintf("%s plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL and %s", baseDDL, dedupDDL)
+	}
+	return baseDDL + " and " + dedupDDL
+}
+
 func (v *validator) tableSpecs() []*tableSpec {
 	c := v.cfg.Contract
+	spansDedup, logsDedup, metricsDedup := v.dedupViewDDLNames()
 	var out []*tableSpec
 	if v.signal(SignalTraces) {
 		want := schema.SpansTableSchemaForContract(c)
@@ -580,7 +595,7 @@ func (v *validator) tableSpecs() []*tableSpec {
 			id:         v.cfg.TracesTable,
 			want:       want,
 			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultTracesTable, c),
-			ddl:        "SpansDDL and SpansDedupViewDDL",
+			ddl:        v.tableDDLRef("SpansDDL", spansDedup),
 		})
 	}
 	if v.signal(SignalLogs) {
@@ -592,7 +607,7 @@ func (v *validator) tableSpecs() []*tableSpec {
 			id:         v.cfg.LogsTable,
 			want:       want,
 			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultLogsTable, c),
-			ddl:        "LogsDDL and LogsDedupViewDDL",
+			ddl:        v.tableDDLRef("LogsDDL", logsDedup),
 		})
 	}
 	if v.signal(SignalMetrics) {
@@ -604,7 +619,7 @@ func (v *validator) tableSpecs() []*tableSpec {
 			id:         v.cfg.MetricsTable,
 			want:       want,
 			wantLayout: mustDestinationMetadataForContract(want, v.cfg.Project, v.cfg.Dataset, DefaultMetricsTable, c),
-			ddl:        "MetricsDDL and MetricsDedupViewDDL",
+			ddl:        v.tableDDLRef("MetricsDDL", metricsDedup),
 		})
 	}
 	if !v.cfg.SkipQuarantine {
@@ -922,7 +937,7 @@ func (v *validator) checkViews(ctx context.Context) {
 	for _, dv := range v.dedupViews() {
 		allViews = append(allViews, viewCheckTarget{
 			view:                 dv,
-			missingRemediation:   createDedupViewRemediation,
+			missingRemediation:   v.createDedupViewRemediation(),
 			recreateRemediation:  v.recreateDedupViewRemediation(),
 			wrongTypeRemediation: wrongTypeDedupViewRemediation,
 		})
@@ -1429,15 +1444,19 @@ const createViewsRemediation = "Create the companion views: start the exporter w
 	"deploy/terraform. If this deployment does not use companion views, leave the view checks out " +
 	"(--checks=schema,iam,storage-write)."
 
-const createDedupViewRemediation = "Create the _dedup view: start the exporter with auto_create.tables set to true " +
-	"(needs bigquery.tables.create and bigquery.tables.update), or apply deploy/terraform / internal/schema " +
-	"SpansDedupViewDDL, LogsDedupViewDDL, and MetricsDedupViewDDL."
+func (v *validator) createDedupViewRemediation() string {
+	spansDedup, logsDedup, metricsDedup := v.dedupViewDDLNames()
+	return fmt.Sprintf("Create the _dedup view: start the exporter with auto_create.tables set to true "+
+		"(needs bigquery.tables.create and bigquery.tables.update), or apply deploy/terraform / internal/schema "+
+		"%s, %s, and %s.", spansDedup, logsDedup, metricsDedup)
+}
 
 func (v *validator) recreateDedupViewRemediation() string {
-	return "Recreate the _dedup view: restart the exporter with auto_create.tables set to true, " +
-		"which reconciles existing _dedup views to the current query, or re-apply deploy/terraform / internal/schema " +
-		"SpansDedupViewDDL, LogsDedupViewDDL, and MetricsDedupViewDDL. The underlying table must exist and match schema " +
-		v.cfg.Contract.String() + "."
+	spansDedup, logsDedup, metricsDedup := v.dedupViewDDLNames()
+	return fmt.Sprintf("Recreate the _dedup view: restart the exporter with auto_create.tables set to true, "+
+		"which reconciles existing _dedup views to the current query, or re-apply deploy/terraform / internal/schema "+
+		"%s, %s, and %s. The underlying table must exist and match schema %s.",
+		spansDedup, logsDedup, metricsDedup, v.cfg.Contract.String())
 }
 
 const wrongTypeDedupViewRemediation = "Drop it and let the exporter (auto_create.tables) or deploy/terraform create the view."
