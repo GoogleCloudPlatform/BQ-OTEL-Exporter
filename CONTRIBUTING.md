@@ -236,11 +236,15 @@ every run, so the rules below are enforced rather than remembered.
   unchanged (a new *required* option is not allowed; give it a sensible
   default instead). Add it to `configInventoryGolden` and to the table in
   `docs/config-inventory.md` in the same pull request; the test fails until
-  both are there. Classify it `experimental` if it is a tuning knob whose
-  default or bounds may still move.
-- **Retuning an `experimental` key.** Changing its default or bounds is
-  allowed in any release with a `CHANGELOG.md` entry. A `stable` key's
-  default does not change within the beta line.
+  both are there. At `v1.0.0`, only the 17 settled keys in
+  `docs/config-inventory.md` (6 `write.backpressure.*` AIMD keys plus 11
+  `v0.5.0` opt-in keys) remain `experimental`; new additive keys introduced
+  after `v1.0.0` may start as `experimental` if their default, bounds, or
+  output format may still move.
+- **Retuning an `experimental` key.** Changing its default, bounds, or output
+  format is allowed in any release with a `CHANGELOG.md` entry. A `stable`
+  key's meaning and default do not change within the `v1.x` line (breaking Go
+  struct-field removals wait for `v2.0.0`).
 - **Renaming or removing a key.** Never delete the field outright. In release
   N: add the replacement (if any), register the old key in
   `deprecatedConfigKeys` (`config_deprecation.go`) with `DeprecatedIn`,
@@ -346,9 +350,11 @@ Collector `0.x` modules and `1.x` modules:
     Re-exported from `go.opentelemetry.io/collector/config/configtls` (`1.x`) for
     custom root CAs, mTLS client certificates, server name overrides, and TLS
     version/cipher configuration (`endpoint.tls`).
-  - **`CredentialsConfig.JSON` (`configopaque.String`)**:
-    Uses `go.opentelemetry.io/collector/config/configopaque` (`1.x`) for redacted
-    inline credential JSON formatting (`credentials.json`).
+  - **`CredentialsConfig.JSON` (`configopaque.String`)** and
+    **`RedactionConfig.HMACKey` (`configopaque.String`)**:
+    Use `go.opentelemetry.io/collector/config/configopaque` (`1.x`) for redacted
+    inline credential JSON (`credentials.json`) and pseudonymization HMAC secret
+    (`redaction.hmac_key`) formatting.
 
 Google-authored exported symbols and field signatures remain backward-compatible
 across `v1.x` minor releases under `./scripts/check_apidiff.sh`. Because

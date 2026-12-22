@@ -24,7 +24,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// This file is the configuration-surface gate for the beta stability level.
+// This file is the configuration-surface gate for the v1.0.0 GA configuration freeze.
 //
 // The live key set is read from the mapstructure tags of Config by reflection
 // and its defaults from createDefaultConfig(). Three things must agree with
@@ -269,13 +269,13 @@ func countLiveStability(live map[string]configKeyInfo, golden map[string]configK
 	return stable, experimental
 }
 
-// TestConfigInventoryBetaStabilitySettled enforces the pre-freeze beta
-// configuration inventory settlement: the 7 write.* transport, pooling, and
-// keepalive keys are stable, only the 6 write.backpressure.* AIMD keys remain
-// experimental among pre-v0.5.0 keys, docs/config-inventory.md records the
-// explicit tuning rationale against metadata.yaml AIMD metrics inside the
-// experimental bullet, and no doc still labels the 7 graduated keys as
-// experimental.
+// TestConfigInventoryBetaStabilitySettled enforces the settled v1.0.0 GA
+// configuration inventory policy: the 7 write.* transport, pooling, and
+// keepalive keys are stable, exactly 17 keys remain experimental at v1.0.0
+// (6 write.backpressure.* AIMD keys plus 11 v0.5.0 opt-in keys),
+// docs/config-inventory.md records the v1.x stable guarantee and explicit AIMD
+// rationale against metadata.yaml metrics, and no doc still labels the 7
+// graduated keys as experimental.
 func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 	invText := string(readRepoFile(t, configInventoryDoc))
 	metaYAML := string(readRepoFile(t, "metadata.yaml"))

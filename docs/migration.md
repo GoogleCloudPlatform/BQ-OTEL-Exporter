@@ -51,14 +51,17 @@ release (recorded in `CHANGELOG.md`) as Storage Write API congestion telemetry
 matures, while their key names remain protected by `deprecatedConfigKeys` until
 at least release N+2 and six months after deprecation.
 
-Keys added in `v0.5.0` or later may also start as `experimental`, as
+The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are
 `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
 `redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
 `redaction.max_json_parse_bytes`, `redaction.max_json_parse_depth`,
 `routing.from_resource_attribute`, `routing.allowed_destinations`,
-`routing.max_destinations`, and `routing.idle_ttl` do: their defaults, bounds,
+`routing.max_destinations`, and `routing.idle_ttl`: their defaults, bounds,
 or output format may change in any release (recorded in `CHANGELOG.md`) until
 they are marked `stable`, and their names follow the same deprecation path.
+No other pre-`v1.0.0` or `v1.0.0` keys may be `experimental`; additive keys
+introduced after `v1.0.0` may start as `experimental` until graduated to
+`stable`.
 
 The release that deprecates a key is a tagged release of this repository
 while the component lives here, and a contrib release
@@ -156,8 +159,8 @@ OpenTelemetry Collector configuration and telemetry-filter types across both
 `0.x` and `1.x` Collector module lines:
 
 - **Upstream `0.x` Collector pass-throughs (unstable upstream modules):**
-  - `Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`, squash-embedded
-    with `mapstructure:",squash"`, YAML key `timeout`)
+  - `Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`, named field with
+    `mapstructure:",squash"`, YAML key `timeout`)
   - `Config.QueueSettings`
     (`configoptional.Optional[exporterhelper.QueueBatchConfig]`, named field
     wrapping `0.x` `exporterhelper.QueueBatchConfig` inside `1.x`
@@ -170,6 +173,8 @@ OpenTelemetry Collector configuration and telemetry-filter types across both
   - `EndpointConfig.TLS` (`configtls.ClientConfig`, YAML key `endpoint.tls`)
   - `CredentialsConfig.JSON` (`configopaque.String`, YAML key
     `credentials.json`)
+  - `RedactionConfig.HMACKey` (`configopaque.String`, YAML key
+    `redaction.hmac_key`)
 
 `./scripts/check_apidiff.sh` enforces root-package exported Go API signature
 stability (catching field or type removals, renames, and module relocations;
