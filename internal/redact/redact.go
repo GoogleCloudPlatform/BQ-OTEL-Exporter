@@ -49,9 +49,12 @@ import (
 
 // Match types reported to OnRedact. They are the only two values the
 // redacted_values metric's match_type label ever takes. MatchKey counts
-// values replaced because of their key, whether masked or pseudonymized;
-// MatchValue counts value-pattern matches and values masked for nesting
-// beyond MaxNestingDepth.
+// values replaced because of their key, whether masked or pseudonymized, as
+// well as fail-closed masks when redaction.parse_json_strings exhausts its
+// output-size or arena allocation budget and every rolled-back hit on that
+// span came from key rules. MatchValue counts value-pattern matches, values
+// masked for nesting beyond MaxNestingDepth (limits.max_nesting_depth), and
+// all other redaction.parse_json_strings budget-exhaustion fail-closed masks.
 const (
 	MatchKey   = "key"
 	MatchValue = "value"

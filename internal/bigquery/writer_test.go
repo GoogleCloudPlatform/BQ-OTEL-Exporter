@@ -11944,7 +11944,18 @@ func TestWriterRerouteClearsKickedSlotPin(t *testing.T) {
 
 	// req0 is in flight on slot 0 and req1 has kicked slot 1's creation.
 	waitClosed(t, g.entered, "slot 1 kicked creation to start")
+	slot1.mu.Lock()
+	kickedCreation := slot1.creation
+	var origDone chan struct{}
+	if kickedCreation != nil {
+		origDone = kickedCreation.done
+	}
+	slot1.mu.Unlock()
+	if kickedCreation == nil || origDone == nil {
+		t.Fatal("expected slot 1 kicked creation to be active")
+	}
 	g.release()
+	waitClosed(t, origDone, "slot 1 transient creation done channel to close")
 	awaitCondition(t, "slot 1 transient creation to finish", func() bool {
 		slot1.mu.Lock()
 		defer slot1.mu.Unlock()
@@ -11973,15 +11984,22 @@ func TestWriterRerouteClearsKickedSlotPin(t *testing.T) {
 	// callerA reroutes onto busy slot 0 and parks in waitForAnySlotOrBytes.
 	waitClosed(t, wait1, "callerA to park behind busy slot 0")
 
-	// Install a hung probe creation on slot 1 and wake waitForAnySlotOrBytes via
-	// slot 1's generation signal. If kicked was NOT cleared on reroute,
-	// selectSlot would rank slot 1 as open (waitOn == slot1) and block forever
-	// on hungProbeDone instead of staying on slot 0.
+	// Reinstall the previously kicked creation pointer as a hung probe on slot 1
+	// and wake waitForAnySlotOrBytes via slot 1's generation signal. If kicked
+	// was NOT cleared on reroute, selectSlot would rank slot 1 as open
+	// (creation == waitOn) and block forever on hungProbeDone instead of staying
+	// on slot 0.
 	w.recreateMu.Lock()
 	w.recreateProbeInFlight = true
 	w.recreateMu.Unlock()
 	slot1.mu.Lock()
-	slot1.creation = &streamCreation{done: hungProbeDone, probe: true}
+	// Safe to mutate kickedCreation in place: waitClosed(origDone) above
+	// guarantees the original creation goroutine has exited.
+	kickedCreation.done = hungProbeDone
+	kickedCreation.probe = true
+	kickedCreation.completed = false
+	kickedCreation.aborted.Store(false)
+	slot1.creation = kickedCreation
 	slot1.activeGenerations++
 	hungInstalled = true
 	slot1.notifyGenerationChangeLocked()

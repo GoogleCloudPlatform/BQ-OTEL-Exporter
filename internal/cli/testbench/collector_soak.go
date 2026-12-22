@@ -4145,7 +4145,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 		if !meta.effectiveRedactionConfig.Enabled {
 			redactorOK = false
 		} else {
-			keyRedactor, redactorOK = buildBenchRedactor(meta.effectiveRedactionConfig)
+			keyRedactor, redactorOK = buildBenchRedactor(meta.effectiveRedactionConfig, meta.effectiveLimits.MaxNestingDepth)
 		}
 	}
 	needsDerivedTag := (signal == "logs" && meta.effectiveLogsSynthesizeInsertID && !cfg.UpstreamInsertID) || signal == "metrics"

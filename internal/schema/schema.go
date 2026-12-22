@@ -314,9 +314,9 @@ OPTIONS (
 //
 // The v1.0.0 view omits is_truncated so tables without the column remain valid.
 // Under opt-in ContractV1_1 (limits.on_oversize: truncate),
-// SpansDedupViewDDLForContract / SpansDedupViewQueryV1_1 prepends
-// COALESCE(is_truncated, FALSE) ASC to the ORDER BY so a truncated copy can
-// never outrank an untruncated copy it duplicates.
+// SpansDedupViewDDLV1_1 / SpansDedupViewQueryV1_1 (and DedupViewQueryForContract)
+// prepend COALESCE(is_truncated, FALSE) ASC to the ORDER BY so a truncated copy
+// can never outrank an untruncated copy it duplicates.
 const SpansDedupViewDDL = `
 CREATE OR REPLACE VIEW ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` AS
 ` + SpansDedupViewQuery + `;

@@ -1544,10 +1544,41 @@ func (o *Offloader) uploadCandidates(
 	}
 	wg.Wait()
 
+	var (
+		first       error
+		deadlineErr error
+		cancelErr   error
+	)
 	for _, err := range errs {
-		if err != nil {
+		if err == nil {
+			continue
+		}
+		if IsPermanentOffloadError(err) {
 			return nil, err
 		}
+		if first == nil {
+			first = err
+		}
+		if deadlineErr == nil && errors.Is(err, context.DeadlineExceeded) {
+			deadlineErr = err
+		} else if cancelErr == nil && errors.Is(err, context.Canceled) {
+			cancelErr = err
+		}
+	}
+	if first != nil {
+		// Preserve a concurrent context deadline/cancellation error alongside an
+		// earlier non-permanent upload error so callers ranking unsent retries
+		// see that the attempt timed out. Permanent errors returned above are
+		// never downgraded by a concurrent context error.
+		if !errors.Is(first, context.DeadlineExceeded) {
+			if deadlineErr != nil {
+				return nil, errors.Join(first, deadlineErr)
+			}
+			if !errors.Is(first, context.Canceled) && cancelErr != nil {
+				return nil, errors.Join(first, cancelErr)
+			}
+		}
+		return nil, first
 	}
 	for i, c := range candidates {
 		c.value.SetStr(fmt.Sprintf("<offloaded:%s>", refs[i].ObjectRef.URI))

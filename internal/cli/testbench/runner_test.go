@@ -45,6 +45,7 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
@@ -5438,7 +5439,7 @@ func TestBuildBenchRedactorForwardsPseudonymization(t *testing.T) {
 		HMACKey:          key,
 		HMACKeyID:        "kid",
 		PseudonymizeKeys: []string{"user.id"},
-	})
+	}, 0)
 	if !ok || rd == nil {
 		t.Fatal("buildBenchRedactor rejected a valid pseudonymization config")
 	}
@@ -5468,7 +5469,7 @@ func TestBuildBenchRedactorForwardsJSONScrubSettings(t *testing.T) {
 		ParseJSONStrings:     true,
 		MaxJSONParseBytes:    64,
 		MaxJSONParseDepth:    2,
-	})
+	}, 0)
 	if !ok || rd == nil {
 		t.Fatalf("buildBenchRedactor() = (%v, %v), want non-nil, true", rd, ok)
 	}
@@ -5496,7 +5497,52 @@ func TestBuildBenchRedactorForwardsJSONScrubSettings(t *testing.T) {
 		Enabled:           true,
 		ParseJSONStrings:  true,
 		MaxJSONParseDepth: 65,
-	}); badOK || bad != nil {
+	}, 0); badOK || bad != nil {
 		t.Fatalf("buildBenchRedactor(depth=65) = (%v, %v), want (nil, false)", bad, badOK)
+	}
+}
+
+func TestBuildBenchRedactorForwardsMaxNestingDepth(t *testing.T) {
+	t.Parallel()
+
+	makeNested := func() pcommon.Map {
+		m := pcommon.NewMap()
+		l1 := m.PutEmptyMap("l1")
+		l2 := l1.PutEmptyMap("l2")
+		l2.PutStr("leaf", "plain-value")
+		return m
+	}
+
+	rdTight, ok := buildBenchRedactor(bigqueryexporter.RedactionConfig{Enabled: true}, 2)
+	if !ok || rdTight == nil {
+		t.Fatalf("buildBenchRedactor(maxNestingDepth=2) = (%v, %v), want non-nil, true", rdTight, ok)
+	}
+	tightMap := makeNested()
+	rdTight.RedactMap(tightMap)
+	l1, _ := tightMap.Get("l1")
+	l2, _ := l1.Map().Get("l2")
+	tightLeaf, _ := l2.Map().Get("leaf")
+	if tightLeaf.Type() != pcommon.ValueTypeStr || tightLeaf.Str() != redact.DefaultMaskReplacement {
+		t.Fatalf("depth=3 leaf under maxNestingDepth=2 = (%v, %q), want masked string %q",
+			tightLeaf.Type(), tightLeaf.AsString(), redact.DefaultMaskReplacement)
+	}
+	if !strings.Contains(rdTight.String(), "max_nesting_depth:2") {
+		t.Fatalf("rdTight.String() = %q, want max_nesting_depth:2", rdTight.String())
+	}
+
+	rdWide, ok := buildBenchRedactor(bigqueryexporter.RedactionConfig{Enabled: true}, 4)
+	if !ok || rdWide == nil {
+		t.Fatalf("buildBenchRedactor(maxNestingDepth=4) = (%v, %v), want non-nil, true", rdWide, ok)
+	}
+	wideMap := makeNested()
+	rdWide.RedactMap(wideMap)
+	wl1, _ := wideMap.Get("l1")
+	wl2, _ := wl1.Map().Get("l2")
+	if wl2.Type() != pcommon.ValueTypeMap {
+		t.Fatalf("depth=3 map under maxNestingDepth=4 = %v, want Map", wl2.Type())
+	}
+	leaf, _ := wl2.Map().Get("leaf")
+	if leaf.Str() != "plain-value" {
+		t.Fatalf("leaf under maxNestingDepth=4 = %q, want %q", leaf.Str(), "plain-value")
 	}
 }
