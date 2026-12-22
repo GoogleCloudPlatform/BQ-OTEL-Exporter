@@ -3299,11 +3299,16 @@ func (f *funcStream) Close() error {
 }
 
 type blockingAppendResult struct {
-	release <-chan struct{}
-	err     error
+	release     <-chan struct{}
+	err         error
+	onReadyOnce sync.Once
+	onReady     func()
 }
 
 func (r *blockingAppendResult) Ready() <-chan struct{} {
+	if r.onReady != nil {
+		r.onReadyOnce.Do(r.onReady)
+	}
 	return r.release
 }
 
@@ -5579,8 +5584,13 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		dispatched := make(chan struct{})
 		s := &funcStream{
 			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
-				close(dispatched)
-				return &blockingAppendResult{release: release}, nil
+				// Signal only on the first Ready() poll after Append registers the
+				// result, so cancelAttempt() cannot race ahead of the ctx.Err() check
+				// on the AppendRows return path.
+				return &blockingAppendResult{
+					release: release,
+					onReady: func() { close(dispatched) },
+				}, nil
 			},
 		}
 
@@ -5640,8 +5650,10 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		dispatched := make(chan struct{})
 		s := &funcStream{
 			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
-				close(dispatched)
-				return &blockingAppendResult{release: neverRelease}, nil
+				return &blockingAppendResult{
+					release: neverRelease,
+					onReady: func() { close(dispatched) },
+				}, nil
 			},
 		}
 
