@@ -239,8 +239,14 @@ every run, so the rules below are enforced rather than remembered.
   both are there. At `v1.0.0`, only the 17 settled keys in
   `docs/config-inventory.md` (6 `write.backpressure.*` AIMD keys plus 11
   `v0.5.0` opt-in keys) remain `experimental`; new additive keys introduced
-  after `v1.0.0` may start as `experimental` if their default, bounds, or
-  output format may still move.
+  after `v1.0.0` (`Since > v1.0.0`) may start as `experimental` if their
+  default, bounds, or output format may still move. While `v1.0.0` is untagged
+  in `CHANGELOG.md`, `tools/repocheck` cross-checks the `v1.0.0` GA freeze
+  counts in `docs/migration.md` against `Since <= v1.0.0` rows in
+  `docs/config-inventory.md`; once `## [1.0.0] - YYYY-MM-DD` is tagged, those
+  historical `v1.0.0` freeze counts stay pinned (122 total, 105 `stable`, 17
+  `experimental`) as post-`v1.0.0` keys are added or `experimental` keys
+  graduate to `stable`.
 - **Retuning an `experimental` key.** Changing its default, bounds, or output
   format is allowed in any release with a `CHANGELOG.md` entry. A `stable`
   key's meaning and default do not change within the `v1.x` line (breaking Go
