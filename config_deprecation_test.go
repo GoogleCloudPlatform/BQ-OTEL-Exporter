@@ -5,8 +5,14 @@ package bigqueryexporter
 
 import (
 	"context"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -552,4 +558,634 @@ func TestNestedStringMap(t *testing.T) {
 	_, err = lookupConfigField(root, "write.no_such_field")
 	require.Error(t, err)
 	assert.Equal(t, "write::keepalive::time", confmapKey("write.keepalive.time"))
+}
+
+func compareReleases(a, b string) (int, error) {
+	pa, err := parseRelease(a)
+	if err != nil {
+		return 0, fmt.Errorf("release %q: %w", a, err)
+	}
+	pb, err := parseRelease(b)
+	if err != nil {
+		return 0, fmt.Errorf("release %q: %w", b, err)
+	}
+	for i := range pa {
+		if pa[i] < pb[i] {
+			return -1, nil
+		}
+		if pa[i] > pb[i] {
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
+
+func isCalendarFloorMet(deprecatedAt, targetAt time.Time) bool {
+	return !targetAt.Before(deprecatedAt.AddDate(0, 6, 0))
+}
+
+// evaluateDeprecationRemovals evaluates which rules are eligible for retirement
+// at targetRelease/targetDate. Production validateDeprecationRules enforces
+// releaseDistance (which treats a major-version jump as unbounded at rule
+// registration time); this audit helper additionally checks releaseSchedule
+// positions so an actual retirement gate requires targetRelease to sit at
+// index >= deprecatedIndex + minimumReleasesBeforeRemoval (N+2 on the tagged
+// release schedule), plus the six-calendar-month floor.
+func evaluateDeprecationRemovals(
+	rules []deprecatedConfigKey,
+	targetRelease string,
+	targetDate time.Time,
+	releaseSchedule []string,
+	releaseDates map[string]time.Time,
+) ([]deprecatedConfigKey, error) {
+	if err := validateDeprecationRules(rules); err != nil {
+		return nil, err
+	}
+	if _, err := parseRelease(targetRelease); err != nil {
+		return nil, fmt.Errorf("targetRelease %q: %w", targetRelease, err)
+	}
+	scheduleIndex := make(map[string]int, len(releaseSchedule))
+	for i, tag := range releaseSchedule {
+		scheduleIndex[tag] = i
+	}
+	var eligible []deprecatedConfigKey
+	for _, r := range rules {
+		cmp, err := compareReleases(targetRelease, r.RemovalEarliest)
+		if err != nil {
+			return nil, err
+		}
+		if cmp < 0 {
+			continue
+		}
+		depIdx, okDep := scheduleIndex[r.DeprecatedIn]
+		if !okDep {
+			return nil, fmt.Errorf("deprecation rule %q: DeprecatedIn %s missing from release schedule", r.OldPath, r.DeprecatedIn)
+		}
+		targetIdx, okTarget := scheduleIndex[targetRelease]
+		if !okTarget {
+			return nil, fmt.Errorf("deprecation rule %q: targetRelease %s missing from release schedule", r.OldPath, targetRelease)
+		}
+		if targetIdx-depIdx < minimumReleasesBeforeRemoval {
+			continue
+		}
+		depDate, ok := releaseDates[r.DeprecatedIn]
+		if !ok {
+			return nil, fmt.Errorf("deprecation rule %q: missing release date for DeprecatedIn %s", r.OldPath, r.DeprecatedIn)
+		}
+		if isCalendarFloorMet(depDate, targetDate) {
+			eligible = append(eligible, r)
+		}
+	}
+	return eligible, nil
+}
+
+func commentHasDeprecatedPrefix(cg *ast.CommentGroup) (string, token.Pos, int, bool) {
+	if cg == nil {
+		return "", token.NoPos, 0, false
+	}
+	for _, c := range cg.List {
+		for offset, rawLine := range strings.Split(c.Text, "\n") {
+			line := strings.TrimSpace(rawLine)
+			line = strings.TrimPrefix(line, "//")
+			line = strings.TrimPrefix(line, "/*")
+			line = strings.TrimSuffix(line, "*/")
+			line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "*"))
+			if strings.HasPrefix(strings.ToLower(line), "deprecated:") {
+				return line, c.Pos(), offset, true
+			}
+		}
+	}
+	return "", token.NoPos, 0, false
+}
+
+// filterPreOrAtV1Deprecations returns every deprecation rule whose DeprecatedIn
+// tag is at or before cutoff (<= cutoff).
+func filterPreOrAtV1Deprecations(rules []deprecatedConfigKey, cutoff string) ([]deprecatedConfigKey, error) {
+	var out []deprecatedConfigKey
+	for _, r := range rules {
+		cmp, err := compareReleases(r.DeprecatedIn, cutoff)
+		if err != nil {
+			return nil, err
+		}
+		if cmp <= 0 {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func parseFieldMapstructure(f *ast.Field, prefix string) (keyPath string, isSquash, isIgnored bool) {
+	if f.Tag == nil {
+		return "", false, false
+	}
+	rawTag, err := strconv.Unquote(f.Tag.Value)
+	if err != nil {
+		return "", false, false
+	}
+	msTag, ok := reflect.StructTag(rawTag).Lookup("mapstructure")
+	if !ok {
+		return "", false, false
+	}
+	tagName, opts, _ := strings.Cut(msTag, ",")
+	if tagName == "-" {
+		return "", false, true
+	}
+	isSquash = slices.Contains(strings.Split(opts, ","), "squash")
+	if isSquash {
+		return prefix, true, false
+	}
+	if tagName == "" {
+		return "", false, false
+	}
+	if prefix != "" {
+		return prefix + "." + tagName, false, false
+	}
+	return tagName, false, false
+}
+
+// findUnregisteredDeprecatedDocComments scans struct fields in filename (or
+// src) for Deprecated: doc or inline comments, allowing a field comment only
+// when every reachable dotted mapstructure path from Config is individually
+// allowlistable and matches a registered post-cutoff deprecation rule
+// (DeprecatedIn > cutoff). Fields reached through slices, maps, ignored tags,
+// or structs unreachable from Config fail closed. Non-field comments (such as
+// Go method deprecations) are outside configuration-key deprecation scope.
+func findUnregisteredDeprecatedDocComments(filename string, src any, registered []deprecatedConfigKey, cutoff string) ([]string, error) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	if err != nil {
+		return nil, err
+	}
+
+	allowedKeys := make(map[string]struct{})
+	for _, r := range registered {
+		cmp, err := compareReleases(r.DeprecatedIn, cutoff)
+		if err != nil {
+			return nil, err
+		}
+		if cmp > 0 {
+			allowedKeys[r.OldPath] = struct{}{}
+		}
+	}
+
+	structs := make(map[string]*ast.StructType)
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			if st, ok := ts.Type.(*ast.StructType); ok {
+				structs[ts.Name.Name] = st
+			}
+		}
+	}
+
+	fieldPaths := make(map[*ast.Field][]string)
+	fieldNonAllowlistable := make(map[*ast.Field]bool)
+	visitedFromConfig := make(map[*ast.Field]bool)
+
+	var walkStruct func(st *ast.StructType, prefix string, allowlistable bool, activeStack []string)
+	var walkFieldType func(expr ast.Expr, nextPrefix string, childAllowlistable bool, activeStack []string)
+
+	walkFieldType = func(expr ast.Expr, nextPrefix string, childAllowlistable bool, activeStack []string) {
+		switch t := expr.(type) {
+		case *ast.ParenExpr:
+			walkFieldType(t.X, nextPrefix, childAllowlistable, activeStack)
+		case *ast.Ident:
+			nested, exists := structs[t.Name]
+			if !exists {
+				return
+			}
+			if idx := slices.Index(activeStack, t.Name); idx >= 0 {
+				// Recursive struct cycles have unbounded key paths; fail closed
+				// on every struct participating in the cycle.
+				for _, cycleName := range activeStack[idx:] {
+					if cs := structs[cycleName]; cs != nil && cs.Fields != nil {
+						for _, cf := range cs.Fields.List {
+							fieldNonAllowlistable[cf] = true
+						}
+					}
+				}
+				return
+			}
+			walkStruct(nested, nextPrefix, childAllowlistable, append(activeStack, t.Name))
+		case *ast.StructType:
+			walkStruct(t, nextPrefix, childAllowlistable, activeStack)
+		case *ast.StarExpr:
+			walkFieldType(t.X, nextPrefix, childAllowlistable, activeStack)
+		case *ast.ArrayType:
+			walkFieldType(t.Elt, "", false, activeStack)
+		case *ast.MapType:
+			walkFieldType(t.Key, "", false, activeStack)
+			walkFieldType(t.Value, "", false, activeStack)
+		}
+	}
+
+	walkStruct = func(st *ast.StructType, prefix string, allowlistable bool, activeStack []string) {
+		if st == nil || st.Fields == nil {
+			return
+		}
+		for _, f := range st.Fields.List {
+			visitedFromConfig[f] = true
+			keyPath, isSquash, isIgnored := parseFieldMapstructure(f, prefix)
+			if !allowlistable || isIgnored || isSquash || keyPath == "" {
+				fieldNonAllowlistable[f] = true
+			} else if !slices.Contains(fieldPaths[f], keyPath) {
+				fieldPaths[f] = append(fieldPaths[f], keyPath)
+			}
+			childAllowlistable := allowlistable && !isIgnored && (isSquash || keyPath != "")
+			walkFieldType(f.Type, keyPath, childAllowlistable, activeStack)
+		}
+	}
+
+	if root, ok := structs["Config"]; ok {
+		walkStruct(root, "", true, []string{"Config"})
+	}
+
+	// Fallback pass over every struct type in the file (including structs
+	// unreachable from Config): any field not visited from Config fails closed
+	// rather than receiving a bare top-level keyPath.
+	var allFields []*ast.Field
+	seenInAllFields := make(map[*ast.Field]bool)
+	ast.Inspect(file, func(n ast.Node) bool {
+		st, ok := n.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			return true
+		}
+		for _, f := range st.Fields.List {
+			if !seenInAllFields[f] {
+				seenInAllFields[f] = true
+				allFields = append(allFields, f)
+			}
+			if !visitedFromConfig[f] {
+				fieldNonAllowlistable[f] = true
+			}
+		}
+		return true
+	})
+
+	var hits []string
+	for _, f := range allFields {
+		allowed := !fieldNonAllowlistable[f] && len(fieldPaths[f]) > 0
+		if allowed {
+			for _, kp := range fieldPaths[f] {
+				if _, ok := allowedKeys[kp]; !ok {
+					allowed = false
+					break
+				}
+			}
+		}
+		if allowed {
+			continue
+		}
+		for _, cg := range []*ast.CommentGroup{f.Doc, f.Comment} {
+			if line, commentPos, offset, found := commentHasDeprecatedPrefix(cg); found {
+				pos := fset.Position(commentPos)
+				hits = append(hits, fmt.Sprintf("%s:%d: %s", pos.Filename, pos.Line+offset, line))
+			}
+		}
+	}
+
+	slices.Sort(hits)
+	return hits, nil
+}
+
+// TestV1_0_0GADeprecationRetirementAudit certifies that no pre-GA/v1.0.0
+// configuration key in deprecatedConfigKeys or config.go is eligible for
+// removal at v1.0.0 under the N+2 release and six-month calendar deprecation
+// floor (without blocking future post-v1.0.0 deprecations), and proves the
+// evaluator enforces exact calendar-month and cross-major release boundaries.
+func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
+	auditDate := time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)
+	schedule := []string{"v0.4.0", "v0.5.0", "v1.0.0", "v1.1.0"}
+
+	preOrAtV1Rules, err := filterPreOrAtV1Deprecations(deprecatedConfigKeys, "v1.0.0")
+	require.NoError(t, err)
+	require.Empty(t, preOrAtV1Rules, "v1.0.0 GA audit expects zero pre-GA/v1.0.0 deprecated config keys")
+
+	eligible, err := evaluateDeprecationRemovals(preOrAtV1Rules, "v1.0.0", auditDate, schedule, nil)
+	require.NoError(t, err)
+	assert.Empty(t, eligible, "zero keys are eligible for retirement at v1.0.0")
+
+	hits, err := findUnregisteredDeprecatedDocComments("config.go", nil, deprecatedConfigKeys, "v1.0.0")
+	require.NoError(t, err)
+	assert.Empty(t, hits, "config.go must have zero unregistered or pre-v1.0.0 struct-field Deprecated: comments")
+
+	v040ToV100 := deprecatedConfigKey{
+		OldPath:         "write.legacy_pool_size",
+		NewPath:         "write.stream_pool_size",
+		DeprecatedIn:    "v0.4.0",
+		RemovalEarliest: "v1.0.0",
+		Anchor:          "writelegacy_pool_size--writestream_pool_size-deprecated-in-v040",
+	}
+
+	t.Run("exact_six_calendar_months_and_n_plus_2_eligible", func(t *testing.T) {
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.June, 21, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, dates)
+		require.NoError(t, err)
+		assert.Equal(t, []deprecatedConfigKey{v040ToV100}, got)
+	})
+
+	t.Run("one_day_short_of_six_calendar_months_retained", func(t *testing.T) {
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.June, 22, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("end_of_month_calendar_floor_boundary", func(t *testing.T) {
+		jan31 := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+		assert.False(t, isCalendarFloorMet(jan31, time.Date(2026, time.July, 30, 0, 0, 0, 0, time.UTC)))
+		assert.True(t, isCalendarFloorMet(jan31, time.Date(2026, time.July, 31, 0, 0, 0, 0, time.UTC)))
+	})
+
+	t.Run("cross_major_n_plus_1_retained_even_after_six_months", func(t *testing.T) {
+		// In schedule [v0.4.0, v0.5.0, v1.0.0], v0.5.0 -> v1.0.0 is only N+1
+		// releases even though releaseDistance across a major boundary is permissive.
+		v050ToV100 := v040ToV100
+		v050ToV100.DeprecatedIn = "v0.5.0"
+		dates := map[string]time.Time{
+			"v0.5.0": time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v050ToV100}, "v1.0.0", auditDate, schedule, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("retained_before_removal_earliest", func(t *testing.T) {
+		later := v040ToV100
+		later.RemovalEarliest = "v1.1.0"
+		dates := map[string]time.Time{
+			"v0.4.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+		}
+		got, err := evaluateDeprecationRemovals([]deprecatedConfigKey{later}, "v1.0.0", auditDate, schedule, dates)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("missing_release_date_fails_closed", func(t *testing.T) {
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, schedule, map[string]time.Time{})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "v0.4.0")
+	})
+
+	t.Run("missing_release_in_schedule_fails_closed", func(t *testing.T) {
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{v040ToV100}, "v1.0.0", auditDate, []string{"v0.5.0", "v1.0.0"}, map[string]time.Time{
+			"v0.4.0": time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC),
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "release schedule")
+	})
+
+	t.Run("enforces_n_plus_2_rule_before_evaluating", func(t *testing.T) {
+		tooSoon := v040ToV100
+		tooSoon.DeprecatedIn = "v0.5.0"
+		tooSoon.RemovalEarliest = "v0.5.1"
+		_, err := evaluateDeprecationRemovals([]deprecatedConfigKey{tooSoon}, "v1.0.0", auditDate, schedule, map[string]time.Time{
+			"v0.5.0": time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC),
+		})
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "at least 2 required")
+	})
+
+	t.Run("deprecated_in_v1_0_0_exact_boundary", func(t *testing.T) {
+		atV100 := v040ToV100
+		atV100.DeprecatedIn = "v1.0.0"
+		atV100.RemovalEarliest = "v1.2.0"
+
+		postV100 := v040ToV100
+		postV100.OldPath = "write.post_ga_legacy"
+		postV100.DeprecatedIn = "v1.0.1"
+		postV100.RemovalEarliest = "v1.0.3"
+
+		got, err := filterPreOrAtV1Deprecations([]deprecatedConfigKey{atV100, postV100}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Equal(t, []deprecatedConfigKey{atV100}, got, "DeprecatedIn == v1.0.0 must be included (<=), while v1.0.1 is excluded")
+	})
+
+	t.Run("config_ast_deprecated_comment_enforcement", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Write WriteConfig ` + "`mapstructure:\"write\"`" + `
+}
+type WriteConfig struct {
+	// Deprecated: use StreamPoolSize instead.
+	LegacyPoolSize int ` + "`mapstructure:\"legacy_pool_size\"`" + `
+}
+// Deprecated: internal contract helper may be unexported.
+func (*Config) ValidateForContract() error { return nil }
+`
+		// Unregistered field-level Deprecated: comment fails (method-level is ignored).
+		got, err := findUnregisteredDeprecatedDocComments("synthetic_config.go", src, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], "Deprecated: use StreamPoolSize instead.")
+
+		// Pre-v1.0.0 registered rule still fails the v1.0.0 GA audit.
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{v040ToV100}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+
+		// Exact DeprecatedIn == v1.0.0 boundary still fails (must be strictly > v1.0.0).
+		atV100 := v040ToV100
+		atV100.DeprecatedIn = "v1.0.0"
+		atV100.RemovalEarliest = "v1.2.0"
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{atV100}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+
+		// Post-v1.0.0 (v1.0.1 and v1.1.0) registered deprecation is allowed, and
+		// method-level Deprecated: comment is never flagged.
+		for _, tc := range []struct {
+			deprecatedIn    string
+			removalEarliest string
+		}{
+			{deprecatedIn: "v1.0.1", removalEarliest: "v1.0.3"},
+			{deprecatedIn: "v1.1.0", removalEarliest: "v1.3.0"},
+		} {
+			postGA := v040ToV100
+			postGA.DeprecatedIn = tc.deprecatedIn
+			postGA.RemovalEarliest = tc.removalEarliest
+			got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{postGA}, "v1.0.0")
+			require.NoError(t, err)
+			assert.Empty(t, got, "DeprecatedIn=%s must be allowed", tc.deprecatedIn)
+		}
+	})
+
+	t.Run("config_ast_shared_struct_requires_all_reachable_paths", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Traces  SignalConfig ` + "`mapstructure:\"traces\"`" + `
+	Metrics SignalConfig ` + "`mapstructure:\"metrics\"`" + `
+}
+type SignalConfig struct {
+	// Deprecated: use Table instead.
+	Foo string ` + "`mapstructure:\"foo\"`" + `
+}
+`
+		tracesRule := deprecatedConfigKey{OldPath: "traces.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		metricsRule := deprecatedConfigKey{OldPath: "metrics.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
+
+		got, err := findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "registering only traces.foo must fail when SignalConfig is also reachable at metrics.foo")
+
+		got, err = findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule, metricsRule}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "registering both traces.foo and metrics.foo must pass")
+	})
+
+	t.Run("config_ast_slice_element_fails_closed_against_top_level_collision", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Dataset string        ` + "`mapstructure:\"dataset\"`" + `
+	Routing RoutingConfig ` + "`mapstructure:\"routing\"`" + `
+}
+type RoutingConfig struct {
+	AllowedDestinations []RoutingDestination ` + "`mapstructure:\"allowed_destinations\"`" + `
+}
+type RoutingDestination struct {
+	// Deprecated: use TargetDataset instead.
+	Dataset string ` + "`mapstructure:\"dataset\"`" + `
+}
+`
+		topDataset := deprecatedConfigKey{OldPath: "dataset", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		prefixedSliceDataset := deprecatedConfigKey{OldPath: "routing.allowed_destinations.dataset", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
+
+		got, err := findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "registering top-level dataset must not suppress RoutingDestination.Dataset")
+		assert.Contains(t, got[0], "Deprecated: use TargetDataset instead.")
+
+		got, err = findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset, prefixedSliceDataset}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "slice element structs must fail closed even when a prefixed path is registered")
+		assert.Contains(t, got[0], "Deprecated: use TargetDataset instead.")
+	})
+
+	t.Run("config_ast_unreachable_struct_fails_closed", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Foo string ` + "`mapstructure:\"foo\"`" + `
+}
+type Unused struct {
+	// Deprecated: remove unused helper field.
+	Foo string ` + "`mapstructure:\"foo\"`" + `
+}
+`
+		topFoo := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		got, err := findUnregisteredDeprecatedDocComments("unused_config.go", src, []deprecatedConfigKey{topFoo}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "unreachable struct field must fail closed even when top-level foo is registered")
+		assert.Contains(t, got[0], "Deprecated: remove unused helper field.")
+	})
+
+	t.Run("config_ast_map_value_struct_fails_closed", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Items map[string]Item ` + "`mapstructure:\"items\"`" + `
+}
+type Item struct {
+	// Deprecated: use Bar instead.
+	Foo string ` + "`mapstructure:\"foo\"`" + `
+}
+`
+		bareFoo := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		prefixedFoo := deprecatedConfigKey{OldPath: "items.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
+		got, err := findUnregisteredDeprecatedDocComments("map_config.go", src, []deprecatedConfigKey{bareFoo, prefixedFoo}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "map value struct fields must fail closed even when bare or prefixed keys are registered")
+		assert.Contains(t, got[0], "Deprecated: use Bar instead.")
+	})
+
+	t.Run("config_ast_recursive_struct_cycle_fails_closed", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Root *Node ` + "`mapstructure:\"root\"`" + `
+}
+type Node struct {
+	// Deprecated: use Label instead.
+	Name string ` + "`mapstructure:\"name\"`" + `
+	Next *Node  ` + "`mapstructure:\"next\"`" + `
+}
+`
+		rootName := deprecatedConfigKey{OldPath: "root.name", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		got, err := findUnregisteredDeprecatedDocComments("cycle_config.go", src, []deprecatedConfigKey{rootName}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "recursive struct cycle fields must fail closed even when root path is registered")
+		assert.Contains(t, got[0], "Deprecated: use Label instead.")
+	})
+
+	t.Run("config_ast_pointer_struct_requires_prefixed_path", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Sub *SubConfig ` + "`mapstructure:\"sub\"`" + `
+}
+type SubConfig struct {
+	// Deprecated: use Bar instead.
+	Foo string ` + "`mapstructure:\"foo\"`" + `
+}
+`
+		bareRule := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		prefixedRule := deprecatedConfigKey{OldPath: "sub.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
+
+		got, err := findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{bareRule}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "bare foo must not suppress SubConfig.Foo reached via *SubConfig")
+
+		got, err = findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{prefixedRule}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "registering sub.foo must allow *SubConfig field deprecation")
+	})
+
+	t.Run("config_ast_inline_anonymous_struct_and_trailing_comment_and_root_ordering", func(t *testing.T) {
+		// AutoCreateConfig is declared and sorted alphabetically before Config
+		// to prove Config root traversal runs first and never falls back to bare "".
+		src := `package bigqueryexporter
+type AutoCreateConfig struct {
+	Foo string ` + "`mapstructure:\"foo\"`" + ` // Deprecated: use AutoBar instead.
+}
+type Config struct {
+	AutoCreate AutoCreateConfig ` + "`mapstructure:\"auto_create\"`" + `
+	Parent     struct {
+		// Deprecated: use ParentBar instead.
+		Foo string ` + "`mapstructure:\"foo\"`" + `
+	} ` + "`mapstructure:\"parent\"`" + `
+}
+`
+		bareRule := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+		autoRule := deprecatedConfigKey{OldPath: "auto_create.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
+		parentRule := deprecatedConfigKey{OldPath: "parent.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "c"}
+
+		// Bare "foo" must suppress neither AutoCreateConfig.Foo nor inline Parent.Foo.
+		got, err := findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{bareRule}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+
+		// Registering only auto_create.foo still flags inline Parent.Foo.
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], "Deprecated: use ParentBar instead.")
+
+		// Registering only parent.foo still flags trailing inline comment on AutoCreateConfig.Foo.
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{parentRule}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0], "Deprecated: use AutoBar instead.")
+
+		// Registering both passes.
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule, parentRule}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
 }

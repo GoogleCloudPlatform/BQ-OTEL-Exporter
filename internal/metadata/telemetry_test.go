@@ -197,9 +197,52 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	if txPoint.Count != 1 || txPoint.Sum != 0.025 || !txPoint.Attributes.Equals(&wantTxAttrs) {
 		t.Fatalf("transform duration point = %#v, want count=1 sum=0.025 attrs=%v", txPoint, wantTxAttrs.ToSlice())
 	}
-	wantTxBounds := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5}
+	wantTxBounds := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120}
 	if !reflect.DeepEqual(txPoint.Bounds, wantTxBounds) {
 		t.Fatalf("transform duration bounds = %v, want %v", txPoint.Bounds, wantTxBounds)
+	}
+}
+
+func TestTransformDurationUpperBucketsCaptureMultiSecondTransforms(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown meter provider: %v", err)
+		}
+	})
+
+	tel, err := NewTelemetry(provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	tel.RecordTransformDuration(ctx, "spans", 12*time.Second)
+	tel.RecordTransformDuration(ctx, "spans", 50*time.Second)
+	tel.RecordTransformDuration(ctx, "spans", 100*time.Second)
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &rm); err != nil {
+		t.Fatal(err)
+	}
+	txHist, ok := metricsByName(rm)[nameTransformDuration].Data.(metricdata.Histogram[float64])
+	if !ok || len(txHist.DataPoints) != 1 {
+		t.Fatalf("transform duration data = %#v, want one float64 histogram point", metricsByName(rm)[nameTransformDuration].Data)
+	}
+	dp := txHist.DataPoints[0]
+	wantBounds := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120}
+	if !reflect.DeepEqual(dp.Bounds, wantBounds) {
+		t.Fatalf("transform duration bounds = %v, want %v", dp.Bounds, wantBounds)
+	}
+	// BucketCounts has len(Bounds)+1 entries; the final entry is (+Inf).
+	// 12s -> <=30s (index 10), 50s -> <=70s (index 11), 100s -> <=120s (index 12), +Inf (index 13) == 0.
+	if got := dp.BucketCounts[len(dp.BucketCounts)-1]; got != 0 {
+		t.Fatalf("+Inf bucket count = %d, want 0 (bounds=%v counts=%v)", got, dp.Bounds, dp.BucketCounts)
+	}
+	for _, wantIdx := range []int{10, 11, 12} {
+		if dp.BucketCounts[wantIdx] != 1 {
+			t.Errorf("bucket[%d] (<=%gs) count = %d, want 1 (counts=%v)", wantIdx, dp.Bounds[wantIdx], dp.BucketCounts[wantIdx], dp.BucketCounts)
+		}
 	}
 }
 
@@ -442,15 +485,44 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 		t.Fatal(err)
 	}
 	var doc struct {
+		Status struct {
+			Stability map[string][]string `yaml:"stability"`
+		} `yaml:"status"`
 		Telemetry struct {
 			Metrics map[string]struct {
 				Stability string `yaml:"stability"`
 				Unit      string `yaml:"unit"`
+				Histogram *struct {
+					BucketBoundaries []float64 `yaml:"bucket_boundaries"`
+				} `yaml:"histogram"`
 			} `yaml:"metrics"`
 		} `yaml:"telemetry"`
+		Attributes map[string]struct {
+			Description string `yaml:"description"`
+		} `yaml:"attributes"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("parse metadata.yaml: %v", err)
+	}
+	if _, hasStable := doc.Status.Stability["stable"]; hasStable {
+		t.Errorf("metadata.yaml status.stability unexpectedly declares stable before upstream component graduation: %v", doc.Status.Stability)
+	}
+	if got := doc.Status.Stability["development"]; !slices.Equal(got, []string{"traces", "logs", "metrics"}) {
+		t.Errorf("metadata.yaml status.stability.development = %v, want [traces logs metrics]", got)
+	}
+	matchTypeDesc := doc.Attributes[AttrMatchType].Description
+	for _, want := range []string{"blocked_keys", "pseudonymize_keys", "max_nesting_depth", "parse_json_strings"} {
+		if !strings.Contains(matchTypeDesc, want) {
+			t.Errorf("metadata.yaml attributes.%s.description = %q, want mention of %q", AttrMatchType, matchTypeDesc, want)
+		}
+	}
+	wantTxBounds := []float64{0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120}
+	if txMeta, ok := doc.Telemetry.Metrics["exporter_bigquery_transform_duration"]; !ok {
+		t.Errorf("metadata.yaml does not declare exporter_bigquery_transform_duration")
+	} else if txMeta.Histogram == nil {
+		t.Errorf("metadata.yaml exporter_bigquery_transform_duration is not declared as a histogram")
+	} else if !slices.Equal(txMeta.Histogram.BucketBoundaries, wantTxBounds) {
+		t.Errorf("metadata.yaml exporter_bigquery_transform_duration bucket_boundaries = %v, want %v", txMeta.Histogram.BucketBoundaries, wantTxBounds)
 	}
 	const mdatagenPrefix = "otelcol_"
 
@@ -481,7 +553,7 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 		if got := MetricLevel(name); got != lvl {
 			t.Errorf("MetricLevel(%q) = %v, want %v", name, got, lvl)
 		}
-		wantStability := "beta"
+		wantStability := "stable"
 		switch name {
 		case nameBackpressureEvents,
 			nameBackpressureLevel,
