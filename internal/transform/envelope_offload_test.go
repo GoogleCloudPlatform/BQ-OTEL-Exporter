@@ -1250,14 +1250,30 @@ func TestEnvelopeOffloadUnmutatedClonesUnderTruncate(t *testing.T) {
 	if resCalls != 1 || scopeCalls != 1 {
 		t.Fatalf("expected OffloadResource and OffloadScope to run once each (res=%d, scope=%d)", resCalls, scopeCalls)
 	}
-	resJSON, _ := rows[0]["resource"].(transform.Row)["attributes"].(string)
-	scopeJSON, _ := rows[0]["instrumentation_scope"].(transform.Row)["attributes"].(string)
-	if strings.Contains(resJSON, wantResLong) {
-		t.Fatalf("resource.attributes was not truncated: %s", resJSON)
+	assertTruncatedSingleAttr := func(field, key, want string) {
+		t.Helper()
+		sub, ok := rows[0][field].(transform.Row)
+		if !ok {
+			t.Fatalf("rows[0][%q] has type %T, want transform.Row", field, rows[0][field])
+		}
+		raw, ok := sub["attributes"].(string)
+		if !ok {
+			t.Fatalf("%s.attributes has type %T, want string", field, sub["attributes"])
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(raw), &attrs); err != nil {
+			t.Fatalf("json.Unmarshal(%s.attributes=%q): %v", field, raw, err)
+		}
+		if len(attrs) != 1 {
+			t.Fatalf("%s.attributes decoded %d keys (%v), want 1 (%q)", field, len(attrs), attrs, key)
+		}
+		got, ok := attrs[key].(string)
+		if !ok || got != want {
+			t.Fatalf("%s.attributes[%q] = %#v (ok=%v, len=%d), want %q (len=%d)", field, key, attrs[key], ok, len(got), want, lim.MaxValueBytes)
+		}
 	}
-	if strings.Contains(scopeJSON, wantScopeLong) {
-		t.Fatalf("instrumentation_scope.attributes was not truncated: %s", scopeJSON)
-	}
+	assertTruncatedSingleAttr("resource", "res_long", wantResLong[:lim.MaxValueBytes])
+	assertTruncatedSingleAttr("instrumentation_scope", "scope_long", wantScopeLong[:lim.MaxValueBytes])
 	// When OffloadResource/OffloadScope report mutated=false, effRes/effScope
 	// still alias the caller's batch, so truncateResource/truncateScope must
 	// clone before truncating and leave the caller's input intact.
