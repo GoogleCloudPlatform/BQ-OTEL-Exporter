@@ -297,38 +297,40 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 	}
 
 	t.Run("rejects_mutations", func(t *testing.T) {
-		// Use hermetic pre-freeze golden, inventory, and metadata fixtures so
-		// tagging ## [1.0.0], graduating a settled experimental key to stable,
-		// retiring a transport key at N+2, or promoting AIMD metric stability
-		// in live repo files never breaks these mutation tests.
+		// Use hermetic pre-freeze golden, inventory, metadata, and struct fixtures
+		// so tagging ## [1.0.0], graduating a settled experimental key to stable,
+		// retiring a transport key or Go field at N+2, or promoting AIMD metric
+		// stability in live repo files never breaks these mutation tests.
+		type emptyConfig struct{}
 		baseGolden := syntheticV100Golden()
 		baseInv := syntheticSettledInventoryDoc()
 		baseMeta := syntheticSettledMetadataYAML()
-		liveType := reflect.TypeFor[Config]()
-		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, false, nil, nil, liveType))
-		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, true, nil, nil, liveType))
+		emptyType := reflect.TypeFor[emptyConfig]()
+		activeWriteType := syntheticActiveWriteConfigType()
+		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, false, nil, nil, emptyType))
+		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, true, nil, nil, emptyType))
 
 		ungraduated := maps.Clone(baseGolden)
 		ungraduated["write.compression"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs := checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, false, nil, nil, liveType)
+		errs := checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
 		extraPreFreezeExperimental := maps.Clone(baseGolden)
 		extraPreFreezeExperimental["write.max_row_bytes"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
 
 		extraV050Experimental := maps.Clone(baseGolden)
 		extraV050Experimental["write.unlisted_v050_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
 
 		extraV100Experimental := maps.Clone(baseGolden)
 		extraV100Experimental["write.unlisted_v100_knob"] = configKeyGolden{Since: "v1.0.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
 
@@ -337,13 +339,13 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		// the GA freeze counts cannot drift.
 		silentlyGraduatedRouting := maps.Clone(baseGolden)
 		silentlyGraduatedRouting["routing.max_destinations"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
-		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.max_destinations")
 
 		retiredTransport := maps.Clone(baseGolden)
 		delete(retiredTransport, "write.compression")
-		errs = checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
@@ -351,20 +353,23 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		// keys to stable is permitted, while removing any frozen key without a
 		// validated post-v1.0.0 deprecatedConfigKeys or retiredGoFields entry
 		// fails closed.
-		assert.Empty(t, checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, true, nil, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, true, nil, nil, emptyType))
 		allGraduated := maps.Clone(baseGolden)
 		for _, k := range append(slices.Clone(settledAIMDExperimentalKeys), settledV050ExperimentalKeys...) {
 			g := allGraduated[k]
 			g.Stability = stabilityStable
 			allGraduated[k] = g
 		}
-		assert.Empty(t, checkSettledExperimentalPolicy(allGraduated, baseInv, baseMeta, true, nil, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(allGraduated, baseInv, baseMeta, true, nil, nil, emptyType))
 
 		type WriteConfig struct {
 			Compression string `mapstructure:"-"`
 		}
 		type retiredTransportCfg struct {
 			Write WriteConfig `mapstructure:"write"`
+		}
+		type retiredWriteBlockCfg struct {
+			Write struct{} `mapstructure:"-"`
 		}
 		type RoutingConfig struct {
 			IdleTTL string `mapstructure:"-"`
@@ -379,6 +384,7 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		fakeRetired := retiredGoField{YAMLKey: "write.compression", GoField: "NoSuchType.NoSuchField", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
 		postV1TransportRule := deprecatedConfigKey{OldPath: "write.compression", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
 		postV1TransportRetired := retiredGoField{YAMLKey: "write.compression", GoField: "WriteConfig.Compression", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
+		postV1WriteBlockRetired := retiredGoField{YAMLKey: "write", GoField: "retiredWriteBlockCfg.Write", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
 		for _, tc := range []struct {
 			name     string
 			golden   map[string]configKeyGolden
@@ -387,100 +393,101 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 			root     reflect.Type
 			wantSubs string
 		}{
-			{"unrecorded_transport", retiredTransport, nil, nil, liveType, "without a validated"},
-			{"unrecorded_v050", retiredV050, nil, nil, liveType, "routing.idle_ttl"},
-			{"at_v100_rule", retiredTransport, []deprecatedConfigKey{atV100Rule}, nil, liveType, "without a validated"},
+			{"unrecorded_transport", retiredTransport, nil, nil, emptyType, "without a validated"},
+			{"unrecorded_v050", retiredV050, nil, nil, emptyType, "routing.idle_ttl"},
+			{"at_v100_rule", retiredTransport, []deprecatedConfigKey{atV100Rule}, nil, emptyType, "without a validated"},
 			{"invalid_retired", retiredTransport, nil, []retiredGoField{invalidRetired}, reflect.TypeFor[retiredTransportCfg](), "invalid retiredGoFields"},
-			{"unmatched_fake_retired", retiredTransport, nil, []retiredGoField{fakeRetired}, liveType, "does not match any reachable exported"},
-			{"unmatched_active_field_retired", retiredTransport, nil, []retiredGoField{postV1TransportRetired}, liveType, "does not match any reachable exported"},
+			{"unmatched_fake_retired", retiredTransport, nil, []retiredGoField{fakeRetired}, emptyType, "does not match any reachable exported"},
+			{"unmatched_active_field_retired", retiredTransport, nil, []retiredGoField{postV1TransportRetired}, activeWriteType, "does not match any reachable exported"},
 		} {
 			errs = checkSettledExperimentalPolicy(tc.golden, baseInv, baseMeta, true, tc.dep, tc.ret, tc.root)
 			require.NotEmpty(t, errs, tc.name)
 			assert.ErrorContains(t, errors.Join(errs...), tc.wantSubs, tc.name)
 		}
 
-		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, true, []deprecatedConfigKey{postV1TransportRule}, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, true, []deprecatedConfigKey{postV1TransportRule}, nil, emptyType))
 		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, true, nil, []retiredGoField{postV1TransportRetired}, reflect.TypeFor[retiredTransportCfg]()))
+		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, true, nil, []retiredGoField{postV1WriteBlockRetired}, reflect.TypeFor[retiredWriteBlockCfg]()))
 
 		// Retiring a settled v0.5.0 experimental key post-v1.0.0 permits dropping
 		// it from the experimental bullet without failing checkDocumentedConfigKeys.
 		bulletDroppedRoutingIdle := mutateStabilityBullet(t, baseInv, stabilityExperimental, ", `routing.idle_ttl`", "")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingIdle, baseMeta, true, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingIdle, baseMeta, true, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.idle_ttl")
 		postV1RoutingRule := deprecatedConfigKey{OldPath: "routing.idle_ttl", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "r"}
 		postV1RoutingRetired := retiredGoField{YAMLKey: "routing.idle_ttl", GoField: "RoutingConfig.IdleTTL", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
-		assert.Empty(t, checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingIdle, baseMeta, true, []deprecatedConfigKey{postV1RoutingRule}, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingIdle, baseMeta, true, []deprecatedConfigKey{postV1RoutingRule}, nil, emptyType))
 		assert.Empty(t, checkSettledExperimentalPolicy(retiredV050, bulletDroppedRoutingIdle, baseMeta, true, nil, []retiredGoField{postV1RoutingRetired}, reflect.TypeFor[retiredRoutingCfg]()))
 
-		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, true, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, true, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
-		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, true, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, true, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
-		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, true, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, true, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
-		errs = checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, true, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, true, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
 		futurePatchExperimental := maps.Clone(baseGolden)
 		futurePatchExperimental["write.future_patch_knob"] = configKeyGolden{Since: "v1.0.1", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, false, nil, nil, liveType))
-		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, true, nil, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, false, nil, nil, emptyType))
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, true, nil, nil, emptyType))
 
 		futureExperimental := maps.Clone(baseGolden)
 		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v1.1.0", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, false, nil, nil, liveType))
-		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, true, nil, nil, liveType))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, false, nil, nil, emptyType))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, true, nil, nil, emptyType))
 
 		// Mutate only inside the "- `experimental`:" and "- `stable`:" bullets so
 		// table rows and intro prose cannot mask missing rationale or migration clauses.
 		bulletDroppedAIMD := mutateStabilityBullet(t, baseInv, stabilityExperimental, "AIMD", "adaptive")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedAIMD, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedAIMD, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "AIMD")
 
 		bulletDroppedMigration := mutateStabilityBullet(t, baseInv, stabilityExperimental, "docs/migration.md", "CHANGELOG.md")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedMigration, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedMigration, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "docs/migration.md")
 
 		bulletDroppedNPlus2 := mutateStabilityBullet(t, baseInv, stabilityExperimental, "N+2", "N+1")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedNPlus2, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedNPlus2, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "N+2")
 
 		bulletDroppedRoutingKey := mutateStabilityBullet(t, baseInv, stabilityExperimental, "`routing.idle_ttl`", "`routing.removed`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingKey, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingKey, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.idle_ttl")
 
 		bulletReintroducedOnlySix := mutateStabilityBullet(t, baseInv, stabilityExperimental, "17 keys remain `experimental` at `v1.0.0`", "only the six `write.backpressure.*` AIMD keys remain `experimental`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletReintroducedOnlySix, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletReintroducedOnlySix, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "only the six")
 
 		bulletWrongCount18 := mutateStabilityBullet(t, baseInv, stabilityExperimental, "Exactly 17 keys remain `experimental` at `v1.0.0`", "Exactly 18 keys remain `experimental` at `v1.0.0`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletWrongCount18, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletWrongCount18, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "Exactly 17 keys remain `experimental` at `v1.0.0`")
 
 		bulletCorruptedMetric := mutateStabilityBullet(t, baseInv, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletCorruptedMetric, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletCorruptedMetric, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
 		stableRevertedToBeta := mutateStabilityBullet(t, baseInv, stabilityStable, "within the `v1.x` line", "within the beta line")
-		errs = checkSettledExperimentalPolicy(baseGolden, stableRevertedToBeta, baseMeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, stableRevertedToBeta, baseMeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "within the beta line")
 
 		metaBeta := strings.Replace(baseMeta, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
 		require.NotEqual(t, baseMeta, metaBeta)
-		errs = checkSettledExperimentalPolicy(baseGolden, baseInv, metaBeta, false, nil, nil, liveType)
+		errs = checkSettledExperimentalPolicy(baseGolden, baseInv, metaBeta, false, nil, nil, emptyType)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
@@ -856,9 +863,10 @@ func asciiLower(s string) string {
 
 // advanceMarkdownBlockState updates HTML-comment and <pre> block state across
 // one line outside fenced code blocks, ignoring CommonMark §4.4 indented code
-// lines (4+ spaces or leading tab) when not already inside a comment or <pre>
-// block, and skipping matched inline backtick code spans so literal `<!--` or
-// `<pre>` tokens in prose do not blind later lines. Keep in exact parity with
+// lines (4+ spaces or leading tab; list-item continuation indentation is not
+// tracked) when not already inside a comment or <pre> block, and skipping
+// matched inline backtick code spans so literal `<!--` or `<pre>` tokens in
+// prose do not blind later lines. Keep in exact parity with
 // tools/repocheck/migration_docs_test.go.
 func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
 	if !inHTMLComment && !inPreBlock {
@@ -1249,6 +1257,30 @@ func TestConfigInventoryGateAcceptsBlockDeprecation(t *testing.T) {
 	assert.ErrorContains(t, errs[0], "write.no_such_block")
 }
 
+type (
+	ptrCycleLeaf struct {
+		Legacy string `mapstructure:"-"`
+	}
+	ptrCycleNode struct {
+		Child *ptrCycleLeaf `mapstructure:"child"`
+		Next  ptrCycleAlias `mapstructure:"next"`
+	}
+	ptrCycleAlias *ptrCycleNode
+	ptrCycleRoot  struct {
+		Node ptrCycleAlias `mapstructure:"node"`
+	}
+)
+
+func syntheticActiveWriteConfigType() reflect.Type {
+	type WriteConfig struct {
+		Compression string `mapstructure:"compression"`
+	}
+	type activeTransportCfg struct {
+		Write WriteConfig `mapstructure:"write"`
+	}
+	return reflect.TypeFor[activeTransportCfg]()
+}
+
 // TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField proves exported
 // mapstructure:"-" fields reachable from Config require a validated post-v1.0.0
 // deprecatedConfigKeys or retiredGoFields entry at the exact reachable prefix.
@@ -1268,6 +1300,7 @@ func TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField(t *testing.T) 
 	rootType := reflect.TypeFor[syntheticConfig]()
 	atV100 := deprecatedConfigKey{OldPath: "write.compression", DeprecatedIn: "v1.0.0", RemovalEarliest: "v1.2.0", Anchor: "a"}
 	postV1 := deprecatedConfigKey{OldPath: "write.compression", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
+	badDep := deprecatedConfigKey{OldPath: "write.compression", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.2.0", Anchor: "a"}
 	retired := retiredGoField{YAMLKey: "write.compression", GoField: "syntheticWriteConfig.Compression", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
 	badRetired := retired
 	badRetired.RemovedIn = "v1.2.0"
@@ -1279,6 +1312,7 @@ func TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField(t *testing.T) 
 	}{
 		{"unrecorded", "syntheticWriteConfig.Compression", nil, nil},
 		{"at_v100", "syntheticWriteConfig.Compression", []deprecatedConfigKey{atV100}, nil},
+		{"bad_deprecated", "invalid deprecatedConfigKeys", []deprecatedConfigKey{badDep}, nil},
 		{"bad_retired", "invalid retiredGoFields", nil, []retiredGoField{badRetired}},
 	} {
 		errs := checkIgnoredExportedConfigFields(rootType, tc.dep, tc.ret)
@@ -1303,16 +1337,18 @@ func TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField(t *testing.T) 
 	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[syntheticSharedConfig](), []deprecatedConfigKey{tracesRule, metricsRule}, nil))
 
 	// Unmatched retiredGoFields (fake selector or still-active non-"-" field) fail closed.
+	type emptyConfig struct{}
 	fakeRetired := retiredGoField{YAMLKey: "write.compression", GoField: "NoSuchType.NoSuchField", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
 	activeFieldRetired := retiredGoField{YAMLKey: "write.compression", GoField: "WriteConfig.Compression", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
 	for _, tc := range []struct {
 		name string
+		root reflect.Type
 		rf   retiredGoField
 	}{
-		{"unmatched_fake_selector", fakeRetired},
-		{"unmatched_active_field", activeFieldRetired},
+		{"unmatched_fake_selector", reflect.TypeFor[emptyConfig](), fakeRetired},
+		{"unmatched_active_field", syntheticActiveWriteConfigType(), activeFieldRetired},
 	} {
-		errs := checkIgnoredExportedConfigFields(reflect.TypeFor[Config](), nil, []retiredGoField{tc.rf})
+		errs := checkIgnoredExportedConfigFields(tc.root, nil, []retiredGoField{tc.rf})
 		require.NotEmpty(t, errs, tc.name)
 		assert.ErrorContains(t, errors.Join(errs...), "does not match any reachable exported", tc.name)
 	}
@@ -1370,6 +1406,27 @@ func TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField(t *testing.T) 
 	assert.ErrorContains(t, errs[0], "unexportedSquashedBase.Legacy")
 	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[unexportedSquashedConfig](), []deprecatedConfigKey{legacyRule}, nil))
 
+	type wrappedSquashedConfig struct {
+		Parent squashedConfig `mapstructure:"parent"`
+	}
+	type wrappedUnexportedSquashedConfig struct {
+		Parent unexportedSquashedConfig `mapstructure:"parent"`
+	}
+	parentLegacyRule := deprecatedConfigKey{OldPath: "parent.legacy", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "p"}
+	for _, tc := range []struct {
+		name string
+		root reflect.Type
+		want string
+	}{
+		{"exported_parent_prefix", reflect.TypeFor[wrappedSquashedConfig](), "SquashedBase.Legacy"},
+		{"unexported_parent_prefix", reflect.TypeFor[wrappedUnexportedSquashedConfig](), "unexportedSquashedBase.Legacy"},
+	} {
+		errs = checkIgnoredExportedConfigFields(tc.root, []deprecatedConfigKey{legacyRule}, nil)
+		require.Len(t, errs, 1, tc.name)
+		assert.ErrorContains(t, errs[0], tc.want, tc.name)
+		assert.Empty(t, checkIgnoredExportedConfigFields(tc.root, []deprecatedConfigKey{parentLegacyRule}, nil), tc.name)
+	}
+
 	// Nil rootType fails closed rather than silently skipping reachability checks.
 	errs = checkIgnoredExportedConfigFields(nil, nil, nil)
 	require.Len(t, errs, 1)
@@ -1391,6 +1448,86 @@ func TestConfigInventoryGateRejectsUnrecordedIgnoredExportedField(t *testing.T) 
 	errs = checkIgnoredExportedConfigFields(reflect.TypeFor[cycleRoot](), []deprecatedConfigKey{cycleRule}, nil)
 	require.Len(t, errs, 1)
 	assert.ErrorContains(t, errs[0], "ignoredCycleNode.Legacy")
+
+	// Self-referential named non-struct types terminate cleanly and still fail
+	// closed when a cycle reaches an exported mapstructure:"-" field.
+	type selfList []selfList
+	type selfMap map[string]selfMap
+	type selfKeyMap map[*selfKeyMap]int
+	type selfPtr *selfPtr
+	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[selfList](), nil, nil))
+	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[selfMap](), nil, nil))
+	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[selfKeyMap](), nil, nil))
+	assert.Empty(t, checkIgnoredExportedConfigFields(reflect.TypeFor[selfPtr](), nil, nil))
+
+	type selfSliceCycleList []struct {
+		Legacy string             `mapstructure:"-"`
+		Kids   selfSliceCycleList `mapstructure:"kids"`
+	}
+	errs = checkIgnoredExportedConfigFields(reflect.TypeFor[selfSliceCycleList](), []deprecatedConfigKey{legacyRule}, nil)
+	require.Len(t, errs, 1)
+	assert.ErrorContains(t, errs[0], "<anonymous>.Legacy")
+
+	type selfMapCycle map[string]struct {
+		Legacy   string       `mapstructure:"-"`
+		Children selfMapCycle `mapstructure:"children"`
+	}
+	errs = checkIgnoredExportedConfigFields(reflect.TypeFor[selfMapCycle](), []deprecatedConfigKey{legacyRule}, nil)
+	require.Len(t, errs, 1)
+	assert.ErrorContains(t, errs[0], "<anonymous>.Legacy")
+
+	// Cycle-reachable descendants (struct field, pointer field + pointer-alias
+	// cycle, and unexported ,squash embed), map elements, and unexported
+	// non-,squash embeds all fail closed even when a matching rule exists.
+	type structCycleLeaf struct {
+		Legacy string `mapstructure:"-"`
+	}
+	type structCycleParent struct {
+		Child structCycleLeaf    `mapstructure:"child"`
+		Next  *structCycleParent `mapstructure:"next"`
+	}
+	type structCycleRoot struct {
+		Node *structCycleParent `mapstructure:"node"`
+	}
+	type embeddedCycleLegacy struct {
+		Legacy string `mapstructure:"-"`
+	}
+	type embeddedCycleNode struct {
+		embeddedCycleLegacy `mapstructure:",squash"`
+		Next                *embeddedCycleNode `mapstructure:"next"`
+	}
+	type embeddedCycleRoot struct {
+		Node *embeddedCycleNode `mapstructure:"node"`
+	}
+	type mapElemConfig struct {
+		M map[string]struct {
+			Legacy string `mapstructure:"-"`
+		} `mapstructure:"m"`
+	}
+	type unexportedEmbeddedLegacy struct {
+		Legacy string `mapstructure:"-"`
+	}
+	type unexportedEmbeddedConfig struct {
+		unexportedEmbeddedLegacy
+	}
+	childCycleRule := deprecatedConfigKey{OldPath: "node.child.legacy", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "c"}
+	mapElemRule := deprecatedConfigKey{OldPath: "m.legacy", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "m"}
+	for _, tc := range []struct {
+		name string
+		root reflect.Type
+		rule deprecatedConfigKey
+		want string
+	}{
+		{"cycle_struct_child", reflect.TypeFor[structCycleRoot](), childCycleRule, "structCycleLeaf.Legacy"},
+		{"cycle_ptr_alias_child", reflect.TypeFor[ptrCycleRoot](), childCycleRule, "ptrCycleLeaf.Legacy"},
+		{"cycle_unexported_squash_embed", reflect.TypeFor[embeddedCycleRoot](), cycleRule, "embeddedCycleLegacy.Legacy"},
+		{"map_elem_ignored", reflect.TypeFor[mapElemConfig](), mapElemRule, "<anonymous>.Legacy"},
+		{"unexported_non_squash_embed", reflect.TypeFor[unexportedEmbeddedConfig](), legacyRule, "unexportedEmbeddedLegacy.Legacy"},
+	} {
+		errs = checkIgnoredExportedConfigFields(tc.root, []deprecatedConfigKey{tc.rule}, nil)
+		require.Len(t, errs, 1, tc.name)
+		assert.ErrorContains(t, errs[0], tc.want, tc.name)
+	}
 }
 
 // TestConfigInventoryDocRejectsDrift proves the document comparison catches a
@@ -1558,19 +1695,21 @@ func inspectIgnoredExportedConfigFields(rootType reflect.Type, deprecated []depr
 	}
 	var sites []ignoredSite
 	cycleTypes := make(map[reflect.Type]bool)
+	markedCycle := make(map[reflect.Type]bool)
 	var markCycleReachable func(t reflect.Type)
 	markCycleReachable = func(t reflect.Type) {
-		for t.Kind() == reflect.Pointer {
-			t = t.Elem()
+		if markedCycle[t] {
+			return
 		}
+		markedCycle[t] = true
 		switch t.Kind() {
-		case reflect.Slice, reflect.Array:
+		case reflect.Pointer, reflect.Slice, reflect.Array:
 			markCycleReachable(t.Elem())
 		case reflect.Map:
 			markCycleReachable(t.Key())
 			markCycleReachable(t.Elem())
 		case reflect.Struct:
-			if (t.PkgPath() != "" && !strings.HasPrefix(t.PkgPath(), modulePath)) || cycleTypes[t] {
+			if t.PkgPath() != "" && !strings.HasPrefix(t.PkgPath(), modulePath) {
 				return
 			}
 			cycleTypes[t] = true
@@ -1584,17 +1723,9 @@ func inspectIgnoredExportedConfigFields(rootType reflect.Type, deprecated []depr
 
 	var walkType func(t reflect.Type, prefix string, allowlistable bool, stack []reflect.Type)
 	walkType = func(t reflect.Type, prefix string, allowlistable bool, stack []reflect.Type) {
-		for t.Kind() == reflect.Pointer {
-			t = t.Elem()
-		}
 		switch t.Kind() {
-		case reflect.Slice, reflect.Array:
-			walkType(t.Elem(), "", false, stack)
-		case reflect.Map:
-			walkType(t.Key(), "", false, stack)
-			walkType(t.Elem(), "", false, stack)
-		case reflect.Struct:
-			if t.PkgPath() != "" && !strings.HasPrefix(t.PkgPath(), modulePath) {
+		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+			if t.Kind() == reflect.Struct && t.PkgPath() != "" && !strings.HasPrefix(t.PkgPath(), modulePath) {
 				return
 			}
 			if idx := slices.Index(stack, t); idx >= 0 {
@@ -1603,11 +1734,23 @@ func inspectIgnoredExportedConfigFields(rootType reflect.Type, deprecated []depr
 				}
 				return
 			}
+			stack = append(stack[:len(stack):len(stack)], t)
+		default:
+			return
+		}
+		switch t.Kind() {
+		case reflect.Pointer:
+			walkType(t.Elem(), prefix, allowlistable, stack)
+		case reflect.Slice, reflect.Array:
+			walkType(t.Elem(), "", false, stack)
+		case reflect.Map:
+			walkType(t.Key(), "", false, stack)
+			walkType(t.Elem(), "", false, stack)
+		case reflect.Struct:
 			label := t.Name()
 			if label == "" {
 				label = "<anonymous>"
 			}
-			stack = append(stack[:len(stack):len(stack)], t)
 			for i := range t.NumField() {
 				f := t.Field(i)
 				tag, ok := f.Tag.Lookup("mapstructure")

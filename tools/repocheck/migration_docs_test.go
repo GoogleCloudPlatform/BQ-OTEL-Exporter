@@ -553,35 +553,148 @@ var (
 	v050ExperimentalNegationRe = regexp.MustCompile(
 		`(?i)(?:\bno\s+(?:new\s+|other\s+|such\s+|additional\s+)?(?:keys?|options?|settings?|fields?)(?:\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=\s*|post-)v[0-9]+\.[0-9]+\.[0-9x]\+?(?:\s+(?:(?:or|and)\s+(?:in\s+)?(?:(?:a|all|any)\s+)?(?:later|newer|future|above|higher|subsequent|beyond)(?:\s+(?:releases?|versions?))?|(?:on|for)wards?|on))?)?\s+(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
 	)
-	postV100IntroAfterRe = regexp.MustCompile(
-		`(?i)(?:\b(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|post-v1\.0\.0\b|>\s*v1\.0\.0\b)|\b(?:(?:new|additive)\s+)?(?:keys?|options?|settings?|fields?)\s+(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|>\s*v1\.0\.0\b)|\bpost-v1\.0\.0\s+(?:keys?|options?|settings?|fields?)\b)`,
+	leadingPostV100IntroAfterRe = regexp.MustCompile(
+		`(?i)^(?:(?:only|strictly|the|any|all|a|an|new|newer|additive)\s+)*(?:(?:keys?|options?|settings?|fields?)\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|post-v1\.0\.0\b|>\s*v1\.0\.0\b)|post-v1\.0\.0\s+(?:keys?|options?|settings?|fields?)\b|those\s+(?:(?:only|strictly)\s+)?(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|post-v1\.0\.0\b|>\s*v1\.0\.0\b))`,
 	)
-	postV100IntroSemverRe = regexp.MustCompile(
-		`(?i)(?:\b(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=?\s*|post-)|\b(?:(?:new|additive)\s+)?(?:keys?|options?|settings?|fields?)\s+(?:(?:in|since|after|from)\s+|>=?\s*))v([0-9]+)\.([0-9]+)\.([0-9]+|x)\b`,
+	leadingPostV100IntroSemverRe = regexp.MustCompile(
+		`(?i)^(?:(?:only|strictly|the|any|all|a|an|new|newer|additive)\s+)*(?:(?:keys?|options?|settings?|fields?)\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:only|strictly)\s+)?|those\s+(?:(?:only|strictly)\s+)?(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?)(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=?\s*|post-)v([0-9]+)\.([0-9]+)\.([0-9]+|x)\b`,
 	)
-	backwardRangeSuffixRe = regexp.MustCompile(`(?i)^\+?\s*(?:or|and)\s+(?:earlier|before|older|prior)\b`)
+	postV100ExemptTailRe = regexp.MustCompile(
+		`(?i)^\+?(?:\s+(?:or|and)\s+(?:in\s+)?(?:(?:a|all|any)\s+)?(?:later|newer|future|above|higher|subsequent)(?:\s+(?:releases?|versions?))?|\s+(?:on|for)wards?)?\s*(?:may|can|could|might|will)\s+(?:(?:still|also|initially|first)\s+)?(?:start|begin|be|remain|ship|launch|land)\s+(?:(?:out|off)\s+)?(?:as\s+)?experimental\s*$`,
+	)
+	v050StabilityRe = regexp.MustCompile(
+		`(?i)\b(?:are|is|remain|remains|stay|stays|(?:must|will|should)\s+(?:be|remain|stay))\s+(?:(?:all|always|still|now|fully)\s+)?stable\b`,
+	)
+	v050StabilityNegPrefixRe = regexp.MustCompile(`(?i)\b(?:not|no|never|few|hardly|rarely|seldom|none|neither|nor)\b`)
+	v050ForwardEllipsisRe    = regexp.MustCompile(
+		`(?i)\b(?:too|also|as\s+well|likewise|similarly|same|so\s+(?:may|can|could|might|will|do|does|did)|do(?:es)?\s+so)\b`,
+	)
 	v050ClausePredicateRe = regexp.MustCompile(`(?i)\b(?:is|are|was|were|be|been|remain|remains|stay|stays|keep|keeps|follow|follows|must|may|can|cannot|will|should|have|has|had|do|does|did|start|starts|begin|begins)\b`)
+	v050RelIntroRe        = regexp.MustCompile(`(?i)\b(?:that|which|who)\b`)
+	v050VerbGroupRe       = regexp.MustCompile(`(?i)(?:(\b(?:and|or))\s+)?\b(?:is|are|was|were|be|been|remain|remains|stay|stays|keep|keeps|follow|follows|must|may|can|cannot|will|should|have|has|had|do|does|did|start|starts|begin|begins)\b(?:\s+not\b)?(?:\s+\b(?:is|are|was|were|be|been|remain|remains|stay|stays|keep|keeps|follow|follows|must|may|can|cannot|will|should|have|has|had|do|does|did|start|starts|begin|begins)\b(?:\s+not\b)?)*`)
 )
 
-func hasPostV100IntroCutoff(clause string) bool {
-	if postV100IntroAfterRe.MatchString(clause) {
-		return true
-	}
-	for _, idx := range postV100IntroSemverRe.FindAllStringSubmatchIndex(clause, -1) {
-		if backwardRangeSuffixRe.MatchString(clause[idx[1]:]) {
-			continue
-		}
-		major, err1 := strconv.Atoi(clause[idx[2]:idx[3]])
-		minor, err2 := strconv.Atoi(clause[idx[4]:idx[5]])
-		if err1 == nil && err2 == nil && (major > 1 || (major == 1 && minor > 0)) {
-			return true
-		}
-		patchStr := clause[idx[6]:idx[7]]
-		if err1 == nil && err2 == nil && major == 1 && minor == 0 && !strings.EqualFold(patchStr, "x") {
-			if patch, err := strconv.Atoi(patchStr); err == nil && patch > 0 {
-				return true
+func maskBalancedParens(s string) string {
+	b := []byte(s)
+	var stack []int
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '(':
+			stack = append(stack, i)
+		case ')':
+			if len(stack) > 0 {
+				open := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				for j := open; j <= i; j++ {
+					b[j] = ' '
+				}
 			}
 		}
+	}
+	return string(b)
+}
+
+func splitClausesOutsideParens(part string) []string {
+	masked := maskBalancedParens(part)
+	locs := v050ClauseSplitRe.FindAllStringIndex(masked, -1)
+	if len(locs) == 0 {
+		return []string{part}
+	}
+	out := make([]string, 0, len(locs)+1)
+	start := 0
+	for _, loc := range locs {
+		out = append(out, part[start:loc[0]])
+		start = loc[1]
+	}
+	out = append(out, part[start:])
+	return out
+}
+
+func hasMainClausePredicate(maskedClause string) bool {
+	relCount := len(v050RelIntroRe.FindAllStringIndex(maskedClause, -1))
+	if relCount == 0 {
+		return v050ClausePredicateRe.MatchString(maskedClause)
+	}
+	verbGroups := 0
+	for _, m := range v050VerbGroupRe.FindAllStringSubmatch(maskedClause, -1) {
+		if m[1] == "" {
+			verbGroups++
+		}
+	}
+	return verbGroups > relCount
+}
+
+func hasLeadingPostV100IntroCutoff(clause string) bool {
+	trimmed := strings.TrimLeft(clause, " \t,")
+	if loc := leadingPostV100IntroAfterRe.FindStringIndex(trimmed); loc != nil {
+		return postV100ExemptTailRe.MatchString(trimmed[loc[1]:])
+	}
+	idx := leadingPostV100IntroSemverRe.FindStringSubmatchIndex(trimmed)
+	if idx == nil || !postV100ExemptTailRe.MatchString(trimmed[idx[1]:]) {
+		return false
+	}
+	major, err1 := strconv.Atoi(trimmed[idx[2]:idx[3]])
+	minor, err2 := strconv.Atoi(trimmed[idx[4]:idx[5]])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if major > 1 || (major == 1 && minor > 0) {
+		return true
+	}
+	patchStr := trimmed[idx[6]:idx[7]]
+	if major == 1 && minor == 0 && !strings.EqualFold(patchStr, "x") {
+		if patch, err := strconv.Atoi(patchStr); err == nil && patch > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnnegatedExperimental(clause string) bool {
+	prevEnd := 0
+	for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
+		seg := clause[prevEnd:loc[1]]
+		prevEnd = loc[1]
+		if !v050ExperimentalNegationRe.MatchString(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isV050StabilityClause(masked string) bool {
+	loc := v050StabilityRe.FindStringIndex(masked)
+	return loc != nil && !v050StabilityNegPrefixRe.MatchString(masked[:loc[0]])
+}
+
+func sentenceHasV050StabilityAssertion(parts []string) bool {
+	carriedAnchor := false
+	for idx, part := range parts {
+		backrefAnchor := idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part)
+		hasAnchor := v050OpenEndedAnchorRe.MatchString(part) || backrefAnchor
+		if hasAnchor {
+			bareV050Subject := false
+			firstClause := true
+			for _, clause := range splitClausesOutsideParens(part) {
+				if strings.Trim(clause, " \t,") == "" {
+					continue
+				}
+				leadingPostV100 := hasLeadingPostV100IntroCutoff(clause)
+				hasV050 := v050OpenEndedAnchorRe.MatchString(clause) || (firstClause && backrefAnchor && !leadingPostV100)
+				firstClause = false
+				masked := maskBalancedParens(clause)
+				hasPred := hasMainClausePredicate(masked)
+				if (hasV050 || bareV050Subject) && hasPred && isV050StabilityClause(masked) {
+					return true
+				}
+				if hasV050 && !hasPred {
+					bareV050Subject = true
+				} else if hasPred {
+					bareV050Subject = false
+				}
+			}
+		}
+		carriedAnchor = hasAnchor
 	}
 	return false
 }
@@ -617,32 +730,67 @@ func splitSentencesPreservingVersions(text string) []string {
 func hasOpenEndedV050ExperimentalClaim(text string) bool {
 	cleaned := strings.ReplaceAll(text, "`", "")
 	for _, sentence := range splitSentencesPreservingVersions(cleaned) {
+		if !v050OpenEndedAnchorRe.MatchString(sentence) {
+			continue
+		}
 		parts := strings.Split(sentence, ";")
+		allowPostV100Exempt := sentenceHasV050StabilityAssertion(parts)
 		carriedAnchor := false
+		skippedPostV100Exp := false
 		for idx, part := range parts {
-			hasAnchor := v050OpenEndedAnchorRe.MatchString(part) || (idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part))
-			if hasAnchor {
-				bareV050Subject := false
-				for _, clause := range v050ClauseSplitRe.Split(part, -1) {
-					hasV050 := v050OpenEndedAnchorRe.MatchString(clause)
-					skip := !hasV050 && !bareV050Subject && hasPostV100IntroCutoff(clause)
-					if hasV050 && !v050ClausePredicateRe.MatchString(clause) {
-						bareV050Subject = true
-					} else if v050ClausePredicateRe.MatchString(clause) {
-						bareV050Subject = false
-					}
-					if skip {
+			backrefAnchor := idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part)
+			hasAnchor := v050OpenEndedAnchorRe.MatchString(part) || backrefAnchor
+			if !hasAnchor {
+				for _, clause := range splitClausesOutsideParens(part) {
+					if strings.Trim(clause, " \t,") == "" {
 						continue
 					}
-					prevEnd := 0
-					for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
-						seg := clause[prevEnd:loc[1]]
-						prevEnd = loc[1]
-						if !v050ExperimentalNegationRe.MatchString(seg) {
-							return true
-						}
+					if skippedPostV100Exp && !hasLeadingPostV100IntroCutoff(clause) && v050ForwardEllipsisRe.MatchString(maskBalancedParens(clause)) {
+						return true
+					}
+					if hasUnnegatedExperimental(clause) {
+						skippedPostV100Exp = true
 					}
 				}
+				carriedAnchor = false
+				continue
+			}
+			bareV050Subject := false
+			firstClause := true
+			for _, clause := range splitClausesOutsideParens(part) {
+				if strings.Trim(clause, " \t,") == "" {
+					continue
+				}
+				leadingPostV100 := hasLeadingPostV100IntroCutoff(clause)
+				hasV050 := v050OpenEndedAnchorRe.MatchString(clause) || (firstClause && backrefAnchor && !leadingPostV100)
+				firstClause = false
+				prevBare := bareV050Subject
+				skip := allowPostV100Exempt && !hasV050 && !bareV050Subject && leadingPostV100
+				masked := maskBalancedParens(clause)
+				hasPred := hasMainClausePredicate(masked)
+				if hasV050 && !hasPred {
+					bareV050Subject = true
+				} else if hasPred {
+					bareV050Subject = false
+				}
+				if skip {
+					if hasUnnegatedExperimental(clause) {
+						skippedPostV100Exp = true
+					}
+					continue
+				}
+				if skippedPostV100Exp && v050ForwardEllipsisRe.MatchString(masked) {
+					return true
+				}
+				if skippedPostV100Exp && (hasV050 || prevBare) && hasPred && !isV050StabilityClause(masked) {
+					return true
+				}
+				if hasUnnegatedExperimental(clause) {
+					return true
+				}
+			}
+			if skippedPostV100Exp && bareV050Subject {
+				return true
 			}
 			carriedAnchor = hasAnchor
 		}
@@ -876,6 +1024,13 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Keys added since v0.5.0 are stable; keys added in v1.1.0+ may start as experimental.",
 			"Keys added since v0.5.0 are stable, and keys introduced after v1.0.0 may start as experimental.",
 			"No key added in v0.5.0 and all later releases may start as experimental.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.0.1+ may start as experimental.",
+			"Keys added since v0.5.0 are stable, while keys introduced in v2.0.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable, whereas post-v1.0.0 keys may start as experimental.",
+			"Keys that are added since v0.5.0 are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 (which are opt-in) are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0, while opt-in, are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 are stable, whereas newer keys added in v1.1.0+ may start as experimental.",
 		} {
 			if hasOpenEndedV050ExperimentalClaim(okSentence) {
 				t.Errorf("hasOpenEndedV050ExperimentalClaim falsely matched valid sentence %q", okSentence)
@@ -943,6 +1098,45 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Keys added since v0.5.0, and keys added in v1.1.0, may start as experimental.",
 			"Keys added since v0.5.0, and those added after v1.0.0, may start as experimental.",
 			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or earlier may start as experimental.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.0.x may start as experimental.",
+			"Keys that are added since v0.5.0, and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0 (which are opt-in), and keys introduced after v1.0.0, may start as experimental.",
+			"Keys that are added since v0.5.0 and remain opt-in, and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0, while opt-in, and keys introduced in v1.1.0, may start as experimental.",
+			"Keys added since v0.5.0 are stable; they may start as experimental just like keys added in v1.1.0.",
+			"Keys added since v0.5.0 are opt-in, but they may start as experimental, as can keys added in v1.1.0.",
+			"Keys added since v0.5.0 are stable, but those keys, like keys added in v1.1.0, may start as experimental.",
+			"Keys added since v0.5.0 shipped before GA; they, and keys introduced in v1.1.0 remain experimental.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.1.0+ and those keys may start as experimental.",
+			"Keys added since v0.5.0 are stable, while keys added in v1.1.0+ and keys added since v0.5.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or any earlier release may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or in earlier releases may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 and below may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or lower may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or previous releases may start as experimental.",
+			"Keys added after v1.0.0 may start as experimental, and so may keys added since v0.5.0.",
+			"Keys added after v1.0.0 may start as experimental; so may keys added since v0.5.0.",
+			"Keys added in v1.1.0 may start as experimental, and keys added since v0.5.0 can too.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 may start as experimental, and so may they.",
+			"Keys that are added since v0.5.0 but remain opt-in, and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0, while being opt-in, and keys introduced in v1.1.0, may start as experimental.",
+			"Keys added since v0.5.0 (defaults are opt-in), and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0 (which are opt-in, and have defaults), and keys introduced after v1.0.0, may start as experimental.",
+			"Keys that are stable since v0.5.0, and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0 (which are stable, and opt-in), and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0 (which may start as experimental) are stable.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or v0.5.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0, as well as older keys, may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or any release before it may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0, including the v0.5.0 ones, may start as experimental.",
+			"Most keys added since v0.5.0 are stable, but keys added in v1.1.0 may start as experimental, and a few keys added since v0.5.0 may follow suit.",
+			"Most keys added since v0.5.0 are stable, but keys added in v1.1.0 may start as experimental; ditto for a few keys added since v0.5.0.",
+			"Not all keys added since v0.5.0 are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Few keys added since v0.5.0 are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 are not stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added in v1.1.0 may start as experimental, and keys added since v0.5.0 may follow suit.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 may start as experimental; older keys may too.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.1.0+ may start as experimental and older keys too.",
 		} {
 			if !hasOpenEndedV050ExperimentalClaim(badSentence) {
 				t.Errorf("hasOpenEndedV050ExperimentalClaim failed to catch open-ended sentence %q", badSentence)
@@ -1136,9 +1330,10 @@ func asciiLower(s string) string {
 
 // advanceMarkdownBlockState updates HTML-comment and <pre> block state across
 // one line outside fenced code blocks, ignoring CommonMark §4.4 indented code
-// lines (4+ spaces or leading tab) when not already inside a comment or <pre>
-// block, and skipping matched inline backtick code spans so literal `<!--` or
-// `<pre>` tokens in prose do not blind later lines. Keep in exact parity with
+// lines (4+ spaces or leading tab; list-item continuation indentation is not
+// tracked) when not already inside a comment or <pre> block, and skipping
+// matched inline backtick code spans so literal `<!--` or `<pre>` tokens in
+// prose do not blind later lines. Keep in exact parity with
 // config_inventory_test.go.
 func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
 	if !inHTMLComment && !inPreBlock {
