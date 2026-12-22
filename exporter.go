@@ -231,8 +231,9 @@ type signalExporter struct {
 	// when offload.enabled is set.
 	offloader *offload.Offloader
 
-	schema *storagepb.TableSchema
-	opts   transform.Options
+	schema        *storagepb.TableSchema
+	cachedTableID string
+	opts          transform.Options
 
 	// startErr is a construction-time failure that start returns, so a
 	// misbuilt security control fails the component instead of being
@@ -255,11 +256,12 @@ func newSignalExporter(
 	logConfigDeprecations(set.Logger, cfg)
 	signal := signalForSchema(tableSchema)
 	se := &signalExporter{
-		cfg:    cfg,
-		table:  table,
-		signal: signal,
-		logger: set.Logger,
-		schema: tableSchema,
+		cfg:           cfg,
+		table:         table,
+		signal:        signal,
+		logger:        set.Logger,
+		schema:        tableSchema,
+		cachedTableID: cfg.Project + "." + cfg.Dataset + "." + table,
 		opts: transform.Options{
 			Limits:                    cfg.Limits.toTransform(),
 			LogNameAttribute:          cfg.Logs.LogNameAttribute,
@@ -1773,7 +1775,10 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 }
 
 func (e *signalExporter) tableID() string {
-	return fmt.Sprintf("%s.%s.%s", e.cfg.Project, e.cfg.Dataset, e.table)
+	if e.cachedTableID != "" {
+		return e.cachedTableID
+	}
+	return e.cfg.Project + "." + e.cfg.Dataset + "." + e.table
 }
 
 func (e *signalExporter) quarantineTableID() string {
