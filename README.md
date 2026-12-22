@@ -302,8 +302,9 @@ exporters:
 
 It is the first step of every export and works on a copy: the batch the
 Collector handed over is never modified, so a retried batch is redacted again
-from the original. A batch with no match is scanned and left as it is; a batch
-with a match is copied once. The masked form is what reaches:
+from the original. A batch with no match (and no fail-closed depth or JSON
+scrub arena-budget overflow) is scanned and left as it is; a batch that
+redacts or masks a value is copied once. The masked form is what reaches:
 
 - payload offload, where object names are SHA-256 digests of the content, so a
   secret masked only at encoding time would still be uploaded and would still
@@ -487,10 +488,13 @@ exporters:
   formatting, key order, and 64-bit integer lexemes preserved wherever tokens
   are unmodified (`U+2028`/`U+2029` and replacement `U+FFFD` are written as raw
   UTF-8). Malformed, oversized, or over-depth strings fall back to
-  `redaction.blocked_value_patterns` on the raw string; nested re-encoded JSON
+  `redaction.blocked_value_patterns` on the raw string. Nested re-encoded JSON
   strings (capped at 8x root input, minimum 16 KiB) or root JSON values whose
-  serialized output would exceed the fail-closed output-size budget are masked
-  to `redaction.mask_replacement` as valid JSON strings.
+  serialized output would exceed the fail-closed output-size budget, or whose
+  cumulative JSON scrub arena allocation budget is exhausted, are replaced with
+  `redaction.mask_replacement` as a valid JSON string (discarding sibling
+  fields on whole-value masking, and potentially firing even without a
+  `blocked_keys` or `blocked_value_patterns` match).
 - **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
   `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
   keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,
