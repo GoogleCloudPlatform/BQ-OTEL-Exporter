@@ -558,3 +558,24 @@ covered and total statements, and the result. To reproduce them, run the
 commands of the job's `Test` and
 `Enforce the coverage floor on the core library packages` steps from the
 repository root.
+
+### Verified 11-package coverage snapshot (`2026-12-22`, `go1.27.5`, `-race`)
+
+The full reproduction commands and accompanying microbenchmark envelope are
+recorded in the
+[pre-`v1.0.0` performance envelope and core coverage report](../benchmarks/v1.0.0-performance-envelope.md).
+
+| Package | Coverage | Covered / Total Statements | Status (`>= 80.00%`) |
+| --- | ---: | ---: | --- |
+| `.` | `90.74%` | `3,363 / 3,706` | `ok` |
+| `./internal/bigquery` | `91.12%` | `2,410 / 2,645` | `ok` |
+| `./internal/clientinfo` | `96.12%` | `99 / 103` | `ok` |
+| `./internal/googlehttp` | `91.34%` | `306 / 335` | `ok` |
+| `./internal/metadata` | `95.21%` | `159 / 167` | `ok` |
+| `./internal/offload` | `89.19%` | `635 / 712` | `ok` |
+| `./internal/otlpjson` | `99.01%` | `200 / 202` | `ok` |
+| `./internal/protoenc` | `84.42%` | `645 / 764` | `ok` |
+| `./internal/redact` | `88.18%` | `2,178 / 2,470` | `ok` |
+| `./internal/schema` | `88.34%` | `538 / 609` | `ok` |
+| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |
+| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |
