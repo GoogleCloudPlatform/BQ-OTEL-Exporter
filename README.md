@@ -75,33 +75,47 @@ flowchart LR
   from BigQuery as `ObjectRef` values, and optional AIMD control of request
   size and concurrency under Storage Write API congestion.
 
-**Validated performance.** Throughput at `write.stream_pool_size=4`, with 1 KiB payloads and redaction off:
+**Validated performance.** Loopback (`bqfake`, `write.stream_pool_size=4`, 1 KiB payloads, redaction off; pre-`v1.0.0` shows the median of 5 sequential `2s` runs) and historical live BigQuery throughput (`write.stream_pool_size=4`, 1 KiB payloads), alongside serial Go microbenchmark medians (`go test -bench`, `pool=1`, `100` synthetic rows/op, `-count=6`):
 
-| Destination | Spans/s | Logs/s | Metric points/s |
+| Destination / Harness | Spans/s | Logs/s | Metric points/s |
 | --- | ---: | ---: | ---: |
-| In-process Storage Write API fake (`bqfake`, pre-`v0.4.0` `02b5055`) | 65,737 | 39,853 | 35,450 |
-| Live BigQuery (`v0.1.0`) | 10,404 | 9,594 | 9,185 |
+| In-process Storage Write API fake (`bqfake`, `pool=4`, `n=5` median, pre-`v1.0.0` `1d52da94`, `2026-12-22`) | 64,489 | 38,568 | 23,239 |
+| In-process Storage Write API fake (`bqfake`, `pool=4`, separate-session reference, pre-`v0.4.0` `02b5055`) | 65,737 | 39,853 | 35,450 |
+| Root pipeline microbenchmarks (`BenchmarkConsume*`, `pool=1`, serial, `100` rows/op, pre-`v1.0.0` `1d52da94`, `2026-12-22`) | 44,350 | 15,676 | 14,558 |
+| Live BigQuery (`pool=4`, historical `v0.1.0`) | 10,404 | 9,594 | 9,185 |
 
-In offline `bqfake` loopback on the pre-`v0.4.0` snapshot `02b5055` (`pool=4`:
-`0.72`–`1.43` whole-process vCPU cores per `10,000` rows/s, `42.3`–`52.0 MiB` heap
-snapshot, `p50 = 29.3–41.2 ms`), sweeping `write.stream_pool_size=1..16` ranged
-from `33,049` to `70,056` spans/s (peaking at `pool=16`), `32,678` to `41,174`
-logs/s (peaking at `pool=2`), and `23,477` to `35,450` metric points/s (peaking
-at `pool=4`). Under fault injection in `bqfake` (`pool=4`), with every second
-batch throttled and acknowledgements delayed by 25 ms, every throttled batch
-succeeded on retry (`24,892` spans/s, `0` failed batches), and payload offload
-reached a 99.91% SHA-256 deduplication hit rate on repeated 8 KiB payloads. Note
-that `bqfake` loopback and Go microbenchmarks do not measure live BigQuery
-network latency, IAM/TLS overhead, or Storage Write API server throughput, and
-wall-clock `bqfake` comparisons against `v0.1.0` reflect the post-`v0.1.0`
-schema cutover (`-22%` to `-27%` `B/row`), harness-side `bqfake` key
-reconciliation (`recordDispatched*Keys`), and cross-host `go1.27.3` vs. `go1.27.5`
-differences. Against live BigQuery in the historical `v0.1.0` run (with
-`companion_views` disabled), the exporter used 1.24–1.66 vCPU cores per 10,000
-rows/s and an 86.8 MiB process peak RSS. The live integration test suite
-(`-tags=integration`) exercises `auto_create` view provisioning, timeout
-recovery, and the deduplication views. Pre-`v0.4.0` (`02b5055`) microbenchmark
-and `bqfake` methodology and results are in
+On the pre-`v1.0.0` baseline `1d52da94` (`2026-12-22`, `go1.27.5`), the `n=5`
+sequential `2s` `bqfake` loopback runs (`write.stream_pool_size=4`, 1 KiB
+payloads, redaction off) delivered medians of `64,489` spans/s, `38,568` logs/s,
+and `23,239` metric points/s (`0` failed batches across all runs); under Step-0
+redaction (`pool=4`, `n=5`), `bqfake` delivered medians of `20,930` spans/s,
+`17,439` logs/s, and `22,215` metric points/s with `0` failed batches, and under
+fault injection (`50%` throttled batches, 25 ms ack delay, 8 KiB offload, `n=5`)
+every throttled batch succeeded on retry (median `24,462` spans/s, `0` failed
+batches, `99.90%` SHA-256 offload dedup hit rate). In the standalone 6-run Go
+microbenchmarks (`pool=1`, serial, `100` synthetic rows/op), `BenchmarkConsume*`
+measured `44,350` spans/s (`2.25 ms/op`), `15,676` logs/s (`6.39 ms/op`), and
+`14,558` metric points/s (`6.87 ms/op`), with streaming `protowire` encoding
+running `24.5x` faster than `dynamicpb` on spans (`-98.0%` allocations), `0
+allocs/op` dry-run redaction, and `0` extra allocations when dynamic routing is
+disabled (`BenchmarkSingleDestinationRoutingDisabled`, enforced by an ABBA
+`benchstat` CI gate in `.github/workflows/bench-fuzz.yml`). Note that `bqfake`
+loopback and Go microbenchmarks do not measure live BigQuery network latency,
+IAM/TLS overhead, or Storage Write API server throughput, and separate-session
+numbers (`02b5055` vs. `1d52da94`) are historical references subject to host
+load variance alongside the post-`v0.1.0` schema cutover (`-22%` to `-27%`
+`B/row`) and harness-side key reconciliation (`recordDispatched*Keys`). Against
+live BigQuery in the historical `v0.1.0` run (with `companion_views` disabled),
+the exporter used 1.24–1.66 vCPU cores per 10,000 rows/s and an 86.8 MiB process
+peak RSS. CI also enforces a **`>= 80%` statement coverage floor** on every one
+of the 11 canonical core library packages via
+[`tools/internal/covercheck`](tools/internal/covercheck) (`91.05%` aggregate on
+`1d52da94`, `13,737 / 15,087` statements, ranging `84.42%`–`99.01%`). The live
+integration test suite (`-tags=integration`) exercises `auto_create` view
+provisioning, timeout recovery, and the deduplication views. Pre-`v1.0.0`
+(`1d52da94`) microbenchmark, `bqfake`, and 11-package coverage results are in
+[`docs/benchmarks/v1.0.0-performance-envelope.md`](docs/benchmarks/v1.0.0-performance-envelope.md),
+earlier pre-`v0.4.0` (`02b5055`) baselines are in
 [`docs/benchmarks/v0.4.0-performance-envelope.md`](docs/benchmarks/v0.4.0-performance-envelope.md),
 historical live BigQuery measurements are in
 [`docs/benchmarks/v0.1.0-performance-envelope.md`](docs/benchmarks/v0.1.0-performance-envelope.md),
@@ -273,6 +287,19 @@ to `otel_quarantine` when `quarantine.enabled` is `true`.
 | `limits.max_nesting_depth`  | `16`     |
 | `limits.max_collection_size`| `4096`   |
 | `limits.max_value_bytes`    | `262144` |
+
+`limits.max_value_bytes` bounds attribute string/bytes values (resource, scope,
+span/event/link/log/metric/exemplar, and `metric_metadata`), log `body`,
+top-level span strings (`name`, `status.message`), span event names
+(`events.name`), and top-level metric strings (`metric_name`,
+`metric_description`, `metric_unit`) — plus, when `limits.on_oversize: truncate`
+is set, resolved `service_name`, `log_name`, `event_name`, and explicit
+`insert_id`. Fixed and structural envelope fields outside
+`limits.max_value_bytes` enforcement (`trace_state`, `links[].trace_state`,
+`resource_schema_url`, `scope_schema_url`, `instrumentation_scope.name`,
+`instrumentation_scope.version`, `severity_text`, fixed-width IDs/timestamps,
+and log `event_name` in default `reject` mode) remain bounded post-serialization
+by `write.max_row_bytes`.
 
 `auto_create` is off by default deliberately: leaving it off avoids dataset,
 table, and view creation permissions. Startup still reads destination metadata
@@ -488,13 +515,19 @@ exporters:
   formatting, key order, and 64-bit integer lexemes preserved wherever tokens
   are unmodified (`U+2028`/`U+2029` and replacement `U+FFFD` are written as raw
   UTF-8). Malformed, oversized, or over-depth strings fall back to
-  `redaction.blocked_value_patterns` on the raw string. Nested re-encoded JSON
-  strings (capped at 8x root input, minimum 16 KiB) or root JSON values whose
-  serialized output would exceed the fail-closed output-size budget, or whose
-  cumulative JSON scrub arena allocation budget is exhausted, are replaced with
-  `redaction.mask_replacement` as a valid JSON string (discarding sibling
-  fields on whole-value masking, and potentially firing even without a
-  `blocked_keys` or `blocked_value_patterns` match).
+  `redaction.blocked_value_patterns` on the raw string. A nested child JSON
+  string whose re-encoded output would exceed the nested output-size cap (8x
+  root input, minimum 16 KiB, clamped to the root output cap of max(8x
+  `max_json_parse_bytes`, root input + 4 KiB)) without exhausting the shared
+  arena masks only that nested child string to `redaction.mask_replacement` as a
+  JSON string, leaving outer sibling fields intact. By contrast, exceeding the
+  root output-size cap (max(8x `max_json_parse_bytes`, root input + 4 KiB)) or
+  exhausting the shared cumulative JSON scrub arena allocation budget masks the
+  entire root JSON value to `redaction.mask_replacement` as a valid JSON string
+  (discarding outer sibling fields, and potentially firing even without a
+  `blocked_keys` or `blocked_value_patterns` match); dense arrays of partially
+  matching strings still fall back to whole-value masking when the arena is
+  exhausted.
 - **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
   `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
   keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,
@@ -1396,23 +1429,37 @@ every acknowledgement.
 managedwriter client against an in-process Storage Write service. With ten
 concurrent senders on an eight-slot stream that never acknowledges and a 300 ms
 deadline, every sender returns at its deadline, only eight requests reach the
-stream, and the next append recovers on a new stream without a restart. On the pre-`v0.4.0` baseline `02b5055` (`go1.27.5`), the `cmd/bq-otel-testbench`
-load harness (`make bench-envelope`) validates in-process `bqfake` pipeline
-scaling (`write.stream_pool_size` `1..16`, reaching `65,737` spans/s, `39,853`
-logs/s, and `35,450` metric points/s at `stream_pool_size: 4`, with ranges
-`33,049–70,056` spans/s peaking at `pool=16` and `32,678–41,174` logs/s peaking
-at `pool=2`), alongside `0 B/op` no-match dry-run redaction (`keys-only` and
-`patterns-only`) and streaming `protowire` encoders (`20.1x` faster than
-`dynamicpb` on 100-row span transform+encode). Historical live BigQuery
-Storage Write API throughput (`v0.1.0`: `10,404` spans/s / `28.72 MiB/s`
-encoded-row payload, `9,594` logs/s / `21.81 MiB/s` encoded-row payload, and
-`9,185` metric points/s / `10.97 MiB/s` encoded-row payload at
-`stream_pool_size: 4`, `p50 = 114.9–129.9 ms`,
-`1.24–1.66` vCPU cores per `10,000` rows/s, `86.8 MiB` process peak RSS) is
-recorded separately in
-[`docs/benchmarks/v0.1.0-performance-envelope.md`](docs/benchmarks/v0.1.0-performance-envelope.md),
-while the pre-`v0.4.0` (`02b5055`) offline microbenchmark and `bqfake` results,
-cross-baseline confounders, and reproduction commands are in
+stream, and the next append recovers on a new stream without a restart. On the
+pre-`v1.0.0` baseline `1d52da94` (`2026-12-22`, `go1.27.5`), the 6-run serial Go
+microbenchmarks (`BenchmarkConsume*`, `pool=1`, `100` rows/op) measure `44,350`
+spans/s, `15,676` logs/s, and `14,558` metric points/s, alongside `0 allocs/op`
+no-match dry-run redaction (`0–8 B/op`), `0` extra allocations on
+`BenchmarkSingleDestinationRoutingDisabled` when dynamic routing is disabled,
+and streaming `protowire` encoders (`24.5x` faster than `dynamicpb` on 100-row
+span transform+encode), while `cmd/bq-otel-testbench` validates both the
+single-pass `write.stream_pool_size` `1..16` sweep (`make bench-envelope`) and
+the `n=5` sequential `2s` `bqfake` loopback suites documented in §3 of
+[`docs/benchmarks/v1.0.0-performance-envelope.md`](docs/benchmarks/v1.0.0-performance-envelope.md)
+(`write.stream_pool_size=4`: `64,489` spans/s, `38,568` logs/s, and `23,239`
+metric points/s unredacted; `20,930 / 17,439 / 22,215` rows/s under Step-0
+redaction; `24,462` spans/s with `0` failed batches and `99.90%` offload dedup
+under `50%` throttling). Every one of the 11 canonical core library packages
+(`.`, `internal/bigquery`, `internal/clientinfo`, `internal/googlehttp`,
+`internal/metadata`, `internal/offload`, `internal/otlpjson`,
+`internal/protoenc`, `internal/redact`, `internal/schema`, and
+`internal/transform`) clears the CI-enforced `80.00%` statement coverage floor
+under `-race` (`91.05%` aggregate, `13,737 / 15,087` statements,
+`84.42%`–`99.01%` per package via [`tools/internal/covercheck`](tools/internal/covercheck)).
+Historical live BigQuery Storage Write API throughput (`v0.1.0`: `10,404`
+spans/s / `28.72 MiB/s` encoded-row payload, `9,594` logs/s / `21.81 MiB/s`
+encoded-row payload, and `9,185` metric points/s / `10.97 MiB/s` encoded-row
+payload at `stream_pool_size: 4`, `p50 = 114.9–129.9 ms`, `1.24–1.66` vCPU
+cores per `10,000` rows/s, `86.8 MiB` process peak RSS) is recorded separately
+in [`docs/benchmarks/v0.1.0-performance-envelope.md`](docs/benchmarks/v0.1.0-performance-envelope.md),
+the latest pre-`v1.0.0` (`1d52da94`) microbenchmark, `bqfake`, and 11-package
+coverage verification report is in
+[`docs/benchmarks/v1.0.0-performance-envelope.md`](docs/benchmarks/v1.0.0-performance-envelope.md),
+the earlier pre-`v0.4.0` (`02b5055`) separate-session offline reference is in
 [`docs/benchmarks/v0.4.0-performance-envelope.md`](docs/benchmarks/v0.4.0-performance-envelope.md),
 high-volume sizing and 5-layer byte accounting (`20 TB/day = 231.5 MB/s = 600 TB/mo`
 vs. `300 MB/s = 25.92 TB/day`) in
