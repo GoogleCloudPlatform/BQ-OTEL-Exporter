@@ -5,7 +5,6 @@ package diagredact
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"slices"
 	"strconv"
@@ -2000,9 +1999,9 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		}
 		return direct
 	}
-	minDuration := func(fn func()) time.Duration {
+	minDurationOf := func(trials int, fn func()) time.Duration {
 		var best time.Duration
-		for trial := range 5 {
+		for trial := range trials {
 			t0 := time.Now()
 			fn()
 			d := time.Since(t0)
@@ -2011,6 +2010,9 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			}
 		}
 		return best
+	}
+	minDuration := func(fn func()) time.Duration {
+		return minDurationOf(5, fn)
 	}
 
 	t.Run("1_http_header_iap_jwt_assertion_and_leaf_suffixes", func(t *testing.T) {
@@ -3227,17 +3229,6 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			if !isSafePrimaryCredentialsStatusProse("failed to refresh application default credentials") {
 				t.Fatalf("expected plain credentials status prose to stay safe")
 			}
-			bestOf3 := func(fn func()) time.Duration {
-				best := time.Duration(math.MaxInt64)
-				for range 3 {
-					start := time.Now()
-					fn()
-					if d := time.Since(start); d < best {
-						best = d
-					}
-				}
-				return best
-			}
 			pathOpFloor := 80 * time.Millisecond
 			sanFloor := 100 * time.Millisecond
 			if runtime.GOOS == "windows" {
@@ -3255,14 +3246,14 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 				small := pat.prefix + strings.Repeat(pat.rep, 500)
 				large := pat.prefix + strings.Repeat(pat.rep, 4000)
 				_ = hasPathOpWithRecognizedErrno(small)
-				durSmall := bestOf3(func() {
+				durSmall := minDurationOf(3, func() {
 					for range 4 {
 						if hasPathOpWithRecognizedErrno(small) {
 							t.Fatalf("%s(small) unexpectedly matched", pat.name)
 						}
 					}
 				})
-				durLarge := bestOf3(func() {
+				durLarge := minDurationOf(3, func() {
 					for range 4 {
 						if hasPathOpWithRecognizedErrno(large) {
 							t.Fatalf("%s(large) unexpectedly matched", pat.name)
@@ -3279,10 +3270,10 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			fullPayload := `msg="credentials: ` + strings.Repeat("open a: ", 4000) + "\"\n"
 			_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
 			var gotSmall, got string
-			durSmallSan := bestOf3(func() {
+			durSmallSan := minDurationOf(3, func() {
 				gotSmall = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
 			})
-			durSan := bestOf3(func() {
+			durSan := minDurationOf(3, func() {
 				got = sanitizeCollectorDiagnosticsWithExporterID(fullPayload, nil, nil)
 			})
 			t.Logf("sanitizeCollectorDiagnosticsWithExporterID repeated open a: 500=%v (len=%d) 4000=%v (len=%d)", durSmallSan, len(gotSmall), durSan, len(got))
@@ -3365,9 +3356,10 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			}
 
 			minAllocs := func(s string) float64 {
-				best := math.MaxFloat64
-				for range 6 {
-					if a := testing.AllocsPerRun(1, func() { _ = hasPathOpWithRecognizedErrno(s) }); a < best {
+				var best float64
+				for trial := range 3 {
+					a := testing.AllocsPerRun(2, func() { _ = hasPathOpWithRecognizedErrno(s) })
+					if trial == 0 || a < best {
 						best = a
 					}
 				}
@@ -3376,8 +3368,16 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			allocSmall := minAllocs(smallAction)
 			allocLarge := minAllocs(largeAction)
 			t.Logf("hasPathOpWithRecognizedErrno allocs: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
-			if allocLarge > max(32, 4*allocSmall) {
-				t.Fatalf("unexpected non-linear allocs on action-prefix input: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
+			// Under -race, sync.Pool.Put randomly drops pooled regexp.machine entries (25%),
+			// adding ~31-38 constant-size allocations on a pool miss. Keep the strict 32-alloc
+			// floor in non-race runs while allowing one O(1) regexp pool refill under -race;
+			// a missing action-prefix short-circuit allocates thousands of objects on 4000.
+			allocFloor := 32.0
+			if raceDetectorEnabled {
+				allocFloor = 128.0
+			}
+			if allocLarge > max(allocFloor, 4*allocSmall) {
+				t.Fatalf("unexpected non-linear allocs on action-prefix input: 500=%.1f 4000=%.1f (floor=%.1f)", allocSmall, allocLarge, allocFloor)
 			}
 
 			smallPayload := `msg="` + smallAction + "\"\n"
@@ -3687,10 +3687,10 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		t.Run("container_fail_budget_comma_split_containers_linear_time", func(t *testing.T) {
 			assertParity(t, "comma_container_with_secret_still_redacts", "jwt=[,secret_tok_197,]x password=pw_after_197\n", nil, []string{"secret_tok_197", "pw_after_197"}, nil, "")
 
-			const (
-				smallN = 400
-				largeN = 3200
-			)
+			smallN, largeN := 600, 4800
+			if raceDetectorEnabled {
+				smallN, largeN = 400, 3200
+			}
 			smallComma := strings.Repeat("jwt=[,", smallN) + strings.Repeat("]x", smallN) + "\n"
 			largeComma := strings.Repeat("jwt=[,", largeN) + strings.Repeat("]x", largeN) + "\n"
 			outSmall := sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
