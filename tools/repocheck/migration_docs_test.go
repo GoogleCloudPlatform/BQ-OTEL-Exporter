@@ -347,8 +347,12 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 	}
 }
 
+func normalizeEOL(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+}
+
 func extractPolicySectionAndExperimentalPara(doc string) (policyNorm, expPara string, errMsg string) {
-	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	doc = normalizeEOL(doc)
 	const heading = "### Policy\n"
 	idx := strings.Index(doc, heading)
 	if idx < 0 {
@@ -374,7 +378,89 @@ func extractPolicySectionAndExperimentalPara(doc string) (policyNorm, expPara st
 	return strings.Join(strings.Fields(rest), " "), expPara, ""
 }
 
-var v050OpenEndedExperimentalRe = regexp.MustCompile(`(?i)v0\.5\.0[^.\n]*(?:\bstart\b|\badded\b|\bbegin\b|\bintroduced\b)[^.\n]*\bexperimental\b|(?i)(?:\badded\b|\bintroduced\b)[^.\n]*\bv0\.5\.0\b[^.\n]*(?:\bor\s+later\b|\bonward\b|\bsince\b)[^.\n]*\bexperimental\b`)
+// v050OpenEndedAnchorRe matches an open-ended v0.5.0 release-range qualifier
+// ("+", "or/and later", "or/and newer", "and above", "or higher", "and/or beyond",
+// "or a/any later|newer|subsequent", "and subsequent", "onward(s)", "forward(s)",
+// "since/after/as of/starting|beginning in|at|from|with/>= v0.5.0",
+// "post-v0.5.0|v0.5.x", or "from v0.5.0 on").
+// hasOpenEndedV050ExperimentalClaim strips Markdown backticks, splits text into
+// sentences (preserving dots inside version numbers, dotted config keys, and
+// wildcards such as routing.*), carries an open-ended v0.5.0 anchor across `;`
+// only when the following clause starts with a back-reference, and splits
+// contrast clauses so a negation in one clause cannot mask an unnegated
+// permissive experimental claim in another clause of the same sentence.
+var (
+	v050OpenEndedAnchorRe = regexp.MustCompile(
+		`(?i)(?:(?:\bsince|\bafter|\bas\s+of|\b(?:starting|beginning)\s+(?:in|at|from|with))\s+v0\.5\.[0x]\b|>=\s*v0\.5\.[0x]\b|\bpost-v0\.5\.[0x]\b|\bfrom\s+v0\.5\.[0x]\b\s*(?:\+|(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b|\bon\b)|\bv0\.5\.[0x](?:\+|\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b)))`,
+	)
+	v050BackrefStartRe         = regexp.MustCompile(`(?i)^\s*(?:(?:and|but|however|so|therefore|consequently|instead),?\s+)?(?:they|these|those|such)\b`)
+	v050ClauseSplitRe          = regexp.MustCompile(`(?i),?\s+(?:but|while|whereas|however|yet|although|though|except|unless)\b`)
+	v050ExperimentalWordRe     = regexp.MustCompile(`(?i)\bexperimental\b`)
+	v050ExperimentalNegationRe = regexp.MustCompile(
+		`(?i)(?:\bno\s+(?:new\s+|other\s+|such\s+|additional\s+)?(?:keys?|options?|settings?|fields?)(?:\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=\s*|post-)v[0-9]+\.[0-9]+\.[0-9x]\+?(?:\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)|or\s+(?:a|any)\s+(?:later|newer|subsequent)|(?:on|for)wards?|on))?)?\s+(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
+	)
+)
+
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func splitSentencesPreservingVersions(text string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\n':
+			out = append(out, text[start:i])
+			start = i + 1
+		case '.':
+			// Preserve dots inside version numbers (v0.5.0, v0.5.x),
+			// dotted config keys (write.backpressure.enabled), wildcards
+			// (routing.*), and filenames.
+			if i+1 >= len(text) || (!isIdentByte(text[i+1]) && text[i+1] != '*') {
+				out = append(out, text[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start < len(text) {
+		out = append(out, text[start:])
+	}
+	return out
+}
+
+func hasOpenEndedV050ExperimentalClaim(text string) bool {
+	cleaned := strings.ReplaceAll(text, "`", "")
+	for _, sentence := range splitSentencesPreservingVersions(cleaned) {
+		parts := strings.Split(sentence, ";")
+		carriedAnchor := false
+		for idx, part := range parts {
+			hasAnchor := v050OpenEndedAnchorRe.MatchString(part)
+			switch {
+			case hasAnchor:
+				carriedAnchor = true
+			case idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part):
+				hasAnchor = true
+			default:
+				carriedAnchor = false
+			}
+			if !hasAnchor {
+				continue
+			}
+			for _, clause := range v050ClauseSplitRe.Split(part, -1) {
+				prevEnd := 0
+				for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
+					seg := clause[prevEnd:loc[1]]
+					prevEnd = loc[1]
+					if !v050ExperimentalNegationRe.MatchString(seg) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
 
 func experimentalKeyDeprecationProblems(doc string) []string {
 	policyNorm, expPara, errMsg := extractPolicySectionAndExperimentalPara(doc)
@@ -413,7 +499,7 @@ func experimentalKeyDeprecationProblems(doc string) []string {
 		problems = append(problems, `docs/migration.md ### Policy must not contradict the 17-key v1.0.0 experimental inventory with "only the six AIMD backpressure keys"`)
 	}
 	policyNoBackticks := strings.ReplaceAll(policyNorm, "`", "")
-	if v050OpenEndedExperimentalRe.MatchString(policyNoBackticks) {
+	if hasOpenEndedV050ExperimentalClaim(policyNoBackticks) {
 		problems = append(problems, `docs/migration.md ### Policy must not state that keys from v0.5.0 or later may start as experimental; only the 17 settled keys remain experimental at v1.0.0 and new experimental keys require > v1.0.0`)
 	}
 	if !strings.Contains(policyNorm, "introduced after `v1.0.0`") {
@@ -514,6 +600,30 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			wantSubs: "keys from v0.5.0 or later may start as experimental",
 		},
 		{
+			name:     "reintroduced_v050_since_contradiction",
+			old:      "The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are",
+			rep:      "Keys added since `v0.5.0` may start as `experimental`, including",
+			wantSubs: "keys from v0.5.0 or later may start as experimental",
+		},
+		{
+			name:     "reintroduced_v050_plus_starts_contradiction",
+			old:      "The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are",
+			rep:      "Any option added in `v0.5.0+` starts as `experimental`, including",
+			wantSubs: "keys from v0.5.0 or later may start as experimental",
+		},
+		{
+			name:     "reintroduced_v050_from_or_later_contradiction",
+			old:      "The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are",
+			rep:      "Keys from `v0.5.0` or later (including `v1.0.0`) may be `experimental`, such as",
+			wantSubs: "keys from v0.5.0 or later may start as experimental",
+		},
+		{
+			name:     "reintroduced_v050_from_on_begins_contradiction",
+			old:      "The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are",
+			rep:      "An option from `v0.5.0` on begins as `experimental`, including",
+			wantSubs: "keys from v0.5.0 or later may start as experimental",
+		},
+		{
 			name:     "dropped_introduced_after_v1_0_0",
 			old:      "introduced after `v1.0.0`",
 			rep:      "introduced in any release",
@@ -522,9 +632,19 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mutated string
-			if tc.name == "reintroduced_minor_releases_wording" || tc.name == "missing_routing_from_resource_attribute" || tc.name == "reintroduced_only_six_contradiction" || tc.name == "reintroduced_v050_or_later_contradiction" || tc.name == "reintroduced_v050_paraphrase_contradiction" || tc.name == "dropped_introduced_after_v1_0_0" {
-				mutated = strings.Replace(doc, tc.old, tc.rep, 1)
-			} else {
+			switch tc.name {
+			case "reintroduced_minor_releases_wording",
+				"missing_routing_from_resource_attribute",
+				"reintroduced_only_six_contradiction",
+				"reintroduced_v050_or_later_contradiction",
+				"reintroduced_v050_paraphrase_contradiction",
+				"reintroduced_v050_since_contradiction",
+				"reintroduced_v050_plus_starts_contradiction",
+				"reintroduced_v050_from_or_later_contradiction",
+				"reintroduced_v050_from_on_begins_contradiction",
+				"dropped_introduced_after_v1_0_0":
+				mutated = mustReplace(t, doc, tc.old, tc.rep, 1)
+			default:
 				_, expPara, errMsg := extractPolicySectionAndExperimentalPara(doc)
 				if errMsg != "" {
 					t.Fatal(errMsg)
@@ -533,10 +653,7 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 				if mutatedPara == expPara {
 					t.Fatalf("mutation %s did not change experimental paragraph", tc.name)
 				}
-				mutated = strings.Replace(strings.ReplaceAll(doc, "\r\n", "\n"), expPara, mutatedPara, 1)
-			}
-			if mutated == doc {
-				t.Fatalf("mutation %s did not change docs/migration.md", tc.name)
+				mutated = mustReplace(t, normalizeEOL(doc), expPara, mutatedPara, 1)
 			}
 			problems := experimentalKeyDeprecationProblems(mutated)
 			found := false
@@ -551,13 +668,123 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("v050OpenEndedExperimentalRe_positive_and_negative_cases", func(t *testing.T) {
+		for _, okSentence := range []string{
+			"In v0.5.0, 11 opt-in keys were added as experimental.",
+			"The 11 v0.5.0 opt-in keys grandfathered as experimental at v1.0.0 are listed below.",
+			"Keys added since v0.5.0 are documented in the inventory. Experimental keys follow N+2.",
+			"Keys added since v0.5.0 are stable; none is experimental.",
+			"Since v0.5.0, no new key may be experimental unless introduced after v1.0.0.",
+			"Since v0.5.0, keys must not start as experimental.",
+			"No key added since v0.5.0 may start as experimental.",
+			"Keys added since v0.5.0 must be stable, not experimental.",
+			"Keys added in `v0.5.0+` may not start as `experimental`.",
+			"Keys added since `v0.5.0` are stable; they may not start as `experimental`.",
+		} {
+			if hasOpenEndedV050ExperimentalClaim(okSentence) {
+				t.Errorf("hasOpenEndedV050ExperimentalClaim falsely matched valid sentence %q", okSentence)
+			}
+		}
+		for _, badSentence := range []string{
+			"Keys added since v0.5.0 may start as experimental.",
+			"Keys added in `v0.5.0` or later start as `experimental`.",
+			"Keys introduced since `v0.5.0` start as `experimental`.",
+			"Keys added in v0.5.0+ start as experimental.",
+			"A key added in v0.5.0+ starts as experimental.",
+			"Keys from v0.5.0 or later may be experimental.",
+			"Keys from v0.5.0 onwards (including v1.0.0) may be experimental.",
+			"Keys from v0.5.0 forward may be experimental.",
+			"Keys in v0.5.0 forwards may start as experimental.",
+			"Keys in v0.5.0 and beyond may start as experimental.",
+			"Keys from v0.5.0 or beyond may start as experimental.",
+			"Keys in v0.5.0 or any subsequent release may start as experimental.",
+			"Keys in v0.5.0 or any newer release may start as experimental.",
+			"An option from v0.5.0 on begins as experimental.",
+			"Keys introduced in v0.5.0 and later may start as experimental.",
+			"Keys added in v0.5.0 or newer may start as experimental.",
+			"As of v0.5.0, new keys may start as experimental.",
+			"Keys added after v0.5.0 may start as experimental.",
+			"Starting in v0.5.0, new keys may start as experimental.",
+			"Starting at v0.5.0, new keys may start as experimental.",
+			"Starting from v0.5.0, new keys may start as experimental.",
+			"Beginning with v0.5.0, new keys may start as experimental.",
+			"Beginning in v0.5.0, new keys may start as experimental.",
+			"Beginning at v0.5.0, new keys may start as experimental.",
+			"Beginning from v0.5.0, new keys may start as experimental.",
+			"Keys >= v0.5.0 may be experimental.",
+			"Keys >=v0.5.0 may be experimental.",
+			"Post-v0.5.0 keys may start as experimental.",
+			"Post-v0.5.x keys may start as experimental.",
+			"Keys added in v0.5.x or later may be experimental.",
+			"Keys added since v0.5.0 such as write.backpressure.enabled may start as experimental.",
+			"Keys added since v0.5.0 such as routing.* may start as experimental.",
+			"Keys added since v0.5.0 have no stability guarantee and may start as experimental.",
+			"Since v0.5.0, keys with no default may start as experimental.",
+			"No key was removed since v0.5.0 but new keys may start as experimental.",
+			"No key was removed since v0.5.0 and new keys may start as experimental.",
+			"Keys added since v0.5.0 are not frozen; they may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; these keys may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; those may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; such keys may start as experimental.",
+			"Keys from v0.5.0 or later are not guaranteed stable and may start as experimental.",
+			"Keys from v0.5.0 or later may start as experimental, while no other key may be experimental.",
+			"Keys added since v0.5.0 may start as experimental, whereas earlier keys cannot be experimental.",
+			"Since v0.5.0, stable keys cannot be experimental, while opt-in keys from v0.5.0 or later may start as experimental.",
+			"Keys added after v0.5.0 cannot be experimental by default but may start as experimental when opt-in.",
+			"Since v0.5.0, no new key may be experimental unless introduced after v1.0.0, but keys from v0.5.0 or later may start as experimental.",
+		} {
+			if !hasOpenEndedV050ExperimentalClaim(badSentence) {
+				t.Errorf("hasOpenEndedV050ExperimentalClaim failed to catch open-ended sentence %q", badSentence)
+			}
+		}
+
+		// End-to-end check on docs/migration.md for dropped paraphrases and valid
+		// historical / negation wording inside ### Policy.
+		const anchor = "The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are"
+		for _, badLead := range []string{
+			"Keys introduced in `v0.5.0` and later may start as `experimental`, as",
+			"Keys added in `v0.5.0` or newer may start as `experimental`, as",
+			"As of `v0.5.0`, new keys may start as `experimental`, as",
+			"Keys added after `v0.5.0` may start as `experimental`, as",
+			"Starting in `v0.5.0`, new keys may start as `experimental`, as",
+		} {
+			badDoc := mustReplace(t, doc, anchor, badLead, 1)
+			if probs := experimentalKeyDeprecationProblems(badDoc); len(probs) == 0 {
+				t.Errorf("expected open-ended lead %q to fail experimentalKeyDeprecationProblems", badLead)
+			}
+		}
+
+		historicalDoc := mustReplace(
+			t,
+			doc,
+			anchor,
+			"In `v0.5.0`, 11 opt-in keys were added as `experimental`; they are",
+			1,
+		)
+		if probs := experimentalKeyDeprecationProblems(historicalDoc); len(probs) != 0 {
+			t.Fatalf("finite historical v0.5.0 sentence should pass, got %v", probs)
+		}
+
+		// Valid negation wording inside ### Policy must also pass end-to-end.
+		negationDoc := mustReplace(
+			t,
+			doc,
+			"No other pre-`v1.0.0` or `v1.0.0` keys may be `experimental`",
+			"Since `v0.5.0`, no new key may be `experimental` unless introduced after `v1.0.0`",
+			1,
+		)
+		if probs := experimentalKeyDeprecationProblems(negationDoc); len(probs) != 0 {
+			t.Fatalf("valid negation sentence should pass, got %v", probs)
+		}
+	})
 }
 
 func extractSQLCodeBlocks(md string) []string {
 	var blocks []string
 	var buf strings.Builder
 	inSQL := false
-	for line := range strings.SplitSeq(strings.ReplaceAll(md, "\r\n", "\n"), "\n") {
+	for line := range strings.SplitSeq(normalizeEOL(md), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if !inSQL {
 			if trimmed == "```sql" {
@@ -584,7 +811,7 @@ var (
 )
 
 func extractH3Section(doc, heading string) (string, bool) {
-	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	doc = normalizeEOL(doc)
 	padded := "\n" + doc
 	marker := "\n" + heading + "\n"
 	idx := strings.Index(padded, marker)
@@ -601,19 +828,31 @@ func extractH3Section(doc, heading string) (string, bool) {
 	return rest, true
 }
 
-func leadingFenceRun(s string) (byte, int) {
-	if s == "" || (s[0] != '`' && s[0] != '~') {
-		return 0, 0
+// leadingFenceRun reports a CommonMark §4.5 opening/closing fence run (at most
+// 3 leading spaces, never 4+ spaces or any tab in the leading indentation) and
+// the remainder after the fence characters. Keep in exact parity with
+// config_inventory_test.go.
+func leadingFenceRun(line string) (byte, int, string) {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+		if indent > 3 {
+			return 0, 0, ""
+		}
 	}
-	ch := s[0]
+	rest := line[indent:]
+	if rest == "" || (rest[0] != '`' && rest[0] != '~') {
+		return 0, 0, ""
+	}
+	ch := rest[0]
 	n := 0
-	for n < len(s) && s[n] == ch {
+	for n < len(rest) && rest[n] == ch {
 		n++
 	}
 	if n < 3 {
-		return 0, 0
+		return 0, 0, ""
 	}
-	return ch, n
+	return ch, n, rest[n:]
 }
 
 func markdownHeadingAnchors(doc string) map[string]struct{} {
@@ -621,20 +860,19 @@ func markdownHeadingAnchors(doc string) map[string]struct{} {
 	seen := make(map[string]int)
 	var fenceChar byte
 	fenceLen := 0
-	for line := range strings.SplitSeq(strings.ReplaceAll(doc, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		ch, n := leadingFenceRun(trimmed)
+	for line := range strings.SplitSeq(normalizeEOL(doc), "\n") {
+		ch, n, rest := leadingFenceRun(line)
 		if fenceLen == 0 {
 			if n >= 3 {
 				// Backtick info strings cannot contain backticks per CommonMark.
-				if ch != '`' || !strings.ContainsRune(trimmed[n:], '`') {
+				if ch != '`' || !strings.ContainsRune(rest, '`') {
 					fenceChar = ch
 					fenceLen = n
 					continue
 				}
 			}
 		} else {
-			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(rest) == "" {
 				fenceChar = 0
 				fenceLen = 0
 			}
@@ -663,57 +901,123 @@ const (
 	v1_0_0FrozenExperimentalKeys = 17
 )
 
-var changelogV1_0_0HeadingRe = regexp.MustCompile(`^##\s+\[v?1\.0\.0\]\s+-\s+\d{4}-\d{2}-\d{2}\b`)
+var changelogV1_0_0HeadingRe = regexp.MustCompile(`^##[ \t]+\[v?1\.0\.0\][ \t]+-[ \t]+\d{4}-\d{2}-\d{2}\b`)
+
+// asciiLower lowercases ASCII A-Z byte-for-byte so len(asciiLower(s)) == len(s)
+// for every UTF-8 input (including multi-byte runes whose Unicode lowercase
+// changes byte length, such as U+212A Kelvin sign). Keep in exact parity with
+// config_inventory_test.go.
+func asciiLower(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
+// advanceMarkdownBlockState updates HTML-comment and <pre> block state across
+// one line outside fenced code blocks, stepping over matched inline backtick
+// code spans so literal `<!--` or `<pre>` tokens in prose do not blind later
+// headings. Keep in exact parity with config_inventory_test.go.
+func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
+	lower := asciiLower(line)
+	for i := 0; i < len(line); {
+		if inHTMLComment {
+			end := strings.Index(line[i:], "-->")
+			if end < 0 {
+				return true, inPreBlock
+			}
+			inHTMLComment = false
+			i += end + 3
+			continue
+		}
+		if inPreBlock {
+			end := strings.Index(lower[i:], "</pre>")
+			if end < 0 {
+				return false, true
+			}
+			inPreBlock = false
+			i += end + len("</pre>")
+			continue
+		}
+		if line[i] == '`' {
+			k := 0
+			for i+k < len(line) && line[i+k] == '`' {
+				k++
+			}
+			j := i + k
+			closed := false
+			for j < len(line) {
+				if line[j] != '`' {
+					j++
+					continue
+				}
+				m := 0
+				for j+m < len(line) && line[j+m] == '`' {
+					m++
+				}
+				if m == k {
+					i = j + m
+					closed = true
+					break
+				}
+				j += m
+			}
+			if !closed {
+				i += k
+			}
+			continue
+		}
+		if strings.HasPrefix(line[i:], "<!--") {
+			inHTMLComment = true
+			i += 4
+			continue
+		}
+		if strings.HasPrefix(lower[i:], "<pre") && i+4 < len(lower) && (lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
+			if gt := strings.IndexByte(lower[i+4:], '>'); gt >= 0 {
+				inPreBlock = true
+				i += 4 + gt + 1
+				continue
+			}
+		}
+		i++
+	}
+	return inHTMLComment, inPreBlock
+}
 
 func changelogHasV1_0_0Tag(changelogDoc string) bool {
 	var fenceChar byte
 	fenceLen := 0
 	inHTMLComment := false
-	for line := range strings.SplitSeq(strings.ReplaceAll(changelogDoc, "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		ch, n := leadingFenceRun(trimmed)
+	inPreBlock := false
+	for line := range strings.SplitSeq(normalizeEOL(changelogDoc), "\n") {
+		ch, n, rest := leadingFenceRun(line)
 		if fenceLen == 0 {
-			if !inHTMLComment && n >= 3 {
-				if ch != '`' || !strings.ContainsRune(trimmed[n:], '`') {
-					fenceChar = ch
-					fenceLen = n
-					continue
-				}
+			if !inHTMLComment && !inPreBlock && n >= 3 && (ch != '`' || !strings.ContainsRune(rest, '`')) {
+				fenceChar = ch
+				fenceLen = n
+				continue
 			}
 		} else {
-			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(rest) == "" {
 				fenceChar = 0
 				fenceLen = 0
 			}
 			continue
 		}
-
-		// Strip HTML comments while preserving leading indentation on the
-		// visible line so indented headings never match ^##.
-		rem := line
-		var visible strings.Builder
-		for rem != "" {
-			if inHTMLComment {
-				if end := strings.Index(rem, "-->"); end >= 0 {
-					inHTMLComment = false
-					rem = rem[end+3:]
-					continue
-				}
-				rem = ""
-				break
-			}
-			if start := strings.Index(rem, "<!--"); start >= 0 {
-				visible.WriteString(rem[:start])
-				inHTMLComment = true
-				rem = rem[start+4:]
-				continue
-			}
-			visible.WriteString(rem)
-			break
-		}
-		if changelogV1_0_0HeadingRe.MatchString(visible.String()) {
+		if !inHTMLComment && !inPreBlock && changelogV1_0_0HeadingRe.MatchString(line) {
 			return true
 		}
+		inHTMLComment, inPreBlock = advanceMarkdownBlockState(line, inHTMLComment, inPreBlock)
 	}
 	return false
 }
@@ -741,7 +1045,7 @@ func isSinceAtOrBeforeV1_0_0(since string) (bool, error) {
 // post-GA keys (Since > v1.0.0) never shift the historical v1.0.0 GA freeze
 // totals.
 func parseV1_0_0InventoryTableCounts(inventoryDoc string) (total, stable, experimental int, err error) {
-	lines := strings.Split(strings.ReplaceAll(inventoryDoc, "\r\n", "\n"), "\n")
+	lines := strings.Split(normalizeEOL(inventoryDoc), "\n")
 	inKeysSection := false
 	inTable := false
 	sawSeparator := false
@@ -860,6 +1164,10 @@ func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, inventoryDoc, contribDoc, stag
 	if !strings.Contains(contribNorm, "introduced after `v1.0.0`") {
 		problems = append(problems, `CONTRIBUTING.md must state that new experimental keys are only introduced after `+"`v1.0.0`")
 	}
+	wantContribSnapshot := fmt.Sprintf("(%d total, %d `stable`, %d `experimental`)", v1_0_0FrozenTotalKeys, v1_0_0FrozenStableKeys, v1_0_0FrozenExperimentalKeys)
+	if !strings.Contains(contribNorm, wantContribSnapshot) {
+		problems = append(problems, fmt.Sprintf("CONTRIBUTING.md must pin the v1.0.0 freeze snapshot as %s", wantContribSnapshot))
+	}
 
 	embedSec, ok := extractH3Section(migrationDoc, "### Upstream 0.x Collector pass-through boundary")
 	if !ok {
@@ -968,6 +1276,44 @@ func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, inventoryDoc, contribDoc, stag
 	return problems
 }
 
+func mustReplace(t *testing.T, s, old, repl string, n int) string {
+	t.Helper()
+	if n > 0 {
+		if got := strings.Count(s, old); got != n {
+			t.Fatalf("strings.Count(%q) = %d, want exact %d before Replace(..., %q)", old, got, n, repl)
+		}
+	}
+	out := strings.Replace(s, old, repl, n)
+	if out == s {
+		t.Fatalf("strings.Replace(%q -> %q, n=%d) did not modify input", old, repl, n)
+	}
+	return out
+}
+
+// syntheticV1_0_0InventoryDoc builds a minimal, hermetic docs/config-inventory.md
+// fixture with the exact v1.0.0 GA freeze counts (122 total: 105 stable, 17
+// experimental, all Since <= v1.0.0) so synthetic subtests remain independent
+// of future post-v1.0.0 key graduations or default changes in the live doc.
+func syntheticV1_0_0InventoryDoc() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Configuration inventory\n\nThe exporter declares **%d keys**: %d stable and **%d experimental**.\n\n",
+		v1_0_0FrozenTotalKeys, v1_0_0FrozenStableKeys, v1_0_0FrozenExperimentalKeys)
+	b.WriteString("## Keys\n\n")
+	b.WriteString("| Key | Type | Default | Since | Stability | Notes |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- |\n")
+	for i := 1; i <= v1_0_0FrozenStableKeys; i++ {
+		fmt.Fprintf(&b, "| `synthetic.stable_%03d` | `string` | `\"\"` | v0.1.0 | stable | Synthetic stable key. |\n", i)
+	}
+	for i := 1; i <= v1_0_0FrozenExperimentalKeys; i++ {
+		fmt.Fprintf(&b, "| `synthetic.experimental_%02d` | `time.Duration` | `15m0s` | v0.5.0 | experimental | Synthetic experimental key. |\n", i)
+	}
+	b.WriteString("\n## Deprecated keys\n\n")
+	b.WriteString("| Old key | Replacement | Deprecated in | Earliest removal | Migration anchor |\n")
+	b.WriteString("| --- | --- | --- | --- | --- |\n")
+	b.WriteString("| none | | | | |\n")
+	return b.String()
+}
+
 func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 	migrationDoc := testsupport.ReadRepoText(t, filepath.Join("docs", "migration.md"))
 	inventoryDoc := testsupport.ReadRepoText(t, filepath.Join("docs", "config-inventory.md"))
@@ -979,13 +1325,15 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 		t.Error(p)
 	}
 
-	// Synthetic subtests below use explicit hermetic CHANGELOG fixtures so
-	// tagging ## [1.0.0] in the live CHANGELOG.md never breaks untagged cases
-	// or silently switches them onto the frozen-constants branch.
+	// Synthetic subtests below use explicit hermetic CHANGELOG and inventory
+	// fixtures so tagging ## [1.0.0] in CHANGELOG.md or graduating an
+	// experimental key in live docs/config-inventory.md never breaks them.
 	const (
-		untaggedChangelog = "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-01\n"
-		taggedChangelog   = "# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2027-01-15\n\n### Changed\n- Initial GA release.\n"
+		untaggedChangelog     = "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-01\n"
+		taggedChangelog       = "# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2027-01-15\n\n### Changed\n- Initial GA release.\n"
+		syntheticExpAnchorRow = "| `synthetic.experimental_17` | `time.Duration` | `15m0s` | v0.5.0 | experimental |"
 	)
+	syntheticInventory := syntheticV1_0_0InventoryDoc()
 
 	t.Run("changelogHasV1_0_0Tag_ignores_fences_comments_and_indentation", func(t *testing.T) {
 		doc := strings.Join([]string{
@@ -994,18 +1342,55 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			"## [Unreleased]",
 			"  ## [1.0.0] - 2027-01-15",
 			"<!-- ## [1.0.0] - 2027-01-15 -->",
+			"<!-- c -->## [1.0.0] - 2027-01-15",
 			"<!--",
 			"## [1.0.0] - 2027-01-15",
-			"-->",
+			"-->## [1.0.0] - 2027-01-15",
 			"```markdown",
 			"## [1.0.0] - 2027-01-15",
 			"```",
+			"~~~",
+			"## [1.0.0] - 2027-01-15",
+			"~~~",
+			"<pre>",
+			"## [1.0.0] - 2027-01-15",
+			"</pre>",
 		}, "\n")
-		if changelogHasV1_0_0Tag(doc) {
-			t.Fatal("changelogHasV1_0_0Tag must ignore indented, commented, and fenced headings")
+		for _, tc := range []struct {
+			name string
+			in   string
+		}{
+			{name: "indented_commented_fenced_pre", in: doc},
+			{name: "form_feed_whitespace", in: "# Changelog\n##\f[1.0.0] - 2027-01-15\n"},
+			{name: "cr_inside_heading", in: "## [1.0.0]\r - 2027-01-15\n"},
+			{name: "prerelease_rc_tag", in: "# Changelog\n## [1.0.0-rc.1] - 2027-01-15\n"},
+			{name: "mismatched_tilde_does_not_close_backtick_fence", in: "# Changelog\n```markdown\n~~~\n## [1.0.0] - 2027-01-15\n```\n"},
+			{name: "kelvin_and_ohm_unicode_inside_pre_block", in: "# Changelog\n\u212aa<PRE>\n## [1.0.0] - 2027-01-15\n\u2126</PRE>\n"},
+		} {
+			if changelogHasV1_0_0Tag(tc.in) {
+				t.Fatalf("changelogHasV1_0_0Tag must return false for %s", tc.name)
+			}
 		}
-		if !changelogHasV1_0_0Tag(taggedChangelog) {
-			t.Fatal("changelogHasV1_0_0Tag must detect unindented top-level ## [1.0.0] - YYYY-MM-DD")
+		for _, tc := range []struct {
+			name string
+			in   string
+		}{
+			{name: "tagged_changelog", in: taggedChangelog},
+			{name: "after_closed_blocks", in: doc + "\n\n## [1.0.0] - 2027-01-15\n"},
+			{name: "lone_cr_eol", in: "# Changelog\r## [1.0.0] - 2027-01-15\r"},
+			{name: "inline_code_span_html_comment", in: "# Changelog\n## [Unreleased]\n- Fixed `<!--` parser edge case.\n\n## [1.0.0] - 2027-01-15\n"},
+			{name: "fence_marker_inside_html_comment", in: "# Changelog\n<!--\n```\n-->\n## [1.0.0] - 2027-01-15\n"},
+			{name: "inline_triple_backtick_code_span", in: "# Changelog\n```code```\n## [1.0.0] - 2027-01-15\n"},
+			{name: "four_space_indented_fence", in: "# Changelog\n    ```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "tab_indented_fence", in: "# Changelog\n\t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "space_tab_indented_fence", in: "# Changelog\n \t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "three_spaces_tab_indented_fence", in: "# Changelog\n   \t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "kelvin_and_ohm_unicode_closed_pre_block", in: "# Changelog\n\u212aa<PRE>\nignored\n\u2126</PRE>\n## [1.0.0] - 2027-01-15\n"},
+			{name: "kelvin_unicode_before_heading", in: "# Changelog\n\u212aa\n## [1.0.0] - 2027-01-15\n"},
+		} {
+			if !changelogHasV1_0_0Tag(tc.in) {
+				t.Fatalf("changelogHasV1_0_0Tag must return true for %s", tc.name)
+			}
 		}
 	})
 
@@ -1013,20 +1398,20 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 		// Adding Since: v1.1.0 rows (both stable and experimental) and updating
 		// the present-tense inventory headline must leave the historical v1.0.0
 		// GA freeze counts in docs/migration.md at 122 / 105 / 17.
-		iDoc := strings.Replace(
-			inventoryDoc,
+		iDoc := mustReplace(
+			t,
+			syntheticInventory,
 			"**122 keys**: 105 stable and **17 experimental**",
 			"**124 keys**: 106 stable and **18 experimental**",
 			1,
 		)
-		const anchorRow = "| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental |"
-		idx := strings.Index(iDoc, anchorRow)
+		idx := strings.Index(iDoc, syntheticExpAnchorRow)
 		if idx < 0 {
-			t.Fatalf("missing anchor row %q in docs/config-inventory.md", anchorRow)
+			t.Fatalf("missing anchor row %q in synthetic inventory fixture", syntheticExpAnchorRow)
 		}
 		lineEnd := strings.IndexByte(iDoc[idx:], '\n')
 		if lineEnd < 0 {
-			t.Fatalf("missing trailing newline after %q", anchorRow)
+			t.Fatalf("missing trailing newline after %q", syntheticExpAnchorRow)
 		}
 		insertAt := idx + lineEnd + 1
 		iDoc = iDoc[:insertAt] +
@@ -1038,7 +1423,7 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			t.Fatalf("post-GA Since > v1.0.0 rows must not shift v1.0.0 freeze counts, got %v", probs)
 		}
 
-		driftedMigration := strings.Replace(migrationDoc, "**122**", "**123**", 1)
+		driftedMigration := mustReplace(t, migrationDoc, "**122**", "**123**", 1)
 		probs := v1_0_0GAFreezeAndEmbedProblems(driftedMigration, iDoc, contribDoc, stagingDoc, untaggedChangelog)
 		found := false
 		for _, p := range probs {
@@ -1055,19 +1440,18 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 	t.Run("pre_ga_row_added_while_v1_0_0_untagged_breaks_migration_check", func(t *testing.T) {
 		for _, since := range []string{"v0.5.0", "v1.0.0"} {
 			t.Run("since_"+since, func(t *testing.T) {
-				const anchorRow = "| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental |"
-				idx := strings.Index(inventoryDoc, anchorRow)
+				idx := strings.Index(syntheticInventory, syntheticExpAnchorRow)
 				if idx < 0 {
-					t.Fatalf("missing anchor row %q", anchorRow)
+					t.Fatalf("missing anchor row %q in synthetic inventory fixture", syntheticExpAnchorRow)
 				}
-				lineEnd := strings.IndexByte(inventoryDoc[idx:], '\n')
+				lineEnd := strings.IndexByte(syntheticInventory[idx:], '\n')
 				if lineEnd < 0 {
-					t.Fatalf("missing trailing newline after %q", anchorRow)
+					t.Fatalf("missing trailing newline after %q", syntheticExpAnchorRow)
 				}
 				insertAt := idx + lineEnd + 1
-				iDoc := inventoryDoc[:insertAt] +
+				iDoc := syntheticInventory[:insertAt] +
 					fmt.Sprintf("| `write.pre_ga_extra` | `bool` | `false` | %s | stable | Extra pre-GA key. |\n", since) +
-					inventoryDoc[insertAt:]
+					syntheticInventory[insertAt:]
 
 				probs := v1_0_0GAFreezeAndEmbedProblems(migrationDoc, iDoc, contribDoc, stagingDoc, untaggedChangelog)
 				foundMigration, foundFrozen := false, false
@@ -1084,39 +1468,36 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 				}
 
 				// Even if docs/migration.md is bumped to 123/106, the untagged
-				// check must still fail until v1_0_0Frozen* constants are updated.
-				bumpedMigration := strings.NewReplacer("**122**", "**123**", "**105**", "**106**").Replace(migrationDoc)
-				probs = v1_0_0GAFreezeAndEmbedProblems(bumpedMigration, iDoc, contribDoc, stagingDoc, untaggedChangelog)
-				foundFrozen = false
-				for _, p := range probs {
-					if strings.Contains(p, "v1_0_0Frozen* constants") {
-						foundFrozen = true
-						break
-					}
+				// check must clear the migration-doc count mismatch and fail
+				// solely on v1_0_0Frozen* constants.
+				bumpedMigration := mustReplace(t, migrationDoc, "**122**", "**123**", 1)
+				bumpedMigration = mustReplace(t, bumpedMigration, "**105**", "**106**", 1)
+				if bumpedMigration == migrationDoc {
+					t.Fatal("bumping docs/migration.md to 123/106 did not modify document")
 				}
-				if !foundFrozen {
-					t.Fatalf("bumping docs/migration.md to 123/106 without updating v1_0_0Frozen* constants must fail, got %v", probs)
+				probs = v1_0_0GAFreezeAndEmbedProblems(bumpedMigration, iDoc, contribDoc, stagingDoc, untaggedChangelog)
+				if len(probs) != 1 || !strings.Contains(probs[0], "v1_0_0Frozen* constants") {
+					t.Fatalf("bumping docs/migration.md to 123/106 without updating v1_0_0Frozen* constants must leave only the v1_0_0Frozen* error, got %v", probs)
 				}
 			})
 		}
 	})
 
 	t.Run("tagged_v1_0_0_pins_historical_freeze_against_experimental_graduation", func(t *testing.T) {
-		graduatedInventory := strings.Replace(
-			inventoryDoc,
-			"| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental |",
-			"| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | stable |",
+		graduatedInventory := mustReplace(
+			t,
+			syntheticInventory,
+			syntheticExpAnchorRow,
+			"| `synthetic.experimental_17` | `time.Duration` | `15m0s` | v0.5.0 | stable |",
 			1,
 		)
-		if graduatedInventory == inventoryDoc {
-			t.Fatal("failed to graduate routing.idle_ttl in docs/config-inventory.md fixture")
-		}
 
 		if probs := v1_0_0GAFreezeAndEmbedProblems(migrationDoc, graduatedInventory, contribDoc, stagingDoc, taggedChangelog); len(probs) != 0 {
 			t.Fatalf("tagged v1.0.0 must pin historical 122/105/17 freeze despite post-GA graduation, got %v", probs)
 		}
 
-		mutatedMigration := strings.NewReplacer("**105**", "**106**", "**17**", "**16**").Replace(migrationDoc)
+		mutatedMigration := mustReplace(t, migrationDoc, "**105**", "**106**", 1)
+		mutatedMigration = mustReplace(t, mutatedMigration, "**17**", "**16**", 1)
 		probs := v1_0_0GAFreezeAndEmbedProblems(mutatedMigration, graduatedInventory, contribDoc, stagingDoc, taggedChangelog)
 		found := false
 		for _, p := range probs {
@@ -1204,8 +1585,8 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			{
 				name:     "inventory_table_stability_drift_breaks_migration_check",
 				target:   "inventory",
-				old:      "| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental |",
-				rep:      "| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | stable |",
+				old:      syntheticExpAnchorRow,
+				rep:      "| `synthetic.experimental_17` | `time.Duration` | `15m0s` | v0.5.0 | stable |",
 				wantSubs: "**106** `stable` keys",
 			},
 			{
@@ -1221,6 +1602,13 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 				old:      "introduced\n  after `v1.0.0`",
 				rep:      "introduced\n  at any time",
 				wantSubs: "introduced after `v1.0.0`",
+			},
+			{
+				name:     "contrib_stale_v1_0_0_freeze_snapshot",
+				target:   "contrib",
+				old:      "(122 total, 105 `stable`, 17\n  `experimental`)",
+				rep:      "(121 total, 104 `stable`, 17\n  `experimental`)",
+				wantSubs: "(122 total, 105 `stable`, 17 `experimental`)",
 			},
 			{
 				name:     "missing_hmac_key_passthrough",
@@ -1287,28 +1675,18 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				mDoc, iDoc, cDoc, sDoc := migrationDoc, inventoryDoc, contribDoc, stagingDoc
+				mDoc, iDoc, cDoc, sDoc := migrationDoc, syntheticInventory, contribDoc, stagingDoc
 				switch tc.target {
 				case "migration":
-					mDoc = strings.Replace(mDoc, tc.old, tc.rep, 1)
-					if mDoc == migrationDoc {
-						t.Fatalf("mutation %s did not change docs/migration.md", tc.name)
-					}
+					mDoc = mustReplace(t, mDoc, tc.old, tc.rep, 1)
 				case "inventory":
-					iDoc = strings.Replace(iDoc, tc.old, tc.rep, 1)
-					if iDoc == inventoryDoc {
-						t.Fatalf("mutation %s did not change docs/config-inventory.md", tc.name)
-					}
+					iDoc = mustReplace(t, iDoc, tc.old, tc.rep, 1)
 				case "contrib":
-					cDoc = strings.Replace(cDoc, tc.old, tc.rep, 1)
-					if cDoc == contribDoc {
-						t.Fatalf("mutation %s did not change CONTRIBUTING.md", tc.name)
-					}
+					cDoc = mustReplace(t, cDoc, tc.old, tc.rep, 1)
 				case "staging":
-					sDoc = strings.Replace(sDoc, tc.old, tc.rep, 1)
-					if sDoc == stagingDoc {
-						t.Fatalf("mutation %s did not change docs/upstream/contrib-pr-staging.md", tc.name)
-					}
+					sDoc = mustReplace(t, sDoc, tc.old, tc.rep, 1)
+				default:
+					t.Fatalf("unknown mutation target %q", tc.target)
 				}
 				problems := v1_0_0GAFreezeAndEmbedProblems(mDoc, iDoc, cDoc, sDoc, untaggedChangelog)
 				found := false
@@ -1325,14 +1703,18 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 		}
 
 		t.Run("swapped_list_labels", func(t *testing.T) {
-			swapped := strings.NewReplacer(
-				"Upstream `0.x` Collector pass-throughs", "Upstream `1.x` Collector pass-throughs",
-				"Upstream `1.x` Collector pass-throughs", "Upstream `0.x` Collector pass-throughs",
-			).Replace(migrationDoc)
+			const (
+				label0x = "Upstream `0.x` Collector pass-throughs"
+				label1x = "Upstream `1.x` Collector pass-throughs"
+			)
+			if !strings.Contains(migrationDoc, label0x) || !strings.Contains(migrationDoc, label1x) {
+				t.Fatalf("docs/migration.md missing expected list labels %q / %q", label0x, label1x)
+			}
+			swapped := strings.NewReplacer(label0x, label1x, label1x, label0x).Replace(migrationDoc)
 			if swapped == migrationDoc {
 				t.Fatal("mutation swapped_list_labels did not change docs/migration.md")
 			}
-			problems := v1_0_0GAFreezeAndEmbedProblems(swapped, inventoryDoc, contribDoc, stagingDoc, untaggedChangelog)
+			problems := v1_0_0GAFreezeAndEmbedProblems(swapped, syntheticInventory, contribDoc, stagingDoc, untaggedChangelog)
 			want := `must list "Upstream ` + "`0.x`" + ` Collector pass-throughs" before "Upstream ` + "`1.x`" + ` Collector pass-throughs"`
 			found := false
 			for _, p := range problems {
