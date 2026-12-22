@@ -34,28 +34,34 @@ mechanism in `config_deprecation.go`:
 New keys always carry a default that keeps existing deployments unchanged, so
 upgrading never requires editing the configuration. Keys classified as
 `experimental` in [`docs/config-inventory.md`](config-inventory.md) may have
-their *defaults or bounds* retuned in any release (recorded in `CHANGELOG.md`);
-their *names* follow the same `deprecatedConfigKeys` deprecation path as stable
-keys (startup `WARN` in release N, continued acceptance in release N+1, and
-removal no earlier than release N+2 and six months after release N).
+their *defaults, bounds, or output format* retuned in any release (recorded in
+`CHANGELOG.md`); their *names* follow the same `deprecatedConfigKeys`
+deprecation path as stable keys (startup `WARN` in release N, continued
+acceptance in release N+1, and removal no earlier than release N+2 and six
+months after release N).
 
-In the pre-freeze beta inventory, only the six AIMD backpressure keys
-(`write.backpressure.enabled`, `write.backpressure.min_request_bytes`,
-`write.backpressure.min_inflight_requests`, `write.backpressure.decrease_factor`,
-`write.backpressure.recovery_interval`, and
-`write.backpressure.latency_threshold`) remain classified as `experimental`:
-their defaults or bounds may be retuned in any release (recorded in
-`CHANGELOG.md`) as Storage Write API congestion telemetry matures, while their
-key names remain protected by `deprecatedConfigKeys` until at least release N+2
-and six months after deprecation.
+At the `v1.0.0` GA freeze, 17 keys remain classified as `experimental`: the
+six AIMD backpressure keys (`write.backpressure.enabled`,
+`write.backpressure.min_request_bytes`,
+`write.backpressure.min_inflight_requests`,
+`write.backpressure.decrease_factor`, `write.backpressure.recovery_interval`,
+and `write.backpressure.latency_threshold`) plus the 11 `v0.5.0` opt-in keys
+listed below. For the AIMD keys, defaults or bounds may be retuned in any
+release (recorded in `CHANGELOG.md`) as Storage Write API congestion telemetry
+matures, while their key names remain protected by `deprecatedConfigKeys` until
+at least release N+2 and six months after deprecation.
 
-Keys added in `v0.5.0` or later may also start as `experimental`, as
+The 11 `v0.5.0` opt-in keys grandfathered as `experimental` at `v1.0.0` are
 `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
 `redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
-`redaction.max_json_parse_bytes`, and `redaction.max_json_parse_depth` do: their
-defaults, bounds, or output format may change in any release (recorded in
-`CHANGELOG.md`) until they are marked `stable`, and their names follow the same
-deprecation path.
+`redaction.max_json_parse_bytes`, `redaction.max_json_parse_depth`,
+`routing.from_resource_attribute`, `routing.allowed_destinations`,
+`routing.max_destinations`, and `routing.idle_ttl`: their defaults, bounds,
+or output format may change in any release (recorded in `CHANGELOG.md`) until
+they are marked `stable`, and their names follow the same deprecation path.
+No other pre-`v1.0.0` or `v1.0.0` keys may be `experimental`; additive keys
+introduced after `v1.0.0` may start as `experimental` until graduated to
+`stable`.
 
 The release that deprecates a key is a tagged release of this repository
 while the component lives here, and a contrib release
@@ -129,6 +135,63 @@ names, and the row in the inventory's deprecated-keys table all exist.
 ### Deprecated configuration keys
 
 None yet. Sections are added here, newest first, as keys are deprecated.
+
+### v1.0.0 GA configuration freeze and deprecation audit
+
+At the `v1.0.0` GA configuration freeze, the exporter declares **122**
+configuration keys in [`docs/config-inventory.md`](config-inventory.md):
+**105** `stable` keys (never silently broken or removed within `v1.x`: changes
+are additive or deprecate-first under the N+2 release and six months calendar
+floor, with breaking Go struct-field removals deferred to `v2.0.0`) and **17**
+`experimental` keys (the 6 `write.backpressure.*` AIMD keys and the 11 `v0.5.0`
+opt-in keys under `limits.on_oversize`, `redaction.*`, and `routing.*`).
+
+The `v1.0.0` GA deprecation audit verified that **0** configuration keys are
+registered in `deprecatedConfigKeys` (`config_deprecation.go`) or marked
+`Deprecated:` in `config.go`, so **0** keys are eligible for retirement at
+`v1.0.0` under the N+2 release and six months calendar floor.
+
+### Upstream 0.x Collector pass-through boundary
+
+While this exporter freezes its own configuration keys and Go API under the
+`v1.x` compatibility contract, its public surface passes through upstream
+OpenTelemetry Collector configuration and telemetry-filter types across both
+`0.x` and `1.x` Collector module lines:
+
+- **Upstream `0.x` Collector pass-throughs (unstable upstream modules):**
+  - `Config.TimeoutSettings` (`exporterhelper.TimeoutConfig`, named field with
+    `mapstructure:",squash"`, YAML key `timeout`)
+  - `Config.QueueSettings`
+    (`configoptional.Optional[exporterhelper.QueueBatchConfig]`, named field
+    wrapping `0.x` `exporterhelper.QueueBatchConfig` inside `1.x`
+    `configoptional.Optional`, YAML key `sending_queue`)
+  - `TelemetryViews(level configtelemetry.Level)` (`configtelemetry.Level`,
+    `0.x` self-telemetry level filter)
+- **Upstream `1.x` Collector pass-throughs (stable upstream modules):**
+  - `Config.BackOffConfig` (`configretry.BackOffConfig`, named field, YAML key
+    `retry_on_failure`)
+  - `EndpointConfig.TLS` (`configtls.ClientConfig`, YAML key `endpoint.tls`)
+  - `CredentialsConfig.JSON` (`configopaque.String`, YAML key
+    `credentials.json`)
+  - `RedactionConfig.HMACKey` (`configopaque.String`, YAML key
+    `redaction.hmac_key`)
+
+`./scripts/check_apidiff.sh` enforces root-package exported Go API signature
+stability (catching field or type removals, renames, and module relocations;
+pre-`v1.0.0` CI runs `--baseline HEAD` until a stable `v1.0.0` tag exists).
+Because `apidiff` treats imported named types as opaque, internal field
+additions or changes inside upstream `0.x` Collector structs will not fail
+`./scripts/check_apidiff.sh` and are instead documented in release notes on
+coordinated Collector upgrades. See
+[`CONTRIBUTING.md`](../CONTRIBUTING.md#go-module-api-and-0x-collector-embeds)
+and
+[Upstream Collector pass-through boundary](../CONTRIBUTING.md#upstream-collector-pass-through-boundary)
+for the full symbol audit and boundary rules. For how this pass-through
+boundary interacts with staging the thin wrapper in
+`opentelemetry-collector-contrib`, see
+[Design of the wrapper](upstream/contrib-pr-staging.md#design-of-the-wrapper)
+and [Risks](upstream/contrib-pr-staging.md#risks) in
+`docs/upstream/contrib-pr-staging.md`.
 
 ## BigQuery table schema
 
