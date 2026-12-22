@@ -2674,9 +2674,90 @@ func TestRunContractV1_1Validation(t *testing.T) {
 			t.Errorf("traces table remediation = %q, count(v100--v110) = %d, want 1", tracesChk.Remediation, got)
 		}
 		quarChk := expectCheck(t, r, CategorySchema, "quarantine table", StatusFail,
-			"QuarantineDDL plus otel_schema_minor label promotion")
-		if strings.Contains(quarChk.Remediation, "v100--v110") {
-			t.Errorf("quarantine table create remediation = %q, must not cite v100--v110", quarChk.Remediation)
+			"QuarantineDDL plus otel_schema_minor label promotion",
+			wantV11URL)
+		if got := strings.Count(quarChk.Remediation, wantV11URL); got != 1 {
+			t.Errorf("quarantine table create remediation = %q, count(%q) = %d, want 1", quarChk.Remediation, wantV11URL, got)
+		}
+		if got := strings.Count(quarChk.Remediation, "v100--v110"); got != 1 {
+			t.Errorf("quarantine table create remediation = %q, count(v100--v110) = %d, want 1", quarChk.Remediation, got)
+		}
+	})
+
+	t.Run("table-not-found remediation links v1.1 migration guide only under ContractV1_1", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			contract    schema.Contract
+			checks      []Category
+			wantTraces  string
+			wantQuar    string
+			wantV11Link bool
+		}{
+			{
+				name:        "ContractV1_1_schema",
+				contract:    schema.ContractV1_1,
+				checks:      []Category{CategorySchema},
+				wantTraces:  "SpansDDL plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, SpansDedupViewDDLV1_1, and otel_schema_minor label promotion",
+				wantQuar:    "QuarantineDDL plus otel_schema_minor label promotion",
+				wantV11Link: true,
+			},
+			{
+				name:        "ContractV1_1_iam_only",
+				contract:    schema.ContractV1_1,
+				checks:      []Category{CategoryIAM},
+				wantTraces:  "SpansDDL plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, SpansDedupViewDDLV1_1, and otel_schema_minor label promotion",
+				wantQuar:    "QuarantineDDL plus otel_schema_minor label promotion",
+				wantV11Link: true,
+			},
+			{
+				name:        "ContractV1_schema",
+				contract:    schema.ContractV1,
+				checks:      []Category{CategorySchema},
+				wantTraces:  "SpansDDL and SpansDedupViewDDL",
+				wantQuar:    "QuarantineDDL",
+				wantV11Link: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newFake(t)
+				f.edit(func() {
+					delete(f.objects, DefaultTracesTable)
+					delete(f.objects, DefaultQuarantineTable)
+				})
+				cfg := f.config()
+				cfg.Checks = tc.checks
+				cfg.Signals = []Signal{SignalTraces}
+				cfg.Contract = tc.contract
+				r := f.run(cfg)
+
+				cat := tc.checks[0]
+				tracesLabel, quarLabel := "traces table", "quarantine table"
+				if cat == CategoryIAM {
+					tracesLabel, quarLabel = "traces table permissions", "quarantine table permissions"
+				}
+				for _, tbl := range []struct {
+					label   string
+					wantDDL string
+				}{
+					{tracesLabel, tc.wantTraces},
+					{quarLabel, tc.wantQuar},
+				} {
+					chk := expectCheck(t, r, cat, tbl.label, StatusFail, "table not found", tbl.wantDDL)
+					wantCount := 0
+					if tc.wantV11Link {
+						wantCount = 1
+					}
+					if got := strings.Count(chk.Remediation, wantV11URL); got != wantCount {
+						t.Errorf("%s remediation = %q, count(%q) = %d, want %d", tbl.label, chk.Remediation, wantV11URL, got, wantCount)
+					}
+					if got := strings.Count(chk.Remediation, "v100--v110"); got != wantCount {
+						t.Errorf("%s remediation = %q, count(v100--v110) = %d, want %d", tbl.label, chk.Remediation, got, wantCount)
+					}
+					if !tc.wantV11Link && strings.Contains(chk.Remediation, "otel_schema_minor") {
+						t.Errorf("%s remediation = %q, must not mention otel_schema_minor under ContractV1", tbl.label, chk.Remediation)
+					}
+				}
+			})
 		}
 	})
 }

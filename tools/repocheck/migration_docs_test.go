@@ -220,7 +220,7 @@ func TestMigrationDocsCutoffsAndChecksContract(t *testing.T) {
 }
 
 func v1_0ToV1_1MigrationProblems(doc string) []string {
-	doc = strings.ReplaceAll(doc, "\r\n", "\n")
+	doc = normalizeEOL(doc)
 	var problems []string
 
 	if !strings.Contains(doc, "| `v1.1.0` |") || !strings.Contains(doc, "(#v100--v110)") {
@@ -246,14 +246,6 @@ func v1_0ToV1_1MigrationProblems(doc string) []string {
 		"ALTER TABLE `my-project.otel_v1.otel_spans` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
 		"ALTER TABLE `my-project.otel_v1.otel_logs` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
 		"ALTER TABLE `my-project.otel_v1.otel_metrics` ADD COLUMN IF NOT EXISTS is_truncated BOOL;",
-		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'",
-		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
-		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'",
-		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'",
-		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'",
-		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_logs'",
-		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_metrics'",
-		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_quarantine'",
 		"COALESCE(is_truncated, FALSE) ASC",
 		"0.3.x",
 		"policy tags",
@@ -267,6 +259,69 @@ func v1_0ToV1_1MigrationProblems(doc string) []string {
 	}
 	if strings.Contains(normSection, "otel_quarantine` ADD COLUMN") {
 		problems = append(problems, "docs/migration.md must not add is_truncated to otel_quarantine")
+	}
+
+	const (
+		step2Heading     = "**2. Promote `otel_schema_minor` table labels (`0` → `1`)**"
+		unlabeledCallout = "**Unlabeled `v1.0.0` tables:**"
+	)
+	step2Idx := strings.Index(rest, step2Heading)
+	if step2Idx < 0 {
+		problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 section missing Step 2 heading %q", step2Heading))
+		return problems
+	}
+	step2 := rest[step2Idx+len(step2Heading):]
+	for _, endMarker := range []string{"\n**Terraform-managed deployments", "\n**3. "} {
+		if endIdx := strings.Index(step2, endMarker); endIdx >= 0 {
+			step2 = step2[:endIdx]
+		}
+	}
+	labeledRaw, unlabeledRaw, foundCallout := strings.Cut(step2, unlabeledCallout)
+	if !foundCallout {
+		problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 Step 2 missing unlabeled-table callout %q", unlabeledCallout))
+		return problems
+	}
+	labeledBlock := strings.Join(strings.Fields(labeledRaw), " ")
+	unlabeledBlock := strings.Join(strings.Fields(unlabeledRaw), " ")
+
+	for _, wantExplain := range []string{
+		"all four `otel_schema_*` labels",
+		"incomplete `otel_schema_*` labels",
+		"repair tables left with only `otel_schema_minor` and `otel_schema_patch`",
+	} {
+		if !strings.Contains(unlabeledBlock, wantExplain) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 unlabeled-table callout missing explanation %q", wantExplain))
+		}
+	}
+
+	twoLabelCmds := []string{
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'",
+		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'",
+	}
+	fourLabelCmds := []string{
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_logs'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_metrics'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_quarantine'",
+	}
+
+	for _, cmd := range twoLabelCmds {
+		if !strings.Contains(labeledBlock, cmd) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 Step 2 labeled block missing %q", cmd))
+		}
+		if strings.Contains(unlabeledBlock, cmd) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 Step 2 unlabeled block must not contain 2-label command %q", cmd))
+		}
+	}
+	for _, cmd := range fourLabelCmds {
+		if !strings.Contains(unlabeledBlock, cmd) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 Step 2 unlabeled block missing %q", cmd))
+		}
+		if strings.Contains(labeledBlock, cmd) {
+			problems = append(problems, fmt.Sprintf("docs/migration.md v1.0.0 -> v1.1.0 Step 2 labeled block must not contain 4-label command %q", cmd))
+		}
 	}
 	return problems
 }
@@ -355,6 +410,95 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("missing_unlabeled_callout_heading", func(t *testing.T) {
+		const callout = "**Unlabeled `v1.0.0` tables:**"
+		mutated := mustReplace(t, doc, callout, "Additional `bq update` examples:", 1)
+		problems := v1_0ToV1_1MigrationProblems(mutated)
+		found := false
+		for _, p := range problems {
+			if strings.Contains(p, callout) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected problem containing %q, got %v", callout, problems)
+		}
+	})
+
+	t.Run("missing_unlabeled_explanation_prose", func(t *testing.T) {
+		const oldExplain = "If a table has no `otel_schema_*` labels yet,\n" +
+			"set all four `otel_schema_*` labels instead of only `otel_schema_minor` and\n" +
+			"`otel_schema_patch` — setting only minor and patch leaves incomplete\n" +
+			"`otel_schema_*` labels that fail validation and exporter startup"
+		mutated := mustReplace(t, normalizeEOL(doc), oldExplain, "Run these commands instead", 1)
+		problems := v1_0ToV1_1MigrationProblems(mutated)
+		found := false
+		for _, p := range problems {
+			if strings.Contains(p, "incomplete `otel_schema_*` labels") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected problem about missing unlabeled-table explanation, got %v", problems)
+		}
+	})
+
+	t.Run("missing_partial_label_repair_note", func(t *testing.T) {
+		const repairNote = "The same\nfour-label commands also repair tables left with only `otel_schema_minor` and\n`otel_schema_patch`:"
+		mutated := mustReplace(t, normalizeEOL(doc), repairNote, "Run these commands:", 1)
+		problems := v1_0ToV1_1MigrationProblems(mutated)
+		found := false
+		for _, p := range problems {
+			if strings.Contains(p, "repair tables left with only `otel_schema_minor` and `otel_schema_patch`") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected problem about missing partial-label repair explanation, got %v", problems)
+		}
+	})
+
+	t.Run("swapped_labeled_and_unlabeled_command_blocks", func(t *testing.T) {
+		const twoLabelBlock = "bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'\n" +
+			"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'\n" +
+			"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'\n" +
+			"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'"
+		const fourLabelBlock = "bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'\n" +
+			"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_logs'\n" +
+			"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_metrics'\n" +
+			"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_quarantine'"
+		normDoc := normalizeEOL(doc)
+		if !strings.Contains(normDoc, twoLabelBlock) || !strings.Contains(normDoc, fourLabelBlock) {
+			t.Fatal("docs/migration.md missing expected 2-label or 4-label bash command blocks")
+		}
+		swapped := strings.NewReplacer(twoLabelBlock, fourLabelBlock, fourLabelBlock, twoLabelBlock).Replace(normDoc)
+		if swapped == normDoc {
+			t.Fatal("swapping command blocks did not modify docs/migration.md")
+		}
+		problems := v1_0ToV1_1MigrationProblems(swapped)
+		var sawLabeledMissing, sawLabeledForbidden, sawUnlabeledMissing, sawUnlabeledForbidden bool
+		for _, p := range problems {
+			if strings.Contains(p, "labeled block missing") {
+				sawLabeledMissing = true
+			}
+			if strings.Contains(p, "labeled block must not contain 4-label") {
+				sawLabeledForbidden = true
+			}
+			if strings.Contains(p, "unlabeled block missing") {
+				sawUnlabeledMissing = true
+			}
+			if strings.Contains(p, "unlabeled block must not contain 2-label") {
+				sawUnlabeledForbidden = true
+			}
+		}
+		if !sawLabeledMissing || !sawLabeledForbidden || !sawUnlabeledMissing || !sawUnlabeledForbidden {
+			t.Fatalf("expected missing and forbidden problems for both labeled and unlabeled blocks, got %v", problems)
+		}
+	})
 }
 
 func normalizeEOL(s string) string {
