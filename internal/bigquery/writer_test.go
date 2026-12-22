@@ -11994,7 +11994,9 @@ func TestWriterRerouteClearsKickedSlotPin(t *testing.T) {
 	w.recreateMu.Unlock()
 	slot1.mu.Lock()
 	// Safe to mutate kickedCreation in place: waitClosed(origDone) above
-	// guarantees the original creation goroutine has exited.
+	// guarantees the original creation goroutine will not touch kickedCreation
+	// again (it still finishes cleanup calls before exiting), and all readers
+	// hold slot1.mu.
 	kickedCreation.done = hungProbeDone
 	kickedCreation.probe = true
 	kickedCreation.completed = false

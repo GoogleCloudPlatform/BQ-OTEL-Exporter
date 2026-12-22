@@ -5219,3 +5219,111 @@ func TestBQReconciliationUnresolvedResultsPreservesNegativeAnomalies(t *testing.
 		})
 	}
 }
+
+func TestCollectorSoakForwardsMaxNestingDepthToBenchRedactor(t *testing.T) {
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const wantDepth = 5
+	cfgPath := filepath.Join(t.TempDir(), "collector-redaction-max-nesting.yaml")
+	collectorYAML := fmt.Sprintf(`extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+exporters:
+  bigquery:
+    project: bench-project
+    dataset: otel_bench
+    logs:
+      table: otel_logs
+    limits:
+      max_nesting_depth: %d
+    redaction:
+      enabled: true
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`, wantDepth)
+	if err := os.WriteFile(cfgPath, []byte(collectorYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		calls       int
+		gotDepth    int
+		gotOK       bool
+		gotRedactor *redact.Redactor
+	)
+	hook := func(_ bigqueryexporter.RedactionConfig, maxNestingDepth int, rd *redact.Redactor, ok bool) {
+		mu.Lock()
+		calls++
+		gotDepth = maxNestingDepth
+		gotOK = ok
+		gotRedactor = rd
+		mu.Unlock()
+	}
+	buildBenchRedactorHook.Store(&hook)
+	t.Cleanup(func() { buildBenchRedactorHook.Store(nil) })
+
+	probes := collectorProcessSampler{
+		readMemMB: func(int) (float64, float64, bool) { return 64.0, 64.0, true },
+		readFDs:   func(int) (int, bool) { return 16, true },
+	}
+	cfg := RunnerConfig{
+		Mode:            ModeCollector,
+		CollectorBin:    binPath,
+		CollectorConfig: cfgPath,
+		Signals:         []string{"logs"},
+		Redaction:       true,
+		Workers:         1,
+		BatchSize:       2,
+		maxBatches:      1,
+		Duration:        2 * time.Second,
+		CallTimeout:     5 * time.Second,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	_, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+	if hardErr != nil || softErr != nil {
+		t.Fatalf("runCollectorSingleSignalWithProbes hardErr=%v softErr=%v", hardErr, softErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("buildBenchRedactor calls = %d, want 1", calls)
+	}
+	if !gotOK || gotRedactor == nil {
+		t.Fatalf("buildBenchRedactor returned (%v, %v), want non-nil, true", gotRedactor, gotOK)
+	}
+	if gotDepth != wantDepth {
+		t.Fatalf("collector_soak passed maxNestingDepth = %d to buildBenchRedactor, want %d", gotDepth, wantDepth)
+	}
+	if gotRedactor.MaxNestingDepth() != wantDepth {
+		t.Fatalf("redactor.MaxNestingDepth() = %d, want %d", gotRedactor.MaxNestingDepth(), wantDepth)
+	}
+}

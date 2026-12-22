@@ -577,9 +577,19 @@ func (v *validator) dedupViewDDLNames() (spans, logs, metrics string) {
 
 func (v *validator) tableDDLRef(baseDDL, dedupDDL string) string {
 	if v.cfg.Contract == schema.ContractV1_1 {
-		return fmt.Sprintf("%s plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL and %s", baseDDL, dedupDDL)
+		return fmt.Sprintf(
+			"%s plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, %s, and otel_schema_minor label promotion per docs/migration.md#v100--v110",
+			baseDDL, dedupDDL,
+		)
 	}
 	return baseDDL + " and " + dedupDDL
+}
+
+func (v *validator) quarantineDDLRef() string {
+	if v.cfg.Contract == schema.ContractV1_1 {
+		return "QuarantineDDL plus otel_schema_minor label promotion per docs/migration.md#v100--v110"
+	}
+	return "QuarantineDDL"
 }
 
 func (v *validator) tableSpecs() []*tableSpec {
@@ -629,7 +639,7 @@ func (v *validator) tableSpecs() []*tableSpec {
 			id:         v.cfg.QuarantineTable,
 			want:       schema.QuarantineTableSchemaForContract(c),
 			wantLayout: mustQuarantineDestinationMetadataForContract(c),
-			ddl:        "QuarantineDDL",
+			ddl:        v.quarantineDDLRef(),
 		})
 	}
 	return out

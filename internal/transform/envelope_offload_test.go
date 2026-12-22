@@ -1167,3 +1167,104 @@ func TestEnvelopeOffloadMutatedWithoutRefsUnderTruncate(t *testing.T) {
 		t.Fatalf("original scope truncated in place: len(scope_long) = %d", len(v.Str()))
 	}
 }
+
+type unmutatedEnvelopeOffloader struct {
+	mu         sync.Mutex
+	resCalls   int
+	scopeCalls int
+}
+
+var _ transform.EnvelopePayloadOffloader = (*unmutatedEnvelopeOffloader)(nil)
+
+func (*unmutatedEnvelopeOffloader) OffloadSpan(context.Context, ptrace.Span, pcommon.Resource, pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return nil, nil
+}
+func (*unmutatedEnvelopeOffloader) OffloadLog(context.Context, plog.LogRecord, pcommon.Resource, pcommon.InstrumentationScope) ([]transform.PayloadRef, error) {
+	return nil, nil
+}
+func (*unmutatedEnvelopeOffloader) HasEligibleResource(res pcommon.Resource) bool {
+	_, ok := res.Attributes().Get("res_long")
+	return ok
+}
+func (*unmutatedEnvelopeOffloader) HasEligibleScope(scope pcommon.InstrumentationScope) bool {
+	_, ok := scope.Attributes().Get("scope_long")
+	return ok
+}
+func (*unmutatedEnvelopeOffloader) HasEligibleSpanRecord(ptrace.Span) bool   { return false }
+func (*unmutatedEnvelopeOffloader) HasEligibleLogRecord(plog.LogRecord) bool { return false }
+func (o *unmutatedEnvelopeOffloader) OffloadResource(context.Context, string, pcommon.Resource) ([]transform.PayloadRef, bool, error) {
+	o.mu.Lock()
+	o.resCalls++
+	o.mu.Unlock()
+	return nil, false, nil
+}
+func (o *unmutatedEnvelopeOffloader) OffloadScope(context.Context, string, pcommon.InstrumentationScope) ([]transform.PayloadRef, bool, error) {
+	o.mu.Lock()
+	o.scopeCalls++
+	o.mu.Unlock()
+	return nil, false, nil
+}
+func (*unmutatedEnvelopeOffloader) OffloadSpanRecordTracked(context.Context, ptrace.Span) (transform.OffloadReport, error) {
+	return transform.OffloadReport{}, nil
+}
+func (*unmutatedEnvelopeOffloader) OffloadLogRecordTracked(context.Context, plog.LogRecord) (transform.OffloadReport, error) {
+	return transform.OffloadReport{}, nil
+}
+
+func TestEnvelopeOffloadUnmutatedClonesUnderTruncate(t *testing.T) {
+	lim := transform.DefaultLimits()
+	lim.MaxValueBytes = 16
+	lim.OnOversize = transform.OnOversizeTruncate
+
+	wantResLong := strings.Repeat("r", 40)
+	wantScopeLong := strings.Repeat("s", 40)
+
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("res_long", wantResLong)
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Scope().Attributes().PutStr("scope_long", wantScopeLong)
+	sp := ss.Spans().AppendEmpty()
+	sp.SetTraceID([16]byte{1})
+	sp.SetSpanID([8]byte{2})
+	sp.SetName("op")
+	sp.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+	sp.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_001, 0)))
+
+	off := &unmutatedEnvelopeOffloader{}
+	opts := transform.Options{
+		Limits:           lim,
+		PayloadOffloader: off,
+		Contract:         schema.ContractV1_1,
+	}
+	rows, rej := transform.SpanRows(td, opts)
+	if len(rej) != 0 || len(rows) != 1 {
+		t.Fatalf("SpanRows: len(rows)=%d len(rej)=%d (%+v), want 1 and 0", len(rows), len(rej), rej)
+	}
+	if trunc, _ := rows[0]["is_truncated"].(bool); !trunc {
+		t.Fatalf("SpanRows is_truncated = %v, want true", rows[0]["is_truncated"])
+	}
+	off.mu.Lock()
+	resCalls, scopeCalls := off.resCalls, off.scopeCalls
+	off.mu.Unlock()
+	if resCalls != 1 || scopeCalls != 1 {
+		t.Fatalf("expected OffloadResource and OffloadScope to run once each (res=%d, scope=%d)", resCalls, scopeCalls)
+	}
+	resJSON, _ := rows[0]["resource"].(transform.Row)["attributes"].(string)
+	scopeJSON, _ := rows[0]["instrumentation_scope"].(transform.Row)["attributes"].(string)
+	if strings.Contains(resJSON, wantResLong) {
+		t.Fatalf("resource.attributes was not truncated: %s", resJSON)
+	}
+	if strings.Contains(scopeJSON, wantScopeLong) {
+		t.Fatalf("instrumentation_scope.attributes was not truncated: %s", scopeJSON)
+	}
+	// When OffloadResource/OffloadScope report mutated=false, effRes/effScope
+	// still alias the caller's batch, so truncateResource/truncateScope must
+	// clone before truncating and leave the caller's input intact.
+	if v, ok := rs.Resource().Attributes().Get("res_long"); !ok || v.Str() != wantResLong {
+		t.Fatalf("caller resource mutated in place: ok=%v len(res_long)=%d (want %d)", ok, len(v.Str()), len(wantResLong))
+	}
+	if v, ok := ss.Scope().Attributes().Get("scope_long"); !ok || v.Str() != wantScopeLong {
+		t.Fatalf("caller scope mutated in place: ok=%v len(scope_long)=%d (want %d)", ok, len(v.Str()), len(wantScopeLong))
+	}
+}

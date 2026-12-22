@@ -4350,6 +4350,10 @@ func applyCollectorAttrOpsToMetrics(md pmetric.Metrics, ops []collectorAttrOp) p
 	return cloned
 }
 
+// buildBenchRedactorHook is a test-only observer invoked whenever
+// buildBenchRedactor builds a redactor for an enabled redaction config.
+var buildBenchRedactorHook atomic.Pointer[func(bigqueryexporter.RedactionConfig, int, *redact.Redactor, bool)]
+
 func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig, maxNestingDepth int) (*redact.Redactor, bool) {
 	if !rCfg.Enabled {
 		return nil, true
@@ -4376,10 +4380,14 @@ func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig, maxNestingDepth i
 		MaxJSONParseDepth:    rCfg.MaxJSONParseDepth,
 		MaxNestingDepth:      maxNestingDepth,
 	})
-	if err != nil {
-		return nil, false
+	ok := err == nil
+	if !ok {
+		rd = nil
 	}
-	return rd, true
+	if hook := buildBenchRedactorHook.Load(); hook != nil {
+		(*hook)(rCfg, maxNestingDepth, rd, ok)
+	}
+	return rd, ok
 }
 
 // Mirror internal/transform attribute lookup precedence so SubmittedKeySet
