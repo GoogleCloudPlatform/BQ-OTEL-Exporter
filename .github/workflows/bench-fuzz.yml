@@ -90,10 +90,11 @@ jobs:
       # check: compares within-commit paired mode=direct vs mode=routing_disabled
       # across traces, logs, and metrics over 6 ABBA-interleaved passes (3x
       # direct->routing_disabled and 3x routing_disabled->direct). Strictly
-      # blocks on > 0 extra allocs/op, missing/unpaired signals, column
-      # inversion, or n < 6 samples; reports >= 2.0% statistically significant
-      # sec/op slowdowns as warnings to avoid shared-runner timing flakes.
-      # Cross-commit shared-path drift is tracked by the head-vs-base step above.
+      # blocks on > 0 extra allocs/op, unpaired benchmarks or missing signals,
+      # column inversion, or n < 6 samples; reports >= 2.0% statistically
+      # significant sec/op slowdowns as warnings to avoid shared-runner timing
+      # flakes. Cross-commit shared-path drift is tracked by the head-vs-base
+      # step above.
       - name: Enforce routing-disabled benchmark budget
         shell: bash
         run: |

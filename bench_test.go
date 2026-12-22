@@ -1309,8 +1309,11 @@ const routingDisabledBenchBatchSize = 10
 // BenchmarkSingleDestinationRoutingDisabled pairs the direct batch-push path
 // (mode=direct) against the routing-disabled public push path
 // (mode=routing_disabled) across traces, logs, and metrics using an in-memory
-// zero-alloc appender so benchstat -col /mode verifies < 2% ns/op overhead and
-// 0 extra allocs/op on the real exporter fast path when dynamic routing is off.
+// zero-alloc appender so benchstat -col /mode computes the paired comparison
+// and tools/internal/benchgate enforces 0 extra allocs/op (fail-closed) while
+// reporting >= 2.0% sec/op overhead (warn-only on shared runners unless
+// -timing-warn-only=false) on the real exporter fast path when dynamic routing
+// is off.
 func BenchmarkSingleDestinationRoutingDisabled(b *testing.B) {
 	ctx := context.Background()
 	set := exportertest.NewNopSettings(NewFactory().Type())

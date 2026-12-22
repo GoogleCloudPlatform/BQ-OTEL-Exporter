@@ -175,7 +175,7 @@ func (c *churnTrackingNetConn) Close() error {
 // default NewWriter) against an in-process Storage Write gRPC server over
 // bufconn, verifying that LRU eviction, idle-TTL expiration, and Router
 // shutdown each tear down their underlying client connections and cancel
-// destination client contexts with zero leaks.
+// per-slot client contexts with zero leaks.
 func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 	t.Helper()
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
@@ -354,20 +354,18 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 	assert.Greater(t, totalConnsClosed.Load(), int64(0),
 		"LRU eviction during churn must close evicted destination client connections before shutdown")
 	assert.Greater(t, clientCtxsCanceled.Load(), int64(0),
-		"LRU eviction during churn must cancel evicted destination client contexts before shutdown")
+		"LRU eviction during churn must cancel evicted slot client contexts before shutdown")
 
 	// Phase 2: Advance virtual time past IdleTTL so the janitor deterministically
 	// expires the remaining resident destinations and tears down every client.
 	advance(31 * time.Second)
-	require.Eventually(t, func() bool {
-		return r.Len() == 0 &&
-			r.ActiveStreamCount() == 0 &&
-			liveConns.Load() == 0 &&
-			totalConnsClosed.Load() == totalConnsDialed.Load() &&
-			clientCtxsCanceled.Load() == clientsCreated.Load()
-	}, 5*time.Second, 15*time.Millisecond,
-		"idle-TTL expiration must tear down all resident destination clients (len=%d streams=%d liveConns=%d closed=%d/%d canceled=%d/%d)",
-		r.Len(), r.ActiveStreamCount(), liveConns.Load(), totalConnsClosed.Load(), totalConnsDialed.Load(), clientCtxsCanceled.Load(), clientsCreated.Load())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, 0, r.Len(), "Router.Len")
+		assert.Equal(c, 0, r.ActiveStreamCount(), "ActiveStreamCount")
+		assert.Equal(c, int64(0), liveConns.Load(), "liveConns")
+		assert.Equal(c, totalConnsDialed.Load(), totalConnsClosed.Load(), "totalConnsClosed vs totalConnsDialed")
+		assert.Equal(c, clientsCreated.Load(), clientCtxsCanceled.Load(), "clientCtxsCanceled vs clientsCreated")
+	}, 5*time.Second, 15*time.Millisecond, "idle-TTL expiration must tear down all resident destination clients")
 
 	// Phase 3: With virtual time held stationary (so IdleTTL cannot race),
 	// re-open one resident destination right before shutdown to verify
@@ -387,13 +385,15 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 
 	assert.Equal(t, 0, r.Len(), "Router.Len must be 0 after CloseContext")
 	assert.Equal(t, 0, r.ActiveStreamCount(), "ActiveStreamCount must be 0 after CloseContext")
-	require.Eventually(t, func() bool {
-		return liveConns.Load() == 0 &&
-			totalConnsClosed.Load() == totalConnsDialed.Load() &&
-			clientCtxsCanceled.Load() == clientsCreated.Load()
-	}, 5*time.Second, 15*time.Millisecond,
-		"Router.CloseContext must close all destination client connections (liveConns=%d closed=%d/%d canceled=%d/%d)",
-		liveConns.Load(), totalConnsClosed.Load(), totalConnsDialed.Load(), clientCtxsCanceled.Load(), clientsCreated.Load())
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, int64(0), liveConns.Load(), "liveConns")
+		assert.Equal(c, totalConnsDialed.Load(), totalConnsClosed.Load(), "totalConnsClosed vs totalConnsDialed")
+		assert.Equal(c, clientsCreated.Load(), clientCtxsCanceled.Load(), "clientCtxsCanceled vs clientsCreated")
+	}, 5*time.Second, 15*time.Millisecond, "Router.CloseContext must close all destination client connections and cancel slot client contexts")
+	// Router.closeOneErr decrements liveWriters only after Writer.CloseContext
+	// returns, and grpc.ClientConn.Close tears down established transports
+	// synchronously; keep +workers slack for an in-flight mid-handshake
+	// subchannel whose net.Conn.Close may finish asynchronously under load.
 	assert.LessOrEqual(t, maxLiveConns.Load(), int64(maxDestinations*streamPoolSize+workers),
 		"live gRPC connections must stay bounded during churn")
 }
