@@ -65,8 +65,10 @@ type configKeyGolden struct {
 
 // configInventoryGolden lists every key that has shipped in a tagged release.
 // Add a line when a key is added. When a key is renamed or removed, keep its
-// line, add a deprecatedConfigKeys entry, and delete both together once the
-// removal release has shipped.
+// line and add a deprecatedConfigKeys entry; once the N+2 removal release has
+// shipped, delete both together (keeping any mapstructure:"-" Go struct field
+// retained for v1.x apidiff compatibility authorized in retiredGoFields until
+// v2.0.0).
 //
 // Since values come from the tagged history of config.go (v0.0.1 was the first
 // tagged release). Stability: "stable" keys keep their meaning and default
@@ -228,11 +230,12 @@ func TestConfigInventoryGate(t *testing.T) {
 	require.NoError(t, errors.Join(checkConfigInventoryDoc(doc, liveByPath, configInventoryGolden, deprecatedConfigKeys, anchors)...))
 
 	// The count sentence in the prose must match the live table it describes,
-	// and every backticked config key in prose must exist on Config.
+	// and every backticked config key in prose must exist on Config (or, inside
+	// ## Deprecated keys, match a registered deprecatedConfigKeys OldPath).
 	text := string(readRepoFile(t, configInventoryDoc))
 	stable, experimental := countLiveStability(liveByPath, configInventoryGolden)
 	require.NoError(t, checkConfigInventoryCounts(text, len(live), stable, experimental))
-	require.NoError(t, errors.Join(checkDocumentedConfigKeys(liveByPath, configInventoryDoc, text)...))
+	require.NoError(t, errors.Join(checkDocumentedConfigKeys(liveByPath, deprecatedConfigKeys, configInventoryDoc, text)...))
 
 	t.Run("rejects_stale_count_sentence", func(t *testing.T) {
 		// The live figures still appear elsewhere in the mutated document;
@@ -279,7 +282,8 @@ func countLiveStability(live map[string]configKeyInfo, golden map[string]configK
 func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 	invText := string(readRepoFile(t, configInventoryDoc))
 	metaYAML := string(readRepoFile(t, "metadata.yaml"))
-	require.NoError(t, errors.Join(checkSettledExperimentalPolicy(configInventoryGolden, invText, metaYAML)...))
+	v1Tagged := hasTaggedV100Release(string(readRepoFile(t, "CHANGELOG.md")))
+	require.NoError(t, errors.Join(checkSettledExperimentalPolicy(configInventoryGolden, invText, metaYAML, v1Tagged)...))
 
 	docBodies := map[string]string{
 		"README.md":               string(readRepoFile(t, "README.md")),
@@ -292,89 +296,125 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 	}
 
 	t.Run("rejects_mutations", func(t *testing.T) {
-		ungraduated := maps.Clone(configInventoryGolden)
+		// Use a hermetic pre-freeze golden baseline so tagging ## [1.0.0] and
+		// graduating a settled experimental key to stable (or retiring a
+		// transport key at N+2) in live configInventoryGolden never breaks these
+		// mutation tests.
+		baseGolden := syntheticV100Golden()
+
+		ungraduated := maps.Clone(baseGolden)
 		ungraduated["write.compression"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs := checkSettledExperimentalPolicy(ungraduated, invText, metaYAML)
+		errs := checkSettledExperimentalPolicy(ungraduated, invText, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
-		extraPreFreezeExperimental := maps.Clone(configInventoryGolden)
+		extraPreFreezeExperimental := maps.Clone(baseGolden)
 		extraPreFreezeExperimental["write.max_row_bytes"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML)
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
 
-		extraV050Experimental := maps.Clone(configInventoryGolden)
+		extraV050Experimental := maps.Clone(baseGolden)
 		extraV050Experimental["write.unlisted_v050_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV050Experimental, invText, metaYAML)
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, invText, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
 
-		extraV100Experimental := maps.Clone(configInventoryGolden)
+		extraV100Experimental := maps.Clone(baseGolden)
 		extraV100Experimental["write.unlisted_v100_knob"] = configKeyGolden{Since: "v1.0.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV100Experimental, invText, metaYAML)
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, invText, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
 
-		silentlyGraduatedRouting := maps.Clone(configInventoryGolden)
+		// Before v1.0.0 is tagged, silently graduating one of the 17 settled
+		// experimental keys or dropping a settled transport key must fail so
+		// the GA freeze counts cannot drift.
+		silentlyGraduatedRouting := maps.Clone(baseGolden)
 		silentlyGraduatedRouting["routing.max_destinations"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
-		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML)
+		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.max_destinations")
 
-		futurePatchExperimental := maps.Clone(configInventoryGolden)
-		futurePatchExperimental["write.future_patch_knob"] = configKeyGolden{Since: "v1.0.1", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML))
+		retiredTransport := maps.Clone(baseGolden)
+		delete(retiredTransport, "write.compression")
+		errs = checkSettledExperimentalPolicy(retiredTransport, invText, metaYAML, false)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
-		futureExperimental := maps.Clone(configInventoryGolden)
+		// Once v1.0.0 is tagged, graduating any of the 17 settled experimental
+		// keys to stable and retiring a transport key post-N+2 are both
+		// permitted, while non-allowlisted <=v1.0.0 keys remain forbidden from
+		// becoming experimental.
+		assert.Empty(t, checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, invText, metaYAML, true))
+
+		postGAEvolved := maps.Clone(baseGolden)
+		postGAEvolved["routing.idle_ttl"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
+		delete(postGAEvolved, "write.compression")
+		assert.Empty(t, checkSettledExperimentalPolicy(postGAEvolved, invText, metaYAML, true))
+
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML, true)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
+		errs = checkSettledExperimentalPolicy(ungraduated, invText, metaYAML, true)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
+
+		futurePatchExperimental := maps.Clone(baseGolden)
+		futurePatchExperimental["write.future_patch_knob"] = configKeyGolden{Since: "v1.0.1", Stability: stabilityExperimental}
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML, false))
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML, true))
+
+		futureExperimental := maps.Clone(baseGolden)
 		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v1.1.0", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML, false))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML, true))
 
 		// Mutate only inside the "- `experimental`:" and "- `stable`:" bullets so
 		// table rows and intro prose cannot mask missing rationale or migration clauses.
 		bulletDroppedAIMD := mutateStabilityBullet(t, invText, stabilityExperimental, "AIMD", "adaptive")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedAIMD, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedAIMD, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "AIMD")
 
 		bulletDroppedMigration := mutateStabilityBullet(t, invText, stabilityExperimental, "docs/migration.md", "CHANGELOG.md")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedMigration, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedMigration, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "docs/migration.md")
 
 		bulletDroppedNPlus2 := mutateStabilityBullet(t, invText, stabilityExperimental, "N+2", "N+1")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedNPlus2, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedNPlus2, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "N+2")
 
 		bulletDroppedRoutingKey := mutateStabilityBullet(t, invText, stabilityExperimental, "`routing.idle_ttl`", "`routing.removed`")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletDroppedRoutingKey, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingKey, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.idle_ttl")
 
 		bulletReintroducedOnlySix := mutateStabilityBullet(t, invText, stabilityExperimental, "17 keys remain `experimental` at `v1.0.0`", "only the six `write.backpressure.*` AIMD keys remain `experimental`")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletReintroducedOnlySix, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletReintroducedOnlySix, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "only the six")
 
 		bulletWrongCount18 := mutateStabilityBullet(t, invText, stabilityExperimental, "Exactly 17 keys remain `experimental` at `v1.0.0`", "Exactly 18 keys remain `experimental` at `v1.0.0`")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletWrongCount18, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletWrongCount18, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "Exactly 17 keys remain `experimental` at `v1.0.0`")
 
 		bulletCorruptedMetric := mutateStabilityBullet(t, invText, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, bulletCorruptedMetric, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletCorruptedMetric, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
 		stableRevertedToBeta := mutateStabilityBullet(t, invText, stabilityStable, "within the `v1.x` line", "within the beta line")
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, stableRevertedToBeta, metaYAML)
+		errs = checkSettledExperimentalPolicy(baseGolden, stableRevertedToBeta, metaYAML, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "within the beta line")
 
 		metaBeta := strings.Replace(metaYAML, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
 		require.NotEqual(t, metaYAML, metaBeta)
-		errs = checkSettledExperimentalPolicy(configInventoryGolden, invText, metaBeta)
+		errs = checkSettledExperimentalPolicy(baseGolden, invText, metaBeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
@@ -385,6 +425,87 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		errs = checkNoGraduatedExperimentalLabels("README.md", staleReadme)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.stream_pool_size")
+	})
+
+	t.Run("hasTaggedV100Release_ignores_fences_comments_and_indentation", func(t *testing.T) {
+		untaggedCases := []struct {
+			name string
+			doc  string
+		}{
+			{
+				name: "indented_commented_fenced_and_pre",
+				doc: strings.Join([]string{
+					"# Changelog",
+					"  ## [1.0.0] - 2027-01-15",
+					"<!-- ## [1.0.0] - 2027-01-15 -->",
+					"<!-- c -->## [1.0.0] - 2027-01-15",
+					"<!--",
+					"## [1.0.0] - 2027-01-15",
+					"-->## [1.0.0] - 2027-01-15",
+					"```markdown",
+					"## [1.0.0] - 2027-01-15",
+					"```",
+					"~~~",
+					"## [1.0.0] - 2027-01-15",
+					"~~~",
+					"<pre>",
+					"## [1.0.0] - 2027-01-15",
+					"</pre>",
+				}, "\n"),
+			},
+			{
+				name: "form_feed_whitespace",
+				doc:  "# Changelog\n##\f[1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "cr_inside_heading",
+				doc:  "## [1.0.0]\r - 2027-01-15\n",
+			},
+			{
+				name: "prerelease_rc_tag",
+				doc:  "# Changelog\n## [1.0.0-rc.1] - 2027-01-15\n",
+			},
+		}
+		for _, tc := range untaggedCases {
+			assert.False(t, hasTaggedV100Release(tc.doc), tc.name)
+		}
+
+		taggedCases := []struct {
+			name string
+			doc  string
+		}{
+			{
+				name: "after_closed_comments_fences_and_pre",
+				doc:  untaggedCases[0].doc + "\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "lone_cr_eol",
+				doc:  "# Changelog\r## [1.0.0] - 2027-01-15\r",
+			},
+			{
+				name: "inline_code_span_html_comment_does_not_blind_parser",
+				doc:  "# Changelog\n## [Unreleased]\n- Fixed `<!--` parser edge case.\n\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "fence_marker_inside_html_comment_does_not_open_fence",
+				doc:  "# Changelog\n<!--\n```\n-->\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "inline_triple_backtick_code_span_does_not_open_fence",
+				doc:  "# Changelog\n```code```\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "four_space_indented_fence_does_not_open_fence",
+				doc:  "# Changelog\n    ```yaml\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "tab_indented_fence_does_not_open_fence",
+				doc:  "# Changelog\n\t```yaml\n## [1.0.0] - 2027-01-15\n",
+			},
+		}
+		for _, tc := range taggedCases {
+			assert.True(t, hasTaggedV100Release(tc.doc), tc.name)
+		}
 	})
 
 	t.Run("countLiveStability_ignores_retired_golden_keys", func(t *testing.T) {
@@ -486,8 +607,9 @@ func isAtOrBeforeV100Since(since string) bool {
 	return major < 1 || (major == 1 && minor == 0 && patch == 0)
 }
 
-func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventoryDoc, metadataYAML string) []error {
-	settledAIMDExperimentalKeys := []string{
+var (
+	changelogV100HeadingPattern = regexp.MustCompile(`^##[ \t]+\[v?1\.0\.0\][ \t]+-[ \t]+\d{4}-\d{2}-\d{2}\b`)
+	settledAIMDExperimentalKeys = []string{
 		"write.backpressure.enabled",
 		"write.backpressure.min_request_bytes",
 		"write.backpressure.min_inflight_requests",
@@ -495,7 +617,7 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 		"write.backpressure.recovery_interval",
 		"write.backpressure.latency_threshold",
 	}
-	settledV050ExperimentalKeys := []string{
+	settledV050ExperimentalKeys = []string{
 		"limits.on_oversize",
 		"redaction.hmac_key",
 		"redaction.hmac_key_id",
@@ -508,6 +630,148 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 		"routing.max_destinations",
 		"routing.idle_ttl",
 	}
+)
+
+func syntheticV100Golden() map[string]configKeyGolden {
+	g := map[string]configKeyGolden{
+		"write.max_row_bytes": {Since: "v0.0.1", Stability: stabilityStable},
+	}
+	for _, k := range graduatedTransportKeys {
+		g[k] = configKeyGolden{Since: "v0.0.1", Stability: stabilityStable}
+	}
+	for _, k := range settledAIMDExperimentalKeys {
+		g[k] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
+	}
+	for _, k := range settledV050ExperimentalKeys {
+		g[k] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
+	}
+	return g
+}
+
+// leadingFenceRun reports a CommonMark §4.5 opening/closing fence run (at most
+// 3 leading spaces, never 4+ spaces or a leading tab) and the remainder after
+// the fence characters. Keep in exact parity with tools/repocheck/migration_docs_test.go.
+func leadingFenceRun(line string) (byte, int, string) {
+	if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+		return 0, 0, ""
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return 0, 0, ""
+	}
+	ch := trimmed[0]
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, ""
+	}
+	return ch, n, trimmed[n:]
+}
+
+// advanceMarkdownBlockState updates HTML-comment and <pre> block state across
+// one line outside fenced code blocks, skipping matched inline backtick code
+// spans so literal `<!--` or `<pre>` tokens in prose do not blind later lines.
+func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
+	lower := strings.ToLower(line)
+	for i := 0; i < len(line); {
+		if inHTMLComment {
+			end := strings.Index(line[i:], "-->")
+			if end < 0 {
+				return true, inPreBlock
+			}
+			inHTMLComment = false
+			i += end + 3
+			continue
+		}
+		if inPreBlock {
+			end := strings.Index(lower[i:], "</pre>")
+			if end < 0 {
+				return false, true
+			}
+			inPreBlock = false
+			i += end + len("</pre>")
+			continue
+		}
+		if line[i] == '`' {
+			k := 0
+			for i+k < len(line) && line[i+k] == '`' {
+				k++
+			}
+			j := i + k
+			closed := false
+			for j < len(line) {
+				if line[j] != '`' {
+					j++
+					continue
+				}
+				m := 0
+				for j+m < len(line) && line[j+m] == '`' {
+					m++
+				}
+				if m == k {
+					i = j + m
+					closed = true
+					break
+				}
+				j += m
+			}
+			if !closed {
+				i += k
+			}
+			continue
+		}
+		if strings.HasPrefix(line[i:], "<!--") {
+			inHTMLComment = true
+			i += 4
+			continue
+		}
+		if strings.HasPrefix(lower[i:], "<pre") && (i+4 == len(lower) || lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
+			if gt := strings.IndexByte(lower[i+4:], '>'); gt >= 0 {
+				inPreBlock = true
+				i += 4 + gt + 1
+				continue
+			}
+		}
+		i++
+	}
+	return inHTMLComment, inPreBlock
+}
+
+func hasTaggedV100Release(changelogDoc string) bool {
+	var fenceChar byte
+	fenceLen := 0
+	inHTMLComment := false
+	inPreBlock := false
+	for line := range strings.SplitSeq(normalizeEOL(changelogDoc), "\n") {
+		ch, n, rest := leadingFenceRun(line)
+		if fenceLen == 0 {
+			if !inHTMLComment && !inPreBlock && n >= 3 && (ch != '`' || !strings.ContainsRune(rest, '`')) {
+				fenceChar = ch
+				fenceLen = n
+				continue
+			}
+		} else {
+			if ch == fenceChar && n >= fenceLen && strings.TrimSpace(rest) == "" {
+				fenceChar = 0
+				fenceLen = 0
+			}
+			continue
+		}
+		if !inHTMLComment && !inPreBlock && changelogV100HeadingPattern.MatchString(line) {
+			return true
+		}
+		inHTMLComment, inPreBlock = advanceMarkdownBlockState(line, inHTMLComment, inPreBlock)
+	}
+	return false
+}
+
+// checkSettledExperimentalPolicy enforces the v1.0.0 experimental-key freeze.
+// Note that the "- `experimental`:" bullet in docs/config-inventory.md keeps
+// the historical v1.0.0 freeze record (naming the 11 v0.5.0 keys and 3 AIMD
+// metrics) even after individual keys graduate to stable post-v1.0.0.
+func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventoryDoc, metadataYAML string, v1Tagged bool) []error {
 	settledExperimentalKeys := make(map[string]bool, len(settledAIMDExperimentalKeys)+len(settledV050ExperimentalKeys))
 	for _, k := range settledAIMDExperimentalKeys {
 		settledExperimentalKeys[k] = true
@@ -525,21 +789,29 @@ func checkSettledExperimentalPolicy(golden map[string]configKeyGolden, inventory
 	for _, key := range graduatedTransportKeys {
 		g, ok := golden[key]
 		if !ok {
-			errs = append(errs, fmt.Errorf("settled transport key %s missing from configInventoryGolden", key))
+			if !v1Tagged {
+				errs = append(errs, fmt.Errorf("settled transport key %s missing from configInventoryGolden", key))
+			}
 			continue
 		}
 		if g.Stability != stabilityStable {
 			errs = append(errs, fmt.Errorf("transport key %s must have stability %q, got %q", key, stabilityStable, g.Stability))
 		}
 	}
-	for _, key := range append(slices.Clone(settledAIMDExperimentalKeys), settledV050ExperimentalKeys...) {
-		g, ok := golden[key]
-		if !ok {
-			errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s missing from configInventoryGolden", key))
-			continue
-		}
-		if g.Stability != stabilityExperimental {
-			errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s must retain stability %q, got %q", key, stabilityExperimental, g.Stability))
+	// Before v1.0.0 is tagged, all 17 settled keys must remain experimental so
+	// the GA freeze counts cannot silently drift. Once v1.0.0 is tagged, any of
+	// those 17 keys may graduate to stable while no other <=v1.0.0 key may
+	// become experimental.
+	if !v1Tagged {
+		for _, key := range append(slices.Clone(settledAIMDExperimentalKeys), settledV050ExperimentalKeys...) {
+			g, ok := golden[key]
+			if !ok {
+				errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s missing from configInventoryGolden", key))
+				continue
+			}
+			if g.Stability != stabilityExperimental {
+				errs = append(errs, fmt.Errorf("settled v1.0.0 experimental key %s must retain stability %q, got %q", key, stabilityExperimental, g.Stability))
+			}
 		}
 	}
 	for _, path := range sortedPaths(golden) {
@@ -1185,7 +1457,7 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 	}, sharedTopics...) {
 		assert.Containsf(t, readme, want, "README.md must include %q", want)
 	}
-	for _, err := range checkDocumentedConfigKeys(live, "README.md", readme) {
+	for _, err := range checkDocumentedConfigKeys(live, nil, "README.md", readme) {
 		assert.NoError(t, err)
 	}
 }
@@ -1201,7 +1473,7 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 		"```",
 		"Bad keys in prose: `limits.max_attributes`, `limits.max_row_bytes`, `redaction.redact_prompts`, `limits.unknown.*`, `limits.max_*.foo`.",
 	}, "\n")
-	errs := checkDocumentedConfigKeys(live, "mutant.md", badDoc)
+	errs := checkDocumentedConfigKeys(live, nil, "mutant.md", badDoc)
 	require.Len(t, errs, 5, "expected all 5 invalid dotted config tokens outside code fences to fail: %v", errs)
 	joined := errors.Join(errs...).Error()
 	for _, bad := range []string{
@@ -1217,7 +1489,103 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 	// Verify Windows CRLF (\r\n) and lone CR (\r) normalization in
 	// checkDocumentedConfigKeys.
 	crlfDoc := "# Header\r\n\r\nValid: `redaction.redact_log_body`.\r\n\r\n## Feature gates\r\rUses `sending_queue.batch`.\r\n"
-	assert.Empty(t, checkDocumentedConfigKeys(live, "crlf.md", crlfDoc))
+	assert.Empty(t, checkDocumentedConfigKeys(live, nil, "crlf.md", crlfDoc))
+
+	t.Run("deprecated_keys_section_accepts_only_registered_old_paths", func(t *testing.T) {
+		retiredRules := []deprecatedConfigKey{testRenameRule}
+		docWithRegistered := strings.Join([]string{
+			"## Keys",
+			"| `write.stream_pool_size` | `int` | `1` | v0.0.1 | stable | Live key. |",
+			"",
+			"## Deprecated keys",
+			"| Old key | Replacement | Deprecated in | Earliest removal | Migration anchor |",
+			"| --- | --- | --- | --- | --- |",
+			"| `write.legacy_pool_size` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |",
+		}, "\n")
+		assert.Empty(t, checkDocumentedConfigKeys(live, retiredRules, "inventory.md", docWithRegistered))
+
+		// Unregistered retired key inside ## Deprecated keys must fail.
+		errs := checkDocumentedConfigKeys(live, nil, "inventory.md", docWithRegistered)
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
+
+		// A typo inside ## Deprecated keys must still fail even when another
+		// key is registered.
+		docWithTypo := docWithRegistered + "\n| `write.typo_pool_size` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n"
+		errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", docWithTypo)
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "write.typo_pool_size")
+
+		// A registered OldPath mentioned outside ## Deprecated keys — before
+		// the first ## heading, in an earlier ## section, in a subsequent ##
+		// section, or after an H1 (# ) heading — must still fail.
+		docBeforeFirstHeading := "Intro mentioning `write.legacy_pool_size` before any heading.\n\n" + docWithRegistered
+		errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", docBeforeFirstHeading)
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
+
+		docOutsideSection := docWithRegistered + "\n## Notes\nDo not use `write.legacy_pool_size` here.\n"
+		errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", docOutsideSection)
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
+
+		docAfterH1 := docWithRegistered + "\n# Appendix\nDo not use `write.legacy_pool_size` here.\n"
+		errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", docAfterH1)
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
+
+		// A "## Deprecated keys" heading inside an HTML comment, tilde fence,
+		// or 4-space indented block must not open the deprecated section.
+		for _, tc := range []struct {
+			name string
+			doc  string
+		}{
+			{
+				name: "html_comment_heading",
+				doc:  "<!--\n## Deprecated keys\n-->\nMentions `write.legacy_pool_size`.\n",
+			},
+			{
+				name: "tilde_fence_heading",
+				doc:  "~~~\n## Deprecated keys\n~~~\nMentions `write.legacy_pool_size`.\n",
+			},
+			{
+				name: "indented_code_heading",
+				doc:  "    ## Deprecated keys\nMentions `write.legacy_pool_size`.\n",
+			},
+			{
+				name: "four_space_indented_fence_does_not_hide_section_reset",
+				doc:  "## Deprecated keys\n    ```yaml\n## Notes\nMentions `write.legacy_pool_size`.\n",
+			},
+			{
+				name: "tab_indented_fence_does_not_hide_section_reset",
+				doc:  "## Deprecated keys\n\t```yaml\n## Notes\nMentions `write.legacy_pool_size`.\n",
+			},
+		} {
+			errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", tc.doc)
+			require.Len(t, errs, 1, tc.name)
+			assert.ErrorContains(t, errs[0], "write.legacy_pool_size", tc.name)
+		}
+
+		// Retiring an entire top-level block (no keys left in live) must keep
+		// that block prefix checked inside and outside ## Deprecated keys.
+		retiredBlockRule := []deprecatedConfigKey{{
+			OldPath:         "legacy_block.old_bucket",
+			NewPath:         "write.stream_pool_size",
+			DeprecatedIn:    "v1.1.0",
+			RemovalEarliest: "v1.3.0",
+			Anchor:          "anchor",
+		}}
+		blockDoc := "## Deprecated keys\n| `legacy_block.old_bucket` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n"
+		assert.Empty(t, checkDocumentedConfigKeys(live, retiredBlockRule, "inventory.md", blockDoc))
+
+		errs = checkDocumentedConfigKeys(live, retiredBlockRule, "inventory.md", blockDoc+"| `legacy_block.typo_bucket` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n")
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "legacy_block.typo_bucket")
+
+		errs = checkDocumentedConfigKeys(live, retiredBlockRule, "inventory.md", blockDoc+"\n## Notes\nUses `legacy_block.old_bucket`.\n")
+		require.Len(t, errs, 1)
+		assert.ErrorContains(t, errs[0], "legacy_block.old_bucket")
+	})
 }
 
 var (
@@ -1227,33 +1595,57 @@ var (
 
 // checkDocumentedConfigKeys validates every inline backticked dotted token in
 // markdown (outside fenced code blocks) whose leading segment names one of
-// Config's block prefixes against the reflection-derived live key map.
-func checkDocumentedConfigKeys(live map[string]configKeyInfo, docName, markdown string) []error {
+// Config's block prefixes (live or retired) against the reflection-derived
+// live key map. Inside a "## Deprecated keys" section, registered
+// deprecatedConfigKey.OldPath entries are also accepted so post-v1.0.0
+// retirements pass without blindly skipping the section for typos.
+func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []deprecatedConfigKey, docName, markdown string) []error {
 	topBlocks := make(map[string]struct{})
 	for path := range live {
 		if top, _, ok := strings.Cut(path, "."); ok {
 			topBlocks[top] = struct{}{}
 		}
 	}
+	deprecatedPaths := make(map[string]struct{}, len(deprecated))
+	for _, r := range deprecated {
+		deprecatedPaths[r.OldPath] = struct{}{}
+		if top, _, ok := strings.Cut(r.OldPath, "."); ok {
+			topBlocks[top] = struct{}{}
+		}
+	}
 
 	var (
-		errs     []error
-		fenceLen int
+		errs                []error
+		fenceChar           byte
+		fenceLen            int
+		inHTMLComment       bool
+		inPreBlock          bool
+		inDeprecatedSection bool
 	)
 	for lineIdx, line := range strings.Split(normalizeEOL(markdown), "\n") {
 		trimmed := strings.TrimSpace(line)
-		runLen := leadingBackticks(trimmed)
+		ch, runLen, rest := leadingFenceRun(line)
 		if fenceLen == 0 {
-			if runLen >= 3 {
+			if !inHTMLComment && !inPreBlock && runLen >= 3 && (ch != '`' || !strings.ContainsRune(rest, '`')) {
+				fenceChar = ch
 				fenceLen = runLen
 				continue
 			}
 		} else {
-			if runLen >= fenceLen && strings.TrimSpace(trimmed[runLen:]) == "" {
+			if ch == fenceChar && runLen >= fenceLen && strings.TrimSpace(rest) == "" {
+				fenceChar = 0
 				fenceLen = 0
 			}
 			continue
 		}
+		if !inHTMLComment && !inPreBlock && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+			if strings.HasPrefix(trimmed, "# ") {
+				inDeprecatedSection = false
+			} else if strings.HasPrefix(trimmed, "## ") {
+				inDeprecatedSection = trimmed == "## Deprecated keys"
+			}
+		}
+		inHTMLComment, inPreBlock = advanceMarkdownBlockState(line, inHTMLComment, inPreBlock)
 
 		for _, span := range inlineCodeSpanPattern.FindAllStringSubmatch(line, -1) {
 			content := span[1]
@@ -1268,6 +1660,11 @@ func checkDocumentedConfigKeys(live map[string]configKeyInfo, docName, markdown 
 					continue
 				}
 				if !isValidDocumentedConfigToken(live, tok) {
+					if inDeprecatedSection {
+						if _, ok := deprecatedPaths[tok]; ok {
+							continue
+						}
+					}
 					errs = append(errs, fmt.Errorf("%s:%d: documented config key %q is not declared in Config", docName, lineIdx+1, tok))
 				}
 			}
@@ -1293,12 +1690,4 @@ func isValidDocumentedConfigToken(live map[string]configKeyInfo, tok string) boo
 		return false
 	}
 	return hasKeyOrBlock(live, tok)
-}
-
-func leadingBackticks(s string) int {
-	n := 0
-	for n < len(s) && s[n] == '`' {
-		n++
-	}
-	return n
 }

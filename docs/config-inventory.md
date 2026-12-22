@@ -2,10 +2,11 @@
 
 This page lists every configuration key the BigQuery exporter accepts, with
 its Go type, the default that `createDefaultConfig()` assigns, the release
-that introduced it, and its stability class. It is the inventory that the
-Collector's
-[component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
-ask a beta component to have, and `config_inventory_test.go` keeps it honest:
+that introduced it, and its stability class. It implements the inventory
+expected under the Collector's
+[beta-tier component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
+for a pre-`v1.0.0` component (currently `development` in `metadata.yaml`), and
+`config_inventory_test.go` keeps it honest:
 the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).

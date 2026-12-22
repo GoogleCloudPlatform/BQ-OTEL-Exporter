@@ -9,8 +9,9 @@ two compatibility surfaces:
   read.
 
 Both follow the Collector's
-[component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
-for a beta component. The policies themselves are summarised in
+[beta-tier component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
+as a pre-`v1.0.0` component (currently `development` in `metadata.yaml`). The
+policies themselves are summarised in
 [`CONTRIBUTING.md`](../CONTRIBUTING.md); this page carries the migration
 steps for each concrete change. [`docs/config-inventory.md`](config-inventory.md)
 lists every configuration key with its type, default, release and stability.
@@ -63,11 +64,11 @@ No other pre-`v1.0.0` or `v1.0.0` keys may be `experimental`; additive keys
 introduced after `v1.0.0` may start as `experimental` until graduated to
 `stable`.
 
-The release that deprecates a key is a tagged release of this repository
-while the component lives here, and a contrib release
-(`opentelemetry-collector-contrib` `v0.X.0`) once it has moved. The N+2 rule
-counts releases on whichever train the component ships on; the six-month
-floor applies regardless.
+Zero pre-`v1.0.0` or `v1.0.0` deprecations exist; any future deprecation starts
+strictly after `v1.0.0` on a tagged release of this repository (or, once a thin
+wrapper ships in `opentelemetry-collector-contrib`, on the corresponding contrib
+release train). The N+2 rule counts releases on whichever train the component
+ships on; the six-month calendar floor applies regardless.
 
 ### What the warning looks like
 

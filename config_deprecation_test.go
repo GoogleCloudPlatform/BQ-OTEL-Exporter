@@ -703,29 +703,214 @@ func parseFieldMapstructure(f *ast.Field, prefix string) (keyPath string, isSqua
 	return tagName, false, false
 }
 
+// retiredGoField authorizes an exported mapstructure:"-" Go struct field's
+// // Deprecated: doc comment across the v1.x N -> N+2 -> v2.0.0 lifecycle:
+//   - While actively deprecated (RemovedIn == ""), it acts as an explicit
+//     "StructType.FieldName" selector for keys whose Go field identifier differs
+//     from the YAML mapstructure leaf (for example Config.QueueSettings for
+//     sending_queue or Config.BackOffConfig for retry_on_failure), requiring a
+//     matching post-v1.0.0 entry in deprecatedConfigKeys.
+//   - Once YAML removal ships at N+2 (RemovedIn != "", strictly after
+//     DeprecatedIn), the YAML key is deleted from deprecatedConfigKeys so
+//     startup rejects it as unknown, while the exported Go field remains on
+//     Config with mapstructure:"-" and // Deprecated: until v2.0.0 so
+//     ./scripts/check_apidiff.sh stays compatible.
+type retiredGoField struct {
+	YAMLKey      string
+	GoField      string
+	DeprecatedIn string
+	RemovedIn    string
+}
+
+var retiredGoFields = []retiredGoField{}
+
+func validateRetiredGoFields(entries []retiredGoField, active []deprecatedConfigKey) error {
+	activeByPath := make(map[string]deprecatedConfigKey, len(active))
+	for _, r := range active {
+		activeByPath[r.OldPath] = r
+	}
+	seen := make(map[string]struct{}, len(entries))
+	for i, rf := range entries {
+		if !configKeyPattern.MatchString(rf.YAMLKey) {
+			return fmt.Errorf("retiredGoFields[%d]: invalid YAMLKey %q", i, rf.YAMLKey)
+		}
+		typeName, fieldName, ok := strings.Cut(rf.GoField, ".")
+		if !ok || typeName == "" || fieldName == "" || strings.Contains(fieldName, ".") || !ast.IsExported(fieldName) {
+			return fmt.Errorf("retiredGoFields[%d]: GoField %q must be \"StructType.ExportedField\"", i, rf.GoField)
+		}
+		cmp, err := compareReleases(rf.DeprecatedIn, "v1.0.0")
+		if err != nil {
+			return fmt.Errorf("retiredGoFields[%d]: invalid DeprecatedIn %q: %w", i, rf.DeprecatedIn, err)
+		}
+		if cmp <= 0 {
+			return fmt.Errorf("retiredGoFields[%d]: DeprecatedIn %s must be strictly after v1.0.0", i, rf.DeprecatedIn)
+		}
+		key := rf.GoField + "|" + rf.YAMLKey
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("retiredGoFields[%d]: duplicate entry for %s (%s)", i, rf.GoField, rf.YAMLKey)
+		}
+		seen[key] = struct{}{}
+		act, isActive := activeByPath[rf.YAMLKey]
+		if rf.RemovedIn == "" {
+			if !isActive {
+				return fmt.Errorf("retiredGoFields[%d]: %s has empty RemovedIn so YAMLKey %q must exist in deprecatedConfigKeys", i, rf.GoField, rf.YAMLKey)
+			}
+			if rf.DeprecatedIn != act.DeprecatedIn {
+				return fmt.Errorf("retiredGoFields[%d]: DeprecatedIn %s must match active deprecatedConfigKeys rule %s", i, rf.DeprecatedIn, act.DeprecatedIn)
+			}
+			continue
+		}
+		dist, err := releaseDistance(rf.DeprecatedIn, rf.RemovedIn)
+		if err != nil {
+			return fmt.Errorf("retiredGoFields[%d]: invalid RemovedIn %q: %w", i, rf.RemovedIn, err)
+		}
+		if dist < minimumReleasesBeforeRemoval {
+			return fmt.Errorf("retiredGoFields[%d]: RemovedIn %s must be at least %d releases after DeprecatedIn %s", i, rf.RemovedIn, minimumReleasesBeforeRemoval, rf.DeprecatedIn)
+		}
+		if isActive {
+			return fmt.Errorf("retiredGoFields[%d]: YAMLKey %q has RemovedIn %s so it must be deleted from deprecatedConfigKeys", i, rf.YAMLKey, rf.RemovedIn)
+		}
+	}
+	return nil
+}
+
+func TestRetiredGoFieldsRegistryIsValid(t *testing.T) {
+	require.NoError(t, validateRetiredGoFields(retiredGoFields, deprecatedConfigKeys))
+}
+
+// matchIgnoredFieldToAllowedKey matches an exported mapstructure:"-" struct
+// field (retained in Go for apidiff compatibility while actively deprecated or
+// after N+2 YAML removal) against either:
+//  1. a unique explicit retiredGoField "StructType.FieldName" selector whose
+//     YAMLKey sits under the exact same parent prefix (and is post-cutoff, with
+//     either an active deprecatedConfigKeys entry or RemovedIn > DeprecatedIn), or
+//  2. a unique post-cutoff active deprecatedConfigKeys entry under the same
+//     parent prefix whose underscore-stripped leaf matches the Go field name.
+//
+// Returns ("", false) on unexported fields, multiple names, or zero/ambiguous
+// matches so unregistered ignored fields fail closed.
+func matchIgnoredFieldToAllowedKey(
+	f *ast.Field,
+	structTypeName string,
+	prefix string,
+	activeAllowedKeys map[string]struct{},
+	retiredAllowed []retiredGoField,
+) (string, bool) {
+	if len(f.Names) != 1 || !ast.IsExported(f.Names[0].Name) {
+		return "", false
+	}
+	fieldName := f.Names[0].Name
+
+	// 1. Check explicit StructType.FieldName selectors first (covers N+2
+	// YAML-removed fields and fields whose Go name differs from the YAML leaf).
+	if structTypeName != "" {
+		selector := structTypeName + "." + fieldName
+		var matched string
+		for _, rf := range retiredAllowed {
+			if rf.GoField != selector {
+				continue
+			}
+			parent, _ := splitYAMLPath(rf.YAMLKey)
+			if parent != prefix {
+				continue
+			}
+			if rf.RemovedIn == "" {
+				if _, active := activeAllowedKeys[rf.YAMLKey]; !active {
+					continue
+				}
+			}
+			if matched != "" {
+				return "", false
+			}
+			matched = rf.YAMLKey
+		}
+		if matched != "" {
+			return matched, true
+		}
+	}
+
+	// 2. Fallback: match active post-cutoff deprecatedConfigKeys by normalized
+	// leaf name under the exact same parent prefix.
+	wantNorm := strings.ToLower(fieldName)
+	var matched string
+	for kp := range activeAllowedKeys {
+		parent, leaf := splitYAMLPath(kp)
+		if parent != prefix {
+			continue
+		}
+		if strings.ReplaceAll(strings.ToLower(leaf), "_", "") != wantNorm {
+			continue
+		}
+		if matched != "" {
+			return "", false
+		}
+		matched = kp
+	}
+	return matched, matched != ""
+}
+
+func splitYAMLPath(kp string) (parent, leaf string) {
+	if dot := strings.LastIndex(kp, "."); dot >= 0 {
+		return kp[:dot], kp[dot+1:]
+	}
+	return "", kp
+}
+
 // findUnregisteredDeprecatedDocComments scans struct fields in filename (or
 // src) for Deprecated: doc or inline comments, allowing a field comment only
 // when every reachable dotted mapstructure path from Config is individually
 // allowlistable and matches a registered post-cutoff deprecation rule
-// (DeprecatedIn > cutoff). Fields reached through slices, maps, ignored tags,
-// or structs unreachable from Config fail closed. Non-field comments (such as
-// Go method deprecations) are outside configuration-key deprecation scope.
-func findUnregisteredDeprecatedDocComments(filename string, src any, registered []deprecatedConfigKey, cutoff string) ([]string, error) {
+// (DeprecatedIn > cutoff). Exported mapstructure:"-" fields retained until
+// v2.0.0 for Go API compatibility are allowed only when every reachable parent
+// prefix uniquely matches either a post-cutoff retiredGoField selector or an
+// active post-cutoff rule. Fields reached through slices, maps, recursive
+// cycles, or structs unreachable from Config fail closed. Non-field comments
+// (such as Go method deprecations) are outside configuration-key deprecation
+// scope.
+func findUnregisteredDeprecatedDocComments(filename string, src any, registered []deprecatedConfigKey, retired []retiredGoField, cutoff string) ([]string, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
 	if err != nil {
 		return nil, err
 	}
 
-	allowedKeys := make(map[string]struct{})
+	activeAllowedKeys := make(map[string]struct{})
 	for _, r := range registered {
 		cmp, err := compareReleases(r.DeprecatedIn, cutoff)
 		if err != nil {
 			return nil, err
 		}
 		if cmp > 0 {
-			allowedKeys[r.OldPath] = struct{}{}
+			activeAllowedKeys[r.OldPath] = struct{}{}
 		}
+	}
+
+	var retiredAllowed []retiredGoField
+	for _, rf := range retired {
+		if !configKeyPattern.MatchString(rf.YAMLKey) {
+			continue
+		}
+		typeName, fieldName, ok := strings.Cut(rf.GoField, ".")
+		if !ok || typeName == "" || fieldName == "" || strings.Contains(fieldName, ".") || !ast.IsExported(fieldName) {
+			continue
+		}
+		cmp, err := compareReleases(rf.DeprecatedIn, cutoff)
+		if err != nil {
+			return nil, err
+		}
+		if cmp <= 0 {
+			continue
+		}
+		if rf.RemovedIn != "" {
+			dist, err := releaseDistance(rf.DeprecatedIn, rf.RemovedIn)
+			if err != nil {
+				return nil, err
+			}
+			if dist < minimumReleasesBeforeRemoval {
+				continue
+			}
+		}
+		retiredAllowed = append(retiredAllowed, rf)
 	}
 
 	structs := make(map[string]*ast.StructType)
@@ -746,10 +931,48 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 	}
 
 	fieldPaths := make(map[*ast.Field][]string)
+	fieldIsIgnored := make(map[*ast.Field]bool)
 	fieldNonAllowlistable := make(map[*ast.Field]bool)
 	visitedFromConfig := make(map[*ast.Field]bool)
 
-	var walkStruct func(st *ast.StructType, prefix string, allowlistable bool, activeStack []string)
+	var markStructFieldsNonAllowlistable func(st *ast.StructType, visitedTypes map[string]bool)
+	var markExprNonAllowlistable func(expr ast.Expr, visitedTypes map[string]bool)
+
+	markExprNonAllowlistable = func(expr ast.Expr, visitedTypes map[string]bool) {
+		switch t := expr.(type) {
+		case *ast.ParenExpr:
+			markExprNonAllowlistable(t.X, visitedTypes)
+		case *ast.Ident:
+			if visitedTypes[t.Name] {
+				return
+			}
+			if nested, exists := structs[t.Name]; exists {
+				visitedTypes[t.Name] = true
+				markStructFieldsNonAllowlistable(nested, visitedTypes)
+			}
+		case *ast.StructType:
+			markStructFieldsNonAllowlistable(t, visitedTypes)
+		case *ast.StarExpr:
+			markExprNonAllowlistable(t.X, visitedTypes)
+		case *ast.ArrayType:
+			markExprNonAllowlistable(t.Elt, visitedTypes)
+		case *ast.MapType:
+			markExprNonAllowlistable(t.Key, visitedTypes)
+			markExprNonAllowlistable(t.Value, visitedTypes)
+		}
+	}
+
+	markStructFieldsNonAllowlistable = func(st *ast.StructType, visitedTypes map[string]bool) {
+		if st == nil || st.Fields == nil {
+			return
+		}
+		for _, cf := range st.Fields.List {
+			fieldNonAllowlistable[cf] = true
+			markExprNonAllowlistable(cf.Type, visitedTypes)
+		}
+	}
+
+	var walkStruct func(st *ast.StructType, structTypeName, prefix string, allowlistable bool, activeStack []string)
 	var walkFieldType func(expr ast.Expr, nextPrefix string, childAllowlistable bool, activeStack []string)
 
 	walkFieldType = func(expr ast.Expr, nextPrefix string, childAllowlistable bool, activeStack []string) {
@@ -763,19 +986,21 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 			}
 			if idx := slices.Index(activeStack, t.Name); idx >= 0 {
 				// Recursive struct cycles have unbounded key paths; fail closed
-				// on every struct participating in the cycle.
+				// on every struct participating in the cycle and all inline or
+				// named descendant structs reachable from them.
+				visitedTypes := make(map[string]bool, len(activeStack)-idx)
 				for _, cycleName := range activeStack[idx:] {
-					if cs := structs[cycleName]; cs != nil && cs.Fields != nil {
-						for _, cf := range cs.Fields.List {
-							fieldNonAllowlistable[cf] = true
-						}
+					if visitedTypes[cycleName] {
+						continue
 					}
+					visitedTypes[cycleName] = true
+					markStructFieldsNonAllowlistable(structs[cycleName], visitedTypes)
 				}
 				return
 			}
-			walkStruct(nested, nextPrefix, childAllowlistable, append(activeStack, t.Name))
+			walkStruct(nested, t.Name, nextPrefix, childAllowlistable, append(activeStack, t.Name))
 		case *ast.StructType:
-			walkStruct(t, nextPrefix, childAllowlistable, activeStack)
+			walkStruct(t, "", nextPrefix, childAllowlistable, activeStack)
 		case *ast.StarExpr:
 			walkFieldType(t.X, nextPrefix, childAllowlistable, activeStack)
 		case *ast.ArrayType:
@@ -786,17 +1011,31 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 		}
 	}
 
-	walkStruct = func(st *ast.StructType, prefix string, allowlistable bool, activeStack []string) {
+	walkStruct = func(st *ast.StructType, structTypeName, prefix string, allowlistable bool, activeStack []string) {
 		if st == nil || st.Fields == nil {
 			return
 		}
 		for _, f := range st.Fields.List {
 			visitedFromConfig[f] = true
 			keyPath, isSquash, isIgnored := parseFieldMapstructure(f, prefix)
-			if !allowlistable || isIgnored || isSquash || keyPath == "" {
+			if isIgnored {
+				fieldIsIgnored[f] = true
+			}
+			switch {
+			case !allowlistable || isSquash || (!isIgnored && keyPath == ""):
 				fieldNonAllowlistable[f] = true
-			} else if !slices.Contains(fieldPaths[f], keyPath) {
-				fieldPaths[f] = append(fieldPaths[f], keyPath)
+			case isIgnored:
+				if matchedKey, ok := matchIgnoredFieldToAllowedKey(f, structTypeName, prefix, activeAllowedKeys, retiredAllowed); ok {
+					if !slices.Contains(fieldPaths[f], matchedKey) {
+						fieldPaths[f] = append(fieldPaths[f], matchedKey)
+					}
+				} else {
+					fieldNonAllowlistable[f] = true
+				}
+			default:
+				if !slices.Contains(fieldPaths[f], keyPath) {
+					fieldPaths[f] = append(fieldPaths[f], keyPath)
+				}
 			}
 			childAllowlistable := allowlistable && !isIgnored && (isSquash || keyPath != "")
 			walkFieldType(f.Type, keyPath, childAllowlistable, activeStack)
@@ -804,7 +1043,7 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 	}
 
 	if root, ok := structs["Config"]; ok {
-		walkStruct(root, "", true, []string{"Config"})
+		walkStruct(root, "Config", "", true, []string{"Config"})
 	}
 
 	// Fallback pass over every struct type in the file (including structs
@@ -832,9 +1071,9 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 	var hits []string
 	for _, f := range allFields {
 		allowed := !fieldNonAllowlistable[f] && len(fieldPaths[f]) > 0
-		if allowed {
+		if allowed && !fieldIsIgnored[f] {
 			for _, kp := range fieldPaths[f] {
-				if _, ok := allowedKeys[kp]; !ok {
+				if _, ok := activeAllowedKeys[kp]; !ok {
 					allowed = false
 					break
 				}
@@ -872,7 +1111,7 @@ func TestV1_0_0GADeprecationRetirementAudit(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, eligible, "zero keys are eligible for retirement at v1.0.0")
 
-	hits, err := findUnregisteredDeprecatedDocComments("config.go", nil, deprecatedConfigKeys, "v1.0.0")
+	hits, err := findUnregisteredDeprecatedDocComments("config.go", nil, deprecatedConfigKeys, retiredGoFields, "v1.0.0")
 	require.NoError(t, err)
 	assert.Empty(t, hits, "config.go must have zero unregistered or pre-v1.0.0 struct-field Deprecated: comments")
 
@@ -985,13 +1224,13 @@ type WriteConfig struct {
 func (*Config) ValidateForContract() error { return nil }
 `
 		// Unregistered field-level Deprecated: comment fails (method-level is ignored).
-		got, err := findUnregisteredDeprecatedDocComments("synthetic_config.go", src, nil, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("synthetic_config.go", src, nil, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Contains(t, got[0], "Deprecated: use StreamPoolSize instead.")
 
 		// Pre-v1.0.0 registered rule still fails the v1.0.0 GA audit.
-		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{v040ToV100}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{v040ToV100}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 
@@ -999,7 +1238,7 @@ func (*Config) ValidateForContract() error { return nil }
 		atV100 := v040ToV100
 		atV100.DeprecatedIn = "v1.0.0"
 		atV100.RemovalEarliest = "v1.2.0"
-		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{atV100}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{atV100}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 
@@ -1015,7 +1254,7 @@ func (*Config) ValidateForContract() error { return nil }
 			postGA := v040ToV100
 			postGA.DeprecatedIn = tc.deprecatedIn
 			postGA.RemovalEarliest = tc.removalEarliest
-			got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{postGA}, "v1.0.0")
+			got, err = findUnregisteredDeprecatedDocComments("synthetic_config.go", src, []deprecatedConfigKey{postGA}, nil, "v1.0.0")
 			require.NoError(t, err)
 			assert.Empty(t, got, "DeprecatedIn=%s must be allowed", tc.deprecatedIn)
 		}
@@ -1035,11 +1274,11 @@ type SignalConfig struct {
 		tracesRule := deprecatedConfigKey{OldPath: "traces.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
 		metricsRule := deprecatedConfigKey{OldPath: "metrics.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
 
-		got, err := findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "registering only traces.foo must fail when SignalConfig is also reachable at metrics.foo")
 
-		got, err = findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule, metricsRule}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("shared_config.go", src, []deprecatedConfigKey{tracesRule, metricsRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		assert.Empty(t, got, "registering both traces.foo and metrics.foo must pass")
 	})
@@ -1061,12 +1300,12 @@ type RoutingDestination struct {
 		topDataset := deprecatedConfigKey{OldPath: "dataset", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
 		prefixedSliceDataset := deprecatedConfigKey{OldPath: "routing.allowed_destinations.dataset", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
 
-		got, err := findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "registering top-level dataset must not suppress RoutingDestination.Dataset")
 		assert.Contains(t, got[0], "Deprecated: use TargetDataset instead.")
 
-		got, err = findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset, prefixedSliceDataset}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("slice_config.go", src, []deprecatedConfigKey{topDataset, prefixedSliceDataset}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "slice element structs must fail closed even when a prefixed path is registered")
 		assert.Contains(t, got[0], "Deprecated: use TargetDataset instead.")
@@ -1083,7 +1322,7 @@ type Unused struct {
 }
 `
 		topFoo := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
-		got, err := findUnregisteredDeprecatedDocComments("unused_config.go", src, []deprecatedConfigKey{topFoo}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("unused_config.go", src, []deprecatedConfigKey{topFoo}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "unreachable struct field must fail closed even when top-level foo is registered")
 		assert.Contains(t, got[0], "Deprecated: remove unused helper field.")
@@ -1101,7 +1340,7 @@ type Item struct {
 `
 		bareFoo := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
 		prefixedFoo := deprecatedConfigKey{OldPath: "items.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
-		got, err := findUnregisteredDeprecatedDocComments("map_config.go", src, []deprecatedConfigKey{bareFoo, prefixedFoo}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("map_config.go", src, []deprecatedConfigKey{bareFoo, prefixedFoo}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "map value struct fields must fail closed even when bare or prefixed keys are registered")
 		assert.Contains(t, got[0], "Deprecated: use Bar instead.")
@@ -1112,17 +1351,235 @@ type Item struct {
 type Config struct {
 	Root *Node ` + "`mapstructure:\"root\"`" + `
 }
+type LeafConfig struct {
+	// Deprecated: use LeafID instead.
+	Code string ` + "`mapstructure:\"code\"`" + `
+}
+type PtrLeafConfig struct {
+	// Deprecated: use PtrID instead.
+	Ref string ` + "`mapstructure:\"ref\"`" + `
+}
 type Node struct {
 	// Deprecated: use Label instead.
 	Name string ` + "`mapstructure:\"name\"`" + `
-	Next *Node  ` + "`mapstructure:\"next\"`" + `
+	Meta struct {
+		// Deprecated: use MetaLabel instead.
+		Tag string ` + "`mapstructure:\"tag\"`" + `
+	} ` + "`mapstructure:\"meta\"`" + `
+	Leaf    LeafConfig     ` + "`mapstructure:\"leaf\"`" + `
+	PtrLeaf *PtrLeafConfig ` + "`mapstructure:\"ptr_leaf\"`" + `
+	Next    *Node          ` + "`mapstructure:\"next\"`" + `
 }
 `
-		rootName := deprecatedConfigKey{OldPath: "root.name", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
-		got, err := findUnregisteredDeprecatedDocComments("cycle_config.go", src, []deprecatedConfigKey{rootName}, "v1.0.0")
+		rules := []deprecatedConfigKey{
+			{OldPath: "root.name", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"},
+			{OldPath: "root.meta.tag", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"},
+			{OldPath: "root.leaf.code", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "c"},
+			{OldPath: "root.ptr_leaf.ref", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "d"},
+		}
+		got, err := findUnregisteredDeprecatedDocComments("cycle_config.go", src, rules, nil, "v1.0.0")
 		require.NoError(t, err)
-		require.Len(t, got, 1, "recursive struct cycle fields must fail closed even when root path is registered")
-		assert.Contains(t, got[0], "Deprecated: use Label instead.")
+		require.Len(t, got, 4, "recursive struct cycle fields, inline anonymous struct fields, and value/pointer descendant structs must all fail closed")
+		joined := strings.Join(got, "\n")
+		assert.Contains(t, joined, "Deprecated: use Label instead.")
+		assert.Contains(t, joined, "Deprecated: use MetaLabel instead.")
+		assert.Contains(t, joined, "Deprecated: use LeafID instead.")
+		assert.Contains(t, joined, "Deprecated: use PtrID instead.")
+	})
+
+	t.Run("config_ast_mapstructure_ignored_retired_field_requires_post_v1_rule", func(t *testing.T) {
+		src := `package bigqueryexporter
+type Config struct {
+	Write WriteConfig ` + "`mapstructure:\"write\"`" + `
+}
+type WriteConfig struct {
+	// Deprecated: removed from YAML in v1.3.0; retained for Go API compatibility until v2.0.0.
+	LegacyPoolSize int ` + "`mapstructure:\"-\"`" + `
+}
+`
+		postV1Rule := deprecatedConfigKey{
+			OldPath:         "write.legacy_pool_size",
+			NewPath:         "write.stream_pool_size",
+			DeprecatedIn:    "v1.1.0",
+			RemovalEarliest: "v1.3.0",
+			Anchor:          "a",
+		}
+		got, err := findUnregisteredDeprecatedDocComments("ignored_config.go", src, []deprecatedConfigKey{postV1Rule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "exported mapstructure:\"-\" field uniquely matched to an active post-v1.0.0 rule must pass")
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "unregistered mapstructure:\"-\" field must fail closed")
+
+		atCutoffRule := postV1Rule
+		atCutoffRule.DeprecatedIn = "v1.0.0"
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, []deprecatedConfigKey{atCutoffRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "mapstructure:\"-\" field matched only to a v1.0.0 cutoff rule must fail closed")
+
+		wrongPrefixRule := postV1Rule
+		wrongPrefixRule.OldPath = "legacy_pool_size"
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, []deprecatedConfigKey{wrongPrefixRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "mapstructure:\"-\" field under write must not match a top-level rule")
+
+		// Ambiguous match (two distinct active keys normalizing to the same Go
+		// field name) must fail closed.
+		ambiguousRule := postV1Rule
+		ambiguousRule.OldPath = "write.legacypoolsize"
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, []deprecatedConfigKey{postV1Rule, ambiguousRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "ambiguous active rules normalizing to the same Go field name must fail closed")
+
+		// Multi-name struct field declaration must fail closed.
+		multiNameSrc := `package bigqueryexporter
+type Config struct {
+	Write WriteConfig ` + "`mapstructure:\"write\"`" + `
+}
+type WriteConfig struct {
+	// Deprecated: multi-name field must not match a single YAML key.
+	LegacyPoolSize, OtherLegacy int ` + "`mapstructure:\"-\"`" + `
+}
+`
+		got, err = findUnregisteredDeprecatedDocComments("ignored_multiname.go", multiNameSrc, []deprecatedConfigKey{postV1Rule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "multi-name mapstructure:\"-\" field must fail closed")
+
+		unexportedSrc := `package bigqueryexporter
+type Config struct {
+	Write WriteConfig ` + "`mapstructure:\"write\"`" + `
+}
+type WriteConfig struct {
+	// Deprecated: internal field.
+	legacyPoolSize int ` + "`mapstructure:\"-\"`" + `
+}
+`
+		got, err = findUnregisteredDeprecatedDocComments("ignored_unexported.go", unexportedSrc, []deprecatedConfigKey{postV1Rule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "unexported mapstructure:\"-\" field must fail closed")
+
+		// N+2 YAML removal: key is deleted from deprecatedConfigKeys (so YAML
+		// rejects it at startup) while retiredGoFields authorizes the retained
+		// mapstructure:"-" Go struct field until v2.0.0.
+		retiredEntry := retiredGoField{
+			YAMLKey:      "write.legacy_pool_size",
+			GoField:      "WriteConfig.LegacyPoolSize",
+			DeprecatedIn: "v1.1.0",
+			RemovedIn:    "v1.3.0",
+		}
+		require.NoError(t, validateRetiredGoFields([]retiredGoField{retiredEntry}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, []retiredGoField{retiredEntry}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "N+2 YAML-removed mapstructure:\"-\" field registered in retiredGoFields must pass without deprecatedConfigKeys")
+
+		// Retired entry at/before v1.0.0 cutoff, malformed YAMLKey, empty
+		// RemovedIn without an active rule or with mismatched DeprecatedIn,
+		// RemovedIn still present in deprecatedConfigKeys, duplicate entries,
+		// or premature N+1 RemovedIn must fail closed.
+		retiredAtCutoff := retiredEntry
+		retiredAtCutoff.DeprecatedIn = "v1.0.0"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredAtCutoff}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, []retiredGoField{retiredAtCutoff}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "retiredGoField with DeprecatedIn == v1.0.0 must fail closed")
+
+		retiredPreV1 := retiredEntry
+		retiredPreV1.DeprecatedIn = "v0.5.0"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredPreV1}, nil))
+
+		retiredBadYAMLKey := retiredEntry
+		retiredBadYAMLKey.YAMLKey = "Write..BadKey"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredBadYAMLKey}, nil))
+
+		retiredStillActive := retiredEntry
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredStillActive}, []deprecatedConfigKey{postV1Rule}))
+
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredEntry, retiredEntry}, nil))
+
+		retiredNoRemoved := retiredEntry
+		retiredNoRemoved.RemovedIn = ""
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredNoRemoved}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, []retiredGoField{retiredNoRemoved}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "retiredGoField with empty RemovedIn must fail closed when YAMLKey is absent from deprecatedConfigKeys")
+
+		retiredMismatchedDep := retiredNoRemoved
+		retiredMismatchedDep.DeprecatedIn = "v1.2.0"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredMismatchedDep}, []deprecatedConfigKey{postV1Rule}))
+
+		retiredPrematureNPlus1 := retiredEntry
+		retiredPrematureNPlus1.RemovedIn = "v1.2.0"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredPrematureNPlus1}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, []retiredGoField{retiredPrematureNPlus1}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "retiredGoField with premature N+1 RemovedIn (v1.1.0 -> v1.2.0) must fail closed")
+
+		retiredBadOrder := retiredEntry
+		retiredBadOrder.RemovedIn = "v1.1.0"
+		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredBadOrder}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_config.go", src, nil, []retiredGoField{retiredBadOrder}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "retiredGoField with RemovedIn <= DeprecatedIn must fail closed")
+
+		// Go field identifier differing from YAML leaf (for example
+		// Config.QueueSettings -> sending_queue, Config.BackOffConfig ->
+		// retry_on_failure) fails without an explicit GoField selector and
+		// passes with one both during N..N+1 and after N+2 YAML removal.
+		mismatchSrc := `package bigqueryexporter
+type Config struct {
+	// Deprecated: use new queue settings; retained for Go API compatibility until v2.0.0.
+	QueueSettings int ` + "`mapstructure:\"-\"`" + `
+}
+`
+		queueRule := deprecatedConfigKey{OldPath: "sending_queue", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "q"}
+		queueSelectorActive := retiredGoField{YAMLKey: "sending_queue", GoField: "Config.QueueSettings", DeprecatedIn: "v1.1.0"}
+		queueSelectorRemoved := retiredGoField{YAMLKey: "sending_queue", GoField: "Config.QueueSettings", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "mismatched Go field name vs YAML leaf must fail closed without explicit GoField selector")
+
+		require.NoError(t, validateRetiredGoFields([]retiredGoField{queueSelectorActive}, []deprecatedConfigKey{queueRule}))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRule}, []retiredGoField{queueSelectorActive}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "mismatched Go field name must pass when bound via explicit retiredGoField selector to an active post-v1.0.0 rule")
+
+		require.NoError(t, validateRetiredGoFields([]retiredGoField{queueSelectorRemoved}, nil))
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, nil, []retiredGoField{queueSelectorRemoved}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "mismatched Go field name must pass after N+2 YAML removal via retiredGoField with RemovedIn")
+
+		sharedSrc := `package bigqueryexporter
+type Config struct {
+	Traces  SignalConfig ` + "`mapstructure:\"traces\"`" + `
+	Metrics SignalConfig ` + "`mapstructure:\"metrics\"`" + `
+}
+type SignalConfig struct {
+	// Deprecated: removed from YAML in v1.3.0.
+	LegacyFlag bool ` + "`mapstructure:\"-\"`" + `
+}
+`
+		tracesRule := deprecatedConfigKey{OldPath: "traces.legacy_flag", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "t"}
+		metricsRule := deprecatedConfigKey{OldPath: "metrics.legacy_flag", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "m"}
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_shared.go", sharedSrc, []deprecatedConfigKey{tracesRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "shared struct mapstructure:\"-\" field must fail closed when only one prefix is registered")
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_shared.go", sharedSrc, []deprecatedConfigKey{tracesRule, metricsRule}, nil, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "shared struct mapstructure:\"-\" field must pass when every reachable prefix is registered")
+
+		tracesRetired := retiredGoField{YAMLKey: "traces.legacy_flag", GoField: "SignalConfig.LegacyFlag", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
+		metricsRetired := retiredGoField{YAMLKey: "metrics.legacy_flag", GoField: "SignalConfig.LegacyFlag", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
+		got, err = findUnregisteredDeprecatedDocComments("ignored_shared.go", sharedSrc, nil, []retiredGoField{tracesRetired}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "shared struct retiredGoField must fail closed when only one prefix is registered")
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_shared.go", sharedSrc, nil, []retiredGoField{tracesRetired, metricsRetired}, "v1.0.0")
+		require.NoError(t, err)
+		assert.Empty(t, got, "shared struct retiredGoField must pass when every reachable prefix is registered")
 	})
 
 	t.Run("config_ast_pointer_struct_requires_prefixed_path", func(t *testing.T) {
@@ -1138,11 +1595,11 @@ type SubConfig struct {
 		bareRule := deprecatedConfigKey{OldPath: "foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "a"}
 		prefixedRule := deprecatedConfigKey{OldPath: "sub.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "b"}
 
-		got, err := findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{bareRule}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{bareRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1, "bare foo must not suppress SubConfig.Foo reached via *SubConfig")
 
-		got, err = findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{prefixedRule}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("ptr_config.go", src, []deprecatedConfigKey{prefixedRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		assert.Empty(t, got, "registering sub.foo must allow *SubConfig field deprecation")
 	})
@@ -1167,24 +1624,24 @@ type Config struct {
 		parentRule := deprecatedConfigKey{OldPath: "parent.foo", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "c"}
 
 		// Bare "foo" must suppress neither AutoCreateConfig.Foo nor inline Parent.Foo.
-		got, err := findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{bareRule}, "v1.0.0")
+		got, err := findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{bareRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 
 		// Registering only auto_create.foo still flags inline Parent.Foo.
-		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Contains(t, got[0], "Deprecated: use ParentBar instead.")
 
 		// Registering only parent.foo still flags trailing inline comment on AutoCreateConfig.Foo.
-		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{parentRule}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{parentRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		require.Len(t, got, 1)
 		assert.Contains(t, got[0], "Deprecated: use AutoBar instead.")
 
 		// Registering both passes.
-		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule, parentRule}, "v1.0.0")
+		got, err = findUnregisteredDeprecatedDocComments("inline_config.go", src, []deprecatedConfigKey{autoRule, parentRule}, nil, "v1.0.0")
 		require.NoError(t, err)
 		assert.Empty(t, got)
 	})

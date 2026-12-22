@@ -217,8 +217,9 @@ New Go files start with the same two-line header as the rest of the repository:
 ## Compatibility
 
 The exporter has two compatibility surfaces, and both follow the Collector's
-[component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
-for a beta component: breaking changes are rare, each one ships with a
+[beta-tier component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
+as a pre-`v1.0.0` component (currently `development` in `metadata.yaml`):
+breaking changes are rare, each one ships with a
 migration path inside this repository, and
 [`docs/migration.md`](docs/migration.md) is that path. Because the contrib
 `Config` is a type alias of this library's `Config`, every change below is a
@@ -262,7 +263,19 @@ every run, so the rules below are enforced rather than remembered.
   months after N. Setting both the old and the new key is a startup error.
   The test refuses a key that leaves `Config` without a registry entry, a
   registry entry whose anchor has no heading, and a removal release closer
-  than two releases to the deprecation release.
+  than two releases to the deprecation release. Within `v1.x`, keep the retired
+  exported Go struct field on `Config` (or its nested config struct) until
+  `v2.0.0` so `./scripts/check_apidiff.sh` stays compatible, switch its tag to
+  `mapstructure:"-"` so YAML decoding routes through `deprecatedConfigKeys`,
+  and add a `// Deprecated:` doc comment: while actively deprecated (`N..N+1`),
+  `config_deprecation_test.go` matches exported field names case-insensitively
+  against the underscore-stripped YAML leaf under the same parent prefix (or
+  via an explicit `retiredGoFields` `"StructType.FieldName"` selector when the
+  Go field name differs from the YAML leaf, such as `Config.QueueSettings` for
+  `sending_queue`); once YAML removal ships at `N+2`, delete the key from
+  `configInventoryGolden` and `deprecatedConfigKeys` (so YAML rejects it at
+  startup) and keep the retained `mapstructure:"-"` Go field authorized in
+  `retiredGoFields` (with `RemovedIn` set) until `v2.0.0`.
 - **Release numbering.** N counts tagged releases of this repository while
   the component lives here and contrib releases once it has moved.
 
