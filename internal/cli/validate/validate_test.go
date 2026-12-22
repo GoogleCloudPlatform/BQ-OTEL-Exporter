@@ -2398,12 +2398,14 @@ func TestRunContractV1_1Validation(t *testing.T) {
 		tvfName := companionTVFs[0].name
 		f.addRoutine(tvfName)
 		f.edit(func() {
+			delete(f.objects, DefaultLogsTable+"_dedup")
 			f.dryRunFailures[DefaultTracesTable+"_dedup"] = apiFailure{code: 400, message: "Table not found"}
 			f.dryRunFailures[schema.GenAISpansViewName] = apiFailure{code: 400, message: "Table not found"}
 			f.dryRunFailures[tvfName] = apiFailure{code: 400, message: "Routine failed to compile"}
+			f.objects[DefaultTracesTable].Schema.Fields = []*bigqueryapi.TableFieldSchema{{Name: "unrelated", Type: "STRING"}}
 		})
 		cfg := f.config()
-		cfg.Checks = []Category{CategoryViews}
+		cfg.Checks = []Category{CategorySchema, CategoryViews}
 		cfg.Signals = []Signal{SignalTraces, SignalLogs}
 		cfg.Contract = schema.ContractV1_1
 		r := f.run(cfg)
@@ -2417,5 +2419,19 @@ func TestRunContractV1_1Validation(t *testing.T) {
 				t.Errorf("%s remediation = %q, must not hardcode %q", target, chk.Remediation, schema.Version)
 			}
 		}
+
+		// Under ContractV1_1, _dedup view create/recreate and table schema
+		// remediations must reference the v1.1 DDL constants, not the v1.0 ones.
+		for _, target := range []string{DefaultLogsTable + "_dedup", DefaultTracesTable + "_dedup"} {
+			chk := expectCheck(t, r, CategoryViews, target, StatusFail,
+				"SpansDedupViewDDLV1_1", "LogsDedupViewDDLV1_1", "MetricsDedupViewDDLV1_1")
+			for _, v1DDL := range []string{"SpansDedupViewDDL,", "LogsDedupViewDDL,", "MetricsDedupViewDDL."} {
+				if strings.Contains(chk.Remediation, v1DDL) {
+					t.Errorf("%s remediation = %q, must not cite v1.0 %q", target, chk.Remediation, v1DDL)
+				}
+			}
+		}
+		expectCheck(t, r, CategorySchema, "traces table", StatusFail,
+			"SpansDDL plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL and SpansDedupViewDDLV1_1")
 	})
 }

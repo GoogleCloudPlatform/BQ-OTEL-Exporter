@@ -6707,6 +6707,7 @@ func TestRoutedBatchConcurrency(t *testing.T) {
 		{maxDestinations: 2, want: 2},
 		{maxDestinations: 15, want: 15},
 		{maxDestinations: 16, want: 16},
+		{maxDestinations: 17, want: maxRoutedBatchConcurrency},
 		{maxDestinations: 64, want: maxRoutedBatchConcurrency},
 	}
 	for _, tc := range cases {

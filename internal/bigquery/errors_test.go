@@ -187,6 +187,14 @@ func TestClassifyMatrix(t *testing.T) {
 			mustStatusWithStorageError(t, codes.PermissionDenied, "kms denied", storagepb.StorageError_KMS_PERMISSION_DENIED),
 			Permanent, OwnerExporter, LabelPermission, false,
 		},
+		"structured StorageError KMS_PERMISSION_DENIED with QuotaFailure and RetryInfo stays permanent permission": {
+			mustStatusWithDetails(t, codes.PermissionDenied, "kms denied",
+				&storagepb.StorageError{Code: storagepb.StorageError_KMS_PERMISSION_DENIED},
+				&errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "project:123", Description: "rate limit"}}},
+				&errdetails.RetryInfo{RetryDelay: durationpb.New(5 * time.Second)},
+			),
+			Permanent, OwnerExporter, LabelPermission, false,
+		},
 		"structured StorageError KMS_SERVICE_ERROR is retryable unavailable": {
 			mustStatusWithStorageError(t, codes.Internal, "kms transient", storagepb.StorageError_KMS_SERVICE_ERROR),
 			Retryable, OwnerExporterHelper, LabelUnavailable, false,

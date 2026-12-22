@@ -6489,3 +6489,182 @@ func TestGCSBlobStoreKMSKeyName(t *testing.T) {
 		}
 	})
 }
+
+type callbackBlobStore func(ctx context.Context, bucket, object, contentType string, data []byte) (string, error)
+
+func (f callbackBlobStore) WriteObject(ctx context.Context, bucket, object, contentType string, data []byte) (string, error) {
+	return f(ctx, bucket, object, contentType, data)
+}
+
+func TestOffloaderUploadCandidatesPreservesDeadlineError(t *testing.T) {
+	t.Run("later_deadline_preserved_alongside_earlier_transient_error", func(t *testing.T) {
+		payloadA := strings.Repeat("a", 256)
+		payloadB := strings.Repeat("b", 256)
+		transientErr := &GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Operation: OpUpload}
+
+		store := callbackBlobStore(func(_ context.Context, _, _ string, _ string, data []byte) (string, error) {
+			if len(data) > 0 && data[0] == 'a' {
+				return "", transientErr
+			}
+			return "", context.DeadlineExceeded
+		})
+		off, err := New(store, Options{
+			Bucket:         "deadline-bucket",
+			MinBytes:       64,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		span := ptrace.NewSpan()
+		span.Attributes().PutStr("attr_a", payloadA)
+		span.Attributes().PutStr("attr_b", payloadB)
+
+		_, offErr := off.OffloadSpan(context.Background(), span, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if offErr == nil {
+			t.Fatal("OffloadSpan() = nil, want error")
+		}
+		if !errors.Is(offErr, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() err = %v, want errors.Is(err, context.DeadlineExceeded)", offErr)
+		}
+		if !errors.Is(offErr, transientErr) {
+			t.Fatalf("OffloadSpan() err = %v, want earlier transient error preserved", offErr)
+		}
+		if _, perm := ClassifyOffloadError(offErr); perm {
+			t.Fatalf("ClassifyOffloadError(%v) permanent = true, want false", offErr)
+		}
+	})
+
+	t.Run("earlier_permanent_error_not_downgraded_by_later_deadline", func(t *testing.T) {
+		payloadA := strings.Repeat("a", 256)
+		payloadB := strings.Repeat("b", 256)
+		permErr := &GCSHTTPError{StatusCode: http.StatusForbidden, Operation: OpUpload}
+
+		store := callbackBlobStore(func(_ context.Context, _, _ string, _ string, data []byte) (string, error) {
+			if len(data) > 0 && data[0] == 'a' {
+				return "", permErr
+			}
+			return "", context.DeadlineExceeded
+		})
+		off, err := New(store, Options{
+			Bucket:         "deadline-bucket",
+			MinBytes:       64,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 2,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		span := ptrace.NewSpan()
+		span.Attributes().PutStr("attr_a", payloadA)
+		span.Attributes().PutStr("attr_b", payloadB)
+
+		_, offErr := off.OffloadSpan(context.Background(), span, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if offErr == nil {
+			t.Fatal("OffloadSpan() = nil, want error")
+		}
+		if !errors.Is(offErr, permErr) {
+			t.Fatalf("OffloadSpan() err = %v, want errors.Is(err, permErr)", offErr)
+		}
+		code, perm := ClassifyOffloadError(offErr)
+		if !perm || code != "http_403" {
+			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (http_403, true)", offErr, code, perm)
+		}
+	})
+
+	t.Run("later_deadline_preferred_over_earlier_canceled_and_transient", func(t *testing.T) {
+		payloadA := strings.Repeat("a", 256)
+		payloadB := strings.Repeat("b", 256)
+		payloadC := strings.Repeat("c", 256)
+		transientErr := &GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Operation: OpUpload}
+
+		store := callbackBlobStore(func(_ context.Context, _, _ string, _ string, data []byte) (string, error) {
+			switch data[0] {
+			case 'a':
+				return "", transientErr
+			case 'b':
+				return "", context.Canceled
+			default:
+				return "", context.DeadlineExceeded
+			}
+		})
+		off, err := New(store, Options{
+			Bucket:         "deadline-bucket",
+			MinBytes:       64,
+			MaxObjectBytes: 4096,
+			MaxConcurrency: 3,
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		span := ptrace.NewSpan()
+		span.Attributes().PutStr("attr_a", payloadA)
+		span.Attributes().PutStr("attr_b", payloadB)
+		span.Attributes().PutStr("attr_c", payloadC)
+
+		_, offErr := off.OffloadSpan(context.Background(), span, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+		if offErr == nil {
+			t.Fatal("OffloadSpan() = nil, want error")
+		}
+		if !errors.Is(offErr, transientErr) || !errors.Is(offErr, context.DeadlineExceeded) {
+			t.Fatalf("OffloadSpan() err = %v, want both transientErr and context.DeadlineExceeded", offErr)
+		}
+	})
+
+	t.Run("later_permanent_error_beats_earlier_deadline_and_transient", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			firstErr error
+		}{
+			{
+				name:     "earlier_deadline_later_permanent",
+				firstErr: context.DeadlineExceeded,
+			},
+			{
+				name:     "earlier_transient_later_permanent",
+				firstErr: &GCSHTTPError{StatusCode: http.StatusServiceUnavailable, Operation: OpUpload},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				payloadA := strings.Repeat("a", 256)
+				payloadB := strings.Repeat("b", 256)
+				permErr := &GCSHTTPError{StatusCode: http.StatusForbidden, Operation: OpUpload}
+
+				store := callbackBlobStore(func(_ context.Context, _, _ string, _ string, data []byte) (string, error) {
+					if len(data) > 0 && data[0] == 'a' {
+						return "", tc.firstErr
+					}
+					return "", permErr
+				})
+				off, err := New(store, Options{
+					Bucket:         "deadline-bucket",
+					MinBytes:       64,
+					MaxObjectBytes: 4096,
+					MaxConcurrency: 2,
+				})
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				span := ptrace.NewSpan()
+				span.Attributes().PutStr("attr_a", payloadA)
+				span.Attributes().PutStr("attr_b", payloadB)
+
+				_, offErr := off.OffloadSpan(context.Background(), span, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+				if offErr == nil {
+					t.Fatal("OffloadSpan() = nil, want error")
+				}
+				if !errors.Is(offErr, permErr) {
+					t.Fatalf("OffloadSpan() err = %v, want errors.Is(err, permErr)", offErr)
+				}
+				if !IsPermanentOffloadError(offErr) {
+					t.Fatalf("IsPermanentOffloadError(%v) = false, want true", offErr)
+				}
+				code, perm := ClassifyOffloadError(offErr)
+				if !perm || code != "http_403" {
+					t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (http_403, true)", offErr, code, perm)
+				}
+			})
+		}
+	})
+}

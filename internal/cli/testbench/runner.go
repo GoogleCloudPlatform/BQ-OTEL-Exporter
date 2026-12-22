@@ -3207,7 +3207,7 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 		keyPredictOK = true
 	)
 	if expCfg.Redaction.Enabled {
-		keyRedactor, keyPredictOK = buildBenchRedactor(expCfg.Redaction)
+		keyRedactor, keyPredictOK = buildBenchRedactor(expCfg.Redaction, expCfg.Limits.MaxNestingDepth)
 	}
 	effectiveLimits := transformLimitsFromExporterConfig(expCfg.Limits)
 	digestOffloader := newDigestOnlyPayloadOffloader(expCfg.Offload)
@@ -4350,7 +4350,7 @@ func applyCollectorAttrOpsToMetrics(md pmetric.Metrics, ops []collectorAttrOp) p
 	return cloned
 }
 
-func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig) (*redact.Redactor, bool) {
+func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig, maxNestingDepth int) (*redact.Redactor, bool) {
 	if !rCfg.Enabled {
 		return nil, true
 	}
@@ -4374,6 +4374,7 @@ func buildBenchRedactor(rCfg bigqueryexporter.RedactionConfig) (*redact.Redactor
 		ParseJSONStrings:     rCfg.ParseJSONStrings,
 		MaxJSONParseBytes:    rCfg.MaxJSONParseBytes,
 		MaxJSONParseDepth:    rCfg.MaxJSONParseDepth,
+		MaxNestingDepth:      maxNestingDepth,
 	})
 	if err != nil {
 		return nil, false
