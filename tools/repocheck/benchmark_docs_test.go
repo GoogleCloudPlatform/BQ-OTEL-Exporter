@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,13 +38,32 @@ var (
 	// the release date from CHANGELOG.md automatically.
 	v100BenchmarkReleaseRefDate = time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
 
-	benchmarkHTMLCommentRE     = regexp.MustCompile(`(?s)<!--.*?-->`)
-	benchmarkChangelogV100RE   = regexp.MustCompile(`(?m)^##\s+\[1\.0\.0\]\s+-\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s*$`)
-	benchmarkMeasurementDateRE = regexp.MustCompile(`(?i)measurement\s+date[^0-9\n]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
-	benchmarkCoverageRowRE     = regexp.MustCompile("(?m)^\\|\\s*`([^`]+)`\\s*\\|\\s*`?([0-9]+(?:\\.[0-9]+)?)%`?\\s*\\|\\s*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\s*\\|")
-	benchmarkAggregateRowRE    = regexp.MustCompile("(?m)^\\|\\s*\\*\\*Aggregate[^|]*\\|\\s*\\*\\*`?([0-9]+(?:\\.[0-9]+)?)%`?\\*\\*\\s*\\|\\s*\\*\\*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\*\\*\\s*\\|")
-	benchmarkReadmeAggCovRE    = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?)%`\\s+aggregate")
-	benchmarkMDLinkStripRE     = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	// v100MeasuredCoreCoveragePackages pins the exact 11 canonical core
+	// packages measured for the dated 1d52da94 (2026-12-22) snapshot in
+	// docs/benchmarks/v1.0.0-performance-envelope.md and
+	// docs/upstream/outreach-and-governance.md so adding a future core package
+	// to ciCoreCoveragePackages does not retroactively break historical dated
+	// snapshots. README.md's live core-package count remains tied to
+	// ciCoreCoveragePackages.
+	v100MeasuredCoreCoveragePackages = []string{
+		".", "./internal/bigquery", "./internal/clientinfo", "./internal/googlehttp",
+		"./internal/metadata", "./internal/offload", "./internal/otlpjson",
+		"./internal/protoenc", "./internal/redact", "./internal/schema",
+		"./internal/transform",
+	}
+
+	benchmarkHTMLCommentRE          = regexp.MustCompile(`(?s)<!--.*?-->`)
+	benchmarkBlankLineRE            = regexp.MustCompile("\n[ \t]*\n")
+	benchmarkChangelogV100HeadingRE = regexp.MustCompile(`(?m)^##\s+\[1\.0\.0\](?:\s|$).*$`)
+	benchmarkChangelogV100DatedRE   = regexp.MustCompile(`^##\s+\[1\.0\.0\]\s+-\s+([0-9]{4}-[0-9]{2}-[0-9]{2})\s*$`)
+	benchmarkMeasurementDateRE      = regexp.MustCompile(`(?i)measurement\s+date[^0-9\n]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
+	benchmarkCoverageRowRE          = regexp.MustCompile("(?m)^\\|\\s*`([^`]+)`\\s*\\|\\s*`?([0-9]+(?:\\.[0-9]+)?)%`?\\s*\\|\\s*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\s*\\|")
+	benchmarkAggregateRowRE         = regexp.MustCompile("(?m)^\\|\\s*\\*\\*Aggregate[^|]*\\|\\s*\\*\\*`?([0-9]+(?:\\.[0-9]+)?)%`?\\*\\*\\s*\\|\\s*\\*\\*`?([0-9,]+)\\s*/\\s*([0-9,]+)`?\\*\\*\\s*\\|")
+	benchmarkReadmeAggCovRE         = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?)%`\\s+aggregate")
+	benchmarkReadmeStmtCountRE      = regexp.MustCompile("`([0-9,]+)\\s*/\\s*([0-9,]+)`\\s+statements")
+	benchmarkReadmeCovRangeRE       = regexp.MustCompile("`([0-9]+(?:\\.[0-9]+)?)%`[–-]`([0-9]+(?:\\.[0-9]+)?)%`")
+	benchmarkOutreachCovHeadingRE   = regexp.MustCompile(`(?m)^## Core library test coverage for contrib review\s*$`)
+	benchmarkMDLinkStripRE          = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
 )
 
 var benchmarkDocForbiddenPatterns = []struct {
@@ -68,8 +88,9 @@ func benchmarkVisibleProse(doc string) string {
 }
 
 // stripInlineCodeSpans removes Markdown inline code spans (`...`, “...“, etc.)
-// per CommonMark backtick-run matching so backtick-wrapped link syntax is not
-// counted as an active Markdown link.
+// per CommonMark backtick-run matching without pairing across blank lines
+// ("\n[ \t]*\n"), so backtick-wrapped link syntax is not counted as an active
+// link and an unclosed backtick cannot swallow later paragraphs.
 func stripInlineCodeSpans(s string) string {
 	var out strings.Builder
 	out.Grow(len(s))
@@ -85,11 +106,14 @@ func stripInlineCodeSpans(s string) string {
 			runEnd++
 		}
 		delim := s[i:runEnd]
-		// Find matching closing run of exact length len(delim).
+		paraLimit := len(s)
+		if loc := benchmarkBlankLineRE.FindStringIndex(s[runEnd:]); loc != nil {
+			paraLimit = runEnd + loc[0]
+		}
 		search := runEnd
 		closed := -1
-		for search < len(s) {
-			idx := strings.Index(s[search:], delim)
+		for search < paraLimit {
+			idx := strings.Index(s[search:paraLimit], delim)
 			if idx < 0 {
 				break
 			}
@@ -114,13 +138,19 @@ func stripInlineCodeSpans(s string) string {
 
 // v100BenchmarkFreshnessRef resolves the reference date for the <30-day
 // benchmark freshness gate from CHANGELOG.md (read-only): if CHANGELOG.md
-// contains a dated "## [1.0.0] - YYYY-MM-DD" release heading, that date is
-// used; otherwise pre-release CI falls back to v100BenchmarkReleaseRefDate.
+// contains an unindented "## [1.0.0]" heading outside code fences and HTML
+// comments, it must carry a valid " - YYYY-MM-DD" ISO date (failing closed on
+// missing dates, en-dashes, or malformed dates); otherwise pre-release CI falls
+// back to v100BenchmarkReleaseRefDate.
 func v100BenchmarkFreshnessRef(changelog string) (time.Time, error) {
 	visible := benchmarkVisibleProse(changelog)
-	m := benchmarkChangelogV100RE.FindStringSubmatch(visible)
-	if m == nil {
+	heading := benchmarkChangelogV100HeadingRE.FindString(visible)
+	if heading == "" {
 		return v100BenchmarkReleaseRefDate, nil
+	}
+	m := benchmarkChangelogV100DatedRE.FindStringSubmatch(strings.TrimSpace(heading))
+	if m == nil {
+		return time.Time{}, fmt.Errorf("%s has a [1.0.0] heading %q without a valid ' - YYYY-MM-DD' release date", changelogDocRelPath, strings.TrimSpace(heading))
 	}
 	parsed, err := time.Parse(time.DateOnly, m[1])
 	if err != nil {
@@ -203,6 +233,35 @@ func parseCommaInt(s string) (int, error) {
 	return strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(s), ",", ""))
 }
 
+func formatCommaInt(n int) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var out strings.Builder
+	if neg {
+		out.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		out.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > 0 {
+			out.WriteByte(',')
+		}
+		out.WriteString(s[i : i+3])
+	}
+	return out.String()
+}
+
 func normalizeCoreCoveragePkg(pkg string) string {
 	trimmed := strings.TrimSpace(pkg)
 	if trimmed == "." {
@@ -216,11 +275,22 @@ func normalizeCoreCoveragePkg(pkg string) string {
 
 type coverageRowStats struct {
 	pct     float64
+	pctText string
 	covered int
 	total   int
 }
 
-func coreCoverageTableProblems(relPath, doc string) (float64, int, []string) {
+type coverageSummary struct {
+	rows       map[string]coverageRowStats
+	aggPct     float64
+	aggPctText string
+	sumCovered int
+	sumTotal   int
+	minPctText string
+	maxPctText string
+}
+
+func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (coverageSummary, []string) {
 	visible := benchmarkVisibleProse(doc)
 	found := map[string]coverageRowStats{}
 	var probs []string
@@ -250,11 +320,15 @@ func coreCoverageTableProblems(relPath, doc string) (float64, int, []string) {
 		if math.Abs(pct-expectedPct) > coverageMathTolerancePct {
 			probs = append(probs, fmt.Sprintf("%s reports %s coverage %.2f%%, which disagrees with %d / %d (%.2f%%)", relPath, pkg, pct, covered, total, expectedPct))
 		}
-		found[pkg] = coverageRowStats{pct: pct, covered: covered, total: total}
+		found[pkg] = coverageRowStats{pct: pct, pctText: m[2], covered: covered, total: total}
 	}
 
+	expectedSet := make(map[string]bool, len(expectedPkgs))
 	sumCovered, sumTotal := 0, 0
-	for _, pkg := range ciCoreCoveragePackages {
+	minPct, maxPct := math.Inf(1), math.Inf(-1)
+	minPctText, maxPctText := "", ""
+	for _, pkg := range expectedPkgs {
+		expectedSet[pkg] = true
 		st, ok := found[pkg]
 		if !ok {
 			probs = append(probs, fmt.Sprintf("%s coverage table is missing canonical core package %q", relPath, pkg))
@@ -263,14 +337,35 @@ func coreCoverageTableProblems(relPath, doc string) (float64, int, []string) {
 		if st.pct < ciCoverageFloorPercent {
 			probs = append(probs, fmt.Sprintf("%s reports %s coverage %.2f%%, below %.2f%% floor", relPath, pkg, st.pct, ciCoverageFloorPercent))
 		}
+		if st.pct < minPct {
+			minPct = st.pct
+			minPctText = st.pctText
+		}
+		if st.pct > maxPct {
+			maxPct = st.pct
+			maxPctText = st.pctText
+		}
 		sumCovered += st.covered
 		sumTotal += st.total
+	}
+	for pkg := range found {
+		if !expectedSet[pkg] {
+			probs = append(probs, fmt.Sprintf("%s coverage table contains unexpected package %q", relPath, pkg))
+		}
+	}
+
+	summary := coverageSummary{
+		rows:       found,
+		sumCovered: sumCovered,
+		sumTotal:   sumTotal,
+		minPctText: minPctText,
+		maxPctText: maxPctText,
 	}
 
 	aggMatches := benchmarkAggregateRowRE.FindAllStringSubmatch(visible, -1)
 	if len(aggMatches) == 0 {
 		probs = append(probs, fmt.Sprintf("%s coverage table is missing an Aggregate row", relPath))
-		return 0, len(ciCoreCoveragePackages), probs
+		return summary, probs
 	}
 	if len(aggMatches) > 1 {
 		probs = append(probs, fmt.Sprintf("%s coverage table has %d Aggregate rows (expected 1)", relPath, len(aggMatches)))
@@ -278,13 +373,15 @@ func coreCoverageTableProblems(relPath, doc string) (float64, int, []string) {
 	aggPct, err := strconv.ParseFloat(aggMatches[0][1], 64)
 	if err != nil {
 		probs = append(probs, fmt.Sprintf("%s has unparseable Aggregate coverage percentage %q", relPath, aggMatches[0][1]))
-		return 0, len(ciCoreCoveragePackages), probs
+		return summary, probs
 	}
+	summary.aggPct = aggPct
+	summary.aggPctText = aggMatches[0][1]
 	aggCovered, err1 := parseCommaInt(aggMatches[0][2])
 	aggTotal, err2 := parseCommaInt(aggMatches[0][3])
 	if err1 != nil || err2 != nil || aggTotal <= 0 || aggCovered < 0 || aggCovered > aggTotal {
 		probs = append(probs, fmt.Sprintf("%s has invalid Aggregate covered/total statements %s / %s", relPath, aggMatches[0][2], aggMatches[0][3]))
-		return aggPct, len(ciCoreCoveragePackages), probs
+		return summary, probs
 	}
 	if aggPct < ciCoverageFloorPercent {
 		probs = append(probs, fmt.Sprintf("%s reports Aggregate coverage %.2f%%, below %.2f%% floor", relPath, aggPct, ciCoverageFloorPercent))
@@ -298,14 +395,16 @@ func coreCoverageTableProblems(relPath, doc string) (float64, int, []string) {
 			probs = append(probs, fmt.Sprintf("%s Aggregate coverage %.2f%% disagrees with %d / %d (%.2f%%)", relPath, aggPct, sumCovered, sumTotal, expectedAgg))
 		}
 	}
-	return aggPct, len(ciCoreCoveragePackages), probs
+	return summary, probs
 }
 
 // extractCovercheckCommands extracts every `go run ./tools/internal/covercheck ...`
-// command from fenced shell code blocks (joining trailing `\` continuations).
+// command from uncommented fenced shell code blocks (joining trailing `\`
+// continuations).
 func extractCovercheckCommands(doc string) [][]string {
 	var cmds [][]string
-	blocks, _ := tsExtractCodeBlocks(doc)
+	uncommented := benchmarkHTMLCommentRE.ReplaceAllString(docsNormalizeEOL(doc), "")
+	blocks, _ := tsExtractCodeBlocks(uncommented)
 	for _, block := range blocks {
 		lines := strings.Split(docsNormalizeEOL(block.body), "\n")
 		for i := 0; i < len(lines); i++ {
@@ -334,7 +433,7 @@ func extractCovercheckCommands(doc string) [][]string {
 	return cmds
 }
 
-func covercheckCommandProblems(relPath, doc string) []string {
+func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []string {
 	cmds := extractCovercheckCommands(doc)
 	if len(cmds) == 0 {
 		return []string{fmt.Sprintf("%s is missing a fenced `go run ./tools/internal/covercheck ...` reproduction command", relPath)}
@@ -371,16 +470,56 @@ func covercheckCommandProblems(relPath, doc string) []string {
 			}
 			seen[normPkg] = true
 		}
-		for _, reqPkg := range ciCoreCoveragePackages {
+		for _, reqPkg := range expectedPkgs {
 			if !seen[reqPkg] {
 				probs = append(probs, fmt.Sprintf("%s covercheck command #%d is missing positional core package %q", relPath, idx+1, reqPkg))
 			}
 		}
-		if len(seen) != len(ciCoreCoveragePackages) {
-			probs = append(probs, fmt.Sprintf("%s covercheck command #%d lists %d packages (want exact %d canonical core packages)", relPath, idx+1, len(seen), len(ciCoreCoveragePackages)))
+		if len(seen) != len(expectedPkgs) {
+			probs = append(probs, fmt.Sprintf("%s covercheck command #%d lists %d packages (want exact %d canonical core packages)", relPath, idx+1, len(seen), len(expectedPkgs)))
 		}
 	}
 	return probs
+}
+
+// firstMarkdownTableAfterHeading extracts the first contiguous Markdown table
+// block under headingPrefix (bounded by the next ###/## heading and stopping
+// before any "**Exploratory" secondary subsection), so secondary tables such as
+// the exploratory pool sweep cannot mask missing rows or a deleted primary
+// Suite A n=5 table.
+func firstMarkdownTableAfterHeading(visible, headingPrefix string) (string, bool) {
+	idx := strings.Index(visible, headingPrefix)
+	if idx < 0 {
+		return "", false
+	}
+	rest := visible[idx+len(headingPrefix):]
+	if next := strings.Index(rest, "\n### "); next >= 0 {
+		rest = rest[:next]
+	}
+	if next := strings.Index(rest, "\n## "); next >= 0 {
+		rest = rest[:next]
+	}
+	if next := strings.Index(rest, "\n**Exploratory"); next >= 0 {
+		rest = rest[:next]
+	}
+	var table strings.Builder
+	inTable := false
+	for _, line := range strings.Split(rest, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "|") {
+			inTable = true
+			table.WriteString(line)
+			table.WriteByte('\n')
+			continue
+		}
+		if inTable {
+			break
+		}
+	}
+	if !inTable {
+		return "", false
+	}
+	return table.String(), true
 }
 
 func bqfakeThreeSignalParityProblems(relPath, doc string) []string {
@@ -391,35 +530,33 @@ func bqfakeThreeSignalParityProblems(relPath, doc string) []string {
 	}
 	var probs []string
 	for _, headingPrefix := range requiredHeadings {
-		idx := strings.Index(visible, headingPrefix)
-		if idx < 0 {
-			probs = append(probs, fmt.Sprintf("%s is missing section starting with %q", relPath, headingPrefix))
+		table, ok := firstMarkdownTableAfterHeading(visible, headingPrefix)
+		if !ok {
+			probs = append(probs, fmt.Sprintf("%s is missing primary Markdown table under section %q", relPath, headingPrefix))
 			continue
 		}
-		rest := visible[idx+len(headingPrefix):]
-		if next := strings.Index(rest, "\n### "); next >= 0 {
-			rest = rest[:next]
-		}
-		if next := strings.Index(rest, "\n## "); next >= 0 {
-			rest = rest[:next]
+		headerLine, _, _ := strings.Cut(table, "\n")
+		if !strings.Contains(headerLine, "n=5") {
+			probs = append(probs, fmt.Sprintf("%s primary table in %q must be the n=5 median table (header %q missing \"n=5\")", relPath, headingPrefix, strings.TrimSpace(headerLine)))
 		}
 		for _, sig := range []string{"traces", "logs", "metrics"} {
 			marker := fmt.Sprintf("| `%s` |", sig)
-			if !strings.Contains(rest, marker) {
-				probs = append(probs, fmt.Sprintf("%s section %q is missing bqfake table row for signal %q (%s)", relPath, headingPrefix, sig, marker))
+			if !strings.Contains(table, marker) {
+				probs = append(probs, fmt.Sprintf("%s primary table in %q is missing bqfake row for signal %q (%s)", relPath, headingPrefix, sig, marker))
 			}
 		}
 	}
 	return probs
 }
 
-func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (float64, int, []string) {
+func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (coverageSummary, []string) {
 	norm := docsNormalizeEOL(doc)
+	uncommented := benchmarkHTMLCommentRE.ReplaceAllString(norm, "")
 	visible := benchmarkVisibleProse(norm)
 	lowerVisible := strings.ToLower(visible)
 	var probs []string
 
-	requiredTokens := []struct {
+	requiredVisibleTokens := []struct {
 		desc  string
 		token string
 	}{
@@ -429,7 +566,6 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (float64, int,
 		{desc: "GOMAXPROCS=24 metadata", token: "GOMAXPROCS=24"},
 		{desc: "v0.4.0 historical reference", token: "v0.4.0-performance-envelope.md"},
 		{desc: "v0.1.0 historical reference", token: "v0.1.0-performance-envelope.md"},
-		{desc: "go test benchmark command", token: "go test"},
 		{desc: "benchmark memory flag (-benchmem)", token: "-benchmem"},
 		{desc: "benchmark statistical sample count (-count=6)", token: "-count=6"},
 		{desc: "traces root pipeline benchmark", token: "BenchmarkConsumeTraces"},
@@ -443,23 +579,35 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (float64, int,
 		{desc: "protoenc internal package benchmarks", token: "./internal/protoenc"},
 		{desc: "redact internal package benchmarks", token: "./internal/redact"},
 		{desc: "otlpjson internal package benchmarks", token: "./internal/otlpjson"},
-		{desc: "bq-otel-testbench loopback command", token: "./cmd/bq-otel-testbench"},
-		{desc: "covercheck reproduction command", token: "./tools/internal/covercheck"},
-		{desc: "80% coverage floor flag", token: "-min=80"},
 		{desc: "ns/op benchmark column", token: "ns/op"},
 		{desc: "B/op benchmark column", token: "B/op"},
 		{desc: "allocs/op benchmark column", token: "allocs/op"},
 	}
-	for _, req := range requiredTokens {
-		if !strings.Contains(norm, req.token) {
-			probs = append(probs, fmt.Sprintf("%s is missing %s (%q)", v100BenchmarkDocRelPath, req.desc, req.token))
+	for _, req := range requiredVisibleTokens {
+		if !strings.Contains(visible, req.token) {
+			probs = append(probs, fmt.Sprintf("%s is missing %s (%q) in visible prose", v100BenchmarkDocRelPath, req.desc, req.token))
+		}
+	}
+
+	requiredCommandTokens := []struct {
+		desc  string
+		token string
+	}{
+		{desc: "go test benchmark command", token: "go test"},
+		{desc: "bq-otel-testbench loopback command", token: "./cmd/bq-otel-testbench"},
+		{desc: "covercheck reproduction command", token: "./tools/internal/covercheck"},
+		{desc: "80% coverage floor flag", token: "-min=80"},
+	}
+	for _, req := range requiredCommandTokens {
+		if !strings.Contains(uncommented, req.token) {
+			probs = append(probs, fmt.Sprintf("%s is missing %s (%q) outside HTML comments", v100BenchmarkDocRelPath, req.desc, req.token))
 		}
 	}
 
 	probs = append(probs, benchmarkDocFreshnessProblems(v100BenchmarkDocRelPath, norm, freshnessRef)...)
-	aggPct, pkgCount, covProbs := coreCoverageTableProblems(v100BenchmarkDocRelPath, norm)
+	summary, covProbs := coreCoverageTableProblems(v100BenchmarkDocRelPath, norm, v100MeasuredCoreCoveragePackages)
 	probs = append(probs, covProbs...)
-	probs = append(probs, covercheckCommandProblems(v100BenchmarkDocRelPath, norm)...)
+	probs = append(probs, covercheckCommandProblems(v100BenchmarkDocRelPath, norm, v100MeasuredCoreCoveragePackages)...)
 	probs = append(probs, bqfakeThreeSignalParityProblems(v100BenchmarkDocRelPath, norm)...)
 
 	hasOfflineTerm := strings.Contains(lowerVisible, "offline") && (strings.Contains(lowerVisible, "microbenchmark") || strings.Contains(lowerVisible, "bqfake"))
@@ -475,7 +623,7 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time) (float64, int,
 			probs = append(probs, fmt.Sprintf("%s leaks %s (%q)", v100BenchmarkDocRelPath, forbidden.label, match))
 		}
 	}
-	return aggPct, pkgCount, probs
+	return summary, probs
 }
 
 func markdownLinksOutsideCodeFences(doc string) map[string]bool {
@@ -577,21 +725,39 @@ func benchmarkRelativeLinkProblems(repoRoot, docRel, markdown string) []string {
 	return probs
 }
 
-func benchmarkOutreachCoverageProblems(outreach string, expectedAggPct float64) []string {
+func benchmarkOutreachCoverageProblems(outreach string, expected coverageSummary) []string {
+	visible := benchmarkVisibleProse(outreach)
 	links := markdownLinksOutsideCodeFences(outreach)
 	var probs []string
+	if !benchmarkOutreachCovHeadingRE.MatchString(visible) {
+		probs = append(probs, fmt.Sprintf("%s must keep heading \"## Core library test coverage for contrib review\" in visible prose", outreachGovernanceDocRelPath))
+	}
 	if !links["../benchmarks/v1.0.0-performance-envelope.md"] {
 		probs = append(probs, fmt.Sprintf("%s must link ../benchmarks/v1.0.0-performance-envelope.md via Markdown link outside code fences", outreachGovernanceDocRelPath))
 	}
-	aggPct, _, covProbs := coreCoverageTableProblems(outreachGovernanceDocRelPath, outreach)
+	got, covProbs := coreCoverageTableProblems(outreachGovernanceDocRelPath, outreach, v100MeasuredCoreCoveragePackages)
 	probs = append(probs, covProbs...)
-	if expectedAggPct > 0 && aggPct > 0 && math.Abs(aggPct-expectedAggPct) > coverageMathTolerancePct {
-		probs = append(probs, fmt.Sprintf("%s Aggregate coverage %.2f%% does not match %s (%.2f%%)", outreachGovernanceDocRelPath, aggPct, v100BenchmarkDocRelPath, expectedAggPct))
+	for _, pkg := range v100MeasuredCoreCoveragePackages {
+		wantRow, wantOK := expected.rows[pkg]
+		gotRow, gotOK := got.rows[pkg]
+		if !wantOK || !gotOK {
+			continue
+		}
+		if gotRow.covered != wantRow.covered || gotRow.total != wantRow.total || gotRow.pctText != wantRow.pctText {
+			probs = append(probs, fmt.Sprintf(
+				"%s row for %s (%s%%, %d / %d) does not match %s (%s%%, %d / %d)",
+				outreachGovernanceDocRelPath, pkg, gotRow.pctText, gotRow.covered, gotRow.total,
+				v100BenchmarkDocRelPath, wantRow.pctText, wantRow.covered, wantRow.total,
+			))
+		}
+	}
+	if expected.aggPctText != "" && got.aggPctText != "" && got.aggPctText != expected.aggPctText {
+		probs = append(probs, fmt.Sprintf("%s Aggregate coverage %s%% does not match %s (%s%%)", outreachGovernanceDocRelPath, got.aggPctText, v100BenchmarkDocRelPath, expected.aggPctText))
 	}
 	return probs
 }
 
-func benchmarkReadmeProblems(readme string, expectedAggPct float64, expectedPkgCount int) []string {
+func benchmarkReadmeProblems(readme string, expected coverageSummary, expectedLivePkgCount int) []string {
 	links := markdownLinksOutsideCodeFences(readme)
 	visible := benchmarkVisibleProse(readme)
 
@@ -605,18 +771,41 @@ func benchmarkReadmeProblems(readme string, expectedAggPct float64, expectedPkgC
 	if !links[v010BenchmarkDocRelPath] {
 		probs = append(probs, fmt.Sprintf("README.md must retain Markdown link to historical %s outside code fences", v010BenchmarkDocRelPath))
 	}
-	pkgToken := fmt.Sprintf("%d canonical core", expectedPkgCount)
+	pkgToken := fmt.Sprintf("%d canonical core", expectedLivePkgCount)
 	if !strings.Contains(strings.ToLower(visible), pkgToken) {
-		probs = append(probs, fmt.Sprintf("README.md must document the %d canonical core library packages in visible prose", expectedPkgCount))
+		probs = append(probs, fmt.Sprintf("README.md must document the %d canonical core library packages in visible prose", expectedLivePkgCount))
 	}
 	aggMatches := benchmarkReadmeAggCovRE.FindAllStringSubmatch(visible, -1)
 	if len(aggMatches) == 0 {
-		probs = append(probs, fmt.Sprintf("README.md must cite the aggregate core coverage percentage (`%.2f%%` aggregate) matching %s", expectedAggPct, v100BenchmarkDocRelPath))
+		probs = append(probs, fmt.Sprintf("README.md must cite the aggregate core coverage percentage (`%s%%` aggregate) matching %s", expected.aggPctText, v100BenchmarkDocRelPath))
 	}
 	for _, m := range aggMatches {
-		pct, err := strconv.ParseFloat(m[1], 64)
-		if err != nil || math.Abs(pct-expectedAggPct) > coverageMathTolerancePct {
-			probs = append(probs, fmt.Sprintf("README.md cites aggregate coverage %q%%, which does not match %s (%.2f%%)", m[1], v100BenchmarkDocRelPath, expectedAggPct))
+		if m[1] != expected.aggPctText {
+			probs = append(probs, fmt.Sprintf("README.md cites aggregate coverage %q%%, which does not match %s (%s%%)", m[1], v100BenchmarkDocRelPath, expected.aggPctText))
+		}
+	}
+	if expected.sumTotal > 0 {
+		wantCovered := formatCommaInt(expected.sumCovered)
+		wantTotal := formatCommaInt(expected.sumTotal)
+		stmtMatches := benchmarkReadmeStmtCountRE.FindAllStringSubmatch(visible, -1)
+		if len(stmtMatches) == 0 {
+			probs = append(probs, fmt.Sprintf("README.md must cite exact core statement counts (`%s / %s` statements) matching %s", wantCovered, wantTotal, v100BenchmarkDocRelPath))
+		}
+		for _, m := range stmtMatches {
+			if m[1] != wantCovered || m[2] != wantTotal {
+				probs = append(probs, fmt.Sprintf("README.md cites core statement counts `%s / %s`, which does not match %s (`%s / %s`)", m[1], m[2], v100BenchmarkDocRelPath, wantCovered, wantTotal))
+			}
+		}
+	}
+	if expected.minPctText != "" && expected.maxPctText != "" {
+		rangeMatches := benchmarkReadmeCovRangeRE.FindAllStringSubmatch(visible, -1)
+		if len(rangeMatches) == 0 {
+			probs = append(probs, fmt.Sprintf("README.md must cite exact per-package coverage range (`%s%%`–`%s%%`) matching %s", expected.minPctText, expected.maxPctText, v100BenchmarkDocRelPath))
+		}
+		for _, m := range rangeMatches {
+			if m[1] != expected.minPctText || m[2] != expected.maxPctText {
+				probs = append(probs, fmt.Sprintf("README.md cites per-package coverage range `%s%%`–`%s%%`, which does not match %s (`%s%%`–`%s%%`)", m[1], m[2], v100BenchmarkDocRelPath, expected.minPctText, expected.maxPctText))
+			}
 		}
 	}
 	return probs
@@ -646,7 +835,7 @@ func TestBenchmarkDocs(t *testing.T) {
 	}
 
 	v100Doc := testsupport.ReadRepoText(t, v100BenchmarkDocRelPath)
-	aggPct, pkgCount, v100Probs := v100BenchmarkDocProblems(v100Doc, freshnessRef)
+	summary, v100Probs := v100BenchmarkDocProblems(v100Doc, freshnessRef)
 	for _, p := range v100Probs {
 		t.Error(p)
 	}
@@ -655,7 +844,7 @@ func TestBenchmarkDocs(t *testing.T) {
 	}
 
 	readme := testsupport.ReadRepoText(t, readmeDocRelPath)
-	for _, p := range benchmarkReadmeProblems(readme, aggPct, pkgCount) {
+	for _, p := range benchmarkReadmeProblems(readme, summary, len(ciCoreCoveragePackages)) {
 		t.Error(p)
 	}
 	for _, p := range troubleshootingLinkProblems(repoRoot, readmeDocRelPath, readme) {
@@ -663,21 +852,23 @@ func TestBenchmarkDocs(t *testing.T) {
 	}
 
 	outreach := testsupport.ReadRepoText(t, outreachGovernanceDocRelPath)
-	for _, p := range benchmarkOutreachCoverageProblems(outreach, aggPct) {
+	for _, p := range benchmarkOutreachCoverageProblems(outreach, summary) {
 		t.Error(p)
 	}
-	// Verify links in the coverage section via troubleshootingLinkProblems and
-	// verify every link and GitHub heading anchor across the full outreach doc.
-	if start, end, ok := markdownSectionBounds(outreach, "## Core library test coverage for contrib review"); !ok {
-		t.Errorf("%s is missing section ## Core library test coverage for contrib review", outreachGovernanceDocRelPath)
-	} else {
-		for _, p := range troubleshootingLinkProblems(repoRoot, outreachGovernanceDocRelPath, outreach[start:end]) {
-			t.Error(p)
-		}
-	}
+	// Verify every relative link and GitHub heading anchor across the full
+	// outreach document in one pass (covering the coverage section as well).
 	for _, p := range benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, outreach) {
 		t.Error(p)
 	}
+}
+
+func hasProblemContaining(probs []string, substr string) bool {
+	for _, p := range probs {
+		if strings.Contains(p, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestBenchmarkDocsRejectsMutations(t *testing.T) {
@@ -695,10 +886,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 
 	validV100Doc := strings.Join([]string{
 		"# Pre-v1.0.0 Performance Envelope",
-		"Baseline commit `1d52da94`, Measurement Date: `2026-12-22`, Go toolchain `go1.27.5`, OS/Arch `linux/amd64`, `GOMAXPROCS=24`.",
+		"Baseline commit `1d52da94`, Measurement Date: `2026-12-22`, Go toolchain `go1.27.5`, OS/Arch `linux/amd64`, `GOMAXPROCS=24`, `-benchmem -count=6`.",
 		"Caveat: These offline microbenchmarks and `bqfake` loopback runs do not measure live BigQuery Storage Write API throughput; compare with [v0.4.0-performance-envelope.md](v0.4.0-performance-envelope.md) and [v0.1.0-performance-envelope.md](v0.1.0-performance-envelope.md).",
-		"Reproduce: `go test -run='^$' -bench=. -benchmem -count=6 . ./internal/bigquery ./internal/transform ./internal/protoenc ./internal/redact ./internal/otlpjson`",
-		"Harness: `go run ./cmd/bq-otel-testbench --mode=bqfake`",
+		"Packages: `./internal/bigquery`, `./internal/transform`, `./internal/protoenc`, `./internal/redact`, `./internal/otlpjson`.",
+		"```bash",
+		"go test -run='^$' -bench=. -benchmem -count=6 .",
+		"go run ./cmd/bq-otel-testbench --mode=bqfake",
+		"```",
 		"| Benchmark | ns/op | B/op | allocs/op |",
 		"| `BenchmarkConsumeTraces` | 1 | 1 | 1 |",
 		"| `BenchmarkConsumeLogs` | 1 | 1 | 1 |",
@@ -707,10 +901,22 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `BenchmarkDynamicRoutingAppend` | 1 | 1 | 1 |",
 		"| `BenchmarkMetricRows` | 1 | 1 | 1 |",
 		"### 3.1 Suite A",
+		"| Signal (`pool=4`, `n=5`) | Rows/s |",
+		"| --- | ---: |",
 		"| `traces` | 1 |",
 		"| `logs` | 1 |",
 		"| `metrics` | 1 |",
+		"",
+		"**Exploratory sweep**:",
+		"",
+		"| Signal | Pool | Rows/s |",
+		"| --- | ---: | ---: |",
+		"| `traces` | 1 | 1 |",
+		"| `logs` | 1 | 1 |",
+		"| `metrics` | 1 | 1 |",
 		"### 3.2 Suite B",
+		"| Signal (`pool=4`, `n=5`) | Rows/s |",
+		"| --- | ---: |",
 		"| `traces` | 1 |",
 		"| `logs` | 1 |",
 		"| `metrics` | 1 |",
@@ -736,18 +942,29 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |",
 		"| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |",
 	}, "\n")
-	aggPct, pkgCount, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate)
+	summary, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate)
 	if len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc produced unexpected problems: %v", probs)
 	}
 	// Boundary check: 29 days old is strictly < 30 days and must pass.
-	if _, _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate.AddDate(0, 0, 29)); len(probs) != 0 {
+	if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate.AddDate(0, 0, 29)); len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc at 29-day boundary rejected unexpectedly: %v", probs)
 	}
 
-	// Synthetic CHANGELOG.md release-date freshness anchor tests (read-only).
+	// Hermetic synthetic CHANGELOG.md release-date freshness anchor tests.
 	t.Run("changelog/unreleased_fallback", func(t *testing.T) {
-		ref, err := v100BenchmarkFreshnessRef("# Changelog\n\n## [Unreleased]\n")
+		untaggedChangelog := "# Changelog\n\n## [Unreleased]\n"
+		ref, err := v100BenchmarkFreshnessRef(untaggedChangelog)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ref.Equal(v100BenchmarkReleaseRefDate) {
+			t.Fatalf("got ref %s, want %s", ref.Format(time.DateOnly), v100BenchmarkReleaseRefDate.Format(time.DateOnly))
+		}
+	})
+	t.Run("changelog/commented_and_fenced_v1.0.0_ignored", func(t *testing.T) {
+		untaggedChangelog := "# Changelog\n\n<!-- ## [1.0.0] -->\n```markdown\n## [1.0.0]\n```\n## [Unreleased]\n"
+		ref, err := v100BenchmarkFreshnessRef(untaggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -756,39 +973,63 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		}
 	})
 	t.Run("changelog/v1.0.0_within_30d_passes", func(t *testing.T) {
-		ref, err := v100BenchmarkFreshnessRef("# Changelog\n\n## [1.0.0] - 2027-01-20\n")
+		taggedChangelog := "# Changelog\n\n## [1.0.0] - 2027-01-20\n"
+		ref, err := v100BenchmarkFreshnessRef(taggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, _, probs := v100BenchmarkDocProblems(validV100Doc, ref); len(probs) != 0 {
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); len(probs) != 0 {
 			t.Fatalf("expected 29-day CHANGELOG release anchor to pass, got: %v", probs)
 		}
 	})
 	t.Run("changelog/v1.0.0_stale_2027_02_01_fails", func(t *testing.T) {
-		ref, err := v100BenchmarkFreshnessRef("# Changelog\n\n## [1.0.0] - 2027-02-01\n")
+		taggedChangelog := "# Changelog\n\n## [1.0.0] - 2027-02-01\n"
+		ref, err := v100BenchmarkFreshnessRef(taggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, _, probs := v100BenchmarkDocProblems(validV100Doc, ref); len(probs) == 0 {
-			t.Fatalf("expected stale benchmark doc against CHANGELOG 1.0.0 date 2027-02-01 to fail")
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); !hasProblemContaining(probs, "days old relative to 2027-02-01") {
+			t.Fatalf("expected stale benchmark failure for 2027-02-01, got: %v", probs)
 		}
 	})
 	t.Run("changelog/v1.0.0_exact_30d_fails", func(t *testing.T) {
-		ref, err := v100BenchmarkFreshnessRef("# Changelog\n\n## [1.0.0] - 2027-01-21\n")
+		taggedChangelog := "# Changelog\n\n## [1.0.0] - 2027-01-21\n"
+		ref, err := v100BenchmarkFreshnessRef(taggedChangelog)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if _, _, probs := v100BenchmarkDocProblems(validV100Doc, ref); len(probs) == 0 {
-			t.Fatalf("expected 30-day-old benchmark doc against CHANGELOG 1.0.0 date 2027-01-21 to fail")
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, ref); !hasProblemContaining(probs, "30 days old relative to 2027-01-21") {
+			t.Fatalf("expected 30-day stale benchmark failure for 2027-01-21, got: %v", probs)
 		}
 	})
+	for _, badCL := range []struct {
+		name      string
+		changelog string
+		want      string
+	}{
+		{name: "missing_date", changelog: "# Changelog\n\n## [1.0.0]\n", want: "without a valid ' - YYYY-MM-DD'"},
+		{name: "en_dash", changelog: "# Changelog\n\n## [1.0.0] – 2027-01-10\n", want: "without a valid ' - YYYY-MM-DD'"},
+		{name: "malformed_date", changelog: "# Changelog\n\n## [1.0.0] - 2027-13-40\n", want: "invalid 1.0.0 release date"},
+	} {
+		t.Run("changelog/fail_closed_"+badCL.name, func(t *testing.T) {
+			_, err := v100BenchmarkFreshnessRef(badCL.changelog)
+			if err == nil || !strings.Contains(err.Error(), badCL.want) {
+				t.Fatalf("v100BenchmarkFreshnessRef(%s) = %v, want error containing %q", badCL.name, err, badCL.want)
+			}
+		})
+	}
 
-	validReadme := "11 canonical core library packages (`91.05%` aggregate). See [v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md), [v0.4.0](docs/benchmarks/v0.4.0-performance-envelope.md), and [v0.1.0](docs/benchmarks/v0.1.0-performance-envelope.md)."
-	if probs := benchmarkReadmeProblems(validReadme, aggPct, pkgCount); len(probs) != 0 {
+	validReadme := strings.Join([]string{
+		"11 canonical core library packages (`91.05%` aggregate, `13,737 / 15,087` statements, ranging `84.42%`–`99.01%`).",
+		"Under `-race` (`91.05%` aggregate, `13,737 / 15,087` statements, `84.42%`–`99.01%` per package).",
+		"See [v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md), [v0.4.0](docs/benchmarks/v0.4.0-performance-envelope.md), and [v0.1.0](docs/benchmarks/v0.1.0-performance-envelope.md).",
+	}, "\n")
+	if probs := benchmarkReadmeProblems(validReadme, summary, len(v100MeasuredCoreCoveragePackages)); len(probs) != 0 {
 		t.Fatalf("synthetic validReadme produced unexpected problems: %v", probs)
 	}
 
 	validOutreach := strings.Join([]string{
+		"## Core library test coverage for contrib review",
 		"See [pre-`v1.0.0` report](../benchmarks/v1.0.0-performance-envelope.md).",
 		"| `.` | `90.74%` | `3,363 / 3,706` | `ok` |",
 		"| `./internal/bigquery` | `91.12%` | `2,410 / 2,645` | `ok` |",
@@ -803,130 +1044,210 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |",
 		"| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |",
 	}, "\n")
-	if probs := benchmarkOutreachCoverageProblems(validOutreach, aggPct); len(probs) != 0 {
+	if probs := benchmarkOutreachCoverageProblems(validOutreach, summary); len(probs) != 0 {
 		t.Fatalf("synthetic validOutreach produced unexpected problems: %v", probs)
 	}
 
+	// Verify dated 11-package snapshots stay green if live ciCoreCoveragePackages
+	// grows to 12 packages, while README's live package-count check catches drift.
+	t.Run("decoupled_dated_snapshots_from_live_core_packages", func(t *testing.T) {
+		futureLivePkgs := append(slices.Clone(v100MeasuredCoreCoveragePackages), "./internal/future")
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate); len(probs) != 0 {
+			t.Fatalf("dated v1.0.0 doc unexpectedly failed: %v", probs)
+		}
+		if probs := benchmarkOutreachCoverageProblems(validOutreach, summary); len(probs) != 0 {
+			t.Fatalf("dated outreach snapshot unexpectedly failed: %v", probs)
+		}
+		if probs := benchmarkReadmeProblems(validReadme, summary, len(futureLivePkgs)); !hasProblemContaining(probs, "12 canonical core library packages") {
+			t.Fatalf("expected README live package-count check to require 12 packages, got: %v", probs)
+		}
+	})
+
+	// Verify stripInlineCodeSpans does not pair backticks across blank lines
+	// (both empty "\n\n" and whitespace-only "\n   \n" / "\n\t \n").
+	t.Run("inline_code_does_not_span_blank_lines", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			sep  string
+		}{
+			{name: "empty_blank_line", sep: "\n\n"},
+			{name: "spaces_only_blank_line", sep: "\n   \n"},
+			{name: "tab_and_space_blank_line", sep: "\n\t \n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				text := "Dangling `backtick in paragraph one." + tc.sep + "See [v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md) and another `backtick.\n"
+				links := markdownLinksOutsideCodeFences(text)
+				if !links[v100BenchmarkDocRelPath] {
+					t.Fatalf("expected link in second paragraph to survive unclosed backtick across %q; got %v", tc.sep, links)
+				}
+			})
+		}
+	})
+
 	docMutants := []struct {
-		name   string
-		mutate func(string) string
+		name       string
+		wantSubstr string
+		mutate     func(string) string
 	}{
 		{
-			name:   "missing baseline commit",
-			mutate: func(s string) string { return strings.ReplaceAll(s, "02b5055", "deadbeef") },
+			name:       "missing baseline commit",
+			wantSubstr: "baseline commit 02b5055",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "02b5055", "deadbeef") },
 		},
 		{
-			name:   "missing go version",
-			mutate: func(s string) string { return strings.ReplaceAll(s, "go1.27.5", "go1.x") },
+			name:       "missing go version",
+			wantSubstr: "Go toolchain version go1.27.5",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "go1.27.5", "go1.x") },
 		},
 		{
-			name:   "missing benchmem flag",
-			mutate: func(s string) string { return strings.ReplaceAll(s, "-benchmem", "-bench=. ") },
+			name:       "missing benchmem flag",
+			wantSubstr: "benchmark memory flag (-benchmem)",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "-benchmem", "-bench=. ") },
 		},
 		{
-			name:   "missing offline vs live caveat",
-			mutate: func(s string) string { return strings.ReplaceAll(s, "do not measure live BigQuery", "compare") },
+			name:       "missing offline vs live caveat",
+			wantSubstr: "explicit caveat distinguishing offline",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "do not measure live BigQuery", "compare") },
 		},
 		{
-			name:   "leaks email address",
-			mutate: func(s string) string { return s + "\nowner: engineer@example.com\n" },
+			name:       "leaks email address",
+			wantSubstr: "leaks email address",
+			mutate:     func(s string) string { return s + "\nowner: engineer@example.com\n" },
 		},
 		{
-			name:   "leaks local linux home path",
-			mutate: func(s string) string { return s + "\npath: /home/engineer/tmp\n" },
+			name:       "leaks local linux home path",
+			wantSubstr: "leaks local linux home path",
+			mutate:     func(s string) string { return s + "\npath: /home/engineer/tmp\n" },
 		},
 		{
-			name:   "leaks local macOS home path",
-			mutate: func(s string) string { return s + "\npath: /Users/engineer/tmp\n" },
+			name:       "leaks local macOS home path",
+			wantSubstr: "leaks local macOS home path",
+			mutate:     func(s string) string { return s + "\npath: /Users/engineer/tmp\n" },
 		},
 		{
-			name:   "leaks local Windows home path",
-			mutate: func(s string) string { return s + "\npath: C:\\Users\\engineer\\work\n" },
+			name:       "leaks local Windows home path",
+			wantSubstr: "leaks local Windows home path",
+			mutate:     func(s string) string { return s + "\npath: C:\\Users\\engineer\\work\n" },
 		},
 		{
-			name:   "leaks private hostname",
-			mutate: func(s string) string { return s + "\nhost: devbox.internal\n" },
+			name:       "leaks private hostname",
+			wantSubstr: "leaks private/corporate hostname",
+			mutate:     func(s string) string { return s + "\nhost: devbox.internal\n" },
 		},
 		{
-			name:   "leaks FQDN hostname metadata",
-			mutate: func(s string) string { return s + "\nhost: build-7.eu-west.example.net\n" },
+			name:       "leaks FQDN hostname metadata",
+			wantSubstr: "leaks FQDN hostname metadata",
+			mutate:     func(s string) string { return s + "\nhost: build-7.eu-west.example.net\n" },
 		},
 		{
-			name:   "leaks local scratch directory",
-			mutate: func(s string) string { return s + "\nwork: /tmp/scratch/run1\n" },
+			name:       "leaks local scratch directory",
+			wantSubstr: "leaks local scratch or hidden directory",
+			mutate:     func(s string) string { return s + "\nwork: /tmp/scratch/run1\n" },
 		},
 		{
-			name:   "leaks local hidden directory",
-			mutate: func(s string) string { return s + "\ncache: /var/tmp/.toolcache/out\n" },
+			name:       "leaks local hidden directory",
+			wantSubstr: "leaks local scratch or hidden directory",
+			mutate:     func(s string) string { return s + "\ncache: /var/tmp/.toolcache/out\n" },
 		},
 	}
 	for _, tc := range docMutants {
 		t.Run("doc/"+tc.name, func(t *testing.T) {
-			if probs := benchmarkDocProblems(tc.mutate(validDoc)); len(probs) == 0 {
-				t.Fatalf("benchmarkDocProblems accepted mutant %q", tc.name)
+			probs := benchmarkDocProblems(tc.mutate(validDoc))
+			if !hasProblemContaining(probs, tc.wantSubstr) {
+				t.Fatalf("benchmarkDocProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
 		})
 	}
 
 	v100Mutants := []struct {
-		name   string
-		ref    time.Time
-		mutate func(string) string
+		name       string
+		ref        time.Time
+		wantSubstr string
+		mutate     func(string) string
 	}{
 		{
-			name:   "missing baseline commit",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "1d52da94", "deadbeef") },
+			name:       "missing baseline commit",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "baseline commit 1d52da94",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "1d52da94", "deadbeef") },
 		},
 		{
-			name: "missing measurement date",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "missing measurement date",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "missing an ISO Measurement Date",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "Measurement Date: `2026-12-22`", "Measured recently")
 			},
 		},
 		{
-			name: "measurement date hidden in HTML comment",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "measurement date hidden in HTML comment",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "missing an ISO Measurement Date",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "Measurement Date: `2026-12-22`", "<!-- Measurement Date: `2026-12-22` -->")
 			},
 		},
 		{
-			name:   "invalid measurement date",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "2026-12-22", "2026-13-40") },
+			name:       "invalid measurement date",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "invalid Measurement Date",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "2026-12-22", "2026-13-40") },
 		},
 		{
-			name:   "stale measurement date (30 days old)",
-			ref:    v100BenchmarkReleaseRefDate.AddDate(0, 0, 30),
-			mutate: func(s string) string { return s },
+			name:       "stale measurement date (30 days old)",
+			ref:        v100BenchmarkReleaseRefDate.AddDate(0, 0, 30),
+			wantSubstr: "30 days old",
+			mutate:     func(s string) string { return s },
 		},
 		{
-			name:   "future measurement date",
-			ref:    v100BenchmarkReleaseRefDate.AddDate(0, 0, -1),
-			mutate: func(s string) string { return s },
+			name:       "future measurement date",
+			ref:        v100BenchmarkReleaseRefDate.AddDate(0, 0, -1),
+			wantSubstr: "in the future relative to",
+			mutate:     func(s string) string { return s },
 		},
 		{
-			name:   "missing metrics benchmark",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "BenchmarkConsumeMetrics", "BenchmarkOther") },
+			name:       "missing metrics benchmark",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "BenchmarkConsumeMetrics",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "BenchmarkConsumeMetrics", "BenchmarkOther") },
 		},
 		{
-			name: "missing routing-disabled benchmark",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "missing routing-disabled benchmark",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "BenchmarkSingleDestinationRoutingDisabled",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "BenchmarkSingleDestinationRoutingDisabled", "BenchmarkOther")
 			},
 		},
 		{
-			name:   "missing dynamic routing benchmark",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "BenchmarkDynamicRoutingAppend", "BenchmarkOther") },
+			name:       "missing dynamic routing benchmark",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "BenchmarkDynamicRoutingAppend",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "BenchmarkDynamicRoutingAppend", "BenchmarkOther") },
 		},
 		{
-			name: "covercheck uses unsupported -packages flag",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "covercheck fence wrapped in HTML comment",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "missing a fenced `go run ./tools/internal/covercheck ...`",
+			mutate: func(s string) string {
+				s = strings.Replace(
+					s,
+					"### 5.1 Reproduction Commands\n```bash\ngo run ./tools/internal/covercheck",
+					"### 5.1 Reproduction Commands\n<!--\n```bash\ngo run ./tools/internal/covercheck",
+					1,
+				)
+				return strings.Replace(
+					s,
+					"  ./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```",
+					"  ./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```\n-->",
+					1,
+				)
+			},
+		},
+		{
+			name:       "covercheck uses unsupported -packages flag",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "flag -packages is not one of",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -936,29 +1257,49 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "covercheck uses unknown -bogus flag",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "covercheck uses unknown -bogus flag",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "flag -bogus is not one of",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "-min=80 \\", "-min=80 -bogus=1 \\")
 			},
 		},
 		{
-			name: "covercheck drops core package from positional args",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "covercheck -min below 80 floor",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `has -min="79" below 80.00`,
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "-min=80", "-min=79")
+			},
+		},
+		{
+			name:       "covercheck missing -profile flag",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "must set -profile",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "  -profile=/tmp/core-coverage.out \\\n", "")
+			},
+		},
+		{
+			name:       "covercheck drops core package from positional args",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `missing positional core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "./internal/protoenc ./internal/redact", "./internal/redact")
 			},
 		},
 		{
-			name: "missing core package from coverage table",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "missing core package from coverage table",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `missing canonical core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "| `./internal/protoenc` | `84.42%` | `645 / 764` | `ok` |", "")
 			},
 		},
 		{
-			name: "coverage row hidden in HTML comment",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "coverage row hidden in HTML comment",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `missing canonical core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -968,72 +1309,107 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "core package below 80% floor",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "core package below 80% floor",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "below 80.00% floor",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "`84.42%` | `645 / 764`", "`79.99%` | `611 / 764`")
 			},
 		},
 		{
-			name:   "coverage percentage math mismatch (1 / 3,706)",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "`3,363 / 3,706`", "`1 / 3,706`") },
+			name:       "coverage percentage math mismatch (1 / 3,706)",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "disagrees with 1 / 3706",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "`3,363 / 3,706`", "`1 / 3,706`") },
 		},
 		{
-			name:   "bad aggregate percentage (71.00%)",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "**`91.05%`**", "**`71.00%`**") },
+			name:       "bad aggregate percentage (71.00%)",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "Aggregate coverage 71.00%, below 80.00% floor",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "**`91.05%`**", "**`71.00%`**") },
 		},
 		{
-			name: "duplicate shadowed core package row",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "duplicate shadowed core package row",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `duplicates package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return s + "\n| `./internal/protoenc` | `84.42%` | `645 / 764` | `ok` |\n"
 			},
 		},
 		{
-			name: "missing metrics row in bqfake Suite A",
-			ref:  v100BenchmarkReleaseRefDate,
+			name:       "missing metrics row in Suite A primary n=5 table despite exploratory sweep",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `primary table in "### 3.1 Suite A" is missing bqfake row for signal "metrics"`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "| `metrics` | 1 |", "| `other` | 1 |", 1)
 			},
 		},
 		{
-			name:   "missing offline vs live caveat",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return strings.ReplaceAll(s, "do not measure live BigQuery", "compare") },
+			name:       "entire Suite A primary n=5 table deleted leaving exploratory sweep intact",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `missing primary Markdown table under section "### 3.1 Suite A"`,
+			mutate: func(s string) string {
+				primary := strings.Join([]string{
+					"| Signal (`pool=4`, `n=5`) | Rows/s |",
+					"| --- | ---: |",
+					"| `traces` | 1 |",
+					"| `logs` | 1 |",
+					"| `metrics` | 1 |",
+				}, "\n")
+				return strings.Replace(s, primary, "", 1)
+			},
 		},
 		{
-			name:   "leaks private hostname",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return s + "\nhost: bench-1.internal\n" },
+			name:       "Suite A primary table replaced with non-n=5 header",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: `primary table in "### 3.1 Suite A" must be the n=5 median table`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "| Signal (`pool=4`, `n=5`) | Rows/s |", "| Signal | Pool | Rows/s |", 1)
+			},
 		},
 		{
-			name:   "leaks local home path",
-			ref:    v100BenchmarkReleaseRefDate,
-			mutate: func(s string) string { return s + "\npath: /home/engineer/tmp\n" },
+			name:       "missing offline vs live caveat",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "explicit caveat in visible prose",
+			mutate:     func(s string) string { return strings.ReplaceAll(s, "do not measure live BigQuery", "compare") },
+		},
+		{
+			name:       "leaks private hostname",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "leaks private/corporate hostname",
+			mutate:     func(s string) string { return s + "\nhost: bench-1.internal\n" },
+		},
+		{
+			name:       "leaks local home path",
+			ref:        v100BenchmarkReleaseRefDate,
+			wantSubstr: "leaks local linux home path",
+			mutate:     func(s string) string { return s + "\npath: /home/engineer/tmp\n" },
 		},
 	}
 	for _, tc := range v100Mutants {
 		t.Run("v100/"+tc.name, func(t *testing.T) {
-			if _, _, probs := v100BenchmarkDocProblems(tc.mutate(validV100Doc), tc.ref); len(probs) == 0 {
-				t.Fatalf("v100BenchmarkDocProblems accepted mutant %q", tc.name)
+			_, probs := v100BenchmarkDocProblems(tc.mutate(validV100Doc), tc.ref)
+			if !hasProblemContaining(probs, tc.wantSubstr) {
+				t.Fatalf("v100BenchmarkDocProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
 		})
 	}
 
 	readmeMutants := []struct {
-		name   string
-		mutate func(string) string
+		name       string
+		wantSubstr string
+		mutate     func(string) string
 	}{
 		{
-			name: "missing v1.0.0 link",
+			name:       "missing v1.0.0 link",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "docs/benchmarks/v1.0.0-performance-envelope.md", "docs/other.md")
 			},
 		},
 		{
-			name: "bare backticked v1.0.0 path without markdown link",
+			name:       "bare backticked v1.0.0 path without markdown link",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -1043,7 +1419,8 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "inline-code wrapped v1.0.0 markdown link",
+			name:       "inline-code wrapped v1.0.0 markdown link",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -1053,7 +1430,8 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "HTML-commented v1.0.0 markdown link",
+			name:       "HTML-commented v1.0.0 markdown link",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -1063,7 +1441,8 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "fenced-only v1.0.0 markdown link (backtick)",
+			name:       "fenced-only v1.0.0 markdown link (backtick)",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -1073,7 +1452,8 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "fenced-only v1.0.0 markdown link (tilde)",
+			name:       "fenced-only v1.0.0 markdown link (tilde)",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
 					s,
@@ -1083,19 +1463,57 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			},
 		},
 		{
-			name: "mismatched README aggregate percentage (99.99%)",
+			name:       "mismatched README aggregate percentage (99.99%)",
+			wantSubstr: `cites aggregate coverage "99.99"%`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "`91.05%`", "`99.99%`")
 			},
 		},
 		{
-			name: "missing v0.4.0 link",
+			name:       "mismatched README statement counts (first of two occurrences)",
+			wantSubstr: "cites core statement counts `13,000 / 15,087`, which does not match",
+			mutate: func(s string) string {
+				return strings.Replace(s, "`13,737 / 15,087`", "`13,000 / 15,087`", 1)
+			},
+		},
+		{
+			name:       "missing README statement counts",
+			wantSubstr: "must cite exact core statement counts (`13,737 / 15,087` statements)",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "`13,737 / 15,087` statements", "all statements")
+			},
+		},
+		{
+			name:       "mismatched README min-max range (first of two occurrences)",
+			wantSubstr: "cites per-package coverage range `80.00%`–`99.01%`, which does not match",
+			mutate: func(s string) string {
+				return strings.Replace(s, "`84.42%`–`99.01%`", "`80.00%`–`99.01%`", 1)
+			},
+		},
+		{
+			name:       "missing README min-max range",
+			wantSubstr: "must cite exact per-package coverage range (`84.42%`–`99.01%`)",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "`84.42%`–`99.01%`", "above 80%")
+			},
+		},
+		{
+			name:       "missing canonical core package count",
+			wantSubstr: "11 canonical core library packages",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "11 canonical core", "10 canonical core")
+			},
+		},
+		{
+			name:       "missing v0.4.0 link",
+			wantSubstr: "historical docs/benchmarks/v0.4.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "docs/benchmarks/v0.4.0-performance-envelope.md", "docs/other.md")
 			},
 		},
 		{
-			name: "missing v0.1.0 link",
+			name:       "missing v0.1.0 link",
+			wantSubstr: "historical docs/benchmarks/v0.1.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "docs/benchmarks/v0.1.0-performance-envelope.md", "docs/other.md")
 			},
@@ -1103,36 +1521,56 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range readmeMutants {
 		t.Run("readme/"+tc.name, func(t *testing.T) {
-			if probs := benchmarkReadmeProblems(tc.mutate(validReadme), aggPct, pkgCount); len(probs) == 0 {
-				t.Fatalf("benchmarkReadmeProblems accepted mutant %q", tc.name)
+			probs := benchmarkReadmeProblems(tc.mutate(validReadme), summary, len(v100MeasuredCoreCoveragePackages))
+			if !hasProblemContaining(probs, tc.wantSubstr) {
+				t.Fatalf("benchmarkReadmeProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
 		})
 	}
 
 	outreachMutants := []struct {
-		name   string
-		mutate func(string) string
+		name       string
+		wantSubstr string
+		mutate     func(string) string
 	}{
 		{
-			name: "missing v1.0.0 benchmark link",
+			name:       "renamed coverage heading",
+			wantSubstr: `must keep heading "## Core library test coverage for contrib review"`,
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "## Core library test coverage for contrib review", "## Test coverage")
+			},
+		},
+		{
+			name:       "missing v1.0.0 benchmark link",
+			wantSubstr: "must link ../benchmarks/v1.0.0-performance-envelope.md",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "../benchmarks/v1.0.0-performance-envelope.md", "../other.md")
 			},
 		},
 		{
-			name: "core package below 80% floor",
+			name:       "core package below 80% floor",
+			wantSubstr: "below 80.00% floor",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "`88.18%` | `2,178 / 2,470`", "`75.00%` | `1,853 / 2,470`")
 			},
 		},
 		{
-			name: "missing core package row",
+			name:       "missing core package row",
+			wantSubstr: `missing canonical core package "./internal/transform"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |", "")
 			},
 		},
 		{
-			name: "aggregate mismatch vs v1.0.0 report",
+			name:       "per-row statement drift vs v1.0.0 report",
+			wantSubstr: "row for . (90.74%, 3361 / 3704) does not match",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "`3,363 / 3,706`", "`3,361 / 3,704`")
+			},
+		},
+		{
+			name:       "aggregate mismatch vs v1.0.0 report",
+			wantSubstr: "Aggregate coverage 90.00% does not match",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "**`91.05%`**", "**`90.00%`**")
 			},
@@ -1140,8 +1578,9 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}
 	for _, tc := range outreachMutants {
 		t.Run("outreach/"+tc.name, func(t *testing.T) {
-			if probs := benchmarkOutreachCoverageProblems(tc.mutate(validOutreach), aggPct); len(probs) == 0 {
-				t.Fatalf("benchmarkOutreachCoverageProblems accepted mutant %q", tc.name)
+			probs := benchmarkOutreachCoverageProblems(tc.mutate(validOutreach), summary)
+			if !hasProblemContaining(probs, tc.wantSubstr) {
+				t.Fatalf("benchmarkOutreachCoverageProblems mutant %q: got %v, want substring %q", tc.name, probs, tc.wantSubstr)
 			}
 		})
 	}
@@ -1149,8 +1588,17 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	t.Run("outreach/broken_relative_link_rejected", func(t *testing.T) {
 		repoRoot := testsupport.RepoRoot(t)
 		broken := "See [missing](../benchmarks/does-not-exist.md)."
-		if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, broken); len(probs) == 0 {
-			t.Fatalf("benchmarkRelativeLinkProblems accepted broken relative link")
+		probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, broken)
+		if !hasProblemContaining(probs, "broken link") {
+			t.Fatalf("benchmarkRelativeLinkProblems accepted broken relative link: %v", probs)
+		}
+	})
+	t.Run("outreach/broken_heading_anchor_rejected", func(t *testing.T) {
+		repoRoot := testsupport.RepoRoot(t)
+		broken := "See [bad anchor](../benchmarks/v1.0.0-performance-envelope.md#nonexistent-heading)."
+		probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, broken)
+		if !hasProblemContaining(probs, "missing heading anchor #nonexistent-heading") {
+			t.Fatalf("benchmarkRelativeLinkProblems accepted broken heading anchor: %v", probs)
 		}
 	})
 }

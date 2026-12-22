@@ -517,16 +517,17 @@ exporters:
   UTF-8). Malformed, oversized, or over-depth strings fall back to
   `redaction.blocked_value_patterns` on the raw string. A nested child JSON
   string whose re-encoded output would exceed the nested output-size cap (8x
-  root input, minimum 16 KiB, clamped to the root output cap of 8x
-  `max_json_parse_bytes`) without exhausting the shared arena masks only that
-  nested child string to `redaction.mask_replacement` as a JSON string, leaving
-  outer sibling fields intact. By contrast, exceeding the root output-size cap
-  (8x `max_json_parse_bytes`) or exhausting the shared cumulative JSON scrub
-  arena allocation budget masks the entire root JSON value to
-  `redaction.mask_replacement` as a valid JSON string (discarding outer sibling
-  fields, and potentially firing even without a `blocked_keys` or
-  `blocked_value_patterns` match); dense arrays of partially matching strings
-  still fall back to whole-value masking when the arena is exhausted.
+  root input, minimum 16 KiB, clamped to the root output cap of max(8x
+  `max_json_parse_bytes`, root input + 4 KiB)) without exhausting the shared
+  arena masks only that nested child string to `redaction.mask_replacement` as a
+  JSON string, leaving outer sibling fields intact. By contrast, exceeding the
+  root output-size cap (max(8x `max_json_parse_bytes`, root input + 4 KiB)) or
+  exhausting the shared cumulative JSON scrub arena allocation budget masks the
+  entire root JSON value to `redaction.mask_replacement` as a valid JSON string
+  (discarding outer sibling fields, and potentially firing even without a
+  `blocked_keys` or `blocked_value_patterns` match); dense arrays of partially
+  matching strings still fall back to whole-value masking when the arena is
+  exhausted.
 - **Pattern coverage.** Enabling `redaction.parse_json_strings` never weakens
   `redaction.blocked_value_patterns` relative to raw-string scrubbing, while
   keeping `redaction.blocked_keys` masks, `redaction.pseudonymize_keys` digests,
@@ -1435,9 +1436,11 @@ spans/s, `15,676` logs/s, and `14,558` metric points/s, alongside `0 allocs/op`
 no-match dry-run redaction (`0–8 B/op`), `0` extra allocations on
 `BenchmarkSingleDestinationRoutingDisabled` when dynamic routing is disabled,
 and streaming `protowire` encoders (`24.5x` faster than `dynamicpb` on 100-row
-span transform+encode), while `cmd/bq-otel-testbench` (`make bench-envelope`)
-validates in-process `bqfake` loopback medians (`n=5` sequential `2s` runs at
-`write.stream_pool_size=4`: `64,489` spans/s, `38,568` logs/s, and `23,239`
+span transform+encode), while `cmd/bq-otel-testbench` validates both the
+single-pass `write.stream_pool_size` `1..16` sweep (`make bench-envelope`) and
+the `n=5` sequential `2s` `bqfake` loopback suites documented in §3 of
+[`docs/benchmarks/v1.0.0-performance-envelope.md`](docs/benchmarks/v1.0.0-performance-envelope.md)
+(`write.stream_pool_size=4`: `64,489` spans/s, `38,568` logs/s, and `23,239`
 metric points/s unredacted; `20,930 / 17,439 / 22,215` rows/s under Step-0
 redaction; `24,462` spans/s with `0` failed batches and `99.90%` offload dedup
 under `50%` throttling). Every one of the 11 canonical core library packages
