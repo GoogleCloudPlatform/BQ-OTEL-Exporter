@@ -250,6 +250,10 @@ func v1_0ToV1_1MigrationProblems(doc string) []string {
 		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
 		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'",
 		"bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_logs'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_metrics'",
+		"bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_quarantine'",
 		"COALESCE(is_truncated, FALSE) ASC",
 		"0.3.x",
 		"policy tags",
@@ -313,6 +317,12 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 			old:      "bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
 			rep:      "bq update --set_label otel_schema_minor:1 'my-project:otel_v1.otel_logs'",
 			wantSubs: "bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'",
+		},
+		{
+			name:     "missing_unlabeled_four_label_variant",
+			old:      "bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'",
+			rep:      "bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'",
+			wantSubs: "bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'",
 		},
 		{
 			name:     "missing_auto_create_caveat",

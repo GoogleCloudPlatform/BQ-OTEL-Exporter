@@ -578,7 +578,7 @@ func (v *validator) dedupViewDDLNames() (spans, logs, metrics string) {
 func (v *validator) tableDDLRef(baseDDL, dedupDDL string) string {
 	if v.cfg.Contract == schema.ContractV1_1 {
 		return fmt.Sprintf(
-			"%s plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, %s, and otel_schema_minor label promotion per docs/migration.md#v100--v110",
+			"%s plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, %s, and otel_schema_minor label promotion",
 			baseDDL, dedupDDL,
 		)
 	}
@@ -587,7 +587,7 @@ func (v *validator) tableDDLRef(baseDDL, dedupDDL string) string {
 
 func (v *validator) quarantineDDLRef() string {
 	if v.cfg.Contract == schema.ContractV1_1 {
-		return "QuarantineDDL plus otel_schema_minor label promotion per docs/migration.md#v100--v110"
+		return "QuarantineDDL plus otel_schema_minor label promotion"
 	}
 	return "QuarantineDDL"
 }
@@ -766,7 +766,7 @@ func (v *validator) checkTableSchema(t *tableSpec) {
 	}
 	have, err := schema.FromBigQuery(t.md.Schema)
 	if err != nil {
-		add(StatusFail, "unreadable table schema: "+err.Error(), v.migrateRemediation(t))
+		add(StatusFail, "unreadable table schema: "+err.Error(), v.migrateRemediation(t, nil))
 		return
 	}
 	schemaDiffs := schema.CompatibilityDifferences(t.want, have)
@@ -794,11 +794,15 @@ func (v *validator) checkTableSchema(t *tableSpec) {
 		}
 		allDiffs = append(allDiffs, layoutWarn...)
 		detail := fmt.Sprintf("does not match schema %s: %s", contractVer, summarize(allDiffs, 10))
-		add(StatusFail, detail, v.migrateRemediation(t))
+		var migrateDiffs []string
+		if labelErr == nil {
+			migrateDiffs = schemaDiffs
+		}
+		add(StatusFail, detail, v.migrateRemediation(t, migrateDiffs))
 		return
 	}
 	if labelErr != nil {
-		add(StatusFail, labelErr.Error(), v.migrateRemediation(t))
+		add(StatusFail, labelErr.Error(), v.migrateRemediation(t, nil))
 		return
 	}
 	var allWarnings []string
@@ -1411,23 +1415,25 @@ func (v *validator) createTableRemediation(t *tableSpec) string {
 		t.ddl, "Leave a table this deployment does not use out of the run (--signals, --quarantine=false).")
 }
 
+const v11MigrationGuideURL = schema.MigrationGuideURL + "#v100--v110"
+
 func labelWarningRemediation(t *tableSpec) string {
 	const base = "Ensure otel_schema_* table labels match the target schema contract."
 	if t.contract == schema.ContractV1_1 && t.md != nil {
 		if _, promotable := schema.PromoteSchemaLabelsUpdate(t.md.Labels, t.contract); promotable {
-			return base + " For v1.0.0 to v1.1.0 label promotion, see docs/migration.md#v100--v110."
+			return base + " For v1.0.0 to v1.1.0 label promotion, see " + v11MigrationGuideURL + "."
 		}
 	}
 	return base
 }
 
-func (v *validator) migrateRemediation(t *tableSpec) string {
+func (v *validator) migrateRemediation(t *tableSpec, schemaDiffs []string) string {
 	const inPlaceStem = "Missing NULLABLE or REPEATED columns are added by the exporter at startup when " +
 		"auto_create.tables is true (needs bigquery.tables.update), or by ALTER TABLE ... ADD COLUMN for " +
 		"top-level columns"
 	inPlace := inPlaceStem + "."
-	if t.contract == schema.ContractV1_1 {
-		inPlace = inPlaceStem + " (see docs/migration.md#v100--v110 for the v1.0.0 to v1.1.0 upgrade steps)."
+	if t.contract == schema.ContractV1_1 && slices.Contains(schemaDiffs, "is_truncated is missing") {
+		inPlace = inPlaceStem + " (see " + v11MigrationGuideURL + " for the v1.0.0 to v1.1.0 upgrade steps)."
 	}
 	return fmt.Sprintf("%s Type, mode, and REQUIRED-column differences cannot be changed in place: create a "+
 		"new table from the current DDL (internal/schema %s), copy the rows, and point the exporter at it.", inPlace, t.ddl)
