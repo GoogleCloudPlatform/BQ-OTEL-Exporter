@@ -218,7 +218,7 @@ New Go files start with the same two-line header as the rest of the repository:
 
 The exporter has two compatibility surfaces, and both follow the Collector's
 [beta-tier component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
-as a pre-`v1.0.0` component (currently `development` in `metadata.yaml`):
+as a pre-`v1.0.0` component:
 breaking changes are rare, each one ships with a
 migration path inside this repository, and
 [`docs/migration.md`](docs/migration.md) is that path. Because the contrib
@@ -267,7 +267,7 @@ every run, so the rules below are enforced rather than remembered.
   exported Go struct field on `Config` (or its nested config struct) until
   `v2.0.0` so `./scripts/check_apidiff.sh` stays compatible, switch its tag to
   `mapstructure:"-"` so YAML decoding routes through `deprecatedConfigKeys`,
-  and add a `// Deprecated:` doc comment: while actively deprecated (`N..N+1`),
+  and add a `// Deprecated:` doc comment: from `N` until YAML removal,
   `config_deprecation_test.go` matches exported field names case-insensitively
   against the underscore-stripped YAML leaf under the same parent prefix (or
   via an explicit `retiredGoFields` `"StructType.FieldName"` selector when the
@@ -276,8 +276,9 @@ every run, so the rules below are enforced rather than remembered.
   `configInventoryGolden` and `deprecatedConfigKeys` (so YAML rejects it at
   startup) and keep the retained `mapstructure:"-"` Go field authorized in
   `retiredGoFields` (with `RemovedIn` set) until `v2.0.0`.
-- **Release numbering.** N counts tagged releases of this repository while
-  the component lives here and contrib releases once it has moved.
+- **Release numbering.** N counts tagged releases of this repository until a
+  thin wrapper ships in `opentelemetry-collector-contrib`, and contrib releases
+  once it ships there.
 
 ### Schema changes
 

@@ -783,7 +783,8 @@ func TestRetiredGoFieldsRegistryIsValid(t *testing.T) {
 // after N+2 YAML removal) against either:
 //  1. a unique explicit retiredGoField "StructType.FieldName" selector whose
 //     YAMLKey sits under the exact same parent prefix (and is post-cutoff, with
-//     either an active deprecatedConfigKeys entry or RemovedIn > DeprecatedIn), or
+//     either an active deprecatedConfigKeys entry matching DeprecatedIn or
+//     RemovedIn at least N+2 releases after DeprecatedIn and not still active), or
 //  2. a unique post-cutoff active deprecatedConfigKeys entry under the same
 //     parent prefix whose underscore-stripped leaf matches the Go field name.
 //
@@ -874,8 +875,10 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 		return nil, err
 	}
 
+	registeredByPath := make(map[string]string, len(registered))
 	activeAllowedKeys := make(map[string]struct{})
 	for _, r := range registered {
+		registeredByPath[r.OldPath] = r.DeprecatedIn
 		cmp, err := compareReleases(r.DeprecatedIn, cutoff)
 		if err != nil {
 			return nil, err
@@ -901,7 +904,15 @@ func findUnregisteredDeprecatedDocComments(filename string, src any, registered 
 		if cmp <= 0 {
 			continue
 		}
-		if rf.RemovedIn != "" {
+		actDep, isActive := registeredByPath[rf.YAMLKey]
+		if rf.RemovedIn == "" {
+			if !isActive || actDep != rf.DeprecatedIn {
+				continue
+			}
+		} else {
+			if isActive {
+				continue
+			}
 			dist, err := releaseDistance(rf.DeprecatedIn, rf.RemovedIn)
 			if err != nil {
 				return nil, err
@@ -1492,6 +1503,18 @@ type WriteConfig struct {
 		retiredBadYAMLKey.YAMLKey = "Write..BadKey"
 		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredBadYAMLKey}, nil))
 
+		for _, badGoField := range []string{
+			"QueueSettings",
+			"Config.",
+			".QueueSettings",
+			"Config.queueSettings",
+			"Config.Sub.Field",
+		} {
+			bad := retiredEntry
+			bad.GoField = badGoField
+			require.Error(t, validateRetiredGoFields([]retiredGoField{bad}, nil), "malformed GoField %q must fail", badGoField)
+		}
+
 		retiredStillActive := retiredEntry
 		require.Error(t, validateRetiredGoFields([]retiredGoField{retiredStillActive}, []deprecatedConfigKey{postV1Rule}))
 
@@ -1525,7 +1548,8 @@ type WriteConfig struct {
 		// Go field identifier differing from YAML leaf (for example
 		// Config.QueueSettings -> sending_queue, Config.BackOffConfig ->
 		// retry_on_failure) fails without an explicit GoField selector and
-		// passes with one both during N..N+1 and after N+2 YAML removal.
+		// passes with one both from N until YAML removal and after N+2 YAML
+		// removal.
 		mismatchSrc := `package bigqueryexporter
 type Config struct {
 	// Deprecated: use new queue settings; retained for Go API compatibility until v2.0.0.
@@ -1544,6 +1568,37 @@ type Config struct {
 		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRule}, []retiredGoField{queueSelectorActive}, "v1.0.0")
 		require.NoError(t, err)
 		assert.Empty(t, got, "mismatched Go field name must pass when bound via explicit retiredGoField selector to an active post-v1.0.0 rule")
+
+		// Active selector with mismatched DeprecatedIn or orphaned RemovedIn == ""
+		// must fail closed in findUnregisteredDeprecatedDocComments as well.
+		queueSelectorMismatchedDep := queueSelectorActive
+		queueSelectorMismatchedDep.DeprecatedIn = "v1.2.0"
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRule}, []retiredGoField{queueSelectorMismatchedDep}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "active retiredGoField with mismatched DeprecatedIn must fail closed in AST scan")
+
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, nil, []retiredGoField{queueSelectorActive}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "orphaned active retiredGoField (RemovedIn == \"\") must fail closed in AST scan")
+
+		// RemovedIn != "" overlapping registered (whether post-cutoff or <= cutoff)
+		// must fail closed in findUnregisteredDeprecatedDocComments.
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRule}, []retiredGoField{queueSelectorRemoved}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "removed retiredGoField still overlapping post-cutoff registered rule must fail closed")
+
+		queueRuleAtCutoff := queueRule
+		queueRuleAtCutoff.DeprecatedIn = "v1.0.0"
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, []deprecatedConfigKey{queueRuleAtCutoff}, []retiredGoField{queueSelectorRemoved}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "removed retiredGoField still overlapping <=cutoff registered rule must fail closed")
+
+		// Two retiredGoFields sharing the same GoField selector and parent
+		// prefix must fail closed as ambiguous.
+		queueSelectorAmbiguous := retiredGoField{YAMLKey: "legacy_queue", GoField: "Config.QueueSettings", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"}
+		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, nil, []retiredGoField{queueSelectorRemoved, queueSelectorAmbiguous}, "v1.0.0")
+		require.NoError(t, err)
+		require.Len(t, got, 1, "ambiguous retiredGoFields sharing selector and parent prefix must fail closed")
 
 		require.NoError(t, validateRetiredGoFields([]retiredGoField{queueSelectorRemoved}, nil))
 		got, err = findUnregisteredDeprecatedDocComments("ignored_mismatch.go", mismatchSrc, nil, []retiredGoField{queueSelectorRemoved}, "v1.0.0")

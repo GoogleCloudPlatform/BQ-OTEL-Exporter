@@ -10,7 +10,7 @@ two compatibility surfaces:
 
 Both follow the Collector's
 [beta-tier component stability rules](https://github.com/open-telemetry/opentelemetry-collector/blob/main/docs/component-stability.md#beta)
-as a pre-`v1.0.0` component (currently `development` in `metadata.yaml`). The
+as a pre-`v1.0.0` component. The
 policies themselves are summarised in
 [`CONTRIBUTING.md`](../CONTRIBUTING.md); this page carries the migration
 steps for each concrete change. [`docs/config-inventory.md`](config-inventory.md)

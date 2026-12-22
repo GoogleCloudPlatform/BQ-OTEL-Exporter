@@ -296,33 +296,37 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 	}
 
 	t.Run("rejects_mutations", func(t *testing.T) {
-		// Use a hermetic pre-freeze golden baseline so tagging ## [1.0.0] and
-		// graduating a settled experimental key to stable (or retiring a
-		// transport key at N+2) in live configInventoryGolden never breaks these
-		// mutation tests.
+		// Use hermetic pre-freeze golden, inventory, and metadata fixtures so
+		// tagging ## [1.0.0], graduating a settled experimental key to stable,
+		// retiring a transport key at N+2, or promoting AIMD metric stability
+		// in live repo files never breaks these mutation tests.
 		baseGolden := syntheticV100Golden()
+		baseInv := syntheticSettledInventoryDoc()
+		baseMeta := syntheticSettledMetadataYAML()
+		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, false))
+		require.Empty(t, checkSettledExperimentalPolicy(baseGolden, baseInv, baseMeta, true))
 
 		ungraduated := maps.Clone(baseGolden)
 		ungraduated["write.compression"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs := checkSettledExperimentalPolicy(ungraduated, invText, metaYAML, false)
+		errs := checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
 		extraPreFreezeExperimental := maps.Clone(baseGolden)
 		extraPreFreezeExperimental["write.max_row_bytes"] = configKeyGolden{Since: "v0.0.1", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML, false)
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
 
 		extraV050Experimental := maps.Clone(baseGolden)
 		extraV050Experimental["write.unlisted_v050_knob"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV050Experimental, invText, metaYAML, false)
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
 
 		extraV100Experimental := maps.Clone(baseGolden)
 		extraV100Experimental["write.unlisted_v100_knob"] = configKeyGolden{Since: "v1.0.0", Stability: stabilityExperimental}
-		errs = checkSettledExperimentalPolicy(extraV100Experimental, invText, metaYAML, false)
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
 
@@ -331,13 +335,13 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		// the GA freeze counts cannot drift.
 		silentlyGraduatedRouting := maps.Clone(baseGolden)
 		silentlyGraduatedRouting["routing.max_destinations"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
-		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML, false)
+		errs = checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.max_destinations")
 
 		retiredTransport := maps.Clone(baseGolden)
 		delete(retiredTransport, "write.compression")
-		errs = checkSettledExperimentalPolicy(retiredTransport, invText, metaYAML, false)
+		errs = checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
@@ -345,83 +349,86 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 		// keys to stable and retiring a transport key post-N+2 are both
 		// permitted, while non-allowlisted <=v1.0.0 keys remain forbidden from
 		// becoming experimental.
-		assert.Empty(t, checkSettledExperimentalPolicy(silentlyGraduatedRouting, invText, metaYAML, true))
-		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, invText, metaYAML, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(silentlyGraduatedRouting, baseInv, baseMeta, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(retiredTransport, baseInv, baseMeta, true))
 
 		postGAEvolved := maps.Clone(baseGolden)
 		postGAEvolved["routing.idle_ttl"] = configKeyGolden{Since: "v0.5.0", Stability: stabilityStable}
 		delete(postGAEvolved, "write.compression")
-		assert.Empty(t, checkSettledExperimentalPolicy(postGAEvolved, invText, metaYAML, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(postGAEvolved, baseInv, baseMeta, true))
 
-		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, invText, metaYAML, true)
+		errs = checkSettledExperimentalPolicy(extraPreFreezeExperimental, baseInv, baseMeta, true)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.max_row_bytes")
-		errs = checkSettledExperimentalPolicy(ungraduated, invText, metaYAML, true)
+		errs = checkSettledExperimentalPolicy(extraV050Experimental, baseInv, baseMeta, true)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v050_knob")
+		errs = checkSettledExperimentalPolicy(extraV100Experimental, baseInv, baseMeta, true)
+		require.NotEmpty(t, errs)
+		assert.ErrorContains(t, errors.Join(errs...), "write.unlisted_v100_knob")
+		errs = checkSettledExperimentalPolicy(ungraduated, baseInv, baseMeta, true)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.compression")
 
 		futurePatchExperimental := maps.Clone(baseGolden)
 		futurePatchExperimental["write.future_patch_knob"] = configKeyGolden{Since: "v1.0.1", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML, false))
-		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, invText, metaYAML, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, false))
+		assert.Empty(t, checkSettledExperimentalPolicy(futurePatchExperimental, baseInv, baseMeta, true))
 
 		futureExperimental := maps.Clone(baseGolden)
 		futureExperimental["write.future_tuning_knob"] = configKeyGolden{Since: "v1.1.0", Stability: stabilityExperimental}
-		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML, false))
-		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, invText, metaYAML, true))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, false))
+		assert.Empty(t, checkSettledExperimentalPolicy(futureExperimental, baseInv, baseMeta, true))
 
 		// Mutate only inside the "- `experimental`:" and "- `stable`:" bullets so
 		// table rows and intro prose cannot mask missing rationale or migration clauses.
-		bulletDroppedAIMD := mutateStabilityBullet(t, invText, stabilityExperimental, "AIMD", "adaptive")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedAIMD, metaYAML, false)
+		bulletDroppedAIMD := mutateStabilityBullet(t, baseInv, stabilityExperimental, "AIMD", "adaptive")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedAIMD, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "AIMD")
 
-		bulletDroppedMigration := mutateStabilityBullet(t, invText, stabilityExperimental, "docs/migration.md", "CHANGELOG.md")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedMigration, metaYAML, false)
+		bulletDroppedMigration := mutateStabilityBullet(t, baseInv, stabilityExperimental, "docs/migration.md", "CHANGELOG.md")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedMigration, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "docs/migration.md")
 
-		bulletDroppedNPlus2 := mutateStabilityBullet(t, invText, stabilityExperimental, "N+2", "N+1")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedNPlus2, metaYAML, false)
+		bulletDroppedNPlus2 := mutateStabilityBullet(t, baseInv, stabilityExperimental, "N+2", "N+1")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedNPlus2, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "N+2")
 
-		bulletDroppedRoutingKey := mutateStabilityBullet(t, invText, stabilityExperimental, "`routing.idle_ttl`", "`routing.removed`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingKey, metaYAML, false)
+		bulletDroppedRoutingKey := mutateStabilityBullet(t, baseInv, stabilityExperimental, "`routing.idle_ttl`", "`routing.removed`")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletDroppedRoutingKey, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "routing.idle_ttl")
 
-		bulletReintroducedOnlySix := mutateStabilityBullet(t, invText, stabilityExperimental, "17 keys remain `experimental` at `v1.0.0`", "only the six `write.backpressure.*` AIMD keys remain `experimental`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletReintroducedOnlySix, metaYAML, false)
+		bulletReintroducedOnlySix := mutateStabilityBullet(t, baseInv, stabilityExperimental, "17 keys remain `experimental` at `v1.0.0`", "only the six `write.backpressure.*` AIMD keys remain `experimental`")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletReintroducedOnlySix, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "only the six")
 
-		bulletWrongCount18 := mutateStabilityBullet(t, invText, stabilityExperimental, "Exactly 17 keys remain `experimental` at `v1.0.0`", "Exactly 18 keys remain `experimental` at `v1.0.0`")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletWrongCount18, metaYAML, false)
+		bulletWrongCount18 := mutateStabilityBullet(t, baseInv, stabilityExperimental, "Exactly 17 keys remain `experimental` at `v1.0.0`", "Exactly 18 keys remain `experimental` at `v1.0.0`")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletWrongCount18, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "Exactly 17 keys remain `experimental` at `v1.0.0`")
 
-		bulletCorruptedMetric := mutateStabilityBullet(t, invText, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
-		errs = checkSettledExperimentalPolicy(baseGolden, bulletCorruptedMetric, metaYAML, false)
+		bulletCorruptedMetric := mutateStabilityBullet(t, baseInv, stabilityExperimental, "exporter_bigquery_backpressure_level", "exporter_bigquery_bogus_metric")
+		errs = checkSettledExperimentalPolicy(baseGolden, bulletCorruptedMetric, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
-		stableRevertedToBeta := mutateStabilityBullet(t, invText, stabilityStable, "within the `v1.x` line", "within the beta line")
-		errs = checkSettledExperimentalPolicy(baseGolden, stableRevertedToBeta, metaYAML, false)
+		stableRevertedToBeta := mutateStabilityBullet(t, baseInv, stabilityStable, "within the `v1.x` line", "within the beta line")
+		errs = checkSettledExperimentalPolicy(baseGolden, stableRevertedToBeta, baseMeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "within the beta line")
 
-		metaBeta := strings.Replace(metaYAML, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
-		require.NotEqual(t, metaYAML, metaBeta)
-		errs = checkSettledExperimentalPolicy(baseGolden, invText, metaBeta, false)
+		metaBeta := strings.Replace(baseMeta, "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: development", "    exporter_bigquery_backpressure_level:\n      enabled: true\n      stability: beta", 1)
+		require.NotEqual(t, baseMeta, metaBeta)
+		errs = checkSettledExperimentalPolicy(baseGolden, baseInv, metaBeta, false)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "exporter_bigquery_backpressure_level")
 
-		staleReadme := strings.Replace(docBodies["README.md"], "`write.stream_pool_size` (`1..16`, default `1`)", "`write.stream_pool_size` (`1..16`, default `1`, experimental)", 1)
-		if staleReadme == docBodies["README.md"] {
-			staleReadme = docBodies["README.md"] + "\n- `write.stream_pool_size` (`1..16`, default `1`, experimental)\n"
-		}
+		staleReadme := "- `write.stream_pool_size` (`1..16`, default `1`, experimental)\n"
 		errs = checkNoGraduatedExperimentalLabels("README.md", staleReadme)
 		require.NotEmpty(t, errs)
 		assert.ErrorContains(t, errors.Join(errs...), "write.stream_pool_size")
@@ -465,6 +472,14 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 				name: "prerelease_rc_tag",
 				doc:  "# Changelog\n## [1.0.0-rc.1] - 2027-01-15\n",
 			},
+			{
+				name: "mismatched_tilde_does_not_close_backtick_fence",
+				doc:  "# Changelog\n```markdown\n~~~\n## [1.0.0] - 2027-01-15\n```\n",
+			},
+			{
+				name: "kelvin_and_ohm_unicode_inside_pre_block",
+				doc:  "# Changelog\n\u212aa<PRE>\n## [1.0.0] - 2027-01-15\n\u2126</PRE>\n",
+			},
 		}
 		for _, tc := range untaggedCases {
 			assert.False(t, hasTaggedV100Release(tc.doc), tc.name)
@@ -501,6 +516,22 @@ func TestConfigInventoryBetaStabilitySettled(t *testing.T) {
 			{
 				name: "tab_indented_fence_does_not_open_fence",
 				doc:  "# Changelog\n\t```yaml\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "space_tab_indented_fence_does_not_open_fence",
+				doc:  "# Changelog\n \t```yaml\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "three_spaces_tab_indented_fence_does_not_open_fence",
+				doc:  "# Changelog\n   \t```yaml\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "kelvin_and_ohm_unicode_closed_pre_block",
+				doc:  "# Changelog\n\u212aa<PRE>\nignored\n\u2126</PRE>\n## [1.0.0] - 2027-01-15\n",
+			},
+			{
+				name: "kelvin_unicode_before_heading",
+				doc:  "# Changelog\n\u212aa\n## [1.0.0] - 2027-01-15\n",
 			},
 		}
 		for _, tc := range taggedCases {
@@ -648,33 +679,97 @@ func syntheticV100Golden() map[string]configKeyGolden {
 	return g
 }
 
+func syntheticSettledInventoryDoc() string {
+	var v050List []string
+	for _, k := range settledV050ExperimentalKeys {
+		v050List = append(v050List, "`"+k+"`")
+	}
+	return strings.Join([]string{
+		"# Configuration inventory",
+		"",
+		"- **Stability** is one of:",
+		"  - `stable`: the key keeps its meaning and its default within the `v1.x` line.",
+		"  - `experimental`: a tuning knob or opt-in feature whose default, bounds, or output format may change.",
+		"    Exactly 17 keys remain `experimental` at `v1.0.0`: the six `write.backpressure.*` AIMD keys",
+		"    alongside `development` instruments in `metadata.yaml` (`exporter_bigquery_backpressure_events`,",
+		"    `exporter_bigquery_backpressure_level`, `exporter_bigquery_effective_request_bytes`), plus the 11",
+		"    `v0.5.0` opt-in keys (" + strings.Join(v050List, ", ") + "). Names follow `N+2` releases and",
+		"    six months deprecation protection in [`docs/migration.md`](migration.md#configuration-keys).",
+		"",
+	}, "\n")
+}
+
+func syntheticSettledMetadataYAML() string {
+	return strings.Join([]string{
+		"telemetry:",
+		"  metrics:",
+		"    exporter_bigquery_backpressure_events:",
+		"      enabled: true",
+		"      stability: development",
+		"    exporter_bigquery_backpressure_level:",
+		"      enabled: true",
+		"      stability: development",
+		"    exporter_bigquery_effective_request_bytes:",
+		"      enabled: true",
+		"      stability: development",
+		"",
+	}, "\n")
+}
+
 // leadingFenceRun reports a CommonMark §4.5 opening/closing fence run (at most
-// 3 leading spaces, never 4+ spaces or a leading tab) and the remainder after
-// the fence characters. Keep in exact parity with tools/repocheck/migration_docs_test.go.
+// 3 leading spaces, never 4+ spaces or any tab in the leading indentation) and
+// the remainder after the fence characters. Keep in exact parity with
+// tools/repocheck/migration_docs_test.go.
 func leadingFenceRun(line string) (byte, int, string) {
-	if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+		if indent > 3 {
+			return 0, 0, ""
+		}
+	}
+	rest := line[indent:]
+	if rest == "" || (rest[0] != '`' && rest[0] != '~') {
 		return 0, 0, ""
 	}
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || (trimmed[0] != '`' && trimmed[0] != '~') {
-		return 0, 0, ""
-	}
-	ch := trimmed[0]
+	ch := rest[0]
 	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
+	for n < len(rest) && rest[n] == ch {
 		n++
 	}
 	if n < 3 {
 		return 0, 0, ""
 	}
-	return ch, n, trimmed[n:]
+	return ch, n, rest[n:]
+}
+
+// asciiLower lowercases ASCII A-Z byte-for-byte so len(asciiLower(s)) == len(s)
+// for every UTF-8 input (including multi-byte runes whose Unicode lowercase
+// changes byte length, such as U+212A Kelvin sign). Keep in exact parity with
+// tools/repocheck/migration_docs_test.go.
+func asciiLower(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
 }
 
 // advanceMarkdownBlockState updates HTML-comment and <pre> block state across
 // one line outside fenced code blocks, skipping matched inline backtick code
 // spans so literal `<!--` or `<pre>` tokens in prose do not blind later lines.
+// Keep in exact parity with tools/repocheck/migration_docs_test.go.
 func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
-	lower := strings.ToLower(line)
+	lower := asciiLower(line)
 	for i := 0; i < len(line); {
 		if inHTMLComment {
 			end := strings.Index(line[i:], "-->")
@@ -727,7 +822,7 @@ func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (boo
 			i += 4
 			continue
 		}
-		if strings.HasPrefix(lower[i:], "<pre") && (i+4 == len(lower) || lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
+		if strings.HasPrefix(lower[i:], "<pre") && i+4 < len(lower) && (lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
 			if gt := strings.IndexByte(lower[i+4:], '>'); gt >= 0 {
 				inPreBlock = true
 				i += 4 + gt + 1
@@ -1560,6 +1655,14 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 				name: "tab_indented_fence_does_not_hide_section_reset",
 				doc:  "## Deprecated keys\n\t```yaml\n## Notes\nMentions `write.legacy_pool_size`.\n",
 			},
+			{
+				name: "space_tab_indented_fence_does_not_hide_section_reset",
+				doc:  "## Deprecated keys\n \t```yaml\n## Notes\nMentions `write.legacy_pool_size`.\n",
+			},
+			{
+				name: "space_tab_indented_heading",
+				doc:  " \t## Deprecated keys\nMentions `write.legacy_pool_size`.\n",
+			},
 		} {
 			errs = checkDocumentedConfigKeys(live, retiredRules, "inventory.md", tc.doc)
 			require.Len(t, errs, 1, tc.name)
@@ -1638,7 +1741,12 @@ func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []depre
 			}
 			continue
 		}
-		if !inHTMLComment && !inPreBlock && !strings.HasPrefix(line, "    ") && !strings.HasPrefix(line, "\t") {
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		isIndentedCode := indent >= 4 || (indent < len(line) && line[indent] == '\t')
+		if !inHTMLComment && !inPreBlock && !isIndentedCode {
 			if strings.HasPrefix(trimmed, "# ") {
 				inDeprecatedSection = false
 			} else if strings.HasPrefix(trimmed, "## ") {

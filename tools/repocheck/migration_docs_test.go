@@ -379,22 +379,25 @@ func extractPolicySectionAndExperimentalPara(doc string) (policyNorm, expPara st
 }
 
 // v050OpenEndedAnchorRe matches an open-ended v0.5.0 release-range qualifier
-// ("+", "or/and later", "or/and newer", "and above", "or higher",
-// "or a/any later", "and subsequent", "onward(s)",
-// "since/after/as of/starting in|at|from|with/>= v0.5.0", or "from v0.5.0 on").
-// hasOpenEndedV050ExperimentalClaim splits text into sentences (preserving
-// dots inside version numbers such as v1.0.0) and contrast clauses, flagging
-// any sentence that combines an open-ended v0.5.0 anchor with an unnegated
-// mention of "experimental" so a negation in one clause cannot mask a
+// ("+", "or/and later", "or/and newer", "and above", "or higher", "and/or beyond",
+// "or a/any later|newer|subsequent", "and subsequent", "onward(s)", "forward(s)",
+// "since/after/as of/starting|beginning in|at|from|with/>= v0.5.0",
+// "post-v0.5.0|v0.5.x", or "from v0.5.0 on").
+// hasOpenEndedV050ExperimentalClaim strips Markdown backticks, splits text into
+// sentences (preserving dots inside version numbers, dotted config keys, and
+// wildcards such as routing.*), carries an open-ended v0.5.0 anchor across `;`
+// only when the following clause starts with a back-reference, and splits
+// contrast clauses so a negation in one clause cannot mask an unnegated
 // permissive experimental claim in another clause of the same sentence.
 var (
 	v050OpenEndedAnchorRe = regexp.MustCompile(
-		`(?i)(?:(?:\bsince|\bafter|\bas\s+of|\bstarting\s+(?:in|at|from|with)|>=)\s+v0\.5\.[0x]\b|\bfrom\s+v0\.5\.[0x]\b\s*(?:\+|(?:or|and)\s+(?:later|newer|above|higher|subsequent)\b|or\s+(?:a|any)\s+later\b|onwards?\b|\bon\b)|\bv0\.5\.[0x](?:\+|\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent)\b|or\s+(?:a|any)\s+later\b|onwards?\b)))`,
+		`(?i)(?:(?:\bsince|\bafter|\bas\s+of|\b(?:starting|beginning)\s+(?:in|at|from|with))\s+v0\.5\.[0x]\b|>=\s*v0\.5\.[0x]\b|\bpost-v0\.5\.[0x]\b|\bfrom\s+v0\.5\.[0x]\b\s*(?:\+|(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b|\bon\b)|\bv0\.5\.[0x](?:\+|\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b)))`,
 	)
+	v050BackrefStartRe         = regexp.MustCompile(`(?i)^\s*(?:(?:and|but|however|so|therefore|consequently|instead),?\s+)?(?:they|these|those|such)\b`)
 	v050ClauseSplitRe          = regexp.MustCompile(`(?i),?\s+(?:but|while|whereas|however|yet|although|though|except|unless)\b`)
 	v050ExperimentalWordRe     = regexp.MustCompile(`(?i)\bexperimental\b`)
 	v050ExperimentalNegationRe = regexp.MustCompile(
-		`(?i)(?:\bno\b[^,]*?\b(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
+		`(?i)(?:\bno\s+(?:new\s+|other\s+|such\s+|additional\s+)?(?:keys?|options?|settings?|fields?)(?:\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=\s*|post-)v[0-9]+\.[0-9]+\.[0-9x]\+?(?:\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)|or\s+(?:a|any)\s+(?:later|newer|subsequent)|(?:on|for)wards?|on))?)?\s+(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
 	)
 )
 
@@ -407,13 +410,14 @@ func splitSentencesPreservingVersions(text string) []string {
 	start := 0
 	for i := 0; i < len(text); i++ {
 		switch text[i] {
-		case '\n', ';':
+		case '\n':
 			out = append(out, text[start:i])
 			start = i + 1
 		case '.':
 			// Preserve dots inside version numbers (v0.5.0, v0.5.x),
-			// dotted config keys (write.backpressure.enabled), and filenames.
-			if i+1 >= len(text) || !isIdentByte(text[i+1]) {
+			// dotted config keys (write.backpressure.enabled), wildcards
+			// (routing.*), and filenames.
+			if i+1 >= len(text) || (!isIdentByte(text[i+1]) && text[i+1] != '*') {
 				out = append(out, text[start:i])
 				start = i + 1
 			}
@@ -426,17 +430,31 @@ func splitSentencesPreservingVersions(text string) []string {
 }
 
 func hasOpenEndedV050ExperimentalClaim(text string) bool {
-	for _, sentence := range splitSentencesPreservingVersions(text) {
-		if !v050OpenEndedAnchorRe.MatchString(sentence) {
-			continue
-		}
-		for _, clause := range v050ClauseSplitRe.Split(sentence, -1) {
-			prevEnd := 0
-			for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
-				seg := clause[prevEnd:loc[1]]
-				prevEnd = loc[1]
-				if !v050ExperimentalNegationRe.MatchString(seg) {
-					return true
+	cleaned := strings.ReplaceAll(text, "`", "")
+	for _, sentence := range splitSentencesPreservingVersions(cleaned) {
+		parts := strings.Split(sentence, ";")
+		carriedAnchor := false
+		for idx, part := range parts {
+			hasAnchor := v050OpenEndedAnchorRe.MatchString(part)
+			switch {
+			case hasAnchor:
+				carriedAnchor = true
+			case idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part):
+				hasAnchor = true
+			default:
+				carriedAnchor = false
+			}
+			if !hasAnchor {
+				continue
+			}
+			for _, clause := range v050ClauseSplitRe.Split(part, -1) {
+				prevEnd := 0
+				for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
+					seg := clause[prevEnd:loc[1]]
+					prevEnd = loc[1]
+					if !v050ExperimentalNegationRe.MatchString(seg) {
+						return true
+					}
 				}
 			}
 		}
@@ -661,6 +679,8 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Since v0.5.0, keys must not start as experimental.",
 			"No key added since v0.5.0 may start as experimental.",
 			"Keys added since v0.5.0 must be stable, not experimental.",
+			"Keys added in `v0.5.0+` may not start as `experimental`.",
+			"Keys added since `v0.5.0` are stable; they may not start as `experimental`.",
 		} {
 			if hasOpenEndedV050ExperimentalClaim(okSentence) {
 				t.Errorf("hasOpenEndedV050ExperimentalClaim falsely matched valid sentence %q", okSentence)
@@ -668,10 +688,18 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 		}
 		for _, badSentence := range []string{
 			"Keys added since v0.5.0 may start as experimental.",
+			"Keys added in `v0.5.0` or later start as `experimental`.",
+			"Keys introduced since `v0.5.0` start as `experimental`.",
 			"Keys added in v0.5.0+ start as experimental.",
 			"A key added in v0.5.0+ starts as experimental.",
 			"Keys from v0.5.0 or later may be experimental.",
 			"Keys from v0.5.0 onwards (including v1.0.0) may be experimental.",
+			"Keys from v0.5.0 forward may be experimental.",
+			"Keys in v0.5.0 forwards may start as experimental.",
+			"Keys in v0.5.0 and beyond may start as experimental.",
+			"Keys from v0.5.0 or beyond may start as experimental.",
+			"Keys in v0.5.0 or any subsequent release may start as experimental.",
+			"Keys in v0.5.0 or any newer release may start as experimental.",
 			"An option from v0.5.0 on begins as experimental.",
 			"Keys introduced in v0.5.0 and later may start as experimental.",
 			"Keys added in v0.5.0 or newer may start as experimental.",
@@ -680,9 +708,25 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Starting in v0.5.0, new keys may start as experimental.",
 			"Starting at v0.5.0, new keys may start as experimental.",
 			"Starting from v0.5.0, new keys may start as experimental.",
+			"Beginning with v0.5.0, new keys may start as experimental.",
+			"Beginning in v0.5.0, new keys may start as experimental.",
+			"Beginning at v0.5.0, new keys may start as experimental.",
+			"Beginning from v0.5.0, new keys may start as experimental.",
 			"Keys >= v0.5.0 may be experimental.",
+			"Keys >=v0.5.0 may be experimental.",
+			"Post-v0.5.0 keys may start as experimental.",
+			"Post-v0.5.x keys may start as experimental.",
 			"Keys added in v0.5.x or later may be experimental.",
 			"Keys added since v0.5.0 such as write.backpressure.enabled may start as experimental.",
+			"Keys added since v0.5.0 such as routing.* may start as experimental.",
+			"Keys added since v0.5.0 have no stability guarantee and may start as experimental.",
+			"Since v0.5.0, keys with no default may start as experimental.",
+			"No key was removed since v0.5.0 but new keys may start as experimental.",
+			"No key was removed since v0.5.0 and new keys may start as experimental.",
+			"Keys added since v0.5.0 are not frozen; they may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; these keys may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; those may start as experimental.",
+			"Keys added since v0.5.0 are opt-in; such keys may start as experimental.",
 			"Keys from v0.5.0 or later are not guaranteed stable and may start as experimental.",
 			"Keys from v0.5.0 or later may start as experimental, while no other key may be experimental.",
 			"Keys added since v0.5.0 may start as experimental, whereas earlier keys cannot be experimental.",
@@ -785,25 +829,30 @@ func extractH3Section(doc, heading string) (string, bool) {
 }
 
 // leadingFenceRun reports a CommonMark §4.5 opening/closing fence run (at most
-// 3 leading spaces, never 4+ spaces or a leading tab) and the remainder after
-// the fence characters. Keep in exact parity with config_inventory_test.go.
+// 3 leading spaces, never 4+ spaces or any tab in the leading indentation) and
+// the remainder after the fence characters. Keep in exact parity with
+// config_inventory_test.go.
 func leadingFenceRun(line string) (byte, int, string) {
-	if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+	indent := 0
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+		if indent > 3 {
+			return 0, 0, ""
+		}
+	}
+	rest := line[indent:]
+	if rest == "" || (rest[0] != '`' && rest[0] != '~') {
 		return 0, 0, ""
 	}
-	trimmed := strings.TrimSpace(line)
-	if trimmed == "" || (trimmed[0] != '`' && trimmed[0] != '~') {
-		return 0, 0, ""
-	}
-	ch := trimmed[0]
+	ch := rest[0]
 	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
+	for n < len(rest) && rest[n] == ch {
 		n++
 	}
 	if n < 3 {
 		return 0, 0, ""
 	}
-	return ch, n, trimmed[n:]
+	return ch, n, rest[n:]
 }
 
 func markdownHeadingAnchors(doc string) map[string]struct{} {
@@ -854,12 +903,33 @@ const (
 
 var changelogV1_0_0HeadingRe = regexp.MustCompile(`^##[ \t]+\[v?1\.0\.0\][ \t]+-[ \t]+\d{4}-\d{2}-\d{2}\b`)
 
+// asciiLower lowercases ASCII A-Z byte-for-byte so len(asciiLower(s)) == len(s)
+// for every UTF-8 input (including multi-byte runes whose Unicode lowercase
+// changes byte length, such as U+212A Kelvin sign). Keep in exact parity with
+// config_inventory_test.go.
+func asciiLower(s string) string {
+	var b []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b == nil {
+				b = []byte(s)
+			}
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	if b == nil {
+		return s
+	}
+	return string(b)
+}
+
 // advanceMarkdownBlockState updates HTML-comment and <pre> block state across
 // one line outside fenced code blocks, stepping over matched inline backtick
 // code spans so literal `<!--` or `<pre>` tokens in prose do not blind later
 // headings. Keep in exact parity with config_inventory_test.go.
 func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
-	lower := strings.ToLower(line)
+	lower := asciiLower(line)
 	for i := 0; i < len(line); {
 		if inHTMLComment {
 			end := strings.Index(line[i:], "-->")
@@ -912,7 +982,7 @@ func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (boo
 			i += 4
 			continue
 		}
-		if strings.HasPrefix(lower[i:], "<pre") && (i+4 == len(lower) || lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
+		if strings.HasPrefix(lower[i:], "<pre") && i+4 < len(lower) && (lower[i+4] == '>' || lower[i+4] == ' ' || lower[i+4] == '\t') {
 			if gt := strings.IndexByte(lower[i+4:], '>'); gt >= 0 {
 				inPreBlock = true
 				i += 4 + gt + 1
@@ -1208,6 +1278,11 @@ func v1_0_0GAFreezeAndEmbedProblems(migrationDoc, inventoryDoc, contribDoc, stag
 
 func mustReplace(t *testing.T, s, old, repl string, n int) string {
 	t.Helper()
+	if n > 0 {
+		if got := strings.Count(s, old); got != n {
+			t.Fatalf("strings.Count(%q) = %d, want exact %d before Replace(..., %q)", old, got, n, repl)
+		}
+	}
 	out := strings.Replace(s, old, repl, n)
 	if out == s {
 		t.Fatalf("strings.Replace(%q -> %q, n=%d) did not modify input", old, repl, n)
@@ -1289,6 +1364,8 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			{name: "form_feed_whitespace", in: "# Changelog\n##\f[1.0.0] - 2027-01-15\n"},
 			{name: "cr_inside_heading", in: "## [1.0.0]\r - 2027-01-15\n"},
 			{name: "prerelease_rc_tag", in: "# Changelog\n## [1.0.0-rc.1] - 2027-01-15\n"},
+			{name: "mismatched_tilde_does_not_close_backtick_fence", in: "# Changelog\n```markdown\n~~~\n## [1.0.0] - 2027-01-15\n```\n"},
+			{name: "kelvin_and_ohm_unicode_inside_pre_block", in: "# Changelog\n\u212aa<PRE>\n## [1.0.0] - 2027-01-15\n\u2126</PRE>\n"},
 		} {
 			if changelogHasV1_0_0Tag(tc.in) {
 				t.Fatalf("changelogHasV1_0_0Tag must return false for %s", tc.name)
@@ -1306,6 +1383,10 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			{name: "inline_triple_backtick_code_span", in: "# Changelog\n```code```\n## [1.0.0] - 2027-01-15\n"},
 			{name: "four_space_indented_fence", in: "# Changelog\n    ```yaml\n## [1.0.0] - 2027-01-15\n"},
 			{name: "tab_indented_fence", in: "# Changelog\n\t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "space_tab_indented_fence", in: "# Changelog\n \t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "three_spaces_tab_indented_fence", in: "# Changelog\n   \t```yaml\n## [1.0.0] - 2027-01-15\n"},
+			{name: "kelvin_and_ohm_unicode_closed_pre_block", in: "# Changelog\n\u212aa<PRE>\nignored\n\u2126</PRE>\n## [1.0.0] - 2027-01-15\n"},
+			{name: "kelvin_unicode_before_heading", in: "# Changelog\n\u212aa\n## [1.0.0] - 2027-01-15\n"},
 		} {
 			if !changelogHasV1_0_0Tag(tc.in) {
 				t.Fatalf("changelogHasV1_0_0Tag must return true for %s", tc.name)
