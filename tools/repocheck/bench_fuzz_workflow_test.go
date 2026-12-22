@@ -6,6 +6,7 @@ package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/too
 import (
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -241,54 +242,242 @@ func isRunBenchStepNode(step *yaml.Node) bool {
 	return ok && run != nil && isRunBenchStepRun(run.Value)
 }
 
-func stripShellInlineComment(cmd string) string {
-	trimmed := strings.TrimSpace(cmd)
-	var (
-		inSingle bool
-		inDouble bool
-		atWord   = true
-	)
-	for i := 0; i < len(trimmed); i++ {
-		ch := trimmed[i]
+type benchFuzzLineScan struct {
+	codeEnd       int
+	hasComment    bool
+	trailingPipe  bool
+	ambiguous     bool
+	stickyUnsafe  bool
+	unsafeForBang bool
+	hasHeredoc    bool
+	inSingle      bool
+	inDouble      bool
+}
+
+func hasRawBackslashSuffix(s string) bool {
+	return strings.HasSuffix(s, `\`) && (len(s)-len(strings.TrimRight(s, `\`)))%2 == 1
+}
+
+func hasRawTrailingShellPipe(line string) bool {
+	s := strings.TrimRight(line, " \t")
+	switch {
+	case strings.HasSuffix(s, "|&"):
+		s = s[:len(s)-2]
+	case strings.HasSuffix(s, "|") && !strings.HasSuffix(s, "||") && !strings.HasSuffix(s, ">|"):
+		s = s[:len(s)-1]
+	default:
+		return false
+	}
+	return (len(s)-len(strings.TrimRight(s, `\`)))%2 == 0
+}
+
+// scanBenchFuzzShellLine locates an unquoted inline '#' comment (under-stripping
+// on ambiguous constructs), trailing '|' / '|&', heredocs, and quote/grouping state.
+func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
+	var inSingle, inDouble, trailingEsc, prevGT, lastPipe, noCommentStrip, stickyBracket, hasGrouping bool
+	atWord := true
+	lastCodeEnd := 0
+	bail := func(i int, heredoc bool) benchFuzzLineScan {
+		return benchFuzzLineScan{
+			codeEnd:       len(line),
+			trailingPipe:  hasRawTrailingShellPipe(line),
+			ambiguous:     true,
+			stickyUnsafe:  true,
+			unsafeForBang: true,
+			hasHeredoc:    heredoc || strings.Contains(line[i:], "<<"),
+		}
+	}
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
 		switch {
 		case inSingle:
 			if ch == '\'' {
 				inSingle = false
 			}
-			atWord = false
-		case inDouble:
-			if ch == '\\' && i+1 < len(trimmed) {
+		case ch == '\\':
+			if i+1 < len(line) {
 				i++
-			} else if ch == '"' {
+			} else {
+				trailingEsc = true
+			}
+		case ch == '`':
+			return bail(i, false)
+		case ch == '$':
+			if i+1 < len(line) {
+				switch line[i+1] {
+				case '(':
+					return bail(i, false)
+				case '\'':
+					if !inDouble {
+						return bail(i, false)
+					}
+				case '{':
+					if m := simpleShellBraceParamRE.FindStringIndex(line[i+2:]); m != nil {
+						i += 1 + m[1]
+					} else {
+						return bail(i, false)
+					}
+				}
+			}
+		case inDouble:
+			if ch == '"' {
 				inDouble = false
 			}
-			atWord = false
 		default:
 			switch ch {
-			case '\\':
-				if i+1 < len(trimmed) {
-					i++
+			case ' ', '\t':
+				atWord, prevGT = true, false
+				continue
+			case '#':
+				if atWord && !noCommentStrip {
+					return benchFuzzLineScan{
+						codeEnd:       lastCodeEnd,
+						hasComment:    true,
+						trailingPipe:  lastPipe,
+						unsafeForBang: hasGrouping,
+					}
 				}
-				atWord = false
 			case '\'':
 				inSingle = true
-				atWord = false
 			case '"':
 				inDouble = true
-				atWord = false
-			case ' ', '\t':
-				atWord = true
-			case '#':
-				if atWord {
-					return strings.TrimSpace(trimmed[:i])
+			case '(':
+				return bail(i, false)
+			case '[':
+				noCommentStrip = true
+				if !atWord || (i+1 < len(line) && line[i+1] == '[') {
+					stickyBracket = true
 				}
-				atWord = false
-			default:
-				atWord = false
+			case ')', '{', '}':
+				hasGrouping = true
+			case '<':
+				if i+1 < len(line) && line[i+1] == '<' {
+					return bail(i, true)
+				}
+			case '>':
+				prevGT, lastPipe, lastCodeEnd, atWord = true, false, i+1, false
+				continue
+			case '|':
+				switch {
+				case prevGT:
+					lastPipe = false
+				case i+1 < len(line) && line[i+1] == '|':
+					i++
+					lastPipe = false
+				default:
+					if i+1 < len(line) && line[i+1] == '&' {
+						i++
+					}
+					lastPipe = true
+				}
+				prevGT, lastCodeEnd, atWord = false, i+1, false
+				continue
 			}
 		}
+		lastCodeEnd, atWord, prevGT, lastPipe = i+1, false, false, false
 	}
-	return trimmed
+	unclosed := inSingle || inDouble || trailingEsc
+	codeEnd := lastCodeEnd
+	trailingPipe := !unclosed && lastPipe
+	if noCommentStrip {
+		codeEnd = len(line)
+		if unclosed {
+			trailingPipe = hasRawTrailingShellPipe(line)
+		}
+	}
+	return benchFuzzLineScan{
+		codeEnd:       codeEnd,
+		trailingPipe:  trailingPipe,
+		ambiguous:     noCommentStrip,
+		stickyUnsafe:  stickyBracket || (noCommentStrip && unclosed),
+		unsafeForBang: hasGrouping || unclosed,
+		inSingle:      inSingle,
+		inDouble:      inDouble,
+	}
+}
+
+func stripShellInlineComment(cmd string) string {
+	return strings.TrimLeft(cmd[:scanBenchFuzzShellLine(cmd).codeEnd], " \t")
+}
+
+func hasRawShellBackslashContinuation(rawLine string) bool {
+	if !hasRawBackslashSuffix(rawLine) {
+		return false
+	}
+	sc := scanBenchFuzzShellLine(rawLine)
+	if sc.hasComment || ((sc.ambiguous || sc.hasHeredoc) && strings.Contains(rawLine, "#")) {
+		return false
+	}
+	return true
+}
+
+func shellCommandBangFlags(cmd string) (leadingBang, hasCompound, invokesShell bool) {
+	prefix := true
+	for _, tok := range shellTokens(cmd) {
+		switch path.Base(tok.text) {
+		case "eval", "sh", "bash", "dash", "zsh", "ksh", "ash", "busybox", "source":
+			invokesShell = true
+		case ".":
+			if prefix {
+				invokesShell = true
+			}
+		}
+		if tok.quoted {
+			prefix = false
+			continue
+		}
+		if prefix {
+			switch tok.text {
+			case "!":
+				leadingBang = true
+				continue
+			case "then", "do", "else", "elif", "time", "-p", "--", "builtin", "command":
+				continue
+			}
+			prefix = false
+		}
+		switch tok.text {
+		case "if", "while", "until", "for", "select", "case", "coproc":
+			hasCompound = true
+		}
+	}
+	return leadingBang, hasCompound, invokesShell
+}
+
+// isBenchPipelineNegated fails closed on any '!' byte inside the benchmark
+// pipeline, negated compound pipelines, grouping/expansions, or nested shells.
+func isBenchPipelineNegated(stripped string) bool {
+	if !strings.Contains(stripped, "!") {
+		return false
+	}
+	if scanBenchFuzzShellLine(stripped).unsafeForBang {
+		return true
+	}
+	cmds := splitShellSimpleCommands(stripped, true)
+	matched := false
+	for i := 0; i < len(cmds); {
+		j := i
+		hasBench := runBenchStepWriteIndex(cmds[j].cmd) >= 0
+		for (cmds[j].nextOp == "|" || cmds[j].nextOp == "|&") && j+1 < len(cmds) {
+			j++
+			hasBench = hasBench || runBenchStepWriteIndex(cmds[j].cmd) >= 0
+		}
+		var pipeNegated, pipeHasCompound bool
+		for k := i; k <= j; k++ {
+			leadingBang, hasCompound, invokesShell := shellCommandBangFlags(cmds[k].cmd)
+			if invokesShell || (hasBench && (strings.Contains(cmds[k].cmd, "!") || isNegatedShellCommand(cmds[k].cmd))) {
+				return true
+			}
+			pipeNegated = pipeNegated || leadingBang || isNegatedShellCommand(cmds[k].cmd)
+			pipeHasCompound = pipeHasCompound || hasCompound
+		}
+		if !hasBench && pipeNegated && pipeHasCompound {
+			return true
+		}
+		matched = matched || hasBench
+		i = j + 1
+	}
+	return !matched
 }
 
 func condTestStateAt(inCondTest bool, startMatches, endMatches [][]int, limit int) bool {
@@ -361,30 +550,42 @@ func checkRunBenchStepPipefail(step ciWorkflowStep) error {
 	if continueOnErrorSet(step.ContinueOnError) {
 		return errors.New("must not set continue-on-error")
 	}
-	cmds := benchFuzzLogicalShellCommands(step.Run)
+	cmds, unsafeFrom := benchFuzzLogicalShellCommandsWithUnsafe(step.Run)
 	// Require pipefail to be enabled as the first top-level statement so it
 	// cannot be buried inside a PR-only if branch, function, or heredoc.
 	pipefailActive := len(cmds) > 0 && isActiveSetPipefailCommand(cmds[0])
 	sawBenchWrite := false
 	inCondTest := false
-	for _, cmd := range cmds {
-		if shellExitZeroRE.MatchString(cmd) {
+	stripComments := true
+	for i, cmd := range cmds {
+		if unsafeFrom >= 0 && i >= unsafeFrom {
+			stripComments = false
+		}
+		stripped := cmd
+		if stripComments {
+			sc := scanBenchFuzzShellLine(cmd)
+			if sc.hasHeredoc || sc.stickyUnsafe {
+				stripComments = false
+			} else if !sc.ambiguous {
+				stripped = stripShellInlineComment(cmd)
+			}
+		}
+		if shellExitZeroRE.MatchString(stripped) {
 			return fmt.Errorf("must not short-circuit with exit 0: %s", cmd)
 		}
-		if shellDisablePipefailRE.MatchString(cmd) {
+		if shellDisablePipefailRE.MatchString(stripped) {
 			return fmt.Errorf("must not disable pipefail: %s", cmd)
 		}
-		if shellDisableErrRE.MatchString(cmd) {
+		if shellDisableErrRE.MatchString(stripped) {
 			return fmt.Errorf("must not disable errexit: %s", cmd)
 		}
-		stripped := stripShellInlineComment(cmd)
 		startMatches := shellCondStartRE.FindAllStringIndex(stripped, -1)
 		endMatches := shellCondEndRE.FindAllStringIndex(stripped, -1)
 		if benchPos := runBenchStepWriteIndex(stripped); benchPos >= 0 {
 			if shellOrOpRE.MatchString(stripped) {
 				return fmt.Errorf("must not suppress benchmark failure with ||: %s", cmd)
 			}
-			if condTestStateAt(inCondTest, startMatches, endMatches, benchPos) || shellBangRE.MatchString(stripped) {
+			if condTestStateAt(inCondTest, startMatches, endMatches, benchPos) || isBenchPipelineNegated(stripped) {
 				return fmt.Errorf("must not suppress benchmark failure in conditional: %s", cmd)
 			}
 			if strings.Contains(stripped, "|") && !pipefailActive {
@@ -439,42 +640,116 @@ func yamlReplaceStepRunRegexpFuncChecked(t *testing.T, step *yaml.Node, re *rege
 	runNode.Value = next
 }
 
-func splitFirstShellStatement(run string) (prefix, stmt, rest string, ok bool) {
-	offset := 0
-	for offset < len(run) {
-		lineEnd := strings.IndexByte(run[offset:], '\n')
-		var line string
-		var nextOffset int
-		if lineEnd < 0 {
-			line = run[offset:]
-			nextOffset = len(run)
-		} else {
-			line = run[offset : offset+lineEnd]
-			nextOffset = offset + lineEnd + 1
+func nextShellStatement(run string, offset int, followPipe bool) (start, end, next int, ok bool) {
+	nextLine := func(pos int) (string, int) {
+		if nl := strings.IndexByte(run[pos:], '\n'); nl >= 0 {
+			return run[pos : pos+nl], pos + nl + 1
 		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			offset = nextOffset
+		return run[pos:], len(run)
+	}
+	for offset < len(run) {
+		line, curEnd := nextLine(offset)
+		if trimmed := strings.TrimSpace(line); trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			offset = curEnd
 			continue
 		}
-		prefix = run[:offset]
-		stmtStart := offset
-		curEnd := nextOffset
-		for strings.HasSuffix(strings.TrimSpace(line), `\`) && curEnd < len(run) {
-			nl := strings.IndexByte(run[curEnd:], '\n')
-			if nl < 0 {
-				line = run[curEnd:]
-				curEnd = len(run)
-			} else {
-				line = run[curEnd : curEnd+nl]
-				curEnd += nl + 1
+		for curEnd < len(run) {
+			switch {
+			case hasRawShellBackslashContinuation(line):
+				line, curEnd = nextLine(curEnd)
+				continue
+			case followPipe && isTrailingShellPipe(line):
+				for curEnd < len(run) {
+					line, curEnd = nextLine(curEnd)
+					if lt := strings.TrimSpace(line); lt != "" && !strings.HasPrefix(lt, "#") {
+						break
+					}
+				}
+				continue
 			}
+			break
 		}
-		stmt = strings.TrimSuffix(run[stmtStart:curEnd], "\n")
-		rest = run[curEnd:]
-		return prefix, stmt, rest, true
+		return offset, offset + len(strings.TrimSuffix(run[offset:curEnd], "\n")), curEnd, true
 	}
-	return "", "", "", false
+	return 0, 0, len(run), false
+}
+
+func splitFirstShellStatement(run string) (prefix, stmt, rest string, ok bool) {
+	start, end, next, ok := nextShellStatement(run, 0, false)
+	if !ok {
+		return "", "", "", false
+	}
+	return run[:start], run[start:end], run[next:], true
+}
+
+func backgroundShellCommandLine(cmd string) string {
+	sc := scanBenchFuzzShellLine(cmd)
+	if !sc.hasComment {
+		return cmd[:sc.codeEnd] + " &"
+	}
+	return cmd[:sc.codeEnd] + " &" + cmd[sc.codeEnd:]
+}
+
+func yamlWrapRunBenchCommandChecked(t *testing.T, step *yaml.Node, before, after string) {
+	t.Helper()
+	runNode := yamlMustMapValue(t, step, "run")
+	run := runNode.Value
+	var matches [][2]int
+	for offset := 0; offset < len(run); {
+		start, end, nextOffset, ok := nextShellStatement(run, offset, true)
+		if !ok {
+			break
+		}
+		if cmds := benchFuzzLogicalShellCommands(run[start:end]); len(cmds) == 1 && isRunBenchStepRun(stripShellInlineComment(cmds[0])) {
+			matches = append(matches, [2]int{start, end})
+		}
+		offset = nextOffset
+	}
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 benchmark command statement, got %d", len(matches))
+	}
+	rawStmt := run[matches[0][0]:matches[0][1]]
+	indentLen := len(rawStmt) - len(strings.TrimLeft(rawStmt, " \t"))
+	body := rawStmt[indentLen:]
+	if nl := strings.LastIndexByte(body, '\n'); nl >= 0 {
+		last := body[nl+1:]
+		body = body[:nl+1] + last[:scanBenchFuzzShellLine(last).codeEnd]
+	} else {
+		body = stripShellInlineComment(body)
+	}
+	next := run[:matches[0][0]] + rawStmt[:indentLen] + before + body + after + run[matches[0][1]:]
+	if next == run {
+		t.Fatal("benchmark command wrapper mutation produced a no-op")
+	}
+	runNode.Value = next
+}
+
+func yamlReplaceBenchstatCSVRedirectChecked(t *testing.T, step *yaml.Node, newOp, newTarget string) {
+	t.Helper()
+	runNode := yamlMustMapValue(t, step, "run")
+	matches := benchFuzzCSVRedirectTokenRE.FindAllStringSubmatchIndex(runNode.Value, -1)
+	if len(matches) != 1 {
+		t.Fatalf("expected exactly 1 benchstat CSV stdout redirect, got %d", len(matches))
+	}
+	m := matches[0]
+	op, sep, target := runNode.Value[m[4]:m[5]], runNode.Value[m[6]:m[7]], runNode.Value[m[8]:m[9]]
+	if newOp == "toggle" {
+		newOp = "1>"
+		if op == "1>" {
+			newOp = ">"
+		}
+	}
+	if newOp != "" {
+		op = newOp
+	}
+	if newTarget != "" {
+		target = newTarget
+	}
+	next := runNode.Value[:m[4]] + op + sep + target + runNode.Value[m[9]:]
+	if next == runNode.Value {
+		t.Fatal("benchstat CSV redirect mutation produced a no-op")
+	}
+	runNode.Value = next
 }
 
 func yamlMutateFirstSetPipefailLineChecked(t *testing.T, step *yaml.Node, mutate func(firstLine, rest string) string) {
@@ -525,12 +800,16 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 			mutate(t, step)
 		})
 	}
+	wrapBench := func(before, after string) func(t *testing.T) string {
+		return onRunBench(func(t *testing.T, step *yaml.Node) { yamlWrapRunBenchCommandChecked(t, step, before, after) })
+	}
 
-	mutants := []struct {
+	type benchMutant struct {
 		name  string
 		build func(t *testing.T) string
 		want  string
-	}{
+	}
+	mutants := []benchMutant{
 		{
 			name: "missing_upload_step",
 			build: onBench(func(t *testing.T, jobNode *yaml.Node) {
@@ -632,7 +911,7 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 			name: "run_benchmarks_pipefail_backgrounded",
 			build: onRunBench(func(t *testing.T, step *yaml.Node) {
 				yamlMutateFirstSetPipefailLineChecked(t, step, func(firstLine, rest string) string {
-					return firstLine + " &\n" + rest
+					return backgroundShellCommandLine(firstLine) + "\n" + rest
 				})
 			}),
 			want: `missing active "set -o pipefail"`,
@@ -695,210 +974,6 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 				})
 			}),
 			want: "must not short-circuit with exit 0",
-		},
-		{
-			name: "run_benchmarks_wrapped_in_if_not",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`if ! go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then echo warn; fi`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_wrapped_in_if",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`if go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then echo ok; fi`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_negated_with_bang",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=.`,
-					`! go test -run='^$' -bench=.`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_multiline_if_not",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"if !\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_if_comment_then",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"if true # then\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_if_test_arg_do",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"if test x != do\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_if_bracket_arg_then",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"if [ \"$v\" = then ] || true\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_while_comment_do",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"while true # do\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\ndo\n  break\ndone",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_bang_unspaced_subshell",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`!(go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt")`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_if_unspaced_subshell",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`if(go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"); then echo ok; fi`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_closed_if_then_open_if",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"if true; then :; fi; if\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_else_if_1line",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`if false; then :; else if go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then :; fi; fi`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_then_if_1line",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`if true; then if go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then :; fi; fi`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_brace_if_1line",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`{ if go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then :; fi; }`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_case_arm_if",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`case x in x) if go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"; then :; fi ;; esac`,
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_double_quoted_hash_before_if",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"echo \"a #\"; if\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\nthen\n  echo warn\nfi",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
-		},
-		{
-			name: "run_benchmarks_single_quoted_hash_before_while",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					"echo ' #'; while\n  go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=\"${COUNT}\" ${BENCH_PKGS} | tee \"${RUNNER_TEMP}/bench-head.txt\"\ndo\n  break\ndone",
-				)
-			}),
-			want: "must not suppress benchmark failure in conditional",
 		},
 		{
 			name: "run_benchmarks_set_plus_e",
@@ -1035,6 +1110,90 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 				yamlReplaceStepRunChecked(t, step, "| tee", "| \\\n# comment\n  tee")
 			}),
 			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_pipe_inline_comment_without_pipefail",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string { return rest })
+				yamlReplaceStepRunChecked(t, step, "| tee", "| # comment\n  tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_ansi_c_quote_pipe_without_pipefail",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string { return rest })
+				yamlWrapRunBenchCommandChecked(t, step, `X=$'\'' `, "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\n  tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_unsafe_pipe_comment_without_pipefail",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string { return rest })
+				yamlWrapRunBenchCommandChecked(t, step, "X=$(true)\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\n# comment\n  tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_ambig_bs_pipe_blank_without_pipefail",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string { return rest })
+				yamlWrapRunBenchCommandChecked(t, step, `X=$(echo "#") `, "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "| \\\n\ntee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_ambig_bs_pipe_comment_without_pipefail",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string { return rest })
+				yamlWrapRunBenchCommandChecked(t, step, `X=$(echo "#") `, "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "| \\\n# comment\ntee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_unsafe_pipe_comment_negated",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, "X=$(true)\n! ", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\n# comment\n  tee")
+			}),
+			want: "must not suppress benchmark failure in conditional",
+		},
+		{
+			name: "run_benchmarks_ambig_bs_pipe_blank_negated",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, `X=$(echo "#"); ! `, "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "| \\\n\ntee")
+			}),
+			want: "must not suppress benchmark failure in conditional",
+		},
+		{
+			name: "run_benchmarks_ambig_bs_pipe_comment_negated",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, `X=$(echo "#"); ! `, "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "| \\\n# comment\ntee")
+			}),
+			want: "must not suppress benchmark failure in conditional",
+		},
+		{
+			name: "run_benchmarks_ambig_bs_bang_then_pipe_negated",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, "X=$(echo \"#\"); ! \\\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\ntee")
+			}),
+			want: "must not suppress benchmark failure in conditional",
+		},
+		{
+			name: "run_benchmarks_ambig_bs_bang_then_pipe_comment_negated",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, "X=$(echo \"#\"); ! \\\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\n# comment\ntee")
+			}),
+			want: "must not suppress benchmark failure in conditional",
 		},
 		{
 			name: "run_benchmarks_pipefail_only_in_pr_if_branch",
@@ -1196,6 +1355,107 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 		},
 	}
 
+	for _, tc := range []struct {
+		name, before, after, want string
+	}{
+		{"run_benchmarks_cmd_subst_hash_exit_zero", "X=$(true)#; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_param_hash_exit_zero", "X=${Y:- #}; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_backtick_hash_exit_zero", "X=`echo #`; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cmd_subst_hash_or_true", "", " $(true)# || true", "must not suppress benchmark failure with ||"},
+		{"run_benchmarks_wrapped_in_if_not", "if ! ", "; then echo warn; fi", ""},
+		{"run_benchmarks_wrapped_in_if", "if ", "; then echo ok; fi", ""},
+		{"run_benchmarks_negated_with_bang", "! ", "", ""},
+		{"run_benchmarks_multiline_if_not", "if !\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_comment_then", "if true # then\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_test_arg_do", "if test x != do\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_bracket_arg_then", "if [ \"$v\" = then ] || true\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_while_comment_do", "while true # do\n  ", "\ndo\n  break\ndone", ""},
+		{"run_benchmarks_bang_unspaced_subshell", "!(", ")", ""},
+		{"run_benchmarks_if_unspaced_subshell", "if(", "); then echo ok; fi", ""},
+		{"run_benchmarks_closed_if_then_open_if", "if true; then :; fi; if\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_else_if_1line", "if false; then :; else if ", "; then :; fi; fi", ""},
+		{"run_benchmarks_then_if_1line", "if true; then if ", "; then :; fi; fi", ""},
+		{"run_benchmarks_brace_if_1line", "{ if ", "; then :; fi; }", ""},
+		{"run_benchmarks_case_arm_if", "case x in x) if ", "; then :; fi ;; esac", ""},
+		{"run_benchmarks_double_quoted_hash_before_if", "echo \"a #\"; if\n  ", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_single_quoted_hash_before_while", "echo ' #'; while\n  ", "\ndo\n  break\ndone", ""},
+		{"run_benchmarks_time_p_negated", "time -p ! ", "", ""},
+		{"run_benchmarks_double_negated", "! ! ", "", ""},
+		{"run_benchmarks_negated_env_cmd_subst", `! env X="$(echo ";")" `, "", ""},
+		{"run_benchmarks_negated_unspaced_redir", "!>/dev/null ", "", ""},
+		{"run_benchmarks_negated_case_arm", "case x in (x) ! ", ";; esac", ""},
+		{"run_benchmarks_negated_subshell_case", "(case x in x) ! ", ";; esac)", ""},
+		{"run_benchmarks_negated_func_body", "f() { ! ", "; }", ""},
+		{"run_benchmarks_negated_if_compound", "! if true; then ", "; fi", ""},
+		{"run_benchmarks_escaped_space_comment_then_negated", "true \\  # c\n! ", "", ""},
+		{"run_benchmarks_even_backslash_then_negated", "cmd \\\\\n! ", "", ""},
+		{"run_benchmarks_trailing_escaped_space_then_negated", "cmd \\ \n! ", "", ""},
+		{"run_benchmarks_escaped_pipe_comment_then_negated", "cmd \\| # c\n! ", "", ""},
+		{"run_benchmarks_regex_group_hash_exit_zero", "[[ \"x #\" =~ (x #) ]]; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_regex_group_hash_disables_pipefail", "[[ \"x #\" =~ (x #) ]]; set +o pipefail\n", "", "must not disable pipefail"},
+		{"run_benchmarks_assoc_subscript_hash_exit_zero", "declare -A a; a[ x #]=1; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_extglob_hash_exit_zero", "echo @( a #); exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_arith_hash_exit_zero", "(( 1 #)) || :; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_bs_splice_hash_exit_zero", "echo a\\\n#b; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_bs_splice_hash_disables_pipefail", "echo foo\\\n#bar; set +o pipefail\n", "", "must not disable pipefail"},
+		{"run_benchmarks_bs_splice_param_hash_exit_zero", "X=$\\\n{Y:- #}; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_multiline_squote_hash_exit_zero", "echo 'a\nb #'; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_multiline_dquote_hash_exit_zero", "echo \"multi-line\nstring # \"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_heredoc_quoted_hash_exit_zero", "cat <<'EOF'\n'\nEOF\necho ok #; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_bracket_multiline_quote_exit_zero", "[ -n \"multi-line\nstring # \" ]; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_subscript_multiline_quote_pipefail", "a[0]=\"multi-line\nstring # \"; set +o pipefail\n", "", "must not disable pipefail"},
+		{"run_benchmarks_cmd_subst_dquote_multiline_exit_zero", "echo \"$(true) multi-line\nstring # \"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_param_dquote_multiline_exit_zero", "echo \"${Y:-x} multi-line\nstring # \"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_backtick_dquote_multiline_exit_zero", "echo \"`true` multi-line\nstring # \"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cmd_subst_squote_multiline_exit_zero", "echo $(true) 'multi-line\nstring # '; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_ansi_c_multiline_exit_zero", "X=$'multi-line\nstring # '; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cmd_subst_nested_multiline_exit_zero", "X=$(echo \"multi-line\nstring # \"); exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cmd_subst_multiline_hash_line_exit_zero", "X=$(echo \"a\n#\"; exit 0)\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_unsafe_pipe_hash_exit_zero", "X=$(echo \"a |\n#\"; exit 0)\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_unsafe_pipe_hash_bang_continuation", "X=$(true)\necho \"a |\n#\"; ! \\\n", "", ""},
+		{"run_benchmarks_cmd_subst_pipe_hash_bang_continuation", "echo $(true) \"a |\n#\"; ! \\\n", "", ""},
+		{"run_benchmarks_ambig_bs_pipe_hash_bang_continuation", "X=$(echo \"#\") | \\\n#\"; ! \\\n", "", ""},
+		{"run_benchmarks_bracket_bs_then_multiline_exit_zero", "if [ -n \"a\\\nb\" ]; then :; fi\necho \"c\nd #\"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_bracket_event_name_bs_then_multiline_exit_zero", "if [ \"${{ github.event_name }}\" = \"pull_\\\nrequest\" ]; then :; fi\necho \"c\nd #\"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_env_expr_hash_exit_zero", "echo ${{ env.Q }} #\"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cmd_subst_comment_bs_exit_zero", "$(true) # comment\\\nexit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_bracket_comment_bs_pipefail", "[ -n \"x\" ] # comment\\\nset +o pipefail\n", "", "must not disable pipefail"},
+		{"run_benchmarks_cmd_subst_comment_bs_if_bench", "$(true) # comment\\\nif ", "; then :; fi", ""},
+		{"run_benchmarks_regex_group_bang_continuation", "[[ \"x #\" =~ (x #) ]] && ! \\\n", "", ""},
+		{"run_benchmarks_multiline_squote_bang_continuation", "echo 'a\nb #'; ! \\\n", "", ""},
+		{"run_benchmarks_bs_splice_bang_continuation", "echo a\\\n#b; ! \\\n", "", ""},
+		{"run_benchmarks_negated_pipe_for_compound", "! true | for x in 1; do ", "; done", ""},
+	} {
+		want := tc.want
+		if want == "" {
+			want = "must not suppress benchmark failure in conditional"
+		}
+		mutants = append(mutants, benchMutant{name: tc.name, build: wrapBench(tc.before, tc.after), want: want})
+	}
+	wrapDQBench := func(before, after string) func(t *testing.T) string {
+		return onRunBench(func(t *testing.T, step *yaml.Node) {
+			yamlReplaceStepRunChecked(t, step, `-run='^$'`, `-run="^$"`)
+			yamlWrapRunBenchCommandChecked(t, step, before, after)
+		})
+	}
+	for _, tc := range []struct {
+		name, before, after string
+	}{
+		{"run_benchmarks_bash_c_negated", "bash -c '! ", "'"},
+		{"run_benchmarks_eval_negated", "eval '! ", "'"},
+		{"run_benchmarks_quoted_eval_negated", `"eval" '! `, "'"},
+		{"run_benchmarks_escaped_eval_negated", `\eval '! `, "'"},
+		{"run_benchmarks_quoted_bash_negated", `"bash" -c '! `, "'"},
+		{"run_benchmarks_dash_c_negated", "dash -c '! ", "'"},
+		{"run_benchmarks_zsh_c_negated", "zsh -c '! ", "'"},
+		{"run_benchmarks_ksh_c_negated", "ksh -c '! ", "'"},
+		{"run_benchmarks_busybox_ash_negated", `busybox ash -c ' ! "$@"' _ `, ""},
+		{"run_benchmarks_source_negated", "source /tmp/f '!'; ", ""},
+		{"run_benchmarks_dot_negated", ". /tmp/f '!'; ", ""},
+	} {
+		mutants = append(mutants, benchMutant{name: tc.name, build: wrapDQBench(tc.before, tc.after), want: "must not suppress benchmark failure in conditional"})
+	}
+
 	for _, tc := range mutants {
 		t.Run("rejects_"+tc.name, func(t *testing.T) {
 			wf := tc.build(t)
@@ -1229,7 +1489,7 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 			name: "run_benchmarks_alternate_pipefail_form",
 			build: onRunBench(func(t *testing.T, step *yaml.Node) {
 				yamlMutateFirstSetPipefailLineChecked(t, step, func(firstLine, rest string) string {
-					if strings.TrimSpace(firstLine) == "set -euo pipefail" {
+					if stripShellInlineComment(firstLine) == "set -euo pipefail" {
 						return "set -o pipefail\n" + rest
 					}
 					return "set -euo pipefail\n" + rest
@@ -1245,15 +1505,8 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 			}),
 		},
 		{
-			name: "run_benchmarks_closed_if_before_bench_and_inline_comment",
-			build: onRunBench(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(
-					t,
-					step,
-					`go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt"`,
-					`echo "while" if`+"\n"+`if true; then :; fi; go test -run='^$' -bench=. -benchmem -benchtime=100ms -count="${COUNT}" ${BENCH_PKGS} | tee "${RUNNER_TEMP}/bench-head.txt" # fails if benchmark regresses`,
-				)
-			}),
+			name:  "run_benchmarks_closed_if_before_bench_and_inline_comment",
+			build: wrapBench("echo \"while\" if\nif true; then :; fi; ", " # fails if benchmark regresses"),
 		},
 		{
 			name: "job_defaults_run_shell_bash",
@@ -1261,6 +1514,16 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 				yamlSetJobDefaultRunScalarChecked(t, jobNode, "shell", "!!str", "bash")
 			}),
 		},
+		{name: "run_benchmarks_inline_comment_exit_zero", build: wrapBench("# exit 0\necho ok # exit 0\n# trailing pipe |\n", "")},
+		{
+			name: "run_benchmarks_trailing_pipe_inline_comment",
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "| tee", "| # pipe to tee\n  tee")
+			}),
+		},
+		{name: "run_benchmarks_negated_test_before_bench", build: wrapBench("if [ ! -f /tmp/skip ]; then :; fi; ", "")},
+		{name: "run_benchmarks_quoted_bang_test_before_bench", build: wrapBench(`if [ "!" = "$x" ]; then :; fi; `, "")},
+		{name: "run_benchmarks_negated_prior_and_bench", build: wrapBench("! false && ", "")},
 	}
 	for _, tc := range variants {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -1292,10 +1555,11 @@ var (
 	shellExitZeroRE                   = regexp.MustCompile(`(^|[;&|( \t])exit[ \t]+0($|[;&|) \t])`)
 	shellCondStartRE                  = regexp.MustCompile(`(?:^|[;&|(){]|(?:^|[;&|({ \t])(?:then|else|do|time|!))[ \t]*(?:if|elif|while|until)([ \t(]|$)`)
 	shellCondEndRE                    = regexp.MustCompile(`(^|[;&|(])[ \t]*(?:then|do)($|[;&|) \t])`)
-	shellBangRE                       = regexp.MustCompile(`(^|[;&|( \t])!([ \t(]|$)`)
+	simpleShellBraceParamRE           = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_]*\}|\{[ \t]*github\.event_name[ \t]*\}\})`)
 	shellDisableErrRE                 = regexp.MustCompile(`(^|[;&|( \t])(?:set[ \t]+(?:[^#\n;&|()]*[ \t])?(?:\+[A-Za-z]*e[A-Za-z]*($|[;&|) \t#])|\+[A-Za-z]*o[A-Za-z]*[ \t]+(?:"errexit"|'errexit'|errexit)($|[;&|) \t#]))|shopt[ \t]+(?:[^#\n;&|()]*[ \t])?(?:-uo|-ou|-u[ \t]+-o|-o[ \t]+-u)[ \t]+(?:[^#\n;&|()]*[ \t])?(?:"errexit"|'errexit'|errexit)($|[;&|) \t#]))`)
 	shellDisablePipefailRE            = regexp.MustCompile(`(^|[;&|( \t])(?:set[ \t]+(?:[^#\n;&|()]*[ \t])?\+[A-Za-z]*o[A-Za-z]*[ \t]+(?:"pipefail"|'pipefail'|pipefail)($|[;&|) \t#])|shopt[ \t]+(?:[^#\n;&|()]*[ \t])?(?:-uo|-ou|-u[ \t]+-o|-o[ \t]+-u)[ \t]+(?:[^#\n;&|()]*[ \t])?(?:"pipefail"|'pipefail'|pipefail)($|[;&|) \t#]))`)
 	benchFuzzRoutingGateCSVRedirectRE = regexp.MustCompile(`(?:^|[ \t;|()])(?:1)?>[ \t]*"` + regexp.QuoteMeta(benchFuzzRoutingGateCSVPath) + `"(?:$|[ \t;&|()#])`)
+	benchFuzzCSVRedirectTokenRE       = regexp.MustCompile(`(?m)(^|[ \t;|()])(1?>)([ \t]*)("` + regexp.QuoteMeta(benchFuzzRoutingGateCSVPath) + `")($|[ \t;&|()#])`)
 	timingWarnOnlyFlagRE              = regexp.MustCompile(`-timing-warn-only=(?:true|false)`)
 	timingWarnOnlyFlagLineRE          = regexp.MustCompile(`(?m)^[ \t]*-timing-warn-only=(?:true|false)[ \t]*\\\n`)
 	inputFlagLineRE                   = regexp.MustCompile(`(?m)^[ \t]*-input="` + regexp.QuoteMeta(benchFuzzRoutingGateCSVPath) + `"[ \t]*\\\n`)
@@ -1323,48 +1587,159 @@ var (
 )
 
 func isTrailingShellPipe(s string) bool {
-	return strings.HasSuffix(s, "|&") || (strings.HasSuffix(s, "|") && !strings.HasSuffix(s, "||"))
+	return scanBenchFuzzShellLine(s).trailingPipe
 }
 
-// benchFuzzLogicalShellCommands strips full-line comments and joins
-// backslash-continued and trailing-pipe-continued lines into logical shell
-// statements for structural command inspection.
+// benchFuzzLogicalShellCommands strips unambiguous full-line comments and joins
+// backslash-continued, unambiguous multiline-quoted, and trailing-pipe-continued
+// lines into logical shell statements. Single-line balanced word-start '['
+// (including '${{ github.event_name }}') disables '#' stripping only for that
+// line; heredocs, '[[', non-word-start '[', unclosed-quote/partial-line '[',
+// and other bailout constructs disable comment stripping from that command
+// onward via benchFuzzLogicalShellCommandsWithUnsafe.
 func benchFuzzLogicalShellCommands(script string) []string {
+	cmds, _ := benchFuzzLogicalShellCommandsWithUnsafe(script)
+	return cmds
+}
+
+func benchFuzzLogicalShellCommandsWithUnsafe(script string) ([]string, int) {
 	rawLines := strings.Split(strings.ReplaceAll(script, "\r\n", "\n"), "\n")
 	var (
 		cmds           []string
 		cur            strings.Builder
+		ambigBS        string
 		continuingPipe bool
+		inSingle       bool
+		inDouble       bool
+		unsafeComments bool
 	)
-	for _, line := range rawLines {
-		trimmed := strings.TrimSpace(line)
-		if (cur.Len() == 0 || continuingPipe) && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
-			continue
+	unsafeFrom := -1
+	markUnsafe := func() {
+		if !unsafeComments {
+			unsafeComments = true
+			if unsafeFrom < 0 {
+				unsafeFrom = len(cmds)
+			}
+		}
+	}
+	for _, rawLine := range rawLines {
+		inQuote := inSingle || inDouble
+		trimmed := strings.TrimSpace(rawLine)
+		if !inQuote && (cur.Len() == 0 || continuingPipe) {
+			switch {
+			case trimmed == "":
+				if !hasRawTrailingShellPipe(ambigBS) {
+					ambigBS = ""
+				}
+				continue
+			case !unsafeComments && strings.HasPrefix(trimmed, "#"):
+				continue
+			case unsafeComments && continuingPipe && strings.HasPrefix(trimmed, "#"):
+				// The '#' may continue a multiline quote that the unsafe joiner
+				// cannot track, so also shadow-join the line verbatim.
+				shadow := ambigBS
+				if shadow == "" {
+					shadow = cur.String()
+				}
+				switch {
+				case hasRawBackslashSuffix(rawLine):
+					ambigBS = shadow + strings.TrimSuffix(rawLine, `\`)
+				case hasRawTrailingShellPipe(rawLine):
+					ambigBS = strings.TrimRight(shadow+rawLine, " \t") + " "
+				default:
+					cmds = append(cmds, strings.TrimRight(shadow+rawLine, " \t"))
+					if !hasRawTrailingShellPipe(ambigBS) {
+						ambigBS = ""
+					}
+				}
+				cmds = append(cmds, trimmed)
+				continue
+			}
+		}
+		if ambigBS != "" {
+			switch {
+			case hasRawBackslashSuffix(rawLine):
+				ambigBS += strings.TrimSuffix(rawLine, `\`)
+			case strings.HasPrefix(trimmed, "#") && hasRawTrailingShellPipe(ambigBS):
+				cmds = append(cmds, strings.TrimRight(ambigBS+rawLine, " \t"))
+			default:
+				joined := strings.TrimRight(ambigBS+rawLine, " \t")
+				cmds = append(cmds, joined)
+				if hasRawTrailingShellPipe(joined) {
+					ambigBS = joined + " "
+				} else {
+					ambigBS = ""
+				}
+			}
+		}
+		piece := rawLine
+		if !inQuote && (cur.Len() == 0 || continuingPipe || strings.HasSuffix(cur.String(), " ") || strings.HasSuffix(cur.String(), "\t")) {
+			piece = strings.TrimLeft(rawLine, " \t")
 		}
 		continuingPipe = false
-		if strings.HasSuffix(trimmed, `\`) {
-			before := strings.TrimSpace(strings.TrimSuffix(trimmed, `\`))
-			if before != "" {
-				cur.WriteString(before)
-				cur.WriteByte(' ')
+		combined := cur.String() + piece
+		var sc benchFuzzLineScan
+		if unsafeComments {
+			sc = benchFuzzLineScan{codeEnd: len(combined), trailingPipe: hasRawTrailingShellPipe(combined), ambiguous: true, stickyUnsafe: true}
+		} else {
+			sc = scanBenchFuzzShellLine(combined)
+		}
+		if !sc.inSingle && hasRawBackslashSuffix(rawLine) && !sc.hasComment {
+			if (unsafeComments || sc.ambiguous || sc.hasHeredoc) && strings.Contains(rawLine, "#") {
+				markUnsafe()
+				inSingle, inDouble = false, false
+				if ambigBS == "" {
+					ambigBS = strings.TrimSuffix(combined, `\`)
+				}
+				cmds = append(cmds, strings.TrimRight(combined, " \t"))
+				cur.Reset()
+				continue
 			}
-			continuingPipe = isTrailingShellPipe(strings.TrimSpace(cur.String()))
+			cur.WriteString(strings.TrimSuffix(piece, `\`))
+			if unsafeComments {
+				continuingPipe = hasRawTrailingShellPipe(cur.String())
+				continue
+			}
+			sc2 := scanBenchFuzzShellLine(cur.String())
+			if sc2.hasHeredoc || sc2.stickyUnsafe {
+				markUnsafe()
+			}
+			if !unsafeComments && !sc2.ambiguous {
+				inSingle, inDouble = sc2.inSingle, sc2.inDouble
+			} else {
+				inSingle, inDouble = false, false
+			}
+			continuingPipe = !inSingle && !inDouble && sc2.trailingPipe
 			continue
 		}
-		if isTrailingShellPipe(trimmed) {
-			cur.WriteString(trimmed)
+		if sc.hasHeredoc || sc.stickyUnsafe {
+			markUnsafe()
+		}
+		if !unsafeComments && !sc.ambiguous && (sc.inSingle || sc.inDouble) {
+			cur.WriteString(piece)
+			cur.WriteByte('\n')
+			inSingle, inDouble = sc.inSingle, sc.inDouble
+			continue
+		}
+		inSingle, inDouble = false, false
+		if sc.trailingPipe {
+			cur.Reset()
+			cur.WriteString(combined[:sc.codeEnd])
 			cur.WriteByte(' ')
 			continuingPipe = true
 			continue
 		}
-		cur.WriteString(trimmed)
-		cmds = append(cmds, strings.TrimSpace(cur.String()))
+		out := combined[:sc.codeEnd]
+		if sc.hasComment || unsafeComments || sc.ambiguous {
+			out = strings.TrimRight(combined, " \t")
+		}
+		cmds = append(cmds, out)
 		cur.Reset()
 	}
 	if cur.Len() > 0 {
-		cmds = append(cmds, strings.TrimSpace(cur.String()))
+		cmds = append(cmds, strings.TrimLeft(cur.String(), " \t"))
 	}
-	return cmds
+	return cmds, unsafeFrom
 }
 
 // splitBenchgateCommandWords performs quote-aware shell word splitting so
@@ -1643,16 +2018,28 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 		return fmt.Errorf("%s jobs.bench %q must not interpolate ${{ expressions in run shell", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName)
 	}
 
-	cmds := benchFuzzLogicalShellCommands(gateStep.Run)
+	cmds, unsafeFrom := benchFuzzLogicalShellCommandsWithUnsafe(gateStep.Run)
 	var (
-		hasStrictMode = len(cmds) > 0 && cmds[0] == "set -euo pipefail"
+		hasStrictMode = len(cmds) > 0 && stripShellInlineComment(cmds[0]) == "set -euo pipefail"
 		hasSixPasses  bool
 		hasABBAOrder  bool
 		hasBenchCmd   bool
 		hasBenchstat  bool
 		benchgateCmds []string
 	)
-	for _, cmd := range cmds {
+	stripComments := true
+	for i, cmd := range cmds {
+		if unsafeFrom >= 0 && i >= unsafeFrom {
+			stripComments = false
+		}
+		if stripComments {
+			sc := scanBenchFuzzShellLine(cmd)
+			if sc.hasHeredoc || sc.stickyUnsafe {
+				stripComments = false
+			} else if !sc.ambiguous {
+				cmd = stripShellInlineComment(cmd)
+			}
+		}
 		if shellOrOpRE.MatchString(cmd) {
 			return fmt.Errorf("%s jobs.bench %q must not suppress errors with ||: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
@@ -1836,35 +2223,35 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 		{
 			name: "gate_benchstat_redirected_elsewhere",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `> "${RUNNER_TEMP}/other.csv"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, "", `"${RUNNER_TEMP}/other.csv"`)
 			}),
 			want: "missing pinned benchstat -col /mode -format csv command",
 		},
 		{
 			name: "gate_benchstat_stderr_redirect",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `2> "`+benchFuzzRoutingGateCSVPath+`"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, "2>", "")
 			}),
 			want: "missing pinned benchstat -col /mode -format csv command",
 		},
 		{
 			name: "gate_benchstat_append_redirect",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `>> "`+benchFuzzRoutingGateCSVPath+`"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, ">>", "")
 			}),
 			want: "missing pinned benchstat -col /mode -format csv command",
 		},
 		{
 			name: "gate_benchstat_combined_redirect",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `&> "`+benchFuzzRoutingGateCSVPath+`"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, "&>", "")
 			}),
 			want: "missing pinned benchstat -col /mode -format csv command",
 		},
 		{
 			name: "gate_benchstat_fd12_redirect",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `12> "`+benchFuzzRoutingGateCSVPath+`"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, "12>", "")
 			}),
 			want: "missing pinned benchstat -col /mode -format csv command",
 		},
@@ -2035,6 +2422,55 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 			want: "must not disable pipefail",
 		},
 		{
+			name: "gate_cmd_subst_hash_disables_pipefail",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nX=$(true)#; set +o pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "gate_regex_group_hash_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\n[[ \"x #\" =~ (x #) ]]; exit 0\n")
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
+			name: "gate_regex_group_hash_disables_pipefail",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\n[[ \"x #\" =~ (x #) ]]; set +o pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "gate_multiline_quote_hash_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\necho \"multi-line\nstring # \"; exit 0\n")
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
+			name: "gate_ambiguous_multiline_quote_hash_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\necho \"$(true) multi-line\nstring # \"; exit 0\n")
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
+			name: "gate_cmd_subst_comment_bs_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\n$(true) # comment\\\nexit 0\n")
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
+			name: "gate_bracket_bs_then_multiline_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nif [ -n \"a\\\nb\" ]; then :; fi\necho \"c\nd #\"; exit 0\n")
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
 			name: "gate_set_plus_ou_pipefail",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
 				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nset +ou pipefail\n")
@@ -2190,7 +2626,7 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 		{
 			name: "benchstat_explicit_stdout_fd_redirect",
 			build: onGate(func(t *testing.T, step *yaml.Node) {
-				yamlReplaceStepRunChecked(t, step, `> "`+benchFuzzRoutingGateCSVPath+`"`, `1> "`+benchFuzzRoutingGateCSVPath+`"`)
+				yamlReplaceBenchstatCSVRedirectChecked(t, step, "toggle", "")
 			}),
 		},
 		{
@@ -2202,6 +2638,12 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 					"set -euo pipefail\n",
 					"set -euo pipefail\nset -euo pipefail; echo +e\nshopt -u -o histexpand; set -o pipefail\n",
 				)
+			}),
+		},
+		{
+			name: "gate_inline_comment_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail # keep\necho ok # exit 0\n")
 			}),
 		},
 	}
@@ -2342,6 +2784,13 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 				script: "cmd1 || \\\n# comment\ncmd2\n",
 				want:   []string{"cmd1 || # comment", "cmd2"},
 			},
+			{name: "pipe_with_inline_comment", script: "go test . | # pipe to tee\ntee out.txt\n", want: []string{"go test . | tee out.txt"}},
+			{name: "comment_ending_in_pipe_does_not_continue", script: "# trailing pipe |\nset -o pipefail\n", want: []string{"set -o pipefail"}},
+			{name: "escaped_space_before_comment_does_not_continue", script: "true \\  # c\n! go test .\n", want: []string{"true \\  # c", "! go test ."}},
+			{name: "even_backslashes_do_not_continue", script: "cmd \\\\\n! go test .\n", want: []string{"cmd \\\\", "! go test ."}},
+			{name: "trailing_escaped_space_does_not_continue", script: "cmd \\ \n! go test .\n", want: []string{"cmd \\ ", "! go test ."}},
+			{name: "escaped_pipe_does_not_continue", script: "cmd \\|\n! go test .\n", want: []string{"cmd \\|", "! go test ."}},
+			{name: "escaped_pipe_with_comment_does_not_continue", script: "cmd \\| # c\n! go test .\n", want: []string{"cmd \\| # c", "! go test ."}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2392,6 +2841,10 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 			{in: `go test -bench="Foo #" . | tee out.txt`, want: `go test -bench="Foo #" . | tee out.txt`},
 			{in: `# full-line comment`, want: ``},
 			{in: "set -o pipefail\t# foo; bar", want: "set -o pipefail"},
+			{in: `echo \  # c`, want: `echo \ `},
+			{in: `X=$(true)#; exit 0`, want: `X=$(true)#; exit 0`},
+			{in: `X=${Y:- #}; exit 0`, want: `X=${Y:- #}; exit 0`},
+			{in: "X=`echo #`; exit 0", want: "X=`echo #`; exit 0"},
 		}
 		for _, tc := range cases {
 			if got := stripShellInlineComment(tc.in); got != tc.want {
@@ -2455,6 +2908,38 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 					t.Fatalf("yamlMutateFirstSetPipefailLineChecked got %q, want %q", got, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("followup_mutation_helpers", func(t *testing.T) {
+		mkStep := func(run string) *yaml.Node {
+			return &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: "run"},
+				{Kind: yaml.ScalarNode, Tag: "!!str", Value: run},
+			}}
+		}
+		step := mkStep(`benchstat in.txt > "` + benchFuzzRoutingGateCSVPath + `"`)
+		for _, want := range []string{`benchstat in.txt 1> "` + benchFuzzRoutingGateCSVPath + `"`, `benchstat in.txt > "` + benchFuzzRoutingGateCSVPath + `"`} {
+			yamlReplaceBenchstatCSVRedirectChecked(t, step, "toggle", "")
+			if got := yamlMustMapValue(t, step, "run").Value; got != want {
+				t.Fatalf("toggle redirect = %q, want %q", got, want)
+			}
+		}
+		for _, bad := range []string{"0>", "2>", "12>", ">>", ">|", "&>", "&>>", "1>>", "1>|"} {
+			if benchFuzzCSVRedirectTokenRE.MatchString(`benchstat in.txt ` + bad + ` "` + benchFuzzRoutingGateCSVPath + `"`) {
+				t.Errorf("redirect token regex matched %q", bad)
+			}
+		}
+		if got := backgroundShellCommandLine("set -euo pipefail # keep"); got != "set -euo pipefail & # keep" || isActiveSetPipefailCommand(got) {
+			t.Fatalf("backgroundShellCommandLine with comment = %q", got)
+		}
+		if got := backgroundShellCommandLine(`echo \  # c`); got != `echo \  & # c` {
+			t.Fatalf("backgroundShellCommandLine escaped space = %q", got)
+		}
+		benchStep := mkStep("set -o pipefail\ngo test -run='^$' -bench=. |\n  tee \"${RUNNER_TEMP}/bench-head.txt\" # note\n")
+		yamlWrapRunBenchCommandChecked(t, benchStep, "if ", "; then :; fi")
+		if got := yamlMustMapValue(t, benchStep, "run").Value; !strings.Contains(got, "if go test -run='^$' -bench=. |\n  tee \"${RUNNER_TEMP}/bench-head.txt\"; then :; fi") {
+			t.Fatalf("wrapped command = %q", got)
 		}
 	})
 }
