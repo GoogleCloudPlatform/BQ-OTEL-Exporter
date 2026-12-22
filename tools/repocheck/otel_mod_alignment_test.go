@@ -35,8 +35,7 @@ import (
 // Dependabot updates the stable go.opentelemetry.io/otel v1.x SDK/API family
 // as an atomic group independently of the Collector release train: Go Minimal
 // Version Selection upgrades those modules cleanly even when a pinned Collector
-// release still declares an earlier v1.x family as its minimum requirement
-// (currently Collector v0.167.0 and go.opentelemetry.io/otel v1.48.0 align).
+// release still declares an earlier v1.x family as its minimum requirement.
 // Checking go.mod directly ensures direct and indirect modules within each
 // family never drift apart on partial edits or reverts.
 const collectorV1ToV0MinorOffset = 94

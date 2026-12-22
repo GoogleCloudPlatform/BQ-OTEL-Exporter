@@ -1566,10 +1566,12 @@ func (o *Offloader) uploadCandidates(
 		}
 	}
 	if first != nil {
-		// Preserve a concurrent context deadline/cancellation error alongside an
-		// earlier non-permanent upload error so callers ranking unsent retries
-		// see that the attempt timed out. Permanent errors returned above are
-		// never downgraded by a concurrent context error.
+		// In this concurrent fan-out path only (serial uploads above stop at
+		// the first error), preserve a concurrent context deadline/cancellation
+		// error alongside an earlier non-permanent upload error so callers
+		// ranking unsent retries see that the attempt timed out or was
+		// canceled. Permanent errors returned above are never downgraded by a
+		// concurrent context error.
 		if !errors.Is(first, context.DeadlineExceeded) {
 			if deadlineErr != nil {
 				return nil, errors.Join(first, deadlineErr)

@@ -5546,3 +5546,71 @@ func TestBuildBenchRedactorForwardsMaxNestingDepth(t *testing.T) {
 		t.Fatalf("leaf under maxNestingDepth=4 = %q, want %q", leaf.Str(), "plain-value")
 	}
 }
+
+func TestRunnerForwardsMaxNestingDepthToBenchRedactor(t *testing.T) {
+	fakeSrv := bqfake.NewServer(t)
+	fakeSrv.SetDiscardRows(true)
+
+	var (
+		mu          sync.Mutex
+		calls       int
+		gotDepth    int
+		gotOK       bool
+		gotRedactor *redact.Redactor
+	)
+	hook := func(_ bigqueryexporter.RedactionConfig, maxNestingDepth int, rd *redact.Redactor, ok bool) {
+		mu.Lock()
+		calls++
+		gotDepth = maxNestingDepth
+		gotOK = ok
+		gotRedactor = rd
+		mu.Unlock()
+	}
+	buildBenchRedactorHook.Store(&hook)
+	t.Cleanup(func() { buildBenchRedactorHook.Store(nil) })
+
+	cfg := RunnerConfig{
+		Mode:        ModeBQFake,
+		Signals:     []string{"logs"},
+		Redaction:   true,
+		Workers:     1,
+		BatchSize:   2,
+		maxBatches:  1,
+		Duration:    2 * time.Second,
+		CallTimeout: 5 * time.Second,
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("cfg.Normalize(): %v", err)
+	}
+	wantExpCfg, err := buildExporterConfig(cfg, "logs", fakeSrv.Addr())
+	if err != nil {
+		t.Fatalf("buildExporterConfig(): %v", err)
+	}
+	wantDepth := wantExpCfg.Limits.MaxNestingDepth
+	if wantDepth <= 0 {
+		t.Fatalf("expected positive default Limits.MaxNestingDepth, got %d", wantDepth)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	_, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+	if hardErr != nil || softErr != nil {
+		t.Fatalf("runSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("buildBenchRedactor calls = %d, want 1", calls)
+	}
+	if !gotOK || gotRedactor == nil {
+		t.Fatalf("buildBenchRedactor returned (%v, %v), want non-nil, true", gotRedactor, gotOK)
+	}
+	if gotDepth != wantDepth {
+		t.Fatalf("runner passed maxNestingDepth = %d to buildBenchRedactor, want %d", gotDepth, wantDepth)
+	}
+	if gotRedactor.MaxNestingDepth() != wantDepth {
+		t.Fatalf("redactor.MaxNestingDepth() = %d, want %d", gotRedactor.MaxNestingDepth(), wantDepth)
+	}
+}

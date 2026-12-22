@@ -2403,6 +2403,7 @@ func TestRunContractV1_1Validation(t *testing.T) {
 			f.dryRunFailures[schema.GenAISpansViewName] = apiFailure{code: 400, message: "Table not found"}
 			f.dryRunFailures[tvfName] = apiFailure{code: 400, message: "Routine failed to compile"}
 			f.objects[DefaultTracesTable].Schema.Fields = []*bigqueryapi.TableFieldSchema{{Name: "unrelated", Type: "STRING"}}
+			delete(f.objects, DefaultQuarantineTable)
 		})
 		cfg := f.config()
 		cfg.Checks = []Category{CategorySchema, CategoryViews}
@@ -2432,6 +2433,8 @@ func TestRunContractV1_1Validation(t *testing.T) {
 			}
 		}
 		expectCheck(t, r, CategorySchema, "traces table", StatusFail,
-			"SpansDDL plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL and SpansDedupViewDDLV1_1")
+			"SpansDDL plus ALTER TABLE ... ADD COLUMN IF NOT EXISTS is_truncated BOOL, SpansDedupViewDDLV1_1, and otel_schema_minor label promotion per docs/migration.md#v100--v110")
+		expectCheck(t, r, CategorySchema, "quarantine table", StatusFail,
+			"QuarantineDDL plus otel_schema_minor label promotion per docs/migration.md#v100--v110")
 	})
 }
