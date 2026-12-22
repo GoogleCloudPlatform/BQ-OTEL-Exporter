@@ -1216,8 +1216,8 @@ func TestEnvelopeOffloadUnmutatedClonesUnderTruncate(t *testing.T) {
 	lim.MaxValueBytes = 16
 	lim.OnOversize = transform.OnOversizeTruncate
 
-	wantResLong := strings.Repeat("r", 40)
-	wantScopeLong := strings.Repeat("s", 40)
+	wantResLong := "resource-" + strings.Repeat("r", 23) + "-res-end"
+	wantScopeLong := "scope-" + strings.Repeat("s", 24) + "-scope-end"
 
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()

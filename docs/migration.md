@@ -302,15 +302,27 @@ writers never alter `v1.0.0` tables.
 **2. Promote `otel_schema_minor` table labels (`0` → `1`)**
 
 Advance `otel_schema_minor` to `1` and set `otel_schema_patch` to `0` across all
-four provisioned tables while preserving existing custom table labels (matching
-`PromoteSchemaLabelsUpdate`; never downgrade a table whose `otel_schema_minor`
-is already `>= 1`):
+four provisioned tables that already carry `v1.0.0` `otel_schema_*` labels while
+preserving existing custom table labels (matching `PromoteSchemaLabelsUpdate`;
+never downgrade a table whose `otel_schema_minor` is already `>= 1`):
 
 ```bash
 bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_spans'
 bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_logs'
 bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_metrics'
 bq update --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 'my-project:otel_v1.otel_quarantine'
+```
+
+**Unlabeled `v1.0.0` tables:** If a table has no `otel_schema_*` labels yet,
+set all four `otel_schema_*` labels instead of only `otel_schema_minor` and
+`otel_schema_patch` — setting only minor and patch leaves incomplete
+`otel_schema_*` labels that fail validation and exporter startup:
+
+```bash
+bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_spans'
+bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_logs'
+bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_metrics'
+bq update --set_label otel_schema_major:1 --set_label otel_schema_minor:1 --set_label otel_schema_patch:0 --set_label otel_schema_variant:default 'my-project:otel_v1.otel_quarantine'
 ```
 
 **Terraform-managed deployments (`schema_version = "1.1.0"`):** If Terraform
