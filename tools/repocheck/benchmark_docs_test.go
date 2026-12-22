@@ -27,8 +27,9 @@ const (
 	outreachGovernanceDocRelPath = "docs/upstream/outreach-and-governance.md"
 	changelogDocRelPath          = "CHANGELOG.md"
 
-	benchmarkFreshnessMaxDays = 30
-	coverageMathTolerancePct  = 0.02
+	benchmarkFreshnessMaxDays   = 30
+	coverageMathTolerancePct    = 0.02
+	v100BenchmarkBaselineCommit = "1d52da94"
 )
 
 var (
@@ -52,7 +53,6 @@ var (
 		"./internal/transform",
 	}
 
-	benchmarkInlineBlockBreakRE     = regexp.MustCompile("\n(?:[ \t]*\n|[ \t]{0,3}(?:[-*+][ \t]|[0-9]+[.)][ \t]|#{1,6}[ \t]|>))")
 	benchmarkChangelogV100HeadingRE = regexp.MustCompile(`(?m)^##[ \t]+\[1\.0\.0\](?:[ \t].*)?$`)
 	benchmarkChangelogV100DatedRE   = regexp.MustCompile(`^##[ \t]+\[1\.0\.0\][ \t]+-[ \t]+([0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*$`)
 	benchmarkMeasurementDateRE      = regexp.MustCompile(`(?i)measurement\s+date[^0-9\n]*([0-9]{4}-[0-9]{2}-[0-9]{2})`)
@@ -92,7 +92,7 @@ var benchmarkDocForbiddenPatterns = []struct {
 //     thematic breaks, fences, or blank lines).
 func benchmarkStripHTMLComments(doc string) string {
 	lines := strings.Split(docsNormalizeEOL(doc), "\n")
-	walked := dfxWalkComments(lines, false, false, true)
+	walked := dfxWalkComments(lines, false /*initialInParagraph*/, false /*maskWithSpaces*/, true /*useRawLine*/)
 	out := make([]string, len(walked))
 	for i, w := range walked {
 		out[i] = w.visible
@@ -107,7 +107,7 @@ func benchmarkStripHTMLComments(doc string) string {
 // (blockquotes, list items) cannot hide prose or expose commented blocks.
 func benchmarkVisibleProse(doc string) string {
 	lines := strings.Split(docsNormalizeEOL(doc), "\n")
-	walked := dfxWalkComments(lines, false, false, true)
+	walked := dfxWalkComments(lines, false /*initialInParagraph*/, false /*maskWithSpaces*/, true /*useRawLine*/)
 	out := make([]string, len(walked))
 	for i, w := range walked {
 		switch w.step.kind {
@@ -120,12 +120,47 @@ func benchmarkVisibleProse(doc string) string {
 	return strings.Join(out, "\n")
 }
 
-// stripInlineCodeSpans removes Markdown inline code spans (`...`, “...“, etc.)
-// per CommonMark backtick-run matching without pairing across blank lines or
-// block boundaries (adjacent list items, headings, blockquotes), so
-// backtick-wrapped link syntax is not counted as an active link and an
-// unclosed backtick cannot swallow later paragraphs or list items.
-func stripInlineCodeSpans(s string) string {
+// benchmarkVisibleProseWithoutInlineCode returns Markdown prose outside fenced
+// and indented code blocks, CommonMark HTML comments, and Markdown inline code
+// spans (`...`, ``...``, etc.) in a single dfxWalkComments pass. Grouping
+// paragraphs using the first pass's own block-parser steps preserves wrapped
+// inline code spans across blockquote `>` continuation lines while preventing
+// space-padded Type 2 HTML comment tails (`<!-- c --> tail`) from being
+// re-parsed as paragraph continuations or bridging dangling backticks across
+// blank lines, HTML blocks, headings, lists, blockquotes, or code fences.
+func benchmarkVisibleProseWithoutInlineCode(doc string) string {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	walked := dfxWalkComments(lines, false /*initialInParagraph*/, false /*maskWithSpaces*/, true /*useRawLine*/)
+	out := make([]string, 0, len(walked))
+	for i := 0; i < len(walked); {
+		switch walked[i].step.kind {
+		case dfxEventFenceOpen, dfxEventFenceLine, dfxEventFenceClose, dfxEventIndentedCode:
+			out = append(out, "")
+			i++
+		case dfxEventProse:
+			runEnd := i + 1
+			for runEnd < len(walked) &&
+				walked[runEnd].step.kind == dfxEventProse &&
+				walked[runEnd].step.continuesParagraph &&
+				!walked[runEnd].step.closedContainers &&
+				!walked[runEnd].step.openedContainers {
+				runEnd++
+			}
+			block := make([]string, runEnd-i)
+			for j := i; j < runEnd; j++ {
+				block[j-i] = walked[j].visible
+			}
+			out = append(out, stripInlineCodeSpansInBlock(strings.Join(block, "\n")))
+			i = runEnd
+		default:
+			out = append(out, stripInlineCodeSpansInBlock(walked[i].visible))
+			i++
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func stripInlineCodeSpansInBlock(s string) string {
 	var out strings.Builder
 	out.Grow(len(s))
 	i := 0
@@ -140,14 +175,10 @@ func stripInlineCodeSpans(s string) string {
 			runEnd++
 		}
 		delim := s[i:runEnd]
-		paraLimit := len(s)
-		if loc := benchmarkInlineBlockBreakRE.FindStringIndex(s[runEnd:]); loc != nil {
-			paraLimit = runEnd + loc[0]
-		}
 		search := runEnd
 		closed := -1
-		for search < paraLimit {
-			idx := strings.Index(s[search:paraLimit], delim)
+		for search < len(s) {
+			idx := strings.Index(s[search:], delim)
 			if idx < 0 {
 				break
 			}
@@ -329,10 +360,10 @@ type coverageSummary struct {
 // floor check rather than comparing rounded display percentages (e.g.,
 // 79,995 / 100,000 displays as 80.00% yet is strictly below an 80% floor).
 func meetsCoverageFloor(covered, total int, floorPct float64) bool {
-	if total <= 0 || covered < 0 || covered > total {
+	if total <= 0 || covered < 0 || covered > total || math.IsNaN(floorPct) || floorPct < 0 || floorPct > 100 {
 		return false
 	}
-	if math.Trunc(floorPct) == floorPct && floorPct >= 0 && floorPct <= 100 {
+	if math.Trunc(floorPct) == floorPct {
 		floorInt := int64(floorPct)
 		c, t := int64(covered), int64(total)
 		if c <= math.MaxInt64/100 && t <= math.MaxInt64/100 {
@@ -456,22 +487,22 @@ func coreCoverageTableProblems(relPath, doc string, expectedPkgs []string) (cove
 }
 
 // extractFencedShellCommands extracts every shell command line (joining
-// trailing `\` continuations) from uncommented fenced code blocks whose
-// trimmed text starts with prefix.
+// trailing `\` continuations) from uncommented CommonMark shell-fenced code
+// blocks (both backtick and tilde fences with an empty or shell language info
+// string: "", sh, bash, shell, zsh, console) whose trimmed text starts with
+// prefix.
 func extractFencedShellCommands(doc, prefix string) []string {
 	var cmds []string
-	uncommented := benchmarkStripHTMLComments(doc)
-	blocks, _ := tsExtractCodeBlocks(uncommented)
-	for _, block := range blocks {
-		lines := strings.Split(docsNormalizeEOL(block.body), "\n")
-		for i := 0; i < len(lines); i++ {
-			trimmed := strings.TrimSpace(lines[i])
+	var blockLines []string
+	flush := func() {
+		for i := 0; i < len(blockLines); i++ {
+			trimmed := strings.TrimSpace(blockLines[i])
 			if !strings.HasPrefix(trimmed, prefix) {
 				continue
 			}
 			var combined strings.Builder
-			for ; i < len(lines); i++ {
-				part := strings.TrimSpace(lines[i])
+			for ; i < len(blockLines); i++ {
+				part := strings.TrimSpace(blockLines[i])
 				cont := strings.HasSuffix(part, `\`)
 				if cont {
 					part = strings.TrimSpace(strings.TrimSuffix(part, `\`))
@@ -486,8 +517,212 @@ func extractFencedShellCommands(doc, prefix string) []string {
 			}
 			cmds = append(cmds, combined.String())
 		}
+		blockLines = blockLines[:0]
 	}
+
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	walked := dfxWalkComments(lines, false /*initialInParagraph*/, false /*maskWithSpaces*/, false /*useRawLine*/)
+	inShellFence := false
+	for _, w := range walked {
+		if w.step.closedFence {
+			flush()
+			inShellFence = false
+		}
+		switch w.step.kind {
+		case dfxEventFenceOpen:
+			flush()
+			inShellFence = strings.TrimSpace(w.step.fenceLang) == "" || isShellFenceLang(w.step.fenceLang)
+		case dfxEventFenceLine:
+			if inShellFence {
+				blockLines = append(blockLines, w.visible)
+			}
+		case dfxEventFenceClose:
+			flush()
+			inShellFence = false
+		}
+	}
+	flush()
 	return cmds
+}
+
+var benchmarkGoTestBoolFlags = map[string]bool{
+	"-a": true, "-asan": true, "-artifacts": true, "-benchmem": true,
+	"-buildvcs": true, "-c": true, "-cover": true, "-failfast": true,
+	"-fullpath": true, "-json": true, "-linkshared": true, "-modcacherw": true,
+	"-msan": true, "-n": true, "-race": true, "-short": true,
+	"-trimpath": true, "-v": true, "-work": true, "-x": true,
+}
+
+var benchmarkGoTestPassToTestFlags = map[string]bool{
+	"-artifacts": true, "-bench": true, "-benchmem": true, "-benchtime": true,
+	"-blockprofile": true, "-blockprofilerate": true, "-count": true,
+	"-coverprofile": true, "-cpu": true, "-cpuprofile": true, "-failfast": true,
+	"-fullpath": true, "-fuzz": true, "-fuzzminimizetime": true, "-fuzztime": true,
+	"-list": true, "-memprofile": true, "-memprofilerate": true,
+	"-mutexprofile": true, "-mutexprofilefraction": true, "-outputdir": true,
+	"-parallel": true, "-run": true, "-short": true, "-shuffle": true,
+	"-skip": true, "-timeout": true, "-trace": true, "-v": true,
+}
+
+func benchmarkGoTestValueFlag(name string) bool {
+	return name != "-buildvcs" && goTestValueFlags[name]
+}
+
+// parseBenchmarkGoTestInvocation parses a documented `go test` invocation
+// following cmd/go/internal/test/testflag.go's flag-scanning state machine:
+//   - Known `go test` value and boolean flags (including boolean `-buildvcs`)
+//     are parsed before and after the contiguous package list until `-args`,
+//     `--`, or the first trailing non-flag argument after a post-package flag.
+//   - Any unknown flag (such as a custom test-binary flag) closes package-list
+//     collection, so subsequent positional arguments are not treated as covered
+//     packages.
+func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
+	words := shellWords(cmd)
+	idx := 0
+	hasGOFLAGS := false
+	for idx < len(words) && isShellEnvAssignment(words[idx]) {
+		if strings.HasPrefix(words[idx], "GOFLAGS=") {
+			hasGOFLAGS = true
+		}
+		idx++
+	}
+	if idx+1 >= len(words) || words[idx] != "go" || words[idx+1] != "test" {
+		return goTestInvocation{}, false
+	}
+
+	args := words[idx+2:]
+	var inv goTestInvocation
+	if hasGOFLAGS {
+		inv.disallowedFlag = "GOFLAGS"
+	}
+
+	var pkgNames []string
+	inPkgList := false
+	afterFlagWithoutValue := false
+	for i := 0; i < len(args); i++ {
+		wasAfterFlagWithoutValue := afterFlagWithoutValue
+		afterFlagWithoutValue = false
+		tok := args[i]
+
+		if tok == "--" {
+			if i < len(args)-1 {
+				inv.disallowedFlag = tok
+			}
+			break
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			if !inPkgList && pkgNames != nil {
+				if wasAfterFlagWithoutValue {
+					continue
+				}
+				break
+			}
+			inPkgList = true
+			pkgNames = append(pkgNames, tok)
+			continue
+		}
+
+		inPkgList = false
+		if tok == "-args" || tok == "--args" {
+			inv.disallowedFlag = tok
+			break
+		}
+		if strings.HasPrefix(tok, "---") {
+			return goTestInvocation{}, false
+		}
+
+		norm := tok
+		if strings.HasPrefix(norm, "--") {
+			norm = norm[1:]
+		}
+		name, val, hasEq := strings.Cut(norm, "=")
+		if strings.HasPrefix(name, "-test.") {
+			cand := "-" + strings.TrimPrefix(name, "-test.")
+			if benchmarkGoTestPassToTestFlags[cand] {
+				name = cand
+			}
+		}
+
+		isValFlag := benchmarkGoTestValueFlag(name)
+		isBoolFlag := benchmarkGoTestBoolFlags[name]
+		if !isValFlag && !isBoolFlag {
+			if pkgNames == nil {
+				pkgNames = []string{}
+			}
+			if !hasEq {
+				afterFlagWithoutValue = true
+			}
+			continue
+		}
+		if isValFlag && !hasEq {
+			if i+1 >= len(args) {
+				return goTestInvocation{}, false
+			}
+			i++
+			val = args[i]
+		}
+
+		switch name {
+		case "-n", "-c":
+			if !hasEq {
+				inv.disallowedFlag = name
+			} else if b, err := strconv.ParseBool(val); err != nil || b {
+				inv.disallowedFlag = name
+			}
+		case "-list", "-exec", "-C":
+			inv.disallowedFlag = name
+		case "-run":
+			inv.hasRun = true
+		case "-skip":
+			inv.hasSkip = true
+		case "-race":
+			if !hasEq {
+				inv.race = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				inv.race = b
+			} else {
+				inv.race = false
+			}
+		case "-cover":
+			if !hasEq {
+				inv.cover = true
+			} else if b, err := strconv.ParseBool(val); err == nil {
+				inv.cover = b
+			} else {
+				inv.cover = false
+			}
+		case "-count":
+			inv.hasCount = true
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+				inv.countValid = true
+				inv.countVal = n
+			} else {
+				inv.countValid = false
+				inv.countVal = 0
+			}
+		case "-timeout":
+			d, err := time.ParseDuration(val)
+			if err != nil {
+				inv.hasTimeout = false
+				inv.timeout = 0
+			} else {
+				inv.hasTimeout = true
+				inv.timeout = d
+			}
+		case "-tags":
+			inv.tags = strings.FieldsFunc(val, func(r rune) bool {
+				return r == ',' || r == ' ' || r == '\t'
+			})
+		case "-coverprofile":
+			inv.coverProfile = val
+		case "-coverpkg":
+			inv.hasCoverPkg = true
+		case "-outputdir":
+			inv.hasOutputDir = true
+		}
+	}
+	inv.packages = pkgNames
+	return inv, true
 }
 
 func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []string {
@@ -498,7 +733,7 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 	// paths, and writes to the same profile path that covercheck reads.
 	var producers []goTestInvocation
 	for _, raw := range extractFencedShellCommands(doc, "go test") {
-		inv, ok := parseGoTestInvocation(raw, false)
+		inv, ok := parseBenchmarkGoTestInvocation(raw)
 		if !ok || strings.TrimSpace(inv.coverProfile) == "" {
 			continue
 		}
@@ -509,8 +744,7 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 		probs = append(probs, fmt.Sprintf("%s is missing a fenced `go test ... -coverprofile=...` coverage producer command", relPath))
 	}
 	for idx, inv := range producers {
-		profile := strings.TrimSpace(inv.coverProfile)
-		producerProfiles[profile] = true
+		producerProfiles[inv.coverProfile] = true
 		if !inv.race {
 			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must pass -race", relPath, idx+1))
 		}
@@ -522,6 +756,9 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 		}
 		if inv.hasRun || inv.hasSkip || inv.disallowedFlag != "" {
 			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must run unfiltered tests (no -run, -skip, or disallowed flags)", relPath, idx+1))
+		}
+		if inv.hasCount && !inv.countValid {
+			probs = append(probs, fmt.Sprintf("%s coverage producer command #%d must pass a positive -count when -count is set", relPath, idx+1))
 		}
 		for _, pkg := range inv.packages {
 			if pkg != "." && !strings.HasPrefix(pkg, "./") {
@@ -557,8 +794,8 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d has invalid arguments: %v", relPath, idx+1, err))
 			continue
 		}
-		profile := strings.TrimSpace(flags["profile"])
-		if profile == "" {
+		profile := flags["profile"]
+		if strings.TrimSpace(profile) == "" {
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d must set -profile", relPath, idx+1))
 		} else if len(producerProfiles) > 0 && !producerProfiles[profile] {
 			probs = append(probs, fmt.Sprintf("%s covercheck command #%d -profile=%q does not match go test -coverprofile (%s)", relPath, idx+1, profile, strings.Join(sortedProducerProfiles, ", ")))
@@ -569,7 +806,7 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 		} else {
 			minVal, err := strconv.ParseFloat(minRaw, 64)
 			if err != nil || math.IsNaN(minVal) || minVal < ciCoverageFloorPercent || minVal > 100 {
-				probs = append(probs, fmt.Sprintf("%s covercheck command #%d has -min=%q below %.2f", relPath, idx+1, minRaw, ciCoverageFloorPercent))
+				probs = append(probs, fmt.Sprintf("%s covercheck command #%d has -min=%q outside [%.2f, 100]", relPath, idx+1, minRaw, ciCoverageFloorPercent))
 			}
 		}
 		seen := map[string]bool{}
@@ -674,7 +911,7 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time, expectedPkgs [
 		desc  string
 		token string
 	}{
-		{desc: "baseline commit 1d52da94", token: "1d52da94"},
+		{desc: "baseline commit " + v100BenchmarkBaselineCommit, token: v100BenchmarkBaselineCommit},
 		{desc: "Go toolchain version go1.27.5", token: "go1.27.5"},
 		{desc: "OS/architecture metadata linux/amd64", token: "linux/amd64"},
 		{desc: "GOMAXPROCS=24 metadata", token: "GOMAXPROCS=24"},
@@ -741,7 +978,7 @@ func v100BenchmarkDocProblems(doc string, freshnessRef time.Time, expectedPkgs [
 }
 
 func markdownLinksOutsideCodeFences(doc string) map[string]bool {
-	visible := stripInlineCodeSpans(benchmarkVisibleProse(doc))
+	visible := benchmarkVisibleProseWithoutInlineCode(doc)
 	links := map[string]bool{}
 	for _, m := range tsMDLinkRE.FindAllStringSubmatch(visible, -1) {
 		target := m[1]
@@ -789,7 +1026,7 @@ func githubHeadingAnchors(markdown string) map[string]bool {
 // outside fences, HTML comments, and inline code spans against the repository.
 func benchmarkRelativeLinkProblems(repoRoot, docRel, markdown string) []string {
 	var probs []string
-	visible := stripInlineCodeSpans(benchmarkVisibleProse(markdown))
+	visible := benchmarkVisibleProseWithoutInlineCode(markdown)
 	anchorCache := map[string]map[string]bool{
 		docRel: githubHeadingAnchors(markdown),
 	}
@@ -999,9 +1236,14 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		t.Fatalf("synthetic validDoc produced unexpected problems: %v", probs)
 	}
 
+	// Fixed reference date for the synthetic fixture below, decoupled from
+	// v100BenchmarkReleaseRefDate so future live-doc refreshes do not trip
+	// synthetic mutation tests.
+	syntheticV100RefDate := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+
 	validV100Doc := strings.Join([]string{
 		"# Pre-v1.0.0 Performance Envelope",
-		"Baseline commit `1d52da94`, Measurement Date: `2026-12-22`, Go toolchain `go1.27.5`, OS/Arch `linux/amd64`, `GOMAXPROCS=24`, `-benchmem -count=6`.",
+		"Baseline commit `" + v100BenchmarkBaselineCommit + "`, Measurement Date: `2026-12-22`, Go toolchain `go1.27.5`, OS/Arch `linux/amd64`, `GOMAXPROCS=24`, `-benchmem -count=6`.",
 		"Caveat: These offline microbenchmarks and `bqfake` loopback runs do not measure live BigQuery Storage Write API throughput; compare with [v0.4.0-performance-envelope.md](v0.4.0-performance-envelope.md) and [v0.1.0-performance-envelope.md](v0.1.0-performance-envelope.md).",
 		"Packages: `./internal/bigquery`, `./internal/transform`, `./internal/protoenc`, `./internal/redact`, `./internal/otlpjson`.",
 		"```bash",
@@ -1062,12 +1304,12 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		"| `./internal/transform` | `94.96%` | `3,204 / 3,374` | `ok` |",
 		"| **Aggregate (11 core packages)** | **`91.05%`** | **`13,737 / 15,087`** | **`ok`** |",
 	}, "\n")
-	summary, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages)
+	summary, probs := v100BenchmarkDocProblems(validV100Doc, syntheticV100RefDate, v100MeasuredCoreCoveragePackages)
 	if len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc produced unexpected problems: %v", probs)
 	}
 	// Boundary check: 29 days old is strictly < 30 days and must pass.
-	if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate.AddDate(0, 0, 29), v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+	if _, probs := v100BenchmarkDocProblems(validV100Doc, syntheticV100RefDate.AddDate(0, 0, 29), v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 		t.Fatalf("synthetic validV100Doc at 29-day boundary rejected unexpectedly: %v", probs)
 	}
 
@@ -1234,11 +1476,18 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	// list, and README's live package-count check catches drift to 12 packages.
 	t.Run("decoupled_dated_snapshots_from_live_core_packages", func(t *testing.T) {
 		futureLivePkgs := append(slices.Clone(v100MeasuredCoreCoveragePackages), "./internal/future")
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+		if _, probs := v100BenchmarkDocProblems(validV100Doc, syntheticV100RefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("dated v1.0.0 doc unexpectedly failed for pinned measured packages: %v", probs)
 		}
-		if _, probs := v100BenchmarkDocProblems(validV100Doc, v100BenchmarkReleaseRefDate, futureLivePkgs); !hasProblemContaining(probs, `missing canonical core package "./internal/future"`) {
-			t.Fatalf("expected v1.0.0 doc check to fail when passed futureLivePkgs, got: %v", probs)
+		_, futureProbs := v100BenchmarkDocProblems(validV100Doc, syntheticV100RefDate, futureLivePkgs)
+		if !hasProblemContaining(futureProbs, `missing canonical core package "./internal/future"`) {
+			t.Fatalf("expected v1.0.0 doc check to fail when passed futureLivePkgs, got: %v", futureProbs)
+		}
+		if !hasProblemContaining(futureProbs, `does not cover required core package "./internal/future"`) {
+			t.Fatalf("expected v1.0.0 doc producer command check to fail when passed futureLivePkgs, got: %v", futureProbs)
+		}
+		if !hasProblemContaining(futureProbs, `missing positional core package "./internal/future"`) {
+			t.Fatalf("expected v1.0.0 doc covercheck command check to fail when passed futureLivePkgs, got: %v", futureProbs)
 		}
 		if probs := benchmarkOutreachCoverageProblems(validOutreach, summary, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("dated outreach snapshot unexpectedly failed for pinned measured packages: %v", probs)
@@ -1290,6 +1539,10 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			{name: "negative_covered", covered: -1, total: 100, floor: 80, want: false},
 			{name: "zero_total", covered: 0, total: 0, floor: 80, want: false},
 			{name: "nan_floor", covered: 80, total: 100, floor: math.NaN(), want: false},
+			{name: "negative_floor", covered: 80, total: 100, floor: -1, want: false},
+			{name: "neg_inf_floor", covered: 80, total: 100, floor: math.Inf(-1), want: false},
+			{name: "above_100_floor", covered: 100, total: 100, floor: 101, want: false},
+			{name: "pos_inf_floor", covered: 100, total: 100, floor: math.Inf(1), want: false},
 			{name: "below_floor_rounds_to_80", covered: 79995, total: 100000, floor: 80, want: false},
 			{name: "exact_80_floor", covered: 80000, total: 100000, floor: 80, want: true},
 			{name: "max_int_no_overflow", covered: math.MaxInt, total: math.MaxInt, floor: 80, want: true},
@@ -1323,7 +1576,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	// of the document.
 	t.Run("html_comments/fences_and_unclosed_block", func(t *testing.T) {
 		withFencedComments := validV100Doc + "\n```xml\n<!-- opening inside fence\n```\nVisible prose between fences.\n```xml\nclosing inside fence -->\n```\n"
-		if _, probs := v100BenchmarkDocProblems(withFencedComments, v100BenchmarkReleaseRefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+		if _, probs := v100BenchmarkDocProblems(withFencedComments, syntheticV100RefDate, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected HTML comment markers inside separate fences not to break valid doc, got: %v", probs)
 		}
 		between := "```xml\n<!--\n```\nKeepThisToken\n```xml\n-->\n```\n"
@@ -1331,7 +1584,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			t.Fatalf("benchmarkVisibleProse swallowed prose between fenced comment markers: %q", benchmarkVisibleProse(between))
 		}
 		unclosed := "# Title\n<!--\nMeasurement Date: `2026-12-22`\n"
-		if probs := benchmarkDocFreshnessProblems("unclosed.md", unclosed, v100BenchmarkReleaseRefDate); !hasProblemContaining(probs, "missing an ISO Measurement Date") {
+		if probs := benchmarkDocFreshnessProblems("unclosed.md", unclosed, syntheticV100RefDate); !hasProblemContaining(probs, "missing an ISO Measurement Date") {
 			t.Fatalf("expected unclosed line-start HTML comment to hide Measurement Date, got: %v", probs)
 		}
 		// An unclosed fenced block inside a list item closes when the list
@@ -1347,13 +1600,17 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			"| `.` | `90.00%` | `90 / 100` | `ok` |",
 			"",
 		}, "\n")
-		if _, probs := coreCoverageTableProblems("list-fence.md", listFenceThenComment, []string{"."}); !hasProblemContaining(probs, "missing an Aggregate row") {
+		listSummary, probs := coreCoverageTableProblems("list-fence.md", listFenceThenComment, []string{"."})
+		if !hasProblemContaining(probs, "missing an Aggregate row") {
 			t.Fatalf("expected commented-out Aggregate row after unclosed list-item fence to stay hidden, got: %v", probs)
+		}
+		if hasProblemContaining(probs, "missing canonical core package") || listSummary.rows["."].covered != 90 {
+			t.Fatalf("expected trailing `.` coverage row after commented-out Aggregate row to be parsed, got summary=%+v probs=%v", listSummary.rows["."], probs)
 		}
 	})
 
-	// Verify stripInlineCodeSpans does not pair backticks across blank lines
-	// (both empty "\n\n" and whitespace-only "\n   \n" / "\n\t \n").
+	// Verify benchmarkVisibleProseWithoutInlineCode does not pair backticks
+	// across blank lines (both empty "\n\n" and whitespace-only "\n   \n" / "\n\t \n").
 	t.Run("inline_code_does_not_span_blank_lines", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -1460,13 +1717,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	}{
 		{
 			name:       "missing baseline commit",
-			ref:        v100BenchmarkReleaseRefDate,
-			wantSubstr: "baseline commit 1d52da94",
-			mutate:     func(s string) string { return strings.ReplaceAll(s, "1d52da94", "deadbeef") },
+			ref:        syntheticV100RefDate,
+			wantSubstr: "baseline commit " + v100BenchmarkBaselineCommit,
+			mutate:     func(s string) string { return strings.ReplaceAll(s, v100BenchmarkBaselineCommit, "deadbeef") },
 		},
 		{
 			name:       "missing measurement date",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "missing an ISO Measurement Date",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "Measurement Date: `2026-12-22`", "Measured recently")
@@ -1474,7 +1731,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "measurement date hidden in HTML comment",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "missing an ISO Measurement Date",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "Measurement Date: `2026-12-22`", "<!-- Measurement Date: `2026-12-22` -->")
@@ -1482,31 +1739,31 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "invalid measurement date",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "invalid Measurement Date",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "2026-12-22", "2026-13-40") },
 		},
 		{
 			name:       "stale measurement date (30 days old)",
-			ref:        v100BenchmarkReleaseRefDate.AddDate(0, 0, 30),
+			ref:        syntheticV100RefDate.AddDate(0, 0, 30),
 			wantSubstr: "30 days old",
 			mutate:     func(s string) string { return s },
 		},
 		{
 			name:       "future measurement date",
-			ref:        v100BenchmarkReleaseRefDate.AddDate(0, 0, -1),
+			ref:        syntheticV100RefDate.AddDate(0, 0, -1),
 			wantSubstr: "in the future relative to",
 			mutate:     func(s string) string { return s },
 		},
 		{
 			name:       "missing metrics benchmark",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "BenchmarkConsumeMetrics",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "BenchmarkConsumeMetrics", "BenchmarkOther") },
 		},
 		{
 			name:       "missing routing-disabled benchmark",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "BenchmarkSingleDestinationRoutingDisabled",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "BenchmarkSingleDestinationRoutingDisabled", "BenchmarkOther")
@@ -1514,13 +1771,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "missing dynamic routing benchmark",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "BenchmarkDynamicRoutingAppend",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "BenchmarkDynamicRoutingAppend", "BenchmarkOther") },
 		},
 		{
 			name:       "covercheck fence wrapped in HTML comment",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "missing a fenced `go run ./tools/internal/covercheck ...`",
 			mutate: func(s string) string {
 				s = strings.Replace(
@@ -1539,7 +1796,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer command missing -coverprofile",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "missing a fenced `go test ... -coverprofile=...` coverage producer command",
 			mutate: func(s string) string {
 				return strings.Replace(s, " -coverprofile=/tmp/core-coverage.out", "", 1)
@@ -1547,7 +1804,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer command drops -race",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "coverage producer command #1 must pass -race",
 			mutate: func(s string) string {
 				return strings.Replace(s, "go test -race -cover", "go test -cover", 1)
@@ -1555,7 +1812,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer command passes -coverpkg",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "coverage producer command #1 must not pass -coverpkg",
 			mutate: func(s string) string {
 				return strings.Replace(s, "go test -race -cover", "go test -race -cover -coverpkg=./...", 1)
@@ -1563,23 +1820,133 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer command passes -outputdir",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "coverage producer command #1 must not pass -outputdir",
 			mutate: func(s string) string {
 				return strings.Replace(s, "go test -race -cover", "go test -race -cover -outputdir=/tmp", 1)
 			},
 		},
 		{
+			name:       "unclosed HTML comment before reproduction commands",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "missing a fenced `go run ./tools/internal/covercheck ...`",
+			mutate: func(s string) string {
+				return strings.Replace(
+					s,
+					"### 5.1 Reproduction Commands",
+					"<!--\n### 5.1 Reproduction Commands",
+					1,
+				)
+			},
+		},
+		{
 			name:       "coverage producer command filters tests with -run",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "coverage producer command #1 must run unfiltered tests",
 			mutate: func(s string) string {
 				return strings.Replace(s, "go test -race -cover", "go test -race -cover -run=TestSmoke", 1)
 			},
 		},
 		{
+			name:       "coverage producer command filters tests with -skip",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must run unfiltered tests",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover", "go test -race -cover -skip=TestSlow", 1)
+			},
+		},
+		{
+			name:       "coverage producer command passes disallowed -args",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must run unfiltered tests",
+			mutate: func(s string) string {
+				return strings.Replace(s, "./internal/transform\n\ngo run", "./internal/transform -args -foo\n\ngo run", 1)
+			},
+		},
+		{
+			name:       "coverage producer command passes disallowed --",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must run unfiltered tests",
+			mutate: func(s string) string {
+				return strings.Replace(s, "./internal/transform\n\ngo run", "./internal/transform -- -foo\n\ngo run", 1)
+			},
+		},
+		{
+			name:       "coverage producer command passes -count=0",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must pass a positive -count",
+			mutate: func(s string) string {
+				return strings.Replace(s, "go test -race -cover -count=1", "go test -race -cover -count=0", 1)
+			},
+		},
+		{
+			name:       "coverage producer command interleaves -v between packages",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `coverage producer command #1 does not cover required core package "./internal/bigquery"`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-coverprofile=/tmp/core-coverage.out \\\n  . ./internal/bigquery", "-coverprofile=/tmp/core-coverage.out \\\n  . -v ./internal/bigquery", 1)
+			},
+		},
+		{
+			name:       "coverage producer command interleaves -count=1 between packages",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `coverage producer command #1 does not cover required core package "./internal/bigquery"`,
+			mutate: func(s string) string {
+				return strings.Replace(
+					s,
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out \\\n  . ./internal/bigquery",
+					"go test -race -cover -timeout=25m -coverprofile=/tmp/core-coverage.out \\\n  . -count=1 ./internal/bigquery",
+					1,
+				)
+			},
+		},
+		{
+			name:       "coverage producer command passes -buildvcs before -run",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must run unfiltered tests",
+			mutate: func(s string) string {
+				return strings.Replace(
+					s,
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out",
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out -buildvcs -run=TestOnly",
+					1,
+				)
+			},
+		},
+		{
+			name:       "coverage producer command passes unknown pre-package flag",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `coverage producer command #1 does not cover required core package "."`,
+			mutate: func(s string) string {
+				return strings.Replace(
+					s,
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out",
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out -customflag",
+					1,
+				)
+			},
+		},
+		{
+			name:       "coverage producer command hides -race after post-package positional arg",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "coverage producer command #1 must pass -race",
+			mutate: func(s string) string {
+				s = strings.Replace(s, "go test -race -cover", "go test -cover", 1)
+				return strings.Replace(s, "./internal/transform\n\ngo run", "./internal/transform -v extra_arg -race\n\ngo run", 1)
+			},
+		},
+		{
+			name:       "coverage producer command hides -coverprofile after post-package positional arg",
+			ref:        syntheticV100RefDate,
+			wantSubstr: "missing a fenced `go test ... -coverprofile=...` coverage producer command",
+			mutate: func(s string) string {
+				s = strings.Replace(s, "go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out", "go test -cover -count=1 -timeout=25m", 1)
+				return strings.Replace(s, "./internal/transform\n\ngo run", "./internal/transform -v extra_arg -race -coverprofile=/tmp/core-coverage.out\n\ngo run", 1)
+			},
+		},
+		{
 			name:       "coverage producer command drops required core package",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `coverage producer command #1 does not cover required core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "./internal/protoenc ./internal/redact", "./internal/redact", 1)
@@ -1587,7 +1954,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer command drops ./ prefix",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `coverage producer command #1 package argument "internal/bigquery" must be "." or start with "./"`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "-coverprofile=/tmp/core-coverage.out \\\n  . ./internal/bigquery", "-coverprofile=/tmp/core-coverage.out \\\n  . internal/bigquery", 1)
@@ -1595,15 +1962,31 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage producer and covercheck profile path mismatch",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `covercheck command #1 -profile="/tmp/other-coverage.out" does not match go test -coverprofile (/tmp/core-coverage.out)`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "-profile=/tmp/core-coverage.out", "-profile=/tmp/other-coverage.out", 1)
 			},
 		},
 		{
+			name:       "covercheck quoted -profile with surrounding whitespace",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `covercheck command #1 -profile=" /tmp/core-coverage.out " does not match go test -coverprofile (/tmp/core-coverage.out)`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-profile=/tmp/core-coverage.out", `-profile=" /tmp/core-coverage.out "`, 1)
+			},
+		},
+		{
+			name:       "coverage producer quoted -coverprofile with surrounding whitespace",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `covercheck command #1 -profile="/tmp/core-coverage.out" does not match go test -coverprofile ( /tmp/core-coverage.out )`,
+			mutate: func(s string) string {
+				return strings.Replace(s, "-coverprofile=/tmp/core-coverage.out", `-coverprofile=" /tmp/core-coverage.out "`, 1)
+			},
+		},
+		{
 			name:       "covercheck drops ./ prefix required by CLI",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `covercheck command #1 package argument "internal/bigquery" must be "." or a clean "./"-prefixed path`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "-min=80 \\\n  . ./internal/bigquery", "-min=80 \\\n  . internal/bigquery", 1)
@@ -1611,7 +1994,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "covercheck uses unsupported -packages flag",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "flag -packages is not one of",
 			mutate: func(s string) string {
 				return strings.Replace(
@@ -1624,7 +2007,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "covercheck uses unknown -bogus flag",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "flag -bogus is not one of",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "-min=80 \\", "-min=80 -bogus=1 \\")
@@ -1632,15 +2015,31 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "covercheck -min below 80 floor",
-			ref:        v100BenchmarkReleaseRefDate,
-			wantSubstr: `has -min="79" below 80.00`,
+			ref:        syntheticV100RefDate,
+			wantSubstr: `has -min="79" outside [80.00, 100]`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "-min=80", "-min=79")
 			},
 		},
 		{
+			name:       "covercheck -min is NaN",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `has -min="NaN" outside [80.00, 100]`,
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "-min=80", "-min=NaN")
+			},
+		},
+		{
+			name:       "covercheck -min exceeds 100",
+			ref:        syntheticV100RefDate,
+			wantSubstr: `has -min="101" outside [80.00, 100]`,
+			mutate: func(s string) string {
+				return strings.ReplaceAll(s, "-min=80", "-min=101")
+			},
+		},
+		{
 			name:       "covercheck missing -profile flag",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "must set -profile",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "  -profile=/tmp/core-coverage.out \\\n", "")
@@ -1648,7 +2047,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "covercheck drops core package from positional args",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `missing positional core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.Replace(
@@ -1661,7 +2060,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "unexpected package row in coverage table",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `coverage table contains unexpected package "./internal/extra"`,
 			mutate: func(s string) string {
 				return s + "\n| `./internal/extra` | `90.00%` | `90 / 100` | `ok` |\n"
@@ -1669,7 +2068,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "missing core package from coverage table",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `missing canonical core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "| `./internal/protoenc` | `84.42%` | `645 / 764` | `ok` |", "")
@@ -1677,7 +2076,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage row hidden in HTML comment",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `missing canonical core package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return strings.ReplaceAll(
@@ -1689,7 +2088,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "core package below 80% floor",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "below 80.00% floor",
 			mutate: func(s string) string {
 				return strings.ReplaceAll(s, "`84.42%` | `645 / 764`", "`79.99%` | `611 / 764`")
@@ -1697,19 +2096,19 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "coverage percentage math mismatch (1 / 3,706)",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "disagrees with 1 / 3706",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "`3,363 / 3,706`", "`1 / 3,706`") },
 		},
 		{
 			name:       "bad aggregate percentage (71.00%)",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "Aggregate coverage 71.00%, below 80.00% floor",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "**`91.05%`**", "**`71.00%`**") },
 		},
 		{
 			name:       "duplicate shadowed core package row",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `duplicates package "./internal/protoenc"`,
 			mutate: func(s string) string {
 				return s + "\n| `./internal/protoenc` | `84.42%` | `645 / 764` | `ok` |\n"
@@ -1717,7 +2116,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "missing metrics row in Suite A primary n=5 table despite exploratory sweep",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `primary table in "### 3.1 Suite A" is missing bqfake row for signal "metrics"`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "| `metrics` | 1 |", "| `other` | 1 |", 1)
@@ -1725,7 +2124,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "entire Suite A primary n=5 table deleted leaving exploratory sweep intact",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `missing primary Markdown table under section "### 3.1 Suite A"`,
 			mutate: func(s string) string {
 				primary := strings.Join([]string{
@@ -1740,7 +2139,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "Suite A primary table replaced with non-n=5 header",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: `primary table in "### 3.1 Suite A" must be the n=5 median table`,
 			mutate: func(s string) string {
 				return strings.Replace(s, "| Signal (`pool=4`, `n=5`) | Rows/s |", "| Signal | Pool | Rows/s |", 1)
@@ -1748,19 +2147,19 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		},
 		{
 			name:       "missing offline vs live caveat",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "explicit caveat in visible prose",
 			mutate:     func(s string) string { return strings.ReplaceAll(s, "do not measure live BigQuery", "compare") },
 		},
 		{
 			name:       "leaks private hostname",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "leaks private/corporate hostname",
 			mutate:     func(s string) string { return s + "\nhost: bench-1.internal\n" },
 		},
 		{
 			name:       "leaks local home path",
-			ref:        v100BenchmarkReleaseRefDate,
+			ref:        syntheticV100RefDate,
 			wantSubstr: "leaks local linux home path",
 			mutate:     func(s string) string { return s + "\npath: /home/engineer/tmp\n" },
 		},
@@ -1768,7 +2167,7 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 	for _, tc := range v100Mutants {
 		t.Run("v100/"+tc.name, func(t *testing.T) {
 			mutated := tc.mutate(validV100Doc)
-			if tc.ref.Equal(v100BenchmarkReleaseRefDate) && mutated == validV100Doc {
+			if tc.ref.Equal(syntheticV100RefDate) && mutated == validV100Doc {
 				t.Fatalf("v100BenchmarkDocProblems mutant %q did not change fixture", tc.name)
 			}
 			_, probs := v100BenchmarkDocProblems(mutated, tc.ref, v100MeasuredCoreCoveragePackages)
@@ -1785,6 +2184,93 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		}
 		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, quoted, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected shell-quoted -coverprofile and -profile paths to match, got: %v", probs)
+		}
+	})
+	t.Run("v100/producer_flags_before_packages_and_positive_count_pass", func(t *testing.T) {
+		withFlags := strings.Replace(validV100Doc, "go test -race -cover -count=1", "go test -race -cover -v -count=5", 1)
+		if withFlags == validV100Doc {
+			t.Fatal("producer flags fixture did not change")
+		}
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, withFlags, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected flags before package list and -count=5 to pass, got: %v", probs)
+		}
+	})
+	t.Run("v100/producer_buildvcs_and_two_word_value_flags_pass", func(t *testing.T) {
+		withBuildVCS := strings.Replace(
+			validV100Doc,
+			"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out",
+			"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out -buildvcs",
+			1,
+		)
+		if withBuildVCS == validV100Doc {
+			t.Fatal("buildvcs fixture did not change")
+		}
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, withBuildVCS, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected bare -buildvcs before package list to pass, got: %v", probs)
+		}
+		twoWordFlags := strings.Replace(
+			validV100Doc,
+			"-timeout=25m -coverprofile=/tmp/core-coverage.out",
+			"-timeout 25m -coverprofile /tmp/core-coverage.out",
+			1,
+		)
+		if twoWordFlags == validV100Doc {
+			t.Fatal("two-word value flags fixture did not change")
+		}
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, twoWordFlags, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected two-word pre-package value flags to pass, got: %v", probs)
+		}
+	})
+	t.Run("v100/non_shell_fences_ignored_for_reproduction_commands", func(t *testing.T) {
+		yamlOnly := strings.Replace(validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n```yaml\n", 1)
+		yamlOnly = strings.Replace(yamlOnly, "\ngo test -race", "\n  go test -race", 1)
+		yamlOnly = strings.Replace(yamlOnly, "\ngo run ./tools/internal/covercheck", "\n  go run ./tools/internal/covercheck", 1)
+		if yamlOnly == validV100Doc {
+			t.Fatal("yaml fence fixture did not change")
+		}
+		probs := covercheckCommandProblems(v100BenchmarkDocRelPath, yamlOnly, v100MeasuredCoreCoveragePackages)
+		if !hasProblemContaining(probs, "missing a fenced `go test ... -coverprofile=...` coverage producer command") {
+			t.Fatalf("expected yaml fence not to satisfy coverage producer command, got: %v", probs)
+		}
+		if !hasProblemContaining(probs, "missing a fenced `go run ./tools/internal/covercheck ...`") {
+			t.Fatalf("expected yaml fence not to satisfy covercheck command, got: %v", probs)
+		}
+
+		withIllustrativeYAML := validV100Doc + "\n```yaml\nsteps:\n  - run: |\n      go test -cover -coverprofile=/tmp/example.out ./...\n```\n"
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, withIllustrativeYAML, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected illustrative yaml fence with go test snippet not to trigger producer failure, got: %v", probs)
+		}
+	})
+	t.Run("v100/tilde_fenced_reproduction_commands", func(t *testing.T) {
+		tildeDoc := strings.Replace(validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n~~~bash\n", 1)
+		tildeDoc = strings.Replace(
+			tildeDoc,
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```",
+			"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~",
+			1,
+		)
+		if tildeDoc == validV100Doc {
+			t.Fatal("tilde fence fixture did not change")
+		}
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, tildeDoc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected tilde-fenced reproduction commands to pass, got: %v", probs)
+		}
+		// Longer tilde fence enclosing a shorter ~~~ line and backticks must not close early.
+		fourTilde := strings.Replace(tildeDoc, "~~~bash\n", "~~~~bash\n# ~~~\n# ```\n", 1)
+		fourTilde = strings.Replace(fourTilde, "\n~~~", "\n~~~~", 1)
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, fourTilde, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected 4-tilde fenced reproduction commands to pass, got: %v", probs)
+		}
+		// Broken tilde-fenced producer (missing -race) must still be caught.
+		brokenTilde := strings.Replace(tildeDoc, "go test -race -cover", "go test -cover", 1)
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, brokenTilde, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass -race") {
+			t.Fatalf("expected tilde-fenced producer without -race to fail, got: %v", probs)
+		}
+		// Commented-out tilde fence must stay hidden.
+		commentedTilde := strings.Replace(tildeDoc, "~~~bash\n", "<!--\n~~~bash\n", 1)
+		commentedTilde = strings.Replace(commentedTilde, "\n~~~", "\n~~~\n-->", 1)
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, commentedTilde, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "missing a fenced `go run ./tools/internal/covercheck ...`") {
+			t.Fatalf("expected HTML-commented tilde fence to be ignored, got: %v", probs)
 		}
 	})
 
@@ -1852,6 +2338,17 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 					s,
 					"[v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md)",
 					"\n~~~markdown\n[v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md)\n~~~\n",
+				)
+			},
+		},
+		{
+			name:       "indented-code-only v1.0.0 markdown link",
+			wantSubstr: "must link docs/benchmarks/v1.0.0-performance-envelope.md",
+			mutate: func(s string) string {
+				return strings.ReplaceAll(
+					s,
+					"[v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md)",
+					"\n\n    [v1.0.0](docs/benchmarks/v1.0.0-performance-envelope.md)\n\n",
 				)
 			},
 		},
@@ -2064,6 +2561,60 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			{
 				name: "inside_blockquote_containing_fenced_comment_delimiters",
 				body: "> ```\n> <!--\n> ```\n>\n> See [missing](../benchmarks/does-not-exist.md).\n>\n> ```\n> -->\n> ```\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, tc.body); !hasProblemContaining(probs, "broken link") {
+					t.Fatalf("benchmarkRelativeLinkProblems missed broken link in %s: %v", tc.name, probs)
+				}
+			})
+		}
+	})
+	t.Run("outreach/blockquote_wrapped_inline_code_spans", func(t *testing.T) {
+		repoRoot := testsupport.RepoRoot(t)
+		wrappedCode := "> See `[not-a-link](../benchmarks/does-not-exist.md)\n> still code`.\n"
+		if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, wrappedCode); len(probs) != 0 {
+			t.Fatalf("benchmarkRelativeLinkProblems split wrapped inline code span across blockquote continuation: %v", probs)
+		}
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{
+				name: "broken_link_after_wrapped_blockquote_code_span",
+				body: "> See `foo\n> bar` and [missing](../benchmarks/does-not-exist.md) and `baz`.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_blank_blockquote_line",
+				body: "> Dangling `backtick\n>\n> See [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_blockquote_heading",
+				body: "> Dangling `backtick\n> # Heading [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_blockquote_list_items",
+				body: "> - First `backtick\n> - Second [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_enter_blockquote",
+				body: "Dangling `backtick\n> See [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_enter_nested_blockquote",
+				body: "> Outer `backtick\n> > Inner [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_blockquote_fence",
+				body: "> Dangling `backtick\n> ~~~\n> fence\n> ~~~\n> See [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_type2_html_comment_tail",
+				body: "Dangling `backtick\n<!-- c --> tail\nSee [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
+			},
+			{
+				name: "dangling_backtick_does_not_cross_blockquote_type2_html_comment_tail",
+				body: "> Dangling `backtick\n> <!-- c --> tail\n> See [missing](../benchmarks/does-not-exist.md) and `backtick.\n",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
