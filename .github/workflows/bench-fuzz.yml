@@ -18,6 +18,7 @@ jobs:
     env:
       # Space-separated, so it is expanded unquoted below.
       BENCH_PKGS: ./internal/otlpjson ./internal/transform ./internal/protoenc ./internal/bigquery ./internal/redact .
+      BENCHSTAT_VERSION: v0.0.0-20261209194708-331cfee220ce
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -64,7 +65,7 @@ jobs:
           if ! (cd "${RUNNER_TEMP}/base" && go test -run='^$' -bench=. -benchmem -benchtime=100ms -count=6 ${BENCH_PKGS}) > "${RUNNER_TEMP}/bench-base.txt"; then
             echo "::warning::Benchmarks failed on ${GITHUB_BASE_REF}; the comparison covers only the benchmarks that ran there."
           fi
-          go run golang.org/x/perf/cmd/benchstat@latest base="${RUNNER_TEMP}/bench-base.txt" head="${RUNNER_TEMP}/bench-head.txt" > "${RUNNER_TEMP}/benchstat.txt"
+          go run "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}" base="${RUNNER_TEMP}/bench-base.txt" head="${RUNNER_TEMP}/bench-head.txt" > "${RUNNER_TEMP}/benchstat.txt"
           {
             echo "### Benchmarks against ${GITHUB_BASE_REF} (warn-only)"
             echo
@@ -84,6 +85,44 @@ jobs:
               }
             }
           ' "${RUNNER_TEMP}/benchstat.txt"
+      # Fail-closed routing-disabled fast-path budget: compares within-commit
+      # paired mode=direct vs mode=routing_disabled across traces, logs, and
+      # metrics over 6 ABBA-interleaved passes (3x direct->routing_disabled and
+      # 3x routing_disabled->direct). Enforces <= 0 extra allocs/op (always,
+      # even when benchstat reports "~") and < 2.0% statistically significant
+      # sec/op slowdown via pinned benchstat (n >= 6 per mode). Cross-commit
+      # shared-path drift is tracked by the head-vs-base comparison step above.
+      - name: Enforce routing-disabled benchmark budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > "${RUNNER_TEMP}/bench-routing-gate.txt"
+          for pass in 1 2 3 4 5 6; do
+            if (( pass % 2 == 1 )); then
+              modes=(direct routing_disabled)
+            else
+              modes=(routing_disabled direct)
+            fi
+            for mode in "${modes[@]}"; do
+              go test -run='^$' \
+                -bench="^BenchmarkSingleDestinationRoutingDisabled\$/^signal=/^mode=${mode}\$" \
+                -benchmem -benchtime=100ms -count=1 \
+                . | tee -a "${RUNNER_TEMP}/bench-routing-gate.txt"
+            done
+          done
+          go run "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}" \
+            -col /mode -filter '.name:SingleDestinationRoutingDisabled' \
+            -format csv "${RUNNER_TEMP}/bench-routing-gate.txt" > "${RUNNER_TEMP}/bench-routing-gate.csv"
+          go run ./tools/internal/benchgate \
+            -input="${RUNNER_TEMP}/bench-routing-gate.csv" \
+            -base-col=direct \
+            -cand-col=routing_disabled \
+            -min-samples=6 \
+            -max-ns-pct=2.0 \
+            -max-extra-allocs=0 \
+            -min-benchmarks=3 \
+            -require-prefix=SingleDestinationRoutingDisabled \
+            -summary="${GITHUB_STEP_SUMMARY}"
       - name: Upload benchmark results
         if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

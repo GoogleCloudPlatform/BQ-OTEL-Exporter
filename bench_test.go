@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 )
 
 const benchBatchSize = 100
@@ -1265,4 +1267,166 @@ func TestBenchIDsCarryIntoHighByte(t *testing.T) {
 			}
 		}
 	}
+}
+
+type benchStaticAppender struct{}
+
+func (benchStaticAppender) Append(_ context.Context, rows [][]byte) bqi.AppendOutcome {
+	return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
+}
+
+func (benchStaticAppender) Close() error                       { return nil }
+func (benchStaticAppender) CloseContext(context.Context) error { return nil }
+
+func newStaticRoutingBenchConfig(tb testing.TB) *Config {
+	tb.Helper()
+	cfg := NewFactory().CreateDefaultConfig().(*Config)
+	cfg.Project = "bench-project"
+	cfg.Dataset = "otel_bench"
+	cfg.QueueSettings = configoptional.None[exporterhelper.QueueBatchConfig]()
+	cfg.BackOffConfig.Enabled = false
+	cfg.TimeoutSettings.Timeout = 10 * time.Second
+	if err := cfg.Validate(); err != nil {
+		tb.Fatalf("cfg.Validate: %v", err)
+	}
+	return cfg
+}
+
+func mustNewBenchEncoder(tb testing.TB, s *storagepb.TableSchema) rowEncoder {
+	tb.Helper()
+	enc, err := protoenc.New(s)
+	if err != nil {
+		tb.Fatalf("protoenc.New: %v", err)
+	}
+	return enc
+}
+
+// routingDisabledBenchBatchSize keeps per-iteration transform/encode work
+// small enough that fixed routing-dispatch overhead is clearly visible and
+// each 100ms sample executes enough iterations for deterministic allocs/op.
+const routingDisabledBenchBatchSize = 10
+
+// BenchmarkSingleDestinationRoutingDisabled pairs the direct batch-push path
+// (mode=direct) against the routing-disabled public push path
+// (mode=routing_disabled) across traces, logs, and metrics using an in-memory
+// zero-alloc appender so benchstat -col /mode verifies < 2% ns/op overhead and
+// 0 extra allocs/op on the real exporter fast path when dynamic routing is off.
+func BenchmarkSingleDestinationRoutingDisabled(b *testing.B) {
+	ctx := context.Background()
+	set := exportertest.NewNopSettings(NewFactory().Type())
+	set.MeterProvider = noop.NewMeterProvider()
+
+	b.Run("signal=traces", func(b *testing.B) {
+		cfg := newStaticRoutingBenchConfig(b)
+		te, err := newTracesExporter(set.TelemetrySettings, cfg)
+		if err != nil {
+			b.Fatalf("newTracesExporter: %v", err)
+		}
+		te.writer = benchStaticAppender{}
+		te.enc = mustNewBenchEncoder(b, te.schema)
+		td := buildBenchTraces(routingDisabledBenchBatchSize)
+		destID := te.tableID()
+		if err := te.pushTraceData(ctx, td); err != nil {
+			b.Fatalf("warm-up pushTraceData: %v", err)
+		}
+
+		b.Run("mode=direct", func(b *testing.B) {
+			w := te.activeWriter()
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := te.pushTraceBatch(ctx, td, w, destID, ""); err != nil {
+					b.Fatalf("pushTraceBatch: %v", err)
+				}
+			}
+		})
+
+		b.Run("mode=routing_disabled", func(b *testing.B) {
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := te.pushTraceData(ctx, td); err != nil {
+					b.Fatalf("pushTraceData: %v", err)
+				}
+			}
+		})
+	})
+
+	b.Run("signal=logs", func(b *testing.B) {
+		cfg := newStaticRoutingBenchConfig(b)
+		le, err := newLogsExporter(set.TelemetrySettings, cfg)
+		if err != nil {
+			b.Fatalf("newLogsExporter: %v", err)
+		}
+		le.writer = benchStaticAppender{}
+		le.enc = mustNewBenchEncoder(b, le.schema)
+		ld := buildBenchLogs(routingDisabledBenchBatchSize)
+		destID := le.tableID()
+		if err := le.pushLogData(ctx, ld); err != nil {
+			b.Fatalf("warm-up pushLogData: %v", err)
+		}
+
+		b.Run("mode=direct", func(b *testing.B) {
+			w := le.activeWriter()
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := le.pushLogBatch(ctx, ld, w, destID, ""); err != nil {
+					b.Fatalf("pushLogBatch: %v", err)
+				}
+			}
+		})
+
+		b.Run("mode=routing_disabled", func(b *testing.B) {
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := le.pushLogData(ctx, ld); err != nil {
+					b.Fatalf("pushLogData: %v", err)
+				}
+			}
+		})
+	})
+
+	b.Run("signal=metrics", func(b *testing.B) {
+		cfg := newStaticRoutingBenchConfig(b)
+		me, err := newMetricsExporter(set.TelemetrySettings, cfg)
+		if err != nil {
+			b.Fatalf("newMetricsExporter: %v", err)
+		}
+		me.writer = benchStaticAppender{}
+		me.enc = mustNewBenchEncoder(b, me.schema)
+		md := buildBenchMetrics(routingDisabledBenchBatchSize)
+		destID := me.tableID()
+		if err := me.pushMetricsData(ctx, md); err != nil {
+			b.Fatalf("warm-up pushMetricsData: %v", err)
+		}
+
+		b.Run("mode=direct", func(b *testing.B) {
+			w := me.activeWriter()
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := me.pushMetricBatch(ctx, md, w, destID, ""); err != nil {
+					b.Fatalf("pushMetricBatch: %v", err)
+				}
+			}
+		})
+
+		b.Run("mode=routing_disabled", func(b *testing.B) {
+			runtime.GC()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := me.pushMetricsData(ctx, md); err != nil {
+					b.Fatalf("pushMetricsData: %v", err)
+				}
+			}
+		})
+	})
 }

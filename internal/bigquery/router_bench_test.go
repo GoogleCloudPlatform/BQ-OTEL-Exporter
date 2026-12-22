@@ -1,0 +1,408 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package bigquery
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+)
+
+type churnTrackingStream struct {
+	stream
+	inFlight      atomic.Int32
+	closed        atomic.Bool
+	closedWhileIn *atomic.Bool
+	liveStreams   *atomic.Int64
+	closedStreams *atomic.Int64
+}
+
+func (s *churnTrackingStream) AppendRows(
+	ctx context.Context, rows [][]byte, opts ...managedwriter.AppendOption,
+) (appendResult, error) {
+	s.inFlight.Add(1)
+	defer s.inFlight.Add(-1)
+	if s.closed.Load() {
+		s.closedWhileIn.Store(true)
+	}
+	return s.stream.AppendRows(ctx, rows, opts...)
+}
+
+func (s *churnTrackingStream) Close() error {
+	if s.inFlight.Load() > 0 {
+		s.closedWhileIn.Store(true)
+	}
+	if s.closed.CompareAndSwap(false, true) {
+		s.liveStreams.Add(-1)
+		s.closedStreams.Add(1)
+	}
+	return s.stream.Close()
+}
+
+type churnTrackingWriter struct {
+	inner         *Writer
+	key           DestinationKey
+	inFlight      atomic.Int32
+	closed        atomic.Bool
+	closedWhileIn *atomic.Bool
+	closeDelay    time.Duration
+	onClose       func(DestinationKey)
+}
+
+func (w *churnTrackingWriter) Append(ctx context.Context, rows [][]byte) AppendOutcome {
+	w.inFlight.Add(1)
+	defer w.inFlight.Add(-1)
+	if w.closed.Load() {
+		w.closedWhileIn.Store(true)
+	}
+	return w.inner.Append(ctx, rows)
+}
+
+func (w *churnTrackingWriter) Close() error {
+	return w.CloseContext(context.Background())
+}
+
+func (w *churnTrackingWriter) CloseContext(ctx context.Context) error {
+	if w.inFlight.Load() > 0 {
+		w.closedWhileIn.Store(true)
+	}
+	if w.closeDelay > 0 {
+		select {
+		case <-time.After(w.closeDelay):
+		case <-ctx.Done():
+		}
+	}
+	err := w.inner.CloseContext(ctx)
+	if w.closed.CompareAndSwap(false, true) && w.onClose != nil {
+		w.onClose(w.key)
+	}
+	return err
+}
+
+func recordAtomicMax(dst *atomic.Int64, val int64) {
+	for {
+		cur := dst.Load()
+		if val <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
+}
+
+// TestDynamicRoutingChurn1000TenantsNoLeak churns more than 1,000 distinct
+// transient tenant DestinationKeys concurrently against a bounded Router
+// (MaxDestinations=64, StreamPoolSize=2) backed by real Writers, asserting
+// strict stream/writer caps throughout the churn, zero in-flight closes, clean
+// drain on CloseContext, and zero leaked goroutines under -race + goleak.
+// A companion subtest injects a controlled writer close delay under overlapping
+// same-key churn so the closingCount and <=1 live writer per key invariants are
+// actively exercised.
+func TestDynamicRoutingChurn1000TenantsNoLeak(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+
+	t.Run("1200_transient_tenants", func(t *testing.T) {
+		runDynamicRoutingChurnCase(t, churnCaseConfig{
+			maxDestinations: 64,
+			streamPoolSize:  2,
+			totalTenants:    1200,
+			passes:          2,
+			workers:         16,
+			idleTTL:         25 * time.Millisecond,
+			sweepInterval:   10 * time.Millisecond,
+			appendTimeout:   30 * time.Second,
+		})
+	})
+
+	t.Run("slow_close_same_key_overlap", func(t *testing.T) {
+		runDynamicRoutingChurnCase(t, churnCaseConfig{
+			maxDestinations: 8,
+			streamPoolSize:  2,
+			totalTenants:    24,
+			passes:          6,
+			workers:         16,
+			idleTTL:         15 * time.Millisecond,
+			sweepInterval:   5 * time.Millisecond,
+			closeDelay:      4 * time.Millisecond,
+			appendTimeout:   30 * time.Second,
+		})
+	})
+}
+
+type churnCaseConfig struct {
+	maxDestinations int
+	streamPoolSize  int
+	totalTenants    int
+	passes          int
+	workers         int
+	idleTTL         time.Duration
+	sweepInterval   time.Duration
+	closeDelay      time.Duration
+	appendTimeout   time.Duration
+}
+
+func runDynamicRoutingChurnCase(t *testing.T, cfg churnCaseConfig) {
+	t.Helper()
+
+	maxStreamCap := cfg.maxDestinations * cfg.streamPoolSize
+	desc := benchmarkSpansDescriptor(t)
+	rows := makeBenchSerializedRows(4, 256)
+
+	var (
+		liveWriters         atomic.Int64
+		maxLiveWriters      atomic.Int64
+		totalWritersCreated atomic.Int64
+		totalWritersClosed  atomic.Int64
+
+		liveStreams        atomic.Int64
+		maxLiveStreams     atomic.Int64
+		totalStreamsOpened atomic.Int64
+		totalStreamsClosed atomic.Int64
+
+		maxObservedStreams atomic.Int64
+		maxObservedLen     atomic.Int64
+		closedWhileIn      atomic.Bool
+
+		keyMu         sync.Mutex
+		livePerKey    = make(map[DestinationKey]int, cfg.maxDestinations)
+		maxLivePerKey int
+	)
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base: WriterOptions{
+			Signal:              "spans",
+			Descriptor:          desc,
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 8,
+			MaxInflightBytes:    64 * 1024 * 1024,
+			StreamPoolSize:      cfg.streamPoolSize,
+			TraceID:             "bq-otel-churn",
+		},
+		MaxDestinations: cfg.maxDestinations,
+		IdleTTL:         cfg.idleTTL,
+		SweepInterval:   cfg.sweepInterval,
+		NewWriter: func(wCtx context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			key := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
+
+			totalWritersCreated.Add(1)
+			curWriters := liveWriters.Add(1)
+			recordAtomicMax(&maxLiveWriters, curWriters)
+
+			keyMu.Lock()
+			livePerKey[key]++
+			if livePerKey[key] > maxLivePerKey {
+				maxLivePerKey = livePerKey[key]
+			}
+			keyMu.Unlock()
+
+			w := NewWriter(wCtx, nil, opts)
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				totalStreamsOpened.Add(1)
+				curStreams := liveStreams.Add(1)
+				recordAtomicMax(&maxLiveStreams, curStreams)
+				return &churnTrackingStream{
+					stream:        writerBenchSyncStream{},
+					closedWhileIn: &closedWhileIn,
+					liveStreams:   &liveStreams,
+					closedStreams: &totalStreamsClosed,
+				}, nil
+			}
+			return &churnTrackingWriter{
+				inner:         w,
+				key:           key,
+				closedWhileIn: &closedWhileIn,
+				closeDelay:    cfg.closeDelay,
+				onClose: func(k DestinationKey) {
+					liveWriters.Add(-1)
+					totalWritersClosed.Add(1)
+					keyMu.Lock()
+					livePerKey[k]--
+					if livePerKey[k] == 0 {
+						delete(livePerKey, k)
+					}
+					keyMu.Unlock()
+				},
+			}
+		},
+	})
+
+	keys := make([]DestinationKey, cfg.totalTenants)
+	for i := range cfg.totalTenants {
+		keys[i] = DestinationKey{
+			Project: fmt.Sprintf("tenant-%04d", i),
+			Dataset: "otel",
+			Table:   "otel_spans",
+		}
+	}
+
+	totalJobs := cfg.totalTenants * cfg.passes
+	jobs := make(chan DestinationKey, totalJobs)
+	for pass := range cfg.passes {
+		if pass%2 == 0 {
+			for _, k := range keys {
+				jobs <- k
+			}
+		} else {
+			for i := cfg.totalTenants - 1; i >= 0; i-- {
+				jobs <- keys[i]
+			}
+		}
+	}
+	close(jobs)
+
+	var (
+		appendedCount atomic.Int64
+		errOnce       sync.Once
+		firstErr      error
+		wg            sync.WaitGroup
+	)
+	ctx, cancelAppend := context.WithTimeout(context.Background(), cfg.appendTimeout)
+	defer cancelAppend()
+	for range cfg.workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for dest := range jobs {
+				out := r.Append(ctx, dest, rows)
+				if out.Err != nil || out.AcknowledgedRows != len(rows) {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
+							dest.TableID(), out, len(rows))
+					})
+					continue
+				}
+				appendedCount.Add(1)
+				recordAtomicMax(&maxObservedStreams, int64(r.ActiveStreamCount()))
+				recordAtomicMax(&maxObservedLen, int64(r.Len()))
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.NoError(t, firstErr)
+	assert.Equal(t, int64(totalJobs), appendedCount.Load(), "every churn append must succeed")
+	assert.LessOrEqual(t, maxObservedStreams.Load(), int64(maxStreamCap),
+		"ActiveStreamCount must never exceed max_destinations * stream_pool_size")
+	assert.LessOrEqual(t, maxObservedLen.Load(), int64(cfg.maxDestinations),
+		"Router.Len must never exceed max_destinations")
+	assert.LessOrEqual(t, maxLiveWriters.Load(), int64(cfg.maxDestinations),
+		"live destination writers must never exceed max_destinations")
+	assert.LessOrEqual(t, maxLiveStreams.Load(), int64(maxStreamCap),
+		"live underlying streams must never exceed max_destinations * stream_pool_size")
+	assert.GreaterOrEqual(t, totalWritersCreated.Load(), int64(cfg.totalTenants),
+		"every distinct transient tenant must have activated a writer")
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelClose()
+	require.NoError(t, r.CloseContext(closeCtx))
+
+	assert.Equal(t, 0, r.ActiveStreamCount(), "ActiveStreamCount must be 0 after CloseContext")
+	assert.Equal(t, 0, r.Len(), "Router.Len must be 0 after CloseContext")
+	assert.Equal(t, int64(0), liveWriters.Load(), "liveWriters must be 0 after CloseContext")
+	assert.Equal(t, int64(0), liveStreams.Load(), "liveStreams must be 0 after CloseContext")
+	assert.Equal(t, totalWritersCreated.Load(), totalWritersClosed.Load(),
+		"every created writer must be closed exactly once")
+	assert.Equal(t, totalStreamsOpened.Load(), totalStreamsClosed.Load(),
+		"every opened stream must be closed exactly once")
+	assert.False(t, closedWhileIn.Load(), "no writer or stream may close while Append is in flight")
+
+	keyMu.Lock()
+	assert.LessOrEqual(t, maxLivePerKey, 1, "at most one live writer per destination key at any time")
+	assert.Empty(t, livePerKey, "no destination keys may remain live after CloseContext")
+	keyMu.Unlock()
+}
+
+func newBenchmarkRouter(maxDestinations, poolSize, maxRequestBytes, maxInflightReqs int, descDesc func() WriterOptions) *Router {
+	base := descDesc()
+	base.MaxRequestBytes = maxRequestBytes
+	base.MaxInflightRequests = maxInflightReqs
+	base.MaxInflightBytes = 64 * 1024 * 1024
+	base.StreamPoolSize = poolSize
+	return NewRouter(context.Background(), nil, RouterOptions{
+		Base:            base,
+		MaxDestinations: maxDestinations,
+		IdleTTL:         15 * time.Minute,
+		NewWriter: func(wCtx context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+			w := NewWriter(wCtx, nil, opts)
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				return writerBenchSyncStream{}, nil
+			}
+			return w
+		},
+	})
+}
+
+// BenchmarkDynamicRoutingAppend measures Router.Append throughput and
+// allocations across resident tenant cardinalities (1, 16, 64 within
+// MaxDestinations=64) and an oversubscribed churn workload (128 > 64) that
+// continuously exercises LRU eviction and writer replacement.
+func BenchmarkDynamicRoutingAppend(b *testing.B) {
+	const (
+		maxDestinations = 64
+		poolSize        = 2
+	)
+	desc := benchmarkSpansDescriptor(b)
+	rows := makeBenchSerializedRows(4, 512)
+	ctx := context.Background()
+
+	for _, tenantCount := range []int{1, 16, 64, 128} {
+		b.Run(fmt.Sprintf("tenants=%d", tenantCount), func(b *testing.B) {
+			keys := make([]DestinationKey, tenantCount)
+			for i := range tenantCount {
+				keys[i] = DestinationKey{
+					Project: fmt.Sprintf("bench-tenant-%03d", i),
+					Dataset: "otel",
+					Table:   "otel_spans",
+				}
+			}
+
+			r := newBenchmarkRouter(maxDestinations, poolSize, 64*1024, 8, func() WriterOptions {
+				return WriterOptions{
+					Signal:     "spans",
+					Descriptor: desc,
+					TraceID:    "bq-otel-bench",
+				}
+			})
+			b.Cleanup(func() { _ = r.Close() })
+
+			// Pre-warm resident pools so steady-state hit overhead is isolated;
+			// oversubscribed pools (128 > 64) warm the initial 64 slots so the
+			// timed loop immediately exercises steady-state LRU eviction.
+			warmCount := min(tenantCount, maxDestinations)
+			for i := range warmCount {
+				out := r.Append(ctx, keys[i], rows)
+				if out.Err != nil || out.AcknowledgedRows != len(rows) {
+					b.Fatalf("warm-up Append(%s) = %+v", keys[i].TableID(), out)
+				}
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				out := r.Append(ctx, keys[i%tenantCount], rows)
+				if out.Err != nil || out.AcknowledgedRows != len(rows) {
+					b.StopTimer()
+					b.Fatalf("Append outcome = %+v, want %d acked rows and nil err", out, len(rows))
+				}
+			}
+			b.StopTimer()
+
+			if got := r.ActiveStreamCount(); got > maxDestinations*poolSize {
+				b.Fatalf("ActiveStreamCount() = %d, want <= %d", got, maxDestinations*poolSize)
+			}
+			if err := r.Close(); err != nil {
+				b.Fatalf("Router.Close(): %v", err)
+			}
+		})
+	}
+}
