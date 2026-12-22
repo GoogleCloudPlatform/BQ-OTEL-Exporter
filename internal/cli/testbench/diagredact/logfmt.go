@@ -6112,6 +6112,10 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 	noMoreClosingQuote := false
 	containerFailBudget := 4096
 	jsonScanFailBudget := 4096
+	linePEMChecked := false
+	linePEMSpansComputed := false
+	lastPEMDashIdx := -1
+	var cachedLinePEMMasks []diagSpan
 	var exitCredContainer diagCredContainerState
 	for i := 0; i < len(line); {
 		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
@@ -6281,11 +6285,20 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 					return false
 				}
 				savedFailBudget := containerFailBudget
+				if !linePEMChecked {
+					linePEMChecked = true
+					lastPEMDashIdx = strings.LastIndex(line[:eol], "-----")
+				}
 				var linePEMMasks []diagSpan
-				if strings.Contains(line[valStart:eol], "-----") {
-					if ps, _ := collectPEMLineSpans(line); len(ps) > 0 {
-						linePEMMasks = mergeSortedDiagIntervals(ps)
+				if valStart <= lastPEMDashIdx {
+					if !linePEMSpansComputed {
+						linePEMSpansComputed = true
+						if ps, _ := collectPEMLineSpans(line); len(ps) > 0 {
+							merged := mergeSortedDiagIntervals(ps)
+							cachedLinePEMMasks = merged[:len(merged):len(merged)]
+						}
 					}
+					linePEMMasks = cachedLinePEMMasks
 				}
 				if end, ok, exitState, reachedEOL := findBalancedLogfmtContainerEndWithState(line, valStart, &containerFailBudget, linePEMMasks); ok {
 					if tryBalancedContainer(end) {
