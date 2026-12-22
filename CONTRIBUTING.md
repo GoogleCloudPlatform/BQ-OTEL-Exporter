@@ -273,12 +273,17 @@ every run, so the rules below are enforced rather than remembered.
   via an explicit `retiredGoFields` `"StructType.FieldName"` selector when the
   Go field name differs from the YAML leaf, such as `Config.QueueSettings` for
   `sending_queue`); once YAML removal ships at `N+2`, delete the key from
-  `configInventoryGolden` and `deprecatedConfigKeys` (so YAML rejects it at
-  startup) and keep the retained `mapstructure:"-"` Go field authorized in
-  `retiredGoFields` (with `RemovedIn` set) until `v2.0.0`.
+  `configInventoryGolden`, `deprecatedConfigKeys`, and the deprecated-keys
+  table in `docs/config-inventory.md` (so YAML rejects it at startup) and keep
+  the retained `mapstructure:"-"` Go field authorized in `retiredGoFields`
+  (with `RemovedIn` set) until `v2.0.0`.
 - **Release numbering.** N counts tagged releases of this repository until a
-  thin wrapper ships in `opentelemetry-collector-contrib`, and contrib releases
-  once it ships there.
+  thin wrapper ships in `opentelemetry-collector-contrib`, and contrib `v0.X.0`
+  releases once it ships there. In `deprecatedConfigKeys` and
+  `retiredGoFields`, `DeprecatedIn`, `RemovalEarliest`, and `RemovedIn` always
+  record this module's post-`v1.0.0` tagged release (for example `v1.1.0` /
+  `v1.3.0`) so `> v1.0.0` audit checks stay monotonic, while the corresponding
+  contrib `v0.X.0` release is noted in `docs/migration.md`.
 
 ### Schema changes
 

@@ -428,11 +428,11 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 	})
 
 	t.Run("missing_unlabeled_explanation_prose", func(t *testing.T) {
-		const oldExplain = "If a table has no `otel_schema_*` labels yet,\n" +
-			"set all four `otel_schema_*` labels instead of only `otel_schema_minor` and\n" +
-			"`otel_schema_patch` — setting only minor and patch leaves incomplete\n" +
+		const oldExplain = "If a table has no `otel_schema_*` labels yet, " +
+			"set all four `otel_schema_*` labels instead of only `otel_schema_minor` and " +
+			"`otel_schema_patch` — setting only minor and patch leaves incomplete " +
 			"`otel_schema_*` labels that fail validation and exporter startup"
-		mutated := mustReplace(t, normalizeEOL(doc), oldExplain, "Run these commands instead", 1)
+		mutated := mustReplaceWhitespaceFlex(t, normalizeEOL(doc), oldExplain, "Run these commands instead")
 		problems := v1_0ToV1_1MigrationProblems(mutated)
 		found := false
 		for _, p := range problems {
@@ -447,8 +447,8 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 	})
 
 	t.Run("missing_partial_label_repair_note", func(t *testing.T) {
-		const repairNote = "The same\nfour-label commands also repair tables left with only `otel_schema_minor` and\n`otel_schema_patch`:"
-		mutated := mustReplace(t, normalizeEOL(doc), repairNote, "Run these commands:", 1)
+		const repairNote = "The same four-label commands also repair tables left with only `otel_schema_minor` and `otel_schema_patch`:"
+		mutated := mustReplaceWhitespaceFlex(t, normalizeEOL(doc), repairNote, "Run these commands:")
 		problems := v1_0ToV1_1MigrationProblems(mutated)
 		found := false
 		for _, p := range problems {
@@ -482,16 +482,16 @@ func TestMigrationDocsV1_0ToV1_1Contract(t *testing.T) {
 		problems := v1_0ToV1_1MigrationProblems(swapped)
 		var sawLabeledMissing, sawLabeledForbidden, sawUnlabeledMissing, sawUnlabeledForbidden bool
 		for _, p := range problems {
-			if strings.Contains(p, "labeled block missing") {
+			if strings.Contains(p, "Step 2 labeled block missing") {
 				sawLabeledMissing = true
 			}
-			if strings.Contains(p, "labeled block must not contain 4-label") {
+			if strings.Contains(p, "Step 2 labeled block must not contain 4-label") {
 				sawLabeledForbidden = true
 			}
-			if strings.Contains(p, "unlabeled block missing") {
+			if strings.Contains(p, "Step 2 unlabeled block missing") {
 				sawUnlabeledMissing = true
 			}
-			if strings.Contains(p, "unlabeled block must not contain 2-label") {
+			if strings.Contains(p, "Step 2 unlabeled block must not contain 2-label") {
 				sawUnlabeledForbidden = true
 			}
 		}
@@ -545,15 +545,46 @@ func extractPolicySectionAndExperimentalPara(doc string) (policyNorm, expPara st
 // permissive experimental claim in another clause of the same sentence.
 var (
 	v050OpenEndedAnchorRe = regexp.MustCompile(
-		`(?i)(?:(?:\bsince|\bafter|\bas\s+of|\b(?:starting|beginning)\s+(?:in|at|from|with))\s+v0\.5\.[0x]\b|>=\s*v0\.5\.[0x]\b|\bpost-v0\.5\.[0x]\b|\bfrom\s+v0\.5\.[0x]\b\s*(?:\+|(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b|\bon\b)|\bv0\.5\.[0x](?:\+|\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)\b|or\s+(?:a|any)\s+(?:later|newer|subsequent)\b|(?:on|for)wards?\b)))`,
+		`(?i)(?:(?:\bsince|\bafter|\bas\s+of|\b(?:starting|beginning)\s+(?:in|at|from|with))\s+v0\.5\.[0x]\b|>=\s*v0\.5\.[0x]\b|\bpost-v0\.5\.[0x]\b|\bfrom\s+v0\.5\.[0x]\b\s*(?:\+|(?:or|and)\s+(?:in\s+)?(?:(?:a|all|any)\s+)?(?:later|newer|future|above|higher|subsequent|beyond)\b|(?:on|for)wards?\b|\bon\b)|\bv0\.5\.[0x](?:\+|\s+(?:(?:or|and)\s+(?:in\s+)?(?:(?:a|all|any)\s+)?(?:later|newer|future|above|higher|subsequent|beyond)\b|(?:on|for)wards?\b)))`,
 	)
 	v050BackrefStartRe         = regexp.MustCompile(`(?i)^\s*(?:(?:and|but|however|so|therefore|consequently|instead),?\s+)?(?:they|these|those|such)\b`)
-	v050ClauseSplitRe          = regexp.MustCompile(`(?i),?\s+(?:but|while|whereas|however|yet|although|though|except|unless)\b`)
+	v050ClauseSplitRe          = regexp.MustCompile(`(?i)(?:,?\s+(?:but|while|whereas|however|yet|although|though|except|unless)\b|,\s+and\b)`)
 	v050ExperimentalWordRe     = regexp.MustCompile(`(?i)\bexperimental\b`)
 	v050ExperimentalNegationRe = regexp.MustCompile(
-		`(?i)(?:\bno\s+(?:new\s+|other\s+|such\s+|additional\s+)?(?:keys?|options?|settings?|fields?)(?:\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=\s*|post-)v[0-9]+\.[0-9]+\.[0-9x]\+?(?:\s+(?:(?:or|and)\s+(?:later|newer|above|higher|subsequent|beyond)|or\s+(?:a|any)\s+(?:later|newer|subsequent)|(?:on|for)wards?|on))?)?\s+(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
+		`(?i)(?:\bno\s+(?:new\s+|other\s+|such\s+|additional\s+)?(?:keys?|options?|settings?|fields?)(?:\s+(?:(?:added|introduced|created|defined|shipped)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=\s*|post-)v[0-9]+\.[0-9]+\.[0-9x]\+?(?:\s+(?:(?:or|and)\s+(?:in\s+)?(?:(?:a|all|any)\s+)?(?:later|newer|future|above|higher|subsequent|beyond)(?:\s+(?:releases?|versions?))?|(?:on|for)wards?|on))?)?\s+(?:may|can|will|should)\s+(?:be|start|begin|remain)|\b(?:may|can|must|will|should)\s+not\s+(?:be|start|begin|remain)|\bcannot\s+(?:be|start|begin|remain)|\bnone\s+(?:is|are|may\s+be)|\bnot)\s+(?:as\s+)?experimental$`,
 	)
+	postV100IntroAfterRe = regexp.MustCompile(
+		`(?i)(?:\b(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|post-v1\.0\.0\b|>\s*v1\.0\.0\b)|\b(?:(?:new|additive)\s+)?(?:keys?|options?|settings?|fields?)\s+(?:(?:only|strictly)\s+)?(?:after\s+v1\.0\.0\b|>\s*v1\.0\.0\b)|\bpost-v1\.0\.0\s+(?:keys?|options?|settings?|fields?)\b)`,
+	)
+	postV100IntroSemverRe = regexp.MustCompile(
+		`(?i)(?:\b(?:added|introduced|created|defined|shipped)\s+(?:(?:only|strictly)\s+)?(?:(?:in|since|after|from|as\s+of|(?:starting|beginning)\s+(?:in|at|from|with))\s+|>=?\s*|post-)|\b(?:(?:new|additive)\s+)?(?:keys?|options?|settings?|fields?)\s+(?:(?:in|since|after|from)\s+|>=?\s*))v([0-9]+)\.([0-9]+)\.([0-9]+|x)\b`,
+	)
+	backwardRangeSuffixRe = regexp.MustCompile(`(?i)^\+?\s*(?:or|and)\s+(?:earlier|before|older|prior)\b`)
+	v050ClausePredicateRe = regexp.MustCompile(`(?i)\b(?:is|are|was|were|be|been|remain|remains|stay|stays|keep|keeps|follow|follows|must|may|can|cannot|will|should|have|has|had|do|does|did|start|starts|begin|begins)\b`)
 )
+
+func hasPostV100IntroCutoff(clause string) bool {
+	if postV100IntroAfterRe.MatchString(clause) {
+		return true
+	}
+	for _, idx := range postV100IntroSemverRe.FindAllStringSubmatchIndex(clause, -1) {
+		if backwardRangeSuffixRe.MatchString(clause[idx[1]:]) {
+			continue
+		}
+		major, err1 := strconv.Atoi(clause[idx[2]:idx[3]])
+		minor, err2 := strconv.Atoi(clause[idx[4]:idx[5]])
+		if err1 == nil && err2 == nil && (major > 1 || (major == 1 && minor > 0)) {
+			return true
+		}
+		patchStr := clause[idx[6]:idx[7]]
+		if err1 == nil && err2 == nil && major == 1 && minor == 0 && !strings.EqualFold(patchStr, "x") {
+			if patch, err := strconv.Atoi(patchStr); err == nil && patch > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func isIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
@@ -589,28 +620,31 @@ func hasOpenEndedV050ExperimentalClaim(text string) bool {
 		parts := strings.Split(sentence, ";")
 		carriedAnchor := false
 		for idx, part := range parts {
-			hasAnchor := v050OpenEndedAnchorRe.MatchString(part)
-			switch {
-			case hasAnchor:
-				carriedAnchor = true
-			case idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part):
-				hasAnchor = true
-			default:
-				carriedAnchor = false
-			}
-			if !hasAnchor {
-				continue
-			}
-			for _, clause := range v050ClauseSplitRe.Split(part, -1) {
-				prevEnd := 0
-				for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
-					seg := clause[prevEnd:loc[1]]
-					prevEnd = loc[1]
-					if !v050ExperimentalNegationRe.MatchString(seg) {
-						return true
+			hasAnchor := v050OpenEndedAnchorRe.MatchString(part) || (idx > 0 && carriedAnchor && v050BackrefStartRe.MatchString(part))
+			if hasAnchor {
+				bareV050Subject := false
+				for _, clause := range v050ClauseSplitRe.Split(part, -1) {
+					hasV050 := v050OpenEndedAnchorRe.MatchString(clause)
+					skip := !hasV050 && !bareV050Subject && hasPostV100IntroCutoff(clause)
+					if hasV050 && !v050ClausePredicateRe.MatchString(clause) {
+						bareV050Subject = true
+					} else if v050ClausePredicateRe.MatchString(clause) {
+						bareV050Subject = false
+					}
+					if skip {
+						continue
+					}
+					prevEnd := 0
+					for _, loc := range v050ExperimentalWordRe.FindAllStringIndex(clause, -1) {
+						seg := clause[prevEnd:loc[1]]
+						prevEnd = loc[1]
+						if !v050ExperimentalNegationRe.MatchString(seg) {
+							return true
+						}
 					}
 				}
 			}
+			carriedAnchor = hasAnchor
 		}
 	}
 	return false
@@ -835,6 +869,13 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Keys added since v0.5.0 must be stable, not experimental.",
 			"Keys added in `v0.5.0+` may not start as `experimental`.",
 			"Keys added since `v0.5.0` are stable; they may not start as `experimental`.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 are stable, while keys introduced after v1.0.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable, except keys introduced after v1.0.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable; those added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 are stable; keys added in v1.1.0+ may start as experimental.",
+			"Keys added since v0.5.0 are stable, and keys introduced after v1.0.0 may start as experimental.",
+			"No key added in v0.5.0 and all later releases may start as experimental.",
 		} {
 			if hasOpenEndedV050ExperimentalClaim(okSentence) {
 				t.Errorf("hasOpenEndedV050ExperimentalClaim falsely matched valid sentence %q", okSentence)
@@ -887,6 +928,21 @@ func TestMigrationDocsExperimentalKeyDeprecationContract(t *testing.T) {
 			"Since v0.5.0, stable keys cannot be experimental, while opt-in keys from v0.5.0 or later may start as experimental.",
 			"Keys added after v0.5.0 cannot be experimental by default but may start as experimental when opt-in.",
 			"Since v0.5.0, no new key may be experimental unless introduced after v1.0.0, but keys from v0.5.0 or later may start as experimental.",
+			"Keys added in v0.5.0 and all later releases may start as experimental.",
+			"Keys added in v0.5.0 and all future releases may start as experimental.",
+			"Keys added in v0.5.0 and all subsequent releases may start as experimental.",
+			"Keys added in v0.5.0 or any future release may start as experimental.",
+			"Keys added since v0.5.0 are stable, whereas keys added in v1.0.0+ may start as experimental.",
+			"Keys may start as experimental, but only if added since v0.5.0.",
+			"Keys added since v0.5.0 are stable, but until v2.0.0 they may start as experimental.",
+			"Keys added since v0.5.0 are opt-in, but they may start as experimental until v2.0.0.",
+			"Keys added since v0.5.0 are opt-in, but may start as experimental and graduate in v1.1.0.",
+			"Keys added since v0.5.0 are opt-in, while keys targeting schema v1.1.0 may start as experimental.",
+			"Keys added since v0.5.0 are stable, and new keys may start as experimental.",
+			"Keys added since v0.5.0, and keys introduced after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0, and keys added in v1.1.0, may start as experimental.",
+			"Keys added since v0.5.0, and those added after v1.0.0, may start as experimental.",
+			"Keys added since v0.5.0 are stable, but keys added in v1.1.0 or earlier may start as experimental.",
 		} {
 			if !hasOpenEndedV050ExperimentalClaim(badSentence) {
 				t.Errorf("hasOpenEndedV050ExperimentalClaim failed to catch open-ended sentence %q", badSentence)
@@ -1079,10 +1135,21 @@ func asciiLower(s string) string {
 }
 
 // advanceMarkdownBlockState updates HTML-comment and <pre> block state across
-// one line outside fenced code blocks, stepping over matched inline backtick
-// code spans so literal `<!--` or `<pre>` tokens in prose do not blind later
-// headings. Keep in exact parity with config_inventory_test.go.
+// one line outside fenced code blocks, ignoring CommonMark §4.4 indented code
+// lines (4+ spaces or leading tab) when not already inside a comment or <pre>
+// block, and skipping matched inline backtick code spans so literal `<!--` or
+// `<pre>` tokens in prose do not blind later lines. Keep in exact parity with
+// config_inventory_test.go.
 func advanceMarkdownBlockState(line string, inHTMLComment, inPreBlock bool) (bool, bool) {
+	if !inHTMLComment && !inPreBlock {
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if indent >= 4 || (indent < len(line) && line[indent] == '\t') {
+			return false, false
+		}
+	}
 	lower := asciiLower(line)
 	for i := 0; i < len(line); {
 		if inHTMLComment {
@@ -1444,6 +1511,24 @@ func mustReplace(t *testing.T, s, old, repl string, n int) string {
 	return out
 }
 
+func mustReplaceWhitespaceFlex(t *testing.T, s, phrase, repl string) string {
+	t.Helper()
+	fields := strings.Fields(phrase)
+	if len(fields) == 0 {
+		t.Fatal("mustReplaceWhitespaceFlex called with empty phrase")
+	}
+	quoted := make([]string, len(fields))
+	for i, f := range fields {
+		quoted[i] = regexp.QuoteMeta(f)
+	}
+	re := regexp.MustCompile(strings.Join(quoted, `\s+`))
+	matches := re.FindAllStringIndex(s, -1)
+	if len(matches) != 1 {
+		t.Fatalf("whitespace-flexible match count for %q = %d, want exact 1", phrase, len(matches))
+	}
+	return s[:matches[0][0]] + repl + s[matches[0][1]:]
+}
+
 // syntheticV1_0_0InventoryDoc builds a minimal, hermetic docs/config-inventory.md
 // fixture with the exact v1.0.0 GA freeze counts (122 total: 105 stable, 17
 // experimental, all Since <= v1.0.0) so synthetic subtests remain independent
@@ -1520,6 +1605,7 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			{name: "prerelease_rc_tag", in: "# Changelog\n## [1.0.0-rc.1] - 2027-01-15\n"},
 			{name: "mismatched_tilde_does_not_close_backtick_fence", in: "# Changelog\n```markdown\n~~~\n## [1.0.0] - 2027-01-15\n```\n"},
 			{name: "kelvin_and_ohm_unicode_inside_pre_block", in: "# Changelog\n\u212aa<PRE>\n## [1.0.0] - 2027-01-15\n\u2126</PRE>\n"},
+			{name: "three_space_indented_html_comment_masks_heading", in: "# Changelog\n   <!--\n## [1.0.0] - 2027-01-15\n   -->\n"},
 		} {
 			if changelogHasV1_0_0Tag(tc.in) {
 				t.Fatalf("changelogHasV1_0_0Tag must return false for %s", tc.name)
@@ -1541,6 +1627,11 @@ func TestMigrationDocsV1_0_0GAFreezeAndEmbedCrossLinks(t *testing.T) {
 			{name: "three_spaces_tab_indented_fence", in: "# Changelog\n   \t```yaml\n## [1.0.0] - 2027-01-15\n"},
 			{name: "kelvin_and_ohm_unicode_closed_pre_block", in: "# Changelog\n\u212aa<PRE>\nignored\n\u2126</PRE>\n## [1.0.0] - 2027-01-15\n"},
 			{name: "kelvin_unicode_before_heading", in: "# Changelog\n\u212aa\n## [1.0.0] - 2027-01-15\n"},
+			{name: "four_space_indented_pre_does_not_mask_heading", in: "# Changelog\n    <pre>\n## [1.0.0] - 2027-01-15\n"},
+			{name: "four_space_indented_html_comment_does_not_mask_heading", in: "# Changelog\n    <!--\n## [1.0.0] - 2027-01-15\n"},
+			{name: "tab_indented_html_comment_does_not_mask_heading", in: "# Changelog\n\t<!--\n## [1.0.0] - 2027-01-15\n"},
+			{name: "space_tab_indented_pre_does_not_mask_heading", in: "# Changelog\n \t<pre>\n## [1.0.0] - 2027-01-15\n"},
+			{name: "indented_closing_html_comment_and_pre", in: "# Changelog\n<!--\n    -->\n<pre>\n    </pre>\n## [1.0.0] - 2027-01-15\n"},
 		} {
 			if !changelogHasV1_0_0Tag(tc.in) {
 				t.Fatalf("changelogHasV1_0_0Tag must return true for %s", tc.name)

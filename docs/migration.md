@@ -67,8 +67,12 @@ introduced after `v1.0.0` may start as `experimental` until graduated to
 Zero pre-`v1.0.0` or `v1.0.0` deprecations exist; any future deprecation starts
 strictly after `v1.0.0` on a tagged release of this repository (or, once a thin
 wrapper ships in `opentelemetry-collector-contrib`, on the corresponding contrib
-release train). The N+2 rule counts releases on whichever train the component
-ships on; the six-month calendar floor applies regardless.
+`v0.X.0` release train). `DeprecatedIn` and `RemovalEarliest` in
+`deprecatedConfigKeys` always record this module's post-`v1.0.0` tagged release
+so `> v1.0.0` audit checks stay monotonic, while each migration section also
+notes the corresponding contrib `v0.X.0` release once the thin wrapper ships.
+The N+2 rule counts releases on whichever train the component ships on; the
+six-month calendar floor applies regardless.
 
 ### What the warning looks like
 
@@ -78,10 +82,10 @@ pipelines (traces, logs, metrics) share the block:
 
 ```text
 WARN  configuration key "write.old_key" is deprecated; its value was applied
-      to "write.new_key" (deprecated in v0.0.4, removal no earlier than v0.0.6):
+      to "write.new_key" (deprecated in v1.1.0, removal no earlier than v1.3.0):
       https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/migration.md#<anchor>
       {"deprecated_key": "write.old_key", "replacement_key": "write.new_key",
-       "deprecated_in": "v0.0.4", "removal_earliest": "v0.0.6",
+       "deprecated_in": "v1.1.0", "removal_earliest": "v1.3.0",
        "migration_guide": "https://github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/blob/main/docs/migration.md#<anchor>"}
 ```
 
@@ -101,7 +105,7 @@ No key has been renamed or removed yet; the registry is empty. When the first
 rename ships, its section will look like this (the key names below are
 illustrative, not real):
 
-> #### `write.old_key` → `write.new_key` (deprecated in v0.0.4)
+> #### `write.old_key` → `write.new_key` (deprecated in v1.1.0)
 >
 > `write.old_key` was renamed to `write.new_key` because …. Replace
 >
@@ -121,13 +125,13 @@ illustrative, not real):
 >       new_key: 4
 > ```
 >
-> The old key keeps working, with a startup warning, until at least v0.0.6
-> and no sooner than six months after v0.0.4.
+> The old key keeps working, with a startup warning, until at least v1.3.0
+> and no sooner than six months after v1.1.0.
 
 The matching registry entry is one line in `config_deprecation.go`:
 
 ```go
-{OldPath: "write.old_key", NewPath: "write.new_key", DeprecatedIn: "v0.0.4", RemovalEarliest: "v0.0.6", Anchor: "writeold_key--writenew_key-deprecated-in-v004"},
+{OldPath: "write.old_key", NewPath: "write.new_key", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "writeold_key--writenew_key-deprecated-in-v110"},
 ```
 
 `config_inventory_test.go` fails until the entry, the heading this `Anchor`
@@ -227,9 +231,11 @@ against the running binary.
 
 Schema versions are independent of the library's Go module version and of the
 contrib release version: a contrib release bumps `v0.X.0` for every component
-whether or not this exporter's schema changed. The mapping is recorded here:
-each schema version lists the first release of this repository (and, once
-donated, the first contrib release) that writes it.
+whether or not this exporter's schema changed (unlike `DeprecatedIn` in
+`deprecatedConfigKeys`, which always records this module's post-`v1.0.0` tagged
+release while migration entries note the matching contrib `v0.X.0` release).
+The mapping is recorded here: each schema version lists the first release of
+this repository (and, once donated, the first contrib release) that writes it.
 
 ### Schema version history
 
