@@ -147,6 +147,18 @@ type rowEncoder interface {
 // exporterhelper returns unacknowledged records to the queue.
 var errWriterClosed = errors.New("writer is closed")
 
+type quarantineHandle struct {
+	writer          rowAppender
+	client          io.Closer
+	clientCancel    context.CancelFunc
+	inFlight        int
+	interrupted     bool
+	teardownTracked bool
+	closed          bool
+}
+
+const quarantineInterruptTeardownTimeout = 30 * time.Second
+
 // signalExporter holds everything the signal pipelines share. The traces,
 // logs, and metrics exporters differ only in which table they target and how
 // they build rows.
@@ -171,20 +183,49 @@ type signalExporter struct {
 	// wall clock.
 	writerNow func() time.Time
 
-	// writerMu guards writer and quarantine between concurrent push calls and
-	// shutdown detach. Always released before any network call or wait.
+	// writerMu guards writer, router, and quarantine between concurrent push
+	// calls and shutdown detach. Always released before any network call or wait.
 	writerMu sync.RWMutex
 	client   io.Closer
 	writer   rowAppender
+	router   signalRouter
 	enc      rowEncoder
+
+	// routeTable maps exact resource attribute match keys to resolved
+	// signal-specific physical BigQuery destinations when
+	// routing.from_resource_attribute is configured. routeIntended caches the
+	// sanitized intended-destination tag per allowlisted destination.
+	routeTable    map[string]bqi.DestinationKey
+	routeIntended map[bqi.DestinationKey]string
+
+	// destReadyMu guards lazy per-destination validation/reconciliation state
+	// keyed by physical (project, dataset, table) so concurrent pushes (even
+	// across aliases pointing at the same physical table) share one
+	// control-plane call without duplicate DDL races.
+	destReadyMu    sync.Mutex
+	destClosed     bool
+	destReady      map[bqi.DestinationKey]bool
+	destDeferred   map[bqi.DestinationKey]bool
+	destNegCache   map[bqi.DestinationKey]destNegCacheEntry
+	destInflight   map[bqi.DestinationKey]*destReconcileCall
+	destPrepareSem chan struct{}
+	destPrepareWG  sync.WaitGroup
+	destNegTTL     time.Duration
 
 	// quarantine, quarantineClient, and quarantineEnc write the opt-in
 	// quarantine table on a client and stream of its own so an idle quarantine
 	// stream never holds open the primary writer's multiplexed connection. All
 	// stay nil unless quarantine is enabled.
-	quarantineClient io.Closer
-	quarantine       rowAppender
-	quarantineEnc    rowEncoder
+	quarantineClient          io.Closer
+	quarantine                rowAppender
+	quarantineEnc             rowEncoder
+	quarantineHandle          *quarantineHandle
+	quarantineFactory         func(context.Context) (*quarantineHandle, error)
+	quarantineClosed          bool
+	quarantineDialing         chan struct{}
+	quarantineReconnectCtx    context.Context
+	quarantineReconnectCancel context.CancelFunc
+	quarantineCloseWG         sync.WaitGroup
 
 	// offloader offloads oversized span/log values and quarantine payloads
 	// when offload.enabled is set.
@@ -230,6 +271,17 @@ func newSignalExporter(
 			QuarantineMetadataOnly:    cfg.Quarantine.MetadataOnly,
 			MaxQuarantinePayloadBytes: cfg.Quarantine.MaxRawPayloadBytes,
 		},
+	}
+	if cfg.Routing.FromResourceAttribute != "" {
+		se.routeTable = make(map[string]bqi.DestinationKey, len(cfg.Routing.AllowedDestinations))
+		se.destPrepareSem = make(chan struct{}, maxRoutedBatchConcurrency)
+		for _, d := range cfg.Routing.AllowedDestinations {
+			se.routeTable[d.MatchKey()] = bqi.DestinationKey{
+				Project: d.Project,
+				Dataset: d.Dataset,
+				Table:   d.TableForSignal(signal, cfg),
+			}
+		}
 	}
 	if err := se.opts.Limits.Validate(); err != nil {
 		se.startErr = errors.Join(se.startErr, fmt.Errorf("validating limits: %w", err))
@@ -289,6 +341,14 @@ func newSignalExporter(
 			se.opts.Redactor = rd
 			if signal == schema.SignalLogs {
 				warnRedactionFallbackCollisions(set.Logger, cfg, rd)
+			}
+		}
+	}
+	if len(se.routeTable) > 0 {
+		se.routeIntended = make(map[bqi.DestinationKey]string, len(se.routeTable))
+		for _, dest := range se.routeTable {
+			if _, ok := se.routeIntended[dest]; !ok {
+				se.routeIntended[dest] = se.sanitizeIntendedDestination(dest.TableID())
 			}
 		}
 	}
@@ -1248,18 +1308,46 @@ func (e *signalExporter) writerClientOptions(ctx context.Context) ([]option.Clie
 	return e.primaryWriterOptions(target, authOpts), nil
 }
 
+// primaryEnableMultiplexing reports whether the primary Storage Write client
+// enables managedwriter connection multiplexing. Multiplexing is disabled when
+// StreamPoolSize > 1 (where multiple slots would collapse onto one shared
+// multiConn) and when dynamic routing is enabled (where multiple destinations
+// sharing one managedwriter.Client in the same BigQuery location would
+// collapse onto one multiConn, allowing one tenant's stall to block sibling
+// tenants and preventing single-destination retirement from resetting the
+// shared connection).
+func (e *signalExporter) primaryEnableMultiplexing() bool {
+	if e.routingEnabled() {
+		return false
+	}
+	return e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+}
+
 func (e *signalExporter) primaryWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
 	// Each signalExporter creates its own managedwriter.Client for one table.
 	// Passing WithMultiplexing() when StreamPoolSize > 1 attaches all N
 	// default-stream slots onto a single shared multiConn (1 AppendRows stream),
-	// defeating stream-pool concurrency. Only enable multiplexing for a
-	// single-slot stream; when StreamPoolSize > 1, use dedicated per-stream
-	// connections and size the gRPC connection pool to at least StreamPoolSize.
+	// defeating stream-pool concurrency, and in dynamic routing mode shares one
+	// multiConn across destinations in the same location. Only enable
+	// multiplexing for a static single-slot stream; when StreamPoolSize > 1,
+	// use dedicated per-stream connections and size the gRPC connection pool to
+	// at least StreamPoolSize.
 	connPool := e.cfg.Write.ConnectionPoolSize
 	if e.cfg.Write.StreamPoolSize > 1 && e.cfg.Write.StreamPoolSize > connPool {
 		connPool = e.cfg.Write.StreamPoolSize
 	}
-	return e.writerOptions(target, authOpts, connPool, e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1)
+	return e.writerOptions(target, authOpts, connPool, e.primaryEnableMultiplexing())
+}
+
+func (e *signalExporter) routedWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
+	// Router dials a dedicated managedwriter.Client for every stream slot of a
+	// routed destination, so neither one cold destination's stalled
+	// GetWriteStream RPC nor one slot's blocked send can hold a client shared
+	// with another. Each client carries one simplex stream and therefore needs
+	// one gRPC connection, which keeps a destination at write.stream_pool_size
+	// connections (default 1) instead of multiplying
+	// write.connection_pool_size across up to max_destinations destinations.
+	return e.writerOptions(target, authOpts, 1, false)
 }
 
 func (e *signalExporter) quarantineWriterOptions(target string, authOpts []option.ClientOption) []option.ClientOption {
@@ -1394,7 +1482,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			zap.String("endpoint", e.cfg.Endpoint.URL))
 	}
 
-	if !e.cfg.Endpoint.WithoutAuthentication {
+	if !e.cfg.Endpoint.WithoutAuthentication && (!e.routingEnabled() || e.cfg.Quarantine.Enabled) {
 		clientCtx, clientCancel := context.WithTimeout(ctx, e.cfg.TimeoutSettings.Timeout)
 		defer clientCancel()
 
@@ -1412,7 +1500,17 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			e.authCleanup = e.authCleanup[:cleanupMark]
 			return fmt.Errorf("creating BigQuery metadata client: %w", adminErr)
 		}
-		prepareErr := e.prepareDestination(ctx, withPerCallTimeout(admin, e.cfg.TimeoutSettings.Timeout))
+		timedAdmin := withPerCallTimeout(admin, e.cfg.TimeoutSettings.Timeout)
+		var prepareErr error
+		if e.routingEnabled() {
+			if err := e.ensureDataset(ctx, timedAdmin); err != nil {
+				prepareErr = err
+			} else {
+				prepareErr = e.prepareQuarantineTable(ctx, timedAdmin)
+			}
+		} else {
+			prepareErr = e.prepareDestination(ctx, timedAdmin)
+		}
 		closeErr := admin.Close()
 		for i := len(e.authCleanup) - 1; i >= cleanupMark; i-- {
 			e.authCleanup[i]()
@@ -1437,12 +1535,15 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	if err != nil {
 		return err
 	}
-	client, err := newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
-	if err != nil {
-		return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
-	}
-	if client != nil {
-		e.client = client
+	var client *managedwriter.Client
+	if !e.routingEnabled() {
+		client, err = newManagedWriterClient(lifetimeCtx, e.cfg.Project, e.primaryWriterOptions(writerTarget, writerAuth)...)
+		if err != nil {
+			return fmt.Errorf("creating BigQuery Storage Write client: %w", err)
+		}
+		if client != nil {
+			e.client = client
+		}
 	}
 
 	enc, err := protoenc.New(e.schema)
@@ -1452,6 +1553,8 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	e.enc = enc
 
 	signal := e.signalName()
+	routeMode := e.routeMode()
+	telTable := e.telemetryTable()
 	var bp *bqi.BackpressureController
 	if e.cfg.Write.Backpressure.Enabled {
 		bp = bqi.NewBackpressureController(bqi.BackpressureOptions{
@@ -1463,11 +1566,11 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			RecoveryInterval:    e.cfg.Write.Backpressure.RecoveryInterval,
 			LatencyThreshold:    e.cfg.Write.Backpressure.LatencyThreshold,
 		})
-		e.tel.RecordBackpressureLevel(lifetimeCtx, signal, e.table, bp.Level())
-		e.tel.RecordEffectiveRequestBytes(lifetimeCtx, signal, e.table, int64(bp.EffectiveRequestBytes()))
+		e.tel.RecordBackpressureLevel(lifetimeCtx, signal, telTable, bp.Level(), routeMode)
+		e.tel.RecordEffectiveRequestBytes(lifetimeCtx, signal, telTable, int64(bp.EffectiveRequestBytes()), routeMode)
 	}
 
-	multiplexed := e.cfg.Write.EnableMultiplexing && e.cfg.Write.StreamPoolSize <= 1
+	multiplexed := e.primaryEnableMultiplexing()
 	// Without quarantine a batch keeps its whole retry budget through a
 	// stream outage, because failing it permanently would only drop it
 	// sooner. For the same reason only a quarantining writer fails stream
@@ -1478,7 +1581,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	if e.cfg.Quarantine.Enabled {
 		retryHorizon = writerRetryHorizon(e.cfg.BackOffConfig, e.cfg.TimeoutSettings.Timeout)
 	}
-	primaryWriter := bqi.NewWriter(lifetimeCtx, client, bqi.WriterOptions{
+	baseWriterOpts := bqi.WriterOptions{
 		Project:             e.cfg.Project,
 		Dataset:             e.cfg.Dataset,
 		Table:               e.table,
@@ -1489,7 +1592,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
 		StreamPoolSize:      e.cfg.Write.StreamPoolSize,
 		TraceID:             e.clientAgent(),
-		Observer:            newWriterObserver(e.tel, signal, metadata.StreamRolePrimary),
+		Observer:            newRoutedWriterObserver(e.tel, signal, metadata.StreamRolePrimary, routeMode, ""),
 		Backpressure:        bp,
 		Multiplexed:         &multiplexed,
 		Logger:              e.logger,
@@ -1497,13 +1600,50 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		RetryDisabled:       !e.cfg.BackOffConfig.Enabled && e.cfg.Quarantine.Enabled,
 		QuarantineEnabled:   e.cfg.Quarantine.Enabled,
 		Now:                 e.writerNow,
-	})
-	e.writerMu.Lock()
-	e.writer = primaryWriter
-	e.writerMu.Unlock()
+	}
+	if e.routingEnabled() {
+		baseWriterOpts.Observer = newRoutedWriterObserver(
+			e.tel, signal, metadata.StreamRolePrimary, metadata.RouteModeDynamic, metadata.RoutedTableSentinel)
+		allowedDests := make([]bqi.DestinationKey, 0, len(e.routeTable))
+		for _, dest := range e.routeTable {
+			allowedDests = append(allowedDests, dest)
+		}
+		clientFactory := newManagedWriterClient
+		routedPool := bqi.NewRouter(lifetimeCtx, nil, bqi.RouterOptions{
+			Base:                baseWriterOpts,
+			MaxDestinations:     e.cfg.Routing.MaxDestinations,
+			IdleTTL:             e.cfg.Routing.IdleTTL,
+			AllowedDestinations: allowedDests,
+			Now:                 e.writerNow,
+			NewClient: func(wCtx context.Context, dest bqi.DestinationKey) (*managedwriter.Client, error) {
+				project := dest.Project
+				if project == "" {
+					project = e.cfg.Project
+				}
+				c, cErr := clientFactory(wCtx, project, e.routedWriterOptions(writerTarget, writerAuth)...)
+				if cErr != nil {
+					return nil, fmt.Errorf("creating BigQuery Storage Write client: %w", cErr)
+				}
+				return c, nil
+			},
+		})
+		e.writerMu.Lock()
+		e.router = routedPool
+		e.writerMu.Unlock()
+	} else {
+		primaryWriter := bqi.NewWriter(lifetimeCtx, client, baseWriterOpts)
+		e.writerMu.Lock()
+		e.writer = primaryWriter
+		e.writerMu.Unlock()
+	}
 
+	destLabel := e.tableID()
+	if e.routingEnabled() {
+		destLabel = metadata.RoutedTableSentinel
+	}
 	startedFields := []zap.Field{
-		zap.String("destination", e.tableID()),
+		zap.String("destination", destLabel),
+		zap.String("route_mode", routeMode),
 		zap.String("delivery", "at-least-once (default stream) — appends may duplicate data"),
 		zap.String("schema_version", schema.ContractForSchema(e.schema).String()),
 	}
@@ -1517,35 +1657,84 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 		// quarantine append that fails or stalls can never fail a signal
 		// append, and an idle quarantine stream never holds open a shared
 		// multiplexed connection when the signal writer retires its stream.
-		// It shares the signal client's credentials and token pool.
-		qClient, qClientErr := newManagedWriterClient(
-			lifetimeCtx, e.cfg.Project, e.quarantineWriterOptions(writerTarget, writerAuth)...)
-		if qClientErr != nil {
-			return fmt.Errorf("creating BigQuery quarantine Storage Write client: %w", qClientErr)
-		}
-		if qClient != nil {
-			e.quarantineClient = qClient
-		}
+		// It shares the signal client's credentials and token pool, and owns
+		// an independently cancellable transport context so a stalled send can
+		// be interrupted and lazily reconnected without affecting primary
+		// writers or the exporter lifetime context.
+		qClientFactory := newManagedWriterClient
+		qTarget := writerTarget
+		qAuth := slices.Clone(writerAuth)
 		qMultiplexed := e.cfg.Write.EnableMultiplexing
-		quarantineWriter := bqi.NewWriter(lifetimeCtx, qClient, bqi.WriterOptions{
-			Project:             e.cfg.Project,
-			Dataset:             e.cfg.Dataset,
-			Table:               e.cfg.Quarantine.Table,
-			Signal:              signal,
-			Descriptor:          qenc.Descriptor(),
-			MaxRequestBytes:     e.cfg.Write.MaxRequestBytes,
-			MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
-			MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
-			TraceID:             e.clientAgent(),
-			Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
-			Multiplexed:         &qMultiplexed,
-			// Quarantine appends are never retried, so they need no retry
-			// horizon. The recreation cooldown still paces their streams.
-			Logger: e.logger,
-			Now:    e.writerNow,
-		})
+		qReconnectCtx, qReconnectCancel := context.WithCancel(lifetimeCtx)
+		qFactory := func(dialCtx context.Context) (*quarantineHandle, error) {
+			qClientCtx, qClientCancel := context.WithCancel(lifetimeCtx)
+			var stopDial func() bool
+			if dialCtx != nil && dialCtx.Done() != nil {
+				stopDial = context.AfterFunc(dialCtx, qClientCancel)
+			}
+			stopShut := context.AfterFunc(qReconnectCtx, qClientCancel)
+			qClient, qClientErr := qClientFactory(
+				qClientCtx, e.cfg.Project, e.quarantineWriterOptions(qTarget, qAuth)...)
+			dialFired := stopDial != nil && !stopDial()
+			shutFired := !stopShut()
+			if qClientErr == nil && (dialFired || shutFired) {
+				switch {
+				case dialFired && dialCtx.Err() != nil:
+					qClientErr = dialCtx.Err()
+				case shutFired && qReconnectCtx.Err() != nil:
+					qClientErr = qReconnectCtx.Err()
+				default:
+					qClientErr = context.Canceled
+				}
+			}
+			if qClientErr != nil {
+				qClientCancel()
+				if qClient != nil {
+					_ = qClient.Close()
+				}
+				return nil, fmt.Errorf("creating BigQuery quarantine Storage Write client: %w", qClientErr)
+			}
+			qh := &quarantineHandle{
+				clientCancel: qClientCancel,
+			}
+			if qClient != nil {
+				qh.client = qClient
+			}
+			qh.writer = bqi.NewWriter(qClientCtx, qClient, bqi.WriterOptions{
+				Project:             e.cfg.Project,
+				Dataset:             e.cfg.Dataset,
+				Table:               e.cfg.Quarantine.Table,
+				Signal:              signal,
+				Descriptor:          qenc.Descriptor(),
+				MaxRequestBytes:     e.cfg.Write.MaxRequestBytes,
+				MaxInflightRequests: e.cfg.Write.MaxInflightRequests,
+				MaxInflightBytes:    e.cfg.Write.MaxInflightBytes,
+				TraceID:             e.clientAgent(),
+				Observer:            newWriterObserver(e.tel, signal, metadata.StreamRoleQuarantine),
+				Multiplexed:         &qMultiplexed,
+				// Quarantine appends are never retried, so they need no retry
+				// horizon. The recreation cooldown still paces their streams.
+				Logger:               e.logger,
+				Now:                  e.writerNow,
+				OnTransportInterrupt: func() { e.interruptQuarantine(qh) },
+			})
+			return qh, nil
+		}
 		e.writerMu.Lock()
-		e.quarantine = quarantineWriter
+		e.quarantineClosed = false
+		e.quarantineReconnectCtx = qReconnectCtx
+		e.quarantineReconnectCancel = qReconnectCancel
+		e.quarantineFactory = qFactory
+		e.writerMu.Unlock()
+
+		qh, qClientErr := qFactory(ctx)
+		if qClientErr != nil {
+			return qClientErr
+		}
+		e.writerMu.Lock()
+		e.quarantineHandle = qh
+		e.quarantine = qh.writer
+		e.quarantineClient = qh.client
 		e.writerMu.Unlock()
 		startedFields = append(startedFields, zap.String("quarantine", e.quarantineTableID()))
 	}
@@ -1576,7 +1765,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 
 	if !e.cfg.BackOffConfig.Enabled {
 		e.logger.Warn("retry_on_failure is disabled; stream recreation, single-slot generation retirement, and partial valid-sibling subset resends will drop telemetry instead of retrying",
-			zap.String("destination", e.tableID()))
+			zap.String("destination", destLabel))
 	}
 	e.logger.Info("BigQuery exporter started", startedFields...)
 	componentstatus.ReportStatus(e.host, componentstatus.NewEvent(componentstatus.StatusOK))
@@ -1605,6 +1794,175 @@ func (e *signalExporter) activeQuarantine() rowAppender {
 	return q
 }
 
+func (e *signalExporter) acquireQuarantine(ctx context.Context) (rowAppender, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		e.writerMu.Lock()
+		if e.quarantine != nil {
+			if e.quarantineHandle != nil && e.quarantine == e.quarantineHandle.writer {
+				qh := e.quarantineHandle
+				qh.inFlight++
+				e.writerMu.Unlock()
+				return qh.writer, func() { e.releaseQuarantine(qh) }, nil
+			}
+			q := e.quarantine
+			e.writerMu.Unlock()
+			return q, func() {}, nil
+		}
+		if e.quarantineClosed || e.quarantineFactory == nil {
+			e.writerMu.Unlock()
+			return nil, nil, nil
+		}
+		if waitCh := e.quarantineDialing; waitCh != nil {
+			e.writerMu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			e.writerMu.Unlock()
+			return nil, nil, err
+		}
+		dialCh := make(chan struct{})
+		e.quarantineDialing = dialCh
+		factory := e.quarantineFactory
+		e.writerMu.Unlock()
+
+		qh, dialErr := factory(ctx)
+
+		e.writerMu.Lock()
+		e.quarantineDialing = nil
+		close(dialCh)
+		if dialErr != nil {
+			e.writerMu.Unlock()
+			return nil, nil, dialErr
+		}
+		if e.quarantineClosed {
+			qh.interrupted = true
+			qh.closed = true
+			e.writerMu.Unlock()
+			_ = closeQuarantineHandleSync(context.Background(), qh)
+			return nil, nil, nil
+		}
+		if e.quarantine != nil {
+			qh.interrupted = true
+			qh.closed = true
+			e.writerMu.Unlock()
+			_ = closeQuarantineHandleSync(context.Background(), qh)
+			continue
+		}
+		qh.inFlight = 1
+		e.quarantineHandle = qh
+		e.quarantine = qh.writer
+		e.quarantineClient = qh.client
+		e.writerMu.Unlock()
+		return qh.writer, func() { e.releaseQuarantine(qh) }, nil
+	}
+}
+
+func (e *signalExporter) releaseQuarantine(qh *quarantineHandle) {
+	if qh == nil {
+		return
+	}
+	var closeNow bool
+	e.writerMu.Lock()
+	qh.inFlight--
+	if qh.inFlight == 0 && qh.interrupted && !qh.closed {
+		qh.closed = true
+		closeNow = true
+	}
+	e.writerMu.Unlock()
+	if closeNow {
+		go e.closeQuarantineHandle(qh)
+	}
+}
+
+func (e *signalExporter) interruptQuarantine(qh *quarantineHandle) {
+	if qh == nil {
+		return
+	}
+	var closeNow bool
+	e.writerMu.Lock()
+	if e.quarantineHandle == qh {
+		e.quarantineHandle = nil
+		if e.quarantine == qh.writer {
+			e.quarantine = nil
+		}
+		if e.quarantineClient == qh.client {
+			e.quarantineClient = nil
+		}
+	}
+	if !qh.closed {
+		if !qh.interrupted {
+			qh.interrupted = true
+			if !e.quarantineClosed {
+				qh.teardownTracked = true
+				e.quarantineCloseWG.Add(1)
+			}
+		}
+		if qh.inFlight == 0 {
+			qh.closed = true
+			closeNow = true
+		}
+	}
+	e.writerMu.Unlock()
+
+	if qh.clientCancel != nil {
+		qh.clientCancel()
+	}
+	if closeNow {
+		go e.closeQuarantineHandle(qh)
+	}
+}
+
+func (e *signalExporter) closeQuarantineHandle(qh *quarantineHandle) {
+	if qh != nil && qh.teardownTracked {
+		defer e.quarantineCloseWG.Done()
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), quarantineInterruptTeardownTimeout)
+	defer cancel()
+	_ = closeQuarantineHandleSync(closeCtx, qh)
+}
+
+func closeQuarantineHandleSync(ctx context.Context, qh *quarantineHandle) error {
+	if qh == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if qh.interrupted && qh.clientCancel != nil {
+		qh.clientCancel()
+	}
+	var stopCancel func() bool
+	if qh.clientCancel != nil && ctx.Done() != nil {
+		stopCancel = context.AfterFunc(ctx, qh.clientCancel)
+	}
+	var errs []error
+	if qh.writer != nil {
+		if err := qh.writer.CloseContext(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if stopCancel != nil {
+		stopCancel()
+	}
+	if qh.clientCancel != nil {
+		qh.clientCancel()
+	}
+	if qh.client != nil {
+		if err := qh.client.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (e *signalExporter) quarantineEnabled() bool {
 	return e.cfg != nil && e.cfg.Quarantine.Enabled
 }
@@ -1630,12 +1988,65 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 	var errs []error
 	e.writerMu.Lock()
 	w := e.writer
+	r := e.router
 	q := e.quarantine
+	qh := e.quarantineHandle
+	qClient := e.quarantineClient
+	qReconnectCancel := e.quarantineReconnectCancel
+	e.quarantineClosed = true
 	e.writer = nil
+	e.router = nil
 	e.quarantine = nil
+	e.quarantineHandle = nil
+	e.quarantineClient = nil
+	e.quarantineReconnectCancel = nil
+	e.quarantineFactory = nil
+	var detachedQHandle *quarantineHandle
+	if qh != nil {
+		if qClient == nil {
+			// Respect tests that clear e.quarantineClient to avoid closing a
+			// zero-value stub *managedwriter.Client.
+			qh.client = nil
+		}
+		if q == qh.writer {
+			q = nil
+			qClient = nil
+		} else if qClient == qh.client {
+			qClient = nil
+		}
+		if !qh.closed {
+			qh.closed = true
+			detachedQHandle = qh
+		}
+	}
 	e.writerMu.Unlock()
+
+	if qReconnectCancel != nil {
+		qReconnectCancel()
+	}
+
+	var quarantineCloseFn func(context.Context) error
 	switch {
-	case w != nil && q != nil:
+	case q != nil && detachedQHandle != nil:
+		quarantineCloseFn = func(c context.Context) error {
+			return errors.Join(q.CloseContext(c), closeQuarantineHandleSync(c, detachedQHandle))
+		}
+	case detachedQHandle != nil:
+		quarantineCloseFn = func(c context.Context) error {
+			return closeQuarantineHandleSync(c, detachedQHandle)
+		}
+	case q != nil:
+		quarantineCloseFn = q.CloseContext
+	}
+
+	var primaryCloser interface{ CloseContext(context.Context) error }
+	if r != nil {
+		primaryCloser = r
+	} else if w != nil {
+		primaryCloser = w
+	}
+	switch {
+	case primaryCloser != nil && quarantineCloseFn != nil:
 		var (
 			wErr, qErr error
 			wg         sync.WaitGroup
@@ -1643,11 +2054,11 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			wErr = w.CloseContext(ctx)
+			wErr = primaryCloser.CloseContext(ctx)
 		}()
 		go func() {
 			defer wg.Done()
-			qErr = q.CloseContext(ctx)
+			qErr = quarantineCloseFn(ctx)
 		}()
 		wg.Wait()
 		if wErr != nil {
@@ -1656,27 +2067,49 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 		if qErr != nil {
 			errs = append(errs, qErr)
 		}
-	case w != nil:
-		if err := w.CloseContext(ctx); err != nil {
+	case primaryCloser != nil:
+		if err := primaryCloser.CloseContext(ctx); err != nil {
 			errs = append(errs, err)
 		}
-	case q != nil:
-		if err := q.CloseContext(ctx); err != nil {
+	case quarantineCloseFn != nil:
+		if err := quarantineCloseFn(ctx); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	// Cancel the exporter lifetime context before closing the context-less
-	// managedwriter clients so any stalled send inside managedwriter unblocks
-	// instead of holding client Close() past the shutdown deadline.
+	// Mark lazy destination preparation closed before canceling the exporter
+	// lifetime context so no new probes can start after Wait begins, then drain
+	// tracked probes bounded by the shutdown context deadline.
+	e.destReadyMu.Lock()
+	e.destClosed = true
+	e.destReadyMu.Unlock()
 	if e.lifetimeCancel != nil {
 		e.lifetimeCancel()
 		e.lifetimeCancel = nil
 	}
-	if e.quarantineClient != nil {
-		if err := e.quarantineClient.Close(); err != nil {
+	prepDone := make(chan struct{})
+	go func() {
+		e.destPrepareWG.Wait()
+		close(prepDone)
+	}()
+	select {
+	case <-prepDone:
+	case <-ctx.Done():
+		errs = append(errs, fmt.Errorf("waiting for routed destination preparation probes to stop: %w", ctx.Err()))
+	}
+	qDrainDone := make(chan struct{})
+	go func() {
+		e.quarantineCloseWG.Wait()
+		close(qDrainDone)
+	}()
+	select {
+	case <-qDrainDone:
+	case <-ctx.Done():
+		errs = append(errs, fmt.Errorf("waiting for interrupted quarantine transports to close: %w", ctx.Err()))
+	}
+	if qClient != nil {
+		if err := qClient.Close(); err != nil {
 			errs = append(errs, err)
 		}
-		e.quarantineClient = nil
 	}
 	if e.offloader != nil {
 		if err := e.offloader.Close(); err != nil {
@@ -1713,18 +2146,19 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 // describes each dropped row for the quarantine table, indexed by row
 // position.
 func (e *signalExporter) encodeRows(
-	ctx context.Context, rows []transform.Row, opID string,
+	ctx context.Context, destID string, rows []transform.Row, opID string,
 ) (encoded [][]byte, keptIndex []int, drops []transform.QuarantineEntry) {
 	encoded = make([][]byte, 0, len(rows))
 	keptIndex = make([]int, 0, len(rows))
 	signal := e.signalName()
+	routeMode := e.routeMode()
 
 	for i, row := range rows {
 		b, err := e.enc.Encode(row)
 		if err != nil {
-			e.tel.RecordRejected(ctx, signal, string(transform.ReasonSerialization), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonSerialization), 1, routeMode)
 			e.logger.Debug("dropping row that failed serialization",
-				diag.Rejection(e.tableID(), opID, i, string(transform.ReasonSerialization), "unknown", 0, 0)...)
+				diag.Rejection(destID, opID, i, string(transform.ReasonSerialization), "unknown", 0, 0)...)
 			drops = append(drops, transform.QuarantineEntry{
 				Rejection: transform.Rejection{Index: i, Reason: transform.ReasonSerialization},
 				Detail:    err.Error(),
@@ -1732,9 +2166,9 @@ func (e *signalExporter) encodeRows(
 			continue
 		}
 		if len(b) > e.cfg.Write.MaxRowBytes {
-			e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowBytes), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowBytes), 1, routeMode)
 			e.logger.Debug("dropping oversized row",
-				diag.Rejection(e.tableID(), opID, i, string(transform.ReasonRowBytes), "unknown",
+				diag.Rejection(destID, opID, i, string(transform.ReasonRowBytes), "unknown",
 					e.cfg.Write.MaxRowBytes, len(b))...)
 			drops = append(drops, transform.QuarantineEntry{
 				Rejection: transform.Rejection{
@@ -1752,29 +2186,31 @@ func (e *signalExporter) encodeRows(
 
 // recordRejections counts and logs records the transform stage dropped for
 // violating the table contract or breaching a structural limit.
-func (e *signalExporter) recordRejections(ctx context.Context, rejects []transform.Rejection, opID string) {
+func (e *signalExporter) recordRejections(ctx context.Context, destID string, rejects []transform.Rejection, opID string) {
 	signal := e.signalName()
+	routeMode := e.routeMode()
 	for _, r := range rejects {
-		e.tel.RecordRejected(ctx, signal, string(r.Reason), 1)
+		e.tel.RecordRejected(ctx, signal, string(r.Reason), 1, routeMode)
 		e.logger.Debug("dropping record that violated the table contract or breached a structural limit",
-			diag.Rejection(e.tableID(), opID, r.Index, string(r.Reason), r.FieldPath, r.Limit, r.Actual)...)
+			diag.Rejection(destID, opID, r.Index, string(r.Reason), r.FieldPath, r.Limit, r.Actual)...)
 	}
 }
 
 // recordEncodeDrops counts and logs rows the streaming encoder dropped for
 // failing serialization or exceeding Write.MaxRowBytes.
-func (e *signalExporter) recordEncodeDrops(ctx context.Context, drops []transform.QuarantineEntry, opID string) {
+func (e *signalExporter) recordEncodeDrops(ctx context.Context, destID string, drops []transform.QuarantineEntry, opID string) {
 	signal := e.signalName()
+	routeMode := e.routeMode()
 	for _, d := range drops {
-		e.tel.RecordRejected(ctx, signal, string(d.Reason), 1)
+		e.tel.RecordRejected(ctx, signal, string(d.Reason), 1, routeMode)
 		if d.Reason == transform.ReasonRowBytes {
 			e.logger.Debug("dropping oversized row",
-				diag.Rejection(e.tableID(), opID, d.Index, string(transform.ReasonRowBytes), "unknown",
+				diag.Rejection(destID, opID, d.Index, string(transform.ReasonRowBytes), "unknown",
 					d.Limit, d.Actual)...)
 			continue
 		}
 		e.logger.Debug("dropping row that failed serialization",
-			diag.Rejection(e.tableID(), opID, d.Index, string(d.Reason), "unknown", 0, 0)...)
+			diag.Rejection(destID, opID, d.Index, string(d.Reason), "unknown", 0, 0)...)
 	}
 }
 
@@ -1787,6 +2223,9 @@ type appendDecision struct {
 	err error
 	// permanent reports whether err is permanent.
 	permanent bool
+	// noRows reports that the batch had no encoded rows, so the writer was
+	// never called.
+	noRows bool
 	// rowErrors describes each record the service rejected, once per record
 	// and indexed like retryableIndices, for the quarantine table.
 	rowErrors []transform.QuarantineEntry
@@ -1800,11 +2239,18 @@ type appendDecision struct {
 func (e *signalExporter) appendEncoded(
 	ctx context.Context, encoded [][]byte, keptIndex []int, opID string,
 ) appendDecision {
+	return e.appendEncodedWith(ctx, e.activeWriter(), e.tableID(), "", encoded, keptIndex, opID)
+}
+
+func (e *signalExporter) appendEncodedWith(
+	ctx context.Context, w rowAppender, destID, intendedDest string, encoded [][]byte, keptIndex []int, opID string,
+) appendDecision {
 	if len(encoded) == 0 {
-		return appendDecision{}
+		return appendDecision{noRows: true}
 	}
 
 	signal := e.signalName()
+	routeMode := e.routeMode()
 	var totalBytes int64
 	for _, b := range encoded {
 		totalBytes += int64(len(b))
@@ -1812,7 +2258,7 @@ func (e *signalExporter) appendEncoded(
 	e.tel.RecordAppendBytes(ctx, signal, totalBytes)
 
 	var out bqi.AppendOutcome
-	if w := e.activeWriter(); w == nil {
+	if w == nil {
 		out = bqi.AppendOutcome{
 			Err:     errWriterClosed,
 			Verdict: bqi.Verdict{Class: bqi.Retryable, Owner: bqi.OwnerExporterHelper, Label: bqi.LabelShutdown},
@@ -1820,7 +2266,7 @@ func (e *signalExporter) appendEncoded(
 	} else {
 		out = w.Append(ctx, encoded)
 	}
-	e.tel.RecordAcknowledged(ctx, signal, out.AcknowledgedRows)
+	e.tel.RecordAcknowledged(ctx, signal, out.AcknowledgedRows, routeMode)
 
 	invalid := make(map[int]bool, len(out.RowErrors))
 	var rowErrors []transform.QuarantineEntry
@@ -1837,9 +2283,9 @@ func (e *signalExporter) appendEncoded(
 			Rejection: transform.Rejection{Index: keptIndex[pos], Reason: transform.ReasonRowError},
 			Detail:    rowErrorDetail(re),
 		})
-		e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowError), 1)
+		e.tel.RecordRejected(ctx, signal, string(transform.ReasonRowError), 1, routeMode)
 		e.logger.Debug("service rejected a row",
-			diag.RowError(e.tableID(), opID, re.Index, re.Code, re.Message)...)
+			diag.RowError(destID, opID, re.Index, re.Code, re.Message)...)
 	}
 
 	retryable := make([]int, 0, len(keptIndex)-len(invalid))
@@ -1857,21 +2303,29 @@ func (e *signalExporter) appendEncoded(
 			// which the at-least-once contract permits and the dedup SQL
 			// resolves.
 			e.tel.RecordUncertainAckReplay(ctx, signal)
-			e.tel.RecordRetry(ctx, signal, v.Label)
+			e.tel.RecordRetry(ctx, signal, v.Label, routeMode)
 			componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
 		case v.Class == bqi.Retryable || v.StreamRecreate:
-			e.tel.RecordRetry(ctx, signal, v.Label)
+			e.tel.RecordRetry(ctx, signal, v.Label, routeMode)
 			componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
 		case v.Class == bqi.Permanent:
-			componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(out.Err))
+			if e.routingEnabled() {
+				// A permanent error on one routed destination (e.g. tenant IAM
+				// denial or missing table) must not latch the shared
+				// multi-destination exporter into StatusPermanentError while
+				// sibling destinations remain healthy.
+				componentstatus.ReportStatus(e.host, componentstatus.NewRecoverableErrorEvent(out.Err))
+			} else {
+				componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(out.Err))
+			}
 		}
 
 		if v.Label == bqi.LabelPermission {
-			e.logger.Error(bqi.PermissionHint(e.tableID()),
-				append(diag.Fields(e.tableID(), opID), zap.String("error_code", v.Label))...)
+			e.logger.Error(bqi.PermissionHint(destID),
+				append(diag.Fields(destID, opID), zap.String("error_code", v.Label))...)
 		} else {
 			e.logger.Warn("append failed",
-				append(diag.Fields(e.tableID(), opID),
+				append(diag.Fields(destID, opID),
 					zap.String("error_code", v.Label),
 					zap.String("class", v.Class.String()),
 					zap.String("owner", v.Owner.String()),
@@ -1888,8 +2342,23 @@ func (e *signalExporter) appendEncoded(
 		// unacknowledged rows on a freshly opened stream.
 		if v.Class == bqi.Permanent && !v.StreamRecreate && len(out.RowErrors) == 0 {
 			if len(retryable) > 0 {
-				e.tel.RecordRejected(ctx, signal, string(transform.ReasonRequestPermanent), len(retryable))
+				e.tel.RecordRejected(ctx, signal, string(transform.ReasonRequestPermanent), len(retryable), routeMode)
 				detail := v.Label + ": " + out.Err.Error()
+				if e.routingEnabled() || intendedDest != "" {
+					// Never copy raw out.Err.Error() into quarantine error_message on
+					// routed destinations: stream-open and append errors embed the raw
+					// project.dataset.table path, which can leak a blocked or
+					// pseudonymized routing attribute. Use the bounded error label and
+					// the already-sanitized intendedDest instead.
+					errLabel := v.Label
+					if errLabel == "" {
+						errLabel = bqi.LabelUnknown
+					}
+					detail = "permanent write failure (" + errLabel + ")"
+					if intendedDest != "" {
+						detail += ": " + intendedDest
+					}
+				}
 				for _, origIdx := range retryable {
 					rowErrors = append(rowErrors, transform.QuarantineEntry{
 						Rejection: transform.Rejection{Index: origIdx, Reason: transform.ReasonRequestPermanent},
@@ -1940,24 +2409,47 @@ type offloadFailure struct {
 	err   error
 }
 
+// offloadRetryErr returns the error that sends a batch back after the uploads
+// in errs failed: the first of them. When no row went to the writer and the end
+// of the attempt cut any upload short, the error also reports
+// bqi.ErrAttemptEndedBeforeSend, so routing ranks the batch as unsent.
+func offloadRetryErr(ctx context.Context, errs []error, noRows bool) error {
+	first := errs[0]
+	if !noRows {
+		return first
+	}
+	for i, err := range errs {
+		marked := bqi.MarkEndedBeforeSend(ctx, err)
+		if !errors.Is(marked, bqi.ErrAttemptEndedBeforeSend) {
+			continue
+		}
+		if i == 0 {
+			return marked
+		}
+		return errors.Join(marked, first)
+	}
+	return first
+}
+
 // mergeOutcomeWithOffloadFailures partitions records whose payload offload
 // failed into permanent failures (routed to quarantine/rejected_rows) and
 // retryable failures (returned to exporterhelper for retry).
 func (e *signalExporter) mergeOutcomeWithOffloadFailures(
-	ctx context.Context, decision appendDecision, failures []offloadFailure, opID string,
+	ctx context.Context, destID string, decision appendDecision, failures []offloadFailure, opID string,
 ) (appendDecision, []int) {
 	if len(failures) == 0 {
 		return decision, nil
 	}
 
 	signal := e.signalName()
+	routeMode := e.routeMode()
 	var retryableIndices []int
-	var retryableErr error
+	var retryableErrs []error
 	for _, f := range failures {
 		if errCode, permanent, errOp := offload.ClassifyOffloadFailure(f.err); permanent {
-			e.tel.RecordRejected(ctx, signal, string(transform.ReasonOffloadPermanent), 1)
+			e.tel.RecordRejected(ctx, signal, string(transform.ReasonOffloadPermanent), 1, routeMode)
 			e.logger.Warn("dropping record due to permanent payload offload error",
-				append(diag.Fields(e.tableID(), opID),
+				append(diag.Fields(destID, opID),
 					zap.Int("index", f.index),
 					zap.String("error_code", errCode),
 				)...)
@@ -1970,9 +2462,7 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 			continue
 		}
 		retryableIndices = append(retryableIndices, f.index)
-		if retryableErr == nil {
-			retryableErr = f.err
-		}
+		retryableErrs = append(retryableErrs, f.err)
 	}
 
 	if len(retryableIndices) == 0 {
@@ -1980,9 +2470,10 @@ func (e *signalExporter) mergeOutcomeWithOffloadFailures(
 	}
 	slices.Sort(retryableIndices)
 	retryableIndices = slices.Compact(retryableIndices)
+	retryableErr := offloadRetryErr(ctx, retryableErrs, decision.noRows)
 
 	e.logger.Warn("payload offload failed; returning affected records for retry",
-		append(diag.Fields(e.tableID(), opID), zap.Int("records", len(retryableIndices)))...)
+		append(diag.Fields(destID, opID), zap.Int("records", len(retryableIndices)))...)
 	if decision.permanent {
 		return appendDecision{
 			retryableIndices: slices.Clone(retryableIndices),
@@ -2078,6 +2569,8 @@ func quarantineRowReason(row transform.Row) string {
 		return string(transform.ReasonRequestPermanent)
 	case "OFFLOAD_PERMANENT":
 		return string(transform.ReasonOffloadPermanent)
+	case "UNMATCHED_ROUTE":
+		return string(transform.ReasonUnmatchedRoute)
 	case "TIMESTAMP_OVERFLOW":
 		return string(transform.ReasonTimestampOverflow)
 	default:
@@ -2123,26 +2616,68 @@ func (e *signalExporter) quarantineOrRecordDetached(
 	drops []transform.QuarantineEntry,
 	rowToRecord []int,
 	rowErrors []transform.QuarantineEntry,
+	intendedDest string,
 	opID string,
 	buildRows func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row,
 ) {
 	if len(rejects) == 0 && len(drops) == 0 && len(rowErrors) == 0 {
 		return
 	}
-	q := e.activeQuarantine()
+	qCtx, cancel := e.quarantineContext(ctx)
+	defer cancel()
+	q, release, qErr := e.acquireQuarantine(qCtx)
+	if release != nil {
+		defer release()
+	}
 	if q == nil {
 		if e.quarantineEnabled() {
 			entries := quarantineEntries(rejects, drops, rowToRecord, rowErrors)
-			e.recordDetachedQuarantineEntries(ctx, entries, opID)
+			if qErr != nil {
+				e.recordFailedQuarantineEntries(ctx, entries, opID, qErr)
+			} else {
+				e.recordDetachedQuarantineEntries(ctx, entries, opID)
+			}
 		}
 		return
 	}
 	entries := quarantineEntries(rejects, drops, rowToRecord, rowErrors)
-	qCtx, cancel := e.quarantineContext(ctx)
-	defer cancel()
+	if intendedDest != "" {
+		for i := range entries {
+			if !entries[i].HasIntendedDestination && entries[i].IntendedDestination == "" {
+				entries[i].IntendedDestination = intendedDest
+				entries[i].HasIntendedDestination = true
+				entries[i].IntendedDestinationSafeForMetadataOnly = true
+			}
+		}
+	}
 	qOpts := e.opts
 	qOpts.Context = qCtx
 	e.writeQuarantine(qCtx, q, entries, buildRows(entries, qOpts), opID)
+}
+
+func (e *signalExporter) recordFailedQuarantineEntries(ctx context.Context, entries []transform.QuarantineEntry, opID string, err error) {
+	if len(entries) == 0 {
+		return
+	}
+	v := bqi.ClassifyClientError(err)
+	signal := e.signalName()
+	counts := make(map[string]int, len(entries))
+	for _, entry := range entries {
+		counts[quarantineReasonLabel(entry.Reason)]++
+	}
+	reasons := slices.Sorted(maps.Keys(counts))
+	for _, reason := range reasons {
+		e.tel.RecordQuarantineFailed(ctx, signal, reason, counts[reason])
+	}
+	e.logger.Warn("quarantine append failed; unacknowledged quarantine rows are dropped",
+		append(diag.Fields(e.quarantineTableID(), opID),
+			zap.Int("rows", len(entries)),
+			zap.Int("acknowledged", 0),
+			zap.Int("row_errors", 0),
+			zap.String("error_code", v.Label),
+			zap.String("class", v.Class.String()),
+			zap.Strings("reasons", reasons),
+		)...)
 }
 
 // recordDetachedQuarantineEntries accounts for quarantine entries that cannot
@@ -2200,7 +2735,40 @@ func (e *signalExporter) quarantineRowsDropped(ctx context.Context, rows []trans
 // append fails, the failure is logged without any row content and the rows
 // are dropped, exactly as they would be with quarantine disabled.
 func (e *signalExporter) quarantineRows(ctx context.Context, rows []transform.Row, opID string) {
-	e.quarantineRowsWith(ctx, e.activeQuarantine(), rows, opID)
+	if len(rows) == 0 {
+		return
+	}
+	if quarantineBudgetSpent(ctx) {
+		e.quarantineRowsDropped(ctx, rows, opID)
+		return
+	}
+	qCtx := ctx
+	if _, hasDeadline := qCtx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		qCtx, cancel = e.quarantineContext(ctx)
+		defer cancel()
+	}
+	q, release, qErr := e.acquireQuarantine(qCtx)
+	if release != nil {
+		defer release()
+	}
+	if q == nil && qErr != nil {
+		signal := e.signalName()
+		v := bqi.ClassifyClientError(qErr)
+		for _, row := range rows {
+			e.tel.RecordQuarantineFailed(ctx, signal, quarantineRowReason(row), 1)
+		}
+		e.logger.Warn("quarantine append failed; unacknowledged quarantine rows are dropped",
+			append(diag.Fields(e.quarantineTableID(), opID),
+				zap.Int("rows", len(rows)),
+				zap.Int("acknowledged", 0),
+				zap.Int("row_errors", 0),
+				zap.String("error_code", v.Label),
+				zap.String("class", v.Class.String()),
+			)...)
+		return
+	}
+	e.quarantineRowsWith(qCtx, q, rows, opID)
 }
 
 func (e *signalExporter) quarantineRowsWith(ctx context.Context, q rowAppender, rows []transform.Row, opID string) {

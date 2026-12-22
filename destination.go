@@ -17,7 +17,6 @@ import (
 
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
-	"github.com/googleapis/gax-go/v2/apierror"
 	"go.uber.org/zap"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -26,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/clientinfo"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
@@ -360,13 +360,41 @@ func (e *signalExporter) destinationMetadata() (*bq.TableMetadata, string, error
 }
 
 func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin destinationAdmin) error {
-	if err := e.ensureDataset(ctx, admin); err != nil {
-		return err
+	_, _, err := e.prepareSignalDestinationWithOutcome(ctx, admin, false)
+	return err
+}
+
+// isPermissionDeniedRead reports whether a metadata read error is specifically
+// a non-quota authorization denial suitable for write-only deferral rather than
+// a transient outage (503, 500, 429, 408, timeouts, network errors).
+func isPermissionDeniedRead(err error) bool {
+	if err == nil {
+		return false
+	}
+	perm, label := classifyDestinationPrepareError(err)
+	return perm && label == bqi.LabelPermission
+}
+
+// prepareSignalDestinationWithOutcome validates (and where enabled reconciles)
+// the destination dataset and signal table. validated is true when the target
+// table metadata was read and verified or created; deferred is true when
+// auto_create.tables is disabled and an unreadable table metadata probe defers
+// authorization to the real Storage Write append. When strictMetadataErrors is
+// true (routed on-demand delivery), only non-quota permission-denied metadata
+// reads defer so transient outages propagate to the routed retry path before
+// dependent DDL or readiness caching; when false (static startup), non-context
+// metadata read failures warn and defer to the real append.
+func (e *signalExporter) prepareSignalDestinationWithOutcome(
+	ctx context.Context, admin destinationAdmin, strictMetadataErrors bool,
+) (validated, deferred bool, err error) {
+	dsDeferred, err := e.ensureDatasetWithOutcome(ctx, admin, strictMetadataErrors)
+	if err != nil {
+		return false, false, err
 	}
 
 	tableMD, tableErr := admin.TableMetadata(ctx, e.table)
 	if tableErr != nil && isContextError(tableErr) {
-		return fmt.Errorf("reading destination table metadata for %s: %w", e.tableID(), tableErr)
+		return false, false, fmt.Errorf("reading destination table metadata for %s: %w", e.tableID(), tableErr)
 	}
 	createTable := false
 	switch {
@@ -374,54 +402,62 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 		if e.cfg.AutoCreate.Tables {
 			reconciled, err := e.reconcileTableSchema(ctx, admin, e.table, tableMD, e.schema, "destination table "+e.tableID())
 			if err != nil {
-				return err
+				return false, false, err
 			}
 			tableMD = reconciled
 		}
 		if err := e.validateTableMetadata(tableMD); err != nil {
-			return err
+			return false, false, err
 		}
 	case isNotFound(tableErr):
 		if !e.cfg.AutoCreate.Tables {
-			return fmt.Errorf(
+			return false, false, wrapPermanentPrepareError(bqi.LabelInvalidStream, fmt.Errorf(
 				"destination table %s does not exist; create it or enable auto_create.tables",
-				e.tableID())
+				e.tableID()))
 		}
 		createTable = true
-	default:
+	case !strictMetadataErrors || isPermissionDeniedRead(tableErr):
 		if !e.cfg.AutoCreate.Tables {
 			e.logger.Warn("table metadata is unreadable; deferring authorization to the real append",
 				zap.String("destination", e.tableID()), zap.Error(tableErr))
-			return nil
+			return false, true, nil
 		}
 		e.logger.Warn("table metadata is unreadable; attempting idempotent creation because auto_create.tables is enabled",
 			zap.String("destination", e.tableID()), zap.Error(tableErr))
 		createTable = true
+	default:
+		return false, false, fmt.Errorf("reading destination table metadata for %s: %w", e.tableID(), tableErr)
 	}
 
 	if !e.cfg.AutoCreate.Tables {
-		return nil
+		return true, false, nil
 	}
 
 	createMD, viewQuery, err := e.destinationMetadata()
 	if err != nil {
-		return fmt.Errorf("deriving destination metadata: %w", err)
+		return false, false, fmt.Errorf("deriving destination metadata: %w", err)
 	}
 	effectiveTableMD := tableMD
 	if createTable {
 		createdMD, err := e.createDestinationTable(ctx, admin, createMD)
 		if err != nil {
-			return err
+			if dsDeferred && isNotFound(err) {
+				// Dataset existence was unresolved (403 on DatasetMetadata), so
+				// a 404 on child table creation must not be treated as a
+				// permanent cacheable failure.
+				return false, false, wrapTransientPrepareError(bqi.LabelUnavailable, err)
+			}
+			return false, false, err
 		}
 		effectiveTableMD = createdMD
 	}
 	dedupProbe, err := e.createDedupView(ctx, admin, viewQuery)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	if e.cfg.AutoCreate.SearchIndexes {
 		if err := e.createSearchIndex(ctx, admin); err != nil {
-			return err
+			return false, false, err
 		}
 	}
 	knownViews := map[string]viewProbe{
@@ -429,13 +465,15 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 	}
 	if e.cfg.AutoCreate.CompanionViews {
 		if err := e.createCompanionViews(ctx, admin, effectiveTableMD, knownViews); err != nil {
-			return err
+			return false, false, err
 		}
 	}
 	if e.cfg.AutoCreate.CompanionTVFs {
-		return e.createCompanionTVFs(ctx, admin, knownViews)
+		if err := e.createCompanionTVFs(ctx, admin, knownViews); err != nil {
+			return false, false, err
+		}
 	}
-	return nil
+	return true, false, nil
 }
 
 func (e *signalExporter) reconcileTableSchema(
@@ -463,7 +501,7 @@ func (e *signalExporter) reconcileTableSchemaForContract(
 	}
 	for attempt := range 2 {
 		if _, labelErr := schema.ValidateTableLabels(contract, md, subject); labelErr != nil {
-			return nil, labelErr
+			return nil, wrapPermanentPrepareError(bqi.LabelSchemaMismatch, labelErr)
 		}
 		if have, err := schema.FromBigQuery(md.Schema); err == nil {
 			if col, legacy := schema.FirstV0Alpha2Column(have); legacy {
@@ -572,19 +610,24 @@ func (e *signalExporter) createSearchIndex(ctx context.Context, admin destinatio
 }
 
 func (e *signalExporter) ensureDataset(ctx context.Context, admin destinationAdmin) error {
+	_, err := e.ensureDatasetWithOutcome(ctx, admin, false)
+	return err
+}
+
+func (e *signalExporter) ensureDatasetWithOutcome(ctx context.Context, admin destinationAdmin, strictMetadataErrors bool) (deferred bool, err error) {
 	_, datasetErr := admin.DatasetMetadata(ctx)
 	if datasetErr != nil && isContextError(datasetErr) {
-		return fmt.Errorf("reading destination dataset metadata for %s.%s: %w",
+		return false, fmt.Errorf("reading destination dataset metadata for %s.%s: %w",
 			e.cfg.Project, e.cfg.Dataset, datasetErr)
 	}
 	switch {
 	case datasetErr == nil:
-		return nil
+		return false, nil
 	case isNotFound(datasetErr):
 		if !e.cfg.AutoCreate.Dataset {
-			return fmt.Errorf(
+			return false, wrapPermanentPrepareError(bqi.LabelInvalidStream, fmt.Errorf(
 				"destination dataset %s.%s does not exist; create it or enable auto_create.dataset",
-				e.cfg.Project, e.cfg.Dataset)
+				e.cfg.Project, e.cfg.Dataset))
 		}
 		dsMD := &bq.DatasetMetadata{Location: e.cfg.Location}
 		if e.cfg.KMSKeyName != "" {
@@ -595,16 +638,19 @@ func (e *signalExporter) ensureDataset(ctx context.Context, admin destinationAdm
 		}
 		if err := admin.CreateDataset(ctx, dsMD); err != nil {
 			if !isAlreadyExists(err) {
-				return fmt.Errorf("creating destination dataset %s.%s: %w", e.cfg.Project, e.cfg.Dataset, err)
+				return false, fmt.Errorf("creating destination dataset %s.%s: %w", e.cfg.Project, e.cfg.Dataset, err)
 			}
-			return nil
+			return false, nil
 		}
 		e.createdDataset.Store(true)
-		return nil
-	default:
+		return false, nil
+	case !strictMetadataErrors || isPermissionDeniedRead(datasetErr):
 		e.logger.Warn("dataset metadata is unreadable; deferring authorization to the real append",
 			zap.String("dataset", e.cfg.Project+"."+e.cfg.Dataset), zap.Error(datasetErr))
-		return nil
+		return true, nil
+	default:
+		return false, fmt.Errorf("reading destination dataset metadata for %s.%s: %w",
+			e.cfg.Project, e.cfg.Dataset, datasetErr)
 	}
 }
 
@@ -1535,7 +1581,7 @@ func (e *signalExporter) validateSchemaLabelsAndStructureForContract(
 ) error {
 	warnings, err := schema.ValidateTableLabelsAndStructure(contract, want, md, subject)
 	if err != nil {
-		return err
+		return wrapPermanentPrepareError(bqi.LabelSchemaMismatch, err)
 	}
 	if e.logger != nil {
 		for _, w := range warnings {
@@ -1633,6 +1679,6 @@ func errorCodeIs(err error, httpCode int, grpcCode codes.Code) bool {
 	if status.Code(err) == grpcCode {
 		return true
 	}
-	apiErr, ok := apierror.FromError(err)
-	return ok && (apiErr.HTTPCode() == httpCode || apiErr.GRPCStatus().Code() == grpcCode)
+	apiErr, ok := bqi.ExtractAPIError(err)
+	return ok && (apiErr.HTTPCode() == httpCode || (apiErr.GRPCStatus() != nil && apiErr.GRPCStatus().Code() == grpcCode))
 }

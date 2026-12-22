@@ -121,18 +121,18 @@ label, and **All** matches every instance.
 
 | Metric, without the `otelcol_exporter_bigquery_` prefix | Panels |
 |:---|:---|
-| `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |
-| `rejected_rows` | Rejected rows per second, by `signal` and `reason` |
+| `acknowledged_rows` | Acknowledged rows per second, total and by `instance`, `signal`, and `route_mode` |
+| `rejected_rows` | Rejected rows per second, by `signal`, `reason`, and `route_mode` |
 | `quarantined_rows`, `quarantine_failed_rows` | Quarantined rows and quarantine write failures per second, by `signal` and `reason` |
 | `redacted_values` | Redacted values per second, by `signal` and `match_type` |
 | `append_result_wait` | p50, p95 and p99 of the wait for an append result, by `stream_role` |
 | `transform_duration` | p50, p95 and p99 of pre-append transform, redaction, offload, and encoding duration, by `signal` (classified in the exporter's `detailed` tier; emitted unless dropped by metric views or `level: none`) |
 | `inflight_requests`, `unresolved_results` | Requests in flight and results not yet resolved, by `instance`, `signal`, and `stream_role` |
-| `backpressure_events` | Events per second, by `signal` and `trigger` (`latency`, `recovery` or `throttle`) |
-| `backpressure_level` | Current level, by `signal` and `table` |
-| `effective_request_bytes` | Current request size limit, by `signal` and `table` |
+| `backpressure_events` | Events per second, by `signal`, `trigger` (`latency`, `recovery` or `throttle`), and `route_mode` |
+| `backpressure_level` | Current level, by `signal`, `table`, and `route_mode` |
+| `effective_request_bytes` | Current request size limit, by `signal`, `table`, and `route_mode` |
 | `append_bytes` | Appended bytes per second, by `instance` and `signal` |
-| `retries` | Retries per second, by `signal` and `class` |
+| `retries` | Retries per second, by `signal`, `class`, and `route_mode` |
 | `timeouts_after_dispatch`, `uncertain_ack_replays`, `stream_retirements` | Timeouts and retired streams by `signal` and `stream_role`, and uncertain acknowledgements replayed by `signal` |
 | `offloaded_payloads`, `offloaded_bytes`, `offload_dedup_hits`, `offload_errors` | Offload volume and deduplicated payloads, and offload errors by `signal` and `class` |
 

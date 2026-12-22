@@ -207,6 +207,11 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"redaction.parse_json_strings":     {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.max_json_parse_bytes":   {Since: "v0.5.0", Stability: stabilityExperimental},
 	"redaction.max_json_parse_depth":   {Since: "v0.5.0", Stability: stabilityExperimental},
+
+	"routing.from_resource_attribute": {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.allowed_destinations":    {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.max_destinations":        {Since: "v0.5.0", Stability: stabilityExperimental},
+	"routing.idle_ttl":                {Since: "v0.5.0", Stability: stabilityExperimental},
 }
 
 // TestConfigInventoryGate is the gate CI runs: live keys, golden inventory,

@@ -49,6 +49,13 @@ func (e *logsExporter) shutdown(ctx context.Context) error {
 }
 
 func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
+	if e.routingEnabled() {
+		return e.pushRoutedLogs(ctx, ld)
+	}
+	return e.pushLogBatch(ctx, ld, e.activeWriter(), e.tableID(), "")
+}
+
+func (e *logsExporter) pushLogBatch(ctx context.Context, ld plog.Logs, appender rowAppender, destID, intendedDest string) error {
 	opID := diag.OperationID()
 
 	var offloadFailedIndices []int
@@ -87,8 +94,8 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalLogs) {
 		encoded, recordIndex, rejects, drops = transform.StreamLogRows(ld, opts, e.cfg.Write.MaxRowBytes, wireEnc)
-		e.recordRejections(ctx, rejects, opID)
-		e.recordEncodeDrops(ctx, drops, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
+		e.recordEncodeDrops(ctx, destID, drops, opID)
 		candidateRows = recordIndex
 		if len(drops) > 0 {
 			dropIdx := make([]int, len(drops))
@@ -100,10 +107,10 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 	} else {
 		rows, rj := transform.LogRows(ld, opts)
 		rejects = rj
-		e.recordRejections(ctx, rejects, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
 
 		var keptIndex []int
-		encoded, keptIndex, drops = e.encodeRows(ctx, rows, opID)
+		encoded, keptIndex, drops = e.encodeRows(ctx, destID, rows, opID)
 
 		recordIndex = make([]int, len(keptIndex))
 		rowToRecord = rowPositionToRecordIndex(len(rows), rejects, offloadFailedIndices...)
@@ -114,11 +121,11 @@ func (e *logsExporter) pushLogData(ctx context.Context, ld plog.Logs) error {
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalLogs, time.Since(transformStart))
 
-	decision := e.appendEncoded(ctx, encoded, recordIndex, opID)
-	decision, retryableOffloadIndices := e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, recordIndex, opID)
+	decision, retryableOffloadIndices := e.mergeOutcomeWithOffloadFailures(ctx, destID, decision, offloadFailures, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
-		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToRecord, decision.rowErrors, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToRecord, decision.rowErrors, intendedDest, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 			return transform.LogQuarantineRows(ld, entries, qOpts)
 		})
 	}

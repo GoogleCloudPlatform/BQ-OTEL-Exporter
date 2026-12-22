@@ -49,7 +49,7 @@ when you override `traces.table`, `logs.table`, `metrics.table`, or
 
 | Symptom | Root cause | Remediation |
 | --- | --- | --- |
-| `403 PermissionDenied` or `append denied on ...: the writing identity needs bigquery.tables.updateData` | The Collector identity lacks steady-state data-plane permissions, or `auto_create.*` is enabled without control-plane IAM. | For steady-state writes (`auto_create.dataset: false`, `auto_create.tables: false`), grant `bigquery.datasets.get`, `bigquery.tables.get`, and `bigquery.tables.updateData` (for example `roles/bigquery.dataEditor` on the dataset or the Terraform write-only custom role). When enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, or `auto_create.search_indexes`, also grant `bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, and `bigquery.jobs.create`. |
+| `403 PermissionDenied` or `append denied on ...: the writing identity needs bigquery.tables.updateData` | The Collector identity lacks steady-state data-plane permissions, or `auto_create.*` is enabled without control-plane IAM. | For steady-state writes (`auto_create.dataset: false`, `auto_create.tables: false`), grant `bigquery.datasets.get`, `bigquery.tables.get`, and `bigquery.tables.updateData` (for example `roles/bigquery.dataEditor` on the dataset or the Terraform write-only custom role). When enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, or `auto_create.search_indexes`, also grant `bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, and `bigquery.jobs.create`. If the error instead carries a quota or rate-limit reason (such as `RATE_LIMIT_EXCEEDED` or `QUOTA_EXCEEDED`), or a `google.rpc.QuotaFailure` together with `google.rpc.RetryInfo`, IAM is not the cause: in both static and dynamic routing mode the exporter retries it as `class="quota_exhausted"`, so follow [Storage Write API throttling](#storage-write-api-throttling-and-adaptive-aimd-backpressure). |
 | `404` / `destination dataset my-project.otel does not exist; create it or enable auto_create.dataset` | The destination dataset or signal table does not exist and `auto_create.dataset` / `auto_create.tables` is `false`, or `project` / `dataset` / `traces.table` is misspelled. | Pre-create the dataset and tables with `deploy/terraform/`, or enable `auto_create.dataset` (with `location` set) and `auto_create.tables` in non-production environments. Verify with `bq-otel-validate -project=my-project -dataset=otel -checks=schema,iam`. |
 | `401 Unauthenticated`, `could not find default credentials`, or `open ...: permission denied` | No ADC/key reached the container, Workload Identity Federation annotation is missing, or the non-root container user cannot read a `0600` credential file. At runtime this increments `otelcol_exporter_bigquery_retries` with `class="credential"`. | Verify ADC, `GOOGLE_APPLICATION_CREDENTIALS`, `credentials.file`, `credentials.json`, or `credentials.impersonate_service_account` (these three sources are mutually exclusive). On Docker Compose, set the container user to own the mounted credential file; on GKE, verify the Kubernetes `ServiceAccount` Workload Identity annotation and IAM binding. |
 | `CMEK_NOT_PROVIDED`, `INVALID_CMEK_PROVIDED`, `CMEK_ENCRYPTION_ERROR`, or `KMS_PERMISSION_DENIED` | The BigQuery encryption service agent lacks `roles/cloudkms.cryptoKeyEncrypterDecrypter` on `kms_key_name` (or per-table `traces.kms_key_name`, `logs.kms_key_name`, `metrics.kms_key_name`, `quarantine.kms_key_name`), or the KMS key ring location does not match `location`. `KMS_PERMISSION_DENIED` and CMEK mismatches fail fast as permanent errors; `KMS_SERVICE_ERROR` retries transiently (`class="unavailable"`). | Confirm the full resource format `projects/{project}/locations/{location}/keyRings/{keyRing}/cryptoKeys/{cryptoKey}` matches the dataset `location`, and grant `roles/cloudkms.cryptoKeyEncrypterDecrypter` to the BigQuery encryption service account (`bq-<PROJECT_NUMBER>@bigquery-encryption.iam.gserviceaccount.com`). |
@@ -221,9 +221,12 @@ retryable/uncertain errors) so retries are never multiplied across layers.
      by increasing `write.stream_pool_size` (`1..16`),
      `write.max_inflight_requests`, `write.max_inflight_bytes`, and
      `sending_queue.num_consumers`, and consider `write.compression: gzip` on
-     bandwidth-constrained links. When `write.enable_multiplexing` is `false`
-     and `write.stream_pool_size > 1`, set `write.connection_pool_size` to at
-     least `write.stream_pool_size`.
+     bandwidth-constrained links. In static mode (`routing.from_resource_attribute`
+     unset), when `write.enable_multiplexing` is `false` and
+     `write.stream_pool_size > 1`, set `write.connection_pool_size` to at least
+     `write.stream_pool_size` (dynamic routing ignores
+     `write.connection_pool_size` and opens one single-connection client per
+     stream slot of each destination).
   3. For multi-replica durable queues on Kubernetes, always use a `StatefulSet`
      with per-pod `volumeClaimTemplates` rather than a shared `ReadWriteOnce`
      `Deployment` PVC. Size each PVC for peak pod ingress bytes over the full
@@ -234,7 +237,8 @@ retryable/uncertain errors) so retries are never multiplied across layers.
 
 - **Symptom:** `otelcol_exporter_bigquery_retries` increments with
   `class="quota_exhausted"` (HTTP/gRPC `RESOURCE_EXHAUSTED` for AppendRows
-  throughput or concurrent connections), or
+  throughput or concurrent connections, or a `PermissionDenied` that carries
+  retryable quota detail), or
   `otelcol_exporter_bigquery_backpressure_level` rises toward `1.0`,
   `otelcol_exporter_bigquery_backpressure_events` increments with
   `trigger="throttle"` or `trigger="latency"`, and

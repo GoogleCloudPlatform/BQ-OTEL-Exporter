@@ -50,6 +50,7 @@ type BackpressureController struct {
 	mu           sync.Mutex
 	lastDecrease time.Time
 	lastEvent    time.Time
+	recoveryCh   chan struct{}
 }
 
 // NewBackpressureController returns an AIMD controller initialized at its
@@ -116,6 +117,24 @@ func (c *BackpressureController) EffectiveInflightRequests() int {
 // when latency-based step-down is disabled.
 func (c *BackpressureController) LatencyThreshold() time.Duration {
 	return c.opts.LatencyThreshold
+}
+
+// RecoverySignal returns a channel that is closed the next time OnCleanAck
+// steps the controller's effective limits upward. Callers sharing one
+// controller across multiple writers (such as dynamically routed destinations)
+// include this signal in slot waits so recovery observed on one destination
+// promptly wakes waiters parked on sibling writers.
+func (c *BackpressureController) RecoverySignal() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.recoveryCh == nil {
+		c.recoveryCh = make(chan struct{})
+	}
+	ch := c.recoveryCh
+	c.mu.Unlock()
+	return ch
 }
 
 // Level returns the current backpressure level in [0.0, 1.0], where 0 means
@@ -196,7 +215,12 @@ func (c *BackpressureController) OnCleanAck(d time.Duration) bool {
 	c.effectiveBytes.Store(nextBytes)
 	c.effectiveInflight.Store(nextInflight)
 	c.lastEvent = now
-	return nextBytes != curBytes || nextInflight != curInflight
+	steppedUp := nextBytes != curBytes || nextInflight != curInflight
+	if steppedUp && c.recoveryCh != nil {
+		close(c.recoveryCh)
+		c.recoveryCh = nil
+	}
+	return steppedUp
 }
 
 func (c *BackpressureController) decrease(now time.Time) bool {

@@ -11517,6 +11517,172 @@ func TestWriterUsesWallClock(t *testing.T) {
 	}
 }
 
+// TestSharedBackpressureRecoveryWakesSiblingWriterPromptly verifies that when
+// multiple writers share one BackpressureController (as in dynamic routing), a
+// clean recovery ack on Writer A immediately wakes a caller parked on Writer B's
+// reduced in-flight window without waiting for Writer B's in-flight request to
+// complete.
+func TestSharedBackpressureRecoveryWakesSiblingWriterPromptly(t *testing.T) {
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("pool_%d", poolSize), func(t *testing.T) {
+			clock := newRecreateClock()
+			bp := NewBackpressureController(BackpressureOptions{
+				MinRequestBytes:     1024,
+				MaxRequestBytes:     4096,
+				MinInflightRequests: 1,
+				MaxInflightRequests: 2,
+				DecreaseFactor:      0.5,
+				RecoveryInterval:    10 * time.Millisecond,
+				LatencyThreshold:    time.Minute,
+				Now:                 clock.Now,
+			})
+			if !bp.OnThrottle() {
+				t.Fatal("OnThrottle() = false, want true")
+			}
+			if got := bp.EffectiveInflightRequests(); got != 1 {
+				t.Fatalf("EffectiveInflightRequests() = %d, want 1", got)
+			}
+
+			// Writer A: completes appends immediately to drive recovery.
+			sA := &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					return fakeResult{}, nil
+				},
+			}
+			wA := &Writer{
+				opts: WriterOptions{
+					Project:             "proj-a",
+					Dataset:             "ds_a",
+					Table:               "spans_a",
+					Signal:              "spans",
+					MaxRequestBytes:     4096,
+					MaxInflightRequests: 2,
+					StreamPoolSize:      poolSize,
+					Backpressure:        bp,
+					Now:                 clock.Now,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					return sA, nil
+				},
+			}
+			defer func() { _ = wA.Close() }()
+
+			// Writer B: first poolSize requests block until released; the next
+			// request completes immediately once woken by backpressure recovery.
+			releaseBlocked := make(chan struct{})
+			releaseOnce := sync.OnceFunc(func() { close(releaseBlocked) })
+
+			var bStarted atomic.Int32
+			allSlotsOccupied := make(chan struct{})
+			var occupiedOnce sync.Once
+			wokenDispatched := make(chan struct{})
+			var wokenOnce sync.Once
+
+			sB := &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					n := bStarted.Add(1)
+					if int(n) <= poolSize {
+						if int(n) == poolSize {
+							occupiedOnce.Do(func() { close(allSlotsOccupied) })
+						}
+						return &blockingAppendResult{release: releaseBlocked}, nil
+					}
+					wokenOnce.Do(func() { close(wokenDispatched) })
+					return fakeResult{}, nil
+				},
+			}
+			wB := &Writer{
+				opts: WriterOptions{
+					Project:             "proj-b",
+					Dataset:             "ds_b",
+					Table:               "spans_b",
+					Signal:              "spans",
+					MaxRequestBytes:     4096,
+					MaxInflightRequests: 2,
+					StreamPoolSize:      poolSize,
+					Backpressure:        bp,
+					Now:                 clock.Now,
+				},
+				factory: func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+					return sB, nil
+				},
+			}
+			defer func() { _ = wB.Close() }()
+
+			row := []byte("row")
+			var blockerWG sync.WaitGroup
+			defer blockerWG.Wait()
+			defer releaseOnce()
+			for range poolSize {
+				blockerWG.Add(1)
+				go func() {
+					defer blockerWG.Done()
+					_ = wB.Append(context.Background(), [][]byte{row})
+				}()
+			}
+			select {
+			case <-allSlotsOccupied:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Writer B slots to fill")
+			}
+
+			waiterCtx, waiterCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer waiterCancel()
+			waiterDone := make(chan AppendOutcome, 1)
+			go func() {
+				waiterDone <- wB.Append(waiterCtx, [][]byte{row})
+			}()
+
+			// Let Writer B's waiter append enter its slot wait on the reduced window.
+			time.Sleep(30 * time.Millisecond)
+
+			// Advance past RecoveryInterval and record a clean ack on Writer A.
+			clock.Advance(20 * time.Millisecond)
+			outA := wA.Append(context.Background(), [][]byte{row})
+			if outA.Err != nil || outA.AcknowledgedRows != 1 {
+				t.Fatalf("Writer A recovery append failed: %+v", outA)
+			}
+			if got := bp.EffectiveInflightRequests(); got != 2 {
+				t.Fatalf("EffectiveInflightRequests() after Writer A ack = %d, want 2", got)
+			}
+
+			// Writer B's parked waiter must wake up promptly while Writer B's
+			// original in-flight requests are STILL blocked. Because the fake
+			// stream acknowledges synchronously after closing wokenDispatched,
+			// waiterDone can become ready alongside wokenDispatched; check
+			// wokenDispatched first when waiterDone wins the select tie.
+			var outB AppendOutcome
+			var gotOutB bool
+			select {
+			case <-wokenDispatched:
+			case outB = <-waiterDone:
+				gotOutB = true
+				select {
+				case <-wokenDispatched:
+				default:
+					t.Fatalf("Writer B waiter exited without dispatching (outcome=%+v)", outB)
+				}
+			case <-time.After(400 * time.Millisecond):
+				t.Fatal("Writer B waiter did not wake promptly on sibling Writer A backpressure recovery")
+			}
+
+			if !gotOutB {
+				select {
+				case outB = <-waiterDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for woken Writer B append to complete")
+				}
+			}
+			if outB.Err != nil || outB.AcknowledgedRows != 1 {
+				t.Fatalf("Writer B woken append outcome = %+v, want acknowledged 1 row", outB)
+			}
+
+			releaseOnce()
+			blockerWG.Wait()
+		})
+	}
+}
+
 // creationRefusalWait returns retryAfter == 0 whenever a probe is already in
 // flight on a probe-gated streak, even while a cooldown deadline is still in
 // the future, so waitForAnySlotOrBytes never arms a pointless or zero-duration
@@ -12051,6 +12217,532 @@ func TestWriterAbortedProbeCanceledDoesNotRestartCooldown(t *testing.T) {
 		var refusal *recreateRefusal
 		if out := w.Append(ctx, [][]byte{{1}}); !errors.As(out.Err, &refusal) || !isRecreateRefusal(out.Verdict) {
 			t.Fatalf("right after unaborted server cancel: verdict %+v (err %v), want cooldown refusal", out.Verdict, out.Err)
+		}
+	})
+}
+
+func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
+	t.Run("simplex_unstalled_close_cancels_stream_without_transport_interrupt", func(t *testing.T) {
+		var (
+			interrupts  atomic.Int32
+			streamSeq   atomic.Int32
+			slot1Closed atomic.Bool
+			createCtxs  [2]context.Context
+			ctxMu       sync.Mutex
+			armStall    atomic.Bool
+			stalledRes  = newControlledResult()
+		)
+		defer stalledRes.complete(status.Error(codes.Canceled, "cleanup"))
+
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 2,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      2,
+			OnTransportInterrupt: func() {
+				interrupts.Add(1)
+			},
+		})
+		w.factory = func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+			idx := int(streamSeq.Add(1) - 1)
+			if idx < 2 {
+				ctxMu.Lock()
+				createCtxs[idx] = ctx
+				ctxMu.Unlock()
+			}
+			return &funcStream{
+				appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+					if idx == 0 && armStall.Load() {
+						return stalledRes, nil
+					}
+					return fakeResult{}, nil
+				},
+				closeFn: func() error {
+					if idx == 1 {
+						slot1Closed.Store(true)
+					}
+					return nil
+				},
+			}, nil
+		}
+		defer func() { _ = w.Close() }()
+
+		// Warm both slots.
+		for i := range 2 {
+			if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+				t.Fatalf("warmup %d = %+v, want nil err", i, out)
+			}
+		}
+
+		// Force an ack timeout on slot 0 while Close returns immediately.
+		armStall.Store(true)
+		w.nextSlot.Store(0)
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		out := w.Append(timeoutCtx, [][]byte{{9}})
+		if out.Verdict.Class != Uncertain {
+			t.Fatalf("slot 0 timeout verdict = %+v, want Uncertain", out.Verdict)
+		}
+
+		ctxMu.Lock()
+		ctx0, ctx1 := createCtxs[0], createCtxs[1]
+		ctxMu.Unlock()
+		if !errors.Is(ctx0.Err(), context.Canceled) {
+			t.Fatalf("slot 0 createCtx.Err() = %v, want context.Canceled", ctx0.Err())
+		}
+		if ctx1.Err() != nil {
+			t.Fatalf("slot 1 createCtx.Err() = %v, want nil (healthy sibling untouched)", ctx1.Err())
+		}
+		if slot1Closed.Load() {
+			t.Fatal("healthy sibling slot 1 was closed on slot 0 timeout")
+		}
+		if got := interrupts.Load(); got != 0 {
+			t.Fatalf("OnTransportInterrupt called %d times on unstalled Close, want 0", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name        string
+		multiplexed bool
+	}{
+		{name: "simplex_stalled_close_triggers_transport_interrupt", multiplexed: false},
+		{name: "multiplexed_stalled_close_triggers_transport_interrupt", multiplexed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				interrupts  atomic.Int32
+				streamSeq   atomic.Int32
+				createCtxs  [2]context.Context
+				ctxMu       sync.Mutex
+				armStall    atomic.Bool
+				stalledRes  = newControlledResult()
+				interrupted = make(chan struct{})
+				intOnce     sync.Once
+			)
+			completeStalled := sync.OnceFunc(func() {
+				stalledRes.complete(status.Error(codes.Canceled, "transport interrupted"))
+			})
+			defer completeStalled()
+
+			multiplexed := tc.multiplexed
+			w := NewWriter(context.Background(), nil, WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     64 * 1024,
+				MaxInflightRequests: 2,
+				MaxInflightBytes:    64 * 1024,
+				StreamPoolSize:      2,
+				Multiplexed:         &multiplexed,
+				OnTransportInterrupt: func() {
+					interrupts.Add(1)
+					intOnce.Do(func() { close(interrupted) })
+				},
+			})
+			w.factory = func(ctx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				idx := int(streamSeq.Add(1) - 1)
+				if idx < 2 {
+					ctxMu.Lock()
+					createCtxs[idx] = ctx
+					ctxMu.Unlock()
+				}
+				return &funcStream{
+					appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
+						if idx == 0 && armStall.Load() {
+							return stalledRes, nil
+						}
+						return fakeResult{}, nil
+					},
+					closeFn: func() error {
+						if idx == 0 {
+							<-interrupted
+							// Unblock the in-flight result once transport cancel fires,
+							// matching managedwriter's co.ctx cancellation.
+							completeStalled()
+						}
+						return nil
+					},
+				}, nil
+			}
+			defer func() { _ = w.Close() }()
+
+			for i := range 2 {
+				if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+					t.Fatalf("warmup %d = %+v, want nil err", i, out)
+				}
+			}
+
+			armStall.Store(true)
+			w.nextSlot.Store(0)
+			done := make(chan AppendOutcome, 1)
+			go func() {
+				timeoutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+				defer cancel()
+				done <- w.Append(timeoutCtx, [][]byte{{9}})
+			}()
+
+			select {
+			case out := <-done:
+				if out.Verdict.Class != Uncertain {
+					t.Fatalf("verdict = %+v, want Uncertain", out.Verdict)
+				}
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				<-done
+				t.Fatal("Append hung on stalled Close instead of firing OnTransportInterrupt after grace")
+			}
+
+			if got := interrupts.Load(); got != 1 {
+				t.Fatalf("OnTransportInterrupt count = %d, want 1", got)
+			}
+			ctxMu.Lock()
+			ctx0, ctx1 := createCtxs[0], createCtxs[1]
+			ctxMu.Unlock()
+			if !errors.Is(ctx0.Err(), context.Canceled) {
+				t.Fatalf("slot 0 createCtx.Err() = %v, want context.Canceled", ctx0.Err())
+			}
+			if tc.multiplexed && !errors.Is(ctx1.Err(), context.Canceled) {
+				t.Fatalf("multiplexed slot 1 createCtx.Err() = %v, want context.Canceled", ctx1.Err())
+			}
+			if !tc.multiplexed && ctx1.Err() != nil {
+				t.Fatalf("simplex slot 1 createCtx.Err() = %v, want nil", ctx1.Err())
+			}
+		})
+	}
+}
+
+func TestWriterCloseContextStalledCloseTriggersTransportInterrupt(t *testing.T) {
+	t.Run("unstalled_close_context_does_not_fire_transport_interrupt", func(t *testing.T) {
+		var interrupts atomic.Int32
+		w := NewWriter(context.Background(), nil, WriterOptions{
+			Project:             "p",
+			Dataset:             "d",
+			Table:               "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 2,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      2,
+			OnTransportInterrupt: func() {
+				interrupts.Add(1)
+			},
+		})
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{
+				appendFn: func(context.Context, [][]byte) (appendResult, error) {
+					return fakeResult{}, nil
+				},
+			}, nil
+		}
+		for i := range 2 {
+			if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+				t.Fatalf("warmup %d = %+v", i, out)
+			}
+		}
+		if err := w.CloseContext(context.Background()); err != nil {
+			t.Fatalf("CloseContext() = %v, want nil", err)
+		}
+		if got := interrupts.Load(); got != 0 {
+			t.Fatalf("OnTransportInterrupt called %d times on unstalled CloseContext, want 0", got)
+		}
+	})
+
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("deadline_less_close_context_escapes_stalled_close_pool_%d", poolSize), func(t *testing.T) {
+			var (
+				interrupts   atomic.Int32
+				streamSeq    atomic.Int32
+				armStall     atomic.Bool
+				closeEntered = make(chan struct{})
+				closeOnce    sync.Once
+				interrupted  = make(chan struct{})
+				intOnce      sync.Once
+				stalledRes   = newControlledResult()
+			)
+			completeStalled := sync.OnceFunc(func() {
+				stalledRes.complete(status.Error(codes.Canceled, "transport interrupted"))
+			})
+			defer completeStalled()
+
+			w := NewWriter(context.Background(), nil, WriterOptions{
+				Project:             "p",
+				Dataset:             "d",
+				Table:               "t",
+				MaxRequestBytes:     64 * 1024,
+				MaxInflightRequests: 2,
+				MaxInflightBytes:    64 * 1024,
+				StreamPoolSize:      poolSize,
+				OnTransportInterrupt: func() {
+					interrupts.Add(1)
+					intOnce.Do(func() { close(interrupted) })
+				},
+			})
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				idx := int(streamSeq.Add(1) - 1)
+				return &funcStream{
+					appendFn: func(context.Context, [][]byte) (appendResult, error) {
+						if idx == 0 && armStall.Load() {
+							return stalledRes, nil
+						}
+						return fakeResult{}, nil
+					},
+					closeFn: func() error {
+						if idx == 0 {
+							closeOnce.Do(func() { close(closeEntered) })
+							<-interrupted
+							completeStalled()
+						}
+						return nil
+					},
+				}, nil
+			}
+
+			for i := range poolSize {
+				if out := w.Append(context.Background(), [][]byte{{byte(i)}}); out.Err != nil {
+					t.Fatalf("warmup %d = %+v", i, out)
+				}
+			}
+
+			// Start an in-flight append on slot 0 and a concurrent deadline-less
+			// CloseContext (matching quarantine shutdown with context.Background()).
+			armStall.Store(true)
+			w.nextSlot.Store(0)
+			appendDone := make(chan AppendOutcome, 1)
+			go func() {
+				aCtx, aCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer aCancel()
+				appendDone <- w.Append(aCtx, [][]byte{{9}})
+			}()
+
+			closeDone := make(chan error, 1)
+			go func() {
+				closeDone <- w.CloseContext(context.Background())
+			}()
+
+			select {
+			case <-closeEntered:
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				t.Fatal("CloseContext did not enter slot 0 Close")
+			}
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("CloseContext() = %v, want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				intOnce.Do(func() { close(interrupted) })
+				closeErr := <-closeDone
+				<-appendDone
+				t.Fatalf("deadline-less CloseContext hung on stalled Close instead of firing OnTransportInterrupt after grace (after interrupt: %v)", closeErr)
+			}
+
+			select {
+			case <-appendDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("concurrent append did not finish after CloseContext interrupted transport")
+			}
+
+			if got := interrupts.Load(); got != 1 {
+				t.Fatalf("OnTransportInterrupt count = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// readyHookResult is an acknowledged result that runs onReady when the writer
+// first looks at it, which is after the request was handed to the stream and
+// before the next one is dispatched.
+type readyHookResult struct {
+	fakeResult
+	onReady func()
+}
+
+func (r readyHookResult) Ready() <-chan struct{} {
+	r.onReady()
+	done := make(chan struct{})
+	close(done)
+	return done
+}
+
+// unansweredHookResult calls onReady when the writer first checks for the answer
+// to a request it has sent, and leaves the request unanswered.
+type unansweredHookResult struct {
+	appendResult
+	onReady func()
+}
+
+func (r unansweredHookResult) Ready() <-chan struct{} {
+	r.onReady()
+	return r.appendResult.Ready()
+}
+
+// ErrAttemptEndedBeforeSend tells routing that a batch never reached a stream,
+// so it must appear exactly when the attempt ended with nothing sent.
+func TestWriterMarksAttemptEndedBeforeSend(t *testing.T) {
+	newTestWriter := func(poolSize int) *Writer {
+		return NewWriter(context.Background(), nil, WriterOptions{
+			Project: "p", Dataset: "d", Table: "t",
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 1,
+			MaxInflightBytes:    64 * 1024,
+			StreamPoolSize:      poolSize,
+		})
+	}
+
+	for _, poolSize := range []int{1, 2} {
+		t.Run(fmt.Sprintf("stream_still_opening_pool_%d", poolSize), func(t *testing.T) {
+			w := newTestWriter(poolSize)
+			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+			defer cancel()
+			w.factory = func(createCtx context.Context, _ ...managedwriter.WriterOption) (stream, error) {
+				expire()
+				<-createCtx.Done()
+				return nil, createCtx.Err()
+			}
+			defer func() { _ = w.Close() }()
+
+			out := w.Append(ctx, [][]byte{{1}})
+			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) || !errors.Is(out.Err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend wrapping context.DeadlineExceeded", out.Err)
+			}
+			if want := (Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelCanceled}); out.Verdict != want {
+				t.Fatalf("verdict = %+v, want %+v", out.Verdict, want)
+			}
+		})
+
+		t.Run(fmt.Sprintf("dispatch_window_held_by_another_caller_pool_%d", poolSize), func(t *testing.T) {
+			w := newTestWriter(poolSize)
+			held := newControlledResult()
+			w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+				return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+					return held, nil
+				}}, nil
+			}
+			releaseHeld := sync.OnceFunc(func() { held.complete(nil) })
+			defer func() { _ = w.Close() }()
+			defer releaseHeld()
+
+			holders := make(chan AppendOutcome, poolSize)
+			for range poolSize {
+				go func() { holders <- w.Append(context.Background(), [][]byte{{1}}) }()
+			}
+			waiting := make(chan struct{})
+			w.onSlotWait = sync.OnceFunc(func() { close(waiting) })
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+				if total := func() (n int64) {
+					for _, s := range w.slots {
+						n += s.pending.Load()
+					}
+					return n
+				}(); total == int64(poolSize) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("holders never filled every dispatch window")
+				}
+			}
+
+			ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+			defer cancel()
+			// isWaiting reports whether the append below is blocked on a dispatch
+			// window. With several slots it calls onSlotWait. With only one it
+			// leaves its wake-up signal on the stream instead.
+			isWaiting := func() bool {
+				if poolSize > 1 {
+					select {
+					case <-waiting:
+						return true
+					default:
+						return false
+					}
+				}
+				slot := w.slots[0]
+				slot.mu.Lock()
+				defer slot.mu.Unlock()
+				return slot.ms != nil && slot.ms.slotSignal != nil
+			}
+			sawWait := make(chan bool, 1)
+			go func() {
+				defer expire()
+				deadline := time.Now().Add(5 * time.Second)
+				for !isWaiting() {
+					if time.Now().After(deadline) {
+						sawWait <- false
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+				sawWait <- true
+			}()
+			out := w.Append(ctx, [][]byte{{2}})
+			if !<-sawWait {
+				t.Fatalf("the append never waited for a dispatch window: %+v", out)
+			}
+			if !errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+				t.Fatalf("err = %v, want ErrAttemptEndedBeforeSend", out.Err)
+			}
+			releaseHeld()
+			for range poolSize {
+				if h := <-holders; h.Err != nil {
+					t.Fatalf("holder = %+v, want acknowledged", h)
+				}
+			}
+		})
+	}
+
+	t.Run("sent_but_unacknowledged", func(t *testing.T) {
+		w := newTestWriter(1)
+		res := newControlledResult()
+		ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+		defer cancel()
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+				return unansweredHookResult{appendResult: res, onReady: expire}, nil
+			}}, nil
+		}
+		defer func() { _ = w.Close() }()
+		defer res.complete(nil)
+
+		out := w.Append(ctx, [][]byte{{1}})
+		if !errors.Is(out.Err, context.DeadlineExceeded) || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want a plain context.DeadlineExceeded for rows that were sent", out.Err)
+		}
+	})
+
+	t.Run("later_request_unsent_after_one_was_sent", func(t *testing.T) {
+		w := newTestWriter(1)
+		ctx, expire, cancel := newTriggeredDeadlineContext(context.Background())
+		defer cancel()
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return &funcStream{appendFn: func(context.Context, [][]byte) (appendResult, error) {
+				return readyHookResult{onReady: expire}, nil
+			}}, nil
+		}
+		defer func() { _ = w.Close() }()
+
+		row := make([]byte, 40*1024)
+		out := w.Append(ctx, [][]byte{row, row})
+		if out.AcknowledgedRows != 1 {
+			t.Fatalf("outcome = %+v, want the first request acknowledged and the second unsent", out)
+		}
+		if !errors.Is(out.Err, context.DeadlineExceeded) || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want a plain context.DeadlineExceeded once any request was sent", out.Err)
+		}
+	})
+
+	t.Run("creation_failure_with_time_left", func(t *testing.T) {
+		w := newTestWriter(1)
+		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
+			return nil, status.Error(codes.Unavailable, "lookup unavailable")
+		}
+		defer func() { _ = w.Close() }()
+		out := w.Append(context.Background(), [][]byte{{1}})
+		if out.Err == nil || errors.Is(out.Err, ErrAttemptEndedBeforeSend) {
+			t.Fatalf("err = %v, want the lookup failure without ErrAttemptEndedBeforeSend", out.Err)
 		}
 	})
 }

@@ -306,12 +306,14 @@ constants or package variables):
 - **Functions (6):** `NewFactory`, `CreateDefaultConfig`,
   `CreateTracesExporter`, `CreateLogsExporter`, `CreateMetricsExporter`, and
   `TelemetryViews` (`(level configtelemetry.Level) []sdkmetric.View`).
-- **Types (14):** `Config` (with methods `Config.Unmarshal`, `Config.Validate`,
+- **Types (16):** `Config` (with methods `Config.Unmarshal`, `Config.Validate`,
   and `Config.ValidateForContract`), `AutoCreateConfig`, `BackpressureConfig`,
   `CredentialsConfig`, `EndpointConfig` (with method
   `EndpointConfig.HasTLSConfig`), `KeepaliveConfig`, `LimitsConfig`, `LogsConfig`,
-  `OffloadConfig`, `QuarantineConfig`, `RedactionConfig`, `SearchIndexConfig`,
-  `SignalConfig`, and `WriteConfig`.
+  `OffloadConfig`, `QuarantineConfig`, `RedactionConfig`, `RoutingConfig`,
+  `RoutingDestination` (with methods `RoutingDestination.MatchKey` and
+  `RoutingDestination.TableForSignal`), `SearchIndexConfig`, `SignalConfig`, and
+  `WriteConfig`.
   `(*Config).ValidateForContract` accepts an `internal/schema.Contract`
   parameter whose underlying type is `int`, so external callers could pass
   untyped integer constants; `(*Config).ValidateForContract` itself (along with

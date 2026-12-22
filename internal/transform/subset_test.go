@@ -1023,3 +1023,138 @@ func TestDuplicateAttributeKeysPreserveContentAndIdentityAcrossRetryAndQuarantin
 		}
 	})
 }
+
+func TestDepthCopierBoundsNestingAndPreservesRejection(t *testing.T) {
+	const (
+		maxDepth   = 6
+		inputDepth = 150
+		sentinel   = "over-depth-sentinel"
+	)
+
+	putDeep := func(m pcommon.Map) {
+		cur := m.PutEmptyMap("deep")
+		for range inputDepth - 1 {
+			cur = cur.PutEmptyMap("n")
+		}
+		cur.PutStr("leaf", sentinel)
+	}
+
+	opts := Options{
+		Limits: Limits{
+			MaxAttributeCount:    1024,
+			MaxEventCount:        1024,
+			MaxLinkCount:         1024,
+			MaxNestingDepth:      maxDepth,
+			MaxCollectionSize:    4096,
+			MaxAttributeKeyBytes: 1024,
+			MaxValueBytes:        256 * 1024,
+		},
+		Now: func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+	}
+	copier := NewDepthCopier(maxDepth)
+
+	t.Run("traces", func(t *testing.T) {
+		td := ptrace.NewTraces()
+		rs := td.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		rs.SetSchemaUrl("https://schema.example/traces")
+		ss := rs.ScopeSpans().AppendEmpty()
+		ss.Scope().SetName("scope-a")
+		sp := validSpan(ss.Spans().AppendEmpty())
+		putDeep(sp.Attributes())
+
+		cp := copier.CopyTraces(td)
+		if cp.SpanCount() != 1 {
+			t.Fatalf("CopyTraces span count = %d, want 1", cp.SpanCount())
+		}
+		tv, ok := cp.ResourceSpans().At(0).Resource().Attributes().Get("tenant.id")
+		if !ok || tv.Str() != "tenant-a" {
+			t.Fatalf("tenant.id = %q (ok=%v), want tenant-a", tv.Str(), ok)
+		}
+		raw, err := (&ptrace.JSONMarshaler{}).MarshalTraces(cp)
+		if err != nil {
+			t.Fatalf("MarshalTraces: %v", err)
+		}
+		if strings.Contains(string(raw), sentinel) {
+			t.Fatalf("CopyTraces copied over-depth sentinel")
+		}
+		rows, rejects := SpanRows(cp, opts)
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+			t.Fatalf("SpanRows(cp) = rows:%d rejects:%+v, want 1 ReasonNestingDepth", len(rows), rejects)
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		ld := plog.NewLogs()
+		rl := ld.ResourceLogs().AppendEmpty()
+		rl.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		sl := rl.ScopeLogs().AppendEmpty()
+		sl.Scope().SetName("scope-a")
+		lr := sl.LogRecords().AppendEmpty()
+		lr.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+		putDeep(lr.Body().SetEmptyMap())
+
+		cp := copier.CopyLogs(ld)
+		if cp.LogRecordCount() != 1 {
+			t.Fatalf("CopyLogs record count = %d, want 1", cp.LogRecordCount())
+		}
+		tv, ok := cp.ResourceLogs().At(0).Resource().Attributes().Get("tenant.id")
+		if !ok || tv.Str() != "tenant-a" {
+			t.Fatalf("tenant.id = %q (ok=%v), want tenant-a", tv.Str(), ok)
+		}
+		raw, err := (&plog.JSONMarshaler{}).MarshalLogs(cp)
+		if err != nil {
+			t.Fatalf("MarshalLogs: %v", err)
+		}
+		if strings.Contains(string(raw), sentinel) {
+			t.Fatalf("CopyLogs copied over-depth sentinel")
+		}
+		rows, rejects := LogRows(cp, opts)
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+			t.Fatalf("LogRows(cp) = rows:%d rejects:%+v, want 1 ReasonNestingDepth", len(rows), rejects)
+		}
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		rm := md.ResourceMetrics().AppendEmpty()
+		rm.Resource().Attributes().PutStr("tenant.id", "tenant-a")
+		sm := rm.ScopeMetrics().AppendEmpty()
+		sm.Scope().SetName("scope-a")
+		m := sm.Metrics().AppendEmpty()
+		m.SetName("cpu.usage")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0)))
+		dp.SetDoubleValue(3.14)
+		putDeep(dp.Attributes())
+
+		cp := copier.CopyMetrics(md)
+		if cp.DataPointCount() != 1 {
+			t.Fatalf("CopyMetrics data point count = %d, want 1", cp.DataPointCount())
+		}
+		tv, ok := cp.ResourceMetrics().At(0).Resource().Attributes().Get("tenant.id")
+		if !ok || tv.Str() != "tenant-a" {
+			t.Fatalf("tenant.id = %q (ok=%v), want tenant-a", tv.Str(), ok)
+		}
+		raw, err := (&pmetric.JSONMarshaler{}).MarshalMetrics(cp)
+		if err != nil {
+			t.Fatalf("MarshalMetrics: %v", err)
+		}
+		if strings.Contains(string(raw), sentinel) {
+			t.Fatalf("CopyMetrics copied over-depth sentinel")
+		}
+		rows, rejects := MetricRows(cp, opts)
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonNestingDepth {
+			t.Fatalf("MetricRows(cp) = rows:%d rejects:%+v, want 1 ReasonNestingDepth", len(rows), rejects)
+		}
+	})
+
+	t.Run("zero_value_uses_default_depth", func(t *testing.T) {
+		var zero DepthCopier
+		td := multiResourceTraces()
+		cp := zero.CopyTraces(td)
+		if cp.SpanCount() != td.SpanCount() {
+			t.Fatalf("zero DepthCopier span count = %d, want %d", cp.SpanCount(), td.SpanCount())
+		}
+	})
+}

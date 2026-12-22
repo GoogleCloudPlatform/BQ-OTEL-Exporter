@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **118 keys**: 105 stable and **13 experimental**. Keys
+The exporter declares **122 keys**: 105 stable and **17 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -56,9 +56,11 @@ history before tagging is in `git log -S` over `config.go`.
     A key added in `v0.5.0` or later may also start as `experimental`, as
     `limits.on_oversize`, `redaction.hmac_key`, `redaction.hmac_key_id`,
     `redaction.pseudonymize_keys`, `redaction.parse_json_strings`,
-    `redaction.max_json_parse_bytes`, and `redaction.max_json_parse_depth` do:
-    its default, bounds, or output format may change in any release, with a
-    `CHANGELOG.md` entry, until it is marked `stable`.
+    `redaction.max_json_parse_bytes`, `redaction.max_json_parse_depth`,
+    `routing.from_resource_attribute`, `routing.allowed_destinations`,
+    `routing.max_destinations`, and `routing.idle_ttl` do: its default, bounds,
+    or output format may change in any release, with a `CHANGELOG.md` entry,
+    until it is marked `stable`.
 
 ## Keys
 
@@ -130,8 +132,8 @@ history before tagging is in `git log -S` over `config.go`.
 | `write.max_inflight_requests` | `int` | `8` | v0.0.1 | stable | Upper bound on concurrent unacknowledged `AppendRows` requests per stream. |
 | `write.max_inflight_bytes` | `int` | `67108864` | v0.0.1 | stable | Upper bound on bytes held by unacknowledged requests (64 MiB). |
 | `write.stream_pool_size` | `int` | `1` | v0.0.1 | stable | Number of default-stream writers per table, `1` to `16`; above `1` each writer gets its own connection. |
-| `write.enable_multiplexing` | `bool` | `true` | v0.0.1 | stable | Shares gRPC connections across default streams when `write.stream_pool_size` is `1`. The quarantine writer has its own single-stream client and follows this setting whatever `write.stream_pool_size` is. |
-| `write.connection_pool_size` | `int` | `4` | v0.0.1 | stable | gRPC connection pool size for the Storage Write client; raised to `write.stream_pool_size` when that is larger. The quarantine writer's own client always uses a pool of `1`. |
+| `write.enable_multiplexing` | `bool` | `true` | v0.0.1 | stable | Shares gRPC connections across default streams when `write.stream_pool_size` is `1`. Ignored by routed destination clients when `routing.from_resource_attribute` is set (each active destination owns dedicated simplex clients). The quarantine writer has its own single-stream client and follows this setting whatever `write.stream_pool_size` is. |
+| `write.connection_pool_size` | `int` | `4` | v0.0.1 | stable | gRPC connection pool size for the static Storage Write client; raised to `write.stream_pool_size` when that is larger. When `routing.from_resource_attribute` is set, this setting is ignored and each active destination opens one single-connection client per stream slot (up to `routing.max_destinations * max(1, write.stream_pool_size)` connections per signal, default `64`). The quarantine writer's own client always uses a pool of `1`. |
 | `write.compression` | `string` | `""` | v0.0.1 | stable | gRPC compressor for `AppendRows`: empty (none) or `gzip`. |
 | `write.keepalive.time` | `time.Duration` | `0s` | v0.0.1 | stable | Idle time before the client sends a keepalive ping; `0s` leaves the gRPC default. |
 | `write.keepalive.timeout` | `time.Duration` | `0s` | v0.0.1 | stable | Time to wait for a keepalive ack; `0s` leaves the gRPC default. |
@@ -182,6 +184,10 @@ history before tagging is in `git log -S` over `config.go`.
 | `redaction.parse_json_strings` | `bool` | `false` | v0.5.0 | experimental | Parses string values whose trimmed content starts with `{` or `[` and ends with the matching `}` or `]` as bounded JSON and applies `redaction.blocked_keys`, `redaction.pseudonymize_keys`, and `redaction.blocked_value_patterns` inside the decoded tree (including nested JSON strings within the remaining depth budget); oversized, over-depth, or malformed inputs fall back to `redaction.blocked_value_patterns` regex scrubbing on the raw string. |
 | `redaction.max_json_parse_bytes` | `int` | `65536` | v0.5.0 | experimental | Maximum raw byte length of a string decoded by `redaction.parse_json_strings` (default 64 KiB, upper bound 1 MiB); `0` uses the default `65536`. Longer strings fall back to `redaction.blocked_value_patterns`. |
 | `redaction.max_json_parse_depth` | `int` | `16` | v0.5.0 | experimental | Maximum JSON container nesting depth decoded by `redaction.parse_json_strings` (default `16`, upper bound `64`); `0` uses the default `16`. Deeper inputs fall back to `redaction.blocked_value_patterns`. |
+| `routing.from_resource_attribute` | `string` | `""` | v0.5.0 | experimental | Resource attribute key that selects an allowlisted BigQuery destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants in a batch; empty disables dynamic routing (`route_mode="static"`). Incompatible with `auto_create.companion_views` and `auto_create.companion_tvfs`. |
+| `routing.allowed_destinations` | `[]bigqueryexporter.RoutingDestination` | `unset` | v0.5.0 | experimental | Explicit allowlist of destination entries (`alias`, `project`, `dataset`, and optional per-signal overrides `traces_table`, `logs_table`, `metrics_table` defaulting to `traces.table`, `logs.table`, `metrics.table`) required when `routing.from_resource_attribute` is set; match key is `alias` if set, else `project.dataset`. Wildcards (`*`), duplicate match keys, case-only destination collisions within a signal or across signals (including against `quarantine.table`), and identical resolved `(project, dataset, table)` across signals are rejected; exact identical `(project, dataset, table)` aliases for the same signal share one pooled destination writer. Unmatched records are permanently rejected with `reason="unmatched_route"` and quarantined when `quarantine.enabled` is true. |
+| `routing.max_destinations` | `int` | `64` | v0.5.0 | experimental | Per-signal upper bound on concurrently open destination writers in the dynamic routing LRU pool (`1..1024`, default `64`): each active destination owns one dedicated simplex `managedwriter.Client` per stream slot (closed on eviction or shutdown), capping active streams at `max_destinations * write.stream_pool_size` per enabled signal and per-batch destination dispatch concurrency at `min(16, routing.max_destinations)` (setting `1` also serializes destination metadata probes within a batch). |
+| `routing.idle_ttl` | `time.Duration` | `15m0s` | v0.5.0 | experimental | Idle expiration window after which an unused dynamic routing destination writer is evicted and closed once in-flight appends finish (default `15m`). |
 
 ## Deprecated keys
 

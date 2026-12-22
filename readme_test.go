@@ -2933,7 +2933,7 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 			mutateMeta: func(s string) string {
 				return strings.Replace(
 					s,
-					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n      attributes: [signal]\n",
+					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n      attributes: [route_mode, signal]\n",
 					"    exporter_bigquery_acknowledged_rows:\n      enabled: true\n      stability: beta\n      description: >-\n        Rows acknowledged by the BigQuery Storage Write API. Incremented only\n        after acknowledgement, never at enqueue time, so it can be compared\n        against what the producer sent.\n      unit: \"{row}\"\n      sum:\n        value_type: int\n        monotonic: true\n",
 					1,
 				)
@@ -2981,8 +2981,8 @@ func TestDocumentationMDMatchesMetadataYAML(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| table | The configured destination BigQuery table ID for the signal writer. Bounded by configuration (one table per signal exporter). | Any Str | - |",
-					"| table | The configured destination BigQuery table ID for the signal writer. Bounded by configuration (one table per signal exporter). | Any Int | - |",
+					"| table | The configured destination BigQuery table ID for the signal writer in static mode, or the fixed closed sentinel \"<routed>\" when dynamic multi-destination routing is enabled so metric cardinality stays bounded. | Any Str | - |",
+					"| table | The configured destination BigQuery table ID for the signal writer in static mode, or the fixed closed sentinel \"<routed>\" when dynamic multi-destination routing is enabled so metric cardinality stays bounded. | Any Int | - |",
 					1,
 				)
 			},
@@ -3069,7 +3069,7 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
+					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{route_mode, signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
 					"",
 					1,
 				)
@@ -3313,18 +3313,18 @@ func TestReadmeSelfTelemetryRejectsMutations(t *testing.T) {
 			name: "telemetry.go recorded attribute drift fails",
 			mutateTelemetry: func(s string) string {
 				return strings.Replace(s,
-					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t))",
-					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, reason),\n\t))",
+					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t\tattribute.String(AttrRouteMode, routeMode),\n\t))",
+					"\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, reason),\n\t\tattribute.String(AttrRouteMode, routeMode),\n\t))",
 					1)
 			},
-			wantSubs: "records otelcol_exporter_bigquery_rejected_rows with attributes {class, signal}, metadata.yaml declares {reason, signal}",
+			wantSubs: "records otelcol_exporter_bigquery_rejected_rows with attributes {class, route_mode, signal}, metadata.yaml declares {reason, route_mode, signal}",
 		},
 		{
 			name: "telemetry.go attributes built elsewhere fail",
 			mutateTelemetry: func(s string) string {
 				return strings.Replace(s,
-					"\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t))",
-					"\tt.Retries.Add(ctx, 1, retryAttributes(signal, class))",
+					"\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t\tattribute.String(AttrRouteMode, routeMode),\n\t))",
+					"\tt.Retries.Add(ctx, 1, retryAttributes(signal, class, routeMode))",
 					1)
 			},
 			wantSubs: "cannot verify the attributes otelcol_exporter_bigquery_retries is recorded with",
@@ -3452,8 +3452,8 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		lastRow    = "Results still being drained after their original attempt ended. |\n"
 		proseEnd   = "not yet confirmed by\nBigQuery.”\n"
 		laterHead  = "### Timeout and concurrency envelope\n"
-		retryLine  = "\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t))\n"
-		rejectLine = "\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t))\n"
+		retryLine  = "\tt.Retries.Add(ctx, 1, metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrClass, class),\n\t\tattribute.String(AttrRouteMode, routeMode),\n\t))\n"
+		rejectLine = "\tt.RejectedRows.Add(ctx, int64(n), metric.WithAttributes(\n\t\tattribute.String(AttrSignal, signal),\n\t\tattribute.String(AttrReason, reason),\n\t\tattribute.String(AttrRouteMode, routeMode),\n\t))\n"
 	)
 	after := func(anchor, text string) func(string) string {
 		return func(s string) string { return strings.Replace(s, anchor, anchor+text, 1) }
@@ -3828,22 +3828,22 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		{
 			name:            "additional bad alias recording",
 			mutateTelemetry: after(retryLine, "\tretry := t.Retries\n\tretry.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrReason, class)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, route_mode, signal}",
 		},
 		{
 			name:            "additional bad parenthesized recording",
 			mutateTelemetry: after(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrReason, class)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, route_mode, signal}",
 		},
 		{
 			name:            "aliased recording with an undeclared attribute",
 			mutateTelemetry: after(rejectLine, "\trejected := t.RejectedRows\n\trejected.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrClass, reason)))\n"),
-			wantSubs:        "records otelcol_exporter_bigquery_rejected_rows with attributes {class}, metadata.yaml declares {reason, signal}",
+			wantSubs:        "records otelcol_exporter_bigquery_rejected_rows with attributes {class}, metadata.yaml declares {reason, route_mode, signal}",
 		},
 		{
 			name:            "local constant shadowing a key",
 			mutateTelemetry: replace(retryLine, "\tconst AttrClass = \"reason\"\n"+retryLine),
-			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason, signal}, metadata.yaml declares {class, signal}",
+			wantSubs:        "records otelcol_exporter_bigquery_retries with attributes {reason, route_mode, signal}, metadata.yaml declares {class, route_mode, signal}",
 		},
 		{
 			name:            "alias reassigned before recording",
@@ -3876,7 +3876,7 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		{
 			name:         "recording in another file of the package",
 			addTelemetry: map[string]string{"extra.go": extraFile},
-			wantSubs:     "internal/metadata/extra.go line 12 records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
+			wantSubs:     "internal/metadata/extra.go line 12 records otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, route_mode, signal}",
 		},
 		{
 			name:            "observable instrument",
@@ -3885,15 +3885,15 @@ func TestReadmeSelfTelemetryReviewProbes(t *testing.T) {
 		},
 		{
 			name:            "valid: recording through a local alias",
-			mutateTelemetry: replace(retryLine, "\tretries := t.Retries\n\tretries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class)))\n"),
+			mutateTelemetry: replace(retryLine, "\tretries := t.Retries\n\tretries.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class), attribute.String(AttrRouteMode, routeMode)))\n"),
 		},
 		{
 			name:            "valid: parenthesized receiver",
-			mutateTelemetry: replace(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class)))\n"),
+			mutateTelemetry: replace(retryLine, "\t(t.Retries).Add(ctx, 1, metric.WithAttributes(attribute.String(AttrSignal, signal), attribute.String(AttrClass, class), attribute.String(AttrRouteMode, routeMode)))\n"),
 		},
 		{
 			name:            "valid: attribute.Key constructor",
-			mutateTelemetry: replace(retryLine, "\tt.Retries.Add(ctx, 1, metric.WithAttributes(attribute.Key(AttrSignal).String(signal), attribute.Key(AttrClass).String(class)))\n"),
+			mutateTelemetry: replace(retryLine, "\tt.Retries.Add(ctx, 1, metric.WithAttributes(attribute.Key(AttrSignal).String(signal), attribute.Key(AttrClass).String(class), attribute.Key(AttrRouteMode).String(routeMode)))\n"),
 		},
 	}
 
@@ -4319,7 +4319,7 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("signal", "spans")))
+	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("route_mode", "static"), attribute.String("signal", "spans")))
 	retries.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", "unavailable")))
 	undeclared, err := m.Int64Counter("otelcol_exporter_bigquery_undeclared")
 	if err != nil {
@@ -4330,14 +4330,14 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unprefixed.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("signal", "spans")))
+	unprefixed.Add(ctx, 1, metric.WithAttributes(attribute.String("class", "unavailable"), attribute.String("route_mode", "static"), attribute.String("signal", "spans")))
 	var rm metricdata.ResourceMetrics
 	if err := reader.Collect(ctx, &rm); err != nil {
 		t.Fatal(err)
 	}
 	problems := readmeEmissionProblems(rm, metrics)
 	for _, want := range []string{
-		"Telemetry emits otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, signal}",
+		"Telemetry emits otelcol_exporter_bigquery_retries with attributes {reason}, metadata.yaml declares {class, route_mode, signal}",
 		"Telemetry emits otelcol_exporter_bigquery_undeclared, which metadata.yaml does not declare",
 		"Telemetry emits exporter_bigquery_retries, which metadata.yaml does not declare",
 		"no exported Telemetry method emits otelcol_exporter_bigquery_acknowledged_rows declared in metadata.yaml",
@@ -4346,7 +4346,7 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 			t.Errorf("missing problem %q in %v", want, problems)
 		}
 	}
-	if slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "with attributes {class, signal}") }) {
+	if slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "with attributes {class, route_mode, signal}") }) {
 		t.Errorf("the declared attribute set was reported: %v", problems)
 	}
 }

@@ -1202,6 +1202,11 @@ var helmUnexposedExporterKeys = map[string]string{
 	"redaction.parse_json_strings":   "experimental opt-in JSON-string scrubbing knob not yet surfaced as a Helm chart value",
 	"redaction.max_json_parse_bytes": "bounds redaction.parse_json_strings, which the chart does not expose yet",
 	"redaction.max_json_parse_depth": "bounds redaction.parse_json_strings, which the chart does not expose yet",
+
+	"routing.from_resource_attribute": "experimental multi-tenant dynamic routing knob not yet surfaced as a Helm chart value",
+	"routing.allowed_destinations":    "explicit multi-tenant destination allowlist for routing.from_resource_attribute, which the chart does not expose yet",
+	"routing.max_destinations":        "bounds the dynamic routing LRU writer pool for routing.from_resource_attribute, which the chart does not expose yet",
+	"routing.idle_ttl":                "bounds idle eviction for dynamic routing writers, which the chart does not expose yet",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
 	"go.yaml.in/yaml/v3"
 
@@ -294,6 +295,30 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 		return nil, fmt.Errorf("parsing -config %q: top-level YAML node must be a mapping", sourceName)
 	}
 	root := doc.Content[0]
+	normExporterID := ""
+	if exporterID != "" {
+		normExporterID, _ = normalizeComponentID(exporterID)
+	}
+	affectsSelectedExporter := func(exporterSeg string) bool {
+		normSeg, _ := normalizeComponentID(exporterSeg)
+		if normSeg == "" {
+			return true
+		}
+		if normExporterID != "" {
+			return normSeg == normExporterID
+		}
+		return isBigQueryComponentID(normSeg)
+	}
+	if err := rejectConfmapDelimiterKeys(root, "top-level config", func(key string) bool {
+		seg, rest, ok := strings.Cut(key, confmap.KeyDelimiter)
+		if !ok || seg != "exporters" {
+			return false
+		}
+		exporterSeg, _, _ := strings.Cut(rest, confmap.KeyDelimiter)
+		return affectsSelectedExporter(exporterSeg)
+	}); err != nil {
+		return nil, fmt.Errorf("parsing -config %q: %w", sourceName, err)
+	}
 
 	exportersNode, ok, err := findMappingValue(root, "exporters")
 	if err != nil {
@@ -304,6 +329,15 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 	}
 	if exportersNode.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("parsing -config %q: exporters must be a mapping", sourceName)
+	}
+	if err := rejectConfmapDelimiterKeys(exportersNode, "exporters", func(key string) bool {
+		exporterSeg, _, ok := strings.Cut(key, confmap.KeyDelimiter)
+		if !ok {
+			return false
+		}
+		return affectsSelectedExporter(exporterSeg)
+	}); err != nil {
+		return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 	}
 
 	selectedID, selectedNode, err := selectBigQueryExporter(exportersNode, exporterID)
@@ -330,6 +364,9 @@ func LoadCollectorConfigReaderWithOptions(r io.Reader, sourceName, exporterID st
 			if err := checkRawEndpointTLS(selectedNode, selectedID); err != nil {
 				return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 			}
+		}
+		if err := checkRawRouting(selectedNode, selectedID); err != nil {
+			return nil, fmt.Errorf("in -config %q: %w", sourceName, err)
 		}
 		yamlRedactEnabled, err := resolveYAMLRedactionEnabled(selectedNode, selectedID, opts)
 		if err != nil {
@@ -388,8 +425,17 @@ func validateBigQueryComponentID(id string) error {
 	return nil
 }
 
+func normalizeComponentID(raw string) (string, bool) {
+	var cid component.ID
+	if err := cid.UnmarshalText([]byte(raw)); err == nil {
+		return cid.String(), true
+	}
+	return strings.TrimSpace(raw), false
+}
+
 func isBigQueryComponentID(id string) bool {
-	return id == "bigquery" || strings.HasPrefix(id, "bigquery/")
+	norm, _ := normalizeComponentID(id)
+	return norm == "bigquery" || strings.HasPrefix(norm, "bigquery/")
 }
 
 func findMappingValue(m *yaml.Node, key string) (*yaml.Node, bool, error) {
@@ -412,16 +458,19 @@ func findMappingValue(m *yaml.Node, key string) (*yaml.Node, bool, error) {
 }
 
 func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string, *yaml.Node, error) {
+	budget := maxExpandedYAMLNodes
+	entries, err := flattenMappingEntries(exportersNode, "exporters", map[*yaml.Node]struct{}{}, &budget)
+	if err != nil {
+		return "", nil, err
+	}
+
 	seen := map[string]struct{}{}
 	candidates := map[string]*yaml.Node{}
 	var ids []string
 
-	for i := 0; i+1 < len(exportersNode.Content); i += 2 {
-		kNode, vNode := exportersNode.Content[i], exportersNode.Content[i+1]
-		if kNode.Kind != yaml.ScalarNode {
-			return "", nil, fmt.Errorf("non-scalar key in exporters at line %d", kNode.Line)
-		}
-		id := kNode.Value
+	for _, entry := range entries {
+		kNode, vNode := entry.keyNode, entry.valNode
+		id, _ := normalizeComponentID(kNode.Value)
 		if _, dup := seen[id]; dup {
 			return "", nil, fmt.Errorf("duplicate exporter key %q at line %d", id, kNode.Line)
 		}
@@ -434,14 +483,15 @@ func selectBigQueryExporter(exportersNode *yaml.Node, exporterID string) (string
 	slices.Sort(ids)
 
 	if exporterID != "" {
-		node, ok := candidates[exporterID]
+		normTarget, _ := normalizeComponentID(exporterID)
+		node, ok := candidates[normTarget]
 		if !ok {
 			if len(ids) == 0 {
 				return "", nil, fmt.Errorf("exporter %q not found (no bigquery exporters configured)", exporterID)
 			}
 			return "", nil, fmt.Errorf("exporter %q not found (available bigquery exporters: %s)", exporterID, strings.Join(ids, ", "))
 		}
-		return exporterID, node, nil
+		return normTarget, node, nil
 	}
 
 	switch len(ids) {
@@ -499,6 +549,9 @@ func flattenMappingEntries(
 		kNode, vNode := m.Content[i], m.Content[i+1]
 		if kNode.Kind != yaml.ScalarNode {
 			return nil, fmt.Errorf("%s: non-scalar mapping key at line %d", fieldPath, kNode.Line)
+		}
+		if kNode.Tag != "" && kNode.Tag != "!!str" && kNode.Tag != "!!merge" {
+			return nil, fmt.Errorf("%s: unsupported YAML key tag %q at line %d", fieldPath, kNode.Tag, kNode.Line)
 		}
 		if kNode.Tag == "!!merge" {
 			if sawMerge {
@@ -729,6 +782,144 @@ func checkRawEndpointTLS(selectedNode *yaml.Node, selectedID string) error {
 						return err
 					}
 				}
+			}
+		}
+	}
+	return nil
+}
+
+// rejectConfmapDelimiterKeys fails closed when a YAML mapping at the root or
+// exporters level contains any confmap "::" path delimiter key (directly or
+// through YAML merge/alias keys). Those keys can inject routing, project, or
+// TLS settings into the selected exporter in Collector confmap resolution while
+// bypassing the selected-exporter block inspection performed by backfill.
+func rejectConfmapDelimiterKeys(mappingNode *yaml.Node, scope string, shouldReject func(key string) bool) error {
+	budget := maxExpandedYAMLNodes
+	entries, err := flattenMappingEntries(mappingNode, scope, map[*yaml.Node]struct{}{}, &budget)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if shouldReject(entry.keyNode.Value) {
+			return fmt.Errorf("%s contains unsupported confmap path delimiter %q at line %d; write nested YAML mappings instead", scope, confmap.KeyDelimiter, entry.keyNode.Line)
+		}
+	}
+	return nil
+}
+
+// checkRawRouting inspects the raw YAML of the selected bigquery exporter block
+// (including confmap "::"-delimited keys, YAML aliases, and merge keys) for
+// configured dynamic routing BEFORE ${env:...} expansion so bq-otel-backfill
+// fails closed rather than silently writing multi-tenant records into the
+// single static destination table.
+func checkRawRouting(selectedNode *yaml.Node, selectedID string) error {
+	budget := maxExpandedYAMLNodes
+	activeAliases := map[*yaml.Node]struct{}{}
+	entries, err := flattenMappingEntries(selectedNode, selectedID, activeAliases, &budget)
+	if err != nil {
+		return err
+	}
+	routingErr := func() error {
+		return fmt.Errorf("exporters.%s.routing is configured, which bq-otel-backfill does not support; remove routing from the Collector config or backfill each destination explicitly with -project/-dataset and signal table flags", selectedID)
+	}
+	delimFromAttr := "routing" + confmap.KeyDelimiter + "from_resource_attribute"
+	delimAllowed := "routing" + confmap.KeyDelimiter + "allowed_destinations"
+	delimMaxDest := "routing" + confmap.KeyDelimiter + "max_destinations"
+	delimIdleTTL := "routing" + confmap.KeyDelimiter + "idle_ttl"
+
+	hasNonEmptyAttr := func(v any) bool {
+		switch val := v.(type) {
+		case nil:
+			return false
+		case string:
+			return strings.TrimSpace(val) != ""
+		default:
+			return true
+		}
+	}
+	hasNonEmptyAllowed := func(v any) bool {
+		switch val := v.(type) {
+		case nil:
+			return false
+		case []any:
+			return len(val) > 0
+		case string:
+			return strings.TrimSpace(val) != ""
+		default:
+			return true
+		}
+	}
+
+	for _, entry := range entries {
+		key := entry.keyNode.Value
+		switch key {
+		case delimFromAttr:
+			rawVal, err := decodeAndExpandScopedNode(entry.valNode, nil, consumedFieldScope{leaf: true}, selectedID+"."+key, activeAliases, &budget, false)
+			if err != nil {
+				return err
+			}
+			if hasNonEmptyAttr(rawVal) {
+				return routingErr()
+			}
+		case delimAllowed:
+			rawVal, err := decodeAndExpandScopedNode(entry.valNode, nil, consumedFieldScope{leaf: true}, selectedID+"."+key, activeAliases, &budget, false)
+			if err != nil {
+				return err
+			}
+			if hasNonEmptyAllowed(rawVal) {
+				return routingErr()
+			}
+		case delimMaxDest, delimIdleTTL:
+			// Pool-tuning defaults are inactive when dynamic routing is disabled;
+			// allow flat confmap-delimited keys to match nested routing: parity.
+		case "routing":
+			valNode := entry.valNode
+			if valNode != nil && valNode.Kind == yaml.AliasNode {
+				unwrapped, uerr := unwrapAlias(valNode)
+				if uerr != nil {
+					return fmt.Errorf("%s.routing: %w", selectedID, uerr)
+				}
+				valNode = unwrapped
+			}
+			if valNode == nil || (valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!null") {
+				continue
+			}
+			if valNode.Kind != yaml.MappingNode {
+				return routingErr()
+			}
+			subEntries, err := flattenMappingEntries(valNode, selectedID+".routing", activeAliases, &budget)
+			if err != nil {
+				return err
+			}
+			for _, sub := range subEntries {
+				subKey := sub.keyNode.Value
+				switch subKey {
+				case "from_resource_attribute":
+					rawVal, err := decodeAndExpandScopedNode(sub.valNode, nil, consumedFieldScope{leaf: true}, selectedID+".routing.from_resource_attribute", activeAliases, &budget, false)
+					if err != nil {
+						return err
+					}
+					if hasNonEmptyAttr(rawVal) {
+						return routingErr()
+					}
+				case "allowed_destinations":
+					rawVal, err := decodeAndExpandScopedNode(sub.valNode, nil, consumedFieldScope{leaf: true}, selectedID+".routing.allowed_destinations", activeAliases, &budget, false)
+					if err != nil {
+						return err
+					}
+					if hasNonEmptyAllowed(rawVal) {
+						return routingErr()
+					}
+				default:
+					if strings.HasPrefix(subKey, "from_resource_attribute"+confmap.KeyDelimiter) ||
+						strings.HasPrefix(subKey, "allowed_destinations"+confmap.KeyDelimiter) {
+						return routingErr()
+					}
+				}
+			}
+		default:
+			if strings.HasPrefix(key, "routing"+confmap.KeyDelimiter) {
+				return routingErr()
 			}
 		}
 	}

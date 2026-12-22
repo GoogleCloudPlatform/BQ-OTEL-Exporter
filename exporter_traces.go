@@ -57,6 +57,13 @@ func (e *tracesExporter) shutdown(ctx context.Context) error {
 // enabled, each one is also written to the quarantine table, which never
 // changes what this returns.
 func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) error {
+	if e.routingEnabled() {
+		return e.pushRoutedTraces(ctx, td)
+	}
+	return e.pushTraceBatch(ctx, td, e.activeWriter(), e.tableID(), "")
+}
+
+func (e *tracesExporter) pushTraceBatch(ctx context.Context, td ptrace.Traces, appender rowAppender, destID, intendedDest string) error {
 	opID := diag.OperationID()
 
 	var offloadFailedIndices []int
@@ -78,15 +85,15 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalSpans) {
 		encoded, spanIndex, rejects, drops = transform.StreamSpanRows(td, opts, e.cfg.Write.MaxRowBytes, wireEnc)
-		e.recordRejections(ctx, rejects, opID)
-		e.recordEncodeDrops(ctx, drops, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
+		e.recordEncodeDrops(ctx, destID, drops, opID)
 	} else {
 		rows, rj := transform.SpanRows(td, opts)
 		rejects = rj
-		e.recordRejections(ctx, rejects, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
 
 		var keptIndex []int
-		encoded, keptIndex, drops = e.encodeRows(ctx, rows, opID)
+		encoded, keptIndex, drops = e.encodeRows(ctx, destID, rows, opID)
 
 		// keptIndex is expressed in row positions; map it back to span positions
 		// so a retry payload can be rebuilt from the original batch.
@@ -98,11 +105,11 @@ func (e *tracesExporter) pushTraceData(ctx context.Context, td ptrace.Traces) er
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalSpans, time.Since(transformStart))
 
-	decision := e.appendEncoded(ctx, encoded, spanIndex, opID)
-	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, decision, offloadFailures, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, spanIndex, opID)
+	decision, _ = e.mergeOutcomeWithOffloadFailures(ctx, destID, decision, offloadFailures, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
-		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToSpan, decision.rowErrors, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToSpan, decision.rowErrors, intendedDest, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 			return transform.SpanQuarantineRows(td, entries, qOpts)
 		})
 	}

@@ -5535,7 +5535,7 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "a query ignores the instance variable", dashGrafanaProm,
 		dashEditTarget("Rejected rows/s", "expr", `, instance=~"$instance"`, ""), `is not filtered on instance=~"$instance"`},
 	{"grafana_prometheus", "a query groups by a label that the metric lacks", dashGrafanaProm,
-		dashEditTarget("Acknowledged rows per second", "expr", "sum by (instance, signal)", "sum by (trigger)"),
+		dashEditTarget("Acknowledged rows per second", "expr", "sum by (instance, signal, route_mode)", "sum by (trigger)"),
 		"groups by trigger, which none of the metrics it reads has as an attribute"},
 	{"grafana_prometheus", "a query filters on a value outside the enum", dashGrafanaProm,
 		dashEditTarget("Backpressure events per second by trigger", "expr", `instance=~"$instance"}`, `instance=~"$instance", trigger="slowdown"}`),
@@ -5696,7 +5696,7 @@ var dashMutations = []dashMutation{
 		}),
 		"every unresolved_results query must split by instance, signal, and stream_role"},
 	{"grafana_prometheus", "the backpressure panel stops splitting by trigger", dashGrafanaProm,
-		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger)", "sum by (instance)"),
+		dashEditTarget("Backpressure events per second by trigger", "expr", "sum by (signal, trigger, route_mode)", "sum by (instance)"),
 		"no panel splits backpressure_events by trigger"},
 	{"grafana_prometheus", "no panel shows the backpressure level", dashGrafanaProm,
 		dashEditJSON(func(doc map[string]any) error {
@@ -5807,7 +5807,7 @@ var dashMutations = []dashMutation{
 		dashReplaceFirst("| `acknowledged_rows` |", "| `acknowledged_rowz` |"),
 		"documents otelcol_exporter_bigquery_acknowledged_rowz, which metadata.yaml does not declare"},
 	{"docs", "the metric table forgets a metric that a panel reads", "dashboards/README.md",
-		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second, total and by `instance` and `signal` |\n", ""),
+		dashReplaceFirst("| `acknowledged_rows` | Acknowledged rows per second, total and by `instance`, `signal`, and `route_mode` |\n", ""),
 		"does not document otelcol_exporter_bigquery_acknowledged_rows, which a panel reads"},
 	{"docs", "the exporterhelper metric table names an unlisted metric", "dashboards/README.md",
 		dashReplaceFirst("| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity` |", "| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity`, `otelcol_exporter_queue_bogus` |"),
@@ -7220,7 +7220,7 @@ func TestGrafanaPromQLMatchesReadmeSelfTelemetry(t *testing.T) {
 			mutateReadme: func(s string) string {
 				return strings.Replace(
 					s,
-					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
+					"| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{route_mode, signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |\n",
 					"",
 					1,
 				)

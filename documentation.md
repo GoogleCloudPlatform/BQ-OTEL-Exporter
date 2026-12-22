@@ -43,6 +43,7 @@ Rows acknowledged by the BigQuery Storage Write API. Incremented only after ackn
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_append_bytes
@@ -86,8 +87,9 @@ Count of adaptive AIMD backpressure step-down and recovery transitions, by signa
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
-| table | The configured destination BigQuery table ID for the signal writer. Bounded by configuration (one table per signal exporter). | Any Str | - |
+| table | The configured destination BigQuery table ID for the signal writer in static mode, or the fixed closed sentinel "<routed>" when dynamic multi-destination routing is enabled so metric cardinality stays bounded. | Any Str | - |
 | trigger | What caused an adaptive AIMD backpressure transition. Bounded by construction; this enumeration is the whole domain. | Str: ``latency``, ``recovery``, ``throttle`` | - |
 
 ### otelcol_exporter_bigquery_backpressure_level
@@ -102,8 +104,9 @@ Current adaptive AIMD backpressure level in [0.0, 1.0], where 0 means the writer
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
-| table | The configured destination BigQuery table ID for the signal writer. Bounded by configuration (one table per signal exporter). | Any Str | - |
+| table | The configured destination BigQuery table ID for the signal writer in static mode, or the fixed closed sentinel "<routed>" when dynamic multi-destination routing is enabled so metric cardinality stays bounded. | Any Str | - |
 
 ### otelcol_exporter_bigquery_effective_request_bytes
 
@@ -117,8 +120,9 @@ Current effective per-request byte split threshold controlled by adaptive AIMD b
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
-| table | The configured destination BigQuery table ID for the signal writer. Bounded by configuration (one table per signal exporter). | Any Str | - |
+| table | The configured destination BigQuery table ID for the signal writer in static mode, or the fixed closed sentinel "<routed>" when dynamic multi-destination routing is enabled so metric cardinality stays bounded. | Any Str | - |
 
 ### otelcol_exporter_bigquery_inflight_requests
 
@@ -204,7 +208,7 @@ Rows targeted for quarantine that could not be written due to serialization, siz
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
-| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``unmatched_route``, ``other`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_quarantined_rows
@@ -219,7 +223,7 @@ Rows acknowledged by the BigQuery quarantine table stream, by signal and reason.
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
-| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``unmatched_route``, ``other`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_redacted_values
@@ -249,7 +253,8 @@ Rows permanently rejected and dropped from the signal tables, by signal and reas
 
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
-| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``other`` | - |
+| reason | Why a row was permanently rejected or quarantined. Bounded by construction; this enumeration is the whole domain. | Str: ``attribute_count``, ``attribute_key_size``, ``event_count``, ``link_count``, ``nesting_depth``, ``collection_size``, ``value_size``, ``serialization``, ``offload_permanent``, ``request_permanent``, ``row_bytes``, ``row_error``, ``invalid_id``, ``missing_timestamp``, ``timestamp_overflow``, ``unmatched_route``, ``other`` | - |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_retries
@@ -265,6 +270,7 @@ Retryable append failures, by signal and error class.
 | Name | Description | Values | Semantic Convention |
 | ---- | ----------- | ------ | ------------------- |
 | class | The error class of a retryable append or offload failure. Bounded by construction; this enumeration is the whole domain. | Str: ``quota_exhausted``, ``oversize_request``, ``unavailable``, ``internal``, ``permission_denied``, ``credential``, ``invalid_stream``, ``schema_mismatch``, ``invalid_argument``, ``uncertain_ack``, ``connection``, ``request_canceled``, ``shutdown_timeout``, ``http_400``, ``http_401``, ``http_403``, ``http_404``, ``http_408``, ``http_429``, ``http_4xx``, ``http_5xx``, ``content_type_mismatch``, ``md5_mismatch``, ``size_mismatch``, ``unknown`` | - |
+| route_mode | Whether the exporter writes to a single static destination table or dynamically routes across allowlisted destinations. Bounded by construction; this enumeration is the whole domain. | Str: ``static``, ``dynamic`` | - |
 | signal | The pipeline signal the exporter instance serves. Bounded by construction; this enumeration is the whole domain. | Str: ``logs``, ``metrics``, ``spans`` | - |
 
 ### otelcol_exporter_bigquery_stream_retirements

@@ -91,10 +91,11 @@ var (
 )
 
 const (
-	maxBigQueryLabels = schema.MaxBigQueryLabels
-	maxStreamPoolSize = 16
-	minTableStaleness = time.Second
-	maxTableStaleness = 7 * 24 * time.Hour
+	maxBigQueryLabels      = schema.MaxBigQueryLabels
+	maxStreamPoolSize      = 16
+	maxRoutingDestinations = 1024
+	minTableStaleness      = time.Second
+	maxTableStaleness      = 7 * 24 * time.Hour
 )
 
 // Config defines configuration for the BigQuery exporter.
@@ -160,6 +161,10 @@ type Config struct {
 	// telemetry before any offload, size check, fingerprint, or quarantine
 	// serialization sees it.
 	Redaction RedactionConfig `mapstructure:"redaction"`
+
+	// Routing configures bounded dynamic multi-destination routing based on a
+	// resource attribute value matched against an explicit allowlist.
+	Routing RoutingConfig `mapstructure:"routing"`
 
 	// deprecations records the deprecated keys that Unmarshal rewrote (see
 	// config_deprecation.go) so the first exporter built from this
@@ -572,6 +577,80 @@ type RedactionConfig struct {
 	MaxJSONParseDepth int `mapstructure:"max_json_parse_depth"`
 }
 
+// RoutingConfig configures optional bounded dynamic multi-destination routing
+// from a resource attribute value to an explicit allowlist of BigQuery tables.
+type RoutingConfig struct {
+	// FromResourceAttribute names the string resource attribute used to select
+	// a destination from AllowedDestinations. When empty, all telemetry writes
+	// to the static project/dataset/signal table (zero routing overhead).
+	FromResourceAttribute string `mapstructure:"from_resource_attribute"`
+	// AllowedDestinations enumerates every destination table dynamic routing
+	// may write to. Wildcards are forbidden; unmatched, missing, or non-string
+	// attribute values are permanently rejected with reason="unmatched_route".
+	AllowedDestinations []RoutingDestination `mapstructure:"allowed_destinations"`
+	// MaxDestinations bounds the number of concurrent destination writers held
+	// in the LRU stream pool (default 64, maximum 1024).
+	MaxDestinations int `mapstructure:"max_destinations"`
+	// IdleTTL evicts and closes destination writers that have been idle for at
+	// least this duration (default 15m).
+	IdleTTL time.Duration `mapstructure:"idle_ttl"`
+}
+
+// RoutingDestination names one allowlisted BigQuery destination dataset and
+// optional per-signal table overrides.
+type RoutingDestination struct {
+	// Alias is an optional match key compared against FromResourceAttribute.
+	// When empty, MatchKey defaults to "project.dataset".
+	Alias        string `mapstructure:"alias"`
+	Project      string `mapstructure:"project"`
+	Dataset      string `mapstructure:"dataset"`
+	TracesTable  string `mapstructure:"traces_table"`
+	LogsTable    string `mapstructure:"logs_table"`
+	MetricsTable string `mapstructure:"metrics_table"`
+}
+
+// MatchKey returns the exact resource attribute value that selects d.
+func (d RoutingDestination) MatchKey() string {
+	if d.Alias != "" {
+		return d.Alias
+	}
+	return d.Project + "." + d.Dataset
+}
+
+// TableForSignal resolves the BigQuery table ID for signal under cfg, using
+// d's per-signal override when non-empty and otherwise falling back to cfg's
+// signal table setting (or the canonical default table name).
+func (d RoutingDestination) TableForSignal(signal string, cfg *Config) string {
+	switch signal {
+	case schema.SignalSpans:
+		if d.TracesTable != "" {
+			return d.TracesTable
+		}
+		if cfg != nil && cfg.Traces.Table != "" {
+			return cfg.Traces.Table
+		}
+		return "otel_spans"
+	case schema.SignalLogs:
+		if d.LogsTable != "" {
+			return d.LogsTable
+		}
+		if cfg != nil && cfg.Logs.Table != "" {
+			return cfg.Logs.Table
+		}
+		return "otel_logs"
+	case schema.SignalMetrics:
+		if d.MetricsTable != "" {
+			return d.MetricsTable
+		}
+		if cfg != nil && cfg.Metrics.Table != "" {
+			return cfg.Metrics.Table
+		}
+		return "otel_metrics"
+	default:
+		return ""
+	}
+}
+
 // effectiveBlockedKeys is the key list a Redactor is built from: the
 // built-in defaults unless disabled, followed by the configured keys.
 func (r RedactionConfig) effectiveBlockedKeys() []string {
@@ -699,6 +778,7 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 	errs = append(errs, cfg.validateQuarantine()...)
 	errs = append(errs, cfg.validateOffload()...)
 	errs = append(errs, cfg.validateRedaction()...)
+	errs = append(errs, cfg.validateRouting()...)
 
 	if err := cfg.Limits.toTransform().Validate(); err != nil {
 		errs = append(errs, err)
@@ -945,11 +1025,15 @@ func (cfg *Config) validateStreamPool() []error {
 			w.StreamPoolSize, maxStreamPoolSize))
 		return errs
 	}
-	// When write.enable_multiplexing is false and write.stream_pool_size > 1,
-	// requiring write.connection_pool_size >= write.stream_pool_size prevents
-	// multiple simplex AppendRows streams from sharing fewer gRPC channels
-	// than configured stream slots (including connection_pool_size == 0).
-	if !w.EnableMultiplexing && w.StreamPoolSize > 1 &&
+	// In static mode, when write.enable_multiplexing is false and
+	// write.stream_pool_size > 1, requiring write.connection_pool_size >=
+	// write.stream_pool_size prevents multiple simplex AppendRows streams from
+	// sharing fewer gRPC channels than configured stream slots (including
+	// connection_pool_size == 0). Dynamic routing opens one single-connection
+	// client per stream slot and ignores write.connection_pool_size, so this
+	// check applies only when routing.from_resource_attribute is unset.
+	if strings.TrimSpace(cfg.Routing.FromResourceAttribute) == "" &&
+		!w.EnableMultiplexing && w.StreamPoolSize > 1 &&
 		w.ConnectionPoolSize < w.StreamPoolSize {
 		errs = append(errs, fmt.Errorf(
 			"write.connection_pool_size (%d) must be at least write.stream_pool_size (%d) when write.enable_multiplexing is false",
@@ -1463,6 +1547,261 @@ func (cfg *Config) validateRedaction() []error {
 		case rd.KeyPseudonymized(item.key):
 			errs = append(errs, fmt.Errorf(
 				"%s %q matches redaction.pseudonymize_keys and would be replaced by a pseudonym on every record", item.field, item.key))
+		}
+	}
+	return errs
+}
+
+func (cfg *Config) validateRouting() []error {
+	var errs []error
+	r := cfg.Routing
+
+	if r.MaxDestinations < 0 {
+		errs = append(errs, errors.New("routing.max_destinations must not be negative"))
+	} else if r.MaxDestinations > maxRoutingDestinations {
+		errs = append(errs, fmt.Errorf("routing.max_destinations (%d) must not exceed %d", r.MaxDestinations, maxRoutingDestinations))
+	}
+	if r.IdleTTL < 0 {
+		errs = append(errs, errors.New("routing.idle_ttl must not be negative"))
+	}
+
+	if r.FromResourceAttribute != "" {
+		if strings.TrimSpace(r.FromResourceAttribute) == "" ||
+			r.FromResourceAttribute != strings.TrimSpace(r.FromResourceAttribute) ||
+			hasSpaceOrControl(r.FromResourceAttribute) {
+			errs = append(errs, fmt.Errorf("routing.from_resource_attribute %q must not be blank or contain leading/trailing whitespace or control characters", r.FromResourceAttribute))
+		}
+		if len(r.AllowedDestinations) == 0 {
+			errs = append(errs, errors.New("routing.allowed_destinations must not be empty when routing.from_resource_attribute is set"))
+		}
+		if r.MaxDestinations <= 0 {
+			errs = append(errs, errors.New("routing.max_destinations must be positive when routing.from_resource_attribute is set"))
+		}
+		if r.IdleTTL <= 0 {
+			errs = append(errs, errors.New("routing.idle_ttl must be positive when routing.from_resource_attribute is set"))
+		}
+		if cfg.AutoCreate.CompanionViews {
+			errs = append(errs, errors.New("auto_create.companion_views is not supported when routing.from_resource_attribute is set"))
+		}
+		if cfg.AutoCreate.CompanionTVFs {
+			errs = append(errs, errors.New("auto_create.companion_tvfs is not supported when routing.from_resource_attribute is set"))
+		}
+	} else if len(r.AllowedDestinations) > 0 {
+		errs = append(errs, errors.New("routing.allowed_destinations requires routing.from_resource_attribute to be set"))
+	}
+
+	type physicalTableKey struct {
+		project string
+		dataset string
+		table   string
+	}
+	type physicalTableOwner struct {
+		signal  string
+		index   int
+		dataset string
+		raw     string
+	}
+	defaultTables := map[string]string{
+		schema.SignalSpans:   cfg.Traces.Table,
+		schema.SignalLogs:    cfg.Logs.Table,
+		schema.SignalMetrics: cfg.Metrics.Table,
+	}
+	seenKeys := make(map[string]int, len(r.AllowedDestinations))
+	seenPhysical := make(map[physicalTableKey]physicalTableOwner, len(r.AllowedDestinations)*3)
+	for i, d := range r.AllowedDestinations {
+		prefix := fmt.Sprintf("routing.allowed_destinations[%d]", i)
+		validEntry := true
+		if d.Alias != "" {
+			switch {
+			case strings.Contains(d.Alias, "*"):
+				errs = append(errs, fmt.Errorf("%s.alias %q: wildcards are not allowed in routing.allowed_destinations", prefix, d.Alias))
+				validEntry = false
+			case strings.TrimSpace(d.Alias) == "" || d.Alias != strings.TrimSpace(d.Alias) || hasSpaceOrControl(d.Alias):
+				errs = append(errs, fmt.Errorf("%s.alias %q must not be blank or contain leading/trailing whitespace or control characters", prefix, d.Alias))
+				validEntry = false
+			}
+		}
+		switch {
+		case d.Project == "":
+			errs = append(errs, fmt.Errorf("%s.project must not be empty", prefix))
+			validEntry = false
+		case strings.Contains(d.Project, "*"):
+			errs = append(errs, fmt.Errorf("%s.project %q: wildcards are not allowed in routing.allowed_destinations", prefix, d.Project))
+			validEntry = false
+		case !projectPattern.MatchString(d.Project):
+			errs = append(errs, fmt.Errorf("%s.project %q is not a valid Google Cloud project ID", prefix, d.Project))
+			validEntry = false
+		}
+		switch {
+		case d.Dataset == "":
+			errs = append(errs, fmt.Errorf("%s.dataset must not be empty", prefix))
+			validEntry = false
+		case strings.Contains(d.Dataset, "*"):
+			errs = append(errs, fmt.Errorf("%s.dataset %q: wildcards are not allowed in routing.allowed_destinations", prefix, d.Dataset))
+			validEntry = false
+		case !idPattern.MatchString(d.Dataset):
+			errs = append(errs, fmt.Errorf("%s.dataset %q must contain only letters, numbers and underscores", prefix, d.Dataset))
+			validEntry = false
+		}
+		for _, ov := range []struct {
+			field string
+			val   string
+		}{
+			{"traces_table", d.TracesTable},
+			{"logs_table", d.LogsTable},
+			{"metrics_table", d.MetricsTable},
+		} {
+			if ov.val == "" {
+				continue
+			}
+			switch {
+			case strings.Contains(ov.val, "*"):
+				errs = append(errs, fmt.Errorf("%s.%s %q: wildcards are not allowed in routing.allowed_destinations", prefix, ov.field, ov.val))
+				validEntry = false
+			case !idPattern.MatchString(ov.val):
+				errs = append(errs, fmt.Errorf("%s.%s %q must contain only letters, numbers and underscores", prefix, ov.field, ov.val))
+				validEntry = false
+			}
+		}
+		if validEntry {
+			key := d.MatchKey()
+			if prev, exists := seenKeys[key]; exists {
+				errs = append(errs, fmt.Errorf("%s has duplicate match key %q (already declared at routing.allowed_destinations[%d])", prefix, key, prev))
+			} else {
+				seenKeys[key] = i
+			}
+
+			resolved := []struct {
+				signal string
+				field  string
+				table  string
+			}{
+				{schema.SignalSpans, "traces_table", d.TableForSignal(schema.SignalSpans, cfg)},
+				{schema.SignalLogs, "logs_table", d.TableForSignal(schema.SignalLogs, cfg)},
+				{schema.SignalMetrics, "metrics_table", d.TableForSignal(schema.SignalMetrics, cfg)},
+			}
+			// Reject any destination where two signals resolve to the same
+			// (project, dataset, table) (case-insensitive within BigQuery).
+			for a := 0; a < len(resolved); a++ {
+				for b := a + 1; b < len(resolved); b++ {
+					if tableNamesCollide(resolved[a].table, resolved[b].table) {
+						errs = append(errs, fmt.Errorf(
+							"%s resolves %s (%q) and %s (%q) to the same destination table in %s.%s",
+							prefix, resolved[a].field, resolved[a].table, resolved[b].field, resolved[b].table, d.Project, d.Dataset))
+					}
+				}
+			}
+			for _, sig := range resolved {
+				if idPattern.MatchString(sig.table) {
+					pk := physicalTableKey{
+						project: d.Project,
+						dataset: strings.ToLower(d.Dataset),
+						table:   strings.ToLower(sig.table),
+					}
+					if prev, exists := seenPhysical[pk]; exists {
+						if prev.signal != sig.signal {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) resolves to the same destination table in %s.%s as %s at routing.allowed_destinations[%d] (%q)",
+								prefix, sig.field, sig.table, d.Project, d.Dataset, prev.signal, prev.index, prev.raw))
+						} else if prev.dataset != d.Dataset || prev.raw != sig.table {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%s.%s.%s) differs only by case from routing.allowed_destinations[%d] (%s.%s.%s) for %s; use identical casing if targeting the same table or choose distinct names",
+								prefix, sig.field, d.Project, d.Dataset, sig.table,
+								prev.index, d.Project, prev.dataset, prev.raw, sig.signal))
+						}
+					} else {
+						seenPhysical[pk] = physicalTableOwner{
+							signal:  sig.signal,
+							index:   i,
+							dataset: d.Dataset,
+							raw:     sig.table,
+						}
+					}
+				}
+				if defaultTable := defaultTables[sig.signal]; defaultTable != "" &&
+					d.Project == cfg.Project &&
+					strings.EqualFold(d.Dataset, cfg.Dataset) &&
+					tableNamesCollide(sig.table, defaultTable) &&
+					(d.Dataset != cfg.Dataset || sig.table != defaultTable) {
+					errs = append(errs, fmt.Errorf(
+						"%s.%s (%s.%s.%s) differs only by case from default %s destination (%s.%s.%s); use identical casing if targeting the same table or choose distinct names",
+						prefix, sig.field, d.Project, d.Dataset, sig.table,
+						sig.signal, cfg.Project, cfg.Dataset, defaultTable))
+				}
+				if cfg.Quarantine.Enabled &&
+					d.Project == cfg.Project &&
+					strings.EqualFold(d.Dataset, cfg.Dataset) &&
+					tableNamesCollide(sig.table, cfg.Quarantine.Table) {
+					errs = append(errs, fmt.Errorf(
+						"%s.%s %q collides case-insensitively with quarantine.table %q in %s.%s",
+						prefix, sig.field, sig.table, cfg.Quarantine.Table, cfg.Project, cfg.Dataset))
+				}
+			}
+		}
+	}
+	if cfg.AutoCreate.Tables {
+		// When auto_create.tables is enabled, each signal creates a dedup view
+		// named "<table>_dedup" in the destination dataset. Reject any routed
+		// destination whose generated dedup view collides case-insensitively
+		// with a routed table, default signal table, or quarantine.table in the
+		// same (project, dataset).
+		defaultSignalOrder := []struct {
+			signal string
+			table  string
+		}{
+			{schema.SignalSpans, cfg.Traces.Table},
+			{schema.SignalLogs, cfg.Logs.Table},
+			{schema.SignalMetrics, cfg.Metrics.Table},
+		}
+		for i, d := range r.AllowedDestinations {
+			if d.Project == "" || d.Dataset == "" || !projectPattern.MatchString(d.Project) || !idPattern.MatchString(d.Dataset) {
+				continue
+			}
+			prefix := fmt.Sprintf("routing.allowed_destinations[%d]", i)
+			resolved := []struct {
+				signal string
+				field  string
+				table  string
+			}{
+				{schema.SignalSpans, "traces_table", d.TableForSignal(schema.SignalSpans, cfg)},
+				{schema.SignalLogs, "logs_table", d.TableForSignal(schema.SignalLogs, cfg)},
+				{schema.SignalMetrics, "metrics_table", d.TableForSignal(schema.SignalMetrics, cfg)},
+			}
+			for _, sig := range resolved {
+				if !idPattern.MatchString(sig.table) {
+					continue
+				}
+				dedupView := sig.table + "_dedup"
+				dedupPK := physicalTableKey{
+					project: d.Project,
+					dataset: strings.ToLower(d.Dataset),
+					table:   strings.ToLower(dedupView),
+				}
+				if owner, exists := seenPhysical[dedupPK]; exists {
+					errs = append(errs, fmt.Errorf(
+						"%s.%s (%q) auto-created dedup view %q collides case-insensitively with %s table %q at routing.allowed_destinations[%d] in %s.%s",
+						prefix, sig.field, sig.table, dedupView, owner.signal, owner.raw, owner.index, d.Project, d.Dataset))
+				}
+				if d.Project == cfg.Project && strings.EqualFold(d.Dataset, cfg.Dataset) {
+					for _, def := range defaultSignalOrder {
+						if tableNamesCollide(dedupView, def.table) {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) auto-created dedup view %q collides case-insensitively with default %s table %q in %s.%s",
+								prefix, sig.field, sig.table, dedupView, def.signal, def.table, cfg.Project, cfg.Dataset))
+						}
+						if idPattern.MatchString(def.table) && tableNamesCollide(sig.table, def.table+"_dedup") {
+							errs = append(errs, fmt.Errorf(
+								"%s.%s (%q) collides case-insensitively with default %s auto-created dedup view %q in %s.%s",
+								prefix, sig.field, sig.table, def.signal, def.table+"_dedup", cfg.Project, cfg.Dataset))
+						}
+					}
+					if cfg.Quarantine.Enabled && tableNamesCollide(dedupView, cfg.Quarantine.Table) {
+						errs = append(errs, fmt.Errorf(
+							"%s.%s (%q) auto-created dedup view %q collides case-insensitively with quarantine.table %q in %s.%s",
+							prefix, sig.field, sig.table, dedupView, cfg.Quarantine.Table, cfg.Project, cfg.Dataset))
+					}
+				}
+			}
 		}
 	}
 	return errs

@@ -211,6 +211,10 @@ See the [configuration inventory](docs/config-inventory.md) for the full option 
 | `redaction.parse_json_strings`  | `false`               | Experimental. Parse bounded JSON object and array strings (such as serialized tool-call arguments or JSON log bodies) so `redaction.blocked_keys`, `redaction.pseudonymize_keys`, and `redaction.blocked_value_patterns` apply inside them while emitting valid JSON. See [JSON-string scrubbing](#json-string-scrubbing). |
 | `redaction.max_json_parse_bytes` | `65536`              | Experimental. Maximum length in bytes of a JSON string parsed when `redaction.parse_json_strings` is `true` (`1`..`1048576`; `0` uses the default `65536`). Longer strings fall back to `redaction.blocked_value_patterns` on the raw string. |
 | `redaction.max_json_parse_depth` | `16`                 | Experimental. Maximum container nesting depth parsed inside a JSON string when `redaction.parse_json_strings` is `true` (`1`..`64`; `0` uses the default `16`). Deeper strings fall back to `redaction.blocked_value_patterns` on the raw string. |
+| `routing.from_resource_attribute` | —                   | Experimental. Resource attribute key selecting an allowlisted destination per `ResourceSpans`/`ResourceLogs`/`ResourceMetrics` group without mixing tenants (`route_mode="dynamic"`). Empty disables routing. See [Dynamic routing](#dynamic-routing). |
+| `routing.allowed_destinations`  | —                     | Experimental. Explicit allowlist of destination datasets (`alias`, `project`, `dataset`, and optional `traces_table`, `logs_table`, `metrics_table`) required when `routing.from_resource_attribute` is set; wildcards are rejected. |
+| `routing.max_destinations`      | `64`                  | Experimental. Per-signal upper bound (`1..1024`) on concurrently live destination writers in the dynamic routing LRU pool; each active destination owns one dedicated simplex `managedwriter.Client` per stream slot (closed on eviction or shutdown), capping open streams at `max_destinations * write.stream_pool_size` per enabled signal and per-batch destination dispatch concurrency at `min(16, routing.max_destinations)` (setting `1` also serializes destination metadata probes within a batch). |
+| `routing.idle_ttl`              | `15m`                 | Experimental. Idle window after which unused dynamic routing writers are evicted and closed. |
 | `credentials.file`              | ADC                   | Path to a Google credentials JSON file (mutually exclusive with `credentials.json`). Accepted `type` values: `service_account`, `authorized_user`, `external_account`, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`. Any other type is rejected at startup. The path must name a regular file of at most 1 MiB. |
 | `credentials.json`              | —                     | Inline credential JSON (`service_account`, `authorized_user`, `external_account` WIF, `external_account_authorized_user`, `impersonated_service_account`, or `gdch_service_account`), injectable via `${env:BQ_CREDENTIALS_JSON}` and wrapped in `configopaque.String`. |
 | `credentials.impersonate_service_account` | —           | Target principal for service-account impersonation, using ambient ADC as the source. |
@@ -500,6 +504,97 @@ exporters:
   still masks it).
 - **Backfill and Helm.** `bq-otel-backfill` has no CLI flags for these keys and
   reads them from `-config` YAML; the Helm chart does not expose them yet.
+
+### Dynamic routing
+
+`routing.from_resource_attribute`, `routing.allowed_destinations`,
+`routing.max_destinations`, and `routing.idle_ttl` are experimental. When
+`routing.from_resource_attribute` is empty (the default), the exporter runs on
+the static single-destination path (`route_mode="static"`). When set, each
+incoming `ResourceSpans`, `ResourceLogs`, or `ResourceMetrics` group is matched
+against the explicit `routing.allowed_destinations` allowlist and partitioned
+before batching so tenant rows never mix in an `AppendRows` batch or stream:
+
+```yaml
+exporters:
+  bigquery:
+    project: platform-project
+    dataset: otel_ops
+    quarantine:
+      enabled: true
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - alias: tenant-a
+          project: tenant-a-project
+          dataset: otel_a
+          traces_table: spans_a
+        - project: tenant-b-project
+          dataset: otel_b
+      max_destinations: 64
+      idle_ttl: 15m
+```
+
+- **Match key, trust boundary, and per-signal tables.** Each entry matches `alias` when set, or
+  `project.dataset` otherwise. Wildcards (`*`) and case-only destination
+  collisions (within the same signal, across signals, or against
+  `quarantine.table`) are rejected at validation time, while exact identical
+  `(project, dataset, table)` aliases for the same signal share a single pooled
+  writer. Ensure the routing
+  resource attribute (`routing.from_resource_attribute`) is stamped or verified
+  by a trusted collector processor or ingress gateway rather than untrusted
+  client telemetry so one tenant cannot steer its rows into another allowlisted
+  destination. Optional `traces_table`, `logs_table`, and `metrics_table`
+  override the top-level `traces.table`, `logs.table`, and `metrics.table`
+  defaults so a single multi-signal exporter never mixes signals into one
+  physical table.
+- **Unmatched routes.** Missing, non-string, or unlisted attribute values are
+  permanently rejected with `reason="unmatched_route"` and, when
+  `quarantine.enabled` is `true`, written to the exporter's single configured
+  `quarantine.table` with `error_code="UNMATCHED_ROUTE"` and sanitized
+  intended-destination metadata in `raw_attributes` (when
+  `quarantine.metadata_only` is `false` and the serialized attributes or
+  minimal intended-destination JSON tag fit within the remaining
+  `write.max_row_bytes` quarantine row budget after `raw_payload`; when
+  `quarantine.metadata_only` is `true`, `raw_attributes` is omitted and
+  operators should inspect upstream Collector routing metadata or logs).
+- **Bounded per-signal LRU writer pool, dedicated per-destination clients, concurrent partitioning, and lazy preparation.**
+  Each enabled signal (traces, logs, metrics) maintains its own LRU router
+  capped at `routing.max_destinations` live writers (at most
+  `max_destinations * write.stream_pool_size` streams per enabled signal),
+  evicting only idle writers and expiring unused entries after
+  `routing.idle_ttl`. Each active destination owns one dedicated simplex
+  `managedwriter.Client` per stream slot in use (connection multiplexing
+  disabled, one gRPC connection each, closed automatically on eviction or
+  shutdown) so neither a stalled `AppendRows` stream nor a stalled cold
+  `GetWriteStream` RPC for one destination can block sibling destinations, and
+  breaking off a blocked send on one slot leaves the destination's other slots
+  running.
+  Within a multi-tenant batch, distinct destination
+  partitions are pushed concurrently (bounded by `min(16, routing.max_destinations)`;
+  setting `routing.max_destinations: 1` also serializes destination metadata
+  probes and appends within a batch) so one stalled or
+  failing destination does not head-of-line block healthy co-batched tenants.
+  Each physical destination table is lazily validated (or reconciled when
+  `auto_create.tables: true`) once on first use; deterministic permanent
+  preparation failures (such as `PERMISSION_DENIED`, missing table/dataset with
+  `auto_create` disabled, or incompatible schema) are negative-cached for `30s`,
+  quarantined (when `quarantine.enabled` is `true`) with
+  `error_code="REQUEST_PERMANENT"` and sanitized intended-destination metadata
+  (in `raw_attributes` when `quarantine.metadata_only` is `false` and it fits
+  within the remaining `write.max_row_bytes` row budget after `raw_payload`, or
+  in `error_message` when `quarantine.metadata_only` is `true`),
+  and never latch the shared exporter into a permanent error state.
+  `auto_create.companion_views` and `auto_create.companion_tvfs`
+  are rejected when dynamic routing is enabled.
+- **Closed self-telemetry cardinality and shared backpressure.** Dynamic routing
+  never emits tenant or destination table names as metric labels: the AIMD
+  backpressure metrics emit the fixed sentinel `table="<routed>"` (driven by one
+  shared AIMD backpressure controller per enabled signal across its routed
+  destinations), and the six delivery, retry, and backpressure metrics carry the
+  closed `route_mode` label (`static` when routing is disabled, `dynamic` when
+  enabled). Per-destination activation, eviction, and preparation errors are
+  reported in structured logs.
 
 <a id="getting-started"></a>
 
@@ -1202,10 +1297,20 @@ every acknowledgement.
   anyone else's. When `write.stream_pool_size > 1`, each table's writer pool
   automatically uses `N` dedicated per-stream `AppendRows` connections and sizes
   the gRPC connection pool to `max(write.connection_pool_size,
-  write.stream_pool_size)`. When `write.enable_multiplexing` is `false` and
+  write.stream_pool_size)`. In static mode (`routing.from_resource_attribute`
+  unset), when `write.enable_multiplexing` is `false` and
   `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least
   `write.stream_pool_size` so simplex `AppendRows` streams do not share fewer
-  gRPC channels than configured stream slots.
+  gRPC channels than configured stream slots. When dynamic routing is enabled,
+  each resident destination owns one dedicated simplex `managedwriter.Client`,
+  with a single gRPC connection, per stream slot in use (up to
+  `routing.max_destinations * max(1, write.stream_pool_size)` connections and
+  live simplex `AppendRows` stream slots per enabled signal, default 64),
+  independent of `write.connection_pool_size`. A retiring stream finishes
+  closing before its slot opens another, and a closing destination keeps its
+  place in the pool until its clients are closed, so replacements stay within
+  that bound. The clients are closed when their destination is evicted or on
+  shutdown.
 - **Adaptive backpressure (`write.backpressure.enabled`).** When enabled, AIMD
   congestion control steps the per-request byte split threshold down toward
   `write.backpressure.min_request_bytes` and the concurrent dispatch window down
@@ -1354,7 +1459,7 @@ Operational limits and common misuse:
 - **At-least-once delivery and `_dedup` views.** Appends go through Storage Write API default streams (`AppendRows`), so transient retries or uncertain acknowledgements can leave duplicate rows in `otel_spans`, `otel_logs`, or `otel_metrics`. Read the companion `_dedup` views (`otel_spans_dedup`, `otel_logs_dedup`, `otel_metrics_dedup`) whenever query correctness requires deduplicated rows, rather than scanning the raw base tables directly (and include partition predicates so `_dedup` views stay bounded).
 - **Persistent-queue crash replays.** When `sending_queue.storage` is enabled, unacknowledged batches replayed from disk after a Collector crash or unclean shutdown can produce duplicates outside the in-process uncertain-ack duplicate bound because batches already committed on the server may be re-read before the queue cursor advances.
 - **Structural rejections drop rows unless quarantine is enabled.** Records rejected by `limits.*` bounds (`limits.max_attribute_count`, `limits.max_event_count`, `limits.max_link_count`, `limits.max_nesting_depth`, `limits.max_collection_size`, `limits.max_attribute_key_bytes`, `limits.max_value_bytes`), serialized row-size bounds (`write.max_row_bytes`), or server row-level errors are dropped and counted via `rejected_rows` unless `quarantine.enabled: true` is configured to write permanent failures to `quarantine.table` (best-effort within `quarantine.timeout`).
-- **Storage Write API quotas, `write.stream_pool_size`, and `BACKGROUND` slots.** `write.stream_pool_size` (`1..16`, default `1`) opens `N` default-stream writers per destination signal table (`otel_spans`, `otel_logs`, `otel_metrics`), and `quarantine.enabled: true` opens a separate client and stream for `quarantine.table`. Increasing `write.stream_pool_size` or enabling all three signals multiplies open `AppendRows` streams, connections, and throughput against Storage Write API quotas: defaults are **`300 MB/s` in single regions** (`20 TB/day = 231.5 MB/s` fits within default headroom) and **`3 GB/s` in `US`/`EU` multi-regions**, scoped to the **destination project** for throughput and the **client project** for concurrent connections (`write.compression: gzip` reduces network transport bytes only, never billed ingestion bytes or throughput quota). When `write.enable_multiplexing` is `false` and `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least `write.stream_pool_size`. For search-indexed tables exceeding `20 TB` (single-region) or `100 TB` (`US`/`EU`) org-wide logical base-table size, provision a Day-1 `BACKGROUND` slot reservation.
+- **Storage Write API quotas, `write.stream_pool_size`, and `BACKGROUND` slots.** `write.stream_pool_size` (`1..16`, default `1`) opens `N` default-stream writers per destination signal table (`otel_spans`, `otel_logs`, `otel_metrics`), and `quarantine.enabled: true` opens a separate client and stream for `quarantine.table`. Increasing `write.stream_pool_size` or enabling all three signals multiplies open `AppendRows` streams, connections, and throughput against Storage Write API quotas: defaults are **`300 MB/s` in single regions** (`20 TB/day = 231.5 MB/s` fits within default headroom) and **`3 GB/s` in `US`/`EU` multi-regions**, scoped to the **destination project** for throughput and the **client project** for concurrent connections (`write.compression: gzip` reduces network transport bytes only, never billed ingestion bytes or throughput quota). In static mode (`routing.from_resource_attribute` unset), when `write.enable_multiplexing` is `false` and `write.stream_pool_size > 1`, `write.connection_pool_size` must be at least `write.stream_pool_size` (dynamic routing sizes each destination's dedicated simplex client to `max(1, write.stream_pool_size)` independently). For search-indexed tables exceeding `20 TB` (single-region) or `100 TB` (`US`/`EU`) org-wide logical base-table size, provision a Day-1 `BACKGROUND` slot reservation.
 - **Row and append request size limits.** Live BigQuery `_default` stream `AppendRows` enforces a `20 MB` per-request limit, while `Config.Validate()` enforces a conservative `10 MB` (`10,000,000`-byte) `apiRequestLimitBytes` headroom threshold (`write.max_request_bytes` defaults to `8388608` / `8 MiB`), `write.max_row_bytes <= write.max_request_bytes`, and `write.max_inflight_bytes >= write.max_request_bytes`. Individual serialized rows above `write.max_row_bytes` are rejected rather than crashing the batch; enable `offload.enabled: true` when exporting large LLM prompts, tool responses, or log bodies.
 - **Control-plane IAM for `auto_create` vs. steady-state least privilege.** Steady-state exporting with `auto_create.*` disabled needs only read metadata (`bigquery.datasets.get`, `bigquery.tables.get`, read scope) and `bigquery.tables.updateData`. Enabling `auto_create.dataset`, `auto_create.tables`, `auto_create.companion_views`, `auto_create.search_indexes`, or `auto_create.companion_tvfs` upgrades the metadata client scope to full BigQuery (`https://www.googleapis.com/auth/bigquery`) and requires control-plane creation/update permissions (`bigquery.datasets.create`, `bigquery.tables.create`, `bigquery.tables.update`, `bigquery.tables.createIndex`, `bigquery.jobs.create`, `bigquery.routines.create`, `bigquery.routines.update`, and optionally `bigquery.routines.get`). Pre-create tables with Terraform or SQL DDL and turn `auto_create` off in production.
 - **Loopback guard on `endpoint.insecure` and `endpoint.without_authentication`.** `Config.Validate()` rejects `endpoint.insecure: true` and `endpoint.without_authentication: true` unless `endpoint.url` is set and matches `localhost` or a literal loopback IP (it does not resolve hostnames via DNS), and rejects combining `endpoint.without_authentication: true` with `auto_create.dataset: true`, `auto_create.tables: true`, `auto_create.search_indexes: true`, or `auto_create.companion_tvfs: true`.
@@ -1377,12 +1482,12 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 
 | Metric | Type | Unit | Attributes | Meaning |
 | --- | --- | --- | --- | --- |
-| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |
+| `otelcol_exporter_bigquery_acknowledged_rows` | `Counter (int)` | `{row}` | `{route_mode, signal}` | Rows acknowledged by BigQuery Storage Write API `AppendRows`. |
 | `otelcol_exporter_bigquery_append_bytes` | `Counter (int)` | `By` | `{signal}` | Serialized protobuf bytes sent to `AppendRows`. |
 | `otelcol_exporter_bigquery_append_result_wait` | `Histogram (double)` | `s` | `{signal, stream_role}` | Dispatch-to-terminal wait duration for BigQuery `AppendRows` results, in seconds. |
-| `otelcol_exporter_bigquery_backpressure_events` | `Counter (int)` | `{event}` | `{signal, table, trigger}` | Count of adaptive AIMD step-down and recovery transitions. |
-| `otelcol_exporter_bigquery_backpressure_level` | `Gauge (double)` | `1` | `{signal, table}` | Current adaptive AIMD backpressure level in `[0.0, 1.0]` (`0.0` at ceiling, `1.0` at floor). |
-| `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested). |
+| `otelcol_exporter_bigquery_backpressure_events` | `Counter (int)` | `{event}` | `{route_mode, signal, table, trigger}` | Count of adaptive AIMD step-down and recovery transitions (`table` is `"<routed>"` in dynamic routing mode). |
+| `otelcol_exporter_bigquery_backpressure_level` | `Gauge (double)` | `1` | `{route_mode, signal, table}` | Current adaptive AIMD backpressure level in `[0.0, 1.0]` (`0.0` at ceiling, `1.0` at floor; `table` is `"<routed>"` in dynamic routing mode). |
+| `otelcol_exporter_bigquery_effective_request_bytes` | `Gauge (int)` | `By` | `{route_mode, signal, table}` | Current effective per-request byte split threshold (`write.max_request_bytes` when uncongested; `table` is `"<routed>"` in dynamic routing mode). |
 | `otelcol_exporter_bigquery_inflight_requests` | `UpDownCounter (int)` | `{request}` | `{signal, stream_role}` | Dispatched `AppendRows` results not yet terminal. |
 | `otelcol_exporter_bigquery_offload_dedup_hits` | `Counter (int)` | `{hit}` | `{signal}` | Offload attempts satisfied from the intra-batch coalescing cache or cross-batch generation LRU cache (`offload.cache_size`) instead of uploading. |
 | `otelcol_exporter_bigquery_offload_errors` | `Counter (int)` | `{error}` | `{class, signal}` | Object storage offload failures grouped by signal and failure class. |
@@ -1391,8 +1496,8 @@ Use these content-free self-telemetry instruments (declared in `metadata.yaml` a
 | `otelcol_exporter_bigquery_quarantine_failed_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Quarantine rows that could not be written to the quarantine table. |
 | `otelcol_exporter_bigquery_quarantined_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows written to the quarantine table (`otel_quarantine`), grouped by signal and reason. |
 | `otelcol_exporter_bigquery_redacted_values` | `Counter (int)` | `{value}` | `{match_type, signal}` | Attribute keys and string values masked by [redaction](#redaction); never records key names or values. |
-| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, signal}` | Rows rejected by BigQuery or validation, grouped by signal and rejection reason. |
-| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, signal}` | Retried export failures grouped by signal and retry classification. |
+| `otelcol_exporter_bigquery_rejected_rows` | `Counter (int)` | `{row}` | `{reason, route_mode, signal}` | Rows rejected by BigQuery or validation, grouped by signal, route mode, and rejection reason. |
+| `otelcol_exporter_bigquery_retries` | `Counter (int)` | `{failure}` | `{class, route_mode, signal}` | Retried export failures grouped by signal, route mode, and retry classification. |
 | `otelcol_exporter_bigquery_stream_retirements` | `Counter (int)` | `{retirement}` | `{signal, stream_role}` | Unsafe stream generations retired for recovery. |
 | `otelcol_exporter_bigquery_timeouts_after_dispatch` | `Counter (int)` | `{timeout}` | `{signal, stream_role}` | Export attempts whose context ended after dispatch began. |
 | `otelcol_exporter_bigquery_transform_duration` | `Histogram (double)` | `s` | `{signal}` | Pre-append transform, redaction, offload, and encoding duration, in seconds (classified in the `LevelDetailed` tier). |

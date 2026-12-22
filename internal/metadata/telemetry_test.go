@@ -37,9 +37,9 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	tel.RecordAcknowledged(ctx, "spans", 5)
-	tel.RecordRejected(ctx, "spans", "row_error", 2)
-	tel.RecordRetry(ctx, "spans", "unavailable")
+	tel.RecordAcknowledged(ctx, "spans", 5, RouteModeStatic)
+	tel.RecordRejected(ctx, "spans", "row_error", 2, RouteModeStatic)
+	tel.RecordRetry(ctx, "spans", "unavailable", RouteModeStatic)
 	tel.RecordUncertainAckReplay(ctx, "spans")
 	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 3)
 	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, -1)
@@ -59,10 +59,10 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	tel.RecordRedactedValues(ctx, "spans", "key", 4)
 	tel.RecordRedactedValues(ctx, "spans", "value", 2)
 	tel.RecordRedactedValues(ctx, "spans", "key", 0) // ignored
-	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5)
-	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4194304)
-	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 0) // ignored
-	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5, RouteModeStatic)
+	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4194304, RouteModeStatic)
+	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 0, RouteModeStatic) // ignored
+	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle", RouteModeStatic)
 	tel.RecordTransformDuration(ctx, "spans", 25*time.Millisecond)
 
 	var resourceMetrics metricdata.ResourceMetrics
@@ -76,14 +76,17 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 
 	assertIntSum(t, metrics[nameAcknowledgedRows], 5, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	assertIntSum(t, metrics[nameRejectedRows], 2, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrReason, "row_error"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	assertIntSum(t, metrics[nameRetries], 1, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrClass, "unavailable"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	assertIntSum(t, metrics[nameUncertainAckReplays], 1, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
@@ -131,15 +134,18 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	assertFloatGauge(t, metrics[nameBackpressureLevel], 0.5, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrTable, "otel_spans"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	assertIntGauge(t, metrics[nameEffectiveRequestBytes], 4194304, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrTable, "otel_spans"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	assertIntSum(t, metrics[nameBackpressureEvents], 1, []attribute.KeyValue{
 		attribute.String(AttrSignal, "spans"),
 		attribute.String(AttrTable, "otel_spans"),
 		attribute.String(AttrTrigger, "throttle"),
+		attribute.String(AttrRouteMode, RouteModeStatic),
 	})
 	redacted, ok := metrics[nameRedactedValues].Data.(metricdata.Sum[int64])
 	if !ok || len(redacted.DataPoints) != 2 || !redacted.IsMonotonic {
@@ -202,9 +208,9 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 func TestNilTelemetryIsSafe(_ *testing.T) {
 	var tel *Telemetry
 	ctx := context.Background()
-	tel.RecordAcknowledged(ctx, "spans", 1)
-	tel.RecordRejected(ctx, "spans", "x", 1)
-	tel.RecordRetry(ctx, "spans", "y")
+	tel.RecordAcknowledged(ctx, "spans", 1, RouteModeStatic)
+	tel.RecordRejected(ctx, "spans", "x", 1, RouteModeStatic)
+	tel.RecordRetry(ctx, "spans", "y", RouteModeStatic)
 	tel.RecordUncertainAckReplay(ctx, "spans")
 	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 1)
 	tel.RecordUnresolvedResults(ctx, "spans", StreamRolePrimary, 1)
@@ -219,16 +225,16 @@ func TestNilTelemetryIsSafe(_ *testing.T) {
 	tel.RecordOffloadDedupHit(ctx, "spans", 1)
 	tel.RecordOffloadError(ctx, "spans", "y", 1)
 	tel.RecordRedactedValues(ctx, "spans", "key", 1)
-	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5)
-	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 1024)
-	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.5, RouteModeStatic)
+	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 1024, RouteModeStatic)
+	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle", RouteModeStatic)
 	tel.RecordTransformDuration(ctx, "spans", time.Millisecond)
 }
 
 func recordAllInstruments(ctx context.Context, tel *Telemetry) {
-	tel.RecordAcknowledged(ctx, "spans", 5)
-	tel.RecordRejected(ctx, "spans", "row_error", 2)
-	tel.RecordRetry(ctx, "spans", "unavailable")
+	tel.RecordAcknowledged(ctx, "spans", 5, RouteModeStatic)
+	tel.RecordRejected(ctx, "spans", "row_error", 2, RouteModeStatic)
+	tel.RecordRetry(ctx, "spans", "unavailable", RouteModeStatic)
 	tel.RecordUncertainAckReplay(ctx, "spans")
 	tel.RecordInflightRequests(ctx, "spans", StreamRolePrimary, 1)
 	tel.RecordUnresolvedResults(ctx, "spans", StreamRoleQuarantine, 1)
@@ -243,9 +249,9 @@ func recordAllInstruments(ctx context.Context, tel *Telemetry) {
 	tel.RecordOffloadDedupHit(ctx, "spans", 1)
 	tel.RecordOffloadError(ctx, "spans", "unavailable", 1)
 	tel.RecordRedactedValues(ctx, "spans", "key", 1)
-	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.25)
-	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4096)
-	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle")
+	tel.RecordBackpressureLevel(ctx, "spans", "otel_spans", 0.25, RouteModeStatic)
+	tel.RecordEffectiveRequestBytes(ctx, "spans", "otel_spans", 4096, RouteModeStatic)
+	tel.RecordBackpressureEvent(ctx, "spans", "otel_spans", "throttle", RouteModeStatic)
 	tel.RecordTransformDuration(ctx, "spans", 5*time.Millisecond)
 }
 

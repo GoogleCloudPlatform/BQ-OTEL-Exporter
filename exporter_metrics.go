@@ -49,6 +49,13 @@ func (e *metricsExporter) shutdown(ctx context.Context) error {
 }
 
 func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metrics) error {
+	if e.routingEnabled() {
+		return e.pushRoutedMetrics(ctx, md)
+	}
+	return e.pushMetricBatch(ctx, md, e.activeWriter(), e.tableID(), "")
+}
+
+func (e *metricsExporter) pushMetricBatch(ctx context.Context, md pmetric.Metrics, appender rowAppender, destID, intendedDest string) error {
 	opID := diag.OperationID()
 
 	// A partial retry below always widens ordinal peers by the redacted
@@ -77,8 +84,8 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	)
 	if wireEnc, ok := e.enc.(*protoenc.Encoder); ok && wireEnc.SupportsStreaming(schema.SignalMetrics) {
 		encoded, pointIndex, rejects, drops = transform.StreamMetricRows(md, opts, e.cfg.Write.MaxRowBytes, wireEnc)
-		e.recordRejections(ctx, rejects, opID)
-		e.recordEncodeDrops(ctx, drops, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
+		e.recordEncodeDrops(ctx, destID, drops, opID)
 		candidateCells = pointIndex
 		if len(drops) > 0 {
 			dropIdx := make([]int, len(drops))
@@ -90,10 +97,10 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	} else {
 		rows, rj := transform.MetricRows(md, opts)
 		rejects = rj
-		e.recordRejections(ctx, rejects, opID)
+		e.recordRejections(ctx, destID, rejects, opID)
 
 		var keptIndex []int
-		encoded, keptIndex, drops = e.encodeRows(ctx, rows, opID)
+		encoded, keptIndex, drops = e.encodeRows(ctx, destID, rows, opID)
 
 		pointIndex = make([]int, len(keptIndex))
 		rowToPoint = rowPositionToRecordIndex(len(rows), rejects)
@@ -104,10 +111,10 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	}
 	e.tel.RecordTransformDuration(ctx, schema.SignalMetrics, time.Since(transformStart))
 
-	decision := e.appendEncoded(ctx, encoded, pointIndex, opID)
+	decision := e.appendEncodedWith(ctx, appender, destID, intendedDest, encoded, pointIndex, opID)
 	if (len(rejects) > 0 || len(drops) > 0 || len(decision.rowErrors) > 0) &&
 		(e.quarantineEnabled() || e.activeQuarantine() != nil) {
-		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToPoint, decision.rowErrors, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
+		e.quarantineOrRecordDetached(ctx, rejects, drops, rowToPoint, decision.rowErrors, intendedDest, opID, func(entries []transform.QuarantineEntry, qOpts transform.Options) []transform.Row {
 			return transform.MetricQuarantineRows(md, entries, qOpts)
 		})
 	}

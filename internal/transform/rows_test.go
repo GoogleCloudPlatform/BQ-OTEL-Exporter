@@ -9,6 +9,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -4434,6 +4435,308 @@ func TestRedactionFallbackCollisionsReportPseudonymizedFallbacks(t *testing.T) {
 		mac.Write([]byte("raw-id"))
 		if got, want := rows[0]["insert_id"], "hmac-sha256:"+hex.EncodeToString(mac.Sum(nil)); got != want {
 			t.Fatalf("insert_id = %v, want the pseudonym %q", got, want)
+		}
+	})
+}
+
+// TestQuarantineHasIntendedDestinationClearsPreExistingAttribute verifies that
+// setting HasIntendedDestination=true with an empty IntendedDestination
+// authoritatively clears any pre-existing routing.intended_destination attribute
+// across spans, logs, and metrics instead of leaving a spoofed value behind.
+func TestQuarantineHasIntendedDestinationClearsPreExistingAttribute(t *testing.T) {
+	opts := testOpts()
+	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
+	entry := QuarantineEntry{
+		Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+		Detail:                 "empty route",
+		IntendedDestination:    "",
+		HasIntendedDestination: true,
+	}
+
+	t.Run("spans", func(t *testing.T) {
+		td, sp := newTraces()
+		sp.Attributes().PutStr("routing.intended_destination", "spoofed-span-dest")
+		sp.Attributes().PutStr("keep", "span-ok")
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "span-ok" {
+			t.Fatalf("keep = %v, want span-ok", attrs["keep"])
+		}
+		if got, ok := sp.Attributes().Get("routing.intended_destination"); !ok {
+			t.Fatal("caller span routing.intended_destination was deleted")
+		} else if got.Str() != "spoofed-span-dest" {
+			t.Fatalf("caller span routing.intended_destination mutated: got %q, want %q", got.AsString(), "spoofed-span-dest")
+		}
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(now)
+		lr.Body().SetStr("hello")
+		lr.Attributes().PutStr("routing.intended_destination", "spoofed-log-dest")
+		lr.Attributes().PutStr("keep", "log-ok")
+		rows := LogQuarantineRows(ld, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("LogQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "log-ok" {
+			t.Fatalf("keep = %v, want log-ok", attrs["keep"])
+		}
+		if got, ok := lr.Attributes().Get("routing.intended_destination"); !ok {
+			t.Fatal("caller log routing.intended_destination was deleted")
+		} else if got.Str() != "spoofed-log-dest" {
+			t.Fatalf("caller log routing.intended_destination mutated: got %q, want %q", got.AsString(), "spoofed-log-dest")
+		}
+	})
+
+	t.Run("metrics", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("req.count")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(now)
+		dp.SetIntValue(1)
+		dp.Attributes().PutStr("routing.intended_destination", "spoofed-metric-dest")
+		dp.Attributes().PutStr("keep", "metric-ok")
+		rows := MetricQuarantineRows(md, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("MetricQuarantineRows len = %d, want 1", len(rows))
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rows[0]["raw_attributes"].(string)), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if _, exists := attrs["routing.intended_destination"]; exists {
+			t.Fatalf("pre-existing routing.intended_destination survived: %v", attrs)
+		}
+		if attrs["keep"] != "metric-ok" {
+			t.Fatalf("keep = %v, want metric-ok", attrs["keep"])
+		}
+		if got, ok := dp.Attributes().Get("routing.intended_destination"); !ok {
+			t.Fatal("caller metric routing.intended_destination was deleted")
+		} else if got.Str() != "spoofed-metric-dest" {
+			t.Fatalf("caller metric routing.intended_destination mutated: got %q, want %q", got.AsString(), "spoofed-metric-dest")
+		}
+	})
+}
+
+func TestQuarantineIntendedDestinationMetadataOnlyAndTightBudget(t *testing.T) {
+	t.Run("metadata_only_includes_intended_destination_without_raw_detail", func(t *testing.T) {
+		opts := testOpts()
+		opts.QuarantineMetadataOnly = true
+		td, _ := newTraces()
+		entry := QuarantineEntry{
+			Rejection:                              Rejection{Index: 0, Reason: ReasonRequestPermanent},
+			Detail:                                 "secret raw error detail should be stripped",
+			IntendedDestination:                    "tenant-a-proj.otel_a.spans_a",
+			HasIntendedDestination:                 true,
+			IntendedDestinationSafeForMetadataOnly: true,
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		if !strings.Contains(msg, "intended_destination=tenant-a-proj.otel_a.spans_a") {
+			t.Fatalf("error_message = %q, want intended_destination=tenant-a-proj.otel_a.spans_a", msg)
+		}
+		if strings.Contains(msg, "secret raw error detail") {
+			t.Fatalf("error_message leaked raw detail in metadata_only mode: %q", msg)
+		}
+		if _, hasPayload := rows[0]["raw_payload"]; hasPayload {
+			t.Fatal("raw_payload must be omitted in metadata_only mode")
+		}
+		if _, hasAttrs := rows[0]["raw_attributes"]; hasAttrs {
+			t.Fatal("raw_attributes must be omitted in metadata_only mode")
+		}
+	})
+
+	t.Run("tight_payload_truncation_preserves_intended_destination", func(t *testing.T) {
+		opts := testOpts()
+		opts.MaxRowBytes = quarantineRowOverhead + 700
+		td, sp := newTraces()
+		sp.Attributes().PutStr("large_attr", strings.Repeat("x", 1500))
+		entry := QuarantineEntry{
+			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+			Detail:                 "destination not in allowlist",
+			IntendedDestination:    "tenant-unknown",
+			HasIntendedDestination: true,
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		rawAttrsStr, ok := rows[0]["raw_attributes"].(string)
+		if !ok || rawAttrsStr == "" {
+			t.Fatalf("raw_attributes missing under tight payload truncation: row=%v", rows[0])
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rawAttrsStr), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if attrs["routing.intended_destination"] != "tenant-unknown" {
+			t.Fatalf("routing.intended_destination = %v, want tenant-unknown", attrs["routing.intended_destination"])
+		}
+		rawPayload, _ := rows[0]["raw_payload"].(string)
+		if len(rawPayload)+len(rawAttrsStr) > opts.MaxRowBytes {
+			t.Fatalf("raw_payload(%d) + raw_attributes(%d) exceeds MaxRowBytes(%d)", len(rawPayload), len(rawAttrsStr), opts.MaxRowBytes)
+		}
+	})
+
+	t.Run("large_attributes_fallback_preserves_intended_destination", func(t *testing.T) {
+		opts := testOpts()
+		td, sp := newTraces()
+		sp.Attributes().PutStr("big_tag", strings.Repeat("a", 600))
+		entry := QuarantineEntry{
+			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+			Detail:                 "destination not in allowlist",
+			IntendedDestination:    "tenant-fallback",
+			HasIntendedDestination: true,
+		}
+		// Compute payload size with unlimited budget, then pick MaxRowBytes so
+		// full payload fits, full merged attributes do NOT fit, but
+		// intended-destination-only raw_attributes DOES fit.
+		probe := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		payloadLen := len(probe[0]["raw_payload"].(string))
+		msgLen := len(probe[0]["error_message"].(string))
+		opts.MaxRowBytes = quarantineRowOverhead + msgLen + len("spans") + len("UNMATCHED_ROUTE") + len(sp.TraceID().String()) + len(sp.SpanID().String()) + payloadLen + 120
+
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		rawAttrsStr, ok := rows[0]["raw_attributes"].(string)
+		if !ok || rawAttrsStr == "" {
+			t.Fatalf("raw_attributes dropped instead of preserving intended_destination: row=%v", rows[0])
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(rawAttrsStr), &attrs); err != nil {
+			t.Fatalf("unmarshal raw_attributes: %v", err)
+		}
+		if attrs["routing.intended_destination"] != "tenant-fallback" {
+			t.Fatalf("routing.intended_destination = %v, want tenant-fallback", attrs["routing.intended_destination"])
+		}
+	})
+
+	t.Run("near_cap_untruncated_payload_not_truncated_for_intended_destination", func(t *testing.T) {
+		opts := testOpts()
+		td, sp := newTraces()
+		sp.Attributes().PutStr("k", strings.Repeat("v", 200))
+		entry := QuarantineEntry{
+			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+			Detail:                 "destination not in allowlist",
+			IntendedDestination:    "tenant-near-cap",
+			HasIntendedDestination: true,
+		}
+		probe := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		payloadLen := len(probe[0]["raw_payload"].(string))
+		msgLen := len(probe[0]["error_message"].(string))
+		sigStr, _ := probe[0]["signal"].(string)
+		codeStr, _ := probe[0]["error_code"].(string)
+		svcStr, _ := probe[0]["service_name"].(string)
+		traceStr, _ := probe[0]["trace_id"].(string)
+		spanStr, _ := probe[0]["span_id"].(string)
+		instStr, _ := probe[0]["exporter_instance"].(string)
+		// Exact budget equal to the complete raw_payload (no room left for raw_attributes):
+		// full replayable raw_payload must stay intact instead of truncating.
+		opts.MaxRowBytes = quarantineRowOverhead + msgLen + len(sigStr) + len(codeStr) + len(svcStr) + len(traceStr) + len(spanStr) + len(instStr) + payloadLen
+
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		if strings.Contains(msg, "raw_payload truncated") {
+			t.Fatalf("near-cap full payload was needlessly truncated: error_message=%q", msg)
+		}
+		gotPayload, _ := rows[0]["raw_payload"].(string)
+		if len(gotPayload) != payloadLen {
+			t.Fatalf("raw_payload len = %d, want full %d bytes", len(gotPayload), payloadLen)
+		}
+		if rawAttrs, ok := rows[0]["raw_attributes"].(string); ok && len(gotPayload)+len(rawAttrs) > payloadLen {
+			t.Fatalf("raw_payload(%d) + raw_attributes(%d) exceeded row budget(%d)", len(gotPayload), len(rawAttrs), payloadLen)
+		}
+	})
+
+	t.Run("metadata_only_scrubs_control_chars_and_caps_intended_destination", func(t *testing.T) {
+		opts := testOpts()
+		opts.QuarantineMetadataOnly = true
+		td, _ := newTraces()
+		rawIntended := "ten\nant\x01\r\t\x7f\xff-" + strings.Repeat("z", 320)
+		entry := QuarantineEntry{
+			Rejection:                              Rejection{Index: 0, Reason: ReasonUnmatchedRoute},
+			Detail:                                 "raw detail must stay hidden",
+			IntendedDestination:                    rawIntended,
+			HasIntendedDestination:                 true,
+			IntendedDestinationSafeForMetadataOnly: true,
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		const prefix = "intended_destination="
+		idx := strings.Index(msg, prefix)
+		if idx < 0 {
+			t.Fatalf("error_message = %q, missing %q", msg, prefix)
+		}
+		gotIntended := msg[idx+len(prefix):]
+		if len(gotIntended) > maxRoutingIntendedDestinationBytes {
+			t.Fatalf("intended_destination len = %d, want <= %d", len(gotIntended), maxRoutingIntendedDestinationBytes)
+		}
+		if !utf8.ValidString(gotIntended) {
+			t.Fatalf("intended_destination is not valid UTF-8: %q", gotIntended)
+		}
+		for _, r := range gotIntended {
+			if r < 0x20 || r == 0x7f {
+				t.Fatalf("intended_destination kept control char %U in %q", r, gotIntended)
+			}
+		}
+		if !strings.HasPrefix(gotIntended, "ten ant    \uFFFD-") {
+			t.Fatalf("intended_destination = %q, want scrubbed prefix %q", gotIntended, "ten ant    \uFFFD-")
+		}
+	})
+
+	t.Run("metadata_only_omits_telemetry_intended_destination_by_default", func(t *testing.T) {
+		opts := testOpts()
+		opts.QuarantineMetadataOnly = true
+		td, _ := newTraces()
+		entry := QuarantineEntry{
+			Rejection:              Rejection{Index: 0, Reason: ReasonUnmatchedRoute, FieldPath: "resource.attributes.tenant.id"},
+			Detail:                 "destination not in routing.allowed_destinations: customer-ssn-123-45-6789",
+			IntendedDestination:    "customer-ssn-123-45-6789",
+			HasIntendedDestination: true,
+		}
+		rows := SpanQuarantineRows(td, []QuarantineEntry{entry}, opts)
+		if len(rows) != 1 {
+			t.Fatalf("SpanQuarantineRows len = %d, want 1", len(rows))
+		}
+		msg, _ := rows[0]["error_message"].(string)
+		if strings.Contains(msg, "customer-ssn-123-45-6789") {
+			t.Fatalf("metadata_only mode leaked telemetry IntendedDestination into error_message: %q", msg)
+		}
+		if _, hasPayload := rows[0]["raw_payload"]; hasPayload {
+			t.Fatal("raw_payload must be omitted in metadata_only mode")
+		}
+		if _, hasAttrs := rows[0]["raw_attributes"]; hasAttrs {
+			t.Fatal("raw_attributes must be omitted in metadata_only mode")
 		}
 	})
 }

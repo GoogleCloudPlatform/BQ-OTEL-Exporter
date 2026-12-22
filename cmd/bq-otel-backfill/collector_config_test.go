@@ -1842,6 +1842,454 @@ exporters:
 	}
 }
 
+func TestLoadCollectorConfigRejectsDynamicRouting(t *testing.T) {
+	rejectCases := []struct {
+		name       string
+		exporterID string
+		yaml       string
+		wantSubstr string
+	}{
+		{
+			name:       "nested_routing_block",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - alias: tenant-a
+          project: prod-tenant-a
+          dataset: otel_a
+`,
+		},
+		{
+			name:       "delimited_from_resource_attribute",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "delimited_allowed_destinations_only",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::allowed_destinations":
+      - project: prod-tenant-a
+        dataset: otel_a
+`,
+		},
+		{
+			name:       "allowed_destinations_only",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      allowed_destinations:
+        - project: prod-tenant-a
+          dataset: otel_a
+`,
+		},
+		{
+			name:       "env_placeholder_from_resource_attribute",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: "${env:UNSET_ROUTING_ATTR}"
+`,
+		},
+		{
+			name:       "exporters_sibling_delimited_from_resource_attribute",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  "bigquery::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "exporters_sibling_delimited_allowed_destinations",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  "bigquery::routing::allowed_destinations":
+    - project: prod-tenant-a
+      dataset: otel_a
+`,
+		},
+		{
+			name:       "exporters_named_sibling_delimited_from_resource_attribute",
+			exporterID: "bigquery/x",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery/x:
+    project: static-proj
+    dataset: static_ds
+  "bigquery/x::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "root_delimited_exporters_routing_from_resource_attribute",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+"exporters::bigquery::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "root_delimited_exporters_named_bigquery_routing",
+			exporterID: "bigquery/prod",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  bigquery/prod:
+    project: static-proj
+    dataset: static_ds
+"exporters::bigquery/prod::routing::from_resource_attribute": tenant.id
+`,
+		},
+		{
+			name:       "selected_exporter_deep_delimited_routing_key",
+			wantSubstr: "routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::allowed_destinations::0::project": prod-tenant-a
+`,
+		},
+		{
+			name:       "exporters_merged_delimited_routing_key",
+			wantSubstr: "::",
+			yaml: `
+x_overrides: &ovr
+  "bigquery::routing::from_resource_attribute": tenant.id
+exporters:
+  <<: *ovr
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_bare_exporters_delimiter_key",
+			wantSubstr: "::",
+			yaml: `
+"exporters::":
+  routing:
+    from_resource_attribute: tenant.id
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_delimited_exporters_extra_bigquery_auto_select_ambiguous",
+			wantSubstr: "::",
+			yaml: `
+"exporters::bigquery/extra::project": other-proj
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_delimited_exporters_custom_named_routing",
+			exporterID: "bigquery/custom",
+			wantSubstr: "::",
+			yaml: `
+"exporters::bigquery/custom::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/custom:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_binary_tag_smuggling_key",
+			wantSubstr: "unsupported YAML key tag",
+			yaml: `
+exporters:
+  !!binary YmlncXVlcnk6OnJvdXRpbmc6OmZyb21fcmVzb3VyY2VfYXR0cmlidXRl: tenant.id
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_binary_tag_smuggling_key",
+			wantSubstr: "unsupported YAML key tag",
+			yaml: `
+!!binary ZXhwb3J0ZXJzOjpiaWdxdWVyeTo6cm91dGluZzo6ZnJvbV9yZXNvdXJjZV9hdHRyaWJ1dGU=: tenant.id
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_whitespace_padded_bigquery_extra_delimiter",
+			wantSubstr: "::",
+			yaml: `
+"exporters:: bigquery/extra ::project": other-proj
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "root_whitespace_around_slash_bigquery_routing_delimiter",
+			exporterID: "bigquery/prod",
+			wantSubstr: "::",
+			yaml: `
+"exporters:: bigquery / prod ::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/prod:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_whitespace_padded_bigquery_routing_delimiter",
+			wantSubstr: "::",
+			yaml: `
+exporters:
+  " bigquery ::routing::from_resource_attribute": tenant.id
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_whitespace_padded_second_bigquery_exporter",
+			wantSubstr: "multiple bigquery exporters",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+  " bigquery / extra ":
+    project: other-proj
+    dataset: other_ds
+`,
+		},
+		{
+			name:       "exporters_merge_key_hiding_second_bigquery_exporter",
+			wantSubstr: "multiple bigquery exporters",
+			yaml: `
+x_shared_exporters: &shared_exporters
+  bigquery/extra:
+    project: other-proj
+    dataset: other_ds
+exporters:
+  <<: *shared_exporters
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "exporters_merge_key_defining_routed_bigquery_exporter",
+			wantSubstr: "routing",
+			yaml: `
+x_shared_exporters: &shared_exporters
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: tenant.id
+      allowed_destinations:
+        - project: prod-a
+          dataset: otel_a
+exporters:
+  <<: *shared_exporters
+`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			_, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", tc.exporterID, LoadCollectorConfigOptions{})
+			if err == nil {
+				t.Fatalf("LoadCollectorConfigReaderWithOptions(%s) succeeded, want rejection error containing %q", tc.name, tc.wantSubstr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error = %q, want message containing %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+
+	allowCases := []struct {
+		name       string
+		exporterID string
+		yaml       string
+	}{
+		{
+			name: "absent_routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "unrelated_root_confmap_delimiter_keys",
+			yaml: `
+"receivers::otlp::protocols::grpc::endpoint": 0.0.0.0:4317
+"processors::batch::timeout": 5s
+"service::telemetry::logs::level": info
+"exporters::debug::verbosity": detailed
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name:       "unrelated_other_bigquery_root_delimiter_when_explicit_exporter_selected",
+			exporterID: "bigquery/custom",
+			yaml: `
+"exporters::debug::verbosity": detailed
+"exporters::bigquery/other::routing::from_resource_attribute": tenant.id
+exporters:
+  bigquery/custom:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "unrelated_exporters_confmap_delimiter_keys",
+			yaml: `
+exporters:
+  "debug::verbosity": detailed
+  "otlp::endpoint": 127.0.0.1:4317
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+`,
+		},
+		{
+			name: "empty_routing_map",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: {}
+`,
+		},
+		{
+			name: "blank_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+`,
+		},
+		{
+			name: "null_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: null
+`,
+		},
+		{
+			name: "tilde_null_routing_value",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing: ~
+`,
+		},
+		{
+			name: "explicitly_disabled_routing",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    routing:
+      from_resource_attribute: ""
+      allowed_destinations: []
+`,
+		},
+		{
+			name: "flat_delimited_routing_pool_tuning_only",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::max_destinations": 32
+    "routing::idle_ttl": 10m
+`,
+		},
+		{
+			name: "flat_delimited_routing_disabled_with_pool_tuning",
+			yaml: `
+exporters:
+  bigquery:
+    project: static-proj
+    dataset: static_ds
+    "routing::from_resource_attribute": ""
+    "routing::allowed_destinations": []
+    "routing::max_destinations": 32
+    "routing::idle_ttl": 10m
+`,
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			loaded, err := LoadCollectorConfigReaderWithOptions(strings.NewReader(tc.yaml), "config.yaml", tc.exporterID, LoadCollectorConfigOptions{})
+			if err != nil {
+				t.Fatalf("LoadCollectorConfigReaderWithOptions(%s) unexpected error: %v", tc.name, err)
+			}
+			if loaded.Exporter.Project != "static-proj" || loaded.Exporter.Dataset != "static_ds" {
+				t.Fatalf("loaded destination = %s.%s, want static-proj.static_ds", loaded.Exporter.Project, loaded.Exporter.Dataset)
+			}
+		})
+	}
+}
+
 func TestLoadCollectorConfigJSONScrubbing(t *testing.T) {
 	yamlText := `
 exporters:

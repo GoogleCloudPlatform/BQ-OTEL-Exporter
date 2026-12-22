@@ -2644,7 +2644,24 @@ type QuarantineEntry struct {
 	// from diagnostic Detail text.
 	OffloadErrorClass string
 	OffloadErrorOp    string
+	// IntendedDestination optionally carries a sanitized, length-bounded
+	// intended routing destination for routed quarantine entries. When
+	// HasIntendedDestination is true (or IntendedDestination is non-empty) and
+	// QuarantineMetadataOnly is false, it authoritatively sets (or clears when
+	// empty) "routing.intended_destination" in raw_attributes so a pre-existing
+	// record attribute cannot spoof the routed destination.
+	//
+	// IntendedDestinationSafeForMetadataOnly marks IntendedDestination as
+	// derived from operator configuration (for example, an entry from
+	// routing.allowed_destinations after redaction) rather than raw incoming
+	// telemetry. It defaults to false (fail-closed) so QuarantineMetadataOnly
+	// never persists untrusted telemetry attribute values into error_message.
+	IntendedDestination                    string
+	HasIntendedDestination                 bool
+	IntendedDestinationSafeForMetadataOnly bool
 }
+
+const maxRoutingIntendedDestinationBytes = 256
 
 // Size bounds on a quarantine row. Every column except raw_payload and
 // raw_attributes has a fixed cap, so the row size budget only ever has to
@@ -3067,6 +3084,28 @@ func (q *quarantinedRecord) payloadExceedsInlineBudget(e QuarantineEntry, opts O
 	return false
 }
 
+// sanitizeIntendedDestination replaces invalid UTF-8 with U+FFFD, scrubs ASCII
+// control characters (< 0x20 and 0x7f) to spaces, and caps the result at
+// maxRoutingIntendedDestinationBytes.
+func sanitizeIntendedDestination(raw string) string {
+	val := sanitize(raw)
+	if val == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(val), maxRoutingIntendedDestinationBytes))
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > maxRoutingIntendedDestinationBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) Row {
 	r := Row{
 		"ingest_time": ingest,
@@ -3078,18 +3117,40 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	putStrIfSet(r, "span_id", q.spanID)
 	putStrIfSet(r, "exporter_instance", truncateUTF8(sanitize(opts.ExporterInstance), quarantineLabelBytes))
 
+	intended := sanitizeIntendedDestination(e.IntendedDestination)
+
 	if opts.QuarantineMetadataOnly {
 		// Strip e.Detail in metadata-only mode so raw encoder or service error
 		// strings cannot leak sensitive telemetry content into error_message.
-		r["error_message"] = quarantineMessage(QuarantineEntry{Rejection: e.Rejection})
+		// Preserve sanitized intended_destination only when the caller marks it
+		// as operator-config-derived (IntendedDestinationSafeForMetadataOnly);
+		// raw incoming telemetry values (such as unmatched routing attributes)
+		// are never persisted into metadata-only error_message.
+		metaEntry := QuarantineEntry{Rejection: e.Rejection}
+		if e.IntendedDestinationSafeForMetadataOnly && intended != "" {
+			metaEntry.Detail = "intended_destination=" + intended
+		}
+		r["error_message"] = quarantineMessage(metaEntry)
 		return r
+	}
+
+	var intendedOnlyJSON string
+	if intended != "" {
+		only := pcommon.NewMap()
+		only.PutStr("routing.intended_destination", intended)
+		intendedOnlyJSON = otlpjson.EncodePlainMap(only)
 	}
 
 	// raw_payload is the record itself, so it gets the row size budget
 	// first. raw_attributes repeats part of it in queryable form and is
-	// written only when the complete payload fits beside it.
+	// written only when the complete payload fits beside it; when raw_payload
+	// must be truncated anyway and dynamic routing supplies an intended
+	// destination, reserve its small JSON tag so tight payload caps cannot
+	// strip replay attribution without ever truncating a complete payload that
+	// already fits.
 	budget, payloadBudget, message := q.inlinePayloadBudget(e, opts)
 	r["error_message"] = message
+	payloadTruncated := false
 	if q.payload != nil {
 		skipOffload := false
 		if e.Reason == ReasonOffloadPermanent {
@@ -3108,10 +3169,21 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 		} else {
 			payload := sanitize(string(q.payload))
 			if len(payload) > payloadBudget {
-				kept := truncateUTF8(payload, max(payloadBudget, 0))
+				truncBudget := payloadBudget
+				if intendedOnlyJSON != "" && budget >= len(intendedOnlyJSON) {
+					if avail := budget - len(intendedOnlyJSON); truncBudget > avail {
+						truncBudget = avail
+					}
+				}
+				kept := truncateUTF8(payload, max(truncBudget, 0))
 				message += fmt.Sprintf(" (raw_payload truncated to %d of %d bytes)", len(kept), len(payload))
 				payload = kept
-				budget = 0
+				payloadTruncated = true
+				if intendedOnlyJSON != "" {
+					budget = max(budget-len(kept), 0)
+				} else {
+					budget = 0
+				}
 			} else {
 				budget -= len(payload)
 			}
@@ -3120,7 +3192,27 @@ func (q *quarantinedRecord) row(e QuarantineEntry, ingest int64, opts Options) R
 	}
 	// Attributes that breach a structural limit are left to raw_payload: the
 	// limits exist because such values make unqueryable JSON.
-	if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
+	if e.HasIntendedDestination || e.IntendedDestination != "" {
+		merged := pcommon.NewMap()
+		if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
+			q.attrs.CopyTo(merged)
+		}
+		if intended == "" {
+			merged.Remove("routing.intended_destination")
+		} else {
+			merged.PutStr("routing.intended_destination", intended)
+		}
+		wroteAttrs := false
+		if !payloadTruncated && merged.Len() > 0 {
+			if attrs := otlpjson.EncodePlainMap(merged); len(attrs) <= budget {
+				r["raw_attributes"] = attrs
+				wroteAttrs = true
+			}
+		}
+		if !wroteAttrs && intendedOnlyJSON != "" && len(intendedOnlyJSON) <= budget {
+			r["raw_attributes"] = intendedOnlyJSON
+		}
+	} else if q.attrs != (pcommon.Map{}) && opts.Limits.checkMap(q.attrs, "attributes") == nil {
 		if attrs := otlpjson.EncodePlainMap(q.attrs); len(attrs) <= budget {
 			r["raw_attributes"] = attrs
 		}
