@@ -45,13 +45,30 @@ func normalizeWorkflowCondition(v any) (string, bool) {
 	return strings.Join(strings.Fields(s), " "), true
 }
 
-func isScheduleOrPushMainCondition(v any) bool {
+func isScheduleOrPushMainCondition(v any, benchStepID string) bool {
 	norm, ok := normalizeWorkflowCondition(v)
-	if !ok {
+	if !ok || benchStepID == "" {
 		return false
 	}
 	compact := strings.ReplaceAll(norm, " ", "")
-	switch compact {
+	// Require !cancelled() (never always()) AND steps.<benchStepID>.outcome == 'success'
+	// so bench-head.txt is uploaded when a later step (such as the routing gate)
+	// fails, is never uploaded as a 0-byte/partial file when Run microbenchmarks
+	// fails, and never triggers spurious if-no-files-found errors when checkout
+	// or Go setup fails.
+	wantOutcome := "steps." + benchStepID + ".outcome=='success'"
+	prefixA := "!cancelled()&&" + wantOutcome + "&&("
+	prefixB := wantOutcome + "&&!cancelled()&&("
+	var inner string
+	switch {
+	case strings.HasPrefix(compact, prefixA) && strings.HasSuffix(compact, ")"):
+		inner = compact[len(prefixA) : len(compact)-1]
+	case strings.HasPrefix(compact, prefixB) && strings.HasSuffix(compact, ")"):
+		inner = compact[len(prefixB) : len(compact)-1]
+	default:
+		return false
+	}
+	switch inner {
 	case `github.event_name=='schedule'||(github.event_name=='push'&&github.ref=='refs/heads/main')`,
 		`(github.event_name=='push'&&github.ref=='refs/heads/main')||github.event_name=='schedule'`,
 		`github.event_name=='schedule'||(github.ref=='refs/heads/main'&&github.event_name=='push')`,
@@ -103,7 +120,10 @@ func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	uploadIdx := -1
 	var uploadStep ciWorkflowStep
 	for i, step := range benchJob.Steps {
-		if strings.Contains(step.Run, `${RUNNER_TEMP}/bench-head.txt`) {
+		if isRunBenchStepRun(step.Run) {
+			if runBenchIdx >= 0 {
+				return fmt.Errorf("%s jobs.bench defines multiple benchmark steps writing ${RUNNER_TEMP}/bench-head.txt", benchFuzzWorkflowPath)
+			}
 			runBenchIdx = i
 		}
 		if strings.HasPrefix(step.Uses, "actions/upload-artifact@") {
@@ -116,6 +136,10 @@ func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	}
 	if runBenchIdx < 0 {
 		return fmt.Errorf("%s jobs.bench missing benchmark step writing ${RUNNER_TEMP}/bench-head.txt", benchFuzzWorkflowPath)
+	}
+	benchStepID := strings.TrimSpace(benchJob.Steps[runBenchIdx].ID)
+	if benchStepID == "" {
+		return fmt.Errorf("%s jobs.bench benchmark step must set id so upload-artifact can gate on its outcome", benchFuzzWorkflowPath)
 	}
 	if uploadIdx < 0 {
 		return fmt.Errorf("%s jobs.bench missing actions/upload-artifact step for %s", benchFuzzWorkflowPath, benchFuzzArtifactPath)
@@ -130,8 +154,8 @@ func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	if fuzzUploadUses != "" && uses != fuzzUploadUses {
 		return fmt.Errorf("%s jobs.bench upload-artifact uses %q, want same pin as jobs.fuzz (%q)", benchFuzzWorkflowPath, uses, fuzzUploadUses)
 	}
-	if !isScheduleOrPushMainCondition(uploadStep.If) {
-		return fmt.Errorf("%s jobs.bench upload-artifact if = %v, want schedule or push-to-main guard", benchFuzzWorkflowPath, uploadStep.If)
+	if !isScheduleOrPushMainCondition(uploadStep.If, benchStepID) {
+		return fmt.Errorf("%s jobs.bench upload-artifact if = %v, want !cancelled() && steps.%s.outcome == 'success' && schedule or push-to-main guard", benchFuzzWorkflowPath, uploadStep.If, benchStepID)
 	}
 	if continueOnErrorSet(uploadStep.ContinueOnError) {
 		return fmt.Errorf("%s jobs.bench upload-artifact must not set continue-on-error", benchFuzzWorkflowPath)
@@ -163,6 +187,17 @@ func isUploadArtifactStepNode(step *yaml.Node) bool {
 	step = resolveYAMLAliasReadOnly(step)
 	uses, ok := yamlMapLookup(step, "uses")
 	return ok && uses != nil && strings.HasPrefix(uses.Value, "actions/upload-artifact@")
+}
+
+func isRunBenchStepRun(run string) bool {
+	return strings.Contains(run, `tee "${RUNNER_TEMP}/bench-head.txt"`) ||
+		strings.Contains(run, `> "${RUNNER_TEMP}/bench-head.txt"`)
+}
+
+func isRunBenchStepNode(step *yaml.Node) bool {
+	step = resolveYAMLAliasReadOnly(step)
+	run, ok := yamlMapLookup(step, "run")
+	return ok && run != nil && isRunBenchStepRun(run.Value)
 }
 
 func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
@@ -222,35 +257,71 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 			wf: onUpload(func(_ *testing.T, step *yaml.Node) {
 				yamlDeleteMapKey(step, "if")
 			}),
-			want: "want schedule or push-to-main guard",
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
+		},
+		{
+			name: "missing_benchmark_step_id",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlDeleteMapKey(step, "id")
+			}),
+			want: "benchmark step must set id",
 		},
 		{
 			name: "allows_pull_request",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
-				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'schedule' || github.event_name == 'pull_request'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "!cancelled() && steps.run-benchmarks.outcome == 'success' && (github.event_name == 'schedule' || github.event_name == 'pull_request')")
 			}),
-			want: "want schedule or push-to-main guard",
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
 		},
 		{
 			name: "push_without_main_ref",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
-				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'schedule' || github.event_name == 'push'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "!cancelled() && steps.run-benchmarks.outcome == 'success' && (github.event_name == 'schedule' || github.event_name == 'push')")
 			}),
-			want: "want schedule or push-to-main guard",
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
 		},
 		{
 			name: "drops_schedule",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
-				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'push' && github.ref == 'refs/heads/main'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "!cancelled() && steps.run-benchmarks.outcome == 'success' && (github.event_name == 'push' && github.ref == 'refs/heads/main')")
 			}),
-			want: "want schedule or push-to-main guard",
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
 		},
 		{
 			name: "always_condition",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
 				yamlSetMapScalarChecked(t, step, "if", "!!str", "always()")
 			}),
-			want: "want schedule or push-to-main guard",
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
+		},
+		{
+			name: "uses_always_instead_of_not_cancelled",
+			wf: onUpload(func(t *testing.T, step *yaml.Node) {
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "${{ always() && steps.run-benchmarks.outcome == 'success' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}")
+			}),
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
+		},
+		{
+			name: "drops_benchmark_outcome_guard",
+			wf: onUpload(func(t *testing.T, step *yaml.Node) {
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "${{ !cancelled() && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}")
+			}),
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
+		},
+		{
+			name: "wrong_benchmark_outcome_step_id",
+			wf: onUpload(func(t *testing.T, step *yaml.Node) {
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "${{ !cancelled() && steps.other-step.outcome == 'success' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}")
+			}),
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
+		},
+		{
+			name: "skips_on_gate_failure",
+			wf: onUpload(func(t *testing.T, step *yaml.Node) {
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')")
+			}),
+			want: "want !cancelled() && steps.run-benchmarks.outcome == 'success' && schedule or push-to-main guard",
 		},
 		{
 			name: "continue_on_error",
@@ -326,15 +397,15 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 		wf   string
 	}{
 		{
-			name: "if_wrapped_in_expression_braces",
+			name: "if_without_expression_braces",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
-				yamlSetMapScalarChecked(t, step, "if", "!!str", "${{ github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "!cancelled() && steps.run-benchmarks.outcome == 'success' && (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))")
 			}),
 		},
 		{
 			name: "if_reversed_operands",
 			wf: onUpload(func(t *testing.T, step *yaml.Node) {
-				yamlSetMapScalarChecked(t, step, "if", "!!str", "(github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule'")
+				yamlSetMapScalarChecked(t, step, "if", "!!str", "steps.run-benchmarks.outcome == 'success' && !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')")
 			}),
 		},
 	}
@@ -481,6 +552,22 @@ func checkBenchgateCommandFlags(cmd string) error {
 	}
 	if got := seen["require-prefix"]; got != "SingleDestinationRoutingDisabled" {
 		return fmt.Errorf("benchgate -require-prefix=%q, want \"SingleDestinationRoutingDisabled\"", got)
+	}
+	if got := seen["timing-warn-only"]; got != "true" {
+		return fmt.Errorf("benchgate -timing-warn-only=%q, want \"true\" (keep allocations blocking and timing warn-only on shared runners)", got)
+	}
+	reqSignalsRaw, ok := seen["require-signals"]
+	if !ok {
+		return errors.New("benchgate command missing -require-signals")
+	}
+	reqSignals := make(map[string]bool, 3)
+	for _, s := range strings.Split(reqSignalsRaw, ",") {
+		reqSignals[strings.TrimSpace(s)] = true
+	}
+	for _, wantSig := range []string{"traces", "logs", "metrics"} {
+		if !reqSignals[wantSig] {
+			return fmt.Errorf("benchgate -require-signals=%q missing required signal %q", reqSignalsRaw, wantSig)
+		}
 	}
 	return nil
 }
@@ -806,6 +893,22 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 				runNode.Value = strings.ReplaceAll(runNode.Value, "modes=(routing_disabled direct)", "modes=(direct routing_disabled)")
 			}),
 			want: "must alternate ABBA mode order",
+		},
+		{
+			name: "gate_drops_timing_warn_only",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only=false")
+			}),
+			want: `benchgate -timing-warn-only="false", want "true"`,
+		},
+		{
+			name: "gate_drops_required_signal",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-require-signals=traces,logs,metrics", "-require-signals=traces,logs")
+			}),
+			want: `missing required signal "metrics"`,
 		},
 	}
 

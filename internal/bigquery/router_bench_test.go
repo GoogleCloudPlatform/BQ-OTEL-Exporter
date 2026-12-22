@@ -6,15 +6,21 @@ package bigquery
 import (
 	"context"
 	"fmt"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type churnTrackingStream struct {
@@ -109,7 +115,13 @@ func recordAtomicMax(dst *atomic.Int64, val int64) {
 // same-key churn so the closingCount and <=1 live writer per key invariants are
 // actively exercised.
 func TestDynamicRoutingChurn1000TenantsNoLeak(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"))
+	defer goleak.VerifyNone(
+		t,
+		goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"),
+		// managedwriter delays canceling a connection's previous context for a
+		// fixed 20 s grace period even on initial open; matches package_test.go.
+		goleak.IgnoreAnyFunction("cloud.google.com/go/bigquery/storage/managedwriter.(*connection).getStream.func1"),
+	)
 
 	t.Run("1200_transient_tenants", func(t *testing.T) {
 		runDynamicRoutingChurnCase(t, churnCaseConfig{
@@ -137,6 +149,253 @@ func TestDynamicRoutingChurn1000TenantsNoLeak(t *testing.T) {
 			appendTimeout:   30 * time.Second,
 		})
 	})
+
+	t.Run("instrumented_client_teardown", func(t *testing.T) {
+		runDynamicRoutingClientTeardownChurn(t)
+	})
+}
+
+type churnTrackingNetConn struct {
+	net.Conn
+	closed      atomic.Bool
+	liveConns   *atomic.Int64
+	closedConns *atomic.Int64
+}
+
+func (c *churnTrackingNetConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.liveConns.Add(-1)
+		c.closedConns.Add(1)
+	}
+	return c.Conn.Close()
+}
+
+// runDynamicRoutingClientTeardownChurn drives a bounded Router using real
+// per-destination managedwriter.Clients (via RouterOptions.NewClient and
+// default NewWriter) against an in-process Storage Write gRPC server over
+// bufconn, verifying that LRU eviction, idle-TTL expiration, and Router
+// shutdown each tear down their underlying client connections and cancel
+// destination client contexts with zero leaks.
+func runDynamicRoutingClientTeardownChurn(t *testing.T) {
+	t.Helper()
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+
+	const (
+		maxDestinations = 4
+		streamPoolSize  = 2
+		totalTenants    = 24
+		passes          = 2
+		workers         = 4
+	)
+
+	lis := bufconn.Listen(1 << 20)
+	backend := &storageWriteFake{}
+	server := grpc.NewServer()
+	storagepb.RegisterBigQueryWriteServer(server, backend)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = server.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = lis.Close()
+		<-served
+	})
+
+	var (
+		clientsCreated     atomic.Int64
+		clientCtxsCanceled atomic.Int64
+		totalConnsDialed   atomic.Int64
+		liveConns          atomic.Int64
+		maxLiveConns       atomic.Int64
+		totalConnsClosed   atomic.Int64
+
+		maxObservedStreams atomic.Int64
+		maxObservedLen     atomic.Int64
+	)
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Unix(1_700_000_000, 0)
+	)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	desc := benchmarkSpansDescriptor(t)
+	rows := makeBenchSerializedRows(2, 128)
+
+	r := NewRouter(context.Background(), nil, RouterOptions{
+		Base: WriterOptions{
+			Signal:              "spans",
+			Descriptor:          desc,
+			MaxRequestBytes:     64 * 1024,
+			MaxInflightRequests: 8,
+			MaxInflightBytes:    64 * 1024 * 1024,
+			StreamPoolSize:      streamPoolSize,
+			TraceID:             "bq-otel-churn-client",
+		},
+		MaxDestinations: maxDestinations,
+		IdleTTL:         30 * time.Second,
+		SweepInterval:   5 * time.Millisecond,
+		Now:             getNow,
+		NewClient: func(clientCtx context.Context, dest DestinationKey) (*managedwriter.Client, error) {
+			c, err := managedwriter.NewClient(
+				clientCtx,
+				dest.Project,
+				option.WithEndpoint("passthrough:///router-churn-client-teardown"),
+				option.WithoutAuthentication(),
+				option.WithGRPCConnectionPool(1),
+				option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+				option.WithGRPCDialOption(grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+					rawConn, dialErr := lis.DialContext(dialCtx)
+					if dialErr != nil {
+						return nil, dialErr
+					}
+					totalConnsDialed.Add(1)
+					cur := liveConns.Add(1)
+					recordAtomicMax(&maxLiveConns, cur)
+					return &churnTrackingNetConn{
+						Conn:        rawConn,
+						liveConns:   &liveConns,
+						closedConns: &totalConnsClosed,
+					}, nil
+				})),
+			)
+			if err != nil {
+				return nil, err
+			}
+			clientsCreated.Add(1)
+			context.AfterFunc(clientCtx, func() {
+				clientCtxsCanceled.Add(1)
+			})
+			return c, nil
+		},
+	})
+	// LIFO cleanup ensures the router and its janitor stop before server.Stop()
+	// even if an assertion fails mid-test.
+	t.Cleanup(func() {
+		_ = r.Close()
+	})
+
+	keys := make([]DestinationKey, totalTenants)
+	for i := range totalTenants {
+		keys[i] = DestinationKey{
+			Project: fmt.Sprintf("client-tenant-%02d", i),
+			Dataset: "otel",
+			Table:   "otel_spans",
+		}
+	}
+
+	totalJobs := totalTenants * passes
+	jobs := make(chan DestinationKey, totalJobs)
+	for pass := range passes {
+		if pass%2 == 0 {
+			for _, k := range keys {
+				jobs <- k
+			}
+		} else {
+			for i := totalTenants - 1; i >= 0; i-- {
+				jobs <- keys[i]
+			}
+		}
+	}
+	close(jobs)
+
+	var (
+		appendedCount atomic.Int64
+		errOnce       sync.Once
+		firstErr      error
+		wg            sync.WaitGroup
+	)
+	appendCtx, cancelAppend := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelAppend()
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for dest := range jobs {
+				out := r.Append(appendCtx, dest, rows)
+				if out.Err != nil || out.AcknowledgedRows != len(rows) {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
+							dest.TableID(), out, len(rows))
+					})
+					continue
+				}
+				appendedCount.Add(1)
+				recordAtomicMax(&maxObservedStreams, int64(r.ActiveStreamCount()))
+				recordAtomicMax(&maxObservedLen, int64(r.Len()))
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.NoError(t, firstErr)
+	assert.Equal(t, int64(totalJobs), appendedCount.Load(), "every client-backed churn append must succeed")
+	assert.LessOrEqual(t, maxObservedLen.Load(), int64(maxDestinations),
+		"Router.Len must never exceed max_destinations")
+	assert.LessOrEqual(t, maxObservedStreams.Load(), int64(maxDestinations*streamPoolSize),
+		"ActiveStreamCount must never exceed max_destinations * stream_pool_size")
+	assert.GreaterOrEqual(t, clientsCreated.Load(), int64(totalTenants),
+		"each churned tenant must dial at least one destination client")
+	assert.GreaterOrEqual(t, totalConnsDialed.Load(), int64(totalTenants),
+		"each churned tenant must establish at least one gRPC connection")
+	assert.Equal(t, maxDestinations, r.Len(),
+		"resident destinations must remain cached while virtual clock is stationary")
+	assert.Greater(t, totalConnsClosed.Load(), int64(0),
+		"LRU eviction during churn must close evicted destination client connections before shutdown")
+	assert.Greater(t, clientCtxsCanceled.Load(), int64(0),
+		"LRU eviction during churn must cancel evicted destination client contexts before shutdown")
+
+	// Phase 2: Advance virtual time past IdleTTL so the janitor deterministically
+	// expires the remaining resident destinations and tears down every client.
+	advance(31 * time.Second)
+	require.Eventually(t, func() bool {
+		return r.Len() == 0 &&
+			r.ActiveStreamCount() == 0 &&
+			liveConns.Load() == 0 &&
+			totalConnsClosed.Load() == totalConnsDialed.Load() &&
+			clientCtxsCanceled.Load() == clientsCreated.Load()
+	}, 5*time.Second, 15*time.Millisecond,
+		"idle-TTL expiration must tear down all resident destination clients (len=%d streams=%d liveConns=%d closed=%d/%d canceled=%d/%d)",
+		r.Len(), r.ActiveStreamCount(), liveConns.Load(), totalConnsClosed.Load(), totalConnsDialed.Load(), clientCtxsCanceled.Load(), clientsCreated.Load())
+
+	// Phase 3: With virtual time held stationary (so IdleTTL cannot race),
+	// re-open one resident destination right before shutdown to verify
+	// Router.CloseContext exclusively tears down active resident clients.
+	clientsBeforeShutdown := clientsCreated.Load()
+	shutdownDest := DestinationKey{Project: "client-tenant-shutdown", Dataset: "otel", Table: "otel_spans"}
+	out := r.Append(appendCtx, shutdownDest, rows)
+	require.NoError(t, out.Err)
+	require.Equal(t, len(rows), out.AcknowledgedRows)
+	assert.Equal(t, 1, r.Len())
+	assert.Equal(t, int64(1), clientsCreated.Load()-clientsBeforeShutdown)
+	assert.GreaterOrEqual(t, liveConns.Load(), int64(1))
+
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelClose()
+	require.NoError(t, r.CloseContext(closeCtx))
+
+	assert.Equal(t, 0, r.Len(), "Router.Len must be 0 after CloseContext")
+	assert.Equal(t, 0, r.ActiveStreamCount(), "ActiveStreamCount must be 0 after CloseContext")
+	require.Eventually(t, func() bool {
+		return liveConns.Load() == 0 &&
+			totalConnsClosed.Load() == totalConnsDialed.Load() &&
+			clientCtxsCanceled.Load() == clientsCreated.Load()
+	}, 5*time.Second, 15*time.Millisecond,
+		"Router.CloseContext must close all destination client connections (liveConns=%d closed=%d/%d canceled=%d/%d)",
+		liveConns.Load(), totalConnsClosed.Load(), totalConnsDialed.Load(), clientCtxsCanceled.Load(), clientsCreated.Load())
+	assert.LessOrEqual(t, maxLiveConns.Load(), int64(maxDestinations*streamPoolSize+workers),
+		"live gRPC connections must stay bounded during churn")
 }
 
 type churnCaseConfig struct {
