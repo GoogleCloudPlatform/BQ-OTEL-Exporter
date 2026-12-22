@@ -2000,6 +2000,18 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		}
 		return direct
 	}
+	minDuration := func(fn func()) time.Duration {
+		var best time.Duration
+		for trial := range 5 {
+			t0 := time.Now()
+			fn()
+			d := time.Since(t0)
+			if trial == 0 || d < best {
+				best = d
+			}
+		}
+		return best
+	}
 
 	t.Run("1_http_header_iap_jwt_assertion_and_leaf_suffixes", func(t *testing.T) {
 		t.Parallel()
@@ -3286,40 +3298,39 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			assertParity(t, "comma_before_eq_splits", "level=info password=sec_val,a=1\n", nil, []string{"sec_val"}, nil, "level=info password=[REDACTED],a=1")
 			assertParity(t, "eq_before_comma_keeps_whole_cred_token", "level=info password=k=sec_v_197,a=1\n", nil, []string{"sec_v_197", "a=1"}, nil, "level=info password=[REDACTED]")
 
-			smallTok := strings.Repeat("a,", 4000)
-			largeTok := strings.Repeat("a,", 32000)
-			_, _, _ = scanLogfmtUnquotedFieldEnd("password="+smallTok, "password", len("password="), false)
-			startSmall := time.Now()
-			for range 4 {
-				vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd("password="+smallTok, "password", len("password="), false)
-				if vEnd == 0 || nextIdx == 0 {
-					t.Fatalf("unexpected zero scan result")
-				}
+			smallIn := "password=" + strings.Repeat("a,", 4000)
+			largeIn := "password=" + strings.Repeat("a,", 32000)
+			if vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd(smallIn, "password", len("password="), false); vEnd == 0 || nextIdx == 0 {
+				t.Fatalf("unexpected zero scan result for small input")
 			}
-			durSmall := time.Since(startSmall)
-
-			startLarge := time.Now()
-			for range 4 {
-				vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd("password="+largeTok, "password", len("password="), false)
-				if vEnd == 0 || nextIdx == 0 {
-					t.Fatalf("unexpected zero scan result")
-				}
+			if vEnd, nextIdx, _ := scanLogfmtUnquotedFieldEnd(largeIn, "password", len("password="), false); vEnd == 0 || nextIdx == 0 {
+				t.Fatalf("unexpected zero scan result for large input")
 			}
-			durLarge := time.Since(startLarge)
-			t.Logf("scanLogfmtUnquotedFieldEnd comma-heavy: 4x(4k)=%v 4x(32k)=%v", durSmall, durLarge)
+			durSmall := minDuration(func() {
+				for range 4 {
+					_, _, _ = scanLogfmtUnquotedFieldEnd(smallIn, "password", len("password="), false)
+				}
+			})
+			durLarge := minDuration(func() {
+				for range 4 {
+					_, _, _ = scanLogfmtUnquotedFieldEnd(largeIn, "password", len("password="), false)
+				}
+			})
+			t.Logf("scanLogfmtUnquotedFieldEnd comma-heavy (min-of-5): 4x(4k)=%v 4x(32k)=%v", durSmall, durLarge)
 			maxLinear := max(80*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 1*time.Second {
 				t.Fatalf("scanLogfmtUnquotedFieldEnd exceeded linear bound: 4k=%v 32k=%v (max=%v)", durSmall, durLarge, maxLinear)
 			}
 
 			heavy50k := "level=info password=" + strings.Repeat("a,", 50000) + "a\n"
-			startFull := time.Now()
 			out50k := sanitizeCollectorDiagnosticsWithExporterID(heavy50k, nil, nil)
-			durFull := time.Since(startFull)
-			t.Logf("sanitizeCollectorDiagnosticsWithExporterID 50k commas: %v len=%d", durFull, len(out50k))
 			if strings.TrimSpace(out50k) != "level=info password=[REDACTED]" {
 				t.Fatalf("unexpected 50k comma output: %q", out50k)
 			}
+			durFull := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(heavy50k, nil, nil)
+			})
+			t.Logf("sanitizeCollectorDiagnosticsWithExporterID 50k commas (min-of-5): %v len=%d", durFull, len(out50k))
 			if durFull > 2*time.Second {
 				t.Fatalf("50k comma full sanitize exceeded linear bound: %v", durFull)
 			}
@@ -3331,23 +3342,23 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			}
 			smallAction := "credentials: open failed to load: " + strings.Repeat("permission denied: ", 500)
 			largeAction := "credentials: open failed to load: " + strings.Repeat("permission denied: ", 4000)
-			_ = hasPathOpWithRecognizedErrno(smallAction)
-			startSmall := time.Now()
-			for range 2 {
-				if hasPathOpWithRecognizedErrno(smallAction) {
-					t.Fatalf("expected action-prefix window to short-circuit false")
-				}
+			if hasPathOpWithRecognizedErrno(smallAction) {
+				t.Fatalf("expected action-prefix window to short-circuit false for small input")
 			}
-			durSmall := time.Since(startSmall)
-
-			startLarge := time.Now()
-			for range 2 {
-				if hasPathOpWithRecognizedErrno(largeAction) {
-					t.Fatalf("expected action-prefix window to short-circuit false")
-				}
+			if hasPathOpWithRecognizedErrno(largeAction) {
+				t.Fatalf("expected action-prefix window to short-circuit false for large input")
 			}
-			durLarge := time.Since(startLarge)
-			t.Logf("hasPathOpWithRecognizedErrno action prefix: 2x(500)=%v 2x(4000)=%v", durSmall, durLarge)
+			durSmall := minDuration(func() {
+				for range 2 {
+					_ = hasPathOpWithRecognizedErrno(smallAction)
+				}
+			})
+			durLarge := minDuration(func() {
+				for range 2 {
+					_ = hasPathOpWithRecognizedErrno(largeAction)
+				}
+			})
+			t.Logf("hasPathOpWithRecognizedErrno action prefix (min-of-5): 2x(500)=%v 2x(4000)=%v", durSmall, durLarge)
 			maxLinear := max(150*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 3*time.Second {
 				t.Fatalf("hasPathOpWithRecognizedErrno action-prefix exceeded linear bound: 500=%v 4000=%v (max=%v)", durSmall, durLarge, maxLinear)
@@ -3372,13 +3383,14 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			smallPayload := `msg="` + smallAction + "\"\n"
 			largePayload := `msg="` + largeAction + "\"\n"
 			_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
-			startSanSmall := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
-			durSanSmall := time.Since(startSanSmall)
-			startSanLarge := time.Now()
 			_ = sanitizeCollectorDiagnosticsWithExporterID(largePayload, nil, nil)
-			durSanLarge := time.Since(startSanLarge)
-			t.Logf("sanitizeCollectorDiagnosticsWithExporterID action prefix: 500=%v 4000=%v", durSanSmall, durSanLarge)
+			durSanSmall := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallPayload, nil, nil)
+			})
+			durSanLarge := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largePayload, nil, nil)
+			})
+			t.Logf("sanitizeCollectorDiagnosticsWithExporterID action prefix (min-of-5): 500=%v 4000=%v", durSanSmall, durSanLarge)
 			maxSan := max(200*time.Millisecond, 24*durSanSmall)
 			if durSanLarge > maxSan || durSanLarge > 4*time.Second {
 				t.Fatalf("full sanitize action-prefix exceeded linear bound: 500=%v 4000=%v (max=%v)", durSanSmall, durSanLarge, maxSan)
@@ -3388,32 +3400,27 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		t.Run("container_fail_budget_rejected_containers_linear_time", func(t *testing.T) {
 			assertParity(t, "rejected_container_still_redacts_trailing_secret", "level=info secret=[ a ]x password=tok_197 component=bq\n", nil, []string{"tok_197"}, nil, "level=info secret=[REDACTED] a ]x password=[REDACTED] component=bq")
 
-			smallLine := strings.Repeat("secret=[ a ", 200) + strings.Repeat("]x ", 200) + "\n"
-			largeLine := strings.Repeat("secret=[ a ", 1600) + strings.Repeat("]x ", 1600) + "\n"
-			minDuration := func(in string) (time.Duration, string) {
-				var best time.Duration
-				var out string
-				for trial := range 5 {
-					t0 := time.Now()
-					out = sanitizeCollectorDiagnosticsWithExporterID(in, nil, nil)
-					d := time.Since(t0)
-					if trial == 0 || d < best {
-						best = d
-					}
-				}
-				return best, out
+			const (
+				smallN = 400
+				largeN = 3200
+			)
+			smallLine := strings.Repeat("secret=[ a ", smallN) + strings.Repeat("]x ", smallN) + "\n"
+			largeLine := strings.Repeat("secret=[ a ", largeN) + strings.Repeat("]x ", largeN) + "\n"
+			outSmall := sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
+			outLarge := sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
+			if gotSmall, gotLarge := strings.Count(outSmall, "secret=[REDACTED]"), strings.Count(outLarge, "secret=[REDACTED]"); gotSmall != smallN || gotLarge != largeN {
+				t.Fatalf("unexpected rejected-container redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN, gotLarge, largeN)
 			}
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
-			_ = sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
-			durSmall, outSmall := minDuration(smallLine)
-			durLarge, outLarge := minDuration(largeLine)
-			if !strings.Contains(outSmall, "secret=[REDACTED]") || !strings.Contains(outLarge, "secret=[REDACTED]") {
-				t.Fatalf("expected rejected-container redaction in both outputs: small_len=%d large_len=%d", len(outSmall), len(outLarge))
-			}
-			t.Logf("rejected containers scaling (min-of-5): 200=%v 1600=%v", durSmall, durLarge)
+			durSmall := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallLine, nil, nil)
+			})
+			durLarge := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeLine, nil, nil)
+			})
+			t.Logf("rejected containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmall, largeN, durLarge)
 			maxLinear := max(100*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 2*time.Second {
-				t.Fatalf("rejected container scan exceeded linear bound: 200=%v 1600=%v (max=%v)", durSmall, durLarge, maxLinear)
+				t.Fatalf("rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
 			}
 		})
 
@@ -3513,17 +3520,16 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					if got := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)); got != wantSmall {
 						t.Fatalf("%s small mismatch (len=%d vs %d)", pat.name, len(got), len(wantSmall))
 					}
-					startSmall := time.Now()
-					_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
-					durSmall := time.Since(startSmall)
-
-					startLarge := time.Now()
-					gotLarge := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil))
-					durLarge := time.Since(startLarge)
-					if gotLarge != wantLarge {
-						t.Fatalf("%s large mismatch (len=%d vs %d)", pat.name, len(gotLarge), len(wantLarge))
+					if got := strings.TrimSpace(sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)); got != wantLarge {
+						t.Fatalf("%s large mismatch (len=%d vs %d)", pat.name, len(got), len(wantLarge))
 					}
-					t.Logf("%s scaling: %d=%v %d=%v", pat.name, pat.small, durSmall, pat.large, durLarge)
+					durSmall := minDuration(func() {
+						_ = sanitizeCollectorDiagnosticsWithExporterID(smallIn, nil, nil)
+					})
+					durLarge := minDuration(func() {
+						_ = sanitizeCollectorDiagnosticsWithExporterID(largeIn, nil, nil)
+					})
+					t.Logf("%s scaling (min-of-5): %d=%v %d=%v", pat.name, pat.small, durSmall, pat.large, durLarge)
 					maxLinear := max(100*time.Millisecond, 24*durSmall)
 					if durLarge > maxLinear || durLarge > 3*time.Second {
 						t.Fatalf("%s 8x linear bound exceeded: %d=%v %d=%v (max=%v)", pat.name, pat.small, durSmall, pat.large, durLarge, maxLinear)
@@ -3599,19 +3605,27 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			wantCompactBadDelim := strings.Repeat("secret=[REDACTED] ", 400) + "client_secret=[REDACTED]"
 			assertParity(t, "compact_non_ws_rejected_delim_containers_preserve_budget", compactBadDelim400, nil, []string{"sec_after"}, nil, wantCompactBadDelim)
 
-			smallWS := strings.Repeat("secret=[ a ", 200) + strings.Repeat("]x ", 200) + "\n"
-			largeWS := strings.Repeat("secret=[ a ", 1600) + strings.Repeat("]x ", 1600) + "\n"
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
-			startSmall := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
-			durSmall := time.Since(startSmall)
-			startLarge := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(largeWS, nil, nil)
-			durLarge := time.Since(startLarge)
-			t.Logf("rejected ws containers scaling: 200=%v 1600=%v", durSmall, durLarge)
+			const (
+				smallN = 400
+				largeN = 3200
+			)
+			smallWS := strings.Repeat("secret=[ a ", smallN) + strings.Repeat("]x ", smallN) + "\n"
+			largeWS := strings.Repeat("secret=[ a ", largeN) + strings.Repeat("]x ", largeN) + "\n"
+			outSmall := sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
+			outLarge := sanitizeCollectorDiagnosticsWithExporterID(largeWS, nil, nil)
+			if gotSmall, gotLarge := strings.Count(outSmall, "secret=[REDACTED]"), strings.Count(outLarge, "secret=[REDACTED]"); gotSmall != smallN || gotLarge != largeN {
+				t.Fatalf("unexpected rejected-ws redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN, gotLarge, largeN)
+			}
+			durSmall := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallWS, nil, nil)
+			})
+			durLarge := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeWS, nil, nil)
+			})
+			t.Logf("rejected ws containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmall, largeN, durLarge)
 			maxLinear := max(100*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 2*time.Second {
-				t.Fatalf("rejected ws container scan exceeded linear bound: 200=%v 1600=%v (max=%v)", durSmall, durLarge, maxLinear)
+				t.Fatalf("rejected ws container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
 			}
 		})
 	})
@@ -3673,19 +3687,27 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		t.Run("container_fail_budget_comma_split_containers_linear_time", func(t *testing.T) {
 			assertParity(t, "comma_container_with_secret_still_redacts", "jwt=[,secret_tok_197,]x password=pw_after_197\n", nil, []string{"secret_tok_197", "pw_after_197"}, nil, "")
 
-			smallComma := strings.Repeat("jwt=[,", 125) + strings.Repeat("]x", 125) + "\n"
-			largeComma := strings.Repeat("jwt=[,", 1000) + strings.Repeat("]x", 1000) + "\n"
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
-			startSmall := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
-			durSmall := time.Since(startSmall)
-			startLarge := time.Now()
-			_ = sanitizeCollectorDiagnosticsWithExporterID(largeComma, nil, nil)
-			durLarge := time.Since(startLarge)
-			t.Logf("rejected comma containers scaling: 125=%v 1000=%v", durSmall, durLarge)
+			const (
+				smallN = 400
+				largeN = 3200
+			)
+			smallComma := strings.Repeat("jwt=[,", smallN) + strings.Repeat("]x", smallN) + "\n"
+			largeComma := strings.Repeat("jwt=[,", largeN) + strings.Repeat("]x", largeN) + "\n"
+			outSmall := sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
+			outLarge := sanitizeCollectorDiagnosticsWithExporterID(largeComma, nil, nil)
+			if gotSmall, gotLarge := strings.Count(outSmall, "jwt=[REDACTED]"), strings.Count(outLarge, "jwt=[REDACTED]"); gotSmall != smallN || gotLarge != largeN {
+				t.Fatalf("unexpected rejected-comma redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN, gotLarge, largeN)
+			}
+			durSmall := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallComma, nil, nil)
+			})
+			durLarge := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeComma, nil, nil)
+			})
+			t.Logf("rejected comma containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmall, largeN, durLarge)
 			maxLinear := max(100*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 2*time.Second {
-				t.Fatalf("rejected comma container scan exceeded linear bound: 125=%v 1000=%v (max=%v)", durSmall, durLarge, maxLinear)
+				t.Fatalf("rejected comma container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
 			}
 		})
 
