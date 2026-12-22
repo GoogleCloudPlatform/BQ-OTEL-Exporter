@@ -79,17 +79,34 @@ func isScheduleOrPushMainCondition(v any, benchStepID string) bool {
 	}
 }
 
+type benchFuzzRunDefaults struct {
+	Run struct {
+		Shell string `yaml:"shell"`
+	} `yaml:"run"`
+}
+
+func checkBenchFuzzRunDefaults(scope string, defaults benchFuzzRunDefaults) error {
+	if shell := strings.TrimSpace(defaults.Run.Shell); shell != "" && shell != "bash" {
+		return fmt.Errorf("%s %s defaults.run.shell = %q, want empty (default bash) or \"bash\"", benchFuzzWorkflowPath, scope, defaults.Run.Shell)
+	}
+	return nil
+}
+
 // checkBenchFuzzBenchArtifactUpload verifies that .github/workflows/bench-fuzz.yml
-// retains minimal read-only permissions, writes ${RUNNER_TEMP}/bench-head.txt in
-// jobs.bench, and uploads that file via a SHA-pinned actions/upload-artifact
-// step strictly on schedule and push-to-main runs with 30-day retention and
+// retains minimal read-only permissions, does not override defaults.run.shell
+// away from bash, writes ${RUNNER_TEMP}/bench-head.txt in jobs.bench with
+// active top-level pipefail protection (so tee cannot mask benchmark failures),
+// and uploads that file via a SHA-pinned actions/upload-artifact step strictly
+// on schedule and push-to-main runs with 30-day retention and
 // if-no-files-found: error.
 func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	var wf struct {
-		On          any               `yaml:"on"`
-		Permissions map[string]string `yaml:"permissions"`
+		On          any                  `yaml:"on"`
+		Permissions map[string]string    `yaml:"permissions"`
+		Defaults    benchFuzzRunDefaults `yaml:"defaults"`
 		Jobs        map[string]struct {
-			Steps []ciWorkflowStep `yaml:"steps"`
+			Defaults benchFuzzRunDefaults `yaml:"defaults"`
+			Steps    []ciWorkflowStep     `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
@@ -101,9 +118,15 @@ func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
 		return fmt.Errorf("%s permissions = %v, want strictly contents: read", benchFuzzWorkflowPath, wf.Permissions)
 	}
+	if err := checkBenchFuzzRunDefaults("workflow", wf.Defaults); err != nil {
+		return err
+	}
 	benchJob, ok := wf.Jobs["bench"]
 	if !ok {
 		return fmt.Errorf("%s is missing jobs.bench", benchFuzzWorkflowPath)
+	}
+	if err := checkBenchFuzzRunDefaults("jobs.bench", benchJob.Defaults); err != nil {
+		return err
 	}
 
 	var fuzzUploadUses string
@@ -137,9 +160,13 @@ func checkBenchFuzzBenchArtifactUpload(raw string) error {
 	if runBenchIdx < 0 {
 		return fmt.Errorf("%s jobs.bench missing benchmark step writing ${RUNNER_TEMP}/bench-head.txt", benchFuzzWorkflowPath)
 	}
-	benchStepID := strings.TrimSpace(benchJob.Steps[runBenchIdx].ID)
+	benchStep := benchJob.Steps[runBenchIdx]
+	benchStepID := strings.TrimSpace(benchStep.ID)
 	if benchStepID == "" {
 		return fmt.Errorf("%s jobs.bench benchmark step must set id so upload-artifact can gate on its outcome", benchFuzzWorkflowPath)
+	}
+	if err := checkRunBenchStepPipefail(benchStep); err != nil {
+		return fmt.Errorf("%s jobs.bench benchmark step: %w", benchFuzzWorkflowPath, err)
 	}
 	if uploadIdx < 0 {
 		return fmt.Errorf("%s jobs.bench missing actions/upload-artifact step for %s", benchFuzzWorkflowPath, benchFuzzArtifactPath)
@@ -198,6 +225,84 @@ func isRunBenchStepNode(step *yaml.Node) bool {
 	step = resolveYAMLAliasReadOnly(step)
 	run, ok := yamlMapLookup(step, "run")
 	return ok && run != nil && isRunBenchStepRun(run.Value)
+}
+
+func isActiveSetPipefailCommand(cmd string) bool {
+	if idx := strings.Index(cmd, " #"); idx >= 0 {
+		cmd = strings.TrimSpace(cmd[:idx])
+	}
+	if strings.ContainsAny(cmd, ";|&()") {
+		return false
+	}
+	fields := strings.Fields(cmd)
+	if len(fields) < 3 || fields[0] != "set" {
+		return false
+	}
+	enables := false
+	for i := 1; i < len(fields); i++ {
+		tok := fields[i]
+		if tok == "--" || tok == "-" {
+			break
+		}
+		if strings.HasPrefix(tok, "+") {
+			return false
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) >= 2 && tok[len(tok)-1] == 'o' {
+			if i+1 < len(fields) && fields[i+1] == "pipefail" {
+				enables = true
+				i++
+			}
+		}
+	}
+	return enables
+}
+
+func checkRunBenchStepPipefail(step ciWorkflowStep) error {
+	if shell := strings.TrimSpace(step.Shell); shell != "" && shell != "bash" {
+		return fmt.Errorf("shell = %q, want empty (default bash) or \"bash\"", step.Shell)
+	}
+	if continueOnErrorSet(step.ContinueOnError) {
+		return errors.New("must not set continue-on-error")
+	}
+	cmds := benchFuzzLogicalShellCommands(step.Run)
+	// Require pipefail to be enabled as the first top-level statement so it
+	// cannot be buried inside a PR-only if branch, function, or heredoc.
+	pipefailActive := len(cmds) > 0 && isActiveSetPipefailCommand(cmds[0])
+	sawBenchWrite := false
+	for _, cmd := range cmds {
+		if shellDisablePipefailRE.MatchString(cmd) {
+			return fmt.Errorf("must not disable pipefail: %s", cmd)
+		}
+		if shellDisableErrRE.MatchString(cmd) {
+			return fmt.Errorf("must not disable errexit: %s", cmd)
+		}
+		if isRunBenchStepRun(cmd) {
+			if shellOrOpRE.MatchString(cmd) {
+				return fmt.Errorf("must not suppress benchmark failure with ||: %s", cmd)
+			}
+			if strings.Contains(cmd, "|") && !pipefailActive {
+				return errors.New(`missing active "set -o pipefail" before piped benchmark command`)
+			}
+			sawBenchWrite = true
+		}
+	}
+	if !sawBenchWrite {
+		return errors.New("missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt")
+	}
+	return nil
+}
+
+func yamlReplaceStepRunChecked(t *testing.T, step *yaml.Node, old, replacement string) {
+	t.Helper()
+	runNode := yamlMustMapValue(t, step, "run")
+	if !strings.Contains(runNode.Value, old) {
+		t.Fatalf("step run does not contain %q", old)
+	}
+	next := strings.ReplaceAll(runNode.Value, old, replacement)
+	if next == runNode.Value {
+		t.Fatalf("replacing %q with %q produced a no-op mutation", old, replacement)
+	}
+	runNode.Value = next
 }
 
 func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
@@ -266,6 +371,215 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 				yamlDeleteMapKey(step, "id")
 			}),
 			want: "benchmark step must set id",
+		},
+		{
+			name: "run_benchmarks_missing_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.Replace(runNode.Value, "set -o pipefail\n", "", 1)
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_commented_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.Replace(runNode.Value, "set -o pipefail", "# set -o pipefail", 1)
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_set_e_only",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.Replace(runNode.Value, "set -o pipefail", "set -e", 1)
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_disables_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +o pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "run_benchmarks_continue_on_error",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlSetMapScalarChecked(t, step, "continue-on-error", "!!bool", "true")
+			}),
+			want: "must not set continue-on-error",
+		},
+		{
+			name: "run_benchmarks_or_true",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, `tee "${RUNNER_TEMP}/bench-head.txt"`, `tee "${RUNNER_TEMP}/bench-head.txt" || true`)
+			}),
+			want: "must not suppress benchmark failure with ||",
+		},
+		{
+			name: "run_benchmarks_set_plus_e",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +e\n")
+			}),
+			want: "must not disable errexit",
+		},
+		{
+			name: "run_benchmarks_set_plus_o_errexit",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +o errexit\n")
+			}),
+			want: "must not disable errexit",
+		},
+		{
+			name: "run_benchmarks_set_plus_ue",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +ue\n")
+			}),
+			want: "must not disable errexit",
+		},
+		{
+			name: "run_benchmarks_set_plus_eo_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +eo pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "run_benchmarks_set_plus_euo_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nset +euo pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "run_benchmarks_shopt_uo_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nshopt -uo pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "run_benchmarks_shopt_u_o_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "set -o pipefail\nshopt -u -o pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "run_benchmarks_commented_out_bench_command",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "go test -run='^$' -bench=.", "# go test -run='^$' -bench=.")
+			}),
+			want: "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt",
+		},
+		{
+			name: "run_benchmarks_pipe_stderr_without_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|& tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_tight_pipe_without_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_double_space_pipe_without_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|  tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_tab_pipe_without_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\ttee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_multiline_pipe_without_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "| tee", "|\n  tee")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_pipefail_only_in_pr_if_branch",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail\n", "")
+				yamlReplaceStepRunChecked(t, step, "COUNT=6", "set -o pipefail\n  COUNT=6")
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "workflow_defaults_run_shell_sh",
+			wf: mutateWorkflowRootYAML(t, raw, func(t *testing.T, root *yaml.Node) {
+				yamlSetJobDefaultRunScalarChecked(t, root, "shell", "!!str", "sh")
+			}),
+			want: "workflow defaults.run.shell",
+		},
+		{
+			name: "job_defaults_run_shell_custom_bash",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				yamlSetJobDefaultRunScalarChecked(t, jobNode, "shell", "!!str", "bash {0}")
+			}),
+			want: "jobs.bench defaults.run.shell",
+		},
+		{
+			name: "run_benchmarks_pipefail_in_subshell",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.Replace(runNode.Value, "set -o pipefail", "(set -o pipefail)", 1)
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_pipefail_after_tee",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.Replace(runNode.Value, "set -o pipefail\n", "", 1) + "\nset -o pipefail\n"
+			}),
+			want: `missing active "set -o pipefail"`,
+		},
+		{
+			name: "run_benchmarks_non_bash_shell",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlSetMapScalarChecked(t, step, "shell", "!!str", "sh")
+			}),
+			want: `want empty (default bash) or "bash"`,
 		},
 		{
 			name: "allows_pull_request",
@@ -382,6 +696,9 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 
 	for _, tc := range mutants {
 		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			if tc.wf == raw {
+				t.Fatalf("mutant %q produced no change to workflow YAML", tc.name)
+			}
 			err := checkBenchFuzzBenchArtifactUpload(tc.wf)
 			if err == nil {
 				t.Fatalf("checkBenchFuzzBenchArtifactUpload accepted mutant %q", tc.name)
@@ -408,9 +725,25 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 				yamlSetMapScalarChecked(t, step, "if", "!!str", "steps.run-benchmarks.outcome == 'success' && !cancelled() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'schedule')")
 			}),
 		},
+		{
+			name: "run_benchmarks_set_euo_pipefail",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				_, step, _ := yamlFindJobStep(t, jobNode, "bench", isRunBenchStepNode)
+				yamlReplaceStepRunChecked(t, step, "set -o pipefail", "set -euo pipefail")
+			}),
+		},
+		{
+			name: "job_defaults_run_shell_bash",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				yamlSetJobDefaultRunScalarChecked(t, jobNode, "shell", "!!str", "bash")
+			}),
+		},
 	}
 	for _, tc := range variants {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
+			if tc.wf == raw {
+				t.Fatalf("variant %q produced no change to workflow YAML", tc.name)
+			}
 			if err := checkBenchFuzzBenchArtifactUpload(tc.wf); err != nil {
 				t.Fatalf("checkBenchFuzzBenchArtifactUpload rejected variant %q: %v", tc.name, err)
 			}
@@ -425,36 +758,66 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 
 const (
 	benchFuzzRoutingGateStepName = "Enforce routing-disabled benchmark budget"
+	benchFuzzRoutingGateCSVPath  = "${RUNNER_TEMP}/bench-routing-gate.csv"
 	benchstatPinnedVersionRE     = `^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$`
 )
 
 var (
-	benchstatVersionRE = regexp.MustCompile(benchstatPinnedVersionRE)
-	plainDecimalRE     = regexp.MustCompile(`^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`)
-	plainPosIntRE      = regexp.MustCompile(`^[1-9][0-9]*$`)
-	zeroDecimalRE      = regexp.MustCompile(`^0(?:\.0+)?$`)
-	shellOrOpRE        = regexp.MustCompile(`\|\|`)
-	shellExitZeroRE    = regexp.MustCompile(`(^|[;&|(\s])exit\s+0($|[;&|)\s])`)
-	shellDisableErrRE  = regexp.MustCompile(`(^|[;&|(\s])set\s+\+e($|[;&|)\s])`)
+	benchstatVersionRE     = regexp.MustCompile(benchstatPinnedVersionRE)
+	plainDecimalRE         = regexp.MustCompile(`^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$`)
+	plainPosIntRE          = regexp.MustCompile(`^[1-9][0-9]*$`)
+	zeroDecimalRE          = regexp.MustCompile(`^0(?:\.0+)?$`)
+	shellOrOpRE            = regexp.MustCompile(`\|\|`)
+	shellExitZeroRE        = regexp.MustCompile(`(^|[;&|(\s])exit\s+0($|[;&|)\s])`)
+	shellDisableErrRE      = regexp.MustCompile(`(^|[;&|(\s])(?:set\s+(?:[^#\n]*\s)?(?:\+[A-Za-z]*e[A-Za-z]*($|[;&|)\s#])|\+[A-Za-z]*o\s+errexit($|[;&|)\s#]))|shopt\s+(?:[^#\n]*\s)?(?:-uo|-ou|-u\s+-o|-o\s+-u)\s+(?:[^#\n]*\s)?errexit($|[;&|)\s#]))`)
+	shellDisablePipefailRE = regexp.MustCompile(`(^|[;&|(\s])(?:set\s+(?:[^#\n]*\s)?\+[A-Za-z]*o\s+pipefail($|[;&|)\s#])|shopt\s+(?:[^#\n]*\s)?(?:-uo|-ou|-u\s+-o|-o\s+-u)\s+(?:[^#\n]*\s)?pipefail($|[;&|)\s#]))`)
+	// benchgateKnownFlags mirrors the exact 11 flags registered in
+	// tools/internal/benchgate/main.go:parseFlags.
+	benchgateKnownFlags = map[string]bool{
+		"input":            true,
+		"base-col":         true,
+		"cand-col":         true,
+		"min-samples":      true,
+		"max-ns-pct":       true,
+		"timing-warn-only": true,
+		"max-extra-allocs": true,
+		"min-benchmarks":   true,
+		"require-prefix":   true,
+		"require-signals":  true,
+		"summary":          true,
+	}
+	benchgateAllowedSignals = map[string]bool{
+		"traces":  true,
+		"logs":    true,
+		"metrics": true,
+	}
 )
 
 // benchFuzzLogicalShellCommands strips full-line comments and joins
-// backslash-continued lines into logical shell statements for structural
-// command inspection.
+// backslash-continued and trailing-pipe-continued lines into logical shell
+// statements for structural command inspection.
 func benchFuzzLogicalShellCommands(script string) []string {
 	rawLines := strings.Split(strings.ReplaceAll(script, "\r\n", "\n"), "\n")
 	var (
-		cmds []string
-		cur  strings.Builder
+		cmds           []string
+		cur            strings.Builder
+		continuingPipe bool
 	)
 	for _, line := range rawLines {
 		trimmed := strings.TrimSpace(line)
-		if cur.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
+		if (cur.Len() == 0 || continuingPipe) && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
 			continue
 		}
+		continuingPipe = false
 		if strings.HasSuffix(trimmed, `\`) {
 			cur.WriteString(strings.TrimSpace(strings.TrimSuffix(trimmed, `\`)))
 			cur.WriteByte(' ')
+			continue
+		}
+		if strings.HasSuffix(trimmed, "|&") || (strings.HasSuffix(trimmed, "|") && !strings.HasSuffix(trimmed, "||")) {
+			cur.WriteString(trimmed)
+			cur.WriteByte(' ')
+			continuingPipe = true
 			continue
 		}
 		cur.WriteString(trimmed)
@@ -467,6 +830,58 @@ func benchFuzzLogicalShellCommands(script string) []string {
 	return cmds
 }
 
+// splitBenchgateCommandWords performs quote-aware shell word splitting so
+// quoted spaces inside flag values (such as -require-signals="traces, ,logs,metrics")
+// stay attached to their flag instead of splitting into spurious tokens.
+func splitBenchgateCommandWords(cmd string) ([]string, error) {
+	var (
+		words    []string
+		cur      strings.Builder
+		inSingle bool
+		inDouble bool
+		inWord   bool
+	)
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(ch)
+			}
+		case inDouble:
+			if ch == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(ch)
+			}
+		case ch == '\'':
+			inSingle = true
+			inWord = true
+		case ch == '"':
+			inDouble = true
+			inWord = true
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
+			if inWord {
+				words = append(words, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteByte(ch)
+			inWord = true
+		}
+	}
+	if inSingle || inDouble {
+		return nil, fmt.Errorf("unterminated quote in benchgate command: %s", cmd)
+	}
+	if inWord {
+		words = append(words, cur.String())
+	}
+	return words, nil
+}
+
 func checkBenchgateCommandFlags(cmd string) error {
 	// Reject any command chaining/redirection/subshell bypass on the gate line.
 	for _, bad := range []string{"||", "&&", ";", "|", "`", "$("} {
@@ -474,18 +889,36 @@ func checkBenchgateCommandFlags(cmd string) error {
 			return fmt.Errorf("benchgate command must not chain or suppress exit status with %q: %s", bad, cmd)
 		}
 	}
-	fields := strings.Fields(cmd)
+	fields, err := splitBenchgateCommandWords(cmd)
+	if err != nil {
+		return err
+	}
 	if len(fields) < 4 || fields[0] != "go" || fields[1] != "run" || fields[2] != "./tools/internal/benchgate" {
 		return fmt.Errorf("unexpected benchgate invocation %q", cmd)
 	}
 	seen := make(map[string]string, len(fields))
 	for i := 3; i < len(fields); i++ {
 		tok := fields[i]
+		if tok == "-" || tok == "--" {
+			return fmt.Errorf("unexpected flag terminator %q in benchgate command", tok)
+		}
 		if !strings.HasPrefix(tok, "-") {
 			return fmt.Errorf("unexpected positional token %q in benchgate command", tok)
 		}
+		if strings.HasPrefix(tok, "---") {
+			return fmt.Errorf("bad flag syntax %q in benchgate command", tok)
+		}
 		flagTok := strings.TrimPrefix(strings.TrimPrefix(tok, "-"), "-")
 		name, val, hasEq := strings.Cut(flagTok, "=")
+		if name == "" {
+			return fmt.Errorf("bad flag syntax %q in benchgate command", tok)
+		}
+		if !benchgateKnownFlags[name] {
+			return fmt.Errorf("unknown benchgate flag -%s in benchgate command", name)
+		}
+		if name == "timing-warn-only" && !hasEq {
+			return errors.New("benchgate flag -timing-warn-only must use explicit =true or =false syntax")
+		}
 		if !hasEq {
 			if i+1 >= len(fields) {
 				return fmt.Errorf("flag -%s missing value in benchgate command", name)
@@ -493,11 +926,21 @@ func checkBenchgateCommandFlags(cmd string) error {
 			i++
 			val = fields[i]
 		}
-		val = strings.Trim(val, `"'`)
 		if prev, dup := seen[name]; dup {
 			return fmt.Errorf("duplicate benchgate flag -%s (previous=%q, next=%q)", name, prev, val)
 		}
 		seen[name] = val
+	}
+
+	inputPath, ok := seen["input"]
+	if !ok {
+		return errors.New("benchgate command missing -input")
+	}
+	if inputPath != benchFuzzRoutingGateCSVPath {
+		return fmt.Errorf("benchgate -input=%q, want %q", inputPath, benchFuzzRoutingGateCSVPath)
+	}
+	if summaryPath, hasSummary := seen["summary"]; hasSummary && strings.TrimSpace(summaryPath) == "" {
+		return errors.New("benchgate -summary must not be empty when set")
 	}
 
 	maxNsRaw, ok := seen["max-ns-pct"]
@@ -553,16 +996,30 @@ func checkBenchgateCommandFlags(cmd string) error {
 	if got := seen["require-prefix"]; got != "SingleDestinationRoutingDisabled" {
 		return fmt.Errorf("benchgate -require-prefix=%q, want \"SingleDestinationRoutingDisabled\"", got)
 	}
-	if got := seen["timing-warn-only"]; got != "true" {
-		return fmt.Errorf("benchgate -timing-warn-only=%q, want \"true\" (keep allocations blocking and timing warn-only on shared runners)", got)
+	timingWarnOnlyRaw, ok := seen["timing-warn-only"]
+	if !ok {
+		return errors.New(`benchgate command missing -timing-warn-only (want "true" or "false")`)
+	}
+	if timingWarnOnlyRaw != "true" && timingWarnOnlyRaw != "false" {
+		return fmt.Errorf(`benchgate -timing-warn-only=%q, want "true" or "false"`, timingWarnOnlyRaw)
 	}
 	reqSignalsRaw, ok := seen["require-signals"]
 	if !ok {
 		return errors.New("benchgate command missing -require-signals")
 	}
 	reqSignals := make(map[string]bool, 3)
-	for _, s := range strings.Split(reqSignalsRaw, ",") {
-		reqSignals[strings.TrimSpace(s)] = true
+	for _, rawSig := range strings.Split(reqSignalsRaw, ",") {
+		sig := strings.TrimSpace(rawSig)
+		if sig == "" {
+			return fmt.Errorf("benchgate -require-signals=%q contains an empty entry", reqSignalsRaw)
+		}
+		if !benchgateAllowedSignals[sig] {
+			return fmt.Errorf("benchgate -require-signals=%q contains unknown signal %q", reqSignalsRaw, sig)
+		}
+		if reqSignals[sig] {
+			return fmt.Errorf("benchgate -require-signals=%q contains duplicate signal %q", reqSignalsRaw, sig)
+		}
+		reqSignals[sig] = true
 	}
 	for _, wantSig := range []string{"traces", "logs", "metrics"} {
 		if !reqSignals[wantSig] {
@@ -575,23 +1032,32 @@ func checkBenchgateCommandFlags(cmd string) error {
 // checkBenchFuzzRoutingBenchmarkGate verifies that .github/workflows/bench-fuzz.yml
 // pins benchstat to an explicit version (never @latest), runs jobs.bench
 // unconditionally and fail-closed, alternates ABBA mode order across 6 samples
-// of BenchmarkSingleDestinationRoutingDisabled, and enforces < 2.0% ns/op and
-// 0 extra allocs/op via tools/internal/benchgate.
+// of BenchmarkSingleDestinationRoutingDisabled, and runs tools/internal/benchgate
+// with fail-closed 0 extra allocs/op and a < 2.0% sec/op threshold (warn-only
+// when -timing-warn-only=true, blocking when -timing-warn-only=false).
 func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 	var wf struct {
-		Jobs map[string]struct {
-			If              any               `yaml:"if"`
-			ContinueOnError any               `yaml:"continue-on-error"`
-			Env             map[string]string `yaml:"env"`
-			Steps           []ciWorkflowStep  `yaml:"steps"`
+		Defaults benchFuzzRunDefaults `yaml:"defaults"`
+		Jobs     map[string]struct {
+			If              any                  `yaml:"if"`
+			ContinueOnError any                  `yaml:"continue-on-error"`
+			Defaults        benchFuzzRunDefaults `yaml:"defaults"`
+			Env             map[string]string    `yaml:"env"`
+			Steps           []ciWorkflowStep     `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
 		return fmt.Errorf("unmarshaling %s: %w", benchFuzzWorkflowPath, err)
 	}
+	if err := checkBenchFuzzRunDefaults("workflow", wf.Defaults); err != nil {
+		return err
+	}
 	benchJob, ok := wf.Jobs["bench"]
 	if !ok {
 		return fmt.Errorf("%s is missing jobs.bench", benchFuzzWorkflowPath)
+	}
+	if err := checkBenchFuzzRunDefaults("jobs.bench", benchJob.Defaults); err != nil {
+		return err
 	}
 	if benchJob.If != nil {
 		norm, ok := normalizeWorkflowCondition(benchJob.If)
@@ -642,7 +1108,7 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 
 	cmds := benchFuzzLogicalShellCommands(gateStep.Run)
 	var (
-		hasStrictMode bool
+		hasStrictMode = len(cmds) > 0 && cmds[0] == "set -euo pipefail"
 		hasSixPasses  bool
 		hasABBAOrder  bool
 		hasBenchCmd   bool
@@ -656,11 +1122,11 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 		if shellExitZeroRE.MatchString(cmd) {
 			return fmt.Errorf("%s jobs.bench %q must not short-circuit with exit 0: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if shellDisableErrRE.MatchString(cmd) {
-			return fmt.Errorf("%s jobs.bench %q must not disable errexit with set +e: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
+		if shellDisablePipefailRE.MatchString(cmd) {
+			return fmt.Errorf("%s jobs.bench %q must not disable pipefail: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if cmd == "set -euo pipefail" {
-			hasStrictMode = true
+		if shellDisableErrRE.MatchString(cmd) {
+			return fmt.Errorf("%s jobs.bench %q must not disable errexit: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
 		if strings.Contains(cmd, "for pass in 1 2 3 4 5 6;") {
 			hasSixPasses = true
@@ -677,7 +1143,8 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 		if strings.Contains(cmd, `golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}`) &&
 			strings.Contains(cmd, "-col /mode") &&
 			strings.Contains(cmd, "-filter '.name:SingleDestinationRoutingDisabled'") &&
-			strings.Contains(cmd, "-format csv") {
+			strings.Contains(cmd, "-format csv") &&
+			strings.Contains(cmd, `> "`+benchFuzzRoutingGateCSVPath+`"`) {
 			hasBenchstat = true
 		}
 		if strings.HasPrefix(cmd, "go run ./tools/internal/benchgate") || strings.Contains(cmd, "tools/internal/benchgate") {
@@ -898,9 +1365,41 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 			name: "gate_drops_timing_warn_only",
 			wf: onGate(func(t *testing.T, step *yaml.Node) {
 				runNode := yamlMustMapValue(t, step, "run")
-				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only=false")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "  -timing-warn-only=true \\\n", "")
 			}),
-			want: `benchgate -timing-warn-only="false", want "true"`,
+			want: "missing -timing-warn-only",
+		},
+		{
+			name: "gate_space_separated_timing_warn_only_true",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only true")
+			}),
+			want: "must use explicit =true or =false syntax",
+		},
+		{
+			name: "gate_space_separated_timing_warn_only_false",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only false")
+			}),
+			want: "must use explicit =true or =false syntax",
+		},
+		{
+			name: "gate_bare_timing_warn_only",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only")
+			}),
+			want: "must use explicit =true or =false syntax",
+		},
+		{
+			name: "gate_invalid_timing_warn_only_value",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-timing-warn-only=true", "-timing-warn-only=maybe")
+			}),
+			want: `benchgate -timing-warn-only="maybe", want "true" or "false"`,
 		},
 		{
 			name: "gate_drops_required_signal",
@@ -910,16 +1409,183 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 			}),
 			want: `missing required signal "metrics"`,
 		},
+		{
+			name: "gate_duplicate_required_signal",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-require-signals=traces,logs,metrics", "-require-signals=traces,logs,metrics,traces")
+			}),
+			want: `contains duplicate signal "traces"`,
+		},
+		{
+			name: "gate_empty_required_signal_middle",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-require-signals=traces,logs,metrics", "-require-signals=traces,,logs,metrics")
+			}),
+			want: "contains an empty entry",
+		},
+		{
+			name: "gate_empty_required_signal_trailing",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				runNode := yamlMustMapValue(t, step, "run")
+				runNode.Value = strings.ReplaceAll(runNode.Value, "-require-signals=traces,logs,metrics", "-require-signals=traces,logs,metrics,")
+			}),
+			want: "contains an empty entry",
+		},
+		{
+			name: "gate_whitespace_required_signal",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "-require-signals=traces,logs,metrics", `-require-signals="traces, ,logs,metrics"`)
+			}),
+			want: "contains an empty entry",
+		},
+		{
+			name: "gate_unknown_required_signal",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "-require-signals=traces,logs,metrics", "-require-signals=traces,logs,metrics,bogus")
+			}),
+			want: `contains unknown signal "bogus"`,
+		},
+		{
+			name: "gate_disables_pipefail",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nset +o pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "gate_set_plus_eo_pipefail",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nset +eo pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "gate_shopt_uo_pipefail",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nshopt -uo pipefail\n")
+			}),
+			want: "must not disable pipefail",
+		},
+		{
+			name: "gate_set_plus_o_errexit",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\nset +o errexit\n")
+			}),
+			want: "must not disable errexit",
+		},
+		{
+			name: "gate_double_dash_terminator",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}" -- extra_pos`)
+			}),
+			want: `unexpected flag terminator "--"`,
+		},
+		{
+			name: "gate_bare_dash_token",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}" - extra_pos`)
+			}),
+			want: `unexpected flag terminator "-"`,
+		},
+		{
+			name: "gate_triple_dash_flag",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}" ---bogus=1`)
+			}),
+			want: `bad flag syntax "---bogus=1"`,
+		},
+		{
+			name: "gate_unknown_flag",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary-out="${GITHUB_STEP_SUMMARY}"`)
+			}),
+			want: "unknown benchgate flag -summary-out",
+		},
+		{
+			name: "gate_missing_input_flag",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "  -input=\"${RUNNER_TEMP}/bench-routing-gate.csv\" \\\n", "")
+			}),
+			want: "benchgate command missing -input",
+		},
+		{
+			name: "gate_wrong_input_path",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-input="${RUNNER_TEMP}/bench-routing-gate.csv"`, `-input="${RUNNER_TEMP}/other.csv"`)
+			}),
+			want: `benchgate -input="${RUNNER_TEMP}/other.csv", want "${RUNNER_TEMP}/bench-routing-gate.csv"`,
+		},
+		{
+			name: "gate_empty_summary_flag",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary=""`)
+			}),
+			want: "benchgate -summary must not be empty when set",
+		},
+		{
+			name: "gate_unterminated_quote",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}`)
+			}),
+			want: "unterminated quote in benchgate command",
+		},
+		{
+			name: "workflow_defaults_run_shell_sh",
+			wf: mutateWorkflowRootYAML(t, raw, func(t *testing.T, root *yaml.Node) {
+				yamlSetJobDefaultRunScalarChecked(t, root, "shell", "!!str", "sh")
+			}),
+			want: "workflow defaults.run.shell",
+		},
+		{
+			name: "job_defaults_run_shell_sh",
+			wf: onBench(func(t *testing.T, jobNode *yaml.Node) {
+				yamlSetJobDefaultRunScalarChecked(t, jobNode, "shell", "!!str", "sh")
+			}),
+			want: "jobs.bench defaults.run.shell",
+		},
 	}
 
 	for _, tc := range mutants {
 		t.Run("rejects_"+tc.name, func(t *testing.T) {
+			if tc.wf == raw {
+				t.Fatalf("mutant %q produced no change to workflow YAML", tc.name)
+			}
 			err := checkBenchFuzzRoutingBenchmarkGate(tc.wf)
 			if err == nil {
 				t.Fatalf("checkBenchFuzzRoutingBenchmarkGate accepted mutant %q", tc.name)
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("mutant %q error = %q, want substring %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+
+	variants := []struct {
+		name string
+		wf   string
+	}{
+		{
+			name: "timing_warn_only_false",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "-timing-warn-only=true", "-timing-warn-only=false")
+			}),
+		},
+		{
+			name: "require_signals_reordered",
+			wf: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "-require-signals=traces,logs,metrics", "-require-signals=metrics,traces,logs")
+			}),
+		},
+	}
+	for _, tc := range variants {
+		t.Run("accepts_"+tc.name, func(t *testing.T) {
+			if tc.wf == raw {
+				t.Fatalf("variant %q produced no change to workflow YAML", tc.name)
+			}
+			if err := checkBenchFuzzRoutingBenchmarkGate(tc.wf); err != nil {
+				t.Fatalf("checkBenchFuzzRoutingBenchmarkGate rejected variant %q: %v", tc.name, err)
 			}
 		})
 	}

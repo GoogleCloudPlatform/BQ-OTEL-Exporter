@@ -132,10 +132,11 @@ geomean,10.000000000000002,,10.000000000000002,,+0.00%,
 `
 
 	cases := []struct {
-		name    string
-		csv     string
-		args    []string
-		wantErr string
+		name     string
+		csv      string
+		args     []string
+		wantErr  string
+		wantErrs []string
 	}{
 		{
 			name:    "rejects_5pct_ns_regression",
@@ -291,8 +292,28 @@ SingleDestinationRoutingDisabled/signal=logs-24,2.000e-05,0%,2.010e-05,0%,~,p=0.
 SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 SingleDestinationRoutingDisabled/signal=metrics-24,965,0%,965,0%,~,p=1.000 n=6
 `,
-			args:    []string{"-max-ns-pct=2.0", "-max-extra-allocs=0", "-min-benchmarks=2"},
-			wantErr: "missing matching allocs/op row",
+			args: []string{"-max-ns-pct=2.0", "-max-extra-allocs=0", "-min-benchmarks=2"},
+			wantErrs: []string{
+				"missing matching allocs/op row",
+				"missing matching sec/op row",
+			},
+		},
+		{
+			name: "rejects_extra_allocs_row_missing_matching_sec_op",
+			csv: `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+SingleDestinationRoutingDisabled/signal=metrics-24,965,0%,965,0%,~,p=1.000 n=6
+`,
+			args:    []string{"-max-ns-pct=2.0", "-max-extra-allocs=0", "-min-benchmarks=1"},
+			wantErr: "missing matching sec/op row",
 		},
 		{
 			name: "rejects_duplicate_benchmark_identity",
@@ -311,13 +332,35 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 			args:    []string{"-max-ns-pct=2.0", "-max-extra-allocs=0", "-min-benchmarks=1"},
 			wantErr: "duplicate sec/op row",
 		},
+		{
+			name: "rejects_duplicate_allocs_benchmark_identity",
+			csv: `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`,
+			args:    []string{"-max-ns-pct=2.0", "-max-extra-allocs=0", "-min-benchmarks=1"},
+			wantErr: "duplicate allocs/op row",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			code, _, stderr := runGate(t, tc.csv, tc.args...)
 			assert.Equal(t, exitFail, code, "expected exitFail for %s; stderr=%s", tc.name, stderr)
-			assert.Contains(t, stderr, tc.wantErr)
+			if tc.wantErr != "" {
+				assert.Contains(t, stderr, tc.wantErr)
+			}
+			for _, want := range tc.wantErrs {
+				assert.Contains(t, stderr, want)
+			}
 		})
 	}
 }
@@ -387,10 +430,11 @@ SingleDestinationRoutingDisabled/signal=metrics-24,965,0%,965,0%,~,p=1.000 n=6
 	// Structural, pairing, signal, sample-count, column-order, and unverifiable
 	// timing failures MUST remain strictly blocking when -timing-warn-only=true.
 	blockingCases := []struct {
-		name    string
-		csv     string
-		args    []string
-		wantErr string
+		name     string
+		csv      string
+		args     []string
+		wantErr  string
+		wantErrs []string
 	}{
 		{
 			name: "extra_alloc_still_blocks",
@@ -462,8 +506,28 @@ SingleDestinationRoutingDisabled/signal=logs-24,2.000e-05,0%,2.010e-05,0%,~,p=0.
 SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 SingleDestinationRoutingDisabled/signal=metrics-24,965,0%,965,0%,~,p=1.000 n=6
 `,
-			args:    []string{"-min-samples=6", "-min-benchmarks=2"},
-			wantErr: "missing matching allocs/op row",
+			args: []string{"-min-samples=6", "-min-benchmarks=2"},
+			wantErrs: []string{
+				"missing matching allocs/op row",
+				"missing matching sec/op row",
+			},
+		},
+		{
+			name: "extra_allocs_row_missing_matching_sec_op_still_blocks",
+			csv: `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.050e-05,0%,+5.00%,p=0.002 n=6
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+SingleDestinationRoutingDisabled/signal=metrics-24,965,0%,965,0%,~,p=1.000 n=6
+`,
+			args:    []string{"-min-samples=6", "-min-benchmarks=1"},
+			wantErr: "missing matching sec/op row",
 		},
 		{
 			name: "duplicate_benchmark_identity_still_blocks",
@@ -481,6 +545,23 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 `,
 			args:    []string{"-min-samples=6", "-min-benchmarks=1"},
 			wantErr: "duplicate sec/op row",
+		},
+		{
+			name: "duplicate_allocs_benchmark_identity_still_blocks",
+			csv: `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.050e-05,0%,+5.00%,p=0.002 n=6
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+`,
+			args:    []string{"-min-samples=6", "-min-benchmarks=1"},
+			wantErr: "duplicate allocs/op row",
 		},
 		{
 			name: "missing_candidate_column_value_still_blocks",
@@ -510,7 +591,12 @@ SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.050e-05,0%,+5.0
 			args := append([]string{"-timing-warn-only=true"}, tc.args...)
 			code, _, stderr := runGate(t, tc.csv, args...)
 			assert.Equal(t, exitFail, code, "expected exitFail for %s; stderr=%s", tc.name, stderr)
-			assert.Contains(t, stderr, tc.wantErr)
+			if tc.wantErr != "" {
+				assert.Contains(t, stderr, tc.wantErr)
+			}
+			for _, want := range tc.wantErrs {
+				assert.Contains(t, stderr, want)
+			}
 		})
 	}
 }
