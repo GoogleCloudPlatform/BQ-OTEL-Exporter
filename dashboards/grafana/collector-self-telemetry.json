@@ -1093,7 +1093,7 @@
           "refId": "C"
         }
       ],
-      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (classified in the exporter's detailed tier; emitted unless dropped by metric views or level: none). Buckets end at 120 s. During a rolling upgrade from the older 5 s upper bound to the 120 s bounds, summing across instances can temporarily skew tail percentiles until all collectors report the new buckets (use the Instance variable to isolate upgraded collectors).",
+      "description": "Time spent transforming, redacting, offloading, and encoding rows before AppendRows dispatch (classified in the exporter's detailed tier; emitted unless dropped by metric views or level: none). Buckets end at 120 s. During a rolling upgrade from the older 5 s upper bound to the 120 s bounds, summing across instances can temporarily skew tail percentiles while the rate() window still contains both bucket layouts (use the Instance variable to isolate upgraded collectors).",
       "id": 26,
       "gridPos": {
         "h": 8,
