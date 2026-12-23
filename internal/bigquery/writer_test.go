@@ -611,6 +611,7 @@ func TestAppendStopsWaitingForStreamCreationAndCloseCancelsConstructor(t *testin
 func TestCloseJoinsAndDiscardsLateConstructedStream(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
 	late := &scriptedStream{}
 	w := &Writer{
 		opts: WriterOptions{Project: "p", Dataset: "d", Table: "t", MaxRequestBytes: 1},
@@ -620,6 +621,14 @@ func TestCloseJoinsAndDiscardsLateConstructedStream(t *testing.T) {
 			return late, nil
 		},
 	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = w.CloseContext(closeCtx)
+	}()
+	// Registered after the CloseContext defer so an early failure releases the
+	// blocked constructor before CloseContext waits for it to finish.
+	defer releaseOnce()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -641,7 +650,7 @@ func TestCloseJoinsAndDiscardsLateConstructedStream(t *testing.T) {
 		t.Fatalf("concurrent Close returned before the first Close completed (err=%v)", err)
 	case <-time.After(20 * time.Millisecond):
 	}
-	close(release)
+	releaseOnce()
 	for i, result := range []<-chan error{firstClose, secondClose} {
 		select {
 		case err := <-result:
@@ -5384,11 +5393,12 @@ func TestWriterSingleSlotReacquiresRetiredGenerationDuringDispatch(t *testing.T)
 	t.Run("multi-request batch re-acquires replacement generation after drain", func(t *testing.T) {
 		var factoryCalls atomic.Int32
 		gen0Dispatched := make(chan struct{})
+		gen0DispatchedOnce := sync.OnceFunc(func() { close(gen0Dispatched) })
 		release0 := make(chan struct{})
 
 		s0 := &funcStream{
 			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
-				close(gen0Dispatched)
+				gen0DispatchedOnce()
 				return &blockingAppendResult{release: release0}, nil
 			},
 		}
@@ -5411,7 +5421,15 @@ func TestWriterSingleSlotReacquiresRetiredGenerationDuringDispatch(t *testing.T)
 				return s1, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = w.CloseContext(closeCtx)
+		}()
+		// Registered after the CloseContext defer so an early failure releases
+		// the blocked append before CloseContext waits for it to finish.
+		release0Once := sync.OnceFunc(func() { close(release0) })
+		defer release0Once()
 
 		done := make(chan AppendOutcome, 1)
 		go func() {
@@ -5443,7 +5461,7 @@ func TestWriterSingleSlotReacquiresRetiredGenerationDuringDispatch(t *testing.T)
 		}
 
 		w.retireStream(slot0, gen0)
-		close(release0)
+		release0Once()
 
 		out := <-done
 		if out.Err != nil || out.AcknowledgedRows != 2 {
@@ -5511,11 +5529,12 @@ func TestWriterSingleSlotReacquiresRetiredGenerationDuringDispatch(t *testing.T)
 func TestWriterSingleSlotSaturatedWaitReturnsRetryablePreDispatch(t *testing.T) {
 	var factoryCalls atomic.Int32
 	gen0Dispatched := make(chan struct{})
+	gen0DispatchedOnce := sync.OnceFunc(func() { close(gen0Dispatched) })
 	release0 := make(chan struct{})
 
 	s0 := &funcStream{
 		appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
-			close(gen0Dispatched)
+			gen0DispatchedOnce()
 			return &blockingAppendResult{release: release0}, nil
 		},
 	}
@@ -5531,7 +5550,15 @@ func TestWriterSingleSlotSaturatedWaitReturnsRetryablePreDispatch(t *testing.T) 
 			return s0, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = w.CloseContext(closeCtx)
+	}()
+	// Registered after the CloseContext defer so an early failure releases
+	// the blocked append before CloseContext waits for it to finish.
+	release0Once := sync.OnceFunc(func() { close(release0) })
+	defer release0Once()
 
 	callerBDone := make(chan AppendOutcome, 1)
 	go func() {
@@ -5568,7 +5595,7 @@ func TestWriterSingleSlotSaturatedWaitReturnsRetryablePreDispatch(t *testing.T) 
 	// Callers held back by a saturated single-slot window must fail pre-dispatch
 	// with Retryable when that generation retires rather than opening gen1 mid-wave.
 	w.retireStream(slot0, gen0)
-	close(release0)
+	release0Once()
 
 	if outB := <-callerBDone; outB.Err != nil || outB.AcknowledgedRows != 1 {
 		t.Fatalf("caller B outcome = %+v, want 1 row acked", outB)
