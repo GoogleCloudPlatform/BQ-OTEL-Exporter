@@ -58,6 +58,26 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		}
 	})
 
+	t.Run("unclosed_pem_after_earlier_container_keeps_nil_masks", func(t *testing.T) {
+		// The first container primes cachedLinePEMMasks with the unclosed PEM span that
+		// extends to EOL (covering the later container). For the second container,
+		// valStart > lastPEMDashIdx, so linePEMMasks must still stay nil instead of
+		// reusing cachedLinePEMMasks.
+		line := "token={k0 v0} prefix=-----BEGIN PRIVATE KEY-----MIIBODY secret={a b} component=bq"
+		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+		if exitSt.active {
+			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
+		}
+		for _, wantMasked := range []string{"{k0 v0}", "{a b}"} {
+			if !spanContains(t, line, spans, wantMasked) {
+				t.Fatalf("expected %q to be masked, got spans=%+v", wantMasked, spans)
+			}
+		}
+		if spanOverlaps(t, line, spans, "component=bq") {
+			t.Fatalf("unexpectedly masked trailing benign field, spans=%+v", spans)
+		}
+	})
+
 	t.Run("closed_pem_before_container", func(t *testing.T) {
 		line := "pem=-----BEGIN PRIVATE KEY-----MII}BODY-----END PRIVATE KEY----- secret={a b} component=bq"
 		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
@@ -73,7 +93,7 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 	})
 
 	t.Run("containers_before_around_and_after_pem_block", func(t *testing.T) {
-		line := `secret={k1 v1} credentials={"pk":"-----BEGIN PRIVATE KEY-----MII}\"BODY-----END PRIVATE KEY-----","k":"SECRET_AFTER_PEM"} token={k2 v2} component=bq`
+		line := `secret={k1 v1} credentials={"pk":"-----BEGIN PRIVATE KEY-----MII"}BODY-----END PRIVATE KEY-----","k":"SECRET_AFTER_PEM"} token={k2 v2} component=bq`
 		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
 		if exitSt.active {
 			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
@@ -104,7 +124,7 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 
 	t.Run("long_container_step_fallback_with_pem_body", func(t *testing.T) {
 		pad := strings.Repeat("x", 4200)
-		line := `secret={k1 v1} credentials={"pad":"` + pad + `","pk":"-----BEGIN PRIVATE KEY-----MII}\"BODY-----END PRIVATE KEY-----","k":"SECRET_PAST_4096"} component=bq`
+		line := `secret={k1 v1} credentials={"pad":"` + pad + `","pk":"-----BEGIN PRIVATE KEY-----MII"}BODY-----END PRIVATE KEY-----","k":"SECRET_PAST_4096"} component=bq`
 		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
 		if exitSt.active {
 			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
@@ -116,6 +136,69 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		}
 		if spanOverlaps(t, line, spans, "component=bq") {
 			t.Fatalf("unexpectedly masked component=bq, spans=%+v", spans)
+		}
+	})
+
+	t.Run("preceding_bare_dashes_with_unquoted_pem_in_container", func(t *testing.T) {
+		// Pins strings.LastIndex (not strings.Index) for lastPEMDashIdx: a bare "-----"
+		// before valStart must not hide the PEM block inside the later container.
+		line := "sep=----- secret={-----BEGIN PRIVATE KEY-----MII}BODY2-----END PRIVATE KEY----- hunter4LEAK} component=bq"
+		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+		if exitSt.active {
+			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
+		}
+		if !spanContains(t, line, spans, "hunter4LEAK") {
+			t.Fatalf("expected hunter4LEAK inside container to be masked, got spans=%+v", spans)
+		}
+		if spanOverlaps(t, line, spans, "component=bq") {
+			t.Fatalf("unexpectedly masked component=bq, spans=%+v", spans)
+		}
+
+		var buf BoundedDiagBuffer
+		if _, err := buf.Write([]byte(line + "\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		got := buf.String()
+		for _, bad := range []string{"MII", "BODY2", "hunter4LEAK"} {
+			if strings.Contains(got, bad) {
+				t.Fatalf("BoundedDiagBuffer leaked %q in %q", bad, got)
+			}
+		}
+		if !strings.Contains(got, "component=bq") {
+			t.Fatalf("BoundedDiagBuffer dropped component=bq in %q", got)
+		}
+	})
+
+	t.Run("preceding_container_and_closed_pem_reuses_cached_masks", func(t *testing.T) {
+		// First container primes cachedLinePEMMasks; the later container follows a closed
+		// PEM block and contains an unquoted PEM with "}", pinning both strings.LastIndex
+		// and cachedLinePEMMasks reuse.
+		line := "secret={k0 v0} pem=-----BEGIN PRIVATE KEY-----MIIBODY1-----END PRIVATE KEY----- credentials={-----BEGIN PRIVATE KEY-----MII}BODY2-----END PRIVATE KEY----- hunter4LEAK} component=bq"
+		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+		if exitSt.active {
+			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
+		}
+		for _, wantMasked := range []string{"{k0 v0}", "hunter4LEAK"} {
+			if !spanContains(t, line, spans, wantMasked) {
+				t.Fatalf("expected %q to be masked, got spans=%+v", wantMasked, spans)
+			}
+		}
+		if spanOverlaps(t, line, spans, "component=bq") {
+			t.Fatalf("unexpectedly masked component=bq, spans=%+v", spans)
+		}
+
+		var buf BoundedDiagBuffer
+		if _, err := buf.Write([]byte(line + "\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		got := buf.String()
+		for _, bad := range []string{"k0", "v0", "MIIBODY1", "BODY2", "hunter4LEAK"} {
+			if strings.Contains(got, bad) {
+				t.Fatalf("BoundedDiagBuffer leaked %q in %q", bad, got)
+			}
+		}
+		if !strings.Contains(got, "component=bq") {
+			t.Fatalf("BoundedDiagBuffer dropped component=bq in %q", got)
 		}
 	})
 
@@ -143,7 +226,7 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		}{
 			{
 				name:       "pem_before_cr",
-				line:       `secret={a b} credentials={"pk":"-----BEGIN PRIVATE KEY-----MII}\"BODY-----END PRIVATE KEY-----","k":"S1"}` + "\r",
+				line:       `secret={a b} credentials={"pk":"-----BEGIN PRIVATE KEY-----MII"}BODY-----END PRIVATE KEY-----","k":"S1"}` + "\r",
 				wantMasked: []string{"{a b}", "S1"},
 			},
 			{
@@ -191,7 +274,7 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 }
 
 func TestLogfmtPEMMaskSliceImmutability(t *testing.T) {
-	line := `{"pk":"-----BEGIN PRIVATE KEY-----MII}\"BODY-----END PRIVATE KEY-----","k":"v"}`
+	line := `{"pk":"-----BEGIN PRIVATE KEY-----MII"}BODY-----END PRIVATE KEY-----","k":"v"}`
 	ps, _ := collectPEMLineSpans(line)
 	if len(ps) != 1 {
 		t.Fatalf("expected 1 PEM span, got %+v", ps)
@@ -234,11 +317,13 @@ func TestLogfmtPEMMaskMemoizationLinearScaling(t *testing.T) {
 		return sb.String()
 	}
 
-	const pemSuffix = `credentials={"pk":"-----BEGIN PRIVATE KEY-----MII}\"BODY-----END PRIVATE KEY-----","k":"S1"}`
+	const pemSuffix = `credentials={"pk":"-----BEGIN PRIVATE KEY-----MII"}BODY-----END PRIVATE KEY-----","k":"S1"}`
 	const pemPrefix = `pem=-----BEGIN PRIVATE KEY-----MII}BODY-----END PRIVATE KEY----- `
 
 	// Deterministic allocation gate: with memoization, collectPEMLineSpans runs once per line
-	// instead of once per container (and zero times when the PEM marker precedes all containers).
+	// instead of once per container. Only allocs_bounded_with_trailing_pem fails on unmemoized
+	// logfmt.go; allocs_bounded_with_leading_pem guards against computing spans regardless of
+	// the valStart <= lastPEMDashIdx predicate.
 	t.Run("allocs_bounded_with_trailing_pem", func(t *testing.T) {
 		line := buildLine(3200, "", pemSuffix)
 		allocs := testing.AllocsPerRun(5, func() {
@@ -277,17 +362,24 @@ func TestLogfmtPEMMaskMemoizationLinearScaling(t *testing.T) {
 		return time.Since(start), sum
 	}
 
-	// Calibrate iterations by doubling until a single sample reaches targetWindow so
-	// coarse clocks (e.g. 15.625ms Windows InterruptTime ticks) measure >= 2 full ticks
-	// and cannot produce sub-tick zero durations.
+	// Calibrate iterations by doubling until the minimum of two samples reaches targetWindow,
+	// so a single scheduling spike cannot stop calibration early and coarse clocks (e.g.
+	// 15.625ms Windows InterruptTime ticks) measure >= 2 full ticks in plain mode.
 	calibrate := func(line string, target time.Duration, maxIters int) (int, int) {
 		iters := 1
 		acc := 0
 		for {
-			d, n := measureOnce(line, iters)
-			acc += n
-			if d >= target || iters >= maxIters {
+			d1, n1 := measureOnce(line, iters)
+			acc += n1
+			if iters >= maxIters {
 				return iters, acc
+			}
+			if d1 >= target {
+				d2, n2 := measureOnce(line, iters)
+				acc += n2
+				if min(d1, d2) >= target {
+					return iters, acc
+				}
 			}
 			iters = min(iters*2, maxIters)
 		}
@@ -352,11 +444,14 @@ func TestLogfmtPEMMaskMemoizationLinearScaling(t *testing.T) {
 					bestLarge = dLarge
 				}
 			}
-			if acc == -0x7fffffff || acc <= 0 {
+			if acc <= 0 {
 				t.Fatalf("unexpected span accumulator %d", acc)
 			}
 			if bestSmall < minReliableSample {
 				t.Skipf("%s: small sample below reliable clock resolution (%v < %v at smallIters=%d)", tc.name, bestSmall, minReliableSample, smallIters)
+			}
+			if bestLarge < minReliableSample {
+				t.Skipf("%s: large sample below reliable clock resolution (%v < %v at largeIters=%d)", tc.name, bestLarge, minReliableSample, largeIters)
 			}
 
 			perSmallBest := float64(bestSmall) / float64(smallIters)
