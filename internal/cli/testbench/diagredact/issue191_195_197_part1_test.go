@@ -3368,9 +3368,9 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			allocSmall := minAllocs(smallAction)
 			allocLarge := minAllocs(largeAction)
 			t.Logf("hasPathOpWithRecognizedErrno allocs: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
-			// Under -race, sync.Pool.Put randomly drops pooled regexp.machine entries (25%),
-			// adding O(1) refill allocations across reDiagPathOpPrefix and
-			// reCredProseActionPrefix (via findFirstRecognizedErrnoColon). Keep the strict
+			// Under -race, sync.Pool.Put randomly drops pooled regexp matcher state (NFA machine /
+			// backtracker bitState, 25%), adding O(1) refill allocations across reDiagPathOpPrefix
+			// and reCredProseActionPrefix (via findFirstRecognizedErrnoColon). Keep the strict
 			// 32-alloc floor in non-race runs while using a 128-alloc floor under -race to
 			// absorb multiple O(1) pool misses; a missing action-prefix short-circuit still
 			// allocates O(N) objects on 4000.
@@ -3427,21 +3427,26 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 		})
 
 		t.Run("container_fail_budget_short_found_then_rejected_debit", func(t *testing.T) {
-			// Each rejected bracket container is strictly shorter than maxContainerLookahead (4096)
-			// so findBalancedLogfmtContainerEndWithState returns ok=true before tryBalancedContainer
-			// rejects the non-delimiter trailing 'x'.
+			// Each rejected bracket container fits within maxContainerLookahead (4096) and the
+			// remaining containerFailBudget so findBalancedLogfmtContainerEndWithState returns
+			// ok=true before tryBalancedContainer rejects the non-delimiter trailing 'x'.
 			//
-			// A trailing unclosed credential container ("token=[ a") observes whether
-			// containerFailBudget hit 0: any remaining budget (>0) enters the unclosed-container
-			// branch and sets exitSt.active=true, while an exhausted budget (0) skips container
-			// carryover and leaves exitSt.active=false.
+			// A probe with a later quoted closing delimiter (ok="]" or ok="}") sits before
+			// lastCloseDelimIdx, so it directly observes whether containerFailBudget hit 0:
+			// any remaining budget (>0) enters stepDiagCredContainerLineWithMasks, skips the
+			// quoted delimiter, and sets exitSt.active=true, while an exhausted budget (0)
+			// falls back to single-token scanning (exitSt.active=false). Bare trailing
+			// unclosed containers with no later ']' or '}' fail closed even at budget 0.
 			makeRejected := func(key, sep string, containerLen int) string {
 				if sep == "" {
 					return key + "=[" + strings.Repeat("a", containerLen-2) + "]x "
 				}
 				return key + "=[" + sep + strings.Repeat("a", containerLen-2-2*len(sep)) + sep + "]x "
 			}
-			const probe = "token=[ a"
+			const (
+				probeQuotedBracket = `token=[ a ok="]"`
+				probeQuotedBrace   = `token=[ a ok="}"`
+			)
 
 			for _, tc := range []struct {
 				name       string
@@ -3452,37 +3457,58 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					// 2 * 2048 == 4096: first container debits 4096 -> 2048; second hits the
 					// exact-equality clamp (containerFailBudget == end - valStart -> 0).
 					name:       "space_exact_4096_exhausts_budget",
-					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048) + probe,
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048) + probeQuotedBracket,
+					wantActive: false,
+				},
+				{
+					// Same exact-4096 exhaustion with a quoted '}' probe, pinning '}' tracking
+					// in lastCloseDelimIdx alongside ']'.
+					name:       "space_exact_4096_quoted_brace_exhausts_budget",
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048) + probeQuotedBrace,
 					wantActive: false,
 				},
 				{
 					// 2048 + 2047 == 4095: 1 byte of budget remains after two <4096 rejected containers.
 					name:       "space_4095_leaves_budget",
-					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2047) + probe,
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2047) + probeQuotedBracket,
 					wantActive: true,
 				},
 				{
 					// Tab-delimited rejected containers debit and clamp identically.
 					name:       "tab_exact_4096_exhausts_budget",
-					line:       makeRejected("secret", "\t", 2048) + makeRejected("secret", "\t", 2048) + probe,
+					line:       makeRejected("secret", "\t", 2048) + makeRejected("secret", "\t", 2048) + probeQuotedBracket,
+					wantActive: false,
+				},
+				{
+					// Mid-line CR-delimited rejected containers debit and clamp identically.
+					name:       "cr_exact_4096_exhausts_budget",
+					line:       makeRejected("secret", "\r", 2048) + makeRejected("secret", "\r", 2048) + probeQuotedBracket,
 					wantActive: false,
 				},
 				{
 					// Comma-delimited rejected containers debit and clamp identically.
 					name:       "comma_exact_4096_exhausts_budget",
-					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2048) + probe,
+					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2048) + probeQuotedBracket,
 					wantActive: false,
 				},
 				{
 					// 2048 + 2047 == 4095: 1 byte of budget remains for comma-delimited containers.
 					name:       "comma_4095_leaves_budget",
-					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2047) + probe,
+					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2047) + probeQuotedBracket,
 					wantActive: true,
 				},
 				{
-					// Compact containers without whitespace or comma must not debit containerFailBudget.
-					name:       "compact_4096_preserves_budget",
-					line:       makeRejected("secret", "", 2048) + makeRejected("secret", "", 2048) + probe,
+					// Compact containers without whitespace or comma must not debit containerFailBudget;
+					// pairing with a 4095-byte spaced container catches even a 1-byte compact debit.
+					name:       "compact_plus_4095_preserves_budget",
+					line:       makeRejected("secret", "", 2048) + makeRejected("secret", " ", 4095) + probeQuotedBracket,
+					wantActive: true,
+				},
+				{
+					// A bare trailing unclosed container with no later ']' or '}' fails closed
+					// even after exact-4096 budget exhaustion.
+					name:       "bare_trailing_unclosed_4096_fails_closed",
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048) + "token=[ a",
 					wantActive: true,
 				},
 			} {
@@ -3496,6 +3522,140 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					}
 				})
 			}
+		})
+
+		t.Run("container_fail_budget_exhausted_trailing_unclosed_fail_closed", func(t *testing.T) {
+			makeRejected := func(key, sep string, containerLen int) string {
+				return key + "=[" + sep + strings.Repeat("a", containerLen-2-2*len(sep)) + sep + "]x "
+			}
+			debit4095 := makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2047)
+			debit4096 := makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048)
+			debit8192 := debit4096 + debit4096
+
+			t.Run("end_to_end_masks_trailing_unclosed_and_continuation", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					prefix string
+					tail   string
+					secret []string
+				}{
+					{
+						name:   "password_bracket_4095",
+						prefix: debit4095,
+						tail:   "password=[ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+					{
+						name:   "password_bracket_4096",
+						prefix: debit4096,
+						tail:   "password=[ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+					{
+						name:   "password_bracket_8192",
+						prefix: debit8192,
+						tail:   "password=[ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+					{
+						name:   "client_secret_brace_4095",
+						prefix: debit4095,
+						tail:   "client_secret={ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+					{
+						name:   "client_secret_brace_4096",
+						prefix: debit4096,
+						tail:   "client_secret={ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+					{
+						name:   "client_secret_brace_8192",
+						prefix: debit8192,
+						tail:   "client_secret={ SECRETPARTA SECRETPARTB\nCONT\n",
+						secret: []string{"SECRETPARTA", "SECRETPARTB", "CONT"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						got := sanitizeCollectorDiagnosticsWithExporterID(tc.prefix+tc.tail, nil, nil)
+						for _, s := range tc.secret {
+							if strings.Contains(got, s) {
+								t.Fatalf("%s: leaked %q in sanitized output", tc.name, s)
+							}
+						}
+					})
+				}
+			})
+
+			t.Run("bare_and_whitespace_eol_openers_carry_over", func(t *testing.T) {
+				for _, tc := range []struct {
+					name   string
+					prefix string
+					tail   string
+				}{
+					{name: "bare_bracket_4096", prefix: debit4096, tail: "password=["},
+					{name: "bare_bracket_crlf_4096", prefix: debit4096, tail: "password=[\r"},
+					{name: "ws_only_bracket_4096", prefix: debit4096, tail: "password=[   "},
+					{name: "ws_only_bracket_4095", prefix: debit4095, tail: "password=[   "},
+					{name: "bare_brace_4096", prefix: debit4096, tail: "client_secret={"},
+					{name: "access_token_trailing_4096", prefix: debit4096, tail: "access_token=[ a"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						line := tc.prefix + tc.tail
+						_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+						if !exitSt.active || exitSt.depth != 1 || exitSt.inQuote {
+							t.Fatalf("%s: exitSt = %+v, want {active:true depth:1 inQuote:false}", tc.name, exitSt)
+						}
+						if len(spans) != 3 {
+							t.Fatalf("%s: got %d credential spans, want 3", tc.name, len(spans))
+						}
+						got := sanitizeCollectorDiagnosticsWithExporterID(line+"\nCONT_SECRET\n", nil, nil)
+						if strings.Contains(got, "CONT_SECRET") {
+							t.Fatalf("%s: leaked continuation secret CONT_SECRET", tc.name)
+						}
+					})
+				}
+			})
+
+			t.Run("nested_unclosed_tracks_depth_and_quote_state", func(t *testing.T) {
+				line := debit4096 + `password=[ {"k": "v`
+				_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+				if !exitSt.active || exitSt.depth != 2 || !exitSt.inQuote {
+					t.Fatalf("nested unclosed exitSt = %+v, want {active:true depth:2 inQuote:true}", exitSt)
+				}
+				if len(spans) != 3 {
+					t.Fatalf("nested unclosed got %d spans, want 3", len(spans))
+				}
+				got := sanitizeCollectorDiagnosticsWithExporterID(line+"\nCONT_NESTED_SECRET\n", nil, nil)
+				if strings.Contains(got, "CONT_NESTED_SECRET") {
+					t.Fatalf("nested unclosed leaked continuation secret")
+				}
+			})
+
+			t.Run("auth_array_intro_masks_to_eol_without_carryover", func(t *testing.T) {
+				line := debit4096 + "authorization=[ SECRET_AUTH_VAL"
+				_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+				if exitSt.active {
+					t.Fatalf("authorization=[ SECRET: exitSt = %+v, want inactive", exitSt)
+				}
+				if len(spans) != 3 {
+					t.Fatalf("authorization=[ SECRET: got %d spans, want 3", len(spans))
+				}
+				got := sanitizeCollectorDiagnosticsWithExporterID(line+"\nlevel=info safe_next=ok\n", nil, nil)
+				if strings.Contains(got, "SECRET_AUTH_VAL") {
+					t.Fatalf("authorization=[ SECRET leaked SECRET_AUTH_VAL")
+				}
+				if !strings.Contains(got, "safe_next=ok") {
+					t.Fatalf("authorization=[ SECRET unexpectedly masked following line")
+				}
+
+				for _, emptyTail := range []string{"authorization=[", "authorization=[   "} {
+					_, _, emptyExit := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(debit4096+emptyTail, 0, true, nil, true)
+					if emptyExit.active {
+						t.Fatalf("%q: exitSt = %+v, want inactive", emptyTail, emptyExit)
+					}
+				}
+			})
 		})
 
 		t.Run("multiline_json_auth_array_quote_escaping_parity", func(t *testing.T) {
