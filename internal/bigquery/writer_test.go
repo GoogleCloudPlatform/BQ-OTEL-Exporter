@@ -3302,7 +3302,10 @@ type blockingAppendResult struct {
 	release     <-chan struct{}
 	err         error
 	onReadyOnce sync.Once
-	onReady     func()
+	// onReady, when non-nil, runs at most once (via onReadyOnce) on the first
+	// Ready() poll after Append registers the result, preventing cancellation
+	// from racing ahead of the ctx.Err() check on the AppendRows return path.
+	onReady func()
 }
 
 func (r *blockingAppendResult) Ready() <-chan struct{} {
@@ -5579,6 +5582,19 @@ func TestWriterSingleSlotSaturatedWaitReturnsRetryablePreDispatch(t *testing.T) 
 }
 
 func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *testing.T) {
+	waitForDispatch := func(t *testing.T, dispatched <-chan struct{}, appendDone <-chan AppendOutcome) {
+		t.Helper()
+		timer := time.NewTimer(1 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-dispatched:
+		case out := <-appendDone:
+			t.Fatalf("Append returned before dispatch: %+v", out)
+		case <-timer.C:
+			t.Fatal("timed out waiting for Append to poll Ready() after dispatch")
+		}
+	}
+
 	t.Run("drains slow unresolved result past 20ms", func(t *testing.T) {
 		release := make(chan struct{})
 		dispatched := make(chan struct{})
@@ -5612,11 +5628,7 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		go func() {
 			appendDone <- w.Append(attemptCtx, [][]byte{make([]byte, 32)})
 		}()
-		select {
-		case <-dispatched:
-		case out := <-appendDone:
-			t.Fatalf("Append returned before dispatch: %+v", out)
-		}
+		waitForDispatch(t, dispatched, appendDone)
 		start := time.Now()
 		cancelAttempt()
 
@@ -5667,6 +5679,14 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
 			return s, nil
 		}
+		closeStarted := false
+		defer func() {
+			if !closeStarted {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = w.CloseContext(closeCtx)
+			}
+		}()
 
 		appendDone := make(chan AppendOutcome, 1)
 		attemptCtx, cancelAttempt := context.WithCancel(context.Background())
@@ -5674,16 +5694,19 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		go func() {
 			appendDone <- w.Append(attemptCtx, [][]byte{make([]byte, 32)})
 		}()
-		select {
-		case <-dispatched:
-		case out := <-appendDone:
-			t.Fatalf("Append returned before dispatch: %+v", out)
-		}
+		waitForDispatch(t, dispatched, appendDone)
 		cancelAttempt()
 		// Allow Append to observe cancellation and enter retireSharedMultiplexedPool.
 		time.Sleep(25 * time.Millisecond)
 
+		select {
+		case out := <-appendDone:
+			t.Fatalf("Append (including retirement) returned prematurely before Writer.Close: %+v", out)
+		default:
+		}
+
 		closeDone := make(chan error, 1)
+		closeStarted = true
 		go func() {
 			closeDone <- w.Close()
 		}()
