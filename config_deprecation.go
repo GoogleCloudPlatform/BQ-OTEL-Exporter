@@ -64,9 +64,14 @@ type deprecatedConfigKey struct {
 }
 
 // deprecatedConfigKeys is the registry of retired configuration keys. It is
-// empty until a rename or removal ships; the mechanism, its tests and the
-// inventory gate are in place so that the first such change is a one-line
-// addition here plus a section in docs/migration.md.
+// empty until a rename or removal ships; the mechanism, its tests, and the
+// inventory gate are in place. To deprecate a key in release N, keep its
+// exported Go struct field with mapstructure:"-" and a Deprecated doc comment
+// until v2.0.0 (adding a retiredGoFields selector when the Go field name
+// differs from the YAML leaf), register the old key here, document the
+// migration in docs/migration.md, and add a row to the deprecated-keys table
+// in docs/config-inventory.md (see CONTRIBUTING.md for the full N -> N+2 and
+// six-month removal workflow).
 var deprecatedConfigKeys []deprecatedConfigKey
 
 // migrationLink is the URL a warning carries for this rule.

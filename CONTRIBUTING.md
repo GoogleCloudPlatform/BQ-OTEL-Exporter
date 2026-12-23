@@ -272,17 +272,21 @@ every run, so the rules below are enforced rather than remembered.
   against the underscore-stripped YAML leaf under the same parent prefix (or
   via an explicit `retiredGoFields` `"StructType.FieldName"` selector when the
   Go field name differs from the YAML leaf, such as `Config.QueueSettings` for
-  `sending_queue`); once YAML removal ships at `N+2`, delete the key from
-  `configInventoryGolden`, `deprecatedConfigKeys`, and the deprecated-keys
-  table in `docs/config-inventory.md` (so YAML rejects it at startup) and keep
-  the retained `mapstructure:"-"` Go field authorized in `retiredGoFields`
-  (with `RemovedIn` set) until `v2.0.0`. Do not rename a released key (any key
-  in `configInventoryGolden`) by only changing its `mapstructure` tag in place:
-  that leaves no `mapstructure:"-"` field for `retiredGoFields` to match at
-  `N+2`. Instead, add a new exported Go field for the replacement key, switch
-  the old field to `mapstructure:"-"` with a `// Deprecated:` comment, and
-  track the old field in `retiredGoFields` (with `RemovedIn` set at `N+2`)
-  until `v2.0.0`.
+  `sending_queue`); once YAML removal ships (no earlier than `N+2` and six
+  months after `N`), delete the key from `configInventoryGolden`,
+  `deprecatedConfigKeys`, and the deprecated-keys table in
+  `docs/config-inventory.md` (so YAML rejects it at startup) and keep the
+  retained `mapstructure:"-"` Go field authorized in `retiredGoFields` (with
+  `RemovedIn` set to that removal release) until `v2.0.0`. Do not rename a
+  released key by only changing its `mapstructure` tag in place: doing so
+  leaves no `mapstructure:"-"` field for `retiredGoFields` to match after YAML
+  removal (note that the inventory gate enforces retirement records
+  specifically for the 24 settled keys—the 7 graduated transport keys plus the
+  17 `v1.0.0` `experimental` keys—not arbitrary keys). Instead, add a new
+  exported Go field for the replacement key, switch the old field to
+  `mapstructure:"-"` with a `// Deprecated:` comment, and track the old field
+  in `retiredGoFields` (with `RemovedIn` set once YAML removal ships at `N+2`
+  and at least six months after `N`) until `v2.0.0`.
 - **Release numbering.** N counts tagged releases of this repository until a
   thin wrapper ships in `opentelemetry-collector-contrib`, and contrib `v0.X.0`
   releases once it ships there. In `deprecatedConfigKeys` and
