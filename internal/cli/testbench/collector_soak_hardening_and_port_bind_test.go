@@ -697,7 +697,7 @@ service:
 			}
 		}
 
-		measureBench := func(raw, res any, err error) (float64, float64) {
+		measureBench := func(raw, res any, err error) float64 {
 			resBench := testing.Benchmark(func(b *testing.B) {
 				b.ReportAllocs()
 				for range b.N {
@@ -706,10 +706,10 @@ service:
 					}
 				}
 			})
-			return float64(resBench.MemBytes) / float64(max(1, resBench.N)), float64(resBench.NsPerOp())
+			return float64(resBench.MemBytes) / float64(max(1, resBench.N))
 		}
-		bytes30, _ := measureBench(raw30, res30, err30)
-		bytes120, _ := measureBench(raw120, res120, err120)
+		bytes30 := measureBench(raw30, res30, err30)
+		bytes120 := measureBench(raw120, res120, err120)
 		t.Logf("invalid-key list alloc scaling: 30_keys=%.0f B/op, 120_keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
 		// 4x larger input must scale roughly linearly (nowhere near 64x cubic).
 		if bytes120 > bytes30*6.0 {
@@ -792,6 +792,15 @@ service:
 				t.Fatalf("unexpected non-positive near-miss alloc baseline: %.0f B/op", bSmall)
 			}
 			allocRatio := bLarge / bSmall
+			t.Logf("near-miss alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (ratio=%.2fx)",
+				nSmall, nLarge, bSmall, bLarge, allocRatio)
+			// 16x input growth scales ~16x linearly vs ~256x quadratically; enforce the
+			// 24x alloc cap ahead of CPU timing so coarse-timer skips cannot bypass it.
+			const maxAllocRatio = 24.0
+			if !(allocRatio <= maxAllocRatio) {
+				t.Fatalf("non-linear near-miss alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx, want <= %.1fx)",
+					nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
+			}
 
 			measureOnce := func(raw, res any, err error, iters int) time.Duration {
 				start := time.Now()
@@ -865,21 +874,15 @@ service:
 			perSmallBest := float64(bestSmall) / float64(smallIters)
 			perLargeBest := float64(bestLarge) / float64(largeIters)
 			cpuRatio := perLargeBest / perSmallBest
-			t.Logf("near-miss scaling (%d -> %d, 16x): alloc=(%.0f -> %.0f B/op, ratio=%.2fx), cpu=(iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op, ratio=%.2fx)",
-				nSmall, nLarge, bSmall, bLarge, allocRatio, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, cpuRatio)
+			t.Logf("near-miss CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (ratio=%.2fx)",
+				nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, cpuRatio)
 			// 16x input growth scales ~16x linearly vs ~256x quadratically; 24x alloc and
-			// 48x best-of-5 CPU caps give 3x CPU headroom for noisy CI runners and coarse
-			// Windows timer ticks while catching O(N^2) near-miss prefix regressions.
-			const (
-				maxAllocRatio = 24.0
-				maxCPURatio   = 48.0
-			)
-			if allocRatio > maxAllocRatio {
-				t.Fatalf("non-linear near-miss alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx > %.1fx)",
-					nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
-			}
-			if cpuRatio > maxCPURatio {
-				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx > %.1fx)",
+			// 48x best-of-5 (4 under -race) CPU caps give 3x CPU headroom for noisy CI
+			// runners and coarse Windows timer ticks while catching O(N^2) near-miss prefix
+			// regressions.
+			const maxCPURatio = 48.0
+			if !(cpuRatio <= maxCPURatio) {
+				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, want <= %.1fx)",
 					nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, maxCPURatio)
 			}
 		})
