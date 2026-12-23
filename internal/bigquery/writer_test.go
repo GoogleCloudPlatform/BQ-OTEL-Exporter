@@ -5621,6 +5621,7 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		defer ticker.Stop()
 		for {
 			slot.mu.Lock()
+			// Relies on waitGenerationUnresolved lazily creating gen.unresolvedDone upon entering the drain wait.
 			inDrain := slot.retiring && gen.unresolvedDone != nil
 			slot.mu.Unlock()
 			if inDrain {
@@ -5702,8 +5703,8 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 			t.Fatal("Append/retire hung after releasing unresolved result")
 		}
 		elapsed := time.Since(start)
-		if out.Err == nil {
-			t.Fatal("expected attempt deadline error")
+		if !errors.Is(out.Err, context.Canceled) {
+			t.Fatalf("Append err = %v, want context.Canceled", out.Err)
 		}
 		if elapsed < 50*time.Millisecond {
 			t.Fatalf("Append+retire elapsed = %v, expected wait >=50ms", elapsed)
@@ -5713,9 +5714,13 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		}
 		retiredSlot.mu.Lock()
 		currentGen := retiredSlot.ms
+		stillRetiring := retiredSlot.retiring
 		retiredSlot.mu.Unlock()
 		if currentGen != nil {
 			t.Fatalf("expected retired slot to detach stream generation, got %p", currentGen)
+		}
+		if stillRetiring {
+			t.Fatal("expected retired slot retiring flag to reset to false after drain")
 		}
 		if got := streamCloses.Load(); got != 1 {
 			t.Fatalf("retired stream close count = %d, want 1", got)
