@@ -3519,7 +3519,7 @@ func dashCheckGrafanaCommon(path string, g *dashGrafana, uid, title, plugin, inp
 		}
 		if len(names) > 0 {
 			joined := strings.Join(names, "|")
-			descVarRe = regexp.MustCompile(`\$(?:(?:` + joined + `)\b|\{(?:` + joined + `)(?::[^}]*)?\})|\[\[(?:` + joined + `)(?::[^\]]*)?\]\]`)
+			descVarRe = regexp.MustCompile(`\$(?:(?:` + joined + `)\b|\{(?:` + joined + `)(?:\.[^:}]+)?(?::[^}]*)?\})|\[\[(?:` + joined + `)(?::[^\]]*)?\]\]`)
 		}
 	}
 
@@ -4900,6 +4900,60 @@ func TestDashboardsConformance(t *testing.T) {
 	}
 }
 
+// TestDashboardsGrafanaDescriptionVariableDetection verifies Grafana template
+// variable detection in panel descriptions across $var, ${var}, ${var:fmt},
+// ${var.field}, ${var.field:fmt}, and [[var]]/[[var:fmt]] forms while keeping
+// word boundaries intact so undeclared prefix-sharing names like $instance_id
+// do not false-positive.
+func TestDashboardsGrafanaDescriptionVariableDetection(t *testing.T) {
+	files := dashLoadFileSet(t)
+	cases := []struct {
+		name      string
+		token     string
+		wantMatch bool
+	}{
+		{"bare_var", "$instance", true},
+		{"braced_var", "${instance}", true},
+		{"braced_var_format", "${instance:regex}", true},
+		{"braced_field_text", "${instance.text}", true},
+		{"braced_field_value", "${instance.value}", true},
+		{"braced_field_format", "${instance.text:raw}", true},
+		{"legacy_bracket_var", "[[instance]]", true},
+		{"legacy_bracket_var_format", "[[instance:regex]]", true},
+		{"bare_prefix_boundary", "$instance_id", false},
+		{"braced_prefix_boundary", "${instance_id}", false},
+		{"braced_field_prefix_boundary", "${instance_id.text}", false},
+		{"legacy_bracket_prefix_boundary", "[[instance_id]]", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			edited, err := dashEditPanel("Transform duration", func(panel map[string]any) error {
+				desc, _ := panel["description"].(string)
+				updated := strings.Replace(desc, "the Instance variable", tc.token, 1)
+				if updated == desc {
+					return errors.New("Transform duration description missing replacement target")
+				}
+				panel["description"] = updated
+				return nil
+			})(files[dashGrafanaProm])
+			if err != nil {
+				t.Fatalf("editing %s: %v", dashGrafanaProm, err)
+			}
+			mutFiles := maps.Clone(files)
+			mutFiles[dashGrafanaProm] = edited
+			problems := dashValidateGrafanaProm(mutFiles)
+			want := fmt.Sprintf("description contains Grafana variable token %q, which Grafana interpolates in tooltips", tc.token)
+			if tc.wantMatch {
+				if !containsText(problems, want) {
+					t.Errorf("dashValidateGrafanaProm(%q) = %v, want substring %q", tc.token, problems, want)
+				}
+			} else if len(problems) != 0 {
+				t.Errorf("dashValidateGrafanaProm(%q) = %v, want no problems", tc.token, problems)
+			}
+		})
+	}
+}
+
 // dashMutation breaks one file and names the problem that the rules of its
 // area have to report for it.
 type dashMutation struct {
@@ -5843,6 +5897,9 @@ var dashMutations = []dashMutation{
 	{"grafana_prometheus", "metadata.yaml histogram bucket_boundaries drifts from panel description", "metadata.yaml",
 		dashReplaceFirst("bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]", "bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 60]"),
 		"last bucket_boundary is 60 s"},
+	{"grafana_prometheus", "metadata.yaml histogram omits bucket_boundaries", "metadata.yaml",
+		dashReplaceFirst("bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]", "bucket_boundaries: []"),
+		`description claims "Buckets end at 120 s.", but metadata.yaml declares no bucket_boundaries for otelcol_exporter_bigquery_transform_duration`},
 	{"grafana_prometheus", "histogram panel description has malformed bucket-boundary claim", dashGrafanaProm,
 		dashEditPanel("Transform duration", func(panel map[string]any) error {
 			desc, _ := panel["description"].(string)
@@ -5871,6 +5928,27 @@ var dashMutations = []dashMutation{
 			return nil
 		}),
 		`description contains Grafana variable token "$instance", which Grafana interpolates in tooltips`},
+	{"grafana_prometheus", "panel description interpolates braced Grafana template variable", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "the Instance variable", "${instance}", 1)
+			return nil
+		}),
+		`description contains Grafana variable token "${instance}", which Grafana interpolates in tooltips`},
+	{"grafana_prometheus", "panel description interpolates Grafana field-path template variable", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "the Instance variable", "${instance.text}", 1)
+			return nil
+		}),
+		`description contains Grafana variable token "${instance.text}", which Grafana interpolates in tooltips`},
+	{"grafana_prometheus", "panel description interpolates legacy bracket Grafana template variable", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "the Instance variable", "[[instance]]", 1)
+			return nil
+		}),
+		`description contains Grafana variable token "[[instance]]", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "exporterhelper queue metric widens exporter filter", dashGrafanaProm,
 		dashEditTarget("Sending queue size and capacity", "expr", `exporter=~"bigquery(/.*)?"`, `exporter=~".*"`),
 		`otelcol_exporter_queue_size filters exporter with =~ ".*", want =~"bigquery(/.*)?"`},
