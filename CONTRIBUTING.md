@@ -284,7 +284,8 @@ every run, so the rules below are enforced rather than remembered.
   without a `deprecatedConfigKeys` entry while its `configInventoryGolden` row
   is still present, and once that golden row is deleted, only the 24 settled
   keys—the 7 graduated transport keys plus the 17 `v1.0.0` `experimental`
-  keys—still require a retirement record).
+  keys—still require a retirement record when no `mapstructure:"-"` field
+  remains).
   Instead, add a new exported Go field for the replacement key, switch the old
   field to `mapstructure:"-"` with a `// Deprecated:` comment, and track the
   old field in `retiredGoFields` (with `RemovedIn` set to the actual removal
