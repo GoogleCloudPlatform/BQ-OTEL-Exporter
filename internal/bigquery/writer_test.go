@@ -3302,9 +3302,10 @@ type blockingAppendResult struct {
 	release     <-chan struct{}
 	err         error
 	onReadyOnce sync.Once
-	// onReady, when non-nil, runs at most once (via onReadyOnce) on the first
-	// Ready() poll after Append registers the result, preventing cancellation
-	// from racing ahead of the ctx.Err() check on the AppendRows return path.
+	// onReady, when non-nil, runs at most once per blockingAppendResult instance
+	// (via onReadyOnce) on the first Ready() poll after Append registers the
+	// result, signaling dispatch so a test can wait before cancelling rather than
+	// racing ahead of the ctx.Err() check on the AppendRows return path.
 	onReady func()
 }
 
@@ -5594,19 +5595,64 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 			t.Fatal("timed out waiting for Append to poll Ready() after dispatch")
 		}
 	}
+	captureActiveGeneration := func(t *testing.T, w *Writer) (*streamSlot, *streamGeneration) {
+		t.Helper()
+		w.mu.Lock()
+		slots := append([]*streamSlot(nil), w.slots...)
+		w.mu.Unlock()
+		for _, slot := range slots {
+			slot.mu.Lock()
+			gen := slot.ms
+			slot.mu.Unlock()
+			if gen != nil {
+				return slot, gen
+			}
+		}
+		t.Fatal("expected an active stream generation after dispatch")
+		return nil, nil
+	}
+	waitForRetirementDrain := func(
+		t *testing.T, slot *streamSlot, gen *streamGeneration, appendDone <-chan AppendOutcome,
+	) {
+		t.Helper()
+		deadline := time.NewTimer(1 * time.Second)
+		defer deadline.Stop()
+		ticker := time.NewTicker(1 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			slot.mu.Lock()
+			inDrain := slot.retiring && gen.unresolvedDone != nil
+			slot.mu.Unlock()
+			if inDrain {
+				return
+			}
+			select {
+			case out := <-appendDone:
+				t.Fatalf("Append (including retirement) returned prematurely before drain finished: %+v", out)
+			case <-deadline.C:
+				t.Fatal("timed out waiting for slot to enter retirement drain")
+			case <-ticker.C:
+			}
+		}
+	}
 
 	t.Run("drains slow unresolved result past 20ms", func(t *testing.T) {
 		release := make(chan struct{})
 		dispatched := make(chan struct{})
+		var streamCloses atomic.Int32
 		s := &funcStream{
 			appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
-				// Signal only on the first Ready() poll after Append registers the
-				// result, so cancelAttempt() cannot race ahead of the ctx.Err() check
+				// Signal on the first Ready() poll after Append registers the result
+				// so waitForDispatch holds cancelAttempt() past the ctx.Err() check
 				// on the AppendRows return path.
 				return &blockingAppendResult{
 					release: release,
 					onReady: func() { close(dispatched) },
 				}, nil
+			},
+			closeFn: func() error {
+				streamCloses.Add(1)
+				return nil
 			},
 		}
 
@@ -5620,7 +5666,11 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
 			return s, nil
 		}
-		defer func() { _ = w.Close() }()
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = w.CloseContext(closeCtx)
+		}()
 
 		appendDone := make(chan AppendOutcome, 1)
 		attemptCtx, cancelAttempt := context.WithCancel(context.Background())
@@ -5629,8 +5679,10 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 			appendDone <- w.Append(attemptCtx, [][]byte{make([]byte, 32)})
 		}()
 		waitForDispatch(t, dispatched, appendDone)
+		retiredSlot, retiredGen := captureActiveGeneration(t, w)
 		start := time.Now()
 		cancelAttempt()
+		waitForRetirementDrain(t, retiredSlot, retiredGen, appendDone)
 
 		// Hold unresolved beyond the old 20ms cap; retireSharedMultiplexedPool must wait.
 		time.Sleep(55 * time.Millisecond)
@@ -5641,7 +5693,14 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		}
 
 		close(release)
-		out := <-appendDone
+		var out AppendOutcome
+		appendTimer := time.NewTimer(1 * time.Second)
+		defer appendTimer.Stop()
+		select {
+		case out = <-appendDone:
+		case <-appendTimer.C:
+			t.Fatal("Append/retire hung after releasing unresolved result")
+		}
 		elapsed := time.Since(start)
 		if out.Err == nil {
 			t.Fatal("expected attempt deadline error")
@@ -5649,11 +5708,20 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 		if elapsed < 50*time.Millisecond {
 			t.Fatalf("Append+retire elapsed = %v, expected wait >=50ms", elapsed)
 		}
-		w.mu.Lock()
-		slot0 := w.slots[0]
-		w.mu.Unlock()
-		if got := w.generationUnresolved(slot0, slot0.ms); got != 0 {
-			t.Fatalf("unexpected residual unresolved = %d", got)
+		if !w.isRetired(retiredSlot, retiredGen) {
+			t.Fatal("expected captured generation to be retired")
+		}
+		retiredSlot.mu.Lock()
+		currentGen := retiredSlot.ms
+		retiredSlot.mu.Unlock()
+		if currentGen != nil {
+			t.Fatalf("expected retired slot to detach stream generation, got %p", currentGen)
+		}
+		if got := streamCloses.Load(); got != 1 {
+			t.Fatalf("retired stream close count = %d, want 1", got)
+		}
+		if got := w.generationUnresolved(retiredSlot, retiredGen); got != 0 {
+			t.Fatalf("unexpected residual unresolved on retired generation = %d", got)
 		}
 	})
 
@@ -5695,14 +5763,22 @@ func TestWriterRetireSharedMultiplexedPoolDrainsPast20msAndUnblocksOnClose(t *te
 			appendDone <- w.Append(attemptCtx, [][]byte{make([]byte, 32)})
 		}()
 		waitForDispatch(t, dispatched, appendDone)
+		retiredSlot, retiredGen := captureActiveGeneration(t, w)
 		cancelAttempt()
-		// Allow Append to observe cancellation and enter retireSharedMultiplexedPool.
-		time.Sleep(25 * time.Millisecond)
+		waitForRetirementDrain(t, retiredSlot, retiredGen, appendDone)
+		// Hold past the old 20ms cap after entering retirement drain before closing.
+		time.Sleep(30 * time.Millisecond)
 
 		select {
 		case out := <-appendDone:
 			t.Fatalf("Append (including retirement) returned prematurely before Writer.Close: %+v", out)
 		default:
+		}
+		retiredSlot.mu.Lock()
+		stillRetiring := retiredSlot.retiring
+		retiredSlot.mu.Unlock()
+		if !stillRetiring {
+			t.Fatal("expected slot to remain in retirement drain before Writer.Close")
 		}
 
 		closeDone := make(chan error, 1)
