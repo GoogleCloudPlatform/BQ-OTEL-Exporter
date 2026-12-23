@@ -712,7 +712,7 @@ service:
 		bytes120 := measureBench(raw120, res120, err120)
 		t.Logf("invalid-key list alloc scaling: 30_keys=%.0f B/op, 120_keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
 		// 4x larger input must scale roughly linearly (nowhere near 64x cubic).
-		if bytes120 > bytes30*6.0 {
+		if !(bytes120 <= bytes30*6.0) {
 			t.Fatalf("non-linear alloc scaling on invalid-key lists: 30 keys=%.0f B/op, 120 keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
 		}
 
@@ -876,8 +876,8 @@ service:
 			cpuRatio := perLargeBest / perSmallBest
 			t.Logf("near-miss CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (ratio=%.2fx)",
 				nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, cpuRatio)
-			// 16x input growth scales ~16x linearly vs ~256x quadratically; 24x alloc and
-			// 48x best-of-5 (4 under -race) CPU caps give 3x CPU headroom for noisy CI
+			// 16x input growth scales ~16x linearly vs ~256x quadratically; the 48x
+			// best-of-5 (4 under -race) CPU cap gives 3x CPU headroom for noisy CI
 			// runners and coarse Windows timer ticks while catching O(N^2) near-miss prefix
 			// regressions.
 			const maxCPURatio = 48.0

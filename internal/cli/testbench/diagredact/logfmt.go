@@ -6098,6 +6098,12 @@ func coveringSortedSpanBinary(masks []diagSpan, pos int) (diagSpan, bool) {
 	return masks[idx], true
 }
 
+// testLogfmtCloseDelimScanHook is an optional test-only hook invoked once per
+// lazy lastCloseDelimIdx line scan with the scanned prefix length (eol) in
+// buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks. Nil
+// in production.
+var testLogfmtCloseDelimScanHook func(int)
+
 func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line string, lineOffset int, credContext bool, enclosingMasks []diagSpan, allowZeroObjStart bool) (*lineLogfmtContext, []diagSpan, diagCredContainerState) {
 	if !strings.ContainsRune(line, '=') {
 		return nil, nil, diagCredContainerState{}
@@ -6324,45 +6330,48 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 						// or merging distinct balanced tokens.
 						if !lineCloseDelimChecked {
 							lineCloseDelimChecked = true
+							if testLogfmtCloseDelimScanHook != nil {
+								testLogfmtCloseDelimScanHook(eol)
+							}
 							lastCloseDelimIdx = max(strings.LastIndexByte(line[:eol], ']'), strings.LastIndexByte(line[:eol], '}'))
 						}
 						trailingUnclosed = valStart > lastCloseDelimIdx
 					}
-					if savedFailBudget > 0 || trailingUnclosed {
-						isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
-						if !isAuthArrayIntro {
-							if !reachedEOL {
-								if valStart+1 < eol {
-									maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
-									exitState = stepExit
-									if !exitState.active {
-										end := min(eol, valStart+1+maskEnd)
-										if tryBalancedContainer(end) {
-											containerFailBudget = savedFailBudget
-											continue
-										}
-										if savedFailBudget > end-valStart {
-											containerFailBudget = savedFailBudget - (end - valStart)
-										} else {
-											containerFailBudget = 0
-										}
+					canFallback := savedFailBudget > 0 || trailingUnclosed
+					isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
+					if canFallback && isAuthArrayIntro {
+						if valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "" {
+							st.appendHardUnsafe(valStart, eol)
+							break
+						}
+					} else if canFallback {
+						if !reachedEOL {
+							if valStart+1 < eol {
+								maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
+								exitState = stepExit
+								if !exitState.active {
+									end := min(eol, valStart+1+maskEnd)
+									if tryBalancedContainer(end) {
+										containerFailBudget = savedFailBudget
+										continue
 									}
-								} else {
-									exitState = diagCredContainerState{active: true, depth: 1}
+									if savedFailBudget > end-valStart {
+										containerFailBudget = savedFailBudget - (end - valStart)
+									} else {
+										containerFailBudget = 0
+									}
 								}
-							}
-							if reachedEOL || exitState.active {
-								// Mask unclosed credential JSON/array values through EOL and carry container
-								// depth onto continuation lines without discarding preceding framing.
-								st.appendHardUnsafe(valStart, eol)
-								if exitState.active {
-									exitCredContainer = exitState
-								}
-								break
+							} else {
+								exitState = diagCredContainerState{active: true, depth: 1}
 							}
 						}
-						if isAuthArrayIntro && valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "" {
+						if reachedEOL || exitState.active {
+							// Mask unclosed credential JSON/array values through EOL and carry container
+							// depth onto continuation lines without discarding preceding framing.
 							st.appendHardUnsafe(valStart, eol)
+							if exitState.active {
+								exitCredContainer = exitState
+							}
 							break
 						}
 					}
