@@ -3478,8 +3478,9 @@ func dashDecodeGrafana(files dashFileSet, path string) (*dashGrafana, dashProble
 
 // dashCheckGrafanaCommon checks what both dashboards share: the identity, the
 // inputs that the import form fills, the panel layout, the data source of every
-// panel and target, and the plugin list. It returns the title of the row each
-// panel sits under, keyed by panel id.
+// panel and target, panel descriptions free of Grafana template variables, and
+// the plugin list. It returns the title of the row each panel sits under, keyed
+// by panel id.
 func dashCheckGrafanaCommon(path string, g *dashGrafana, uid, title, plugin, input string, wantInputs []string) (map[int]string, dashProblems) {
 	var p dashProblems
 	if g.UID != uid || g.Title != title {
@@ -4927,19 +4928,11 @@ func TestDashboardsGrafanaDescriptionVariableDetection(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			edited, err := dashEditPanel("Transform duration", func(panel map[string]any) error {
-				desc, _ := panel["description"].(string)
-				updated := strings.Replace(desc, "the Instance variable", tc.token, 1)
-				if updated == desc {
-					return errors.New("Transform duration description missing replacement target")
-				}
-				panel["description"] = updated
-				return nil
-			})(files[dashGrafanaProm])
+			edited, err := dashAppendPanelDescription("Transform duration", tc.token)(files[dashGrafanaProm])
 			if err != nil {
 				t.Fatalf("editing %s: %v", dashGrafanaProm, err)
 			}
-			mutFiles := maps.Clone(files)
+			mutFiles := files.clone()
 			mutFiles[dashGrafanaProm] = edited
 			problems := dashValidateGrafanaProm(mutFiles)
 			want := fmt.Sprintf("description contains Grafana variable token %q, which Grafana interpolates in tooltips", tc.token)
@@ -5136,6 +5129,27 @@ func dashEditPanel(title string, edit func(panel map[string]any) error) func(str
 			return err
 		}
 		return edit(panel)
+	})
+}
+
+// dashAppendPanelDescription appends suffix (separated by a space when the
+// existing description is non-empty) to the description of the named panel.
+func dashAppendPanelDescription(title, suffix string) func(string) (string, error) {
+	return dashEditPanel(title, func(panel map[string]any) error {
+		var desc string
+		if raw, ok := panel["description"]; ok && raw != nil {
+			s, ok := raw.(string)
+			if !ok {
+				return fmt.Errorf("panel %q description has type %T, want string", title, raw)
+			}
+			desc = s
+		}
+		if desc == "" {
+			panel["description"] = suffix
+		} else {
+			panel["description"] = desc + " " + suffix
+		}
+		return nil
 	})
 }
 
@@ -5922,32 +5936,16 @@ var dashMutations = []dashMutation{
 		}),
 		`description claims "Buckets end at 5 s.", but panel reads no histogram metric declared in metadata.yaml`},
 	{"grafana_prometheus", "panel description interpolates Grafana template variable", dashGrafanaProm,
-		dashEditPanel("Transform duration", func(panel map[string]any) error {
-			desc, _ := panel["description"].(string)
-			panel["description"] = strings.Replace(desc, "the Instance variable", "$instance", 1)
-			return nil
-		}),
+		dashAppendPanelDescription("Transform duration", "$instance"),
 		`description contains Grafana variable token "$instance", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "panel description interpolates braced Grafana template variable", dashGrafanaProm,
-		dashEditPanel("Transform duration", func(panel map[string]any) error {
-			desc, _ := panel["description"].(string)
-			panel["description"] = strings.Replace(desc, "the Instance variable", "${instance}", 1)
-			return nil
-		}),
+		dashAppendPanelDescription("Transform duration", "${instance}"),
 		`description contains Grafana variable token "${instance}", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "panel description interpolates Grafana field-path template variable", dashGrafanaProm,
-		dashEditPanel("Transform duration", func(panel map[string]any) error {
-			desc, _ := panel["description"].(string)
-			panel["description"] = strings.Replace(desc, "the Instance variable", "${instance.text}", 1)
-			return nil
-		}),
+		dashAppendPanelDescription("Transform duration", "${instance.text}"),
 		`description contains Grafana variable token "${instance.text}", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "panel description interpolates legacy bracket Grafana template variable", dashGrafanaProm,
-		dashEditPanel("Transform duration", func(panel map[string]any) error {
-			desc, _ := panel["description"].(string)
-			panel["description"] = strings.Replace(desc, "the Instance variable", "[[instance]]", 1)
-			return nil
-		}),
+		dashAppendPanelDescription("Transform duration", "[[instance]]"),
 		`description contains Grafana variable token "[[instance]]", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "exporterhelper queue metric widens exporter filter", dashGrafanaProm,
 		dashEditTarget("Sending queue size and capacity", "expr", `exporter=~"bigquery(/.*)?"`, `exporter=~".*"`),
