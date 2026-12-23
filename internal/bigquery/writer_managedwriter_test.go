@@ -555,7 +555,10 @@ func TestShutdownLabelsAppendInFlightOnManagedStream(t *testing.T) {
 		t.Fatal("append in flight did not finish after the writer closed")
 	}
 	select {
-	case <-closed:
+	case err := <-closed:
+		if err != nil {
+			t.Fatalf("Close returned %v", err)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not return")
 	}
@@ -646,7 +649,10 @@ func TestConcurrentAppendRetirementAndShutdownOnManagedStream(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- w.Close() }()
 	select {
-	case <-closed:
+	case err := <-closed:
+		if err != nil {
+			t.Errorf("Close returned %v", err)
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close deadlocked with concurrent appends")
 	}
