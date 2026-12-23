@@ -1760,6 +1760,20 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 		t.Errorf("retirements = %d, want 1 (slot 0's stream only)", retirements)
 	}
 
+	// Wait for any background trackResult drainers from slot 0's expired batch
+	// to release slot 0's pending count so selectSlot deterministically chooses
+	// slot 0 on i == 0 rather than preferring idle slot 1.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		inflight, unresolved, _, _, _ := obs.snapshot()
+		if inflight == 0 && unresolved == 0 && w.slots[0].pending.Load() == 0 && w.slots[1].pending.Load() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for slot drain before recovery: inflight=%d unresolved=%d slot0.pending=%d slot1.pending=%d",
+				inflight, unresolved, w.slots[0].pending.Load(), w.slots[1].pending.Load())
+		}
+	}
+
 	// Slot 0 reopens on a fresh connection, slot 1 keeps its stream, and the
 	// destination never holds more connections than it has slots.
 	for i := range uint64(slots) {
