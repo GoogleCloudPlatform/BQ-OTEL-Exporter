@@ -635,10 +635,10 @@ func TestCloseJoinsAndDiscardsLateConstructedStream(t *testing.T) {
 	go func() { firstClose <- w.Close() }()
 	go func() { secondClose <- w.Close() }()
 	select {
-	case <-firstClose:
-		t.Fatal("Close returned before the in-progress constructor terminated")
-	case <-secondClose:
-		t.Fatal("concurrent Close returned before the first Close completed")
+	case err := <-firstClose:
+		t.Fatalf("Close returned before the in-progress constructor terminated (err=%v)", err)
+	case err := <-secondClose:
+		t.Fatalf("concurrent Close returned before the first Close completed (err=%v)", err)
 	case <-time.After(20 * time.Millisecond):
 	}
 	close(release)
