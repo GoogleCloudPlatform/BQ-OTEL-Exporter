@@ -249,7 +249,6 @@ type benchFuzzLineScan struct {
 	ambiguous     bool
 	stickyUnsafe  bool
 	unsafeForBang bool
-	hasHeredoc    bool
 	inSingle      bool
 	inDouble      bool
 }
@@ -274,17 +273,16 @@ func hasRawTrailingShellPipe(line string) bool {
 // scanBenchFuzzShellLine locates an unquoted inline '#' comment (under-stripping
 // on ambiguous constructs), trailing '|' / '|&', heredocs, and quote/grouping state.
 func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
-	var inSingle, inDouble, trailingEsc, prevGT, lastPipe, noCommentStrip, stickyBracket, hasGrouping bool
+	var inSingle, inDouble, trailingEsc, prevRedir, prevMetaNoStrip, lastPipe, noCommentStrip, stickyBracket, hasGrouping bool
 	atWord := true
 	lastCodeEnd := 0
-	bail := func(i int, heredoc bool) benchFuzzLineScan {
+	bail := func() benchFuzzLineScan {
 		return benchFuzzLineScan{
 			codeEnd:       len(line),
 			trailingPipe:  hasRawTrailingShellPipe(line),
 			ambiguous:     true,
 			stickyUnsafe:  true,
 			unsafeForBang: true,
-			hasHeredoc:    heredoc || strings.Contains(line[i:], "<<"),
 		}
 	}
 	for i := 0; i < len(line); i++ {
@@ -301,21 +299,21 @@ func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
 				trailingEsc = true
 			}
 		case ch == '`':
-			return bail(i, false)
+			return bail()
 		case ch == '$':
 			if i+1 < len(line) {
 				switch line[i+1] {
 				case '(':
-					return bail(i, false)
+					return bail()
 				case '\'':
 					if !inDouble {
-						return bail(i, false)
+						return bail()
 					}
 				case '{':
 					if m := simpleShellBraceParamRE.FindStringIndex(line[i+2:]); m != nil {
 						i += 1 + m[1]
 					} else {
-						return bail(i, false)
+						return bail()
 					}
 				}
 			}
@@ -325,8 +323,16 @@ func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
 			}
 		default:
 			switch ch {
-			case ' ', '\t':
-				atWord, prevGT = true, false
+			case ' ', '\t', '\n':
+				atWord, prevRedir, prevMetaNoStrip = true, false, false
+				continue
+			case ';':
+				atWord, prevRedir, prevMetaNoStrip, lastPipe, lastCodeEnd = true, false, false, false, i+1
+				continue
+			case '&':
+				atWord = !prevRedir
+				prevMetaNoStrip = prevRedir
+				prevRedir, lastPipe, lastCodeEnd = false, false, i+1
 				continue
 			case '#':
 				if atWord && !noCommentStrip {
@@ -337,29 +343,38 @@ func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
 						unsafeForBang: hasGrouping,
 					}
 				}
+				if !atWord && prevMetaNoStrip {
+					noCommentStrip = true
+				}
 			case '\'':
 				inSingle = true
 			case '"':
 				inDouble = true
 			case '(':
-				return bail(i, false)
+				return bail()
 			case '[':
 				noCommentStrip = true
 				if !atWord || (i+1 < len(line) && line[i+1] == '[') {
 					stickyBracket = true
 				}
-			case ')', '{', '}':
+			case ')':
+				hasGrouping, prevMetaNoStrip, atWord, prevRedir, lastPipe, lastCodeEnd = true, true, false, false, false, i+1
+				continue
+			case '{', '}':
 				hasGrouping = true
 			case '<':
 				if i+1 < len(line) && line[i+1] == '<' {
-					return bail(i, true)
+					return bail()
 				}
+				prevRedir, prevMetaNoStrip, lastPipe, lastCodeEnd, atWord = true, true, false, i+1, false
+				continue
 			case '>':
-				prevGT, lastPipe, lastCodeEnd, atWord = true, false, i+1, false
+				prevRedir, prevMetaNoStrip, lastPipe, lastCodeEnd, atWord = true, true, false, i+1, false
 				continue
 			case '|':
+				wasRedir := prevRedir
 				switch {
-				case prevGT:
+				case prevRedir:
 					lastPipe = false
 				case i+1 < len(line) && line[i+1] == '|':
 					i++
@@ -370,11 +385,13 @@ func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
 					}
 					lastPipe = true
 				}
-				prevGT, lastCodeEnd, atWord = false, i+1, false
+				atWord = !wasRedir
+				prevMetaNoStrip = wasRedir
+				prevRedir, lastCodeEnd = false, i+1
 				continue
 			}
 		}
-		lastCodeEnd, atWord, prevGT, lastPipe = i+1, false, false, false
+		lastCodeEnd, atWord, prevRedir, prevMetaNoStrip, lastPipe = i+1, false, false, false, false
 	}
 	unclosed := inSingle || inDouble || trailingEsc
 	codeEnd := lastCodeEnd
@@ -396,6 +413,51 @@ func scanBenchFuzzShellLine(line string) benchFuzzLineScan {
 	}
 }
 
+func isShellCommentWordStartBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
+// stripShellCommentOver over-strips '#' comments for allow/presence checks and
+// condition closers on ambiguous or unsafe commands: full-line '#' comments
+// become empty, and any word-leading '#' (at index 0 or immediately after
+// whitespace or a shell metacharacter) truncates the remainder of cmd.
+func stripShellCommentOver(cmd string) string {
+	trimmed := strings.TrimLeft(cmd, " \t")
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '#' && (i == 0 || isShellCommentWordStartBoundary(trimmed[i-1])) {
+			return strings.TrimRight(trimmed[:i], " \t")
+		}
+	}
+	return strings.TrimRight(trimmed, " \t")
+}
+
+// benchFuzzShellCommandViews returns monotonic dual views of a logical shell
+// command: denyView under-strips on ambiguous/unsafe constructs (for deny
+// checks and condition openers), while allowView over-strips word-leading '#'
+// and full-line '#' comments on ambiguous/unsafe constructs (for presence
+// checks and condition closers). allowView is always a prefix of denyView so
+// byte offsets remain directly comparable.
+func benchFuzzShellCommandViews(cmd string, stripComments bool) (denyView, allowView string, nextStrip bool) {
+	base := strings.TrimLeft(cmd, " \t")
+	if stripComments {
+		sc := scanBenchFuzzShellLine(base)
+		if !sc.stickyUnsafe {
+			if !sc.ambiguous {
+				stripped := base[:sc.codeEnd]
+				return stripped, stripped, true
+			}
+			return base, stripShellCommentOver(base), true
+		}
+		return base, stripShellCommentOver(base), false
+	}
+	return base, stripShellCommentOver(base), false
+}
+
 func stripShellInlineComment(cmd string) string {
 	return strings.TrimLeft(cmd[:scanBenchFuzzShellLine(cmd).codeEnd], " \t")
 }
@@ -405,7 +467,7 @@ func hasRawShellBackslashContinuation(rawLine string) bool {
 		return false
 	}
 	sc := scanBenchFuzzShellLine(rawLine)
-	if sc.hasComment || ((sc.ambiguous || sc.hasHeredoc) && strings.Contains(rawLine, "#")) {
+	if sc.hasComment || (sc.ambiguous && strings.Contains(rawLine, "#")) {
 		return false
 	}
 	return true
@@ -553,7 +615,7 @@ func checkRunBenchStepPipefail(step ciWorkflowStep) error {
 	cmds, unsafeFrom := benchFuzzLogicalShellCommandsWithUnsafe(step.Run)
 	// Require pipefail to be enabled as the first top-level statement so it
 	// cannot be buried inside a PR-only if branch, function, or heredoc.
-	pipefailActive := len(cmds) > 0 && isActiveSetPipefailCommand(cmds[0])
+	pipefailActive := len(cmds) > 0 && unsafeFrom != 0 && isActiveSetPipefailCommand(cmds[0])
 	sawBenchWrite := false
 	inCondTest := false
 	stripComments := true
@@ -561,39 +623,34 @@ func checkRunBenchStepPipefail(step ciWorkflowStep) error {
 		if unsafeFrom >= 0 && i >= unsafeFrom {
 			stripComments = false
 		}
-		stripped := cmd
-		if stripComments {
-			sc := scanBenchFuzzShellLine(cmd)
-			if sc.hasHeredoc || sc.stickyUnsafe {
-				stripComments = false
-			} else if !sc.ambiguous {
-				stripped = stripShellInlineComment(cmd)
-			}
-		}
-		if shellExitZeroRE.MatchString(stripped) {
+		denyView, allowView, nextStrip := benchFuzzShellCommandViews(cmd, stripComments)
+		stripComments = nextStrip
+		if shellExitZeroRE.MatchString(denyView) {
 			return fmt.Errorf("must not short-circuit with exit 0: %s", cmd)
 		}
-		if shellDisablePipefailRE.MatchString(stripped) {
+		if shellDisablePipefailRE.MatchString(denyView) {
 			return fmt.Errorf("must not disable pipefail: %s", cmd)
 		}
-		if shellDisableErrRE.MatchString(stripped) {
+		if shellDisableErrRE.MatchString(denyView) {
 			return fmt.Errorf("must not disable errexit: %s", cmd)
 		}
-		startMatches := shellCondStartRE.FindAllStringIndex(stripped, -1)
-		endMatches := shellCondEndRE.FindAllStringIndex(stripped, -1)
-		if benchPos := runBenchStepWriteIndex(stripped); benchPos >= 0 {
-			if shellOrOpRE.MatchString(stripped) {
+		startMatches := shellCondStartRE.FindAllStringIndex(denyView, -1)
+		endMatches := shellCondEndRE.FindAllStringIndex(allowView, -1)
+		if benchPos := runBenchStepWriteIndex(denyView); benchPos >= 0 {
+			if shellOrOpRE.MatchString(denyView) {
 				return fmt.Errorf("must not suppress benchmark failure with ||: %s", cmd)
 			}
-			if condTestStateAt(inCondTest, startMatches, endMatches, benchPos) || isBenchPipelineNegated(stripped) {
+			if condTestStateAt(inCondTest, startMatches, endMatches, benchPos) || isBenchPipelineNegated(denyView) {
 				return fmt.Errorf("must not suppress benchmark failure in conditional: %s", cmd)
 			}
-			if strings.Contains(stripped, "|") && !pipefailActive {
+			if strings.Contains(denyView, "|") && !pipefailActive {
 				return errors.New(`missing active "set -o pipefail" before piped benchmark command`)
 			}
+		}
+		if runBenchStepWriteIndex(allowView) >= 0 {
 			sawBenchWrite = true
 		}
-		inCondTest = condTestStateAt(inCondTest, startMatches, endMatches, len(stripped))
+		inCondTest = condTestStateAt(inCondTest, startMatches, endMatches, len(denyView))
 	}
 	if !sawBenchWrite {
 		return errors.New("missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt")
@@ -1425,12 +1482,75 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 		{"run_benchmarks_multiline_squote_bang_continuation", "echo 'a\nb #'; ! \\\n", "", ""},
 		{"run_benchmarks_bs_splice_bang_continuation", "echo a\\\n#b; ! \\\n", "", ""},
 		{"run_benchmarks_negated_pipe_for_compound", "! true | for x in 1; do ", "; done", ""},
+		{"run_benchmarks_if_bracket_hash_then", "if [ -n \"$COUNT\" ] #;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_while_bracket_hash_do", "while [ -n \"$COUNT\" ] #;do\n", "\ndo\n  break\ndone", ""},
+		{"run_benchmarks_until_bracket_hash_do", "until [ -n \"$COUNT\" ] #;do\n", "\ndo\n  break\ndone", ""},
+		{"run_benchmarks_if_double_bracket_hash_then", "if [[ -n \"$COUNT\" ]] #;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_cmd_subst_hash_then", "if [ -n \"$(echo 1)\" ] #;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_arith_hash_do", "if (( COUNT )) #;do\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_semicolon_hash_then", "if true;#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_bracket_trailing_comment_bench", "[ -n \"$COUNT\" ] # ", "", "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt"},
+		{"run_benchmarks_commented_bench_after_cmd_subst", "X=$(true)\n# ", "", "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt"},
+		{"run_benchmarks_commented_bench_after_heredoc", "cat <<'EOF'\nhi\nEOF\n# ", "", "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt"},
+		{"run_benchmarks_commented_bench_after_arith", "(( COUNT ))\n# ", "", "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt"},
+		{"run_benchmarks_dquoted_cmd_subst_hash_exit_zero", "X=\"$(echo \" # \")\"; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_dquoted_cmd_subst_hash_disables_pipefail", "X=\"$(echo \" # \")\"; set +o pipefail\n", "", "must not disable pipefail"},
+		{"run_benchmarks_time_p_double_negated_pipe_for_compound", "time -p ! ! true | for x in 1; do ", "; done", ""},
+		{"run_benchmarks_bracket_bang_hash_bench_shadow", "[ ! -f /tmp/skip ] # ! tee \"${RUNNER_TEMP}/bench-head.txt\"\n", "", ""},
+		{"run_benchmarks_if_case_rparen_hash_then", "if case x in x)#;then\n", ";; esac\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_case_rparen_hash_bench", "case x in x)# ", "", "missing active benchmark command writing ${RUNNER_TEMP}/bench-head.txt"},
+		{"run_benchmarks_if_redir_gt_hash_then", "if true >#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_amp_hash_then", "if true &#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_or_hash_then", "if false||#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_pipe_hash_then", "if true |#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_lt_amp_hash_exit_zero", "cmd <&#; exit 0\n", "", "must not short-circuit with exit 0"},
+		{"run_benchmarks_if_bracket_semicolon_hash_then", "if [ -n \"$COUNT\" ];#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_bracket_amp_hash_then", "if [ -n \"$COUNT\" ]&#;then\n", "\nthen\n  echo warn\nfi", ""},
+		{"run_benchmarks_if_bracket_pipe_hash_then", "if [ -n \"$COUNT\" ]|#;then\n", "\nthen\n  echo warn\nfi", ""},
 	} {
 		want := tc.want
 		if want == "" {
 			want = "must not suppress benchmark failure in conditional"
 		}
 		mutants = append(mutants, benchMutant{name: tc.name, build: wrapBench(tc.before, tc.after), want: want})
+	}
+	for _, tc := range []struct {
+		name, firstLine string
+	}{
+		{"run_benchmarks_pipefail_bracket_hash_background", `set -o pipefail [ " # " ] &`},
+		{"run_benchmarks_pipefail_bracket_hash_pipe", `set -o pipefail [ " # " ] | cat`},
+		{"run_benchmarks_pipefail_bracket_escaped_space_hash_pipe", `set -o pipefail [ \ # | cat`},
+		{"run_benchmarks_pipefail_bracket_escaped_gt_hash_pipe", `set -o pipefail [ \># | cat`},
+		{"run_benchmarks_pipefail_double_bracket_hash_pipe", `set -o pipefail [[ \ # | cat`},
+		{"run_benchmarks_pipefail_double_bracket_unsafe_first_cmd", `set -o pipefail [[ # note`},
+	} {
+		firstLine := tc.firstLine
+		mutants = append(mutants, benchMutant{
+			name: tc.name,
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlMutateFirstSetPipefailLineChecked(t, step, func(_, rest string) string {
+					return firstLine + "\n" + rest
+				})
+			}),
+			want: `missing active "set -o pipefail"`,
+		})
+	}
+	for _, tc := range []struct {
+		name, inject, want string
+	}{
+		{"run_benchmarks_cr_hash_exit_zero", "echo a\r#; exit 0\n", "must not short-circuit with exit 0"},
+		{"run_benchmarks_leading_cr_hash_exit_zero", "\r#; exit 0\n", "must not short-circuit with exit 0"},
+		{"run_benchmarks_cr_hash_disables_pipefail", "echo a\r#; set +o pipefail\n", "must not disable pipefail"},
+	} {
+		inject := tc.inject
+		mutants = append(mutants, benchMutant{
+			name: tc.name,
+			build: onRunBench(func(t *testing.T, step *yaml.Node) {
+				yamlWrapRunBenchCommandChecked(t, step, inject, "")
+				yamlMustMapValue(t, step, "run").Style = yaml.DoubleQuotedStyle
+			}),
+			want: tc.want,
+		})
 	}
 	wrapDQBench := func(before, after string) func(t *testing.T) string {
 		return onRunBench(func(t *testing.T, step *yaml.Node) {
@@ -1452,6 +1572,7 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 		{"run_benchmarks_busybox_ash_negated", `busybox ash -c ' ! "$@"' _ `, ""},
 		{"run_benchmarks_source_negated", "source /tmp/f '!'; ", ""},
 		{"run_benchmarks_dot_negated", ". /tmp/f '!'; ", ""},
+		{"run_benchmarks_builtin_dot_negated", "builtin . /tmp/f '!'; ", ""},
 	} {
 		mutants = append(mutants, benchMutant{name: tc.name, build: wrapDQBench(tc.before, tc.after), want: "must not suppress benchmark failure in conditional"})
 	}
@@ -1524,6 +1645,7 @@ func TestBenchFuzzWorkflowUploadsScheduledAndMainBenchmarks(t *testing.T) {
 		{name: "run_benchmarks_negated_test_before_bench", build: wrapBench("if [ ! -f /tmp/skip ]; then :; fi; ", "")},
 		{name: "run_benchmarks_quoted_bang_test_before_bench", build: wrapBench(`if [ "!" = "$x" ]; then :; fi; `, "")},
 		{name: "run_benchmarks_negated_prior_and_bench", build: wrapBench("! false && ", "")},
+		{name: "run_benchmarks_bracket_if_trailing_comment", build: wrapBench("if [ -n \"$COUNT\" ]; then :; fi # comment\n", "")},
 	}
 	for _, tc := range variants {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -1624,7 +1746,7 @@ func benchFuzzLogicalShellCommandsWithUnsafe(script string) ([]string, int) {
 	}
 	for _, rawLine := range rawLines {
 		inQuote := inSingle || inDouble
-		trimmed := strings.TrimSpace(rawLine)
+		trimmed := strings.Trim(rawLine, " \t")
 		if !inQuote && (cur.Len() == 0 || continuingPipe) {
 			switch {
 			case trimmed == "":
@@ -1685,7 +1807,7 @@ func benchFuzzLogicalShellCommandsWithUnsafe(script string) ([]string, int) {
 			sc = scanBenchFuzzShellLine(combined)
 		}
 		if !sc.inSingle && hasRawBackslashSuffix(rawLine) && !sc.hasComment {
-			if (unsafeComments || sc.ambiguous || sc.hasHeredoc) && strings.Contains(rawLine, "#") {
+			if (unsafeComments || sc.ambiguous) && strings.Contains(rawLine, "#") {
 				markUnsafe()
 				inSingle, inDouble = false, false
 				if ambigBS == "" {
@@ -1701,7 +1823,7 @@ func benchFuzzLogicalShellCommandsWithUnsafe(script string) ([]string, int) {
 				continue
 			}
 			sc2 := scanBenchFuzzShellLine(cur.String())
-			if sc2.hasHeredoc || sc2.stickyUnsafe {
+			if sc2.stickyUnsafe {
 				markUnsafe()
 			}
 			if !unsafeComments && !sc2.ambiguous {
@@ -1712,7 +1834,7 @@ func benchFuzzLogicalShellCommandsWithUnsafe(script string) ([]string, int) {
 			continuingPipe = !inSingle && !inDouble && sc2.trailingPipe
 			continue
 		}
-		if sc.hasHeredoc || sc.stickyUnsafe {
+		if sc.stickyUnsafe {
 			markUnsafe()
 		}
 		if !unsafeComments && !sc.ambiguous && (sc.inSingle || sc.inDouble) {
@@ -2020,7 +2142,7 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 
 	cmds, unsafeFrom := benchFuzzLogicalShellCommandsWithUnsafe(gateStep.Run)
 	var (
-		hasStrictMode = len(cmds) > 0 && stripShellInlineComment(cmds[0]) == "set -euo pipefail"
+		hasStrictMode = len(cmds) > 0 && unsafeFrom != 0 && stripShellInlineComment(cmds[0]) == "set -euo pipefail"
 		hasSixPasses  bool
 		hasABBAOrder  bool
 		hasBenchCmd   bool
@@ -2032,47 +2154,41 @@ func checkBenchFuzzRoutingBenchmarkGate(raw string) error {
 		if unsafeFrom >= 0 && i >= unsafeFrom {
 			stripComments = false
 		}
-		if stripComments {
-			sc := scanBenchFuzzShellLine(cmd)
-			if sc.hasHeredoc || sc.stickyUnsafe {
-				stripComments = false
-			} else if !sc.ambiguous {
-				cmd = stripShellInlineComment(cmd)
-			}
-		}
-		if shellOrOpRE.MatchString(cmd) {
+		denyView, allowView, nextStrip := benchFuzzShellCommandViews(cmd, stripComments)
+		stripComments = nextStrip
+		if shellOrOpRE.MatchString(denyView) {
 			return fmt.Errorf("%s jobs.bench %q must not suppress errors with ||: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if shellExitZeroRE.MatchString(cmd) {
+		if shellExitZeroRE.MatchString(denyView) {
 			return fmt.Errorf("%s jobs.bench %q must not short-circuit with exit 0: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if shellDisablePipefailRE.MatchString(cmd) {
+		if shellDisablePipefailRE.MatchString(denyView) {
 			return fmt.Errorf("%s jobs.bench %q must not disable pipefail: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if shellDisableErrRE.MatchString(cmd) {
+		if shellDisableErrRE.MatchString(denyView) {
 			return fmt.Errorf("%s jobs.bench %q must not disable errexit: %s", benchFuzzWorkflowPath, benchFuzzRoutingGateStepName, cmd)
 		}
-		if strings.Contains(cmd, "for pass in 1 2 3 4 5 6;") {
+		if strings.Contains(allowView, "for pass in 1 2 3 4 5 6;") {
 			hasSixPasses = true
 		}
-		if strings.Contains(cmd, "modes=(routing_disabled direct)") {
+		if strings.Contains(allowView, "modes=(routing_disabled direct)") {
 			hasABBAOrder = true
 		}
-		if strings.Contains(cmd, "go test ") &&
-			strings.Contains(cmd, "BenchmarkSingleDestinationRoutingDisabled") &&
-			strings.Contains(cmd, "-benchmem") &&
-			strings.Contains(cmd, "mode=${mode}") {
+		if strings.Contains(allowView, "go test ") &&
+			strings.Contains(allowView, "BenchmarkSingleDestinationRoutingDisabled") &&
+			strings.Contains(allowView, "-benchmem") &&
+			strings.Contains(allowView, "mode=${mode}") {
 			hasBenchCmd = true
 		}
-		if strings.Contains(cmd, `golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}`) &&
-			strings.Contains(cmd, "-col /mode") &&
-			strings.Contains(cmd, "-filter '.name:SingleDestinationRoutingDisabled'") &&
-			strings.Contains(cmd, "-format csv") &&
-			benchFuzzRoutingGateCSVRedirectRE.MatchString(cmd) {
+		if strings.Contains(allowView, `golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}`) &&
+			strings.Contains(allowView, "-col /mode") &&
+			strings.Contains(allowView, "-filter '.name:SingleDestinationRoutingDisabled'") &&
+			strings.Contains(allowView, "-format csv") &&
+			benchFuzzRoutingGateCSVRedirectRE.MatchString(allowView) {
 			hasBenchstat = true
 		}
-		if strings.HasPrefix(cmd, "go run ./tools/internal/benchgate") || strings.Contains(cmd, "tools/internal/benchgate") {
-			benchgateCmds = append(benchgateCmds, cmd)
+		if strings.HasPrefix(allowView, "go run ./tools/internal/benchgate") || strings.Contains(allowView, "tools/internal/benchgate") {
+			benchgateCmds = append(benchgateCmds, denyView)
 		}
 	}
 	if !hasStrictMode {
@@ -2582,6 +2698,125 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 			}),
 			want: "jobs.bench defaults.run.shell",
 		},
+		{
+			name: "gate_commented_abba_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					"modes=(routing_disabled direct)",
+					"# modes=(routing_disabled direct)\n      modes=(direct routing_disabled)",
+				)
+			}),
+			want: "must alternate ABBA mode order",
+		},
+		{
+			name: "gate_commented_go_test_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "go test -run='^$' \\", "# go test -run='^$' \\")
+			}),
+			want: "missing go test -benchmem command for BenchmarkSingleDestinationRoutingDisabled",
+		},
+		{
+			name: "gate_commented_benchstat_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					`go run "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}" \`,
+					`# go run "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}" \`,
+				)
+			}),
+			want: "missing pinned benchstat -col /mode -format csv command",
+		},
+		{
+			name: "gate_commented_six_passes_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "for pass in 1 2 3 4 5 6; do", "for pass in 1 2; do")
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					"if (( pass % 2 == 1 )); then",
+					"if (( pass % 2 == 1 )); then\n      # for pass in 1 2 3 4 5 6;",
+				)
+			}),
+			want: "must collect 6 benchmark passes",
+		},
+		{
+			name: "gate_commented_benchgate_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "go run ./tools/internal/benchgate \\", "# go run ./tools/internal/benchgate \\")
+			}),
+			want: "has 0 benchgate invocations, want exactly 1",
+		},
+		{
+			name: "gate_benchgate_param_hash_background",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary=${GITHUB_STEP_SUMMARY:- #} &`)
+			}),
+			want: "unexpected positional token",
+		},
+		{
+			name: "gate_benchgate_dquoted_escaped_hash_background",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="\" # " &`)
+			}),
+			want: "unterminated quote in benchgate command",
+		},
+		{
+			name: "gate_benchgate_param_hash_duplicate_allocs",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary=${GITHUB_STEP_SUMMARY:- #} -max-extra-allocs=999999`)
+			}),
+			want: "unexpected positional token",
+		},
+		{
+			name: "gate_benchgate_escaped_space_hash_background",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}"\ # &`)
+			}),
+			want: "unexpected positional token",
+		},
+		{
+			name: "gate_benchgate_escaped_space_hash_duplicate_allocs",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, `-summary="${GITHUB_STEP_SUMMARY}"`, `-summary="${GITHUB_STEP_SUMMARY}"\ # -max-extra-allocs=1000`)
+			}),
+			want: "unexpected positional token",
+		},
+		{
+			name: "gate_cr_hash_exit_zero",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail\necho a\r#; exit 0\n")
+				yamlMustMapValue(t, step, "run").Style = yaml.DoubleQuotedStyle
+			}),
+			want: "must not short-circuit with exit 0",
+		},
+		{
+			name: "gate_case_rparen_hash_six_passes",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					"for pass in 1 2 3 4 5 6; do",
+					"case x in x)# for pass in 1 2 3 4 5 6;\nfor pass in 1 2; do",
+				)
+			}),
+			want: "must collect 6 benchmark passes",
+		},
+		{
+			name: "gate_case_rparen_hash_go_test",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					"for pass in 1 2 3 4 5 6; do",
+					"case x in x)# go test -bench=BenchmarkSingleDestinationRoutingDisabled -benchmem mode=${mode}\nfor pass in 1 2 3 4 5 6; do",
+				)
+				yamlReplaceStepRunChecked(t, step, "go test -run='^$' \\", "# go test -run='^$' \\")
+			}),
+			want: "missing go test -benchmem command for BenchmarkSingleDestinationRoutingDisabled",
+		},
 	}
 
 	for _, tc := range mutants {
@@ -2646,6 +2881,17 @@ func TestBenchFuzzWorkflowEnforcesRoutingBenchmarkGate(t *testing.T) {
 				yamlReplaceStepRunChecked(t, step, "set -euo pipefail\n", "set -euo pipefail # keep\necho ok # exit 0\n")
 			}),
 		},
+		{
+			name: "gate_comment_mentioning_benchgate_after_arith",
+			build: onGate(func(t *testing.T, step *yaml.Node) {
+				yamlReplaceStepRunChecked(
+					t,
+					step,
+					"go run ./tools/internal/benchgate \\",
+					"# Invoke tools/internal/benchgate to enforce the routing-disabled budget.\ngo run ./tools/internal/benchgate \\",
+				)
+			}),
+		},
 	}
 	for _, tc := range variants {
 		t.Run("accepts_"+tc.name, func(t *testing.T) {
@@ -2675,6 +2921,7 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 			{cmd: "set -o pipefail\t# tab comment", want: true},
 			{cmd: "set -o pipefail\t# foo; bar", want: true},
 			{cmd: "set -o pipefail -- arg", want: true},
+			{cmd: "# set -o pipefail", want: false},
 			{cmd: "set foo -o pipefail", want: false},
 			{cmd: "set eu -o pipefail", want: false},
 			{cmd: "set -o -o pipefail", want: false},
@@ -2689,6 +2936,10 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 			{cmd: "set -o errexit foo -o pipefail", want: false},
 			{cmd: "set --unknown -o pipefail", want: false},
 			{cmd: "set -e", want: false},
+			{cmd: `set -o pipefail [ " # " ] &`, want: false},
+			{cmd: `set -o pipefail [ " # " ] | cat`, want: false},
+			{cmd: `set -o pipefail [ \ # | cat`, want: false},
+			{cmd: `set -o pipefail [ \># | cat`, want: false},
 		}
 		for _, tc := range cases {
 			if got := isActiveSetPipefailCommand(tc.cmd); got != tc.want {
@@ -2791,6 +3042,8 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 			{name: "trailing_escaped_space_does_not_continue", script: "cmd \\ \n! go test .\n", want: []string{"cmd \\ ", "! go test ."}},
 			{name: "escaped_pipe_does_not_continue", script: "cmd \\|\n! go test .\n", want: []string{"cmd \\|", "! go test ."}},
 			{name: "escaped_pipe_with_comment_does_not_continue", script: "cmd \\| # c\n! go test .\n", want: []string{"cmd \\| # c", "! go test ."}},
+			{name: "multiline_dquote_backslash_preserves_indent", script: "echo \"a \\\n  b\"\n", want: []string{"echo \"a   b\""}},
+			{name: "multiline_squote_preserves_backslash_and_indent", script: "echo 'a \\\n  b'\n", want: []string{"echo 'a \\\n  b'"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -2843,13 +3096,165 @@ func TestBenchFuzzWorkflowShellHelpers(t *testing.T) {
 			{in: "set -o pipefail\t# foo; bar", want: "set -o pipefail"},
 			{in: `echo \  # c`, want: `echo \ `},
 			{in: `X=$(true)#; exit 0`, want: `X=$(true)#; exit 0`},
+			{in: `X="$(echo " # ")"; exit 0`, want: `X="$(echo " # ")"; exit 0`},
 			{in: `X=${Y:- #}; exit 0`, want: `X=${Y:- #}; exit 0`},
 			{in: "X=`echo #`; exit 0", want: "X=`echo #`; exit 0"},
+			{in: `if true;#;then`, want: `if true;`},
+			{in: `if true &#;then`, want: `if true &`},
+			{in: `if false||#;then`, want: `if false||`},
+			{in: `if true |#;then`, want: `if true |`},
+			{in: `cmd >|#; exit 0`, want: `cmd >|#; exit 0`},
+			{in: `cmd >&#; exit 0`, want: `cmd >&#; exit 0`},
+			{in: `cmd <&#; exit 0`, want: `cmd <&#; exit 0`},
+			{in: `cmd >#; exit 0`, want: `cmd >#; exit 0`},
+			{in: `case x in x)#; exit 0`, want: `case x in x)#; exit 0`},
+			{in: "echo a\r#; exit 0", want: "echo a\r#; exit 0"},
+			{in: "\r#; exit 0", want: "\r#; exit 0"},
 		}
 		for _, tc := range cases {
 			if got := stripShellInlineComment(tc.in); got != tc.want {
 				t.Errorf("stripShellInlineComment(%q) = %q, want %q", tc.in, got, tc.want)
 			}
+		}
+	})
+
+	t.Run("benchFuzzShellCommandViews", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			cmd           string
+			stripComments bool
+			wantDeny      string
+			wantAllow     string
+			wantNextStrip bool
+		}{
+			{
+				name:          "unambiguous_inline_comment",
+				cmd:           "echo ok # exit 0",
+				stripComments: true,
+				wantDeny:      "echo ok",
+				wantAllow:     "echo ok",
+				wantNextStrip: true,
+			},
+			{
+				name:          "ambiguous_bracket_splits_views",
+				cmd:           `if [ -n "$COUNT" ] #;then`,
+				stripComments: true,
+				wantDeny:      `if [ -n "$COUNT" ] #;then`,
+				wantAllow:     `if [ -n "$COUNT" ]`,
+				wantNextStrip: true,
+			},
+			{
+				name:          "unsafe_full_line_comment_empties_allow",
+				cmd:           "# modes=(routing_disabled direct)",
+				stripComments: false,
+				wantDeny:      "# modes=(routing_disabled direct)",
+				wantAllow:     "",
+				wantNextStrip: false,
+			},
+			{
+				name:          "unsafe_metachar_hash_strips_allow",
+				cmd:           "if (( COUNT ))#;then",
+				stripComments: true,
+				wantDeny:      "if (( COUNT ))#;then",
+				wantAllow:     "if (( COUNT ))",
+				wantNextStrip: false,
+			},
+			{
+				name:          "unsafe_midword_hash_kept_in_allow",
+				cmd:           `X=$(echo "#") modes=(routing_disabled direct)`,
+				stripComments: true,
+				wantDeny:      `X=$(echo "#") modes=(routing_disabled direct)`,
+				wantAllow:     `X=$(echo "#") modes=(routing_disabled direct)`,
+				wantNextStrip: false,
+			},
+			{
+				name:          "rparen_hash_splits_views",
+				cmd:           "case x in x)#;then",
+				stripComments: true,
+				wantDeny:      "case x in x)#;then",
+				wantAllow:     "case x in x)",
+				wantNextStrip: true,
+			},
+			{
+				name:          "redir_gt_pipe_hash_splits_views",
+				cmd:           "cmd >|#;then",
+				stripComments: true,
+				wantDeny:      "cmd >|#;then",
+				wantAllow:     "cmd >|",
+				wantNextStrip: true,
+			},
+			{
+				name:          "redir_lt_amp_hash_splits_views",
+				cmd:           "cmd <&#;then",
+				stripComments: true,
+				wantDeny:      "cmd <&#;then",
+				wantAllow:     "cmd <&",
+				wantNextStrip: true,
+			},
+			{
+				name:          "leading_whitespace_full_line_comment_empties_allow",
+				cmd:           "  \t# modes=(routing_disabled direct)",
+				stripComments: false,
+				wantDeny:      "# modes=(routing_disabled direct)",
+				wantAllow:     "",
+				wantNextStrip: false,
+			},
+			{
+				name:          "cr_before_hash_not_stripped",
+				cmd:           "echo a\r#; exit 0",
+				stripComments: true,
+				wantDeny:      "echo a\r#; exit 0",
+				wantAllow:     "echo a\r#; exit 0",
+				wantNextStrip: true,
+			},
+			{
+				name:          "cr_before_hash_unsafe_not_stripped",
+				cmd:           "echo a\r#; exit 0",
+				stripComments: false,
+				wantDeny:      "echo a\r#; exit 0",
+				wantAllow:     "echo a\r#; exit 0",
+				wantNextStrip: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				deny, allow, nextStrip := benchFuzzShellCommandViews(tc.cmd, tc.stripComments)
+				if deny != tc.wantDeny || allow != tc.wantAllow || nextStrip != tc.wantNextStrip {
+					t.Fatalf("benchFuzzShellCommandViews(%q, %v) = (%q, %q, %v), want (%q, %q, %v)",
+						tc.cmd, tc.stripComments, deny, allow, nextStrip, tc.wantDeny, tc.wantAllow, tc.wantNextStrip)
+				}
+				if !strings.HasPrefix(deny, allow) {
+					t.Fatalf("allowView %q is not a prefix of denyView %q", allow, deny)
+				}
+			})
+		}
+	})
+
+	t.Run("shellCommandBangFlags_and_isBenchPipelineNegated", func(t *testing.T) {
+		bangCases := []struct {
+			cmd         string
+			wantBang    bool
+			wantComp    bool
+			wantInvokes bool
+		}{
+			{cmd: "time -p ! cmd", wantBang: true},
+			{cmd: "time -p ! ! true", wantBang: true},
+			{cmd: "then ! cmd", wantBang: true},
+			{cmd: "builtin . /tmp/f", wantInvokes: true},
+			{cmd: "echo !", wantBang: false},
+		}
+		for _, tc := range bangCases {
+			gotBang, gotComp, gotInvokes := shellCommandBangFlags(tc.cmd)
+			if gotBang != tc.wantBang || gotComp != tc.wantComp || gotInvokes != tc.wantInvokes {
+				t.Errorf("shellCommandBangFlags(%q) = (%v, %v, %v), want (%v, %v, %v)",
+					tc.cmd, gotBang, gotComp, gotInvokes, tc.wantBang, tc.wantComp, tc.wantInvokes)
+			}
+		}
+		if !isBenchPipelineNegated(`[ ! -f /tmp/skip ] # tee "${RUNNER_TEMP}/bench-head.txt"`) {
+			t.Fatal("isBenchPipelineNegated must fail closed when splitter truncates before benchmark write")
+		}
+		if isBenchPipelineNegated(`! false && go test -bench=. | tee "${RUNNER_TEMP}/bench-head.txt"`) {
+			t.Fatal("isBenchPipelineNegated falsely rejected negated prior command separated by &&")
 		}
 	})
 
