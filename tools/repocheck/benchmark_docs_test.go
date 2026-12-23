@@ -575,7 +575,7 @@ func benchmarkStartsSeparateCommand(cmd string) bool {
 				i += 2
 				continue
 			}
-			if strings.HasPrefix(w, "--unset=") || strings.HasPrefix(w, "--chdir=") || (strings.HasPrefix(w, "-u") && len(w) > 2) {
+			if strings.HasPrefix(w, "--unset=") || strings.HasPrefix(w, "--chdir=") || ((strings.HasPrefix(w, "-u") || strings.HasPrefix(w, "-C")) && len(w) > 2) {
 				i++
 				continue
 			}
@@ -607,21 +607,58 @@ func benchmarkStripFenceIndent(raw string, fenceIndent int) string {
 	return raw[n:]
 }
 
-// benchmarkHasCoverProfileArg reports whether args contains a `-coverprofile` /
-// `-test.coverprofile` flag token before `--`, `-args`, or `--args`, skipping
-// the value consumed by any preceding known `go test` value flag (such as
-// `-run -coverprofile`).
-func benchmarkHasCoverProfileArg(args []string) bool {
+// benchmarkHasCoverProfileArgFrom walks args using the same `go test` flag and
+// package-list boundary rules as parseBenchmarkGoTestInvocation (`--`, `-args`,
+// `--args`, known value flags, `cmdflag.ParseOne` non-flag tokens including
+// `---...`, `-=...`, and `--=...`, and positional termination after a
+// post-package or unknown flag) and reports whether any flag token at index
+// >= startIdx before flag termination (`--`, `-args`, `--args`, or a prior
+// post-package positional) is `-coverprofile` / `-test.coverprofile` (including
+// a `---coverprofile` / `---test.coverprofile` typo).
+func benchmarkHasCoverProfileArgFrom(args []string, startIdx int) bool {
+	hasPkgList := false
+	inPkgList := false
+	afterFlagWithoutValue := false
 	for i := 0; i < len(args); i++ {
+		wasAfterFlagWithoutValue := afterFlagWithoutValue
+		afterFlagWithoutValue = false
 		tok := args[i]
+
 		if tok == "--" || tok == "-args" || tok == "--args" {
-			break
+			return false
 		}
-		if isBenchmarkCoverProfileFlagToken(tok) {
+		isNonFlag := !strings.HasPrefix(tok, "-") || tok == "-" ||
+			strings.HasPrefix(tok, "---") || strings.HasPrefix(tok, "-=") || strings.HasPrefix(tok, "--=")
+		if isNonFlag {
+			if i >= startIdx && isBenchmarkCoverProfileFlagToken(tok) {
+				return true
+			}
+			if !inPkgList && hasPkgList {
+				if wasAfterFlagWithoutValue {
+					continue
+				}
+				return false
+			}
+			inPkgList = true
+			hasPkgList = true
+			continue
+		}
+
+		inPkgList = false
+		if i >= startIdx && isBenchmarkCoverProfileFlagToken(tok) {
 			return true
 		}
 		name, _, hasEq := normalizeBenchmarkGoTestFlagToken(tok)
-		if !hasEq && benchmarkGoTestValueFlag(name) {
+		isValFlag := benchmarkGoTestValueFlag(name)
+		isBoolFlag := benchmarkGoTestBoolFlags[name]
+		if !isValFlag && !isBoolFlag {
+			hasPkgList = true
+			if !hasEq {
+				afterFlagWithoutValue = true
+			}
+			continue
+		}
+		if isValFlag && !hasEq {
 			i++
 		}
 	}
@@ -633,15 +670,15 @@ func benchmarkHasCoverProfileArg(args []string) bool {
 type fencedShellCommand struct {
 	cmd                    string
 	trailingBackslashSpace bool
-	standaloneTrailingBS   bool
 	orphanedContinuation   string
 }
 
 // orphanedHasCoverProfile reports whether orphaned continuation lines following
 // a broken backslash-whitespace line contain a `-coverprofile` /
 // `-test.coverprofile` flag token within `go test` flag-parsing boundaries
-// (before `--`, `-args`, or `--args`, and not consumed as the value of a
-// preceding known value flag such as `-run`).
+// (before `--`, `-args`, `--args`, or a terminating post-package positional
+// argument, and not consumed as the value of a preceding known value flag such
+// as `-run`).
 func (c fencedShellCommand) orphanedHasCoverProfile() bool {
 	if c.orphanedContinuation == "" {
 		return false
@@ -650,9 +687,9 @@ func (c fencedShellCommand) orphanedHasCoverProfile() bool {
 	if len(orphanArgs) == 0 {
 		return false
 	}
-	// Advance through any preceding `go test` arguments on the truncated
-	// command so `--`, `-args`, or a dangling value flag (such as `-run \ `)
-	// right before the broken continuation also governs the orphaned tokens.
+	// Walk the truncated `go test` command prefix together with the orphaned
+	// continuation tokens using the same flag/package-list boundary rules as
+	// parseBenchmarkGoTestInvocation.
 	cmdWords := shellWords(c.cmd)
 	idx := 0
 	for idx < len(cmdWords) && isShellEnvAssignment(cmdWords[idx]) {
@@ -661,35 +698,21 @@ func (c fencedShellCommand) orphanedHasCoverProfile() bool {
 	var prefixArgs []string
 	if idx+1 < len(cmdWords) && cmdWords[idx] == "go" && cmdWords[idx+1] == "test" {
 		prefixArgs = cmdWords[idx+2:]
-		if c.standaloneTrailingBS && len(prefixArgs) > 0 {
-			// Drop only a genuine standalone trailing-backslash-whitespace junk
-			// word (`\`*k + one escaped space/tab); never drop a real flag value
-			// that merely ended in an escaped space before `\` (e.g. `foo\ \  `
-			// -> `"foo  "`, `5m\ \  ` -> `"5m  "`, or `\ \  ` -> `"  "`).
+		if c.trailingBackslashSpace && len(prefixArgs) > 0 && benchmarkIsStandaloneTrailingBackslashWhitespace(c.cmd) {
+			// Drop only a single-character standalone trailing-backslash-whitespace
+			// junk word (`" "` or `"\t"` from a bare `\  `), never an attached
+			// token (`''\  `), an escaped-space value (`foo\ \  `, `\ \  `), or an
+			// escaped-backslash run (`\\\  ` -> `"\\ "`).
 			last := prefixArgs[len(prefixArgs)-1]
-			if n := len(last); n > 0 && (last[n-1] == ' ' || last[n-1] == '\t') && strings.Trim(last[:n-1], "\\") == "" {
+			if len(last) == 1 && (last[0] == ' ' || last[0] == '\t') {
 				prefixArgs = prefixArgs[:len(prefixArgs)-1]
 			}
 		}
 	}
-	skipNext := false
-	for _, tok := range prefixArgs {
-		if skipNext {
-			skipNext = false
-			continue
-		}
-		if tok == "--" || tok == "-args" || tok == "--args" {
-			return false
-		}
-		name, _, hasEq := normalizeBenchmarkGoTestFlagToken(tok)
-		if !hasEq && benchmarkGoTestValueFlag(name) {
-			skipNext = true
-		}
-	}
-	if skipNext {
-		orphanArgs = orphanArgs[1:]
-	}
-	return benchmarkHasCoverProfileArg(orphanArgs)
+	combined := make([]string, 0, len(prefixArgs)+len(orphanArgs))
+	combined = append(combined, prefixArgs...)
+	combined = append(combined, orphanArgs...)
+	return benchmarkHasCoverProfileArgFrom(combined, len(prefixArgs))
 }
 
 // extractFencedShellCommands extracts every shell command line from uncommented
@@ -817,7 +840,6 @@ func extractFencedShellCommandsDetailed(doc, prefix string) []fencedShellCommand
 			cmds = append(cmds, fencedShellCommand{
 				cmd:                    cmd,
 				trailingBackslashSpace: trailingBackslashSpace,
-				standaloneTrailingBS:   standaloneBS,
 				orphanedContinuation:   orphaned,
 			})
 			i = endIdx
@@ -972,7 +994,7 @@ func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 			}
 			break
 		}
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
+		if !strings.HasPrefix(tok, "-") || tok == "-" || strings.HasPrefix(tok, "-=") || strings.HasPrefix(tok, "--=") {
 			if !inPkgList && pkgNames != nil {
 				if wasAfterFlagWithoutValue {
 					continue
@@ -991,7 +1013,7 @@ func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 		}
 		if strings.HasPrefix(tok, "---") {
 			if !sawCoverProfile {
-				sawCoverProfile = benchmarkHasCoverProfileArg(args[i:])
+				sawCoverProfile = benchmarkHasCoverProfileArgFrom(args, i)
 			}
 			return benchmarkGoTestParse{
 				inv:             inv,
@@ -2666,9 +2688,34 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 				want:     `invalid flag syntax "---bad"`,
 			},
 			{
+				name:     "triple_dash_flag_before_packages_then_coverprofile",
+				extraCmd: "go test -race ---bad . ./internal/... -coverprofile=/tmp/extra-coverage.out",
+				want:     `invalid flag syntax "---bad"`,
+			},
+			{
+				name:     "triple_dash_eq_flag_before_package_then_coverprofile",
+				extraCmd: "go test -race ---count=1 ./internal/schema -coverprofile=/tmp/extra-coverage.out",
+				want:     `invalid flag syntax "---count=1"`,
+			},
+			{
+				name:     "triple_dash_flag_after_package_then_packages_and_coverprofile",
+				extraCmd: "go test -race ./internal/schema ---bad foo bar -coverprofile=/tmp/extra-coverage.out",
+				want:     `invalid flag syntax "---bad"`,
+			},
+			{
 				name:     "triple_dash_coverprofile_token",
 				extraCmd: "go test -race ---coverprofile=/tmp/extra-coverage.out .",
 				want:     `invalid flag syntax "---coverprofile=/tmp/extra-coverage.out"`,
+			},
+			{
+				name:     "triple_dash_coverprofile_after_post_package_flag",
+				extraCmd: "go test -race ./internal/schema -v ---coverprofile=/tmp/extra-coverage.out",
+				want:     `invalid flag syntax "---coverprofile=/tmp/extra-coverage.out"`,
+			},
+			{
+				name:     "triple_dash_test_coverprofile_after_post_package_flag",
+				extraCmd: "go test -race ./internal/schema -v ---test.coverprofile=/tmp/extra-coverage.out",
+				want:     `invalid flag syntax "---test.coverprofile=/tmp/extra-coverage.out"`,
 			},
 			{
 				name:     "triple_dash_flag_before_test_coverprofile",
@@ -2775,11 +2822,57 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 				name:     "triple_dash_lookahead_ignores_non_flag_coverprofile_word",
 				extraCmd: "go test -race ---bad coverprofile .",
 			},
+			{
+				name:     "triple_dash_after_post_package_flag_stops_lookahead",
+				extraCmd: "go test -race ./internal/schema -v ---bad -coverprofile=/tmp/not-a-flag.out",
+			},
+			{
+				name:     "dash_eq_after_post_package_flag_stops_lookahead",
+				extraCmd: "go test -race ./internal/schema -v -=bad -coverprofile=/tmp/not-a-flag.out",
+			},
+			{
+				name:     "double_dash_eq_after_post_package_flag_stops_lookahead",
+				extraCmd: "go test -race ./internal/schema -v --=bad -coverprofile=/tmp/not-a-flag.out",
+			},
 		} {
 			t.Run("unrelated_"+tc.name, func(t *testing.T) {
 				doc := validV100Doc + "\n```bash\n" + tc.extraCmd + "\n```\n"
 				if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 					t.Fatalf("expected unrelated go test command %q without -coverprofile flag to be ignored, got: %v", tc.extraCmd, probs)
+				}
+			})
+		}
+		for _, tc := range []struct {
+			name string
+			doc  string
+			want string
+		}{
+			{
+				name: "single_line_dash_eq_before_packages_and_coverprofile",
+				doc:  validV100Doc + "\n```bash\ngo test -race -=bad . ./internal/... -coverprofile=/tmp/extra-coverage.out\n```\n",
+				want: `package argument "-=bad" must be "." or start with "./"`,
+			},
+			{
+				name: "single_line_double_dash_eq_before_packages_and_coverprofile",
+				doc:  validV100Doc + "\n```bash\ngo test -race --=bad . ./internal/... -coverprofile=/tmp/extra-coverage.out\n```\n",
+				want: `package argument "--=bad" must be "." or start with "./"`,
+			},
+			{
+				name: "primary_producer_trailing_dash_eq_package_argument",
+				doc: mustReplace(
+					t,
+					validV100Doc,
+					"./internal/transform\n\ngo run",
+					"./internal/transform -=bad\n\ngo run",
+					1,
+				),
+				want: `package argument "-=bad" must be "." or start with "./"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, tc.doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, tc.want) {
+					t.Fatalf("expected %s to report %q, got: %v", tc.name, tc.want, probs)
 				}
 			})
 		}
@@ -3070,12 +3163,33 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 					}
 				})
 				t.Run("flags_broken_continuation_after_explicitly_empty_coverprofile_equals", func(t *testing.T) {
-					doc := validV100Doc + "\n```bash\ngo test -race -coverprofile= \\  \n  /tmp/extra-coverage.out .\n```\n"
-					probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
-					if !hasProblemContaining(probs, "has trailing whitespace after a continuation backslash (trailing spaces/tabs") ||
-						hasProblemContaining(probs, "between -coverprofile and its value") ||
-						hasProblemContaining(probs, "before -coverprofile") {
-						t.Fatalf("expected broken continuation after explicitly empty -coverprofile= not to misreport split-flag wording, got: %v", probs)
+					cases := []struct {
+						name  string
+						fence string
+					}{
+						{
+							name:  "separate_trailing_backslash_after_equals",
+							fence: "go test -race -coverprofile= \\  \n  /tmp/extra-coverage.out .",
+						},
+						{
+							name:  "attached_trailing_backslash_after_equals_pins_not_hasEq",
+							fence: "go test -race -coverprofile=\\  \n  /tmp/extra-coverage.out .",
+						},
+						{
+							name:  "separate_empty_quoted_value_before_trailing_backslash_pins_last_arg",
+							fence: "go test -race -coverprofile \"\" \\  \n  /tmp/extra-coverage.out .",
+						},
+					}
+					for _, tc := range cases {
+						t.Run(tc.name, func(t *testing.T) {
+							doc := validV100Doc + "\n```bash\n" + tc.fence + "\n```\n"
+							probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+							if !hasProblemContaining(probs, "has trailing whitespace after a continuation backslash (trailing spaces/tabs") ||
+								hasProblemContaining(probs, "between -coverprofile and its value") ||
+								hasProblemContaining(probs, "before -coverprofile") {
+								t.Fatalf("expected %s not to misreport split-flag wording, got: %v", tc.name, probs)
+							}
+						})
 					}
 				})
 				t.Run("flags_malformed_second_producer_broken_before_coverprofile", func(t *testing.T) {
@@ -3109,8 +3223,9 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 				})
 				t.Run("ignores_unrelated_non_producer_before_env_prefixed_go_test_or_list_op", func(t *testing.T) {
 					cases := []struct {
-						name  string
-						fence string
+						name       string
+						fence      string
+						wantOrphan string
 					}{
 						{
 							name:  "single_line_env_assignment",
@@ -3125,8 +3240,13 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 							fence: "go test -race ./internal/schema \\  \nenv -u GOFLAGS CGO_ENABLED=1 \\\n  go test -race -coverprofile=/tmp/extra-coverage.out . ./internal/...",
 						},
 						{
-							name:  "two_broken_lines_before_multiline_env_assignment",
-							fence: "go test -race \\  \n  ./internal/schema \\  \nCGO_ENABLED=1 \\\n  go test -race -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+							name:  "multiline_env_attached_chdir_flag",
+							fence: "go test -race ./internal/schema \\  \nenv -C. \\\n  go test -race -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+						},
+						{
+							name:       "two_broken_lines_before_multiline_env_assignment",
+							fence:      "go test -race \\  \n  ./internal/schema \\  \nCGO_ENABLED=1 \\\n  go test -race -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+							wantOrphan: "./internal/schema \\ ",
 						},
 						{
 							name:  "shell_list_operator",
@@ -3135,7 +3255,15 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 					}
 					for _, tc := range cases {
 						t.Run(tc.name, func(t *testing.T) {
-							doc := validV100Doc + "\n```bash\n" + tc.fence + "\n```\n"
+							snippet := "\n```bash\n" + tc.fence + "\n```\n"
+							cmds := extractFencedShellCommandsDetailed(snippet, "go test")
+							if len(cmds) == 0 {
+								t.Fatalf("expected %s to extract initial go test command", tc.name)
+							}
+							if cmds[0].orphanedContinuation != tc.wantOrphan {
+								t.Fatalf("expected %s orphanedContinuation=%q, got %q", tc.name, tc.wantOrphan, cmds[0].orphanedContinuation)
+							}
+							doc := validV100Doc + snippet
 							if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 								t.Fatalf("expected %s not to be attributed as an orphan of prior go test, got: %v", tc.name, probs)
 							}
@@ -3167,6 +3295,22 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 							name:  "prefix_dangling_run_flag_consumes_orphan_token",
 							fence: "go test -race ./internal/schema -run \\  \n  -coverprofile .",
 						},
+						{
+							name:  "prefix_positional_after_post_package_flag",
+							fence: "go test -race ./internal/schema -v foo \\  \n  -coverprofile=/tmp/not-a-flag.out",
+						},
+						{
+							name:  "orphan_positional_after_post_package_flag",
+							fence: "go test -race ./internal/schema \\  \n  -v foo -coverprofile=/tmp/not-a-flag.out",
+						},
+						{
+							name:  "orphan_triple_dash_after_post_package_flag",
+							fence: "go test -race ./internal/schema -v \\  \n  ---bad -coverprofile=/tmp/not-a-flag.out",
+						},
+						{
+							name:  "prefix_triple_dash_after_post_package_flag",
+							fence: "go test -race ./internal/schema -v ---bad \\  \n  -coverprofile=/tmp/not-a-flag.out",
+						},
 					}
 					for _, tc := range cases {
 						t.Run(tc.name, func(t *testing.T) {
@@ -3193,6 +3337,50 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 						{
 							name:  "tags_escaped_space_only_value_before_trailing_backslash_spaces",
 							fence: "go test -race -tags \\ \\  \n  -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+						},
+						{
+							name:  "tags_escaped_backslash_run_value_before_trailing_backslash_spaces",
+							fence: "go test -race -tags \\\\\\  \n  -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+						},
+						{
+							name:  "tags_empty_quoted_value_with_attached_backslash_spaces",
+							fence: "go test -race -tags ''\\  \n  -coverprofile=/tmp/extra-coverage.out . ./internal/...",
+						},
+						{
+							name:  "orphan_coverprofile_after_contiguous_package_continuation",
+							fence: "go test -race ./internal/schema \\  \n  ./internal/redact -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_coverprofile_after_post_package_bool_flag",
+							fence: "go test -race ./internal/schema -v \\  \n  -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_triple_dash_coverprofile_after_post_package_flag",
+							fence: "go test -race ./internal/schema -v \\  \n  ---coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "triple_dash_before_packages_then_orphan_coverprofile",
+							fence: "go test -race ---bad \\  \n  . ./internal/... -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_triple_dash_eq_before_package_then_coverprofile",
+							fence: "go test -race \\  \n  ---count=1 ./internal/schema -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_dash_eq_before_package_then_coverprofile",
+							fence: "go test -race \\  \n  -=x ./internal/schema -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_double_dash_eq_before_package_then_coverprofile",
+							fence: "go test -race \\  \n  --=x ./internal/schema -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "prefix_dash_eq_before_orphan_package_then_coverprofile",
+							fence: "go test -race -=x \\  \n  ./internal/schema -coverprofile=/tmp/extra-coverage.out",
+						},
+						{
+							name:  "orphan_value_consumed_by_prefix_unknown_flag_before_coverprofile",
+							fence: "go test -race ./internal/schema -custom \\  \n  foo -coverprofile=/tmp/extra-coverage.out",
 						},
 						{
 							name:  "tags_value_before_standalone_trailing_backslash_spaces",
