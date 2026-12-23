@@ -276,7 +276,13 @@ every run, so the rules below are enforced rather than remembered.
   `configInventoryGolden`, `deprecatedConfigKeys`, and the deprecated-keys
   table in `docs/config-inventory.md` (so YAML rejects it at startup) and keep
   the retained `mapstructure:"-"` Go field authorized in `retiredGoFields`
-  (with `RemovedIn` set) until `v2.0.0`.
+  (with `RemovedIn` set) until `v2.0.0`. Do not rename a released key (any key
+  in `configInventoryGolden`) by only changing its `mapstructure` tag in place:
+  that leaves no `mapstructure:"-"` field for `retiredGoFields` to match at
+  `N+2`. Instead, add a new exported Go field for the replacement key, switch
+  the old field to `mapstructure:"-"` with a `// Deprecated:` comment, and
+  track the old field in `retiredGoFields` (with `RemovedIn` set at `N+2`)
+  until `v2.0.0`.
 - **Release numbering.** N counts tagged releases of this repository until a
   thin wrapper ships in `opentelemetry-collector-contrib`, and contrib `v0.X.0`
   releases once it ships there. In `deprecatedConfigKeys` and

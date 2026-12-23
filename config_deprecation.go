@@ -34,8 +34,9 @@ var (
 	// configKeyPattern is a dotted path of mapstructure keys relative to the
 	// exporter block, e.g. "write.stream_pool_size".
 	configKeyPattern = regexp.MustCompile(`^[a-z0-9_]+(\.[a-z0-9_]+)*$`)
-	// releasePattern is a tagged release of this repository or, once the
-	// component lives in contrib, of the contrib release train.
+	// releasePattern matches a vMAJOR.MINOR.PATCH tag of this module.
+	// DeprecatedIn and RemovalEarliest always record this module's release
+	// tag; any corresponding contrib v0.X.0 release is noted in docs/migration.md.
 	releasePattern = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)$`)
 	// anchorPattern is a GitHub heading anchor as it appears after '#'.
 	anchorPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -358,8 +359,8 @@ func validateDeprecationRules(rules []deprecatedConfigKey) error {
 }
 
 // releaseDistance counts releases from one tag to a later one. Within a
-// major version the distance is the difference in the component that moves
-// (minor for the contrib train, patch for this repository's v0.0.N series). A
+// major version the distance is the difference in the most significant
+// component that moves (minor when minor advances, patch otherwise). A
 // major version bump counts as unbounded distance, because a new major is
 // the one place breaking changes are expected anyway.
 func releaseDistance(from, to string) (int, error) {
