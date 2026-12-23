@@ -236,7 +236,7 @@ func TestConfigInventoryGate(t *testing.T) {
 	text := string(readRepoFile(t, configInventoryDoc))
 	stable, experimental := countLiveStability(liveByPath, configInventoryGolden)
 	require.NoError(t, checkConfigInventoryCounts(text, len(live), stable, experimental))
-	require.NoError(t, errors.Join(checkDocumentedConfigKeys(liveByPath, deprecatedConfigKeys, retiredGoFields, configInventoryDoc, text)...))
+	require.NoError(t, errors.Join(checkDocumentedConfigKeys(liveByPath, deprecatedConfigKeys, retiredGoFields, reflect.TypeFor[Config](), configInventoryDoc, text)...))
 
 	t.Run("rejects_stale_count_sentence", func(t *testing.T) {
 		// The live figures still appear elsewhere in the mutated document;
@@ -1967,12 +1967,9 @@ func checkConfigInventory(live map[string]configKeyInfo, golden map[string]confi
 	return errs
 }
 
-// hasKeyOrBlock reports whether path is an exact leaf key in m or a block
-// prefix of at least one "<path>.*" leaf key in m.
-func hasKeyOrBlock[V any](m map[string]V, path string) bool {
-	if _, ok := m[path]; ok {
-		return true
-	}
+// hasBlockPrefix reports whether path is a block prefix of at least one
+// "<path>.*" leaf key in m.
+func hasBlockPrefix[V any](m map[string]V, path string) bool {
 	prefix := path + "."
 	for k := range m {
 		if strings.HasPrefix(k, prefix) {
@@ -1980,6 +1977,15 @@ func hasKeyOrBlock[V any](m map[string]V, path string) bool {
 		}
 	}
 	return false
+}
+
+// hasKeyOrBlock reports whether path is an exact leaf key in m or a block
+// prefix of at least one "<path>.*" leaf key in m.
+func hasKeyOrBlock[V any](m map[string]V, path string) bool {
+	if _, ok := m[path]; ok {
+		return true
+	}
+	return hasBlockPrefix(m, path)
 }
 
 // isRetiredByRule reports whether leaf key path is retired by any rule in
@@ -2227,7 +2233,7 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 	}, sharedTopics...) {
 		assert.Containsf(t, readme, want, "README.md must include %q", want)
 	}
-	for _, err := range checkDocumentedConfigKeys(live, nil, retiredGoFields, "README.md", readme) {
+	for _, err := range checkDocumentedConfigKeys(live, nil, retiredGoFields, reflect.TypeFor[Config](), "README.md", readme) {
 		assert.NoError(t, err)
 	}
 }
@@ -2243,7 +2249,7 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 		"```",
 		"Bad keys in prose: `limits.max_attributes`, `limits.max_row_bytes`, `redaction.redact_prompts`, `limits.unknown.*`, `limits.max_*.foo`.",
 	}, "\n")
-	errs := checkDocumentedConfigKeys(live, nil, nil, "mutant.md", badDoc)
+	errs := checkDocumentedConfigKeys(live, nil, nil, nil, "mutant.md", badDoc)
 	require.Len(t, errs, 5, "expected all 5 invalid dotted config tokens outside code fences to fail: %v", errs)
 	joined := errors.Join(errs...).Error()
 	for _, bad := range []string{
@@ -2259,7 +2265,7 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 	// Verify Windows CRLF (\r\n) and lone CR (\r) normalization in
 	// checkDocumentedConfigKeys.
 	crlfDoc := "# Header\r\n\r\nValid: `redaction.redact_log_body`.\r\n\r\n## Feature gates\r\rUses `sending_queue.batch`.\r\n"
-	assert.Empty(t, checkDocumentedConfigKeys(live, nil, nil, "crlf.md", crlfDoc))
+	assert.Empty(t, checkDocumentedConfigKeys(live, nil, nil, nil, "crlf.md", crlfDoc))
 
 	t.Run("deprecated_keys_section_accepts_only_registered_old_paths", func(t *testing.T) {
 		retiredRules := []deprecatedConfigKey{testRenameRule}
@@ -2272,17 +2278,17 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 			"| --- | --- | --- | --- | --- |",
 			"| `write.legacy_pool_size` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |",
 		}, "\n")
-		assert.Empty(t, checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", docWithRegistered))
+		assert.Empty(t, checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", docWithRegistered))
 
 		// Unregistered retired key inside ## Deprecated keys must fail.
-		errs := checkDocumentedConfigKeys(live, nil, nil, "inventory.md", docWithRegistered)
+		errs := checkDocumentedConfigKeys(live, nil, nil, nil, "inventory.md", docWithRegistered)
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
 
 		// A typo inside ## Deprecated keys must still fail even when another
 		// key is registered.
 		docWithTypo := docWithRegistered + "\n| `write.typo_pool_size` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n"
-		errs = checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", docWithTypo)
+		errs = checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", docWithTypo)
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "write.typo_pool_size")
 
@@ -2290,17 +2296,17 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 		// the first ## heading, in an earlier ## section, in a subsequent ##
 		// section, or after an H1 (# ) heading — must still fail.
 		docBeforeFirstHeading := "Intro mentioning `write.legacy_pool_size` before any heading.\n\n" + docWithRegistered
-		errs = checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", docBeforeFirstHeading)
+		errs = checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", docBeforeFirstHeading)
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
 
 		docOutsideSection := docWithRegistered + "\n## Notes\nDo not use `write.legacy_pool_size` here.\n"
-		errs = checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", docOutsideSection)
+		errs = checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", docOutsideSection)
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
 
 		docAfterH1 := docWithRegistered + "\n# Appendix\nDo not use `write.legacy_pool_size` here.\n"
-		errs = checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", docAfterH1)
+		errs = checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", docAfterH1)
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "write.legacy_pool_size")
 
@@ -2342,7 +2348,7 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 			{"four_space_indented_pre_does_not_hide_section_reset", "## Deprecated keys\n    <pre>\n## Notes\nMentions `write.legacy_pool_size`.\n"},
 			{"tab_indented_html_comment_does_not_hide_section_reset", "## Deprecated keys\n\t<!--\n## Notes\nMentions `write.legacy_pool_size`.\n"},
 		} {
-			errs = checkDocumentedConfigKeys(live, retiredRules, nil, "inventory.md", tc.doc)
+			errs = checkDocumentedConfigKeys(live, retiredRules, nil, nil, "inventory.md", tc.doc)
 			require.Len(t, errs, 1, tc.name)
 			assert.ErrorContains(t, errs[0], "write.legacy_pool_size", tc.name)
 		}
@@ -2357,56 +2363,119 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 			Anchor:          "anchor",
 		}}
 		blockDoc := "## Deprecated keys\n| `legacy_block.old_bucket` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n"
-		assert.Empty(t, checkDocumentedConfigKeys(live, retiredBlockRule, nil, "inventory.md", blockDoc))
+		assert.Empty(t, checkDocumentedConfigKeys(live, retiredBlockRule, nil, nil, "inventory.md", blockDoc))
 
-		errs = checkDocumentedConfigKeys(live, retiredBlockRule, nil, "inventory.md", blockDoc+"| `legacy_block.typo_bucket` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n")
+		errs = checkDocumentedConfigKeys(live, retiredBlockRule, nil, nil, "inventory.md", blockDoc+"| `legacy_block.typo_bucket` | `write.stream_pool_size` | v1.1.0 | v1.3.0 | `anchor` |\n")
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "legacy_block.typo_bucket")
 
-		errs = checkDocumentedConfigKeys(live, retiredBlockRule, nil, "inventory.md", blockDoc+"\n## Notes\nUses `legacy_block.old_bucket`.\n")
+		errs = checkDocumentedConfigKeys(live, retiredBlockRule, nil, nil, "inventory.md", blockDoc+"\n## Notes\nUses `legacy_block.old_bucket`.\n")
 		require.Len(t, errs, 1)
 		assert.ErrorContains(t, errs[0], "legacy_block.old_bucket")
 
 		// Single-segment retired block (OldPath without a dot) must also seed
-		// topBlocks so typos and stray dotted references fail inside and outside
-		// ## Deprecated keys.
+		// topBlocks when its replacement is a live block, so typos and stray
+		// dotted references fail inside and outside ## Deprecated keys.
 		singleSegRule := []deprecatedConfigKey{{OldPath: "legacy_keepalive", NewPath: "write.keepalive", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "anchor"}}
 		singleSegDoc := "## Deprecated keys\n| `legacy_keepalive` | `write.keepalive` | v1.1.0 | v1.3.0 | `anchor` |\n"
-		assert.Empty(t, checkDocumentedConfigKeys(live, singleSegRule, nil, "inventory.md", singleSegDoc))
+		assert.Empty(t, checkDocumentedConfigKeys(live, singleSegRule, nil, nil, "inventory.md", singleSegDoc))
 		for _, badDoc := range []string{
 			singleSegDoc + "Typo `legacy_keepalive.typo_timeout`.\n",
 			singleSegDoc + "\n## Notes\nUses `legacy_keepalive.timeout`.\n",
 		} {
-			errs = checkDocumentedConfigKeys(live, singleSegRule, nil, "inventory.md", badDoc)
+			errs = checkDocumentedConfigKeys(live, singleSegRule, nil, nil, "inventory.md", badDoc)
 			require.Len(t, errs, 1)
 			assert.ErrorContains(t, errs[0], "legacy_keepalive.")
 		}
 
-		// Once an entire top-level block is removed at N+2 (no longer in live
-		// or deprecatedConfigKeys, kept only in retiredGoFields with RemovedIn
-		// set), its prefix stays in topBlocks without being allowlisted in
-		// deprecatedPaths, so stray references fail both inside and outside
+		// Retiring a top-level scalar, map, or upstream-opaque key (whether
+		// actively deprecated or N+2 removed) must NOT turn that key into a
+		// block prefix, so dotted prose such as `project.dataset` is not
+		// falsely flagged. By contrast, retiring a nested key (`legacy_block.*`)
+		// or a top-level local struct block (`KeepaliveConfig`) must keep its
+		// prefix in topBlocks so stray references fail inside and outside
 		// ## Deprecated keys.
+		type squashedRetiredBlock struct {
+			SquashedKeepalive KeepaliveConfig `mapstructure:"-"`
+		}
+		type retiredTopLevelCfg struct {
+			squashedRetiredBlock `mapstructure:",squash"`
+			Project              string            `mapstructure:"-"`
+			Labels               map[string]string `mapstructure:"-"`
+			UpstreamTime         time.Time         `mapstructure:"-"`
+			LegacyKeepalive      KeepaliveConfig   `mapstructure:"-"`
+			AltKeepalive         *KeepaliveConfig  `mapstructure:"-"`
+		}
+		retiredTopType := reflect.TypeFor[retiredTopLevelCfg]()
+
+		deprecatedScalars := []deprecatedConfigKey{
+			{OldPath: "project", NewPath: "write.stream_pool_size", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "anchor"},
+			{OldPath: "labels", NewPath: "", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "anchor"},
+		}
+		scalarProseDoc := "## Deprecated keys\nMentions `project.dataset` and `labels.env`.\n\n## Notes\nUses `project.dataset.table`, `labels.env`, and `upstream_time.utc`.\n"
+		assert.Empty(t, checkDocumentedConfigKeys(live, deprecatedScalars, nil, retiredTopType, "inventory.md", scalarProseDoc))
+
+		removedTopLevelScalars := []retiredGoField{
+			{YAMLKey: "project", GoField: "retiredTopLevelCfg.Project", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+			{YAMLKey: "labels", GoField: "retiredTopLevelCfg.Labels", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+			{YAMLKey: "upstream_time", GoField: "retiredTopLevelCfg.UpstreamTime", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+		}
+		assert.Empty(t, checkDocumentedConfigKeys(live, nil, removedTopLevelScalars, retiredTopType, "inventory.md", scalarProseDoc))
+		assert.Empty(t, checkDocumentedConfigKeys(live, nil, removedTopLevelScalars, nil, "inventory.md", scalarProseDoc))
+
 		removedRetired := []retiredGoField{
 			{YAMLKey: "legacy_block.old_bucket", GoField: "LegacyBlockConfig.OldBucket", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
-			{YAMLKey: "legacy_keepalive", GoField: "Config.LegacyKeepalive", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+			{YAMLKey: "legacy_keepalive", GoField: "retiredTopLevelCfg.LegacyKeepalive", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+			{YAMLKey: "alt_keepalive", GoField: "retiredTopLevelCfg.AltKeepalive", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+			{YAMLKey: "squashed_keepalive", GoField: "squashedRetiredBlock.SquashedKeepalive", DeprecatedIn: "v1.1.0", RemovedIn: "v1.3.0"},
+		}
+		for _, tc := range []struct {
+			name     string
+			rootType reflect.Type
+			doc      string
+			want     string
+		}{
+			{"removed_dotted_inside_deprecated", nil, blockDoc, "legacy_block.old_bucket"},
+			{"removed_dotted_outside_deprecated", nil, "## Notes\nUses `legacy_block.old_bucket`.\n", "legacy_block.old_bucket"},
+			{"removed_struct_block_inside_deprecated", retiredTopType, "## Deprecated keys\nStale `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
+			{"removed_struct_block_outside_deprecated", retiredTopType, "## Notes\nUses `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
+			{"removed_ptr_struct_block_outside_deprecated", retiredTopType, "## Notes\nUses `alt_keepalive.timeout`.\n", "alt_keepalive.timeout"},
+			{"removed_squashed_struct_block_outside_deprecated", retiredTopType, "## Notes\nUses `squashed_keepalive.timeout`.\n", "squashed_keepalive.timeout"},
+		} {
+			errs = checkDocumentedConfigKeys(live, nil, removedRetired, tc.rootType, "inventory.md", tc.doc)
+			require.Len(t, errs, 1, tc.name)
+			assert.ErrorContains(t, errs[0], tc.want, tc.name)
+		}
+
+		// Actively removing a whole top-level local struct block without a
+		// replacement (NewPath == "") also seeds topBlocks when reflected via
+		// rootType (both by normalized name and via explicit retiredGoField).
+		removedBlockNoRepl := []deprecatedConfigKey{
+			{OldPath: "legacy_keepalive", NewPath: "", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "anchor"},
+			{OldPath: "renamed_keepalive", NewPath: "", DeprecatedIn: "v1.1.0", RemovalEarliest: "v1.3.0", Anchor: "anchor"},
+		}
+		activeRenamedSelector := []retiredGoField{
+			{YAMLKey: "renamed_keepalive", GoField: "retiredTopLevelCfg.AltKeepalive", DeprecatedIn: "v1.1.0"},
 		}
 		for _, tc := range []struct {
 			name string
 			doc  string
 			want string
 		}{
-			{"removed_dotted_inside_deprecated", blockDoc, "legacy_block.old_bucket"},
-			{"removed_dotted_outside_deprecated", "## Notes\nUses `legacy_block.old_bucket`.\n", "legacy_block.old_bucket"},
-			{"removed_single_segment_inside_deprecated", "## Deprecated keys\nStale `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
-			{"removed_single_segment_outside_deprecated", "## Notes\nUses `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
+			{"deprecated_no_repl_struct_block", "## Notes\nUses `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
+			{"deprecated_no_repl_selector_struct_block", "## Notes\nUses `renamed_keepalive.timeout`.\n", "renamed_keepalive.timeout"},
 		} {
-			errs = checkDocumentedConfigKeys(live, nil, removedRetired, "inventory.md", tc.doc)
+			errs = checkDocumentedConfigKeys(live, removedBlockNoRepl, activeRenamedSelector, retiredTopType, "inventory.md", tc.doc)
 			require.Len(t, errs, 1, tc.name)
 			assert.ErrorContains(t, errs[0], tc.want, tc.name)
 		}
+
+		// Self-referential pointer types terminate safely in derefType.
+		type selfPtr *selfPtr
+		assert.Empty(t, checkDocumentedConfigKeys(live, nil, removedTopLevelScalars, reflect.TypeFor[selfPtr](), "inventory.md", scalarProseDoc))
+
 		activeOnlyRetired := []retiredGoField{{YAMLKey: "legacy_block.old_bucket", GoField: "LegacyBlockConfig.OldBucket", DeprecatedIn: "v1.1.0"}}
-		assert.Empty(t, checkDocumentedConfigKeys(live, nil, activeOnlyRetired, "inventory.md", "## Notes\nMentions `legacy_block.old_bucket`.\n"))
+		assert.Empty(t, checkDocumentedConfigKeys(live, nil, activeOnlyRetired, nil, "inventory.md", "## Notes\nMentions `legacy_block.old_bucket`.\n"))
 	})
 }
 
@@ -2415,13 +2484,105 @@ var (
 	dottedKeyTokenPattern = regexp.MustCompile(`(?:^|[^A-Za-z0-9_./-])([a-z][a-z0-9_]*(?:\.[a-z0-9_*]+)+)`)
 )
 
+func derefType(t reflect.Type) reflect.Type {
+	seen := make(map[reflect.Type]bool)
+	for t != nil && t.Kind() == reflect.Pointer {
+		if seen[t] {
+			return nil
+		}
+		seen[t] = true
+		t = t.Elem()
+	}
+	return t
+}
+
+// isTopLevelLocalStructBlock reports whether a top-level (prefix == "")
+// exported mapstructure:"-" field on rootType (including through ,squash
+// embeds) has a local struct type in modulePath. When goField is non-empty
+// ("StructType.FieldName"), it matches that exact selector; otherwise it
+// matches yamlKey case-insensitively with underscores stripped.
+func isTopLevelLocalStructBlock(rootType reflect.Type, yamlKey, goField string) bool {
+	if rootType == nil {
+		return false
+	}
+	var wantType, wantField, wantNorm string
+	if goField != "" {
+		var ok bool
+		wantType, wantField, ok = strings.Cut(goField, ".")
+		if !ok || wantType == "" || wantField == "" || strings.Contains(wantField, ".") {
+			return false
+		}
+	} else {
+		wantNorm = strings.ReplaceAll(strings.ToLower(yamlKey), "_", "")
+	}
+	seen := make(map[reflect.Type]bool)
+	var walk func(t reflect.Type) bool
+	walk = func(t reflect.Type) bool {
+		t = derefType(t)
+		if t == nil || t.Kind() != reflect.Struct || seen[t] {
+			return false
+		}
+		if t.PkgPath() != "" && !strings.HasPrefix(t.PkgPath(), modulePath) {
+			return false
+		}
+		seen[t] = true
+		for i := range t.NumField() {
+			f := t.Field(i)
+			tag, hasTag := f.Tag.Lookup("mapstructure")
+			if !hasTag {
+				continue
+			}
+			name, opts, _ := strings.Cut(tag, ",")
+			if name == "-" {
+				if !f.IsExported() {
+					continue
+				}
+				matched := false
+				if goField != "" {
+					matched = t.Name() == wantType && f.Name == wantField
+				} else {
+					matched = strings.ToLower(f.Name) == wantNorm
+				}
+				if matched {
+					if ft := derefType(f.Type); ft != nil && ft.Kind() == reflect.Struct && strings.HasPrefix(ft.PkgPath(), modulePath) {
+						return true
+					}
+				}
+				continue
+			}
+			if slices.Contains(strings.Split(opts, ","), "squash") {
+				if walk(f.Type) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(rootType)
+}
+
+func isDeprecatedTopLevelBlock(rootType reflect.Type, live map[string]configKeyInfo, r deprecatedConfigKey, retired []retiredGoField) bool {
+	if r.NewPath != "" && hasBlockPrefix(live, r.NewPath) {
+		return true
+	}
+	for _, rf := range retired {
+		if rf.RemovedIn == "" && rf.YAMLKey == r.OldPath && isTopLevelLocalStructBlock(rootType, rf.YAMLKey, rf.GoField) {
+			return true
+		}
+	}
+	return isTopLevelLocalStructBlock(rootType, r.OldPath, "")
+}
+
 // checkDocumentedConfigKeys validates every inline backticked dotted token in
 // markdown (outside fenced code blocks) whose leading segment names one of
 // Config's block prefixes (live, deprecated, or N+2 removed) against the
-// reflection-derived live key map. Inside a "## Deprecated keys" section,
-// registered deprecatedConfigKey.OldPath entries are also accepted so
-// post-v1.0.0 retirements pass without blindly skipping the section for typos.
-func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []deprecatedConfigKey, retired []retiredGoField, docName, markdown string) []error {
+// reflection-derived live key map. Top-level scalar, map, and upstream-opaque
+// keys never seed block prefixes (whether live, deprecated, or removed) so
+// dotted prose such as `project.dataset` is not falsely flagged. Inside a
+// "## Deprecated keys" section, registered deprecatedConfigKey.OldPath entries
+// are also accepted so post-v1.0.0 retirements pass without blindly skipping
+// the section for typos.
+func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []deprecatedConfigKey, retired []retiredGoField, rootType reflect.Type, docName, markdown string) []error {
 	topBlocks := make(map[string]struct{})
 	for path := range live {
 		if top, _, ok := strings.Cut(path, "."); ok {
@@ -2431,7 +2592,9 @@ func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []depre
 	deprecatedPaths := make(map[string]struct{}, len(deprecated))
 	for _, r := range deprecated {
 		deprecatedPaths[r.OldPath] = struct{}{}
-		if top, _, _ := strings.Cut(r.OldPath, "."); top != "" {
+		if top, _, ok := strings.Cut(r.OldPath, "."); ok {
+			topBlocks[top] = struct{}{}
+		} else if top != "" && isDeprecatedTopLevelBlock(rootType, live, r, retired) {
 			topBlocks[top] = struct{}{}
 		}
 	}
@@ -2439,7 +2602,9 @@ func checkDocumentedConfigKeys(live map[string]configKeyInfo, deprecated []depre
 		if rf.RemovedIn == "" {
 			continue
 		}
-		if top, _, _ := strings.Cut(rf.YAMLKey, "."); top != "" {
+		if top, _, ok := strings.Cut(rf.YAMLKey, "."); ok {
+			topBlocks[top] = struct{}{}
+		} else if top != "" && isTopLevelLocalStructBlock(rootType, rf.YAMLKey, rf.GoField) {
 			topBlocks[top] = struct{}{}
 		}
 	}
