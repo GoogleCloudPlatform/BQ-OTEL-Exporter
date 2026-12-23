@@ -2277,7 +2277,12 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 	}, sharedTopics...) {
 		assert.Containsf(t, readme, want, "README.md must include %q", want)
 	}
-	require.Equal(t, reflect.TypeFor[Config](), readmeConfigRootType)
+	if wantRoot := reflect.TypeFor[Config](); readmeConfigRootType != wantRoot {
+		if readmeConfigRootType != nil && readmeConfigRootType.String() == wantRoot.String() {
+			t.Fatalf("readmeConfigRootType = %v (pkg %q), want %v (pkg %q)", readmeConfigRootType, readmeConfigRootType.PkgPath(), wantRoot, wantRoot.PkgPath())
+		}
+		t.Fatalf("readmeConfigRootType = %v, want %v", readmeConfigRootType, wantRoot)
+	}
 	for _, err := range checkReadmeDocumentedConfigKeys(live, readme) {
 		assert.NoError(t, err)
 	}
@@ -2295,8 +2300,8 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 		})
 
 		type retiredReadmeBlockCfg struct {
-			LegacyKeepalive  KeepaliveConfig `mapstructure:"-"`
-			RemovedKeepalive KeepaliveConfig `mapstructure:"-"`
+			LegacyKeepalive   KeepaliveConfig `mapstructure:"-"`
+			ArchivedKeepalive KeepaliveConfig `mapstructure:"-"`
 		}
 		readmeConfigRootType = reflect.TypeFor[retiredReadmeBlockCfg]()
 		deprecatedConfigKeys = []deprecatedConfigKey{
@@ -2324,7 +2329,7 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 			},
 			{
 				YAMLKey:      "removed_keepalive",
-				GoField:      "retiredReadmeBlockCfg.RemovedKeepalive",
+				GoField:      "retiredReadmeBlockCfg.ArchivedKeepalive",
 				DeprecatedIn: "v1.1.0",
 				RemovedIn:    "v1.3.0",
 			},
