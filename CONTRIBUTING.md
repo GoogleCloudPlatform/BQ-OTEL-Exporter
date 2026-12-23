@@ -280,13 +280,15 @@ every run, so the rules below are enforced rather than remembered.
   `RemovedIn` set to that removal release) until `v2.0.0`. Do not rename a
   released key by only changing its `mapstructure` tag in place: doing so
   leaves no `mapstructure:"-"` field for `retiredGoFields` to match after YAML
-  removal (note that the inventory gate enforces retirement records
-  specifically for the 24 settled keys—the 7 graduated transport keys plus the
-  17 `v1.0.0` `experimental` keys—not arbitrary keys). Instead, add a new
-  exported Go field for the replacement key, switch the old field to
-  `mapstructure:"-"` with a `// Deprecated:` comment, and track the old field
-  in `retiredGoFields` (with `RemovedIn` set once YAML removal ships at `N+2`
-  and at least six months after `N`) until `v2.0.0`.
+  removal (the inventory gate refuses any inventoried key that leaves `Config`
+  without a `deprecatedConfigKeys` entry while its `configInventoryGolden` row
+  is still present, and once that golden row is deleted, only the 24 settled
+  keys—the 7 graduated transport keys plus the 17 `v1.0.0` `experimental`
+  keys—still require a retirement record).
+  Instead, add a new exported Go field for the replacement key, switch the old
+  field to `mapstructure:"-"` with a `// Deprecated:` comment, and track the
+  old field in `retiredGoFields` (with `RemovedIn` set to the actual removal
+  release—no earlier than `N+2` and six months after `N`) until `v2.0.0`.
 - **Release numbering.** N counts tagged releases of this repository until a
   thin wrapper ships in `opentelemetry-collector-contrib`, and contrib `v0.X.0`
   releases once it ships there. In `deprecatedConfigKeys` and
