@@ -501,14 +501,29 @@ func benchmarkHasOddTrailingBackslashes(s string) bool {
 	return n%2 == 1
 }
 
+// benchmarkTrimTrailingUnescapedSpace trims trailing unescaped spaces and tabs
+// from a single physical shell line fragment, preserving a trailing space or
+// tab escaped by an odd run of backslashes (e.g. `foo\  ` -> `foo\ `) so a
+// dangling backslash is never left behind.
+func benchmarkTrimTrailingUnescapedSpace(s string) string {
+	end := len(s)
+	for end > 0 && (s[end-1] == ' ' || s[end-1] == '\t') {
+		end--
+	}
+	if end < len(s) && benchmarkHasOddTrailingBackslashes(s[:end]) {
+		return s[:end+1]
+	}
+	return s[:end]
+}
+
 // extractFencedShellCommands extracts every shell command line (stripping
 // unquoted `# ...` shell comments per physical line while only joining
-// unstripped lines ending in an odd number of trailing backslashes) from
-// uncommented CommonMark shell-fenced code blocks (both backtick and tilde
-// fences with an empty or shell language info string: "", sh, bash, shell,
-// zsh, console) whose trimmed text starts with prefix. Comment stripping runs
-// per physical line, so multiline quoted arguments spanning a line
-// continuation are out of scope.
+// unstripped lines ending in an odd number of trailing backslashes immediately
+// before the newline, with no trailing spaces or tabs) from uncommented
+// CommonMark shell-fenced code blocks (both backtick and tilde fences with an
+// empty or shell language info string: "", sh, bash, shell, zsh, console) whose
+// trimmed text starts with prefix. Comment stripping runs per physical line, so
+// multiline quoted arguments spanning a line continuation are out of scope.
 func extractFencedShellCommands(doc, prefix string) []string {
 	var cmds []string
 	var blockLines []string
@@ -520,18 +535,20 @@ func extractFencedShellCommands(doc, prefix string) []string {
 			}
 			var combined strings.Builder
 			for ; i < len(blockLines); i++ {
-				raw := strings.TrimRight(blockLines[i], " \t")
+				raw := blockLines[i]
 				stripped := tsStripUnquotedShellComment(raw)
-				part := strings.TrimSpace(stripped)
 				// An inline comment always runs to the end of the line, so a
 				// stripped line never continues; otherwise only an odd run of
-				// trailing backslashes is a line continuation. Comment stripping
-				// runs per physical line, so multiline quoted arguments spanning
-				// a line continuation are out of scope.
+				// trailing backslashes at the physical end of the line (with no
+				// trailing spaces/tabs) is a shell line continuation. Comment
+				// stripping runs per physical line, so multiline quoted
+				// arguments spanning a line continuation are out of scope.
 				cont := stripped == raw && benchmarkHasOddTrailingBackslashes(raw)
+				body := stripped
 				if cont {
-					part = strings.TrimSpace(strings.TrimSuffix(part, `\`))
+					body = body[:len(body)-1]
 				}
+				part := benchmarkTrimTrailingUnescapedSpace(body)
 				if part != "" {
 					if combined.Len() > 0 {
 						combined.WriteByte(' ')
@@ -638,6 +655,9 @@ type benchmarkGoTestParse struct {
 //   - Any unknown flag (such as a custom test-binary flag) closes package-list
 //     collection, so subsequent positional arguments are not treated as covered
 //     packages.
+//   - Negative `-timeout` durations (such as `-timeout=-1s`) are rejected as an
+//     intentional docs policy stricter than `cmd/go` (which accepts negative
+//     timeouts).
 func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 	words := shellWords(tsStripUnquotedShellComment(cmd))
 	idx := 0
@@ -712,7 +732,6 @@ func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 			return benchmarkGoTestParse{
 				inv:             inv,
 				sawCoverProfile: sawCoverProfile,
-				timeoutInvalid:  timeoutInvalid,
 				err:             fmt.Errorf("invalid flag syntax %q", tok),
 			}
 		}
@@ -738,7 +757,6 @@ func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 				return benchmarkGoTestParse{
 					inv:             inv,
 					sawCoverProfile: sawCoverProfile,
-					timeoutInvalid:  timeoutInvalid,
 					err:             fmt.Errorf("flag %q is missing a value", tok),
 				}
 			}
@@ -2662,6 +2680,137 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 				doc := validV100Doc + "\n```bash\ngo test -coverprofile=/tmp/extra-coverage.out . ./internal/... \\\n  -race\n```\n"
 				if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 					t.Fatalf("expected legitimate trailing-backslash continuation to join -race on next line, got: %v", probs)
+				}
+			})
+			t.Run("producer_backslash_trailing_spaces_no_continuation", func(t *testing.T) {
+				doc := mustReplace(
+					t,
+					validV100Doc,
+					"-coverprofile=/tmp/core-coverage.out \\",
+					"-coverprofile=/tmp/core-coverage.out \\   ",
+					1,
+				)
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, `coverage producer command #1 package argument " " must be "." or start with "./"`) ||
+					!hasProblemContaining(probs, `coverage producer command #1 does not cover required core package "."`) {
+					t.Fatalf("expected backslash followed by trailing spaces not to continue producer line and to preserve escaped space arg, got: %v", probs)
+				}
+			})
+			t.Run("producer_backslash_trailing_tab_no_continuation", func(t *testing.T) {
+				doc := mustReplace(
+					t,
+					validV100Doc,
+					"-coverprofile=/tmp/core-coverage.out \\",
+					"-coverprofile=/tmp/core-coverage.out \\\t",
+					1,
+				)
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, `coverage producer command #1 package argument "\t" must be "." or start with "./"`) ||
+					!hasProblemContaining(probs, `coverage producer command #1 does not cover required core package "."`) {
+					t.Fatalf("expected backslash followed by trailing tab not to continue producer line and to preserve escaped tab arg, got: %v", probs)
+				}
+			})
+			t.Run("covercheck_backslash_trailing_spaces_no_continuation", func(t *testing.T) {
+				doc := mustReplace(
+					t,
+					validV100Doc,
+					"  -profile=/tmp/core-coverage.out \\",
+					"  -profile=/tmp/core-coverage.out \\  ",
+					1,
+				)
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, "covercheck command #1 must set -min") ||
+					!hasProblemContaining(probs, `covercheck command #1 package argument " " must be "." or a clean "./"-prefixed path`) {
+					t.Fatalf("expected backslash followed by trailing spaces not to continue covercheck line, got: %v", probs)
+				}
+			})
+			t.Run("escaped_space_before_inline_comment_preserved_in_flag_value", func(t *testing.T) {
+				oneLineProducer := "go test -race -cover -count=1 -timeout=25m . ./internal/... -coverprofile=/tmp/core-coverage.out\\  # trailing escaped space"
+				doc := mustReplace(
+					t,
+					validV100Doc,
+					"go test -race -cover -count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out \\\n  . ./internal/bigquery ./internal/clientinfo ./internal/googlehttp \\\n  ./internal/metadata ./internal/offload ./internal/otlpjson \\\n  ./internal/protoenc ./internal/redact ./internal/schema ./internal/transform",
+					oneLineProducer,
+					1,
+				)
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, `-profile="/tmp/core-coverage.out" does not match go test -coverprofile (/tmp/core-coverage.out )`) {
+					t.Fatalf("expected escaped space before inline comment to remain part of -coverprofile value, got: %v", probs)
+				}
+				matchedDoc := mustReplace(t, doc, "-profile=/tmp/core-coverage.out", `-profile="/tmp/core-coverage.out "`, 1)
+				if matchedProbs := covercheckCommandProblems(v100BenchmarkDocRelPath, matchedDoc, v100MeasuredCoreCoveragePackages); len(matchedProbs) != 0 {
+					t.Fatalf("expected covercheck with matching trailing-space -profile to pass, got: %v", matchedProbs)
+				}
+			})
+			t.Run("escaped_whitespace_and_backslashes_before_inline_comment", func(t *testing.T) {
+				cases := []struct {
+					name        string
+					fenceBody   string
+					wantCmd     string
+					wantProfile string
+					wantPkgs    []string
+				}{
+					{
+						name:        "escaped_tab_before_comment",
+						fenceBody:   "go test -race . -coverprofile=/tmp/a\\\t # note",
+						wantCmd:     "go test -race . -coverprofile=/tmp/a\\\t",
+						wantProfile: "/tmp/a\t",
+						wantPkgs:    []string{"."},
+					},
+					{
+						name:        "escaped_tab_then_tab_before_comment",
+						fenceBody:   "go test -race . -coverprofile=/tmp/a\\\t\t# note",
+						wantCmd:     "go test -race . -coverprofile=/tmp/a\\\t",
+						wantProfile: "/tmp/a\t",
+						wantPkgs:    []string{"."},
+					},
+					{
+						name:        "escaped_space_immediately_before_hash_is_not_comment",
+						fenceBody:   "go test -race . -coverprofile=/tmp/a\\ #notcomment",
+						wantCmd:     "go test -race . -coverprofile=/tmp/a\\ #notcomment",
+						wantProfile: "/tmp/a #notcomment",
+						wantPkgs:    []string{"."},
+					},
+					{
+						name:        "even_backslashes_before_space_and_comment",
+						fenceBody:   "go test -race . -coverprofile=/tmp/a\\\\  # note",
+						wantCmd:     "go test -race . -coverprofile=/tmp/a\\\\",
+						wantProfile: `/tmp/a\`,
+						wantPkgs:    []string{"."},
+					},
+					{
+						name:        "odd_backslashes_before_space_and_comment",
+						fenceBody:   "go test -race . -coverprofile=/tmp/a\\\\\\  # note",
+						wantCmd:     "go test -race . -coverprofile=/tmp/a\\\\\\ ",
+						wantProfile: `/tmp/a\ `,
+						wantPkgs:    []string{"."},
+					},
+					{
+						name:        "standalone_escaped_space_before_comment",
+						fenceBody:   "go test -race -coverprofile=/tmp/c.out . \\  # note",
+						wantCmd:     "go test -race -coverprofile=/tmp/c.out . \\ ",
+						wantProfile: "/tmp/c.out",
+						wantPkgs:    []string{".", " "},
+					},
+					{
+						name:        "escaped_space_then_separator_before_continuation",
+						fenceBody:   "go test -race -coverprofile=/tmp/a\\  \\\n  .",
+						wantCmd:     "go test -race -coverprofile=/tmp/a\\  .",
+						wantProfile: "/tmp/a ",
+						wantPkgs:    []string{"."},
+					},
+				}
+				for _, tc := range cases {
+					t.Run(tc.name, func(t *testing.T) {
+						cmds := extractFencedShellCommands("```bash\n"+tc.fenceBody+"\n```\n", "go test")
+						if len(cmds) != 1 || cmds[0] != tc.wantCmd {
+							t.Fatalf("extractFencedShellCommands(%q) = %q, want [%q]", tc.fenceBody, cmds, tc.wantCmd)
+						}
+						parsed := parseBenchmarkGoTestInvocation(cmds[0])
+						if !parsed.ok || parsed.err != nil || parsed.inv.coverProfile != tc.wantProfile || !slices.Equal(parsed.inv.packages, tc.wantPkgs) {
+							t.Fatalf("parseBenchmarkGoTestInvocation(%q) = (ok=%v, err=%v, coverProfile=%q, pkgs=%q), want (true, nil, %q, %q)", cmds[0], parsed.ok, parsed.err, parsed.inv.coverProfile, parsed.inv.packages, tc.wantProfile, tc.wantPkgs)
+						}
+					})
 				}
 			})
 		})
