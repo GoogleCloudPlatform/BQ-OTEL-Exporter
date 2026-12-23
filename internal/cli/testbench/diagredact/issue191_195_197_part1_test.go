@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3424,6 +3425,129 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			if durLarge > maxLinear || durLarge > 2*time.Second {
 				t.Fatalf("rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
 			}
+
+			t.Run("brace_delimited", func(t *testing.T) {
+				// Exhaust containerFailBudget with two 2048-byte rejected bracket containers so
+				// the last ']' sits in the prefix, then follow with repeated '{' containers
+				// before a trailing '}' to pin '}' tracking in lastCloseDelimIdx and linear scaling.
+				debit4096 := "secret=[ " + strings.Repeat("a", 2044) + " ]x " + "secret=[ " + strings.Repeat("a", 2044) + " ]x "
+				smallBrace := debit4096 + strings.Repeat("secret={ a ", smallN) + "} \n"
+				largeBrace := debit4096 + strings.Repeat("secret={ a ", largeN) + "} \n"
+				outSmallBrace := sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
+				outLargeBrace := sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
+				if gotSmall, gotLarge := strings.Count(outSmallBrace, "secret=[REDACTED]"), strings.Count(outLargeBrace, "secret=[REDACTED]"); gotSmall != smallN+2 || gotLarge != largeN+2 {
+					t.Fatalf("unexpected brace rejected-container redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN+2, gotLarge, largeN+2)
+				}
+				durSmallBrace := minDuration(func() {
+					_ = sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
+				})
+				durLargeBrace := minDuration(func() {
+					_ = sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
+				})
+				t.Logf("brace rejected containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmallBrace, largeN, durLargeBrace)
+				maxLinearBrace := max(100*time.Millisecond, 24*durSmallBrace)
+				if durLargeBrace > maxLinearBrace || durLargeBrace > 2*time.Second {
+					t.Fatalf("brace rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmallBrace, largeN, durLargeBrace, maxLinearBrace)
+				}
+			})
+		})
+
+		t.Run("container_fail_budget_last_close_delim_scan_once_per_line", func(t *testing.T) {
+			makeRejected := func(containerLen int) string {
+				return "secret=[ " + strings.Repeat("a", containerLen-4) + " ]x "
+			}
+			debit4095 := makeRejected(2048) + makeRejected(2047)
+			debit4096 := makeRejected(2048) + makeRejected(2048)
+
+			for _, tc := range []struct {
+				name       string
+				line       string
+				wantScans  int64
+				wantActive bool
+				wantSpans  int
+			}{
+				{
+					name:       "budget_remaining_skips_close_delim_scan",
+					line:       debit4095 + "password=[ SECRETPARTA SECRETPARTB",
+					wantScans:  0,
+					wantActive: true,
+					wantSpans:  3,
+				},
+				{
+					name:       "exhausted_bracket_candidates_scan_once",
+					line:       strings.Repeat("secret=[ a ", 400) + strings.Repeat("]x ", 400),
+					wantScans:  1,
+					wantActive: false,
+					wantSpans:  400,
+				},
+				{
+					name:       "exhausted_brace_candidates_scan_once",
+					line:       debit4096 + strings.Repeat("secret={ a ", 400) + "} ",
+					wantScans:  1,
+					wantActive: false,
+					wantSpans:  402,
+				},
+				{
+					name:       "exhausted_trailing_unclosed_scans_once",
+					line:       debit4096 + "password=[ SECRETPARTA SECRETPARTB",
+					wantScans:  1,
+					wantActive: true,
+					wantSpans:  3,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var scans, scannedBytes atomic.Int64
+					prevHook := testLogfmtCloseDelimScanHook
+					testLogfmtCloseDelimScanHook = func(n int) {
+						scans.Add(1)
+						scannedBytes.Add(int64(n))
+					}
+					t.Cleanup(func() { testLogfmtCloseDelimScanHook = prevHook })
+
+					_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(tc.line, 0, true, nil, true)
+					if exitSt.active != tc.wantActive {
+						t.Fatalf("%s: exitSt.active = %v (exitSt=%+v), want %v", tc.name, exitSt.active, exitSt, tc.wantActive)
+					}
+					if len(spans) != tc.wantSpans {
+						t.Fatalf("%s: got %d spans, want %d", tc.name, len(spans), tc.wantSpans)
+					}
+					if gotScans := scans.Load(); gotScans != tc.wantScans {
+						t.Fatalf("%s: lastCloseDelimIdx scan count = %d, want %d", tc.name, gotScans, tc.wantScans)
+					}
+					wantBytes := tc.wantScans * int64(len(tc.line))
+					if gotBytes := scannedBytes.Load(); gotBytes != wantBytes {
+						t.Fatalf("%s: lastCloseDelimIdx scanned bytes = %d, want %d", tc.name, gotBytes, wantBytes)
+					}
+				})
+			}
+
+			t.Run("multiline_sanitizer_scans_constant_per_line_regardless_of_candidates", func(t *testing.T) {
+				runMultiline := func(n int) int64 {
+					line1 := strings.Repeat("secret=[ a ", n) + strings.Repeat("]x ", n)
+					line2 := debit4096 + strings.Repeat("secret={ a ", n) + "} "
+					var scans atomic.Int64
+					prevHook := testLogfmtCloseDelimScanHook
+					testLogfmtCloseDelimScanHook = func(int) {
+						scans.Add(1)
+					}
+					defer func() { testLogfmtCloseDelimScanHook = prevHook }()
+
+					got := sanitizeCollectorDiagnosticsWithExporterID(line1+"\n"+line2+"\n", nil, nil)
+					wantSecrets := 2*n + 2
+					if count := strings.Count(got, "secret=[REDACTED]"); count != wantSecrets {
+						t.Fatalf("n=%d: multiline sanitized secret count = %d, want %d", n, count, wantSecrets)
+					}
+					return scans.Load()
+				}
+				scans400 := runMultiline(400)
+				scans800 := runMultiline(800)
+				if scans400 <= 0 || scans400 > 4 {
+					t.Fatalf("multiline lastCloseDelimIdx scan count (n=400) = %d, want in [1, 4] (at most 1 per line pass)", scans400)
+				}
+				if scans800 != scans400 {
+					t.Fatalf("multiline lastCloseDelimIdx scan count grew with candidates: n=400 got %d, n=800 got %d", scans400, scans800)
+				}
+			})
 		})
 
 		t.Run("container_fail_budget_short_found_then_rejected_debit", func(t *testing.T) {
@@ -3654,6 +3778,36 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					if emptyExit.active {
 						t.Fatalf("%q: exitSt = %+v, want inactive", emptyTail, emptyExit)
 					}
+				}
+			})
+
+			t.Run("streaming_recovery_on_following_line_parity", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					payload   string
+					forbidden []string
+					required  []string
+				}{
+					{
+						name: "bracket_closes_on_following_line",
+						payload: "level=info service=collector " + debit4096 + "password=[ SECRETPARTA SECRETPARTB\n" +
+							"CONT_SECRET_1]\n" +
+							"level=info component=bq status=ok\n",
+						forbidden: []string{"SECRETPARTA", "SECRETPARTB", "CONT_SECRET_1"},
+						required:  []string{"level=info service=collector ", "password=[REDACTED]", "level=info component=bq status=ok"},
+					},
+					{
+						name: "brace_closes_with_trailing_field_on_following_line",
+						payload: "level=info service=ingester " + debit4096 + "client_secret={ SECRETPARTA SECRETPARTB\n" +
+							"CONT_SECRET_2} component=bq\n" +
+							"level=info recovered=true\n",
+						forbidden: []string{"SECRETPARTA", "SECRETPARTB", "CONT_SECRET_2"},
+						required:  []string{"level=info service=ingester ", "client_secret=[REDACTED]", "component=bq", "level=info recovered=true"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.payload, nil, tc.forbidden, tc.required, "")
+					})
 				}
 			})
 		})

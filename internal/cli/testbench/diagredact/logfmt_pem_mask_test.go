@@ -76,6 +76,18 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		if spanOverlaps(t, line, spans, "component=bq") {
 			t.Fatalf("unexpectedly masked trailing benign field, spans=%+v", spans)
 		}
+
+		// End-to-end standalone scanning runs with credContext=false, so using
+		// secret= (rather than token=) ensures the earlier container is also
+		// redacted before the unclosed PEM masks the remainder of the line.
+		var buf BoundedDiagBuffer
+		if _, err := buf.Write([]byte(line + "\n")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		const wantOut = "secret=[REDACTED] prefix=[REDACTED_PRIVATE_KEY]"
+		if got := strings.TrimSpace(buf.String()); got != wantOut {
+			t.Fatalf("BoundedDiagBuffer output = %q, want %q", got, wantOut)
+		}
 	})
 
 	t.Run("closed_pem_before_container", func(t *testing.T) {
