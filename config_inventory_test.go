@@ -2241,8 +2241,10 @@ func sortedPaths[V any](m map[string]V) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 
+var readmeConfigRootType = reflect.TypeFor[Config]()
+
 func checkReadmeDocumentedConfigKeys(live map[string]configKeyInfo, readme string) []error {
-	return checkDocumentedConfigKeys(live, deprecatedConfigKeys, retiredGoFields, reflect.TypeFor[Config](), "README.md", readme)
+	return checkDocumentedConfigKeys(live, deprecatedConfigKeys, retiredGoFields, readmeConfigRootType, "README.md", readme)
 }
 
 // TestBetaDocumentationLinksAndSections verifies that README.md links the
@@ -2275,38 +2277,73 @@ func TestBetaDocumentationLinksAndSections(t *testing.T) {
 	}, sharedTopics...) {
 		assert.Containsf(t, readme, want, "README.md must include %q", want)
 	}
+	require.Equal(t, reflect.TypeFor[Config](), readmeConfigRootType)
 	for _, err := range checkReadmeDocumentedConfigKeys(live, readme) {
 		assert.NoError(t, err)
 	}
 
+	// Mutates package-level registry and root-type globals; must stay sequential
+	// (do not add t.Parallel()).
 	t.Run("readme_check_wires_deprecated_and_retired_registries", func(t *testing.T) {
 		savedDeprecated := deprecatedConfigKeys
 		savedRetired := retiredGoFields
-		deprecatedConfigKeys = []deprecatedConfigKey{{
-			OldPath:         "legacy_block.old_bucket",
-			NewPath:         "write.stream_pool_size",
-			DeprecatedIn:    "v1.1.0",
-			RemovalEarliest: "v1.3.0",
-			Anchor:          "anchor",
-		}}
-		retiredGoFields = []retiredGoField{{
-			YAMLKey:      "removed_block.old_field",
-			GoField:      "RemovedBlockConfig.OldField",
-			DeprecatedIn: "v1.1.0",
-			RemovedIn:    "v1.3.0",
-		}}
+		savedRootType := readmeConfigRootType
 		t.Cleanup(func() {
 			deprecatedConfigKeys = savedDeprecated
 			retiredGoFields = savedRetired
+			readmeConfigRootType = savedRootType
 		})
 
-		errs := checkReadmeDocumentedConfigKeys(live, "# README\nUses `legacy_block.old_bucket`.\n")
-		require.Len(t, errs, 1)
-		assert.ErrorContains(t, errs[0], "legacy_block.old_bucket")
+		type retiredReadmeBlockCfg struct {
+			LegacyKeepalive  KeepaliveConfig `mapstructure:"-"`
+			RemovedKeepalive KeepaliveConfig `mapstructure:"-"`
+		}
+		readmeConfigRootType = reflect.TypeFor[retiredReadmeBlockCfg]()
+		deprecatedConfigKeys = []deprecatedConfigKey{
+			{
+				OldPath:         "legacy_block.old_bucket",
+				NewPath:         "write.stream_pool_size",
+				DeprecatedIn:    "v1.1.0",
+				RemovalEarliest: "v1.3.0",
+				Anchor:          "anchor",
+			},
+			{
+				OldPath:         "legacy_keepalive",
+				NewPath:         "",
+				DeprecatedIn:    "v1.1.0",
+				RemovalEarliest: "v1.3.0",
+				Anchor:          "anchor",
+			},
+		}
+		retiredGoFields = []retiredGoField{
+			{
+				YAMLKey:      "removed_block.old_field",
+				GoField:      "RemovedBlockConfig.OldField",
+				DeprecatedIn: "v1.1.0",
+				RemovedIn:    "v1.3.0",
+			},
+			{
+				YAMLKey:      "removed_keepalive",
+				GoField:      "retiredReadmeBlockCfg.RemovedKeepalive",
+				DeprecatedIn: "v1.1.0",
+				RemovedIn:    "v1.3.0",
+			},
+		}
 
-		errs = checkReadmeDocumentedConfigKeys(live, "# README\nUses `removed_block.old_field`.\n")
-		require.Len(t, errs, 1)
-		assert.ErrorContains(t, errs[0], "removed_block.old_field")
+		for _, tc := range []struct {
+			name string
+			doc  string
+			want string
+		}{
+			{"deprecated_dotted_key", "# README\nUses `legacy_block.old_bucket`.\n", "legacy_block.old_bucket"},
+			{"retired_dotted_key", "# README\nUses `removed_block.old_field`.\n", "removed_block.old_field"},
+			{"deprecated_single_segment_block_no_replacement", "# README\nUses `legacy_keepalive.timeout`.\n", "legacy_keepalive.timeout"},
+			{"retired_single_segment_block", "# README\nUses `removed_keepalive.timeout`.\n", "removed_keepalive.timeout"},
+		} {
+			errs := checkReadmeDocumentedConfigKeys(live, tc.doc)
+			require.Len(t, errs, 1, tc.name)
+			assert.ErrorContains(t, errs[0], tc.want, tc.name)
+		}
 	})
 }
 
@@ -2672,10 +2709,25 @@ func TestBetaDocumentationGuardRejectsUnknownKeysAndHandlesEOL(t *testing.T) {
 			{"optional_text_unmarshaler_time", reflect.TypeFor[configoptional.Optional[time.Time]](), false},
 			{"optional_map", reflect.TypeFor[configoptional.Optional[map[string]string]](), false},
 			{"nested_optional_string", reflect.TypeFor[configoptional.Optional[configoptional.Optional[string]]](), false},
+			{"local_lookalike_optional_string", reflect.TypeFor[Optional[string]](), true},
+			{"ptr_local_lookalike_optional_string", reflect.TypeFor[*Optional[string]](), true},
 		} {
 			assert.Equalf(t, tc.want, isStructConfigBlockType(tc.typ), tc.name)
 		}
 	})
+}
+
+// Optional is a test-only look-alike generic type in this package used to
+// verify that unwrapConfigOptionalType checks configOptionalPkgPath rather than
+// matching any struct named "Optional[...]" with a Get() *T method.
+type Optional[T any] struct {
+	v T
+}
+
+// Get returns a pointer to the wrapped value so Optional[T] matches
+// configoptional.Optional[T]'s method signature.
+func (o *Optional[T]) Get() *T {
+	return &o.v
 }
 
 var (
