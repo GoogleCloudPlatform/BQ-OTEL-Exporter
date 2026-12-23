@@ -711,6 +711,9 @@ service:
 		bytes30 := measureBench(raw30, res30, err30)
 		bytes120 := measureBench(raw120, res120, err120)
 		t.Logf("invalid-key list alloc scaling: 30_keys=%.0f B/op, 120_keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
+		if !(bytes30 > 0) {
+			t.Fatalf("unexpected non-positive invalid-key list alloc baseline: %.0f B/op", bytes30)
+		}
 		// 4x larger input must scale roughly linearly (nowhere near 64x cubic).
 		if !(bytes120 <= bytes30*6.0) {
 			t.Fatalf("non-linear alloc scaling on invalid-key lists: 30 keys=%.0f B/op, 120 keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))

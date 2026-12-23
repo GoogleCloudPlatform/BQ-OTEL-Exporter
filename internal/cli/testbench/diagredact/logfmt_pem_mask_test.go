@@ -80,13 +80,26 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		// End-to-end standalone scanning runs with credContext=false, so using
 		// secret= (rather than token=) ensures the earlier container is also
 		// redacted before the unclosed PEM masks the remainder of the line.
+		// Closing the PEM block on a following line and then emitting a benign
+		// non-fresh continuation line also verifies end-to-end that the second
+		// container did not reuse the cached unclosed PEM mask (which would
+		// leave pendingCredContainer active and corrupt the post-PEM line).
+		payload := line + "\n-----END PRIVATE KEY-----\nsafe_after_pem=ok\n"
 		var buf BoundedDiagBuffer
-		if _, err := buf.Write([]byte(line + "\n")); err != nil {
+		if _, err := buf.Write([]byte(payload)); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
-		const wantOut = "secret=[REDACTED] prefix=[REDACTED_PRIVATE_KEY]"
-		if got := strings.TrimSpace(buf.String()); got != wantOut {
-			t.Fatalf("BoundedDiagBuffer output = %q, want %q", got, wantOut)
+		got := buf.String()
+		const wantFirstLine = "secret=[REDACTED] prefix=[REDACTED_PRIVATE_KEY]"
+		firstLine, _, _ := strings.Cut(got, "\n")
+		if firstLine != wantFirstLine {
+			t.Fatalf("BoundedDiagBuffer first line = %q, want %q (full=%q)", firstLine, wantFirstLine, got)
+		}
+		if !strings.Contains(got, "safe_after_pem=ok") {
+			t.Fatalf("BoundedDiagBuffer spuriously masked post-PEM line: %q", got)
+		}
+		if strings.Contains(got, "k0") || strings.Contains(got, "MIIBODY") {
+			t.Fatalf("BoundedDiagBuffer leaked pre-PEM or PEM content: %q", got)
 		}
 	})
 

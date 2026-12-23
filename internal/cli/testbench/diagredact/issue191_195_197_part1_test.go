@@ -3425,31 +3425,35 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			if durLarge > maxLinear || durLarge > 2*time.Second {
 				t.Fatalf("rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
 			}
+		})
 
-			t.Run("brace_delimited", func(t *testing.T) {
-				// Exhaust containerFailBudget with two 2048-byte rejected bracket containers so
-				// the last ']' sits in the prefix, then follow with repeated '{' containers
-				// before a trailing '}' to pin '}' tracking in lastCloseDelimIdx and linear scaling.
-				debit4096 := "secret=[ " + strings.Repeat("a", 2044) + " ]x " + "secret=[ " + strings.Repeat("a", 2044) + " ]x "
-				smallBrace := debit4096 + strings.Repeat("secret={ a ", smallN) + "} \n"
-				largeBrace := debit4096 + strings.Repeat("secret={ a ", largeN) + "} \n"
-				outSmallBrace := sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
-				outLargeBrace := sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
-				if gotSmall, gotLarge := strings.Count(outSmallBrace, "secret=[REDACTED]"), strings.Count(outLargeBrace, "secret=[REDACTED]"); gotSmall != smallN+2 || gotLarge != largeN+2 {
-					t.Fatalf("unexpected brace rejected-container redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN+2, gotLarge, largeN+2)
-				}
-				durSmallBrace := minDuration(func() {
-					_ = sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
-				})
-				durLargeBrace := minDuration(func() {
-					_ = sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
-				})
-				t.Logf("brace rejected containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmallBrace, largeN, durLargeBrace)
-				maxLinearBrace := max(100*time.Millisecond, 24*durSmallBrace)
-				if durLargeBrace > maxLinearBrace || durLargeBrace > 2*time.Second {
-					t.Fatalf("brace rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmallBrace, largeN, durLargeBrace, maxLinearBrace)
-				}
+		t.Run("container_fail_budget_rejected_containers_brace_linear_time", func(t *testing.T) {
+			const (
+				smallN = 400
+				largeN = 3200
+			)
+			// Exhaust containerFailBudget with two 2048-byte rejected bracket containers so
+			// the last ']' sits in the prefix, then follow with repeated '{' containers
+			// before a trailing '}' to pin '}' tracking in lastCloseDelimIdx and linear scaling.
+			debit4096 := "secret=[ " + strings.Repeat("a", 2044) + " ]x " + "secret=[ " + strings.Repeat("a", 2044) + " ]x "
+			smallBrace := debit4096 + strings.Repeat("secret={ a ", smallN) + "} \n"
+			largeBrace := debit4096 + strings.Repeat("secret={ a ", largeN) + "} \n"
+			outSmallBrace := sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
+			outLargeBrace := sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
+			if gotSmall, gotLarge := strings.Count(outSmallBrace, "secret=[REDACTED]"), strings.Count(outLargeBrace, "secret=[REDACTED]"); gotSmall != smallN+2 || gotLarge != largeN+2 {
+				t.Fatalf("unexpected brace rejected-container redaction count: small=%d (want %d) large=%d (want %d)", gotSmall, smallN+2, gotLarge, largeN+2)
+			}
+			durSmallBrace := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(smallBrace, nil, nil)
 			})
+			durLargeBrace := minDuration(func() {
+				_ = sanitizeCollectorDiagnosticsWithExporterID(largeBrace, nil, nil)
+			})
+			t.Logf("brace rejected containers scaling (min-of-5): %d=%v %d=%v", smallN, durSmallBrace, largeN, durLargeBrace)
+			maxLinearBrace := max(100*time.Millisecond, 24*durSmallBrace)
+			if durLargeBrace > maxLinearBrace || durLargeBrace > 2*time.Second {
+				t.Fatalf("brace rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmallBrace, largeN, durLargeBrace, maxLinearBrace)
+			}
 		})
 
 		t.Run("container_fail_budget_last_close_delim_scan_once_per_line", func(t *testing.T) {
@@ -3496,6 +3500,7 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 				},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					// do not call t.Parallel(): mutates package-global testLogfmtCloseDelimScanHook
 					var scans, scannedBytes atomic.Int64
 					prevHook := testLogfmtCloseDelimScanHook
 					testLogfmtCloseDelimScanHook = func(n int) {
@@ -3522,13 +3527,17 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			}
 
 			t.Run("multiline_sanitizer_scans_constant_per_line_regardless_of_candidates", func(t *testing.T) {
-				runMultiline := func(n int) int64 {
+				// do not call t.Parallel(): mutates package-global testLogfmtCloseDelimScanHook
+				runMultiline := func(n int) (map[int]int64, int, int) {
 					line1 := strings.Repeat("secret=[ a ", n) + strings.Repeat("]x ", n)
 					line2 := debit4096 + strings.Repeat("secret={ a ", n) + "} "
-					var scans atomic.Int64
+					if len(line1) == len(line2) {
+						t.Fatalf("n=%d: test setup requires distinct line lengths, got %d", n, len(line1))
+					}
+					scansByLen := make(map[int]int64, 2)
 					prevHook := testLogfmtCloseDelimScanHook
-					testLogfmtCloseDelimScanHook = func(int) {
-						scans.Add(1)
+					testLogfmtCloseDelimScanHook = func(lineLen int) {
+						scansByLen[lineLen]++
 					}
 					defer func() { testLogfmtCloseDelimScanHook = prevHook }()
 
@@ -3537,15 +3546,36 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					if count := strings.Count(got, "secret=[REDACTED]"); count != wantSecrets {
 						t.Fatalf("n=%d: multiline sanitized secret count = %d, want %d", n, count, wantSecrets)
 					}
-					return scans.Load()
+					return scansByLen, len(line1), len(line2)
 				}
-				scans400 := runMultiline(400)
-				scans800 := runMultiline(800)
-				if scans400 <= 0 || scans400 > 4 {
-					t.Fatalf("multiline lastCloseDelimIdx scan count (n=400) = %d, want in [1, 4] (at most 1 per line pass)", scans400)
+				scans400, len1_400, len2_400 := runMultiline(400)
+				scans800, len1_800, len2_800 := runMultiline(800)
+				if len(scans400) != 2 || len(scans800) != 2 {
+					t.Fatalf("unexpected distinct scanned line lengths: n=400 %v, n=800 %v", scans400, scans800)
 				}
-				if scans800 != scans400 {
-					t.Fatalf("multiline lastCloseDelimIdx scan count grew with candidates: n=400 got %d, n=800 got %d", scans400, scans800)
+				if scans400[len1_400] != scans400[len2_400] {
+					t.Fatalf("per-line scan count skewed across equivalent lines: line1 (len=%d) got %d, line2 (len=%d) got %d",
+						len1_400, scans400[len1_400], len2_400, scans400[len2_400])
+				}
+				// Each line currently runs 2 sanitizer passes (because credential spans touch
+				// '['/'{' opens), with each pass scanning lastCloseDelimIdx at most once.
+				// Allowing up to 4 per line leaves slack for a harmless extra sanitizer pass
+				// while pinning per-line O(1) invariance as candidate counts double.
+				for _, lineCheck := range []struct {
+					label          string
+					c400, c800     int64
+					len400, len800 int
+				}{
+					{label: "line1_bracket", c400: scans400[len1_400], c800: scans800[len1_800], len400: len1_400, len800: len1_800},
+					{label: "line2_brace", c400: scans400[len2_400], c800: scans800[len2_800], len400: len2_400, len800: len2_800},
+				} {
+					if lineCheck.c400 < 1 || lineCheck.c400 > 4 {
+						t.Fatalf("%s (len=%d): lastCloseDelimIdx scan count = %d, want in [1, 4]", lineCheck.label, lineCheck.len400, lineCheck.c400)
+					}
+					if lineCheck.c800 != lineCheck.c400 {
+						t.Fatalf("%s: lastCloseDelimIdx scan count grew with candidates: n=400 (len=%d) got %d, n=800 (len=%d) got %d",
+							lineCheck.label, lineCheck.len400, lineCheck.c400, lineCheck.len800, lineCheck.c800)
+					}
 				}
 			})
 		})
@@ -3778,6 +3808,239 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 					if emptyExit.active {
 						t.Fatalf("%q: exitSt = %+v, want inactive", emptyTail, emptyExit)
 					}
+				}
+			})
+
+			t.Run("auth_array_post_exhaustion_no_leak_and_linear_time", func(t *testing.T) {
+				for _, tc := range []struct {
+					name      string
+					payload   string
+					forbidden []string
+					required  []string
+				}{
+					{
+						name:      "balanced_spaced_auth_array_redacts_and_preserves_trailing_field",
+						payload:   debit4096 + "authorization=[ SECRET_AUTH_BAL ] y=z\n",
+						forbidden: []string{"SECRET_AUTH_BAL"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "balanced_compact_auth_array_redacts_and_preserves_trailing_field",
+						payload:   debit4096 + "authorization=[SECRET_AUTH_COMPACT] y=z\n",
+						forbidden: []string{"SECRET_AUTH_COMPACT"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "rejected_trailing_char_redacts_token_and_preserves_trailing_field",
+						payload:   debit4096 + "authorization=[ SECRET_AUTH_REJ ]x y=z\nlevel=info safe_next=ok\n",
+						forbidden: []string{"SECRET_AUTH_REJ"},
+						required:  []string{"authorization=[REDACTED] y=z", "level=info safe_next=ok"},
+					},
+					{
+						name:      "compact_rejected_suffix_preserves_later_carryover",
+						payload:   debit4096 + "authorization=[AUTHSEKRIT]x secret={ SEKRIT_S\nCONT_SEKRIT ] y=z\n",
+						forbidden: []string{"AUTHSEKRIT", "SEKRIT_S", "CONT_SEKRIT"},
+						required:  []string{"authorization=[REDACTED] secret=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "compact_equals_suffix_preserves_later_carryover",
+						payload:   debit4096 + "Authorization=[X]=x password=[ SEKRIT_S\nCONT_SEKRIT ] y=z\n",
+						forbidden: []string{"SEKRIT_S", "CONT_SEKRIT"},
+						required:  []string{"Authorization=[REDACTED] password=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "compact_semicolon_array_preserves_later_carryover",
+						payload:   debit4096 + "proxy-authorization=[A;B] client_secret={ SEKRIT_S\nCONT_SEKRIT ] y=z\n",
+						forbidden: []string{"A;B", "SEKRIT_S", "CONT_SEKRIT"},
+						required:  []string{"proxy-authorization=[REDACTED] client_secret=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "spaced_rejected_suffix_preserves_later_carryover",
+						payload:   debit4096 + "authorization=[ X ]x secret={ SEKRIT_S\nCONT_SEKRIT ] y=z\n",
+						forbidden: []string{"SEKRIT_S", "CONT_SEKRIT"},
+						required:  []string{"authorization=[REDACTED] secret=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "rejected_dot_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[X]x.SEKRIT2 y=z\n",
+						forbidden: []string{"SEKRIT2"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "compact_dot_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[SEKRIT1].SEKRIT2 y=z\n",
+						forbidden: []string{"SEKRIT1", "SEKRIT2"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "jwt_dot_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[JWT]hdr.SECRET_PAYLOAD_123 y=z\n",
+						forbidden: []string{"SECRET_PAYLOAD_123"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "basic_colon_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[Basic]user:SECRET_PASS_123 y=z\n",
+						forbidden: []string{"SECRET_PASS_123"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "spaced_rejected_colon_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[ SECRET_SP ]x:SECRET_COLON_123 y=z\n",
+						forbidden: []string{"SECRET_SP", "SECRET_COLON_123"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "bearer_comma_param_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[Bearer]tok1,tok2=SECRET_PARAM y=z\n",
+						forbidden: []string{"SECRET_PARAM"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "compact_comma_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[X]a,SECRET_COMMA_123 y=z\n",
+						forbidden: []string{"SECRET_COMMA_123"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "rejected_semicolon_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[X]x;SEKRIT2 y=z\n",
+						forbidden: []string{"SEKRIT2"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "rejected_quote_tail_redacts_unquoted_token",
+						payload:   debit4096 + "authorization=[X]x\"SEKRIT2 SEKRIT3\" y=z\n",
+						forbidden: []string{"SEKRIT2"},
+						required:  []string{"authorization=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "compact_rbracket_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[X]a]SECRET_RBRACK_123 y=z\n",
+						forbidden: []string{"SECRET_RBRACK_123"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "rejected_rparen_tail_redacts_full_token",
+						payload:   debit4096 + "authorization=[X]x)SEKRIT2 y=z\n",
+						forbidden: []string{"SEKRIT2"},
+						required:  []string{"authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "http_header_dot_tail_redacts_full_token",
+						payload:   debit4096 + "http.request.header.authorization=[X]x.SEKRIT2 y=z\n",
+						forbidden: []string{"SEKRIT2"},
+						required:  []string{"http.request.header.authorization=[REDACTED] y=z"},
+					},
+					{
+						name:      "punctuation_tail_preserves_later_carryover",
+						payload:   debit4096 + "authorization=[Basic]user:SECRET_PASS_123 secret={ SEKRIT_S\nCONT_SEKRIT ] y=z\n",
+						forbidden: []string{"SECRET_PASS_123", "SEKRIT_S", "CONT_SEKRIT"},
+						required:  []string{"authorization=[REDACTED] secret=[REDACTED]", "y=z"},
+					},
+					{
+						name:      "unclosed_with_later_quoted_bracket_fails_closed_without_carryover",
+						payload:   debit4096 + "authorization=[ SECRET_AUTH_QUOTED ok=\"]\"\nlevel=info safe_next=ok\n",
+						forbidden: []string{"SECRET_AUTH_QUOTED"},
+						required:  []string{"authorization=[REDACTED]", "level=info safe_next=ok"},
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						assertParity(t, tc.name, tc.payload, nil, tc.forbidden, tc.required, "")
+					})
+				}
+
+				t.Run("rejected_quote_tail_marks_invalid_logfmt", func(t *testing.T) {
+					// Use comma-separated rejected containers with a framed string field so the
+					// prefix exhausts containerFailBudget while keeping a valid logfmt context.
+					debit4096Logfmt := `msg="credentials: open /creds/key.json: permission denied" ` + makeRejected("secret", ",", 2048) + makeRejected("secret", ",", 2048)
+					validCtx, _, validExit := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(debit4096Logfmt+"authorization=[X]x y=z", 0, true, nil, true)
+					if validExit.active || validCtx == nil {
+						t.Fatalf("expected valid logfmt context on clean rejected auth-array control, got ctx=%+v exit=%+v", validCtx, validExit)
+					}
+					line := debit4096Logfmt + `authorization=[X]x"SEKRIT2 y=z`
+					ctx, _, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
+					if exitSt.active {
+						t.Fatalf("expected inactive exit state, got %+v", exitSt)
+					}
+					if ctx != nil {
+						t.Fatalf("expected nil logfmt context when rejected auth-array token contains quote, got %+v", ctx)
+					}
+				})
+
+				const (
+					smallN = 400
+					largeN = 3200
+				)
+				for _, tc := range []struct {
+					name         string
+					smallPayload string
+					largePayload string
+					forbidden    string
+					required     string
+					wantSmallCnt int
+					wantLargeCnt int
+				}{
+					{
+						name:         "repeated_balanced_auth_arrays_linear_time",
+						smallPayload: debit4096 + strings.Repeat("authorization=[ AUTH_BAL_TOK ] ", smallN) + "component=bq\n",
+						largePayload: debit4096 + strings.Repeat("authorization=[ AUTH_BAL_TOK ] ", largeN) + "component=bq\n",
+						forbidden:    "AUTH_BAL_TOK",
+						required:     "component=bq",
+						wantSmallCnt: smallN,
+						wantLargeCnt: largeN,
+					},
+					{
+						name:         "repeated_flat_rejected_auth_arrays_linear_time",
+						smallPayload: debit4096 + strings.Repeat("authorization=[ AUTH_FLAT_REJ ]x ", smallN) + "y=z\n",
+						largePayload: debit4096 + strings.Repeat("authorization=[ AUTH_FLAT_REJ ]x ", largeN) + "y=z\n",
+						forbidden:    "AUTH_FLAT_REJ",
+						required:     "y=z",
+						wantSmallCnt: smallN,
+						wantLargeCnt: largeN,
+					},
+					{
+						name:         "repeated_punctuation_tail_auth_arrays_linear_time",
+						smallPayload: debit4096 + strings.Repeat("authorization=[Basic]user:AUTH_PUNCT_TOK ", smallN) + "y=z\n",
+						largePayload: debit4096 + strings.Repeat("authorization=[Basic]user:AUTH_PUNCT_TOK ", largeN) + "y=z\n",
+						forbidden:    "AUTH_PUNCT_TOK",
+						required:     "y=z",
+						wantSmallCnt: smallN,
+						wantLargeCnt: largeN,
+					},
+					{
+						name:         "repeated_rejected_auth_arrays_linear_time",
+						smallPayload: debit4096 + strings.Repeat("authorization=[ AUTH_REJ_TOK ", smallN) + strings.Repeat("]x ", smallN) + "\n",
+						largePayload: debit4096 + strings.Repeat("authorization=[ AUTH_REJ_TOK ", largeN) + strings.Repeat("]x ", largeN) + "\n",
+						forbidden:    "AUTH_REJ_TOK",
+						wantSmallCnt: 1,
+						wantLargeCnt: 1,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						outSmall := sanitizeCollectorDiagnosticsWithExporterID(tc.smallPayload, nil, nil)
+						outLarge := sanitizeCollectorDiagnosticsWithExporterID(tc.largePayload, nil, nil)
+						if strings.Contains(outSmall, tc.forbidden) || strings.Contains(outLarge, tc.forbidden) {
+							t.Fatalf("%s leaked %q", tc.name, tc.forbidden)
+						}
+						if tc.required != "" && (!strings.Contains(outSmall, tc.required) || !strings.Contains(outLarge, tc.required)) {
+							t.Fatalf("%s lost required trailing field %q", tc.name, tc.required)
+						}
+						if gotSmall, gotLarge := strings.Count(outSmall, "authorization=[REDACTED]"), strings.Count(outLarge, "authorization=[REDACTED]"); gotSmall != tc.wantSmallCnt || gotLarge != tc.wantLargeCnt {
+							t.Fatalf("%s: auth redaction counts small=%d (want %d) large=%d (want %d)", tc.name, gotSmall, tc.wantSmallCnt, gotLarge, tc.wantLargeCnt)
+						}
+						durSmall := minDuration(func() {
+							_ = sanitizeCollectorDiagnosticsWithExporterID(tc.smallPayload, nil, nil)
+						})
+						durLarge := minDuration(func() {
+							_ = sanitizeCollectorDiagnosticsWithExporterID(tc.largePayload, nil, nil)
+						})
+						t.Logf("%s scaling (min-of-5): %d=%v %d=%v", tc.name, smallN, durSmall, largeN, durLarge)
+						maxLinear := max(100*time.Millisecond, 24*durSmall)
+						if durLarge > maxLinear || durLarge > 2*time.Second {
+							t.Fatalf("%s exceeded linear bound: %d=%v %d=%v (max=%v)", tc.name, smallN, durSmall, largeN, durLarge, maxLinear)
+						}
+					})
 				}
 			})
 
