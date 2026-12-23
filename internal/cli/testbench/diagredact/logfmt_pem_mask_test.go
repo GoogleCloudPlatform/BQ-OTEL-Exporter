@@ -63,7 +63,7 @@ func TestLogfmtPEMMaskMemoizationParity(t *testing.T) {
 		// extends to EOL (covering the later container). For the second container,
 		// valStart > lastPEMDashIdx, so linePEMMasks must still stay nil instead of
 		// reusing cachedLinePEMMasks.
-		line := "token={k0 v0} prefix=-----BEGIN PRIVATE KEY-----MIIBODY secret={a b} component=bq"
+		line := "secret={k0 v0} prefix=-----BEGIN PRIVATE KEY-----MIIBODY secret={a b} component=bq"
 		_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line, 0, true, nil, true)
 		if exitSt.active {
 			t.Fatalf("expected inactive exit container state, got %+v", exitSt)
@@ -322,8 +322,9 @@ func TestLogfmtPEMMaskMemoizationLinearScaling(t *testing.T) {
 
 	// Deterministic allocation gate: with memoization, collectPEMLineSpans runs once per line
 	// instead of once per container. Only allocs_bounded_with_trailing_pem fails on unmemoized
-	// logfmt.go; allocs_bounded_with_leading_pem guards against computing spans regardless of
-	// the valStart <= lastPEMDashIdx predicate.
+	// logfmt.go; allocs_bounded_with_leading_pem catches per-container rescans that ignore the
+	// valStart <= lastPEMDashIdx predicate, while the memoized predicate-bypass case is
+	// covered by the unclosed_pem_*_keeps_nil_masks subtests.
 	t.Run("allocs_bounded_with_trailing_pem", func(t *testing.T) {
 		line := buildLine(3200, "", pemSuffix)
 		allocs := testing.AllocsPerRun(5, func() {
