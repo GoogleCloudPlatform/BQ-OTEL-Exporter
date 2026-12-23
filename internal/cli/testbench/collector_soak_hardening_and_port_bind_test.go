@@ -732,17 +732,155 @@ service:
 				err := fmt.Errorf("'labels' has invalid keys: %s", strings.Join(listSegs, ", "))
 				return rawMap, resMap, err
 			}
-			raw100, res100, err100 := buildNearMiss(100)
-			raw400, res400, err400 := buildNearMiss(400)
-			b100, ns100 := measureBench(raw100, res100, err100)
-			b400, ns400 := measureBench(raw400, res400, err400)
-			t.Logf("near-miss scaling: 100=(%.0f B/op, %.0f ns/op), 400=(%.0f B/op, %.0f ns/op), alloc_ratio=%.2fx, cpu_ratio=%.2fx",
-				b100, ns100, b400, ns400, b400/max(1.0, b100), ns400/max(1.0, ns100))
-			if b400 > b100*6.0 {
-				t.Fatalf("non-linear near-miss alloc scaling: 100=%.0f B/op, 400=%.0f B/op", b100, b400)
+
+			const (
+				nSmall = 100
+				nLarge = 1600 // 16x input size: ~16x linear vs ~256x quadratic.
+			)
+			rawSmall, resSmall, errSmall := buildNearMiss(nSmall)
+			rawLarge, resLarge, errLarge := buildNearMiss(nLarge)
+
+			// Validate functional behavior and warm up both inputs before timing.
+			for _, tc := range []struct {
+				n        int
+				raw, res any
+				err      error
+			}{
+				{n: nSmall, raw: rawSmall, res: resSmall, err: errSmall},
+				{n: nLarge, raw: rawLarge, res: resLarge, err: errLarge},
+			} {
+				out := scrubInterpolatedErrorWithScope([]string{"labels"}, tc.raw, tc.res, tc.err)
+				if out == nil {
+					t.Fatalf("near-miss n=%d: scrubInterpolatedErrorWithScope returned nil", tc.n)
+				}
+				if out.Error() != tc.err.Error() {
+					t.Fatalf("near-miss n=%d: expected unmatched near-miss error to stay intact, got %q", tc.n, out.Error())
+				}
 			}
-			if ns400 > ns100*8.0 {
-				t.Fatalf("non-linear near-miss CPU scaling: 100=%.0f ns/op, 400=%.0f ns/op (ratio=%.2fx)", ns100, ns400, ns400/max(1.0, ns100))
+
+			var sink int
+			measureAllocMin := func(raw, res any, err error, iters int) float64 {
+				const trials = 3
+				bestBytes := math.MaxFloat64
+				for range trials {
+					b := func() float64 {
+						defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+						runtime.GC()
+						var before, after runtime.MemStats
+						runtime.ReadMemStats(&before)
+						for range iters {
+							out := scrubInterpolatedErrorWithScope([]string{"labels"}, raw, res, err)
+							if out == nil {
+								t.Fatal("nil output")
+							}
+							sink += len(out.Error())
+						}
+						runtime.ReadMemStats(&after)
+						return float64(after.TotalAlloc-before.TotalAlloc) / float64(iters)
+					}()
+					if b < bestBytes {
+						bestBytes = b
+					}
+				}
+				return bestBytes
+			}
+
+			const allocIters = 4
+			bSmall := measureAllocMin(rawSmall, resSmall, errSmall, allocIters)
+			bLarge := measureAllocMin(rawLarge, resLarge, errLarge, allocIters)
+			if bSmall <= 0 {
+				t.Fatalf("unexpected non-positive near-miss alloc baseline: %.0f B/op", bSmall)
+			}
+			allocRatio := bLarge / bSmall
+
+			measureOnce := func(raw, res any, err error, iters int) time.Duration {
+				start := time.Now()
+				for range iters {
+					out := scrubInterpolatedErrorWithScope([]string{"labels"}, raw, res, err)
+					if out == nil {
+						t.Fatal("nil output")
+					}
+					sink += len(out.Error())
+				}
+				return time.Since(start)
+			}
+
+			// Calibrate iterations by doubling until two consecutive probes both reach
+			// targetWindow so coarse clocks (e.g. 15.625ms Windows InterruptTime ticks)
+			// span multiple full ticks and a single transient stall cannot stop early.
+			calibrate := func(raw, res any, err error, target time.Duration, maxIters int) int {
+				iters := 1
+				for iters < maxIters {
+					d1 := measureOnce(raw, res, err, iters)
+					d2 := measureOnce(raw, res, err, iters)
+					if min(d1, d2) >= target {
+						return iters
+					}
+					iters = min(iters*2, maxIters)
+				}
+				return maxIters
+			}
+
+			targetWindow := 40 * time.Millisecond
+			minReliableSample := 10 * time.Millisecond
+			rounds := 5
+			maxSmallIters := 4096
+			maxLargeIters := 256
+			if raceDetectorEnabled {
+				targetWindow = 16 * time.Millisecond
+				minReliableSample = time.Millisecond
+				rounds = 4
+				maxSmallIters = 512
+				maxLargeIters = 32
+			}
+
+			smallIters := calibrate(rawSmall, resSmall, errSmall, targetWindow, maxSmallIters)
+			largeIters := calibrate(rawLarge, resLarge, errLarge, targetWindow, maxLargeIters)
+
+			bestSmall := time.Duration(math.MaxInt64)
+			bestLarge := time.Duration(math.MaxInt64)
+			for r := range rounds {
+				var dSmall, dLarge time.Duration
+				if r%2 == 0 {
+					dSmall = measureOnce(rawSmall, resSmall, errSmall, smallIters)
+					dLarge = measureOnce(rawLarge, resLarge, errLarge, largeIters)
+				} else {
+					dLarge = measureOnce(rawLarge, resLarge, errLarge, largeIters)
+					dSmall = measureOnce(rawSmall, resSmall, errSmall, smallIters)
+				}
+				if dSmall < bestSmall {
+					bestSmall = dSmall
+				}
+				if dLarge < bestLarge {
+					bestLarge = dLarge
+				}
+			}
+			if sink <= 0 {
+				t.Fatalf("unexpected sink value: %d", sink)
+			}
+			if bestSmall < minReliableSample {
+				t.Skipf("near-miss small sample below reliable clock resolution (%v < %v at smallIters=%d)", bestSmall, minReliableSample, smallIters)
+			}
+
+			perSmallBest := float64(bestSmall) / float64(smallIters)
+			perLargeBest := float64(bestLarge) / float64(largeIters)
+			cpuRatio := perLargeBest / perSmallBest
+			t.Logf("near-miss scaling (%d -> %d, 16x): alloc=(%.0f -> %.0f B/op, ratio=%.2fx), cpu=(iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op, ratio=%.2fx)",
+				nSmall, nLarge, bSmall, bLarge, allocRatio, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, cpuRatio)
+			// 16x input growth scales ~16x linearly vs ~256x quadratically; 24x alloc and
+			// 48x best-of-5 CPU caps give 3x CPU headroom for noisy CI runners and coarse
+			// Windows timer ticks while catching O(N^2) near-miss prefix regressions.
+			const (
+				maxAllocRatio = 24.0
+				maxCPURatio   = 48.0
+			)
+			if allocRatio > maxAllocRatio {
+				t.Fatalf("non-linear near-miss alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx > %.1fx)",
+					nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
+			}
+			if cpuRatio > maxCPURatio {
+				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx > %.1fx)",
+					nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, maxCPURatio)
 			}
 		})
 	})
