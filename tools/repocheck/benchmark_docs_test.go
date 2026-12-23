@@ -165,6 +165,11 @@ func stripInlineCodeSpansInBlock(s string) string {
 	out.Grow(len(s))
 	i := 0
 	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '\\' || s[i+1] == '`') {
+			out.WriteString(s[i : i+2])
+			i += 2
+			continue
+		}
 		if s[i] != '`' {
 			out.WriteByte(s[i])
 			i++
@@ -568,6 +573,22 @@ func benchmarkGoTestValueFlag(name string) bool {
 	return name != "-buildvcs" && goTestValueFlags[name]
 }
 
+func isBenchmarkCoverProfileFlagToken(tok string) bool {
+	if !strings.HasPrefix(tok, "-") {
+		return false
+	}
+	trimmed := strings.TrimLeft(tok, "-")
+	name, _, _ := strings.Cut(trimmed, "=")
+	return name == "coverprofile" || name == "test.coverprofile"
+}
+
+type benchmarkGoTestParse struct {
+	inv             goTestInvocation
+	ok              bool
+	sawCoverProfile bool
+	err             error
+}
+
 // parseBenchmarkGoTestInvocation parses a documented `go test` invocation
 // following cmd/go/internal/test/testflag.go's flag-scanning state machine:
 //   - Known `go test` value and boolean flags (including boolean `-buildvcs`)
@@ -576,7 +597,7 @@ func benchmarkGoTestValueFlag(name string) bool {
 //   - Any unknown flag (such as a custom test-binary flag) closes package-list
 //     collection, so subsequent positional arguments are not treated as covered
 //     packages.
-func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
+func parseBenchmarkGoTestInvocation(cmd string) benchmarkGoTestParse {
 	words := shellWords(cmd)
 	idx := 0
 	hasGOFLAGS := false
@@ -587,7 +608,7 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 		idx++
 	}
 	if idx+1 >= len(words) || words[idx] != "go" || words[idx+1] != "test" {
-		return goTestInvocation{}, false
+		return benchmarkGoTestParse{}
 	}
 
 	args := words[idx+2:]
@@ -599,6 +620,7 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 	var pkgNames []string
 	inPkgList := false
 	afterFlagWithoutValue := false
+	sawCoverProfile := false
 	for i := 0; i < len(args); i++ {
 		wasAfterFlagWithoutValue := afterFlagWithoutValue
 		afterFlagWithoutValue = false
@@ -628,7 +650,22 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 			break
 		}
 		if strings.HasPrefix(tok, "---") {
-			return goTestInvocation{}, false
+			if !sawCoverProfile {
+				for _, rem := range args[i:] {
+					if rem == "--" || rem == "-args" || rem == "--args" {
+						break
+					}
+					if isBenchmarkCoverProfileFlagToken(rem) {
+						sawCoverProfile = true
+						break
+					}
+				}
+			}
+			return benchmarkGoTestParse{
+				inv:             inv,
+				sawCoverProfile: sawCoverProfile,
+				err:             fmt.Errorf("invalid flag syntax %q", tok),
+			}
 		}
 
 		norm := tok
@@ -641,6 +678,9 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 			if benchmarkGoTestPassToTestFlags[cand] {
 				name = cand
 			}
+		}
+		if name == "-coverprofile" {
+			sawCoverProfile = true
 		}
 
 		isValFlag := benchmarkGoTestValueFlag(name)
@@ -656,7 +696,11 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 		}
 		if isValFlag && !hasEq {
 			if i+1 >= len(args) {
-				return goTestInvocation{}, false
+				return benchmarkGoTestParse{
+					inv:             inv,
+					sawCoverProfile: sawCoverProfile,
+					err:             fmt.Errorf("flag %q is missing a value", tok),
+				}
 			}
 			i++
 			val = args[i]
@@ -693,9 +737,9 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 			}
 		case "-count":
 			inv.hasCount = true
-			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+			if n, err := strconv.ParseInt(val, 0, strconv.IntSize); err == nil && n > 0 {
 				inv.countValid = true
-				inv.countVal = n
+				inv.countVal = int(n)
 			} else {
 				inv.countValid = false
 				inv.countVal = 0
@@ -722,7 +766,11 @@ func parseBenchmarkGoTestInvocation(cmd string) (goTestInvocation, bool) {
 		}
 	}
 	inv.packages = pkgNames
-	return inv, true
+	return benchmarkGoTestParse{
+		inv:             inv,
+		ok:              true,
+		sawCoverProfile: sawCoverProfile,
+	}
 }
 
 func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []string {
@@ -733,11 +781,17 @@ func covercheckCommandProblems(relPath, doc string, expectedPkgs []string) []str
 	// paths, and writes to the same profile path that covercheck reads.
 	var producers []goTestInvocation
 	for _, raw := range extractFencedShellCommands(doc, "go test") {
-		inv, ok := parseBenchmarkGoTestInvocation(raw)
-		if !ok || strings.TrimSpace(inv.coverProfile) == "" {
+		parsed := parseBenchmarkGoTestInvocation(raw)
+		if parsed.err != nil {
+			if parsed.sawCoverProfile {
+				probs = append(probs, fmt.Sprintf("%s has invalid coverage producer command %q: %v", relPath, raw, parsed.err))
+			}
 			continue
 		}
-		producers = append(producers, inv)
+		if !parsed.ok || strings.TrimSpace(parsed.inv.coverProfile) == "" {
+			continue
+		}
+		producers = append(producers, parsed.inv)
 	}
 	producerProfiles := map[string]bool{}
 	if len(producers) == 0 {
@@ -2221,6 +2275,168 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			t.Fatalf("expected two-word pre-package value flags to pass, got: %v", probs)
 		}
 	})
+	t.Run("v100/malformed_coverprofile_producer_flagged_even_with_valid_producer", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			extraCmd string
+			want     string
+		}{
+			{
+				name:     "dangling_run_flag_after_packages",
+				extraCmd: "go test -race -coverprofile=/tmp/extra-coverage.out . -run",
+				want:     `flag "-run" is missing a value`,
+			},
+			{
+				name:     "dangling_coverprofile_flag",
+				extraCmd: "go test -race . -coverprofile",
+				want:     `flag "-coverprofile" is missing a value`,
+			},
+			{
+				name:     "dangling_test_prefixed_run_flag",
+				extraCmd: "go test -race -coverprofile=/tmp/extra-coverage.out . -test.run",
+				want:     `flag "-test.run" is missing a value`,
+			},
+			{
+				name:     "triple_dash_flag_before_coverprofile",
+				extraCmd: "go test -race ---bad -coverprofile=/tmp/extra-coverage.out .",
+				want:     `invalid flag syntax "---bad"`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := validV100Doc + "\n```bash\n" + tc.extraCmd + "\n```\n"
+				probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages)
+				if !hasProblemContaining(probs, "has invalid coverage producer command") || !hasProblemContaining(probs, tc.want) {
+					t.Fatalf("expected malformed coverage producer %q to be reported with %q, got: %v", tc.extraCmd, tc.want, probs)
+				}
+			})
+		}
+		// Unrelated malformed go test commands that only mention -coverprofile as
+		// another flag's value must not trigger coverage producer errors.
+		unrelated := validV100Doc + "\n```bash\ngo test -race -run=-coverprofile -timeout\n```\n"
+		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, unrelated, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+			t.Fatalf("expected unrelated go test command without -coverprofile flag to be ignored, got: %v", probs)
+		}
+	})
+	t.Run("v100/producer_count_flag_int_semantics", func(t *testing.T) {
+		t.Run("hex_0x1_passes", func(t *testing.T) {
+			hexCount := mustReplace(t, validV100Doc, "go test -race -cover -count=1", "go test -race -cover -count=0x1", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, hexCount, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+				t.Fatalf("expected hex -count=0x1 to pass like Go flag.Int, got: %v", probs)
+			}
+		})
+		t.Run("octal_010_passes_as_8", func(t *testing.T) {
+			octalCount := mustReplace(t, validV100Doc, "go test -race -cover -count=1", "go test -race -cover -count=010", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, octalCount, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+				t.Fatalf("expected octal -count=010 to pass like Go flag.Int, got: %v", probs)
+			}
+			parsed := parseBenchmarkGoTestInvocation("go test -race -count=010 -coverprofile=/tmp/c.out .")
+			if !parsed.ok || parsed.err != nil || !parsed.inv.countValid || parsed.inv.countVal != 8 {
+				t.Fatalf("parseBenchmarkGoTestInvocation(-count=010) = (ok=%v, err=%v, valid=%v, val=%d), want (true, nil, true, 8)", parsed.ok, parsed.err, parsed.inv.countValid, parsed.inv.countVal)
+			}
+		})
+		for _, bad := range []string{"08", "0x0", "-1"} {
+			t.Run("reject_"+bad, func(t *testing.T) {
+				doc := mustReplace(t, validV100Doc, "go test -race -cover -count=1", "go test -race -cover -count="+bad, 1)
+				if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, doc, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass a positive -count when -count is set") {
+					t.Fatalf("expected -count=%s to fail like Go flag.Int positive count check, got: %v", bad, probs)
+				}
+			})
+		}
+	})
+	t.Run("v100/producer_after_flag_without_value_and_test_prefixed_flags", func(t *testing.T) {
+		t.Run("after_unknown_flag_without_value", func(t *testing.T) {
+			afterUnknownVal := mustReplace(
+				t,
+				validV100Doc,
+				"./internal/transform\n\ngo run",
+				"./internal/transform -customflag customval -run=TestOnly\n\ngo run",
+				1,
+			)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, afterUnknownVal, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must run unfiltered tests") {
+				t.Fatalf("expected -run after unknown value-taking flag to be caught, got: %v", probs)
+			}
+		})
+		t.Run("after_unknown_flag_with_equals_stops_at_positional", func(t *testing.T) {
+			// Contrasting guard: an unknown flag using =value does not consume the
+			// following positional token, so scanning stops at extra_arg and -race
+			// after extra_arg is not treated as a go test flag.
+			afterUnknownEq := mustReplace(t, validV100Doc, "go test -race -cover", "go test -cover", 1)
+			afterUnknownEq = mustReplace(
+				t,
+				afterUnknownEq,
+				"./internal/transform\n\ngo run",
+				"./internal/transform -customflag=customval extra_arg -race\n\ngo run",
+				1,
+			)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, afterUnknownEq, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass -race") {
+				t.Fatalf("expected -race after -customflag=val extra_arg not to satisfy -race, got: %v", probs)
+			}
+		})
+		t.Run("test_prefixed_run_rejected", func(t *testing.T) {
+			testRun := mustReplace(t, validV100Doc, "go test -race -cover", "go test -race -cover -test.run=TestSmoke", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, testRun, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must run unfiltered tests") {
+				t.Fatalf("expected -test.run to be caught as filtered test run, got: %v", probs)
+			}
+		})
+		t.Run("test_prefixed_skip_rejected", func(t *testing.T) {
+			testSkip := mustReplace(t, validV100Doc, "go test -race -cover", "go test -race -cover -test.skip=TestSlow", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, testSkip, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must run unfiltered tests") {
+				t.Fatalf("expected -test.skip to be caught as filtered test run, got: %v", probs)
+			}
+		})
+		t.Run("test_prefixed_count_and_coverprofile_pass", func(t *testing.T) {
+			testProfileAndCount := mustReplace(
+				t,
+				validV100Doc,
+				"-count=1 -timeout=25m -coverprofile=/tmp/core-coverage.out",
+				"-test.count=0x1 -timeout=25m -test.coverprofile=/tmp/core-coverage.out",
+				1,
+			)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, testProfileAndCount, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+				t.Fatalf("expected -test.count=0x1 and -test.coverprofile to pass, got: %v", probs)
+			}
+		})
+		t.Run("test_prefixed_invalid_count_rejected", func(t *testing.T) {
+			testBadCount := mustReplace(t, validV100Doc, "-count=1", "-test.count=08", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, testBadCount, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass a positive -count when -count is set") {
+				t.Fatalf("expected -test.count=08 to fail, got: %v", probs)
+			}
+		})
+		t.Run("test_prefixed_build_flag_not_normalized", func(t *testing.T) {
+			// -race is a build flag, not a pass-to-test flag, so -test.race must not
+			// normalize to -race.
+			testRace := mustReplace(t, validV100Doc, "go test -race -cover", "go test -cover", 1)
+			testRace = mustReplace(t, testRace, "./internal/transform\n\ngo run", "./internal/transform -test.race\n\ngo run", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, testRace, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass -race") {
+				t.Fatalf("expected -test.race not to satisfy -race, got: %v", probs)
+			}
+		})
+	})
+	t.Run("v100/bare_fenced_reproduction_commands", func(t *testing.T) {
+		t.Run("bare_backtick_fence_passes_and_catches_broken_producer", func(t *testing.T) {
+			bareBacktick := mustReplace(t, validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n```\n", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, bareBacktick, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+				t.Fatalf("expected bare backtick-fenced reproduction commands to pass, got: %v", probs)
+			}
+			brokenBareBacktick := mustReplace(t, bareBacktick, "go test -race -cover", "go test -cover", 1)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, brokenBareBacktick, v100MeasuredCoreCoveragePackages); !hasProblemContaining(probs, "coverage producer command #1 must pass -race") {
+				t.Fatalf("expected broken producer inside bare backtick fence to fail, got: %v", probs)
+			}
+		})
+		t.Run("bare_tilde_fence_passes", func(t *testing.T) {
+			bareTilde := mustReplace(t, validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n~~~\n", 1)
+			bareTilde = mustReplace(
+				t,
+				bareTilde,
+				"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n```",
+				"./internal/protoenc ./internal/redact ./internal/schema ./internal/transform\n~~~",
+				1,
+			)
+			if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, bareTilde, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
+				t.Fatalf("expected bare tilde-fenced reproduction commands to pass, got: %v", probs)
+			}
+		})
+	})
 	t.Run("v100/non_shell_fences_ignored_for_reproduction_commands", func(t *testing.T) {
 		yamlOnly := mustReplace(t, validV100Doc, "### 5.1 Reproduction Commands\n```bash\n", "### 5.1 Reproduction Commands\n```yaml\n", 1)
 		yamlOnly = mustReplace(t, yamlOnly, "\ngo test -race", "\n  go test -race", 1)
@@ -2250,10 +2466,10 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		if probs := covercheckCommandProblems(v100BenchmarkDocRelPath, tildeDoc, v100MeasuredCoreCoveragePackages); len(probs) != 0 {
 			t.Fatalf("expected tilde-fenced reproduction commands to pass, got: %v", probs)
 		}
-		// Longer tilde fence enclosing a bare shorter ~~~ line and backticks must
-		// not close early, and must close at the matching ~~~~ fence before the
-		// coverage table.
-		fourTilde := mustReplace(t, tildeDoc, "### 5.1 Reproduction Commands\n~~~bash\n", "### 5.1 Reproduction Commands\n~~~~bash\n~~~\n```\n", 1)
+		// Longer tilde fence enclosing a bare shorter ~~~ line and equal-length
+		// backticks must not close early, and must close at the matching ~~~~
+		// fence before the coverage table.
+		fourTilde := mustReplace(t, tildeDoc, "### 5.1 Reproduction Commands\n~~~bash\n", "### 5.1 Reproduction Commands\n~~~~bash\n~~~\n````\n", 1)
 		fourTilde = mustReplace(
 			t,
 			fourTilde,
@@ -2598,6 +2814,18 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 		if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, wrappedCode); len(probs) != 0 {
 			t.Fatalf("benchmarkRelativeLinkProblems split wrapped inline code span across blockquote continuation: %v", probs)
 		}
+		t.Run("double_backslash_before_code_span_in_blockquote_continuation", func(t *testing.T) {
+			evenBackslashCode := "> Intro line\n> Continuation with \\\\`[not-a-link](../benchmarks/does-not-exist.md)`.\n"
+			if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, evenBackslashCode); len(probs) != 0 {
+				t.Fatalf("benchmarkRelativeLinkProblems failed to strip inline code span after even backslash run: %v", probs)
+			}
+		})
+		t.Run("escaped_first_backtick_before_code_span_in_blockquote_continuation", func(t *testing.T) {
+			escapedFirstBacktickCode := "> Intro line\n> Continuation with \\``[not-a-link](../benchmarks/does-not-exist.md)`.\n"
+			if probs := benchmarkRelativeLinkProblems(repoRoot, outreachGovernanceDocRelPath, escapedFirstBacktickCode); len(probs) != 0 {
+				t.Fatalf("benchmarkRelativeLinkProblems failed to strip inline code span after escaped leading backtick: %v", probs)
+			}
+		})
 		for _, tc := range []struct {
 			name string
 			body string
@@ -2605,6 +2833,18 @@ func TestBenchmarkDocsRejectsMutations(t *testing.T) {
 			{
 				name: "broken_link_after_wrapped_blockquote_code_span",
 				body: "> See `foo\n> bar` and [missing](../benchmarks/does-not-exist.md) and `baz`.\n",
+			},
+			{
+				name: "escaped_backtick_in_blockquote_continuation_does_not_hide_broken_link",
+				body: "> Intro line\n> Continuation with \\`escaped backtick and [missing](../benchmarks/does-not-exist.md) and `tail.\n",
+			},
+			{
+				name: "triple_backslash_before_backtick_in_blockquote_continuation_does_not_hide_broken_link",
+				body: "> Intro line\n> Continuation with \\\\\\`escaped backtick and [missing](../benchmarks/does-not-exist.md) and `tail.\n",
+			},
+			{
+				name: "backslash_inside_open_code_span_is_literal_in_blockquote_continuation",
+				body: "> Intro line\n> Continuation with `code\\` and [missing](../benchmarks/does-not-exist.md) and `tail.\n",
 			},
 			{
 				name: "dangling_backtick_does_not_cross_blank_blockquote_line",
