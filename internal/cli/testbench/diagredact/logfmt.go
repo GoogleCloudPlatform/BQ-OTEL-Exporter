@@ -6115,6 +6115,8 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 	linePEMChecked := false
 	linePEMSpansComputed := false
 	lastPEMDashIdx := -1
+	lineCloseDelimChecked := false
+	lastCloseDelimIdx := -1
 	var cachedLinePEMMasks []diagSpan
 	var exitCredContainer diagCredContainerState
 	for i := 0; i < len(line); {
@@ -6311,38 +6313,58 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 							containerFailBudget = 0
 						}
 					}
-				} else if savedFailBudget > 0 {
-					isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
-					if !isAuthArrayIntro && (reachedEOL || (valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "")) {
-						if !reachedEOL && valStart+1 < eol {
-							maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
-							exitState = stepExit
-							if !exitState.active {
-								end := min(eol, valStart+1+maskEnd)
-								if tryBalancedContainer(end) {
-									containerFailBudget = savedFailBudget
-									continue
-								}
-								if savedFailBudget > end-valStart {
-									containerFailBudget = savedFailBudget - (end - valStart)
+				} else {
+					trailingUnclosed := false
+					if savedFailBudget <= 0 {
+						// Lazily locate the last closing delimiter on the line once in O(N) with 0 allocs.
+						// When no ']' or '}' follows valStart, the unclosed container fails closed and
+						// breaks out of the line scan; if a later ']' or '}' appears anywhere in
+						// line[valStart+1:eol] (including inside quotes or a rejected ]x token), budget
+						// exhaustion still falls back to single-token scanning to avoid O(N^2) rescans
+						// or merging distinct balanced tokens.
+						if !lineCloseDelimChecked {
+							lineCloseDelimChecked = true
+							lastCloseDelimIdx = max(strings.LastIndexByte(line[:eol], ']'), strings.LastIndexByte(line[:eol], '}'))
+						}
+						trailingUnclosed = valStart > lastCloseDelimIdx
+					}
+					if savedFailBudget > 0 || trailingUnclosed {
+						isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
+						if !isAuthArrayIntro {
+							if !reachedEOL {
+								if valStart+1 < eol {
+									maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
+									exitState = stepExit
+									if !exitState.active {
+										end := min(eol, valStart+1+maskEnd)
+										if tryBalancedContainer(end) {
+											containerFailBudget = savedFailBudget
+											continue
+										}
+										if savedFailBudget > end-valStart {
+											containerFailBudget = savedFailBudget - (end - valStart)
+										} else {
+											containerFailBudget = 0
+										}
+									}
 								} else {
-									containerFailBudget = 0
+									exitState = diagCredContainerState{active: true, depth: 1}
 								}
+							}
+							if reachedEOL || exitState.active {
+								// Mask unclosed credential JSON/array values through EOL and carry container
+								// depth onto continuation lines without discarding preceding framing.
+								st.appendHardUnsafe(valStart, eol)
+								if exitState.active {
+									exitCredContainer = exitState
+								}
+								break
 							}
 						}
-						if reachedEOL || exitState.active {
-							// Mask unclosed credential JSON/array values through EOL and carry container
-							// depth onto continuation lines without discarding preceding framing.
+						if isAuthArrayIntro && valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "" {
 							st.appendHardUnsafe(valStart, eol)
-							if exitState.active {
-								exitCredContainer = exitState
-							}
 							break
 						}
-					}
-					if isAuthArrayIntro && valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "" {
-						st.appendHardUnsafe(valStart, eol)
-						break
 					}
 				}
 			} else if !isCredKey &&
