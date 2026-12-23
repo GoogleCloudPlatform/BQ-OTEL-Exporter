@@ -3357,8 +3357,8 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 
 			minAllocs := func(s string) float64 {
 				var best float64
-				for trial := range 3 {
-					a := testing.AllocsPerRun(2, func() { _ = hasPathOpWithRecognizedErrno(s) })
+				for trial := range 6 {
+					a := testing.AllocsPerRun(1, func() { _ = hasPathOpWithRecognizedErrno(s) })
 					if trial == 0 || a < best {
 						best = a
 					}
@@ -3369,9 +3369,11 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			allocLarge := minAllocs(largeAction)
 			t.Logf("hasPathOpWithRecognizedErrno allocs: 500=%.1f 4000=%.1f", allocSmall, allocLarge)
 			// Under -race, sync.Pool.Put randomly drops pooled regexp.machine entries (25%),
-			// adding ~31-38 constant-size allocations on a pool miss. Keep the strict 32-alloc
-			// floor in non-race runs while allowing one O(1) regexp pool refill under -race;
-			// a missing action-prefix short-circuit allocates thousands of objects on 4000.
+			// adding O(1) refill allocations across reDiagPathOpPrefix and
+			// reCredProseActionPrefix (via findFirstRecognizedErrnoColon). Keep the strict
+			// 32-alloc floor in non-race runs while using a 128-alloc floor under -race to
+			// absorb multiple O(1) pool misses; a missing action-prefix short-circuit still
+			// allocates O(N) objects on 4000.
 			allocFloor := 32.0
 			if raceDetectorEnabled {
 				allocFloor = 128.0
@@ -3421,6 +3423,78 @@ func TestCollectorIssue197DiagRedactionFollowUpsPart1(t *testing.T) {
 			maxLinear := max(100*time.Millisecond, 24*durSmall)
 			if durLarge > maxLinear || durLarge > 2*time.Second {
 				t.Fatalf("rejected container scan exceeded linear bound: %d=%v %d=%v (max=%v)", smallN, durSmall, largeN, durLarge, maxLinear)
+			}
+		})
+
+		t.Run("container_fail_budget_short_found_then_rejected_debit", func(t *testing.T) {
+			// Each rejected bracket container is strictly shorter than maxContainerLookahead (4096)
+			// so findBalancedLogfmtContainerEndWithState returns ok=true before tryBalancedContainer
+			// rejects the non-delimiter trailing 'x'.
+			//
+			// A trailing unclosed credential container ("token=[ a") observes whether
+			// containerFailBudget hit 0: any remaining budget (>0) enters the unclosed-container
+			// branch and sets exitSt.active=true, while an exhausted budget (0) skips container
+			// carryover and leaves exitSt.active=false.
+			makeRejected := func(key, sep string, containerLen int) string {
+				if sep == "" {
+					return key + "=[" + strings.Repeat("a", containerLen-2) + "]x "
+				}
+				return key + "=[" + sep + strings.Repeat("a", containerLen-2-2*len(sep)) + sep + "]x "
+			}
+			const probe = "token=[ a"
+
+			for _, tc := range []struct {
+				name       string
+				line       string
+				wantActive bool
+			}{
+				{
+					// 2 * 2048 == 4096: first container debits 4096 -> 2048; second hits the
+					// exact-equality clamp (containerFailBudget == end - valStart -> 0).
+					name:       "space_exact_4096_exhausts_budget",
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2048) + probe,
+					wantActive: false,
+				},
+				{
+					// 2048 + 2047 == 4095: 1 byte of budget remains after two <4096 rejected containers.
+					name:       "space_4095_leaves_budget",
+					line:       makeRejected("secret", " ", 2048) + makeRejected("secret", " ", 2047) + probe,
+					wantActive: true,
+				},
+				{
+					// Tab-delimited rejected containers debit and clamp identically.
+					name:       "tab_exact_4096_exhausts_budget",
+					line:       makeRejected("secret", "\t", 2048) + makeRejected("secret", "\t", 2048) + probe,
+					wantActive: false,
+				},
+				{
+					// Comma-delimited rejected containers debit and clamp identically.
+					name:       "comma_exact_4096_exhausts_budget",
+					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2048) + probe,
+					wantActive: false,
+				},
+				{
+					// 2048 + 2047 == 4095: 1 byte of budget remains for comma-delimited containers.
+					name:       "comma_4095_leaves_budget",
+					line:       makeRejected("jwt", ",", 2048) + makeRejected("jwt", ",", 2047) + probe,
+					wantActive: true,
+				},
+				{
+					// Compact containers without whitespace or comma must not debit containerFailBudget.
+					name:       "compact_4096_preserves_budget",
+					line:       makeRejected("secret", "", 2048) + makeRejected("secret", "", 2048) + probe,
+					wantActive: true,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					_, spans, exitSt := buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(tc.line, 0, true, nil, true)
+					if exitSt.active != tc.wantActive {
+						t.Fatalf("%s: exitSt.active = %v (exitSt=%+v), want %v", tc.name, exitSt.active, exitSt, tc.wantActive)
+					}
+					if len(spans) != 3 {
+						t.Fatalf("%s: got %d credential spans, want 3", tc.name, len(spans))
+					}
+				})
 			}
 		})
 
