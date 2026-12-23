@@ -6324,10 +6324,13 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 					if savedFailBudget <= 0 {
 						// Lazily locate the last closing delimiter on the line once in O(N) with 0 allocs.
 						// When no ']' or '}' follows valStart, the unclosed container fails closed and
-						// breaks out of the line scan; if a later ']' or '}' appears anywhere in
-						// line[valStart+1:eol] (including inside quotes or a rejected ]x token), budget
-						// exhaustion still falls back to single-token scanning to avoid O(N^2) rescans
-						// or merging distinct balanced tokens.
+						// breaks out of the line scan. If a later ']' or '}' appears anywhere in
+						// line[valStart+1:eol] (including inside quotes or a rejected ]x token), non-auth
+						// containers fall back to single-token scanning once the budget is exhausted to
+						// avoid O(N^2) rescans, while HTTP auth-array intros still scan for a matching
+						// close delimiter (consuming any rejected unquoted field tail through unquoted
+						// field-end scanning in O(N) so trailing fields and later container carry-over
+						// survive) and otherwise fail closed through EOL without carry-over.
 						if !lineCloseDelimChecked {
 							lineCloseDelimChecked = true
 							if testLogfmtCloseDelimScanHook != nil {
@@ -6337,14 +6340,32 @@ func buildLineLogfmtContextAndCredentialSpansWithContainerAndEnclosingMasks(line
 						}
 						trailingUnclosed = valStart > lastCloseDelimIdx
 					}
-					canFallback := savedFailBudget > 0 || trailingUnclosed
+					scanContainer := savedFailBudget > 0 || trailingUnclosed
 					isAuthArrayIntro := line[valStart] == '[' && keyFlags&logfmtKeyHTTPAuthScheme != 0
-					if canFallback && isAuthArrayIntro {
+					if isAuthArrayIntro {
+						if !scanContainer && valStart+1 < eol {
+							maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
+							if !stepExit.active {
+								end := min(eol, valStart+1+maskEnd)
+								if tryBalancedContainer(end) {
+									continue
+								}
+								vEnd, nextIdx, commaConsumed := scanLogfmtUnquotedFieldEndWithFlagsAndAnchor(line, i, end-1, keyFlags&^logfmtKeyHTTPAuthScheme, &st)
+								val := line[valStart:vEnd]
+								st.evalUnquotedField(key, valStart, vEnd, keyFlags)
+								if strings.ContainsAny(val, `"{}\`) {
+									invalidLogfmt = true
+								}
+								i = nextIdx
+								afterField = !commaConsumed
+								continue
+							}
+						}
 						if valStart+1 < eol && strings.TrimSpace(line[valStart+1:eol]) != "" {
 							st.appendHardUnsafe(valStart, eol)
 							break
 						}
-					} else if canFallback {
+					} else if scanContainer {
 						if !reachedEOL {
 							if valStart+1 < eol {
 								maskEnd, stepExit := stepDiagCredContainerLineWithMasks(line[valStart+1:eol], valStart+1, diagCredContainerState{active: true, depth: 1}, linePEMMasks)
