@@ -630,8 +630,8 @@ func TestCloseJoinsAndDiscardsLateConstructedStream(t *testing.T) {
 	defer cancel()
 	appendDone := make(chan AppendOutcome, 1)
 	go func() { appendDone <- w.Append(ctx, [][]byte{{1}}) }()
-	<-started
-	if out := <-appendDone; !errors.Is(out.Err, context.DeadlineExceeded) {
+	waitClosed(t, started, "stream constructor start")
+	if out := awaitOutcome(t, appendDone, "timed-out append"); !errors.Is(out.Err, context.DeadlineExceeded) {
 		t.Fatalf("append error = %v, want deadline exceeded", out.Err)
 	}
 
@@ -9406,10 +9406,11 @@ func awaitOutcome(t *testing.T, ch <-chan AppendOutcome, what string) AppendOutc
 	}
 }
 
-// closeWriterBounded closes w with a 2s timeout and fails t if shutdown fails
-// or hangs, attributing teardown failures directly to the owning test.
+// closeWriterBounded calls w.CloseContext with a 2-second timeout context and
+// reports any returned error via t.Errorf. Intentionally omits t.Helper so a
+// failure reported from defer closeWriterBounded(t, w) during a t.Fatal unwind
+// attributes to this helper instead of runtime/panic.go frames.
 func closeWriterBounded(t *testing.T, w *Writer) {
-	t.Helper()
 	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := w.CloseContext(closeCtx); err != nil {

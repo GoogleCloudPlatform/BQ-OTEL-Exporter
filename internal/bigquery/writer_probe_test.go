@@ -1700,7 +1700,7 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	}
 	releaseFirst()
 	for range window {
-		if out := <-small; out.Err != nil || out.AcknowledgedRows != 1 {
+		if out := awaitOutcome(t, small, "slot 0's acknowledgements"); out.Err != nil || out.AcknowledgedRows != 1 {
 			t.Fatalf("slot 0 small append = %+v, want 1 acknowledged row", out)
 		}
 	}
