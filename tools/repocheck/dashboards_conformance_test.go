@@ -3509,6 +3509,20 @@ func dashCheckGrafanaCommon(path string, g *dashGrafana, uid, title, plugin, inp
 		p.addf("%s: __requires lacks Grafana or the %s data source", path, plugin)
 	}
 
+	var descVarRe *regexp.Regexp
+	if len(g.Templating.List) > 0 {
+		names := make([]string, 0, len(g.Templating.List))
+		for _, tv := range g.Templating.List {
+			if tv.Name != "" {
+				names = append(names, regexp.QuoteMeta(tv.Name))
+			}
+		}
+		if len(names) > 0 {
+			joined := strings.Join(names, "|")
+			descVarRe = regexp.MustCompile(`\$(?:(?:` + joined + `)\b|\{(?:` + joined + `)(?::[^}]*)?\})|\[\[(?:` + joined + `)(?::[^\]]*)?\]\]`)
+		}
+	}
+
 	rows := map[int]string{}
 	ids := map[int]bool{}
 	var order []dashGrafanaPanel
@@ -3519,6 +3533,11 @@ func dashCheckGrafanaCommon(path string, g *dashGrafana, uid, title, plugin, inp
 		ids[pn.ID] = true
 		if strings.TrimSpace(pn.Title) == "" {
 			p.addf("%s: panel %d has no title", path, pn.ID)
+		}
+		if descVarRe != nil {
+			if tok := descVarRe.FindString(pn.Description); tok != "" {
+				p.addf("%s: panel %q description contains Grafana variable token %q, which Grafana interpolates in tooltips", path, pn.Title, tok)
+			}
 		}
 		gp := pn.GridPos
 		if gp.X < 0 || gp.Y < 0 || gp.W < 1 || gp.H < 1 || gp.X+gp.W > 24 {
@@ -5822,7 +5841,7 @@ var dashMutations = []dashMutation{
 		}),
 		"last bucket_boundary is 120 s"},
 	{"grafana_prometheus", "metadata.yaml histogram bucket_boundaries drifts from panel description", "metadata.yaml",
-		dashReplaceFirst("bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]", "bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 60]"),
+		dashReplaceFirst("bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 70, 120]", "bucket_boundaries: [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 30, 60]"),
 		"last bucket_boundary is 60 s"},
 	{"grafana_prometheus", "histogram panel description has malformed bucket-boundary claim", dashGrafanaProm,
 		dashEditPanel("Transform duration", func(panel map[string]any) error {
@@ -5831,6 +5850,27 @@ var dashMutations = []dashMutation{
 			return nil
 		}),
 		"malformed bucket-boundary claim"},
+	{"grafana_prometheus", "histogram panel description unit drifts from metadata.yaml", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "Buckets end at 120 s.", "Buckets end at 120 ms.", 1)
+			return nil
+		}),
+		`description claims unit "ms" in "Buckets end at 120 ms.", want "s" from metadata.yaml`},
+	{"grafana_prometheus", "non-histogram panel description claims bucket boundaries", dashGrafanaProm,
+		dashEditPanel("Acknowledged rows/s", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = desc + " Buckets end at 5 s."
+			return nil
+		}),
+		`description claims "Buckets end at 5 s.", but panel reads no histogram metric declared in metadata.yaml`},
+	{"grafana_prometheus", "panel description interpolates Grafana template variable", dashGrafanaProm,
+		dashEditPanel("Transform duration", func(panel map[string]any) error {
+			desc, _ := panel["description"].(string)
+			panel["description"] = strings.Replace(desc, "the Instance variable", "$instance", 1)
+			return nil
+		}),
+		`description contains Grafana variable token "$instance", which Grafana interpolates in tooltips`},
 	{"grafana_prometheus", "exporterhelper queue metric widens exporter filter", dashGrafanaProm,
 		dashEditTarget("Sending queue size and capacity", "expr", `exporter=~"bigquery(/.*)?"`, `exporter=~".*"`),
 		`otelcol_exporter_queue_size filters exporter with =~ ".*", want =~"bigquery(/.*)?"`},
