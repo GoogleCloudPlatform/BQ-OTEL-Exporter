@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -4594,119 +4595,214 @@ service:
 	}
 }
 
+type rpcBeginNotifyStatsHandler struct {
+	once sync.Once
+	done chan struct{}
+}
+
+func (h *rpcBeginNotifyStatsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	h.once.Do(func() { close(h.done) })
+	return ctx
+}
+
+func (*rpcBeginNotifyStatsHandler) HandleRPC(context.Context, stats.RPCStats) {}
+
+func (*rpcBeginNotifyStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (*rpcBeginNotifyStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
+
 func TestRunCollectorSoak_ConnectCollectorOTLPClientRecoversFromIdle(t *testing.T) {
 	t.Parallel()
 
-	// Reserve a free loopback port, then close it so initial connect attempts
-	// enter TransientFailure and transition back to Idle.
+	// Bind a single loopback gRPC server for the lifetime of the test so
+	// neither sub-check closes and re-binds an ephemeral port. The blocking
+	// UnknownServiceHandler keeps the idleness-pin stream open in the second
+	// subtest until pinCancel cancels it during cleanup.
 	var lc net.ListenConfig
-	probeLis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	srvLis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("reserve loopback port: %v", err)
+		t.Fatalf("listen loopback gRPC server: %v", err)
 	}
-	addr := probeLis.Addr().String()
-	_ = probeLis.Close()
-
-	conn, err := dialCollectorOTLPClient(addr)
-	if err != nil {
-		t.Fatalf("dialCollectorOTLPClient: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
-
-	// Drive the channel into TransientFailure (with backoff active) before
-	// starting the server and calling connectCollectorOTLPClient.
-	conn.Connect()
-	tfCtx, tfCancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer tfCancel()
-	for conn.GetState() != connectivity.TransientFailure {
-		if !conn.WaitForStateChange(tfCtx, conn.GetState()) {
-			t.Fatalf("channel never entered TransientFailure (state=%s)", conn.GetState())
-		}
-	}
-
-	// Start a real gRPC server on addr while the channel is in TransientFailure
-	// backoff, then call connectCollectorOTLPClient with a 500ms budget:
-	// without ResetConnectBackoff() + re-issuing Connect() on Idle, the channel
-	// stays in TransientFailure/Idle past the 500ms budget (default gRPC backoff
-	// is ~1s) and never reaches Ready.
-	srvLis, err := lc.Listen(t.Context(), "tcp", addr)
-	if err != nil {
-		t.Skipf("ephemeral port %s reclaimed before test server bind: %v", addr, err)
-	}
-	srv := grpc.NewServer()
-	go func() { _ = srv.Serve(srvLis) }()
+	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}))
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(srvLis)
+	}()
 	defer func() {
 		srv.Stop()
 		_ = srvLis.Close()
-	}()
-
-	connectCollectorOTLPClient(t.Context(), conn, 500*time.Millisecond)
-	if got := conn.GetState(); got != connectivity.Ready {
-		t.Fatalf("conn.GetState() = %s, want Ready within 500ms after ResetConnectBackoff + Idle reconnect", got)
-	}
-
-	// Second check: when a channel transitions TransientFailure -> Idle while
-	// connectCollectorOTLPClient is waiting, the loop must re-issue Connect()
-	// on Idle instead of blocking until timeout.
-	probeLis2, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve second loopback port: %v", err)
-	}
-	addr2 := probeLis2.Addr().String()
-	_ = probeLis2.Close()
-
-	conn2, err := grpc.NewClient(
-		addr2,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithConnectParams(grpc.ConnectParams{
-			Backoff: backoff.Config{
-				BaseDelay:  20 * time.Millisecond,
-				Multiplier: 1.0,
-				Jitter:     0,
-				MaxDelay:   20 * time.Millisecond,
-			},
-			MinConnectTimeout: 20 * time.Millisecond,
-		}),
-	)
-	if err != nil {
-		t.Fatalf("grpc.NewClient(addr2): %v", err)
-	}
-	defer func() { _ = conn2.Close() }()
-
-	srv2Ready := make(chan struct{})
-	var srv2 *grpc.Server
-	var srvLis2 net.Listener
-	go func() {
-		defer close(srv2Ready)
-		// Wait long enough for initial dial to fail into TransientFailure and
-		// exit backoff into Idle before starting the listener.
-		time.Sleep(80 * time.Millisecond)
-		l, lErr := lc.Listen(context.Background(), "tcp", addr2)
-		if lErr != nil {
-			return
-		}
-		srvLis2 = l
-		srv2 = grpc.NewServer()
-		go func() { _ = srv2.Serve(l) }()
-	}()
-	defer func() {
-		<-srv2Ready
-		if srv2 != nil {
-			srv2.Stop()
-		}
-		if srvLis2 != nil {
-			_ = srvLis2.Close()
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-serveDone:
+		case <-timer.C:
+			t.Errorf("timed out waiting for test gRPC server Serve loop to exit")
 		}
 	}()
+	addr := srvLis.Addr().String()
+	var dialer net.Dialer
 
-	connectCollectorOTLPClient(t.Context(), conn2, 1500*time.Millisecond)
-	<-srv2Ready
-	if srv2 == nil {
-		t.Skipf("ephemeral port %s reclaimed before second test server bind", addr2)
-	}
-	if got := conn2.GetState(); got != connectivity.Ready {
-		t.Fatalf("conn2.GetState() = %s, want Ready after TransientFailure -> Idle reconnect", got)
-	}
+	t.Run("reset_backoff_from_transient_failure", func(t *testing.T) {
+		// Gate the dialer so the initial connect attempt fails deterministically
+		// into TransientFailure with a 30s backoff while the server stays bound.
+		var allowDial atomic.Bool
+		conn, err := grpc.NewClient(
+			addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithNoProxy(),
+			grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
+				if !allowDial.Load() {
+					return nil, errors.New("injected dial refusal")
+				}
+				return dialer.DialContext(ctx, "tcp", target)
+			}),
+			grpc.WithConnectParams(grpc.ConnectParams{
+				Backoff: backoff.Config{
+					BaseDelay:  30 * time.Second,
+					Multiplier: 1.0,
+					Jitter:     0,
+					MaxDelay:   30 * time.Second,
+				},
+				MinConnectTimeout: 2 * time.Second,
+			}),
+		)
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		// Drive the channel into TransientFailure (with the 30s backoff active)
+		// before opening the dial gate and calling connectCollectorOTLPClient.
+		conn.Connect()
+		tfCtx, tfCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer tfCancel()
+		for state := conn.GetState(); state != connectivity.TransientFailure; state = conn.GetState() {
+			if !conn.WaitForStateChange(tfCtx, state) {
+				t.Fatalf("channel never entered TransientFailure (state=%s)", conn.GetState())
+			}
+		}
+
+		// Open the dial gate and call connectCollectorOTLPClient with a 5s
+		// budget: without ResetConnectBackoff(), the channel stays in
+		// TransientFailure for the 30s backoff and never reaches Ready.
+		allowDial.Store(true)
+		connectCollectorOTLPClient(t.Context(), conn, 5*time.Second)
+		if got := conn.GetState(); got != connectivity.Ready {
+			t.Fatalf("conn.GetState() = %s, want Ready within 5s after ResetConnectBackoff", got)
+		}
+	})
+
+	t.Run("reconnect_on_transient_failure_to_idle", func(t *testing.T) {
+		// Fail only the initial dial attempt with a 30s connect backoff and a
+		// 200ms idle timeout so the ClientConn transitions
+		// TransientFailure -> Idle while connectCollectorOTLPClient is waiting
+		// (long before the 30s SubConn backoff could auto-retry). Once
+		// connectCollectorOTLPClient re-issues Connect() on Idle and enters
+		// dial attempt >= 2, start an active RPC stream before dialing so
+		// gRPC's idle manager cannot tear down a slow reconnect handshake or
+		// transition Ready back to Idle before the Ready assertion runs.
+		var (
+			dialAttempts atomic.Int32
+			connPtr      atomic.Pointer[grpc.ClientConn]
+			pinOnce      sync.Once
+			pinMu        sync.Mutex
+			pinClosed    bool
+			pinStarted   bool
+		)
+		pinCtx, pinCancel := context.WithCancel(t.Context())
+		rpcPinned := make(chan struct{})
+		streamDone := make(chan struct{})
+		statsHandler := &rpcBeginNotifyStatsHandler{done: rpcPinned}
+
+		conn, err := grpc.NewClient(
+			addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithNoProxy(),
+			grpc.WithIdleTimeout(200*time.Millisecond),
+			grpc.WithStatsHandler(statsHandler),
+			grpc.WithContextDialer(func(ctx context.Context, target string) (net.Conn, error) {
+				if dialAttempts.Add(1) == 1 {
+					return nil, errors.New("injected initial dial failure")
+				}
+				pinOnce.Do(func() {
+					pinMu.Lock()
+					if pinClosed {
+						pinMu.Unlock()
+						return
+					}
+					c := connPtr.Load()
+					if c == nil {
+						pinMu.Unlock()
+						return
+					}
+					pinStarted = true
+					pinMu.Unlock()
+					go func() {
+						defer close(streamDone)
+						stream, sErr := c.NewStream(pinCtx, &grpc.StreamDesc{ServerStreams: true}, "/testbench.Pin/Hold", grpc.WaitForReady(true))
+						if sErr != nil {
+							return
+						}
+						var dummy struct{}
+						_ = stream.RecvMsg(&dummy)
+					}()
+				})
+				select {
+				case <-rpcPinned:
+				case <-pinCtx.Done():
+					return nil, pinCtx.Err()
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return dialer.DialContext(ctx, "tcp", target)
+			}),
+			grpc.WithConnectParams(grpc.ConnectParams{
+				Backoff: backoff.Config{
+					BaseDelay:  30 * time.Second,
+					Multiplier: 1.0,
+					Jitter:     0,
+					MaxDelay:   30 * time.Second,
+				},
+				MinConnectTimeout: 2 * time.Second,
+			}),
+		)
+		if err != nil {
+			pinCancel()
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		connPtr.Store(conn)
+		defer func() {
+			pinCancel()
+			pinMu.Lock()
+			pinClosed = true
+			started := pinStarted
+			pinMu.Unlock()
+			if started {
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-streamDone:
+				case <-timer.C:
+					t.Errorf("timed out waiting for idleness-pin RPC stream to exit")
+				}
+			}
+			_ = conn.Close()
+		}()
+
+		connectCollectorOTLPClient(t.Context(), conn, 5*time.Second)
+		if got := conn.GetState(); got != connectivity.Ready {
+			t.Fatalf("conn.GetState() = %s, want Ready after TransientFailure -> Idle reconnect", got)
+		}
+		if attempts := dialAttempts.Load(); attempts < 2 {
+			t.Fatalf("dial attempts = %d, want >= 2 (initial failure + Idle reconnect)", attempts)
+		}
+	})
 }
 
 func TestFakeCollectorHelperLeakedFilesConcurrentExportAndClose(t *testing.T) {
