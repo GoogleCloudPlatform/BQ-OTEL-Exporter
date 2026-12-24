@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -814,6 +815,14 @@ func drainLinuxValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, wh
 	}
 }
 
+func exactSubtestRunPattern(testName string) string {
+	parts := strings.Split(testName, "/")
+	for i, part := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(part) + "$"
+	}
+	return strings.Join(parts, "/")
+}
+
 func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 	makeTraces := func(name string) ptrace.Traces {
 		td := ptrace.NewTraces()
@@ -841,17 +850,18 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 				helperCtx,
 				exe,
 				"-test.v",
-				"-test.run=^TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang$/^prerename_fifo_swap_with_no_reader_fails_closed_without_blocking$",
+				"-test.run="+exactSubtestRunPattern(t.Name()),
 			)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 			cmd.Cancel = func() error {
-				if cmd.Process == nil {
-					return nil
+				if cmd.Process == nil || cmd.Process.Pid <= 0 {
+					return os.ErrProcessDone
 				}
-				if kerr := unix.Kill(-cmd.Process.Pid, unix.SIGKILL); kerr != nil && !errors.Is(kerr, unix.ESRCH) {
-					return kerr
+				kerr := unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+				if errors.Is(kerr, unix.ESRCH) {
+					return os.ErrProcessDone
 				}
-				return nil
+				return kerr
 			}
 			cmd.WaitDelay = time.Second
 			cmd.Env = append(slices.Clone(os.Environ()),
@@ -864,6 +874,17 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 					t.Fatalf("ExportTraces helper timed out after %v on swapped-in FIFO without reader:\n%s", stagingLinuxSubprocessTimeout, out)
 				}
 				t.Fatalf("ExportTraces helper failed: %v\n%s", err, out)
+			}
+			wantPassPrefix := "--- PASS: " + t.Name() + " ("
+			passed := false
+			for line := range strings.SplitSeq(string(out), "\n") {
+				if strings.HasPrefix(strings.TrimSpace(line), wantPassPrefix) {
+					passed = true
+					break
+				}
+			}
+			if !passed {
+				t.Fatalf("ExportTraces helper exited 0 without running %s:\n%s", t.Name(), out)
 			}
 			return
 		}

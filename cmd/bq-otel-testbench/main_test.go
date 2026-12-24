@@ -86,8 +86,12 @@ func startFIFOReader(t *testing.T, fifoPath string) (closeWriter func(), read fu
 	}
 	readStarted = true
 	go func() {
-		defer func() { _ = rf.Close() }()
+		closeRF := sync.OnceValue(rf.Close)
+		defer func() { _ = closeRF() }()
 		b, readErr := io.ReadAll(rf)
+		if cerr := closeRF(); readErr == nil {
+			readErr = cerr
+		}
 		readCh <- fifoReadResult{data: b, err: readErr}
 	}()
 
