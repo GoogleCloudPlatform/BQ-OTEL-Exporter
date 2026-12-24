@@ -38,7 +38,121 @@ const (
 	// with the google provider. They download the provider, so a plain
 	// go test ./... leaves them out; the terraform-apply CI job sets it.
 	terraformApplyEnv = "BQ_TEST_TERRAFORM_APPLY"
+
+	waitScriptServerShutdownTimeout = 5 * time.Second
+	waitScriptConnMaxHold           = 10 * time.Second
 )
+
+// waitIntervalOrCancel waits for d unless ctx is cancelled first.
+// It returns true if the full interval elapsed and false if cancelled.
+func waitIntervalOrCancel(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func drainWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+	}
+}
+
+// startHTTPTestServer starts an httptest.Server whose request contexts derive
+// from a server context cancelled during LIFO cleanup before active client
+// connections and the server itself are closed.
+func startHTTPTestServer(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	serverCtx, cancel := context.WithCancel(t.Context())
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.BaseContext = func(net.Listener) context.Context { return serverCtx }
+	server.Start()
+	t.Cleanup(server.Close)
+	t.Cleanup(server.CloseClientConnections)
+	t.Cleanup(cancel)
+	return server
+}
+
+// startTCPTestServer listens on loopback, dispatches each accepted connection
+// to handleConn with a server context, and registers LIFO cleanup that cancels
+// the context, closes the listener and active connections, and waits boundedly
+// for all server goroutines to exit.
+func startTCPTestServer(t *testing.T, handleConn func(ctx context.Context, c net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var (
+		wg      sync.WaitGroup
+		connsMu sync.Mutex
+		closed  bool
+		conns   = make(map[net.Conn]struct{})
+	)
+
+	t.Cleanup(func() {
+		drainWaitGroup(t, &wg, waitScriptServerShutdownTimeout, "TCP test server goroutines")
+	})
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		connsMu.Lock()
+		closed = true
+		for c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	})
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			if closed {
+				connsMu.Unlock()
+				_ = conn.Close()
+				return
+			}
+			conns[conn] = struct{}{}
+			connsMu.Unlock()
+
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer func() {
+					connsMu.Lock()
+					delete(conns, c)
+					connsMu.Unlock()
+					_ = c.Close()
+				}()
+				handleConn(ctx, c)
+			}(conn)
+		}
+	}()
+
+	return ln.Addr().String()
+}
 
 // waitScriptPython returns the python3 that runs the wait script. A machine
 // without one skips the test, unless terraformApplyEnv asks for it.
@@ -86,7 +200,7 @@ func (s *scriptedJobsGet) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if response.hang {
-		<-r.Context().Done()
+		waitIntervalOrCancel(r.Context(), waitScriptConnMaxHold)
 		return
 	}
 	if response.location != "" {
@@ -387,8 +501,7 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := &scriptedJobsGet{responses: tc.responses}
-			server := httptest.NewServer(api)
-			defer server.Close()
+			server := startHTTPTestServer(t, api)
 
 			env := baseEnv(server.URL+"/bigquery/v2/", tc.status)
 			for name, value := range tc.env {
@@ -509,7 +622,7 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 	})
 
 	t.Run("a slow-drip response body respects the total wall-clock timeout", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			flusher, _ := w.(http.Flusher)
@@ -525,10 +638,11 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 				if flusher != nil {
 					flusher.Flush()
 				}
-				time.Sleep(100 * time.Millisecond)
+				if !waitIntervalOrCancel(r.Context(), 100*time.Millisecond) {
+					return
+				}
 			}
 		}))
-		defer server.Close()
 
 		env := baseEnv(server.URL+"/bigquery/v2/", status("RUNNING", ""))
 		env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "0.4"
@@ -548,17 +662,14 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 	})
 
 	t.Run("a delayed DONE payload arriving past the deadline is rejected", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-r.Context().Done():
+		server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !waitIntervalOrCancel(r.Context(), 650*time.Millisecond) {
 				return
-			case <-time.After(650 * time.Millisecond):
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"status":{"state":"DONE","errorResult":null}}`)
 		}))
-		defer server.Close()
 
 		env := baseEnv(server.URL+"/bigquery/v2/", status("RUNNING", ""))
 		env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "0.3"
@@ -581,41 +692,22 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 	})
 
 	t.Run("a slow-drip HTTP response header respects the total wall-clock timeout", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen: %v", err)
-		}
-		defer func() { _ = ln.Close() }()
-
-		doneCh := make(chan struct{})
-		defer close(doneCh)
-		go func() {
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
+		addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
+			for i := 0; i < 40; i++ {
+				if !waitIntervalOrCancel(ctx, 100*time.Millisecond) {
 					return
 				}
-				go func(c net.Conn) {
-					defer func() { _ = c.Close() }()
-					buf := make([]byte, 4096)
-					_, _ = c.Read(buf)
-					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n")
-					for i := 0; i < 40; i++ {
-						select {
-						case <-doneCh:
-							return
-						case <-time.After(100 * time.Millisecond):
-						}
-						if _, err := io.WriteString(c, fmt.Sprintf("X-Slow-%d: 1\r\n", i)); err != nil {
-							return
-						}
-					}
-					_, _ = io.WriteString(c, "\r\n{\"status\":{\"state\":\"DONE\",\"errorResult\":null}}")
-				}(conn)
+				if _, err := io.WriteString(c, fmt.Sprintf("X-Slow-%d: 1\r\n", i)); err != nil {
+					return
+				}
 			}
-		}()
+			_, _ = io.WriteString(c, "\r\n{\"status\":{\"state\":\"DONE\",\"errorResult\":null}}")
+		})
 
-		env := baseEnv("http://"+ln.Addr().String()+"/bigquery/v2/", status("RUNNING", ""))
+		env := baseEnv("http://"+addr+"/bigquery/v2/", status("RUNNING", ""))
 		env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "0.5"
 		run := runWaitScript(t, python3, env)
 		if run.code != 2 {
@@ -636,43 +728,24 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 	})
 
 	t.Run("a slow-drip chunked trailer respects the total wall-clock timeout", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen: %v", err)
-		}
-		defer func() { _ = ln.Close() }()
-
-		doneCh := make(chan struct{})
-		defer close(doneCh)
-		go func() {
-			const payload = `{"status":{"state":"DONE","errorResult":null}}`
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
+		const payload = `{"status":{"state":"DONE","errorResult":null}}`
+		addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
+			buf := make([]byte, 4096)
+			_, _ = c.Read(buf)
+			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n")
+			_, _ = io.WriteString(c, fmt.Sprintf("%x\r\n%s\r\n0\r\n", len(payload), payload))
+			for i := 0; i < 40; i++ {
+				if !waitIntervalOrCancel(ctx, 100*time.Millisecond) {
 					return
 				}
-				go func(c net.Conn) {
-					defer func() { _ = c.Close() }()
-					buf := make([]byte, 4096)
-					_, _ = c.Read(buf)
-					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n")
-					_, _ = io.WriteString(c, fmt.Sprintf("%x\r\n%s\r\n0\r\n", len(payload), payload))
-					for i := 0; i < 40; i++ {
-						select {
-						case <-doneCh:
-							return
-						case <-time.After(100 * time.Millisecond):
-						}
-						if _, err := io.WriteString(c, fmt.Sprintf("X-Trailer-%d: slow\r\n", i)); err != nil {
-							return
-						}
-					}
-					_, _ = io.WriteString(c, "\r\n")
-				}(conn)
+				if _, err := io.WriteString(c, fmt.Sprintf("X-Trailer-%d: slow\r\n", i)); err != nil {
+					return
+				}
 			}
-		}()
+			_, _ = io.WriteString(c, "\r\n")
+		})
 
-		env := baseEnv("http://"+ln.Addr().String()+"/bigquery/v2/", status("RUNNING", ""))
+		env := baseEnv("http://"+addr+"/bigquery/v2/", status("RUNNING", ""))
 		env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "0.5"
 		run := runWaitScript(t, python3, env)
 		if run.code != 2 {
@@ -694,44 +767,24 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 
 	for _, stallKind := range []string{"ok_header_stall", "http_500_error_body_stall"} {
 		t.Run("a transient per-request socket timeout retries until DONE/"+stallKind, func(t *testing.T) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("net.Listen: %v", err)
-			}
-			defer func() { _ = ln.Close() }()
-
 			var reqCount atomic.Int32
-			doneCh := make(chan struct{})
-			defer close(doneCh)
-			go func() {
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						return
+			addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
+				attempt := reqCount.Add(1)
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				if attempt == 1 {
+					if stallKind == "http_500_error_body_stall" {
+						_, _ = io.WriteString(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
 					}
-					n := reqCount.Add(1)
-					go func(c net.Conn, attempt int32) {
-						defer func() { _ = c.Close() }()
-						buf := make([]byte, 4096)
-						_, _ = c.Read(buf)
-						if attempt == 1 {
-							if stallKind == "http_500_error_body_stall" {
-								_, _ = io.WriteString(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
-							}
-							select {
-							case <-doneCh:
-							case <-time.After(600 * time.Millisecond):
-							}
-							return
-						}
-						const payload = `{"status":{"state":"DONE","errorResult":null}}`
-						_, _ = io.WriteString(c, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload))
-					}(conn, n)
+					waitIntervalOrCancel(ctx, 600*time.Millisecond)
+					return
 				}
-			}()
+				const payload = `{"status":{"state":"DONE","errorResult":null}}`
+				_, _ = io.WriteString(c, fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload))
+			})
 
 			absScript := filepath.Join(testsupport.RepoRoot(t), filepath.FromSlash(searchIndexJobWaitScript))
-			env := baseEnv("http://"+ln.Addr().String()+"/bigquery/v2/", status("RUNNING", ""))
+			env := baseEnv("http://"+addr+"/bigquery/v2/", status("RUNNING", ""))
 			env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "4"
 
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -793,34 +846,17 @@ sys.exit(mod.main())
 		},
 	} {
 		t.Run("an error status whose body the deadline cuts short is reported/"+tc.name, func(t *testing.T) {
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("net.Listen: %v", err)
-			}
-			defer func() { _ = ln.Close() }()
-
 			var requests atomic.Int32
-			doneCh := make(chan struct{})
-			defer close(doneCh)
-			go func() {
-				for {
-					conn, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					requests.Add(1)
-					go func(c net.Conn) {
-						defer func() { _ = c.Close() }()
-						buf := make([]byte, 4096)
-						_, _ = c.Read(buf)
-						// One byte of a 100-byte body, and then nothing.
-						_, _ = io.WriteString(c, tc.statusLine+"\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
-						<-doneCh
-					}(conn)
-				}
-			}()
+			addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
+				requests.Add(1)
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf)
+				// One byte of a 100-byte body, and then nothing.
+				_, _ = io.WriteString(c, tc.statusLine+"\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{")
+				waitIntervalOrCancel(ctx, waitScriptConnMaxHold)
+			})
 
-			env := baseEnv("http://"+ln.Addr().String()+"/bigquery/v2/", status("RUNNING", ""))
+			env := baseEnv("http://"+addr+"/bigquery/v2/", status("RUNNING", ""))
 			env["BQ_JOB_WAIT_TIMEOUT_SECONDS"] = "1"
 			run := runWaitScript(t, python3, env)
 			if run.code != 2 {
