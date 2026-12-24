@@ -44,6 +44,12 @@ func (r impersonationLoopbackTransport) RoundTrip(req *http.Request) (*http.Resp
 	return r.base.RoundTrip(copyReq)
 }
 
+func shutdownImpersonationStatus(e *signalExporter) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return e.shutdownStatus(shutCtx, false)
+}
+
 func impersonationTestCredentials(t *testing.T, handler http.Handler, universe ...string) (*signalExporter, *auth.Credentials, *atomic.Int64) {
 	t.Helper()
 	domain := ""
@@ -109,7 +115,7 @@ func impersonationTestCredentials(t *testing.T, handler http.Handler, universe .
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+	t.Cleanup(func() { _ = shutdownImpersonationStatus(e) })
 	creds, err := internaloption.AuthCreds(lifetime, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +136,6 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 			var requests atomic.Int64
 			started := make(chan struct{}, 1)
 			release := make(chan struct{})
-			defer close(release)
 			e, creds, sourceRequests := impersonationTestCredentials(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				count := requests.Add(1)
 				if mode == "pre-cancelled" || mode == "after-shutdown" || mode == "stale-shutdown" || ((mode == "stale-refresh-shutdown" || mode == "stale-refresh-rpc") && count == 1) {
@@ -142,14 +147,31 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 					_, _ = fmt.Fprintf(w, `{"accessToken":"impersonated","expireTime":%q}`, expiry.UTC().Format(time.RFC3339))
 					return
 				}
-				started <- struct{}{}
+				select {
+				case started <- struct{}{}:
+				default:
+				}
 				select {
 				case <-r.Context().Done():
 				case <-release:
 				}
 			}))
+			var donePending chan error
+			defer func() {
+				if donePending != nil {
+					drainTimer := time.NewTimer(2 * time.Second)
+					defer drainTimer.Stop()
+					select {
+					case drainErr := <-donePending:
+						t.Logf("drained blocked impersonation fetch goroutine: %v", drainErr)
+					case <-drainTimer.C:
+						t.Errorf("timed out draining blocked impersonation fetch goroutine")
+					}
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			defer close(release)
 			switch mode {
 			case "pre-cancelled":
 				cancel()
@@ -158,7 +180,7 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 					t.Fatalf("pre-cancelled token: err=%v source requests=%d impersonation requests=%d", err, sourceRequests.Load(), requests.Load())
 				}
 			case "after-shutdown":
-				if err := e.shutdownStatus(context.Background(), false); err != nil {
+				if err := shutdownImpersonationStatus(e); err != nil {
 					t.Fatal(err)
 				}
 				_, err := creds.Token(ctx)
@@ -169,11 +191,17 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 				if _, err := creds.Token(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := e.shutdownStatus(context.Background(), false); err != nil {
+				if err := shutdownImpersonationStatus(e); err != nil {
 					t.Fatal(err)
 				}
 				// A stale or expired token must not trigger a new refresh after cleanup.
-				time.Sleep(2100 * time.Millisecond)
+				expiryTimer := time.NewTimer(2100 * time.Millisecond)
+				select {
+				case <-expiryTimer.C:
+				case <-ctx.Done():
+					expiryTimer.Stop()
+					t.Fatalf("context canceled waiting for token expiry: %v", ctx.Err())
+				}
 				_, err := creds.Token(ctx)
 				if !errors.Is(err, context.Canceled) || requests.Load() != 1 {
 					t.Fatalf("token after shutdown: err=%v impersonation requests=%d, want cancellation and one request", err, requests.Load())
@@ -185,6 +213,7 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 					}
 				}
 				done := make(chan error, 1)
+				donePending = done
 				go func() { _, err := creds.Token(ctx); done <- err }()
 				select {
 				case <-started:
@@ -193,19 +222,22 @@ func TestExplicitImpersonationCancellation(t *testing.T) {
 				}
 				if mode == "rpc" || mode == "stale-refresh-rpc" {
 					cancel()
-				} else if err := e.shutdownStatus(context.Background(), false); err != nil {
+				} else if err := shutdownImpersonationStatus(e); err != nil {
 					t.Fatal(err)
 				}
+				waitTimer := time.NewTimer(time.Second)
+				defer waitTimer.Stop()
 				select {
 				case err := <-done:
+					donePending = nil
 					if !errors.Is(err, context.Canceled) {
 						t.Fatalf("blocked token error=%v", err)
 					}
-				case <-time.After(time.Second):
+				case <-waitTimer.C:
 					t.Fatal("blocked impersonation fetch ignored cancellation")
 				}
 			}
-			if err := e.shutdownStatus(context.Background(), false); err != nil {
+			if err := shutdownImpersonationStatus(e); err != nil {
 				t.Fatal(err)
 			}
 		})
