@@ -2306,7 +2306,7 @@ func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
 
 		unblockA := make(chan struct{})
 		spansMDA := validTableMetadataForTable(t, schema.ContractV1, "spans_a")
-		spansMDB := validTableMetadataForTable(t, schema.ContractV1, "spans_b")
+		spansMDB := validTableMetadataForTable(t, schema.ContractV1, "otel_spans")
 
 		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
 			if project == "tenant-a-proj" {
@@ -4788,9 +4788,7 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	defer func() {
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer shutCancel()
-		require.NoError(t, exp.shutdown(shutCtx))
+		shutdownRoutingExporter(t, exp, true)
 	}()
 
 	// Warm both tenant-a and tenant-b so both live writers are open.
@@ -4853,9 +4851,13 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 		t.Fatalf("mixed batch hung after export context cancellation when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
 	}
 
-	// stalledRetireInterruptGrace is 500ms; allow generous scheduling headroom
-	// under -race while still catching multi-second interrupt regressions.
-	assert.Less(t, time.Since(canceledAt), 2500*time.Millisecond,
+	// stalledRetireInterruptGrace is 500ms; require cancel-to-return to outlast
+	// 400ms (proving HTTP/2 send credit was exhausted and the stalled-retire
+	// interrupt path fired) while allowing generous upper headroom under -race.
+	cancelToReturn := time.Since(canceledAt)
+	assert.GreaterOrEqual(t, cancelToReturn, 400*time.Millisecond,
+		"stalled tenant-a must exhaust send credit and wait for stalledRetireInterruptGrace before returning")
+	assert.Less(t, cancelToReturn, 2500*time.Millisecond,
 		"stalled tenant-a must be interrupted and returned within the interrupt budget")
 
 	require.Error(t, mixErr)
@@ -4951,11 +4953,7 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
-	defer func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer shutCancel()
-		require.NoError(t, exp.shutdown(shutCtx))
-	}()
+	defer shutdownRoutingExporter(t, exp, true)
 
 	// Warm both the healthy tenant-b stream and quarantine stream #1.
 	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-b-proj.otel_b", 1)))
@@ -5083,11 +5081,7 @@ func TestDynamicRoutingNewClientUsesDestinationProject(t *testing.T) {
 	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
-	defer func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer shutCancel()
-		require.NoError(t, exp.shutdown(shutCtx))
-	}()
+	defer shutdownRoutingExporter(t, exp, true)
 
 	require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
 	mu.Lock()
@@ -5647,11 +5641,7 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 			qa := &capturingAppender{}
 			exp.quarantineEnc = qEnc
 			exp.quarantine = qa
-			t.Cleanup(func() {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer shutCancel()
-				require.NoError(t, exp.shutdown(shutCtx))
-			})
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, true) })
 
 			// 1. Warm tenant-a (opens stream #1).
 			require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
@@ -5899,9 +5889,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp.quarantine = qa
 		t.Cleanup(func() {
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		td := ptrace.NewTraces()
@@ -5978,9 +5966,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp.quarantine = qa
 		t.Cleanup(func() {
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		ld := plog.NewLogs()
@@ -6051,9 +6037,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		exp.quarantine = qa
 		t.Cleanup(func() {
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		md := pmetric.NewMetrics()
@@ -6292,9 +6276,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 			ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 			t.Cleanup(func() {
 				fakeSrv.release()
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer shutCancel()
-				require.NoError(t, exp.shutdown(shutCtx))
+				shutdownRoutingExporter(t, exp, true)
 			})
 
 			td := ptrace.NewTraces()
@@ -6363,9 +6345,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 		t.Cleanup(func() {
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		ld := plog.NewLogs()
@@ -6417,9 +6397,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		ack := wrapHealthyAckRouter(exp.signalExporter, "healthy-tail-proj")
 		t.Cleanup(func() {
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		md := pmetric.NewMetrics()
@@ -6595,9 +6573,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		t.Cleanup(func() {
 			realRouter.SetOnCapacityWait(nil)
 			fakeSrv.release()
-			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutCancel()
-			require.NoError(t, exp.shutdown(shutCtx))
+			shutdownRoutingExporter(t, exp, true)
 		})
 
 		// Pin both pool slots via concurrent leases on stalled-00 and an
@@ -7290,11 +7266,7 @@ func TestDynamicRoutingLateUnsentPartitionRetriesAheadOfSentPartitions(t *testin
 			h := newRoutedRetryHarness(t, signal, cfg,
 				"slow-0/a", "slow-1/a", "healthy/a", "slow-0/b", "healthy/b")
 			require.NoError(t, h.exp.start(context.Background(), componenttest.NewNopHost()))
-			t.Cleanup(func() {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer shutCancel()
-				require.NoError(t, h.exp.shutdown(shutCtx))
-			})
+			t.Cleanup(func() { shutdownRoutingExporter(t, h.exp, true) })
 
 			attempts := 0
 			for delivered := false; !delivered && attempts < maxAttempts; attempts++ {
@@ -7547,11 +7519,7 @@ func TestDynamicRoutingClientCreationDeadlineRetriesAheadOfSentPartitions(t *tes
 
 			h := newRoutedRetryHarness(t, signal, cfg, "slow/a", "healthy/a", "cold/a", "healthy/b")
 			require.NoError(t, h.exp.start(context.Background(), componenttest.NewNopHost()))
-			t.Cleanup(func() {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer shutCancel()
-				require.NoError(t, h.exp.shutdown(shutCtx))
-			})
+			t.Cleanup(func() { shutdownRoutingExporter(t, h.exp, true) })
 
 			attempts, delivered := 0, 0
 			for ; delivered == 0 && attempts < maxAttempts; attempts++ {
