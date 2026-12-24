@@ -169,6 +169,8 @@ func shutdownRoutingExporter(t *testing.T, exp interface{ shutdown(context.Conte
 	err := exp.shutdown(shutCtx)
 	if requireNoErr {
 		require.NoError(t, err)
+	} else if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdown timed out after %v: %v", routingTestWaitTimeout, err)
 	}
 }
 
@@ -2303,15 +2305,17 @@ func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
 		t.Cleanup(func() { newDestinationAdmin = origAdmin })
 
 		unblockA := make(chan struct{})
+		spansMDA := validTableMetadataForTable(t, schema.ContractV1, "spans_a")
+		spansMDB := validTableMetadataForTable(t, schema.ContractV1, "spans_b")
 
 		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
 			if project == "tenant-a-proj" {
 				return &routingFakeAdmin{
 					key: project + "." + dataset,
-					onTableMetadataCtx: func(ctx context.Context, id string) (*bq.TableMetadata, error) {
+					onTableMetadataCtx: func(ctx context.Context, _ string) (*bq.TableMetadata, error) {
 						select {
 						case <-unblockA:
-							return validTableMetadataForTable(t, schema.ContractV1, id), nil
+							return spansMDA, nil
 						case <-ctx.Done():
 							return nil, ctx.Err()
 						}
@@ -2320,8 +2324,8 @@ func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
 			}
 			return &routingFakeAdmin{
 				key: project + "." + dataset,
-				onTableMetadata: func(id string) (*bq.TableMetadata, error) {
-					return validTableMetadataForTable(t, schema.ContractV1, id), nil
+				onTableMetadata: func(string) (*bq.TableMetadata, error) {
+					return spansMDB, nil
 				},
 			}, nil
 		}
@@ -4723,12 +4727,12 @@ func makeHeavyTenantSpans(tenant string, count int, attrValBytes int) ptrace.Tra
 }
 
 // When one routed destination stops reading from its AppendRows stream and
-// exhausts HTTP/2 send credit across multiple requests, ending the export
-// context (cancellation or deadline) must interrupt that destination's
-// transport, return only its uncertain rows as retryable within the interrupt
-// budget, preserve liveWriters slot accounting until teardown completes, allow
-// co-batched and subsequent healthy destinations to proceed immediately, and
-// shut down without leaks.
+// exhausts HTTP/2 send credit across multiple requests, canceling the export
+// context must interrupt that destination's transport, return only its
+// uncertain rows as retryable within the interrupt budget, preserve
+// liveWriters slot accounting until teardown completes, allow co-batched and
+// subsequent healthy destinations to proceed immediately, and shut down
+// without leaks.
 func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealthyTenants(t *testing.T) {
 	defer goleak.VerifyNone(
 		t,
@@ -4844,9 +4848,9 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 		grpcSrv.Stop()
 		errAfterStop, ok := waitRoutingRecvOptional(mixDone, routingTestWaitTimeout)
 		if !ok {
-			t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (still blocked %v after grpcSrv.Stop)", routingTestWaitTimeout)
+			t.Fatalf("mixed batch hung after export context cancellation when stalled tenant-a exhausted send credit (still blocked %v after grpcSrv.Stop)", routingTestWaitTimeout)
 		}
-		t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
+		t.Fatalf("mixed batch hung after export context cancellation when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
 	}
 
 	// stalledRetireInterruptGrace is 500ms; allow generous scheduling headroom
