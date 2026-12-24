@@ -39,6 +39,24 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
+func awaitStreamResult[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	const timeout = 5 * time.Second
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("channel closed while waiting for %s", what)
+		}
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		var zero T
+		return zero
+	}
+}
+
 func buildTestMessageDescriptor(t *testing.T, name string, dp *descriptorpb.DescriptorProto) protoreflect.MessageDescriptor {
 	t.Helper()
 	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
@@ -327,9 +345,11 @@ func TestPreOffloadStructuralRejectsBeforeEligibilityScan(t *testing.T) {
 					}
 					barrierMu.Unlock()
 					if n != 2 {
+						timer := time.NewTimer(2 * time.Second)
+						defer timer.Stop()
 						select {
 						case <-ch:
-						case <-time.After(2 * time.Second):
+						case <-timer.C:
 							t.Errorf("expected parallel pre-offload concurrency=%d, timed out waiting for peer upload", tc.conc)
 						}
 					}
@@ -1427,7 +1447,7 @@ func TestStreamRowsDeepSharedAttributesRejectedBeforeEncodingWithRedactionDisabl
 		out.metricMeta = streamRes{len(enc), rej, drp}
 		resCh <- out
 	}()
-	out := <-resCh
+	out := awaitStreamResult(t, resCh, "small-stack stream result")
 	debug.SetMaxStack(prev)
 
 	for _, tc := range []struct {
