@@ -9,6 +9,8 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -596,55 +598,80 @@ func TestBatchUploadCacheLeaderContextBoundedByTimeout(t *testing.T) {
 
 	cache := &BatchUploadCache{entries: map[string]*batchUploadEntry{}}
 	waiterCtx, waiterCancel := context.WithCancel(context.Background())
-	defer waiterCancel()
 
 	started := make(chan struct{})
+	startedOnce := sync.OnceFunc(func() { close(started) })
 	leaderCtxErr := make(chan error, 1)
+	errCh := make(chan error, 1)
+	var leaderStarted atomic.Bool
+	var leaderMu sync.Mutex
 	var leader *batchUploadEntry
+	waiterDrained := false
+	leaderErrDrained := false
+	leaderDoneDrained := false
+	defer func() {
+		deadline := time.Now().Add(transformTestWaitTimeout)
+		if !waiterDrained {
+			drainTransformValueUntil(t, errCh, deadline, "waiter Do exit")
+		}
+		if leaderStarted.Load() && !leaderErrDrained {
+			drainTransformValueUntil(t, leaderCtxErr, deadline, "leader context error")
+		}
+		leaderMu.Lock()
+		entry := leader
+		leaderMu.Unlock()
+		if entry != nil && !leaderDoneDrained {
+			drainTransformSignalUntil(t, entry.done, deadline, "leader entry done")
+		}
+	}()
+	defer waiterCancel()
+
 	fn := func(ctx context.Context) (string, error) {
 		// The entry stays in the cache until fn returns, so it can be read
 		// here without racing the eviction.
+		leaderStarted.Store(true)
 		cache.mu.Lock()
-		leader = cache.entries["k1"]
+		entry := cache.entries["k1"]
 		cache.mu.Unlock()
-		close(started)
+		leaderMu.Lock()
+		leader = entry
+		leaderMu.Unlock()
+		startedOnce()
 		<-ctx.Done()
 		leaderCtxErr <- ctx.Err()
 		return "", ctx.Err()
 	}
 
-	errCh := make(chan error, 1)
 	go func() {
 		_, _, err := cache.Do(waiterCtx, "k1", fn)
 		errCh <- err
 	}()
 
-	<-started
+	awaitTransformSignal(t, started, "batch upload cache leader start")
 	waiterCancel()
 
-	if err := <-errCh; !errors.Is(err, context.Canceled) {
+	err := awaitTransformValue(t, errCh, "waiter Do result")
+	waiterDrained = true
+	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("waiter error = %v, want context.Canceled", err)
 	}
-	select {
-	case err := <-leaderCtxErr:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("leader ctx.Err() = %v, want context.DeadlineExceeded", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatal("leader context did not time out within batchUploadTimeout")
+	lerr := awaitTransformValueTimeout(t, leaderCtxErr, time.Second, "leader context timeout within batchUploadTimeout")
+	leaderErrDrained = true
+	if !errors.Is(lerr, context.DeadlineExceeded) {
+		t.Fatalf("leader ctx.Err() = %v, want context.DeadlineExceeded", lerr)
 	}
 
 	// fn's send above happens before the leader goroutine evicts the failed
 	// key, so a retry issued right after it can still join the failed entry.
 	// The goroutine closes done after the eviction, under the same lock.
-	if leader == nil {
+	leaderMu.Lock()
+	entry := leader
+	leaderMu.Unlock()
+	if entry == nil {
 		t.Fatal("k1 had no cache entry while its upload ran")
 	}
-	select {
-	case <-leader.done:
-	case <-time.After(1 * time.Second):
-		t.Fatal("leader goroutine did not finish after its context timed out")
-	}
+	awaitTransformSignalTimeout(t, entry.done, time.Second, "leader goroutine completion after context timeout")
+	leaderDoneDrained = true
 
 	// Failed upload must have evicted k1 so a subsequent retry runs afresh.
 	ver, shared, err := cache.Do(context.Background(), "k1", func(context.Context) (string, error) {
@@ -719,7 +746,7 @@ func TestSelectBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 			gotMD: SelectMetrics(md, []int{0}),
 		}
 	}()
-	res := <-resCh
+	res := awaitTransformValue(t, resCh, "small-stack select result")
 	debug.SetMaxStack(prev)
 
 	wantDepth := DefaultLimits().MaxNestingDepth + 1

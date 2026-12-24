@@ -2870,7 +2870,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			secondEntered = make(chan struct{})
 			barrierOnce   sync.Once
 		)
-		fn := func(_ context.Context, signal string, payload []byte) ObjectRef {
+		fn := func(ctx context.Context, signal string, payload []byte) ObjectRef {
 			cur := inFlight.Add(1)
 			for {
 				prev := maxInFlight.Load()
@@ -2884,13 +2884,9 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			if requireParallel {
 				if cur >= 2 {
 					barrierOnce.Do(func() { close(secondEntered) })
-				} else {
-					select {
-					case <-secondEntered:
-					case <-time.After(2 * time.Second):
-						msg := fmt.Sprintf("signal=%s quarantine offload ran serially (len=%d)", signal, len(payload))
-						serialErr.CompareAndSwap(nil, &msg)
-					}
+				} else if !waitBarrierSignal(ctx, secondEntered, 2*time.Second) {
+					msg := fmt.Sprintf("signal=%s quarantine offload ran serially (len=%d)", signal, len(payload))
+					serialErr.CompareAndSwap(nil, &msg)
 				}
 			}
 			if len(payload) < minOffload || len(payload) > maxObject {
@@ -2958,7 +2954,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 		opts := testOpts()
 		opts.MaxQuarantinePayloadBytes = inlineLimit
 		opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: poolLimit, minBytes: minOffload, maxBytes: maxObject}
-		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, _ []byte) ObjectRef {
+		opts.QuarantinePayloadOffloader = func(ctx context.Context, _ string, _ []byte) ObjectRef {
 			cur := inFlight.Add(1)
 			for {
 				prev := maxInFlight.Load()
@@ -2973,10 +2969,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			} else {
 				// Briefly hold the first call so a buggy deferred pool would
 				// reliably overlap a second worker and trip maxInFlight >= 2.
-				select {
-				case <-overlapSeen:
-				case <-time.After(20 * time.Millisecond):
-				}
+				waitBarrierSignal(ctx, overlapSeen, 20*time.Millisecond)
 			}
 			return ObjectRef{}
 		}
@@ -3312,7 +3305,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 	})
 
 	t.Run("budget_cancel_preserves_already_uploaded_and_inline_slots_after_unstarted_slot", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), transformTestWaitTimeout)
 		defer cancel()
 
 		td := ptrace.NewTraces()
@@ -3353,10 +3346,7 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 				return ObjectRef{}
 			}
 			if strings.Contains(s, "slot-1-") {
-				select {
-				case <-slot0Started:
-				case <-time.After(2 * time.Second):
-				}
+				waitBarrierSignal(callCtx, slot0Started, 2*time.Second)
 				cancel()
 				return ObjectRef{URI: "gs://bucket/q/slot-1.json", Version: "v1"}
 			}
@@ -3374,6 +3364,9 @@ func TestQuarantineConcurrentOffloadWithinInlineLimit(t *testing.T) {
 			{Rejection: Rejection{Index: 3, Reason: ReasonMissingTimestamp}, Detail: "slot-3"},
 		}
 		rows := SpanQuarantineRows(td, entries, opts)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("slot 1 never canceled ctx within %v while slot 0 was blocked; offloads may have run serially", transformTestWaitTimeout)
+		}
 		if slot2Calls.Load() != 0 {
 			t.Fatalf("slot-2 offload calls = %d, want 0 (unstarted after cancel)", slot2Calls.Load())
 		}
@@ -3406,13 +3399,21 @@ func (s *spyBoundsTestOffloader) QuarantineOffloadBounds() (int, int) {
 func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 	t.Run("leader_bounded_by_cache_creator_deadline", func(t *testing.T) {
 		batchCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		var leaderStarted atomic.Bool
+		leaderDrained := false
+		leaderDone := make(chan error, 1)
+		defer func() {
+			if leaderStarted.Load() && !leaderDrained {
+				drainTransformValue(t, leaderDone, "leader upload exit")
+			}
+		}()
 		defer cancel()
 		cachedCtx := WithBatchUploadCache(batchCtx)
 		cache := BatchUploadCacheFromContext(cachedCtx)
 
-		leaderDone := make(chan error, 1)
 		start := time.Now()
 		_, _, err := cache.DoMeta(cachedCtx, "k-batch", func(leaderCtx context.Context) (BatchUploadResult, error) {
+			leaderStarted.Store(true)
 			<-leaderCtx.Done()
 			leaderDone <- leaderCtx.Err()
 			return BatchUploadResult{}, leaderCtx.Err()
@@ -3420,13 +3421,10 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("DoMeta() error = %v, want context.DeadlineExceeded", err)
 		}
-		select {
-		case lerr := <-leaderDone:
-			if !errors.Is(lerr, context.DeadlineExceeded) {
-				t.Fatalf("leader err = %v, want context.DeadlineExceeded", lerr)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("leader goroutine did not stop at cache creator's 50ms deadline")
+		lerr := awaitTransformValueTimeout(t, leaderDone, time.Second, "leader goroutine to stop at cache creator's 50ms deadline")
+		leaderDrained = true
+		if !errors.Is(lerr, context.DeadlineExceeded) {
+			t.Fatalf("leader err = %v, want context.DeadlineExceeded", lerr)
 		}
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("leader took %v, want ~50ms creator deadline", elapsed)
@@ -3435,15 +3433,13 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 
 	t.Run("shared_cache_creator_longer_deadline_decouples_waiter1_tight_deadline", func(t *testing.T) {
 		outerCtx, outerCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer outerCancel()
 		sharedCtx := WithBatchUploadCache(outerCtx)
 		cache := BatchUploadCacheFromContext(sharedCtx)
 
 		started := make(chan struct{})
 		release := make(chan struct{})
-		var startedOnce, releaseOnce sync.Once
-		unblock := func() { releaseOnce.Do(func() { close(release) }) }
-		t.Cleanup(unblock)
+		var startedOnce sync.Once
+		unblock := sync.OnceFunc(func() { close(release) })
 		fn := func(leaderCtx context.Context) (BatchUploadResult, error) {
 			startedOnce.Do(func() { close(started) })
 			select {
@@ -3454,51 +3450,87 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 			}
 		}
 
+		type waiter2Outcome struct {
+			res BatchUploadResult
+			err error
+		}
+		errCh1 := make(chan error, 1)
+		done2 := make(chan waiter2Outcome, 1)
+		err1Drained := false
+		done2Started := false
+		done2Drained := false
+		defer func() {
+			deadline := time.Now().Add(transformTestWaitTimeout)
+			if done2Started && !done2Drained {
+				drainTransformValueUntil(t, done2, deadline, "waiter2 DoMeta exit")
+			}
+			if !err1Drained {
+				drainTransformValueUntil(t, errCh1, deadline, "waiter1 DoMeta exit")
+			}
+		}()
+		defer outerCancel()
+		defer unblock()
+
 		waiter1Ctx, cancel1 := context.WithTimeout(sharedCtx, 40*time.Millisecond)
 		defer cancel1()
-		errCh1 := make(chan error, 1)
 		go func() {
 			_, _, err := cache.DoMeta(waiter1Ctx, "k-shared", fn)
 			errCh1 <- err
 		}()
-		<-started
+		awaitTransformSignal(t, started, "shared cache leader upload start")
 
-		resCh2 := make(chan BatchUploadResult, 1)
-		errCh2 := make(chan error, 1)
+		done2Started = true
 		go func() {
 			res, shared, err := cache.DoMeta(sharedCtx, "k-shared", fn)
 			if err == nil && !shared {
 				err = errors.New("waiter2 expected shared=true")
 			}
-			resCh2 <- res
-			errCh2 <- err
+			done2 <- waiter2Outcome{res: res, err: err}
 		}()
 
-		if err1 := <-errCh1; !errors.Is(err1, context.DeadlineExceeded) {
+		err1 := awaitTransformValue(t, errCh1, "waiter1 DoMeta result")
+		err1Drained = true
+		if !errors.Is(err1, context.DeadlineExceeded) {
 			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
 		}
 		unblock()
-		if err2 := <-errCh2; err2 != nil {
-			t.Fatalf("waiter2 error = %v, want nil", err2)
+		out2 := awaitTransformValue(t, done2, "waiter2 DoMeta result")
+		done2Drained = true
+		if out2.err != nil {
+			t.Fatalf("waiter2 error = %v, want nil", out2.err)
 		}
-		if res2 := <-resCh2; res2.Version != "v-shared" {
-			t.Fatalf("waiter2 version = %q, want v-shared", res2.Version)
+		if out2.res.Version != "v-shared" {
+			t.Fatalf("waiter2 version = %q, want v-shared", out2.res.Version)
 		}
 	})
 
 	t.Run("leader_canceled_by_cache_creator_explicit_cancel", func(t *testing.T) {
 		creatorCtx, creatorCancel := context.WithCancel(context.Background())
-		defer creatorCancel()
 		cachedCtx, release := WithScopedBatchUploadCache(creatorCtx)
-		defer release()
 		cache := BatchUploadCacheFromContext(cachedCtx)
 
 		started := make(chan struct{})
 		var startedOnce sync.Once
+		var leaderStarted atomic.Bool
 		leaderDone := make(chan error, 1)
 		callErr := make(chan error, 1)
+		callErrDrained := false
+		leaderDrained := false
+		defer release()
+		defer func() {
+			deadline := time.Now().Add(transformTestWaitTimeout)
+			if !callErrDrained {
+				drainTransformValueUntil(t, callErr, deadline, "DoMeta exit")
+			}
+			if leaderStarted.Load() && !leaderDrained {
+				drainTransformValueUntil(t, leaderDone, deadline, "leader upload exit")
+			}
+		}()
+		defer creatorCancel()
+
 		go func() {
 			_, _, err := cache.DoMeta(cachedCtx, "k-cancel", func(leaderCtx context.Context) (BatchUploadResult, error) {
+				leaderStarted.Store(true)
 				startedOnce.Do(func() { close(started) })
 				<-leaderCtx.Done()
 				leaderDone <- leaderCtx.Err()
@@ -3507,83 +3539,89 @@ func TestBatchUploadCacheCreatorDeadlineBounding(t *testing.T) {
 			callErr <- err
 		}()
 
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			t.Fatal("leader upload did not start")
-		}
+		awaitTransformSignalTimeout(t, started, time.Second, "leader upload to start")
 		creatorCancel()
 
-		select {
-		case err := <-callErr:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("DoMeta() error = %v, want context.Canceled", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("DoMeta() did not return after creator cancel")
+		err := awaitTransformValueTimeout(t, callErr, time.Second, "DoMeta to return after creator cancel")
+		callErrDrained = true
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("DoMeta() error = %v, want context.Canceled", err)
 		}
-		select {
-		case lerr := <-leaderDone:
-			if !errors.Is(lerr, context.Canceled) {
-				t.Fatalf("leader err = %v, want context.Canceled", lerr)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("leader goroutine did not stop on creator explicit cancel")
+		lerr := awaitTransformValueTimeout(t, leaderDone, time.Second, "leader goroutine to stop on creator explicit cancel")
+		leaderDrained = true
+		if !errors.Is(lerr, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", lerr)
 		}
 	})
 
 	t.Run("release_while_leader_in_flight_still_honors_creator_cancel", func(t *testing.T) {
 		creatorCtx, creatorCancel := context.WithCancel(context.Background())
-		defer creatorCancel()
 		cachedCtx, release := WithScopedBatchUploadCache(creatorCtx)
+		releaseOnce := sync.OnceFunc(release)
 		cache := BatchUploadCacheFromContext(cachedCtx)
 
 		waiterCtx, waiterCancel := context.WithCancel(cachedCtx)
-		defer waiterCancel()
 		started := make(chan struct{})
+		startedOnce := sync.OnceFunc(func() { close(started) })
+		var leaderStarted atomic.Bool
 		leaderDone := make(chan error, 1)
 		waiterErr := make(chan error, 1)
+		waiterDrained := false
+		leaderDrained := false
+		defer releaseOnce()
+		defer func() {
+			deadline := time.Now().Add(transformTestWaitTimeout)
+			if !waiterDrained {
+				drainTransformValueUntil(t, waiterErr, deadline, "waiter DoMeta exit")
+			}
+			if leaderStarted.Load() && !leaderDrained {
+				drainTransformValueUntil(t, leaderDone, deadline, "leader upload exit")
+			}
+		}()
+		defer creatorCancel()
+		defer waiterCancel()
+
 		go func() {
 			_, _, err := cache.DoMeta(waiterCtx, "k-release-cancel", func(leaderCtx context.Context) (BatchUploadResult, error) {
-				close(started)
+				leaderStarted.Store(true)
+				startedOnce()
 				<-leaderCtx.Done()
 				leaderDone <- leaderCtx.Err()
 				return BatchUploadResult{}, leaderCtx.Err()
 			})
 			waiterErr <- err
 		}()
-		<-started
+		awaitTransformSignal(t, started, "leader upload start")
 		waiterCancel()
-		if err := <-waiterErr; !errors.Is(err, context.Canceled) {
+		err := awaitTransformValue(t, waiterErr, "waiter DoMeta result")
+		waiterDrained = true
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("waiter error = %v, want context.Canceled", err)
 		}
 		// Calling release while a leader is still active must keep creator
 		// cancellation wired until that leader exits.
-		release()
+		releaseOnce()
 		creatorCancel()
-		select {
-		case lerr := <-leaderDone:
-			if !errors.Is(lerr, context.Canceled) {
-				t.Fatalf("leader err = %v, want context.Canceled", lerr)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("leader did not stop when creator canceled after release")
+		lerr := awaitTransformValueTimeout(t, leaderDone, time.Second, "leader to stop when creator canceled after release")
+		leaderDrained = true
+		if !errors.Is(lerr, context.Canceled) {
+			t.Fatalf("leader err = %v, want context.Canceled", lerr)
 		}
 	})
 
 	t.Run("concurrent_creator_cancel_and_cache_creation_race_free", func(t *testing.T) {
 		for range 200 {
 			parentCtx, cancel := context.WithCancel(context.Background())
-			var wg sync.WaitGroup
-			wg.Add(1)
+			cancelDone := make(chan struct{})
 			go func() {
-				defer wg.Done()
+				defer close(cancelDone)
 				cancel()
 			}()
 			cachedCtx, release := WithScopedBatchUploadCache(parentCtx)
-			wg.Wait()
+			awaitTransformSignal(t, cancelDone, "concurrent creator cancel")
 			cache := BatchUploadCacheFromContext(cachedCtx)
 			if cache == nil {
+				release()
 				t.Fatal("BatchUploadCacheFromContext returned nil")
 			}
 			_, _, _ = cache.DoMeta(cachedCtx, "k-race", func(leaderCtx context.Context) (BatchUploadResult, error) {
@@ -3854,7 +3892,7 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 		)
 		opts := quarantineOpts()
 		opts.MaxRowBytes = 2048 // inlineLimit = 1024 < 4096 payload, and numEntries = 4 -> b.conc > 1
-		opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+		opts.QuarantinePayloadOffloader = func(ctx context.Context, _ string, payload []byte) ObjectRef {
 			cur := inFlight.Add(1)
 			for {
 				prev := maxInFlight.Load()
@@ -3866,10 +3904,7 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 			if cur >= 2 {
 				barrierOnce.Do(func() { close(secondEntered) })
 			} else {
-				select {
-				case <-secondEntered:
-				case <-time.After(2 * time.Second):
-				}
+				waitBarrierSignal(ctx, secondEntered, 2*time.Second)
 			}
 			s := string(payload)
 			mu.Lock()
@@ -4025,7 +4060,7 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 				if withBounds {
 					opts.PayloadOffloader = &boundedConcurrentTestOffloader{conc: 2, minBytes: 256, maxBytes: 64 * 1024}
 				}
-				opts.QuarantinePayloadOffloader = func(_ context.Context, _ string, payload []byte) ObjectRef {
+				opts.QuarantinePayloadOffloader = func(ctx context.Context, _ string, payload []byte) ObjectRef {
 					cur := inFlight.Add(1)
 					for {
 						prev := maxInFlight.Load()
@@ -4037,10 +4072,7 @@ func TestQuarantineRowsSkipsPayloadOffloaderOnPermanentOffloadFailure(t *testing
 					if cur >= 2 {
 						barrierOnce.Do(func() { close(secondEntered) })
 					} else {
-						select {
-						case <-secondEntered:
-						case <-time.After(2 * time.Second):
-						}
+						waitBarrierSignal(ctx, secondEntered, 2*time.Second)
 					}
 					return ObjectRef{URI: fmt.Sprintf("gs://bucket/q/window-%d.json", len(payload)), Version: "1"}
 				}
