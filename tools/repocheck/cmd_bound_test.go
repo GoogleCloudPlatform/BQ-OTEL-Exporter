@@ -28,6 +28,8 @@ import (
 const (
 	defaultBoundedWaitDelay = 2 * time.Second
 	boundedBashWaitDelay    = defaultBoundedWaitDelay
+	boundedCmdWaitTimeout   = 8 * time.Second
+	boundedCmdDrainTimeout  = 2 * time.Second
 
 	boundedHelperModeEnv      = "REPOCHECK_BOUNDED_HELPER_MODE"
 	boundedHelperPIDFileEnv   = "REPOCHECK_BOUNDED_HELPER_PIDFILE"
@@ -118,37 +120,160 @@ func writeHelperPIDAtomically(pidFile string, pid int) error {
 	return os.Rename(tmp, pidFile)
 }
 
-func waitForRecordedPID(tb testing.TB, pidFile string, timeout time.Duration) int {
+type boundedCmdResult struct {
+	out []byte
+	err error
+}
+
+type asyncCmdRun struct {
+	ready   chan struct{}
+	res     boundedCmdResult
+	cancel  context.CancelFunc
+	pidFile string
+}
+
+func startAsyncCmd(cmd *exec.Cmd, cancel context.CancelFunc, pidFile string) *asyncCmdRun {
+	return startAsyncCmdFunc(cmd.CombinedOutput, cancel, pidFile)
+}
+
+func startAsyncCmdFunc(fn func() ([]byte, error), cancel context.CancelFunc, pidFile string) *asyncCmdRun {
+	run := &asyncCmdRun{
+		ready:   make(chan struct{}),
+		cancel:  cancel,
+		pidFile: pidFile,
+	}
+	go func() {
+		out, err := fn()
+		run.res = boundedCmdResult{out: out, err: err}
+		close(run.ready)
+	}()
+	return run
+}
+
+func (r *asyncCmdRun) drain(timeout time.Duration) bool {
+	select {
+	case <-r.ready:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.ready:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func (r *asyncCmdRun) forceTeardown(drainTimeout time.Duration) bool {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	killRecordedPID(r.pidFile)
+	return r.drain(drainTimeout)
+}
+
+func (r *asyncCmdRun) wait(tb testing.TB, timeout time.Duration, desc string) boundedCmdResult {
 	tb.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		raw, err := os.ReadFile(pidFile)
-		if err == nil {
-			pid, perr := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if perr == nil && pid > 0 {
+	return r.waitWithDrain(tb, timeout, boundedCmdDrainTimeout, desc)
+}
+
+func (r *asyncCmdRun) waitWithDrain(tb testing.TB, timeout, drainTimeout time.Duration, desc string) boundedCmdResult {
+	tb.Helper()
+	select {
+	case <-r.ready:
+		return r.res
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-r.ready:
+		return r.res
+	case <-timer.C:
+		if r.forceTeardown(drainTimeout) {
+			tb.Fatalf("timed out after %v waiting for %s (after forced teardown: err=%v out=%q)",
+				timeout, desc, r.res.err, r.res.out)
+		}
+		tb.Fatalf("timed out after %v waiting for %s (subprocess did not exit within %v after forced teardown)",
+			timeout, desc, drainTimeout)
+		return boundedCmdResult{}
+	}
+}
+
+func readRecordedPID(pidFile string) (int, bool) {
+	if pidFile == "" {
+		return 0, false
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func killRecordedPID(pidFile string) {
+	pid, ok := readRecordedPID(pidFile)
+	if !ok {
+		return
+	}
+	if proc, err := os.FindProcess(pid); err == nil {
+		_ = proc.Kill()
+	}
+}
+
+func (r *asyncCmdRun) waitForRecordedPID(tb testing.TB, timeout time.Duration) int {
+	tb.Helper()
+	return r.waitForRecordedPIDWithDrain(tb, timeout, boundedCmdDrainTimeout)
+}
+
+func (r *asyncCmdRun) waitForRecordedPIDWithDrain(tb testing.TB, timeout, drainTimeout time.Duration) int {
+	tb.Helper()
+	if pid, ok := readRecordedPID(r.pidFile); ok {
+		return pid
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.ready:
+			if pid, ok := readRecordedPID(r.pidFile); ok {
 				return pid
 			}
+			tb.Fatalf("command exited before recording background child PID in %s (err=%v out=%q)",
+				r.pidFile, r.res.err, r.res.out)
+			return 0
+		case <-ticker.C:
+			if pid, ok := readRecordedPID(r.pidFile); ok {
+				return pid
+			}
+		case <-timer.C:
+			if pid, ok := readRecordedPID(r.pidFile); ok {
+				return pid
+			}
+			if r.forceTeardown(drainTimeout) {
+				tb.Fatalf("timed out after %v waiting for background child PID file %s (after forced teardown: err=%v out=%q)",
+					timeout, r.pidFile, r.res.err, r.res.out)
+			}
+			tb.Fatalf("timed out after %v waiting for background child PID file %s (subprocess did not exit within %v after forced teardown)",
+				timeout, r.pidFile, drainTimeout)
+			return 0
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	tb.Fatalf("timed out after %v waiting for background child PID file %s", timeout, pidFile)
-	return 0
 }
 
 func cleanupRecordedPID(t *testing.T, pidFile string) {
 	t.Helper()
 	t.Cleanup(func() {
-		raw, err := os.ReadFile(pidFile)
-		if err != nil {
-			return
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil || pid <= 0 {
-			return
-		}
-		if proc, err := os.FindProcess(pid); err == nil {
-			_ = proc.Kill()
-		}
+		killRecordedPID(pidFile)
 	})
 }
 
@@ -252,20 +377,12 @@ func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
 			boundedHelperExitEarlyEnv+"=0",
 		)
 
-		type cmdResult struct {
-			out []byte
-			err error
-		}
-		done := make(chan cmdResult, 1)
-		go func() {
-			out, err := cmd.CombinedOutput()
-			done <- cmdResult{out: out, err: err}
-		}()
+		run := startAsyncCmd(cmd, cancel, pidFile)
 
-		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		_ = run.waitForRecordedPID(t, 10*time.Second)
 		cancelAt := time.Now()
 		cancel()
-		res := <-done
+		res := run.wait(t, boundedCmdWaitTimeout, "WaitDelay-only command after cancel")
 		teardownElapsed := time.Since(cancelAt)
 
 		if res.err == nil {
@@ -298,22 +415,14 @@ func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
 			boundedHelperExitEarlyEnv+"=1",
 		)
 
-		type cmdResult struct {
-			out []byte
-			err error
-		}
-		done := make(chan cmdResult, 1)
-		go func() {
-			out, err := cmd.CombinedOutput()
-			done <- cmdResult{out: out, err: err}
-		}()
+		run := startAsyncCmd(cmd, cancel, pidFile)
 
 		// Start the clock only once pipe_sleeper has recorded its PID (the
 		// spawner exits right after), so cold helper startup under -race or
 		// -cover does not eat into the WaitDelay budget.
-		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		_ = run.waitForRecordedPID(t, 10*time.Second)
 		start := time.Now()
-		res := <-done
+		res := run.wait(t, boundedCmdWaitTimeout, "clean-exit command with surviving pipe holder")
 		elapsed := time.Since(start)
 		out, runErr := res.out, res.err
 
@@ -356,24 +465,20 @@ wait "$child"`
 		cmd.WaitDelay = 10 * time.Second
 		cmd.Env = cleanBashEnv("PIDFILE=" + pidFile)
 
-		done := make(chan error, 1)
-		go func() {
-			_, err := cmd.CombinedOutput()
-			done <- err
-		}()
+		run := startAsyncCmd(cmd, cancel, pidFile)
 
-		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		_ = run.waitForRecordedPID(t, 10*time.Second)
 		cancelAt := time.Now()
 		cancel()
-		err := <-done
+		res := run.wait(t, boundedCmdWaitTimeout, "process-group-killed bash command")
 		teardownElapsed := time.Since(cancelAt)
 
-		if err == nil {
-			t.Fatalf("expected error after context cancel, got nil (elapsed %v)", teardownElapsed)
+		if res.err == nil {
+			t.Fatalf("expected error after context cancel, got nil (elapsed %v, out=%q)", teardownElapsed, res.out)
 		}
 		if teardownElapsed > 3*time.Second {
-			t.Fatalf("CombinedOutput waited %v after cancel (WaitDelay=10s); descendant likely survived process-group kill",
-				teardownElapsed)
+			t.Fatalf("CombinedOutput waited %v after cancel (WaitDelay=10s); descendant likely survived process-group kill (err=%v, out=%q)",
+				teardownElapsed, res.err, res.out)
 		}
 	})
 
@@ -407,23 +512,20 @@ sleep 30`
 			boundedHelperPIDFileEnv+"="+pidFile,
 		)
 
-		done := make(chan error, 1)
-		go func() {
-			_, err := cmd.CombinedOutput()
-			done <- err
-		}()
+		run := startAsyncCmd(cmd, cancel, pidFile)
 
-		_ = waitForRecordedPID(t, pidFile, 10*time.Second)
+		_ = run.waitForRecordedPID(t, 10*time.Second)
 		cancelAt := time.Now()
 		cancel()
-		runErr := <-done
+		res := run.wait(t, boundedCmdWaitTimeout, "setsid-escaped command with WaitDelay")
 		teardownElapsed := time.Since(cancelAt)
 
-		if runErr == nil {
-			t.Fatalf("expected error after context cancel + WaitDelay, got nil (elapsed %v)", teardownElapsed)
+		if res.err == nil {
+			t.Fatalf("expected error after context cancel + WaitDelay, got nil (elapsed %v, out=%q)", teardownElapsed, res.out)
 		}
 		if teardownElapsed > 3*time.Second {
-			t.Fatalf("CombinedOutput waited %v after cancel despite 250ms WaitDelay", teardownElapsed)
+			t.Fatalf("CombinedOutput waited %v after cancel despite 250ms WaitDelay (err=%v, out=%q)",
+				teardownElapsed, res.err, res.out)
 		}
 	})
 
@@ -505,6 +607,167 @@ func TestFailIfBoundedCommandTimedOutDistinguishesTimeoutFromRejection(t *testin
 		})
 		if fatalled {
 			t.Fatalf("ordinary rejection unexpectedly triggered Fatalf: %s", msg)
+		}
+	})
+}
+
+func TestAsyncCmdRunBoundedWaits(t *testing.T) {
+	t.Run("wait_returns_result_before_timeout", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			return []byte("done-ok"), nil
+		}, cancel, "")
+
+		var got boundedCmdResult
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			got = run.wait(tb, time.Second, "fast command")
+		})
+		if fatalled {
+			t.Fatalf("unexpected Fatalf: %s", msg)
+		}
+		if got.err != nil || string(got.out) != "done-ok" {
+			t.Fatalf("wait() = (%q, %v), want (%q, nil)", got.out, got.err, "done-ok")
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("ctx.Err() = %v, want nil on normal completion", ctx.Err())
+		}
+	})
+
+	t.Run("wait_timeout_cancels_drains_and_reports_diagnostics", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			<-ctx.Done()
+			return []byte("partial-output"), ctx.Err()
+		}, cancel, "")
+
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			_ = run.waitWithDrain(tb, 20*time.Millisecond, time.Second, "stalled command")
+		})
+		if !fatalled {
+			t.Fatal("expected Fatalf on wait timeout, got none")
+		}
+		for _, want := range []string{"timed out after 20ms", "stalled command", "after forced teardown", "partial-output"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
+		}
+	})
+
+	t.Run("wait_timeout_reports_undrained_subprocess", func(t *testing.T) {
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			<-release
+			return nil, nil
+		}, cancel, "")
+		defer func() {
+			close(release)
+			if !run.drain(time.Second) {
+				t.Error("test worker goroutine did not exit after release")
+			}
+		}()
+
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			_ = run.waitWithDrain(tb, 20*time.Millisecond, 20*time.Millisecond, "wedged command")
+		})
+		if !fatalled {
+			t.Fatal("expected Fatalf when subprocess ignores teardown, got none")
+		}
+		for _, want := range []string{"timed out after 20ms", "wedged command", "did not exit within 20ms after forced teardown"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
+		}
+	})
+
+	t.Run("waitForRecordedPID_fails_promptly_on_early_exit", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "missing.pid")
+		_, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			return []byte("early-exit-stderr"), errors.New("exit status 2")
+		}, cancel, pidFile)
+
+		start := time.Now()
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			_ = run.waitForRecordedPID(tb, 5*time.Second)
+		})
+		elapsed := time.Since(start)
+		if !fatalled {
+			t.Fatal("expected Fatalf when command exits before recording PID")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("waitForRecordedPID waited %v after early command exit, want prompt failure", elapsed)
+		}
+		for _, want := range []string{"command exited before recording background child PID", "exit status 2", "early-exit-stderr"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("waitForRecordedPID_preserves_result_when_pid_and_exit_race", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "raced.pid")
+		_, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			if err := writeHelperPIDAtomically(pidFile, 42424); err != nil {
+				return nil, err
+			}
+			return []byte("spawner-exiting-0\n"), exec.ErrWaitDelay
+		}, cancel, pidFile)
+
+		if !run.drain(time.Second) {
+			t.Fatal("worker did not finish in time")
+		}
+		var pid int
+		var res boundedCmdResult
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			pid = run.waitForRecordedPID(tb, time.Second)
+			res = run.wait(tb, time.Second, "already-completed command")
+		})
+		if fatalled {
+			t.Fatalf("unexpected Fatalf: %s", msg)
+		}
+		if pid != 42424 {
+			t.Fatalf("waitForRecordedPID() = %d, want 42424", pid)
+		}
+		if !errors.Is(res.err, exec.ErrWaitDelay) || string(res.out) != "spawner-exiting-0\n" {
+			t.Fatalf("wait() = (%q, %v), want (%q, %v)", res.out, res.err, "spawner-exiting-0\n", exec.ErrWaitDelay)
+		}
+	})
+
+	t.Run("waitForRecordedPID_timeout_cancels_and_drains", func(t *testing.T) {
+		pidFile := filepath.Join(t.TempDir(), "never.pid")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		run := startAsyncCmdFunc(func() ([]byte, error) {
+			<-ctx.Done()
+			return []byte("hung-before-pid"), ctx.Err()
+		}, cancel, pidFile)
+
+		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			_ = run.waitForRecordedPIDWithDrain(tb, 20*time.Millisecond, time.Second)
+		})
+		if !fatalled {
+			t.Fatal("expected Fatalf on PID wait timeout, got none")
+		}
+		for _, want := range []string{"timed out after 20ms", "waiting for background child PID file", "after forced teardown", "hung-before-pid"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("Fatalf message = %q, want substring %q", msg, want)
+			}
+		}
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want %v", ctx.Err(), context.Canceled)
 		}
 	})
 }
