@@ -844,7 +844,6 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 
 		start := time.Now()
 		leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancelLeader()
 		leaderErrCh := make(chan error, 1)
 		leaderDone := make(chan struct{})
 		go func() {
@@ -2596,8 +2595,9 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 		defer close(served)
 		_ = grpcSrv.Serve(lis)
 	}()
+	releaseStallOnce := sync.OnceFunc(func() { close(fakeSrv.releaseStall) })
 	t.Cleanup(func() {
-		close(fakeSrv.releaseStall)
+		releaseStallOnce()
 		grpcSrv.Stop()
 		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
@@ -2631,7 +2631,10 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, exp.shutdown(context.Background())) })
+	t.Cleanup(func() {
+		releaseStallOnce()
+		require.NoError(t, exp.shutdown(context.Background()))
+	})
 
 	assert.Nil(t, exp.client, "dynamic routing must not open an unused shared primary client")
 
@@ -2651,12 +2654,18 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 
 	// Stall tenant-a's current stream while keeping tenant-b warm and idle on the same location.
 	fakeSrv.stallTenantA.Store(true)
+	aCtx, aCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	aDone := make(chan error, 1)
+	aExited := make(chan struct{})
 	go func() {
-		aCtx, aCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		defer aCancel()
+		defer close(aExited)
 		aDone <- exp.pushTraceData(aCtx, makeSingleTenantSpan("tenant-a", 3))
 	}()
+	t.Cleanup(func() {
+		aCancel()
+		releaseStallOnce()
+		waitRoutingClosedNonFatal(t, aExited, routingTestWaitTimeout, "stalled tenant-a push goroutine")
+	})
 	select {
 	case <-fakeSrv.tenantAStall:
 	case <-time.After(3 * time.Second):
@@ -4672,6 +4681,7 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	defer func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer shutCancel()
 		require.NoError(t, exp.shutdown(shutCtx))
@@ -7359,8 +7369,7 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				release := make(chan struct{})
-				closeRelease := sync.OnceFunc(func() { close(release) })
-				defer closeRelease()
+				defer close(release)
 				newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
 					return &routingFakeAdmin{
 						key: project + "." + dataset,
