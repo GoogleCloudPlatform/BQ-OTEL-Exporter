@@ -50,7 +50,7 @@ func TestWriterStreamPoolRecoversAfterMultiplexedByteBudgetTimeout(t *testing.T)
 		StreamPoolSize:      2,
 		TraceID:             "writer-test",
 	})
-	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 
 	// Warm both slots so both ManagedStreams attach to the same multiConn.
 	for i := range 2 {
@@ -125,7 +125,15 @@ func (s *wireByteTrackingServer) AppendRows(srv storagepb.BigQueryWrite_AppendRo
 			}
 		}
 
-		time.Sleep(s.hold)
+		holdTimer := time.NewTimer(s.hold)
+		select {
+		case <-holdTimer.C:
+		case <-srv.Context().Done():
+			holdTimer.Stop()
+			s.curBytes.Add(-wireSize)
+			s.curReqs.Add(-1)
+			return nil
+		}
 
 		s.curBytes.Add(-wireSize)
 		s.curReqs.Add(-1)
@@ -164,7 +172,9 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = conn.Close() })
 	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	t.Cleanup(cancelLifetime)
 	client, err := managedwriter.NewClient(lifetimeCtx, "p",
 		option.WithGRPCConn(conn),
 		option.WithoutAuthentication(),
@@ -174,8 +184,6 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_ = client.Close()
-		cancelLifetime()
-		_ = conn.Close()
 	})
 
 	longFieldDesc := &descriptorpb.DescriptorProto{
@@ -197,15 +205,23 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 		StreamPoolSize:      2,
 		TraceID:             "writer-test",
 	})
-	t.Cleanup(func() { _ = w.Close() })
+	var wg sync.WaitGroup
+	wgStarted := false
+	wgDone := false
+	t.Cleanup(func() {
+		if wgStarted && !wgDone {
+			drainProbeWaitGroup(t, &wg, 5*time.Second, "wire-byte cap concurrent appends")
+		}
+	})
+	t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 
 	row1000 := make([]byte, 1000)
 	row1000[0] = 0x0a
 	row1000[1] = 0xe4
 	row1000[2] = 0x07
 
-	var wg sync.WaitGroup
 	errs := make(chan error, 2)
+	wgStarted = true
 	for range 2 {
 		wg.Add(1)
 		go func() {
@@ -216,7 +232,8 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	awaitProbeWaitGroup(t, &wg, 5*time.Second, "wire-byte cap concurrent appends")
+	wgDone = true
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
@@ -240,7 +257,7 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 		StreamPoolSize:      2,
 		TraceID:             "writer-test",
 	})
-	t.Cleanup(func() { _ = wTight.Close() })
+	t.Cleanup(func() { closeManagedWriterBounded(t, wTight) })
 
 	out := appendWithin(wTight, 2*time.Second, [][]byte{row1000})
 	if out.Err != nil || out.AcknowledgedRows != 1 {
@@ -366,15 +383,7 @@ func TestWaitForProbePolls(t *testing.T) {
 			errCh <- waitForProbePolls(7, &polls, 3, failCh, timer, 10*time.Millisecond)
 		}()
 
-		outerTimer := time.NewTimer(5 * time.Second)
-		defer outerTimer.Stop()
-
-		var err error
-		select {
-		case err = <-errCh:
-		case <-outerTimer.C:
-			t.Fatal("waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms) did not return within 5s")
-		}
+		err := awaitWriterValueTimeout(t, errCh, 5*time.Second, "waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms)")
 		if err == nil {
 			t.Fatal("waitForProbePolls(iter=7, polls=1, wantPolls=3, timeout=10ms) = nil, want timeout error")
 		}
@@ -498,9 +507,12 @@ func TestTriggeredDeadlineContextContract(t *testing.T) {
 			}()
 		}
 
+		readersStopped := false
 		defer func() {
 			stopped.Store(true)
-			wg.Wait()
+			if !readersStopped {
+				drainProbeWaitGroup(t, &wg, 5*time.Second, "triggeredDeadlineContext readers")
+			}
 		}()
 
 		timer := time.NewTimer(2 * time.Second)
@@ -549,7 +561,8 @@ func TestTriggeredDeadlineContextContract(t *testing.T) {
 		}
 
 		stopped.Store(true)
-		wg.Wait()
+		awaitProbeWaitGroup(t, &wg, 5*time.Second, "triggeredDeadlineContext readers")
+		readersStopped = true
 
 		select {
 		case msg := <-failCh:
@@ -683,7 +696,9 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = conn.Close() })
 	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	t.Cleanup(cancelLifetime)
 	// Construct a non-multiplexed managedwriter.Client (matching the exporter's
 	// stream_pool_size > 1 configuration).
 	client, err := managedwriter.NewClient(lifetimeCtx, "p",
@@ -695,12 +710,13 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	}
 	t.Cleanup(func() {
 		_ = client.Close()
-		cancelLifetime()
-		_ = conn.Close()
 	})
 
 	var appendWG sync.WaitGroup
-	t.Cleanup(appendWG.Wait)
+	t.Cleanup(func() {
+		releaseSecondOnce()
+		drainProbeWaitGroup(t, &appendWG, 5*time.Second, "simplex append goroutines")
+	})
 
 	obs := &fakeObserver{}
 	w := NewWriter(lifetimeCtx, client, WriterOptions{
@@ -715,7 +731,7 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	})
 	t.Cleanup(func() {
 		releaseSecondOnce()
-		_ = w.Close()
+		closeManagedWriterBounded(t, w)
 	})
 	if w.multiplexed {
 		t.Fatal("w.multiplexed = true on non-multiplexed managedwriter.Client, want false")
@@ -763,21 +779,12 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 				t.Fatalf("%s append finished while waiting for inflight=%d: %+v", name, want, out)
 			case <-deadline.C:
 				inflight, _, _, _, _ := obs.snapshot()
+				if inflight == want {
+					return
+				}
 				t.Fatalf("timed out after %v waiting for %s inflight=%d (got %d)", timeout, name, want, inflight)
 			case <-ticker.C:
 			}
-		}
-	}
-	waitForOutcome := func(name string, done <-chan AppendOutcome, timeout time.Duration) AppendOutcome {
-		t.Helper()
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case out := <-done:
-			return out
-		case <-timer.C:
-			t.Fatalf("timed out after %v waiting for %s append outcome", timeout, name)
-			return AppendOutcome{}
 		}
 	}
 
@@ -820,7 +827,7 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	waitForInflight("slot 0", 2, done0, 2*time.Second)
 
 	expire0()
-	out0 := waitForOutcome("slot 0", done0, 5*time.Second)
+	out0 := awaitWriterValueTimeout(t, done0, 5*time.Second, "slot 0 append outcome")
 	if !errors.Is(out0.Err, context.DeadlineExceeded) {
 		t.Fatalf("slot 0 timed-out append = %+v, want context.DeadlineExceeded", out0)
 	}
@@ -834,15 +841,15 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	// Keep slot 1's request in flight for another 20ms after slot 0 retired,
 	// then let the server acknowledge it. Slot 1 must not have been retired.
 	holdTimer := time.NewTimer(20 * time.Millisecond)
+	defer holdTimer.Stop()
 	select {
 	case out1 := <-done1:
-		holdTimer.Stop()
 		t.Fatalf("slot 1 completed while held on server after slot 0 retired: %+v", out1)
 	case <-holdTimer.C:
 	}
 	releaseSecondOnce()
 
-	out1 := waitForOutcome("slot 1", done1, 5*time.Second)
+	out1 := awaitWriterValueTimeout(t, done1, 5*time.Second, "slot 1 append outcome")
 	if out1.Err != nil || out1.AcknowledgedRows != 1 {
 		t.Fatalf("slot 1 healthy sibling outcome = %+v, want 1 acknowledged row and nil error", out1)
 	}
@@ -929,6 +936,11 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 			)
 		},
 	})
+	var appendWG sync.WaitGroup
+	t.Cleanup(func() {
+		releaseSecondOnce()
+		drainProbeWaitGroup(t, &appendWG, 5*time.Second, "routed simplex append goroutines")
+	})
 	t.Cleanup(func() {
 		releaseSecondOnce()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -977,9 +989,6 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 		t.Fatalf("warmup clientCalls = %d, want 2 (one client per slot)", got)
 	}
 
-	var appendWG sync.WaitGroup
-	t.Cleanup(appendWG.Wait)
-
 	waitForSignal := func(name string, seen <-chan struct{}, done <-chan AppendOutcome, timeout time.Duration) {
 		t.Helper()
 		timer := time.NewTimer(timeout)
@@ -1007,21 +1016,12 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 				t.Fatalf("%s append finished while waiting for inflight=%d: %+v", name, want, out)
 			case <-deadline.C:
 				inflight, _, _, _, _ := obs.snapshot()
+				if inflight == want {
+					return
+				}
 				t.Fatalf("timed out after %v waiting for %s inflight=%d (got %d)", timeout, name, want, inflight)
 			case <-ticker.C:
 			}
-		}
-	}
-	waitForOutcome := func(name string, done <-chan AppendOutcome, timeout time.Duration) AppendOutcome {
-		t.Helper()
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case out := <-done:
-			return out
-		case <-timer.C:
-			t.Fatalf("timed out after %v waiting for %s append outcome", timeout, name)
-			return AppendOutcome{}
 		}
 	}
 
@@ -1057,7 +1057,7 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	waitForInflight("slot 0", 2, done0, 2*time.Second)
 
 	expire0()
-	out0 := waitForOutcome("slot 0", done0, 5*time.Second)
+	out0 := awaitWriterValueTimeout(t, done0, 5*time.Second, "slot 0 append outcome")
 	if !errors.Is(out0.Err, context.DeadlineExceeded) {
 		t.Fatalf("slot 0 timed-out append = %+v, want context.DeadlineExceeded", out0)
 	}
@@ -1082,15 +1082,15 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	// Keep slot 1 held past the interrupt grace window to confirm the retirement
 	// timer was stopped and slot 1 was never torn down.
 	holdTimer := time.NewTimer(stalledRetireInterruptGrace + 100*time.Millisecond)
+	defer holdTimer.Stop()
 	select {
 	case out1 := <-done1:
-		holdTimer.Stop()
 		t.Fatalf("slot 1 completed while held on server after slot 0 retired: %+v", out1)
 	case <-holdTimer.C:
 	}
 	releaseSecondOnce()
 
-	out1 := waitForOutcome("slot 1", done1, 5*time.Second)
+	out1 := awaitWriterValueTimeout(t, done1, 5*time.Second, "slot 1 append outcome")
 	if out1.Err != nil || out1.AcknowledgedRows != 1 {
 		t.Fatalf("slot 1 healthy sibling outcome = %+v, want 1 acknowledged row and nil error", out1)
 	}
@@ -1143,7 +1143,7 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 		StreamPoolSize:      2,
 		TraceID:             "writer-test",
 	})
-	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 	if !w.multiplexed {
 		t.Fatal("w.multiplexed = false on multiplexed managedwriter.Client, want true")
 	}
@@ -1168,15 +1168,20 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 	// replacement streams across the detach window.
 	racerCtx, cancelRacers := context.WithCancel(context.Background())
 	var racerWG sync.WaitGroup
+	racersStopped := false
 	for range 4 {
 		racerWG.Add(1)
 		go func() {
 			defer racerWG.Done()
+			delay := time.NewTimer(30 * time.Millisecond)
 			select {
 			case <-racerCtx.Done():
+				delay.Stop()
 				return
-			case <-time.After(30 * time.Millisecond):
+			case <-delay.C:
 			}
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
 			for {
 				if racerCtx.Err() != nil {
 					return
@@ -1184,15 +1189,23 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 				attemptCtx, cancelAttempt := context.WithTimeout(racerCtx, 250*time.Millisecond)
 				_ = w.Append(attemptCtx, [][]byte{{0x0a, 0x01, 'r'}})
 				cancelAttempt()
-				time.Sleep(time.Millisecond)
+				select {
+				case <-racerCtx.Done():
+					return
+				case <-tick.C:
+				}
 			}
 		}()
 	}
+	defer func() {
+		cancelRacers()
+		if !racersStopped {
+			drainProbeWaitGroup(t, &racerWG, 5*time.Second, "concurrent replacement racers")
+		}
+	}()
 
 	timedOut := appendWithin(w, 50*time.Millisecond, [][]byte{row1000})
 	if !errors.Is(timedOut.Err, context.DeadlineExceeded) {
-		cancelRacers()
-		racerWG.Wait()
 		t.Fatalf("timed-out append = %+v, want context.DeadlineExceeded", timedOut)
 	}
 
@@ -1200,7 +1213,8 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 	// retirement completes, then cancel them and verify clean recovery.
 	time.Sleep(10 * time.Millisecond)
 	cancelRacers()
-	racerWG.Wait()
+	awaitProbeWaitGroup(t, &racerWG, 5*time.Second, "concurrent replacement racers")
+	racersStopped = true
 
 	backend.setMode(fakeAck)
 	for i := range 4 {
@@ -1396,11 +1410,7 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		dDone <- w.Append(dCtx, heavyRows)
 	}()
 
-	select {
-	case <-backend.stallEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("stalled server handler was never entered")
-	}
+	awaitProbeSignalTimeout(t, backend.stallEntered, 3*time.Second, "stalled server handler to be entered")
 
 	// Start concurrent caller E on the same stream with a 500ms deadline while
 	// D is exhausting send credit and about to enter stalled Close at 200ms.
@@ -1411,17 +1421,13 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		eDone <- w.Append(eCtx, [][]byte{warmRow})
 	}()
 
-	select {
-	case outE := <-eDone:
-		eDrained = true
-		if !errors.Is(outE.Err, context.DeadlineExceeded) {
-			t.Fatalf("concurrent caller E err = %v (verdict=%+v), want context.DeadlineExceeded", outE.Err, outE.Verdict)
-		}
-		if outE.Verdict.Class != Uncertain {
-			t.Fatalf("concurrent caller E verdict = %+v, want Uncertain", outE.Verdict)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("concurrent caller E hung past its 500ms deadline while retiring caller D was stalled in ManagedStream.Close")
+	outE := awaitWriterValueTimeout(t, eDone, 2*time.Second, "concurrent caller E while retiring caller D was stalled in ManagedStream.Close")
+	eDrained = true
+	if !errors.Is(outE.Err, context.DeadlineExceeded) {
+		t.Fatalf("concurrent caller E err = %v (verdict=%+v), want context.DeadlineExceeded", outE.Err, outE.Verdict)
+	}
+	if outE.Verdict.Class != Uncertain {
+		t.Fatalf("concurrent caller E verdict = %+v, want Uncertain", outE.Verdict)
 	}
 }
 
@@ -1611,23 +1617,25 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 
 	testCtx, testCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(testCancel)
-	wait := func(name string, ch <-chan struct{}) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-time.After(10 * time.Second):
-			t.Fatalf("timed out waiting for %s", name)
-		}
-	}
 	waitInflight := func(want int64) {
 		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
 			got, _, _, _, _ := obs.snapshot()
 			if got == want {
 				return
 			}
-			if time.Now().After(deadline) {
+			select {
+			case <-timer.C:
+				got, _, _, _, _ = obs.snapshot()
+				if got == want {
+					return
+				}
 				t.Fatalf("timed out waiting for %d requests in flight, have %d", want, got)
+			case <-ticker.C:
 			}
 		}
 	}
@@ -1654,6 +1662,8 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	backend.hold.Store(true)
 	var appendWG sync.WaitGroup
 	t.Cleanup(func() {
+		releaseFirst()
+		releaseSecond()
 		// If the interrupt under test never fires, an append stays stuck behind
 		// the blocked send, and only breaking the transport frees it.
 		returned := make(chan struct{})
@@ -1661,17 +1671,20 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 			defer close(returned)
 			appendWG.Wait()
 		}()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-returned:
 			return
-		case <-time.After(5 * time.Second):
+		case <-timer.C:
 			t.Error("appends still running at cleanup; breaking their transport")
 		}
 		testCancel()
 		server.Stop()
+		resetProbeTimer(timer, 5*time.Second)
 		select {
 		case <-returned:
-		case <-time.After(5 * time.Second):
+		case <-timer.C:
 			t.Error("appends still running after their transport was broken")
 		}
 	})
@@ -1693,7 +1706,7 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	}
 	releaseFirst()
 	for range window {
-		if out := awaitOutcome(t, small, "slot 0's acknowledgements"); out.Err != nil || out.AcknowledgedRows != 1 {
+		if out := awaitWriterValueTimeout(t, small, 10*time.Second, "slot 0's acknowledgements"); out.Err != nil || out.AcknowledgedRows != 1 {
 			t.Fatalf("slot 0 small append = %+v, want 1 acknowledged row", out)
 		}
 	}
@@ -1711,15 +1724,10 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 		defer appendWG.Done()
 		done0 <- r.Append(ctx0, dest, heavy)
 	}()
-	wait("slot 0 to run out of send credit", sendBlocked)
+	awaitProbeSignalTimeout(t, sendBlocked, 10*time.Second, "slot 0 to run out of send credit")
 	expire0()
 
-	var out0 AppendOutcome
-	select {
-	case out0 = <-done0:
-	case <-time.After(10 * time.Second):
-		t.Fatal("retiring slot 0 never escaped its blocked send")
-	}
+	out0 := awaitWriterValueTimeout(t, done0, 10*time.Second, "retiring slot 0 to escape its blocked send")
 	if !errors.Is(out0.Err, context.DeadlineExceeded) || out0.Verdict.Label != LabelUncertainAck {
 		t.Fatalf("slot 0 blocked append = %+v, want an uncertain context.DeadlineExceeded", out0)
 	}
@@ -1740,13 +1748,9 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	}
 	releaseSecond()
 	for range window {
-		select {
-		case out := <-small:
-			if out.Err != nil || out.AcknowledgedRows != 1 {
-				t.Fatalf("slot 1 append = %+v, want 1 acknowledged row", out)
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatal("timed out waiting for slot 1's acknowledgements")
+		out := awaitWriterValueTimeout(t, small, 10*time.Second, "slot 1's acknowledgements")
+		if out.Err != nil || out.AcknowledgedRows != 1 {
+			t.Fatalf("slot 1 append = %+v, want 1 acknowledged row", out)
 		}
 	}
 	if _, _, _, _, retirements := obs.snapshot(); retirements != 1 {
@@ -1756,14 +1760,26 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	// Wait for any background trackResult drainers from slot 0's expired batch
 	// to release slot 0's pending count so selectSlot deterministically chooses
 	// slot 0 on i == 0 rather than preferring idle slot 1.
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+	drainTimer := time.NewTimer(10 * time.Second)
+	defer drainTimer.Stop()
+	drainTicker := time.NewTicker(time.Millisecond)
+	defer drainTicker.Stop()
+drainLoop:
+	for {
 		inflight, unresolved, _, _, _ := obs.snapshot()
 		if inflight == 0 && unresolved == 0 && w.slots[0].pending.Load() == 0 && w.slots[1].pending.Load() == 0 {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-drainTimer.C:
+			inflight, unresolved, _, _, _ = obs.snapshot()
+			p0, p1 := w.slots[0].pending.Load(), w.slots[1].pending.Load()
+			if inflight == 0 && unresolved == 0 && p0 == 0 && p1 == 0 {
+				break drainLoop
+			}
 			t.Fatalf("timed out waiting for slot drain before recovery: inflight=%d unresolved=%d slot0.pending=%d slot1.pending=%d",
-				inflight, unresolved, w.slots[0].pending.Load(), w.slots[1].pending.Load())
+				inflight, unresolved, p0, p1)
+		case <-drainTicker.C:
 		}
 	}
 
@@ -1930,6 +1946,63 @@ func TestSlotTransportLateInterruptIsIgnored(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("client dials = %d, want 1", got)
+	}
+}
+
+// awaitProbeSignalTimeout waits for ch to deliver a signal or close within
+// timeout, failing the test if the timer expires.
+func awaitProbeSignalTimeout(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+// awaitProbeWaitGroup waits for wg to reach zero within timeout, failing the
+// test if the timer expires.
+func awaitProbeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	awaitProbeSignalTimeout(t, done, timeout, what)
+}
+
+// drainProbeWaitGroup waits up to timeout for wg to reach zero during cleanup
+// and reports a timeout via t.Errorf so subsequent teardown steps still run.
+// Intentionally omits t.Helper so a timeout reported from t.Cleanup or defer
+// attributes to this helper instead of testing/runtime frames.
+func drainProbeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+	}
+}
+
+// closeManagedWriterBounded closes w with a 5-second context bound during test
+// cleanup, reporting a deadline expiry via t.Errorf without failing on normal
+// teardown errors from intentionally wedged test backends. Intentionally omits
+// t.Helper so a timeout reported from t.Cleanup attributes to this helper
+// instead of testing/runtime frames.
+func closeManagedWriterBounded(t *testing.T, w *Writer) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.CloseContext(closeCtx); errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("CloseContext() timed out after 5s during cleanup: %v", err)
 	}
 }
 
