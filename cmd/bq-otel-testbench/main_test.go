@@ -1456,7 +1456,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			res := readFIFO(fmt.Sprintf("FIFO %s reader", fifoPath))
+			res := readFIFO(fmt.Sprintf("FIFO %s reader (stderr=%q)", fifoPath, stderr.String()))
 			if runErr != nil {
 				t.Fatalf("run(-json-out=%s) unexpected error: %v (stderr: %s)", fifoPath, runErr, stderr.String())
 			}
@@ -1516,7 +1516,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			res := readFIFO(fmt.Sprintf("FIFO %s reader after failed run", fifoPath))
+			res := readFIFO(fmt.Sprintf("FIFO %s reader after failed run (stderr=%q)", fifoPath, stderr.String()))
 			if code != 1 {
 				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
 			}
@@ -1566,7 +1566,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			res := readFIFO(fmt.Sprintf("FIFO %s reader after early failure", fifoPath))
+			res := readFIFO(fmt.Sprintf("FIFO %s reader after early failure (stderr=%q)", fifoPath, stderr.String()))
 			if code != 2 {
 				t.Fatalf("runArgs() = %d, want 2 (stderr=%q)", code, stderr.String())
 			}
@@ -1576,6 +1576,22 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			if len(res.data) != 0 {
 				t.Fatalf("early failure wrote %d unexpected bytes to FIFO", len(res.data))
 			}
+		})
+
+		t.Run("named_pipe_cleanup_drains_unread_reader", func(t *testing.T) {
+			if _, err := exec.LookPath("mkfifo"); err != nil {
+				t.Skipf("mkfifo unavailable: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			tmpDir := t.TempDir()
+			fifoPath := filepath.Join(tmpDir, "report.fifo")
+			if out, err := exec.CommandContext(ctx, "mkfifo", fifoPath).CombinedOutput(); err != nil {
+				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
+			}
+
+			_, _ = startFIFOReader(t, fifoPath)
 		})
 	})
 
