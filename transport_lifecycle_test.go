@@ -32,7 +32,21 @@ import (
 
 func TestDestinationAdminCloseReleasesHTTPTransport(t *testing.T) {
 	connections := make(chan net.Conn, 1)
+	var handlerWG sync.WaitGroup
+	// Registered before server.Close so LIFO teardown closes the listener and
+	// drains non-hijacked connections before waiting for detached hijacked
+	// ServeHTTP goroutines to exit (preventing post-test t.Errorf races).
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handlerWG.Wait()
+		}()
+		exporterTestWaitClosedNonFatal(t, done, exporterTestWaitTimeout, "hijacked HTTP handler goroutines")
+	})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		handlerWG.Add(1)
+		defer handlerWG.Done()
 		// Keep the peer open without a server goroutine: only the owned
 		// client's readLoop/writeLoop can remain after admin.Close.
 		conn, rw, err := w.(http.Hijacker).Hijack()
@@ -40,11 +54,26 @@ func TestDestinationAdminCloseReleasesHTTPTransport(t *testing.T) {
 			t.Errorf("hijack: %v", err)
 			return
 		}
-		connections <- conn
+		select {
+		case connections <- conn:
+		default:
+			t.Errorf("unexpected extra hijacked connection")
+			_ = conn.Close()
+			return
+		}
 		_, _ = fmt.Fprint(rw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
 		_ = rw.Flush()
 	}))
 	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		select {
+		case conn, ok := <-connections:
+			if ok && conn != nil {
+				_ = conn.Close()
+			}
+		default:
+		}
+	})
 	// Only goroutines already running before the client exists (including
 	// the test listener) are excluded from this local check.
 	opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
@@ -57,12 +86,20 @@ func TestDestinationAdminCloseReleasesHTTPTransport(t *testing.T) {
 	}
 	// Fallback cleanup runs after the assertion, so a failing test does not
 	// leave either end of the connection for VerifyTestMain.
-	t.Cleanup(admin.(*bigQueryDestinationAdmin).httpBase.CloseIdleConnections)
+	adminClosed := false
+	t.Cleanup(func() {
+		if !adminClosed {
+			_ = admin.Close()
+			return
+		}
+		admin.(*bigQueryDestinationAdmin).httpBase.CloseIdleConnections()
+	})
 	if _, err := admin.DatasetMetadata(ctx); err != nil {
 		t.Fatal(err)
 	}
-	conn := <-connections
+	conn := waitTestValue(t, connections, exporterTestWaitTimeout, "hijacked server connection")
 	t.Cleanup(func() { _ = conn.Close() })
+	adminClosed = true
 	if err := admin.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -130,11 +167,7 @@ func TestSignalExporterClosesAuthTransports(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					select {
-					case <-closed:
-					case <-time.After(3 * time.Second):
-						t.Fatal("token connection still open after exporter cleanup")
-					}
+					exporterTestWaitClosed(t, closed, 3*time.Second, "token connection to close after exporter cleanup")
 				})
 			}
 		}
@@ -174,11 +207,7 @@ func TestGCSClientsCloseOwnedTransports(t *testing.T) {
 					}
 					cleanup()
 				}
-				select {
-				case <-closed:
-				case <-time.After(3 * time.Second):
-					t.Fatal("GCS connection still open after cleanup")
-				}
+				exporterTestWaitClosed(t, closed, 3*time.Second, "GCS connection to close after cleanup")
 			})
 		}
 	}
@@ -202,13 +231,18 @@ func newTransportLifecycleServer(t *testing.T, protocol string, handler http.Han
 	if protocol == "http2" {
 		server.EnableHTTP2 = true
 		server.StartTLS()
+		t.Cleanup(server.Close)
 		original := http.DefaultTransport
-		http.DefaultTransport = server.Client().Transport.(*http.Transport).Clone()
-		t.Cleanup(func() { http.DefaultTransport = original })
+		cloned := server.Client().Transport.(*http.Transport).Clone()
+		http.DefaultTransport = cloned
+		t.Cleanup(func() {
+			cloned.CloseIdleConnections()
+			http.DefaultTransport = original
+		})
 	} else {
 		server.Start()
+		t.Cleanup(server.Close)
 	}
-	t.Cleanup(server.Close)
 	return server, closed
 }
 
@@ -259,8 +293,8 @@ func TestGCSClientsCloseADCTokenTransportsWithEndpoint(t *testing.T) {
 					}
 					cleanup()
 				}
-				waitForPoolClose(t, tokenClosed)
-				waitForPoolClose(t, apiClosed)
+				exporterTestWaitClosed(t, tokenClosed, 3*time.Second, "ADC token connection to close after cleanup")
+				exporterTestWaitClosed(t, apiClosed, 3*time.Second, "GCS API connection to close after cleanup")
 				goleak.VerifyNone(t, baseline)
 			})
 		}

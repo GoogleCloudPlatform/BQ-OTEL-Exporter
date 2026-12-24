@@ -49,6 +49,65 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
+// waitTestValue receives a single value from ch within timeout, failing the
+// test immediately if ch closes without delivering a value or if the timer
+// expires.
+func waitTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
+	t.Helper()
+	v, ok, closed := tryWaitTestValue(ch, timeout)
+	if closed {
+		t.Fatalf("%s channel closed without delivering a value", desc)
+	}
+	if !ok {
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+	return v
+}
+
+// tryWaitTestValue waits up to timeout for a single value from ch using an
+// explicit stopped timer. It distinguishes value receipt (ok=true), a closed
+// empty channel (closed=true), and timeout (ok=false, closed=false).
+func tryWaitTestValue[T any](ch <-chan T, timeout time.Duration) (v T, ok, closed bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok = <-ch:
+		if !ok {
+			var zero T
+			return zero, false, true
+		}
+		return v, true, false
+	case <-timer.C:
+		var zero T
+		return zero, false, false
+	}
+}
+
+// drainTestValue non-fatally waits up to timeout for a background goroutine to
+// deliver its result during cleanup, checking closed-empty vs. timeout without
+// calling t.Fatal inside t.Cleanup.
+func drainTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) {
+	t.Helper()
+	_, ok, closed := tryWaitTestValue(ch, timeout)
+	if closed {
+		t.Errorf("%s channel closed without delivering a value", desc)
+		return
+	}
+	if !ok {
+		t.Errorf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+// unblockFIFOReader opens a POSIX FIFO with O_RDWR and immediately closes it
+// so a goroutine blocked in open(O_RDONLY) unblocks and sees EOF on cleanup
+// without risking a blocking writer open if no reader is waiting.
+func unblockFIFOReader(fifoPath string) {
+	f, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+	if err == nil {
+		_ = f.Close()
+	}
+}
+
 // authorizedUserFile is a syntactically valid credentials file that carries
 // no real secret and is never exchanged for a token by these tests.
 const authorizedUserFile = `{
@@ -432,10 +491,19 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 
 	// A stalling token server: accepts connections but never responds until
 	// the request context is canceled or the server closes.
+	releaseStall := make(chan struct{})
 	stallServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-releaseStall:
+		}
 	}))
-	t.Cleanup(stallServer.Close)
+	closeStallServer := sync.OnceFunc(func() {
+		close(releaseStall)
+		stallServer.CloseClientConnections()
+		stallServer.Close()
+	})
+	t.Cleanup(closeStallServer)
 
 	// external_account credentials pointing at the stalling token endpoint.
 	extAccountFile := fmt.Sprintf(`{
@@ -492,17 +560,29 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 	go func() {
 		done <- e.shutdown(context.Background())
 	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("shutdown error = %v", err)
+	received := false
+	t.Cleanup(func() {
+		if received {
+			return
 		}
-	case <-time.After(3 * time.Second):
-		// Stop the stall server so the goroutine can complete.
-		stallServer.Close()
+		// Unblock any stalled token request and wait for the shutdown
+		// goroutine to exit before leak checks run.
+		closeStallServer()
+		drainTestValue(t, done, exporterTestWaitTimeout, "stalled external-account shutdown goroutine")
+	})
+
+	err, ok, closed := tryWaitTestValue(done, 3*time.Second)
+	if closed {
+		received = true
+		t.Fatal("shutdown channel closed without delivering a result")
+	}
+	if !ok {
 		t.Fatal("shutdown hung waiting for stalled token refresh; " +
 			"WithAuthCredentialsJSON should allow per-call cancellation")
+	}
+	received = true
+	if err != nil {
+		t.Fatalf("shutdown error = %v", err)
 	}
 }
 
@@ -2351,13 +2431,25 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 		}
 		done := make(chan error, 1)
 		go func() { done <- validateGDCHCACertPath(fifoPath) }()
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Fatal("validateGDCHCACertPath(FIFO) = nil, want error")
+		received := false
+		t.Cleanup(func() {
+			if received {
+				return
 			}
-		case <-time.After(3 * time.Second):
+			unblockFIFOReader(fifoPath)
+			drainTestValue(t, done, exporterTestWaitTimeout, "validateGDCHCACertPath(FIFO) goroutine")
+		})
+		err, ok, closed := tryWaitTestValue(done, 3*time.Second)
+		if closed {
+			received = true
+			t.Fatal("validateGDCHCACertPath(FIFO) channel closed without delivering a result")
+		}
+		if !ok {
 			t.Fatal("validateGDCHCACertPath blocked on a FIFO ca_cert_path")
+		}
+		received = true
+		if err == nil {
+			t.Fatal("validateGDCHCACertPath(FIFO) = nil, want error")
 		}
 	})
 
@@ -2422,13 +2514,25 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 				_, cErr := credentialsFileOption(context.Background(), fifoCredPath, nil)
 				done <- cErr
 			}()
-			select {
-			case cErr := <-done:
-				if cErr == nil || !strings.Contains(cErr.Error(), "not a regular file") {
-					t.Fatalf("credentialsFileOption(FIFO) = %v, want non-regular file error", cErr)
+			received := false
+			t.Cleanup(func() {
+				if received {
+					return
 				}
-			case <-time.After(3 * time.Second):
+				unblockFIFOReader(fifoCredPath)
+				drainTestValue(t, done, exporterTestWaitTimeout, "credentialsFileOption(FIFO) goroutine")
+			})
+			cErr, ok, closed := tryWaitTestValue(done, 3*time.Second)
+			if closed {
+				received = true
+				t.Fatal("credentialsFileOption(FIFO) channel closed without delivering a result")
+			}
+			if !ok {
 				t.Fatal("credentialsFileOption blocked on a FIFO credentials.file")
+			}
+			received = true
+			if cErr == nil || !strings.Contains(cErr.Error(), "not a regular file") {
+				t.Fatalf("credentialsFileOption(FIFO) = %v, want non-regular file error", cErr)
 			}
 		})
 	})
