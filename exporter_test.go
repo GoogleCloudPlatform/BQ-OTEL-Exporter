@@ -85,6 +85,44 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
+const exporterTestWaitTimeout = 5 * time.Second
+
+func exporterTestWaitClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+func exporterTestWaitClosedNonFatal(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+func exporterTestWaitRecv[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		var zero T
+		return zero
+	}
+}
+
 type fakeAppender struct {
 	outcome        bqi.AppendOutcome
 	appendFn       func(context.Context, [][]byte) bqi.AppendOutcome
@@ -1718,8 +1756,10 @@ func TestQuarantineOffloadAndAppendShareSingleTimeoutBudget(t *testing.T) {
 			if dl, ok := ctx.Deadline(); ok {
 				uploadBudget = time.Until(dl)
 			}
+			timer := time.NewTimer(25 * time.Millisecond)
+			defer timer.Stop()
 			select {
-			case <-time.After(25 * time.Millisecond):
+			case <-timer.C:
 				return "1", nil
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -1885,8 +1925,10 @@ func TestPushTracesConcurrentOffloadWithinAttemptBudget(t *testing.T) {
 						}
 					}
 					defer inFlight.Add(-1)
+					timer := time.NewTimer(20 * time.Millisecond)
+					defer timer.Stop()
 					select {
-					case <-time.After(20 * time.Millisecond):
+					case <-timer.C:
 						return "1", nil
 					case <-ctx.Done():
 						return "", ctx.Err()
@@ -2537,8 +2579,10 @@ func slowQuarantineStore(calls *atomic.Int32) funcBlobStore {
 	return funcBlobStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 			calls.Add(1)
+			timer := time.NewTimer(250 * time.Millisecond)
+			defer timer.Stop()
 			select {
-			case <-time.After(250 * time.Millisecond):
+			case <-timer.C:
 				return "1", nil
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -5325,11 +5369,13 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 			qClient := &fakeCloser{
 				closeFn: func() error {
 					qClientSawCanceled = lifetimeCtx.Err() != nil
+					timer := time.NewTimer(time.Second)
+					defer timer.Stop()
 					select {
 					case <-lifetimeCtx.Done():
 						record("quarantineClient.Close")
 						return nil
-					case <-time.After(time.Second):
+					case <-timer.C:
 						return errClientBlocked
 					}
 				},
@@ -5337,11 +5383,13 @@ func TestSignalExporterShutdownPropagatesContext(t *testing.T) {
 			primaryClient := &fakeCloser{
 				closeFn: func() error {
 					primaryClientSawCanceled = lifetimeCtx.Err() != nil
+					timer := time.NewTimer(time.Second)
+					defer timer.Stop()
 					select {
 					case <-lifetimeCtx.Done():
 						record("client.Close")
 						return nil
-					case <-time.After(time.Second):
+					case <-timer.C:
 						return errClientBlocked
 					}
 				},
@@ -5481,11 +5529,9 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			firstSendEntered := make(chan struct{})
 			releaseFirstSend := make(chan struct{})
-			var (
-				firstSendOnce   sync.Once
-				releaseSendOnce sync.Once
-			)
-			releaseFirst := func() { releaseSendOnce.Do(func() { close(releaseFirstSend) }) }
+			var firstSendOnce sync.Once
+			releaseFirst := sync.OnceFunc(func() { close(releaseFirstSend) })
+			defer releaseFirst()
 			t.Cleanup(releaseFirst)
 			bqSrv.SetBeforeCommitHook(func(table string, serialized [][]byte) [][]byte {
 				if strings.HasSuffix(table, "/otel_spans") || table == "otel_spans" {
@@ -5535,21 +5581,37 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			}
 
 			firstDone := make(chan error, 1)
+			firstExited := make(chan struct{})
 			go func() {
+				defer close(firstExited)
 				firstDone <- exp.ConsumeTraces(context.Background(), newTestTraces(1))
 			}()
 
-			select {
-			case <-firstSendEntered:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for first send to reach BigQuery fake")
-			}
+			var shutdownStarted atomic.Bool
+			defer func() {
+				releaseFirst()
+				if !shutdownStarted.Load() {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
+					defer shutCancel()
+					_ = exp.Shutdown(shutCtx)
+				}
+				exporterTestWaitClosedNonFatal(t, firstExited, exporterTestWaitTimeout, "first ConsumeTraces goroutine")
+			}()
+
+			exporterTestWaitClosed(t, firstSendEntered, exporterTestWaitTimeout, "first send to reach BigQuery fake")
 
 			shutdownDone := make(chan error, 1)
+			shutdownExited := make(chan struct{})
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer shutdownCancel()
+			shutdownStarted.Store(true)
 			go func() {
+				defer close(shutdownExited)
 				shutdownDone <- exp.Shutdown(shutdownCtx)
+			}()
+			defer func() {
+				releaseFirst()
+				exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "Shutdown goroutine")
 			}()
 
 			// Send concurrent batches while Shutdown is waiting on the stalled
@@ -5568,10 +5630,10 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			releaseFirst()
 
-			if err := <-firstDone; err != nil && consumererror.IsPermanent(err) {
+			if err := exporterTestWaitRecv(t, firstDone, exporterTestWaitTimeout, "first ConsumeTraces result"); err != nil && consumererror.IsPermanent(err) {
 				t.Fatalf("first ConsumeTraces returned permanent error during shutdown: %v", err)
 			}
-			if err := <-shutdownDone; err != nil {
+			if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "Shutdown result"); err != nil {
 				t.Fatalf("Shutdown unexpected error: %v", err)
 			}
 			assertRetryableTraces := func(label string, err error, wantSpans int) {
@@ -5613,6 +5675,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			closeEntered := make(chan struct{})
 			releaseClose := make(chan struct{})
+			closeRelease := sync.OnceFunc(func() { close(releaseClose) })
+			defer closeRelease()
 			primary := &syncAppender{
 				closeContextFn: func(context.Context) error {
 					close(closeEntered)
@@ -5625,10 +5689,16 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			se.quarantine = quarantine
 
 			shutdownDone := make(chan error, 1)
+			shutdownExited := make(chan struct{})
 			go func() {
+				defer close(shutdownExited)
 				shutdownDone <- se.shutdown(context.Background())
 			}()
-			<-closeEntered
+			defer func() {
+				closeRelease()
+				exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "shutdown goroutine")
+			}()
+			exporterTestWaitClosed(t, closeEntered, exporterTestWaitTimeout, "primary Close entry")
 
 			// Batch with 2 valid spans plus 1 invalid (empty trace ID) rejected row.
 			td := newTestTraces(2)
@@ -5636,8 +5706,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			bad.SetName("invalid-zero-trace")
 
 			pushErr := te.pushTraceData(context.Background(), td)
-			close(releaseClose)
-			if err := <-shutdownDone; err != nil {
+			closeRelease()
+			if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "shutdown result"); err != nil {
 				t.Fatalf("shutdown() = %v, want nil", err)
 			}
 			if pushErr == nil {
@@ -5666,6 +5736,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			closeEntered := make(chan struct{})
 			releaseClose := make(chan struct{})
+			closeRelease := sync.OnceFunc(func() { close(releaseClose) })
+			defer closeRelease()
 			primary := &syncAppender{
 				closeContextFn: func(context.Context) error {
 					close(closeEntered)
@@ -5677,10 +5749,16 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			se.quarantine = &syncAppender{}
 
 			shutdownDone := make(chan error, 1)
+			shutdownExited := make(chan struct{})
 			go func() {
+				defer close(shutdownExited)
 				shutdownDone <- se.shutdown(context.Background())
 			}()
-			<-closeEntered
+			defer func() {
+				closeRelease()
+				exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "shutdown goroutine")
+			}()
+			exporterTestWaitClosed(t, closeEntered, exporterTestWaitTimeout, "primary Close entry")
 
 			ld := plog.NewLogs()
 			sl := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
@@ -5691,8 +5769,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			}
 
 			pushErr := le.pushLogData(context.Background(), ld)
-			close(releaseClose)
-			if err := <-shutdownDone; err != nil {
+			closeRelease()
+			if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "shutdown result"); err != nil {
 				t.Fatalf("shutdown() = %v, want nil", err)
 			}
 			if pushErr == nil {
@@ -5718,6 +5796,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			closeEntered := make(chan struct{})
 			releaseClose := make(chan struct{})
+			closeRelease := sync.OnceFunc(func() { close(releaseClose) })
+			defer closeRelease()
 			primary := &syncAppender{
 				closeContextFn: func(context.Context) error {
 					close(closeEntered)
@@ -5729,14 +5809,20 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			se.quarantine = &syncAppender{}
 
 			shutdownDone := make(chan error, 1)
+			shutdownExited := make(chan struct{})
 			go func() {
+				defer close(shutdownExited)
 				shutdownDone <- se.shutdown(context.Background())
 			}()
-			<-closeEntered
+			defer func() {
+				closeRelease()
+				exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "shutdown goroutine")
+			}()
+			exporterTestWaitClosed(t, closeEntered, exporterTestWaitTimeout, "primary Close entry")
 
 			pushErr := me.pushMetricsData(context.Background(), newTestMetrics(2))
-			close(releaseClose)
-			if err := <-shutdownDone; err != nil {
+			closeRelease()
+			if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "shutdown result"); err != nil {
 				t.Fatalf("shutdown() = %v, want nil", err)
 			}
 			if pushErr == nil {
@@ -5776,6 +5862,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 		appendEntered := make(chan struct{})
 		releaseAppend := make(chan struct{})
+		closeRelease := sync.OnceFunc(func() { close(releaseAppend) })
+		defer closeRelease()
 		primary := &syncAppender{
 			appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
 				close(appendEntered)
@@ -5797,23 +5885,35 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 		se.quarantine = quarantine
 
 		pushDone := make(chan error, 1)
+		pushExited := make(chan struct{})
 		go func() {
+			defer close(pushExited)
 			pushDone <- te.pushTraceData(context.Background(), newTestTraces(1))
 		}()
-		<-appendEntered
+		defer func() {
+			closeRelease()
+			exporterTestWaitClosedNonFatal(t, pushExited, exporterTestWaitTimeout, "pushTraceData goroutine")
+		}()
+		exporterTestWaitClosed(t, appendEntered, exporterTestWaitTimeout, "primary Append entry")
 
 		// Shutdown detaches e.writer and e.quarantine while the in-flight push
 		// is still inside primary.Append; once primary returns a RowError, the
 		// push checks quarantine without racing or panicking.
 		shutdownDone := make(chan error, 1)
+		shutdownExited := make(chan struct{})
 		go func() {
+			defer close(shutdownExited)
 			shutdownDone <- se.shutdown(context.Background())
 		}()
-		if err := <-shutdownDone; err != nil {
+		defer func() {
+			closeRelease()
+			exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "shutdown goroutine")
+		}()
+		if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "shutdown result"); err != nil {
 			t.Fatalf("shutdown() = %v, want nil", err)
 		}
-		close(releaseAppend)
-		if err := <-pushDone; err != nil {
+		closeRelease()
+		if err := exporterTestWaitRecv(t, pushDone, exporterTestWaitTimeout, "pushTraceData result"); err != nil {
 			t.Fatalf("pushTraceData() = %v, want nil (all rows rejected as RowError)", err)
 		}
 
@@ -5878,6 +5978,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 
 			appendEntered := make(chan struct{})
 			releaseAppend := make(chan struct{})
+			closeRelease := sync.OnceFunc(func() { close(releaseAppend) })
+			defer closeRelease()
 			primary := &syncAppender{
 				appendFn: func(context.Context, [][]byte) bqi.AppendOutcome {
 					close(appendEntered)
@@ -5899,24 +6001,36 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 			se.quarantine = quarantine
 
 			pushDone := make(chan error, 1)
+			pushExited := make(chan struct{})
 			go func() {
+				defer close(pushExited)
 				pushDone <- push(context.Background())
 			}()
-			<-appendEntered
+			defer func() {
+				closeRelease()
+				exporterTestWaitClosedNonFatal(t, pushExited, exporterTestWaitTimeout, "push goroutine")
+			}()
+			exporterTestWaitClosed(t, appendEntered, exporterTestWaitTimeout, "primary Append entry")
 
 			// Release primary append and start shutdown concurrently without
 			// waiting for either to finish first so activeQuarantine() races
 			// directly against shutdown's writerMu-guarded detach.
 			shutdownDone := make(chan error, 1)
+			shutdownExited := make(chan struct{})
 			go func() {
+				defer close(shutdownExited)
 				shutdownDone <- se.shutdown(context.Background())
 			}()
-			close(releaseAppend)
+			defer func() {
+				closeRelease()
+				exporterTestWaitClosedNonFatal(t, shutdownExited, exporterTestWaitTimeout, "shutdown goroutine")
+			}()
+			closeRelease()
 
-			if err := <-shutdownDone; err != nil {
+			if err := exporterTestWaitRecv(t, shutdownDone, exporterTestWaitTimeout, "shutdown result"); err != nil {
 				t.Fatalf("shutdown() = %v, want nil", err)
 			}
-			if err := <-pushDone; err != nil {
+			if err := exporterTestWaitRecv(t, pushDone, exporterTestWaitTimeout, "push result"); err != nil {
 				t.Fatalf("push() = %v, want nil (all rows rejected as RowError)", err)
 			}
 			if got := quarantine.appended.Load(); got != 0 && got != 1 {
@@ -5964,6 +6078,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 		}
 		encodeEntered := make(chan struct{})
 		releaseEncode := make(chan struct{})
+		closeRelease := sync.OnceFunc(func() { close(releaseEncode) })
+		defer closeRelease()
 		var encodeOnce sync.Once
 		blockingEnc := funcRowEncoder(func(row transform.Row) ([]byte, error) {
 			encodeOnce.Do(func() {
@@ -5996,10 +6112,16 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 		se.quarantine = quarantine
 
 		pushDone := make(chan error, 1)
+		pushExited := make(chan struct{})
 		go func() {
+			defer close(pushExited)
 			pushDone <- te.pushTraceData(context.Background(), newTestTraces(1))
 		}()
-		<-encodeEntered
+		defer func() {
+			closeRelease()
+			exporterTestWaitClosedNonFatal(t, pushExited, exporterTestWaitTimeout, "pushTraceData goroutine")
+		}()
+		exporterTestWaitClosed(t, encodeEntered, exporterTestWaitTimeout, "quarantine Encode entry")
 
 		// Shutdown runs to completion and clears se.quarantine while
 		// pushTraceData is paused inside quarantine encoding, between the
@@ -6007,8 +6129,8 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 		if err := se.shutdown(context.Background()); err != nil {
 			t.Fatalf("shutdown() = %v, want nil", err)
 		}
-		close(releaseEncode)
-		if err := <-pushDone; err != nil {
+		closeRelease()
+		if err := exporterTestWaitRecv(t, pushDone, exporterTestWaitTimeout, "pushTraceData result"); err != nil {
 			t.Fatalf("pushTraceData() = %v, want nil", err)
 		}
 		if quarantine.appended.Load() != 1 {
