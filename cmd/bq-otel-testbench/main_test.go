@@ -23,6 +23,85 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+const testbenchWaitTimeout = 2 * time.Second
+
+type fifoReadResult struct {
+	data []byte
+	err  error
+}
+
+func awaitTestbenchValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		return v, ok
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		var zero T
+		return zero, false
+	}
+}
+
+func drainTestbenchValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case _, ok := <-ch:
+		if !ok {
+			t.Errorf("channel closed while waiting for %s during cleanup", what)
+		}
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+	}
+}
+
+func startFIFOReader(t *testing.T, fifoPath string) (closeWriter func(), read func(what string) fifoReadResult) {
+	t.Helper()
+	// Hold an O_RDWR handle across the run so opening the
+	// reader never blocks and closing rw guarantees EOF.
+	rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
+	}
+	closeRW := sync.OnceFunc(func() {
+		_ = rw.Close()
+	})
+
+	readCh := make(chan fifoReadResult, 1)
+	readStarted := false
+	readDrained := false
+	t.Cleanup(func() {
+		closeRW()
+		if readStarted && !readDrained {
+			drainTestbenchValue(t, readCh, testbenchWaitTimeout, fmt.Sprintf("FIFO %s reader exit", fifoPath))
+		}
+	})
+
+	rf, err := os.Open(fifoPath)
+	if err != nil {
+		t.Fatalf("Open(%s): %v", fifoPath, err)
+	}
+	readStarted = true
+	go func() {
+		defer func() { _ = rf.Close() }()
+		b, readErr := io.ReadAll(rf)
+		readCh <- fifoReadResult{data: b, err: readErr}
+	}()
+
+	return closeRW, func(what string) fifoReadResult {
+		t.Helper()
+		res, ok := awaitTestbenchValue(t, readCh, testbenchWaitTimeout, what)
+		readDrained = true
+		if !ok {
+			t.Fatalf("channel closed while waiting for %s", what)
+		}
+		return res
+	}
+}
+
 func init() {
 	if os.Getenv("GO_WANT_CLI_STARTUP_HELPER") != "1" {
 		return
@@ -1362,32 +1441,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
 			}
 
-			// Hold an O_RDWR handle across the run so opening the
-			// reader never blocks and closing rw guarantees EOF.
-			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
-			if err != nil {
-				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
-			}
-			closeRW := sync.OnceFunc(func() {
-				_ = rw.Close()
-			})
-			defer closeRW()
-
-			rf, err := os.Open(fifoPath)
-			if err != nil {
-				t.Fatalf("Open(%s): %v", fifoPath, err)
-			}
-
-			type readResult struct {
-				data []byte
-				err  error
-			}
-			readCh := make(chan readResult, 1)
-			go func() {
-				defer func() { _ = rf.Close() }()
-				b, readErr := io.ReadAll(rf)
-				readCh <- readResult{data: b, err: readErr}
-			}()
+			closeRW, readFIFO := startFIFOReader(t, fifoPath)
 
 			var stdout, stderr bytes.Buffer
 			runErr := run(ctx, []string{
@@ -1402,12 +1456,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			var res readResult
-			select {
-			case res = <-readCh:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for FIFO %s reader", fifoPath)
-			}
+			res := readFIFO(fmt.Sprintf("FIFO %s reader", fifoPath))
 			if runErr != nil {
 				t.Fatalf("run(-json-out=%s) unexpected error: %v (stderr: %s)", fifoPath, runErr, stderr.String())
 			}
@@ -1450,30 +1499,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
 			}
 
-			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
-			if err != nil {
-				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
-			}
-			closeRW := sync.OnceFunc(func() {
-				_ = rw.Close()
-			})
-			defer closeRW()
-
-			rf, err := os.Open(fifoPath)
-			if err != nil {
-				t.Fatalf("Open(%s): %v", fifoPath, err)
-			}
-
-			type readResult struct {
-				data []byte
-				err  error
-			}
-			readCh := make(chan readResult, 1)
-			go func() {
-				defer func() { _ = rf.Close() }()
-				b, readErr := io.ReadAll(rf)
-				readCh <- readResult{data: b, err: readErr}
-			}()
+			closeRW, readFIFO := startFIFOReader(t, fifoPath)
 
 			var stdout, stderr bytes.Buffer
 			code := runArgs(ctx, []string{
@@ -1490,12 +1516,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			var res readResult
-			select {
-			case res = <-readCh:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for FIFO %s reader after failed run", fifoPath)
-			}
+			res := readFIFO(fmt.Sprintf("FIFO %s reader after failed run", fifoPath))
 			if code != 1 {
 				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
 			}
@@ -1536,30 +1557,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 				t.Fatalf("mkfifo %s: %v (%s)", fifoPath, err, string(out))
 			}
 
-			rw, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
-			if err != nil {
-				t.Fatalf("OpenFile(%s, O_RDWR): %v", fifoPath, err)
-			}
-			closeRW := sync.OnceFunc(func() {
-				_ = rw.Close()
-			})
-			defer closeRW()
-
-			rf, err := os.Open(fifoPath)
-			if err != nil {
-				t.Fatalf("Open(%s): %v", fifoPath, err)
-			}
-
-			type readResult struct {
-				data []byte
-				err  error
-			}
-			readCh := make(chan readResult, 1)
-			go func() {
-				defer func() { _ = rf.Close() }()
-				b, readErr := io.ReadAll(rf)
-				readCh <- readResult{data: b, err: readErr}
-			}()
+			closeRW, readFIFO := startFIFOReader(t, fifoPath)
 
 			var stdout, stderr bytes.Buffer
 			code := runArgs(ctx, []string{
@@ -1568,12 +1566,7 @@ func TestCLIJSONOutAtomicOverwriteAndPermissions(t *testing.T) {
 			}, &stdout, &stderr)
 			closeRW()
 
-			var res readResult
-			select {
-			case res = <-readCh:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("timed out waiting for FIFO %s reader after early failure", fifoPath)
-			}
+			res := readFIFO(fmt.Sprintf("FIFO %s reader after early failure", fifoPath))
 			if code != 2 {
 				t.Fatalf("runArgs() = %d, want 2 (stderr=%q)", code, stderr.String())
 			}

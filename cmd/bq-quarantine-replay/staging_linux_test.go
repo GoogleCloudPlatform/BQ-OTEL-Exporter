@@ -761,6 +761,49 @@ func TestCLIRestrictiveUmask0222Preserves0600AndWritesMultipleRecords(t *testing
 	})
 }
 
+const stagingLinuxWaitTimeout = 2 * time.Second
+
+func unblockFIFO(path string) {
+	if rf, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0); err == nil {
+		_ = rf.Close()
+	}
+}
+
+func receiveLinuxValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("channel closed while waiting for %s", what)
+		}
+		return v, true
+	case <-timer.C:
+		var zero T
+		return zero, false
+	}
+}
+
+func drainLinuxValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Errorf("channel closed while waiting for %s during cleanup", what)
+			var zero T
+			return zero, false
+		}
+		return v, true
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+		var zero T
+		return zero, false
+	}
+}
+
 func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 	makeTraces := func(name string) ptrace.Traces {
 		td := ptrace.NewTraces()
@@ -782,7 +825,12 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 			t.Fatal(err)
 		}
 		w := newDeferredTruncateFile(origFile)
-		t.Cleanup(func() { _ = w.Close() })
+		exportDone := true
+		t.Cleanup(func() {
+			if exportDone {
+				_ = w.Close()
+			}
+		})
 
 		var stagedPath string
 		var removedPath string
@@ -836,21 +884,20 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 
 		sink := quarantinereplay.NewJSONWriterSink(w)
 		done := make(chan error, 1)
+		exportDone = false
 		go func() {
 			done <- sink.ExportTraces(t.Context(), makeTraces("fifo-swap"))
 		}()
 
-		var exportErr error
-		select {
-		case exportErr = <-done:
-		case <-time.After(2 * time.Second):
+		exportErr, ok := receiveLinuxValue(t, done, stagingLinuxWaitTimeout, "ExportTraces on swapped-in FIFO")
+		if !ok {
 			// Unblock any wedged writer on the FIFO so test teardown does not leak goroutines.
-			if rf, oerr := os.OpenFile(outPath, os.O_RDONLY|unix.O_NONBLOCK, 0); oerr == nil {
-				_ = rf.Close()
-			}
-			exportErr = <-done
-			t.Fatalf("ExportTraces blocked on swapped-in FIFO without reader (err=%v)", exportErr)
+			unblockFIFO(outPath)
+			unblockedErr, drained := drainLinuxValue(t, done, stagingLinuxWaitTimeout, "ExportTraces unblock")
+			exportDone = drained
+			t.Fatalf("ExportTraces blocked on swapped-in FIFO without reader (drained=%v, err=%v)", drained, unblockedErr)
 		}
+		exportDone = true
 
 		if exportErr == nil || !strings.Contains(exportErr.Error(), "changed identity before commit") {
 			t.Fatalf("ExportTraces() = %v, want changed identity before commit", exportErr)
@@ -890,15 +937,14 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 			done <- reopenRes{f: f, err: err}
 		}()
 
-		var res reopenRes
-		select {
-		case res = <-done:
-		case <-time.After(2 * time.Second):
-			if rf, oerr := os.OpenFile(fifoNoReader, os.O_RDONLY|unix.O_NONBLOCK, 0); oerr == nil {
-				_ = rf.Close()
+		res, ok := receiveLinuxValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile on FIFO without reader")
+		if !ok {
+			unblockFIFO(fifoNoReader)
+			unblocked, drained := drainLinuxValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile unblock")
+			if drained && unblocked.f != nil {
+				_ = unblocked.f.Close()
 			}
-			<-done
-			t.Fatal("reopenPlatformOutputFile blocked on FIFO without reader")
+			t.Fatalf("reopenPlatformOutputFile blocked on FIFO without reader (drained=%v, err=%v)", drained, unblocked.err)
 		}
 		if res.f != nil {
 			_ = res.f.Close()
