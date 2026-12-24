@@ -25,16 +25,24 @@ func runFIFOGuarded[T any](t *testing.T, fifoPath string, deadline time.Duration
 	go func() {
 		ch <- fn()
 	}()
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
 	select {
 	case res := <-ch:
 		return res
-	case <-time.After(deadline):
+	case <-timer.C:
 		// Unblock a goroutine stuck in blocking open(2) on the writer-less FIFO
 		// so the test fails cleanly instead of hanging until the global timeout.
 		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_ = w.Close()
 		}
-		<-ch
+		drainTimer := time.NewTimer(testWaitTimeout)
+		defer drainTimer.Stop()
+		select {
+		case <-ch:
+		case <-drainTimer.C:
+			t.Fatalf("operation on FIFO %q blocked past %v and did not exit within %v after unblocking", fifoPath, deadline, testWaitTimeout)
+		}
 		t.Fatalf("operation on FIFO %q blocked past %v", fifoPath, deadline)
 		var zero T
 		return zero
