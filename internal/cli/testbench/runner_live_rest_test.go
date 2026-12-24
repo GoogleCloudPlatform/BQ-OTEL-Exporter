@@ -1566,13 +1566,49 @@ func TestRunRedactsAdminEndpointUserinfoAndURLOnErrorsAndCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 
-	// Allocate and immediately close an ephemeral TCP listener so connections fail deterministically.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	// Keep a loopback TCP listener bound for the lifetime of the test, drain
+	// each HTTP/1.1 request's headers under a 500ms read deadline so closing
+	// sends a clean TCP FIN rather than an abortive RST, and write non-HTTP
+	// bytes so requests fail immediately with a non-retryable *url.Error
+	// without a listen-then-close port-reclaim TOCTOU race.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
+		t.Fatalf("lc.Listen: %v", err)
 	}
 	closedAddr := ln.Addr().String()
-	_ = ln.Close()
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		const maxHeaderBytes = 16 << 10
+		var chunk [1024]byte
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			var reqHdr []byte
+			for len(reqHdr) < maxHeaderBytes {
+				n, rErr := conn.Read(chunk[:min(len(chunk), maxHeaderBytes-len(reqHdr))])
+				if n > 0 {
+					reqHdr = append(reqHdr, chunk[:n]...)
+					if bytes.Contains(reqHdr, []byte("\r\n\r\n")) {
+						break
+					}
+				}
+				if rErr != nil {
+					break
+				}
+			}
+			_, _ = conn.Write([]byte("not-http\r\n"))
+			_ = conn.Close()
+		}
+	}()
+	defer func() {
+		_ = ln.Close()
+		drainTestbenchSignal(t, acceptDone, 2*time.Second, "rejecting loopback listener accept loop")
+	}()
 	closedAdminURL := fmt.Sprintf("http://%s:%s@%s/bigquery/v2/?token=%s", secretUser, secretPass, closedAddr, secretToken)
 
 	// Case 1: ModeCollector + Run with userinfo/query admin_url pointing at closed loopback port.
@@ -1623,19 +1659,19 @@ service:
 		BatchSize:          2,
 		Duration:           200 * time.Millisecond,
 	})
-	if closedRunErr == nil || !strings.Contains(closedRunErr.Error(), "checking whether dataset test-proj.") {
-		t.Fatalf("Run(closed admin_url) error = %v, want sanitized dataset check error", closedRunErr)
+	if closedRunErr == nil || !strings.Contains(closedRunErr.Error(), "checking whether dataset test-proj.") || errors.Is(closedRunErr, context.DeadlineExceeded) {
+		t.Fatalf("Run(closed admin_url) error = %v, want immediate sanitized transport dataset check error", closedRunErr)
 	}
 	assertNoLeak(t, "Run(closed admin_url) err", closedRunErr.Error(),
 		secretUser, secretPass, secretToken, closedAddr, closedAdminURL, "http://")
 
-	// Direct DeleteDatasetWithContents against the closed userinfo URL must also redact URL/userinfo/port.
+	// Direct DeleteDatasetWithContents against the rejecting userinfo URL must also redact URL/userinfo/port.
 	delClosedCtx, cancelDelClosed := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancelDelClosed()
 	delClosedErr := DeleteDatasetWithContents(delClosedCtx, "test-proj", "ephemeral_ds_closed",
 		option.WithEndpoint(closedAdminURL), option.WithoutAuthentication())
-	if delClosedErr == nil || !strings.Contains(delClosedErr.Error(), "deleting dataset test-proj.ephemeral_ds_closed") {
-		t.Fatalf("DeleteDatasetWithContents(closed admin_url) = %v, want sanitized deleting dataset error", delClosedErr)
+	if delClosedErr == nil || !strings.Contains(delClosedErr.Error(), "deleting dataset test-proj.ephemeral_ds_closed") || errors.Is(delClosedErr, context.DeadlineExceeded) {
+		t.Fatalf("DeleteDatasetWithContents(closed admin_url) = %v, want immediate sanitized transport deleting dataset error", delClosedErr)
 	}
 	assertNoLeak(t, "DeleteDatasetWithContents(closed admin_url) err", delClosedErr.Error(),
 		secretUser, secretPass, secretToken, closedAddr, closedAdminURL, "http://")
@@ -1682,14 +1718,33 @@ service:
 		var buf bytes.Buffer
 		doneCh := make(chan struct{})
 		go func() {
+			defer close(doneCh)
 			_, _ = io.Copy(&buf, rPipe)
-			close(doneCh)
+		}()
+		restoreWrite := sync.OnceFunc(func() {
+			os.Stderr = origStderr
+			_ = wPipe.Close()
+		})
+		closeRead := sync.OnceFunc(func() {
+			_ = rPipe.Close()
+		})
+		defer func() {
+			restoreWrite()
+			closeRead()
+			drainTestbenchSignal(t, doneCh, 2*time.Second, "stderr pipe capture cleanup")
 		}()
 		fnErr := fn()
-		_ = wPipe.Close()
-		os.Stderr = origStderr
-		<-doneCh
-		_ = rPipe.Close()
+		restoreWrite()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-doneCh:
+		case <-timer.C:
+			closeRead()
+			drainTestbenchSignal(t, doneCh, 2*time.Second, "stderr pipe capture after read-end close")
+			t.Fatalf("timed out after %s waiting for stderr pipe capture", 5*time.Second)
+		}
+		closeRead()
 		return buf.String(), fnErr
 	}
 
@@ -4240,7 +4295,9 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 				t.Skipf("mkfifo unavailable: %v", lookErr)
 			}
 			fifoCAPath := filepath.Join(t.TempDir(), "secret-fifo-ca.pem")
-			if err := exec.Command(mkfifoBin, fifoCAPath).Run(); err != nil {
+			mkfifoCtx, mkfifoCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer mkfifoCancel()
+			if err := exec.CommandContext(mkfifoCtx, mkfifoBin, fifoCAPath).Run(); err != nil {
 				t.Fatalf("mkfifo(%s): %v", fifoCAPath, err)
 			}
 			fifoCAJSON, err := json.Marshal(map[string]any{
@@ -4259,28 +4316,24 @@ func TestLiveRESTGDCHAndSTSAudience(t *testing.T) {
 
 			done := make(chan error, 2)
 			go func() {
-				_, _, e1 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+				_, _, e1 := buildLiveRESTClientOptions(t.Context(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
 					JSON:        configopaque.String(fifoCAJSON),
 					STSAudience: stsAudience,
 				})
 				done <- e1
-				_, _, e2 := buildLiveRESTClientOptions(context.Background(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
+				_, _, e2 := buildLiveRESTClientOptions(t.Context(), RunnerConfig{Mode: ModeLive}, "", &bigqueryexporter.CredentialsConfig{
 					File: fifoCAPath,
 				})
 				done <- e2
 			}()
 
 			for idx, wantSub := range []string{"invalid or rejected credentials", "reading credentials.file: not a regular file"} {
-				select {
-				case fErr := <-done:
-					if fErr == nil || !strings.Contains(fErr.Error(), wantSub) {
-						t.Fatalf("FIFO case %d error = %v, want %q", idx, fErr, wantSub)
-					}
-					if strings.Contains(fErr.Error(), "secret-fifo-ca") {
-						t.Fatalf("FIFO case %d error %q leaked path", idx, fErr.Error())
-					}
-				case <-time.After(3 * time.Second):
-					t.Fatalf("buildLiveRESTClientOptions blocked on named pipe (case %d)", idx)
+				fErr := awaitTestbenchValue(t, done, 3*time.Second, fmt.Sprintf("buildLiveRESTClientOptions on named pipe (case %d)", idx))
+				if fErr == nil || !strings.Contains(fErr.Error(), wantSub) {
+					t.Fatalf("FIFO case %d error = %v, want %q", idx, fErr, wantSub)
+				}
+				if strings.Contains(fErr.Error(), "secret-fifo-ca") {
+					t.Fatalf("FIFO case %d error %q leaked path", idx, fErr.Error())
 				}
 			}
 		})

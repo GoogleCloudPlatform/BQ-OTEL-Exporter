@@ -1318,7 +1318,9 @@ func TestFormatCollectorExitErrAndZeroExitSubprocess(t *testing.T) {
 	startExit0Helper := func(t *testing.T) (<-chan struct{}, *error, *diagredact.BoundedDiagBuffer) {
 		t.Helper()
 		d := &diagredact.BoundedDiagBuffer{}
-		cmd := exec.Command(os.Args[0], "-test.run=^TestFormatCollectorExitErrAndZeroExitSubprocess$")
+		cmdCtx, cmdCancel := context.WithCancel(t.Context())
+		defer cmdCancel()
+		cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^TestFormatCollectorExitErrAndZeroExitSubprocess$")
 		cmd.Env = append(os.Environ(), "GO_WANT_COLLECTOR_HELPER=exit0")
 		cmd.Stdout = d
 		cmd.Stderr = d
@@ -1331,19 +1333,20 @@ func TestFormatCollectorExitErrAndZeroExitSubprocess(t *testing.T) {
 			waitErr = cmd.Wait()
 			close(doneCh)
 		}()
-		<-doneCh
+		awaitSubprocessDone(t, cmd, cmdCancel, doneCh, 10*time.Second, "exit0 helper subprocess")
 		return doneCh, &waitErr, d
 	}
 
-	ctx := context.Background()
-	deadLis, deadAddrLis, err := reserveLoopbackAddr(ctx)
-	if err != nil {
-		t.Fatalf("reserveLoopbackAddr: %v", err)
-	}
-	_ = deadLis.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	unreadySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unreadySrv.Close()
+	unreadyAddr := unreadySrv.Listener.Addr().String()
 
 	doneCh1, waitErr1, diag1 := startExit0Helper(t)
-	readyErr := waitCollectorReady(ctx, doneCh1, waitErr1, diag1, deadAddrLis, "", "", deadAddrLis, false)
+	readyErr := waitCollectorReady(ctx, doneCh1, waitErr1, diag1, unreadyAddr, "/healthz", "", unreadyAddr, true)
 	if readyErr == nil || strings.Contains(readyErr.Error(), "%!w") || !strings.Contains(readyErr.Error(), "exit status 0") {
 		t.Fatalf("waitCollectorReady zero-exit error = %v, want clean exit status 0 without %%!w", readyErr)
 	}
@@ -4400,7 +4403,9 @@ service:
 
 func TestStopCollectorProcessAndPostDrainChildErrorExit(t *testing.T) {
 	t.Run("AlreadyExitedProcessReturnsKilledFalse", func(t *testing.T) {
-		cmd := exec.Command(os.Args[0], "-test.run=^$")
+		cmdCtx, cmdCancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cmdCancel()
+		cmd := exec.CommandContext(cmdCtx, os.Args[0], "-test.run=^$")
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("cmd.Start: %v", err)
 		}
@@ -4414,7 +4419,9 @@ func TestStopCollectorProcessAndPostDrainChildErrorExit(t *testing.T) {
 
 	t.Run("AlreadyExitedNonZeroChildSurfacesExitError", func(t *testing.T) {
 		diag := &diagredact.BoundedDiagBuffer{}
-		cmd := exec.Command(os.Args[0])
+		cmdCtx, cmdCancel := context.WithCancel(t.Context())
+		defer cmdCancel()
+		cmd := exec.CommandContext(cmdCtx, os.Args[0])
 		cmd.Env = append(os.Environ(), "GO_WANT_FAKE_COLLECTOR=exit_immediately_code3")
 		cmd.Stdout = diag
 		cmd.Stderr = diag
@@ -4427,7 +4434,7 @@ func TestStopCollectorProcessAndPostDrainChildErrorExit(t *testing.T) {
 			waitErr = cmd.Wait()
 			close(doneCh)
 		}()
-		<-doneCh
+		awaitSubprocessDone(t, cmd, cmdCancel, doneCh, 10*time.Second, "exit_immediately_code3 helper subprocess")
 
 		childDone, err := finalizeCollectorShutdown(cmd.Process, doneCh, &waitErr, nil, diag)
 		if !childDone {
