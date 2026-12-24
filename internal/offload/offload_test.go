@@ -5364,19 +5364,31 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					}
 				}
 
-				t.Run("closed_listener_post", func(t *testing.T) {
-					ln, err := net.Listen("tcp", "127.0.0.1:0")
-					if err != nil {
-						t.Fatalf("net.Listen: %v", err)
+				refusedDialErr := func(network string, addr net.Addr) error {
+					return &net.OpError{
+						Op:   "dial",
+						Net:  network,
+						Addr: addr,
+						Err:  errors.New("connect: connection refused"),
 					}
-					addr := ln.Addr().String()
+				}
+
+				t.Run("closed_listener_post", func(t *testing.T) {
+					tcpAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 43123}
+					addr := tcpAddr.String()
 					host, port, err := net.SplitHostPort(addr)
 					if err != nil {
 						t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
 					}
-					_ = ln.Close()
 
-					tr := &http.Transport{DisableKeepAlives: true}
+					var dialRefusals atomic.Int32
+					tr := &http.Transport{
+						DisableKeepAlives: true,
+						DialContext: func(_ context.Context, network, _ string) (net.Conn, error) {
+							dialRefusals.Add(1)
+							return nil, refusedDialErr(network, tcpAddr)
+						},
+					}
 					t.Cleanup(tr.CloseIdleConnections)
 					ep := fmt.Sprintf("http://%s/%s?%s=%s", addr, pathMarker, qKeyMarker, qValMarker)
 					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(&http.Client{Transport: tr}))
@@ -5386,6 +5398,9 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					t.Cleanup(func() { _ = store.Close() })
 
 					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
+					if dialRefusals.Load() == 0 {
+						t.Fatal("expected injected DialContext refusal to be invoked")
+					}
 					assertRedactedNetErr(t, err, "uploading object to GCS: HTTP transport error", false,
 						[]string{addr, host, port, "dial tcp", "connection refused"})
 				})
@@ -5395,7 +5410,8 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					if err != nil {
 						t.Fatalf("net.Listen: %v", err)
 					}
-					addr := ln.Addr().String()
+					tcpAddr := ln.Addr()
+					addr := tcpAddr.String()
 					host, port, err := net.SplitHostPort(addr)
 					if err != nil {
 						t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
@@ -5438,14 +5454,27 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 						if strings.HasPrefix(strings.TrimSpace(reqLine), http.MethodPost+" ") {
 							sawPost.Store(true)
 						}
-						// Close the listener before responding so the subsequent
-						// metadata GET reliably hits a closed port.
-						_ = ln.Close()
+						// Keep ln bound until t.Cleanup; DialContext deterministically
+						// refuses the follow-up metadata GET without freeing the port.
 						body := `{"error":{"code":412}}`
 						_, _ = fmt.Fprintf(conn, "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 					}()
 
-					tr := &http.Transport{DisableKeepAlives: true}
+					var (
+						dialCount    atomic.Int32
+						dialRefusals atomic.Int32
+					)
+					dialer := &net.Dialer{Timeout: 5 * time.Second}
+					tr := &http.Transport{
+						DisableKeepAlives: true,
+						DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+							if dialCount.Add(1) > 1 {
+								dialRefusals.Add(1)
+								return nil, refusedDialErr(network, tcpAddr)
+							}
+							return dialer.DialContext(ctx, network, address)
+						},
+					}
 					t.Cleanup(tr.CloseIdleConnections)
 					ep := fmt.Sprintf("http://%s/%s?%s=%s", addr, pathMarker, qKeyMarker, qValMarker)
 					store, err := NewGCSBlobStore(t.Context(), option.WithEndpoint(ep), option.WithHTTPClient(&http.Client{Transport: tr}))
@@ -5457,6 +5486,9 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					_, err = store.WriteObjectWithMetadata(t.Context(), bucketMarker, objectMarker, "text/plain", payload)
 					if !sawPost.Load() {
 						t.Fatal("server never observed initial POST request")
+					}
+					if dialRefusals.Load() == 0 {
+						t.Fatal("expected injected DialContext refusal on metadata GET")
 					}
 					assertRedactedNetErr(t, err, "fetching existing GCS object metadata: HTTP transport error", false,
 						[]string{addr, host, port, "dial tcp", "connection refused"})
