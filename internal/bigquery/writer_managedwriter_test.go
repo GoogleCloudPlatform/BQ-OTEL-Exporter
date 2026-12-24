@@ -180,6 +180,9 @@ func newManagedWriterUnderTest(
 		defer close(served)
 		_ = server.Serve(lis)
 	}()
+	t.Cleanup(func() {
+		stopServerBounded(t, server, served)
+	})
 	conn, err := grpc.NewClient("passthrough:///storage-write-fake",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return lis.DialContext(ctx)
@@ -188,7 +191,11 @@ func newManagedWriterUnderTest(
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+	})
 	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	t.Cleanup(cancelLifetime)
 	client, err := managedwriter.NewClient(lifetimeCtx, "p",
 		option.WithGRPCConn(conn), option.WithoutAuthentication())
 	if err != nil {
@@ -212,14 +219,11 @@ func newManagedWriterUnderTest(
 		TraceID:             "writer-test",
 		Observer:            observer,
 	})
-	// Mirrors signalExporter.shutdown: writer, then client, then lifetime.
+	// Mirrors signalExporter.shutdown: writer, then client, then lifetime,
+	// then conn and server (registered earlier, so LIFO runs them last).
 	t.Cleanup(func() {
-		_ = w.Close()
+		closeManagedWriterBounded(t, w)
 		_ = client.Close()
-		cancelLifetime()
-		_ = conn.Close()
-		server.Stop()
-		<-served
 	})
 	return w, backend, observer
 }
@@ -242,28 +246,46 @@ func rowsOf(n int) [][]byte {
 
 func waitForBackendRequests(t *testing.T, f *storageWriteFake, want int) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if _, requests, _ := f.counts(); requests >= want {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		select {
+		case <-timer.C:
+			_, requests, _ := f.counts()
+			if requests >= want {
+				return
+			}
+			t.Fatalf("backend received %d requests, want %d", requests, want)
+		case <-ticker.C:
+		}
 	}
-	_, requests, _ := f.counts()
-	t.Fatalf("backend received %d requests, want %d", requests, want)
 }
 
 func waitForZeroGauges(t *testing.T, o *fakeObserver) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if inflight, unresolved, _, _, _ := o.snapshot(); inflight == 0 && unresolved == 0 {
 			return
 		}
-		time.Sleep(time.Millisecond)
+		select {
+		case <-timer.C:
+			inflight, unresolved, _, _, _ := o.snapshot()
+			if inflight == 0 && unresolved == 0 {
+				return
+			}
+			t.Fatalf("inflight=%d unresolved=%d, want both gauges back at zero", inflight, unresolved)
+		case <-ticker.C:
+		}
 	}
-	inflight, unresolved, _, _, _ := o.snapshot()
-	t.Fatalf("inflight=%d unresolved=%d, want both gauges back at zero", inflight, unresolved)
 }
 
 // Before the fix, the stream retained the first attempt's context: once that
@@ -318,25 +340,38 @@ func TestTenSendersRecoverFromWedgedEightSlotConnection(t *testing.T) {
 	backend.setMode(fakeNoACK)
 	const senders = 10
 	outcomes := make(chan AppendOutcome, senders)
+	received := 0
 	for range senders {
 		go func() { outcomes <- appendWithin(w, 300*time.Millisecond, rowsOf(1)) }()
 	}
+	defer func() {
+		if received >= senders {
+			return
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for ; received < senders; received++ {
+			select {
+			case <-outcomes:
+			case <-timer.C:
+				t.Errorf("timed out draining remaining %d sender outcomes", senders-received)
+				return
+			}
+		}
+	}()
 	uncertain, preDispatch := 0, 0
 	for range senders {
-		select {
-		case out := <-outcomes:
-			switch {
-			case out.Err == nil:
-				t.Fatal("an append on a connection that never acknowledges reported success")
-			case out.Verdict.Class == Uncertain && out.Verdict.Label == LabelUncertainAck:
-				uncertain++
-			case out.Verdict.Class == Retryable:
-				preDispatch++
-			default:
-				t.Fatalf("unexpected verdict %s/%s: %v", out.Verdict.Class, out.Verdict.Label, out.Err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("a sender did not return after its attempt deadline")
+		out := awaitWriterValueTimeout(t, outcomes, 5*time.Second, "sender outcome after attempt deadline")
+		received++
+		switch {
+		case out.Err == nil:
+			t.Fatal("an append on a connection that never acknowledges reported success")
+		case out.Verdict.Class == Uncertain && out.Verdict.Label == LabelUncertainAck:
+			uncertain++
+		case out.Verdict.Class == Retryable:
+			preDispatch++
+		default:
+			t.Fatalf("unexpected verdict %s/%s: %v", out.Verdict.Class, out.Verdict.Label, out.Err)
 		}
 	}
 	if uncertain != 8 || preDispatch != 2 {
@@ -500,22 +535,30 @@ func TestRetiredGenerationOutcomesAreUncertain(t *testing.T) {
 	}
 
 	backend.setMode(fakeNoACK)
+	siblingCtx, cancelSibling := context.WithTimeout(context.Background(), 10*time.Second)
 	sibling := make(chan AppendOutcome, 1)
-	go func() { sibling <- appendWithin(w, 10*time.Second, rowsOf(1)) }()
+	siblingDrained := false
+	go func() {
+		defer cancelSibling()
+		sibling <- w.Append(siblingCtx, rowsOf(1))
+	}()
+	defer func() {
+		cancelSibling()
+		if !siblingDrained {
+			_, _ = drainWriterValue(t, sibling, "sibling append on retired generation")
+		}
+	}()
 	waitForBackendRequests(t, backend, 2)
 
 	// This attempt expires after dispatch and retires the shared generation.
 	if out := appendWithin(w, 150*time.Millisecond, rowsOf(1)); out.Verdict.Label != LabelUncertainAck {
 		t.Fatalf("expired attempt = %s/%s (%v), want uncertain_ack", out.Verdict.Class, out.Verdict.Label, out.Err)
 	}
-	select {
-	case out := <-sibling:
-		if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
-			t.Fatalf("sibling on the retired generation = %s/%s (%v), want uncertain/%s",
-				out.Verdict.Class, out.Verdict.Label, out.Err, LabelUncertainAck)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("sibling append did not finish after its generation was retired")
+	out := awaitWriterValueTimeout(t, sibling, 5*time.Second, "sibling append after generation retirement")
+	siblingDrained = true
+	if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
+		t.Fatalf("sibling on the retired generation = %s/%s (%v), want uncertain/%s",
+			out.Verdict.Class, out.Verdict.Label, out.Err, LabelUncertainAck)
 	}
 	// Only the expired attempt timed out; the sibling's attempt was still live.
 	if _, _, _, timeouts, retirements := observer.snapshot(); timeouts != 1 || retirements != 1 {
@@ -539,28 +582,37 @@ func TestShutdownLabelsAppendInFlightOnManagedStream(t *testing.T) {
 	}
 
 	backend.setMode(fakeNoACK)
+	inflightCtx, cancelInflight := context.WithTimeout(context.Background(), 10*time.Second)
 	inflight := make(chan AppendOutcome, 1)
-	go func() { inflight <- appendWithin(w, 10*time.Second, rowsOf(1)) }()
+	inflightDrained := false
+	go func() { inflight <- w.Append(inflightCtx, rowsOf(1)) }()
+	defer func() {
+		cancelInflight()
+		if !inflightDrained {
+			_, _ = drainWriterValue(t, inflight, "append in flight at shutdown")
+		}
+	}()
 	waitForBackendRequests(t, backend, 2)
 
 	closed := make(chan error, 1)
+	closedDrained := false
 	go func() { closed <- w.Close() }()
-	select {
-	case out := <-inflight:
-		if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelShutdown {
-			t.Fatalf("append in flight at shutdown = %s/%s (%v), want uncertain/%s",
-				out.Verdict.Class, out.Verdict.Label, out.Err, LabelShutdown)
+	defer func() {
+		cancelInflight()
+		if !closedDrained {
+			_, _ = drainWriterValue(t, closed, "writer Close during shutdown")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("append in flight did not finish after the writer closed")
+	}()
+	out := awaitWriterValueTimeout(t, inflight, 5*time.Second, "append in flight after writer closed")
+	inflightDrained = true
+	if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelShutdown {
+		t.Fatalf("append in flight at shutdown = %s/%s (%v), want uncertain/%s",
+			out.Verdict.Class, out.Verdict.Label, out.Err, LabelShutdown)
 	}
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Fatalf("Close returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not return")
+	err := awaitWriterValueTimeout(t, closed, 5*time.Second, "writer Close")
+	closedDrained = true
+	if err != nil {
+		t.Fatalf("Close returned %v", err)
 	}
 }
 
@@ -611,7 +663,9 @@ func TestConcurrentAppendRetirementAndShutdownOnManagedStream(t *testing.T) {
 
 	var permanent atomic.Int32
 	stop := make(chan struct{})
+	stopWorkers := sync.OnceFunc(func() { close(stop) })
 	var workers sync.WaitGroup
+	workersStopped := false
 	for i := range 8 {
 		workers.Add(1)
 		go func(seed int64) {
@@ -630,6 +684,12 @@ func TestConcurrentAppendRetirementAndShutdownOnManagedStream(t *testing.T) {
 			}
 		}(int64(i))
 	}
+	defer func() {
+		stopWorkers()
+		if !workersStopped {
+			drainProbeWaitGroup(t, &workers, 10*time.Second, "concurrent append workers")
+		}
+	}()
 
 	r := rand.New(rand.NewSource(99))
 	modes := []fakeMode{fakeAck, fakeNoACK, fakeAck, fakeFailOnce}
@@ -647,23 +707,22 @@ func TestConcurrentAppendRetirementAndShutdownOnManagedStream(t *testing.T) {
 	}
 
 	closed := make(chan error, 1)
+	closeDrained := false
 	go func() { closed <- w.Close() }()
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Errorf("Close returned %v", err)
+	defer func() {
+		stopWorkers()
+		if !closeDrained {
+			_, _ = drainWriterValue(t, closed, "writer Close with concurrent appends")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close deadlocked with concurrent appends")
+	}()
+	err := awaitWriterValueTimeout(t, closed, 10*time.Second, "writer Close with concurrent appends")
+	closeDrained = true
+	if err != nil {
+		t.Errorf("Close returned %v", err)
 	}
-	close(stop)
-	stopped := make(chan struct{})
-	go func() { workers.Wait(); close(stopped) }()
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("appends did not return after Close")
-	}
+	stopWorkers()
+	awaitProbeWaitGroup(t, &workers, 10*time.Second, "concurrent append workers after Close")
+	workersStopped = true
 
 	if n := violations.Load(); n != 0 {
 		t.Fatalf("the current stream generation was closed %d times", n)
@@ -691,7 +750,9 @@ func newMultiplexedClientUnderTest(
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = conn.Close() })
 	lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+	t.Cleanup(cancelLifetime)
 	client, err := managedwriter.NewClient(lifetimeCtx, "p",
 		option.WithGRPCConn(conn),
 		option.WithoutAuthentication(),
@@ -704,8 +765,6 @@ func newMultiplexedClientUnderTest(
 	}
 	t.Cleanup(func() {
 		_ = client.Close()
-		cancelLifetime()
-		_ = conn.Close()
 	})
 	return client
 }
@@ -738,8 +797,7 @@ func TestManagedWriterMultiplexingByteBudgetBlocksSecondSendWhenUnacked(t *testi
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	client := newMultiplexedClientUnderTest(t, lis, 100, 1500)
@@ -751,28 +809,27 @@ func TestManagedWriterMultiplexingByteBudgetBlocksSecondSendWhenUnacked(t *testi
 		MaxInflightBytes:    1500,
 		TraceID:             "writer-test",
 	})
-	t.Cleanup(func() { _ = w.Close() })
+	t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 
 	row1000 := make([]byte, 1000)
 	row1000[0] = 0x0a
 	row1000[1] = 0xe4
 	row1000[2] = 0x07
 
+	firstCtx, cancelFirst := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	firstDone := make(chan AppendOutcome, 1)
+	firstDrained := false
 	go func() {
-		firstDone <- appendWithin(w, 400*time.Millisecond, [][]byte{row1000})
+		firstDone <- w.Append(firstCtx, [][]byte{row1000})
+	}()
+	defer func() {
+		cancelFirst()
+		if !firstDrained {
+			_, _ = drainWriterValue(t, firstDone, "first multiplexed append")
+		}
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if _, reqs, _ := backend.counts(); reqs == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("first multiplexed request never reached the backend")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForBackendRequests(t, backend, 1)
 
 	secondOut := appendWithin(w, 120*time.Millisecond, [][]byte{row1000})
 	if !errors.Is(secondOut.Err, context.DeadlineExceeded) {
@@ -781,7 +838,8 @@ func TestManagedWriterMultiplexingByteBudgetBlocksSecondSendWhenUnacked(t *testi
 	if _, reqs, _ := backend.counts(); reqs != 1 {
 		t.Fatalf("backend received %d requests, want 1 (second 1,000-byte request must be held by 1,500-byte budget)", reqs)
 	}
-	<-firstDone
+	_ = awaitWriterValue(t, firstDone, "first multiplexed append")
+	firstDrained = true
 }
 
 // Giving the quarantine writer its own managedwriter.Client ensures that an
@@ -799,8 +857,7 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	primaryClient := newMultiplexedClientUnderTest(t, lis, 1000, 64<<20)
@@ -822,9 +879,17 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 		MaxInflightBytes:    64 << 20,
 		TraceID:             "writer-test",
 	})
+	var wg sync.WaitGroup
+	wgStarted := false
+	wgDone := false
 	t.Cleanup(func() {
-		_ = primary.Close()
-		_ = quarantine.Close()
+		if wgStarted && !wgDone {
+			drainProbeWaitGroup(t, &wg, 5*time.Second, "ten concurrent primary appends")
+		}
+	})
+	t.Cleanup(func() {
+		closeManagedWriterBounded(t, primary)
+		closeManagedWriterBounded(t, quarantine)
 	})
 
 	// Warm both streams while the backend is healthy, then leave quarantine idle.
@@ -838,7 +903,7 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 
 	// Wedge the backend and fire 10 concurrent primary appends that time out.
 	backend.setMode(fakeNoACK)
-	var wg sync.WaitGroup
+	wgStarted = true
 	for range 10 {
 		wg.Add(1)
 		go func() {
@@ -846,7 +911,8 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 			_ = appendWithin(primary, 100*time.Millisecond, rowsOf(1))
 		}()
 	}
-	wg.Wait()
+	awaitProbeWaitGroup(t, &wg, 5*time.Second, "ten concurrent primary appends")
+	wgDone = true
 
 	// Restore the backend; primary must open a fresh multiplexed connection
 	// and succeed within < 5s despite quarantine remaining idle.
@@ -944,8 +1010,7 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			releaseOnce := sync.OnceFunc(func() { close(backend.releaseSecond) })
 			t.Cleanup(func() {
 				releaseOnce()
-				server.Stop()
-				<-served
+				stopServerBounded(t, server, served)
 			})
 
 			client := newMultiplexedClientUnderTest(t, lis, 100, 64<<20)
@@ -960,7 +1025,7 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			})
 			t.Cleanup(func() {
 				releaseOnce()
-				_ = w.Close()
+				closeManagedWriterBounded(t, w)
 			})
 
 			// 1. Warm Slot 0 (GetWriteStream #1 succeeds, initial AppendRows succeeds).
@@ -976,24 +1041,27 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			if tc.slot1WaiterExpired {
 				slot1Timeout = 40 * time.Millisecond
 			}
+			slot1Ctx, cancelSlot1 := context.WithTimeout(context.Background(), slot1Timeout)
+			slot1Drained := false
 			go func() {
-				slot1Done <- appendWithin(w, slot1Timeout, rowsOf(1))
+				defer cancelSlot1()
+				slot1Done <- w.Append(slot1Ctx, rowsOf(1))
+			}()
+			defer func() {
+				releaseOnce()
+				cancelSlot1()
+				if !slot1Drained {
+					_, _ = drainWriterValue(t, slot1Done, "slot 1 append")
+				}
 			}()
 
-			select {
-			case <-backend.secondEntered:
-			case <-time.After(10 * time.Second):
-				t.Fatal("slot 1 GetWriteStream #2 did not reach the server")
-			}
+			awaitProbeSignalTimeout(t, backend.secondEntered, 10*time.Second, "slot 1 GetWriteStream #2 to reach server")
 
 			if tc.slot1WaiterExpired {
-				select {
-				case out1 := <-slot1Done:
-					if !errors.Is(out1.Err, context.DeadlineExceeded) {
-						t.Fatalf("slot 1 timed-out constructor append = %+v, want context.DeadlineExceeded", out1)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatal("slot 1 Append did not time out while GetWriteStream #2 was held")
+				out1 := awaitWriterValueTimeout(t, slot1Done, 10*time.Second, "slot 1 Append timeout while GetWriteStream #2 was held")
+				slot1Drained = true
+				if !errors.Is(out1.Err, context.DeadlineExceeded) {
+					t.Fatalf("slot 1 timed-out constructor append = %+v, want context.DeadlineExceeded", out1)
 				}
 			}
 
@@ -1003,17 +1071,22 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			wedged := backend.wedgeOpenConnections()
 			w.nextSlot.Store(0)
 			start := time.Now()
+			slot0Ctx, cancelSlot0 := context.WithTimeout(context.Background(), 60*time.Millisecond)
 			slot0Done := make(chan AppendOutcome, 1)
+			slot0Drained := false
 			go func() {
-				slot0Done <- appendWithin(w, 60*time.Millisecond, rowsOf(1))
+				defer cancelSlot0()
+				slot0Done <- w.Append(slot0Ctx, rowsOf(1))
 			}()
-			var out0 AppendOutcome
-			select {
-			case out0 = <-slot0Done:
-			case <-time.After(2 * time.Second):
+			defer func() {
 				releaseOnce()
-				t.Fatal("slot 0 append and pool retirement hung for > 2s while GetWriteStream #2 was stalled")
-			}
+				cancelSlot0()
+				if !slot0Drained {
+					_, _ = drainWriterValue(t, slot0Done, "slot 0 append")
+				}
+			}()
+			out0 := awaitWriterValueTimeout(t, slot0Done, 2*time.Second, "slot 0 append and pool retirement while GetWriteStream #2 was stalled")
+			slot0Drained = true
 			elapsed := time.Since(start)
 			if !errors.Is(out0.Err, context.DeadlineExceeded) {
 				t.Fatalf("slot 0 append = %+v, want context.DeadlineExceeded", out0)
@@ -1039,13 +1112,10 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			// while generation 1 remains wedged.
 			releaseOnce()
 			if !tc.slot1WaiterExpired {
-				select {
-				case out1 := <-slot1Done:
-					if out1.Err != nil || out1.AcknowledgedRows != 1 {
-						t.Fatalf("slot 1 append after stalled metadata release = %+v, want 1 acknowledged row", out1)
-					}
-				case <-time.After(12 * time.Second):
-					t.Fatal("slot 1 append did not finish after GetWriteStream #2 was released")
+				out1 := awaitWriterValueTimeout(t, slot1Done, 12*time.Second, "slot 1 append after GetWriteStream #2 was released")
+				slot1Drained = true
+				if out1.Err != nil || out1.AcknowledgedRows != 1 {
+					t.Fatalf("slot 1 append after stalled metadata release = %+v, want 1 acknowledged row", out1)
 				}
 			}
 			if out := appendWithin(w, 10*time.Second, rowsOf(1)); out.Err != nil || out.AcknowledgedRows != 1 {
@@ -1124,15 +1194,26 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 		},
 	})
 	defer func() {
-		if err := w.Close(); err != nil {
-			t.Errorf("w.Close(): %v", err)
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer closeCancel()
+		if err := w.CloseContext(closeCtx); err != nil {
+			t.Errorf("w.CloseContext(): %v", err)
 		}
 	}()
 
 	// Phase 1: open all 4 stream slots and append initial batches before schema evolution.
 	var seq atomic.Int64
 	appendConcurrentWave := func(batches int) {
+		waveCtx, cancelWave := context.WithTimeout(ctx, 10*time.Second)
 		var wg sync.WaitGroup
+		waveStopped := false
+		defer func() {
+			cancelWave()
+			if !waveStopped {
+				drainProbeWaitGroup(t, &wg, 5*time.Second, "concurrent schema-evolution wave")
+			}
+		}()
+		errs := make(chan error, batches)
 		for range batches {
 			wg.Add(1)
 			go func() {
@@ -1143,13 +1224,18 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 					encodeRow("row-" + time.Duration(id1).String()),
 					encodeRow("row-" + time.Duration(id2).String()),
 				}
-				out := w.Append(ctx, rows)
+				out := w.Append(waveCtx, rows)
 				if out.Err != nil || len(out.RowErrors) != 0 || out.AcknowledgedRows != 2 {
-					t.Errorf("Append outcome = %+v, want 2 acknowledged rows and nil error", out)
+					errs <- fmt.Errorf("Append outcome = %+v, want 2 acknowledged rows and nil error", out)
 				}
 			}()
 		}
-		wg.Wait()
+		awaitProbeWaitGroup(t, &wg, 15*time.Second, "concurrent schema-evolution wave")
+		waveStopped = true
+		close(errs)
+		for err := range errs {
+			t.Error(err)
+		}
 	}
 
 	appendConcurrentWave(8)
