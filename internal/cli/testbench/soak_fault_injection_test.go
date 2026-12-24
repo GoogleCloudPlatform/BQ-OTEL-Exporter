@@ -937,11 +937,7 @@ service:
 	if err := handle.Restart(ctx); err == nil {
 		t.Fatal("expected Restart() with missing CollectorBin to fail")
 	}
-	select {
-	case <-handle.UnexpectedExitCh():
-	case <-time.After(2 * time.Second):
-		t.Fatal("UnexpectedExitCh() did not close after failed Restart() — workers would hang")
-	}
+	awaitTestbenchSignal(t, handle.UnexpectedExitCh(), 2*time.Second, "UnexpectedExitCh() to close after failed Restart() — workers would hang")
 	if handle.CurrentConn() != nil {
 		t.Fatal("expected CurrentConn() == nil after failed Restart()")
 	}
@@ -1963,11 +1959,7 @@ service:
 		if err := handle.Restart(ctx); err != nil {
 			t.Fatalf("Restart #%d err = %v", i+1, err)
 		}
-		select {
-		case <-handle.UnexpectedExitCh():
-			t.Fatalf("UnexpectedExitCh closed spuriously after Restart #%d", i+1)
-		case <-time.After(30 * time.Millisecond):
-		}
+		assertTestbenchSignalStaysOpen(t, handle.UnexpectedExitCh(), 30*time.Millisecond, fmt.Sprintf("UnexpectedExitCh closed spuriously after Restart #%d", i+1))
 	}
 
 	// Now kill the replacement Collector unexpectedly and confirm watchChildExits
@@ -1981,11 +1973,7 @@ service:
 	if err := activeProc.cmd.Process.Kill(); err != nil {
 		t.Fatalf("killing replacement collector: %v", err)
 	}
-	select {
-	case <-handle.UnexpectedExitCh():
-	case <-time.After(5 * time.Second):
-		t.Fatal("UnexpectedExitCh did not close after replacement collector crashed")
-	}
+	awaitTestbenchSignal(t, handle.UnexpectedExitCh(), 5*time.Second, "UnexpectedExitCh to close after replacement collector crashed")
 }
 
 func TestCollectorRollingRestartSIGTERMFlushCreditsUnobservedAcks(t *testing.T) {
@@ -3113,6 +3101,8 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 	})
 
 	startCh := make(chan struct{})
+	releaseStart := sync.OnceFunc(func() { close(startCh) })
+	defer releaseStart()
 	var ready sync.WaitGroup
 	var wg sync.WaitGroup
 	const workers = 8
@@ -3122,12 +3112,16 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 		go func() {
 			defer wg.Done()
 			ready.Done()
-			<-startCh
+			select {
+			case <-startCh:
+			case <-t.Context().Done():
+				return
+			}
 			r.AdvanceTo(t.Context(), start, start.Add(1500*time.Millisecond))
 		}()
 	}
 	ready.Wait()
-	close(startCh)
+	releaseStart()
 	wg.Wait()
 
 	if got := fired.Load(); got != 1 {
@@ -3438,7 +3432,12 @@ func TestCollectorWorkerPhaseRecordsFailureAfterDurationBoundaryAndChildExit(t *
 				// Simulate unexpected Collector crash mid-RPC: childDoneCh closes, which
 				// cancels both phaseCtx and rpcParentCtx.
 				closeOnce.Do(func() { close(childDoneCh) })
-				<-ctx.Done()
+				waitTimer := time.NewTimer(2 * time.Second)
+				defer waitTimer.Stop()
+				select {
+				case <-ctx.Done():
+				case <-waitTimer.C:
+				}
 				gotCtxMu.Lock()
 				gotCtxErr = ctx.Err()
 				gotCtxMu.Unlock()
@@ -4626,8 +4625,12 @@ func TestRunCollectorSoak_ConnectCollectorOTLPClientRecoversFromIdle(t *testing.
 		t.Fatalf("listen loopback gRPC server: %v", err)
 	}
 	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
-		<-stream.Context().Done()
-		return stream.Context().Err()
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-t.Context().Done():
+			return t.Context().Err()
+		}
 	}))
 	serveDone := make(chan struct{})
 	go func() {
@@ -4637,13 +4640,7 @@ func TestRunCollectorSoak_ConnectCollectorOTLPClientRecoversFromIdle(t *testing.
 	defer func() {
 		srv.Stop()
 		_ = srvLis.Close()
-		timer := time.NewTimer(2 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-serveDone:
-		case <-timer.C:
-			t.Errorf("timed out waiting for test gRPC server Serve loop to exit")
-		}
+		drainTestbenchSignal(t, serveDone, 2*time.Second, "test gRPC server Serve loop to exit")
 	}()
 	addr := srvLis.Addr().String()
 	var dialer net.Dialer
@@ -4784,13 +4781,7 @@ func TestRunCollectorSoak_ConnectCollectorOTLPClientRecoversFromIdle(t *testing.
 			started := pinStarted
 			pinMu.Unlock()
 			if started {
-				timer := time.NewTimer(2 * time.Second)
-				defer timer.Stop()
-				select {
-				case <-streamDone:
-				case <-timer.C:
-					t.Errorf("timed out waiting for idleness-pin RPC stream to exit")
-				}
+				drainTestbenchSignal(t, streamDone, 2*time.Second, "idleness-pin RPC stream to exit")
 			}
 			_ = conn.Close()
 		}()
