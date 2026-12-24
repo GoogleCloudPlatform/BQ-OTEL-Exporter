@@ -107,7 +107,14 @@ const writerTestWaitTimeout = 5 * time.Second
 // writerTestWaitTimeout, failing the test if the timer expires.
 func awaitWriterSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
-	timer := time.NewTimer(writerTestWaitTimeout)
+	awaitWriterSignalTimeout(t, ch, writerTestWaitTimeout, what)
+}
+
+// awaitWriterSignalTimeout waits for ch to deliver a signal or close within
+// timeout, failing the test if the timer expires.
+func awaitWriterSignalTimeout(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ch:
@@ -151,7 +158,31 @@ func awaitWriterValueTimeout[T any](t *testing.T, ch <-chan T, timeout time.Dura
 // so t.Helper attributes any timeout to the exact call site.
 func drainWriterValue[T any](t *testing.T, ch <-chan T, what string) (T, bool) {
 	t.Helper()
-	timer := time.NewTimer(writerTestWaitTimeout)
+	return drainWriterValueUntil(t, ch, time.Now().Add(writerTestWaitTimeout), what)
+}
+
+// drainWriterValueUntil receives a single value from ch before deadline during
+// cleanup or error paths without calling t.Fatal, allowing multi-channel
+// cleanup loops to share one overall deadline.
+func drainWriterValueUntil[T any](t *testing.T, ch <-chan T, deadline time.Time, what string) (T, bool) {
+	t.Helper()
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		select {
+		case v, ok := <-ch:
+			if !ok {
+				t.Errorf("%s channel closed before delivering a value", what)
+				var zero T
+				return zero, false
+			}
+			return v, true
+		default:
+			t.Errorf("timed out draining %s", what)
+			var zero T
+			return zero, false
+		}
+	}
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 	select {
 	case v, ok := <-ch:
@@ -165,6 +196,29 @@ func drainWriterValue[T any](t *testing.T, ch <-chan T, what string) (T, bool) {
 		t.Errorf("timed out draining %s", what)
 		var zero T
 		return zero, false
+	}
+}
+
+// drainWriterRemaining drains remaining values from ch under one shared
+// writerTestWaitTimeout deadline during cleanup or error paths.
+func drainWriterRemaining[T any](t *testing.T, ch <-chan T, remaining int, what string) {
+	t.Helper()
+	if remaining <= 0 {
+		return
+	}
+	timer := time.NewTimer(writerTestWaitTimeout)
+	defer timer.Stop()
+	for i := range remaining {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				t.Errorf("%s channel closed with %d/%d values remaining", what, remaining-i, remaining)
+				return
+			}
+		case <-timer.C:
+			t.Errorf("timed out draining %s (%d/%d remaining)", what, remaining-i, remaining)
+			return
+		}
 	}
 }
 
@@ -783,6 +837,7 @@ func TestConcurrentAppendsShareStreamCreation(t *testing.T) {
 	defer func() {
 		if !firstDrained {
 			factory.unblock()
+			closeWriterBounded(t, w)
 			_, _ = drainWriterValue(t, firstDone, "first append")
 		}
 	}()
@@ -894,7 +949,19 @@ func TestRetiredGenerationWindowBoundsRepeatedNoACK(t *testing.T) {
 	}
 
 	thirdCtx, cancelThird := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	third := w.Append(thirdCtx, [][]byte{{3}})
+	thirdDone := make(chan AppendOutcome, 1)
+	thirdDrained := false
+	go func() { thirdDone <- w.Append(thirdCtx, [][]byte{{3}}) }()
+	defer func() {
+		cancelThird()
+		if !thirdDrained {
+			completeAll()
+			closeWriterBounded(t, w)
+			_, _ = drainWriterValue(t, thirdDone, "third append")
+		}
+	}()
+	third := awaitWriterValueTimeout(t, thirdDone, time.Second, "third append while generation window is full")
+	thirdDrained = true
 	cancelThird()
 	if !errors.Is(third.Err, context.DeadlineExceeded) {
 		t.Fatalf("third append error = %v, want deadline while generation window is full", third.Err)
@@ -966,10 +1033,7 @@ func TestConcurrentAppendsShareGenerationFlowWindow(t *testing.T) {
 	defer func() {
 		if drained < 2 {
 			closeWriterBounded(t, w)
-			for drained < 2 {
-				_, _ = drainWriterValue(t, done, "concurrent flow-window append")
-				drained++
-			}
+			drainWriterRemaining(t, done, 2-drained, "concurrent flow-window append")
 		}
 	}()
 	for range 2 {
@@ -1000,14 +1064,26 @@ func TestAppendWaitingForGenerationSlotTimesOutBeforeDispatch(t *testing.T) {
 	defer func() {
 		if !firstDrained {
 			pending.complete(nil)
+			closeWriterBounded(t, w)
 			_, _ = drainWriterValue(t, firstDone, "first append")
 		}
 	}()
 	awaitWriterSignal(t, pending.started, "first append result start")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	waiting := w.Append(ctx, [][]byte{{2}})
+	waitingDone := make(chan AppendOutcome, 1)
+	waitingDrained := false
+	go func() { waitingDone <- w.Append(ctx, [][]byte{{2}}) }()
+	defer func() {
+		cancel()
+		if !waitingDrained {
+			pending.complete(nil)
+			closeWriterBounded(t, w)
+			_, _ = drainWriterValue(t, waitingDone, "waiting append")
+		}
+	}()
+	waiting := awaitWriterValueTimeout(t, waitingDone, time.Second, "waiting append before dispatch")
+	waitingDrained = true
 	if !errors.Is(waiting.Err, context.DeadlineExceeded) {
 		t.Fatalf("waiting append error = %v, want deadline exceeded", waiting.Err)
 	}
@@ -1054,6 +1130,7 @@ func TestCloseOverlappingActiveAppend(t *testing.T) {
 	defer func() {
 		if !appendDrained {
 			result.complete(context.Canceled)
+			closeWriterBounded(t, w)
 			_, _ = drainWriterValue(t, appendDone, "overlapping append")
 		}
 	}()
@@ -1292,6 +1369,7 @@ func TestLateOldGenerationFailureCannotRetireReplacement(t *testing.T) {
 	defer func() {
 		if !lateDrained {
 			late.complete(context.Canceled)
+			closeWriterBounded(t, w)
 			_, _ = drainWriterValue(t, lateDone, "late old-generation append")
 		}
 	}()
@@ -1358,6 +1436,7 @@ func TestDispatchFailureOnRetiredGenerationIsUncertain(t *testing.T) {
 	defer func() {
 		if !drained {
 			releaseOnce()
+			closeWriterBounded(t, w)
 			_, _ = drainWriterValue(t, dispatching, "retired mid-dispatch append")
 		}
 	}()
@@ -1621,10 +1700,7 @@ func TestTenConcurrentAttemptsRecoverFromEightSlotNoACK(t *testing.T) {
 		cancel()
 		if drained < attempts {
 			closeWriterBounded(t, w)
-			for drained < attempts {
-				_, _ = drainWriterValue(t, done, "concurrent no-ACK append")
-				drained++
-			}
+			drainWriterRemaining(t, done, attempts-drained, "concurrent no-ACK append")
 		}
 	}()
 	stuck.waitForCalls(t, 8)
@@ -1731,7 +1807,9 @@ func TestCanceledManagedStreamIsDistinguishedFromShutdown(t *testing.T) {
 func TestCloseJoinsUnresolvedResultOwner(t *testing.T) {
 	pending := newControlledResult()
 	first := &scriptedStream{results: []appendResult{pending}}
+	obs := &fakeObserver{}
 	w, _ := newScriptedWriter(first)
+	w.opts.Observer = obs
 	defer closeWriterBounded(t, w)
 	defer pending.complete(context.Canceled)
 
@@ -1751,6 +1829,9 @@ func TestCloseJoinsUnresolvedResultOwner(t *testing.T) {
 	_ = awaitWriterValue(t, done, "canceled append")
 	drained = true
 	pending.waitForCalls(t, 2)
+	if _, unresolved, _, _, _ := obs.snapshot(); unresolved != 1 {
+		t.Fatalf("unresolved results before Close = %d, want 1", unresolved)
+	}
 
 	closed := make(chan error, 1)
 	closeDrained := false
@@ -1765,6 +1846,9 @@ func TestCloseJoinsUnresolvedResultOwner(t *testing.T) {
 	closeDrained = true
 	if err != nil {
 		t.Fatalf("close failed: %v", err)
+	}
+	if _, unresolved, _, _, _ := obs.snapshot(); unresolved != 0 {
+		t.Fatalf("unresolved results after Close = %d, want 0", unresolved)
 	}
 }
 
@@ -1970,7 +2054,7 @@ func TestWriterAdaptiveBackpressureThrottleAndRecovery(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	// 4 rows of 120 bytes each -> fits in one 800-byte request initially.
 	row := make([]byte, 120)
@@ -2045,7 +2129,7 @@ func TestWriterAdaptiveBackpressureOversizeMultiRowRetryable(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 50)
 	multiOut := w.Append(context.Background(), [][]byte{row, row})
@@ -2172,7 +2256,7 @@ func TestWriterAckAgeExcludesSubsequentDispatchAndDrainDelay(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		row := make([]byte, 120)
 		rows := make([][]byte, 8)
@@ -2226,7 +2310,7 @@ func TestWriterAckAgeExcludesSubsequentDispatchAndDrainDelay(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		out := w.Append(context.Background(), [][]byte{make([]byte, 120)})
 		if out.Err != nil || out.AcknowledgedRows != 1 {
@@ -2325,10 +2409,7 @@ func TestWriterEffectiveInflightEnforcedAtFloor(t *testing.T) {
 	defer func() {
 		if drained < workers {
 			closeWriterBounded(t, w)
-			for drained < workers {
-				_, _ = drainWriterValue(t, outcomes, "floor-concurrency append")
-				drained++
-			}
+			drainWriterRemaining(t, outcomes, workers-drained, "floor-concurrency append")
 		}
 	}()
 	for range workers {
@@ -2412,17 +2493,18 @@ func TestWriterAdaptiveWindowCloseWakesWaiters(t *testing.T) {
 
 	const callers = 12
 	outcomes := make(chan AppendOutcome, callers)
+	received := 0
+	defer func() {
+		closeWriterBounded(t, w)
+		drainWriterRemaining(t, outcomes, callers-received, "adaptive-window close outcome")
+	}()
 	for range callers {
 		go func() {
 			outcomes <- w.Append(context.Background(), [][]byte{{1}})
 		}()
 	}
 
-	select {
-	case <-s.twoSeen:
-	case <-time.After(time.Second):
-		t.Fatal("expected 2 calls to enter AppendRows under reduced window")
-	}
+	awaitWriterSignalTimeout(t, s.twoSeen, time.Second, "2 calls to enter AppendRows under reduced window")
 	time.Sleep(15 * time.Millisecond)
 
 	s.mu.Lock()
@@ -2432,13 +2514,16 @@ func TestWriterAdaptiveWindowCloseWakesWaiters(t *testing.T) {
 		t.Fatalf("AppendRows calls before Close = %d, want 2 (effective window)", dispatchedBeforeClose)
 	}
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("Close() failed: %v", err)
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), writerTestWaitTimeout)
+	defer cancelClose()
+	if err := w.CloseContext(closeCtx); err != nil {
+		t.Fatalf("CloseContext() failed: %v", err)
 	}
 
 	var dispatchedShutdown, queuedShutdown int
-	for range callers {
-		out := <-outcomes
+	for i := range callers {
+		out := awaitWriterValue(t, outcomes, fmt.Sprintf("adaptive-window close outcome %d", i+1))
+		received++
 		if out.AcknowledgedRows != 0 {
 			t.Fatalf("AcknowledgedRows = %d, want 0", out.AcknowledgedRows)
 		}
@@ -2578,7 +2663,7 @@ func TestWriterAttemptEndedFeedbackUsesSlowAckNotThrottle(t *testing.T) {
 					return s, nil
 				},
 			}
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
 
 			out := w.Append(attemptCtx, [][]byte{make([]byte, 120)})
 			if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
@@ -2644,7 +2729,7 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		row := make([]byte, 120)
 		rows := [][]byte{row, row, row}
@@ -2710,7 +2795,7 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		row := make([]byte, 180)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2765,13 +2850,18 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
-
 		done1 := make(chan AppendOutcome, 1)
+		done1Drained := false
+		defer func() {
+			closeWriterBounded(t, w)
+			if !done1Drained {
+				drainWriterValue(t, done1, "first caller outcome")
+			}
+		}()
 		go func() {
 			done1 <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
 		}()
-		<-slotTaken
+		awaitWriterSignal(t, slotTaken, "first caller to acquire slot")
 
 		start := time.Now()
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2785,7 +2875,9 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 		if waited < 50*time.Millisecond {
 			t.Fatalf("second caller waited %v, want ~100ms while first caller held slot", waited)
 		}
-		if out1 := <-done1; out1.Err != nil || out1.AcknowledgedRows != 1 {
+		out1 := awaitWriterValue(t, done1, "first caller outcome")
+		done1Drained = true
+		if out1.Err != nil || out1.AcknowledgedRows != 1 {
 			t.Fatalf("first caller outcome = %+v, want 1 acknowledged row", out1)
 		}
 	})
@@ -2830,31 +2922,39 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
-		// Registered after the Close defer so it runs first: when an assertion
-		// below fails, the first request is released before Close waits for
-		// it, and the test reports the failure instead of hanging.
+		defer closeWriterBounded(t, w)
+		done1 := make(chan AppendOutcome, 1)
+		done2 := make(chan AppendOutcome, 1)
+		var done1Started, done1Drained, done2Started, done2Drained bool
+		defer func() {
+			deadline := time.Now().Add(writerTestWaitTimeout)
+			if done2Started && !done2Drained {
+				drainWriterValueUntil(t, done2, deadline, "slot waiter outcome")
+			}
+			if done1Started && !done1Drained {
+				drainWriterValueUntil(t, done1, deadline, "first caller outcome")
+			}
+		}()
+		// Registered after the Close and drain defers so it runs first: when an
+		// assertion below fails, the first request is released before drains
+		// and Close wait for it, so the test reports the failure instead of hanging.
 		releaseOnce := sync.OnceFunc(func() { close(releaseSlot) })
 		defer releaseOnce()
 
-		done1 := make(chan AppendOutcome, 1)
+		done1Started = true
 		go func() {
 			done1 <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
 		}()
-		<-slotTaken
+		awaitWriterSignal(t, slotTaken, "first caller to acquire slot")
 
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 25*time.Millisecond)
 		defer cancel2()
-		done2 := make(chan AppendOutcome, 1)
+		done2Started = true
 		go func() {
 			done2 <- w.Append(ctx2, [][]byte{make([]byte, 64)})
 		}()
-		var out2 AppendOutcome
-		select {
-		case out2 = <-done2:
-		case <-time.After(5 * time.Second):
-			t.Fatal("slot waiter did not return after its context expired")
-		}
+		out2 := awaitWriterValue(t, done2, "slot waiter to return after its context expired")
+		done2Drained = true
 
 		if out2.Verdict.Class != Retryable || out2.Verdict.Label != LabelCanceled {
 			t.Fatalf("expired slot-waiter verdict = %+v, want Retryable/%s", out2.Verdict, LabelCanceled)
@@ -2870,13 +2970,10 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 		}
 
 		releaseOnce()
-		select {
-		case out1 := <-done1:
-			if out1.Err != nil || out1.AcknowledgedRows != 1 {
-				t.Fatalf("first caller outcome = %+v, want 1 acknowledged row", out1)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("first caller did not finish after its slot was released")
+		out1 := awaitWriterValue(t, done1, "first caller to finish after its slot was released")
+		done1Drained = true
+		if out1.Err != nil || out1.AcknowledgedRows != 1 {
+			t.Fatalf("first caller outcome = %+v, want 1 acknowledged row", out1)
 		}
 	})
 
@@ -2910,17 +3007,22 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				return s, nil
 			},
 		}
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
 
+		const consumers = 8
 		var uncertainCount atomic.Int64
-		var wg sync.WaitGroup
-		for range 8 {
-			wg.Add(1)
+		workerDone := make(chan struct{}, consumers)
+		drained := 0
+		defer func() {
+			stop()
+			drainWriterRemaining(t, workerDone, consumers-drained, "floor-recovery consumer")
+		}()
+		for range consumers {
 			go func() {
-				defer wg.Done()
+				defer func() { workerDone <- struct{}{} }()
 				row := make([]byte, 120)
 				pending := [][]byte{row, row, row, row}
 				backoff := 3 * time.Millisecond
@@ -2949,10 +3051,12 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 					if len(remaining) > 0 {
 						pending = remaining
 					}
+					backoffTimer := time.NewTimer(backoff)
 					select {
 					case <-ctx.Done():
+						backoffTimer.Stop()
 						return
-					case <-time.After(backoff):
+					case <-backoffTimer.C:
 					}
 					if backoff < 12*time.Millisecond {
 						backoff = backoff * 3 / 2
@@ -2960,7 +3064,19 @@ func TestWriterFloorRecoveryUnderConcurrentLoad(t *testing.T) {
 				}
 			}()
 		}
-		wg.Wait()
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		for range consumers {
+			select {
+			case _, ok := <-workerDone:
+				if !ok {
+					t.Fatal("floor-recovery consumer channel closed unexpectedly")
+				}
+				drained++
+			case <-waitTimer.C:
+				t.Fatalf("timed out waiting for floor-recovery consumers (%d/%d finished)", drained, consumers)
+			}
+		}
 
 		if got := uncertainCount.Load(); got != 0 {
 			t.Fatalf("uncertain verdicts during floor recovery = %d, want 0", got)
@@ -3020,21 +3136,23 @@ func TestWriterOversizeInflightRemainsRetryableAfterSiblingReachesFloor(t *testi
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	done := make(chan AppendOutcome, 1)
+	doneDrained := false
+	defer func() {
+		if !doneDrained {
+			drainWriterValue(t, done, "Call 1 outcome")
+		}
+	}()
 	releaseOnce := sync.OnceFunc(func() { close(releaseReq1) })
 	defer releaseOnce()
 
 	row := make([]byte, 200)
-	done := make(chan AppendOutcome, 1)
 	go func() {
 		done <- w.Append(context.Background(), [][]byte{row, row, row})
 	}()
 
-	select {
-	case <-req1Sent:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Call 1 to be sent")
-	}
+	awaitWriterSignal(t, req1Sent, "Call 1 to be sent")
 	// Sibling throttles drive the controller down to the 256-byte floor while
 	// Call 1's 600-byte request (split under the old 1024-byte limit) is still
 	// in flight.
@@ -3042,12 +3160,8 @@ func TestWriterOversizeInflightRemainsRetryableAfterSiblingReachesFloor(t *testi
 	bp.effectiveInflight.Store(1)
 	releaseOnce()
 
-	var out AppendOutcome
-	select {
-	case out = <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for Call 1 to finish after release")
-	}
+	out := awaitWriterValue(t, done, "Call 1 to finish after release")
+	doneDrained = true
 	if out.Verdict.Class != Retryable || out.Verdict.Label != LabelOversizeRequest {
 		t.Fatalf("inflight oversize sub-request verdict = %+v, want Retryable/%s", out.Verdict, LabelOversizeRequest)
 	}
@@ -3106,7 +3220,7 @@ func TestWriterSyncAppendRowsOversizeUsesFrozenSplitLimit(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 200)
 	out := w.Append(context.Background(), [][]byte{row, row, row})
@@ -3186,20 +3300,32 @@ func TestWriterRecoveryWakesBlockedSlotWaiter(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
-	// Registered after the Close defer so it runs first: when an assertion
-	// below fails, Request 1 is released before Close waits for it, and the
-	// test reports the failure instead of hanging.
+	defer closeWriterBounded(t, w)
+	done1 := make(chan AppendOutcome, 1)
+	done2 := make(chan AppendOutcome, 1)
+	var done1Started, done1Drained, done2Started, done2Drained bool
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		if done2Started && !done2Drained {
+			drainWriterValueUntil(t, done2, deadline, "Request 2 outcome")
+		}
+		if done1Started && !done1Drained {
+			drainWriterValueUntil(t, done1, deadline, "Request 1 outcome")
+		}
+	}()
+	// Registered after the Close and drain defers so it runs first: when an
+	// assertion below fails, Request 1 is released before drains and Close wait
+	// for it, so the test reports the failure instead of hanging.
 	releaseOnce := sync.OnceFunc(func() { close(releaseReq1) })
 	defer releaseOnce()
 
-	done1 := make(chan AppendOutcome, 1)
+	done1Started = true
 	go func() {
 		done1 <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
 	}()
-	<-req1Sent
+	awaitWriterSignal(t, req1Sent, "Request 1 to be sent")
 
-	done2 := make(chan AppendOutcome, 1)
+	done2Started = true
 	go func() {
 		done2 <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
 	}()
@@ -3237,22 +3363,18 @@ func TestWriterRecoveryWakesBlockedSlotWaiter(t *testing.T) {
 	}
 
 	// Goroutine 2 must wake up and dispatch Request 2 BEFORE Request 1 finishes.
-	select {
-	case <-req2Dispatched:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("blocked slot waiter was not woken when window stepped up from 1 to 2")
-	}
+	awaitWriterSignalTimeout(t, req2Dispatched, 500*time.Millisecond, "blocked slot waiter to wake when window stepped up from 1 to 2")
 
 	releaseOnce()
-	for i, done := range []chan AppendOutcome{done1, done2} {
-		select {
-		case out := <-done:
-			if out.Err != nil {
-				t.Fatalf("Request %d outcome error = %v, want nil", i+1, out.Err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("Request %d did not finish after Request 1 was released", i+1)
-		}
+	out1 := awaitWriterValue(t, done1, "Request 1 to finish after Request 1 was released")
+	done1Drained = true
+	if out1.Err != nil {
+		t.Fatalf("Request 1 outcome error = %v, want nil", out1.Err)
+	}
+	out2 := awaitWriterValue(t, done2, "Request 2 to finish after Request 1 was released")
+	done2Drained = true
+	if out2.Err != nil {
+		t.Fatalf("Request 2 outcome error = %v, want nil", out2.Err)
 	}
 }
 
@@ -3315,35 +3437,36 @@ func TestWriterRecoveryOnRetiredGenerationWakesCurrentGenerationWaiter(t *testin
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
-	// Registered after the Close defer so they run first: when an assertion
-	// below fails, both blocked requests are released before Close waits for
-	// them, and the test reports the failure instead of hanging.
+	defer closeWriterBounded(t, w)
+	var pending []chan AppendOutcome
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		for i, ch := range pending {
+			if ch != nil {
+				drainWriterValueUntil(t, ch, deadline, fmt.Sprintf("Request %d outcome", i+1))
+			}
+		}
+	}()
+	// Registered after the Close and drain defers so they run first: when an
+	// assertion below fails, both blocked requests are released before drains
+	// and Close wait for them, so the test reports the failure instead of hanging.
 	releaseOnce1 := sync.OnceFunc(func() { close(releaseReq1) })
 	defer releaseOnce1()
 	releaseOnce2 := sync.OnceFunc(func() { close(releaseReq2) })
 	defer releaseOnce2()
 
-	waitClosed := func(ch <-chan struct{}, what string) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for %s", what)
-		}
-	}
-	appendAsync := func() chan AppendOutcome {
+	appendAsync := func() {
 		done := make(chan AppendOutcome, 1)
+		pending = append(pending, done)
 		go func() {
 			done <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
 		}()
-		return done
 	}
 
 	// Request 1 holds the only slot of generation A, which is then retired
 	// while the request is still in flight, as a sibling's failure would.
-	done1 := appendAsync()
-	waitClosed(req1Sent, "Request 1 to be sent")
+	appendAsync()
+	awaitWriterSignal(t, req1Sent, "Request 1 to be sent")
 	w.mu.Lock()
 	slot0 := w.slots[0]
 	w.mu.Unlock()
@@ -3366,9 +3489,9 @@ func TestWriterRecoveryOnRetiredGenerationWakesCurrentGenerationWaiter(t *testin
 
 	// Request 2 opens generation B and holds its only slot, so Request 3
 	// waits for a slot on B.
-	done2 := appendAsync()
-	waitClosed(req2Sent, "Request 2 to be sent")
-	done3 := appendAsync()
+	appendAsync()
+	awaitWriterSignal(t, req2Sent, "Request 2 to be sent")
+	appendAsync()
 	waitDeadline := time.Now().Add(5 * time.Second)
 	for {
 		slot0.mu.Lock()
@@ -3392,24 +3515,18 @@ func TestWriterRecoveryOnRetiredGenerationWakesCurrentGenerationWaiter(t *testin
 	// window up from 1 to 2, which must wake Request 3 on generation B before
 	// Request 2 releases B's slot.
 	releaseOnce1()
-	select {
-	case <-req3Dispatched:
-	case <-time.After(2 * time.Second):
-		t.Fatal("slot waiter on the current generation was not woken when an acknowledgement on a retired generation grew the window from 1 to 2")
-	}
+	awaitWriterSignalTimeout(t, req3Dispatched, 2*time.Second, "slot waiter on the current generation to wake when retired generation ack grew window from 1 to 2")
 	if got := bp.EffectiveInflightRequests(); got != 2 {
 		t.Fatalf("EffectiveInflightRequests() after clean ack = %d, want 2", got)
 	}
 
 	releaseOnce2()
-	for i, done := range []chan AppendOutcome{done1, done2, done3} {
-		select {
-		case out := <-done:
-			if out.Err != nil {
-				t.Fatalf("Request %d outcome error = %v, want nil", i+1, out.Err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("Request %d did not finish", i+1)
+	for i := range pending {
+		ch := pending[i]
+		out := awaitWriterValue(t, ch, fmt.Sprintf("Request %d to finish", i+1))
+		pending[i] = nil
+		if out.Err != nil {
+			t.Fatalf("Request %d outcome error = %v, want nil", i+1, out.Err)
 		}
 	}
 }
@@ -3457,7 +3574,7 @@ func TestWriterAsyncReadyWatcherExcludesHeadOfLineDrainDelay(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 200)
 	out := w.Append(context.Background(), [][]byte{row, row})
@@ -3489,31 +3606,40 @@ func TestWriterSiblingTeardownDoesNotThrottleController(t *testing.T) {
 	obs := &fakeObserver{}
 	bothDispatched := make(chan struct{})
 	streamRetired := make(chan struct{})
+	bothDispatchedOnce := sync.OnceFunc(func() { close(bothDispatched) })
+	retireOnce := sync.OnceFunc(func() { close(streamRetired) })
 	var calls atomic.Int32
-	var closeOnce sync.Once
 
 	s := &funcStream{
 		appendFn: func(_ context.Context, _ [][]byte) (appendResult, error) {
 			n := calls.Add(1)
 			if n == 2 {
-				close(bothDispatched)
+				bothDispatchedOnce()
 			}
 			return &callbackAppendResult{
-				getFn: func(context.Context) (int64, error) {
-					<-bothDispatched
+				getFn: func(ctx context.Context) (int64, error) {
+					select {
+					case <-bothDispatched:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
 					if n == 1 {
 						// Non-throttle stream failure retires the generation.
 						return 0, status.Error(codes.FailedPrecondition, "stream is closed")
 					}
 					// Sibling waits until Call 1 retires the stream, then sees
 					// local stream teardown (codes.Canceled -> siblingTeardown).
-					<-streamRetired
+					select {
+					case <-streamRetired:
+					case <-ctx.Done():
+						return 0, ctx.Err()
+					}
 					return 0, status.Error(codes.Canceled, "canceled by stream teardown")
 				},
 			}, nil
 		},
 		closeFn: func() error {
-			closeOnce.Do(func() { close(streamRetired) })
+			retireOnce()
 			return nil
 		},
 	}
@@ -3533,9 +3659,16 @@ func TestWriterSiblingTeardownDoesNotThrottleController(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	outcomes := make(chan AppendOutcome, 2)
+	received := 0
+	defer func() {
+		drainWriterRemaining(t, outcomes, 2-received, "sibling teardown outcome")
+	}()
+	// Registered after Close and drain defers so both gates open first on early failure.
+	defer retireOnce()
+	defer bothDispatchedOnce()
 	for range 2 {
 		go func() {
 			outcomes <- w.Append(context.Background(), [][]byte{make([]byte, 64)})
@@ -3543,8 +3676,9 @@ func TestWriterSiblingTeardownDoesNotThrottleController(t *testing.T) {
 	}
 
 	var sawUncertain bool
-	for range 2 {
-		out := <-outcomes
+	for i := range 2 {
+		out := awaitWriterValue(t, outcomes, fmt.Sprintf("sibling teardown outcome %d", i+1))
+		received++
 		if out.Verdict.Label == LabelUncertainAck {
 			sawUncertain = true
 		}
@@ -3688,6 +3822,7 @@ func TestWriterStreamPoolOpensNStreamsAndBalancesLoad(t *testing.T) {
 			return s, nil
 		},
 	}
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 60)
 	rows := make([][]byte, 16)
@@ -3698,8 +3833,10 @@ func TestWriterStreamPoolOpensNStreamsAndBalancesLoad(t *testing.T) {
 	if out.Err != nil || out.AcknowledgedRows != 16 {
 		t.Fatalf("Append outcome = %+v, want 16 acknowledged rows and nil error", out)
 	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), writerTestWaitTimeout)
+	defer cancelClose()
+	if err := w.CloseContext(closeCtx); err != nil {
+		t.Fatalf("CloseContext: %v", err)
 	}
 
 	mu.Lock()
@@ -3762,9 +3899,22 @@ func TestWriterStreamPoolPerSlotRetirementIsolation(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
-	// Guard both blocked results with sync.OnceFunc deferred after w.Close so
-	// they run first on early test failure and prevent w.Close from hanging.
+	defer closeWriterBounded(t, w)
+	slot0Done := make(chan AppendOutcome, 1)
+	slot1Done := make(chan AppendOutcome, 1)
+	var slot0Started, slot0Drained, slot1Started, slot1Drained bool
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		if slot1Started && !slot1Drained {
+			drainWriterValueUntil(t, slot1Done, deadline, "slot 1 append outcome")
+		}
+		if slot0Started && !slot0Drained {
+			drainWriterValueUntil(t, slot0Done, deadline, "slot 0 append outcome")
+		}
+	}()
+	// Guard both blocked results with sync.OnceFunc deferred after Close and
+	// drain defers so they run first on early test failure and prevent drains
+	// and Close from hanging.
 	completeSlot0 := sync.OnceFunc(func() {
 		slot0Pending.complete(status.Error(codes.FailedPrecondition, "stream is finalized"))
 	})
@@ -3777,34 +3927,22 @@ func TestWriterStreamPoolPerSlotRetirementIsolation(t *testing.T) {
 	// Hold slot 0's append in flight until slot 1 also has an in-flight append,
 	// then fail slot 0 with FailedPrecondition so slot 0 retires while slot 1
 	// is mid-append.
-	slot0Done := make(chan AppendOutcome, 1)
+	slot0Started = true
 	go func() {
 		slot0Done <- w.Append(context.Background(), [][]byte{{1}})
 	}()
-	select {
-	case <-slot0Pending.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slot 0 append to start")
-	}
+	awaitWriterSignalTimeout(t, slot0Pending.started, 2*time.Second, "slot 0 append to start")
 
-	slot1Done := make(chan AppendOutcome, 1)
+	slot1Started = true
 	go func() {
 		slot1Done <- w.Append(context.Background(), [][]byte{{2}})
 	}()
-	select {
-	case <-slot1Inflight.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slot 1 append to start")
-	}
+	awaitWriterSignalTimeout(t, slot1Inflight.started, 2*time.Second, "slot 1 append to start")
 
 	// Now fail slot 0 with FailedPrecondition ("stream is finalized").
 	completeSlot0()
-	var out0 AppendOutcome
-	select {
-	case out0 = <-slot0Done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slot 0 append outcome")
-	}
+	out0 := awaitWriterValueTimeout(t, slot0Done, 2*time.Second, "slot 0 append outcome")
+	slot0Drained = true
 	if !out0.Verdict.StreamRecreate || out0.Verdict.Label != LabelInvalidStream {
 		t.Fatalf("slot 0 verdict = %+v, want StreamRecreate=true with label=%s", out0.Verdict, LabelInvalidStream)
 	}
@@ -3817,12 +3955,8 @@ func TestWriterStreamPoolPerSlotRetirementIsolation(t *testing.T) {
 
 	// Complete slot 1's in-flight request cleanly and verify AckedRanges.
 	completeSlot1()
-	var out1 AppendOutcome
-	select {
-	case out1 = <-slot1Done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for slot 1 append outcome")
-	}
+	out1 := awaitWriterValueTimeout(t, slot1Done, 2*time.Second, "slot 1 append outcome")
+	slot1Drained = true
 	if out1.Err != nil || out1.AcknowledgedRows != 1 {
 		t.Fatalf("slot 1 outcome = %+v, want 1 acknowledged row and nil error", out1)
 	}
@@ -3919,22 +4053,24 @@ func TestWriterStreamPoolSelectsSlotWithOpenWindowOverLowerPendingFullSlot(t *te
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var pending []chan AppendOutcome
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		for i, ch := range pending {
+			if ch != nil {
+				drainWriterValueUntil(t, ch, deadline, fmt.Sprintf("caller %d outcome", i+1))
+			}
+		}
+	}()
 	release0Once := sync.OnceFunc(func() { close(releaseSlot0) })
 	defer release0Once()
 	release1AOnce := sync.OnceFunc(func() { close(releaseSlot1A) })
 	defer release1AOnce()
 
-	waitSent := func(ch <-chan struct{}, what string) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("timed out waiting for %s", what)
-		}
-	}
 	startAppend := func() chan AppendOutcome {
 		done := make(chan AppendOutcome, 1)
+		pending = append(pending, done)
 		go func() {
 			done <- w.Append(context.Background(), [][]byte{make([]byte, 32)})
 		}()
@@ -3942,17 +4078,17 @@ func TestWriterStreamPoolSelectsSlotWithOpenWindowOverLowerPendingFullSlot(t *te
 	}
 
 	// Caller 1 takes slot 0 (1/2 in flight on slot 0).
-	done1 := startAppend()
-	waitSent(slot0Sent, "slot 0 request")
+	_ = startAppend()
+	awaitWriterSignalTimeout(t, slot0Sent, 2*time.Second, "slot 0 request")
 
 	// Caller 2 takes slot 1 (1/2 in flight on slot 1 generation A).
-	done2 := startAppend()
-	waitSent(slot1Sent1, "slot 1 generation A request 1")
+	_ = startAppend()
+	awaitWriterSignalTimeout(t, slot1Sent1, 2*time.Second, "slot 1 generation A request 1")
 
 	// Caller 3 also goes to slot 1 (2/2 in flight on slot 1 generation A).
 	w.nextSlot.Store(1)
-	done3 := startAppend()
-	waitSent(slot1Sent2, "slot 1 generation A request 2")
+	_ = startAppend()
+	awaitWriterSignalTimeout(t, slot1Sent2, 2*time.Second, "slot 1 generation A request 2")
 
 	// Retire slot 1 generation A while both of its requests remain draining,
 	// then shrink the effective per-slot window to 1. Slot 0 now has lower
@@ -4002,13 +4138,10 @@ func TestWriterStreamPoolSelectsSlotWithOpenWindowOverLowerPendingFullSlot(t *te
 	// Caller 4 must select slot 1 (open window) and finish immediately without
 	// blocking on slot 0's full window.
 	done4 := startAppend()
-	select {
-	case out4 := <-done4:
-		if out4.Err != nil || out4.AcknowledgedRows != 1 {
-			t.Fatalf("caller 4 outcome = %+v, want 1 acknowledged row and nil error", out4)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("caller 4 blocked on full slot 0 instead of selecting slot 1 with an open window")
+	out4 := awaitWriterValueTimeout(t, done4, 2*time.Second, "caller 4 to select slot 1 with an open window")
+	pending[3] = nil
+	if out4.Err != nil || out4.AcknowledgedRows != 1 {
+		t.Fatalf("caller 4 outcome = %+v, want 1 acknowledged row and nil error", out4)
 	}
 	if got := slot1BCalls.Load(); got != 1 {
 		t.Fatalf("slot 1 generation B AppendRows calls = %d, want 1", got)
@@ -4016,14 +4149,11 @@ func TestWriterStreamPoolSelectsSlotWithOpenWindowOverLowerPendingFullSlot(t *te
 
 	release0Once()
 	release1AOnce()
-	for i, done := range []chan AppendOutcome{done1, done2, done3} {
-		select {
-		case out := <-done:
-			if out.Err != nil {
-				t.Fatalf("caller %d outcome error = %v, want nil", i+1, out.Err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("caller %d did not finish after release", i+1)
+	for i := range 3 {
+		out := awaitWriterValueTimeout(t, pending[i], 2*time.Second, fmt.Sprintf("caller %d to finish after release", i+1))
+		pending[i] = nil
+		if out.Err != nil {
+			t.Fatalf("caller %d outcome error = %v, want nil", i+1, out.Err)
 		}
 	}
 }
@@ -4114,26 +4244,26 @@ func TestWriterStreamPoolEnforcesPoolWideMaxInflightBytes(t *testing.T) {
 			wireBytes: w.requestWireBytes,
 		}, nil
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	const callers = 8
-	var wg sync.WaitGroup
-	errs := make(chan error, callers)
+	outcomes := make(chan AppendOutcome, callers)
+	received := 0
+	defer func() {
+		drainWriterRemaining(t, outcomes, callers-received, "pool-wide byte-budget append outcome")
+	}()
 	for range callers {
-		wg.Add(1)
 		go func() {
-			defer wg.Done()
 			row := make([]byte, rowSize)
-			out := w.Append(context.Background(), [][]byte{row, row})
-			if out.Err != nil || out.AcknowledgedRows != 2 {
-				errs <- fmt.Errorf("Append outcome = %+v, want 2 rows and nil error", out)
-			}
+			outcomes <- w.Append(context.Background(), [][]byte{row, row})
 		}()
 	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
+	for i := range callers {
+		out := awaitWriterValue(t, outcomes, fmt.Sprintf("pool-wide byte-budget caller %d outcome", i+1))
+		received++
+		if out.Err != nil || out.AcknowledgedRows != 2 {
+			t.Fatalf("Append outcome = %+v, want 2 rows and nil error", out)
+		}
 	}
 	if got := peak.Load(); got > maxInflightBytes {
 		t.Fatalf("peak concurrent wire bytes across pool = %d, exceeded MaxInflightBytes %d", got, maxInflightBytes)
@@ -4155,7 +4285,7 @@ func TestWriterStreamPoolSizeOneMatchesSingleStream(t *testing.T) {
 	w.opts.StreamPoolSize = 1
 	w.opts.MaxRequestBytes = 150
 	w.opts.MaxInflightBytes = 1024
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 60)
 	if out := w.Append(context.Background(), [][]byte{row}); out.Err != nil || out.AcknowledgedRows != 1 {
@@ -4194,7 +4324,7 @@ func TestWriterStreamPoolDrainsInflightInsteadOfBlockingOnExhaustedSlotGeneratio
 			},
 		}, nil
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	slots, err := w.beginAppend()
 	if err != nil {
@@ -4288,7 +4418,19 @@ func TestWriterStreamPoolReleasesRetiredCachedGenerationBeforeBlockingWait(t *te
 			}, nil
 		}
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	doneA1 := make(chan AppendOutcome, 1)
+	doneP := make(chan AppendOutcome, 1)
+	var doneA1Started, doneA1Drained, donePStarted, donePDrained bool
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		if donePStarted && !donePDrained {
+			drainWriterValueUntil(t, doneP, deadline, "caller P outcome")
+		}
+		if doneA1Started && !doneA1Drained {
+			drainWriterValueUntil(t, doneA1, deadline, "caller A1 outcome")
+		}
+	}()
 	completeA1 := sync.OnceFunc(func() { rA1.complete(nil) })
 	defer completeA1()
 	completeB1 := sync.OnceFunc(func() { rB1.complete(nil) })
@@ -4304,7 +4446,7 @@ func TestWriterStreamPoolReleasesRetiredCachedGenerationBeforeBlockingWait(t *te
 
 	// Caller A1 occupies slot A's single window slot.
 	w.nextSlot.Store(0)
-	doneA1 := make(chan AppendOutcome, 1)
+	doneA1Started = true
 	go func() {
 		doneA1 <- w.Append(ctx, [][]byte{make([]byte, 100)})
 	}()
@@ -4314,7 +4456,7 @@ func TestWriterStreamPoolReleasesRetiredCachedGenerationBeforeBlockingWait(t *te
 	// slot B (genB1) and blocks in drainOne(rB1) when Request 2 finds both
 	// slots' windows full.
 	w.nextSlot.Store(1)
-	doneP := make(chan AppendOutcome, 1)
+	donePStarted = true
 	go func() {
 		row := make([]byte, 100)
 		doneP <- w.Append(ctx, [][]byte{row, row})
@@ -4344,23 +4486,17 @@ func TestWriterStreamPoolReleasesRetiredCachedGenerationBeforeBlockingWait(t *te
 	// one generation slot on slot B so Request 2 opens genB3 and completes
 	// while slot A is still blocked by Caller A1.
 	completeB1()
-	select {
-	case outP := <-doneP:
-		if outP.Err != nil || outP.AcknowledgedRows != 2 {
-			t.Fatalf("caller P outcome = %+v, want 2 acknowledged rows and nil error", outP)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("caller P did not release retired cached slotGens[1] before blocking on full slot A")
+	outP := awaitWriterValueTimeout(t, doneP, 2*time.Second, "caller P to release retired cached slotGens[1] before blocking on full slot A")
+	donePDrained = true
+	if outP.Err != nil || outP.AcknowledgedRows != 2 {
+		t.Fatalf("caller P outcome = %+v, want 2 acknowledged rows and nil error", outP)
 	}
 
 	completeA1()
-	select {
-	case outA1 := <-doneA1:
-		if outA1.Err != nil || outA1.AcknowledgedRows != 1 {
-			t.Fatalf("caller A1 outcome = %+v, want 1 acknowledged row", outA1)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("caller A1 did not finish")
+	outA1 := awaitWriterValueTimeout(t, doneA1, 2*time.Second, "caller A1 to finish")
+	doneA1Drained = true
+	if outA1.Err != nil || outA1.AcknowledgedRows != 1 {
+		t.Fatalf("caller A1 outcome = %+v, want 1 acknowledged row", outA1)
 	}
 }
 
@@ -4405,7 +4541,23 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 			}, nil
 		}
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	done1A := make(chan AppendOutcome, 1)
+	done1B := make(chan AppendOutcome, 1)
+	done2 := make(chan AppendOutcome, 1)
+	var done1AStarted, done1ADrained, done1BStarted, done1BDrained, done2Started, done2Drained bool
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		if done2Started && !done2Drained {
+			drainWriterValueUntil(t, done2, deadline, "Caller 2 outcome")
+		}
+		if done1BStarted && !done1BDrained {
+			drainWriterValueUntil(t, done1B, deadline, "Caller 1B outcome")
+		}
+		if done1AStarted && !done1ADrained {
+			drainWriterValueUntil(t, done1A, deadline, "Caller 1A outcome")
+		}
+	}()
 	completeA1 := sync.OnceFunc(func() { rA1.complete(nil) })
 	defer completeA1()
 	completeB1 := sync.OnceFunc(func() { rB1.complete(nil) })
@@ -4422,12 +4574,12 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 
 	// Fill slot A and slot B so both slots' 1-request windows are full.
 	w.nextSlot.Store(0)
-	done1A := make(chan AppendOutcome, 1)
+	done1AStarted = true
 	go func() { done1A <- w.Append(ctx, [][]byte{row}) }()
 	rA1.waitForCalls(t, 1)
 
 	w.nextSlot.Store(1)
-	done1B := make(chan AppendOutcome, 1)
+	done1BStarted = true
 	go func() { done1B <- w.Append(ctx, [][]byte{row}) }()
 	rB1.waitForCalls(t, 1)
 
@@ -4442,7 +4594,7 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 	// windows full, Caller 2 caches slotGens[1] = genB1 and parks inside
 	// waitForDispatchSlot(ctx, slotB, genB1, reqBytes).
 	w.nextSlot.Store(1)
-	done2 := make(chan AppendOutcome, 1)
+	done2Started = true
 	go func() { done2 <- w.Append(ctx, [][]byte{row, row}) }()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -4466,13 +4618,10 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 	// genB2 on Slot B, and finish both rows while Slot A is still blocked.
 	w.retireStream(slotB, genB1)
 
-	select {
-	case out2 := <-done2:
-		if out2.Err != nil || out2.AcknowledgedRows != 2 {
-			t.Fatalf("Caller 2 outcome = %+v, want 2 acknowledged rows and nil error", out2)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Caller 2 did not recover from errStreamRetired on healthy replacement")
+	out2 := awaitWriterValueTimeout(t, done2, 2*time.Second, "Caller 2 to recover from errStreamRetired on healthy replacement")
+	done2Drained = true
+	if out2.Err != nil || out2.AcknowledgedRows != 2 {
+		t.Fatalf("Caller 2 outcome = %+v, want 2 acknowledged rows and nil error", out2)
 	}
 	if got := streamsMade.Load(); got != 3 {
 		t.Fatalf("streamsMade = %d, want 3 (slot A + slot B initial + slot B replacement)", got)
@@ -4480,10 +4629,14 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 
 	completeA1()
 	completeB1()
-	if out1A := <-done1A; out1A.Err != nil || out1A.AcknowledgedRows != 1 {
+	out1A := awaitWriterValue(t, done1A, "Caller 1A outcome")
+	done1ADrained = true
+	if out1A.Err != nil || out1A.AcknowledgedRows != 1 {
 		t.Fatalf("Caller 1A outcome = %+v, want 1 acknowledged row", out1A)
 	}
-	if out1B := <-done1B; out1B.Err != nil || out1B.AcknowledgedRows != 1 {
+	out1B := awaitWriterValue(t, done1B, "Caller 1B outcome")
+	done1BDrained = true
+	if out1B.Err != nil || out1B.AcknowledgedRows != 1 {
 		t.Fatalf("Caller 1B outcome = %+v, want 1 acknowledged row", out1B)
 	}
 }
@@ -4553,7 +4706,23 @@ func TestWriterStreamPoolBackpressureRecoveryWakesOtherSlotWaiter(t *testing.T) 
 			}, nil
 		}
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	doneA1 := make(chan AppendOutcome, 1)
+	doneB1 := make(chan AppendOutcome, 1)
+	doneW := make(chan AppendOutcome, 1)
+	var doneA1Started, doneA1Drained, doneB1Started, doneB1Drained, doneWStarted, doneWDrained bool
+	defer func() {
+		deadline := time.Now().Add(writerTestWaitTimeout)
+		if doneWStarted && !doneWDrained {
+			drainWriterValueUntil(t, doneW, deadline, "Caller W outcome")
+		}
+		if doneB1Started && !doneB1Drained {
+			drainWriterValueUntil(t, doneB1, deadline, "Caller B1 outcome")
+		}
+		if doneA1Started && !doneA1Drained {
+			drainWriterValueUntil(t, doneA1, deadline, "Caller A1 outcome")
+		}
+	}()
 	completeA1 := sync.OnceFunc(func() { rA1.complete(nil) })
 	defer completeA1()
 	completeB1 := sync.OnceFunc(func() { rB1.complete(nil) })
@@ -4570,12 +4739,12 @@ func TestWriterStreamPoolBackpressureRecoveryWakesOtherSlotWaiter(t *testing.T) 
 
 	// Fill Slot 0 (rA1) and Slot 1 (rB1) under the reduced effective window of 1.
 	w.nextSlot.Store(0)
-	doneA1 := make(chan AppendOutcome, 1)
+	doneA1Started = true
 	go func() { doneA1 <- w.Append(ctx, [][]byte{row}) }()
 	rA1.waitForCalls(t, 1)
 
 	w.nextSlot.Store(1)
-	doneB1 := make(chan AppendOutcome, 1)
+	doneB1Started = true
 	go func() { doneB1 <- w.Append(ctx, [][]byte{row}) }()
 	rB1.waitForCalls(t, 1)
 
@@ -4589,7 +4758,7 @@ func TestWriterStreamPoolBackpressureRecoveryWakesOtherSlotWaiter(t *testing.T) 
 	// Caller W targets Slot 1 and blocks in waitForDispatchSlot because
 	// EffectiveMaxInflightRequests() == 1 on both slots.
 	w.nextSlot.Store(1)
-	doneW := make(chan AppendOutcome, 1)
+	doneWStarted = true
 	go func() { doneW <- w.Append(ctx, [][]byte{row}) }()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -4612,20 +4781,21 @@ func TestWriterStreamPoolBackpressureRecoveryWakesOtherSlotWaiter(t *testing.T) 
 	advance(20 * time.Millisecond)
 	completeA1()
 
-	select {
-	case outW := <-doneW:
-		if outW.Err != nil || outW.AcknowledgedRows != 1 {
-			t.Fatalf("Caller W outcome = %+v, want 1 acknowledged row", outW)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Caller W on Slot 1 was not woken by backpressure recovery on Slot 0")
+	outW := awaitWriterValueTimeout(t, doneW, 2*time.Second, "Caller W on Slot 1 to wake on backpressure recovery from Slot 0")
+	doneWDrained = true
+	if outW.Err != nil || outW.AcknowledgedRows != 1 {
+		t.Fatalf("Caller W outcome = %+v, want 1 acknowledged row", outW)
 	}
 
 	completeB1()
-	if outA1 := <-doneA1; outA1.Err != nil || outA1.AcknowledgedRows != 1 {
+	outA1 := awaitWriterValue(t, doneA1, "Caller A1 outcome")
+	doneA1Drained = true
+	if outA1.Err != nil || outA1.AcknowledgedRows != 1 {
 		t.Fatalf("Caller A1 outcome = %+v, want 1 acknowledged row", outA1)
 	}
-	if outB1 := <-doneB1; outB1.Err != nil || outB1.AcknowledgedRows != 1 {
+	outB1 := awaitWriterValue(t, doneB1, "Caller B1 outcome")
+	doneB1Drained = true
+	if outB1.Err != nil || outB1.AcknowledgedRows != 1 {
 		t.Fatalf("Caller B1 outcome = %+v, want 1 acknowledged row", outB1)
 	}
 }
@@ -4654,7 +4824,7 @@ func TestWriterStreamPoolReleasesBytesOnSyncAppendRowsError(t *testing.T) {
 			},
 		}, nil
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	row := make([]byte, 100)
 	first := w.Append(context.Background(), [][]byte{row})
@@ -4688,6 +4858,7 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 		t.Run(tc.name, func(t *testing.T) {
 			closeEntered := make(chan struct{})
 			allowClose := make(chan struct{})
+			allowCloseOnce := sync.OnceFunc(func() { close(allowClose) })
 			var (
 				streamsMade     atomic.Int32
 				slot1Dispatched atomic.Int32
@@ -4717,7 +4888,12 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 						},
 						closeFn: func() error {
 							closeOnce.Do(func() { close(closeEntered) })
-							<-allowClose
+							holdTimer := time.NewTimer(writerTestWaitTimeout)
+							defer holdTimer.Stop()
+							select {
+							case <-allowClose:
+							case <-holdTimer.C:
+							}
 							return nil
 						},
 					}, nil
@@ -4729,7 +4905,20 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 					},
 				}, nil
 			}
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
+			done0 := make(chan AppendOutcome, 1)
+			done1 := make(chan AppendOutcome, 1)
+			var done0Started, done0Drained, done1Started, done1Drained bool
+			defer func() {
+				deadline := time.Now().Add(writerTestWaitTimeout)
+				if done1Started && !done1Drained {
+					drainWriterValueUntil(t, done1, deadline, "slot 1 Append outcome")
+				}
+				if done0Started && !done0Drained {
+					drainWriterValueUntil(t, done0, deadline, "slot 0 Append outcome")
+				}
+			}()
+			defer allowCloseOnce()
 
 			// Warm both slots so slot 1 already has a live stream generation before
 			// slot 0's synchronous cancellation races teardown.
@@ -4763,16 +4952,12 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 			slots[0].mu.Unlock()
 
 			w.nextSlot.Store(0)
-			done0 := make(chan AppendOutcome, 1)
+			done0Started = true
 			go func() {
 				done0 <- w.Append(ctx0Live, [][]byte{row})
 			}()
 
-			select {
-			case <-closeEntered:
-			case <-time.After(2 * time.Second):
-				t.Fatal("slot 0 Close() was not entered during synchronous failure retirement")
-			}
+			awaitWriterSignalTimeout(t, closeEntered, 2*time.Second, "slot 0 Close() to enter during synchronous failure retirement")
 
 			// While slot 0's stream Close() is blocked in teardown, the 221-byte
 			// reservation must remain held in w.inflightBytes.
@@ -4780,17 +4965,16 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 			heldBytes := w.inflightBytes
 			w.mu.Unlock()
 			if heldBytes != 221 {
-				close(allowClose)
 				t.Fatalf("inflightBytes during slot 0 Close() teardown = %d, want 221", heldBytes)
 			}
 
 			// Launch a concurrent append on slot 1; it must wait on the pool-wide
 			// byte gate while slot 0's teardown is still in progress.
 			w.nextSlot.Store(1)
-			done1 := make(chan AppendOutcome, 1)
+			ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel1()
+			done1Started = true
 			go func() {
-				ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel1()
 				done1 <- w.Append(ctx1, [][]byte{row})
 			}()
 
@@ -4803,34 +4987,26 @@ func TestWriterStreamPoolSyncCancellationKeepsNativeBytesReservedUntilTeardown(t
 					break
 				}
 				if time.Now().After(deadline) {
-					close(allowClose)
 					t.Fatal("slot 1 did not block on w.byteSignal while slot 0 teardown was in progress")
 				}
 				time.Sleep(time.Millisecond)
 			}
 			if got := slot1Dispatched.Load(); got != 0 {
-				close(allowClose)
 				t.Fatalf("slot 1 dispatched %d requests before slot 0 Close() completed, want 0", got)
 			}
 
-			close(allowClose)
+			allowCloseOnce()
 
-			select {
-			case out0 := <-done0:
-				if !errors.Is(out0.Err, context.Canceled) {
-					t.Fatalf("slot 0 outcome = %+v, want context.Canceled", out0)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("slot 0 Append did not return after Close() completed")
+			out0 := awaitWriterValueTimeout(t, done0, 2*time.Second, "slot 0 Append to return after Close() completed")
+			done0Drained = true
+			if !errors.Is(out0.Err, context.Canceled) {
+				t.Fatalf("slot 0 outcome = %+v, want context.Canceled", out0)
 			}
 
-			select {
-			case out1 := <-done1:
-				if out1.Err != nil || out1.AcknowledgedRows != 1 {
-					t.Fatalf("slot 1 outcome = %+v, want 1 acknowledged row and nil error", out1)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("slot 1 Append did not complete after slot 0 released bytes")
+			out1 := awaitWriterValueTimeout(t, done1, 2*time.Second, "slot 1 Append to complete after slot 0 released bytes")
+			done1Drained = true
+			if out1.Err != nil || out1.AcknowledgedRows != 1 {
+				t.Fatalf("slot 1 outcome = %+v, want 1 acknowledged row and nil error", out1)
 			}
 
 			w.mu.Lock()
