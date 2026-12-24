@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1229,19 +1230,24 @@ func TestRunStorageWriteProbe(t *testing.T) {
 	})
 	t.Run("unreachable", func(t *testing.T) {
 		f := newFake(t)
-		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := lis.Addr().String()
-		_ = lis.Close()
+		var dialAttempts atomic.Int32
 		cfg := f.config()
-		cfg.WriteClientOptions = insecureWriteOptions(addr)
+		cfg.WriteClientOptions = append(
+			insecureWriteOptions("passthrough:///unreachable.invalid:443"),
+			option.WithGRPCDialOption(grpc.WithNoProxy()),
+			option.WithGRPCDialOption(grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				dialAttempts.Add(1)
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+			})),
+		)
 		cfg.ProbeTimeout = 300 * time.Millisecond
 		start := time.Now()
 		r := f.run(cfg)
 		if elapsed := time.Since(start); elapsed > 20*time.Second {
 			t.Errorf("Run took %v; the probe timeout should bound it", elapsed)
+		}
+		if dialAttempts.Load() == 0 {
+			t.Error("expected injected gRPC dialer to be invoked at least once")
 		}
 		expectCheck(t, r, CategoryStorageWrite, "default stream", StatusFail, "Storage Write API endpoint unreachable",
 			"bigquerystorage.googleapis.com:443", "Private Google Access", "VPC Service Controls perimeter around project test-project")
