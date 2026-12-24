@@ -3393,20 +3393,18 @@ func TestCollectorCredentialsValidationRedactsSecretsAndRecursiveEnv(t *testing.
 				t.Skipf("mkfifo unavailable: %v", lookErr)
 			}
 			fifoPath := filepath.Join(t.TempDir(), "credentials")
-			if err := exec.Command(mkfifoBin, fifoPath).Run(); err != nil {
+			mkfifoCtx, mkfifoCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer mkfifoCancel()
+			if err := exec.CommandContext(mkfifoCtx, mkfifoBin, fifoPath).Run(); err != nil {
 				t.Fatalf("mkfifo(%s): %v", fifoPath, err)
 			}
 			done := make(chan []string, 1)
 			go func() {
 				done <- diagredact.CollectCollectorCredentialSecretsWithFiles(bigqueryexporter.CredentialsConfig{}, []string{fifoPath})
 			}()
-			select {
-			case prepared := <-done:
-				if !slices.Contains(prepared, fifoPath) {
-					t.Fatalf("prepared secrets omit the FIFO path %q", fifoPath)
-				}
-			case <-time.After(3 * time.Second):
-				t.Fatal("diagredact.CollectCollectorCredentialSecretsWithFiles blocked on a named pipe")
+			prepared := awaitTestbenchValue(t, done, 3*time.Second, "diagredact.CollectCollectorCredentialSecretsWithFiles on named pipe")
+			if !slices.Contains(prepared, fifoPath) {
+				t.Fatalf("prepared secrets omit the FIFO path %q", fifoPath)
 			}
 		})
 	})
@@ -4412,9 +4410,13 @@ service:
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(false)
 
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
 		var firstReserved atomic.Bool
 		secondReached := make(chan struct{})
-		var secondOnce sync.Once
+		releaseSecond := sync.OnceFunc(func() { close(secondReached) })
+		defer releaseSecond()
 
 		// Workers=2, TargetRate=20, BatchSize=5, Duration=400ms reserves totalBudget=8:
 		// reservation 0 has batchRows=5 (slot 0 spans 0..4), reservation 1 has batchRows=3
@@ -4431,22 +4433,29 @@ service:
 			Duration:        400 * time.Millisecond,
 			workerHook: func(_, _ int) {
 				if firstReserved.CompareAndSwap(false, true) {
+					waitTimer := time.NewTimer(5 * time.Second)
+					defer waitTimer.Stop()
 					select {
 					case <-secondReached:
-					case <-time.After(5 * time.Second):
+					case <-ctx.Done():
+						return
+					case <-waitTimer.C:
 					}
-					time.Sleep(25 * time.Millisecond)
+					pauseTimer := time.NewTimer(25 * time.Millisecond)
+					defer pauseTimer.Stop()
+					select {
+					case <-pauseTimer.C:
+					case <-ctx.Done():
+					}
 					return
 				}
-				secondOnce.Do(func() { close(secondReached) })
+				releaseSecond()
 			},
 		}
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("Normalize: %v", err)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
 		res, softErr, hardErr := runCollectorSingleSignalWithFake(ctx, cfg, "traces", fakeSrv)
 		if hardErr != nil || softErr != nil {
 			t.Fatalf("runCollectorSingleSignalWithFake(paused reservation) hard=%v soft=%v", hardErr, softErr)

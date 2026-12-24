@@ -39,6 +39,77 @@ import (
 
 var fixedOffloadTime = time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 
+const offloadTestWaitTimeout = 5 * time.Second
+
+func awaitOffloadSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func awaitOffloadValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("%s channel closed before delivering a value", what)
+		}
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		var zero T
+		return zero
+	}
+}
+
+func drainOffloadSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Errorf("cleanup: timed out after %v draining %s", timeout, what)
+	}
+}
+
+func drainOffloadValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case _, ok := <-ch:
+		if !ok {
+			t.Errorf("cleanup: %s channel closed before delivering a value", what)
+		}
+	case <-timer.C:
+		t.Errorf("cleanup: timed out after %v draining %s", timeout, what)
+	}
+}
+
+func drainOffloadWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
 func TestNewValidation(t *testing.T) {
 	store := NewMemoryBlobStore()
 	if _, err := New(store, Options{MinBytes: 10, MaxObjectBytes: 20}); err == nil {
@@ -461,12 +532,12 @@ func TestOffloadIntraBatchAndCrossBatchDedupMetricsAndLRU(t *testing.T) {
 func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var startedOnce, releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
+	startedOnce := sync.OnceFunc(func() { close(started) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	store := &countingStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
-			startedOnce.Do(func() { close(started) })
+			startedOnce()
 			select {
 			case <-release:
 				return "gen-shared", nil
@@ -493,21 +564,36 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 
 	payload := strings.Repeat("Z", 128)
 	errCh1 := make(chan error, 1)
+	waiter1Drained := false
 	go func() {
 		sp := ptrace.NewSpan()
 		sp.Attributes().PutStr("k", payload)
 		_, err := off.OffloadSpan(waiter1Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
 		errCh1 <- err
 	}()
+	defer func() {
+		cancel1()
+		unblock()
+		if !waiter1Drained {
+			drainOffloadValue(t, errCh1, offloadTestWaitTimeout, "waiter1 OffloadSpan")
+		}
+	}()
 
-	<-started
+	awaitOffloadSignal(t, started, offloadTestWaitTimeout, "leader upload start")
 
 	errCh2 := make(chan error, 1)
+	waiter2Drained := false
 	go func() {
 		sp := ptrace.NewSpan()
 		sp.Attributes().PutStr("k", payload)
 		_, err := off.OffloadSpan(waiter2Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
 		errCh2 <- err
+	}()
+	defer func() {
+		unblock()
+		if !waiter2Drained {
+			drainOffloadValue(t, errCh2, offloadTestWaitTimeout, "waiter2 OffloadSpan")
+		}
 	}()
 
 	// Give waiter2 a moment to register on the shared BatchUploadCache entry,
@@ -515,12 +601,16 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	cancel1()
 
-	if err1 := <-errCh1; !errors.Is(err1, context.Canceled) {
+	err1 := awaitOffloadValue(t, errCh1, offloadTestWaitTimeout, "waiter1 cancellation result")
+	waiter1Drained = true
+	if !errors.Is(err1, context.Canceled) {
 		t.Fatalf("waiter1 error = %v, want context.Canceled", err1)
 	}
 
 	unblock()
-	if err2 := <-errCh2; err2 != nil {
+	err2 := awaitOffloadValue(t, errCh2, offloadTestWaitTimeout, "waiter2 shared upload result")
+	waiter2Drained = true
+	if err2 != nil {
 		t.Fatalf("waiter2 error = %v, want nil (detached leader context must finish)", err2)
 	}
 }
@@ -543,18 +633,16 @@ func (s *blockingMetaStore) WriteObjectWithMetadata(ctx context.Context, bucket,
 func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	var startedOnce, releaseOnce sync.Once
-	unblock := func() {
-		releaseOnce.Do(func() { close(release) })
-	}
-	t.Cleanup(unblock)
+	startedOnce := sync.OnceFunc(func() { close(started) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	var leaderDeadline atomic.Value
 	store := &blockingMetaStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
 			if dl, ok := ctx.Deadline(); ok {
 				leaderDeadline.Store(dl)
 			}
-			startedOnce.Do(func() { close(started) })
+			startedOnce()
 			select {
 			case <-release:
 				return ObjectMetadata{
@@ -588,40 +676,49 @@ func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
 
 	payload := strings.Repeat("Q", 128)
 	errCh1 := make(chan error, 1)
+	waiter1Drained := false
 	go func() {
 		sp := ptrace.NewSpan()
 		sp.Attributes().PutStr("k", payload)
 		_, err := off.OffloadSpan(waiter1Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
 		errCh1 <- err
 	}()
+	defer func() {
+		cancel1()
+		unblock()
+		if !waiter1Drained {
+			drainOffloadValue(t, errCh1, offloadTestWaitTimeout, "waiter1 OffloadSpan")
+		}
+	}()
 
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("leader upload did not start")
-	}
+	awaitOffloadSignal(t, started, 2*time.Second, "leader upload start")
 
 	type waiter2Res struct {
 		refs []transform.PayloadRef
 		err  error
 	}
 	resCh2 := make(chan waiter2Res, 1)
+	waiter2Drained := false
 	go func() {
 		sp := ptrace.NewSpan()
 		sp.Attributes().PutStr("k", payload)
 		refs, err := off.OffloadSpan(waiter2Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
 		resCh2 <- waiter2Res{refs: refs, err: err}
 	}()
+	defer func() {
+		cancel2()
+		unblock()
+		if !waiter2Drained {
+			drainOffloadValue(t, resCh2, offloadTestWaitTimeout, "waiter2 OffloadSpan")
+		}
+	}()
 
 	// Wait for waiter 1's tight 100ms deadline to expire while the shared upload
 	// is still blocked in flight.
-	select {
-	case err1 := <-errCh1:
-		if !errors.Is(err1, context.DeadlineExceeded) {
-			t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiter1 did not time out on its 100ms deadline")
+	err1 := awaitOffloadValue(t, errCh1, 2*time.Second, "waiter1 100ms deadline expiry")
+	waiter1Drained = true
+	if !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("waiter1 error = %v, want context.DeadlineExceeded", err1)
 	}
 
 	gotDL, ok := leaderDeadline.Load().(time.Time)
@@ -632,19 +729,16 @@ func TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers(t *testing.T) {
 	// Simulate an upload completing after waiter 1 has already timed out.
 	unblock()
 
-	select {
-	case res2 := <-resCh2:
-		if res2.err != nil {
-			t.Fatalf("waiter2 error = %v, want nil", res2.err)
-		}
-		if len(res2.refs) != 1 {
-			t.Fatalf("waiter2 refs len = %d, want 1", len(res2.refs))
-		}
-		if res2.refs[0].ObjectRef.Version != "gen-meta-42" || !strings.Contains(res2.refs[0].ObjectRef.Details, `"updated":1700000000123456`) {
-			t.Fatalf("waiter2 ref = %+v, want Version=gen-meta-42 and updated=1700000000123456 in Details", res2.refs[0])
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiter2 did not receive completed upload result")
+	res2 := awaitOffloadValue(t, resCh2, 2*time.Second, "waiter2 completed upload result")
+	waiter2Drained = true
+	if res2.err != nil {
+		t.Fatalf("waiter2 error = %v, want nil", res2.err)
+	}
+	if len(res2.refs) != 1 {
+		t.Fatalf("waiter2 refs len = %d, want 1", len(res2.refs))
+	}
+	if res2.refs[0].ObjectRef.Version != "gen-meta-42" || !strings.Contains(res2.refs[0].ObjectRef.Details, `"updated":1700000000123456`) {
+		t.Fatalf("waiter2 ref = %+v, want Version=gen-meta-42 and updated=1700000000123456 in Details", res2.refs[0])
 	}
 
 	if got := store.uploads.Load(); got != 1 {
@@ -856,13 +950,9 @@ func TestOffloaderUploadDeadlineBounds(t *testing.T) {
 
 				// The underlying store upload must abort promptly at the caller's ~50ms
 				// deadline rather than running for the full 10s offload timeout.
-				select {
-				case storeErr := <-storeAborted:
-					if !errors.Is(storeErr, context.DeadlineExceeded) {
-						t.Fatalf("store ctx err = %v, want context.DeadlineExceeded", storeErr)
-					}
-				case <-time.After(time.Second):
-					t.Fatalf("%s left store upload running past caller 50ms deadline (semaphore starvation)", tc.name)
+				storeErr := awaitOffloadValue(t, storeAborted, time.Second, fmt.Sprintf("%s store upload abort at caller 50ms deadline (semaphore starvation)", tc.name))
+				if !errors.Is(storeErr, context.DeadlineExceeded) {
+					t.Fatalf("store ctx err = %v, want context.DeadlineExceeded", storeErr)
 				}
 
 				// Immediately run a follow-up upload on the single-slot semaphore.
@@ -1016,33 +1106,29 @@ func TestOffloaderUploadDeadlineBounds(t *testing.T) {
 				defer cancel()
 
 				done := make(chan error, 1)
+				doneDrained := false
 				go func() {
 					done <- tc.run(cancelCtx, off)
 				}()
+				defer func() {
+					cancel()
+					if !doneDrained {
+						drainOffloadValue(t, done, offloadTestWaitTimeout, fmt.Sprintf("%s canceled run", tc.name))
+					}
+				}()
 
-				select {
-				case <-entered:
-				case <-time.After(time.Second):
-					t.Fatalf("%s did not enter store upload", tc.name)
-				}
+				awaitOffloadSignal(t, entered, time.Second, fmt.Sprintf("%s store upload entry", tc.name))
 				cancel()
 
-				select {
-				case err := <-done:
-					if !errors.Is(err, context.Canceled) {
-						t.Fatalf("%s error = %v, want context.Canceled", tc.name, err)
-					}
-				case <-time.After(time.Second):
-					t.Fatalf("%s did not return promptly after explicit cancel", tc.name)
+				err = awaitOffloadValue(t, done, time.Second, fmt.Sprintf("%s return after explicit cancel", tc.name))
+				doneDrained = true
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("%s error = %v, want context.Canceled", tc.name, err)
 				}
 
-				select {
-				case storeErr := <-storeAborted:
-					if !errors.Is(storeErr, context.Canceled) {
-						t.Fatalf("store ctx err = %v, want context.Canceled", storeErr)
-					}
-				case <-time.After(time.Second):
-					t.Fatalf("%s left store upload running past explicit cancel", tc.name)
+				storeErr := awaitOffloadValue(t, storeAborted, time.Second, fmt.Sprintf("%s store upload abort after explicit cancel", tc.name))
+				if !errors.Is(storeErr, context.Canceled) {
+					t.Fatalf("store ctx err = %v, want context.Canceled", storeErr)
 				}
 
 				blockFirst.Store(false)
@@ -2910,7 +2996,7 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 		barrierOnce   sync.Once
 	)
 	store := &countingStore{
-		writeFn: func(_ context.Context, _, _, _ string, _ []byte) (string, error) {
+		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
 			cur := inFlight.Add(1)
 			for {
 				prev := maxInFlight.Load()
@@ -2922,9 +3008,13 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			if cur >= 2 {
 				barrierOnce.Do(func() { close(secondEntered) })
 			} else {
+				waitTimer := time.NewTimer(2 * time.Second)
+				defer waitTimer.Stop()
 				select {
 				case <-secondEntered:
-				case <-time.After(2 * time.Second):
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-waitTimer.C:
 					return "", errors.New("expected concurrent quarantine offload across worker pool")
 				}
 			}
@@ -3120,34 +3210,49 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			default:
 				t.Fatal("concurrent quarantine worker never entered store upload before deadline")
 			}
-			select {
-			case abortErr := <-aborted:
-				if !errors.Is(abortErr, context.DeadlineExceeded) {
-					t.Fatalf("store abort err = %v, want context.DeadlineExceeded", abortErr)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("concurrent quarantine worker store upload did not abort at quarantine deadline")
+			abortErr := awaitOffloadValue(t, aborted, time.Second, "concurrent quarantine worker store upload abort at deadline")
+			if !errors.Is(abortErr, context.DeadlineExceeded) {
+				t.Fatalf("store abort err = %v, want context.DeadlineExceeded", abortErr)
 			}
 
 			blockUploads.Store(false)
 			// Launch both follow-up uploads concurrently and hold them in the
 			// fake store until both have entered simultaneously so leaking 1 of
 			// the 2 semaphore permits fails reliably.
-			var wg sync.WaitGroup
-			followErrs := make([]error, 2)
-			followRefs := make([][]transform.PayloadRef, 2)
+			type followOutcome struct {
+				slot int
+				refs []transform.PayloadRef
+				err  error
+			}
+			followParentCtx, followParentCancel := context.WithCancel(context.Background())
+			defer followParentCancel()
+			followDone := make(chan followOutcome, 2)
+			followDrained := 0
 			for slot := range 2 {
-				wg.Add(1)
 				go func(slot int) {
-					defer wg.Done()
-					followCtx, followCancel := context.WithTimeout(context.Background(), time.Second)
+					followCtx, followCancel := context.WithTimeout(followParentCtx, time.Second)
 					defer followCancel()
 					sp := ptrace.NewSpan()
 					sp.Attributes().PutStr("k", fmt.Sprintf("slot-%d-", slot)+strings.Repeat("R", subMinOffload))
-					followRefs[slot], followErrs[slot] = qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					refs, ferr := qOff.OffloadSpan(followCtx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
+					followDone <- followOutcome{slot: slot, refs: refs, err: ferr}
 				}(slot)
 			}
-			wg.Wait()
+			defer func() {
+				followParentCancel()
+				for followDrained < 2 {
+					drainOffloadValue(t, followDone, offloadTestWaitTimeout, "concurrent follow-up OffloadSpan")
+					followDrained++
+				}
+			}()
+			followErrs := make([]error, 2)
+			followRefs := make([][]transform.PayloadRef, 2)
+			for range 2 {
+				out := awaitOffloadValue(t, followDone, offloadTestWaitTimeout, "concurrent follow-up OffloadSpan")
+				followDrained++
+				followRefs[out.slot] = out.refs
+				followErrs[out.slot] = out.err
+			}
 			for slot := range 2 {
 				if followErrs[slot] != nil || len(followRefs[slot]) != 1 || followRefs[slot][0].ObjectRef.Version != "recovered-after-q-deadline" {
 					t.Fatalf("concurrent follow-up OffloadSpan[%d] = (%+v, %v), want immediate recovery of both semaphore permits", slot, followRefs[slot], followErrs[slot])
@@ -3195,6 +3300,7 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan []transform.Row, 1)
+			doneDrained := false
 			go func() {
 				done <- transform.SpanQuarantineRows(mixedTD, mixedEntries, transform.Options{
 					Context:                    ctx,
@@ -3205,27 +3311,22 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 					Now:                        func() time.Time { return fixedOffloadTime },
 				})
 			}()
+			defer func() {
+				cancel()
+				if !doneDrained {
+					drainOffloadValue(t, done, offloadTestWaitTimeout, "SpanQuarantineRows after cancel")
+				}
+			}()
 
-			select {
-			case <-started:
-			case <-time.After(2 * time.Second):
-				t.Fatal("single eligible quarantine upload did not start")
-			}
+			awaitOffloadSignal(t, started, 2*time.Second, "single eligible quarantine upload start")
 			cancel()
 
-			select {
-			case abortErr := <-aborted:
-				if !errors.Is(abortErr, context.Canceled) {
-					t.Fatalf("store abort err = %v, want context.Canceled", abortErr)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("single eligible quarantine upload stayed running past explicit cancel")
+			abortErr := awaitOffloadValue(t, aborted, time.Second, "single eligible quarantine upload abort after cancel")
+			if !errors.Is(abortErr, context.Canceled) {
+				t.Fatalf("store abort err = %v, want context.Canceled", abortErr)
 			}
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("SpanQuarantineRows did not return after cancel")
-			}
+			_ = awaitOffloadValue(t, done, time.Second, "SpanQuarantineRows return after cancel")
+			doneDrained = true
 		})
 	})
 }
@@ -5168,11 +5269,19 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 					var (
 						wg      sync.WaitGroup
 						mu      sync.Mutex
+						closed  bool
+						conns   = make(map[net.Conn]struct{})
 						methods []string
 					)
 					t.Cleanup(func() {
 						_ = ln.Close()
-						wg.Wait()
+						mu.Lock()
+						closed = true
+						for c := range conns {
+							_ = c.Close()
+						}
+						mu.Unlock()
+						drainOffloadWaitGroup(t, &wg, offloadTestWaitTimeout, "raw TCP server goroutines")
 					})
 					wg.Add(1)
 					go func() {
@@ -5182,10 +5291,23 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							if err != nil {
 								return
 							}
+							mu.Lock()
+							if closed {
+								mu.Unlock()
+								_ = conn.Close()
+								return
+							}
+							conns[conn] = struct{}{}
 							wg.Add(1)
+							mu.Unlock()
 							go func(c net.Conn) {
 								defer wg.Done()
-								defer func() { _ = c.Close() }()
+								defer func() {
+									mu.Lock()
+									delete(conns, c)
+									mu.Unlock()
+									_ = c.Close()
+								}()
 								_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 								br := bufio.NewReader(c)
 								reqLine, rerr := br.ReadString('\n')
@@ -5417,21 +5539,43 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 						t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
 					}
 					var (
-						wg      sync.WaitGroup
-						sawPost atomic.Bool
+						mu         sync.Mutex
+						closed     bool
+						activeConn net.Conn
+						sawPost    atomic.Bool
 					)
+					serverDone := make(chan struct{})
 					t.Cleanup(func() {
 						_ = ln.Close()
-						wg.Wait()
+						mu.Lock()
+						closed = true
+						c := activeConn
+						mu.Unlock()
+						if c != nil {
+							_ = c.Close()
+						}
+						drainOffloadSignal(t, serverDone, offloadTestWaitTimeout, "412 metadata server goroutine")
 					})
-					wg.Add(1)
 					go func() {
-						defer wg.Done()
+						defer close(serverDone)
 						conn, aerr := ln.Accept()
 						if aerr != nil {
 							return
 						}
-						defer func() { _ = conn.Close() }()
+						mu.Lock()
+						if closed {
+							mu.Unlock()
+							_ = conn.Close()
+							return
+						}
+						activeConn = conn
+						mu.Unlock()
+						defer func() {
+							mu.Lock()
+							activeConn = nil
+							mu.Unlock()
+							_ = conn.Close()
+						}()
 						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 						br := bufio.NewReader(conn)
 						reqLine, rerr := br.ReadString('\n')
@@ -5526,15 +5670,25 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 							t.Fatalf("net.SplitHostPort(%q): %v", addr, err)
 						}
 						release := make(chan struct{})
+						releaseOnce := sync.OnceFunc(func() { close(release) })
+						defer releaseOnce()
 						var (
 							wg      sync.WaitGroup
 							mu      sync.Mutex
+							closed  bool
+							conns   = make(map[net.Conn]struct{})
 							methods []string
 						)
 						t.Cleanup(func() {
-							close(release)
+							releaseOnce()
 							_ = ln.Close()
-							wg.Wait()
+							mu.Lock()
+							closed = true
+							for c := range conns {
+								_ = c.Close()
+							}
+							mu.Unlock()
+							drainOffloadWaitGroup(t, &wg, offloadTestWaitTimeout, "raw TCP timeout server goroutines")
 						})
 						wg.Add(1)
 						go func() {
@@ -5544,10 +5698,23 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 								if aerr != nil {
 									return
 								}
+								mu.Lock()
+								if closed {
+									mu.Unlock()
+									_ = conn.Close()
+									return
+								}
+								conns[conn] = struct{}{}
 								wg.Add(1)
+								mu.Unlock()
 								go func(c net.Conn) {
 									defer wg.Done()
-									defer func() { _ = c.Close() }()
+									defer func() {
+										mu.Lock()
+										delete(conns, c)
+										mu.Unlock()
+										_ = c.Close()
+									}()
 									_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 									br := bufio.NewReader(c)
 									reqLine, rerr := br.ReadString('\n')
@@ -5584,7 +5751,12 @@ func TestGCSBlobStoreResponseHandlingEdgeCases(t *testing.T) {
 									// and hold the socket open so the client body read hits the
 									// read deadline armed right after headers complete.
 									_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n")
-									<-release
+									holdTimer := time.NewTimer(offloadTestWaitTimeout)
+									defer holdTimer.Stop()
+									select {
+									case <-release:
+									case <-holdTimer.C:
+									}
 								}(conn)
 							}
 						}()
@@ -6378,27 +6550,39 @@ func TestGCSBlobStoreKMSKeyName(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = store.Close() })
 
-		var wg sync.WaitGroup
-		errCh := make(chan error, 32)
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		defer cancelRun()
+
+		const numWorkers = 4
+		workerDone := make(chan error, numWorkers)
+		workersDrained := 0
 		keys := []string{"", keyA, keyB}
-		for g := range 4 {
-			wg.Add(1)
+		for g := range numWorkers {
 			go func(id int) {
-				defer wg.Done()
 				for i := range 12 {
 					store.SetKMSKeyName(keys[(id+i)%len(keys)])
 					_ = store.KMSKeyName()
-					if _, werr := store.WriteObject(t.Context(), bucket, fmt.Sprintf("%s-%d-%d", object, id, i), "text/plain", []byte("race-check")); werr != nil {
-						errCh <- werr
+					if _, werr := store.WriteObject(runCtx, bucket, fmt.Sprintf("%s-%d-%d", object, id, i), "text/plain", []byte("race-check")); werr != nil {
+						workerDone <- werr
 						return
 					}
 				}
+				workerDone <- nil
 			}(g)
 		}
-		wg.Wait()
-		close(errCh)
-		for werr := range errCh {
-			t.Fatalf("concurrent WriteObject() error = %v", werr)
+		defer func() {
+			cancelRun()
+			for workersDrained < numWorkers {
+				drainOffloadValue(t, workerDone, offloadTestWaitTimeout, "concurrent KMS WriteObject worker")
+				workersDrained++
+			}
+		}()
+		for range numWorkers {
+			werr := awaitOffloadValue(t, workerDone, offloadTestWaitTimeout, "concurrent KMS WriteObject worker")
+			workersDrained++
+			if werr != nil {
+				t.Fatalf("concurrent WriteObject() error = %v", werr)
+			}
 		}
 		if got, ok := badKey.Load().(string); ok {
 			t.Fatalf("observed unexpected kmsKeyName = %q", got)
