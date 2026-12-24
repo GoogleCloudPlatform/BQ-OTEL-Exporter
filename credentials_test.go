@@ -41,6 +41,9 @@ import (
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/goleak"
 	"go.uber.org/zap"
 	"google.golang.org/api/option"
 
@@ -98,13 +101,118 @@ func drainTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, des
 	}
 }
 
-// unblockFIFOReader opens a POSIX FIFO with O_RDWR and immediately closes it
-// so a goroutine blocked in open(O_RDONLY) unblocks and sees EOF on cleanup
-// without risking a blocking writer open if no reader is waiting.
-func unblockFIFOReader(fifoPath string) {
-	f, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
-	if err == nil {
-		_ = f.Close()
+const authTestWaitTimeout = 5 * time.Second
+
+// authTestShutdownExporter shuts down e under a bounded context so cleanup
+// never hangs indefinitely. When requireNoErr is true, any shutdown error is
+// reported via t.Errorf; when requireNoErr is false, expected non-timeout
+// errors are ignored while a timeout still fails the test via t.Errorf.
+func authTestShutdownExporter(
+	t *testing.T,
+	e interface{ shutdown(context.Context) error },
+	requireNoErr bool,
+) {
+	t.Helper()
+	authTestRunBoundedShutdown(t, e.shutdown, requireNoErr)
+}
+
+// authTestShutdownExporterStatus shuts down e via shutdownStatus under a
+// bounded context using the same timeout-enforcement contract as
+// authTestShutdownExporter.
+func authTestShutdownExporterStatus(
+	t *testing.T,
+	e interface {
+		shutdownStatus(context.Context, bool) error
+	},
+	report bool,
+	requireNoErr bool,
+) {
+	t.Helper()
+	authTestRunBoundedShutdown(t, func(ctx context.Context) error {
+		return e.shutdownStatus(ctx, report)
+	}, requireNoErr)
+}
+
+func authTestRunBoundedShutdown(
+	t *testing.T,
+	fn func(context.Context) error,
+	requireNoErr bool,
+) {
+	t.Helper()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
+	defer shutCancel()
+	err := fn(shutCtx)
+	if err == nil && shutCtx.Err() != nil {
+		err = shutCtx.Err()
+	}
+	if requireNoErr {
+		if err != nil {
+			t.Errorf("exporter shutdown error = %v", err)
+		}
+		return
+	}
+	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdown timed out after %v: %v", authTestWaitTimeout, err)
+	}
+}
+
+// authTestUnblockAndDrainFIFOReader wakes a goroutine parked in
+// open(fifoPath, O_RDONLY) by briefly retrying an O_RDWR open/close until
+// done delivers a value or timeout expires. Checking done first avoids
+// unnecessary FIFO opens when the goroutine already finished, and retrying
+// handles platforms (such as macOS) where a single immediate open/close can
+// miss a reader that parks just after cleanup starts.
+func authTestUnblockAndDrainFIFOReader(
+	t *testing.T,
+	fifoPath string,
+	done <-chan error,
+	timeout time.Duration,
+	desc string,
+) {
+	t.Helper()
+	select {
+	case _, ok := <-done:
+		if !ok {
+			t.Errorf("%s channel closed without delivering a value", desc)
+		}
+		return
+	default:
+	}
+
+	openClose := func() {
+		f, err := os.OpenFile(fifoPath, os.O_RDWR, 0)
+		if err == nil {
+			_ = f.Close()
+		}
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	openClose()
+	for {
+		select {
+		case _, ok := <-done:
+			if !ok {
+				t.Errorf("%s channel closed without delivering a value", desc)
+			}
+			return
+		case <-deadline.C:
+			select {
+			case _, ok := <-done:
+				if !ok {
+					t.Errorf("%s channel closed without delivering a value", desc)
+				}
+				return
+			default:
+			}
+			t.Errorf("timed out after %v waiting for %s", timeout, desc)
+			return
+		case <-ticker.C:
+			openClose()
+		}
 	}
 }
 
@@ -328,7 +436,7 @@ func TestSignalExporterADCStartupErrors(t *testing.T) {
 			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
 			cfg := validConfig()
 			e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-			t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+			t.Cleanup(func() { authTestShutdownExporterStatus(t, e, false, false) })
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := e.start(ctx, nil)
@@ -355,7 +463,7 @@ func TestSignalExporterWithoutAuthenticationDoesNotReadADC(t *testing.T) {
 	cfg.Endpoint.Insecure = true
 	cfg.Endpoint.WithoutAuthentication = true
 	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-	t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+	t.Cleanup(func() { authTestShutdownExporterStatus(t, e, false, false) })
 	if err := e.start(context.Background(), nil); err != nil {
 		t.Fatalf("credential-free loopback startup read ADC: %v", err)
 	}
@@ -475,26 +583,38 @@ func TestCredentialsFileOptionServiceAccountLocalJWTSigning(t *testing.T) {
 }
 
 // TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint verifies
-// that shutdown completes promptly when a credentials.file points to an
-// external_account file whose token endpoint stalls. With
-// option.WithAuthCredentialsJSON, cloud.google.com/go/auth's
-// Credentials.Token(ctx) honors the per-RPC stream context that
-// Writer.Close() cancels, so shutdown does not hang on the stalled token
-// refresh.
+// that shutdown completes promptly and cancels an in-flight token request when
+// credentials.file points to an external_account file whose token endpoint
+// stalls. Using the real managedwriter client over a local TLS gRPC server
+// exercises cloud.google.com/go/auth's Credentials.Token(ctx) on the per-RPC
+// stream context that Writer.CloseContext cancels during shutdown.
 func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+
 	originalAdmin := newDestinationAdmin
-	originalWriter := newManagedWriterClient
 	t.Cleanup(func() {
 		newDestinationAdmin = originalAdmin
-		newManagedWriterClient = originalWriter
 	})
 
-	// A stalling token server: accepts connections but never responds until
-	// the request context is canceled or the server closes.
+	// A stalling token server: records when a token exchange begins, then
+	// blocks until the request context is canceled or the server closes.
+	tokenStarted := make(chan struct{})
+	tokenCanceled := make(chan struct{})
 	releaseStall := make(chan struct{})
+	var (
+		startOnce  sync.Once
+		cancelOnce sync.Once
+	)
 	stallServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		// Drain the POST body so Go's HTTP/1.1 server starts its background
+		// read loop and cancels r.Context() as soon as the client aborts.
+		_, _ = io.Copy(io.Discard, r.Body)
+		startOnce.Do(func() { close(tokenStarted) })
 		select {
 		case <-r.Context().Done():
+			cancelOnce.Do(func() { close(tokenCanceled) })
 		case <-releaseStall:
 		}
 	}))
@@ -505,85 +625,143 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 	})
 	t.Cleanup(closeStallServer)
 
-	// external_account credentials pointing at the stalling token endpoint.
+	subjectPath := filepath.Join(t.TempDir(), "subject-token")
+	if err := os.WriteFile(subjectPath, []byte("test-subject-token"), 0o600); err != nil {
+		t.Fatalf("writing subject token: %v", err)
+	}
 	extAccountFile := fmt.Sprintf(`{
   "type": "external_account",
   "audience": "//iam.googleapis.com/projects/_/locations/global/workloadIdentityPools/test/providers/test",
-  "subject_token_type": "urn:ietf:params:aws:token-type:1",
-  "token_url": "%s/token",
+  "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+  "token_url": %q,
   "credential_source": {
-    "environment_id": "aws1",
-    "region_url": "%s/region",
-    "url": "%s/creds",
-    "regional_cred_verification_url": "https://sts.{region}.example.com/v1/token"
+    "file": %q
   }
-}`, stallServer.URL, stallServer.URL, stallServer.URL)
+}`, stallServer.URL+"/token", subjectPath)
 	path := writeCredentialsFile(t, extAccountFile)
 
+	// Start a local TLS BigQuery Storage Write server so managedwriter attaches
+	// real per-RPC OAuth2 credentials (gRPC requires transport security for
+	// OAuth2 PerRPCCredentials).
+	pki := newEndpointTLSPKI(t)
+	grpcAddr, _ := startTLSWriteGRPCServer(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+	})
+
+	spansSchema := testsupport.MustBigQuerySchema(t, schema.SpansTableSchema())
 	newDestinationAdmin = func(
 		context.Context, string, string, ...option.ClientOption,
 	) (destinationAdmin, error) {
 		return &fakeDestinationAdmin{
 			datasetMetadata: &bq.DatasetMetadata{},
-			tableMetadata: &bq.TableMetadata{
-				Schema: testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
-			},
+			tableMetadata:   &bq.TableMetadata{Schema: spansSchema},
 		}, nil
 	}
-	newManagedWriterClient = func(
-		context.Context, string, ...option.ClientOption,
-	) (*managedwriter.Client, error) {
-		return &managedwriter.Client{}, nil
-	}
+
+	goleakOpts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 
 	cfg := validConfig()
 	cfg.Credentials.File = path
-	e := newSignalExporter(
-		component.TelemetrySettings{Logger: zap.NewNop()},
-		cfg, cfg.Traces.Table, schema.SpansTableSchema(),
-	)
+	cfg.Endpoint.URL = grpcAddr
+	cfg.Endpoint.TLS = configtls.ClientConfig{
+		Config: configtls.Config{
+			CAFile:                   pki.caFile,
+			IncludeSystemCACertsPool: true,
+		},
+	}
+	cfg.Write.ConnectionPoolSize = 1
+	cfg.Write.EnableMultiplexing = false
 
-	if err := e.start(context.Background(), nil); err != nil {
+	e, err := newTracesExporter(
+		component.TelemetrySettings{
+			Logger:        zap.NewNop(),
+			MeterProvider: noop.NewMeterProvider(),
+		},
+		cfg,
+	)
+	if err != nil {
+		t.Fatalf("newTracesExporter error = %v", err)
+	}
+
+	startCtx, startCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
+	defer startCancel()
+	if err := e.start(startCtx, nil); err != nil {
 		t.Fatalf("start error = %v", err)
 	}
 
-	// The zero-value managedwriter.Client is a constructor test double.
-	// Release the remaining owned resources without calling Close (which
-	// would fail on the zero-value client).
-	e.client = nil
-
-	// Shutdown must complete promptly even though the token endpoint stalls.
-	// WithAuthCredentialsJSON uses cloud.google.com/go/auth whose Token(ctx)
-	// honors the per-RPC context, so Writer.Close() (which cancels its child
-	// context) unblocks immediately without waiting for lifetimeCtx to cancel.
-	done := make(chan error, 1)
-	go func() {
-		done <- e.shutdown(context.Background())
-	}()
-	received := false
+	pushCtx, pushCancel := context.WithCancel(context.Background())
+	pushDone := make(chan error, 1)
+	shutdownDone := make(chan error, 1)
+	var (
+		pushReceived     bool
+		shutdownStarted  bool
+		shutdownReceived bool
+	)
+	// Registered after server cleanups so LIFO teardown cancels the push,
+	// unblocks any stalled token request, shuts down the exporter, and drains
+	// both goroutines before gRPC/HTTP servers stop.
 	t.Cleanup(func() {
-		if received {
-			return
-		}
-		// Unblock any stalled token request and wait for the shutdown
-		// goroutine to exit before leak checks run.
+		pushCancel()
 		closeStallServer()
-		drainTestValue(t, done, exporterTestWaitTimeout, "stalled external-account shutdown goroutine")
+		if !shutdownStarted {
+			authTestShutdownExporter(t, e, false)
+		} else if !shutdownReceived {
+			drainTestValue(t, shutdownDone, authTestWaitTimeout, "stalled external-account shutdown goroutine")
+		}
+		if !pushReceived {
+			drainTestValue(t, pushDone, authTestWaitTimeout, "stalled external-account pushTraceData goroutine")
+		}
 	})
 
-	err, ok, closed := tryWaitTestValue(done, 3*time.Second)
+	go func() {
+		pushDone <- e.pushTraceData(pushCtx, newTestTraces(1))
+	}()
+
+	// Wait until the real managedwriter RPC triggers an in-flight token
+	// exchange against stallServer.
+	exporterTestWaitClosed(t, tokenStarted, authTestWaitTimeout, "in-flight external_account token request to reach stalling endpoint")
+
+	// Shutdown must cancel the in-flight token request and complete promptly
+	// without canceling pushCtx or closing stallServer first.
+	shutdownStarted = true
+	go func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
+		defer shutCancel()
+		err := e.shutdown(shutCtx)
+		if err == nil && shutCtx.Err() != nil {
+			err = shutCtx.Err()
+		}
+		shutdownDone <- err
+	}()
+
+	err, ok, closed := tryWaitTestValue(shutdownDone, 3*time.Second)
 	if closed {
-		received = true
+		shutdownReceived = true
 		t.Fatal("shutdown channel closed without delivering a result")
 	}
 	if !ok {
 		t.Fatal("shutdown hung waiting for stalled token refresh; " +
-			"WithAuthCredentialsJSON should allow per-call cancellation")
+			"cloud.google.com/go/auth Credentials.Token(ctx) should honor stream cancellation")
 	}
-	received = true
+	shutdownReceived = true
 	if err != nil {
 		t.Fatalf("shutdown error = %v", err)
 	}
+
+	// Verify shutdown itself canceled the stalled token HTTP request before
+	// closeStallServer or pushCancel runs.
+	exporterTestWaitClosed(t, tokenCanceled, authTestWaitTimeout, "stalled token request context cancellation on shutdown")
+
+	pushErr := waitTestValue(t, pushDone, authTestWaitTimeout, "in-flight pushTraceData to exit after shutdown")
+	pushReceived = true
+	pushCancel()
+	if pushErr == nil {
+		t.Fatal("pushTraceData unexpectedly succeeded against stalled token endpoint")
+	}
+
+	closeStallServer()
+	goleak.VerifyNone(t, goleakOpts...)
 }
 
 func findUniverseDomainOption(opts []option.ClientOption) (string, bool) {
@@ -1085,7 +1263,7 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 					t.Fatalf("start() error = %v", err)
 				}
 				e.client = nil
-				t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+				t.Cleanup(func() { authTestShutdownExporter(t, e, false) })
 
 				if adminUniverse != embeddedUniverse {
 					t.Errorf("admin client universe_domain = %q, want %q", adminUniverse, embeddedUniverse)
@@ -1243,7 +1421,7 @@ func TestCredentialsEmbeddedUniverseDomainPropagationAndConflict(t *testing.T) {
 						t.Fatalf("start() error = %v", err)
 					}
 					e.client = nil
-					t.Cleanup(func() { _ = e.shutdown(context.Background()) })
+					t.Cleanup(func() { authTestShutdownExporter(t, e, false) })
 
 					if adminUniverse != embeddedUniverse || writerUniverse != embeddedUniverse || offloadUniverse != embeddedUniverse {
 						t.Fatalf("client universe domains = (admin=%q, writer=%q, offload=%q), want exact %q",
@@ -2344,9 +2522,7 @@ func TestCredentialsGDCHEndToEndStartupAndOffload(t *testing.T) {
 				t.Fatalf("unmocked start() with gdch_service_account failed: %v", err)
 			}
 			t.Cleanup(func() {
-				if shutdownErr := e.shutdown(context.Background()); shutdownErr != nil {
-					t.Errorf("shutdown() error = %v", shutdownErr)
-				}
+				authTestShutdownExporter(t, e, true)
 			})
 
 			if stsCalls.Load() == 0 {
@@ -2436,8 +2612,7 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 			if received {
 				return
 			}
-			unblockFIFOReader(fifoPath)
-			drainTestValue(t, done, exporterTestWaitTimeout, "validateGDCHCACertPath(FIFO) goroutine")
+			authTestUnblockAndDrainFIFOReader(t, fifoPath, done, authTestWaitTimeout, "validateGDCHCACertPath(FIFO) goroutine")
 		})
 		err, ok, closed := tryWaitTestValue(done, 3*time.Second)
 		if closed {
@@ -2519,8 +2694,7 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 				if received {
 					return
 				}
-				unblockFIFOReader(fifoCredPath)
-				drainTestValue(t, done, exporterTestWaitTimeout, "credentialsFileOption(FIFO) goroutine")
+				authTestUnblockAndDrainFIFOReader(t, fifoCredPath, done, authTestWaitTimeout, "credentialsFileOption(FIFO) goroutine")
 			})
 			cErr, ok, closed := tryWaitTestValue(done, 3*time.Second)
 			if closed {
