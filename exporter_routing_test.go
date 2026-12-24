@@ -92,12 +92,36 @@ func waitRoutingClosedNonFatal(t *testing.T, ch <-chan struct{}, timeout time.Du
 	}
 }
 
+func waitRoutingClosedBeforeDone(t *testing.T, sig <-chan struct{}, done <-chan error, timeout time.Duration, desc string) {
+	t.Helper()
+	select {
+	case <-sig:
+		return
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-sig:
+	case err, ok := <-done:
+		if !ok {
+			t.Fatalf("push channel closed before %s", desc)
+		}
+		t.Fatalf("push exited early (%v) before %s", err, desc)
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
 func waitRoutingRecv[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case v := <-ch:
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("channel closed while waiting for %s", desc)
+		}
 		return v
 	case <-timer.C:
 		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
@@ -110,12 +134,73 @@ func waitRoutingRecvOptional[T any](ch <-chan T, timeout time.Duration) (T, bool
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case v := <-ch:
-		return v, true
+	case v, ok := <-ch:
+		return v, ok
 	case <-timer.C:
 		var zero T
 		return zero, false
 	}
+}
+
+func waitRoutingWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	waitRoutingClosed(t, done, timeout, desc)
+}
+
+func waitRoutingWaitGroupNonFatal(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	waitRoutingClosedNonFatal(t, done, timeout, desc)
+}
+
+func shutdownRoutingExporter(t *testing.T, exp interface{ shutdown(context.Context) error }, requireNoErr bool) {
+	t.Helper()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), routingTestWaitTimeout)
+	defer shutCancel()
+	err := exp.shutdown(shutCtx)
+	if requireNoErr {
+		require.NoError(t, err)
+	}
+}
+
+// cancelOnSignalWithTimeout returns a context that cancels when sig is closed,
+// when timeout elapses, or when the returned stop func is invoked. Calling stop
+// waits boundedly for the watcher goroutine to exit so neither timer nor
+// goroutine leaks if the guarded operation returns early.
+func cancelOnSignalWithTimeout(t *testing.T, sig <-chan struct{}, timeout time.Duration) (context.Context, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-sig:
+			cancel()
+		case <-timer.C:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			waitRoutingClosedNonFatal(t, done, routingTestWaitTimeout, "signal-cancel watcher goroutine")
+		})
+	}
+	t.Cleanup(stop)
+	return ctx, stop
 }
 
 type fakeSignalRouter struct {
@@ -741,6 +826,8 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 			createCalls = map[string]int{}
 			createdMD   = map[string]*bq.TableMetadata{}
 		)
+		stopCreate := make(chan struct{})
+		closeStopCreate := sync.OnceFunc(func() { close(stopCreate) })
 		origAdmin := newDestinationAdmin
 		t.Cleanup(func() { newDestinationAdmin = origAdmin })
 
@@ -749,7 +836,12 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 			return &routingFakeAdmin{
 				key: key,
 				onCreateTable: func(id string, md *bq.TableMetadata) error {
-					time.Sleep(15 * time.Millisecond)
+					timer := time.NewTimer(15 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-stopCreate:
+					}
 					mu.Lock()
 					createCalls[key+"."+id]++
 					createdMD[key+"."+id] = md
@@ -779,11 +871,18 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		// Launch 8 concurrent pushes alternating between both aliases; DDL must
 		// execute exactly once for the shared physical table.
+		pushCtx, cancelPush := context.WithCancel(context.Background())
 		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		t.Cleanup(func() {
+			cancelPush()
+			closeStopCreate()
+			waitRoutingWaitGroupNonFatal(t, &wg, routingTestWaitTimeout, "concurrent singleflight push goroutines")
+		})
 		for i := range 8 {
 			wg.Add(1)
 			go func(idx int) {
@@ -792,10 +891,13 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 				if idx%2 == 1 {
 					alias = "tenant-a-alias2"
 				}
-				assert.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan(alias, byte(idx+1))))
+				errs[idx] = exp.pushTraceData(pushCtx, makeSingleTenantSpan(alias, byte(idx+1)))
 			}(i)
 		}
-		wg.Wait()
+		waitRoutingWaitGroup(t, &wg, routingTestWaitTimeout, "concurrent singleflight push goroutines")
+		for i, pushErr := range errs {
+			assert.NoError(t, pushErr, "concurrent singleflight push %d", i)
+		}
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -853,7 +955,7 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 		defer func() {
 			cancelLeader()
 			if !shutDown {
-				_ = exp.shutdown(context.Background())
+				shutdownRoutingExporter(t, exp, false)
 				shutDown = true
 			}
 			waitRoutingClosedNonFatal(t, leaderDone, routingTestWaitTimeout, "leader ensureRoutedDestination goroutine")
@@ -871,7 +973,7 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 
 		// Shutdown cancels lifetimeCtx and drains destPrepareWG so no goroutine leaks.
 		shutDown = true
-		require.NoError(t, exp.shutdown(context.Background()))
+		shutdownRoutingExporter(t, exp, true)
 		select {
 		case <-prepareExited:
 		default:
@@ -892,7 +994,7 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
 		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)))
@@ -937,7 +1039,7 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 				badExp.enc = enc
 				badExp.router = newFakeSignalRouter()
 				badExp.lifetimeCtx, badExp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = badExp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, badExp, false) })
 
 				pushErr := badExp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 9))
 				require.Error(t, pushErr)
@@ -978,7 +1080,7 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
 		require.Error(t, err)
@@ -1073,7 +1175,7 @@ func TestDynamicRoutingStartWiresBackpressureRoutedSentinel(t *testing.T) {
 	exp, err := newTracesExporter(set, cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	// Push one span for tenant-a; the ResourceExhausted fault triggers a real
 	// backpressure event through the Router -> Writer -> routedWriterObserver path.
@@ -1296,7 +1398,7 @@ func TestDynamicRoutingPermanent403NegativeCacheAndQuarantine(t *testing.T) {
 	exp.quarantineEnc = qenc
 	exp.quarantine = quarantine
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
 	require.Error(t, err)
@@ -1900,7 +2002,7 @@ func TestDynamicRoutingLogsAndMetricsSetupFailures(t *testing.T) {
 		exp.quarantineEnc = qenc
 		exp.quarantine = quarantine
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		makeLog := func(tenant string) plog.Logs {
 			ld := plog.NewLogs()
@@ -1967,7 +2069,7 @@ func TestDynamicRoutingLogsAndMetricsSetupFailures(t *testing.T) {
 		exp.quarantineEnc = qenc
 		exp.quarantine = quarantine
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		makeMetric := func(tenant string) pmetric.Metrics {
 			md := pmetric.NewMetrics()
@@ -2065,7 +2167,7 @@ func TestDynamicRoutingNegativeCacheExpiresAfterTTL(t *testing.T) {
 		return now
 	}
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	// t=0s: 403 populates negative cache.
 	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
@@ -2098,7 +2200,7 @@ func TestDynamicRoutingLatePushAfterShutdownDoesNotRacePrepareWG(t *testing.T) {
 	require.NoError(t, err)
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
 
-	require.NoError(t, exp.shutdown(context.Background()))
+	shutdownRoutingExporter(t, exp, true)
 
 	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 	err = exp.ensureRoutedDestination(context.Background(), destA)
@@ -2201,7 +2303,6 @@ func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
 		t.Cleanup(func() { newDestinationAdmin = origAdmin })
 
 		unblockA := make(chan struct{})
-		t.Cleanup(func() { close(unblockA) })
 
 		newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
 			if project == "tenant-a-proj" {
@@ -2246,7 +2347,8 @@ func TestDynamicRoutingNoHeadOfLineBlockingAcrossSignals(t *testing.T) {
 		}
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+		t.Cleanup(func() { close(unblockA) })
 
 		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
 		td := ptrace.NewTraces()
@@ -2483,7 +2585,7 @@ func TestDynamicRoutingMissingTableWithAutoCreateDisabledIsPermanent(t *testing.
 	exp.quarantine = qCap
 	exp.router = newFakeSignalRouter()
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
 	require.Error(t, err)
@@ -2633,7 +2735,7 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	t.Cleanup(func() {
 		releaseStallOnce()
-		require.NoError(t, exp.shutdown(context.Background()))
+		shutdownRoutingExporter(t, exp, true)
 	})
 
 	assert.Nil(t, exp.client, "dynamic routing must not open an unused shared primary client")
@@ -2654,23 +2756,21 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 
 	// Stall tenant-a's current stream while keeping tenant-b warm and idle on the same location.
 	fakeSrv.stallTenantA.Store(true)
-	aCtx, aCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	aBaseCtx, aBaseCancel := context.WithCancel(context.Background())
 	aDone := make(chan error, 1)
 	aExited := make(chan struct{})
 	go func() {
 		defer close(aExited)
+		aCtx, aCancel := context.WithTimeout(aBaseCtx, routingTestWaitTimeout)
+		defer aCancel()
 		aDone <- exp.pushTraceData(aCtx, makeSingleTenantSpan("tenant-a", 3))
 	}()
 	t.Cleanup(func() {
-		aCancel()
+		aBaseCancel()
 		releaseStallOnce()
 		waitRoutingClosedNonFatal(t, aExited, routingTestWaitTimeout, "stalled tenant-a push goroutine")
 	})
-	select {
-	case <-fakeSrv.tenantAStall:
-	case <-time.After(3 * time.Second):
-		t.Fatal("tenant-a append did not reach fake server")
-	}
+	waitRoutingClosedBeforeDone(t, fakeSrv.tenantAStall, aDone, 3*time.Second, "tenant-a append reaching fake server")
 
 	// (i) Healthy tenant-b on the same location must NOT time out while tenant-a's ack is stalled.
 	bCtx, bCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -2678,7 +2778,8 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 	require.NoError(t, exp.pushTraceData(bCtx, makeSingleTenantSpan("tenant-b-proj.otel_b", 4)),
 		"healthy tenant-b on the same location must not stall or time out behind tenant-a")
 
-	// Wait for tenant-a's stalled attempt to time out and retire its stream.
+	// Cancel tenant-a's stalled attempt so it interrupts and retires its stream.
+	aBaseCancel()
 	require.Error(t, waitRoutingRecv(t, aDone, routingTestWaitTimeout, "stalled tenant-a push result"))
 
 	// (ii) Tenant-a must recover on retry even while tenant-b stays warm and idle on the same location.
@@ -2749,7 +2850,7 @@ func TestDynamicRoutingTransientDatasetGet503RetriesAndSucceedsUnderAutoCreate(t
 	fr := newFakeSignalRouter()
 	exp.router = fr
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	// Attempt 1: DatasetMetadata returns 503 -> must be retryable, NOT 404 permanent / quarantined / neg-cached.
 	err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
@@ -2800,7 +2901,7 @@ func TestDynamicRoutingTransientTableGet503DoesNotPoisonDestReady(t *testing.T) 
 	fr := newFakeSignalRouter()
 	exp.router = fr
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -2828,8 +2929,10 @@ func TestDynamicRoutingSlowUnmatchedQuarantineDoesNotStarveMatchedPartitions(t *
 	newSlowQuarantine := func(qRows *atomic.Int32) *slowFuncAppender {
 		return &slowFuncAppender{
 			onAppend: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
+				timer := time.NewTimer(300 * time.Millisecond)
+				defer timer.Stop()
 				select {
-				case <-time.After(300 * time.Millisecond):
+				case <-timer.C:
 				case <-ctx.Done():
 					return bqi.AppendOutcome{Err: ctx.Err()}
 				}
@@ -2880,7 +2983,7 @@ func TestDynamicRoutingSlowUnmatchedQuarantineDoesNotStarveMatchedPartitions(t *
 		fr := newDeadlineCheckingRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		td := ptrace.NewTraces()
 		rsUnm := td.ResourceSpans().AppendEmpty()
@@ -2925,7 +3028,7 @@ func TestDynamicRoutingSlowUnmatchedQuarantineDoesNotStarveMatchedPartitions(t *
 		fr := newDeadlineCheckingRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		ld := plog.NewLogs()
 		rlUnm := ld.ResourceLogs().AppendEmpty()
@@ -2964,7 +3067,7 @@ func TestDynamicRoutingSlowUnmatchedQuarantineDoesNotStarveMatchedPartitions(t *
 		fr := newDeadlineCheckingRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		md := pmetric.NewMetrics()
 		rmUnm := md.ResourceMetrics().AppendEmpty()
@@ -3073,7 +3176,7 @@ func TestDynamicRoutingCanceledCallerDoesNotStartProbesAndBoundsConcurrency(t *t
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(releaseGate) })
-		_ = exp.shutdown(context.Background())
+		shutdownRoutingExporter(t, exp, false)
 	})
 
 	// (a) Pre-canceled caller starts zero metadata probes and returns all partitions for retry.
@@ -3103,16 +3206,9 @@ func TestDynamicRoutingCanceledCallerDoesNotStartProbesAndBoundsConcurrency(t *t
 	// (b) Wave 1 fires 24 distinct destinations (tenant-00..tenant-23) and cancels
 	// once all maxRoutedBatchConcurrency (16) semaphore permits are occupied by
 	// live probes blocked on releaseGate.
-	wave1Ctx, wave1Cancel := context.WithCancel(context.Background())
-	go func() {
-		select {
-		case <-saturatedCh:
-			wave1Cancel()
-		case <-time.After(2 * time.Second):
-			wave1Cancel()
-		}
-	}()
+	wave1Ctx, stopWave1Cancel := cancelOnSignalWithTimeout(t, saturatedCh, 2*time.Second)
 	err1 := exp.pushTraceData(wave1Ctx, makeTenantBatch(0, 24))
+	stopWave1Cancel()
 	require.Error(t, err1)
 	var te1 consumererror.Traces
 	require.ErrorAs(t, err1, &te1, "timed-out/canceled routed partitions must be returned for retry")
@@ -3172,7 +3268,7 @@ func TestDynamicRoutingWriteOnly403AndUnresolvedDatasetCreateTable404(t *testing
 		fr := newFakeSignalRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1)))
@@ -3222,7 +3318,7 @@ func TestDynamicRoutingWriteOnly403AndUnresolvedDatasetCreateTable404(t *testing
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 		err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
@@ -3327,7 +3423,7 @@ func TestDynamicRoutingQuota403MetadataGetRetriesWithoutDeferralOrNegCache(t *te
 				fr := newFakeSignalRouter()
 				exp.router = fr
 				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 				destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3377,7 +3473,7 @@ func TestDynamicRoutingEmptyRejectedRouteOverridesPreExistingAttribute(t *testin
 	exp.quarantine = qCap
 	exp.router = newFakeSignalRouter()
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
 	td := ptrace.NewTraces()
@@ -3492,7 +3588,7 @@ func TestDynamicRoutingAPILimitExceeded403RetriesOnGetAndCreateTable(t *testing.
 			fr := newFakeSignalRouter()
 			exp.router = fr
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3548,7 +3644,7 @@ func TestDynamicRoutingAPILimitExceeded403RetriesOnGetAndCreateTable(t *testing.
 			fr := newFakeSignalRouter()
 			exp.router = fr
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3613,7 +3709,7 @@ func TestDynamicRoutingAPILimitExceeded403RetriesOnGetAndCreateTable(t *testing.
 			fr := newFakeSignalRouter()
 			exp.router = fr
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3693,7 +3789,7 @@ func TestDynamicRoutingHTTP400JobBackendAndStorageUnusableRetryOnSearchIndex(t *
 			fr := newFakeSignalRouter()
 			exp.router = fr
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3748,7 +3844,7 @@ func TestDynamicRoutingHTTP400JobBackendAndStorageUnusableRetryOnSearchIndex(t *
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -3820,7 +3916,7 @@ func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *tes
 		exp.quarantine = qCap
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		require.NoError(t, exp.pushTraceData(context.Background(), makeSingleTenantSpan(sensitiveVal, 1)))
 		assertUnmatchedRowClean(t, qEnc, qCap)
@@ -3854,7 +3950,7 @@ func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *tes
 		exp.quarantine = qCap
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		ld := plog.NewLogs()
 		rl := ld.ResourceLogs().AppendEmpty()
@@ -3880,7 +3976,7 @@ func TestDynamicRoutingMetadataOnlyQuarantineNeverLeaksUnmatchedAttribute(t *tes
 		exp.quarantine = qCap
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		md := pmetric.NewMetrics()
 		rm := md.ResourceMetrics().AppendEmpty()
@@ -3936,7 +4032,7 @@ func TestDynamicRoutingMaskedRouteKeyDoesNotLeakDestinationInQuarantineDetail(t 
 			exp.quarantine = qCap
 			exp.router = newFakeSignalRouter()
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
 			require.Error(t, err)
@@ -3984,7 +4080,7 @@ func TestDynamicRoutingSkipsUnmatchedCopyWhenQuarantineDisabled(t *testing.T) {
 	fr := newFakeSignalRouter()
 	exp.router = fr
 	exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 	td := ptrace.NewTraces()
 	rsUnm := td.ResourceSpans().AppendEmpty()
@@ -4067,7 +4163,7 @@ func TestDynamicRoutingExactDuplicateAllowlistSharesSingleWriterAndNeverFoldsCas
 		fr := newFakeSignalRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		now := pcommon.NewTimestampFromTime(time.Unix(1_700_000_000, 0))
 		td := ptrace.NewTraces()
@@ -4244,7 +4340,7 @@ func TestDynamicRoutingPermanentWriteFailureDoesNotLeakBlockedRouteInQuarantineE
 				}
 				exp.router = fr
 				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 				td := ptrace.NewTraces()
 				rs := td.ResourceSpans().AppendEmpty()
@@ -4287,7 +4383,7 @@ func TestDynamicRoutingPermanentWriteFailureDoesNotLeakBlockedRouteInQuarantineE
 				}
 				exp.router = fr
 				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 				ld := plog.NewLogs()
 				rl := ld.ResourceLogs().AppendEmpty()
@@ -4327,7 +4423,7 @@ func TestDynamicRoutingPermanentWriteFailureDoesNotLeakBlockedRouteInQuarantineE
 				}
 				exp.router = fr
 				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 				md := pmetric.NewMetrics()
 				rm := md.ResourceMetrics().AppendEmpty()
@@ -4432,22 +4528,26 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
-		require.NoError(t, exp.shutdown(context.Background()))
+		shutdownRoutingExporter(t, exp, true)
 	})
 
 	// Push cold tenant-a first in a goroutine so its GetWriteStream RPC is
 	// demonstrably in flight and stalled before cold tenant-b arrives.
-	aCtx, aCancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-	defer aCancel()
+	aBaseCtx, aBaseCancel := context.WithCancel(context.Background())
 	aDone := make(chan error, 1)
+	aExited := make(chan struct{})
 	go func() {
+		defer close(aExited)
+		aCtx, aCancel := context.WithTimeout(aBaseCtx, routingTestWaitTimeout)
+		defer aCancel()
 		aDone <- exp.pushTraceData(aCtx, makeSingleTenantSpan("tenant-a", 1))
 	}()
-	select {
-	case <-fakeSrv.tenantAGetStreamStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("tenant-a GetWriteStream did not reach fake server")
-	}
+	t.Cleanup(func() {
+		aBaseCancel()
+		releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
+		waitRoutingClosedNonFatal(t, aExited, routingTestWaitTimeout, "stalled tenant-a GetWriteStream push goroutine")
+	})
+	waitRoutingClosedBeforeDone(t, fakeSrv.tenantAGetStreamStarted, aDone, 3*time.Second, "tenant-a GetWriteStream reaching fake server")
 
 	// While tenant-a is stalled inside GetWriteStream, push a co-batched batch
 	// targeting cold tenant-b alongside tenant-a: tenant-b must open its cold
@@ -4473,6 +4573,7 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 	assert.Equal(t, 1, te.Data().SpanCount(), "only stalled tenant-a should be returned for retry")
 	assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "co-batched tenant-b must succeed")
 
+	aBaseCancel()
 	require.Error(t, waitRoutingRecv(t, aDone, routingTestWaitTimeout, "stalled tenant-a GetWriteStream push result"))
 
 	// Unblock tenant-a and verify shutdown closes all per-destination clients cleanly.
@@ -4622,11 +4723,12 @@ func makeHeavyTenantSpans(tenant string, count int, attrValBytes int) ptrace.Tra
 }
 
 // When one routed destination stops reading from its AppendRows stream and
-// exhausts HTTP/2 send credit across multiple requests, expiring the export
-// timeout must interrupt that destination's transport, return only its
-// uncertain rows as retryable within the timeout budget, preserve liveWriters
-// slot accounting until teardown completes, allow co-batched and subsequent
-// healthy destinations to proceed immediately, and shut down without leaks.
+// exhausts HTTP/2 send credit across multiple requests, ending the export
+// context (cancellation or deadline) must interrupt that destination's
+// transport, return only its uncertain rows as retryable within the interrupt
+// budget, preserve liveWriters slot accounting until teardown completes, allow
+// co-batched and subsequent healthy destinations to proceed immediately, and
+// shut down without leaks.
 func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealthyTenants(t *testing.T) {
 	defer goleak.VerifyNone(
 		t,
@@ -4699,20 +4801,40 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	makeHeavyTenantSpans("tenant-a", 16, 2048).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
 	makeSingleTenantSpan("tenant-b-proj.otel_b", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
 
+	mixBaseCtx, mixBaseCancel := context.WithCancel(context.Background())
 	mixDone := make(chan error, 1)
+	mixExited := make(chan struct{})
 	go func() {
-		mixCtx, mixCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer close(mixExited)
+		mixCtx, mixCancel := context.WithTimeout(mixBaseCtx, routingTestWaitTimeout)
 		defer mixCancel()
 		mixDone <- exp.pushTraceData(mixCtx, mixed)
 	}()
+	defer func() {
+		mixBaseCancel()
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		waitRoutingClosedNonFatal(t, mixExited, routingTestWaitTimeout, "stalled tenant-a mixed push goroutine")
+	}()
 
+	waitRoutingClosedBeforeDone(t, fakeSrv.tenantAStallEntered, mixDone, 3*time.Second, "tenant-a stalled stream entering server handler")
+
+	require.Eventually(t, func() bool {
+		return fakeSrv.tenantBAppends.Load() == 2
+	}, routingTestWaitTimeout, 5*time.Millisecond, "co-batched healthy tenant-b must be acknowledged while tenant-a is stalled")
+
+	// Allow tenant-a to fill the 64 KiB HTTP/2 send window before canceling
+	// mixBaseCtx so pre-RPC scheduling lag under -race cannot expire it early.
+	stallTimer := time.NewTimer(150 * time.Millisecond)
+	defer stallTimer.Stop()
 	select {
-	case <-fakeSrv.tenantAStallEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("tenant-a stalled stream did not enter server handler")
+	case earlyErr := <-mixDone:
+		t.Fatalf("stalled tenant-a mixed push exited prematurely before cancellation: %v", earlyErr)
+	case <-stallTimer.C:
 	}
+	mixBaseCancel()
+	canceledAt := time.Now()
 
-	mixTimer := time.NewTimer(1500 * time.Millisecond)
+	mixTimer := time.NewTimer(routingTestWaitTimeout)
 	defer mixTimer.Stop()
 	var mixErr error
 	select {
@@ -4726,6 +4848,11 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 		}
 		t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
 	}
+
+	// stalledRetireInterruptGrace is 500ms; allow generous scheduling headroom
+	// under -race while still catching multi-second interrupt regressions.
+	assert.Less(t, time.Since(canceledAt), 2500*time.Millisecond,
+		"stalled tenant-a must be interrupted and returned within the interrupt budget")
 
 	require.Error(t, mixErr)
 	assert.False(t, consumererror.IsPermanent(mixErr), "interrupted stalled tenant-a rows must be retryable, not permanently dropped")
@@ -4807,7 +4934,7 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 	cfg := routingTestConfig(false, false)
 	cfg.Quarantine.Enabled = true
 	cfg.Quarantine.Table = "otel_quarantine"
-	cfg.Quarantine.Timeout = 200 * time.Millisecond
+	cfg.Quarantine.Timeout = 750 * time.Millisecond
 	cfg.Write.MaxRequestBytes = 64 * 1024
 	cfg.Write.MaxRowBytes = 64 * 1024
 	cfg.Write.MaxInflightRequests = 8
@@ -4840,24 +4967,33 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 	makeHeavyTenantSpans("unmatched-stalled", 16, 2048).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
 	makeSingleTenantSpan("tenant-b-proj.otel_b", 3).ResourceSpans().MoveAndAppendTo(mixed.ResourceSpans())
 
+	mixBaseCtx, mixBaseCancel := context.WithCancel(context.Background())
 	mixDone := make(chan error, 1)
+	mixExited := make(chan struct{})
+	mixFinished := false
 	go func() {
-		mixCtx, mixCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer close(mixExited)
+		mixCtx, mixCancel := context.WithTimeout(mixBaseCtx, routingTestWaitTimeout)
 		defer mixCancel()
 		mixDone <- exp.pushTraceData(mixCtx, mixed)
 	}()
+	defer func() {
+		mixBaseCancel()
+		if !mixFinished {
+			releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
+		}
+		waitRoutingClosedNonFatal(t, mixExited, routingTestWaitTimeout, "stalled quarantine mixed push goroutine")
+	}()
 
-	select {
-	case <-fakeSrv.quarantineStallEntered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("quarantine stalled stream did not enter server handler")
-	}
+	waitRoutingClosedBeforeDone(t, fakeSrv.quarantineStallEntered, mixDone, 3*time.Second, "quarantine stalled stream entering server handler")
+	stallAt := time.Now()
 
-	mixTimer := time.NewTimer(1500 * time.Millisecond)
+	mixTimer := time.NewTimer(routingTestWaitTimeout)
 	defer mixTimer.Stop()
 	var mixErr error
 	select {
 	case mixErr = <-mixDone:
+		mixFinished = true
 	case <-mixTimer.C:
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		grpcSrv.Stop()
@@ -4867,6 +5003,12 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 		}
 		t.Fatalf("mixed routed batch hung past quarantine and export deadlines when quarantine stream exhausted send credit (after stop: %v)", errAfterStop)
 	}
+
+	// stalledRetireInterruptGrace is 500ms; allow generous scheduling headroom
+	// past quarantine.timeout under -race while still catching multi-second
+	// teardown regressions.
+	assert.Less(t, time.Since(stallAt), cfg.Quarantine.Timeout+2*time.Second,
+		"quarantine.timeout must bound the mixed routed batch")
 
 	// Best-effort quarantine failure must not fail the healthy tenant-b write.
 	require.NoError(t, mixErr)
@@ -5040,7 +5182,7 @@ func TestDynamicRoutingGensupportWrappedTransientPrepareErrorsNotNegativeCached(
 			fr := newFakeSignalRouter()
 			exp.router = fr
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
@@ -5134,7 +5276,7 @@ func TestDynamicRoutingOverDepthPayloadsBoundedCopyAndPreservedRejection(t *test
 		fr := newFakeSignalRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		// 1. Single-destination transient prepare retry must return depth-bounded retry payload.
 		td := makeSingleTenantSpan("tenant-a", 1)
@@ -5217,7 +5359,7 @@ func TestDynamicRoutingOverDepthPayloadsBoundedCopyAndPreservedRejection(t *test
 		fr := newFakeSignalRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		makeLog := func(tenant string, overDepth bool) plog.Logs {
 			ld := plog.NewLogs()
@@ -5302,7 +5444,7 @@ func TestDynamicRoutingOverDepthPayloadsBoundedCopyAndPreservedRejection(t *test
 		fr := newFakeSignalRouter()
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		makeMetric := func(tenant string, overDepth bool) pmetric.Metrics {
 			md := pmetric.NewMetrics()
@@ -5780,16 +5922,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			sp.SetName(name)
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-fakeSrv.all16Stalled:
-				cancel1()
-			case <-time.After(10 * time.Second):
-				cancel1()
-			}
-		}()
+		ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 		err1 := exp.pushTraceData(ctx1, td)
+		stopCancel1()
 		require.Error(t, err1)
 		assert.False(t, consumererror.IsPermanent(err1))
 		var te1 consumererror.Traces
@@ -5805,16 +5940,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
 		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushTraceData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var te2 consumererror.Traces
 		require.ErrorAs(t, err2, &te2)
@@ -5867,16 +5995,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			lr.Body().SetStr(body)
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-fakeSrv.all16Stalled:
-				cancel1()
-			case <-time.After(10 * time.Second):
-				cancel1()
-			}
-		}()
+		ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 		err1 := exp.pushLogData(ctx1, ld)
+		stopCancel1()
 		require.Error(t, err1)
 		assert.False(t, consumererror.IsPermanent(err1))
 		var le1 consumererror.Logs
@@ -5892,16 +6013,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
 		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushLogData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var le2 consumererror.Logs
 		require.ErrorAs(t, err2, &le2)
@@ -5958,16 +6072,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			dp.SetIntValue(int64((seq + 1) * 100))
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-fakeSrv.all16Stalled:
-				cancel1()
-			case <-time.After(10 * time.Second):
-				cancel1()
-			}
-		}()
+		ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 		err1 := exp.pushMetricsData(ctx1, md)
+		stopCancel1()
 		require.Error(t, err1)
 		assert.False(t, consumererror.IsPermanent(err1))
 		var me1 consumererror.Metrics
@@ -5983,16 +6090,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 			assert.Equal(t, fmt.Sprintf("stalled-%02d", i), stalledTenant.Str(), "failed partitions must preserve relative order")
 		}
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushMetricsData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var me2 consumererror.Metrics
 		require.ErrorAs(t, err2, &me2)
@@ -6079,7 +6179,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		}
 		exp.router = fr
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 		td := ptrace.NewTraces()
 		for i := range stalledCount {
@@ -6090,16 +6190,9 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		cur := td
 		for attempt := 1; attempt <= 3; attempt++ {
 			satCh := resetWave()
-			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				select {
-				case <-satCh:
-					cancel()
-				case <-time.After(3 * time.Second):
-					cancel()
-				}
-			}()
+			ctx, stopCancel := cancelOnSignalWithTimeout(t, satCh, 3*time.Second)
 			pushErr := exp.pushTraceData(ctx, cur)
+			stopCancel()
 			require.Error(t, pushErr)
 			var te consumererror.Traces
 			require.ErrorAs(t, pushErr, &te)
@@ -6223,16 +6316,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 				sp.SetName(fmt.Sprintf("healthy-span-%03d", i))
 			}
 
-			ctx1, cancel1 := context.WithCancel(context.Background())
-			go func() {
-				select {
-				case <-fakeSrv.all16Stalled:
-					cancel1()
-				case <-time.After(10 * time.Second):
-					cancel1()
-				}
-			}()
+			ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 			err1 := exp.pushTraceData(ctx1, td)
+			stopCancel1()
 			require.Error(t, err1)
 			assert.False(t, consumererror.IsPermanent(err1))
 			var te1 consumererror.Traces
@@ -6244,16 +6330,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 			assert.Equal(t, "healthy-tail", firstTenant.Str(),
 				"unacquired healthy partition must move ahead of stalled partition(s) on retry")
 
-			ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel2()
-			go func() {
-				select {
-				case <-ack.acked:
-					cancel2()
-				case <-ctx2.Done():
-				}
-			}()
+			ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 			err2 := exp.pushTraceData(ctx2, retry1)
+			stopCancel2()
 			require.Error(t, err2)
 			var te2 consumererror.Traces
 			require.ErrorAs(t, err2, &te2)
@@ -6301,16 +6380,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 			lr.Body().SetStr(fmt.Sprintf("healthy-log-%03d", i))
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-fakeSrv.all16Stalled:
-				cancel1()
-			case <-time.After(10 * time.Second):
-				cancel1()
-			}
-		}()
+		ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 		err1 := exp.pushLogData(ctx1, ld)
+		stopCancel1()
 		require.Error(t, err1)
 		var le1 consumererror.Logs
 		require.ErrorAs(t, err1, &le1)
@@ -6320,16 +6392,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "healthy-tail", firstTenant.Str())
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushLogData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var le2 consumererror.Logs
 		require.ErrorAs(t, err2, &le2)
@@ -6373,16 +6438,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 			dp.SetIntValue(int64(i))
 		}
 
-		ctx1, cancel1 := context.WithCancel(context.Background())
-		go func() {
-			select {
-			case <-fakeSrv.all16Stalled:
-				cancel1()
-			case <-time.After(10 * time.Second):
-				cancel1()
-			}
-		}()
+		ctx1, stopCancel1 := cancelOnSignalWithTimeout(t, fakeSrv.all16Stalled, 10*time.Second)
 		err1 := exp.pushMetricsData(ctx1, md)
+		stopCancel1()
 		require.Error(t, err1)
 		var me1 consumererror.Metrics
 		require.ErrorAs(t, err1, &me1)
@@ -6392,16 +6450,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "healthy-tail", firstTenant.Str())
 
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushMetricsData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var me2 consumererror.Metrics
 		require.ErrorAs(t, err2, &me2)
@@ -6453,7 +6504,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		tExp.enc = tEnc
 		tExp.router = newCapWaitRouter()
 		tExp.lifetimeCtx, tExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = tExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, tExp, false) })
 
 		td := ptrace.NewTraces()
 		makeSingleTenantSpan("stalled-00", 1).ResourceSpans().MoveAndAppendTo(td.ResourceSpans())
@@ -6474,7 +6525,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		lExp.enc = lEnc
 		lExp.router = newCapWaitRouter()
 		lExp.lifetimeCtx, lExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = lExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, lExp, false) })
 
 		ld := plog.NewLogs()
 		for _, tenant := range []string{"stalled-00", "healthy-tail"} {
@@ -6500,7 +6551,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		mExp.enc = mEnc
 		mExp.router = newCapWaitRouter()
 		mExp.lifetimeCtx, mExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = mExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, mExp, false) })
 
 		md := pmetric.NewMetrics()
 		for _, tenant := range []string{"stalled-00", "healthy-tail"} {
@@ -6613,16 +6664,9 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		// and healthy-tail: healthy-tail must hit its already-resident entry
 		// immediately and deliver all 512 spans cleanly.
 		realRouter.SetOnCapacityWait(nil)
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel2()
-		go func() {
-			select {
-			case <-ack.acked:
-				cancel2()
-			case <-ctx2.Done():
-			}
-		}()
+		ctx2, stopCancel2 := cancelOnSignalWithTimeout(t, ack.acked, 10*time.Second)
 		err2 := exp.pushTraceData(ctx2, retry1)
+		stopCancel2()
 		require.Error(t, err2)
 		var te2 consumererror.Traces
 		require.ErrorAs(t, err2, &te2)
@@ -6691,7 +6735,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		defer tCancel()
 		tExp.router = newThreeTierRouter(tCancel)
 		tExp.lifetimeCtx, tExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = tExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, tExp, false) })
 
 		td := ptrace.NewTraces()
 		for i, alias := range []string{"attempted-00", "capwait-01", "skipped-02"} {
@@ -6720,7 +6764,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		defer lCancel()
 		lExp.router = newThreeTierRouter(lCancel)
 		lExp.lifetimeCtx, lExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = lExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, lExp, false) })
 
 		ld := plog.NewLogs()
 		for _, alias := range []string{"attempted-00", "capwait-01", "skipped-02"} {
@@ -6753,7 +6797,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		defer mCancel()
 		mExp.router = newThreeTierRouter(mCancel)
 		mExp.lifetimeCtx, mExp.lifetimeCancel = context.WithCancel(context.Background())
-		t.Cleanup(func() { _ = mExp.shutdown(context.Background()) })
+		t.Cleanup(func() { shutdownRoutingExporter(t, mExp, false) })
 
 		md := pmetric.NewMetrics()
 		for _, alias := range []string{"attempted-00", "capwait-01", "skipped-02"} {
@@ -6937,7 +6981,7 @@ func TestDynamicRoutingQuarantineRouteTagSinglePassRedaction(t *testing.T) {
 			exp.quarantine = qa
 			exp.router = newFakeSignalRouter()
 			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
 
 			td := ptrace.NewTraces()
 			rs := td.ResourceSpans().AppendEmpty()
@@ -7339,7 +7383,7 @@ func TestDynamicRoutingRetryTierOrderAllSignals(t *testing.T) {
 			}
 			h.exp.router = fr
 			h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
-			t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRoutingExporter(t, h.exp, false) })
 
 			require.Error(t, h.push(ctx))
 			assert.Equal(t, []string{
@@ -7376,6 +7420,9 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 						onDatasetMetadata: func(prepCtx context.Context) (*bq.DatasetMetadata, error) {
 							if tc.attemptEnd {
 								cancel()
+								// prepCtx.Done only breaks hangs if a regression stops honoring
+								// caller context; keep falling through to the non-context 503
+								// return so MarkEndedBeforeSend cannot mask that regression.
 								select {
 								case <-release:
 								case <-prepCtx.Done():
@@ -7407,7 +7454,7 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 				}
 				h.exp.router = fr
 				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, h.exp, false) })
 
 				pushErr := h.push(ctx)
 				require.Error(t, pushErr)
@@ -7611,7 +7658,7 @@ func TestDynamicRoutingOffloadDeadlineRetriesAheadOfSentPartitions(t *testing.T)
 					},
 				})
 				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
-				t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
+				t.Cleanup(func() { shutdownRoutingExporter(t, h.exp, false) })
 
 				healthy := h.exp.routeTable["healthy"]
 				attempts := 0
