@@ -889,28 +889,96 @@ func TestLoopbackDialContextAndInsecureResolution(t *testing.T) {
 
 const testWaitTimeout = 2 * time.Second
 
+func waitClosedTimeout(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
 func waitClosed(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	waitClosedTimeout(t, ch, testWaitTimeout, desc)
+}
+
+func drainClosed(t *testing.T, ch <-chan struct{}, desc string) {
 	t.Helper()
 	timer := time.NewTimer(testWaitTimeout)
 	defer timer.Stop()
 	select {
 	case <-ch:
 	case <-timer.C:
-		t.Fatalf("timed out after %v waiting for %s", testWaitTimeout, desc)
+		t.Errorf("timed out after %v waiting for %s", testWaitTimeout, desc)
+	}
+}
+
+func waitRecvTimeout[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("channel closed without value while waiting for %s", desc)
+		}
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		var zero T
+		return zero
 	}
 }
 
 func waitRecv[T any](t *testing.T, ch <-chan T, desc string) T {
 	t.Helper()
+	return waitRecvTimeout(t, ch, testWaitTimeout, desc)
+}
+
+type goroutineTracker struct {
+	mu     sync.Mutex
+	active int
+	idle   chan struct{}
+}
+
+func (g *goroutineTracker) enter() func() {
+	g.mu.Lock()
+	if g.active == 0 {
+		g.idle = make(chan struct{})
+	}
+	g.active++
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		g.active--
+		if g.active == 0 {
+			close(g.idle)
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *goroutineTracker) wait(t *testing.T, desc string) {
+	t.Helper()
 	timer := time.NewTimer(testWaitTimeout)
 	defer timer.Stop()
-	select {
-	case v := <-ch:
-		return v
-	case <-timer.C:
-		t.Fatalf("timed out after %v waiting for %s", testWaitTimeout, desc)
-		var zero T
-		return zero
+	for {
+		g.mu.Lock()
+		if g.active == 0 {
+			g.mu.Unlock()
+			return
+		}
+		idle := g.idle
+		g.mu.Unlock()
+		select {
+		case <-idle:
+		case <-timer.C:
+			t.Errorf("timed out after %v waiting for %s", testWaitTimeout, desc)
+			return
+		}
 	}
 }
 
@@ -1020,8 +1088,16 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			stalledCanceled atomic.Bool
 			stalledDone     = make(chan struct{})
 			realDialer      = &net.Dialer{}
+			dials           goroutineTracker
 		)
+		parent, cancelParent := context.WithCancel(context.Background())
+		defer func() {
+			cancelParent()
+			dials.wait(t, "dial goroutines to exit")
+		}()
 		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			switch addr {
 			case ipv6Addr:
 				stalledStarted.Add(1)
@@ -1038,7 +1114,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 
 		const probeTimeout = 600 * time.Millisecond
 		start := time.Now()
-		err = probeWithOptions(context.Background(), probeOptions{
+		err = probeWithOptions(parent, probeOptions{
 			target:   localhostURL,
 			timeout:  probeTimeout,
 			insecure: true,
@@ -1055,11 +1131,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		if elapsed >= 450*time.Millisecond {
 			t.Fatalf("probeWithOptions took %v, want prompt failover well before %v timeout", elapsed, probeTimeout)
 		}
-		select {
-		case <-stalledDone:
-		case <-time.After(time.Second):
-			t.Fatal("stalled IPv6 dial goroutine did not exit after IPv4 won")
-		}
+		waitClosedTimeout(t, stalledDone, time.Second, "stalled IPv6 dial goroutine to exit after IPv4 won")
 		if stalledStarted.Load() != 1 || !stalledCanceled.Load() {
 			t.Fatalf("stalledStarted=%d stalledCanceled=%v, want 1 and true", stalledStarted.Load(), stalledCanceled.Load())
 		}
@@ -1134,8 +1206,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 					ipv4Dialed         atomic.Int32
 					stalledDone        = make(chan struct{}, len(tc.stalledIPs))
 					realDialer         = &net.Dialer{}
+					dials              goroutineTracker
 				)
 				dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
+					done := dials.enter()
+					defer done()
 					if _, isStalled := stalledSet[addr]; isStalled {
 						stalledStarted.Add(1)
 						if _, ok := ctx.Deadline(); ok {
@@ -1156,11 +1231,16 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				}
 
 				parent := context.Background()
+				var cancel context.CancelFunc
 				if tc.parentTimeout > 0 {
-					var cancel context.CancelFunc
 					parent, cancel = context.WithTimeout(parent, tc.parentTimeout)
-					defer cancel()
+				} else {
+					parent, cancel = context.WithCancel(parent)
 				}
+				defer func() {
+					cancel()
+					dials.wait(t, "dial goroutines to exit")
+				}()
 
 				// In every case, unscaled staggering (len(stalledIPs) * 150ms) exceeds
 				// the effective deadline, so succeeding through http.Transport requires
@@ -1185,11 +1265,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				}
 				wantStalled := int32(len(tc.stalledIPs))
 				for i := range len(tc.stalledIPs) {
-					select {
-					case <-stalledDone:
-					case <-time.After(time.Second):
-						t.Fatalf("stalled dial goroutine %d did not exit after IPv4 won", i)
-					}
+					waitRecvTimeout(t, stalledDone, time.Second, fmt.Sprintf("stalled dial goroutine %d to exit after IPv4 won", i))
 				}
 				if stalledHasDeadline.Load() != wantStalled {
 					t.Fatalf("stalledHasDeadline=%d, want %d (deadline propagated from probeWithOptions)", stalledHasDeadline.Load(), wantStalled)
@@ -1268,7 +1344,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		dialDeadline := make(chan dialDeadlineInfo, 1)
 		dialStarted := make(chan struct{}, 1)
 		dialDone := make(chan error, 1)
+		var dials goroutineTracker
 		dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			d, ok := ctx.Deadline()
 			select {
 			case dialDeadline <- dialDeadlineInfo{deadline: d, ok: ok}:
@@ -1288,7 +1367,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 
 		parent, cancelParent := context.WithCancel(context.Background())
-		defer cancelParent()
+		defer func() {
+			cancelParent()
+			dials.wait(t, "dial goroutines to exit")
+		}()
 
 		cancelDone := make(chan struct{})
 		go func() {
@@ -1298,6 +1380,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				cancelParent()
 			case <-parent.Done():
 			}
+		}()
+		defer func() {
+			cancelParent()
+			drainClosed(t, cancelDone, "parent cancellation helper")
 		}()
 
 		const probeTimeout = 5 * time.Second
@@ -1319,24 +1405,16 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		if elapsed >= time.Second {
 			t.Fatalf("probeWithOptions(parent canceled) took %v, want prompt cancellation", elapsed)
 		}
-		select {
-		case got := <-dialDeadline:
-			if !got.ok {
-				t.Fatal("inner dial ctx.Deadline() missing, want probe deadline propagated by withDialDeadline")
-			}
-			if got.deadline.Before(start.Add(probeTimeout)) || got.deadline.After(end.Add(probeTimeout)) {
-				t.Fatalf("inner dial deadline = %v, want within [%v, %v]", got.deadline, start.Add(probeTimeout), end.Add(probeTimeout))
-			}
-		case <-time.After(time.Second):
-			t.Fatal("inner dial did not report deadline")
+		got := waitRecvTimeout(t, dialDeadline, time.Second, "inner dial deadline")
+		if !got.ok {
+			t.Fatal("inner dial ctx.Deadline() missing, want probe deadline propagated by withDialDeadline")
 		}
-		select {
-		case innerErr := <-dialDone:
-			if !errors.Is(innerErr, context.Canceled) {
-				t.Fatalf("inner dial ctx.Err() = %v, want context.Canceled", innerErr)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("inner dial did not observe parent cancellation")
+		if got.deadline.Before(start.Add(probeTimeout)) || got.deadline.After(end.Add(probeTimeout)) {
+			t.Fatalf("inner dial deadline = %v, want within [%v, %v]", got.deadline, start.Add(probeTimeout), end.Add(probeTimeout))
+		}
+		innerErr := waitRecvTimeout(t, dialDone, time.Second, "inner dial parent cancellation")
+		if !errors.Is(innerErr, context.Canceled) {
+			t.Fatalf("inner dial ctx.Err() = %v, want context.Canceled", innerErr)
 		}
 	})
 
@@ -1351,16 +1429,23 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		secondConn := newTrackingConn()
 		releaseFirst := make(chan struct{})
 		firstDone := make(chan struct{})
-		var releaseFirstOnce sync.Once
-		unblockFirst := func() {
-			releaseFirstOnce.Do(func() { close(releaseFirst) })
-		}
-		defer unblockFirst()
+		unblockFirst := sync.OnceFunc(func() {
+			close(releaseFirst)
+		})
+		var dials goroutineTracker
 
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-		defer cancel()
+		defer func() {
+			unblockFirst()
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+			_ = firstConn.Close()
+			_ = secondConn.Close()
+		}()
 
 		dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			switch addr {
 			case "[::1]:8443":
 				defer close(firstDone)
@@ -1381,19 +1466,15 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 
 		conn, err := dc(ctx, "tcp", "localhost:8443")
 		if err != nil {
-			unblockFirst()
-			waitClosed(t, firstDone, "losing dial to exit after DialContext error")
 			t.Fatalf("DialContext(localhost) error = %v, want nil", err)
 		}
 		if conn != secondConn {
-			unblockFirst()
-			waitClosed(t, firstDone, "losing dial to exit after unexpected winner")
-			_ = conn.Close()
+			if conn != nil {
+				_ = conn.Close()
+			}
 			t.Fatalf("DialContext returned unexpected conn, want secondConn")
 		}
 		if secondConn.closed.Load() {
-			unblockFirst()
-			waitClosed(t, firstDone, "losing dial to exit after premature winner close")
 			t.Fatal("winning connection was prematurely closed")
 		}
 
@@ -1415,8 +1496,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 		stalledDone := make(chan struct{})
 		winConn := newTrackingConn()
+		var dials goroutineTracker
 
 		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			if addr == "[::1]:8443" {
 				defer close(stalledDone)
 				<-ctx.Done()
@@ -1428,7 +1512,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		// Timeout is strictly below defaultDialFallbackDelay (150ms) so failover
 		// requires deadline-aware stagger scaling.
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-		defer cancel()
+		defer func() {
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+			_ = winConn.Close()
+		}()
 
 		dc := newLoopbackDialContext(res, dialFn)
 		conn, err := dc(ctx, "tcp", "localhost:8443")
@@ -1436,11 +1524,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			t.Fatalf("DialContext(short timeout) error = %v, want nil", err)
 		}
 		_ = conn.Close()
-		select {
-		case <-stalledDone:
-		case <-time.After(time.Second):
-			t.Fatal("stalled dial did not exit after short-timeout failover")
-		}
+		waitClosedTimeout(t, stalledDone, time.Second, "stalled dial to exit after short-timeout failover")
 	})
 
 	t.Run("all_addresses_stalled_returns_deadline_exceeded_and_cleans_up", func(t *testing.T) {
@@ -1450,9 +1534,14 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				{IP: net.ParseIP("127.0.0.1")},
 			},
 		}
-		var started atomic.Int32
+		var (
+			started atomic.Int32
+			dials   goroutineTracker
+		)
 		exited := make(chan struct{}, 2)
 		dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			started.Add(1)
 			defer func() {
 				exited <- struct{}{}
@@ -1462,7 +1551,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-		defer cancel()
+		defer func() {
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+		}()
 
 		dc := newLoopbackDialContext(res, dialFn)
 		conn, err := dc(ctx, "tcp", "localhost:8443")
@@ -1475,11 +1567,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 		gotStarted := int(started.Load())
 		for i := range gotStarted {
-			select {
-			case <-exited:
-			case <-time.After(time.Second):
-				t.Fatalf("stalled dial goroutine %d did not exit after deadline", i)
-			}
+			waitRecvTimeout(t, exited, time.Second, fmt.Sprintf("stalled dial goroutine %d to exit after deadline", i))
 		}
 		if gotStarted != 2 {
 			t.Fatalf("started = %d, want 2 addresses attempted before deadline", gotStarted)
@@ -1535,9 +1623,12 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			timeMu         sync.Mutex
 			secondFailedAt time.Time
 			thirdStartedAt time.Time
+			dials          goroutineTracker
 		)
 
 		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			switch addr {
 			case "[::1]:8443":
 				defer close(stalledDone)
@@ -1561,7 +1652,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		// With 2s timeout and 3 addresses, stagger is capped at defaultDialFallbackDelay (150ms),
 		// so a 2nd stagger would add another 150ms (~300ms total) if fast-advance were missing.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
+		defer func() {
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+			_ = winConn.Close()
+		}()
 
 		start := time.Now()
 		dc := newLoopbackDialContext(res, dialFn)
@@ -1581,11 +1676,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		if elapsed >= 260*time.Millisecond {
 			t.Fatalf("DialContext(3 addrs) took %v, want single-stagger failover < 260ms", elapsed)
 		}
-		select {
-		case <-stalledDone:
-		case <-time.After(time.Second):
-			t.Fatal("stalled first dial did not exit")
-		}
+		waitClosedTimeout(t, stalledDone, time.Second, "stalled first dial to exit")
 	})
 
 	t.Run("three_addresses_two_stalled_resets_timer_and_reaches_third", func(t *testing.T) {
@@ -1598,8 +1689,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 		stalledExited := make(chan struct{}, 2)
 		winConn := newTrackingConn()
+		var dials goroutineTracker
 
 		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			switch addr {
 			case "[::1]:8443", "127.0.0.2:8443":
 				defer func() {
@@ -1616,7 +1710,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 
 		// With 600ms timeout and 3 addresses, stagger is 100ms (2 staggers = 200ms < 600ms).
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-		defer cancel()
+		defer func() {
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+			_ = winConn.Close()
+		}()
 
 		dc := newLoopbackDialContext(res, dialFn)
 		conn, err := dc(ctx, "tcp", "localhost:8443")
@@ -1629,11 +1727,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 		_ = conn.Close()
 		for i := range 2 {
-			select {
-			case <-stalledExited:
-			case <-time.After(time.Second):
-				t.Fatalf("stalled dial %d did not exit after 3rd address won", i)
-			}
+			waitRecvTimeout(t, stalledExited, time.Second, fmt.Sprintf("stalled dial %d to exit after 3rd address won", i))
 		}
 	})
 
@@ -1663,9 +1757,12 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			timeMu          sync.Mutex
 			secondStartedAt time.Time
 			thirdStartedAt  time.Time
+			dials           goroutineTracker
 		)
 
 		dialFn := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			done := dials.enter()
+			defer done()
 			switch addr {
 			case "[::1]:8443":
 				timer := time.NewTimer(firstRefusalDelay)
@@ -1696,7 +1793,11 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
-		defer cancel()
+		defer func() {
+			cancel()
+			dials.wait(t, "dial goroutines to exit")
+			_ = winConn.Close()
+		}()
 
 		dc := newLoopbackDialContext(res, dialFn)
 		conn, err := dc(ctx, "tcp", "localhost:8443")
@@ -1708,11 +1809,7 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			t.Fatal("DialContext(1st refused, 2nd stalled, 3rd healthy) returned unexpected conn")
 		}
 		_ = conn.Close()
-		select {
-		case <-stalledExited:
-		case <-time.After(time.Second):
-			t.Fatal("stalled 2nd dial did not exit after 3rd address won")
-		}
+		waitRecvTimeout(t, stalledExited, time.Second, "stalled 2nd dial to exit after 3rd address won")
 		timeMu.Lock()
 		rearmGap := thirdStartedAt.Sub(secondStartedAt)
 		timeMu.Unlock()
@@ -1727,11 +1824,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 			func() {
 				gotDialCtx := make(chan context.Context, 1)
 				releaseWinner := make(chan struct{})
-				var releaseWinnerOnce sync.Once
-				unblockWinner := func() {
-					releaseWinnerOnce.Do(func() { close(releaseWinner) })
-				}
-				defer unblockWinner()
+				unblockWinner := sync.OnceFunc(func() {
+					close(releaseWinner)
+				})
+				var dials goroutineTracker
 				winConn := newTrackingConn()
 
 				var ctx *boundaryDeadlineContext
@@ -1745,9 +1841,16 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 					waitClosed(t, dialCtx.Done(), fmt.Sprintf("iter %d: dialCtx cancellation after winner", iter))
 					ctx.expire(context.DeadlineExceeded)
 				})
-				defer ctx.baseCancel()
+				defer func() {
+					unblockWinner()
+					ctx.baseCancel()
+					dials.wait(t, fmt.Sprintf("iter %d: dial goroutines to exit", iter))
+					_ = winConn.Close()
+				}()
 
 				dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+					done := dials.enter()
+					defer done()
 					if addr == "[::1]:8443" {
 						gotDialCtx <- dialCtx
 						select {
@@ -1787,17 +1890,13 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				releaseErr := make(chan struct{})
 				errReturning := make(chan struct{})
 				firstDone := make(chan struct{})
-				var releaseWinnerOnce, releaseErrOnce sync.Once
-				unblockWinner := func() {
-					releaseWinnerOnce.Do(func() { close(releaseWinner) })
-				}
-				unblockErr := func() {
-					releaseErrOnce.Do(func() { close(releaseErr) })
-				}
-				defer func() {
-					unblockWinner()
-					unblockErr()
-				}()
+				unblockWinner := sync.OnceFunc(func() {
+					close(releaseWinner)
+				})
+				unblockErr := sync.OnceFunc(func() {
+					close(releaseErr)
+				})
+				var dials goroutineTracker
 				winConn := newTrackingConn()
 
 				var ctx *boundaryDeadlineContext
@@ -1810,10 +1909,18 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 					runtime.Gosched()
 					ctx.expire(context.Canceled)
 				})
-				defer ctx.baseCancel()
+				defer func() {
+					unblockWinner()
+					unblockErr()
+					ctx.baseCancel()
+					dials.wait(t, fmt.Sprintf("iter %d: dial goroutines to exit", iter))
+					_ = winConn.Close()
+				}()
 				ctx.skipDone.Store(1)
 
 				dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+					done := dials.enter()
+					defer done()
 					if addr == "[::1]:8443" {
 						defer close(firstDone)
 						<-releaseErr
@@ -1852,11 +1959,10 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 				gotWinnerCtx := make(chan context.Context, 1)
 				releaseWinner := make(chan struct{})
 				winnerReturning := make(chan struct{})
-				var releaseWinnerOnce sync.Once
-				unblockWinner := func() {
-					releaseWinnerOnce.Do(func() { close(releaseWinner) })
-				}
-				defer unblockWinner()
+				unblockWinner := sync.OnceFunc(func() {
+					close(releaseWinner)
+				})
+				var dials goroutineTracker
 				winConn := newTrackingConn()
 
 				var ctx *boundaryDeadlineContext
@@ -1866,9 +1972,16 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 					unblockWinner()
 					waitClosed(t, winnerReturning, fmt.Sprintf("iter %d: winning dial return after parent cancel", iter))
 				})
-				defer ctx.baseCancel()
+				defer func() {
+					unblockWinner()
+					ctx.baseCancel()
+					dials.wait(t, fmt.Sprintf("iter %d: dial goroutines to exit", iter))
+					_ = winConn.Close()
+				}()
 
 				dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+					done := dials.enter()
+					defer done()
 					if addr == "[::1]:8443" {
 						gotWinnerCtx <- dialCtx
 						<-releaseWinner
@@ -2002,23 +2115,27 @@ func TestLoopbackDialContextDualStackStagger(t *testing.T) {
 
 func TestDialVerifiedAddrsClosesLateWinnerAfterCanceledReturn(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 
 	started := make(chan struct{})
 	release := make(chan struct{})
+	unblockRelease := sync.OnceFunc(func() {
+		close(release)
+	})
 	var (
 		startedOnce sync.Once
-		releaseOnce sync.Once
+		dials       goroutineTracker
 	)
 	winConn := newTrackingConn()
-	t.Cleanup(func() {
-		releaseOnce.Do(func() {
-			close(release)
-		})
+	defer func() {
+		cancel()
+		unblockRelease()
+		dials.wait(t, "dial goroutines to exit")
 		_ = winConn.Close()
-	})
+	}()
 
 	dialFn := func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+		done := dials.enter()
+		defer done()
 		switch addr {
 		case "[::1]:8443":
 			startedOnce.Do(func() {
@@ -2043,6 +2160,10 @@ func TestDialVerifiedAddrsClosesLateWinnerAfterCanceledReturn(t *testing.T) {
 		case <-ctx.Done():
 		}
 	}()
+	defer func() {
+		cancel()
+		drainClosed(t, cancelDone, "parent cancellation helper")
+	}()
 
 	conn, err := dialVerifiedAddrs(ctx, dialFn, "tcp", []string{"::1", "127.0.0.1"}, "8443")
 	cancel()
@@ -2058,17 +2179,9 @@ func TestDialVerifiedAddrsClosesLateWinnerAfterCanceledReturn(t *testing.T) {
 		t.Fatal("winConn.closed = true before release, want false until late winner returns")
 	}
 
-	releaseOnce.Do(func() {
-		close(release)
-	})
+	unblockRelease()
 
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case <-winConn.closedCh:
-	case <-timer.C:
-		t.Fatal("dialVerifiedAddrs(...) did not close late winning connection after canceled return")
-	}
+	waitClosedTimeout(t, winConn.closedCh, time.Second, "late winning connection close after canceled return")
 	if !winConn.closed.Load() {
 		t.Fatal("winConn.closed = false, want true")
 	}
