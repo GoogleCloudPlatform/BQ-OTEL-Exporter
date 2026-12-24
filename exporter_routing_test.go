@@ -65,7 +65,58 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
-const routingTestDummyCredsJSON = `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`
+const (
+	routingTestDummyCredsJSON = `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}`
+	routingTestWaitTimeout    = 5 * time.Second
+)
+
+func waitRoutingClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+func waitRoutingClosedNonFatal(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+func waitRoutingRecv[T any](t *testing.T, ch <-chan T, timeout time.Duration, desc string) T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		var zero T
+		return zero
+	}
+}
+
+func waitRoutingRecvOptional[T any](ch <-chan T, timeout time.Duration) (T, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v, true
+	case <-timer.C:
+		var zero T
+		return zero, false
+	}
+}
 
 type fakeSignalRouter struct {
 	mu       sync.Mutex
@@ -787,27 +838,39 @@ func TestDynamicRoutingLazyAutoCreateSingleflightAndWriteOnly(t *testing.T) {
 		exp.enc = enc
 		exp.router = newFakeSignalRouter()
 		exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+		shutDown := false
 
 		destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
 
 		start := time.Now()
 		leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 30*time.Millisecond)
-		defer cancelLeader()
 		leaderErrCh := make(chan error, 1)
+		leaderDone := make(chan struct{})
 		go func() {
+			defer close(leaderDone)
 			leaderErrCh <- exp.ensureRoutedDestination(leaderCtx, destA)
 		}()
+		defer func() {
+			cancelLeader()
+			if !shutDown {
+				_ = exp.shutdown(context.Background())
+				shutDown = true
+			}
+			waitRoutingClosedNonFatal(t, leaderDone, routingTestWaitTimeout, "leader ensureRoutedDestination goroutine")
+		}()
 
-		<-prepareEntered
+		waitRoutingClosed(t, prepareEntered, routingTestWaitTimeout, "destination preparation entry")
 
 		followerCtx, cancelFollower := context.WithTimeout(context.Background(), 30*time.Millisecond)
 		defer cancelFollower()
 		followerErr := exp.ensureRoutedDestination(followerCtx, destA)
 		require.ErrorIs(t, followerErr, context.DeadlineExceeded)
-		require.ErrorIs(t, <-leaderErrCh, context.DeadlineExceeded)
+		leaderErr := waitRoutingRecv(t, leaderErrCh, routingTestWaitTimeout, "leader destination preparation result")
+		require.ErrorIs(t, leaderErr, context.DeadlineExceeded)
 		assert.Less(t, time.Since(start), 500*time.Millisecond, "caller cancellation must return promptly without waiting for default client timeout")
 
 		// Shutdown cancels lifetimeCtx and drains destPrepareWG so no goroutine leaks.
+		shutDown = true
 		require.NoError(t, exp.shutdown(context.Background()))
 		select {
 		case <-prepareExited:
@@ -2532,10 +2595,11 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 		defer close(served)
 		_ = grpcSrv.Serve(lis)
 	}()
+	releaseStallOnce := sync.OnceFunc(func() { close(fakeSrv.releaseStall) })
 	t.Cleanup(func() {
-		close(fakeSrv.releaseStall)
+		releaseStallOnce()
 		grpcSrv.Stop()
-		<-served
+		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
 	})
 
@@ -2567,7 +2631,10 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 	exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
-	t.Cleanup(func() { require.NoError(t, exp.shutdown(context.Background())) })
+	t.Cleanup(func() {
+		releaseStallOnce()
+		require.NoError(t, exp.shutdown(context.Background()))
+	})
 
 	assert.Nil(t, exp.client, "dynamic routing must not open an unused shared primary client")
 
@@ -2587,12 +2654,18 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 
 	// Stall tenant-a's current stream while keeping tenant-b warm and idle on the same location.
 	fakeSrv.stallTenantA.Store(true)
+	aCtx, aCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	aDone := make(chan error, 1)
+	aExited := make(chan struct{})
 	go func() {
-		aCtx, aCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		defer aCancel()
+		defer close(aExited)
 		aDone <- exp.pushTraceData(aCtx, makeSingleTenantSpan("tenant-a", 3))
 	}()
+	t.Cleanup(func() {
+		aCancel()
+		releaseStallOnce()
+		waitRoutingClosedNonFatal(t, aExited, routingTestWaitTimeout, "stalled tenant-a push goroutine")
+	})
 	select {
 	case <-fakeSrv.tenantAStall:
 	case <-time.After(3 * time.Second):
@@ -2606,7 +2679,7 @@ func TestDynamicRoutingTwoTenantsSameLocationNoMultiplexStallAndRecovers(t *test
 		"healthy tenant-b on the same location must not stall or time out behind tenant-a")
 
 	// Wait for tenant-a's stalled attempt to time out and retire its stream.
-	require.Error(t, <-aDone)
+	require.Error(t, waitRoutingRecv(t, aDone, routingTestWaitTimeout, "stalled tenant-a push result"))
 
 	// (ii) Tenant-a must recover on retry even while tenant-b stays warm and idle on the same location.
 	retryCtx, retryCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -4344,7 +4417,7 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
 		grpcSrv.Stop()
-		<-served
+		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
 	})
 
@@ -4400,7 +4473,7 @@ func TestDynamicRoutingColdStreamGetWriteStreamStallDoesNotBlockHealthyCoBatched
 	assert.Equal(t, 1, te.Data().SpanCount(), "only stalled tenant-a should be returned for retry")
 	assert.Equal(t, int32(2), fakeSrv.tenantBAppends.Load(), "co-batched tenant-b must succeed")
 
-	require.Error(t, <-aDone)
+	require.Error(t, waitRoutingRecv(t, aDone, routingTestWaitTimeout, "stalled tenant-a GetWriteStream push result"))
 
 	// Unblock tenant-a and verify shutdown closes all per-destination clients cleanly.
 	releaseOnce.Do(func() { close(fakeSrv.releaseTenantA) })
@@ -4584,7 +4657,7 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	defer func() {
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		grpcSrv.Stop()
-		<-served
+		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
 	}()
 
@@ -4608,6 +4681,7 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 	require.NoError(t, err)
 	require.NoError(t, exp.start(context.Background(), componenttest.NewNopHost()))
 	defer func() {
+		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer shutCancel()
 		require.NoError(t, exp.shutdown(shutCtx))
@@ -4638,13 +4712,18 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 		t.Fatal("tenant-a stalled stream did not enter server handler")
 	}
 
+	mixTimer := time.NewTimer(1500 * time.Millisecond)
+	defer mixTimer.Stop()
 	var mixErr error
 	select {
 	case mixErr = <-mixDone:
-	case <-time.After(1500 * time.Millisecond):
+	case <-mixTimer.C:
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		grpcSrv.Stop()
-		errAfterStop := <-mixDone
+		errAfterStop, ok := waitRoutingRecvOptional(mixDone, routingTestWaitTimeout)
+		if !ok {
+			t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (still blocked %v after grpcSrv.Stop)", routingTestWaitTimeout)
+		}
 		t.Fatalf("mixed batch hung past export deadline when stalled tenant-a exhausted send credit (after stop: %v)", errAfterStop)
 	}
 
@@ -4721,7 +4800,7 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 	defer func() {
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		grpcSrv.Stop()
-		<-served
+		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
 	}()
 
@@ -4774,13 +4853,18 @@ func TestDynamicRoutingStalledQuarantineSendCreditDoesNotBlockMixedBatchAndRecon
 		t.Fatal("quarantine stalled stream did not enter server handler")
 	}
 
+	mixTimer := time.NewTimer(1500 * time.Millisecond)
+	defer mixTimer.Stop()
 	var mixErr error
 	select {
 	case mixErr = <-mixDone:
-	case <-time.After(1500 * time.Millisecond):
+	case <-mixTimer.C:
 		releaseOnce.Do(func() { close(fakeSrv.releaseStall) })
 		grpcSrv.Stop()
-		errAfterStop := <-mixDone
+		errAfterStop, ok := waitRoutingRecvOptional(mixDone, routingTestWaitTimeout)
+		if !ok {
+			t.Fatalf("mixed routed batch hung past quarantine and export deadlines when quarantine stream exhausted send credit (still blocked %v after grpcSrv.Stop)", routingTestWaitTimeout)
+		}
 		t.Fatalf("mixed routed batch hung past quarantine and export deadlines when quarantine stream exhausted send credit (after stop: %v)", errAfterStop)
 	}
 
@@ -4826,7 +4910,7 @@ func TestDynamicRoutingNewClientUsesDestinationProject(t *testing.T) {
 	defer func() {
 		close(fakeSrv.releaseStall)
 		grpcSrv.Stop()
-		<-served
+		waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 		_ = lis.Close()
 	}()
 
@@ -5391,7 +5475,7 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 			}()
 			t.Cleanup(func() {
 				grpcSrv.Stop()
-				<-served
+				waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 				_ = lis.Close()
 			})
 
@@ -5649,7 +5733,7 @@ func TestDynamicRoutingRetryOrderPreventsTailStarvation(t *testing.T) {
 		t.Cleanup(func() {
 			fakeSrv.release()
 			grpcSrv.Stop()
-			<-served
+			waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 			_ = lis.Close()
 		})
 		return lis.Addr().String(), fakeSrv
@@ -6067,7 +6151,7 @@ func TestDynamicRoutingSaturatedSmallPoolPreventsStarvation(t *testing.T) {
 		t.Cleanup(func() {
 			fakeSrv.release()
 			grpcSrv.Stop()
-			<-served
+			waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 			_ = lis.Close()
 		})
 		return lis.Addr().String(), fakeSrv
@@ -7135,7 +7219,7 @@ func TestDynamicRoutingLateUnsentPartitionRetriesAheadOfSentPartitions(t *testin
 			}()
 			t.Cleanup(func() {
 				grpcSrv.Stop()
-				<-served
+				waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 				_ = lis.Close()
 			})
 
@@ -7285,13 +7369,17 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				release := make(chan struct{})
+				defer close(release)
 				newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
 					return &routingFakeAdmin{
 						key: project + "." + dataset,
-						onDatasetMetadata: func(context.Context) (*bq.DatasetMetadata, error) {
+						onDatasetMetadata: func(prepCtx context.Context) (*bq.DatasetMetadata, error) {
 							if tc.attemptEnd {
 								cancel()
-								<-release
+								select {
+								case <-release:
+								case <-prepCtx.Done():
+								}
 							}
 							return nil, &googleapi.Error{Code: 503, Message: "backend temporarily unavailable"}
 						},
@@ -7320,7 +7408,6 @@ func TestDynamicRoutingLatePrepareTimeoutRetriesAheadOfSentPartitions(t *testing
 				h.exp.router = fr
 				h.exp.lifetimeCtx, h.exp.lifetimeCancel = context.WithCancel(context.Background())
 				t.Cleanup(func() { _ = h.exp.shutdown(context.Background()) })
-				t.Cleanup(func() { close(release) })
 
 				pushErr := h.push(ctx)
 				require.Error(t, pushErr)
@@ -7370,7 +7457,7 @@ func TestDynamicRoutingClientCreationDeadlineRetriesAheadOfSentPartitions(t *tes
 			}()
 			t.Cleanup(func() {
 				grpcSrv.Stop()
-				<-served
+				waitRoutingClosedNonFatal(t, served, routingTestWaitTimeout, "test gRPC server shutdown")
 				_ = lis.Close()
 			})
 
