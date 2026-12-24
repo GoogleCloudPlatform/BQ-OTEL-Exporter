@@ -713,7 +713,7 @@ func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
 					go func() {
 						ch <- ResolveMetricPointFingerprints(md, opts)
 					}()
-					got := <-ch
+					got := awaitTransformValue(t, ch, "small-stack ResolveMetricPointFingerprints result")
 					debug.SetMaxStack(prev)
 
 					if len(got) != 2 {
@@ -842,7 +842,7 @@ func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
 						go func() {
 							ch <- ResolveMetricPointFingerprints(mdDeep, opts)
 						}()
-						deepGot := <-ch
+						deepGot := awaitTransformValue(t, ch, "small-stack deep ResolveMetricPointFingerprints result")
 						debug.SetMaxStack(prev)
 						if len(deepGot) != 2 || deepGot[0] != "" || deepGot[1] != wantHealthyFP {
 							t.Fatalf("depth=%d ResolveMetricPointFingerprints = %v, want [\"\" %q]", deepDepth, deepGot, wantHealthyFP)
@@ -911,7 +911,7 @@ func TestResolveMetricPointFingerprintsDepthGuard(t *testing.T) {
 				go func() {
 					ch <- ResolveMetricPointFingerprints(md, opts)
 				}()
-				got := <-ch
+				got := awaitTransformValue(t, ch, "small-stack same-scope ResolveMetricPointFingerprints result")
 				debug.SetMaxStack(prev)
 
 				if len(got) != 2 || got[0] != "" || got[1] != wantGoodFP {
