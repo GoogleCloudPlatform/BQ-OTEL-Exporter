@@ -96,9 +96,12 @@ func (b *barrierEnvelopeOffloader) OffloadResource(ctx context.Context, signal s
 	if n >= 2 {
 		b.resGateOnce.Do(func() { close(b.resGate) })
 	} else {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-b.resGate:
-		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+		case <-timer.C:
 		}
 	}
 	return b.inner.OffloadResource(ctx, signal, res)
@@ -110,9 +113,12 @@ func (b *barrierEnvelopeOffloader) OffloadScope(ctx context.Context, signal stri
 	if n >= 2 {
 		b.scopeGateOnce.Do(func() { close(b.scopeGate) })
 	} else {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-b.scopeGate:
-		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+		case <-timer.C:
 		}
 	}
 	return b.inner.OffloadScope(ctx, signal, scope)

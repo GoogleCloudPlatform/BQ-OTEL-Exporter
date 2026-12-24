@@ -188,13 +188,12 @@ func TestNewClientClosesAuthenticatedTransports(t *testing.T) {
 				if tokenRequests.Load() != 1 || apiRequests.Load() != 1 || tokenConnections.opened.Load() != 1 || apiConnections.opened.Load() != 1 {
 					t.Fatalf("token requests/connections=%d/%d API requests/connections=%d/%d; want one each", tokenRequests.Load(), tokenConnections.opened.Load(), apiRequests.Load(), apiConnections.opened.Load())
 				}
+				deadline := time.Now().Add(googleHTTPTestWaitTimeout)
 				for _, pool := range []struct {
 					name        string
 					connections *lifecycleConnections
 				}{{"token", tokenConnections}, {"API", apiConnections}} {
-					select {
-					case <-pool.connections.done:
-					case <-time.After(2 * time.Second):
+					if !waitHTTPTestSignalUntil(pool.connections.done, deadline) {
 						t.Errorf("%s connection still open after cleanup: opened=%d closed=%d", pool.name, pool.connections.opened.Load(), pool.connections.closed.Load())
 					}
 					if pool.connections.closed.Load() != 1 {

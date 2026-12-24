@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -71,11 +72,69 @@ func openKeepAliveConn(t *testing.T, rt http.RoundTripper, targetURL string, con
 	}
 }
 
+const googleHTTPTestWaitTimeout = 2 * time.Second
+
+func waitHTTPTestSignalUntil(ch <-chan struct{}, deadline time.Time) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func awaitHTTPTestSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitHTTPTestSignalUntil(ch, time.Now().Add(timeout)) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func awaitHTTPTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatalf("channel closed while waiting for %s", what)
+		}
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		var zero T
+		return zero
+	}
+}
+
+func drainHTTPTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case _, ok := <-ch:
+		if !ok {
+			t.Errorf("channel closed while waiting for %s during cleanup", what)
+		}
+	case <-timer.C:
+		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+	}
+}
+
 func waitConnClosed(t *testing.T, name string, conns *lifecycleConnections) {
 	t.Helper()
-	select {
-	case <-conns.done:
-	case <-time.After(2 * time.Second):
+	if !waitHTTPTestSignalUntil(conns.done, time.Now().Add(googleHTTPTestWaitTimeout)) {
 		t.Fatalf("%s connection still open after cleanup: opened=%d closed=%d", name, conns.opened.Load(), conns.closed.Load())
 	}
 	if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 1 {
@@ -265,9 +324,7 @@ func TestTokenConnectionTraceClosesObservedConnections(t *testing.T) {
 
 		closeConns()
 
-		select {
-		case <-conns.done:
-		case <-time.After(2 * time.Second):
+		if !waitHTTPTestSignalUntil(conns.done, time.Now().Add(googleHTTPTestWaitTimeout)) {
 			t.Fatalf("connection still open after closeConns: opened=%d closed=%d", conns.opened.Load(), conns.closed.Load())
 		}
 		if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 1 {
@@ -426,9 +483,7 @@ func TestLazyCredentialsValidationAndTokenPaths(t *testing.T) {
 		if tok.Value != "traced-tok" || !sawTrace {
 			t.Fatalf("lazy.Token() = (%q, sawTrace=%v), want (traced-tok, true)", tok.Value, sawTrace)
 		}
-		select {
-		case <-conns.done:
-		case <-time.After(2 * time.Second):
+		if !waitHTTPTestSignalUntil(conns.done, time.Now().Add(googleHTTPTestWaitTimeout)) {
 			t.Fatalf("token connection still open after lazy.Token() returned: opened=%d closed=%d", conns.opened.Load(), conns.closed.Load())
 		}
 		if gotOpen, gotClosed := conns.opened.Load(), conns.closed.Load(); gotOpen != 1 || gotClosed != 1 {
@@ -1482,22 +1537,21 @@ func TestWithTLSConfig(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewClient(WithTLSConfig) error = %v", err)
 		}
+		cleanupOnce := sync.OnceFunc(cleanup)
+		defer cleanupOnce()
 		if endpoint != srv.URL {
-			cleanup()
 			t.Fatalf("endpoint = %q, want %q", endpoint, srv.URL)
 		}
 		resp, err = client.Get(srv.URL)
 		if err != nil {
-			cleanup()
 			t.Fatalf("GET with WithTLSConfig error = %v", err)
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		if gotCN, _ := peerCN.Load().(string); gotCN != pki.clientCN {
-			cleanup()
 			t.Fatalf("server observed client CN = %q, want %q", gotCN, pki.clientCN)
 		}
-		cleanup()
+		cleanupOnce()
 		waitConnClosed(t, "mTLS API pool", conns)
 		goleak.VerifyNone(t, baseline)
 	})

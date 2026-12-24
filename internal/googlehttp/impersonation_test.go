@@ -14,12 +14,14 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/httptransport"
+	"go.uber.org/goleak"
 )
 
 type rewriteHostTransport struct {
@@ -232,37 +234,49 @@ func TestImpersonatedCredentialsCancellationAndValidation(t *testing.T) {
 	})
 
 	t.Run("lifetime_canceled_mid_refresh", func(t *testing.T) {
+		baseline := goleak.IgnoreCurrent()
+		var calls atomic.Int32
 		entered := make(chan struct{})
+		enteredOnce := sync.OnceFunc(func() { close(entered) })
 		client := &http.Client{
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				close(entered)
+				calls.Add(1)
+				enteredOnce()
 				<-req.Context().Done()
 				return nil, req.Context().Err()
 			}),
 		}
 		lifetime, cancelLifetime := context.WithCancel(context.Background())
-		defer cancelLifetime()
+		rpcCtx, cancelRPC := context.WithCancel(context.Background())
 		creds := ImpersonatedCredentials(lifetime, source, client, "target@example.iam.gserviceaccount.com", nil, []string{"https://www.googleapis.com/auth/bigquery"})
 
 		errCh := make(chan error, 1)
+		errDrained := false
+		defer func() {
+			goleak.VerifyNone(t, baseline)
+		}()
+		defer func() {
+			if !errDrained {
+				drainHTTPTestValue(t, errCh, googleHTTPTestWaitTimeout, "in-flight Token() exit")
+			}
+		}()
+		defer cancelRPC()
+		defer cancelLifetime()
+
 		go func() {
-			_, err := creds.Token(t.Context())
+			_, err := creds.Token(rpcCtx)
 			errCh <- err
 		}()
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("in-flight refresh did not reach HTTP transport")
-		}
+		awaitHTTPTestSignal(t, entered, googleHTTPTestWaitTimeout, "in-flight refresh to reach HTTP transport")
 		cancelLifetime()
 
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("Token() after mid-refresh lifetime cancel = %v, want context.Canceled", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("Token() did not abort after lifetime cancellation")
+		err := awaitHTTPTestValue(t, errCh, googleHTTPTestWaitTimeout, "Token() to abort after lifetime cancellation")
+		errDrained = true
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Token() after mid-refresh lifetime cancel = %v, want context.Canceled", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("HTTP transport calls = %d, want 1", got)
 		}
 	})
 

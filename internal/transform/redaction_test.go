@@ -880,7 +880,7 @@ func TestQuarantineBoundedCopyDepth5000UnderSmallStack(t *testing.T) {
 				}
 				resCh <- out
 			}()
-			res := <-resCh
+			res := awaitTransformValue(t, resCh, "small-stack quarantine redaction result")
 			debug.SetMaxStack(prev)
 
 			checkSignal := func(name string, rej []Rejection, qRows []Row) {
@@ -1130,7 +1130,7 @@ func TestDeepSharedAttributesRejectedBeforeEncodingWithRedactionDisabled(t *test
 		out.emptyRes.rows, out.emptyRes.rejects = SpanRows(tdEmpty, opts)
 		resCh <- out
 	}()
-	out := <-resCh
+	out := awaitTransformValue(t, resCh, "small-stack unredacted deep attributes result")
 	debug.SetMaxStack(prev)
 
 	for _, tc := range []struct {
