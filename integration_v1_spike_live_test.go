@@ -539,10 +539,12 @@ INSERT INTO `+"`%s.%s.objref_probe`"+` (row_id, ref) VALUES
 				backoff = 10 * time.Second
 			}
 			t.Logf("IAM readiness attempt %d/%d waiting %s: %v", attempt+1, maxIAMAttempts, backoff, perr)
+			backoffTimer := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
+				backoffTimer.Stop()
 				t.Fatalf("context canceled waiting for OBJ.FETCH_METADATA IAM propagation: %v (last probe: %v)", ctx.Err(), lastProbeErr)
-			case <-time.After(backoff):
+			case <-backoffTimer.C:
 			}
 		}
 	}
@@ -1534,12 +1536,44 @@ func buildSpikeAccessLogBatch(batchIdx, recordsPerBatch int, baseTS time.Time, t
 	return ld
 }
 
+// awaitSpikeWorkers waits for wg to finish while respecting ctx cancellation.
+// If ctx cancels first, it invokes cancel and waits up to grace for workers to
+// unwind; it returns true only when wg has reached zero so callers know whether
+// it is safe to close worker error channels.
+func awaitSpikeWorkers(
+	ctx context.Context, t *testing.T, wg *sync.WaitGroup, cancel context.CancelFunc, grace time.Duration, what string,
+) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		cancel()
+		graceTimer := time.NewTimer(grace)
+		defer graceTimer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-graceTimer.C:
+			t.Errorf("timed out waiting %s for %s to stop after context cancellation: %v", grace, what, ctx.Err())
+			return false
+		}
+	}
+}
+
 func ingestSpikeAccessLogCorpus(
 	ctx context.Context, t *testing.T, exp exporter.Logs, batches, recordsPerBatch int, baseTS time.Time, trimmed bool,
 ) {
 	t.Helper()
 	const workers = 4
-	errCh := make(chan error, batches)
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+	errCh := make(chan error, max(batches, workers))
 	batchCh := make(chan int, batches)
 	for b := range batches {
 		batchCh <- b
@@ -1550,15 +1584,25 @@ func ingestSpikeAccessLogCorpus(
 	for range workers {
 		wg.Go(func() {
 			for b := range batchCh {
+				if workerCtx.Err() != nil {
+					return
+				}
 				batch := buildSpikeAccessLogBatch(b, recordsPerBatch, baseTS, trimmed)
-				if consumeErr := exp.ConsumeLogs(ctx, batch); consumeErr != nil {
+				if consumeErr := exp.ConsumeLogs(workerCtx, batch); consumeErr != nil {
 					errCh <- fmt.Errorf("batch %d: %w", b, consumeErr)
 					return
 				}
 			}
 		})
 	}
-	wg.Wait()
+	if !awaitSpikeWorkers(ctx, t, &wg, cancelWorkers, 10*time.Second, fmt.Sprintf("access-log ingest workers (trimmed=%v)", trimmed)) {
+		select {
+		case ingestErr := <-errCh:
+			t.Fatalf("ConsumeLogs(trimmed=%v): %v", trimmed, ingestErr)
+		default:
+			t.FailNow()
+		}
+	}
 	close(errCh)
 	for ingestErr := range errCh {
 		t.Fatalf("ConsumeLogs(trimmed=%v): %v", trimmed, ingestErr)
@@ -1892,14 +1936,19 @@ func TestLiveDefaultStreamSteadyStateAndReconnectDedup(t *testing.T) {
 	nextSeq.Store(1)
 
 	soakDeadline := time.Now().Add(soakDuration)
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
 	errCh := make(chan error, workers)
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Go(func() {
 			for time.Now().Before(soakDeadline) {
+				if workerCtx.Err() != nil {
+					return
+				}
 				seq := int(nextSeq.Add(1) - 1)
 				batch := buildNV15LogsBatch(seq, replayBatchRows, baseTS)
-				if consumeErr := exp.ConsumeLogs(ctx, batch); consumeErr != nil {
+				if consumeErr := exp.ConsumeLogs(workerCtx, batch); consumeErr != nil {
 					errCh <- fmt.Errorf("batch %d: %w", seq, consumeErr)
 					return
 				}
@@ -1912,16 +1961,27 @@ func TestLiveDefaultStreamSteadyStateAndReconnectDedup(t *testing.T) {
 				if !time.Now().Before(soakDeadline) {
 					return
 				}
+				paceTimer := time.NewTimer(25 * time.Millisecond)
 				select {
-				case <-ctx.Done():
-					errCh <- ctx.Err()
+				case <-workerCtx.Done():
+					paceTimer.Stop()
+					if ctx.Err() != nil {
+						errCh <- ctx.Err()
+					}
 					return
-				case <-time.After(25 * time.Millisecond):
+				case <-paceTimer.C:
 				}
 			}
 		})
 	}
-	wg.Wait()
+	if !awaitSpikeWorkers(ctx, t, &wg, cancelWorkers, 10*time.Second, "NV-15 soak workers") {
+		select {
+		case workerErr := <-errCh:
+			t.Fatalf("steady-state ConsumeLogs failed: %v", workerErr)
+		default:
+			t.FailNow()
+		}
+	}
 	close(errCh)
 	for workerErr := range errCh {
 		t.Fatalf("steady-state ConsumeLogs failed: %v", workerErr)
