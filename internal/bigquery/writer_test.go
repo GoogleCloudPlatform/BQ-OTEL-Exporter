@@ -259,24 +259,44 @@ func drainWriterSignalUntil(t *testing.T, ch <-chan struct{}, deadline time.Time
 // failing the test if the timer expires.
 func awaitWriterWaitGroupTimeout(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		wg.Wait()
-	}()
-	awaitWriterSignalTimeout(t, done, timeout, what)
+	awaitWriterWaitGroupTimeoutDetail(t, wg, timeout, func() string { return what })
 }
 
-// drainWriterWaitGroup waits for wg to reach zero within writerTestWaitTimeout
-// during cleanup or error paths without calling t.Fatal.
-func drainWriterWaitGroup(t *testing.T, wg *sync.WaitGroup, what string) bool {
+// awaitWriterWaitGroupTimeoutDetail waits for wg to reach zero within timeout,
+// evaluating detail only on timeout so failure messages report observed state.
+func awaitWriterWaitGroupTimeoutDetail(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, detail func() string) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		wg.Wait()
 	}()
-	return drainWriterSignal(t, done, what)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", detail())
+	}
+}
+
+// drainWriterWaitGroup waits for wg to reach zero within writerTestWaitTimeout
+// during cleanup or error paths without calling t.Fatal.
+func drainWriterWaitGroup(t *testing.T, wg *sync.WaitGroup, what string) bool {
+	t.Helper()
+	return drainWriterWaitGroupTimeout(t, wg, writerTestWaitTimeout, what)
+}
+
+// drainWriterWaitGroupTimeout waits for wg to reach zero within timeout
+// during cleanup or error paths without calling t.Fatal.
+func drainWriterWaitGroupTimeout(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) bool {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	return drainWriterSignalUntil(t, done, time.Now().Add(timeout), what)
 }
 
 // pendingAppendOutcome pairs a human-readable caller label with its result
@@ -284,6 +304,29 @@ func drainWriterWaitGroup(t *testing.T, wg *sync.WaitGroup, what string) bool {
 type pendingAppendOutcome struct {
 	name string
 	ch   chan AppendOutcome
+}
+
+// markPendingOutcomeDrained clears ch from pending so cleanup drains skip it,
+// avoiding brittle slice indices if callers are reordered.
+func markPendingOutcomeDrained(pending []pendingAppendOutcome, ch chan AppendOutcome) {
+	for i := range pending {
+		if pending[i].ch == ch {
+			pending[i].ch = nil
+			return
+		}
+	}
+}
+
+// drainPendingAppendOutcomes drains any uncollected caller channels in reverse
+// registration order under one shared writerTestWaitTimeout deadline.
+func drainPendingAppendOutcomes(t *testing.T, pending []pendingAppendOutcome) {
+	t.Helper()
+	deadline := time.Now().Add(writerTestWaitTimeout)
+	for i := len(pending) - 1; i >= 0; i-- {
+		if pending[i].ch != nil {
+			_, _ = drainWriterValueUntil(t, pending[i].ch, deadline, pending[i].name)
+		}
+	}
 }
 
 // awaitWriterCondition polls cond until it holds or timeout elapses,
@@ -4591,14 +4634,14 @@ func TestWriterStreamPoolReleasesRetiredCachedGenerationBeforeBlockingWait(t *te
 	// while slot A is still blocked by Caller A1.
 	completeB1()
 	outP := awaitWriterValueTimeout(t, doneP, 2*time.Second, "caller P to release retired cached slotGens[1] before blocking on full slot A")
-	pending[1].ch = nil
+	markPendingOutcomeDrained(pending, doneP)
 	if outP.Err != nil || outP.AcknowledgedRows != 2 {
 		t.Fatalf("caller P outcome = %+v, want 2 acknowledged rows and nil error", outP)
 	}
 
 	completeA1()
 	outA1 := awaitWriterValueTimeout(t, doneA1, 2*time.Second, "caller A1 to finish")
-	pending[0].ch = nil
+	markPendingOutcomeDrained(pending, doneA1)
 	if outA1.Err != nil || outA1.AcknowledgedRows != 1 {
 		t.Fatalf("caller A1 outcome = %+v, want 1 acknowledged row", outA1)
 	}
@@ -4719,7 +4762,7 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 	w.retireStream(slotB, genB1)
 
 	out2 := awaitWriterValueTimeout(t, done2, 2*time.Second, "Caller 2 to recover from errStreamRetired on healthy replacement")
-	pending[2].ch = nil
+	markPendingOutcomeDrained(pending, done2)
 	if out2.Err != nil || out2.AcknowledgedRows != 2 {
 		t.Fatalf("Caller 2 outcome = %+v, want 2 acknowledged rows and nil error", out2)
 	}
@@ -4730,12 +4773,12 @@ func TestWriterStreamPoolRefreshesRetiredCachedGenerationOnHealthyReplacement(t 
 	completeA1()
 	completeB1()
 	out1A := awaitWriterValue(t, done1A, "Caller 1A outcome")
-	pending[0].ch = nil
+	markPendingOutcomeDrained(pending, done1A)
 	if out1A.Err != nil || out1A.AcknowledgedRows != 1 {
 		t.Fatalf("Caller 1A outcome = %+v, want 1 acknowledged row", out1A)
 	}
 	out1B := awaitWriterValue(t, done1B, "Caller 1B outcome")
-	pending[1].ch = nil
+	markPendingOutcomeDrained(pending, done1B)
 	if out1B.Err != nil || out1B.AcknowledgedRows != 1 {
 		t.Fatalf("Caller 1B outcome = %+v, want 1 acknowledged row", out1B)
 	}
@@ -4878,19 +4921,19 @@ func TestWriterStreamPoolBackpressureRecoveryWakesOtherSlotWaiter(t *testing.T) 
 	completeA1()
 
 	outW := awaitWriterValueTimeout(t, doneW, 2*time.Second, "Caller W on Slot 1 to wake on backpressure recovery from Slot 0")
-	pending[2].ch = nil
+	markPendingOutcomeDrained(pending, doneW)
 	if outW.Err != nil || outW.AcknowledgedRows != 1 {
 		t.Fatalf("Caller W outcome = %+v, want 1 acknowledged row", outW)
 	}
 
 	completeB1()
 	outA1 := awaitWriterValue(t, doneA1, "Caller A1 outcome")
-	pending[0].ch = nil
+	markPendingOutcomeDrained(pending, doneA1)
 	if outA1.Err != nil || outA1.AcknowledgedRows != 1 {
 		t.Fatalf("Caller A1 outcome = %+v, want 1 acknowledged row", outA1)
 	}
 	outB1 := awaitWriterValue(t, doneB1, "Caller B1 outcome")
-	pending[1].ch = nil
+	markPendingOutcomeDrained(pending, doneB1)
 	if outB1.Err != nil || outB1.AcknowledgedRows != 1 {
 		t.Fatalf("Caller B1 outcome = %+v, want 1 acknowledged row", outB1)
 	}
@@ -5881,7 +5924,10 @@ func TestWriterStreamPoolSlowCreationDoesNotLivelockMultiRequestBatches(t *testi
 			}
 		}()
 	}
-	awaitWriterWaitGroupTimeout(t, &wg, 10*time.Second, "slow-creation concurrent callers")
+	awaitWriterWaitGroupTimeoutDetail(t, &wg, 10*time.Second, func() string {
+		return fmt.Sprintf("slow-creation concurrent callers (successCount=%d/%d, factoryCalls=%d)",
+			successCount.Load(), numCallers*batchesPerCaller, factoryCalls.Load())
+	})
 	wgDone = true
 
 	if got := successCount.Load(); got != numCallers*batchesPerCaller {
@@ -6194,12 +6240,12 @@ func TestWriterSingleSlotSaturatedWaitReturnsRetryablePreDispatch(t *testing.T) 
 	release0Once()
 
 	outB := awaitWriterValue(t, callerBDone, "caller B append")
-	pending[0].ch = nil
+	markPendingOutcomeDrained(pending, callerBDone)
 	if outB.Err != nil || outB.AcknowledgedRows != 1 {
 		t.Fatalf("caller B outcome = %+v, want 1 row acked", outB)
 	}
 	outA := awaitWriterValue(t, callerADone, "caller A append")
-	pending[1].ch = nil
+	markPendingOutcomeDrained(pending, callerADone)
 	if outA.Verdict.Class != Retryable || outA.Verdict.Label != LabelInvalidStream || !errors.Is(outA.Err, errStreamRetired) {
 		t.Fatalf("caller A outcome = %+v, want Retryable/LabelInvalidStream (errStreamRetired)", outA)
 	}
@@ -7068,9 +7114,6 @@ func TestWriterRejectsStaleOutOfOrderUpdatedSchemaAndABAPingPong(t *testing.T) {
 			return fmt.Sprintf("UpdatedSchemaNotifications == 2 (got=%d count=%d schema=%v)",
 				w.UpdatedSchemaNotifications(), w.UpdatedSchemaCount(), w.LastUpdatedSchema())
 		})
-		if w.UpdatedSchemaNotifications() != 2 {
-			t.Fatalf("UpdatedSchemaNotifications = %d, want 2", w.UpdatedSchemaNotifications())
-		}
 		if w.UpdatedSchemaCount() != 1 || !proto.Equal(w.LastUpdatedSchema(), schemaV3) {
 			t.Fatalf("stale late V2 regressed writer schema: count=%d schema=%v, want (1, schemaV3)",
 				w.UpdatedSchemaCount(), w.LastUpdatedSchema())
@@ -8927,6 +8970,9 @@ func TestWriterAppend_StalledSlotDoesNotBlockHealthySiblings(t *testing.T) {
 		if out.Err != nil || out.AcknowledgedRows != totalSubReqs || len(out.AckedRanges) != totalSubReqs {
 			t.Fatalf("Append outcome = %+v, want %d acked rows across %d ranges", out, totalSubReqs, totalSubReqs)
 		}
+		if got := slotIdx.Load(); got != poolSize {
+			t.Fatalf("opened %d streams total, want %d", got, poolSize)
+		}
 	})
 
 	t.Run("concurrent_sibling_batches_sustain_throughput_while_slot0_stalled", func(t *testing.T) {
@@ -9076,6 +9122,9 @@ func TestWriterAppend_StalledSlotDoesNotBlockHealthySiblings(t *testing.T) {
 		}
 		if _, _, _, _, retirements := obs.snapshot(); retirements != 0 {
 			t.Fatalf("stream retirements = %d, want 0", retirements)
+		}
+		if got := slotIdx.Load(); got != poolSize {
+			t.Fatalf("opened %d streams total, want %d", got, poolSize)
 		}
 	})
 
@@ -9456,7 +9505,7 @@ func TestWriterAppend_CachedDescriptorSize(t *testing.T) {
 	w.factory = func(context.Context, ...managedwriter.WriterOption) (stream, error) {
 		return s, nil
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	wantEnvelope := requestEnvelopeOverheadBytes +
 		initialDescSize + 16 +
@@ -9505,7 +9554,7 @@ func TestWriterAppend_CachedDescriptorSize(t *testing.T) {
 		Table:   "otel_spans",
 		TraceID: "otel-bigqueryexporter",
 	})
-	defer func() { _ = wNil.Close() }()
+	defer closeWriterBounded(t, wNil)
 	wantNilEnvelope := requestEnvelopeOverheadBytes +
 		len(wNil.opts.TableRef()) + len("/streams/_default") + 8 +
 		len(wNil.opts.TraceID) + 8
@@ -9748,7 +9797,7 @@ func TestWriterStreamRecreateCooldownBoundsTenMinuteOutage(t *testing.T) {
 			w := newOutageWriter(clock, f, exporterDefaultRetryHorizon)
 			core, logs := observer.New(zap.WarnLevel)
 			w.opts.Logger = zap.New(core)
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
 
 			var refused, windows int
 			inWindow := false
@@ -9811,7 +9860,7 @@ func TestWriterRetryHorizonTurnsSustainedOutageTerminal(t *testing.T) {
 			w := newOutageWriter(clock, f, exporterDefaultRetryHorizon)
 			core, logs := observer.New(zap.WarnLevel)
 			w.opts.Logger = zap.New(core)
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
 			ctx := context.Background()
 
 			if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || out.Verdict.Label != tc.label {
@@ -9852,7 +9901,7 @@ func TestWriterZeroRetryHorizonNeverExpiresOutage(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
 	w := newOutageWriter(clock, f, 0)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	for i := range 200 {
 		if out := w.Append(context.Background(), [][]byte{{1}}); !out.Verdict.StreamRecreate {
@@ -9872,7 +9921,7 @@ func TestWriterStreamRecreateStreakResetsOnCleanAck(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
 	w := newOutageWriter(clock, f, 10*time.Second)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -9924,7 +9973,7 @@ func testGenericFailedPreconditionGetsOneFreshStream(t *testing.T, tc exhaustedP
 	w.opts.QuarantineEnabled = tc.quarantine
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
@@ -9977,7 +10026,7 @@ func TestWriterInflightFailuresOnOneGenerationCountOnce(t *testing.T) {
 	// One row per request, and room for all of them in flight at once.
 	w.opts.MaxRequestBytes = 1
 	w.opts.MaxInflightRequests = 8
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	if out := w.Append(ctx, [][]byte{{1}, {2}, {3}, {4}}); !out.Verdict.StreamRecreate {
@@ -10003,7 +10052,7 @@ func TestWriterStreamCreationFailuresAreGoverned(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
 	w := newOutageWriter(clock, f, exporterDefaultRetryHorizon)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -10050,28 +10099,58 @@ func TestWriterRecreateGovernorConcurrentPoolIsRaceFree(t *testing.T) {
 		},
 		factory: f.create,
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
-	var wg sync.WaitGroup
+	callerCtx, cancelCallers := context.WithCancel(context.Background())
+	var (
+		wg        sync.WaitGroup
+		wgDone    bool
+		workerErr atomic.Pointer[string]
+	)
+	defer func() {
+		cancelCallers()
+		if !wgDone {
+			drainWriterWaitGroup(t, &wg, "recreate governor concurrent pool workers")
+		}
+	}()
 	for g := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range 25 {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				if callerCtx.Err() != nil {
+					return
+				}
+				ctx, cancel := context.WithTimeout(callerCtx, 30*time.Second)
 				out := w.Append(ctx, [][]byte{{byte(g)}})
 				cancel()
+				if callerCtx.Err() != nil {
+					return
+				}
 				switch {
 				case out.Err == nil:
-					t.Errorf("goroutine %d append %d succeeded against a missing table", g, i)
+					msg := fmt.Sprintf("goroutine %d append %d succeeded against a missing table", g, i)
+					workerErr.CompareAndSwap(nil, &msg)
 				case out.Verdict.Class == Permanent && !out.Verdict.StreamRecreate:
-					t.Errorf("goroutine %d append %d: verdict %+v inside the retry horizon", g, i, out.Verdict)
+					msg := fmt.Sprintf("goroutine %d append %d: verdict %+v inside the retry horizon", g, i, out.Verdict)
+					workerErr.CompareAndSwap(nil, &msg)
 				}
 				clock.Advance(100 * time.Millisecond)
 			}
 		}()
 	}
-	wg.Wait()
+	joined := drainWriterWaitGroupTimeout(t, &wg, 10*time.Second, "recreate governor concurrent pool workers")
+	if joined {
+		wgDone = true
+	} else {
+		cancelCallers()
+	}
+	if msg := workerErr.Load(); msg != nil {
+		t.Fatal(*msg)
+	}
+	if !joined {
+		t.FailNow()
+	}
 	if len(f.creations()) == 0 {
 		t.Fatal("no stream was ever created")
 	}
@@ -10081,11 +10160,7 @@ func TestWriterRecreateGovernorConcurrentPoolIsRaceFree(t *testing.T) {
 // only a hang can exceed.
 func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
-	}
+	awaitWriterSignalTimeout(t, ch, 10*time.Second, what)
 }
 
 // awaitOutcome returns the outcome an asynchronous append sends on ch, and
@@ -10093,13 +10168,7 @@ func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 // can exceed.
 func awaitOutcome(t *testing.T, ch <-chan AppendOutcome, what string) AppendOutcome {
 	t.Helper()
-	select {
-	case out := <-ch:
-		return out
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", what)
-		return AppendOutcome{}
-	}
+	return awaitWriterValueTimeout(t, ch, 10*time.Second, what)
 }
 
 // closeWriterBounded calls w.CloseContext with a 2-second timeout context and
@@ -10130,7 +10199,7 @@ func testPreconditionCreationFailuresWaitOutCooldown(t *testing.T, tc exhaustedP
 	w.opts.QuarantineEnabled = tc.quarantine
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
@@ -10186,7 +10255,7 @@ func testExhaustedPreconditionRefusesColdPoolSlots(t *testing.T, tc exhaustedPre
 	w.opts.QuarantineEnabled = tc.quarantine
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
@@ -10253,40 +10322,56 @@ func TestWriterPreconditionOnStaleStreamStillGetsFreshStream(t *testing.T) {
 			}}, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var pending []pendingAppendOutcome
+	defer func() {
+		drainPendingAppendOutcomes(t, pending)
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	appendAsync := func() <-chan AppendOutcome {
+	defer func() {
+		for _, r := range results {
+			r.complete(context.Canceled)
+		}
+	}()
+	appendAsync := func(name string) chan AppendOutcome {
 		ch := make(chan AppendOutcome, 1)
+		pending = append(pending, pendingAppendOutcome{name: name, ch: ch})
 		go func() { ch <- w.Append(ctx, [][]byte{{1}}) }()
 		return ch
 	}
 
 	// Each slot opens a stream and has a batch in flight on it.
-	first := appendAsync()
+	first := appendAsync("the first stream's append")
 	waitClosed(t, results[0].started, "the first stream's result wait")
-	second := appendAsync()
+	second := appendAsync("the second stream's append")
 	waitClosed(t, results[1].started, "the second stream's result wait")
 
 	// The first slot's table goes missing, the streak's first failure, and
 	// that slot opens a third stream for the next batch.
 	results[0].complete(tableNotFoundErr(t))
-	if out := awaitOutcome(t, first, "the first stream's append"); !out.Verdict.StreamRecreate {
-		t.Fatalf("table not found: verdict %+v, want a stream recreation", out.Verdict)
+	outFirst := awaitOutcome(t, first, "the first stream's append")
+	markPendingOutcomeDrained(pending, first)
+	if !outFirst.Verdict.StreamRecreate {
+		t.Fatalf("table not found: verdict %+v, want a stream recreation", outFirst.Verdict)
 	}
-	third := appendAsync()
+	third := appendAsync("the third stream's append")
 	waitClosed(t, results[2].started, "the third stream's result wait")
 
 	// A bare precondition then fails the second stream, which predates the
 	// streak, and the third, which predates the precondition. Neither is the
 	// fresh stream the precondition is owed.
 	results[1].complete(precondition)
-	if out := awaitOutcome(t, second, "the second stream's append"); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
-		t.Fatalf("precondition on a stream from before the streak: verdict %+v, want a single stream recreation", out.Verdict)
+	outSecond := awaitOutcome(t, second, "the second stream's append")
+	markPendingOutcomeDrained(pending, second)
+	if !outSecond.Verdict.StreamRecreate || !outSecond.Verdict.SingleRecreate {
+		t.Fatalf("precondition on a stream from before the streak: verdict %+v, want a single stream recreation", outSecond.Verdict)
 	}
 	results[2].complete(precondition)
-	if out := awaitOutcome(t, third, "the third stream's append"); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
-		t.Fatalf("precondition on a stream opened before it: verdict %+v, want a single stream recreation", out.Verdict)
+	outThird := awaitOutcome(t, third, "the third stream's append")
+	markPendingOutcomeDrained(pending, third)
+	if !outThird.Verdict.StreamRecreate || !outThird.Verdict.SingleRecreate {
+		t.Fatalf("precondition on a stream opened before it: verdict %+v, want a single stream recreation", outThird.Verdict)
 	}
 
 	// Only when the fresh stream fails the same way is the batch permanent.
@@ -10308,7 +10393,7 @@ func TestWriterRetryHorizonEndsExhaustedPreconditionRetries(t *testing.T) {
 	w := newOutageWriter(clock, f, time.Minute)
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate || !out.Verdict.SingleRecreate {
@@ -10364,7 +10449,15 @@ func TestWriterRecreateProbeSerializesPoolCreations(t *testing.T) {
 		}
 		return f.create(ctx, opts...)
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var probePending chan AppendOutcome
+	defer func() {
+		if probePending != nil {
+			_, _ = drainWriterValue(t, probePending, "the probe's append")
+		}
+	}()
+	releaseGate := sync.OnceFunc(func() { close(gate) })
+	defer releaseGate()
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -10377,6 +10470,7 @@ func TestWriterRecreateProbeSerializesPoolCreations(t *testing.T) {
 	blocking.Store(true)
 
 	probe := make(chan AppendOutcome, 1)
+	probePending = probe
 	go func() { probe <- w.Append(ctx, [][]byte{{1}}) }()
 	waitClosed(t, entered, "the probe's stream creation")
 
@@ -10390,8 +10484,10 @@ func TestWriterRecreateProbeSerializesPoolCreations(t *testing.T) {
 		t.Fatalf("factory called %d times, want the 3 failed creations and the probe", n)
 	}
 
-	close(gate)
-	if out := awaitOutcome(t, probe, "the probe's append"); out.Err != nil {
+	releaseGate()
+	out := awaitOutcome(t, probe, "the probe's append")
+	probePending = nil
+	if out.Err != nil {
 		t.Fatalf("probe on the recovered table failed: %v", out.Err)
 	}
 }
@@ -10416,7 +10512,7 @@ func testRetryDisabledStreamOutage(t *testing.T, quarantine bool) {
 	w.opts.QuarantineEnabled = quarantine
 	core, logs := observer.New(zap.WarnLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	// With quarantine every failure of the outage and every refused creation
@@ -10475,7 +10571,7 @@ func testRetryDisabledExhaustedPrecondition(t *testing.T, tc exhaustedPreconditi
 	w := newOutageWriter(clock, f, 0)
 	w.opts.RetryDisabled = true
 	w.opts.QuarantineEnabled = tc.quarantine
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	out := w.Append(ctx, [][]byte{{1}})
@@ -10503,7 +10599,7 @@ func TestWriterRetryHorizonProbeRecoversAndResetsStreak(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
 	w := newOutageWriter(clock, f, 10*time.Second)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -10545,7 +10641,13 @@ func TestWriterLateCleanAckEndsRecreateStreak(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, appendErr: tableNotFoundErr(t)}
 	w := newOutageWriter(clock, f, 0)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var donePending chan AppendOutcome
+	defer func() {
+		if donePending != nil {
+			_, _ = drainWriterValue(t, donePending, "the abandoned append")
+		}
+	}()
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -10558,16 +10660,21 @@ func TestWriterLateCleanAckEndsRecreateStreak(t *testing.T) {
 	f.setNext(pending)
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
+	completePending := sync.OnceFunc(func() { pending.complete(nil) })
+	defer completePending()
 	done := make(chan AppendOutcome, 1)
+	donePending = done
 	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
 	waitClosed(t, pending.started, "the probe's result wait")
 	cancelAttempt()
-	if out := awaitOutcome(t, done, "the abandoned append"); out.Verdict.Class != Uncertain {
+	out := awaitOutcome(t, done, "the abandoned append")
+	donePending = nil
+	if out.Verdict.Class != Uncertain {
 		t.Fatalf("attempt ended before its result: verdict %+v, want uncertain", out.Verdict)
 	}
 
-	pending.complete(nil)
-	w.drainWG.Wait()
+	completePending()
+	awaitWriterWaitGroupTimeout(t, &w.drainWG, 10*time.Second, "late clean ack drain goroutine")
 	for i := range 2 {
 		if out := w.Append(ctx, [][]byte{{1}}); !out.Verdict.StreamRecreate {
 			t.Fatalf("failure %d after the late acknowledgement: verdict %+v, want an immediate stream recreation", i+1, out.Verdict)
@@ -10583,7 +10690,13 @@ func TestWriterRecreateOutageIsNeverNegative(t *testing.T) {
 	w := newOutageWriter(clock, f, 0)
 	core, logs := observer.New(zap.InfoLevel)
 	w.opts.Logger = zap.New(core)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var donePending chan AppendOutcome
+	defer func() {
+		if donePending != nil {
+			_, _ = drainWriterValue(t, donePending, "the abandoned append")
+		}
+	}()
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -10610,14 +10723,18 @@ func TestWriterRecreateOutageIsNeverNegative(t *testing.T) {
 	f.setNext(pending)
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
+	completePending := sync.OnceFunc(func() { pending.complete(nil) })
+	defer completePending()
 	done := make(chan AppendOutcome, 1)
+	donePending = done
 	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
 	waitClosed(t, pending.started, "the probe's result wait")
 	cancelAttempt()
 	awaitOutcome(t, done, "the abandoned append")
+	donePending = nil
 	clock.Advance(-2 * time.Minute)
-	pending.complete(nil)
-	w.drainWG.Wait()
+	completePending()
+	awaitWriterWaitGroupTimeout(t, &w.drainWG, 10*time.Second, "late clean ack drain goroutine")
 	recovered := logs.FilterMessageSnippet("recovered").All()
 	if len(recovered) != 1 {
 		t.Fatalf("logged %d recovery entries, want 1", len(recovered))
@@ -10681,7 +10798,13 @@ func TestWriterAbandonedProbeStillCountsAndMakesWay(t *testing.T) {
 	w := newOutageWriter(clock, f, 0)
 	g := newGatedProbeFactory(f)
 	w.factory = g.create
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var donePending chan AppendOutcome
+	defer func() {
+		if donePending != nil {
+			_, _ = drainWriterValue(t, donePending, "the abandoned append")
+		}
+	}()
 	defer g.release()
 	ctx := context.Background()
 
@@ -10691,15 +10814,18 @@ func TestWriterAbandonedProbeStillCountsAndMakesWay(t *testing.T) {
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
 	defer cancelAttempt()
 	done := make(chan AppendOutcome, 1)
+	donePending = done
 	go func() { done <- w.Append(attemptCtx, [][]byte{{1}}) }()
 	waitClosed(t, g.entered, "the probe's stream creation")
 	cancelAttempt()
-	if out := awaitOutcome(t, done, "the abandoned append"); out.Verdict.Label != LabelCanceled {
+	out := awaitOutcome(t, done, "the abandoned append")
+	donePending = nil
+	if out.Verdict.Label != LabelCanceled {
 		t.Fatalf("append that stopped waiting for the probe: verdict %+v, want canceled", out.Verdict)
 	}
 
 	g.release()
-	w.constructorWG.Wait()
+	awaitWriterWaitGroupTimeout(t, &w.constructorWG, 10*time.Second, "abandoned probe constructor goroutine")
 	if out := w.Append(ctx, [][]byte{{1}}); !isRecreateRefusal(out.Verdict) {
 		t.Fatalf("after the abandoned probe failed: verdict %+v (error %v), want a cooldown refusal", out.Verdict, out.Err)
 	}
@@ -10737,7 +10863,13 @@ func TestWriterAbortedProbeMakesWayForTheNext(t *testing.T) {
 	w := newOutageWriter(clock, f, 0)
 	g := newGatedProbeFactory(f)
 	w.factory = g.create
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var donePending chan AppendOutcome
+	defer func() {
+		if donePending != nil {
+			_, _ = drainWriterValue(t, donePending, "the append waiting for the aborted probe")
+		}
+	}()
 	defer g.release()
 	ctx := context.Background()
 
@@ -10746,6 +10878,7 @@ func TestWriterAbortedProbeMakesWayForTheNext(t *testing.T) {
 	f.setCreateErr(nil)
 	g.arm()
 	done := make(chan AppendOutcome, 1)
+	donePending = done
 	go func() { done <- w.Append(ctx, [][]byte{{1}}) }()
 	waitClosed(t, g.entered, "the probe's stream creation")
 
@@ -10755,13 +10888,15 @@ func TestWriterAbortedProbeMakesWayForTheNext(t *testing.T) {
 	slot.mu.Lock()
 	slot.abortStreamCreationLocked(errStreamRetired)
 	slot.mu.Unlock()
-	if out := awaitOutcome(t, done, "the append waiting for the aborted probe"); !isRecreateRefusal(out.Verdict) {
+	out := awaitOutcome(t, done, "the append waiting for the aborted probe")
+	donePending = nil
+	if !isRecreateRefusal(out.Verdict) {
 		t.Fatalf("append whose probe was aborted: verdict %+v (error %v), want a refusal to wait for the probe",
 			out.Verdict, out.Err)
 	}
 
 	g.release()
-	w.constructorWG.Wait()
+	awaitWriterWaitGroupTimeout(t, &w.constructorWG, 10*time.Second, "aborted probe constructor goroutine")
 	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
 		t.Fatalf("creation after the aborted probe returned: %v", out.Err)
 	}
@@ -10777,7 +10912,7 @@ func TestWriterProbeCreationErrorRestartsCooldown(t *testing.T) {
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, createErr: status.Error(codes.NotFound, "table missing")}
 	w := newOutageWriter(clock, f, 0)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	failStreamCreations(t, w, 3)
@@ -10816,7 +10951,7 @@ func TestWriterExhaustedPreconditionProbeErrorStillWaitsACooldown(t *testing.T) 
 	clock := newRecreateClock()
 	f := &outageFactory{clock: clock, createErr: status.Error(codes.FailedPrecondition, "precondition failed")}
 	w := newOutageWriter(clock, f, 0)
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	for i := range 2 {
@@ -10865,7 +11000,13 @@ func testProbeCreationErrorAfterRecovery(t *testing.T, newStreak bool) {
 	w.opts.StreamPoolSize = 2
 	g := newGatedProbeFactory(f)
 	w.factory = g.create
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var donePending chan AppendOutcome
+	defer func() {
+		if donePending != nil {
+			_, _ = drainWriterValue(t, donePending, "the append waiting for the probe")
+		}
+	}()
 	defer g.release()
 	ctx := context.Background()
 
@@ -10883,6 +11024,7 @@ func testProbeCreationErrorAfterRecovery(t *testing.T, newStreak bool) {
 	clock.Advance(time.Second)
 	g.arm()
 	done := make(chan AppendOutcome, 1)
+	donePending = done
 	go func() { done <- w.Append(ctx, [][]byte{{1}}) }()
 	waitClosed(t, g.entered, "the probe's stream creation")
 	f.setAppendErr(nil)
@@ -10902,11 +11044,13 @@ func testProbeCreationErrorAfterRecovery(t *testing.T, newStreak bool) {
 
 	f.setCreateErr(status.Error(codes.Unavailable, "backend unavailable"))
 	g.release()
-	if out := awaitOutcome(t, done, "the append waiting for the probe"); out.Err == nil || out.Verdict.StreamRecreate {
+	out := awaitOutcome(t, done, "the append waiting for the probe")
+	donePending = nil
+	if out.Err == nil || out.Verdict.StreamRecreate {
 		t.Fatalf("probe creation failure: verdict %+v (error %v), want a failure that needs no fresh stream",
 			out.Verdict, out.Err)
 	}
-	w.constructorWG.Wait()
+	awaitWriterWaitGroupTimeout(t, &w.constructorWG, 10*time.Second, "probe constructor goroutine")
 
 	f.setCreateErr(nil)
 	if out := w.Append(ctx, [][]byte{{1}}); out.Err != nil {
@@ -11005,7 +11149,7 @@ func TestWriterRetryDisabledPipelinedOutageStaysPermanent(t *testing.T) {
 			w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
 			w.opts.RetryDisabled = true
 			w.opts.QuarantineEnabled = true
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
 
 			out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}})
 			if !isTerminal(out.Verdict) || out.Verdict.Label != tc.label {
@@ -11032,7 +11176,7 @@ func TestWriterRetryDisabledPipelinedOutageStaysPermanent(t *testing.T) {
 		w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
 		w.opts.RetryDisabled = true
 		w.opts.QuarantineEnabled = true
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}, {4}, {5}})
 		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
@@ -11055,7 +11199,7 @@ func TestWriterRetryDisabledPipelinedOutageStaysPermanent(t *testing.T) {
 		w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
 		w.opts.RetryDisabled = true
 		w.opts.QuarantineEnabled = true
-		defer func() { _ = w.Close() }()
+		defer closeWriterBounded(t, w)
 
 		out := w.Append(context.Background(), [][]byte{{1}, {2}})
 		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
@@ -11108,7 +11252,7 @@ func TestWriterRetryDisabledSerialOutageStopsDispatch(t *testing.T) {
 	w := newPipelinedOutageWriter(newRecreateClock(), f, 1)
 	w.opts.RetryDisabled = true
 	w.opts.QuarantineEnabled = true
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	out := w.Append(ctx, [][]byte{{1}, {2}, {3}})
@@ -11137,7 +11281,7 @@ func TestWriterRetryHorizonPipelinedProbeStaysPermanent(t *testing.T) {
 	w := newPipelinedOutageWriter(clock, f, 4)
 	w.opts.RetryHorizon = 10 * time.Second
 	w.opts.QuarantineEnabled = true
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 	ctx := context.Background()
 
 	for i := range 3 {
@@ -11165,7 +11309,7 @@ func TestWriterRetryablePipelinedOutageRetiresStreamAtOnce(t *testing.T) {
 	f := &pipelinedOutageFactory{fallback: tableNotFoundErr(t)}
 	w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
 	w.opts.QuarantineEnabled = true
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
 
 	out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}})
 	if out.Verdict.Class != Uncertain || out.Verdict.Label != LabelUncertainAck {
@@ -11191,7 +11335,7 @@ func TestWriterPipelinedOutageKeepsGenuineUncertainty(t *testing.T) {
 			w := newPipelinedOutageWriter(newRecreateClock(), f, 4)
 			w.opts.RetryDisabled = true
 			w.opts.QuarantineEnabled = true
-			defer func() { _ = w.Close() }()
+			defer closeWriterBounded(t, w)
 
 			if out := w.Append(context.Background(), [][]byte{{1}, {2}, {3}}); out.Verdict.Class != Uncertain {
 				t.Fatalf("verdict %+v, want uncertain", out.Verdict)
@@ -11214,32 +11358,38 @@ func TestWriterConcurrentRetirementKeepsPipelinedOutagePermanent(t *testing.T) {
 	)
 	// awaitOr returns err once ch closes, or an uncertain failure if it
 	// never does.
-	awaitOr := func(ch <-chan struct{}, err error) error {
+	awaitOr := func(ctx context.Context, ch <-chan struct{}, err error) error {
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-ch:
 			return err
-		case <-time.After(10 * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
 			return status.Error(codes.DeadlineExceeded, "the test's stream never progressed")
 		}
 	}
 	s := &funcStream{
 		appendFn: func(_ context.Context, rows [][]byte) (appendResult, error) {
-			var get func() error
+			var get func(context.Context) error
 			switch rows[0][0] {
 			case 'a':
 				// The batch's first request dooms the stream.
-				get = func() error {
+				get = func(context.Context) error {
 					readOnce.Do(func() { close(doomedRead) })
 					return notFound
 				}
 			case 'b':
 				// The other caller's request is answered after it.
-				get = func() error { return awaitOr(doomedRead, notFound) }
+				get = func(ctx context.Context) error { return awaitOr(ctx, doomedRead, notFound) }
 			default:
 				// The batch's later requests end only when the stream closes.
-				get = func() error { return awaitOr(closed, status.Error(codes.Canceled, "stream closed")) }
+				get = func(ctx context.Context) error {
+					return awaitOr(ctx, closed, status.Error(codes.Canceled, "stream closed"))
+				}
 			}
-			return &callbackAppendResult{getFn: func(context.Context) (int64, error) { return 0, get() }}, nil
+			return &callbackAppendResult{getFn: func(ctx context.Context) (int64, error) { return 0, get(ctx) }}, nil
 		},
 		closeFn: func() error {
 			closeOnce.Do(func() { close(closed) })
@@ -11261,17 +11411,31 @@ func TestWriterConcurrentRetirementKeepsPipelinedOutagePermanent(t *testing.T) {
 			return s, nil
 		},
 	}
-	defer func() { _ = w.Close() }()
+	defer closeWriterBounded(t, w)
+	var pending []pendingAppendOutcome
+	defer func() {
+		drainPendingAppendOutcomes(t, pending)
+	}()
+	defer func() {
+		readOnce.Do(func() { close(doomedRead) })
+		closeOnce.Do(func() { close(closed) })
+	}()
 	ctx := context.Background()
 
 	batch, other := make(chan AppendOutcome, 1), make(chan AppendOutcome, 1)
+	pending = append(pending,
+		pendingAppendOutcome{name: "the pipelined batch", ch: batch},
+		pendingAppendOutcome{name: "the other caller's batch", ch: other},
+	)
 	go func() { batch <- w.Append(ctx, [][]byte{{'a'}, {'x'}, {'x'}}) }()
 	go func() { other <- w.Append(ctx, [][]byte{{'b'}}) }()
 	for _, c := range []struct {
 		what string
-		ch   <-chan AppendOutcome
+		ch   chan AppendOutcome
 	}{{"the pipelined batch", batch}, {"the other caller's batch", other}} {
-		if out := awaitOutcome(t, c.ch, c.what); !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
+		out := awaitOutcome(t, c.ch, c.what)
+		markPendingOutcomeDrained(pending, c.ch)
+		if !isTerminal(out.Verdict) || out.Verdict.Label != LabelInvalidStream {
 			t.Errorf("%s: verdict %+v, want permanent with label %s", c.what, out.Verdict, LabelInvalidStream)
 		}
 	}
@@ -11318,13 +11482,7 @@ func exhaustPreconditionPool(t *testing.T, w *Writer, f *outageFactory) *streamS
 // that only a hang can exceed.
 func awaitCondition(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	awaitWriterCondition(t, 10*time.Second, cond, func() string { return what })
 }
 
 // While the governor refuses new streams, a batch whose slot scan starts at
