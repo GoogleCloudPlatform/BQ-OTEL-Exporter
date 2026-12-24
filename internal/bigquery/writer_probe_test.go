@@ -37,8 +37,7 @@ func TestWriterStreamPoolRecoversAfterMultiplexedByteBudgetTimeout(t *testing.T)
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	client := newMultiplexedClientUnderTest(t, lis, 100, 1500)
@@ -153,8 +152,7 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	conn, err := grpc.NewClient("passthrough:///wire-byte-cap",
@@ -673,8 +671,7 @@ func TestWriterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	}()
 	t.Cleanup(func() {
 		releaseSecondOnce()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	conn, err := grpc.NewClient("passthrough:///simplex-sibling-isolation",
@@ -881,8 +878,7 @@ func TestRouterStreamPoolRealSimplexClientTimeoutDoesNotRetireHealthySibling(t *
 	}()
 	t.Cleanup(func() {
 		releaseSecondOnce()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	var (
@@ -1134,8 +1130,7 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	client := newMultiplexedClientUnderTest(t, lis, 100, 1500)
@@ -1318,8 +1313,7 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 	)
 	if err != nil {
 		clientCancel()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 		_ = lis.Close()
 		t.Fatalf("grpc.NewClient: %v", err)
 	}
@@ -1330,8 +1324,7 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 	if err != nil {
 		clientCancel()
 		_ = conn.Close()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 		_ = lis.Close()
 		t.Fatalf("managedwriter.NewClient: %v", err)
 	}
@@ -1362,18 +1355,17 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		clientCancel()
 		releaseOnce()
 		if dStarted {
-			<-dDone
+			drainOutcomeBounded(t, dDone, "stalled caller D")
 		}
 		if eStarted && !eDrained {
-			<-eDone
+			drainOutcomeBounded(t, eDone, "concurrent caller E")
 		}
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutCancel()
 		_ = w.CloseContext(shutCtx)
 		_ = client.Close()
 		_ = conn.Close()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 		_ = lis.Close()
 	})
 
@@ -1526,8 +1518,7 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 	t.Cleanup(func() {
 		releaseFirst()
 		releaseSecond()
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 
 	var (
@@ -1685,6 +1676,8 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 		}
 	})
 	small := make(chan AppendOutcome, slots*window)
+	defer releaseFirst()
+	defer releaseSecond()
 	for i := range slots * window {
 		appendWG.Add(1)
 		go func() {
@@ -1808,8 +1801,7 @@ func newSlotClientRouter(
 		_ = server.Serve(lis)
 	}()
 	t.Cleanup(func() {
-		server.Stop()
-		<-served
+		stopServerBounded(t, server, served)
 	})
 	calls := new(atomic.Int32)
 	r := NewRouter(context.Background(), nil, RouterOptions{
@@ -1938,5 +1930,34 @@ func TestSlotTransportLateInterruptIsIgnored(t *testing.T) {
 	}
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("client dials = %d, want 1", got)
+	}
+}
+
+// stopServerBounded stops server and waits up to 5 seconds for its Serve loop
+// to close served, reporting a timeout via t.Errorf so remaining cleanup still
+// runs. Intentionally omits t.Helper so a timeout reported from t.Cleanup or
+// defer attributes to this helper instead of testing/runtime frames.
+func stopServerBounded(t *testing.T, server *grpc.Server, served <-chan struct{}) {
+	server.Stop()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-served:
+	case <-timer.C:
+		t.Errorf("timed out waiting for gRPC server Serve loop to exit")
+	}
+}
+
+// drainOutcomeBounded waits up to 5 seconds for an asynchronous append outcome
+// during cleanup and reports a timeout via t.Errorf so subsequent teardown
+// steps still run. Intentionally omits t.Helper so a timeout reported from
+// t.Cleanup attributes to this helper instead of testing/runtime frames.
+func drainOutcomeBounded(t *testing.T, ch <-chan AppendOutcome, what string) {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Errorf("timed out waiting for %s during cleanup", what)
 	}
 }
