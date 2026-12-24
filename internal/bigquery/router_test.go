@@ -105,6 +105,99 @@ func (f *fakeRoutedWriter) closeCalls() int {
 	return f.closeCount
 }
 
+const routerTestWaitTimeout = 5 * time.Second
+
+type routerAcquireResult struct {
+	lease *WriterLease
+	err   error
+}
+
+// awaitRouterSignal waits for ch to deliver a signal or close within
+// routerTestWaitTimeout, failing the test if the timer expires.
+func awaitRouterSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timer := time.NewTimer(routerTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// awaitRouterValue receives a single value from ch within
+// routerTestWaitTimeout, failing the test if the timer expires.
+func awaitRouterValue[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	timer := time.NewTimer(routerTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+// drainRouterValue receives a single value from ch within
+// routerTestWaitTimeout during cleanup or error paths without calling t.Fatal,
+// so callers can surface their primary failure and let remaining defers run.
+// Callers invoke it inline or inside deferred closures (never as a bare defer),
+// so t.Helper attributes any timeout to the exact call site.
+func drainRouterValue[T any](t *testing.T, ch <-chan T, what string) (T, bool) {
+	t.Helper()
+	timer := time.NewTimer(routerTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v, true
+	case <-timer.C:
+		t.Errorf("timed out draining %s", what)
+		var zero T
+		return zero, false
+	}
+}
+
+// drainRouterSignal waits for ch to deliver a signal or close within
+// routerTestWaitTimeout during cleanup without calling t.Fatal. Callers invoke
+// it inline or inside deferred closures (never as a bare defer), so t.Helper
+// attributes any timeout to the exact call site.
+func drainRouterSignal(t *testing.T, ch <-chan struct{}, what string) bool {
+	t.Helper()
+	timer := time.NewTimer(routerTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		t.Errorf("timed out draining %s", what)
+		return false
+	}
+}
+
+// closeRouterBounded passes a 2-second timeout context to r.CloseContext and
+// reports any returned error via t.Errorf. Intentionally omits t.Helper so a
+// failure reported from defer closeRouterBounded(t, r) during a t.Fatal unwind
+// attributes to this helper instead of runtime/panic.go frames.
+func closeRouterBounded(t *testing.T, r *Router) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.CloseContext(closeCtx); err != nil {
+		t.Errorf("Router.CloseContext() = %v, want nil", err)
+	}
+}
+
+// requireRouterClosedBounded passes a 2-second timeout context to r.CloseContext
+// and fails the test immediately via require.NoError on any error or timeout.
+func requireRouterClosedBounded(t *testing.T, r *Router) {
+	t.Helper()
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, r.CloseContext(closeCtx))
+}
+
 func TestRouterLRUEvictionAndStreamCap(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
@@ -175,6 +268,7 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 
 	appendStarted := make(chan struct{})
 	releaseAppend := make(chan struct{})
+	releaseAppendOnce := sync.OnceFunc(func() { close(releaseAppend) })
 	writerAClosed := make(chan struct{})
 
 	var (
@@ -190,9 +284,13 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
 			fw := &fakeRoutedWriter{key: k, streamPoolSize: opts.StreamPoolSize}
 			if k.Project == "proj-a" {
-				fw.onAppend = func(_ context.Context, rows [][]byte) AppendOutcome {
+				fw.onAppend = func(ctx context.Context, rows [][]byte) AppendOutcome {
 					close(appendStarted)
-					<-releaseAppend
+					select {
+					case <-releaseAppend:
+					case <-ctx.Done():
+						return AppendOutcome{Err: ctx.Err()}
+					}
 					return AppendOutcome{AcknowledgedRows: len(rows)}
 				}
 				fw.onClose = func() {
@@ -205,21 +303,27 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer func() {
+		releaseAppendOnce()
+		closeRouterBounded(t, r)
+	}()
 
 	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
 	destB := DestinationKey{Project: "proj-b", Dataset: "ds", Table: "t2"}
 
-	var wgA sync.WaitGroup
-	wgA.Add(1)
+	aDone := make(chan AppendOutcome, 1)
 	go func() {
-		defer wgA.Done()
-		out := r.Append(context.Background(), destA, [][]byte{[]byte("a1")})
-		assert.NoError(t, out.Err)
-		assert.Equal(t, 1, out.AcknowledgedRows)
+		aDone <- r.Append(context.Background(), destA, [][]byte{[]byte("a1")})
+	}()
+	var aDrained bool
+	defer func() {
+		releaseAppendOnce()
+		if !aDrained {
+			_, _ = drainRouterValue(t, aDone, "destA append")
+		}
 	}()
 
-	<-appendStarted
+	awaitRouterSignal(t, appendStarted, "destA append start")
 
 	// With MaxDestinations=1 and destA in flight, a bounded Acquire for destB
 	// must honor ctx.Done() instead of exceeding MaxDestinations or evicting
@@ -237,6 +341,13 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 	go func() {
 		bDone <- r.Append(context.Background(), destB, [][]byte{[]byte("b1")})
 	}()
+	var bDrained bool
+	defer func() {
+		releaseAppendOnce()
+		if !bDrained {
+			_, _ = drainRouterValue(t, bDone, "destB append")
+		}
+	}()
 
 	mu.Lock()
 	writerA := created[destA]
@@ -247,22 +358,18 @@ func TestRouterEvictionWaitsForInFlightAppendAndNeverClosesActiveWriter(t *testi
 	assert.False(t, writerA.isClosed(), "in-flight writer must not close while Append is in flight")
 	assert.False(t, writerA.closedWhileIn.Load(), "writer reported close during in-flight Append")
 
-	close(releaseAppend)
-	wgA.Wait()
+	releaseAppendOnce()
+	outA := awaitRouterValue(t, aDone, "destA append")
+	aDrained = true
+	assert.NoError(t, outA.Err)
+	assert.Equal(t, 1, outA.AcknowledgedRows)
 
-	select {
-	case outB := <-bDone:
-		require.NoError(t, outB.Err)
-		assert.Equal(t, 1, outB.AcknowledgedRows)
-	case <-time.After(2 * time.Second):
-		t.Fatal("waiting Append for destB did not unblock after destA released")
-	}
+	outB := awaitRouterValue(t, bDone, "waiting Append for destB")
+	bDrained = true
+	require.NoError(t, outB.Err)
+	assert.Equal(t, 1, outB.AcknowledgedRows)
 
-	select {
-	case <-writerAClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("evicted writer A was not closed after its in-flight Append finished")
-	}
+	awaitRouterSignal(t, writerAClosed, "evicted writer A close")
 	assert.False(t, writerA.closedWhileIn.Load())
 	assert.Equal(t, 1, writerA.closeCalls())
 	assert.Equal(t, 2, r.ActiveStreamCount())
@@ -273,6 +380,7 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 
 	appendStarted := make(chan struct{})
 	releaseAppend := make(chan struct{})
+	releaseAppendOnce := sync.OnceFunc(func() { close(releaseAppend) })
 
 	var (
 		mu      sync.Mutex
@@ -286,9 +394,13 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 			fw := &fakeRoutedWriter{
 				key:            DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
 				streamPoolSize: 1,
-				onAppend: func(_ context.Context, rows [][]byte) AppendOutcome {
+				onAppend: func(ctx context.Context, rows [][]byte) AppendOutcome {
 					close(appendStarted)
-					<-releaseAppend
+					select {
+					case <-releaseAppend:
+					case <-ctx.Done():
+						return AppendOutcome{Err: ctx.Err()}
+					}
 					return AppendOutcome{AcknowledgedRows: len(rows)}
 				},
 			}
@@ -298,17 +410,35 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 			return fw
 		},
 	})
+	defer func() {
+		releaseAppendOnce()
+		closeRouterBounded(t, r)
+	}()
 
 	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
 	appendDone := make(chan AppendOutcome, 1)
 	go func() {
 		appendDone <- r.Append(context.Background(), destA, [][]byte{[]byte("a1")})
 	}()
-	<-appendStarted
+	var appendDrained bool
+	defer func() {
+		releaseAppendOnce()
+		if !appendDrained {
+			_, _ = drainRouterValue(t, appendDone, "in-flight append")
+		}
+	}()
+	awaitRouterSignal(t, appendStarted, "in-flight append start")
 
 	closeDone := make(chan error, 1)
 	go func() {
 		closeDone <- r.Close()
+	}()
+	var closeDrained bool
+	defer func() {
+		releaseAppendOnce()
+		if !closeDrained {
+			_, _ = drainRouterValue(t, closeDone, "Router.Close")
+		}
 	}()
 
 	time.Sleep(20 * time.Millisecond)
@@ -318,10 +448,13 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 	require.NotNil(t, wa)
 	assert.False(t, wa.isClosed(), "Router.Close must not close a writer while Append is in flight")
 
-	close(releaseAppend)
-	out := <-appendDone
+	releaseAppendOnce()
+	out := awaitRouterValue(t, appendDone, "in-flight append")
+	appendDrained = true
 	require.NoError(t, out.Err)
-	require.NoError(t, <-closeDone)
+	closeErr := awaitRouterValue(t, closeDone, "Router.Close")
+	closeDrained = true
+	require.NoError(t, closeErr)
 
 	assert.True(t, wa.isClosed())
 	assert.Equal(t, 1, wa.closeCalls())
@@ -519,11 +652,12 @@ func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
 	var (
-		mu            sync.Mutex
-		now           = time.Unix(1_700_000_000, 0)
-		writerA       *fakeRoutedWriter
-		appendStarted = make(chan struct{})
-		releaseAppend = make(chan struct{})
+		mu                sync.Mutex
+		now               = time.Unix(1_700_000_000, 0)
+		writerA           *fakeRoutedWriter
+		appendStarted     = make(chan struct{})
+		releaseAppend     = make(chan struct{})
+		releaseAppendOnce = sync.OnceFunc(func() { close(releaseAppend) })
 	)
 	getNow := func() time.Time {
 		mu.Lock()
@@ -546,9 +680,13 @@ func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
 			fw := &fakeRoutedWriter{
 				key:            DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
 				streamPoolSize: 1,
-				onAppend: func(_ context.Context, rows [][]byte) AppendOutcome {
+				onAppend: func(ctx context.Context, rows [][]byte) AppendOutcome {
 					close(appendStarted)
-					<-releaseAppend
+					select {
+					case <-releaseAppend:
+					case <-ctx.Done():
+						return AppendOutcome{Err: ctx.Err()}
+					}
 					return AppendOutcome{AcknowledgedRows: len(rows)}
 				},
 			}
@@ -558,18 +696,25 @@ func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
-
-	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		out := r.Append(context.Background(), destA, [][]byte{[]byte("a1")})
-		assert.NoError(t, out.Err)
+	defer func() {
+		releaseAppendOnce()
+		closeRouterBounded(t, r)
 	}()
 
-	<-appendStarted
+	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
+	appendDone := make(chan AppendOutcome, 1)
+	go func() {
+		appendDone <- r.Append(context.Background(), destA, [][]byte{[]byte("a1")})
+	}()
+	var appendDrained bool
+	defer func() {
+		releaseAppendOnce()
+		if !appendDrained {
+			_, _ = drainRouterValue(t, appendDone, "in-flight destA append")
+		}
+	}()
+
+	awaitRouterSignal(t, appendStarted, "in-flight append start")
 	advance(60 * time.Second)
 	r.SweepIdle(context.Background())
 
@@ -581,8 +726,10 @@ func TestRouterSweepIdleDoesNotEvictInFlightPastIdleTTL(t *testing.T) {
 	assert.False(t, wa.isClosed())
 	assert.False(t, wa.closedWhileIn.Load())
 
-	close(releaseAppend)
-	wg.Wait()
+	releaseAppendOnce()
+	outA := awaitRouterValue(t, appendDone, "in-flight destA append")
+	appendDrained = true
+	assert.NoError(t, outA.Err)
 
 	advance(60 * time.Second)
 	r.SweepIdle(context.Background())
@@ -688,39 +835,57 @@ func TestRouterCancelledReadyWaiterReleasesInFlight(t *testing.T) {
 
 	newStarted := make(chan struct{})
 	releaseNew := make(chan struct{})
+	releaseNewOnce := sync.OnceFunc(func() { close(releaseNew) })
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
 		MaxDestinations: 2,
-		NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
+		NewWriter: func(wCtx context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
 			close(newStarted)
-			<-releaseNew
+			select {
+			case <-releaseNew:
+			case <-wCtx.Done():
+			}
 			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
-
-	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
-	leaderDone := make(chan *WriterLease, 1)
-	go func() {
-		l, err := r.Acquire(context.Background(), dest)
-		assert.NoError(t, err)
-		leaderDone <- l
+	defer func() {
+		releaseNewOnce()
+		closeRouterBounded(t, r)
 	}()
 
-	<-newStarted
+	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
+	leaderDone := make(chan routerAcquireResult, 1)
+	go func() {
+		l, err := r.Acquire(context.Background(), dest)
+		leaderDone <- routerAcquireResult{lease: l, err: err}
+	}()
+	var leaderDrained bool
+	defer func() {
+		releaseNewOnce()
+		if !leaderDrained {
+			if res, ok := drainRouterValue(t, leaderDone, "leader Acquire"); ok && res.lease != nil {
+				res.lease.Release()
+			}
+		}
+	}()
+
+	awaitRouterSignal(t, newStarted, "NewWriter start")
 
 	followerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err := r.Acquire(followerCtx, dest)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	close(releaseNew)
-	leaderLease := <-leaderDone
-	leaderLease.Release()
+	releaseNewOnce()
+	leaderRes := awaitRouterValue(t, leaderDone, "leader Acquire")
+	leaderDrained = true
+	require.NoError(t, leaderRes.err)
+	require.NotNil(t, leaderRes.lease)
+	leaderRes.lease.Release()
 
 	// Entry must now be idle (inFlight == 0) and cleanly evictable / closable.
-	require.NoError(t, r.Close())
+	requireRouterClosedBounded(t, r)
 	assert.Equal(t, 0, r.ActiveStreamCount())
 }
 
@@ -736,6 +901,7 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 	)
 	closeStarted := make(chan struct{}, 1)
 	releaseClose := make(chan struct{})
+	releaseCloseOnce := sync.OnceFunc(func() { close(releaseClose) })
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -774,7 +940,10 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 			}
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer func() {
+		releaseCloseOnce()
+		closeRouterBounded(t, r)
+	}()
 
 	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
 	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("1")}).Err)
@@ -788,7 +957,14 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 		defer close(sweepDone)
 		r.SweepIdle(context.Background())
 	}()
-	<-closeStarted
+	var sweepDrained bool
+	defer func() {
+		releaseCloseOnce()
+		if !sweepDrained {
+			drainRouterSignal(t, sweepDone, "SweepIdle completion")
+		}
+	}()
+	awaitRouterSignal(t, closeStarted, "idle eviction close start")
 
 	// Re-acquiring destA while its prior writer is closing must wait (not open a
 	// second concurrent writer for destA) and respect ctx cancellation.
@@ -797,18 +973,30 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 	_, err := r.Acquire(shortCtx, destA)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	reacquireDone := make(chan *WriterLease, 1)
+	reacquireDone := make(chan routerAcquireResult, 1)
 	go func() {
 		l, aErr := r.Acquire(context.Background(), destA)
-		assert.NoError(t, aErr)
-		reacquireDone <- l
+		reacquireDone <- routerAcquireResult{lease: l, err: aErr}
+	}()
+	var reacquireDrained bool
+	defer func() {
+		releaseCloseOnce()
+		if !reacquireDrained {
+			if res, ok := drainRouterValue(t, reacquireDone, "reacquire Acquire"); ok && res.lease != nil {
+				res.lease.Release()
+			}
+		}
 	}()
 	time.Sleep(25 * time.Millisecond)
-	close(releaseClose)
-	<-sweepDone
+	releaseCloseOnce()
+	awaitRouterSignal(t, sweepDone, "SweepIdle completion")
+	sweepDrained = true
 
-	lease := <-reacquireDone
-	lease.Release()
+	reacquireRes := awaitRouterValue(t, reacquireDone, "reacquire Acquire")
+	reacquireDrained = true
+	require.NoError(t, reacquireRes.err)
+	require.NotNil(t, reacquireRes.lease)
+	reacquireRes.lease.Release()
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -826,24 +1014,38 @@ func TestRouterCloseContextWaitsForActiveLeaseRelease(t *testing.T) {
 			return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
 		},
 	})
+	defer closeRouterBounded(t, r)
 
 	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
 	lease, err := r.Acquire(context.Background(), dest)
 	require.NoError(t, err)
+	defer lease.Release()
 
 	closeDone := make(chan error, 1)
 	go func() {
 		closeDone <- r.CloseContext(context.Background())
 	}()
+	var closeDrained bool
+	defer func() {
+		lease.Release()
+		if !closeDrained {
+			_, _ = drainRouterValue(t, closeDone, "Router.CloseContext")
+		}
+	}()
 
+	negTimer := time.NewTimer(40 * time.Millisecond)
+	defer negTimer.Stop()
 	select {
 	case err := <-closeDone:
+		closeDrained = true
 		t.Fatalf("CloseContext returned before active lease was released: %v", err)
-	case <-time.After(40 * time.Millisecond):
+	case <-negTimer.C:
 	}
 
 	lease.Release()
-	require.NoError(t, <-closeDone)
+	closeErr := awaitRouterValue(t, closeDone, "Router.CloseContext")
+	closeDrained = true
+	require.NoError(t, closeErr)
 	assert.Equal(t, 0, r.ActiveStreamCount())
 }
 
@@ -857,14 +1059,13 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 
 	closeAStarted := make(chan struct{}, 1)
 	releaseCloseA := make(chan struct{})
+	releaseCloseAOnce := sync.OnceFunc(func() { close(releaseCloseA) })
 	var (
-		closeOnce    sync.Once
 		createdByKey sync.Map
 		closeCountA  atomic.Int32
 		closeCountB  atomic.Int32
 		closeCountC  atomic.Int32
 	)
-	defer closeOnce.Do(func() { close(releaseCloseA) })
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -905,8 +1106,8 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 		},
 	})
 	defer func() {
-		closeOnce.Do(func() { close(releaseCloseA) })
-		require.NoError(t, r.Close())
+		releaseCloseAOnce()
+		closeRouterBounded(t, r)
 	}()
 
 	// Populate 3 slots: destA (oldest idle), destB (healthy idle), destC (active lease).
@@ -914,16 +1115,25 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 	require.NoError(t, r.Append(context.Background(), destB, [][]byte{[]byte("b")}).Err)
 	leaseC, err := r.Acquire(context.Background(), destC)
 	require.NoError(t, err)
+	defer leaseC.Release()
 
 	// Acquire destD: evicts LRU idle victim destA asynchronously and waits for its slot.
-	acquireDone := make(chan *WriterLease, 1)
+	acquireDone := make(chan routerAcquireResult, 1)
 	go func() {
 		l, aErr := r.Acquire(context.Background(), destD)
-		assert.NoError(t, aErr)
-		acquireDone <- l
+		acquireDone <- routerAcquireResult{lease: l, err: aErr}
+	}()
+	var acquireDrained bool
+	defer func() {
+		releaseCloseAOnce()
+		if !acquireDrained {
+			if res, ok := drainRouterValue(t, acquireDone, "destD Acquire"); ok && res.lease != nil {
+				res.lease.Release()
+			}
+		}
 	}()
 
-	<-closeAStarted
+	awaitRouterSignal(t, closeAStarted, "destA eviction close start")
 
 	// Unrelated release of destC fires notifyLocked() before destA finishes closing.
 	// Acquire must NOT wake up and evict healthy idle destB or destC.
@@ -941,9 +1151,12 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 	bCount, _ := createdByKey.Load(destB)
 	assert.Equal(t, int32(1), bCount.(*atomic.Int32).Load(), "healthy tenant b must not reopen a new writer")
 
-	closeOnce.Do(func() { close(releaseCloseA) })
-	leaseD := <-acquireDone
-	leaseD.Release()
+	releaseCloseAOnce()
+	acquireRes := awaitRouterValue(t, acquireDone, "destD Acquire")
+	acquireDrained = true
+	require.NoError(t, acquireRes.err)
+	require.NotNil(t, acquireRes.lease)
+	acquireRes.lease.Release()
 }
 
 func TestRouterGovernorBoundsAndPruning(t *testing.T) {
@@ -1038,14 +1251,13 @@ func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 
 	closeAStarted := make(chan struct{}, 1)
 	releaseCloseA := make(chan struct{})
+	releaseCloseAOnce := sync.OnceFunc(func() { close(releaseCloseA) })
 	var (
-		closeOnce   sync.Once
 		createdD    atomic.Int32
 		closeCountA atomic.Int32
 		closeCountB atomic.Int32
 		closeCountC atomic.Int32
 	)
-	defer closeOnce.Do(func() { close(releaseCloseA) })
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -1082,8 +1294,8 @@ func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 		},
 	})
 	defer func() {
-		closeOnce.Do(func() { close(releaseCloseA) })
-		require.NoError(t, r.Close())
+		releaseCloseAOnce()
+		closeRouterBounded(t, r)
 	}()
 
 	// Fill all 3 slots with idle writers: destA (oldest), destB, destC.
@@ -1102,31 +1314,29 @@ func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 	}
 	r.mu.Unlock()
 
-	type res struct {
-		lease *WriterLease
-		err   error
-	}
-	resCh := make(chan res, callers)
+	resCh := make(chan routerAcquireResult, callers)
 	for range callers {
 		go func() {
 			l, err := r.Acquire(context.Background(), destD)
-			resCh <- res{lease: l, err: err}
+			resCh <- routerAcquireResult{lease: l, err: err}
 		}()
 	}
+	received := 0
+	defer func() {
+		releaseCloseAOnce()
+		for received < callers {
+			received++
+			if got, ok := drainRouterValue(t, resCh, "coalesced destD Acquire"); ok && got.lease != nil {
+				got.lease.Release()
+			}
+		}
+	}()
 
 	// Deterministically wait until the single opener starts evicting destA AND
 	// the other 2 callers have entered Acquire and coalesced on r.opening[destD].
-	select {
-	case <-closeAStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for destA eviction to start")
-	}
+	awaitRouterSignal(t, closeAStarted, "destA eviction to start")
 	for range callers - 1 {
-		select {
-		case <-coalesced:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for coalesced caller")
-		}
+		awaitRouterSignal(t, coalesced, "coalesced caller")
 	}
 
 	// A 4th caller with a short timeout must respect ctx.Done() while coalesced.
@@ -1143,9 +1353,10 @@ func TestRouterCoalescesConcurrentPoolMissesForSameDestination(t *testing.T) {
 	assert.Equal(t, int32(0), closeCountC.Load(), "concurrent misses for destD must not evict destC")
 
 	// Release destA's close -> all 3 coalesced callers receive leases on the single destD writer.
-	closeOnce.Do(func() { close(releaseCloseA) })
+	releaseCloseAOnce()
 	for range callers {
-		got := <-resCh
+		got := awaitRouterValue(t, resCh, "coalesced destD Acquire")
+		received++
 		if got.lease != nil {
 			got.lease.Release()
 		}
@@ -1171,14 +1382,13 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 
 		closeAStarted := make(chan struct{}, 1)
 		releaseCloseA := make(chan struct{})
+		releaseCloseAOnce := sync.OnceFunc(func() { close(releaseCloseA) })
 		var (
-			closeOnce   sync.Once
 			createdD    atomic.Int32
 			closeCountA atomic.Int32
 			closeCountB atomic.Int32
 			closeCountC atomic.Int32
 		)
-		defer closeOnce.Do(func() { close(releaseCloseA) })
 
 		r := NewRouter(context.Background(), nil, RouterOptions{
 			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -1215,8 +1425,8 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 			},
 		})
 		defer func() {
-			closeOnce.Do(func() { close(releaseCloseA) })
-			require.NoError(t, r.Close())
+			releaseCloseAOnce()
+			closeRouterBounded(t, r)
 		}()
 
 		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
@@ -1252,63 +1462,54 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 			}
 			errCh1 <- err
 		}()
-		select {
-		case <-closeAStarted:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for destA close to start")
-		}
+		var err1Drained bool
+		defer func() {
+			cancel1()
+			releaseCloseAOnce()
+			if !err1Drained {
+				_, _ = drainRouterValue(t, errCh1, "opener 1 Acquire")
+			}
+		}()
+		awaitRouterSignal(t, closeAStarted, "destA close to start")
 
 		// Waiter 2 coalesces behind Opener 1.
-		type leaseRes struct {
-			lease *WriterLease
-			err   error
-		}
-		resCh2 := make(chan leaseRes, 1)
+		resCh2 := make(chan routerAcquireResult, 1)
 		go func() {
 			l, err := r.Acquire(context.Background(), destD)
-			resCh2 <- leaseRes{lease: l, err: err}
+			resCh2 <- routerAcquireResult{lease: l, err: err}
 		}()
-		select {
-		case <-coalesced:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for waiter 2 to coalesce behind opener 1")
-		}
+		var res2Drained bool
+		defer func() {
+			releaseCloseAOnce()
+			if !res2Drained {
+				if got, ok := drainRouterValue(t, resCh2, "promoted waiter 2"); ok && got.lease != nil {
+					got.lease.Release()
+				}
+			}
+		}()
+		awaitRouterSignal(t, coalesced, "waiter 2 to coalesce behind opener 1")
 
 		// Abandon Opener 1 while destA's close is still blocked.
 		cancel1()
-		select {
-		case err1 := <-errCh1:
-			assert.ErrorIs(t, err1, context.Canceled)
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for canceled opener 1")
-		}
+		err1 := awaitRouterValue(t, errCh1, "canceled opener 1")
+		err1Drained = true
+		assert.ErrorIs(t, err1, context.Canceled)
 
 		// Wait deterministically until promoted Waiter 2 parks waiting on the
 		// inherited in-flight eviction, then also fire an unrelated destC release.
-		select {
-		case <-capacityWaits:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for promoted waiter 2 to park on inherited eviction")
-		}
+		awaitRouterSignal(t, capacityWaits, "promoted waiter 2 to park on inherited eviction")
 		require.NoError(t, r.Append(context.Background(), destC, [][]byte{[]byte("c2")}).Err)
-		select {
-		case <-capacityWaits:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for promoted waiter 2 to re-park after unrelated release")
-		}
+		awaitRouterSignal(t, capacityWaits, "promoted waiter 2 to re-park after unrelated release")
 
 		// Release destA's close and verify Waiter 2 succeeds without ever evicting destB.
-		closeOnce.Do(func() { close(releaseCloseA) })
-		select {
-		case got := <-resCh2:
-			if got.lease != nil {
-				got.lease.Release()
-			}
-			assert.NoError(t, got.err)
-			assert.NotNil(t, got.lease)
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for promoted waiter 2")
+		releaseCloseAOnce()
+		got := awaitRouterValue(t, resCh2, "promoted waiter 2")
+		res2Drained = true
+		if got.lease != nil {
+			got.lease.Release()
 		}
+		assert.NoError(t, got.err)
+		assert.NotNil(t, got.lease)
 
 		assert.Equal(t, int32(1), closeCountA.Load(), "only oldest idle victim destA should be evicted")
 		assert.Equal(t, int32(0), closeCountB.Load(), "abandoned opener handoff must not evict destB")
@@ -1325,8 +1526,7 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 
 		closeAStarted := make(chan struct{}, 1)
 		releaseCloseA := make(chan struct{})
-		var closeOnce sync.Once
-		defer closeOnce.Do(func() { close(releaseCloseA) })
+		releaseCloseAOnce := sync.OnceFunc(func() { close(releaseCloseA) })
 
 		r := NewRouter(context.Background(), nil, RouterOptions{
 			Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -1354,8 +1554,8 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 			},
 		})
 		defer func() {
-			closeOnce.Do(func() { close(releaseCloseA) })
-			require.NoError(t, r.Close())
+			releaseCloseAOnce()
+			closeRouterBounded(t, r)
 		}()
 
 		require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
@@ -1375,11 +1575,15 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 			}
 			errCh1 <- err
 		}()
-		select {
-		case <-closeAStarted:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for destA close to start")
-		}
+		var err1Drained bool
+		defer func() {
+			cancel1()
+			releaseCloseAOnce()
+			if !err1Drained {
+				_, _ = drainRouterValue(t, errCh1, "canceled opener 1")
+			}
+		}()
+		awaitRouterSignal(t, closeAStarted, "destA close to start")
 		go func() {
 			l, err := r.Acquire(ctx2, destD)
 			if l != nil {
@@ -1387,14 +1591,26 @@ func TestRouterAbandonedOpenerInheritsPendingEviction(t *testing.T) {
 			}
 			errCh2 <- err
 		}()
+		var err2Drained bool
+		defer func() {
+			cancel2()
+			releaseCloseAOnce()
+			if !err2Drained {
+				_, _ = drainRouterValue(t, errCh2, "canceled waiter 2")
+			}
+		}()
 
 		cancel1()
 		cancel2()
-		assert.ErrorIs(t, <-errCh1, context.Canceled)
-		assert.ErrorIs(t, <-errCh2, context.Canceled)
+		err1 := awaitRouterValue(t, errCh1, "canceled opener 1")
+		err1Drained = true
+		err2 := awaitRouterValue(t, errCh2, "canceled waiter 2")
+		err2Drained = true
+		assert.ErrorIs(t, err1, context.Canceled)
+		assert.ErrorIs(t, err2, context.Canceled)
 
-		closeOnce.Do(func() { close(releaseCloseA) })
-		require.NoError(t, r.Close())
+		releaseCloseAOnce()
+		requireRouterClosedBounded(t, r)
 		r.mu.Lock()
 		assert.Empty(t, r.opening, "opening map must have zero leaked entries")
 		assert.Equal(t, 0, r.liveWriters, "liveWriters must drain to 0 on Close")
@@ -1424,10 +1640,18 @@ func TestRouterCloseContextSurfacesActiveLeaseCloseError(t *testing.T) {
 
 	lease, err := r.Acquire(context.Background(), destA)
 	require.NoError(t, err)
+	defer lease.Release()
 
 	closeErrCh := make(chan error, 1)
 	go func() {
 		closeErrCh <- r.CloseContext(context.Background())
+	}()
+	var closeDrained bool
+	defer func() {
+		lease.Release()
+		if !closeDrained {
+			_, _ = drainRouterValue(t, closeErrCh, "Router.CloseContext")
+		}
 	}()
 
 	// Wait until CloseContext marks the router closed, then release the active lease.
@@ -1438,12 +1662,9 @@ func TestRouterCloseContextSurfacesActiveLeaseCloseError(t *testing.T) {
 	}, 2*time.Second, time.Millisecond)
 	lease.Release()
 
-	select {
-	case closeErr := <-closeErrCh:
-		require.ErrorIs(t, closeErr, sentinel)
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for Router.CloseContext")
-	}
+	closeErr := awaitRouterValue(t, closeErrCh, "Router.CloseContext")
+	closeDrained = true
+	require.ErrorIs(t, closeErr, sentinel)
 }
 
 // Acquire with an already-canceled context must return ctx.Err() immediately
@@ -1526,7 +1747,7 @@ func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.
 
 	closeAStarted := make(chan struct{}, 1)
 	releaseCloseA := make(chan struct{})
-	var closeOnce sync.Once
+	releaseCloseAOnce := sync.OnceFunc(func() { close(releaseCloseA) })
 	var closeCountB atomic.Int32
 	capWaitHit := make(chan struct{}, 1)
 
@@ -1540,14 +1761,18 @@ func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.
 			k := DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}
 			return &fakeRoutedWriter{
 				key: k,
-				onCloseCt: func(context.Context) error {
+				onCloseCt: func(ctx context.Context) error {
 					switch k {
 					case destA:
 						select {
 						case closeAStarted <- struct{}{}:
 						default:
 						}
-						<-releaseCloseA
+						select {
+						case <-releaseCloseA:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 					case destB:
 						closeCountB.Add(1)
 					}
@@ -1565,8 +1790,8 @@ func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.
 		}
 	}
 	defer func() {
-		closeOnce.Do(func() { close(releaseCloseA) })
-		require.NoError(t, r.Close())
+		releaseCloseAOnce()
+		closeRouterBounded(t, r)
 	}()
 
 	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
@@ -1579,11 +1804,14 @@ func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.
 		defer close(sweepDone)
 		r.SweepIdle(context.Background())
 	}()
-	select {
-	case <-closeAStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("SweepIdle did not start closing expired destA")
-	}
+	var sweepDrained bool
+	defer func() {
+		releaseCloseAOnce()
+		if !sweepDrained {
+			drainRouterSignal(t, sweepDone, "SweepIdle completion")
+		}
+	}()
+	awaitRouterSignal(t, closeAStarted, "SweepIdle closing expired destA")
 
 	cDone := make(chan error, 1)
 	go func() {
@@ -1593,16 +1821,22 @@ func TestRouterOpenerWaitsForPendingTTLSweepCloseWithoutOverEvicting(t *testing.
 		}
 		cDone <- err
 	}()
-	select {
-	case <-capWaitHit:
-	case <-time.After(3 * time.Second):
-		t.Fatal("destC Acquire did not wait on pending TTL close")
-	}
+	var cDrained bool
+	defer func() {
+		releaseCloseAOnce()
+		if !cDrained {
+			_, _ = drainRouterValue(t, cDone, "destC Acquire")
+		}
+	}()
+	awaitRouterSignal(t, capWaitHit, "destC Acquire waiting on pending TTL close")
 	assert.Equal(t, int32(0), closeCountB.Load(), "healthy non-expired destB must not be over-evicted while destA TTL close is in flight")
 
-	closeOnce.Do(func() { close(releaseCloseA) })
-	<-sweepDone
-	require.NoError(t, <-cDone)
+	releaseCloseAOnce()
+	awaitRouterSignal(t, sweepDone, "SweepIdle completion")
+	sweepDrained = true
+	cErr := awaitRouterValue(t, cDone, "destC Acquire")
+	cDrained = true
+	require.NoError(t, cErr)
 	assert.Equal(t, int32(0), closeCountB.Load(), "healthy destB must remain resident after destC acquires the freed slot")
 	assert.Equal(t, 2, r.Len())
 }
@@ -1663,7 +1897,7 @@ func TestRouterAcquireColdDialCancelsNewClientOnCallerTimeout(t *testing.T) {
 	dialStarted := make(chan struct{}, 1)
 	dialCtxCanceled := make(chan struct{}, 1)
 	unblockFallback := make(chan struct{})
-	var unblockOnce sync.Once
+	unblockFallbackOnce := sync.OnceFunc(func() { close(unblockFallback) })
 	var attempts atomic.Int32
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
@@ -1695,34 +1929,43 @@ func TestRouterAcquireColdDialCancelsNewClientOnCallerTimeout(t *testing.T) {
 		},
 	})
 	defer func() {
-		unblockOnce.Do(func() { close(unblockFallback) })
-		require.NoError(t, r.Close())
+		unblockFallbackOnce()
+		closeRouterBounded(t, r)
 	}()
 
-	type acquireRes struct {
-		lease *WriterLease
-		err   error
-	}
-	resCh := make(chan acquireRes, 1)
+	resCh := make(chan routerAcquireResult, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 		defer cancel()
 		l, err := r.Acquire(ctx, destA)
-		resCh <- acquireRes{lease: l, err: err}
+		resCh <- routerAcquireResult{lease: l, err: err}
+	}()
+	var resDrained bool
+	defer func() {
+		unblockFallbackOnce()
+		if !resDrained {
+			if late, ok := drainRouterValue(t, resCh, "Acquire result"); ok && late.lease != nil {
+				late.lease.Release()
+			}
+		}
 	}()
 
-	select {
-	case <-dialStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("NewClient did not start")
-	}
+	awaitRouterSignal(t, dialStarted, "NewClient dial start")
 
-	var res acquireRes
+	var res routerAcquireResult
+	hangTimer := time.NewTimer(1 * time.Second)
+	defer hangTimer.Stop()
 	select {
 	case res = <-resCh:
-	case <-time.After(1 * time.Second):
-		unblockOnce.Do(func() { close(unblockFallback) })
-		<-resCh
+		resDrained = true
+	case <-hangTimer.C:
+		unblockFallbackOnce()
+		if late, ok := drainRouterValue(t, resCh, "Acquire fallback result"); ok {
+			resDrained = true
+			if late.lease != nil {
+				late.lease.Release()
+			}
+		}
 		t.Fatal("Acquire hung past caller context timeout while NewClient was dialing")
 	}
 
@@ -1765,6 +2008,7 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 
 		closeAStarted := make(chan struct{}, 1)
 		allowCloseA := make(chan struct{})
+		allowCloseAOnce := sync.OnceFunc(func() { close(allowCloseA) })
 		var closeCountB atomic.Int32
 
 		r := NewRouter(context.Background(), nil, RouterOptions{
@@ -1775,13 +2019,17 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 				fw := &fakeRoutedWriter{key: k}
 				switch k {
 				case destA:
-					fw.onCloseCt = func(_ context.Context) error {
+					fw.onCloseCt = func(ctx context.Context) error {
 						select {
 						case closeAStarted <- struct{}{}:
 						default:
 						}
-						<-allowCloseA
-						return nil
+						select {
+						case <-allowCloseA:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 					}
 				case destB:
 					fw.onCloseCt = func(_ context.Context) error {
@@ -1793,13 +2041,13 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			},
 		})
 		defer func() {
-			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cCancel()
-			require.NoError(t, r.CloseContext(cCtx))
+			allowCloseAOnce()
+			closeRouterBounded(t, r)
 		}()
 
 		leaseA, err := r.Acquire(context.Background(), destA)
 		require.NoError(t, err)
+		defer leaseA.Release()
 		leaseB, err := r.Acquire(context.Background(), destB)
 		require.NoError(t, err)
 		leaseB.Release()
@@ -1818,68 +2066,62 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 		r.interruptEntry(leaseA.entry)
 		r.interruptEntry(leaseA.entry)
 
-		type acqRes struct {
-			lease *WriterLease
-			err   error
-		}
 		acqCtx, acqCancel := context.WithCancel(context.Background())
 		defer acqCancel()
-		acqC := make(chan acqRes, 1)
+		acqC := make(chan routerAcquireResult, 1)
 		go func() {
 			l, acqErr := r.Acquire(acqCtx, destC)
-			acqC <- acqRes{lease: l, err: acqErr}
+			acqC <- routerAcquireResult{lease: l, err: acqErr}
+		}()
+		var acqCDrained bool
+		defer func() {
+			acqCancel()
+			allowCloseAOnce()
+			leaseA.Release()
+			if !acqCDrained {
+				if res, ok := drainRouterValue(t, acqC, "Acquire(C)"); ok && res.lease != nil {
+					res.lease.Release()
+				}
+			}
 		}()
 
+		capTimer := time.NewTimer(2 * time.Second)
+		defer capTimer.Stop()
 		select {
 		case <-capWait:
 		case res := <-acqC:
+			acqCDrained = true
 			if res.lease != nil {
 				res.lease.Release()
 			}
-			close(allowCloseA)
-			leaseA.Release()
 			t.Fatalf("Acquire(C) completed prematurely while interrupted A was still leased (closeCountB=%d, err=%v)", closeCountB.Load(), res.err)
-		case <-time.After(2 * time.Second):
-			acqCancel()
-			close(allowCloseA)
-			leaseA.Release()
-			if res := <-acqC; res.lease != nil {
-				res.lease.Release()
-			}
+		case <-capTimer.C:
 			t.Fatal("Acquire(C) did not reach capacity wait")
 		}
 
 		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must not be evicted while interrupted A is draining")
 
 		leaseA.Release()
-		select {
-		case <-closeAStarted:
-		case <-time.After(2 * time.Second):
-			close(allowCloseA)
-			t.Fatal("interrupted A teardown did not start after lease release")
-		}
+		awaitRouterSignal(t, closeAStarted, "interrupted A teardown after lease release")
 
 		// C must still wait while A's CloseContext is in flight, and B must remain untouched.
 		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must stay intact while interrupted A closes")
 		select {
 		case res := <-acqC:
+			acqCDrained = true
 			if res.lease != nil {
 				res.lease.Release()
 			}
-			close(allowCloseA)
 			t.Fatalf("Acquire(C) opened before interrupted A finished CloseContext (err=%v)", res.err)
 		default:
 		}
 
-		close(allowCloseA)
-		select {
-		case res := <-acqC:
-			require.NoError(t, res.err)
-			require.NotNil(t, res.lease)
-			res.lease.Release()
-		case <-time.After(2 * time.Second):
-			t.Fatal("Acquire(C) did not succeed after interrupted A finished closing")
-		}
+		allowCloseAOnce()
+		res := awaitRouterValue(t, acqC, "Acquire(C) after interrupted A finished closing")
+		acqCDrained = true
+		require.NoError(t, res.err)
+		require.NotNil(t, res.lease)
+		res.lease.Release()
 
 		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must never have been evicted")
 		assert.Equal(t, 2, r.Len(), "pool must hold B and C")
@@ -1902,6 +2144,7 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 
 		closeOldAStarted := make(chan struct{}, 1)
 		allowCloseOldA := make(chan struct{})
+		allowCloseOldAOnce := sync.OnceFunc(func() { close(allowCloseOldA) })
 		var openCountA atomic.Int32
 		var closeCountB atomic.Int32
 
@@ -1914,13 +2157,17 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 				switch k {
 				case destA:
 					if openCountA.Add(1) == 1 {
-						fw.onCloseCt = func(_ context.Context) error {
+						fw.onCloseCt = func(ctx context.Context) error {
 							select {
 							case closeOldAStarted <- struct{}{}:
 							default:
 							}
-							<-allowCloseOldA
-							return nil
+							select {
+							case <-allowCloseOldA:
+								return nil
+							case <-ctx.Done():
+								return ctx.Err()
+							}
 						}
 					}
 				case destB:
@@ -1933,13 +2180,13 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 			},
 		})
 		defer func() {
-			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cCancel()
-			require.NoError(t, r.CloseContext(cCtx))
+			allowCloseOldAOnce()
+			closeRouterBounded(t, r)
 		}()
 
 		leaseA, err := r.Acquire(context.Background(), destA)
 		require.NoError(t, err)
+		defer leaseA.Release()
 		leaseB, err := r.Acquire(context.Background(), destB)
 		require.NoError(t, err)
 		leaseB.Release()
@@ -1956,34 +2203,36 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 
 		r.interruptEntry(leaseA.entry)
 
-		type acqRes struct {
-			lease *WriterLease
-			err   error
-		}
 		acqCtx, acqCancel := context.WithCancel(context.Background())
 		defer acqCancel()
-		acqA := make(chan acqRes, 1)
+		acqA := make(chan routerAcquireResult, 1)
 		go func() {
 			l, acqErr := r.Acquire(acqCtx, destA)
-			acqA <- acqRes{lease: l, err: acqErr}
+			acqA <- routerAcquireResult{lease: l, err: acqErr}
+		}()
+		var acqADrained bool
+		defer func() {
+			acqCancel()
+			allowCloseOldAOnce()
+			leaseA.Release()
+			if !acqADrained {
+				if res, ok := drainRouterValue(t, acqA, "Acquire(A)"); ok && res.lease != nil {
+					res.lease.Release()
+				}
+			}
 		}()
 
+		waitTimer := time.NewTimer(2 * time.Second)
+		defer waitTimer.Stop()
 		select {
 		case <-closingWait:
 		case res := <-acqA:
+			acqADrained = true
 			if res.lease != nil {
 				res.lease.Release()
 			}
-			close(allowCloseOldA)
-			leaseA.Release()
 			t.Fatalf("Acquire(A) reopened while old A was still leased (openCountA=%d, closeCountB=%d, err=%v)", openCountA.Load(), closeCountB.Load(), res.err)
-		case <-time.After(2 * time.Second):
-			acqCancel()
-			close(allowCloseOldA)
-			leaseA.Release()
-			if res := <-acqA; res.lease != nil {
-				res.lease.Release()
-			}
+		case <-waitTimer.C:
 			t.Fatal("Acquire(A) did not enter closing wait")
 		}
 
@@ -1991,34 +2240,28 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must not be evicted")
 
 		leaseA.Release()
-		select {
-		case <-closeOldAStarted:
-		case <-time.After(2 * time.Second):
-			close(allowCloseOldA)
-			t.Fatal("old A CloseContext did not start after lease release")
-		}
+		awaitRouterSignal(t, closeOldAStarted, "old A CloseContext after lease release")
 
+		negTimer := time.NewTimer(40 * time.Millisecond)
+		defer negTimer.Stop()
 		select {
 		case res := <-acqA:
+			acqADrained = true
 			if res.lease != nil {
 				res.lease.Release()
 			}
-			close(allowCloseOldA)
 			t.Fatalf("Acquire(A) reopened while old A CloseContext was still running (openCountA=%d, err=%v)", openCountA.Load(), res.err)
-		case <-time.After(40 * time.Millisecond):
+		case <-negTimer.C:
 		}
 		assert.Equal(t, int32(1), openCountA.Load(), "replacement writer for A must wait until old A finishes CloseContext")
 		assert.Zero(t, closeCountB.Load(), "healthy idle sibling B must remain intact")
 
-		close(allowCloseOldA)
-		select {
-		case res := <-acqA:
-			require.NoError(t, res.err)
-			require.NotNil(t, res.lease)
-			res.lease.Release()
-		case <-time.After(2 * time.Second):
-			t.Fatal("Acquire(A) did not succeed after old A finished CloseContext")
-		}
+		allowCloseOldAOnce()
+		res := awaitRouterValue(t, acqA, "Acquire(A) after old A finished CloseContext")
+		acqADrained = true
+		require.NoError(t, res.err)
+		require.NotNil(t, res.lease)
+		res.lease.Release()
 
 		assert.Equal(t, int32(2), openCountA.Load())
 		assert.Zero(t, closeCountB.Load())
@@ -2054,6 +2297,7 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 
 		leaseA, err := r.Acquire(context.Background(), destA)
 		require.NoError(t, err)
+		defer leaseA.Release()
 		leaseB, err := r.Acquire(context.Background(), destB)
 		require.NoError(t, err)
 		leaseB.Release()
@@ -2066,6 +2310,13 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 		go func() {
 			closeDone <- r.CloseContext(context.Background())
 		}()
+		var closeDrained bool
+		defer func() {
+			leaseA.Release()
+			if !closeDrained {
+				_, _ = drainRouterValue(t, closeDone, "Router.CloseContext")
+			}
+		}()
 
 		// Wait until CloseContext marks the router closed before releasing leaseA.
 		require.Eventually(t, func() bool {
@@ -2076,12 +2327,9 @@ func TestRouterInterruptEntryBusyReservesCapacityAndClosingGuard(t *testing.T) {
 
 		leaseA.Release()
 
-		select {
-		case err := <-closeDone:
-			require.ErrorIs(t, err, closeErrA)
-		case <-time.After(2 * time.Second):
-			t.Fatal("CloseContext hung waiting for interrupted leased writer")
-		}
+		closeErr := awaitRouterValue(t, closeDone, "CloseContext waiting for interrupted leased writer")
+		closeDrained = true
+		require.ErrorIs(t, closeErr, closeErrA)
 
 		r.mu.Lock()
 		assert.Zero(t, r.liveWriters)
@@ -2545,7 +2793,9 @@ func TestRouterNewClientFailureReservesClosingCountBeforeRelease(t *testing.T) {
 
 	destA := DestinationKey{Project: "p", Dataset: "a", Table: "spans"}
 	beforeReleaseEntered := make(chan struct{})
+	beforeReleaseOnce := sync.OnceFunc(func() { close(beforeReleaseEntered) })
 	allowRelease := make(chan struct{})
+	allowReleaseOnce := sync.OnceFunc(func() { close(allowRelease) })
 	closingWaitEntered := make(chan struct{}, 1)
 	var clientCalls atomic.Int32
 
@@ -2563,14 +2813,13 @@ func TestRouterNewClientFailureReservesClosingCountBeforeRelease(t *testing.T) {
 		},
 	})
 	defer func() {
-		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cCancel()
-		require.NoError(t, r.CloseContext(cCtx))
+		allowReleaseOnce()
+		closeRouterBounded(t, r)
 	}()
 
 	r.onBeforeInitFailRelease = func(d DestinationKey) {
 		if d == destA {
-			close(beforeReleaseEntered)
+			beforeReleaseOnce()
 			<-allowRelease
 		}
 	}
@@ -2588,57 +2837,77 @@ func TestRouterNewClientFailureReservesClosingCountBeforeRelease(t *testing.T) {
 		_, err := r.Acquire(context.Background(), destA)
 		firstErrCh <- err
 	}()
-
-	select {
-	case <-beforeReleaseEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first Acquire did not reach onBeforeInitFailRelease")
-	}
-
-	type acqRes struct {
-		lease *WriterLease
-		err   error
-	}
-	acq2Ctx, acq2Cancel := context.WithCancel(context.Background())
-	defer acq2Cancel()
-	secondCh := make(chan acqRes, 1)
-	go func() {
-		l, err := r.Acquire(acq2Ctx, destA)
-		secondCh <- acqRes{lease: l, err: err}
+	var firstDrained bool
+	defer func() {
+		allowReleaseOnce()
+		if !firstDrained {
+			_, _ = drainRouterValue(t, firstErrCh, "first Acquire(destA)")
+		}
 	}()
 
+	awaitRouterSignal(t, beforeReleaseEntered, "first Acquire onBeforeInitFailRelease")
+
+	acq2Ctx, acq2Cancel := context.WithCancel(context.Background())
+	defer acq2Cancel()
+	secondCh := make(chan routerAcquireResult, 1)
+	go func() {
+		l, err := r.Acquire(acq2Ctx, destA)
+		secondCh <- routerAcquireResult{lease: l, err: err}
+	}()
+	var secondDrained bool
+	defer func() {
+		acq2Cancel()
+		allowReleaseOnce()
+		if !secondDrained {
+			if res, ok := drainRouterValue(t, secondCh, "second Acquire(destA)"); ok && res.lease != nil {
+				res.lease.Release()
+			}
+		}
+	}()
+
+	waitTimer := time.NewTimer(2 * time.Second)
+	defer waitTimer.Stop()
 	select {
 	case <-closingWaitEntered:
 	case res := <-secondCh:
+		secondDrained = true
 		if res.lease != nil {
 			res.lease.Release()
 		}
-		close(allowRelease)
-		firstErr := <-firstErrCh
+		allowReleaseOnce()
+		firstErr, ok := drainRouterValue(t, firstErrCh, "first Acquire(destA)")
+		if ok {
+			firstDrained = true
+		}
 		t.Fatalf("second Acquire(destA) raced into a duplicate open before failing opener released (clientCalls=%d, firstErr=%v, secondErr=%v)", clientCalls.Load(), firstErr, res.err)
-	case <-time.After(2 * time.Second):
+	case <-waitTimer.C:
 		acq2Cancel()
-		close(allowRelease)
-		firstErr := <-firstErrCh
-		if res := <-secondCh; res.lease != nil {
-			res.lease.Release()
+		allowReleaseOnce()
+		firstErr, ok := drainRouterValue(t, firstErrCh, "first Acquire(destA)")
+		if ok {
+			firstDrained = true
+		}
+		if res, ok := drainRouterValue(t, secondCh, "second Acquire(destA)"); ok {
+			secondDrained = true
+			if res.lease != nil {
+				res.lease.Release()
+			}
 		}
 		t.Fatalf("second Acquire(destA) did not enter closing wait while failing opener held entry (firstErr=%v)", firstErr)
 	}
 
 	assert.Equal(t, int32(1), clientCalls.Load(), "second Acquire must not call NewClient while failing entry is unreleased")
 
-	close(allowRelease)
-	require.Error(t, <-firstErrCh)
+	allowReleaseOnce()
+	firstErr := awaitRouterValue(t, firstErrCh, "first Acquire(destA)")
+	firstDrained = true
+	require.Error(t, firstErr)
 
-	select {
-	case res := <-secondCh:
-		require.NoError(t, res.err)
-		require.NotNil(t, res.lease)
-		res.lease.Release()
-	case <-time.After(2 * time.Second):
-		t.Fatal("second Acquire(destA) did not complete after failing opener finished release")
-	}
+	res := awaitRouterValue(t, secondCh, "second Acquire(destA) after failing opener finished release")
+	secondDrained = true
+	require.NoError(t, res.err)
+	require.NotNil(t, res.lease)
+	res.lease.Release()
 
 	assert.Equal(t, int32(2), clientCalls.Load())
 	r.mu.Lock()
@@ -2772,11 +3041,7 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 				return &fakeRoutedWriter{key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table}}
 			},
 		})
-		defer func() {
-			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cCancel()
-			require.NoError(t, r.CloseContext(cCtx))
-		}()
+		defer closeRouterBounded(t, r)
 
 		// Pin the single slot with destA.
 		leaseA, err := r.Acquire(context.Background(), destA)
@@ -2795,10 +3060,20 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 		defer cancel1()
 		err1Ch := make(chan error, 1)
 		go func() {
-			_, acqErr := r.Acquire(ctx1, destB)
+			l, acqErr := r.Acquire(ctx1, destB)
+			if l != nil {
+				l.Release()
+			}
 			err1Ch <- acqErr
 		}()
-		<-openerWaiting
+		var err1Drained bool
+		defer func() {
+			cancel1()
+			if !err1Drained {
+				_, _ = drainRouterValue(t, err1Ch, "opener Acquire(destB)")
+			}
+		}()
+		awaitRouterSignal(t, openerWaiting, "opener entering capacity wait")
 
 		// Second caller coalesces on r.opening[destB] while opener waits for pool capacity.
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
@@ -2817,7 +3092,8 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 			"coalesced caller waiting behind a capacity-blocked opener must wrap ErrRouterPoolCapacityWait")
 
 		cancel1()
-		err1 := <-err1Ch
+		err1 := awaitRouterValue(t, err1Ch, "canceled opener Acquire(destB)")
+		err1Drained = true
 		require.ErrorIs(t, err1, context.Canceled)
 		assert.ErrorIs(t, err1, ErrRouterPoolCapacityWait)
 	})
@@ -2825,6 +3101,7 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 	t.Run("coalesced_behind_non_full_slow_client_dial_does_not_wrap_sentinel", func(t *testing.T) {
 		dialEntered := make(chan struct{})
 		releaseDial := make(chan struct{})
+		releaseDialOnce := sync.OnceFunc(func() { close(releaseDial) })
 		var dialOnce sync.Once
 
 		r := NewRouter(context.Background(), nil, RouterOptions{
@@ -2844,19 +3121,25 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 			},
 		})
 		defer func() {
-			cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cCancel()
-			require.NoError(t, r.CloseContext(cCtx))
+			releaseDialOnce()
+			closeRouterBounded(t, r)
 		}()
 
-		err1Ch := make(chan error, 1)
-		lease1Ch := make(chan *WriterLease, 1)
+		res1Ch := make(chan routerAcquireResult, 1)
 		go func() {
 			l, acqErr := r.Acquire(context.Background(), destA)
-			lease1Ch <- l
-			err1Ch <- acqErr
+			res1Ch <- routerAcquireResult{lease: l, err: acqErr}
 		}()
-		<-dialEntered
+		var res1Drained bool
+		defer func() {
+			releaseDialOnce()
+			if !res1Drained {
+				if res, ok := drainRouterValue(t, res1Ch, "slow-dial Acquire(destA)"); ok && res.lease != nil {
+					res.lease.Release()
+				}
+			}
+		}()
+		awaitRouterSignal(t, dialEntered, "NewClient dial start")
 
 		// Pool has capacity (1/4); second caller waits on entry.ready (not capacity).
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
@@ -2866,9 +3149,12 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 		assert.NotErrorIs(t, err2, ErrRouterPoolCapacityWait,
 			"non-full slow NewClient dial coalesce must NOT wrap ErrRouterPoolCapacityWait")
 
-		close(releaseDial)
-		require.NoError(t, <-err1Ch)
-		(<-lease1Ch).Release()
+		releaseDialOnce()
+		res1 := awaitRouterValue(t, res1Ch, "slow-dial Acquire(destA)")
+		res1Drained = true
+		require.NoError(t, res1.err)
+		require.NotNil(t, res1.lease)
+		res1.lease.Release()
 	})
 
 	for _, tc := range []struct {
@@ -2886,6 +3172,7 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 			)
 			closeEntered := make(chan struct{})
 			releaseClose := make(chan struct{})
+			releaseCloseOnce := sync.OnceFunc(func() { close(releaseClose) })
 			var closeOnce sync.Once
 
 			r := NewRouter(context.Background(), nil, RouterOptions{
@@ -2901,18 +3188,21 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 				NewWriter: func(_ context.Context, _ *managedwriter.Client, opts WriterOptions) routedWriter {
 					return &fakeRoutedWriter{
 						key: DestinationKey{Project: opts.Project, Dataset: opts.Dataset, Table: opts.Table},
-						onCloseCt: func(_ context.Context) error {
+						onCloseCt: func(ctx context.Context) error {
 							closeOnce.Do(func() { close(closeEntered) })
-							<-releaseClose
-							return nil
+							select {
+							case <-releaseClose:
+								return nil
+							case <-ctx.Done():
+								return ctx.Err()
+							}
 						},
 					}
 				},
 			})
 			defer func() {
-				cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cCancel()
-				require.NoError(t, r.CloseContext(cCtx))
+				releaseCloseOnce()
+				closeRouterBounded(t, r)
 			}()
 
 			// Populate destA and make it idle so destB triggers eviction.
@@ -2927,14 +3217,22 @@ func TestRouterAcquireCoalescedAndEvictionCapacityWaitSentinel(t *testing.T) {
 			}
 
 			ctxB, cancelB := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancelB()
-			go func() {
-				<-closeEntered
+			cancelDone := make(chan struct{})
+			defer func() {
 				cancelB()
+				drainRouterSignal(t, cancelDone, "eviction-cancel helper goroutine")
+			}()
+			go func() {
+				defer close(cancelDone)
+				select {
+				case <-closeEntered:
+					cancelB()
+				case <-ctxB.Done():
+				}
 			}()
 
 			_, errB := r.Acquire(ctxB, destB)
-			close(releaseClose)
+			releaseCloseOnce()
 			require.ErrorIs(t, errB, context.Canceled)
 			assert.ErrorIs(t, errB, ErrRouterPoolCapacityWait)
 		})
@@ -2966,22 +3264,32 @@ func TestRouterAppendMarksAttemptEndedBeforeSend(t *testing.T) {
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
 		MaxDestinations: 1,
 		NewClient: func(ctx context.Context, _ DestinationKey) (*managedwriter.Client, error) {
-			dialing <- struct{}{}
+			select {
+			case dialing <- struct{}{}:
+			default:
+			}
 			return nil, fmt.Errorf("creating client: %w", awaitDialStopped(ctx))
 		},
 		NewWriter: func(context.Context, *managedwriter.Client, WriterOptions) routedWriter {
 			return &fakeRoutedWriter{key: dest}
 		},
 	})
-	defer func() {
-		cCtx, cCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cCancel()
-		require.NoError(t, r.CloseContext(cCtx))
-	}()
+	defer closeRouterBounded(t, r)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { <-dialing; cancel() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	cancelDone := make(chan struct{})
+	defer func() {
+		cancel()
+		drainRouterSignal(t, cancelDone, "dial-cancel helper goroutine")
+	}()
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-dialing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	out := r.Append(ctx, dest, [][]byte{{1}})
 	require.ErrorIs(t, out.Err, context.Canceled)
 	assert.ErrorIs(t, out.Err, ErrAttemptEndedBeforeSend)
