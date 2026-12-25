@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
@@ -39,6 +40,42 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
+
+func waitRetryPeersWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func awaitRetryPeersWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitRetryPeersWaitGroup(wg, timeout) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func drainRetryPeersWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitRetryPeersWaitGroup(wg, timeout) {
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func shutdownRetryPeersMeterProvider(mp *sdkmetric.MeterProvider) {
+	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
+	defer cancel()
+	_ = mp.Shutdown(shutCtx)
+}
 
 const (
 	// retryPeersTokenPattern is the one blocked value pattern these tests
@@ -684,7 +721,7 @@ func TestPartialRetryUnderRedactionCountsEachRedactionOnce(t *testing.T) {
 		t.Run("logs/"+path.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRetryPeersMeterProvider(mp) })
 			le, app := newRetryPeersLogsExporter(t, mp, path.streaming)
 			app.outcome = outcome
 
@@ -698,7 +735,7 @@ func TestPartialRetryUnderRedactionCountsEachRedactionOnce(t *testing.T) {
 		t.Run("metrics/"+path.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			t.Cleanup(func() { shutdownRetryPeersMeterProvider(mp) })
 			me, app := newRetryPeersMetricsExporter(t, mp, path.streaming)
 			app.outcome = outcome
 
@@ -752,8 +789,8 @@ func TestPartialRetryUnderRedactionKeepsNoBatchBetweenPushes(t *testing.T) {
 			addRetryPeersLog(sl, 1, who, "")
 			return ld
 		}
-		push := func(ld plog.Logs) error {
-			err := le.pushLogData(ctx, ld)
+		push := func(pushCtx context.Context, ld plog.Logs) error {
+			err := le.pushLogData(pushCtx, ld)
 			if err == nil {
 				return errors.New("pushLogData = nil, want a retryable error")
 			}
@@ -767,23 +804,42 @@ func TestPartialRetryUnderRedactionKeepsNoBatchBetweenPushes(t *testing.T) {
 			return nil
 		}
 
+		pushCtx, cancelPush := context.WithCancel(ctx)
+		defer cancelPush()
+
+		errCh := make(chan error, pushers)
 		var wg sync.WaitGroup
+		workersDrained := false
+		defer func() {
+			cancelPush()
+			if !workersDrained {
+				drainRetryPeersWaitGroup(t, &wg, exporterTestWaitTimeout, "concurrent retry-peers log pushers")
+			}
+		}()
 		for p := range pushers {
 			wg.Go(func() {
 				for i := range pushes {
-					if err := push(batch(fmt.Sprintf("pusher-%d-%d", p, i))); err != nil {
-						t.Error(err)
+					if pushCtx.Err() != nil {
+						return
+					}
+					if err := push(pushCtx, batch(fmt.Sprintf("pusher-%d-%d", p, i))); err != nil {
+						errCh <- err
 						return
 					}
 				}
 			})
 		}
-		wg.Wait()
+		awaitRetryPeersWaitGroup(t, &wg, exporterTestWaitTimeout, "concurrent retry-peers log pushers")
+		workersDrained = true
+		close(errCh)
+		for err := range errCh {
+			t.Error(err)
+		}
 
 		// A Redactor that remembered the last push would return the batch of
 		// that push for both calls below.
 		last := batch("last")
-		if err := push(last); err != nil {
+		if err := push(ctx, last); err != nil {
 			t.Fatal(err)
 		}
 		shared := le.opts.Redactor
@@ -805,8 +861,8 @@ func TestPartialRetryUnderRedactionKeepsNoBatchBetweenPushes(t *testing.T) {
 			addRetryPeersPoint(points, 8, who, "")
 			return md
 		}
-		push := func(md pmetric.Metrics) error {
-			err := me.pushMetricsData(ctx, md)
+		push := func(pushCtx context.Context, md pmetric.Metrics) error {
+			err := me.pushMetricsData(pushCtx, md)
 			if err == nil {
 				return errors.New("pushMetricsData = nil, want a retryable error")
 			}
@@ -820,21 +876,40 @@ func TestPartialRetryUnderRedactionKeepsNoBatchBetweenPushes(t *testing.T) {
 			return nil
 		}
 
+		pushCtx, cancelPush := context.WithCancel(ctx)
+		defer cancelPush()
+
+		errCh := make(chan error, pushers)
 		var wg sync.WaitGroup
+		workersDrained := false
+		defer func() {
+			cancelPush()
+			if !workersDrained {
+				drainRetryPeersWaitGroup(t, &wg, exporterTestWaitTimeout, "concurrent retry-peers metric pushers")
+			}
+		}()
 		for p := range pushers {
 			wg.Go(func() {
 				for i := range pushes {
-					if err := push(batch(fmt.Sprintf("pusher-%d-%d", p, i))); err != nil {
-						t.Error(err)
+					if pushCtx.Err() != nil {
+						return
+					}
+					if err := push(pushCtx, batch(fmt.Sprintf("pusher-%d-%d", p, i))); err != nil {
+						errCh <- err
 						return
 					}
 				}
 			})
 		}
-		wg.Wait()
+		awaitRetryPeersWaitGroup(t, &wg, exporterTestWaitTimeout, "concurrent retry-peers metric pushers")
+		workersDrained = true
+		close(errCh)
+		for err := range errCh {
+			t.Error(err)
+		}
 
 		last := batch("last")
-		if err := push(last); err != nil {
+		if err := push(ctx, last); err != nil {
 			t.Fatal(err)
 		}
 		shared := me.opts.Redactor

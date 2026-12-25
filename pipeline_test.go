@@ -20,6 +20,38 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
 
+const pipelineTestPollInterval = 10 * time.Millisecond
+
+func awaitPipelineCondition(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	if cond() {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(pipelineTestPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		}
+	}
+}
+
+func shutdownPipelineExporter(shutdown func(context.Context) error) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
+	defer cancel()
+	return shutdown(shutCtx)
+}
+
 func TestCollectorPipelineFactoryLifecycleWithBQFake(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	ctx := context.Background()
@@ -55,15 +87,35 @@ func TestCollectorPipelineFactoryLifecycleWithBQFake(t *testing.T) {
 	if err := tracesExp.Start(ctx, host); err != nil {
 		t.Fatalf("tracesExp.Start: %v", err)
 	}
+	var tracesOnce sync.Once
+	shutdownTraces := func() error {
+		var err error
+		tracesOnce.Do(func() { err = shutdownPipelineExporter(tracesExp.Shutdown) })
+		return err
+	}
+	t.Cleanup(func() { _ = shutdownTraces() })
+
 	if err := logsExp.Start(ctx, host); err != nil {
-		_ = tracesExp.Shutdown(ctx)
 		t.Fatalf("logsExp.Start: %v", err)
 	}
+	var logsOnce sync.Once
+	shutdownLogs := func() error {
+		var err error
+		logsOnce.Do(func() { err = shutdownPipelineExporter(logsExp.Shutdown) })
+		return err
+	}
+	t.Cleanup(func() { _ = shutdownLogs() })
+
 	if err := metricsExp.Start(ctx, host); err != nil {
-		_ = tracesExp.Shutdown(ctx)
-		_ = logsExp.Shutdown(ctx)
 		t.Fatalf("metricsExp.Start: %v", err)
 	}
+	var metricsOnce sync.Once
+	shutdownMetrics := func() error {
+		var err error
+		metricsOnce.Do(func() { err = shutdownPipelineExporter(metricsExp.Shutdown) })
+		return err
+	}
+	t.Cleanup(func() { _ = shutdownMetrics() })
 
 	// Inject one transient Unavailable fault on traces, and one on metrics, to
 	// prove exporterhelper's queue and retry pipeline recovers automatically
@@ -134,18 +186,19 @@ func TestCollectorPipelineFactoryLifecycleWithBQFake(t *testing.T) {
 	}
 
 	// Wait for asynchronous sending_queue consumers and retry backoff to flush.
-	deadline := time.Now().Add(5 * time.Second)
-	for (srv.RowCount("otel_spans") < 1 || srv.RowCount("otel_logs") < 1 || srv.RowCount("otel_metrics") < 2) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	awaitPipelineCondition(t, exporterTestWaitTimeout, "pipeline traces, logs, and metrics rows", func() bool {
+		return srv.RowCount("otel_spans") >= 1 &&
+			srv.RowCount("otel_logs") >= 1 &&
+			srv.RowCount("otel_metrics") >= 2
+	})
 
-	if err := tracesExp.Shutdown(ctx); err != nil {
+	if err := shutdownTraces(); err != nil {
 		t.Fatalf("tracesExp.Shutdown: %v", err)
 	}
-	if err := logsExp.Shutdown(ctx); err != nil {
+	if err := shutdownLogs(); err != nil {
 		t.Fatalf("logsExp.Shutdown: %v", err)
 	}
-	if err := metricsExp.Shutdown(ctx); err != nil {
+	if err := shutdownMetrics(); err != nil {
 		t.Fatalf("metricsExp.Shutdown: %v", err)
 	}
 
@@ -217,8 +270,12 @@ func TestCollectorPipelineMetricsProvisioningWithBQFake(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	var once sync.Once
-	shutdown := func() { once.Do(func() { _ = exp.Shutdown(ctx) }) }
-	t.Cleanup(shutdown)
+	shutdown := func() error {
+		var err error
+		once.Do(func() { err = shutdownPipelineExporter(exp.Shutdown) })
+		return err
+	}
+	t.Cleanup(func() { _ = shutdown() })
 
 	assertMetricsProvisioned(t, srv, cfg)
 
@@ -226,11 +283,13 @@ func TestCollectorPipelineMetricsProvisioningWithBQFake(t *testing.T) {
 		t.Fatalf("ConsumeMetrics: %v", err)
 	}
 	wantRows := wantGenAIMetricRows()
-	deadline := time.Now().Add(5 * time.Second)
-	for (srv.RowCount(cfg.Metrics.Table) < len(wantRows) || srv.RowCount(cfg.Quarantine.Table) < 1) && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	awaitPipelineCondition(t, exporterTestWaitTimeout, "provisioned metrics and quarantine rows", func() bool {
+		return srv.RowCount(cfg.Metrics.Table) >= len(wantRows) &&
+			srv.RowCount(cfg.Quarantine.Table) >= 1
+	})
+	if err := shutdown(); err != nil {
+		t.Fatalf("Shutdown: %v", err)
 	}
-	shutdown()
 
 	rows := srv.Rows(cfg.Metrics.Table)
 	if len(rows) != len(wantRows) {
@@ -287,8 +346,12 @@ func TestCollectorPipelineStreamPoolWithBQFake(t *testing.T) {
 				t.Fatalf("Start: %v", err)
 			}
 			var once sync.Once
-			shutdown := func() { once.Do(func() { _ = exp.Shutdown(ctx) }) }
-			t.Cleanup(shutdown)
+			shutdown := func() error {
+				var err error
+				once.Do(func() { err = shutdownPipelineExporter(exp.Shutdown) })
+				return err
+			}
+			t.Cleanup(func() { _ = shutdown() })
 
 			now := time.Date(2026, 8, 12, 16, 0, 0, 0, time.UTC)
 			const spanCount = 16
@@ -310,11 +373,12 @@ func TestCollectorPipelineStreamPoolWithBQFake(t *testing.T) {
 			if err := exp.ConsumeTraces(ctx, td); err != nil {
 				t.Fatalf("ConsumeTraces: %v", err)
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			for srv.RowCount(cfg.Traces.Table) < spanCount && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
+			awaitPipelineCondition(t, exporterTestWaitTimeout, "stream-pool span rows", func() bool {
+				return srv.RowCount(cfg.Traces.Table) >= spanCount
+			})
+			if err := shutdown(); err != nil {
+				t.Fatalf("Shutdown: %v", err)
 			}
-			shutdown()
 
 			if got := srv.RowCount(cfg.Traces.Table); got != spanCount {
 				t.Fatalf("%s row count = %d, want %d", cfg.Traces.Table, got, spanCount)
