@@ -163,7 +163,7 @@ func TestExporterTelemetryLevelsEndToEnd(t *testing.T) {
 			t.Run(sig.name+"/"+tc.level.String(), func(t *testing.T) {
 				reader := sdkmetric.NewManualReader()
 				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-				t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+				rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 				set := component.TelemetrySettings{
 					Logger:        zap.NewNop(),
@@ -248,12 +248,12 @@ func TestExporterTransformDurationExcludesAppendRPCWait(t *testing.T) {
 				exp.writer = &fakeAppender{
 					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
 						start := time.Now()
-						time.Sleep(simulatedRPCWait)
+						_ = rootTestSleepContext(ctx, simulatedRPCWait)
 						obs.RecordAppendResultWait(ctx, time.Since(start))
 						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
 					},
 				}
-				if err := exp.pushTraceData(context.Background(), newTestTraces(3)); err != nil {
+				if err := exp.pushTraceData(t.Context(), newTestTraces(3)); err != nil {
 					t.Fatalf("pushTraceData: %v", err)
 				}
 			},
@@ -274,12 +274,12 @@ func TestExporterTransformDurationExcludesAppendRPCWait(t *testing.T) {
 				exp.writer = &fakeAppender{
 					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
 						start := time.Now()
-						time.Sleep(simulatedRPCWait)
+						_ = rootTestSleepContext(ctx, simulatedRPCWait)
 						obs.RecordAppendResultWait(ctx, time.Since(start))
 						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
 					},
 				}
-				if err := exp.pushLogData(context.Background(), newSimpleTestLogs(3)); err != nil {
+				if err := exp.pushLogData(t.Context(), newSimpleTestLogs(3)); err != nil {
 					t.Fatalf("pushLogData: %v", err)
 				}
 			},
@@ -300,12 +300,12 @@ func TestExporterTransformDurationExcludesAppendRPCWait(t *testing.T) {
 				exp.writer = &fakeAppender{
 					appendFn: func(ctx context.Context, rows [][]byte) bqi.AppendOutcome {
 						start := time.Now()
-						time.Sleep(simulatedRPCWait)
+						_ = rootTestSleepContext(ctx, simulatedRPCWait)
 						obs.RecordAppendResultWait(ctx, time.Since(start))
 						return bqi.AppendOutcome{AcknowledgedRows: len(rows)}
 					},
 				}
-				if err := exp.pushMetricsData(context.Background(), newSimpleTestMetrics(3)); err != nil {
+				if err := exp.pushMetricsData(t.Context(), newSimpleTestMetrics(3)); err != nil {
 					t.Fatalf("pushMetricsData: %v", err)
 				}
 			},
@@ -316,7 +316,7 @@ func TestExporterTransformDurationExcludesAppendRPCWait(t *testing.T) {
 		t.Run(sig.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 			set := component.TelemetrySettings{
 				Logger:        zap.NewNop(),
@@ -363,7 +363,7 @@ func TestExporterTelemetryViewsSDKFiltering(t *testing.T) {
 				sdkmetric.WithReader(reader),
 				sdkmetric.WithView(metadata.TelemetryViews(tc.level)...),
 			)
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 			set := component.TelemetrySettings{
 				Logger:        zap.NewNop(),

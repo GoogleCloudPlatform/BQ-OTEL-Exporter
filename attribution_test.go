@@ -117,7 +117,7 @@ func startCaptureWriteServer(t *testing.T) (string, *captureWriteServer) {
 	}()
 	t.Cleanup(func() {
 		srv.Stop()
-		<-done
+		exporterTestWaitClosed(t, done, exporterTestWaitTimeout, "capture write server shutdown")
 	})
 	return lis.Addr().String(), capture
 }
@@ -254,7 +254,7 @@ func TestStorageWriteAPIAttribution_WireHeadersAndTraceID(t *testing.T) {
 			if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "traces exporter Shutdown", exp.Shutdown)
 
 			if err := exp.ConsumeTraces(context.Background(), makeMinimalTraceBatch()); err != nil {
 				t.Fatalf("ConsumeTraces: %v", err)
@@ -287,7 +287,7 @@ func TestStorageWriteAPIAttribution_QuarantineAndLogsMetricsBuildVersion(t *test
 		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "exporter Shutdown", exp.Shutdown)
 
 		if err := exp.ConsumeLogs(context.Background(), makeMinimalLogBatch()); err != nil {
 			t.Fatalf("ConsumeLogs: %v", err)
@@ -316,7 +316,7 @@ func TestStorageWriteAPIAttribution_QuarantineAndLogsMetricsBuildVersion(t *test
 		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "exporter Shutdown", exp.Shutdown)
 
 		if err := exp.ConsumeMetrics(context.Background(), makeMinimalMetricBatch()); err != nil {
 			t.Fatalf("ConsumeMetrics: %v", err)
@@ -347,7 +347,7 @@ func TestStorageWriteAPIAttribution_QuarantineAndLogsMetricsBuildVersion(t *test
 		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "exporter Shutdown", exp.Shutdown)
 
 		// Build an oversized span so it routes to the quarantine writer.
 		td := makeMinimalTraceBatch()
@@ -563,7 +563,7 @@ func TestUserAgentSuffixAttribution_AllPlanes(t *testing.T) {
 		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "exporter Shutdown", exp.Shutdown)
 
 		td := makeMinimalTraceBatch()
 		spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()

@@ -165,7 +165,7 @@ func startHorizonExporterOnHost(t *testing.T, cfg *Config, clock *horizonClock, 
 	if err := exp.start(context.Background(), host); err != nil {
 		t.Fatalf("tracesExporter.start: %v", err)
 	}
-	t.Cleanup(func() { _ = exp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", exp.shutdown)
 	return exp
 }
 
@@ -210,7 +210,7 @@ func TestRetrySenderQuarantinesSustainedOutageBeforeBudgetRunsOut(t *testing.T) 
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "traces exporter Shutdown", exp.Shutdown)
 	srv.EnqueueFault(schemaMismatchFaults(40)...)
 
 	const spans = 3
@@ -971,7 +971,7 @@ func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) 
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "traces exporter Shutdown", exp.Shutdown)
 
 	for range 60 {
 		srv.EnqueueFault(bqfake.Fault{Mode: bqfake.FaultInvalidArgument, Table: "otel_spans_a", Message: "schema mismatch: extra field"})
@@ -980,6 +980,13 @@ func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) 
 	// Background healthy tenant-b traffic forces continuous LRU eviction of tenant-a.
 	stopB := make(chan struct{})
 	bDone := make(chan struct{})
+	var stopOnce sync.Once
+	stopWorker := func() {
+		stopOnce.Do(func() {
+			close(stopB)
+			exporterTestWaitClosed(t, bDone, exporterTestWaitTimeout, "background tenant-b worker stop")
+		})
+	}
 	go func() {
 		defer close(bDone)
 		ticker := time.NewTicker(40 * time.Millisecond)
@@ -993,13 +1000,13 @@ func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) 
 			}
 		}
 	}()
+	t.Cleanup(stopWorker)
 
 	const spans = 3
 	start := time.Now()
 	err = exp.ConsumeTraces(ctx, makeRoutedHorizonTraces("tenant-a", spans))
 	elapsed := time.Since(start)
-	close(stopB)
-	<-bDone
+	stopWorker()
 
 	if !consumererror.IsPermanent(err) {
 		t.Fatalf("ConsumeTraces after %v: error = %v, want permanent error of a quarantined routed batch", elapsed, err)
