@@ -297,6 +297,8 @@ func TestBoundedCommandHelperProcess(_ *testing.T) {
 			_, _ = fmt.Fprintf(os.Stderr, "writeHelperPIDAtomically: %v\n", err)
 			os.Exit(2)
 		}
+		// Intentionally hold inherited pipes open in this child helper subprocess
+		// until the parent test's WaitDelay or cleanup kill terminates it.
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
 
@@ -305,6 +307,8 @@ func TestBoundedCommandHelperProcess(_ *testing.T) {
 			_, _ = fmt.Fprintf(os.Stderr, "writeHelperPIDAtomically: %v\n", err)
 			os.Exit(2)
 		}
+		// Intentionally sleep in this child helper subprocess to hold pipes open
+		// until killed by the parent test's cleanup.
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
 
@@ -327,13 +331,28 @@ func TestBoundedCommandHelperProcess(_ *testing.T) {
 		}
 		// Wait until pipe_sleeper has started and inherited stdout/stderr.
 		pidRecorded := false
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if _, err := os.Stat(pidFile); err == nil {
-				pidRecorded = true
-				break
+		if _, err := os.Stat(pidFile); err == nil {
+			pidRecorded = true
+		} else {
+			pollDeadline := time.NewTimer(10 * time.Second)
+			pollTicker := time.NewTicker(5 * time.Millisecond)
+		pollLoop:
+			for {
+				select {
+				case <-pollTicker.C:
+					if _, err := os.Stat(pidFile); err == nil {
+						pidRecorded = true
+						break pollLoop
+					}
+				case <-pollDeadline.C:
+					if _, err := os.Stat(pidFile); err == nil {
+						pidRecorded = true
+					}
+					break pollLoop
+				}
 			}
-			time.Sleep(5 * time.Millisecond)
+			pollTicker.Stop()
+			pollDeadline.Stop()
 		}
 		if !pidRecorded {
 			_ = child.Process.Kill()
@@ -344,6 +363,8 @@ func TestBoundedCommandHelperProcess(_ *testing.T) {
 			_, _ = fmt.Fprintln(os.Stdout, "spawner-exiting-0")
 			os.Exit(0)
 		}
+		// Intentionally stay alive in this child helper subprocess until the
+		// parent test cancels the command context.
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
 
@@ -565,14 +586,24 @@ func (f *fatalCaptureTB) Fatalf(format string, args ...any) {
 
 func runWithFatalCapture(t *testing.T, fn func(tb testing.TB)) (fatalled bool, msg string) {
 	t.Helper()
+	return runWithFatalCaptureTimeout(t, boundedCmdWaitTimeout, fn)
+}
+
+func runWithFatalCaptureTimeout(t *testing.T, timeout time.Duration, fn func(tb testing.TB)) (fatalled bool, msg string) {
+	t.Helper()
 	capTB := &fatalCaptureTB{TB: t}
-	var wg sync.WaitGroup
-	wg.Add(1)
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
+		defer close(done)
 		fn(capTB)
 	}()
-	wg.Wait()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for runWithFatalCapture callback", timeout)
+	}
 	capTB.mu.Lock()
 	defer capTB.mu.Unlock()
 	return capTB.fatalled, capTB.fatalMsg
