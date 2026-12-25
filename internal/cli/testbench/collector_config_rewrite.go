@@ -6,6 +6,8 @@ package testbench
 import (
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -25,7 +27,59 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
 
+// maxCollectorConfigBytes bounds collector YAML configuration file reads,
+// matching cmd/bq-otel-backfill and internal/cli/validate.
+const maxCollectorConfigBytes = 4 << 20
+
 var collectorTableIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+
+func checkCollectorConfigFileInfo(info fs.FileInfo) error {
+	if info.IsDir() {
+		return errors.New("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("path is not a regular file (mode %s)", info.Mode().Type())
+	}
+	if info.Size() > maxCollectorConfigBytes {
+		return fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxCollectorConfigBytes)
+	}
+	return nil
+}
+
+func readCollectorConfigFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCollectorConfigFileInfo(info); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return readBoundedCollectorConfig(f, fInfo)
+}
+
+func readBoundedCollectorConfig(r io.Reader, info fs.FileInfo) ([]byte, error) {
+	if err := checkCollectorConfigFileInfo(info); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxCollectorConfigBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxCollectorConfigBytes {
+		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxCollectorConfigBytes)
+	}
+	return data, nil
+}
 
 func rewriteBigQueryExporterMapWithLookup(bq map[string]any, exporterID, signal string, cfg RunnerConfig, ep collectorEndpointOverride, meta *collectorRewriteMeta, lookupEnv func(string) (string, bool)) error {
 	if lookupEnv == nil {
@@ -2134,7 +2188,7 @@ func validateCollectorPreflightConfigWithMeta(cfg RunnerConfig, signal string) (
 		}
 	}
 	resolvedCfgPath := resolveCollectorConfigPath(cfg.CollectorConfig)
-	rawYAML, err := os.ReadFile(resolvedCfgPath)
+	rawYAML, err := readCollectorConfigFile(resolvedCfgPath)
 	if err != nil {
 		return emptyMeta, fmt.Errorf("reading collector config %q: %w", cfg.CollectorConfig, err)
 	}
