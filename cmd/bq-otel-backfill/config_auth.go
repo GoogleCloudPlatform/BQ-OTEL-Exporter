@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -34,11 +36,13 @@ import (
 )
 
 const (
-	gcsReadOnlyScope         = "https://www.googleapis.com/auth/devstorage.read_only"
-	cloudPlatformScope       = "https://www.googleapis.com/auth/cloud-platform"
-	defaultUniverseDomain    = "googleapis.com"
-	maxCredentialsFileBytes  = 1 << 20 // 1 MiB bounded credentials.file read
-	maxNestedCredentialDepth = 8
+	gcsReadOnlyScope                         = "https://www.googleapis.com/auth/devstorage.read_only"
+	cloudPlatformScope                       = "https://www.googleapis.com/auth/cloud-platform"
+	defaultUniverseDomain                    = "googleapis.com"
+	maxCredentialsFileBytes                  = 1 << 20 // 1 MiB bounded credentials.file read
+	maxNestedCredentialDepth                 = 8
+	customImpersonationResponseHeaderTimeout = 30 * time.Second
+	customImpersonationClientTimeout         = 60 * time.Second
 )
 
 var (
@@ -55,7 +59,8 @@ var (
 
 	// customImpersonationTransport allows tests to inject an HTTP transport for
 	// delegated or custom impersonation calls.
-	customImpersonationTransport func() http.RoundTripper
+	customImpersonationTransport    func() http.RoundTripper
+	newCustomImpersonationTransport = htransport.NewTransport
 )
 
 // yamlAuthExtras captures exporter YAML authentication and endpoint settings
@@ -697,29 +702,81 @@ func resolveWriteClientOptions(
 	return buildCustomClientOptions(ctx, authFlags, extras, []string{bigqueryapi.BigqueryInsertdataScope}, true, extraOpts)
 }
 
+func hardenCustomImpersonationTransport(base *http.Transport, responseHeaderTimeout time.Duration) {
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		tlsCfg := base.TLSClientConfig.Clone()
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		base.TLSClientConfig = tlsCfg
+	}
+	if base.ResponseHeaderTimeout <= 0 {
+		if responseHeaderTimeout <= 0 {
+			responseHeaderTimeout = customImpersonationResponseHeaderTimeout
+		}
+		base.ResponseHeaderTimeout = responseHeaderTimeout
+	}
+}
+
 func newCustomImpersonationHTTPClient(ctx context.Context, sourceOpts ...option.ClientOption) (*http.Client, func(), error) {
+	return newCustomImpersonationHTTPClientWithTimeouts(
+		ctx,
+		customImpersonationResponseHeaderTimeout,
+		customImpersonationClientTimeout,
+		sourceOpts...,
+	)
+}
+
+func newCustomImpersonationHTTPClientWithTimeouts(
+	ctx context.Context,
+	responseHeaderTimeout time.Duration,
+	clientTimeout time.Duration,
+	sourceOpts ...option.ClientOption,
+) (*http.Client, func(), error) {
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = customImpersonationResponseHeaderTimeout
+	}
+	if clientTimeout <= 0 {
+		clientTimeout = customImpersonationClientTimeout
+	}
 	var (
 		base      http.RoundTripper
-		closeBase func()
+		closeBase = func() {}
 	)
 	if customImpersonationTransport != nil {
 		base = customImpersonationTransport()
-		closeBase = func() {}
-	} else {
+	}
+	if base == nil {
 		defaultTransport, ok := http.DefaultTransport.(*http.Transport)
 		if !ok {
 			return nil, nil, errors.New("default HTTP transport is not configurable")
 		}
 		cloned := defaultTransport.Clone()
+		hardenCustomImpersonationTransport(cloned, responseHeaderTimeout)
+		base = cloned
+		closeBase = cloned.CloseIdleConnections
+	} else if tr, ok := base.(*http.Transport); ok {
+		// Non-*http.Transport values come only from the test-only
+		// customImpersonationTransport seam and pass through unhardened.
+		cloned := tr.Clone()
+		hardenCustomImpersonationTransport(cloned, responseHeaderTimeout)
 		base = cloned
 		closeBase = cloned.CloseIdleConnections
 	}
-	rt, err := htransport.NewTransport(ctx, base, sourceOpts...)
+	rt, err := newCustomImpersonationTransport(ctx, base, sourceOpts...)
 	if err != nil {
 		closeBase()
 		return nil, nil, err
 	}
-	return &http.Client{Transport: rt}, closeBase, nil
+	return &http.Client{
+		Transport: rt,
+		Timeout:   clientTimeout,
+		// Refuse redirects so source bearer tokens injected by authTransport
+		// are never re-sent to a redirect target.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, closeBase, nil
 }
 
 func buildCustomClientOptions(

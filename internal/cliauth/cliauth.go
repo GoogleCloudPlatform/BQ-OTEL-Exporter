@@ -8,6 +8,7 @@ package cliauth // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/inter
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -23,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"cloud.google.com/go/auth/credentials"
@@ -36,9 +38,11 @@ import (
 )
 
 const (
-	defaultStorageReadOnlyScope = "https://www.googleapis.com/auth/devstorage.read_only"
-	cloudPlatformScope          = "https://www.googleapis.com/auth/cloud-platform"
-	maxCredentialsFileBytes     = 1 << 20 // 1 MiB upper bound for credentials JSON files
+	defaultStorageReadOnlyScope        = "https://www.googleapis.com/auth/devstorage.read_only"
+	cloudPlatformScope                 = "https://www.googleapis.com/auth/cloud-platform"
+	maxCredentialsFileBytes            = 1 << 20 // 1 MiB upper bound for credentials JSON files
+	impersonationResponseHeaderTimeout = 30 * time.Second
+	impersonationClientTimeout         = 60 * time.Second
 )
 
 var (
@@ -64,6 +68,7 @@ var (
 
 	impersonationTransportMu   sync.RWMutex
 	impersonationTransportHook func(http.RoundTripper) http.RoundTripper
+	newImpersonationTransport  = htransport.NewTransport
 	credCacheInitMu            sync.Mutex
 
 	errBigQueryWriteEndpointPath = errors.New("invalid -bigquery-endpoint: Storage Write API gRPC endpoint must not include a URL path (expected https://host[:port], host:port, or loopback http://127.0.0.1:port)")
@@ -85,13 +90,47 @@ func SetImpersonationHTTPTransport(hook func(http.RoundTripper) http.RoundTrippe
 	}
 }
 
+func hardenImpersonationTransport(base *http.Transport, responseHeaderTimeout time.Duration) {
+	if base.TLSClientConfig == nil {
+		base.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else {
+		tlsCfg := base.TLSClientConfig.Clone()
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		base.TLSClientConfig = tlsCfg
+	}
+	if base.ResponseHeaderTimeout <= 0 {
+		if responseHeaderTimeout <= 0 {
+			responseHeaderTimeout = impersonationResponseHeaderTimeout
+		}
+		base.ResponseHeaderTimeout = responseHeaderTimeout
+	}
+}
+
 func newImpersonationHTTPClient(ctx context.Context, opts ...option.ClientOption) (*http.Client, func(), error) {
+	return newImpersonationHTTPClientWithTimeouts(ctx, impersonationResponseHeaderTimeout, impersonationClientTimeout, opts...)
+}
+
+func newImpersonationHTTPClientWithTimeouts(
+	ctx context.Context,
+	responseHeaderTimeout time.Duration,
+	clientTimeout time.Duration,
+	opts ...option.ClientOption,
+) (*http.Client, func(), error) {
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = impersonationResponseHeaderTimeout
+	}
+	if clientTimeout <= 0 {
+		clientTimeout = impersonationClientTimeout
+	}
 	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, nil, errors.New("default HTTP transport is not configurable")
 	}
 	base := defaultTransport.Clone()
-	rt, err := htransport.NewTransport(ctx, base, opts...)
+	hardenImpersonationTransport(base, responseHeaderTimeout)
+	rt, err := newImpersonationTransport(ctx, base, opts...)
 	if err != nil {
 		base.CloseIdleConnections()
 		return nil, nil, err
@@ -102,7 +141,13 @@ func newImpersonationHTTPClient(ctx context.Context, opts ...option.ClientOption
 	if hook != nil {
 		rt = hook(rt)
 	}
-	return &http.Client{Transport: rt}, base.CloseIdleConnections, nil
+	return &http.Client{
+		Transport: rt,
+		Timeout:   clientTimeout,
+		// Refuse redirects so source bearer tokens injected by authTransport
+		// are never re-sent to a redirect target.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, base.CloseIdleConnections, nil
 }
 
 type credFileCache struct {
