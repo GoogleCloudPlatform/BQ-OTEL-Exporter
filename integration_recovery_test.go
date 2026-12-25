@@ -31,6 +31,73 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
+const (
+	recoveryTestShutdownTimeout  = 30 * time.Second
+	recoveryTestBurstWaitTimeout = 60 * time.Second
+)
+
+func recoveryTestShutdownChecked(t *testing.T, fn func(context.Context) error, label string, requireNoErr bool) {
+	t.Helper()
+	shutCtx, cancel := context.WithTimeout(context.Background(), recoveryTestShutdownTimeout)
+	defer cancel()
+	err := fn(shutCtx)
+	if err == nil && shutCtx.Err() != nil {
+		err = shutCtx.Err()
+	}
+	if requireNoErr {
+		if err != nil {
+			t.Errorf("%s shutdown failed: %v", label, err)
+		}
+	} else if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%s shutdown timed out after %v: %v", label, recoveryTestShutdownTimeout, err)
+	}
+}
+
+func recoveryTestWaitGroup(ctx context.Context, t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("context canceled while waiting for %s: %v", desc, ctx.Err())
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+	}
+}
+
+func recoveryTestDrainWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Errorf("timed out after %v draining %s during teardown", timeout, desc)
+	}
+}
+
+func recoveryTestSleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // TestRecoveryAfterAttemptTimeoutsLiveBigQuery is the live half of issue #3.
 // Concurrent bursts across traces, logs, and metrics run with attempt deadlines
 // short enough to expire after dispatch. Every failed batch is then replayed in
@@ -73,7 +140,7 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 	for _, sig := range []string{"traces", "logs", "metrics"} {
 		r := sdkmetric.NewManualReader()
 		p := sdkmetric.NewMeterProvider(sdkmetric.WithReader(r))
-		t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+		t.Cleanup(func() { recoveryTestShutdownChecked(t, p.Shutdown, sig+" meter provider", false) })
 		readers[sig] = r
 		settingsBySignal[sig] = component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: p}
 	}
@@ -85,6 +152,9 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 	cfg.AutoCreate.Dataset = false
 	cfg.AutoCreate.Tables = true
 
+	shutDown := false
+	var burstWG sync.WaitGroup
+	defer recoveryTestDrainWaitGroup(t, &burstWG, recoveryTestShutdownTimeout, "burst workers")
 	traces, err := newTracesExporter(settingsBySignal["traces"], cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -92,33 +162,38 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 	if err := traces.start(ctx, nil); err != nil {
 		t.Fatalf("trace startup: %v", err)
 	}
+	defer func() {
+		if !shutDown {
+			recoveryTestShutdownChecked(t, traces.shutdown, "trace", false)
+		}
+	}()
 	logs, err := newLogsExporter(settingsBySignal["logs"], cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := logs.start(ctx, nil); err != nil {
-		_ = traces.shutdown(context.Background())
 		t.Fatalf("log startup: %v", err)
 	}
+	defer func() {
+		if !shutDown {
+			recoveryTestShutdownChecked(t, logs.shutdown, "log", false)
+		}
+	}()
 	metrics, err := newMetricsExporter(settingsBySignal["metrics"], cfg)
 	if err != nil {
-		_ = traces.shutdown(context.Background())
-		_ = logs.shutdown(context.Background())
 		t.Fatal(err)
 	}
 	if err := metrics.start(ctx, nil); err != nil {
-		_ = traces.shutdown(context.Background())
-		_ = logs.shutdown(context.Background())
 		t.Fatalf("metric startup: %v", err)
 	}
-	shutDown := false
 	defer func() {
 		if !shutDown {
-			_ = traces.shutdown(context.Background())
-			_ = logs.shutdown(context.Background())
-			_ = metrics.shutdown(context.Background())
+			recoveryTestShutdownChecked(t, metrics.shutdown, "metric", false)
 		}
 	}()
+	// Cancel in-flight attempt contexts before deferred exporter shutdowns run
+	// on abnormal exit (LIFO: cancel -> metrics/logs/traces shutdown -> burstWG drain).
+	defer cancel()
 
 	// A batch is one exporterhelper request. Replays push the same payload, so
 	// span IDs, log fingerprints, and metric point fingerprints (including
@@ -167,11 +242,14 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 			}
 		}
 		var wg sync.WaitGroup
+		var permErrs []string
 		for sender := 0; sender < 10; sender++ {
 			for _, signal := range []string{"traces", "logs", "metrics"} {
 				b := newBatch(signal)
+				burstWG.Add(1)
 				wg.Add(1)
 				go func(sig string, b batch) {
+					defer burstWG.Done()
 					defer wg.Done()
 					err := attempt(b, burstTimeout)
 					if err == nil {
@@ -181,7 +259,7 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 					defer mu.Unlock()
 					if consumererror.IsPermanent(err) {
 						dropped++
-						t.Errorf("burst batch rejected permanently: %v", err)
+						permErrs = append(permErrs, fmt.Sprintf("burst batch rejected permanently: %v", err))
 						return
 					}
 					failed = append(failed, taggedBatch{signal: sig, run: b})
@@ -189,7 +267,10 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 				}(signal, b)
 			}
 		}
-		wg.Wait()
+		recoveryTestWaitGroup(ctx, t, &wg, recoveryTestBurstWaitTimeout, fmt.Sprintf("burst %d workers", burst))
+		for _, msg := range permErrs {
+			t.Error(msg)
+		}
 	}
 
 	// Ensure every signal (traces, logs, and metrics) experienced at least one
@@ -214,10 +295,13 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 				failedBySignal[signal]++
 			}
 			var wg sync.WaitGroup
+			var permErrs []string
 			for range 10 {
 				b := newBatch(signal)
+				burstWG.Add(1)
 				wg.Add(1)
 				go func(b batch) {
+					defer burstWG.Done()
 					defer wg.Done()
 					err := attempt(b, tryTimeout)
 					if err == nil {
@@ -227,14 +311,17 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 					defer mu.Unlock()
 					if consumererror.IsPermanent(err) {
 						dropped++
-						t.Errorf("targeted %s burst batch rejected permanently: %v", signal, err)
+						permErrs = append(permErrs, fmt.Sprintf("targeted %s burst batch rejected permanently: %v", signal, err))
 						return
 					}
 					failed = append(failed, taggedBatch{signal: signal, run: b})
 					failedBySignal[signal]++
 				}(b)
 			}
-			wg.Wait()
+			recoveryTestWaitGroup(ctx, t, &wg, recoveryTestBurstWaitTimeout, fmt.Sprintf("targeted %s round %d workers", signal, round))
+			for _, msg := range permErrs {
+				t.Error(msg)
+			}
 		}
 		if failedBySignal[signal] == 0 {
 			t.Fatalf("no %s batch timed out for replay; lower BQ_RECOVERY_BURST_TIMEOUT", signal)
@@ -260,7 +347,11 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 				t.Errorf("replayed %s batch dropped: %v", tb.signal, err)
 				break
 			}
-			time.Sleep(200 * time.Millisecond)
+			if !recoveryTestSleepContext(ctx, 200*time.Millisecond) {
+				dropped++
+				t.Errorf("replayed %s batch dropped: %v", tb.signal, ctx.Err())
+				break
+			}
 		}
 	}
 	traceTimeouts := liveMetricSum(t, readers["traces"], "otelcol_exporter_bigquery_timeouts_after_dispatch")
@@ -307,15 +398,9 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 	}
 
 	shutDown = true
-	if err := traces.shutdown(ctx); err != nil {
-		t.Errorf("trace shutdown: %v", err)
-	}
-	if err := logs.shutdown(ctx); err != nil {
-		t.Errorf("log shutdown: %v", err)
-	}
-	if err := metrics.shutdown(ctx); err != nil {
-		t.Errorf("metric shutdown: %v", err)
-	}
+	recoveryTestShutdownChecked(t, traces.shutdown, "trace", true)
+	recoveryTestShutdownChecked(t, logs.shutdown, "log", true)
+	recoveryTestShutdownChecked(t, metrics.shutdown, "metric", true)
 }
 
 // recoveryMetrics builds one batch of OTLP metrics covering all 5 metric data
@@ -505,16 +590,30 @@ func liveMetricSumBySignal(t *testing.T, reader *sdkmetric.ManualReader, name, w
 
 func waitForZeroGauge(ctx context.Context, t *testing.T, reader *sdkmetric.ManualReader, name string) error {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	value := liveMetricSum(t, reader, name)
+	if value == 0 {
+		return nil
+	}
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		value := liveMetricSum(t, reader, name)
-		if value == 0 {
-			return nil
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s = %d after recovery: %w", name, value, ctx.Err())
+		case <-timer.C:
+			value = liveMetricSum(t, reader, name)
+			if value == 0 {
+				return nil
+			}
 			return fmt.Errorf("%s = %d after recovery, want 0", name, value)
+		case <-ticker.C:
+			value = liveMetricSum(t, reader, name)
+			if value == 0 {
+				return nil
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -544,6 +643,8 @@ func waitForRowCount(ctx context.Context, client *bq.Client, project, dataset, t
 		if ctx.Err() != nil {
 			return fmt.Errorf("%s.%s.%s has %d rows, want %d: %w", project, dataset, table, got, want, ctx.Err())
 		}
-		time.Sleep(time.Second)
+		if !recoveryTestSleepContext(ctx, time.Second) {
+			return fmt.Errorf("%s.%s.%s has %d rows, want %d: %w", project, dataset, table, got, want, ctx.Err())
+		}
 	}
 }
