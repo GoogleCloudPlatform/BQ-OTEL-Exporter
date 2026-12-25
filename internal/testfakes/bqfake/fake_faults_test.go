@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strconv"
@@ -28,6 +29,71 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
+
+const bqfakeFaultsWaitTimeout = 10 * time.Second
+
+func waitBQFakeFaultsWaitGroupDone(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func waitBQFakeFaultsWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	ok, _ := waitBQFakeFaultsWaitGroupDone(wg, timeout)
+	return ok
+}
+
+func awaitBQFakeFaultsWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitBQFakeFaultsWaitGroup(wg, timeout) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func drainBQFakeFaultsWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitBQFakeFaultsWaitGroup(wg, timeout) {
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func TestWaitBQFakeFaultsWaitGroup(t *testing.T) {
+	t.Run("completes_before_timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+		}()
+		awaitBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "completing worker")
+	})
+
+	t.Run("times_out_when_blocked", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := waitBQFakeFaultsWaitGroupDone(&wg, 20*time.Millisecond)
+		wg.Done()
+		timer := time.NewTimer(bqfakeFaultsWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("wait helper goroutine did not exit after wg.Done")
+		}
+		if ok {
+			t.Fatal("waitBQFakeFaultsWaitGroupDone returned true for blocked WaitGroup, want false")
+		}
+	})
+}
 
 func TestServerFaultInjectionModes(t *testing.T) {
 	srv := NewServer(t)
@@ -1460,13 +1526,13 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 		}
 		return b
 	}
-	appendRetryThrottle := func(st *managedwriter.ManagedStream, row []byte) (throttled bool, retErr error) {
+	appendRetryThrottle := func(callCtx context.Context, st *managedwriter.ManagedStream, row []byte) (throttled bool, retErr error) {
 		for attempt := range 4 {
-			res, aErr := st.AppendRows(ctx, [][]byte{row})
+			res, aErr := st.AppendRows(callCtx, [][]byte{row})
 			if aErr != nil {
 				return throttled, aErr
 			}
-			_, gErr := res.GetResult(ctx)
+			_, gErr := res.GetResult(callCtx)
 			if gErr == nil {
 				return throttled, nil
 			}
@@ -1480,7 +1546,7 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}
 	mustAppend := func(st *managedwriter.ManagedStream, row []byte) bool {
 		t.Helper()
-		throttled, aErr := appendRetryThrottle(st, row)
+		throttled, aErr := appendRetryThrottle(ctx, st, row)
 		if aErr != nil {
 			t.Fatalf("appendRetryThrottle: %v", aErr)
 		}
@@ -1591,18 +1657,33 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}
 
 	// 5. Concurrent appends while SetPeriodicFaults toggles on and off.
+	workCtx, cancelWork := context.WithCancel(ctx)
+	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
+	workersDrained := false
+	defer func() {
+		cancelWork()
+		if !workersDrained {
+			drainBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+		}
+	}()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := range 20 {
-			row, encErr := makeLogRow(100 + i)
-			if encErr != nil {
-				t.Errorf("Encode concurrent log row %d: %v", i, encErr)
+			if workCtx.Err() != nil {
 				return
 			}
-			if _, aErr := appendRetryThrottle(logStream, row); aErr != nil {
-				t.Errorf("concurrent append %d: %v", i, aErr)
+			row, encErr := makeLogRow(100 + i)
+			if encErr != nil {
+				errCh <- fmt.Errorf("Encode concurrent log row %d: %w", i, encErr)
+				return
+			}
+			if _, aErr := appendRetryThrottle(workCtx, logStream, row); aErr != nil {
+				if ctx.Err() == nil && workCtx.Err() != nil {
+					return
+				}
+				errCh <- fmt.Errorf("concurrent append %d: %w", i, aErr)
 				return
 			}
 		}
@@ -1610,15 +1691,24 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range 10 {
+			if workCtx.Err() != nil {
+				break
+			}
 			if i%2 == 0 {
-				srv.SetPeriodicFaults(ctx, "otel_logs", 2, 0)
+				srv.SetPeriodicFaults(workCtx, "otel_logs", 2, 0)
 			} else {
-				srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
+				srv.SetPeriodicFaults(workCtx, "otel_logs", 0, 0)
 			}
 		}
 		srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
 	}()
-	wg.Wait()
+	awaitBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+	workersDrained = true
+	cancelWork()
+	close(errCh)
+	for workerErr := range errCh {
+		t.Error(workerErr)
+	}
 	if srv.hasPeriodicFaults.Load() {
 		t.Fatal("expected hasPeriodicFaults=false after concurrent toggle loop")
 	}

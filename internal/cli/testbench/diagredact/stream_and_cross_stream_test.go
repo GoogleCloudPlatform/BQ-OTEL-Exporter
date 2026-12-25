@@ -10,10 +10,80 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 )
+
+const diagredactStreamWaitTimeout = 10 * time.Second
+
+func waitDiagRedactStreamWaitGroupDone(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func waitDiagRedactStreamWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	ok, _ := waitDiagRedactStreamWaitGroupDone(wg, timeout)
+	return ok
+}
+
+func awaitDiagRedactStreamWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitDiagRedactStreamWaitGroup(wg, timeout) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func drainDiagRedactStreamWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitDiagRedactStreamWaitGroup(wg, timeout) {
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func TestWaitDiagRedactStreamWaitGroup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("completes_before_timeout", func(t *testing.T) {
+		t.Parallel()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+		}()
+		awaitDiagRedactStreamWaitGroup(t, &wg, diagredactStreamWaitTimeout, "completing worker")
+	})
+
+	t.Run("times_out_when_blocked", func(t *testing.T) {
+		t.Parallel()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := waitDiagRedactStreamWaitGroupDone(&wg, 20*time.Millisecond)
+		wg.Done()
+		timer := time.NewTimer(diagredactStreamWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("wait helper goroutine did not exit after wg.Done")
+		}
+		if ok {
+			t.Fatal("waitDiagRedactStreamWaitGroupDone returned true for blocked WaitGroup, want false")
+		}
+	})
+}
 
 func TestOverlongBearerPeriodicCycleSkipLookaheadGuard(t *testing.T) {
 	t.Parallel()
@@ -1119,38 +1189,93 @@ func TestSeparateStdoutStderrDiagBuffersCrossStreamRedactionAndSaturation(t *tes
 			t.Fatalf("precondition: truncated=%v postTrunc=%v", buf.truncated, buf.postTrunc)
 		}
 		start := make(chan struct{})
+		stop := make(chan struct{})
+		stopOnce := sync.OnceFunc(func() { close(stop) })
+		errCh := make(chan error, 1)
 		var wg sync.WaitGroup
+		workersDrained := false
+		defer func() {
+			stopOnce()
+			if !workersDrained {
+				drainDiagRedactStreamWaitGroup(t, &wg, diagredactStreamWaitTimeout, "concurrent redaction setter workers")
+			}
+		}()
 		wg.Add(4)
 		go func() {
 			defer wg.Done()
-			<-start
+			select {
+			case <-start:
+			case <-stop:
+				return
+			}
 			for range 200 {
-				_, _ = buf.Write([]byte("line bigquery/east_exp\nAuthorization: Bearer\npost_trunc_sec\n"))
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := buf.Write([]byte("line bigquery/east_exp\nAuthorization: Bearer\npost_trunc_sec\n")); err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
+			select {
+			case <-start:
+			case <-stop:
+				return
+			}
 			for range 500 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
 				buf.SetExporterIDRedaction("bigquery/east_exp")
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
+			select {
+			case <-start:
+			case <-stop:
+				return
+			}
 			for range 200 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
 				buf.SetCredentialRedactions(bigqueryexporter.CredentialsConfig{}, "Bearer")
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			<-start
+			select {
+			case <-start:
+			case <-stop:
+				return
+			}
 			for range 500 {
+				select {
+				case <-stop:
+					return
+				default:
+				}
 				_ = buf.crossStreamExitState()
 			}
 		}()
 		close(start)
-		wg.Wait()
+		awaitDiagRedactStreamWaitGroup(t, &wg, diagredactStreamWaitTimeout, "concurrent redaction setter workers")
+		workersDrained = true
+		stopOnce()
+		close(errCh)
+		for workerErr := range errCh {
+			t.Errorf("concurrent buf.Write: %v", workerErr)
+		}
 		if _, err := buf.Write([]byte("foo Bearer\n")); err != nil {
 			t.Fatalf("final Write: %v", err)
 		}
