@@ -182,6 +182,9 @@ type signalExporter struct {
 	// writerNow replaces the writers' clock in unit tests; nil keeps the
 	// wall clock.
 	writerNow func() time.Time
+	// teardownTimeout overrides quarantineInterruptTeardownTimeout for
+	// internal teardown paths when positive.
+	teardownTimeout time.Duration
 
 	// writerMu guards writer, router, and quarantine between concurrent push
 	// calls and shutdown detach. Always released before any network call or wait.
@@ -1472,7 +1475,9 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 	defer func() {
 		if err != nil {
 			componentstatus.ReportStatus(e.host, componentstatus.NewPermanentErrorEvent(err))
-			err = errors.Join(err, e.shutdownStatus(context.Background(), false))
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), e.internalTeardownTimeout())
+			defer rollbackCancel()
+			err = errors.Join(err, e.shutdownStatus(rollbackCtx, false))
 		}
 	}()
 
@@ -1851,14 +1856,14 @@ func (e *signalExporter) acquireQuarantine(ctx context.Context) (rowAppender, fu
 			qh.interrupted = true
 			qh.closed = true
 			e.writerMu.Unlock()
-			_ = closeQuarantineHandleSync(context.Background(), qh)
+			e.closeQuarantineHandleBounded(qh)
 			return nil, nil, nil
 		}
 		if e.quarantine != nil {
 			qh.interrupted = true
 			qh.closed = true
 			e.writerMu.Unlock()
-			_ = closeQuarantineHandleSync(context.Background(), qh)
+			e.closeQuarantineHandleBounded(qh)
 			continue
 		}
 		qh.inFlight = 1
@@ -1925,11 +1930,22 @@ func (e *signalExporter) interruptQuarantine(qh *quarantineHandle) {
 	}
 }
 
+func (e *signalExporter) internalTeardownTimeout() time.Duration {
+	if e != nil && e.teardownTimeout > 0 {
+		return e.teardownTimeout
+	}
+	return quarantineInterruptTeardownTimeout
+}
+
 func (e *signalExporter) closeQuarantineHandle(qh *quarantineHandle) {
 	if qh != nil && qh.teardownTracked {
 		defer e.quarantineCloseWG.Done()
 	}
-	closeCtx, cancel := context.WithTimeout(context.Background(), quarantineInterruptTeardownTimeout)
+	e.closeQuarantineHandleBounded(qh)
+}
+
+func (e *signalExporter) closeQuarantineHandleBounded(qh *quarantineHandle) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), e.internalTeardownTimeout())
 	defer cancel()
 	_ = closeQuarantineHandleSync(closeCtx, qh)
 }
