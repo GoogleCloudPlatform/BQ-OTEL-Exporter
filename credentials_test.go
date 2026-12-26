@@ -42,6 +42,7 @@ import (
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
@@ -101,12 +102,30 @@ func drainTestValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, des
 	}
 }
 
-const authTestWaitTimeout = 5 * time.Second
+// authTestShutdownWithTimeout invokes fn synchronously with a context bounded
+// by exporterTestWaitTimeout. Bounding relies on fn honoring ctx cancellation;
+// if shutCtx expires, a nil return is normalized to shutCtx.Err() and a
+// non-timeout error wraps shutCtx.Err() so deadline expiration is never masked.
+func authTestShutdownWithTimeout(fn func(context.Context) error) error {
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
+	defer shutCancel()
+	err := fn(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
 
-// authTestShutdownExporter shuts down e under a bounded context so cleanup
-// never hangs indefinitely. When requireNoErr is true, any shutdown error is
-// reported via t.Errorf; when requireNoErr is false, expected non-timeout
-// errors are ignored while a timeout still fails the test via t.Errorf.
+// authTestShutdownExporter invokes e.shutdown synchronously with a context
+// bounded by exporterTestWaitTimeout (relying on shutdown to honor ctx). When
+// requireNoErr is true, any shutdown error is reported via t.Errorf; when
+// requireNoErr is false, expected non-timeout errors are ignored while a
+// timeout still fails the test via t.Errorf.
 func authTestShutdownExporter(
 	t *testing.T,
 	e interface{ shutdown(context.Context) error },
@@ -116,7 +135,7 @@ func authTestShutdownExporter(
 	authTestRunBoundedShutdown(t, e.shutdown, requireNoErr)
 }
 
-// authTestShutdownExporterStatus shuts down e via shutdownStatus under a
+// authTestShutdownExporterStatus invokes e.shutdownStatus synchronously with a
 // bounded context using the same timeout-enforcement contract as
 // authTestShutdownExporter.
 func authTestShutdownExporterStatus(
@@ -133,26 +152,23 @@ func authTestShutdownExporterStatus(
 	}, requireNoErr)
 }
 
+// authTestRunBoundedShutdown runs fn synchronously via
+// authTestShutdownWithTimeout and reports errors according to requireNoErr.
 func authTestRunBoundedShutdown(
 	t *testing.T,
 	fn func(context.Context) error,
 	requireNoErr bool,
 ) {
 	t.Helper()
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
-	defer shutCancel()
-	err := fn(shutCtx)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
+	err := authTestShutdownWithTimeout(fn)
 	if requireNoErr {
 		if err != nil {
 			t.Errorf("exporter shutdown error = %v", err)
 		}
 		return
 	}
-	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("exporter shutdown timed out after %v: %v", authTestWaitTimeout, err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdown timed out after %v: %v", exporterTestWaitTimeout, err)
 	}
 }
 
@@ -684,7 +700,7 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 		t.Fatalf("newTracesExporter error = %v", err)
 	}
 
-	startCtx, startCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
+	startCtx, startCancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
 	defer startCancel()
 	if err := e.start(startCtx, nil); err != nil {
 		t.Fatalf("start error = %v", err)
@@ -707,10 +723,10 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 		if !shutdownStarted {
 			authTestShutdownExporter(t, e, false)
 		} else if !shutdownReceived {
-			drainTestValue(t, shutdownDone, authTestWaitTimeout, "stalled external-account shutdown goroutine")
+			drainTestValue(t, shutdownDone, exporterTestWaitTimeout, "stalled external-account shutdown goroutine")
 		}
 		if !pushReceived {
-			drainTestValue(t, pushDone, authTestWaitTimeout, "stalled external-account pushTraceData goroutine")
+			drainTestValue(t, pushDone, exporterTestWaitTimeout, "stalled external-account pushTraceData goroutine")
 		}
 	})
 
@@ -720,19 +736,13 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 
 	// Wait until the real managedwriter RPC triggers an in-flight token
 	// exchange against stallServer.
-	exporterTestWaitClosed(t, tokenStarted, authTestWaitTimeout, "in-flight external_account token request to reach stalling endpoint")
+	exporterTestWaitClosed(t, tokenStarted, exporterTestWaitTimeout, "in-flight external_account token request to reach stalling endpoint")
 
 	// Shutdown must cancel the in-flight token request and complete promptly
 	// without canceling pushCtx or closing stallServer first.
 	shutdownStarted = true
 	go func() {
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
-		defer shutCancel()
-		err := e.shutdown(shutCtx)
-		if err == nil && shutCtx.Err() != nil {
-			err = shutCtx.Err()
-		}
-		shutdownDone <- err
+		shutdownDone <- authTestShutdownWithTimeout(e.shutdown)
 	}()
 
 	err, ok, closed := tryWaitTestValue(shutdownDone, 3*time.Second)
@@ -751,13 +761,16 @@ func TestSignalExporterShutdownWithExternalAccountStalledTokenEndpoint(t *testin
 
 	// Verify shutdown itself canceled the stalled token HTTP request before
 	// closeStallServer or pushCancel runs.
-	exporterTestWaitClosed(t, tokenCanceled, authTestWaitTimeout, "stalled token request context cancellation on shutdown")
+	exporterTestWaitClosed(t, tokenCanceled, exporterTestWaitTimeout, "stalled token request context cancellation on shutdown")
 
-	pushErr := waitTestValue(t, pushDone, authTestWaitTimeout, "in-flight pushTraceData to exit after shutdown")
+	pushErr := waitTestValue(t, pushDone, exporterTestWaitTimeout, "in-flight pushTraceData to exit after shutdown")
 	pushReceived = true
 	pushCancel()
 	if pushErr == nil {
 		t.Fatal("pushTraceData unexpectedly succeeded against stalled token endpoint")
+	}
+	if consumererror.IsPermanent(pushErr) {
+		t.Fatalf("pushTraceData error after shutdown = %v, want retryable (non-permanent) error", pushErr)
 	}
 
 	closeStallServer()
@@ -2612,7 +2625,7 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 			if received {
 				return
 			}
-			authTestUnblockAndDrainFIFOReader(t, fifoPath, done, authTestWaitTimeout, "validateGDCHCACertPath(FIFO) goroutine")
+			authTestUnblockAndDrainFIFOReader(t, fifoPath, done, exporterTestWaitTimeout, "validateGDCHCACertPath(FIFO) goroutine")
 		})
 		err, ok, closed := tryWaitTestValue(done, 3*time.Second)
 		if closed {
@@ -2694,7 +2707,7 @@ func TestCredentialsGDCHCACertAndFileBounds(t *testing.T) {
 				if received {
 					return
 				}
-				authTestUnblockAndDrainFIFOReader(t, fifoCredPath, done, authTestWaitTimeout, "credentialsFileOption(FIFO) goroutine")
+				authTestUnblockAndDrainFIFOReader(t, fifoCredPath, done, exporterTestWaitTimeout, "credentialsFileOption(FIFO) goroutine")
 			})
 			cErr, ok, closed := tryWaitTestValue(done, 3*time.Second)
 			if closed {

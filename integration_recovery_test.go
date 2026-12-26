@@ -349,7 +349,7 @@ func TestRecoveryAfterAttemptTimeoutsLiveBigQuery(t *testing.T) {
 			}
 			if !recoveryTestSleepContext(ctx, 200*time.Millisecond) {
 				dropped++
-				t.Errorf("replayed %s batch dropped: %v", tb.signal, ctx.Err())
+				t.Errorf("replayed %s batch dropped: %v (last replay error: %v)", tb.signal, ctx.Err(), err)
 				break
 			}
 		}

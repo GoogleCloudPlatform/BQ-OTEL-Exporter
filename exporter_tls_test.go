@@ -129,9 +129,10 @@ func tlsTestStopGRPCServer(t *testing.T, gs *grpc.Server) {
 		defer forceTimer.Stop()
 		select {
 		case <-done:
+			t.Errorf("gRPC server GracefulStop timed out after %v; forced Stop succeeded", tlsTestWaitTimeout)
 		case <-forceTimer.C:
+			t.Errorf("gRPC server GracefulStop timed out after %v and remained wedged for %v after forced Stop", tlsTestWaitTimeout, tlsTestWaitTimeout)
 		}
-		t.Errorf("gRPC server GracefulStop timed out after %v; forced Stop", tlsTestWaitTimeout)
 	}
 }
 
@@ -510,7 +511,7 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 		t.Fatal(err)
 	}
 	rec := &tlsRecordingWriteServer{}
-	var srvOpts []grpc.ServerOption
+	srvOpts := []grpc.ServerOption{grpc.ConnectionTimeout(tlsTestWaitTimeout)}
 	if tlsCfg != nil {
 		srvOpts = append(srvOpts, grpc.Creds(&countingServerCreds{
 			TransportCredentials: grpccreds.NewTLS(tlsCfg),
@@ -1940,16 +1941,18 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
 	callMetadata := func(t *testing.T) string {
 		t.Helper()
-		metaOpts, err := e.metadataClientOptions(context.Background())
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+		defer rpcCancel()
+		metaOpts, err := e.metadataClientOptions(rpcCtx)
 		if err != nil {
 			t.Fatalf("metadataClientOptions() error = %v", err)
 		}
-		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
+		admin, err := newDestinationAdmin(rpcCtx, cfg.Project, cfg.Dataset, metaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin() error = %v", err)
 		}
 		defer func() { _ = admin.Close() }()
-		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+		if _, err := admin.DatasetMetadata(rpcCtx); err != nil {
 			t.Fatalf("DatasetMetadata() error = %v", err)
 		}
 		got, _ := peerCN.Load().(string)
@@ -1957,20 +1960,22 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	}
 	callGRPCWrite := func(t *testing.T) string {
 		t.Helper()
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+		defer rpcCancel()
 		rec.mu.Lock()
 		rec.peerCNs = nil
 		rec.mu.Unlock()
-		opts, err := e.writerClientOptions(context.Background())
+		opts, err := e.writerClientOptions(rpcCtx)
 		if err != nil {
 			t.Fatalf("writerClientOptions() error = %v", err)
 		}
-		client, err := managedwriter.NewClient(context.Background(), cfg.Project, opts...)
+		client, err := managedwriter.NewClient(rpcCtx, cfg.Project, opts...)
 		if err != nil {
 			t.Fatalf("managedwriter.NewClient() error = %v", err)
 		}
 		defer func() { _ = client.Close() }()
 		stream, err := client.NewManagedStream(
-			context.Background(),
+			rpcCtx,
 			managedwriter.WithDestinationTable(managedwriter.TableParentFromParts(cfg.Project, cfg.Dataset, cfg.Traces.Table)),
 			managedwriter.WithSchemaDescriptor(enc.Descriptor()),
 		)
@@ -1978,11 +1983,11 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 			t.Fatalf("NewManagedStream() error = %v", err)
 		}
 		defer func() { _ = stream.Close() }()
-		res, err := stream.AppendRows(context.Background(), [][]byte{{}})
+		res, err := stream.AppendRows(rpcCtx, [][]byte{{}})
 		if err != nil {
 			t.Fatalf("AppendRows() error = %v", err)
 		}
-		if _, err := res.GetResult(context.Background()); err != nil {
+		if _, err := res.GetResult(rpcCtx); err != nil {
 			t.Fatalf("AppendRows GetResult() error = %v", err)
 		}
 		rec.mu.Lock()
