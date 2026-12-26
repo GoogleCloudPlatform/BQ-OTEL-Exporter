@@ -96,16 +96,6 @@ func (w *churnTrackingWriter) CloseContext(ctx context.Context) error {
 	return err
 }
 
-func drainRouterWaitGroupTimeout(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) bool {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		wg.Wait()
-	}()
-	return drainWriterSignalUntil(t, done, time.Now().Add(timeout), what)
-}
-
 func recordAtomicMax(dst *atomic.Int64, val int64) {
 	for {
 		cur := dst.Load()
@@ -358,7 +348,7 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 			}
 		}()
 	}
-	joined := drainRouterWaitGroupTimeout(t, &wg, 35*time.Second, "client teardown churn workers")
+	joined := drainWriterWaitGroupTimeout(t, &wg, 35*time.Second, "client teardown churn workers")
 	if joined {
 		wgDone = true
 	} else {
@@ -589,7 +579,7 @@ func runDynamicRoutingChurnCase(t *testing.T, cfg churnCaseConfig) {
 			}
 		}()
 	}
-	joined := drainRouterWaitGroupTimeout(t, &wg, cfg.appendTimeout+5*time.Second, "dynamic routing churn workers")
+	joined := drainWriterWaitGroupTimeout(t, &wg, cfg.appendTimeout+5*time.Second, "dynamic routing churn workers")
 	if joined {
 		wgDone = true
 	} else {
@@ -685,7 +675,11 @@ func BenchmarkDynamicRoutingAppend(b *testing.B) {
 					TraceID:    "bq-otel-bench",
 				}
 			})
-			b.Cleanup(func() { _ = r.Close() })
+			b.Cleanup(func() {
+				closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancelClose()
+				_ = r.CloseContext(closeCtx)
+			})
 
 			// Pre-warm resident pools so steady-state hit overhead is isolated;
 			// oversubscribed pools (128 > 64) warm the initial 64 slots so the
@@ -712,8 +706,10 @@ func BenchmarkDynamicRoutingAppend(b *testing.B) {
 			if got := r.ActiveStreamCount(); got > maxDestinations*poolSize {
 				b.Fatalf("ActiveStreamCount() = %d, want <= %d", got, maxDestinations*poolSize)
 			}
-			if err := r.Close(); err != nil {
-				b.Fatalf("Router.Close(): %v", err)
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelClose()
+			if err := r.CloseContext(closeCtx); err != nil {
+				b.Fatalf("Router.CloseContext(): %v", err)
 			}
 		})
 	}
