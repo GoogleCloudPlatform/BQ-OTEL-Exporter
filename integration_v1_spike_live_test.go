@@ -1607,6 +1607,9 @@ func ingestSpikeAccessLogCorpus(
 	for ingestErr := range errCh {
 		t.Fatalf("ConsumeLogs(trimmed=%v): %v", trimmed, ingestErr)
 	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("access-log ingest (trimmed=%v) context expired: %v", trimmed, err)
+	}
 }
 
 func isValidSpikeBQLocation(location string) bool {
@@ -1985,6 +1988,9 @@ func TestLiveDefaultStreamSteadyStateAndReconnectDedup(t *testing.T) {
 	close(errCh)
 	for workerErr := range errCh {
 		t.Fatalf("steady-state ConsumeLogs failed: %v", workerErr)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("steady-state soak context expired: %v", err)
 	}
 
 	if replayErr := exp.ConsumeLogs(ctx, retainedBatch); replayErr != nil {
