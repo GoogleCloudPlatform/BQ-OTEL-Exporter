@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -336,6 +338,7 @@ func TestNewCustomImpersonationHTTPClientTLSFloorAndImmutability(t *testing.T) {
 
 func TestNewCustomImpersonationHTTPClientRefusesRedirects(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	for _, tc := range []struct {
 		name       string
@@ -579,13 +582,21 @@ func TestNewCustomImpersonationHTTPClientTLSHandshakeAndTimeouts(t *testing.T) {
 
 		start := time.Now()
 		resp, err := client.Get(srv.URL)
-		if err == nil {
-			_, err = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("client.Get() error = %v, want response headers before mid-body stall", err)
 		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("resp.StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
+		}
+		_, err = io.ReadAll(resp.Body)
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("stalled mid-body read succeeded, want Client.Timeout error")
+		}
+		var netErr net.Error
+		if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+			t.Errorf("stalled mid-body read error = %v, want timeout or deadline error", err)
 		}
 		if elapsed > time.Second {
 			t.Errorf("stalled-body request took %v, want prompt timeout near 120ms", elapsed)
