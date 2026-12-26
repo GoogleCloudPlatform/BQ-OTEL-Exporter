@@ -631,7 +631,7 @@ func (rp *replayer) stopRetryableRecord(index int) error {
 	if rp.cp == nil {
 		return nil
 	}
-	return fmt.Errorf("record %d: replay stopped at a failure that may be transient; rerun with checkpoint %q to retry from this record", index, rp.cp.path)
+	return fmt.Errorf("record %d: replay stopped at a recoverable failure; rerun with checkpoint %q to retry from this record", index, rp.cp.path)
 }
 
 // flush exports and checkpoints any buffered pending records, resetting
@@ -3058,17 +3058,17 @@ func newGCSObjectFetcherWithLimits(
 		fetchCtx, cancel := context.WithTimeout(reqCtx, fetchTimeout)
 		defer cancel()
 		wrapDownloadErr := func(err error) error {
-			if errors.Is(err, context.DeadlineExceeded) {
-				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+				if errors.Is(err, context.DeadlineExceeded) {
 					return fmt.Errorf("GCS download %q timed out: %w", uri, err)
 				}
-				return fmt.Errorf("GCS download %q timed out after %s: %w", uri, fetchTimeout, err)
+				return fmt.Errorf("GCS download %q timed out: %w (%w)", uri, reqCtx.Err(), err)
 			}
-			if errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
-				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					return fmt.Errorf("GCS download %q timed out: %w (%w)", uri, fetchCtx.Err(), err)
+			if reqCtx.Err() == nil && errors.Is(fetchCtx.Err(), context.DeadlineExceeded) {
+				if errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("GCS download %q timed out after %s; raise -gcs-fetch-timeout for slower downloads: %w", uri, fetchTimeout, err)
 				}
-				return fmt.Errorf("GCS download %q timed out after %s: %w (%w)", uri, fetchTimeout, fetchCtx.Err(), err)
+				return fmt.Errorf("GCS download %q timed out after %s; raise -gcs-fetch-timeout for slower downloads: %w (%w)", uri, fetchTimeout, fetchCtx.Err(), err)
 			}
 			return fmt.Errorf("GCS download %q failed: %w", uri, err)
 		}
