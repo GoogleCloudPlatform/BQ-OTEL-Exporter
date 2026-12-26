@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1459,7 +1460,9 @@ func (s *fakeCollectorHelperServer) appendQuarantineRowToBQFake(ctx context.Cont
 			return nil
 		}
 		if attempt < 5 {
-			time.Sleep(5 * time.Millisecond)
+			if !waitTestbenchDelay(ctx, 5*time.Millisecond) {
+				return ctx.Err()
+			}
 			continue
 		}
 		if recvErr != nil {
@@ -1488,7 +1491,9 @@ func (s *fakeCollectorHelperServer) appendSerializedRowsToBQFake(ctx context.Con
 		if err != nil {
 			if attempt < maxAttempts-1 {
 				s.retries.Add(1)
-				time.Sleep(5 * time.Millisecond)
+				if !waitTestbenchDelay(ctx, 5*time.Millisecond) {
+					return 0, ctx.Err()
+				}
 				continue
 			}
 			return 0, err
@@ -1506,7 +1511,9 @@ func (s *fakeCollectorHelperServer) appendSerializedRowsToBQFake(ctx context.Con
 			_ = stream.CloseSend()
 			if attempt < maxAttempts-1 {
 				s.retries.Add(1)
-				time.Sleep(5 * time.Millisecond)
+				if !waitTestbenchDelay(ctx, 5*time.Millisecond) {
+					return 0, ctx.Err()
+				}
 				continue
 			}
 			return 0, sendErr
@@ -1520,7 +1527,9 @@ func (s *fakeCollectorHelperServer) appendSerializedRowsToBQFake(ctx context.Con
 		}
 		if attempt < maxAttempts-1 {
 			s.retries.Add(1)
-			time.Sleep(5 * time.Millisecond)
+			if !waitTestbenchDelay(ctx, 5*time.Millisecond) {
+				return 0, ctx.Err()
+			}
 			continue
 		}
 		if recvErr != nil {
@@ -3992,7 +4001,7 @@ otelcol_exporter_bigquery_inflight_requests{signal="logs"} 0
 				}()
 				defer func() {
 					close(stopCh)
-					bgWg.Wait()
+					drainTestbenchWaitGroup(t, &bgWg, 5*time.Second, "metrics payload updater goroutine")
 				}()
 
 				doneCh := make(chan struct{})
@@ -5560,4 +5569,130 @@ func appendRawRowsToBQFake(t *testing.T, srv *bqfake.Server, project, dataset, t
 	}
 	_ = stream.CloseSend()
 	return nil
+}
+
+func awaitTestbenchWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	awaitTestbenchSignal(t, done, timeout, desc)
+}
+
+func drainTestbenchWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, desc string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	drainTestbenchSignal(t, done, timeout, desc)
+}
+
+func waitTestbenchDelay(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func TestCollectorRuntimeHandleRestartCancelsPreScrapePollTimer(t *testing.T) {
+	t.Parallel()
+
+	procCtx, procCancel := context.WithCancel(t.Context())
+	defer procCancel()
+
+	var scrapes atomic.Int32
+	thirdScrape := make(chan struct{})
+	var thirdOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := scrapes.Add(1)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		// Keep inflight_requests > 0 so Restart enters its 25ms quiesce poll
+		// loop and resets the reusable pollTimer across scrapes.
+		_, _ = io.WriteString(w,
+			"otelcol_exporter_bigquery_acknowledged_rows{exporter=\"bigquery\",signal=\"logs\"} 4\n"+
+				"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"+
+				"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 1\n",
+		)
+		// Cancel on scrape 3 so scrape 1 creates pollTimer and scrape 2 proves
+		// pollTimer.Reset fired before cancellation.
+		if n >= 3 {
+			thirdOnce.Do(func() { close(thirdScrape) })
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	h := &collectorRuntimeHandle{
+		procCtx:          procCtx,
+		proc:             &startedCollectorProcess{metricsAddr: strings.TrimPrefix(srv.URL, "http://")},
+		metricsHTTP:      srv.Client(),
+		signal:           "logs",
+		exporterID:       "bigquery",
+		swapCh:           make(chan struct{}, 1),
+		unexpectedExitCh: make(chan struct{}),
+		batchWaitCfg: collectorBatchWaitConfig{
+			batchProcTimeout:       time.Second,
+			queueBatchFlushTimeout: time.Second,
+		},
+	}
+	h.inflightCond = sync.NewCond(&h.inflightMu)
+
+	var (
+		cancelWg sync.WaitGroup
+		cancelAt atomic.Int64
+	)
+	cancelStop := make(chan struct{})
+	cancelStopOnce := sync.OnceFunc(func() { close(cancelStop) })
+	t.Cleanup(func() {
+		cancelStopOnce()
+		drainTestbenchWaitGroup(t, &cancelWg, 5*time.Second, "restart procCtx cancel trigger")
+	})
+	cancelWg.Add(1)
+	go func() {
+		defer cancelWg.Done()
+		fallback := time.NewTimer(5 * time.Second)
+		defer fallback.Stop()
+		select {
+		case <-thirdScrape:
+			cancelAt.Store(time.Now().UnixNano())
+			procCancel()
+		case <-fallback.C:
+			procCancel() // unblock a wedged Restart; leaves cancelAt == 0
+		case <-cancelStop:
+		}
+	}()
+
+	err := h.Restart(t.Context())
+	doneAt := time.Now()
+	cancelStopOnce()
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restart() error = %v, want context.Canceled", err)
+	}
+	if got := scrapes.Load(); got < 3 {
+		t.Fatalf("pre-restart scrapes = %d, want >= 3 (reusable pollTimer must reset across iterations)", got)
+	}
+	cancelNS := cancelAt.Load()
+	if cancelNS == 0 {
+		t.Fatal("procCtx cancel trigger did not fire")
+	}
+	if postCancel := doneAt.Sub(time.Unix(0, cancelNS)); postCancel >= time.Second {
+		t.Fatalf("Restart() took %v after procCtx cancellation, want < 1s", postCancel)
+	}
+	if h.restarting.Load() {
+		t.Fatal("h.restarting remained true after canceled Restart")
+	}
 }

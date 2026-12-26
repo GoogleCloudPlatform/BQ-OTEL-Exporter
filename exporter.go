@@ -1128,10 +1128,20 @@ func (e *signalExporter) clientAgent() string {
 	return clientinfo.AgentWithUserAgent(writeAPITraceID, e.buildVersion, e.cfg.UserAgent)
 }
 
+// enforceTLS12Floor raises cfg.MinVersion to at least TLS 1.2 while preserving
+// higher configured minimums (such as TLS 1.3) and leaving MaxVersion intact
+// so a MaxVersion below TLS 1.2 fails closed at handshake time.
+func enforceTLS12Floor(cfg *tls.Config) {
+	if cfg == nil {
+		return
+	}
+	cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
+}
+
 // endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets
 // explicit TLS options, or (nil, nil) when endpoint.tls is unset or insecure.
 // The config is loaded once and cached across metadata, Storage Write, and
-// GCS offload clients.
+// GCS offload clients, with MinVersion floored at TLS 1.2.
 func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, error) {
 	if errs := validateEndpointTLS(e.cfg.Endpoint, e.cfg.Offload.Enabled); len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -1154,6 +1164,7 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 	if err != nil {
 		return nil, fmt.Errorf("loading endpoint.tls config: %w", err)
 	}
+	enforceTLS12Floor(tlsCfg)
 	e.tlsConfig = tlsCfg
 	return e.tlsConfig, nil
 }
@@ -1381,6 +1392,7 @@ func (e *signalExporter) writerOptions(
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
 		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
 			cloned := tlsCfg.Clone()
+			enforceTLS12Floor(cloned)
 			if certSrc := googlehttp.ExplicitClientCertSourceFromTLS(cloned); certSrc != nil {
 				if !googlehttp.HasCredentialDetectOption(opts) {
 					opts = append(opts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
