@@ -36,12 +36,23 @@ func waitForDone(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg st
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestNewGCSObjectFetcherDefaultSizeCapAndKeepAliveDrain(t *testing.T) {
+	if DefaultGCSObjectMaxBytes != 64*1024*1024 {
+		t.Fatalf("DefaultGCSObjectMaxBytes = %d, want %d (64 MiB)", DefaultGCSObjectMaxBytes, 64*1024*1024)
+	}
+	if DefaultGCSObjectFetchTimeout != 60*time.Second {
+		t.Fatalf("DefaultGCSObjectFetchTimeout = %v, want %v", DefaultGCSObjectFetchTimeout, 60*time.Second)
+	}
+
 	t.Run("rejects Content-Length above default 64 MiB cap without reading body", func(t *testing.T) {
 		handlerDone := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(handlerDone)
-			w.Header().Set("Content-Length", strconv.Itoa(defaultGCSObjectMaxBytes+1))
+			w.Header().Set("Content-Length", strconv.FormatInt(DefaultGCSObjectMaxBytes+1, 10))
 			w.WriteHeader(http.StatusOK)
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
@@ -67,15 +78,81 @@ func TestNewGCSObjectFetcherDefaultSizeCapAndKeepAliveDrain(t *testing.T) {
 		defer cancel()
 		_, err = fetcher(ctx, "gs://bucket/oversize-header.json")
 		if err == nil {
-			t.Fatal("fetcher() error = nil, want oversize PermanentError")
+			t.Fatal("fetcher() error = nil, want non-permanent oversize error")
 		}
-		if !isPermanent(err) {
-			t.Fatalf("fetcher() error = %v (%T), want *PermanentError", err, err)
+		if isPermanent(err) {
+			t.Fatalf("fetcher() error = %v (%T), want non-permanent error so checkpoints do not skip recoverable records", err, err)
 		}
-		if !strings.Contains(err.Error(), "exceeds maximum size") {
-			t.Errorf("fetcher() error = %q, want message mentioning size limit", err.Error())
+		for _, want := range []string{
+			"gs://bucket/oversize-header.json",
+			"exceeds maximum size",
+			strconv.FormatInt(DefaultGCSObjectMaxBytes, 10),
+			strconv.FormatInt(DefaultGCSObjectMaxBytes+1, 10),
+			"-gcs-max-object-bytes",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("fetcher() error = %q, want substring %q", err.Error(), want)
+			}
 		}
 		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after client rejected oversize Content-Length")
+	})
+
+	t.Run("wires default 64 MiB boundary and 60s timeout into NewGCSObjectFetcher", func(t *testing.T) {
+		var observedRemaining time.Duration
+		var observedHasDeadline bool
+		var nextContentLength atomic.Int64
+		nextContentLength.Store(DefaultGCSObjectMaxBytes)
+
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if dl, ok := r.Context().Deadline(); ok {
+					observedHasDeadline = true
+					observedRemaining = time.Until(dl)
+				}
+				cl := nextContentLength.Load()
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Status:        "200 OK",
+					Header:        http.Header{"Content-Length": []string{strconv.FormatInt(cl, 10)}},
+					ContentLength: cl,
+					Body:          io.NopCloser(strings.NewReader("ok")),
+					Request:       r,
+				}, nil
+			}),
+		}
+
+		fetcher, cleanup, err := NewGCSObjectFetcher(
+			context.Background(),
+			option.WithHTTPClient(hc),
+			option.WithEndpoint("http://127.0.0.1:1"),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcher() error = %v", err)
+		}
+		defer cleanup()
+
+		got, err := fetcher(context.Background(), "gs://bucket/exact-default-cap.json")
+		if err != nil {
+			t.Fatalf("fetcher() at Content-Length == DefaultGCSObjectMaxBytes error = %v, want nil", err)
+		}
+		if string(got) != "ok" {
+			t.Fatalf("fetcher() = %q, want %q", string(got), "ok")
+		}
+		if !observedHasDeadline {
+			t.Fatal("NewGCSObjectFetcher request context missing deadline")
+		}
+		if observedRemaining < DefaultGCSObjectFetchTimeout-5*time.Second || observedRemaining > DefaultGCSObjectFetchTimeout+time.Second {
+			t.Fatalf("default request timeout remaining = %v, want near %v", observedRemaining, DefaultGCSObjectFetchTimeout)
+		}
+
+		nextContentLength.Store(DefaultGCSObjectMaxBytes + 1)
+		_, err = fetcher(context.Background(), "gs://bucket/over-default-cap.json")
+		if err == nil {
+			t.Fatal("fetcher() at Content-Length == DefaultGCSObjectMaxBytes+1 error = nil, want oversize error")
+		}
+		if isPermanent(err) {
+			t.Fatalf("fetcher() oversize error = %v, want non-permanent error", err)
+		}
 	})
 
 	t.Run("drains non-2xx error body for HTTP/1.1 keep-alive reuse", func(t *testing.T) {
@@ -187,9 +264,10 @@ func TestNewGCSObjectFetcherDefaultSizeCapAndKeepAliveDrain(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			5*time.Second,
 			drainCap,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -265,6 +343,7 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 					limit,
 					5*time.Second,
 					defaultGCSObjectErrorDrainBytes,
+					defaultGCSObjectErrorDrainTimeout,
 					option.WithEndpoint(srv.URL),
 					option.WithoutAuthentication(),
 				)
@@ -284,7 +363,7 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("chunked oversize payload at limit+1 fails with PermanentError", func(t *testing.T) {
+	t.Run("chunked oversize payload at limit+1 fails with non-permanent error", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			// Flushing forces chunked transfer encoding (Content-Length == -1).
@@ -302,6 +381,7 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 			limit,
 			5*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -312,17 +392,19 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 
 		_, err = fetcher(context.Background(), "gs://bucket/chunked-oversize.json")
 		if err == nil {
-			t.Fatal("fetcher() error = nil, want PermanentError for limit+1 bytes")
+			t.Fatal("fetcher() error = nil, want non-permanent error for limit+1 bytes")
 		}
-		if !isPermanent(err) {
-			t.Fatalf("fetcher() error = %v (%T), want *PermanentError", err, err)
+		if isPermanent(err) {
+			t.Fatalf("fetcher() error = %v (%T), want non-permanent error", err, err)
 		}
-		if !strings.Contains(err.Error(), "exceeds maximum size") {
-			t.Errorf("fetcher() error = %q, want size-limit error", err.Error())
+		for _, want := range []string{"gs://bucket/chunked-oversize.json", "exceeds maximum size", strconv.Itoa(limit), "-gcs-max-object-bytes"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("fetcher() error = %q, want substring %q", err.Error(), want)
+			}
 		}
 	})
 
-	t.Run("gzip-expanded oversize payload fails with PermanentError", func(t *testing.T) {
+	t.Run("gzip-expanded oversize payload fails with non-permanent error", func(t *testing.T) {
 		var compressed bytes.Buffer
 		gz := gzip.NewWriter(&compressed)
 		if _, err := gz.Write(bytes.Repeat([]byte("z"), limit+1)); err != nil {
@@ -348,6 +430,7 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 			limit,
 			5*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -358,10 +441,13 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 
 		_, err = fetcher(context.Background(), "gs://bucket/gzip-bomb.json")
 		if err == nil {
-			t.Fatal("fetcher() error = nil, want PermanentError for gzip-expanded oversize body")
+			t.Fatal("fetcher() error = nil, want non-permanent error for gzip-expanded oversize body")
 		}
-		if !isPermanent(err) {
-			t.Fatalf("fetcher() error = %v (%T), want *PermanentError", err, err)
+		if isPermanent(err) {
+			t.Fatalf("fetcher() error = %v (%T), want non-permanent error", err, err)
+		}
+		if !strings.Contains(err.Error(), "gs://bucket/gzip-bomb.json") || !strings.Contains(err.Error(), "-gcs-max-object-bytes") {
+			t.Errorf("fetcher() error = %q, want URI and -gcs-max-object-bytes hint", err.Error())
 		}
 	})
 
@@ -395,6 +481,7 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 			limit,
 			5*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -405,15 +492,181 @@ func TestGCSObjectFetcherSizeBoundaries(t *testing.T) {
 
 		_, err = fetcher(context.Background(), "gs://bucket/huge-stream.json")
 		if err == nil {
-			t.Fatal("fetcher() error = nil, want PermanentError")
+			t.Fatal("fetcher() error = nil, want non-permanent oversize error")
 		}
-		if !isPermanent(err) {
-			t.Fatalf("fetcher() error = %v (%T), want *PermanentError", err, err)
+		if isPermanent(err) {
+			t.Fatalf("fetcher() error = %v (%T), want non-permanent error", err, err)
+		}
+		if !strings.Contains(err.Error(), "-gcs-max-object-bytes") {
+			t.Errorf("fetcher() error = %q, want -gcs-max-object-bytes hint", err.Error())
 		}
 
 		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after client closed oversized stream")
 		if wrote := bytesWritten.Load(); wrote >= streamTarget {
 			t.Fatalf("server wrote entire %d-byte stream; client did not abort early", wrote)
+		}
+	})
+
+	t.Run("truncated 200 body returns non-permanent io.ErrUnexpectedEOF wrapped with URI", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = rw.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\npartial")
+			_ = rw.Flush()
+		}))
+		defer srv.Close()
+
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{MaxObjectBytes: 4096, FetchTimeout: 5 * time.Second},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = fetcher(context.Background(), "gs://bucket/truncated.json")
+		if err == nil {
+			t.Fatal("fetcher() error = nil, want io.ErrUnexpectedEOF")
+		}
+		if isPermanent(err) {
+			t.Fatalf("truncated body error = %v, want non-permanent error", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated body error = %v, want errors.Is(_, io.ErrUnexpectedEOF)", err)
+		}
+		if !strings.Contains(err.Error(), "gs://bucket/truncated.json") {
+			t.Errorf("truncated body error = %q, want URI context", err.Error())
+		}
+	})
+}
+
+func TestNewGCSObjectFetcherWithOptions(t *testing.T) {
+	t.Run("rejects invalid options", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts GCSObjectFetcherOptions
+			want string
+		}{
+			{
+				name: "negative_max_bytes",
+				opts: GCSObjectFetcherOptions{MaxObjectBytes: -1},
+				want: "invalid GCS max object bytes",
+			},
+			{
+				name: "min_int64_max_bytes",
+				opts: GCSObjectFetcherOptions{MaxObjectBytes: math.MinInt64},
+				want: "invalid GCS max object bytes",
+			},
+			{
+				name: "max_int64_max_bytes",
+				opts: GCSObjectFetcherOptions{MaxObjectBytes: math.MaxInt64},
+				want: "invalid GCS max object bytes",
+			},
+			{
+				name: "negative_timeout_ns",
+				opts: GCSObjectFetcherOptions{FetchTimeout: -time.Nanosecond},
+				want: "invalid GCS fetch timeout",
+			},
+			{
+				name: "negative_timeout_sec",
+				opts: GCSObjectFetcherOptions{FetchTimeout: -5 * time.Second},
+				want: "invalid GCS fetch timeout",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, cleanup, err := NewGCSObjectFetcherWithOptions(
+					context.Background(),
+					tc.opts,
+					option.WithEndpoint("http://127.0.0.1:1"),
+					option.WithoutAuthentication(),
+				)
+				if cleanup != nil {
+					cleanup()
+				}
+				if err == nil {
+					t.Fatalf("NewGCSObjectFetcherWithOptions(%+v) error = nil, want %q", tc.opts, tc.want)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("error = %q, want substring %q", err.Error(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("configurable FetchTimeout fails below stream duration and succeeds when raised", func(t *testing.T) {
+		const (
+			firstPart  = `{"part":1,`
+			secondPart = `"part":2}`
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, firstPart)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			timer := time.NewTimer(180 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+			}
+			_, _ = io.WriteString(w, secondPart)
+		}))
+		defer srv.Close()
+
+		shortFetcher, shortCleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 70 * time.Millisecond},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("short NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer shortCleanup()
+
+		_, err = shortFetcher(context.Background(), "gs://bucket/slow.json")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short timeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if isPermanent(err) {
+			t.Fatalf("short timeout error = %v, want non-permanent error", err)
+		}
+		for _, want := range []string{"gs://bucket/slow.json", "70ms"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("short timeout error = %q, want substring %q", err.Error(), want)
+			}
+		}
+
+		longFetcher, longCleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 2 * time.Second},
+			option.WithEndpoint(srv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("long NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer longCleanup()
+
+		got, err := longFetcher(context.Background(), "gs://bucket/slow.json")
+		if err != nil {
+			t.Fatalf("raised timeout fetcher() error = %v, want nil", err)
+		}
+		if string(got) != firstPart+secondPart {
+			t.Fatalf("raised timeout payload = %q, want %q", string(got), firstPart+secondPart)
 		}
 	})
 }
@@ -437,9 +690,10 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			120*time.Millisecond,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -456,6 +710,11 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		}
 		if isPermanent(err) {
 			t.Fatalf("timeout error = %v, must be retryable (non-PermanentError)", err)
+		}
+		for _, want := range []string{"gs://bucket/stalled-headers.json", "120ms"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("timeout error = %q, want substring %q", err.Error(), want)
+			}
 		}
 		if elapsed > time.Second {
 			t.Errorf("fetch took %v, want prompt timeout near 120ms", elapsed)
@@ -483,9 +742,10 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			120*time.Millisecond,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -501,6 +761,11 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		if isPermanent(err) {
 			t.Fatalf("mid-body timeout error = %v, must be retryable (non-PermanentError)", err)
 		}
+		for _, want := range []string{"gs://bucket/stalled-body.json", "120ms"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("mid-body timeout error = %q, want substring %q", err.Error(), want)
+			}
+		}
 		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after mid-body timeout")
 	})
 
@@ -514,9 +779,10 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			10*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -534,18 +800,51 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("fetcher() error = %v, want context.DeadlineExceeded", err)
 		}
+		if !strings.Contains(err.Error(), "gs://bucket/caller-deadline.json") {
+			t.Errorf("caller deadline error = %q, want URI context", err.Error())
+		}
+		if strings.Contains(err.Error(), "10s") {
+			t.Errorf("caller deadline error = %q, must not attribute caller deadline to 10s per-object timeout", err.Error())
+		}
 		if elapsed > 3*time.Second {
 			t.Errorf("fetch took %v, expected caller's 100ms deadline to fire before 10s per-object timeout", elapsed)
 		}
 		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after caller deadline")
 	})
 
+	t.Run("canceled caller context wraps context.Canceled with URI", func(t *testing.T) {
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 5 * time.Second},
+			option.WithEndpoint("http://127.0.0.1:1"),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = fetcher(canceledCtx, "gs://bucket/canceled.json")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled context error = %v, want context.Canceled", err)
+		}
+		if isPermanent(err) {
+			t.Fatalf("canceled context error = %v, want non-permanent error", err)
+		}
+		if !strings.Contains(err.Error(), "gs://bucket/canceled.json") {
+			t.Errorf("canceled context error = %q, want URI context", err.Error())
+		}
+	})
+
 	t.Run("nil request context returns error without panicking", func(t *testing.T) {
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			5*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint("http://127.0.0.1:1"),
 			option.WithoutAuthentication(),
 		)
@@ -582,9 +881,10 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 
 				fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 					context.Background(),
-					defaultGCSObjectMaxBytes,
+					DefaultGCSObjectMaxBytes,
 					5*time.Second,
 					defaultGCSObjectErrorDrainBytes,
+					defaultGCSObjectErrorDrainTimeout,
 					option.WithEndpoint(srv.URL),
 					option.WithoutAuthentication(),
 				)
@@ -637,9 +937,10 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
+			DefaultGCSObjectMaxBytes,
 			5*time.Second,
 			drainCap,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -661,56 +962,70 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		}
 	})
 
-	t.Run("stalled non-2xx error body unblocks on per-object timeout", func(t *testing.T) {
-		handlerDone := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer close(handlerDone)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("partial-error"))
-			if flusher, ok := w.(http.Flusher); ok {
-				flusher.Flush()
-			}
-			timer := time.NewTimer(1500 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-r.Context().Done():
-			case <-timer.C:
-			}
-		}))
-		defer srv.Close()
+	t.Run("stalled non-2xx error body unblocks on short drain timeout well before fetch timeout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			contentLength string
+		}{
+			{name: "chunked"},
+			{name: "bounded_content_length", contentLength: "4096"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handlerDone := make(chan struct{})
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer close(handlerDone)
+					if tc.contentLength != "" {
+						w.Header().Set("Content-Length", tc.contentLength)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("partial-error"))
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					timer := time.NewTimer(4 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-r.Context().Done():
+					case <-timer.C:
+					}
+				}))
+				defer srv.Close()
 
-		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
-			context.Background(),
-			defaultGCSObjectMaxBytes,
-			120*time.Millisecond,
-			defaultGCSObjectErrorDrainBytes,
-			option.WithEndpoint(srv.URL),
-			option.WithoutAuthentication(),
-		)
-		if err != nil {
-			t.Fatalf("newGCSObjectFetcherWithLimits() error = %v", err)
-		}
-		defer cleanup()
+				fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
+					context.Background(),
+					DefaultGCSObjectMaxBytes,
+					5*time.Second,
+					defaultGCSObjectErrorDrainBytes,
+					80*time.Millisecond,
+					option.WithEndpoint(srv.URL),
+					option.WithoutAuthentication(),
+				)
+				if err != nil {
+					t.Fatalf("newGCSObjectFetcherWithLimits() error = %v", err)
+				}
+				defer cleanup()
 
-		start := time.Now()
-		_, err = fetcher(context.Background(), "gs://bucket/stalled-err.json")
-		elapsed := time.Since(start)
-		if err == nil {
-			t.Fatal("fetcher() error = nil, want HTTP 503 error")
+				start := time.Now()
+				_, err = fetcher(context.Background(), "gs://bucket/stalled-err.json")
+				elapsed := time.Since(start)
+				if err == nil {
+					t.Fatal("fetcher() error = nil, want HTTP 503 error")
+				}
+				if isPermanent(err) {
+					t.Fatalf("HTTP 503 error = %v, want retryable error", err)
+				}
+				if !strings.Contains(err.Error(), "HTTP 503") {
+					t.Errorf("fetcher() error = %q, want HTTP 503 status error", err.Error())
+				}
+				if elapsed > 2*time.Second {
+					t.Errorf("stalled error drain took %v, want short drain timeout (~80ms) well before 5s fetch timeout", elapsed)
+				}
+				waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after stalled error drain timeout")
+			})
 		}
-		if isPermanent(err) {
-			t.Fatalf("HTTP 503 error = %v, want retryable error", err)
-		}
-		if !strings.Contains(err.Error(), "HTTP 503") {
-			t.Errorf("fetcher() error = %q, want HTTP 503 status error", err.Error())
-		}
-		if elapsed > time.Second {
-			t.Errorf("stalled error drain took %v, want prompt timeout near 120ms", elapsed)
-		}
-		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after stalled error drain timeout")
 	})
 
-	t.Run("stalled 404 error body remains PermanentError after drain timeout", func(t *testing.T) {
+	t.Run("stalled 404 error body remains PermanentError after short drain timeout", func(t *testing.T) {
 		handlerDone := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer close(handlerDone)
@@ -719,7 +1034,7 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 			if flusher, ok := w.(http.Flusher); ok {
 				flusher.Flush()
 			}
-			timer := time.NewTimer(1500 * time.Millisecond)
+			timer := time.NewTimer(4 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-r.Context().Done():
@@ -730,9 +1045,10 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
-			defaultGCSObjectMaxBytes,
-			120*time.Millisecond,
+			DefaultGCSObjectMaxBytes,
+			5*time.Second,
 			defaultGCSObjectErrorDrainBytes,
+			80*time.Millisecond,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -753,8 +1069,8 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		if !strings.Contains(err.Error(), "HTTP 404") {
 			t.Errorf("fetcher() error = %q, want HTTP 404 status error", err.Error())
 		}
-		if elapsed > time.Second {
-			t.Errorf("stalled 404 drain took %v, want prompt timeout near 120ms", elapsed)
+		if elapsed > 2*time.Second {
+			t.Errorf("stalled 404 drain took %v, want short drain timeout (~80ms) well before 5s fetch timeout", elapsed)
 		}
 		waitForDone(t, handlerDone, 5*time.Second, "server handler did not exit after stalled 404 drain timeout")
 	})
@@ -767,7 +1083,7 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/oversize.json"):
-				w.Header().Set("Content-Length", strconv.Itoa(defaultGCSObjectMaxBytes+1))
+				w.Header().Set("Content-Length", strconv.FormatInt(DefaultGCSObjectMaxBytes+1, 10))
 				w.WriteHeader(http.StatusOK)
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
@@ -806,16 +1122,18 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 			0,
 			0,
 			0,
+			0,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
 		if err != nil {
-			t.Fatalf("newGCSObjectFetcherWithLimits(0, 0, 0) error = %v", err)
+			t.Fatalf("newGCSObjectFetcherWithLimits(0, 0, 0, 0) error = %v", err)
 		}
 		defer cleanup()
 
-		// Exercise errorDrainBytes <= 0 fallback: explicit drain must read
-		// the delayed tail so the subsequent 200 OK reuses the TCP connection.
+		// Exercise errorDrainBytes <= 0 and errorDrainTimeout <= 0 fallbacks:
+		// explicit drain must read the delayed tail so the subsequent 200 OK
+		// reuses the TCP connection.
 		if _, err := fetcher(context.Background(), "gs://bucket/delayed-err.json"); err == nil {
 			t.Fatal("delayed-err fetch error = nil, want HTTP 500 error")
 		}
@@ -833,8 +1151,8 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = fetcher(ctx, "gs://bucket/oversize.json")
-		if !isPermanent(err) {
-			t.Fatalf("oversize fetch error = %v, want *PermanentError from default cap", err)
+		if err == nil || isPermanent(err) || !strings.Contains(err.Error(), "-gcs-max-object-bytes") {
+			t.Fatalf("oversize fetch error = %v, want non-permanent error from default cap", err)
 		}
 	})
 
@@ -846,7 +1164,7 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case strings.HasSuffix(r.URL.Path, "/oversize.json"):
-				w.Header().Set("Content-Length", strconv.Itoa(defaultGCSObjectMaxBytes+1))
+				w.Header().Set("Content-Length", strconv.FormatInt(DefaultGCSObjectMaxBytes+1, 10))
 				w.WriteHeader(http.StatusOK)
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
@@ -885,6 +1203,7 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 			math.MaxInt64,
 			5*time.Second,
 			math.MaxInt64,
+			defaultGCSObjectErrorDrainTimeout,
 			option.WithEndpoint(srv.URL),
 			option.WithoutAuthentication(),
 		)
@@ -910,60 +1229,47 @@ func TestGCSObjectFetcherNon2xxClassificationAndBoundedDrain(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_, err = fetcher(ctx, "gs://bucket/oversize.json")
-		if !isPermanent(err) {
-			t.Fatalf("oversize fetch error = %v, want *PermanentError from default cap", err)
+		if err == nil || isPermanent(err) || !strings.Contains(err.Error(), "-gcs-max-object-bytes") {
+			t.Fatalf("oversize fetch error = %v, want non-permanent error from default cap", err)
 		}
 	})
 }
 
-func TestReplayAdvancesCheckpointPastOversizeGCSObject(t *testing.T) {
-	goodSpan := sampleSpanJSON(t, "after-oversize-span")
-	const limit = 2048
-	if len(goodSpan) > limit {
-		t.Fatalf("test setup: sample span length %d exceeds limit %d", len(goodSpan), limit)
+func TestReplayPreservesCheckpointOnOversizeGCSObjectAndRecovers(t *testing.T) {
+	largeSpanName := "oversize-recoverable-" + strings.Repeat("x", 1024)
+	largeSpan := sampleSpanJSON(t, largeSpanName)
+	smallSpan := sampleSpanJSON(t, "small-after-large")
+	smallCap := int64(len(smallSpan) + 64)
+	if int64(len(largeSpan)) <= smallCap {
+		t.Fatalf("test setup: largeSpan (%d) must exceed smallCap (%d)", len(largeSpan), smallCap)
 	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/storage/v1/b/q-bucket/o/oversize.json":
+		case "/storage/v1/b/q-bucket/o/large.json":
+			w.Header().Set("Content-Length", strconv.Itoa(len(largeSpan)))
 			w.WriteHeader(http.StatusOK)
-			flusher, _ := w.(http.Flusher)
-			_, _ = w.Write(bytes.Repeat([]byte("{"), limit+16))
-			if flusher != nil {
-				flusher.Flush()
-			}
-		case "/storage/v1/b/q-bucket/o/good.json":
+			_, _ = io.WriteString(w, largeSpan)
+		case "/storage/v1/b/q-bucket/o/small.json":
+			w.Header().Set("Content-Length", strconv.Itoa(len(smallSpan)))
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, goodSpan)
+			_, _ = io.WriteString(w, smallSpan)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
-		context.Background(),
-		limit,
-		5*time.Second,
-		defaultGCSObjectErrorDrainBytes,
-		option.WithEndpoint(srv.URL),
-		option.WithoutAuthentication(),
-	)
-	if err != nil {
-		t.Fatalf("newGCSObjectFetcherWithLimits() error = %v", err)
-	}
-	defer cleanup()
-
 	records := []Record{
 		{
 			IngestTime: "2026-10-11T12:00:00Z",
 			Signal:     "spans",
-			PayloadRef: &ObjectRef{URI: "gs://q-bucket/oversize.json"},
+			PayloadRef: &ObjectRef{URI: "gs://q-bucket/large.json"},
 		},
 		{
 			IngestTime: "2026-10-11T12:00:01Z",
 			Signal:     "spans",
-			PayloadRef: &ObjectRef{URI: "gs://q-bucket/good.json"},
+			PayloadRef: &ObjectRef{URI: "gs://q-bucket/small.json"},
 		},
 	}
 	input, err := json.Marshal(records)
@@ -972,39 +1278,99 @@ func TestReplayAdvancesCheckpointPastOversizeGCSObject(t *testing.T) {
 	}
 
 	ckptPath := filepath.Join(t.TempDir(), "replay.ckpt")
-	sink := NewMemorySink()
-	opts := Options{
-		ObjectFetcher: fetcher,
+	fetcherSmall, cleanupSmall, err := NewGCSObjectFetcherWithOptions(
+		context.Background(),
+		GCSObjectFetcherOptions{MaxObjectBytes: smallCap, FetchTimeout: 5 * time.Second},
+		option.WithEndpoint(srv.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("small NewGCSObjectFetcherWithOptions() error = %v", err)
+	}
+	defer cleanupSmall()
+
+	sink1 := NewMemorySink()
+	sum1, err1 := Replay(context.Background(), bytes.NewReader(input), sink1, Options{
+		ObjectFetcher: fetcherSmall,
 		Checkpoint: &CheckpointConfig{
 			Path:   ckptPath,
-			Source: "test:oversize-gcs",
+			Source: "test:oversize-gcs-recovery",
 		},
+	})
+	if err1 == nil {
+		t.Fatal("run 1 Replay() error = nil, want non-permanent oversize error")
+	}
+	if isPermanent(err1) {
+		t.Fatalf("run 1 Replay() error = %v, must not be *PermanentError", err1)
+	}
+	for _, want := range []string{"gs://q-bucket/large.json", strconv.FormatInt(smallCap, 10), "-gcs-max-object-bytes"} {
+		if !strings.Contains(err1.Error(), want) {
+			t.Errorf("run 1 Replay() error = %q, want substring %q", err1.Error(), want)
+		}
+	}
+	if sum1.FailedUnmarshal != 1 {
+		t.Errorf("run 1 Summary.FailedUnmarshal = %d, want 1", sum1.FailedUnmarshal)
+	}
+	if sum1.ReplayedSpans != 0 {
+		t.Errorf("run 1 Summary.ReplayedSpans = %d, want 0 (must stop without advancing past oversize record)", sum1.ReplayedSpans)
 	}
 
-	sum, err := Replay(context.Background(), bytes.NewReader(input), sink, opts)
-	if err == nil {
-		t.Fatal("Replay() error = nil, want error recording oversize GCS object failure")
+	// Resuming with the same checkpoint and a raised MaxObjectBytes must replay
+	// both records with zero data loss.
+	fetcherLarge, cleanupLarge, err := NewGCSObjectFetcherWithOptions(
+		context.Background(),
+		GCSObjectFetcherOptions{MaxObjectBytes: int64(len(largeSpan)), FetchTimeout: 5 * time.Second},
+		option.WithEndpoint(srv.URL),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("large NewGCSObjectFetcherWithOptions() error = %v", err)
 	}
-	if !isPermanent(err) {
-		t.Fatalf("Replay() error = %v, want joined *PermanentError", err)
-	}
-	if sum.FailedUnmarshal != 1 {
-		t.Errorf("Summary.FailedUnmarshal = %d, want 1", sum.FailedUnmarshal)
-	}
-	if sum.ReplayedSpans != 1 {
-		t.Errorf("Summary.ReplayedSpans = %d, want 1 (checkpoint must advance past oversize poison object)", sum.ReplayedSpans)
-	}
+	defer cleanupLarge()
 
-	// Resuming with the same checkpoint must skip both handled records.
 	sink2 := NewMemorySink()
-	sum2, err2 := Replay(context.Background(), bytes.NewReader(input), sink2, opts)
+	sum2, err2 := Replay(context.Background(), bytes.NewReader(input), sink2, Options{
+		ObjectFetcher: fetcherLarge,
+		Checkpoint: &CheckpointConfig{
+			Path:   ckptPath,
+			Source: "test:oversize-gcs-recovery",
+		},
+	})
 	if err2 != nil {
-		t.Fatalf("resumed Replay() error = %v, want nil", err2)
+		t.Fatalf("run 2 Replay() error = %v, want nil after raising MaxObjectBytes", err2)
 	}
-	if sum2.SkippedCheckpointed != 2 {
-		t.Errorf("resumed Summary.SkippedCheckpointed = %d, want 2", sum2.SkippedCheckpointed)
+	if sum2.SkippedCheckpointed != 0 || sum2.FailedUnmarshal != 0 || sum2.ReplayedSpans != 2 {
+		t.Errorf("run 2 Summary = %+v, want SkippedCheckpointed=0 FailedUnmarshal=0 ReplayedSpans=2", sum2)
 	}
-	if sum2.ReplayedSpans != 0 || sum2.FailedUnmarshal != 0 {
-		t.Errorf("resumed Summary = %+v, want 0 replayed and 0 failed", sum2)
+	var gotNames []string
+	for _, tr := range sink2.Traces {
+		for i := range tr.ResourceSpans().Len() {
+			rs := tr.ResourceSpans().At(i)
+			for j := range rs.ScopeSpans().Len() {
+				ss := rs.ScopeSpans().At(j)
+				for k := range ss.Spans().Len() {
+					gotNames = append(gotNames, ss.Spans().At(k).Name())
+				}
+			}
+		}
+	}
+	if len(gotNames) != 2 || gotNames[0] != largeSpanName || gotNames[1] != "small-after-large" {
+		t.Fatalf("run 2 replayed span names = %v, want [%q %q]", gotNames, largeSpanName, "small-after-large")
+	}
+
+	// A third run with the same checkpoint must now skip both recovered records.
+	sink3 := NewMemorySink()
+	sum3, err3 := Replay(context.Background(), bytes.NewReader(input), sink3, Options{
+		ObjectFetcher: fetcherLarge,
+		Checkpoint: &CheckpointConfig{
+			Path:   ckptPath,
+			Source: "test:oversize-gcs-recovery",
+		},
+	})
+	if err3 != nil {
+		t.Fatalf("run 3 Replay() error = %v, want nil", err3)
+	}
+	if sum3.SkippedCheckpointed != 2 || sum3.ReplayedSpans != 0 || sum3.FailedUnmarshal != 0 {
+		t.Errorf("run 3 Summary = %+v, want SkippedCheckpointed=2 ReplayedSpans=0 FailedUnmarshal=0", sum3)
 	}
 }

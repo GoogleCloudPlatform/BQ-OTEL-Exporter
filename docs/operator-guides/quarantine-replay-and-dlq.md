@@ -17,6 +17,8 @@ OTLP/HTTP or OTLP/gRPC receiver.
 | `-since` | string | `""` | Optional inclusive lower bound on ingest_time (RFC3339). |
 | `-until` | string | `""` | Optional inclusive upper bound on ingest_time (RFC3339). |
 | `-fetch-gcs` | bool | `false` | Fetch offloaded `payload_ref` objects from `gs://` when `raw_payload` is empty. |
+| `-gcs-max-object-bytes` | int64 | `67108864` (64 MiB) | Maximum GCS object size in bytes fetched by `-fetch-gcs` (must be positive and less than `math.MaxInt64`; needs `-fetch-gcs`). Matches the exporter's default `offload.max_object_bytes`. Exceeding this limit fails non-permanently without advancing `-checkpoint-file` so rerunning with a higher value recovers the record. |
+| `-gcs-fetch-timeout` | duration | `1m0s` (60s) | Per-object timeout for GCS downloads performed by `-fetch-gcs` (must be positive; needs `-fetch-gcs`). |
 | `-dry-run` | bool | `false` | Validate and count matching records without emitting output. |
 | `-bq-project` | string | `""` | Read rows straight from BigQuery instead of `-input`: the project that holds `-bq-dataset` and runs the query job. |
 | `-bq-dataset` | string | `""` | BigQuery dataset that holds the quarantine table (with `-bq-project`). |
@@ -180,6 +182,16 @@ bq-quarantine-replay \
   -fetch-gcs \
   -output=/tmp/replay.jsonl
 ```
+
+By default, `-fetch-gcs` bounds each GCS download to `67108864` bytes (64 MiB,
+matching the exporter's default `offload.max_object_bytes`) and a `1m0s` (60s)
+per-object timeout. If your Collector ran with a larger
+`offload.max_object_bytes` or downloads over a slower link, pass
+`-gcs-max-object-bytes` and `-gcs-fetch-timeout` alongside `-fetch-gcs`. When a
+downloaded object exceeds `-gcs-max-object-bytes`, replay treats the error as
+non-permanent and stops without advancing `-checkpoint-file`, so you can raise
+`-gcs-max-object-bytes` and rerun with the same checkpoint file to recover the
+record without data loss.
 
 ### Replaying Pseudonymized Records
 
