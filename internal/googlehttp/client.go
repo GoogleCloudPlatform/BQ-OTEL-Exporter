@@ -50,12 +50,29 @@ var detectDefaultCredentials = credentials.DetectDefault
 // any token exchange and is returned unchanged by every credential method.
 type CredentialsPolicy func(credType credentials.CredType, data []byte) error
 
+// ImpersonationResponseHeaderTimeout bounds stalled IAM Credentials response
+// headers on impersonation HTTP clients.
+const ImpersonationResponseHeaderTimeout = 30 * time.Second
+
+// ImpersonationClientTimeout bounds end-to-end IAM Credentials token exchange
+// requests on impersonation HTTP clients. Because http.Client.Timeout spans the
+// full RoundTrip, this 60s budget also bounds nested source-token minting
+// (including executable-sourced external_account ADC, which can configure
+// timeout_millis up to 120s).
+const ImpersonationClientTimeout = 60 * time.Second
+
+func refuseRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func newBase() (*http.Transport, error) {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return nil, errors.New("default HTTP transport is not configurable")
 	}
-	return base.Clone(), nil
+	cloned := base.Clone()
+	EnsureTransportTLS12Floor(cloned)
+	return cloned, nil
 }
 
 // Credentials owns ordinary token pools and drains certificate-specific
@@ -124,7 +141,14 @@ func credentialsForUniverse(
 			detect.TokenURL = credentials.GoogleMTLSTokenURL
 		}
 	}
-	detect.Client = &http.Client{Transport: base, Timeout: 30 * time.Second}
+	detect.Client = &http.Client{
+		Transport: base,
+		Timeout:   30 * time.Second,
+		// Refuse redirects so source-token exchange and impersonated_service_account
+		// ADC never replay credentials or request bodies cross-origin (matching
+		// cloud.google.com/go/auth DisableRedirects).
+		CheckRedirect: refuseRedirects,
+	}
 	// Keep refreshes on the RPC context so shutdown can cancel all token
 	// requests before closing the pool, including refreshes of stale tokens.
 	detect.DisableAsyncRefresh = true
@@ -427,9 +451,12 @@ type withTLSConfig struct {
 }
 
 // WithTLSConfig configures the TLS client settings applied to the owned base
-// *http.Transport created by NewClient (and applied via ApplyTLSConfig). The
-// supplied config is cloned defensively so subsequent caller mutations do not
-// affect the transport. A nil tlsCfg is a no-op.
+// *http.Transport created by NewClient and NewImpersonationClient (and applied
+// via ApplyTLSConfig). The supplied config is cloned defensively with a minimum
+// TLS 1.2 floor (MinVersion below TLS 1.2 is clamped to TLS 1.2, higher
+// minimums such as TLS 1.3 are preserved, and MaxVersion below TLS 1.2 fails
+// closed on handshake) so subsequent caller mutations do not affect the
+// transport. A nil tlsCfg is a no-op.
 func WithTLSConfig(tlsCfg *tls.Config) option.ClientOption {
 	if tlsCfg == nil {
 		return &withTLSConfig{}
@@ -460,6 +487,17 @@ func cloneTLSConfigWithFloor(cfg *tls.Config) *tls.Config {
 	return cloned
 }
 
+// EnsureTransportTLS12Floor ensures base.TLSClientConfig is non-nil and has
+// MinVersion clamped to at least tls.VersionTLS12 without mutating any
+// caller-owned *tls.Config. Higher minimums such as tls.VersionTLS13 and any
+// configured MaxVersion are preserved.
+func EnsureTransportTLS12Floor(base *http.Transport) {
+	if base == nil {
+		return
+	}
+	base.TLSClientConfig = cloneTLSConfigWithFloor(base.TLSClientConfig)
+}
+
 // ApplyTLSConfig applies the last non-nil WithTLSConfig option in opts to
 // base.TLSClientConfig using a defensive clone, enforcing a minimum floor of
 // tls.VersionTLS12 while preserving any higher caller-configured minimum
@@ -484,9 +522,39 @@ func ApplyTLSConfig(base *http.Transport, opts []option.ClientOption) {
 }
 
 // NewClient creates an API client and returns its endpoint and pool cleanup.
-// It also owns ADC token transport when options only configure the API.
-// Explicit credentials and HTTP clients retain their caller-owned lifetime.
+// It also owns ADC token transport when options only configure the API. For
+// owned clients (when option.WithHTTPClient is not supplied), it enforces an
+// explicit TLS 1.2 minimum floor on the base transport and refuses HTTP
+// redirects (http.ErrUseLastResponse) without setting a whole-request timeout.
+// Explicit credentials and option.WithHTTPClient clients retain their
+// caller-owned lifetime and configuration.
 func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
+	return newClientWithOptions(ctx, scopes, 0, 0, opts...)
+}
+
+// NewImpersonationClient creates an API HTTP client hardened for IAM
+// Credentials service-account impersonation calls. For owned clients (when
+// option.WithHTTPClient is not supplied), it enforces NewClient's explicit
+// TLS 1.2 minimum floor and redirect refusal, bounds stalled response headers
+// to ImpersonationResponseHeaderTimeout (preserving any positive
+// ResponseHeaderTimeout already configured on the base transport), and bounds
+// end-to-end requests to ImpersonationClientTimeout. When option.WithHTTPClient
+// is supplied, it returns a shallow copy of the caller's client without
+// mutating the caller or its transport, adding redirect refusal if
+// CheckRedirect is nil and ImpersonationClientTimeout if Timeout is not
+// positive (positive caller timeouts, custom CheckRedirect callbacks, and
+// caller-configured transports are preserved).
+func NewImpersonationClient(ctx context.Context, scopes []string, opts ...option.ClientOption) (*http.Client, string, func(), error) {
+	return newClientWithOptions(ctx, scopes, ImpersonationResponseHeaderTimeout, ImpersonationClientTimeout, opts...)
+}
+
+func newClientWithOptions(
+	ctx context.Context,
+	scopes []string,
+	responseHeaderTimeout time.Duration,
+	clientTimeout time.Duration,
+	opts ...option.ClientOption,
+) (*http.Client, string, func(), error) {
 	for _, opt := range opts {
 		if typ := reflect.TypeOf(opt); typ != nil && typ.Name() == "withHTTPClient" {
 			if extractTLSConfig(opts) != nil {
@@ -494,6 +562,9 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 			}
 			// A supplied client and its pools belong to the caller.
 			client, endpoint, err := htransport.NewClient(ctx, opts...)
+			if err == nil && clientTimeout > 0 {
+				client = hardenImpersonationHTTPClient(client, clientTimeout)
+			}
 			return client, endpoint, func() {}, err
 		}
 	}
@@ -521,6 +592,9 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		closeAuth()
 		return nil, "", nil, err
 	}
+	if responseHeaderTimeout > 0 && base.ResponseHeaderTimeout <= 0 {
+		base.ResponseHeaderTimeout = responseHeaderTimeout
+	}
 	cleanup := func() {
 		base.CloseIdleConnections()
 		closeAuth()
@@ -538,7 +612,13 @@ func NewClient(ctx context.Context, scopes []string, opts ...option.ClientOption
 		cleanup()
 		return nil, "", nil, err
 	}
-	client := &http.Client{Transport: rt}
+	client := &http.Client{
+		Transport: rt,
+		Timeout:   clientTimeout,
+		// Refuse redirects so authTransport never re-sends bearer tokens to a
+		// redirect target (matching cloud.google.com/go/auth DisableRedirects).
+		CheckRedirect: refuseRedirects,
+	}
 	// Resolve the endpoint using the complete, already-validated options. Only
 	// the HTTP client is replaced. Skip the second validation because adding that
 	// client conflicts with options (such as certificate sources or quota project)
