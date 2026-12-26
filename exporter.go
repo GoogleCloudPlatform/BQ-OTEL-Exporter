@@ -990,7 +990,7 @@ func (e *signalExporter) authenticationOptions(
 			if e.hasExplicitEndpointClientCert() {
 				sourceOpts = append(sourceOpts, googlehttp.WithoutAmbientClientCert())
 			}
-			client, base, err := newBigQueryHTTPClient(ctx, sourceOpts...)
+			client, base, err := newImpersonationHTTPClient(ctx, sourceOpts...)
 			if err != nil {
 				return nil, err
 			}
