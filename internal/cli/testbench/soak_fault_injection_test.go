@@ -2388,7 +2388,7 @@ func TestAddTelemetrySnapshotDoesNotAliasMaps(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	awaitTestbenchWaitGroup(t, &wg, 5*time.Second, "addTelemetrySnapshot concurrent readers")
 }
 
 func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
@@ -2398,7 +2398,7 @@ func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("grpc.NewClient: %v", err)
 	}
-	defer func() { _ = dummyConn.Close() }()
+	t.Cleanup(func() { _ = dummyConn.Close() })
 
 	h := &collectorRuntimeHandle{conn: dummyConn}
 	h.inflightCond = sync.NewCond(&h.inflightMu)
@@ -2427,8 +2427,17 @@ func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 	}
 
 	// Completing the inflight RPC wakes waitInflightRPCs promptly well before the timeout.
+	// Intentional brief delay lets waitInflightRPCs enter Cond.Wait before endRPC fires.
+	var endWg sync.WaitGroup
+	endWg.Add(1)
+	t.Cleanup(func() {
+		drainTestbenchWaitGroup(t, &endWg, 5*time.Second, "delayed endRPC wakeup goroutine")
+	})
 	go func() {
-		time.Sleep(10 * time.Millisecond)
+		defer endWg.Done()
+		if !waitTestbenchDelay(t.Context(), 10*time.Millisecond) {
+			return
+		}
 		h.endRPC()
 	}()
 	startDrain := time.Now()
@@ -2436,6 +2445,7 @@ func TestWaitInflightRPCsTimeoutAndDrainWakeup(t *testing.T) {
 	if elapsed := time.Since(startDrain); elapsed > 2*time.Second {
 		t.Fatalf("waitInflightRPCs did not wake promptly after endRPC (elapsed %v)", elapsed)
 	}
+	awaitTestbenchWaitGroup(t, &endWg, 5*time.Second, "delayed endRPC wakeup goroutine")
 	h.inflightMu.Lock()
 	rem := h.inflightRPCs
 	h.inflightMu.Unlock()
@@ -3093,8 +3103,11 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 	start := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
 	var fired atomic.Int64
 	r := newFaultScheduleRunner(sched, faultScheduleCallbacks{
-		onWrite429: func(context.Context) (bool, error) {
-			time.Sleep(5 * time.Millisecond)
+		onWrite429: func(ctx context.Context) (bool, error) {
+			// Intentional contention hold so concurrent AdvanceTo callers overlap on the lock.
+			if !waitTestbenchDelay(ctx, 5*time.Millisecond) {
+				return false, ctx.Err()
+			}
 			fired.Add(1)
 			return true, nil
 		},
@@ -3102,9 +3115,12 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 
 	startCh := make(chan struct{})
 	releaseStart := sync.OnceFunc(func() { close(startCh) })
-	defer releaseStart()
 	var ready sync.WaitGroup
 	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		releaseStart()
+		drainTestbenchWaitGroup(t, &wg, 5*time.Second, "concurrent AdvanceTo workers")
+	})
 	const workers = 8
 	ready.Add(workers)
 	for range workers {
@@ -3120,9 +3136,9 @@ func TestFaultScheduleRunnerConcurrentAdvanceToSerializesCallbacks(t *testing.T)
 			r.AdvanceTo(t.Context(), start, start.Add(1500*time.Millisecond))
 		}()
 	}
-	ready.Wait()
+	awaitTestbenchWaitGroup(t, &ready, 5*time.Second, "concurrent AdvanceTo workers ready")
 	releaseStart()
-	wg.Wait()
+	awaitTestbenchWaitGroup(t, &wg, 5*time.Second, "concurrent AdvanceTo workers")
 
 	if got := fired.Load(); got != 1 {
 		t.Fatalf("concurrent AdvanceTo fired write_429 %d times, want exactly 1", got)
@@ -4230,7 +4246,7 @@ func TestCollectorRollingRestartRealProcFDAndGoroutineBaseline(t *testing.T) {
 			_ = c.Close()
 		}
 		backendConnsMu.Unlock()
-		backendWg.Wait()
+		drainTestbenchWaitGroup(t, &backendWg, 5*time.Second, "lazy backend accept loop")
 	})
 
 	runRealProcCase := func(
@@ -4819,7 +4835,7 @@ func TestFakeCollectorHelperLeakedFilesConcurrentExportAndClose(t *testing.T) {
 			defer wg.Done()
 			helper.closeLeakedFiles()
 		}()
-		wg.Wait()
+		awaitTestbenchWaitGroup(t, &wg, 5*time.Second, "concurrent fake collector export and close")
 		helper.closeLeakedFiles()
 	}
 }
@@ -4848,6 +4864,23 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 		return h, metricsAddr, doneCh
 	}
 
+	startWarmRebaseline := func(t *testing.T, h *collectorRuntimeHandle, metricsAddr string, doneCh <-chan struct{}, settle time.Duration) {
+		t.Helper()
+		warmCtx, warmCancel := context.WithCancel(t.Context())
+		stopIdleCh := make(chan struct{})
+		h.warmCancel = warmCancel
+		h.stopIdleCh = stopIdleCh
+		h.warmWg.Add(1)
+		t.Cleanup(func() {
+			warmCancel()
+			drainTestbenchWaitGroup(t, &h.warmWg, 5*time.Second, "warm rebaseline goroutine")
+		})
+		go h.runWarmRebaseline(
+			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
+			settle, collectorBatchWaitConfig{}, h.readFDs,
+		)
+	}
+
 	t.Run("export_wait_budget_expires_without_activity_retains_eager_baseline", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -4859,20 +4892,12 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"go_goroutines 95\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		h.mu.RLock()
 		gotFD, gotG := h.fdBefore, h.goroutinesBefore
@@ -4904,7 +4929,7 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"go_goroutines 50\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) {
 			if scrapes.Load() <= 3 {
@@ -4913,16 +4938,8 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 			return 25, true
 		})
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		h.mu.RLock()
 		gotFD, gotG := h.fdBefore, h.goroutinesBefore
@@ -4952,20 +4969,12 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					tc.queue, tc.inflight,
 				)
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 
 			h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 80, true })
 			h.postRestartBatches.Store(1)
-			warmCtx, warmCancel := context.WithCancel(t.Context())
-			stopIdleCh := make(chan struct{})
-			h.warmCancel = warmCancel
-			h.stopIdleCh = stopIdleCh
-			h.warmWg.Add(1)
-			go h.runWarmRebaseline(
-				warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-				10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-			)
-			h.warmWg.Wait()
+			startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+			awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 			h.mu.RLock()
 			gotFD, gotG := h.fdBefore, h.goroutinesBefore
@@ -4987,20 +4996,12 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"go_goroutines 48\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 0, false })
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		if d, ok := h.ComputeFDDelta(25, true); ok {
 			t.Fatalf("ComputeFDDelta() = (%d, true) after failed warm FD probe, want (0, false) fail-closed", d)
@@ -5015,20 +5016,12 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		if d, ok := h.ComputeFDDelta(25, true); ok {
 			t.Fatalf("ComputeFDDelta() = (%d, true) after failed warm /metrics scrape, want (0, false) fail-closed", d)
@@ -5048,20 +5041,12 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		if d, ok := h.ComputeGoroutineDelta(45, true); ok {
 			t.Fatalf("ComputeGoroutineDelta() = (%d, true) when warm scrape omitted go_goroutines after startup exposed it, want (0, false)", d)
@@ -5076,18 +5061,10 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			50*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 50*time.Millisecond)
 		h.finishWarmRebaseline()
 
 		if d, ok := h.ComputeFDDelta(25, true); ok {
@@ -5108,22 +5085,14 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"otelcol_exporter_bigquery_inflight_requests{exporter=\"bigquery\",signal=\"logs\"} 0\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 25, true })
 		h.goroutinesBefore = 0
 		h.goroutinesBeforeOK = false
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			10*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
-		h.warmWg.Wait()
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 10*time.Millisecond)
+		awaitTestbenchWaitGroup(t, &h.warmWg, 10*time.Second, "warm rebaseline goroutine")
 
 		if d, ok := h.ComputeFDDelta(25, true); !ok || d != 0 {
 			t.Fatalf("ComputeFDDelta(25) = (%d, %v), want (0, true)", d, ok)
@@ -5144,23 +5113,18 @@ func TestRunCollectorSoak_WarmRebaselineGuards(t *testing.T) {
 					"go_goroutines 48\n",
 			)
 		}))
-		defer srv.Close()
+		t.Cleanup(srv.Close)
 
 		h, metricsAddr, doneCh := newTestHandle(t, srv.URL, func(int) (int, bool) { return 24, true })
 		h.postRestartBatches.Store(1)
-		warmCtx, warmCancel := context.WithCancel(t.Context())
-		stopIdleCh := make(chan struct{})
-		h.warmCancel = warmCancel
-		h.stopIdleCh = stopIdleCh
-		h.warmWg.Add(1)
-		go h.runWarmRebaseline(
-			warmCtx, warmCancel, stopIdleCh, 1, 12345, metricsAddr, doneCh,
-			60*time.Millisecond, collectorBatchWaitConfig{}, h.readFDs,
-		)
+		startWarmRebaseline(t, h, metricsAddr, doneCh, 60*time.Millisecond)
 		// Simulate Restart() beginning while runWarmRebaseline is mid-settle:
 		// restarting=true and finishWarmRebaseline() must let the active
 		// replacement's warm baseline finish instead of discarding it.
-		time.Sleep(15 * time.Millisecond)
+		// Intentional delay interleaves restarting=true inside the 60ms settle window.
+		if !waitTestbenchDelay(t.Context(), 15*time.Millisecond) {
+			t.Fatalf("test context cancelled during mid-settle delay: %v", t.Context().Err())
+		}
 		h.restarting.Store(true)
 		h.finishWarmRebaseline()
 
