@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+- Pre-1.0 library release (`v0.3.0`) shipping custom CA and mTLS client TLS (`endpoint.tls`) and a validated `user_agent` suffix (#290), experimental keyed HMAC-SHA256 pseudonymization, bounded JSON-string scrubbing, and bounded dynamic multi-destination routing (#291), opt-in `limits.on_oversize: truncate`, and the OpenTelemetry Collector `v1.73.0` / `v0.167.0` lockstep upgrade (`metadata.yaml` component stability remains `development`).
+
 ### Added
 
 - Optional `user_agent` exporter configuration string (`config.go`, `exporter.go`, `internal/clientinfo`, `internal/cli/testbench/collector_confmap.go`, `docs/config-inventory.md`) that validates against an RFC 9110 `product` / `comment` grammar (`<= 128` bytes, rejecting CR, LF, NUL, control characters, DEL, non-ASCII bytes, and leading/trailing whitespace) and appends the suffix after `otel-bigqueryexporter[/<version>]` across Storage Write `trace_id`/gRPC `User-Agent`, BigQuery REST `User-Agent`, and GCS offload `User-Agent` headers without displacing primary exporter attribution (#290).

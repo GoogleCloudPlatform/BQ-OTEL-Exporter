@@ -725,7 +725,7 @@ jobs:
       BQ_PROJECT: my-project
       BQ_DATASET: otel
       BQ_LOCATION: US
-      IMAGE: bq-otel-collector:0.2.0-dev
+      IMAGE: bq-otel-collector:0.3.0-dev
       # Track when upstream otel/opentelemetry-collector-contrib first includes bigqueryexporter.
       # Empty means upstream releases up to STOCK_IMAGE do not yet ship the exporter and must reject the example.
       STOCK_IMAGE: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0

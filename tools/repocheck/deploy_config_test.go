@@ -1412,9 +1412,34 @@ var helmAppVersionExporterKeys = func() map[string]map[string]bool {
 	} {
 		v020[key] = true
 	}
+	// Keys accepted by the v0.3.0 image: every key added after v0.2.0,
+	// including keys whose inventory "Since" names a later roadmap milestone.
+	v030 := maps.Clone(v020)
+	for _, key := range []string{
+		"user_agent",
+		"credentials.sts_audience",
+		"endpoint.storage_url",
+		"endpoint.tls",
+		"auto_create.companion_tvfs",
+		"limits.on_oversize",
+		"offload.kms_key_name",
+		"redaction.hmac_key",
+		"redaction.hmac_key_id",
+		"redaction.pseudonymize_keys",
+		"redaction.parse_json_strings",
+		"redaction.max_json_parse_bytes",
+		"redaction.max_json_parse_depth",
+		"routing.from_resource_attribute",
+		"routing.allowed_destinations",
+		"routing.max_destinations",
+		"routing.idle_ttl",
+	} {
+		v030[key] = true
+	}
 	return map[string]map[string]bool{
 		"0.1.0": v010,
 		"0.2.0": v020,
+		"0.3.0": v030,
 	}
 }()
 
@@ -1454,6 +1479,7 @@ func renderedExporterKeyPaths(section map[string]any) []string {
 var pinnedImageSchemaVersion = map[string]string{
 	"0.1.0": "v0alpha2",
 	"0.2.0": "v1.0.0",
+	"0.3.0": "v1.0.0",
 }
 
 func checkPinnedImageSchemaContract(
@@ -1613,6 +1639,22 @@ func TestHelmDefaultRenderMatchesChartAppVersion(t *testing.T) {
 			if !helmAppVersionExporterKeys["0.2.0"][key] {
 				t.Errorf("docs/config-inventory.md key %q (since %s) is missing from helmAppVersionExporterKeys[\"0.2.0\"]", key, since)
 			}
+		}
+	}
+	for key := range helmAppVersionExporterKeys["0.3.0"] {
+		if strings.HasPrefix(key, "sending_queue.") || strings.HasPrefix(key, "retry_on_failure.") {
+			continue
+		}
+		if _, ok := inventorySince[key]; !ok {
+			t.Errorf("helmAppVersionExporterKeys[\"0.3.0\"] lists unknown exporter key %q", key)
+		}
+	}
+	for key := range inventorySince {
+		if key == "sending_queue" || key == "retry_on_failure" {
+			continue
+		}
+		if !helmAppVersionExporterKeys["0.3.0"][key] {
+			t.Errorf("docs/config-inventory.md key %q is missing from helmAppVersionExporterKeys[\"0.3.0\"]", key)
 		}
 	}
 

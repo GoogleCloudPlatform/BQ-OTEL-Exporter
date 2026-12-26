@@ -13,7 +13,7 @@
 #                       Defaults to the commit pinned in tools/internal/contribcheck.
 #   CONTRIB_REPO        Git URL of opentelemetry-collector-contrib.
 #   LIBRARY_VERSION     Target github.com/GoogleCloudPlatform/BQ-OTEL-Exporter tag
-#                       (default: v0.2.0).
+#                       (default: v0.3.0).
 #   USE_LOCAL_CHECKOUT  "true" (or "1") to wire the local BQ-OTEL-Exporter checkout
 #                       via an ephemeral go.mod replace inside the contrib clone only.
 #   USE_LOCAL_REPLACE   Alias for USE_LOCAL_CHECKOUT ("1" or "true").
@@ -43,7 +43,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 CONTRIB_REPO="${CONTRIB_REPO:-https://github.com/open-telemetry/opentelemetry-collector-contrib.git}"
 CONTRIB_SHA="${CONTRIB_SHA:-12e6ffebc669eb1ff62351328dc39b0fd1816791}"
-LIBRARY_VERSION="${LIBRARY_VERSION:-v0.2.0}"
+LIBRARY_VERSION="${LIBRARY_VERSION:-v0.3.0}"
 USE_LOCAL_CHECKOUT="${USE_LOCAL_CHECKOUT:-false}"
 USE_LOCAL_REPLACE="${USE_LOCAL_REPLACE:-false}"
 LOCAL_REPO_DIR="${LOCAL_REPO_DIR:-}"
