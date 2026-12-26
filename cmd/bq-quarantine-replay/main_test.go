@@ -3482,7 +3482,15 @@ func (f *spyTempFile) Close() error {
 	return err
 }
 
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 func TestCLIGCSFetcherLimitAndTimeoutFlags(t *testing.T) {
+	// Keep CLI tests independent of any universe-domain override in the
+	// caller's shell environment.
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
 	marshalSpan := func(t *testing.T, name string) string {
 		t.Helper()
 		td := ptrace.NewTraces()
@@ -3496,6 +3504,155 @@ func TestCLIGCSFetcherLimitAndTimeoutFlags(t *testing.T) {
 		}
 		return string(raw)
 	}
+
+	t.Run("help usage prints single default for GCS fetcher flags", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-help"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("-help exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		helpText := stderr.String()
+		for _, tc := range []struct {
+			flagName    string
+			wantDefault string
+		}{
+			{flagName: "-gcs-max-object-bytes", wantDefault: "(default 67108864)"},
+			{flagName: "-gcs-fetch-timeout", wantDefault: "(default 1m0s)"},
+		} {
+			idx := strings.Index(helpText, "  "+tc.flagName)
+			if idx < 0 {
+				t.Fatalf("-help output missing %q:\n%s", tc.flagName, helpText)
+			}
+			// Extract this flag's two-line usage stanza (stops at next "  -" flag header).
+			rest := helpText[idx+len("  "+tc.flagName):]
+			if next := strings.Index(rest, "\n  -"); next >= 0 {
+				rest = rest[:next]
+			}
+			stanza := "  " + tc.flagName + rest
+			if !strings.Contains(stanza, tc.wantDefault) {
+				t.Errorf("%s help stanza = %q, want %q", tc.flagName, stanza, tc.wantDefault)
+			}
+			if got := strings.Count(stanza, "(default "); got != 1 {
+				t.Errorf("%s help stanza has %d '(default ' occurrences, want 1:\n%s", tc.flagName, got, stanza)
+			}
+		}
+	})
+
+	t.Run("default -fetch-gcs limits apply 64 MiB cap and 60s timeout when flags are omitted", func(t *testing.T) {
+		spanPayload := marshalSpan(t, "cli-default-cap-span")
+		const wantDefaultMaxBytes = int64(64 * 1024 * 1024)
+		const wantDefaultTimeout = 60 * time.Second
+
+		var (
+			mu                  sync.Mutex
+			observedHasDeadline bool
+			observedRemaining   time.Duration
+		)
+		hc := &http.Client{
+			Transport: cliRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if dl, ok := r.Context().Deadline(); ok {
+					mu.Lock()
+					observedHasDeadline = true
+					observedRemaining = time.Until(dl)
+					mu.Unlock()
+				}
+				switch r.URL.Path {
+				case "/storage/v1/b/q-bkt/o/exact-64m.json":
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        http.Header{"Content-Length": []string{strconv.FormatInt(wantDefaultMaxBytes, 10)}},
+						ContentLength: wantDefaultMaxBytes,
+						Body:          io.NopCloser(strings.NewReader(spanPayload)),
+						Request:       r,
+					}, nil
+				case "/storage/v1/b/q-bkt/o/over-64m.json":
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        http.Header{"Content-Length": []string{strconv.FormatInt(wantDefaultMaxBytes+1, 10)}},
+						ContentLength: wantDefaultMaxBytes + 1,
+						Body:          io.NopCloser(strings.NewReader(spanPayload)),
+						Request:       r,
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Status:     "404 Not Found",
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Request:    r,
+					}, nil
+				}
+			}),
+		}
+
+		origStorageOpts := storageClientOptions
+		storageClientOptions = func() []option.ClientOption {
+			return []option.ClientOption{
+				option.WithHTTPClient(hc),
+				option.WithEndpoint("http://127.0.0.1:1"),
+			}
+		}
+		t.Cleanup(func() { storageClientOptions = origStorageOpts })
+
+		tmpDir := t.TempDir()
+		exactPath := filepath.Join(tmpDir, "exact.json")
+		rawExact, err := json.Marshal([]quarantinereplay.Record{{
+			IngestTime: "2026-10-11T12:00:00Z",
+			Signal:     "spans",
+			PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/exact-64m.json"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exactPath, rawExact, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run([]string{"-input=" + exactPath, "-fetch-gcs"}, strings.NewReader(""), &stdout1, &stderr1)
+		if code1 != 0 {
+			t.Fatalf("exact 64 MiB default run exit = %d, want 0 (stderr=%q)", code1, stderr1.String())
+		}
+		if !strings.Contains(stdout1.String(), "cli-default-cap-span") {
+			t.Errorf("exact 64 MiB default run stdout missing span: %s", stdout1.String())
+		}
+		mu.Lock()
+		hasDeadline := observedHasDeadline
+		remaining := observedRemaining
+		mu.Unlock()
+		if !hasDeadline {
+			t.Fatal("default -fetch-gcs request context missing deadline")
+		}
+		if remaining < wantDefaultTimeout-5*time.Second || remaining > wantDefaultTimeout+time.Second {
+			t.Fatalf("default -fetch-gcs request timeout remaining = %v, want near %v", remaining, wantDefaultTimeout)
+		}
+
+		overPath := filepath.Join(tmpDir, "over.json")
+		rawOver, err := json.Marshal([]quarantinereplay.Record{{
+			IngestTime: "2026-10-11T12:00:01Z",
+			Signal:     "spans",
+			PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/over-64m.json"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(overPath, rawOver, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run([]string{"-input=" + overPath, "-fetch-gcs"}, strings.NewReader(""), &stdout2, &stderr2)
+		if code2 != 1 {
+			t.Fatalf("over 64 MiB default run exit = %d, want 1 (stderr=%q)", code2, stderr2.String())
+		}
+		for _, want := range []string{"gs://q-bkt/over-64m.json", strconv.FormatInt(wantDefaultMaxBytes, 10), "-gcs-max-object-bytes"} {
+			if !strings.Contains(stderr2.String(), want) {
+				t.Errorf("over 64 MiB default run stderr = %q, want substring %q", stderr2.String(), want)
+			}
+		}
+	})
 
 	t.Run("flag validation rejects missing -fetch-gcs and out-of-range values with exit 2", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -3706,7 +3863,7 @@ func TestCLIGCSFetcherLimitAndTimeoutFlags(t *testing.T) {
 		if code1 != 1 {
 			t.Fatalf("short timeout run exit = %d, want 1 (stderr=%q)", code1, stderr1.String())
 		}
-		for _, want := range []string{"gs://q-bkt/slow.json", "60ms"} {
+		for _, want := range []string{"gs://q-bkt/slow.json", "60ms", "-gcs-fetch-timeout"} {
 			if !strings.Contains(stderr1.String(), want) {
 				t.Errorf("short timeout stderr = %q, want substring %q", stderr1.String(), want)
 			}
