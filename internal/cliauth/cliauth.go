@@ -144,9 +144,11 @@ func newImpersonationHTTPClientWithTimeouts(
 	return &http.Client{
 		Transport: rt,
 		// Bounds the full impersonation exchange, including fetching or
-		// refreshing the source token when the auth transport invokes the
-		// wrapped source credentials/token source, plus the IAM Credentials
-		// response body read.
+		// refreshing the source token for context-aware token providers (such
+		// as option.WithAuthCredentials used in production), plus the IAM
+		// Credentials response body read. Custom option.WithTokenSource
+		// implementations that ignore context cancellation are not bounded by
+		// http.Client.Timeout.
 		Timeout: clientTimeout,
 		// Refuse redirects so source bearer tokens injected by authTransport
 		// are never re-sent to a redirect target.

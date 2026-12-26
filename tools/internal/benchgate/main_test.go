@@ -772,15 +772,51 @@ func TestAppendSummaryCloseErrorHandling(t *testing.T) {
 		assert.Equal(t, 1, fw.writes)
 		assert.Equal(t, 1, fw.closes)
 	})
+}
 
-	t.Run("open_error_returned", func(t *testing.T) {
-		t.Parallel()
+func TestBenchgateSummaryWriteFailureExitsErr(t *testing.T) {
+	t.Parallel()
 
-		openErr := errors.New("permission denied on open")
-		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(string) (io.WriteCloser, error) {
-			return nil, openErr
+	const passingCSV = `goos: linux
+goarch: amd64
+pkg: github.com/GoogleCloudPlatform/BQ-OTEL-Exporter
+,direct,,routing_disabled,,,
+,sec/op,CI,sec/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,1.000e-05,0%,1.005e-05,0%,+0.50%,p=0.004 n=6
+geomean,1.000e-05,,1.005e-05,,+0.50%,
+
+,direct,,routing_disabled,,,
+,allocs/op,CI,allocs/op,CI,vs base,P
+SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
+geomean,44,,44,,+0.00%,
+`
+
+	cases := []struct {
+		name string
+		csv  string
+	}{
+		{name: "passing_gate", csv: passingCSV},
+		{name: "failing_gate", csv: strings.Replace(passingCSV, "+0.50%", "+5.00%", 1)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			missingSummary := filepath.Join(t.TempDir(), "nonexistent", "summary.md")
+			code, stdout, stderr := runGate(
+				t,
+				tc.csv,
+				"-min-samples=6",
+				"-max-ns-pct=2.0",
+				"-max-extra-allocs=0",
+				"-min-benchmarks=1",
+				"-summary="+missingSummary,
+			)
+			assert.Equal(t, exitErr, code, "stderr=%s", stderr)
+			assert.Contains(t, stderr, "benchgate: writing summary:")
+			assert.Contains(t, stdout, "limits:")
+			assert.NotContains(t, stdout, "benchgate: PASS:")
 		})
-		require.Error(t, err)
-		assert.ErrorIs(t, err, openErr)
-	})
+	}
 }

@@ -446,6 +446,13 @@ func TestNewImpersonationHTTPClientTimeouts(t *testing.T) {
 			_ = resp.Body.Close()
 			t.Fatal("GET to stalled-header server succeeded, want ResponseHeaderTimeout error")
 		}
+		var netErr net.Error
+		if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {
+			t.Errorf("stalled-header request error = %v, want timeout or deadline error", err)
+		}
+		if strings.Contains(err.Error(), "Client.Timeout") {
+			t.Errorf("stalled-header request error = %v, want ResponseHeaderTimeout before Client.Timeout", err)
+		}
 		if elapsed > time.Second {
 			t.Errorf("stalled-header request took %v, want prompt timeout near 120ms", elapsed)
 		}
@@ -490,10 +497,13 @@ func TestNewImpersonationHTTPClientTimeouts(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("resp.StatusCode = %d, want %d", resp.StatusCode, http.StatusOK)
 		}
-		_, err = io.ReadAll(resp.Body)
+		body, err := io.ReadAll(resp.Body)
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("stalled mid-body read succeeded, want Client.Timeout error")
+		}
+		if string(body) != "partial" {
+			t.Errorf("stalled mid-body read returned %q before timeout, want %q", string(body), "partial")
 		}
 		var netErr net.Error
 		if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &netErr) || !netErr.Timeout()) {

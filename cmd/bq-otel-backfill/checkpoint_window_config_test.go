@@ -266,6 +266,7 @@ exporters:
 }
 
 func TestCLIConfigAuthAndEndpointValidation(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	dir := t.TempDir()
 
 	// Mutually exclusive credentials in YAML must fail with exit 2.
