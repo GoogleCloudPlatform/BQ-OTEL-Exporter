@@ -1957,6 +1957,57 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			wantPerm:  true,
 			wantLabel: bqi.LabelInvalidArgument,
 		},
+		{
+			name:      "http_300_multiple_choices_permanent",
+			err:       &googleapi.Error{Code: 300, Message: "Multiple Choices"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_301_moved_permanently_permanent",
+			err:       &googleapi.Error{Code: 301, Message: "Moved Permanently"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_302_found_permanent",
+			err:       &googleapi.Error{Code: 302, Message: "Found"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_303_see_other_permanent",
+			err:       &googleapi.Error{Code: 303, Message: "See Other"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_307_temporary_redirect_permanent",
+			err:       &googleapi.Error{Code: 307, Message: "Temporary Redirect"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_308_permanent_redirect_permanent",
+			err:       &googleapi.Error{Code: 308, Message: "Permanent Redirect"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name:      "http_399_upper_3xx_boundary_permanent",
+			err:       &googleapi.Error{Code: 399, Message: "Redirect"},
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
+		{
+			name: "gensupport_wrapped_http_307_temporary_redirect_permanent",
+			err: wrapGensupportError(t, &googleapi.Error{
+				Code:    307,
+				Message: "Temporary Redirect",
+			}),
+			wantPerm:  true,
+			wantLabel: bqi.LabelInvalidArgument,
+		},
 	}
 
 	for _, tc := range tests {
@@ -1964,6 +2015,56 @@ func TestClassifyDestinationPrepareError(t *testing.T) {
 			gotPerm, gotLabel := classifyDestinationPrepareError(tc.err)
 			assert.Equal(t, tc.wantPerm, gotPerm, "permanent mismatch for %v", tc.err)
 			assert.Equal(t, tc.wantLabel, gotLabel, "label mismatch for %v", tc.err)
+		})
+	}
+}
+
+func TestDynamicRoutingPrepare3xxRedirectIsPermanentAndNegCached(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		t.Run(fmt.Sprintf("http_%d", code), func(t *testing.T) {
+			origAdmin := newDestinationAdmin
+			t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+			var metaCalls atomic.Int32
+			newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+				return &routingFakeAdmin{
+					key: project + "." + dataset,
+					onTableMetadata: func(string) (*bq.TableMetadata, error) {
+						metaCalls.Add(1)
+						return nil, &googleapi.Error{Code: code, Message: fmt.Sprintf("refused redirect %d", code)}
+					},
+				}, nil
+			}
+
+			cfg := routingTestConfig(false, false)
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			exp.router = newFakeSignalRouter()
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.True(t, consumererror.IsPermanent(err), "HTTP %d prepare error must be permanent", code)
+			assert.Equal(t, int32(1), metaCalls.Load())
+
+			exp.destReadyMu.Lock()
+			_, cached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			assert.True(t, cached, "HTTP %d prepare error must populate destNegCache", code)
+
+			// A second push must hit destNegCache without re-probing BigQuery REST.
+			err2 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err2)
+			assert.True(t, consumererror.IsPermanent(err2), "cached HTTP %d prepare error must remain permanent", code)
+			assert.Equal(t, int32(1), metaCalls.Load(), "destNegCache must suppress repeat prepare RPCs")
 		})
 	}
 }
@@ -4833,8 +4934,8 @@ func TestDynamicRoutingStalledSendCreditExhaustionDoesNotBlockMixedBatchOrHealth
 		t.Fatalf("stalled tenant-a mixed push exited prematurely before cancellation: %v", earlyErr)
 	case <-stallTimer.C:
 	}
-	mixBaseCancel()
 	canceledAt := time.Now()
+	mixBaseCancel()
 
 	mixTimer := time.NewTimer(routingTestWaitTimeout)
 	defer mixTimer.Stop()
