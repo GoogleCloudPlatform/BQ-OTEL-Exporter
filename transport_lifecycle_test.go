@@ -173,13 +173,9 @@ func TestSignalExporterClosesAuthTransports(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						shutCtx, shutCancel := context.WithTimeout(context.Background(), authTestWaitTimeout)
-						shutErr := e.shutdownStatus(shutCtx, false)
-						if shutErr == nil && shutCtx.Err() != nil {
-							shutErr = shutCtx.Err()
-						}
-						shutCancel()
-						if shutErr != nil {
+						if shutErr := authTestShutdownWithTimeout(func(ctx context.Context) error {
+							return e.shutdownStatus(ctx, false)
+						}); shutErr != nil {
 							t.Fatal(shutErr)
 						}
 					}

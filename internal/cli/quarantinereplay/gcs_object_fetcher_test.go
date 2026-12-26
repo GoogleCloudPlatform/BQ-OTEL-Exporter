@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -46,6 +47,12 @@ func TestNewGCSObjectFetcherDefaultSizeCapAndKeepAliveDrain(t *testing.T) {
 	}
 	if DefaultGCSObjectFetchTimeout != 60*time.Second {
 		t.Fatalf("DefaultGCSObjectFetchTimeout = %v, want %v", DefaultGCSObjectFetchTimeout, 60*time.Second)
+	}
+	if defaultGCSObjectErrorDrainBytes != 64*1024 {
+		t.Fatalf("defaultGCSObjectErrorDrainBytes = %d, want %d (64 KiB)", defaultGCSObjectErrorDrainBytes, 64*1024)
+	}
+	if defaultGCSObjectErrorDrainTimeout != 5*time.Second {
+		t.Fatalf("defaultGCSObjectErrorDrainTimeout = %v, want %v", defaultGCSObjectErrorDrainTimeout, 5*time.Second)
 	}
 
 	t.Run("rejects Content-Length above default 64 MiB cap without reading body", func(t *testing.T) {
@@ -644,7 +651,7 @@ func TestNewGCSObjectFetcherWithOptions(t *testing.T) {
 		if isPermanent(err) {
 			t.Fatalf("short timeout error = %v, want non-permanent error", err)
 		}
-		for _, want := range []string{"gs://bucket/slow.json", "70ms"} {
+		for _, want := range []string{"gs://bucket/slow.json", "70ms", "-gcs-fetch-timeout"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("short timeout error = %q, want substring %q", err.Error(), want)
 			}
@@ -711,7 +718,7 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		if isPermanent(err) {
 			t.Fatalf("timeout error = %v, must be retryable (non-PermanentError)", err)
 		}
-		for _, want := range []string{"gs://bucket/stalled-headers.json", "120ms"} {
+		for _, want := range []string{"gs://bucket/stalled-headers.json", "120ms", "-gcs-fetch-timeout"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("timeout error = %q, want substring %q", err.Error(), want)
 			}
@@ -761,7 +768,7 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		if isPermanent(err) {
 			t.Fatalf("mid-body timeout error = %v, must be retryable (non-PermanentError)", err)
 		}
-		for _, want := range []string{"gs://bucket/stalled-body.json", "120ms"} {
+		for _, want := range []string{"gs://bucket/stalled-body.json", "120ms", "-gcs-fetch-timeout"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("mid-body timeout error = %q, want substring %q", err.Error(), want)
 			}
@@ -803,7 +810,7 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		if !strings.Contains(err.Error(), "gs://bucket/caller-deadline.json") {
 			t.Errorf("caller deadline error = %q, want URI context", err.Error())
 		}
-		if strings.Contains(err.Error(), "10s") {
+		if strings.Contains(err.Error(), "10s") || strings.Contains(err.Error(), "-gcs-fetch-timeout") {
 			t.Errorf("caller deadline error = %q, must not attribute caller deadline to 10s per-object timeout", err.Error())
 		}
 		if elapsed > 3*time.Second {
@@ -835,6 +842,124 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "gs://bucket/canceled.json") {
 			t.Errorf("canceled context error = %q, want URI context", err.Error())
+		}
+	})
+
+	t.Run("transport DeadlineExceeded before fetchCtx expires is not attributed to fetchTimeout", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if err := r.Context().Err(); err != nil {
+					return nil, fmt.Errorf("unexpected fetchCtx expiration before transport deadline: %w", err)
+				}
+				return nil, fmt.Errorf("dial tcp 198.51.100.1:443: i/o timeout: %w", context.DeadlineExceeded)
+			}),
+		}
+
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 10 * time.Minute},
+			option.WithHTTPClient(hc),
+			option.WithEndpoint("http://127.0.0.1:1"),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = fetcher(context.Background(), "gs://bucket/dial-timeout.json")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("transport deadline error = %v, want context.DeadlineExceeded", err)
+		}
+		if isPermanent(err) {
+			t.Fatalf("transport deadline error = %v, want non-permanent error", err)
+		}
+		if !strings.Contains(err.Error(), "gs://bucket/dial-timeout.json") {
+			t.Errorf("transport deadline error = %q, want URI context", err.Error())
+		}
+		for _, forbidden := range []string{"timed out after", "10m0s", "-gcs-fetch-timeout"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("transport deadline error = %q, must not contain %q when fetchCtx has not expired", err.Error(), forbidden)
+			}
+		}
+	})
+
+	t.Run("non-DeadlineExceeded transport error after fetchCtx expires attributes to fetchTimeout", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, io.ErrUnexpectedEOF
+			}),
+		}
+
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 50 * time.Millisecond},
+			option.WithHTTPClient(hc),
+			option.WithEndpoint("http://127.0.0.1:1"),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = fetcher(context.Background(), "gs://bucket/eof-after-fetch-timeout.json")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("fetch timeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("fetch timeout error = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if isPermanent(err) {
+			t.Fatalf("fetch timeout error = %v, want non-permanent error", err)
+		}
+		for _, want := range []string{"gs://bucket/eof-after-fetch-timeout.json", "timed out after 50ms", "-gcs-fetch-timeout"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("fetch timeout error = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("non-DeadlineExceeded transport error after caller deadline omits fetchTimeout", func(t *testing.T) {
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, io.ErrUnexpectedEOF
+			}),
+		}
+
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 10 * time.Second},
+			option.WithHTTPClient(hc),
+			option.WithEndpoint("http://127.0.0.1:1"),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		callerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		_, err = fetcher(callerCtx, "gs://bucket/eof-after-caller-deadline.json")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller deadline error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("caller deadline error = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if isPermanent(err) {
+			t.Fatalf("caller deadline error = %v, want non-permanent error", err)
+		}
+		for _, want := range []string{"gs://bucket/eof-after-caller-deadline.json", "timed out:"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("caller deadline error = %q, want substring %q", err.Error(), want)
+			}
+		}
+		for _, forbidden := range []string{"10s", "-gcs-fetch-timeout"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("caller deadline error = %q, must not contain %q", err.Error(), forbidden)
+			}
 		}
 	})
 

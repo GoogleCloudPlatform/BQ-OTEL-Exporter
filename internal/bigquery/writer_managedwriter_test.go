@@ -624,9 +624,7 @@ func TestCleanCloseAfterManagedStreamAppendReportsNoError(t *testing.T) {
 	if out := appendWithin(w, 5*time.Second, rowsOf(1)); out.Err != nil {
 		t.Fatalf("append failed: %v", out.Err)
 	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("clean Close returned %v, want nil", err)
-	}
+	closeManagedWriterRequired(t, w, "clean CloseContext")
 }
 
 // guardedStream records any Close of a generation that is still the writer's
@@ -721,7 +719,7 @@ func TestConcurrentAppendRetirementAndShutdownOnManagedStream(t *testing.T) {
 		t.Errorf("Close returned %v", err)
 	}
 	stopWorkers()
-	awaitProbeWaitGroup(t, &workers, 10*time.Second, "concurrent append workers after Close")
+	awaitWriterWaitGroupTimeout(t, &workers, 10*time.Second, "concurrent append workers after Close")
 	workersStopped = true
 
 	if n := violations.Load(); n != 0 {
@@ -880,10 +878,9 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 		TraceID:             "writer-test",
 	})
 	var wg sync.WaitGroup
-	wgStarted := false
 	wgDone := false
 	t.Cleanup(func() {
-		if wgStarted && !wgDone {
+		if !wgDone {
 			drainProbeWaitGroup(t, &wg, 5*time.Second, "ten concurrent primary appends")
 		}
 	})
@@ -903,7 +900,6 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 
 	// Wedge the backend and fire 10 concurrent primary appends that time out.
 	backend.setMode(fakeNoACK)
-	wgStarted = true
 	for range 10 {
 		wg.Add(1)
 		go func() {
@@ -911,7 +907,7 @@ func TestManagedWriterMultiplexingRetiresPrimaryWhenQuarantineHasDedicatedClient
 			_ = appendWithin(primary, 100*time.Millisecond, rowsOf(1))
 		}()
 	}
-	awaitProbeWaitGroup(t, &wg, 5*time.Second, "ten concurrent primary appends")
+	awaitWriterWaitGroupTimeout(t, &wg, 5*time.Second, "ten concurrent primary appends")
 	wgDone = true
 
 	// Restore the backend; primary must open a fresh multiplexed connection
@@ -1041,10 +1037,11 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			if tc.slot1WaiterExpired {
 				slot1Timeout = 40 * time.Millisecond
 			}
-			slot1Ctx, cancelSlot1 := context.WithTimeout(context.Background(), slot1Timeout)
+			slot1Parent, cancelSlot1 := context.WithCancel(context.Background())
 			slot1Drained := false
 			go func() {
-				defer cancelSlot1()
+				slot1Ctx, cancelTimeout := context.WithTimeout(slot1Parent, slot1Timeout)
+				defer cancelTimeout()
 				slot1Done <- w.Append(slot1Ctx, rowsOf(1))
 			}()
 			defer func() {
@@ -1055,7 +1052,7 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 				}
 			}()
 
-			awaitProbeSignalTimeout(t, backend.secondEntered, 10*time.Second, "slot 1 GetWriteStream #2 to reach server")
+			awaitWriterSignalTimeout(t, backend.secondEntered, 10*time.Second, "slot 1 GetWriteStream #2 to reach server")
 
 			if tc.slot1WaiterExpired {
 				out1 := awaitWriterValueTimeout(t, slot1Done, 10*time.Second, "slot 1 Append timeout while GetWriteStream #2 was held")
@@ -1070,13 +1067,19 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 			// GetWriteStream #2 is STILL held.
 			wedged := backend.wedgeOpenConnections()
 			w.nextSlot.Store(0)
-			start := time.Now()
-			slot0Ctx, cancelSlot0 := context.WithTimeout(context.Background(), 60*time.Millisecond)
-			slot0Done := make(chan AppendOutcome, 1)
+			type timedAppend struct {
+				out     AppendOutcome
+				elapsed time.Duration
+			}
+			slot0Parent, cancelSlot0 := context.WithCancel(context.Background())
+			slot0Done := make(chan timedAppend, 1)
 			slot0Drained := false
 			go func() {
-				defer cancelSlot0()
-				slot0Done <- w.Append(slot0Ctx, rowsOf(1))
+				slot0Ctx, cancelTimeout := context.WithTimeout(slot0Parent, 60*time.Millisecond)
+				defer cancelTimeout()
+				start := time.Now()
+				out := w.Append(slot0Ctx, rowsOf(1))
+				slot0Done <- timedAppend{out: out, elapsed: time.Since(start)}
 			}()
 			defer func() {
 				releaseOnce()
@@ -1085,9 +1088,9 @@ func TestWriterStreamPoolMultiplexRetirementDoesNotWaitForStalledMetadata(t *tes
 					_, _ = drainWriterValue(t, slot0Done, "slot 0 append")
 				}
 			}()
-			out0 := awaitWriterValueTimeout(t, slot0Done, 2*time.Second, "slot 0 append and pool retirement while GetWriteStream #2 was stalled")
+			res0 := awaitWriterValueTimeout(t, slot0Done, 2*time.Second, "slot 0 append and pool retirement while GetWriteStream #2 was stalled")
 			slot0Drained = true
-			elapsed := time.Since(start)
+			out0, elapsed := res0.out, res0.elapsed
 			if !errors.Is(out0.Err, context.DeadlineExceeded) {
 				t.Fatalf("slot 0 append = %+v, want context.DeadlineExceeded", out0)
 			}
@@ -1230,7 +1233,7 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 				}
 			}()
 		}
-		awaitProbeWaitGroup(t, &wg, 15*time.Second, "concurrent schema-evolution wave")
+		awaitWriterWaitGroupTimeout(t, &wg, 15*time.Second, "concurrent schema-evolution wave")
 		waveStopped = true
 		close(errs)
 		for err := range errs {
@@ -1366,8 +1369,8 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 
 	if res, err := ms.AppendRows(ctx, [][]byte{encodeRow("pre-update")}); err != nil {
 		t.Fatalf("initial AppendRows on verification stream: %v", err)
-	} else if _, err := res.GetResult(ctx); err != nil {
-		t.Fatalf("initial GetResult on verification stream: %v", err)
+	} else {
+		awaitManagedStreamResult(ctx, t, res, "initial GetResult on verification stream")
 	}
 
 	rowV3 := dynamicpb.NewMessage(v3MD)
@@ -1387,13 +1390,23 @@ func TestManagedWriterLiveAdditiveAlterTableAcrossStreamPool(t *testing.T) {
 	// template's versionTime; wait for a clock tick so coarse monotonic timers
 	// (such as Windows) do not silently skip schema promotion and omit
 	// WriterSchema on the updated AppendRowsRequest.
+	clockTimer := time.NewTimer(time.Second)
+	defer clockTimer.Stop()
+	clockTick := time.NewTicker(time.Millisecond)
+	defer clockTick.Stop()
 	for !time.Now().After(streamCreatedAt) {
-		time.Sleep(time.Millisecond)
+		select {
+		case <-clockTimer.C:
+			if !time.Now().After(streamCreatedAt) {
+				t.Fatalf("monotonic clock did not advance past %v within 1s", streamCreatedAt)
+			}
+		case <-clockTick.C:
+		}
 	}
 	if res, err := ms.AppendRows(ctx, [][]byte{rawV3}, managedwriter.UpdateSchemaDescriptor(desc)); err != nil {
 		t.Fatalf("AppendRows with UpdateSchemaDescriptor(LastUpdatedDescriptor): %v", err)
-	} else if _, err := res.GetResult(ctx); err != nil {
-		t.Fatalf("bqfake rejected LastUpdatedDescriptor on stream update: %v", err)
+	} else {
+		awaitManagedStreamResult(ctx, t, res, "bqfake rejected LastUpdatedDescriptor on stream update")
 	}
 	allRows := srv.Rows(qualKey)
 	if len(allRows) != wantRows+2 {
@@ -1459,15 +1472,12 @@ func TestManagedWriterSimplexDoubleCloseReturnsNil(t *testing.T) {
 		TraceID:             "writer-double-close-test",
 		Multiplexed:         &multiplexed,
 	})
+	defer closeManagedWriterBounded(t, w)
 	if out := w.Append(ctx, [][]byte{rowBytes}); out.Err != nil || out.AcknowledgedRows != 1 {
 		t.Fatalf("w.Append() = %+v, want AcknowledgedRows=1 and Err=nil", out)
 	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("first w.Close() = %v, want nil", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("second w.Close() = %v, want nil", err)
-	}
+	closeManagedWriterRequired(t, w, "first w.CloseContext()")
+	closeManagedWriterRequired(t, w, "second w.CloseContext()")
 
 	// Direct ManagedStream double-Close in simplex mode triggers managedwriter's
 	// "writer not currently attached" error on the second call, which realStream.Close
@@ -1484,9 +1494,7 @@ func TestManagedWriterSimplexDoubleCloseReturnsNil(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ms.AppendRows: %v", err)
 	}
-	if _, err := res.GetResult(ctx); err != nil {
-		t.Fatalf("res.GetResult: %v", err)
-	}
+	awaitManagedStreamResult(ctx, t, res, "res.GetResult")
 	rs := realStream{ms: ms}
 	if err := rs.Close(); err != nil {
 		t.Fatalf("first realStream.Close() = %v, want nil", err)
@@ -1506,5 +1514,16 @@ func TestManagedWriterSimplexDoubleCloseReturnsNil(t *testing.T) {
 	wrapped := fmt.Errorf("%w", firstMsgMultiErr{errs: []error{detachErr, otherErr}})
 	if got := normalizeStreamCloseError(wrapped); !errors.Is(got, otherErr) {
 		t.Fatalf("normalizeStreamCloseError(%v) = %v, want %v", wrapped, got, otherErr)
+	}
+}
+
+// awaitManagedStreamResult waits up to writerTestWaitTimeout for res to finish
+// and fails the test if GetResult returns an error or the timeout expires.
+func awaitManagedStreamResult(ctx context.Context, t *testing.T, res *managedwriter.AppendResult, what string) {
+	t.Helper()
+	resCtx, cancel := context.WithTimeout(ctx, writerTestWaitTimeout)
+	defer cancel()
+	if _, err := res.GetResult(resCtx); err != nil {
+		t.Fatalf("%s: %v", what, err)
 	}
 }

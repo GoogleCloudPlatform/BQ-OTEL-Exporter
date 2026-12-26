@@ -3279,9 +3279,17 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 					mySlots = workerSlots[workerID]
 				}
 
-				var nextTick time.Time
+				var (
+					nextTick  time.Time
+					paceTimer *time.Timer
+				)
 				if perWorkerInterval > 0 {
 					nextTick = time.Now()
+					defer func() {
+						if paceTimer != nil {
+							paceTimer.Stop()
+						}
+					}()
 				}
 				for {
 					if phaseAbort.Load() || runCtx.Err() != nil || time.Since(startWindow) >= windowDuration {
@@ -3290,10 +3298,16 @@ func runSingleSignalWithFake(ctx context.Context, cfg RunnerConfig, signal strin
 					if perWorkerInterval > 0 {
 						now := time.Now()
 						if now.Before(nextTick) {
+							wait := nextTick.Sub(now)
+							if paceTimer == nil {
+								paceTimer = time.NewTimer(wait)
+							} else {
+								paceTimer.Reset(wait)
+							}
 							select {
 							case <-runCtx.Done():
 								return
-							case <-time.After(nextTick.Sub(now)):
+							case <-paceTimer.C:
 							}
 						}
 						nextTick = nextTick.Add(perWorkerInterval)
