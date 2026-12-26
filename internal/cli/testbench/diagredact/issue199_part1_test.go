@@ -487,9 +487,9 @@ func TestCollectorIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 		}
 
 		// End-to-end password=open scaling: use a wide 64x scale spread (1,000 vs 64,000)
-		// in non-race mode with interleaved paired trials and a load-tolerant 4.0x per-field
-		// bound so 2-3x CPU oversubscription stays green while a quadratic cursor-reset
-		// regression (ratio ~6x) still fails deterministically.
+		// in non-race mode with equal-work interleaved paired trials (smallReps*nSmall == nLarge)
+		// so coarse OS timers (e.g. Windows) cannot quantize durSmall to 0s, while a
+		// quadratic cursor-reset regression still exceeds the per-field bound.
 		nSmall := 1000
 		nLarge := 64000
 		trials := 3
@@ -500,6 +500,7 @@ func TestCollectorIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 			trials = 2
 			maxPerFieldRatio = 2.5
 		}
+		smallReps := nLarge / nSmall
 		lineSmall := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nSmall) + "component=bq\n"
 		lineLarge := `msg="credentials: open /sec/k.json: permission denied" ` + strings.Repeat("password=open ", nLarge) + "component=bq\n"
 		_ = sanitizeCollectorDiagnosticsWithExporterID(lineSmall, nil, nil)
@@ -508,11 +509,13 @@ func TestCollectorIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 		durLarge := time.Duration(1<<62 - 1)
 		for range trials {
 			t0 := time.Now()
-			gotSmall := sanitizeCollectorDiagnosticsWithExporterID(lineSmall, nil, nil)
-			dS := time.Since(t0)
-			if len(gotSmall) == 0 {
-				t.Fatalf("unexpected empty output")
+			for range smallReps {
+				gotSmall := sanitizeCollectorDiagnosticsWithExporterID(lineSmall, nil, nil)
+				if len(gotSmall) == 0 {
+					t.Fatalf("unexpected empty output")
+				}
 			}
+			dS := time.Since(t0)
 			if dS < durSmall {
 				durSmall = dS
 			}
@@ -526,18 +529,18 @@ func TestCollectorIssue199DiagRedactionFollowUpsPart1(t *testing.T) {
 				durLarge = dL
 			}
 		}
-		nsPerFieldSmall := float64(durSmall.Nanoseconds()) / float64(nSmall)
+		nsPerFieldSmall := float64(durSmall.Nanoseconds()) / float64(nSmall*smallReps)
 		nsPerFieldLarge := float64(durLarge.Nanoseconds()) / float64(nLarge)
 		perFieldRatio := nsPerFieldLarge / max(1.0, nsPerFieldSmall)
-		t.Logf("password=open covering span scaling: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx)",
-			nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
+		t.Logf("password=open covering span scaling: %dx%d=%v (%.0f ns/field) 1x%d=%v (%.0f ns/field, ratio=%.2fx)",
+			smallReps, nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio)
 		if durLarge > 25*time.Millisecond && perFieldRatio > maxPerFieldRatio {
-			t.Fatalf("password=open covering span per-field scaling super-linear: %d=%v (%.0f ns/field) %d=%v (%.0f ns/field, ratio=%.2fx > %.2fx)",
-				nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio, maxPerFieldRatio)
+			t.Fatalf("password=open covering span per-field scaling super-linear: %dx%d=%v (%.0f ns/field) 1x%d=%v (%.0f ns/field, ratio=%.2fx > %.2fx)",
+				smallReps, nSmall, durSmall, nsPerFieldSmall, nLarge, durLarge, nsPerFieldLarge, perFieldRatio, maxPerFieldRatio)
 		}
-		maxLinear := max(50*time.Millisecond, time.Duration(nLarge/nSmall*5)*durSmall)
+		maxLinear := max(50*time.Millisecond, 5*durSmall)
 		if durLarge > maxLinear || durLarge > 10*time.Second {
-			t.Fatalf("password=open covering span exceeded linear bound: %d=%v %d=%v (max=%v)", nSmall, durSmall, nLarge, durLarge, maxLinear)
+			t.Fatalf("password=open covering span exceeded linear bound: %dx%d=%v 1x%d=%v (max=%v)", smallReps, nSmall, durSmall, nLarge, durLarge, maxLinear)
 		}
 	})
 
