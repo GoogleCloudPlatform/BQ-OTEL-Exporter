@@ -33,6 +33,25 @@ import (
 func TestDestinationAdminCloseReleasesHTTPTransport(t *testing.T) {
 	connections := make(chan net.Conn, 1)
 	var handlerWG sync.WaitGroup
+	// Registered before handlerWG.Wait so LIFO teardown waits for any detached
+	// hijacked ServeHTTP goroutine to finish before draining remaining
+	// connections (preventing a late hijack send on a failing request from
+	// leaving an open socket behind).
+	t.Cleanup(func() {
+		for {
+			select {
+			case conn, ok := <-connections:
+				if !ok {
+					return
+				}
+				if conn != nil {
+					_ = conn.Close()
+				}
+			default:
+				return
+			}
+		}
+	})
 	// Registered before server.Close so LIFO teardown closes the listener and
 	// drains non-hijacked connections before waiting for detached hijacked
 	// ServeHTTP goroutines to exit (preventing post-test t.Errorf races).
@@ -65,15 +84,6 @@ func TestDestinationAdminCloseReleasesHTTPTransport(t *testing.T) {
 		_ = rw.Flush()
 	}))
 	t.Cleanup(server.Close)
-	t.Cleanup(func() {
-		select {
-		case conn, ok := <-connections:
-			if ok && conn != nil {
-				_ = conn.Close()
-			}
-		default:
-		}
-	})
 	// Only goroutines already running before the client exists (including
 	// the test listener) are excluded from this local check.
 	opts := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
@@ -154,7 +164,7 @@ func TestSignalExporterClosesAuthTransports(t *testing.T) {
 					err := e.start(context.Background(), nil)
 					// The constructor double has no gRPC resources to close.
 					e.client = nil
-					t.Cleanup(func() { _ = e.shutdownStatus(context.Background(), false) })
+					t.Cleanup(func() { authTestShutdownExporterStatus(t, e, false, false) })
 					if failStart {
 						if !errors.Is(err, startErr) {
 							t.Fatalf("start = %v, want %v", err, startErr)
@@ -163,8 +173,10 @@ func TestSignalExporterClosesAuthTransports(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						if err := e.shutdownStatus(context.Background(), false); err != nil {
-							t.Fatal(err)
+						if shutErr := authTestShutdownWithTimeout(func(ctx context.Context) error {
+							return e.shutdownStatus(ctx, false)
+						}); shutErr != nil {
+							t.Fatal(shutErr)
 						}
 					}
 					exporterTestWaitClosed(t, closed, 3*time.Second, "token connection to close after exporter cleanup")

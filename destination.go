@@ -219,7 +219,12 @@ var newBigQueryHTTPClient = func(
 		base.CloseIdleConnections()
 		return nil, nil, err
 	}
-	return &stdhttp.Client{Transport: authenticated}, base, nil
+	return &stdhttp.Client{
+		Transport: authenticated,
+		// Refuse redirects so authTransport never re-sends bearer tokens to a
+		// redirect target (matching cloud.google.com/go/auth DisableRedirects).
+		CheckRedirect: func(*stdhttp.Request, []*stdhttp.Request) error { return stdhttp.ErrUseLastResponse },
+	}, base, nil
 }
 
 var newDestinationAdmin = func(
