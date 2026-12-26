@@ -584,29 +584,151 @@ func (f *fatalCaptureTB) Fatalf(format string, args ...any) {
 	runtime.Goexit()
 }
 
-func runWithFatalCapture(t *testing.T, fn func(tb testing.TB)) (fatalled bool, msg string) {
-	t.Helper()
-	return runWithFatalCaptureTimeout(t, boundedCmdWaitTimeout, fn)
+type fatalCaptureResult struct {
+	fatalled bool
+	msg      string
 }
 
-func runWithFatalCaptureTimeout(t *testing.T, timeout time.Duration, fn func(tb testing.TB)) (fatalled bool, msg string) {
-	t.Helper()
-	capTB := &fatalCaptureTB{TB: t}
-	done := make(chan struct{})
+// startFatalCapture runs fn in a goroutine with an isolated fatalCaptureTB and
+// always delivers the captured result on the returned buffered channel via
+// defer, even when fn exits via tb.Fatalf / runtime.Goexit(). Use this instead
+// of calling runWithFatalCapture from a non-test goroutine.
+func startFatalCapture(tb testing.TB, fn func(tb testing.TB)) <-chan fatalCaptureResult {
+	tb.Helper()
+	capTB := &fatalCaptureTB{TB: tb}
+	done := make(chan fatalCaptureResult, 1)
 	go func() {
-		defer close(done)
+		defer func() {
+			capTB.mu.Lock()
+			res := fatalCaptureResult{fatalled: capTB.fatalled, msg: capTB.fatalMsg}
+			capTB.mu.Unlock()
+			done <- res
+		}()
 		fn(capTB)
 	}()
+	return done
+}
+
+// runWithFatalCapture must be called from the test goroutine because a timeout
+// calls tb.Fatalf directly. Callers whose inner timeout meets or exceeds
+// boundedCmdWaitTimeout must use runWithFatalCaptureTimeout with a strictly
+// larger outer budget; callers orchestrating a background probe from the test
+// goroutine must use startFatalCapture.
+func runWithFatalCapture(tb testing.TB, fn func(tb testing.TB)) (fatalled bool, msg string) {
+	tb.Helper()
+	return runWithFatalCaptureTimeout(tb, boundedCmdWaitTimeout, fn)
+}
+
+func runWithFatalCaptureTimeout(tb testing.TB, timeout time.Duration, fn func(tb testing.TB)) (fatalled bool, msg string) {
+	tb.Helper()
+	done := startFatalCapture(tb, fn)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case res := <-done:
+		return res.fatalled, res.msg
 	case <-timer.C:
-		t.Fatalf("timed out after %v waiting for runWithFatalCapture callback", timeout)
+		tb.Fatalf("timed out after %v waiting for runWithFatalCapture callback", timeout)
+		return false, ""
 	}
-	capTB.mu.Lock()
-	defer capTB.mu.Unlock()
-	return capTB.fatalled, capTB.fatalMsg
+}
+
+func TestFatalCaptureHelpers(t *testing.T) {
+	t.Run("startFatalCapture_delivers_Fatalf_result_on_goexit", func(t *testing.T) {
+		done := startFatalCapture(t, func(tb testing.TB) {
+			tb.Fatalf("captured boom %d", 42)
+		})
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case res := <-done:
+			if !res.fatalled || res.msg != "captured boom 42" {
+				t.Fatalf("got (%v, %q), want (true, %q)", res.fatalled, res.msg, "captured boom 42")
+			}
+		case <-timer.C:
+			t.Fatal("startFatalCapture did not deliver result after tb.Fatalf")
+		}
+	})
+
+	t.Run("startFatalCapture_delivers_result_on_raw_goexit", func(t *testing.T) {
+		done := startFatalCapture(t, func(_ testing.TB) {
+			runtime.Goexit()
+		})
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case res := <-done:
+			if res.fatalled || res.msg != "" {
+				t.Fatalf("got (%v, %q), want (false, \"\")", res.fatalled, res.msg)
+			}
+		case <-timer.C:
+			t.Fatal("startFatalCapture deadlocked on runtime.Goexit")
+		}
+	})
+
+	t.Run("startFatalCapture_waits_for_caller_control_without_background_timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		done := startFatalCapture(t, func(tb testing.TB) {
+			<-release
+			tb.Fatalf("released after caller signal")
+		})
+		waitTimer := time.NewTimer(40 * time.Millisecond)
+		defer waitTimer.Stop()
+		select {
+		case res := <-done:
+			t.Fatalf("startFatalCapture returned early before release: %+v", res)
+		case <-waitTimer.C:
+		}
+		close(release)
+		drainTimer := time.NewTimer(2 * time.Second)
+		defer drainTimer.Stop()
+		select {
+		case res := <-done:
+			if !res.fatalled || res.msg != "released after caller signal" {
+				t.Fatalf("got (%v, %q), want (true, %q)", res.fatalled, res.msg, "released after caller signal")
+			}
+		case <-drainTimer.C:
+			t.Fatal("startFatalCapture did not deliver result after release")
+		}
+	})
+
+	t.Run("runWithFatalCaptureTimeout_fails_on_caller_tb_when_callback_exceeds_budget", func(t *testing.T) {
+		release := make(chan struct{})
+		exited := make(chan struct{})
+		defer func() {
+			close(release)
+			drainTimer := time.NewTimer(2 * time.Second)
+			defer drainTimer.Stop()
+			select {
+			case <-exited:
+			case <-drainTimer.C:
+				t.Error("blocked callback did not exit after release")
+			}
+		}()
+		outerDone := startFatalCapture(t, func(outerTB testing.TB) {
+			_, _ = runWithFatalCaptureTimeout(outerTB, 25*time.Millisecond, func(_ testing.TB) {
+				defer close(exited)
+				<-release
+			})
+		})
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case res := <-outerDone:
+			if !res.fatalled || !strings.Contains(res.msg, "timed out after 25ms waiting for runWithFatalCapture callback") {
+				t.Fatalf("got (%v, %q), want outer timeout Fatalf", res.fatalled, res.msg)
+			}
+		case <-timer.C:
+			t.Fatal("runWithFatalCaptureTimeout did not trigger Fatalf on caller tb")
+		}
+	})
 }
 
 func TestFailIfBoundedCommandTimedOutDistinguishesTimeoutFromRejection(t *testing.T) {

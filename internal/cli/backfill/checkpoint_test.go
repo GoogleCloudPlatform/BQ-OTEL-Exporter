@@ -1122,8 +1122,8 @@ func TestCheckpointPartialWriteRollbackAndStickyWriteError(t *testing.T) {
 		// Yield once so the sibling goroutine can queue on c.mu before releasing worker 1.
 		runtime.Gosched()
 		releaseOnce()
-		workersDrained = true
 		awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "partial-write workers")
+		workersDrained = true
 
 		if !errors.Is(err1, syscall.ENOSPC) {
 			t.Fatalf("worker 1 err = %v, want syscall.ENOSPC", err1)
@@ -1549,8 +1549,8 @@ func TestCheckpointConcurrentReservationContention(t *testing.T) {
 		<-reservedFirst
 		_, contendErr = cp.reserveCapacity("exports/b.jsonl")
 	}()
-	workersDrained = true
 	awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "concurrent reservation contention workers")
+	workersDrained = true
 
 	if commitErr != nil {
 		t.Fatalf("winning worker commit failed: %v", commitErr)
@@ -1703,8 +1703,8 @@ func TestCheckpointMultiCommitExactFitReservation(t *testing.T) {
 			errs[idx] = cp.completeReserved(names[idx], n)
 		}(i)
 	}
-	workersDrained = true
 	awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "multi-commit exact-fit workers")
+	workersDrained = true
 	for i, cerr := range errs {
 		if cerr != nil {
 			t.Fatalf("worker %d failed: %v", i, cerr)
