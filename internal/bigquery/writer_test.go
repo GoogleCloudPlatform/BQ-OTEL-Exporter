@@ -307,8 +307,8 @@ type pendingAppendOutcome struct {
 }
 
 // markPendingOutcomeDrained clears ch from pending so cleanup drains skip it,
-// failing fast if ch is not registered so mismatches do not surface as a 5s
-// cleanup drain timeout.
+// failing fast with t.Fatalf if ch is not registered so mismatches surface
+// immediately at the call site rather than only as a cleanup drain timeout.
 func markPendingOutcomeDrained(t testing.TB, pending []pendingAppendOutcome, ch chan AppendOutcome) {
 	t.Helper()
 	for i := range pending {
@@ -317,7 +317,7 @@ func markPendingOutcomeDrained(t testing.TB, pending []pendingAppendOutcome, ch 
 			return
 		}
 	}
-	t.Errorf("markPendingOutcomeDrained: unmatched pending outcome channel")
+	t.Fatalf("markPendingOutcomeDrained: unmatched pending outcome channel")
 }
 
 // drainPendingAppendOutcomes drains any uncollected caller channels in reverse
@@ -12694,7 +12694,7 @@ func TestSharedBackpressureRecoveryWakesSiblingWriterPromptly(t *testing.T) {
 					_, _ = drainWriterValue(t, waiterPending, "Writer B waiter append")
 				}
 			}()
-			waiterCtx, waiterCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			waiterCtx, waiterCancel := context.WithTimeout(context.Background(), writerTestWaitTimeout)
 			defer waiterCancel()
 			waiterDone := make(chan AppendOutcome, 1)
 			waiterPending = waiterDone
@@ -13539,9 +13539,6 @@ func TestWriterStalledCloseTriggersTransportInterrupt(t *testing.T) {
 					t.Fatalf("verdict = %+v, want Uncertain", out.Verdict)
 				}
 			case <-waitTimer.C:
-				releaseInterrupt()
-				_, _ = drainWriterValue(t, done, "stalled Close Append after interrupt")
-				donePending = nil
 				t.Fatal("Append hung on stalled Close instead of firing OnTransportInterrupt after grace")
 			}
 
