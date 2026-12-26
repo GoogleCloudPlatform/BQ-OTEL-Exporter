@@ -180,6 +180,14 @@ func TestCredentialsMTLSTransportEnforcesTLS12Floor(t *testing.T) {
 			if capturedBase.TLSClientConfig.GetClientCertificate == nil {
 				t.Fatal("expected GetClientCertificate to be installed")
 			}
+			if tc.initialTLS != nil {
+				if capturedBase.TLSClientConfig == tc.initialTLS {
+					t.Fatal("TLSClientConfig aliased tc.initialTLS; want defensive clone")
+				}
+				if tc.initialTLS.GetClientCertificate != nil {
+					t.Fatal("tc.initialTLS.GetClientCertificate was mutated in place")
+				}
+			}
 			if tc.checkNoMutat && tc.initialTLS.MinVersion != tls.VersionTLS10 {
 				t.Fatalf("initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, tls.VersionTLS10)
 			}
@@ -239,6 +247,14 @@ func TestConfigureAPICertificateEnforcesTLS12Floor(t *testing.T) {
 			if base.TLSClientConfig.GetClientCertificate == nil {
 				t.Fatal("expected GetClientCertificate to be installed")
 			}
+			if tc.initialTLS != nil {
+				if base.TLSClientConfig == tc.initialTLS {
+					t.Fatal("base.TLSClientConfig aliased tc.initialTLS; want defensive clone")
+				}
+				if tc.initialTLS.GetClientCertificate != nil {
+					t.Fatal("caller initialTLS.GetClientCertificate was mutated in place")
+				}
+			}
 			if tc.checkNoMutat && tc.initialTLS.MinVersion != tls.VersionTLS10 {
 				t.Fatalf("caller initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, tls.VersionTLS10)
 			}
@@ -267,7 +283,18 @@ func TestNewClientWithTLSConfigRejectsTLS10Downgrade(t *testing.T) {
 		return srv, conns
 	}
 
+	var (
+		helloMu             sync.Mutex
+		legacyHelloVersions []uint16
+	)
 	legacySrv, _ := startVersionServer(t, tls.VersionTLS10, tls.VersionTLS11)
+	legacyBaseTLS := legacySrv.TLS.Clone()
+	legacySrv.TLS.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		helloMu.Lock()
+		legacyHelloVersions = append(legacyHelloVersions, chi.SupportedVersions...)
+		helloMu.Unlock()
+		return legacyBaseTLS, nil
+	}
 	tls12Srv, tls12Conns := startVersionServer(t, tls.VersionTLS12, tls.VersionTLS12)
 	baseline := goleak.IgnoreCurrent()
 
@@ -300,6 +327,17 @@ func TestNewClientWithTLSConfigRejectsTLS10Downgrade(t *testing.T) {
 	if reqErr == nil {
 		t.Fatal("GET with WithTLSConfig(MinVersion: TLS 1.0) unexpectedly succeeded against TLS 1.0/1.1-only server")
 	}
+	helloMu.Lock()
+	offered := append([]uint16(nil), legacyHelloVersions...)
+	helloMu.Unlock()
+	if len(offered) == 0 {
+		t.Fatal("legacy TLS server observed no ClientHello SupportedVersions")
+	}
+	for _, ver := range offered {
+		if ver < tls.VersionTLS12 {
+			t.Fatalf("ClientHello offered legacy TLS version %#x (all=%v), want >= TLS 1.2 (%#x)", ver, offered, tls.VersionTLS12)
+		}
+	}
 
 	tls12Client, _, tls12Cleanup, err := NewClient(
 		context.Background(), nil,
@@ -325,4 +363,71 @@ func TestNewClientWithTLSConfigRejectsTLS10Downgrade(t *testing.T) {
 	tls12CleanupOnce()
 	waitConnClosed(t, "tls12 client pool", tls12Conns)
 	goleak.VerifyNone(t, baseline)
+}
+
+func TestNewBaseEnforcesTLS12FloorWithoutMutatingDefaultTransport(t *testing.T) {
+	cases := []struct {
+		name       string
+		initialTLS *tls.Config
+		wantMin    uint16
+	}{
+		{
+			name:       "nil_tls_config_sets_explicit_tls12_floor",
+			initialTLS: nil,
+			wantMin:    tls.VersionTLS12,
+		},
+		{
+			name:       "tls10_default_transport_clamped_without_mutating_default",
+			initialTLS: &tls.Config{MinVersion: tls.VersionTLS10},
+			wantMin:    tls.VersionTLS12,
+		},
+		{
+			name:       "tls13_default_transport_preserved_without_aliasing",
+			initialTLS: &tls.Config{MinVersion: tls.VersionTLS13},
+			wantMin:    tls.VersionTLS13,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := http.DefaultTransport
+			origTr, ok := orig.(*http.Transport)
+			if !ok {
+				t.Fatalf("http.DefaultTransport = %T, want *http.Transport", orig)
+			}
+			swapped := origTr.Clone()
+			swapped.TLSClientConfig = tc.initialTLS
+			http.DefaultTransport = swapped
+			t.Cleanup(func() {
+				swapped.CloseIdleConnections()
+				http.DefaultTransport = orig
+			})
+
+			base, err := newBase()
+			if err != nil {
+				t.Fatalf("newBase() error = %v", err)
+			}
+			defer base.CloseIdleConnections()
+
+			if base.TLSClientConfig == nil {
+				t.Fatal("newBase() TLSClientConfig = nil, want non-nil")
+			}
+			if base.TLSClientConfig.MinVersion != tc.wantMin {
+				t.Fatalf("newBase() TLSClientConfig.MinVersion = %#x, want %#x", base.TLSClientConfig.MinVersion, tc.wantMin)
+			}
+			if base.TLSClientConfig == swapped.TLSClientConfig {
+				t.Fatal("newBase() TLSClientConfig aliased DefaultTransport.TLSClientConfig")
+			}
+			if tc.initialTLS != nil {
+				if base.TLSClientConfig == tc.initialTLS {
+					t.Fatal("newBase() TLSClientConfig aliased tc.initialTLS")
+				}
+				if tc.initialTLS.MinVersion == tls.VersionTLS10 && swapped.TLSClientConfig.MinVersion != tls.VersionTLS10 {
+					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want %#x", swapped.TLSClientConfig.MinVersion, tls.VersionTLS10)
+				}
+			} else if swapped.TLSClientConfig != nil && swapped.TLSClientConfig.MinVersion != 0 {
+				t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want 0", swapped.TLSClientConfig.MinVersion)
+			}
+		})
+	}
 }
