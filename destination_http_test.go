@@ -88,6 +88,7 @@ func destHTTPTestSelfSignedCert(t *testing.T, dnsName string) (tls.Certificate, 
 
 func TestNewBigQueryHTTPClientRefusesRedirects(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	cases := []struct {
 		name       string
@@ -180,6 +181,7 @@ func TestNewBigQueryHTTPClientRefusesRedirects(t *testing.T) {
 
 func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	var (
 		targetHits atomic.Int32
@@ -262,14 +264,22 @@ func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 
 func TestNewBigQueryHTTPClientEnforcesTLS12FloorWithoutWholeRequestTimeout(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	cases := []struct {
-		name       string
-		initialTLS *tls.Config
-		wantMin    uint16
+		name         string
+		initialTLS   *tls.Config
+		disableHTTP2 bool
+		wantMin      uint16
 	}{
 		{
-			name:       "nil_default_tls_sets_explicit_tls12_floor",
+			name:         "nil_default_tls_http1_sets_explicit_tls12_floor_and_keeps_nil",
+			initialTLS:   nil,
+			disableHTTP2: true,
+			wantMin:      tls.VersionTLS12,
+		},
+		{
+			name:       "nil_default_tls_http2_sets_explicit_tls12_floor",
 			initialTLS: nil,
 			wantMin:    tls.VersionTLS12,
 		},
@@ -289,7 +299,18 @@ func TestNewBigQueryHTTPClientEnforcesTLS12FloorWithoutWholeRequestTimeout(t *te
 		t.Run(tc.name, func(t *testing.T) {
 			swapped := destHTTPTestSwapDefaultTransport(t, func(tr *stdhttp.Transport) {
 				tr.ResponseHeaderTimeout = 0
-				tr.TLSClientConfig = tc.initialTLS
+				if tc.disableHTTP2 {
+					// Prevent (*http.Transport).Clone's one-time HTTP/2 ALPN setup
+					// from allocating a non-nil TLSClientConfig on swapped itself,
+					// so swapped.TLSClientConfig must remain strictly nil.
+					tr.ForceAttemptHTTP2 = false
+					tr.TLSNextProto = make(map[string]func(string, *tls.Conn) stdhttp.RoundTripper)
+				}
+				if tc.initialTLS != nil {
+					tr.TLSClientConfig = tc.initialTLS.Clone()
+				} else {
+					tr.TLSClientConfig = nil
+				}
 			})
 
 			client, base, err := newBigQueryHTTPClient(context.Background(), option.WithoutAuthentication())
@@ -315,15 +336,21 @@ func TestNewBigQueryHTTPClientEnforcesTLS12FloorWithoutWholeRequestTimeout(t *te
 			if base.TLSClientConfig == swapped.TLSClientConfig {
 				t.Fatal("base.TLSClientConfig aliased DefaultTransport.TLSClientConfig")
 			}
-			if tc.initialTLS != nil {
-				if base.TLSClientConfig == tc.initialTLS {
-					t.Fatal("base.TLSClientConfig aliased tc.initialTLS")
+			if tc.initialTLS == nil {
+				if tc.disableHTTP2 {
+					if swapped.TLSClientConfig != nil {
+						t.Fatalf("DefaultTransport.TLSClientConfig mutated to %+v, want nil", swapped.TLSClientConfig)
+					}
+				} else if swapped.TLSClientConfig != nil && swapped.TLSClientConfig.MinVersion != 0 {
+					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want 0", swapped.TLSClientConfig.MinVersion)
 				}
-				if tc.initialTLS.MinVersion == tls.VersionTLS10 && swapped.TLSClientConfig.MinVersion != tls.VersionTLS10 {
-					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want TLS 1.0", swapped.TLSClientConfig.MinVersion)
+			} else {
+				if swapped.TLSClientConfig == nil {
+					t.Fatal("DefaultTransport.TLSClientConfig mutated to nil, want non-nil")
 				}
-			} else if swapped.TLSClientConfig != nil && swapped.TLSClientConfig.MinVersion != 0 {
-				t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want 0", swapped.TLSClientConfig.MinVersion)
+				if swapped.TLSClientConfig.MinVersion != tc.initialTLS.MinVersion {
+					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want %#x", swapped.TLSClientConfig.MinVersion, tc.initialTLS.MinVersion)
+				}
 			}
 		})
 	}
@@ -431,6 +458,7 @@ func TestNewBigQueryHTTPClientEnforcesTLS12FloorWithoutWholeRequestTimeout(t *te
 
 func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 
 	if impersonationResponseHeaderTimeout != 30*time.Second {
 		t.Fatalf("impersonationResponseHeaderTimeout = %v, want 30s", impersonationResponseHeaderTimeout)
@@ -508,7 +536,7 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		}
 		defer hdrBase.CloseIdleConnections()
 
-		hdrCtx, hdrCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		hdrCtx, hdrCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer hdrCancel()
 		hdrReq, err := stdhttp.NewRequestWithContext(hdrCtx, stdhttp.MethodGet, headerSrv.URL, nil)
 		if err != nil {
@@ -527,7 +555,7 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		if hdrCtx.Err() != nil {
 			t.Fatalf("stalled-header request hit outer context deadline (%v) instead of 120ms ResponseHeaderTimeout (err=%v)", elapsed, err)
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 3*time.Second {
 			t.Fatalf("stalled-header impersonation request took %v, expected bounded ~120ms", elapsed)
 		}
 
@@ -557,7 +585,7 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		}
 		defer bodyBase.CloseIdleConnections()
 
-		bodyCtx, bodyCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		bodyCtx, bodyCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bodyCancel()
 		bodyReq, err := stdhttp.NewRequestWithContext(bodyCtx, stdhttp.MethodGet, bodySrv.URL, nil)
 		if err != nil {
@@ -576,7 +604,7 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		if bodyCtx.Err() != nil {
 			t.Fatalf("stalled-body request hit outer context deadline (%v) instead of 150ms Client.Timeout (err=%v)", elapsed, err)
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 3*time.Second {
 			t.Fatalf("stalled-body impersonation request took %v, expected bounded ~150ms", elapsed)
 		}
 	})

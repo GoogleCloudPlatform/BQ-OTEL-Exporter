@@ -203,7 +203,10 @@ func (a *timedDestinationAdmin) Close() error {
 
 const (
 	impersonationResponseHeaderTimeout = googlehttp.ImpersonationResponseHeaderTimeout
-	impersonationClientTimeout         = googlehttp.ImpersonationClientTimeout
+	// impersonationClientTimeout bounds end-to-end IAM Credentials calls and
+	// any nested source-token minting (including executable-sourced
+	// external_account ADC; see googlehttp.ImpersonationClientTimeout).
+	impersonationClientTimeout = googlehttp.ImpersonationClientTimeout
 )
 
 var newBigQueryHTTPClient = func(

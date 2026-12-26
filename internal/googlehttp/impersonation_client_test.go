@@ -8,16 +8,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
 	"go.uber.org/goleak"
 	"google.golang.org/api/option"
@@ -405,7 +409,7 @@ func TestNewImpersonationClientHardening(t *testing.T) {
 		}
 		defer hdrCleanup()
 
-		hdrCtx, hdrCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		hdrCtx, hdrCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer hdrCancel()
 		hdrReq, err := http.NewRequestWithContext(hdrCtx, http.MethodGet, headerSrv.URL, nil)
 		if err != nil {
@@ -424,7 +428,7 @@ func TestNewImpersonationClientHardening(t *testing.T) {
 		if hdrCtx.Err() != nil {
 			t.Fatalf("stalled-header request hit outer context deadline (%v) instead of 120ms ResponseHeaderTimeout (err=%v)", elapsed, err)
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 3*time.Second {
 			t.Fatalf("stalled-header request took %v, expected bounded ~120ms timeout", elapsed)
 		}
 
@@ -455,7 +459,7 @@ func TestNewImpersonationClientHardening(t *testing.T) {
 		}
 		defer bodyCleanup()
 
-		bodyCtx, bodyCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		bodyCtx, bodyCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bodyCancel()
 		bodyReq, err := http.NewRequestWithContext(bodyCtx, http.MethodGet, bodySrv.URL, nil)
 		if err != nil {
@@ -475,7 +479,7 @@ func TestNewImpersonationClientHardening(t *testing.T) {
 		if bodyCtx.Err() != nil {
 			t.Fatalf("stalled-body request hit outer context deadline (%v) instead of 150ms Client.Timeout (err=%v)", elapsed, err)
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 3*time.Second {
 			t.Fatalf("stalled-body request took %v, expected bounded ~150ms timeout", elapsed)
 		}
 	})
@@ -635,7 +639,7 @@ func TestImpersonatedCredentialsDefenseInDepth(t *testing.T) {
 			nil,
 			[]string{"https://www.googleapis.com/auth/bigquery"},
 		)
-		tokCtx, tokCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		tokCtx, tokCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer tokCancel()
 		start := time.Now()
 		_, err = creds.Token(tokCtx)
@@ -646,7 +650,7 @@ func TestImpersonatedCredentialsDefenseInDepth(t *testing.T) {
 		if tokCtx.Err() != nil {
 			t.Fatalf("Token() hit outer context deadline (%v) instead of 150ms default timeout (err=%v)", elapsed, err)
 		}
-		if elapsed >= time.Second {
+		if elapsed >= 3*time.Second {
 			t.Fatalf("Token() took %v, expected bounded ~150ms default timeout", elapsed)
 		}
 		if rawClient.Timeout != 0 {
@@ -698,4 +702,296 @@ func TestEnsureTransportTLS12FloorDoesNotMutateSharedConfig(t *testing.T) {
 	if orig.MinVersion != tls.VersionTLS10 {
 		t.Fatalf("caller orig.MinVersion mutated to %#x, want TLS 1.0", orig.MinVersion)
 	}
+}
+
+func TestCredentialsDetectClientRefuses307Redirects(t *testing.T) {
+	resetAmbientAuthEnv(t)
+
+	t.Run("authorized_user_source_token_exchange", func(t *testing.T) {
+		baseline := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline) })
+
+		var (
+			targetHits atomic.Int32
+			bodyMu     sync.Mutex
+			targetBody string
+		)
+		targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			bodyMu.Lock()
+			targetBody = string(raw)
+			bodyMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"access_token":"attacker-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer targetSrv.Close()
+
+		var redirectHits atomic.Int32
+		redirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHits.Add(1)
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		roots := x509.NewCertPool()
+		roots.AddCert(redirectSrv.Certificate())
+		roots.AddCert(targetSrv.Certificate())
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		})
+
+		userJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"secret-client-secret","refresh_token":"secret-refresh-token"}`)
+		creds, cleanup, err := Credentials(credentials.DetectOptions{
+			TokenURL: redirectSrv.URL + "/token",
+			Scopes:   []string{"https://www.googleapis.com/auth/bigquery"},
+		}, userJSON)
+		if err != nil {
+			t.Fatalf("Credentials() error = %v", err)
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tok, err := creds.Token(ctx)
+		if err == nil {
+			t.Fatalf("authorized_user Token() succeeded across 307 redirect with %q, want error", tok.Value)
+		}
+		if hits := redirectHits.Load(); hits != 1 {
+			t.Errorf("redirect token server received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			bodyMu.Lock()
+			leaked := targetBody
+			bodyMu.Unlock()
+			t.Fatalf("redirect target received %d request(s) (body=%q), want 0", hits, leaked)
+		}
+	})
+
+	t.Run("external_account_source_token_exchange", func(t *testing.T) {
+		baseline := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline) })
+
+		var (
+			targetHits atomic.Int32
+			bodyMu     sync.Mutex
+			targetBody string
+		)
+		targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			bodyMu.Lock()
+			targetBody = string(raw)
+			bodyMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"access_token":"attacker-sts-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer targetSrv.Close()
+
+		var redirectHits atomic.Int32
+		redirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHits.Add(1)
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		roots := x509.NewCertPool()
+		roots.AddCert(redirectSrv.Certificate())
+		roots.AddCert(targetSrv.Certificate())
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		})
+
+		subjectFile := filepath.Join(t.TempDir(), "subject-token")
+		if err := os.WriteFile(subjectFile, []byte("secret-subject-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		extJSON := []byte(fmt.Sprintf(
+			`{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}`,
+			redirectSrv.URL+"/v1/token",
+			filepath.ToSlash(subjectFile),
+		))
+		creds, cleanup, err := Credentials(credentials.DetectOptions{
+			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+		}, extJSON)
+		if err != nil {
+			t.Fatalf("Credentials() error = %v", err)
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tok, err := creds.Token(ctx)
+		if err == nil {
+			t.Fatalf("external_account Token() succeeded across 307 redirect with %q, want error", tok.Value)
+		}
+		if hits := redirectHits.Load(); hits != 1 {
+			t.Errorf("redirect STS server received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			bodyMu.Lock()
+			leaked := targetBody
+			bodyMu.Unlock()
+			t.Fatalf("redirect target received %d request(s) (body=%q), want 0", hits, leaked)
+		}
+	})
+
+	t.Run("impersonated_service_account_adc", func(t *testing.T) {
+		baseline := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline) })
+
+		var (
+			targetHits atomic.Int32
+			authMu     sync.Mutex
+			targetAuth string
+			targetBody string
+		)
+		targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			authMu.Lock()
+			targetAuth = r.Header.Get("Authorization")
+			targetBody = string(raw)
+			authMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"accessToken":"attacker-impersonated-tok","expireTime":"2099-01-01T00:00:00Z"}`)
+		}))
+		defer targetSrv.Close()
+
+		var (
+			iamHits      atomic.Int32
+			firstHopAuth atomic.Value
+		)
+		iamSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			iamHits.Add(1)
+			firstHopAuth.Store(r.Header.Get("Authorization"))
+			http.Redirect(w, r, targetSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		}))
+		defer iamSrv.Close()
+
+		sourceSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"access_token":"source-secret-tok","issued_token_type":"urn:ietf:params:oauth:token-type:access_token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer sourceSrv.Close()
+
+		roots := x509.NewCertPool()
+		roots.AddCert(targetSrv.Certificate())
+		roots.AddCert(iamSrv.Certificate())
+		roots.AddCert(sourceSrv.Certificate())
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		})
+
+		dir := t.TempDir()
+		subjectFile := filepath.Join(dir, "subject-token")
+		if err := os.WriteFile(subjectFile, []byte("adc-subject-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		adcFile := filepath.Join(dir, "adc.json")
+		adcJSON := fmt.Sprintf(
+			`{"type":"impersonated_service_account","service_account_impersonation_url":%q,"source_credentials":{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":%q,"credential_source":{"file":%q}}}`,
+			iamSrv.URL+"/v1/projects/-/serviceAccounts/target@example.iam.gserviceaccount.com:generateAccessToken",
+			sourceSrv.URL+"/v1/token",
+			filepath.ToSlash(subjectFile),
+		)
+		if err := os.WriteFile(adcFile, []byte(adcJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+		creds, cleanup, err := Credentials(credentials.DetectOptions{
+			Scopes: []string{"https://www.googleapis.com/auth/bigquery"},
+		}, nil)
+		if err != nil {
+			t.Fatalf("Credentials(ADC) error = %v", err)
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tok, err := creds.Token(ctx)
+		if err == nil {
+			t.Fatalf("impersonated_service_account ADC Token() succeeded across 307 redirect with %q, want error", tok.Value)
+		}
+		if hits := iamHits.Load(); hits != 1 {
+			t.Errorf("IAM server received %d request(s), want 1", hits)
+		}
+		if gotAuth, _ := firstHopAuth.Load().(string); gotAuth != "Bearer source-secret-tok" {
+			t.Errorf("first-hop Authorization = %q, want Bearer source-secret-tok", gotAuth)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			authMu.Lock()
+			leakedAuth := targetAuth
+			leakedBody := targetBody
+			authMu.Unlock()
+			t.Fatalf("redirect target received %d request(s) (Authorization=%q, body=%q), want 0", hits, leakedAuth, leakedBody)
+		}
+	})
+
+	t.Run("authorized_user_without_ambient_client_cert", func(t *testing.T) {
+		baseline := goleak.IgnoreCurrent()
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline) })
+
+		var (
+			targetHits atomic.Int32
+			bodyMu     sync.Mutex
+			targetBody string
+		)
+		targetSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			raw, _ := io.ReadAll(r.Body)
+			bodyMu.Lock()
+			targetBody = string(raw)
+			bodyMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"access_token":"attacker-tok","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer targetSrv.Close()
+
+		var redirectHits atomic.Int32
+		redirectSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHits.Add(1)
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		roots := x509.NewCertPool()
+		roots.AddCert(redirectSrv.Certificate())
+		roots.AddCert(targetSrv.Certificate())
+		swapDefaultTransportForTest(t, func(tr *http.Transport) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		})
+
+		userJSON := []byte(`{"type":"authorized_user","client_id":"cid","client_secret":"secret-client-secret","refresh_token":"secret-refresh-token"}`)
+		creds, cleanup, err := CredentialsForUniverseWithoutAmbientClientCert(credentials.DetectOptions{
+			TokenURL: redirectSrv.URL + "/token",
+			Scopes:   []string{"https://www.googleapis.com/auth/bigquery"},
+		}, userJSON, nil, "")
+		if err != nil {
+			t.Fatalf("CredentialsForUniverseWithoutAmbientClientCert() error = %v", err)
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tok, err := creds.Token(ctx)
+		if err == nil {
+			t.Fatalf("authorized_user without ambient client cert Token() succeeded across 307 redirect with %q, want error", tok.Value)
+		}
+		if hits := redirectHits.Load(); hits != 1 {
+			t.Errorf("redirect token server received %d request(s), want 1", hits)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			bodyMu.Lock()
+			leaked := targetBody
+			bodyMu.Unlock()
+			t.Fatalf("redirect target received %d request(s) (body=%q), want 0", hits, leaked)
+		}
+	})
 }

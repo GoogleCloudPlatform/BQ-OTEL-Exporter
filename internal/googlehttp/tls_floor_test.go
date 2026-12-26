@@ -367,12 +367,19 @@ func TestNewClientWithTLSConfigRejectsTLS10Downgrade(t *testing.T) {
 
 func TestNewBaseEnforcesTLS12FloorWithoutMutatingDefaultTransport(t *testing.T) {
 	cases := []struct {
-		name       string
-		initialTLS *tls.Config
-		wantMin    uint16
+		name         string
+		initialTLS   *tls.Config
+		disableHTTP2 bool
+		wantMin      uint16
 	}{
 		{
-			name:       "nil_tls_config_sets_explicit_tls12_floor",
+			name:         "nil_tls_config_http1_sets_explicit_tls12_floor_and_keeps_nil",
+			initialTLS:   nil,
+			disableHTTP2: true,
+			wantMin:      tls.VersionTLS12,
+		},
+		{
+			name:       "nil_tls_config_http2_sets_explicit_tls12_floor",
 			initialTLS: nil,
 			wantMin:    tls.VersionTLS12,
 		},
@@ -396,7 +403,18 @@ func TestNewBaseEnforcesTLS12FloorWithoutMutatingDefaultTransport(t *testing.T) 
 				t.Fatalf("http.DefaultTransport = %T, want *http.Transport", orig)
 			}
 			swapped := origTr.Clone()
-			swapped.TLSClientConfig = tc.initialTLS
+			if tc.disableHTTP2 {
+				// Prevent (*http.Transport).Clone's one-time HTTP/2 ALPN setup
+				// from allocating a non-nil TLSClientConfig on swapped itself,
+				// so swapped.TLSClientConfig must remain strictly nil.
+				swapped.ForceAttemptHTTP2 = false
+				swapped.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+			}
+			if tc.initialTLS != nil {
+				swapped.TLSClientConfig = tc.initialTLS.Clone()
+			} else {
+				swapped.TLSClientConfig = nil
+			}
 			http.DefaultTransport = swapped
 			t.Cleanup(func() {
 				swapped.CloseIdleConnections()
@@ -418,15 +436,21 @@ func TestNewBaseEnforcesTLS12FloorWithoutMutatingDefaultTransport(t *testing.T) 
 			if base.TLSClientConfig == swapped.TLSClientConfig {
 				t.Fatal("newBase() TLSClientConfig aliased DefaultTransport.TLSClientConfig")
 			}
-			if tc.initialTLS != nil {
-				if base.TLSClientConfig == tc.initialTLS {
-					t.Fatal("newBase() TLSClientConfig aliased tc.initialTLS")
+			if tc.initialTLS == nil {
+				if tc.disableHTTP2 {
+					if swapped.TLSClientConfig != nil {
+						t.Fatalf("DefaultTransport.TLSClientConfig mutated to %+v, want nil", swapped.TLSClientConfig)
+					}
+				} else if swapped.TLSClientConfig != nil && swapped.TLSClientConfig.MinVersion != 0 {
+					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want 0", swapped.TLSClientConfig.MinVersion)
 				}
-				if tc.initialTLS.MinVersion == tls.VersionTLS10 && swapped.TLSClientConfig.MinVersion != tls.VersionTLS10 {
-					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want %#x", swapped.TLSClientConfig.MinVersion, tls.VersionTLS10)
+			} else {
+				if swapped.TLSClientConfig == nil {
+					t.Fatal("DefaultTransport.TLSClientConfig mutated to nil, want non-nil")
 				}
-			} else if swapped.TLSClientConfig != nil && swapped.TLSClientConfig.MinVersion != 0 {
-				t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want 0", swapped.TLSClientConfig.MinVersion)
+				if swapped.TLSClientConfig.MinVersion != tc.initialTLS.MinVersion {
+					t.Fatalf("DefaultTransport.TLSClientConfig.MinVersion mutated to %#x, want %#x", swapped.TLSClientConfig.MinVersion, tc.initialTLS.MinVersion)
+				}
 			}
 		})
 	}

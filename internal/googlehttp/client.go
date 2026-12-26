@@ -55,7 +55,10 @@ type CredentialsPolicy func(credType credentials.CredType, data []byte) error
 const ImpersonationResponseHeaderTimeout = 30 * time.Second
 
 // ImpersonationClientTimeout bounds end-to-end IAM Credentials token exchange
-// requests on impersonation HTTP clients.
+// requests on impersonation HTTP clients. Because http.Client.Timeout spans the
+// full RoundTrip, this 60s budget also bounds nested source-token minting
+// (including executable-sourced external_account ADC, which can configure
+// timeout_millis up to 120s).
 const ImpersonationClientTimeout = 60 * time.Second
 
 func refuseRedirects(*http.Request, []*http.Request) error {
@@ -138,7 +141,14 @@ func credentialsForUniverse(
 			detect.TokenURL = credentials.GoogleMTLSTokenURL
 		}
 	}
-	detect.Client = &http.Client{Transport: base, Timeout: 30 * time.Second}
+	detect.Client = &http.Client{
+		Transport: base,
+		Timeout:   30 * time.Second,
+		// Refuse redirects so source-token exchange and impersonated_service_account
+		// ADC never replay credentials or request bodies cross-origin (matching
+		// cloud.google.com/go/auth DisableRedirects).
+		CheckRedirect: refuseRedirects,
+	}
 	// Keep refreshes on the RPC context so shutdown can cancel all token
 	// requests before closing the pool, including refreshes of stale tokens.
 	detect.DisableAsyncRefresh = true
