@@ -26,6 +26,49 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
+const checkpointTestWaitTimeout = 5 * time.Second
+
+func awaitCheckpointSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func waitCheckpointWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func awaitCheckpointWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitCheckpointWaitGroup(wg, timeout) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func drainCheckpointWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitCheckpointWaitGroup(wg, timeout) {
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
 // countingStore wraps an ObjectStore and records every Open call.
 type countingStore struct {
 	inner  ObjectStore
@@ -1027,7 +1070,9 @@ func TestCheckpointPartialWriteRollbackAndStickyWriteError(t *testing.T) {
 		// holding c.mu so a sibling goroutine queues behind it and observes the
 		// sticky writeErr without touching disk.
 		enteredWrite := make(chan struct{})
+		enteredOnce := sync.OnceFunc(func() { close(enteredWrite) })
 		releaseWrite := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(releaseWrite) })
 		var writeCalls int
 		var writeMu sync.Mutex
 		var truncated bool
@@ -1038,7 +1083,7 @@ func TestCheckpointPartialWriteRollbackAndStickyWriteError(t *testing.T) {
 			call := writeCalls
 			writeMu.Unlock()
 			if call == 1 {
-				close(enteredWrite)
+				enteredOnce()
 				<-releaseWrite
 				half := p[:len(p)/2]
 				n, _ := f.Write(half)
@@ -1053,20 +1098,32 @@ func TestCheckpointPartialWriteRollbackAndStickyWriteError(t *testing.T) {
 
 		var err1, err2 error
 		var wg sync.WaitGroup
-		wg.Add(2)
+		workersDrained := false
+		defer func() {
+			releaseOnce()
+			if !workersDrained {
+				drainCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "partial-write workers")
+			}
+		}()
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			err1 = cp.markCompleted("exports/b.jsonl")
 		}()
-		<-enteredWrite
+		awaitCheckpointSignal(t, enteredWrite, checkpointTestWaitTimeout, "worker 1 entering writeFile")
+		siblingStarted := make(chan struct{})
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			close(siblingStarted)
 			err2 = cp.markCompleted("exports/c.jsonl")
 		}()
-		// Give sibling goroutine a moment to block on c.mu before releasing worker 1.
-		time.Sleep(15 * time.Millisecond)
-		close(releaseWrite)
-		wg.Wait()
+		awaitCheckpointSignal(t, siblingStarted, checkpointTestWaitTimeout, "sibling worker launch")
+		// Yield once so the sibling goroutine can queue on c.mu before releasing worker 1.
+		runtime.Gosched()
+		releaseOnce()
+		awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "partial-write workers")
+		workersDrained = true
 
 		if !errors.Is(err1, syscall.ENOSPC) {
 			t.Fatalf("worker 1 err = %v, want syscall.ENOSPC", err1)
@@ -1460,29 +1517,40 @@ func TestCheckpointConcurrentReservationContention(t *testing.T) {
 	}
 
 	reservedFirst := make(chan struct{})
+	reservedFirstOnce := sync.OnceFunc(func() { close(reservedFirst) })
 	releaseFirst := make(chan struct{})
+	releaseFirstOnce := sync.OnceFunc(func() { close(releaseFirst) })
 	var commitErr, contendErr error
 	var wg sync.WaitGroup
+	workersDrained := false
+	defer func() {
+		reservedFirstOnce()
+		releaseFirstOnce()
+		if !workersDrained {
+			drainCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "concurrent reservation contention workers")
+		}
+	}()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer reservedFirstOnce()
 		n, rerr := cp.reserveCapacity("exports/a.jsonl")
 		if rerr != nil {
 			commitErr = rerr
-			close(reservedFirst)
 			return
 		}
-		close(reservedFirst)
+		reservedFirstOnce()
 		<-releaseFirst
 		commitErr = cp.completeReserved("exports/a.jsonl", n)
 	}()
 	go func() {
 		defer wg.Done()
+		defer releaseFirstOnce()
 		<-reservedFirst
 		_, contendErr = cp.reserveCapacity("exports/b.jsonl")
-		close(releaseFirst)
 	}()
-	wg.Wait()
+	awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "concurrent reservation contention workers")
+	workersDrained = true
 
 	if commitErr != nil {
 		t.Fatalf("winning worker commit failed: %v", commitErr)
@@ -1520,7 +1588,12 @@ func TestCheckpointConcurrentReservationContention(t *testing.T) {
 	cfg.MaxWorkers = 2
 	cfg.Store = store
 	cfg.CheckpointFile = runCP
-	_, runErr := Run(context.Background(), cfg)
+	runCtx, cancelRun := context.WithTimeout(context.Background(), checkpointTestWaitTimeout)
+	defer cancelRun()
+	_, runErr := Run(runCtx, cfg)
+	if ctxErr := runCtx.Err(); ctxErr != nil {
+		t.Fatalf("Run returned only after the %v test deadline (%v); reservation failure did not cancel the blocked worker (runErr=%v)", checkpointTestWaitTimeout, ctxErr, runErr)
+	}
 	if runErr == nil || !strings.Contains(runErr.Error(), "exceed maximum size") {
 		t.Fatalf("Run contention err = %v, want exceed maximum size", runErr)
 	}
@@ -1611,6 +1684,12 @@ func TestCheckpointMultiCommitExactFitReservation(t *testing.T) {
 
 	// Commit the first 4 objects concurrently via reserveCapacity + completeReserved.
 	var wg sync.WaitGroup
+	workersDrained := false
+	defer func() {
+		if !workersDrained {
+			drainCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "multi-commit exact-fit workers")
+		}
+	}()
 	errs := make([]error, 4)
 	for i := range 4 {
 		wg.Add(1)
@@ -1624,7 +1703,8 @@ func TestCheckpointMultiCommitExactFitReservation(t *testing.T) {
 			errs[idx] = cp.completeReserved(names[idx], n)
 		}(i)
 	}
-	wg.Wait()
+	awaitCheckpointWaitGroup(t, &wg, checkpointTestWaitTimeout, "multi-commit exact-fit workers")
+	workersDrained = true
 	for i, cerr := range errs {
 		if cerr != nil {
 			t.Fatalf("worker %d failed: %v", i, cerr)

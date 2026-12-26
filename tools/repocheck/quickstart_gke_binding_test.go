@@ -2771,7 +2771,7 @@ func TestQuickstartGKEBindingFenceRunnerReportsHarnessFailures(t *testing.T) {
 		// The runner empties PATH, so the background holder needs an absolute path.
 		quotedSleep := "'" + strings.ReplaceAll(sleepBin, "'", `'\''`) + "'"
 		holder := fencedBlock{lang: "bash", body: quotedSleep + " 3 &\n"}
-		fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+		fatalled, msg := runWithFatalCaptureTimeout(t, 20*time.Second, func(tb testing.TB) {
 			_ = validateGKEBindingFenceWithEnv(tb, holder, "sa-id", "release", "ns", "ksa", "", guideShellEnv{})
 		})
 		if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") {
