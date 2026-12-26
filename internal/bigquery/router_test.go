@@ -224,7 +224,7 @@ func TestRouterLRUEvictionAndStreamCap(t *testing.T) {
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
 	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
 	destB := DestinationKey{Project: "proj-b", Dataset: "ds", Table: "t2"}
@@ -441,7 +441,19 @@ func TestRouterCloseDefersWriterCloseUntilInFlightAppendCompletes(t *testing.T) 
 		}
 	}()
 
-	time.Sleep(20 * time.Millisecond)
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.closed
+	}, 2*time.Second, time.Millisecond, "Router.Close must mark router closed while Append is in flight")
+	negTimer := time.NewTimer(20 * time.Millisecond)
+	defer negTimer.Stop()
+	select {
+	case err := <-closeDone:
+		closeDrained = true
+		t.Fatalf("Router.Close returned while Append was still in flight: %v", err)
+	case <-negTimer.C:
+	}
 	mu.Lock()
 	wa := writerA
 	mu.Unlock()
@@ -496,7 +508,7 @@ func TestRouterIdleTTLExpiration(t *testing.T) {
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
 	destA := DestinationKey{Project: "proj-a", Dataset: "ds", Table: "t1"}
 	out := r.Append(context.Background(), destA, [][]byte{[]byte("row")})
@@ -535,28 +547,62 @@ func TestRouterConcurrentAppendsAndEvictionRaceFree(t *testing.T) {
 		},
 	})
 
+	defer closeRouterBounded(t, r)
+
 	const workers = 16
 	const iters = 40
-	var wg sync.WaitGroup
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	var (
+		wg       sync.WaitGroup
+		wgDone   bool
+		firstErr atomic.Pointer[error]
+	)
+	defer func() {
+		cancelWorkers()
+		if !wgDone {
+			drainWriterWaitGroup(t, &wg, "concurrent append workers")
+		}
+	}()
 	for w := range workers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
 			for i := range iters {
+				if workerCtx.Err() != nil {
+					return
+				}
 				dest := DestinationKey{
 					Project: fmt.Sprintf("proj-%d", (workerID+i)%10),
 					Dataset: "ds",
 					Table:   "t",
 				}
-				out := r.Append(context.Background(), dest, [][]byte{[]byte("payload")})
-				assert.NoError(t, out.Err)
-				assert.Equal(t, 1, out.AcknowledgedRows)
+				out := r.Append(workerCtx, dest, [][]byte{[]byte("payload")})
+				if errors.Is(out.Err, context.Canceled) && workerCtx.Err() != nil {
+					return
+				}
+				if out.Err != nil || out.AcknowledgedRows != 1 {
+					err := fmt.Errorf("worker %d iter %d Append(%s) = %+v, want 1 acked row and nil err",
+						workerID, i, dest.TableID(), out)
+					firstErr.CompareAndSwap(nil, &err)
+					return
+				}
 			}
 		}(w)
 	}
-	wg.Wait()
+	joined := drainWriterWaitGroupTimeout(t, &wg, 10*time.Second, "concurrent append workers")
+	if !joined {
+		cancelWorkers()
+		drainWriterWaitGroup(t, &wg, "concurrent append workers after cancellation")
+	}
+	wgDone = true
+	if errPtr := firstErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+	if !joined {
+		t.FailNow()
+	}
 
-	require.NoError(t, r.Close())
+	requireRouterClosedBounded(t, r)
 
 	// After Close, every created writer must be closed exactly once and never
 	// closed while an Append was in flight.
@@ -606,14 +652,19 @@ func TestRouterStrictConcurrencyCapNeverExceedsMaxDestinations(t *testing.T) {
 			fw := &fakeRoutedWriter{
 				key:            k,
 				streamPoolSize: opts.StreamPoolSize,
-				onAppend: func(_ context.Context, rows [][]byte) AppendOutcome {
+				onAppend: func(ctx context.Context, rows [][]byte) AppendOutcome {
 					sc := r.ActiveStreamCount()
 					mu.Lock()
 					if sc > maxStreams {
 						maxStreams = sc
 					}
 					mu.Unlock()
-					time.Sleep(15 * time.Millisecond)
+					delayTimer := time.NewTimer(15 * time.Millisecond)
+					defer delayTimer.Stop()
+					select {
+					case <-delayTimer.C:
+					case <-ctx.Done():
+					}
 					return AppendOutcome{AcknowledgedRows: len(rows)}
 				},
 				onClose: func() {
@@ -626,20 +677,48 @@ func TestRouterStrictConcurrencyCapNeverExceedsMaxDestinations(t *testing.T) {
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
-	var wg sync.WaitGroup
+	workerCtx, cancelWorkers := context.WithCancel(context.Background())
+	var (
+		wg       sync.WaitGroup
+		wgDone   bool
+		firstErr atomic.Pointer[error]
+	)
+	defer func() {
+		cancelWorkers()
+		if !wgDone {
+			drainWriterWaitGroup(t, &wg, "concurrency cap workers")
+		}
+	}()
 	for i := range 6 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			dest := DestinationKey{Project: fmt.Sprintf("proj-%d", idx), Dataset: "ds", Table: "t"}
-			out := r.Append(context.Background(), dest, [][]byte{[]byte("row")})
-			assert.NoError(t, out.Err)
-			assert.Equal(t, 1, out.AcknowledgedRows)
+			out := r.Append(workerCtx, dest, [][]byte{[]byte("row")})
+			if errors.Is(out.Err, context.Canceled) && workerCtx.Err() != nil {
+				return
+			}
+			if out.Err != nil || out.AcknowledgedRows != 1 {
+				err := fmt.Errorf("worker %d Append(%s) = %+v, want 1 acked row and nil err",
+					idx, dest.TableID(), out)
+				firstErr.CompareAndSwap(nil, &err)
+			}
 		}(i)
 	}
-	wg.Wait()
+	joined := drainWriterWaitGroupTimeout(t, &wg, 10*time.Second, "concurrency cap workers")
+	if !joined {
+		cancelWorkers()
+		drainWriterWaitGroup(t, &wg, "concurrency cap workers after cancellation")
+	}
+	wgDone = true
+	if errPtr := firstErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+	if !joined {
+		t.FailNow()
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -749,7 +828,7 @@ func TestWriterLeaseRejectsAppendAfterRelease(t *testing.T) {
 			return fw
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
 	dest := DestinationKey{Project: "p", Dataset: "d", Table: "t"}
 	lease, err := r.Acquire(context.Background(), dest)
@@ -774,8 +853,7 @@ func TestRouterAcquireAndCloseContextRespectCallerDeadlines(t *testing.T) {
 
 	closeStarted := make(chan struct{}, 4)
 	releaseClose := make(chan struct{})
-	var closeOnce sync.Once
-	defer closeOnce.Do(func() { close(releaseClose) })
+	releaseCloseOnce := sync.OnceFunc(func() { close(releaseClose) })
 
 	r := NewRouter(context.Background(), nil, RouterOptions{
 		Base:            WriterOptions{Signal: "spans", StreamPoolSize: 1},
@@ -798,6 +876,10 @@ func TestRouterAcquireAndCloseContextRespectCallerDeadlines(t *testing.T) {
 			}
 		},
 	})
+	defer func() {
+		releaseCloseOnce()
+		closeRouterBounded(t, r)
+	}()
 
 	destA := DestinationKey{Project: "p", Dataset: "d", Table: "a"}
 	destB := DestinationKey{Project: "p", Dataset: "d", Table: "b"}
@@ -826,8 +908,8 @@ func TestRouterAcquireAndCloseContextRespectCallerDeadlines(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, closeElapsed, 450*time.Millisecond, "CloseContext must bound shutdown by caller ctx")
 
-	closeOnce.Do(func() { close(releaseClose) })
-	require.NoError(t, r.Close())
+	releaseCloseOnce()
+	requireRouterClosedBounded(t, r)
 }
 
 func TestRouterCancelledReadyWaiterReleasesInFlight(t *testing.T) {
@@ -973,6 +1055,18 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 	_, err := r.Acquire(shortCtx, destA)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
+	reacquireWaiting := make(chan struct{}, 1)
+	r.mu.Lock()
+	r.onClosingWait = func(d DestinationKey) {
+		if d == destA {
+			select {
+			case reacquireWaiting <- struct{}{}:
+			default:
+			}
+		}
+	}
+	r.mu.Unlock()
+
 	reacquireDone := make(chan routerAcquireResult, 1)
 	go func() {
 		l, aErr := r.Acquire(context.Background(), destA)
@@ -987,7 +1081,19 @@ func TestRouterClosingCountPreventsDuplicateWriterForSameDest(t *testing.T) {
 			}
 		}
 	}()
-	time.Sleep(25 * time.Millisecond)
+	waitTimer := time.NewTimer(routerTestWaitTimeout)
+	defer waitTimer.Stop()
+	select {
+	case <-reacquireWaiting:
+	case res := <-reacquireDone:
+		reacquireDrained = true
+		if res.lease != nil {
+			res.lease.Release()
+		}
+		t.Fatalf("reacquire Acquire returned before prior destA writer finished closing: err=%v", res.err)
+	case <-waitTimer.C:
+		t.Fatal("timed out waiting for reacquire Acquire to park on closingCount")
+	}
 	releaseCloseOnce()
 	awaitRouterSignal(t, sweepDone, "SweepIdle completion")
 	sweepDrained = true
@@ -1137,8 +1243,44 @@ func TestRouterAsyncEvictionDoesNotOverEvictHealthyIdleTenants(t *testing.T) {
 
 	// Unrelated release of destC fires notifyLocked() before destA finishes closing.
 	// Acquire must NOT wake up and evict healthy idle destB or destC.
+	parkedAfterRelease := make(chan struct{}, 1)
+	r.mu.Lock()
+	r.onCapacityWait = func(d DestinationKey) {
+		if d == destD {
+			select {
+			case parkedAfterRelease <- struct{}{}:
+			default:
+			}
+		}
+	}
+	r.mu.Unlock()
 	leaseC.Release()
-	time.Sleep(50 * time.Millisecond)
+	parkTimer := time.NewTimer(routerTestWaitTimeout)
+	defer parkTimer.Stop()
+	select {
+	case <-parkedAfterRelease:
+	case res := <-acquireDone:
+		acquireDrained = true
+		if res.lease != nil {
+			res.lease.Release()
+		}
+		t.Fatalf("Acquire(destD) completed early while victim destA was still closing: err=%v closeCountB=%d closeCountC=%d",
+			res.err, closeCountB.Load(), closeCountC.Load())
+	case <-parkTimer.C:
+		t.Fatal("timed out waiting for Acquire(destD) to re-park on capacity wait after unrelated lease release")
+	}
+	negTimer := time.NewTimer(50 * time.Millisecond)
+	defer negTimer.Stop()
+	select {
+	case res := <-acquireDone:
+		acquireDrained = true
+		if res.lease != nil {
+			res.lease.Release()
+		}
+		t.Fatalf("Acquire(destD) completed while victim destA was still closing: err=%v closeCountB=%d closeCountC=%d",
+			res.err, closeCountB.Load(), closeCountC.Load())
+	case <-negTimer.C:
+	}
 
 	assert.Equal(t, int32(1), closeCountA.Load(), "exactly one victim close should be started for one needed slot")
 	assert.Equal(t, int32(0), closeCountB.Load(), "healthy idle tenant b must not be over-evicted while victim a is still closing")
@@ -1694,7 +1836,7 @@ func TestRouterAcquireWithCanceledContextDoesNotMutateLRUOrEvict(t *testing.T) {
 			}
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
 	// Populate pool so destA is oldest (LRU back) and destB is newest (LRU front).
 	require.NoError(t, r.Append(context.Background(), destA, [][]byte{[]byte("a")}).Err)
@@ -1866,7 +2008,7 @@ func TestRouterNewClientErrorCleansUpEntryAndWakesWaiters(t *testing.T) {
 			}
 		},
 	})
-	defer func() { require.NoError(t, r.Close()) }()
+	defer closeRouterBounded(t, r)
 
 	lease, err := r.Acquire(context.Background(), destA)
 	require.Nil(t, lease)
