@@ -53,11 +53,14 @@ const (
 	// MaxBatchSize is the maximum supported BatchSize.
 	MaxBatchSize = 10000
 
-	defaultGCSEndpoint      = "https://storage.googleapis.com"
-	gcsReadOnlyScope        = "https://www.googleapis.com/auth/devstorage.read_only"
-	maxJSONLLineBytes       = 64 * 1024 * 1024
-	outputDigestWindowBytes = 64 * 1024
-	outputScanChunkBytes    = 64 * 1024
+	defaultGCSEndpoint              = "https://storage.googleapis.com"
+	gcsReadOnlyScope                = "https://www.googleapis.com/auth/devstorage.read_only"
+	defaultGCSObjectMaxBytes        = 64 * 1024 * 1024
+	defaultGCSObjectFetchTimeout    = 60 * time.Second
+	defaultGCSObjectErrorDrainBytes = 64 * 1024
+	maxJSONLLineBytes               = 64 * 1024 * 1024
+	outputDigestWindowBytes         = 64 * 1024
+	outputScanChunkBytes            = 64 * 1024
 )
 
 // CanonicalSignal normalizes a signal alias ("spans", "traces", "otel_spans",
@@ -2929,9 +2932,39 @@ func (s *MemorySink) ExportMetrics(_ context.Context, md pmetric.Metrics) error 
 	return nil
 }
 
-// NewGCSObjectFetcher returns an ObjectFetcher that downloads `gs://bucket/object`
+// NewGCSObjectFetcher returns an ObjectFetcher that downloads gs://bucket/object
 // URIs over the Google Cloud Storage JSON media API, plus a cleanup function.
+//
+// Each object download is bounded by a 60-second per-object timeout (or any
+// shorter deadline on the caller's context) and a 64 MiB maximum response size.
+// Objects exceeding the size limit fail with a *PermanentError so checkpointed
+// replays do not wedge retrying an oversize payload.
 func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (ObjectFetcher, func(), error) {
+	return newGCSObjectFetcherWithLimits(
+		ctx,
+		defaultGCSObjectMaxBytes,
+		defaultGCSObjectFetchTimeout,
+		defaultGCSObjectErrorDrainBytes,
+		opts...,
+	)
+}
+
+func newGCSObjectFetcherWithLimits(
+	ctx context.Context,
+	maxBytes int64,
+	fetchTimeout time.Duration,
+	errorDrainBytes int64,
+	opts ...option.ClientOption,
+) (ObjectFetcher, func(), error) {
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		maxBytes = defaultGCSObjectMaxBytes
+	}
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultGCSObjectFetchTimeout
+	}
+	if errorDrainBytes <= 0 || errorDrainBytes == math.MaxInt64 {
+		errorDrainBytes = defaultGCSObjectErrorDrainBytes
+	}
 	allOpts := make([]option.ClientOption, 0, len(opts)+1)
 	allOpts = append(allOpts, option.WithUserAgent(clientinfo.Agent(clientinfo.ReplayToken, "")))
 	allOpts = append(allOpts, opts...)
@@ -2947,6 +2980,9 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 	}
 
 	fetcher := func(reqCtx context.Context, uri string) ([]byte, error) {
+		if reqCtx == nil {
+			return nil, errors.New("GCS download requires a non-nil context")
+		}
 		bucket, object, generation, perr := parseGSURI(uri)
 		if perr != nil {
 			return nil, &PermanentError{Err: perr}
@@ -2960,7 +2996,9 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 		if generation != "" {
 			downloadURL += "&generation=" + url.QueryEscape(generation)
 		}
-		req, rerr := http.NewRequestWithContext(reqCtx, http.MethodGet, downloadURL, nil)
+		fetchCtx, cancel := context.WithTimeout(reqCtx, fetchTimeout)
+		defer cancel()
+		req, rerr := http.NewRequestWithContext(fetchCtx, http.MethodGet, downloadURL, nil)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -2970,6 +3008,9 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 		}
 		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if resp.ContentLength <= errorDrainBytes {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, errorDrainBytes+1))
+			}
 			err := fmt.Errorf("GCS download %q returned HTTP %d", uri, resp.StatusCode)
 			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 				// The object is gone (for example, expired by a lifecycle
@@ -2978,7 +3019,21 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 			}
 			return nil, err
 		}
-		return io.ReadAll(resp.Body)
+		if resp.ContentLength > maxBytes {
+			return nil, &PermanentError{
+				Err: fmt.Errorf("GCS download %q exceeds maximum size of %d bytes (Content-Length %d)", uri, maxBytes, resp.ContentLength),
+			}
+		}
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		if rerr != nil {
+			return nil, rerr
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, &PermanentError{
+				Err: fmt.Errorf("GCS download %q exceeds maximum size of %d bytes", uri, maxBytes),
+			}
+		}
+		return data, nil
 	}
 	return fetcher, cleanup, nil
 }
