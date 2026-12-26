@@ -143,9 +143,11 @@ func localMTLSServerProtocol(t *testing.T, certs localCertificates, handler http
 
 func waitForPoolClose(t *testing.T, closed <-chan struct{}) {
 	t.Helper()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-closed:
-	case <-time.After(3 * time.Second):
+	case <-timer.C:
 		t.Fatal("token connection still open after cleanup")
 	}
 }
@@ -159,7 +161,9 @@ func TestGCSClientCertificates(t *testing.T) {
 	}
 	for _, source := range []string{"explicit", "ambient"} {
 		t.Run(source, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestGCSClientCertificates$", "-test.v")
+			subCtx, cancelSub := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancelSub()
+			cmd := exec.CommandContext(subCtx, os.Args[0], "-test.run=^TestGCSClientCertificates$", "-test.v")
 			cmd.Env = append(os.Environ(), "BQ_TEST_GCS_CERT_SOURCE="+source)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("certificate subprocess: %v\n%s", err, output)
@@ -225,7 +229,9 @@ func TestWorkloadCertificateSelectionAndCleanup(t *testing.T) {
 			for _, protocol := range []string{"http1", "http2"} {
 				scenario := location + "/" + input + "/" + protocol
 				t.Run(scenario, func(t *testing.T) {
-					cmd := exec.Command(os.Args[0], "-test.run=^TestWorkloadCertificateSelectionAndCleanup$", "-test.v")
+					subCtx, cancelSub := context.WithTimeout(context.Background(), 60*time.Second)
+					defer cancelSub()
+					cmd := exec.CommandContext(subCtx, os.Args[0], "-test.run=^TestWorkloadCertificateSelectionAndCleanup$", "-test.v")
 					cmd.Env = append(os.Environ(), "BQ_TEST_WORKLOAD_SCENARIO="+scenario)
 					if output, err := cmd.CombinedOutput(); err != nil {
 						t.Fatalf("workload subprocess: %v\n%s", err, output)
@@ -297,7 +303,9 @@ func testWorkloadCertificateSelectionAndCleanup(t *testing.T, location, input, p
 
 func TestWriterWorkloadCertificate(t *testing.T) {
 	if os.Getenv("BQ_TEST_WRITER_WORKLOAD") == "" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestWriterWorkloadCertificate$", "-test.v")
+		subCtx, cancelSub := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancelSub()
+		cmd := exec.CommandContext(subCtx, os.Args[0], "-test.run=^TestWriterWorkloadCertificate$", "-test.v")
 		cmd.Env = append(os.Environ(), "BQ_TEST_WRITER_WORKLOAD=1")
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("writer subprocess: %v\n%s", err, output)
@@ -315,9 +323,14 @@ func TestWriterWorkloadCertificate(t *testing.T) {
 	data := fmt.Sprintf(`{"type":"external_account","audience":"test-audience","subject_token_type":"urn:ietf:params:oauth:token-type:mtls","token_url":%q,"credential_source":{"certificate":{"use_default_certificate_config":true}}}`, server.URL)
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", writeCredentialsFile(t, data))
 	e := newTestSignalExporter(validConfig(), "traces", schema.SpansTableSchema())
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	e.lifetimeCancel = cancel
-	defer func() { _ = e.shutdownStatus(context.Background(), false) }()
+	defer func() {
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelShutdown()
+		_ = e.shutdownStatus(shutdownCtx, false)
+	}()
 	opts, err := e.writerClientOptions(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +342,9 @@ func TestWriterWorkloadCertificate(t *testing.T) {
 	if _, err := creds.Token(ctx); err != nil {
 		t.Fatalf("writer workload certificate token exchange: %v", err)
 	}
-	if err := e.shutdownStatus(context.Background(), false); err != nil {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
+	if err := e.shutdownStatus(shutdownCtx, false); err != nil {
 		t.Fatal(err)
 	}
 	waitForPoolClose(t, closed)
@@ -353,12 +368,14 @@ func TestAPIClientPreservesTLSDialer(t *testing.T) {
 		calls.Add(1)
 		return dialer.DialContext(ctx, network, address)
 	}
-	client, _, cleanup, err := googlehttp.NewClient(context.Background(), nil, option.WithoutAuthentication(), option.WithEndpoint(server.URL))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, _, cleanup, err := googlehttp.NewClient(ctx, nil, option.WithoutAuthentication(), option.WithEndpoint(server.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
