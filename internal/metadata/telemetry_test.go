@@ -6,6 +6,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,14 +24,34 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const metadataTestShutdownTimeout = 5 * time.Second
+
+func shutdownWithTimeout(shutdown func(context.Context) error, timeout time.Duration) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := shutdown(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
+
+func shutdownMeterProviderBounded(t *testing.T, shutdown func(context.Context) error) {
+	t.Helper()
+	if err := shutdownWithTimeout(shutdown, metadataTestShutdownTimeout); err != nil {
+		t.Errorf("shutdown meter provider: %v", err)
+	}
+}
+
 func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() {
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Errorf("shutdown meter provider: %v", err)
-		}
-	})
+	t.Cleanup(func() { shutdownMeterProviderBounded(t, provider.Shutdown) })
 
 	tel, err := NewTelemetry(provider)
 	if err != nil {
@@ -206,11 +227,7 @@ func TestTelemetryRecordsEveryInstrument(t *testing.T) {
 func TestTransformDurationUpperBucketsCaptureMultiSecondTransforms(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() {
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Errorf("shutdown meter provider: %v", err)
-		}
-	})
+	t.Cleanup(func() { shutdownMeterProviderBounded(t, provider.Shutdown) })
 
 	tel, err := NewTelemetry(provider)
 	if err != nil {
@@ -354,11 +371,7 @@ func TestTelemetryMetricsLevelGating(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() {
-				if err := provider.Shutdown(ctx); err != nil {
-					t.Errorf("shutdown meter provider: %v", err)
-				}
-			})
+			t.Cleanup(func() { shutdownMeterProviderBounded(t, provider.Shutdown) })
 
 			tel, err := NewTelemetryWithLevel(provider, tc.level)
 			if err != nil {
@@ -408,11 +421,7 @@ func TestTelemetryViewsMatchLevels(t *testing.T) {
 				sdkmetric.WithReader(reader),
 				sdkmetric.WithView(TelemetryViews(level)...),
 			)
-			t.Cleanup(func() {
-				if err := provider.Shutdown(ctx); err != nil {
-					t.Errorf("shutdown meter provider: %v", err)
-				}
-			})
+			t.Cleanup(func() { shutdownMeterProviderBounded(t, provider.Shutdown) })
 
 			tel, err := NewTelemetry(provider)
 			if err != nil {
@@ -579,7 +588,7 @@ func TestMetricNamesAndLevelsMatchMetadataYAML(t *testing.T) {
 	// Verify emitted instruments in telemetry.go carry the exact same declared UCUM units.
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	t.Cleanup(func() { shutdownMeterProviderBounded(t, mp.Shutdown) })
 	tel, err := NewTelemetry(mp)
 	if err != nil {
 		t.Fatalf("NewTelemetry: %v", err)
@@ -824,4 +833,33 @@ func assertFloatGauge(t *testing.T, metric metricdata.Metrics, want float64, att
 	if !point.Attributes.Equals(&wantAttrs) {
 		t.Errorf("%s attributes = %v, want %v", metric.Name, point.Attributes.ToSlice(), attrs)
 	}
+}
+
+func TestShutdownWithTimeout(t *testing.T) {
+	t.Run("returns nil when shutdown completes within timeout", func(t *testing.T) {
+		if err := shutdownWithTimeout(func(context.Context) error { return nil }, time.Second); err != nil {
+			t.Fatalf("shutdownWithTimeout = %v, want nil", err)
+		}
+	})
+
+	t.Run("normalizes nil return after deadline expiry", func(t *testing.T) {
+		err := shutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownWithTimeout = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("preserves deadline alongside non-timeout shutdown error", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := shutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return inner
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, inner) {
+			t.Fatalf("shutdownWithTimeout = %v, want both DeadlineExceeded and %v", err, inner)
+		}
+	})
 }

@@ -1361,7 +1361,7 @@ func TestJSONScrubConcurrent(t *testing.T) {
 			}
 		}(g)
 	}
-	wg.Wait()
+	redactTestWaitGroup(t, &wg, redactTestWaitTimeout, "concurrent JSON scrub workers")
 }
 
 func TestJSONScrubProtectedOverlapPreservesHMACAndCounts(t *testing.T) {
