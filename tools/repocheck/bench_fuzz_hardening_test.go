@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -39,10 +40,9 @@ type benchFuzzHardeningStep struct {
 }
 
 type benchFuzzHardeningJob struct {
-	Name           string                        `yaml:"name"`
-	TimeoutMinutes *int                          `yaml:"timeout-minutes"`
-	Defaults       benchFuzzHardeningRunDefaults `yaml:"defaults"`
-	Steps          []benchFuzzHardeningStep      `yaml:"steps"`
+	Name     string                        `yaml:"name"`
+	Defaults benchFuzzHardeningRunDefaults `yaml:"defaults"`
+	Steps    []benchFuzzHardeningStep      `yaml:"steps"`
 }
 
 type benchFuzzHardeningWorkflow struct {
@@ -51,8 +51,13 @@ type benchFuzzHardeningWorkflow struct {
 }
 
 func checkBenchFuzzWorkflowHardening(raw string) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		return fmt.Errorf("unmarshaling %s: %w", benchFuzzHardeningWorkflowPath, err)
+	}
+	timeoutNodes := extractBenchFuzzJobTimeoutNodes(&doc)
 	var wf benchFuzzHardeningWorkflow
-	if err := yaml.Unmarshal([]byte(raw), &wf); err != nil {
+	if err := doc.Decode(&wf); err != nil {
 		return fmt.Errorf("unmarshaling %s: %w", benchFuzzHardeningWorkflowPath, err)
 	}
 	if shell := strings.TrimSpace(wf.Defaults.Run.Shell); shell != "" && shell != "bash" {
@@ -67,7 +72,7 @@ func checkBenchFuzzWorkflowHardening(raw string) error {
 	var sawBenchRun, sawFuzzRun bool
 	for _, jobName := range slices.Sorted(maps.Keys(wf.Jobs)) {
 		job := wf.Jobs[jobName]
-		if err := checkBenchFuzzHardeningTimeout(jobName, job.TimeoutMinutes); err != nil {
+		if err := checkBenchFuzzHardeningTimeoutNode(jobName, timeoutNodes[jobName]); err != nil {
 			return err
 		}
 		if shell := strings.TrimSpace(job.Defaults.Run.Shell); shell != "" && shell != "bash" {
@@ -95,7 +100,7 @@ func checkBenchFuzzWorkflowHardening(raw string) error {
 				if err := checkBenchFuzzHardeningEnvBinding(stepLabel, step.Env, "EVENT_NAME", "${{ github.event_name }}"); err != nil {
 					return err
 				}
-			case jobName == "fuzz" && strings.Contains(step.Run, "go test ") && strings.Contains(step.Run, "-fuzz="):
+			case jobName == "fuzz" && benchFuzzHardeningStepRunsGoFuzz(step.Run):
 				sawFuzzRun = true
 				for _, want := range []struct {
 					key  string
@@ -122,11 +127,94 @@ func checkBenchFuzzWorkflowHardening(raw string) error {
 	return nil
 }
 
-func checkBenchFuzzHardeningTimeout(jobName string, timeout *int) error {
-	if timeout == nil {
+func yamlMappingValueNode(mapping *yaml.Node, key string) (*yaml.Node, int) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
+		return nil, -1
+	}
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Kind == yaml.ScalarNode && mapping.Content[i].Value == key {
+			return mapping.Content[i+1], i
+		}
+	}
+	return nil, -1
+}
+
+func yamlDocRootMapping(doc *yaml.Node) *yaml.Node {
+	if doc == nil {
+		return nil
+	}
+	root := doc
+	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		root = root.Content[0]
+	}
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	return root
+}
+
+func extractBenchFuzzJobTimeoutNodes(doc *yaml.Node) map[string]*yaml.Node {
+	root := yamlDocRootMapping(doc)
+	if root == nil {
+		return nil
+	}
+	jobsNode, _ := yamlMappingValueNode(root, "jobs")
+	if jobsNode == nil || jobsNode.Kind != yaml.MappingNode {
+		return nil
+	}
+	out := make(map[string]*yaml.Node, len(jobsNode.Content)/2)
+	for i := 0; i+1 < len(jobsNode.Content); i += 2 {
+		jobKey := jobsNode.Content[i]
+		jobVal := jobsNode.Content[i+1]
+		if jobKey.Kind != yaml.ScalarNode {
+			continue
+		}
+		if timeoutNode, _ := yamlMappingValueNode(jobVal, "timeout-minutes"); timeoutNode != nil {
+			out[jobKey.Value] = timeoutNode
+		}
+	}
+	return out
+}
+
+func checkBenchFuzzHardeningTimeoutNode(jobName string, timeoutNode *yaml.Node) error {
+	if timeoutNode == nil {
 		return fmt.Errorf("%s jobs.%s must declare timeout-minutes", benchFuzzHardeningWorkflowPath, jobName)
 	}
-	val := *timeout
+	if timeoutNode.Kind != yaml.ScalarNode || timeoutNode.Tag != "!!int" {
+		return fmt.Errorf(
+			"%s jobs.%s timeout-minutes = %q (%s), want integer",
+			benchFuzzHardeningWorkflowPath, jobName, timeoutNode.Value, timeoutNode.Tag,
+		)
+	}
+	var val int
+	if err := timeoutNode.Decode(&val); err != nil {
+		return fmt.Errorf(
+			"%s jobs.%s timeout-minutes = %q: %w",
+			benchFuzzHardeningWorkflowPath, jobName, timeoutNode.Value, err,
+		)
+	}
+	return checkBenchFuzzHardeningTimeout(jobName, val)
+}
+
+func benchFuzzHardeningStepRunsGoFuzz(script string) bool {
+	for _, cmd := range benchFuzzLogicalShellCommands(script) {
+		code := benchFuzzHardeningStripComment(cmd)
+		for _, seg := range benchFuzzHardeningSplitCommands(code) {
+			fields, ok := stripBenchFuzzCommandPrefix(strings.Fields(seg), true)
+			if !ok || len(fields) < 3 || fields[0] != "go" || fields[1] != "test" {
+				continue
+			}
+			for _, tok := range fields[2:] {
+				if tok == "-fuzz" || strings.HasPrefix(tok, "-fuzz=") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func checkBenchFuzzHardeningTimeout(jobName string, val int) error {
 	switch jobName {
 	case "bench":
 		if val < benchFuzzHardeningBenchMinMin || val > benchFuzzHardeningBenchMaxMin {
@@ -275,26 +363,82 @@ func benchFuzzHardeningIsStrictSetLine(code string) bool {
 	return hasE && hasU && hasPipefail
 }
 
+func isBenchFuzzShellEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		ch := tok[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if (i == 0 && !isLetter) || (!isLetter && !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func stripBenchFuzzCommandPrefix(fields []string, skipEnvAssign bool) ([]string, bool) {
+	for len(fields) > 0 {
+		switch fields[0] {
+		case "if", "while", "until", "then", "do", "else", "elif", "!":
+			fields = fields[1:]
+			continue
+		case "time":
+			fields = fields[1:]
+			for len(fields) > 0 && (fields[0] == "-p" || fields[0] == "--") {
+				stop := fields[0] == "--"
+				fields = fields[1:]
+				if stop {
+					break
+				}
+			}
+			continue
+		case "builtin":
+			fields = fields[1:]
+			if len(fields) > 0 && fields[0] == "--" {
+				fields = fields[1:]
+			}
+			continue
+		case "command":
+			fields = fields[1:]
+			for len(fields) > 0 && strings.HasPrefix(fields[0], "-") && fields[0] != "-" {
+				tok := fields[0]
+				fields = fields[1:]
+				if tok == "--" {
+					break
+				}
+				if strings.ContainsAny(tok[1:], "vV") {
+					return nil, false
+				}
+			}
+			continue
+		}
+		if skipEnvAssign && isBenchFuzzShellEnvAssign(fields[0]) {
+			fields = fields[1:]
+			continue
+		}
+		break
+	}
+	return fields, true
+}
+
 func benchFuzzHardeningWeakensStrictShell(code string) bool {
 	// Split on common command separators outside quotes to catch standalone
-	// `set +e`, chained `foo; set +o pipefail`, subshells `(set +e)`, and
-	// compound blocks `if ...; then set +e; fi`.
+	// `set +e`, chained `foo; set +o pipefail`, subshells `(set +e)`,
+	// command/builtin wrappers, and compound headers `if set +e; then`.
 	segments := benchFuzzHardeningSplitCommands(code)
 	for _, seg := range segments {
-		fields := strings.Fields(seg)
-		for len(fields) > 0 {
-			switch fields[0] {
-			case "then", "do", "else", "elif", "!", "builtin":
-				fields = fields[1:]
-				continue
-			}
-			break
-		}
-		if len(fields) < 2 || fields[0] != "set" {
+		fields, ok := stripBenchFuzzCommandPrefix(strings.Fields(seg), false)
+		if !ok || len(fields) < 2 || fields[0] != "set" {
 			continue
 		}
 		for i := 1; i < len(fields); i++ {
 			tok := fields[i]
+			if tok == "--" {
+				break
+			}
 			if !strings.HasPrefix(tok, "+") || len(tok) == 1 {
 				continue
 			}
@@ -377,10 +521,60 @@ func TestBenchFuzzWorkflowTimeoutAndStrictShell(t *testing.T) {
 	}
 }
 
+func mutateBenchFuzzJobTimeoutNode(t *testing.T, raw, jobName string, newNode *yaml.Node) string {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("unmarshaling %s for timeout mutation: %v", benchFuzzHardeningWorkflowPath, err)
+	}
+	root := yamlDocRootMapping(&doc)
+	if root == nil {
+		t.Fatalf("%s root is not a YAML mapping", benchFuzzHardeningWorkflowPath)
+	}
+	jobsNode, _ := yamlMappingValueNode(root, "jobs")
+	if jobsNode == nil || jobsNode.Kind != yaml.MappingNode {
+		t.Fatalf("%s is missing jobs mapping", benchFuzzHardeningWorkflowPath)
+	}
+	jobNode, _ := yamlMappingValueNode(jobsNode, jobName)
+	if jobNode == nil || jobNode.Kind != yaml.MappingNode {
+		t.Fatalf("%s is missing jobs.%s mapping", benchFuzzHardeningWorkflowPath, jobName)
+	}
+	_, idx := yamlMappingValueNode(jobNode, "timeout-minutes")
+	if idx < 0 {
+		t.Fatalf("%s jobs.%s is missing timeout-minutes key", benchFuzzHardeningWorkflowPath, jobName)
+	}
+	if newNode == nil {
+		jobNode.Content = append(jobNode.Content[:idx], jobNode.Content[idx+2:]...)
+	} else {
+		jobNode.Content[idx+1] = newNode
+	}
+	out, err := yaml.Marshal(&doc)
+	if err != nil {
+		t.Fatalf("marshaling mutated %s: %v", benchFuzzHardeningWorkflowPath, err)
+	}
+	return string(out)
+}
+
+func yamlIntNode(v int) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(v)}
+}
+
 func TestBenchFuzzWorkflowHardeningRejectsMutations(t *testing.T) {
 	base := testsupport.ReadRepoText(t, benchFuzzHardeningWorkflowPath)
 	if err := checkBenchFuzzWorkflowHardening(base); err != nil {
 		t.Fatalf("baseline %s failed hardening check: %v", benchFuzzHardeningWorkflowPath, err)
+	}
+
+	// Tuning timeouts within the allowed ranges must keep both the check and
+	// the YAML-AST timeout mutators working without literal timeout anchors.
+	tuned := mutateBenchFuzzJobTimeoutNode(t, base, "bench", yamlIntNode(45))
+	tuned = mutateBenchFuzzJobTimeoutNode(t, tuned, "fuzz", yamlIntNode(20))
+	if err := checkBenchFuzzWorkflowHardening(tuned); err != nil {
+		t.Fatalf("in-range tuned timeouts failed hardening check: %v", err)
+	}
+	tunedBad := mutateBenchFuzzJobTimeoutNode(t, tuned, "bench", yamlIntNode(10))
+	if err := checkBenchFuzzWorkflowHardening(tunedBad); err == nil {
+		t.Fatal("mutated tuned bench timeout below floor accepted unexpectedly")
 	}
 
 	mustReplaceOnce := func(t *testing.T, src, old, replacement string) string {
@@ -402,44 +596,78 @@ func TestBenchFuzzWorkflowHardeningRejectsMutations(t *testing.T) {
 		{
 			name: "missing bench timeout-minutes",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 30\n", "")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "bench", nil)
 			},
 			wantSubs: "jobs.bench must declare timeout-minutes",
 		},
 		{
 			name: "bench timeout-minutes below floor",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 30\n", "    timeout-minutes: 10\n")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "bench", yamlIntNode(10))
 			},
 			wantSubs: "jobs.bench timeout-minutes = 10",
 		},
 		{
 			name: "bench timeout-minutes above ceiling",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 30\n", "    timeout-minutes: 90\n")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "bench", yamlIntNode(90))
 			},
 			wantSubs: "jobs.bench timeout-minutes = 90",
 		},
 		{
 			name: "missing fuzz timeout-minutes",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 15\n", "")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "fuzz", nil)
 			},
 			wantSubs: "jobs.fuzz must declare timeout-minutes",
 		},
 		{
 			name: "fuzz timeout-minutes below floor",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 15\n", "    timeout-minutes: 5\n")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "fuzz", yamlIntNode(5))
 			},
 			wantSubs: "jobs.fuzz timeout-minutes = 5",
 		},
 		{
 			name: "fuzz timeout-minutes above ceiling",
 			mutate: func(t *testing.T, raw string) string {
-				return mustReplaceOnce(t, raw, "    timeout-minutes: 15\n", "    timeout-minutes: 45\n")
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "fuzz", yamlIntNode(45))
 			},
 			wantSubs: "jobs.fuzz timeout-minutes = 45",
+		},
+		{
+			name: "fuzz timeout-minutes is float",
+			mutate: func(t *testing.T, raw string) string {
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "fuzz", &yaml.Node{
+					Kind:  yaml.ScalarNode,
+					Tag:   "!!float",
+					Value: "15.5",
+				})
+			},
+			wantSubs: "jobs.fuzz timeout-minutes = \"15.5\" (!!float), want integer",
+		},
+		{
+			name: "fuzz timeout-minutes is integral float",
+			mutate: func(t *testing.T, raw string) string {
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "fuzz", &yaml.Node{
+					Kind:  yaml.ScalarNode,
+					Tag:   "!!float",
+					Value: "15.0",
+				})
+			},
+			wantSubs: "jobs.fuzz timeout-minutes = \"15.0\" (!!float), want integer",
+		},
+		{
+			name: "bench timeout-minutes is quoted string",
+			mutate: func(t *testing.T, raw string) string {
+				return mutateBenchFuzzJobTimeoutNode(t, raw, "bench", &yaml.Node{
+					Kind:  yaml.ScalarNode,
+					Tag:   "!!str",
+					Value: "30",
+					Style: yaml.DoubleQuotedStyle,
+				})
+			},
+			wantSubs: "jobs.bench timeout-minutes = \"30\" (!!str), want integer",
 		},
 		{
 			name: "extra job without timeout-minutes",
@@ -492,6 +720,49 @@ func TestBenchFuzzWorkflowHardeningRejectsMutations(t *testing.T) {
 					"          set +e\n          COUNT=1\n")
 			},
 			wantSubs: "weakens strict shell mode",
+		},
+		{
+			name: "bench run-benchmarks disables errexit via if set +e",
+			mutate: func(t *testing.T, raw string) string {
+				return mustReplaceOnce(t, raw,
+					"          COUNT=1\n",
+					"          if set +e; then :; fi\n          COUNT=1\n")
+			},
+			wantSubs: "weakens strict shell mode",
+		},
+		{
+			name: "bench run-benchmarks disables errexit via command set +e",
+			mutate: func(t *testing.T, raw string) string {
+				return mustReplaceOnce(t, raw,
+					"          COUNT=1\n",
+					"          command set +e\n          COUNT=1\n")
+			},
+			wantSubs: "weakens strict shell mode",
+		},
+		{
+			name: "fuzz run command commented out",
+			mutate: func(t *testing.T, raw string) string {
+				const fuzzLine = `          go test "${FUZZ_PKG}" ` +
+					`-run="^${FUZZ_TARGET}$" -fuzz="^${FUZZ_TARGET}$" ` +
+					`-fuzztime="${F_TIME}"`
+				const commented = `          # go test "${FUZZ_PKG}" ` +
+					`-run="^${FUZZ_TARGET}$" -fuzz="^${FUZZ_TARGET}$" ` +
+					`-fuzztime="${F_TIME}"`
+				return mustReplaceOnce(t, raw, fuzzLine, commented)
+			},
+			wantSubs: "jobs.fuzz is missing go test -fuzz run step",
+		},
+		{
+			name: "fuzz run command hidden in inline comment",
+			mutate: func(t *testing.T, raw string) string {
+				const fuzzLine = `          go test "${FUZZ_PKG}" ` +
+					`-run="^${FUZZ_TARGET}$" -fuzz="^${FUZZ_TARGET}$" ` +
+					`-fuzztime="${F_TIME}"`
+				const inlineComment = `          true # go test "${FUZZ_PKG}" ` +
+					`-run="^${FUZZ_TARGET}$" -fuzz="^${FUZZ_TARGET}$"`
+				return mustReplaceOnce(t, raw, fuzzLine, inlineComment)
+			},
+			wantSubs: "jobs.fuzz is missing go test -fuzz run step",
 		},
 		{
 			name: "bench run-benchmarks interpolates github.event_name inline",
@@ -581,7 +852,15 @@ func TestBenchFuzzWorkflowHardeningShellHelpers(t *testing.T) {
 		"set -euo pipefail; set +e\necho ok\n",
 		"set -euo pipefail\necho ok; set +o pipefail\n",
 		"set -euo pipefail\nif true; then set +e; fi\n",
+		"set -euo pipefail\nif set +e; then :; fi\n",
+		"set -euo pipefail\nwhile set +u; do break; done\n",
+		"set -euo pipefail\nuntil set +o pipefail; do break; done\n",
+		"set -euo pipefail\ncommand set +e\n",
+		"set -euo pipefail\ncommand -- set +e\n",
+		"set -euo pipefail\ncommand -p set +u\n",
+		"set -euo pipefail\nif command -- set +o pipefail; then :; fi\n",
 		"set -euo pipefail\nbuiltin set +u\n",
+		"set -euo pipefail\nbuiltin -- set +e\n",
 		"set -euo pipefail\n(set +o errexit)\n",
 		"set -euo pipefail\nset +u\n",
 		"set -euo pipefail\nset +o nounset\n",
@@ -593,8 +872,18 @@ func TestBenchFuzzWorkflowHardeningShellHelpers(t *testing.T) {
 		}
 	}
 
-	// Comments containing "set +e" must not trigger a false positive.
-	if err := checkBenchFuzzHardeningStrictShell("set -euo pipefail\n# do not use set +e here\necho \"set +e\"\n"); err != nil {
-		t.Errorf("comment/quoted set +e rejected unexpectedly: %v", err)
+	// Comments, quoted strings, read-only command queries, and positional
+	// `set -- +e` arguments must not trigger a false positive.
+	safe := []string{
+		"set -euo pipefail\n# do not use set +e here\necho \"set +e\"\n",
+		"set -euo pipefail\ncommand -v set\n",
+		"set -euo pipefail\ncommand -V set\n",
+		"set -euo pipefail\ncommand -pv set\n",
+		"set -euo pipefail\nset -- +e\n",
+	}
+	for _, script := range safe {
+		if err := checkBenchFuzzHardeningStrictShell(script); err != nil {
+			t.Errorf("safe script %q rejected unexpectedly: %v", script, err)
+		}
 	}
 }

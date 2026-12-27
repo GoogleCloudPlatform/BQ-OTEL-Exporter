@@ -41,7 +41,7 @@ const (
 	bqfakeTestConcurrentTimeout = 30 * time.Second
 )
 
-func waitBQFakeWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+func waitBQFakeWaitGroupDone(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -51,10 +51,15 @@ func waitBQFakeWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
 	defer timer.Stop()
 	select {
 	case <-done:
-		return true
+		return true, done
 	case <-timer.C:
-		return false
+		return false, done
 	}
+}
+
+func waitBQFakeWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	ok, _ := waitBQFakeWaitGroupDone(wg, timeout)
+	return ok
 }
 
 func awaitBQFakeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
@@ -69,6 +74,34 @@ func drainBQFakeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duratio
 	if !waitBQFakeWaitGroup(wg, timeout) {
 		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
 	}
+}
+
+func TestWaitBQFakeWaitGroup(t *testing.T) {
+	t.Run("completes_before_timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+		}()
+		awaitBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "completing worker")
+	})
+
+	t.Run("times_out_when_blocked", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := waitBQFakeWaitGroupDone(&wg, 20*time.Millisecond)
+		wg.Done()
+		timer := time.NewTimer(bqfakeTestWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("wait helper goroutine did not exit after wg.Done")
+		}
+		if ok {
+			t.Fatal("waitBQFakeWaitGroupDone returned true for blocked WaitGroup, want false")
+		}
+	})
 }
 
 func TestServerDecodeSpanLogAndQuarantineRows(t *testing.T) {
