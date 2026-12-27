@@ -88,36 +88,20 @@ import (
 const exporterTestWaitTimeout = 5 * time.Second
 
 func exporterTestShutdown(exp interface{ shutdown(context.Context) error }) error {
-	ctx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	err := exp.shutdown(ctx)
-	if ctx.Err() != nil {
-		if err == nil {
-			return ctx.Err()
-		}
-		if !errors.Is(err, ctx.Err()) {
-			return errors.Join(err, ctx.Err())
-		}
-	}
-	return err
+	return rootTestShutdownWithTimeout(exp.shutdown, exporterTestWaitTimeout)
 }
 
 func exporterTestShutdownChecked(t *testing.T, exp interface{ shutdown(context.Context) error }, requireNoErr bool) {
 	t.Helper()
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	err := exp.shutdown(shutCtx)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
+	err := rootTestShutdownWithTimeout(exp.shutdown, exporterTestWaitTimeout)
 	if requireNoErr {
-		if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("exporter shutdown timed out after %v: %v", exporterTestWaitTimeout, err)
 		}
 		if err != nil {
 			t.Fatalf("exporter shutdown failed: %v", err)
 		}
-	} else if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+	} else if errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("exporter shutdown timed out after %v: %v", exporterTestWaitTimeout, err)
 	}
 }
@@ -126,28 +110,14 @@ func exporterTestShutdownStatusCleanup(t *testing.T, exp interface {
 	shutdownStatus(context.Context, bool) error
 }) {
 	t.Helper()
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	err := exp.shutdownStatus(shutCtx, false)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
-	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("exporter shutdownStatus timed out after %v: %v", exporterTestWaitTimeout, err)
-	}
+	rootTestRunBoundedShutdown(t, "exporter shutdownStatus", func(ctx context.Context) error {
+		return exp.shutdownStatus(ctx, false)
+	})
 }
 
 func exporterTestComponentShutdownCleanup(t *testing.T, exp interface{ Shutdown(context.Context) error }) {
 	t.Helper()
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	err := exp.Shutdown(shutCtx)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
-	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("exporter Shutdown timed out after %v: %v", exporterTestWaitTimeout, err)
-	}
+	rootTestRunBoundedShutdown(t, "exporter Shutdown", exp.Shutdown)
 }
 
 func exporterTestWaitClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration, desc string) {
@@ -383,7 +353,7 @@ func TestPushTracesRetryableReturnsWholeBatch(t *testing.T) {
 func TestPushTracesMixedOutcomeRetriesOnlyNonRejectedRows(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 
 	e, _ := newTestTracesExporter(t, bqi.AppendOutcome{
 		AcknowledgedRows: 1,
@@ -481,7 +451,7 @@ func TestPushTracesDropsStructurallyInvalidRecords(t *testing.T) {
 func TestPushTracesDropsSpansViolatingTheContract(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 
 	e, app := newTestTracesExporter(t, bqi.AppendOutcome{AcknowledgedRows: 2})
 	tel, err := metadata.NewTelemetry(provider)
@@ -563,7 +533,7 @@ func TestPushLogs(t *testing.T) {
 func TestPushLogsDropsRecordsViolatingTheContract(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 
 	e, app := newTestLogsExporter(t, bqi.AppendOutcome{AcknowledgedRows: 2})
 	tel, err := metadata.NewTelemetry(provider)
@@ -893,7 +863,7 @@ func logsMention(logs *observer.ObservedLogs, needle string) bool {
 func TestPushTracesQuarantinesEveryDroppedSpan(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 
 	e, app := newTestTracesExporter(t, bqi.AppendOutcome{
 		RowErrors: []bqi.RowError{{Index: 1, Code: "FIELDS_ERROR", Message: "bad value secret-value"}},
@@ -1528,7 +1498,7 @@ func TestNewSignalExporterWiresOffloadAndQuarantinePIIOptions(t *testing.T) {
 func TestPushTracesOffloadsOversizedPayloadEndToEnd(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 	cfg := validConfig()
 	cfg.Offload.Enabled = true
@@ -2389,7 +2359,7 @@ func TestPushMetricsReturnsValidSubsetOnRowErrors(t *testing.T) {
 func TestPushMetricsQuarantinesEveryDroppedDataPoint(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	tel, err := metadata.NewTelemetry(mp)
 	if err != nil {
 		t.Fatal(err)
@@ -2537,7 +2507,7 @@ func TestQuarantineTelemetryCountsEachRowOfAPartiallyFailedAppend(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 			tel, err := metadata.NewTelemetry(mp)
 			if err != nil {
 				t.Fatal(err)
@@ -2708,7 +2678,7 @@ func TestPushMetricsQuarantineStopsOnceBudgetIsExhausted(t *testing.T) {
 
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	e, err := newMetricsExporter(component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: mp}, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -2778,7 +2748,7 @@ func TestQuarantineBudgetExpiryCountsEveryUnwrittenRow(t *testing.T) {
 
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 			set := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: mp}
 			var calls atomic.Int32
 
@@ -2844,7 +2814,7 @@ func (c lateTimerContext) Deadline() (time.Time, bool) { return c.deadline, true
 func TestQuarantineRowsPastTheDeadlineAreNotAppended(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	e, err := newTracesExporter(component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: mp}, validConfig())
 	if err != nil {
 		t.Fatal(err)
@@ -2991,7 +2961,7 @@ func TestPushMetricsPreservesRetryIdentityWhenEarlierOrdinalPeerDroppedByEncodeR
 func TestPushDeduplicatesDuplicateRowErrorIndicesForSameRecord(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	tel, err := metadata.NewTelemetry(mp)
 	if err != nil {
 		t.Fatal(err)
@@ -3021,7 +2991,7 @@ func TestPushDeduplicatesDuplicateRowErrorIndicesForSameRecord(t *testing.T) {
 func TestPushStreamRecreateVerdictReturnsRetryableWithoutQuarantining(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	tel, err := metadata.NewTelemetry(mp)
 	if err != nil {
 		t.Fatal(err)
@@ -3070,7 +3040,7 @@ func TestPushStreamRecreateVerdictReturnsRetryableWithoutQuarantining(t *testing
 func TestPushPermanentRequestLevelFailureQuarantinesAndRecordsRejected(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 	tel, err := metadata.NewTelemetry(mp)
 	if err != nil {
 		t.Fatal(err)
@@ -3161,7 +3131,7 @@ func TestNewSignalExporterWiresRedactorPerSignal(t *testing.T) {
 func TestPushTracesRedactsBeforeOffloadEndToEnd(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 	cfg := validConfig()
 	cfg.Offload.Enabled = true
@@ -4108,7 +4078,7 @@ func TestSlowAckThenFastServiceRowConservation(t *testing.T) {
 func TestPushLogsPreservesRedactedOrdinalPeersWithoutDoubleRedaction(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 	cfg := validConfig()
 	cfg.Logs.SynthesizeInsertID = true
@@ -4198,7 +4168,7 @@ func TestPushLogsPreservesRedactedOrdinalPeersWithoutDoubleRedaction(t *testing.
 func TestPushMetricsPreservesRedactedOrdinalPeersWithoutDoubleRedaction(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 	cfg := validConfig()
 	cfg.Redaction.Enabled = true
@@ -4705,7 +4675,7 @@ func TestPushLogsV1SkipsPreservePeersAndRedactionCopyWhenFastPath(t *testing.T) 
 		t.Helper()
 		reader := sdkmetric.NewManualReader()
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 		cfg := validConfig()
 		cfg.Logs.SynthesizeInsertID = synthesizeInsertID
@@ -5040,7 +5010,7 @@ func TestSelfTelemetrySignalAndStreamRoleContract(t *testing.T) {
 	srv := bqfake.NewServer(t)
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 
 	cfg := validConfig()
 	cfg.Endpoint.URL = srv.Addr()
@@ -5971,7 +5941,7 @@ func TestSignalExporterShutdownConcurrentPush(t *testing.T) {
 	t.Run("quarantine_concurrent_with_shutdown_detach_never_panics_or_races", func(t *testing.T) {
 		reader := sdkmetric.NewManualReader()
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 		tel, err := metadata.NewTelemetry(mp)
 		if err != nil {
 			t.Fatal(err)
@@ -6539,7 +6509,7 @@ func TestSignalExporterQuarantineDetachedDuringPrimaryAppend(t *testing.T) {
 			t.Run(tc.name+"_"+mode, func(t *testing.T) {
 				reader := sdkmetric.NewManualReader()
 				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-				t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+				rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 				core, logs := observer.New(zap.WarnLevel)
 				set := component.TelemetrySettings{
 					Logger:        zap.New(core),

@@ -341,15 +341,15 @@ func TestAllSevenAgentFrameworkGoldenFixturesEndToEnd(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 	if err := logsExp.start(ctx, nil); err != nil {
 		t.Fatalf("logsExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = logsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "logsExporter shutdown", logsExp.shutdown)
 	if err := metricsExp.start(ctx, nil); err != nil {
 		t.Fatalf("metricsExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = metricsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "metricsExporter shutdown", metricsExp.shutdown)
 
 	var traceUnmarshaler ptrace.JSONUnmarshaler
 	var logUnmarshaler plog.JSONUnmarshaler
@@ -935,15 +935,15 @@ func TestScenarioGoldenFixturesEndToEnd(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 	if err := logsExp.start(ctx, nil); err != nil {
 		t.Fatalf("logsExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = logsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "logsExporter shutdown", logsExp.shutdown)
 	if err := metricsExp.start(ctx, nil); err != nil {
 		t.Fatalf("metricsExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = metricsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "metricsExporter shutdown", metricsExp.shutdown)
 
 	var traceUnmarshaler ptrace.JSONUnmarshaler
 	var logUnmarshaler plog.JSONUnmarshaler

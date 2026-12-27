@@ -111,18 +111,7 @@ func authTestShutdownWithTimeout(fn func(context.Context) error) error {
 }
 
 func authTestShutdownWithTimeoutDuration(timeout time.Duration, fn func(context.Context) error) error {
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), timeout)
-	defer shutCancel()
-	err := fn(shutCtx)
-	if ctxErr := shutCtx.Err(); ctxErr != nil {
-		if err == nil {
-			return ctxErr
-		}
-		if !errors.Is(err, ctxErr) {
-			return fmt.Errorf("%w: %w", ctxErr, err)
-		}
-	}
-	return err
+	return rootTestShutdownWithTimeout(fn, timeout)
 }
 
 func TestAuthTestShutdownWithTimeoutPreservesBothErrors(t *testing.T) {
