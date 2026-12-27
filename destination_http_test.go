@@ -736,7 +736,7 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		e.lifetimeCancel = cancel
 		t.Cleanup(func() {
 			cancel()
-			_ = shutdownImpersonationStatus(e)
+			exporterTestShutdownStatusCleanup(t, e)
 		})
 
 		opts, err := e.authenticationOptions(lifetime, []string{"https://www.googleapis.com/auth/bigquery.insertdata"})
