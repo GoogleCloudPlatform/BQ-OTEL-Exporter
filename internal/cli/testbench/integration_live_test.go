@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,31 +149,69 @@ func TestLiveRunMultiWorkerBytesPerRowParity(t *testing.T) {
 	}
 }
 
+const liveCountPollTimeout = 2 * time.Minute
+
 // liveCountRows waits until the table holds want rows. When exact is false a
 // retry may have stored an extra copy, so any count at or above want passes.
 func liveCountRows(ctx context.Context, client *bigquery.Client, project, dataset, table string, want int64, exact bool) (int64, error) {
 	query := client.Query(fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.%s`", project, dataset, table))
-	deadline := time.Now().Add(2 * time.Minute)
+	return pollLiveCountRows(
+		ctx, liveCountPollTimeout, time.Second, table, want, exact,
+		func(qCtx context.Context) (int64, error) {
+			it, err := query.Read(qCtx)
+			if err != nil {
+				return 0, fmt.Errorf("count %s: %w", table, err)
+			}
+			var row []bigquery.Value
+			if err := it.Next(&row); err != nil && !errors.Is(err, iterator.Done) {
+				return 0, fmt.Errorf("read count of %s: %w", table, err)
+			}
+			if len(row) == 1 {
+				got, _ := row[0].(int64)
+				return got, nil
+			}
+			return 0, nil
+		},
+	)
+}
+
+// pollLiveCountRows bounds both inter-poll waits and each readCount attempt
+// with a child context capped to maxWait, so a final query near the deadline
+// cannot outlast the polling budget.
+func pollLiveCountRows(
+	ctx context.Context,
+	maxWait, interval time.Duration,
+	table string,
+	want int64,
+	exact bool,
+	readCount func(context.Context) (int64, error),
+) (int64, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	deadline, _ := pollCtx.Deadline()
 	var got int64
 	for {
-		it, err := query.Read(ctx)
+		if err := pollCtx.Err(); err != nil {
+			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want %d acknowledged rows: %w", table, got, want, err)
+		}
+		n, err := readCount(pollCtx)
 		if err != nil {
-			return got, fmt.Errorf("count %s: %w", table, err)
+			if pollCtx.Err() != nil {
+				return got, fmt.Errorf(
+					"SELECT COUNT(*) FROM %s = %d, want %d acknowledged rows: %w",
+					table, got, want, err,
+				)
+			}
+			return got, err
 		}
-		var row []bigquery.Value
-		if err := it.Next(&row); err != nil && !errors.Is(err, iterator.Done) {
-			return got, fmt.Errorf("read count of %s: %w", table, err)
-		}
-		if len(row) == 1 {
-			got, _ = row[0].(int64)
-		}
+		got = n
 		switch {
 		case got == want, !exact && got > want:
 			return got, nil
 		case exact && got > want:
 			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want exactly the %d acknowledged rows", table, got, want)
 		}
-		if err := waitLiveCountPoll(ctx, time.Second, deadline); err != nil {
+		if err := waitLiveCountPoll(pollCtx, interval, deadline); err != nil {
 			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want %d acknowledged rows: %w", table, got, want, err)
 		}
 	}
@@ -272,6 +311,203 @@ func TestWaitLiveCountPollBounded(t *testing.T) {
 		}
 		if elapsed >= 200*time.Millisecond {
 			t.Fatalf("waitLiveCountPoll took %v past deadline, want < 200ms", elapsed)
+		}
+	})
+}
+
+func TestPollLiveCountRowsCapsContextDeadline(t *testing.T) {
+	t.Run("caps query context deadline to polling budget", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer outerCancel()
+		outerDeadline, _ := outerCtx.Deadline()
+
+		const pollBudget = 120 * time.Millisecond
+		attempts := 0
+		var observedDeadline time.Time
+		got, err := pollLiveCountRows(
+			outerCtx, pollBudget, 5*time.Millisecond, "otel_spans", 10, true,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				dl, ok := qCtx.Deadline()
+				if !ok {
+					return 0, errors.New("query context missing deadline")
+				}
+				observedDeadline = dl
+				if attempts == 1 {
+					return 4, nil
+				}
+				return 10, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("pollLiveCountRows error = %v, want nil", err)
+		}
+		if got != 10 || attempts != 2 {
+			t.Fatalf("got=%d attempts=%d, want got=10 attempts=2", got, attempts)
+		}
+		if !observedDeadline.Before(outerDeadline) {
+			t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
+		}
+		if limit := time.Now().Add(pollBudget); observedDeadline.After(limit) {
+			t.Fatalf("observed deadline %v exceeds %v (capped to %v budget)", observedDeadline, limit, pollBudget)
+		}
+	})
+
+	t.Run("in-flight query at budget boundary aborts when polling budget elapses", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		got, err := pollLiveCountRows(
+			outerCtx, 40*time.Millisecond, 5*time.Millisecond, "otel_spans", 10, true,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				if attempts == 1 {
+					return 4, nil
+				}
+				<-qCtx.Done()
+				return 4, qCtx.Err()
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveCountRows error = %v, want context.DeadlineExceeded", err)
+		}
+		wantPrefix := "SELECT COUNT(*) FROM otel_spans = 4, want 10 acknowledged rows"
+		if got != 4 || !strings.Contains(err.Error(), wantPrefix) {
+			t.Fatalf("got=%d err=%q, want got=4 and substring %q", got, err.Error(), wantPrefix)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveCountRows took %v with 40ms budget, want < 500ms", elapsed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("wait expires when query returns below-want count at deadline", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		got, err := pollLiveCountRows(
+			outerCtx, 40*time.Millisecond, 5*time.Millisecond, "otel_spans", 10, true,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				<-qCtx.Done()
+				return 4, nil
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveCountRows error = %v, want context.DeadlineExceeded", err)
+		}
+		wantPrefix := "SELECT COUNT(*) FROM otel_spans = 4, want 10 acknowledged rows"
+		if got != 4 || attempts != 1 || !strings.Contains(err.Error(), wantPrefix) {
+			t.Fatalf("got=%d attempts=%d err=%q, want got=4 attempts=1 and %q",
+				got, attempts, err.Error(), wantPrefix)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveCountRows took %v with 40ms budget, want < 500ms", elapsed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("parent context canceled while waiting aborts poll", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithCancel(context.Background())
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		got, err := pollLiveCountRows(
+			outerCtx, time.Minute, 5*time.Second, "otel_spans", 10, true,
+			func(context.Context) (int64, error) {
+				attempts++
+				outerCancel()
+				return 4, nil
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pollLiveCountRows error = %v, want context.Canceled", err)
+		}
+		if got != 4 || attempts != 1 {
+			t.Fatalf("got=%d attempts=%d, want got=4 attempts=1", got, attempts)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveCountRows took %v after cancel, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("preserves shorter outer context deadline", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer outerCancel()
+		outerDeadline, _ := outerCtx.Deadline()
+
+		var observedDeadline time.Time
+		start := time.Now()
+		_, err := pollLiveCountRows(
+			outerCtx, 2*time.Minute, 5*time.Second, "otel_spans", 10, true,
+			func(qCtx context.Context) (int64, error) {
+				dl, ok := qCtx.Deadline()
+				if !ok {
+					return 0, errors.New("query context missing deadline")
+				}
+				observedDeadline = dl
+				<-qCtx.Done()
+				return 0, qCtx.Err()
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveCountRows error = %v, want context.DeadlineExceeded", err)
+		}
+		if !observedDeadline.Equal(outerDeadline) {
+			t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveCountRows took %v with 25ms outer deadline, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("exact mode rejects overshoot and non-exact accepts overshoot", func(t *testing.T) {
+		got, err := pollLiveCountRows(
+			context.Background(), time.Second, time.Second, "otel_spans", 10, true,
+			func(context.Context) (int64, error) {
+				return 11, nil
+			},
+		)
+		if err == nil || got != 11 {
+			t.Fatalf("exact overshoot: got=%d err=%v, want got=11 non-nil err", got, err)
+		}
+
+		got, err = pollLiveCountRows(
+			context.Background(), time.Second, time.Second, "otel_spans", 10, false,
+			func(context.Context) (int64, error) {
+				return 11, nil
+			},
+		)
+		if err != nil || got != 11 {
+			t.Fatalf("non-exact overshoot: got=%d err=%v, want got=11 nil err", got, err)
+		}
+	})
+
+	t.Run("propagates read error immediately", func(t *testing.T) {
+		sentinel := errors.New("query failed")
+		attempts := 0
+		_, err := pollLiveCountRows(
+			context.Background(), time.Second, time.Second, "otel_spans", 10, true,
+			func(context.Context) (int64, error) {
+				attempts++
+				return 0, sentinel
+			},
+		)
+		if !errors.Is(err, sentinel) || attempts != 1 {
+			t.Fatalf("attempts=%d err=%v, want attempts=1 sentinel", attempts, err)
 		}
 	})
 }
