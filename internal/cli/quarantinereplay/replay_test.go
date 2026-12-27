@@ -6040,3 +6040,826 @@ func (w *unreadableSeekTruncWriter) ReadAt(p []byte, off int64) (int, error) {
 	}
 	return n, nil
 }
+
+type channelSignalSink struct {
+	mu      sync.Mutex
+	onTrace func(ptrace.Traces) error
+	count   int
+}
+
+func (s *channelSignalSink) ExportTraces(_ context.Context, td ptrace.Traces) error {
+	s.mu.Lock()
+	s.count++
+	fn := s.onTrace
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(td)
+	}
+	return nil
+}
+
+func (s *channelSignalSink) ExportLogs(_ context.Context, _ plog.Logs) error { return nil }
+
+func (s *channelSignalSink) ExportMetrics(_ context.Context, _ pmetric.Metrics) error { return nil }
+
+func TestReplayJSONArrayStreamsIncrementally(t *testing.T) {
+	rec1 := Record{
+		IngestTime: "2026-10-11T10:00:00Z",
+		Signal:     "spans",
+		ErrorCode:  "OVERSIZE_ROW",
+		RawPayload: sampleSpanJSON(t, "stream-first"),
+	}
+	rec2 := Record{
+		IngestTime: "2026-10-11T10:01:00Z",
+		Signal:     "spans",
+		ErrorCode:  "OVERSIZE_ROW",
+		RawPayload: sampleSpanJSON(t, "stream-second"),
+	}
+	b1, err := json.Marshal(rec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(rec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pr, pw := io.Pipe()
+	firstExported := make(chan struct{})
+	var once sync.Once
+	sink := &channelSignalSink{
+		onTrace: func(_ ptrace.Traces) error {
+			once.Do(func() { close(firstExported) })
+			return nil
+		},
+	}
+
+	type replayResult struct {
+		sum Summary
+		err error
+	}
+	done := make(chan replayResult, 1)
+	go func() {
+		sum, rerr := Replay(context.Background(), pr, sink, Options{BatchSize: 1})
+		done <- replayResult{sum: sum, err: rerr}
+	}()
+
+	writeChunk := func(p []byte) error {
+		_, werr := pw.Write(p)
+		return werr
+	}
+	if err := writeChunk(append([]byte("["), b1...)); err != nil {
+		_ = pw.Close()
+		t.Fatalf("write first element: %v", err)
+	}
+
+	// Prove element 1 reaches the sink BEFORE element 2 or ']' is written.
+	waitTimer := time.NewTimer(500 * time.Millisecond)
+	defer waitTimer.Stop()
+	select {
+	case <-firstExported:
+	case <-waitTimer.C:
+		_ = pw.CloseWithError(errors.New("timed out waiting for incremental stream"))
+		<-done
+		t.Fatalf("Replay did not export first JSON array element before array closed")
+	}
+
+	if err := writeChunk(append(append([]byte(","), b2...), ']')); err != nil {
+		_ = pw.Close()
+		t.Fatalf("write second element: %v", err)
+	}
+	if err := pw.Close(); err != nil {
+		t.Fatalf("close pipe: %v", err)
+	}
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("Replay() error = %v", res.err)
+	}
+	if res.sum.TotalRead != 2 || res.sum.ReplayedSpans != 2 {
+		t.Fatalf("Summary = %+v, want TotalRead=2 ReplayedSpans=2", res.sum)
+	}
+}
+
+func TestReplayJSONArrayRejectsTrailingData(t *testing.T) {
+	rec := Record{
+		IngestTime: "2026-10-11T10:00:00Z",
+		Signal:     "spans",
+		ErrorCode:  "OVERSIZE_ROW",
+		RawPayload: sampleSpanJSON(t, "trailing-check"),
+	}
+	elem, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "trailing JSON object after array", input: "[" + string(elem) + "]{}"},
+		{name: "trailing garbage after empty array", input: "[] trailing"},
+		{name: "trailing array after array", input: "[] []"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rerr := Replay(context.Background(), strings.NewReader(tc.input), NewMemorySink(), Options{})
+			if rerr == nil || !strings.Contains(rerr.Error(), "unexpected trailing data") {
+				t.Fatalf("Replay(%s) err = %v, want unexpected trailing data error", tc.name, rerr)
+			}
+		})
+	}
+}
+
+func TestOpenCheckpointRejectsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	_, err := openCheckpoint(
+		CheckpointConfig{Path: dir, Source: "file:dir.jsonl"},
+		checkpointKindFile,
+		Filter{},
+		NewNopSink(),
+	)
+	if err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Fatalf("openCheckpoint(dir) = %v, want 'is a directory' error", err)
+	}
+}
+
+func TestOpenCheckpointBoundedAndTOCTOUGuards(t *testing.T) {
+	t.Run("default checkpoint cap is 64 MiB and round-trips 8 MiB escaped key", func(t *testing.T) {
+		const wantCap = int64(64 << 20)
+		if maxCheckpointFileBytes != wantCap {
+			t.Fatalf("maxCheckpointFileBytes = %d, want %d", maxCheckpointFileBytes, wantCap)
+		}
+		if checkpointMaxBytes != wantCap {
+			t.Fatalf("checkpointMaxBytes = %d, want %d", checkpointMaxBytes, wantCap)
+		}
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "large-escaped.ckpt")
+		cfg := CheckpointConfig{Path: path, Source: "bq:proj.ds.otel_quarantine"}
+		cp, err := openCheckpoint(cfg, checkpointKindBigQuery, Filter{}, NewNopSink())
+		if err != nil {
+			t.Fatalf("openCheckpoint(fresh) = %v", err)
+		}
+
+		// Each '<' expands to 6 bytes ("\u003c") under json.MarshalIndent, so an
+		// 8 MiB '<'-filled payload produces a ~48 MiB checkpoint (> 32 MiB, <= 64 MiB).
+		rowKey := fmt.Sprintf(
+			`{"signal":"spans","error_code":"OVERSIZE_ROW","error_message":"row","raw_payload":%q}`,
+			strings.Repeat("<", 8<<20),
+		)
+		digest := prefixDigest([]string{rowKey})
+		cp.state.Handled = 1
+		cp.state.Cursor = &bigQueryCursor{
+			IngestTimeMicros:   1700000000000000,
+			RowFingerprint:     42,
+			DuplicateOrdinal:   0,
+			CursorOrderVersion: cursorOrderVersionCanonical,
+			CanonicalRowKey:    rowKey,
+			GroupCount:         1,
+			PrefixSHA256:       digest,
+			GroupSHA256:        digest,
+		}
+		if err := cp.save(); err != nil {
+			t.Fatalf("cp.save() = %v", err)
+		}
+
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("os.Stat(%q) = %v", path, err)
+		}
+		if st.Size() <= 32<<20 || st.Size() > wantCap {
+			t.Fatalf("saved checkpoint size = %d, want in (32 MiB, 64 MiB]", st.Size())
+		}
+
+		reopened, err := openCheckpoint(cfg, checkpointKindBigQuery, Filter{}, NewNopSink())
+		if err != nil {
+			t.Fatalf("openCheckpoint(reopen ~48 MiB) = %v, want nil", err)
+		}
+		if reopened.state.Handled != 1 || reopened.state.Cursor == nil ||
+			reopened.state.Cursor.CanonicalRowKey != rowKey {
+			t.Fatalf("reopened checkpoint mismatch: Handled=%d hasCursor=%v",
+				reopened.state.Handled, reopened.state.Cursor != nil)
+		}
+	})
+
+	t.Run("accepts exact limit and rejects limit+1", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "exact.ckpt")
+		st := checkpointState{
+			Version: checkpointVersion,
+			Kind:    checkpointKindFile,
+			Source:  "file:exact.jsonl",
+			Filter:  (Filter{}).fingerprint(),
+			Next:    3,
+			Handled: 3,
+		}
+		raw := mustMarshalCheckpoint(t, st)
+		limit := int64(len(raw) + 16)
+
+		prevLimit := checkpointMaxBytes
+		checkpointMaxBytes = limit
+		t.Cleanup(func() { checkpointMaxBytes = prevLimit })
+
+		exact := append(slices.Clone(raw), bytes.Repeat([]byte(" "), int(limit)-len(raw))...)
+		if err := os.WriteFile(path, exact, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:exact.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err != nil {
+			t.Fatalf("openCheckpoint(exact limit) = %v, want nil", err)
+		}
+		if cp.state.Next != 3 || cp.state.Handled != 3 {
+			t.Fatalf("checkpoint state = %+v, want Next=3 Handled=3", cp.state)
+		}
+
+		over := append(slices.Clone(exact), ' ')
+		if err := os.WriteFile(path, over, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:exact.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		); err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("openCheckpoint(limit+1) = %v, want exceeds maximum error", err)
+		}
+	})
+
+	t.Run("rejects file replaced between Lstat and Open (SameFile check)", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "swap.ckpt")
+		st := checkpointState{
+			Version: checkpointVersion,
+			Kind:    checkpointKindFile,
+			Source:  "file:swap.jsonl",
+			Filter:  (Filter{}).fingerprint(),
+		}
+		raw := mustMarshalCheckpoint(t, st)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		prevHooks := checkpointHooks
+		checkpointHooks.open = func(name string) (*os.File, error) {
+			replacement := filepath.Join(dir, "replacement.ckpt")
+			if err := os.WriteFile(replacement, raw, 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(replacement, name); err != nil {
+				return nil, err
+			}
+			return prevHooks.open(name)
+		}
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		_, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:swap.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(swapped inode) = %v, want changed/not-regular error", err)
+		}
+	})
+
+	t.Run("rejects same-inode file that grows past limit between Lstat and Open", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "grow.ckpt")
+		st := checkpointState{
+			Version: checkpointVersion,
+			Kind:    checkpointKindFile,
+			Source:  "file:grow.jsonl",
+			Filter:  (Filter{}).fingerprint(),
+		}
+		raw := mustMarshalCheckpoint(t, st)
+		limit := int64(len(raw) + 8)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		prevLimit := checkpointMaxBytes
+		checkpointMaxBytes = limit
+		t.Cleanup(func() { checkpointMaxBytes = prevLimit })
+
+		prevHooks := checkpointHooks
+		checkpointHooks.open = func(name string) (*os.File, error) {
+			af, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			_, werr := af.Write(bytes.Repeat([]byte(" "), 16))
+			cerr := af.Close()
+			if werr != nil {
+				return nil, werr
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			return prevHooks.open(name)
+		}
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		_, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:grow.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum") {
+			t.Fatalf("openCheckpoint(grown file) = %v, want exceeds maximum error", err)
+		}
+	})
+
+	t.Run("does not treat file deleted between Lstat and Open as fresh checkpoint", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "vanish.ckpt")
+		if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		prevHooks := checkpointHooks
+		checkpointHooks.open = func(name string) (*os.File, error) {
+			if err := os.Remove(name); err != nil {
+				return nil, err
+			}
+			return prevHooks.open(name)
+		}
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		_, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:vanish.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "opening checkpoint") {
+			t.Fatalf("openCheckpoint(vanished) = %v, want opening checkpoint error", err)
+		}
+	})
+
+	t.Run("rejects same-path replacement under lazy SameFile resolution", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "lazy-swap.ckpt")
+		st := checkpointState{
+			Version: checkpointVersion,
+			Kind:    checkpointKindFile,
+			Source:  "file:lazy-swap.jsonl",
+			Filter:  (Filter{}).fingerprint(),
+		}
+		raw := mustMarshalCheckpoint(t, st)
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		prevHooks := checkpointHooks
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		// Model Windows os.SameFile lazy file-ID capture: each fs.FileInfo
+		// snapshots pathGen the first time sameFile inspects it.
+		type capturedID struct {
+			info fs.FileInfo
+			gen  int
+		}
+		var captured []capturedID
+		pathGen := 1
+		resolveGen := func(fi fs.FileInfo) int {
+			for _, c := range captured {
+				if c.info == fi {
+					return c.gen
+				}
+			}
+			captured = append(captured, capturedID{info: fi, gen: pathGen})
+			return pathGen
+		}
+		checkpointHooks.sameFile = func(fi1, fi2 fs.FileInfo) bool {
+			return resolveGen(fi1) == resolveGen(fi2)
+		}
+		checkpointHooks.open = func(name string) (*os.File, error) {
+			replacement := filepath.Join(dir, "replacement.ckpt")
+			if err := os.WriteFile(replacement, raw, 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(replacement, name); err != nil {
+				return nil, err
+			}
+			pathGen++
+			return prevHooks.open(name)
+		}
+
+		_, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:lazy-swap.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(lazy SameFile swap) = %v, want changed/not-regular error", err)
+		}
+	})
+
+	t.Run("rejects pre-open SameFile prime failure without calling open", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "prime-fail.ckpt")
+		st := checkpointState{
+			Version: checkpointVersion,
+			Kind:    checkpointKindFile,
+			Source:  "file:prime-fail.jsonl",
+			Filter:  (Filter{}).fingerprint(),
+		}
+		if err := os.WriteFile(path, mustMarshalCheckpoint(t, st), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		prevHooks := checkpointHooks
+		t.Cleanup(func() { checkpointHooks = prevHooks })
+
+		openCalls := 0
+		checkpointHooks.sameFile = func(fs.FileInfo, fs.FileInfo) bool {
+			return false
+		}
+		checkpointHooks.open = func(name string) (*os.File, error) {
+			openCalls++
+			return prevHooks.open(name)
+		}
+
+		_, err := openCheckpoint(
+			CheckpointConfig{Path: path, Source: "file:prime-fail.jsonl"},
+			checkpointKindFile,
+			Filter{},
+			NewNopSink(),
+		)
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(prime fail) = %v, want changed/not-regular error", err)
+		}
+		if openCalls != 0 {
+			t.Fatalf("openCalls = %d, want 0 when pre-open SameFile priming fails", openCalls)
+		}
+	})
+}
+
+type infiniteJSONArrayElementReader struct {
+	prefix    []byte
+	pos       int
+	bytesRead int64
+}
+
+func (r *infiniteJSONArrayElementReader) Read(p []byte) (int, error) {
+	if r.pos < len(r.prefix) {
+		n := copy(p, r.prefix[r.pos:])
+		r.pos += n
+		r.bytesRead += int64(n)
+		return n, nil
+	}
+	for i := range p {
+		p[i] = 'a'
+	}
+	r.bytesRead += int64(len(p))
+	return len(p), nil
+}
+
+func TestReplayJSONArrayBoundedMemoryAndEdgeCases(t *testing.T) {
+	t.Run("empty array and whitespace-only trailing data succeed", func(t *testing.T) {
+		for _, input := range []string{"[]", "  [ \n\t ] \r\n "} {
+			sink := NewMemorySink()
+			sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+			if err != nil {
+				t.Fatalf("Replay(%q) error = %v", input, err)
+			}
+			if sum.TotalRead != 0 || len(sink.Traces) != 0 {
+				t.Fatalf("Replay(%q) sum=%+v traces=%d, want empty", input, sum, len(sink.Traces))
+			}
+		}
+	})
+
+	t.Run("multi-element array exceeding per-element limit in total succeeds", func(t *testing.T) {
+		var records []Record
+		for i := range 6 {
+			records = append(records, Record{
+				IngestTime: "2026-10-11T10:00:00Z",
+				Signal:     "spans",
+				ErrorCode:  "OVERSIZE_ROW",
+				RawPayload: sampleSpanJSON(t, fmt.Sprintf("span-%d", i)),
+			})
+		}
+		singleBytes, err := json.Marshal(records[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		arrBytes, err := json.Marshal(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Limit comfortably fits any single record (+ comma) while total array
+		// is > 3x the per-element limit.
+		limit := int64(len(singleBytes) + 64)
+		if int64(len(arrBytes)) <= limit*3 {
+			t.Fatalf("expected total array size %d > 3*limit %d", len(arrBytes), limit*3)
+		}
+
+		prevLimit := jsonArrayElementMaxBytes
+		jsonArrayElementMaxBytes = limit
+		t.Cleanup(func() { jsonArrayElementMaxBytes = prevLimit })
+
+		sink := NewMemorySink()
+		sum, err := Replay(context.Background(), bytes.NewReader(arrBytes), sink, Options{BatchSize: 2})
+		if err != nil {
+			t.Fatalf("Replay(multi-element array) error = %v", err)
+		}
+		if sum.TotalRead != len(records) || sum.ReplayedSpans != len(records) {
+			t.Fatalf("Summary = %+v, want TotalRead=%d ReplayedSpans=%d", sum, len(records), len(records))
+		}
+	})
+
+	t.Run("oversized element stops reading immediately without draining stream", func(t *testing.T) {
+		const limit int64 = 1024
+		prevLimit := jsonArrayElementMaxBytes
+		jsonArrayElementMaxBytes = limit
+		t.Cleanup(func() { jsonArrayElementMaxBytes = prevLimit })
+
+		src := &infiniteJSONArrayElementReader{
+			prefix: []byte(`[{"signal":"spans","raw_payload":"`),
+		}
+		_, err := Replay(context.Background(), src, NewMemorySink(), Options{})
+		if err == nil || !errors.Is(err, errJSONArrayElementTooLarge) {
+			t.Fatalf("Replay(oversized element) err = %v, want errJSONArrayElementTooLarge", err)
+		}
+		// bufio.NewReader reads at most one 4 KiB buffer during peek; the decoder
+		// must stop without reading further chunks from the infinite stream.
+		const maxAllowedRead = limit + 4096 + 64
+		if src.bytesRead > maxAllowedRead {
+			t.Fatalf("infinite reader read %d bytes, want <= %d", src.bytesRead, maxAllowedRead)
+		}
+	})
+
+	t.Run("exact per-element limit succeeds and limit+1 fails", func(t *testing.T) {
+		rec := Record{
+			IngestTime: "2026-10-11T10:00:00Z",
+			Signal:     "spans",
+			ErrorCode:  "OVERSIZE_ROW",
+			RawPayload: sampleSpanJSON(t, "exact-bound"),
+		}
+		elem, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit := int64(len(elem))
+
+		prevLimit := jsonArrayElementMaxBytes
+		jsonArrayElementMaxBytes = limit
+		t.Cleanup(func() { jsonArrayElementMaxBytes = prevLimit })
+
+		sink := NewMemorySink()
+		sum, err := Replay(context.Background(), strings.NewReader("["+string(elem)+"]"), sink, Options{})
+		if err != nil || sum.ReplayedSpans != 1 {
+			t.Fatalf("exact limit Replay = (%+v, %v), want ReplayedSpans=1 nil", sum, err)
+		}
+
+		// Adding one byte of leading whitespace pushes element 0 to limit+1.
+		_, err = Replay(context.Background(), strings.NewReader("[ "+string(elem)+"]"), NewMemorySink(), Options{})
+		if err == nil || !errors.Is(err, errJSONArrayElementTooLarge) {
+			t.Fatalf("limit+1 Replay err = %v, want errJSONArrayElementTooLarge", err)
+		}
+	})
+
+	t.Run("mid-array decode error and unclosed array flush prior queued batch", func(t *testing.T) {
+		rec := Record{
+			IngestTime: "2026-10-11T10:00:00Z",
+			Signal:     "spans",
+			ErrorCode:  "OVERSIZE_ROW",
+			RawPayload: sampleSpanJSON(t, "flush-before-error"),
+		}
+		elem, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{name: "corrupt second element", input: "[" + string(elem) + ",{bad"},
+			{name: "unclosed array after first element", input: "[" + string(elem)},
+			{name: "non-object second element", input: "[" + string(elem) + ",123]"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sink := NewMemorySink()
+				sum, rerr := Replay(context.Background(), strings.NewReader(tc.input), sink, Options{BatchSize: 4})
+				if rerr == nil {
+					t.Fatalf("Replay(%s) err = nil, want error", tc.name)
+				}
+				if sum.ReplayedSpans != 1 || len(sink.Traces) != 1 {
+					t.Fatalf("Replay(%s) sum=%+v sink.Traces=%d, want 1 flushed span", tc.name, sum, len(sink.Traces))
+				}
+			})
+		}
+	})
+
+	t.Run("context cancellation after first element stops without blocking on next element", func(t *testing.T) {
+		rec := Record{
+			IngestTime: "2026-10-11T10:00:00Z",
+			Signal:     "spans",
+			ErrorCode:  "OVERSIZE_ROW",
+			RawPayload: sampleSpanJSON(t, "cancel-mid-stream"),
+		}
+		elem, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		pr, pw := io.Pipe()
+		defer func() { _ = pw.Close() }()
+
+		sink := &channelSignalSink{
+			onTrace: func(_ ptrace.Traces) error {
+				cancel()
+				return nil
+			},
+		}
+
+		type res struct {
+			sum Summary
+			err error
+		}
+		done := make(chan res, 1)
+		go func() {
+			sum, rerr := Replay(ctx, pr, sink, Options{BatchSize: 1})
+			done <- res{sum: sum, err: rerr}
+		}()
+
+		if _, err := pw.Write(append([]byte("["), elem...)); err != nil {
+			t.Fatalf("write element: %v", err)
+		}
+
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case got := <-done:
+			if !errors.Is(got.err, context.Canceled) {
+				t.Fatalf("Replay err = %v, want context.Canceled", got.err)
+			}
+			if got.sum.ReplayedSpans != 1 {
+				t.Fatalf("Summary = %+v, want ReplayedSpans=1", got.sum)
+			}
+		case <-timer.C:
+			_ = pw.CloseWithError(errors.New("timed out waiting for cancellation"))
+			<-done
+			t.Fatalf("Replay blocked waiting for next array byte after context cancellation")
+		}
+	})
+
+	t.Run("oversized inter-element or trailing whitespace is rejected", func(t *testing.T) {
+		const limit int64 = 128
+		prevLimit := jsonArrayElementMaxBytes
+		jsonArrayElementMaxBytes = limit
+		t.Cleanup(func() { jsonArrayElementMaxBytes = prevLimit })
+
+		pad := strings.Repeat(" ", int(limit)+32)
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{name: "inter-element whitespace before closing bracket", input: "[" + pad + "]"},
+			{name: "trailing whitespace after closing bracket", input: "[]" + pad},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, rerr := Replay(context.Background(), strings.NewReader(tc.input), NewMemorySink(), Options{})
+				if rerr == nil || !errors.Is(rerr, errJSONArrayElementTooLarge) {
+					t.Fatalf("Replay(%s) err = %v, want errJSONArrayElementTooLarge", tc.name, rerr)
+				}
+			})
+		}
+	})
+
+	t.Run("streaming JSON array preserves checkpoint resume positions", func(t *testing.T) {
+		records := []Record{
+			{
+				IngestTime: "2026-10-11T10:00:00Z",
+				Signal:     "spans",
+				ErrorCode:  "OVERSIZE_ROW",
+				RawPayload: sampleSpanJSON(t, "ckpt-arr-0"),
+			},
+			{
+				IngestTime: "2026-10-11T10:01:00Z",
+				Signal:     "spans",
+				ErrorCode:  "OVERSIZE_ROW",
+				RawPayload: sampleSpanJSON(t, "ckpt-arr-1"),
+			},
+		}
+		arrBytes, err := json.Marshal(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cpPath := filepath.Join(t.TempDir(), "array.ckpt")
+		cfg := &CheckpointConfig{Path: cpPath, Source: "file:array.json"}
+
+		calls := 0
+		failSecond := &channelSignalSink{
+			onTrace: func(_ ptrace.Traces) error {
+				calls++
+				if calls == 2 {
+					return errors.New("boom on second")
+				}
+				return nil
+			},
+		}
+		sum1, err := Replay(context.Background(), bytes.NewReader(arrBytes), failSecond, Options{
+			BatchSize:  1,
+			Checkpoint: cfg,
+		})
+		if err == nil || sum1.ReplayedSpans != 1 {
+			t.Fatalf("first run = (%+v, %v), want ReplayedSpans=1 and error", sum1, err)
+		}
+
+		sink2 := NewMemorySink()
+		sum2, err := Replay(context.Background(), bytes.NewReader(arrBytes), sink2, Options{
+			BatchSize:  1,
+			Checkpoint: cfg,
+		})
+		if err != nil {
+			t.Fatalf("resumed run error = %v", err)
+		}
+		if sum2.SkippedCheckpointed != 1 || sum2.ReplayedSpans != 1 || len(sink2.Traces) != 1 {
+			t.Fatalf("resumed sum=%+v traces=%d, want SkippedCheckpointed=1 ReplayedSpans=1", sum2, len(sink2.Traces))
+		}
+	})
+
+	t.Run("rejects array closed with brace instead of bracket", func(t *testing.T) {
+		rec := Record{
+			IngestTime: "2026-10-11T10:00:00Z",
+			Signal:     "spans",
+			ErrorCode:  "OVERSIZE_ROW",
+			RawPayload: sampleSpanJSON(t, "bad-close-brace"),
+		}
+		elem, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name        string
+			input       string
+			wantFlushed int
+		}{
+			{name: "empty array closed with brace", input: "[}", wantFlushed: 0},
+			{name: "non-empty array closed with brace", input: "[" + string(elem) + "}", wantFlushed: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sink := NewMemorySink()
+				sum, rerr := Replay(context.Background(), strings.NewReader(tc.input), sink, Options{BatchSize: 4})
+				if rerr == nil || !strings.Contains(rerr.Error(), "decoding JSON array") {
+					t.Fatalf("Replay(%s) err = %v, want JSON array decode error", tc.name, rerr)
+				}
+				if sum.ReplayedSpans != tc.wantFlushed || len(sink.Traces) != tc.wantFlushed {
+					t.Fatalf(
+						"Replay(%s) sum=%+v traces=%d, want %d flushed span(s)",
+						tc.name, sum, len(sink.Traces), tc.wantFlushed,
+					)
+				}
+			})
+		}
+	})
+
+	t.Run("streaming second record omitting optional fields does not retain prior record fields", func(t *testing.T) {
+		first := Record{
+			IngestTime:   "2026-10-11T10:00:00Z",
+			Signal:       "spans",
+			ErrorCode:    "OVERSIZE_ROW",
+			ErrorMessage: "row too large",
+			ServiceName:  "svc-alpha",
+			TraceID:      "0102030405060708090a0b0c0d0e0f10",
+			SpanID:       "0102030405060708",
+			RawPayload:   sampleSpanJSON(t, "first-with-fields"),
+		}
+		b1, err := json.Marshal(first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload2, err := json.Marshal(sampleSpanJSON(t, "second-minimal"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Second element intentionally omits service_name, error_code, trace_id, etc.
+		input := fmt.Sprintf(`[%s,{"signal":"spans","raw_payload":%s}]`, b1, payload2)
+
+		sink := NewMemorySink()
+		sum, err := Replay(context.Background(), strings.NewReader(input), sink, Options{
+			Filter: Filter{ErrorCodes: []string{"OVERSIZE_ROW"}},
+		})
+		if err != nil {
+			t.Fatalf("Replay() unexpected error: %v", err)
+		}
+		if sum.TotalRead != 2 || sum.ReplayedSpans != 1 || sum.SkippedFiltered != 1 || len(sink.Traces) != 1 {
+			t.Fatalf(
+				"Summary = %+v traces=%d, want TotalRead=2 ReplayedSpans=1 SkippedFiltered=1",
+				sum, len(sink.Traces),
+			)
+		}
+	})
+}

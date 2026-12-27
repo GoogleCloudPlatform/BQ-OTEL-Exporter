@@ -61,14 +61,27 @@ const (
 	// to GCS payload downloads.
 	DefaultGCSObjectFetchTimeout = 60 * time.Second
 
-	defaultGCSEndpoint                = "https://storage.googleapis.com"
-	gcsReadOnlyScope                  = "https://www.googleapis.com/auth/devstorage.read_only"
-	defaultGCSObjectErrorDrainBytes   = 64 * 1024
-	defaultGCSObjectErrorDrainTimeout = 5 * time.Second
-	maxJSONLLineBytes                 = 64 * 1024 * 1024
-	outputDigestWindowBytes           = 64 * 1024
-	outputScanChunkBytes              = 64 * 1024
+	defaultGCSEndpoint                      = "https://storage.googleapis.com"
+	gcsReadOnlyScope                        = "https://www.googleapis.com/auth/devstorage.read_only"
+	defaultGCSObjectErrorDrainBytes         = 64 * 1024
+	defaultGCSObjectErrorDrainTimeout       = 5 * time.Second
+	maxJSONLLineBytes                       = 64 * 1024 * 1024
+	maxJSONArrayElementBytes          int64 = maxJSONLLineBytes
+	maxCheckpointFileBytes            int64 = 64 << 20
+	outputDigestWindowBytes                 = 64 * 1024
+	outputScanChunkBytes                    = 64 * 1024
 )
+
+// checkpointMaxBytes is the enforced byte limit for reading checkpoint files.
+// Tests override it to exercise limit enforcement without allocating 64 MiB.
+var checkpointMaxBytes = maxCheckpointFileBytes
+
+// jsonArrayElementMaxBytes is the enforced per-element byte budget when
+// streaming JSON array inputs. Tests override it to verify bounded decoding
+// without allocating 64 MiB.
+var jsonArrayElementMaxBytes = maxJSONArrayElementBytes
+
+var errJSONArrayElementTooLarge = errors.New("JSON array element exceeds maximum size")
 
 // CanonicalSignal normalizes a signal alias ("spans", "traces", "otel_spans",
 // "logs", "otel_logs", "metrics", "otel_metrics") to its canonical
@@ -329,24 +342,7 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 	}
 
 	if first == '[' {
-		dec := json.NewDecoder(br)
-		dec.UseNumber()
-		var records []Record
-		if err := dec.Decode(&records); err != nil {
-			return Summary{}, fmt.Errorf("decoding JSON array of quarantine records: %w", err)
-		}
-		for i, rec := range records {
-			if err := ctx.Err(); err != nil {
-				return rp.sum, err
-			}
-			if err := rp.process(i, recordPosition{index: int64(i)}, rec); err != nil {
-				return rp.sum, rp.stop(err)
-			}
-		}
-		if err := rp.flush(); err != nil {
-			return rp.sum, rp.stop(err)
-		}
-		return rp.sum, errors.Join(rp.errs...)
+		return replayJSONArray(ctx, br, rp, jsonArrayElementMaxBytes)
 	}
 
 	scanner := bufio.NewScanner(br)
@@ -384,6 +380,157 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		return rp.sum, rp.stop(err)
 	}
 
+	return rp.sum, errors.Join(rp.errs...)
+}
+
+// boundedJSONArrayReader enforces a resettable byte read budget over an
+// underlying io.Reader so json.Decoder cannot buffer an unbounded JSON array
+// element or inter-element run into memory.
+type boundedJSONArrayReader struct {
+	r         io.Reader
+	totalRead int64
+	remaining int64
+	exceeded  bool
+}
+
+func (b *boundedJSONArrayReader) setBudget(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	b.remaining = n
+	b.exceeded = false
+}
+
+func (b *boundedJSONArrayReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		b.exceeded = true
+		return 0, errJSONArrayElementTooLarge
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.totalRead += int64(n)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+func replayJSONArray(ctx context.Context, br *bufio.Reader, rp *replayer, maxElementBytes int64) (Summary, error) {
+	limit := maxElementBytes
+	if limit <= 0 {
+		limit = maxJSONArrayElementBytes
+	}
+	if err := ctx.Err(); err != nil {
+		return rp.sum, err
+	}
+
+	lr := &boundedJSONArrayReader{r: br}
+	dec := json.NewDecoder(lr)
+	dec.UseNumber()
+
+	lr.setBudget(limit + 1)
+	tok, err := dec.Token()
+	if err != nil {
+		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: %w", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: expected '[', got %v", tok)
+	}
+
+	recordIdx := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return rp.sum, err
+		}
+		startOff := dec.InputOffset()
+		lr.setBudget((limit + 1) - (lr.totalRead - startOff))
+		if !dec.More() {
+			break
+		}
+		var rec Record
+		if err := dec.Decode(&rec); err != nil {
+			if ferr := rp.flush(); ferr != nil {
+				return rp.sum, rp.stop(ferr)
+			}
+			if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
+				return rp.sum, fmt.Errorf(
+					"decoding quarantine JSON array record %d: %w (limit %d bytes)",
+					recordIdx, errJSONArrayElementTooLarge, limit,
+				)
+			}
+			return rp.sum, fmt.Errorf("decoding JSON array of quarantine records (record %d): %w", recordIdx, err)
+		}
+		if elemBytes := dec.InputOffset() - startOff; elemBytes > limit {
+			if ferr := rp.flush(); ferr != nil {
+				return rp.sum, rp.stop(ferr)
+			}
+			return rp.sum, fmt.Errorf(
+				"decoding quarantine JSON array record %d: %w (%d bytes, limit %d bytes)",
+				recordIdx, errJSONArrayElementTooLarge, elemBytes, limit,
+			)
+		}
+		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
+			return rp.sum, rp.stop(err)
+		}
+		recordIdx++
+	}
+
+	if lr.exceeded {
+		if ferr := rp.flush(); ferr != nil {
+			return rp.sum, rp.stop(ferr)
+		}
+		return rp.sum, fmt.Errorf(
+			"decoding quarantine JSON array record %d: %w (limit %d bytes)",
+			recordIdx, errJSONArrayElementTooLarge, limit,
+		)
+	}
+
+	lr.setBudget((limit + 1) - (lr.totalRead - dec.InputOffset()))
+	endTok, err := dec.Token()
+	if err != nil {
+		if ferr := rp.flush(); ferr != nil {
+			return rp.sum, rp.stop(ferr)
+		}
+		if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
+			return rp.sum, fmt.Errorf(
+				"decoding JSON array of quarantine records: %w (limit %d bytes)",
+				errJSONArrayElementTooLarge, limit,
+			)
+		}
+		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: %w", err)
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != ']' {
+		if ferr := rp.flush(); ferr != nil {
+			return rp.sum, rp.stop(ferr)
+		}
+		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: expected ']', got %v", endTok)
+	}
+
+	lr.setBudget((limit + 1) - (lr.totalRead - dec.InputOffset()))
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if ferr := rp.flush(); ferr != nil {
+			return rp.sum, rp.stop(ferr)
+		}
+		if err == nil {
+			return rp.sum, errors.New(
+				"decoding JSON array of quarantine records: unexpected trailing data after JSON array",
+			)
+		}
+		if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
+			return rp.sum, fmt.Errorf(
+				"decoding JSON array of quarantine records: trailing data exceeds limit %d bytes: %w",
+				limit, errJSONArrayElementTooLarge,
+			)
+		}
+		return rp.sum, fmt.Errorf(
+			"decoding JSON array of quarantine records: unexpected trailing data after JSON array: %w",
+			err,
+		)
+	}
+
+	if err := rp.flush(); err != nil {
+		return rp.sum, rp.stop(err)
+	}
 	return rp.sum, errors.Join(rp.errs...)
 }
 
@@ -1056,9 +1203,12 @@ type checkpointTempFile interface {
 	Close() error
 }
 
-// checkpointFS holds the filesystem operations checkpointer.save uses so
-// tests can observe durability ordering and inject faults.
+// checkpointFS holds the filesystem operations checkpointer uses so tests can
+// observe durability ordering, exercise TOCTOU guards, and inject faults.
 type checkpointFS struct {
+	lstat      func(name string) (fs.FileInfo, error)
+	sameFile   func(fi1, fi2 fs.FileInfo) bool
+	open       func(name string) (*os.File, error)
 	createTemp func(dir, pattern string) (checkpointTempFile, error)
 	rename     func(oldpath, newpath string) error
 	remove     func(name string) error
@@ -1066,6 +1216,11 @@ type checkpointFS struct {
 }
 
 var defaultCheckpointFS = checkpointFS{
+	lstat:    os.Lstat,
+	sameFile: os.SameFile,
+	// openOTLPCAFile uses O_NONBLOCK on Unix so a TOCTOU swap to a FIFO
+	// between Lstat and Open cannot block before f.Stat() rejects it.
+	open: openOTLPCAFile,
 	createTemp: func(dir, pattern string) (checkpointTempFile, error) {
 		return os.CreateTemp(dir, pattern)
 	},
@@ -1122,6 +1277,79 @@ func recoverSinkOutput(sink Sink, committedBytes *int64, committedDigest string,
 	return nil
 }
 
+func readBoundedCheckpointFile(path string, maxBytes int64, hooks checkpointFS) ([]byte, bool, error) {
+	lstatFn := hooks.lstat
+	if lstatFn == nil {
+		lstatFn = os.Lstat
+	}
+	sameFileFn := hooks.sameFile
+	if sameFileFn == nil {
+		sameFileFn = os.SameFile
+	}
+	openFn := hooks.open
+	if openFn == nil {
+		openFn = openOTLPCAFile
+	}
+	limit := maxBytes
+	if limit <= 0 {
+		limit = maxCheckpointFileBytes
+	}
+
+	// Lstat before Open so non-regular paths such as directories, symlinks, or
+	// FIFOs fail immediately instead of following links or blocking on open(2).
+	info, err := lstatFn(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("stat checkpoint %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, true, fmt.Errorf("checkpoint %q is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("checkpoint %q is not a regular file", path)
+	}
+	if info.Size() > limit {
+		return nil, true, fmt.Errorf("checkpoint %q size %d exceeds maximum of %d bytes", path, info.Size(), limit)
+	}
+
+	// Prime info's file identity before openFn runs: on Windows, os.Lstat on a
+	// non-reparse regular file defers loading (vol, idxhi, idxlo) from path
+	// until the first os.SameFile call.
+	if !sameFileFn(info, info) {
+		return nil, true, fmt.Errorf("checkpoint %q changed or is not a regular file", path)
+	}
+
+	f, err := openFn(path)
+	if err != nil {
+		return nil, true, fmt.Errorf("opening checkpoint %q: %w", path, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, true, fmt.Errorf("stat checkpoint %q: %w", path, err)
+	}
+	if !fInfo.Mode().IsRegular() || !sameFileFn(info, fInfo) {
+		return nil, true, fmt.Errorf("checkpoint %q changed or is not a regular file", path)
+	}
+	if fInfo.Size() > limit {
+		return nil, true, fmt.Errorf("checkpoint %q size %d exceeds maximum of %d bytes", path, fInfo.Size(), limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, true, fmt.Errorf("reading checkpoint %q: %w", path, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, true, fmt.Errorf("checkpoint %q exceeds maximum size of %d bytes", path, limit)
+	}
+	return data, true, nil
+}
+
 func openCheckpoint(cfg CheckpointConfig, kind string, f Filter, sink Sink) (*checkpointer, error) {
 	if strings.TrimSpace(cfg.Path) == "" {
 		return nil, errors.New("checkpoint path must not be empty")
@@ -1138,8 +1366,11 @@ func openCheckpoint(cfg CheckpointConfig, kind string, f Filter, sink Sink) (*ch
 		OutputTarget: wantTarget,
 	}
 	c := &checkpointer{path: cfg.Path, sink: sink, state: want, fs: checkpointHooks}
-	data, err := os.ReadFile(cfg.Path)
-	if errors.Is(err, fs.ErrNotExist) {
+	data, exists, err := readBoundedCheckpointFile(cfg.Path, checkpointMaxBytes, c.fs)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
 		if repairErr := recoverSinkOutput(sink, nil, "", nil); repairErr != nil {
 			return nil, fmt.Errorf("preparing quarantine output for checkpoint %q: %w", cfg.Path, repairErr)
 		}
@@ -1147,9 +1378,6 @@ func openCheckpoint(cfg CheckpointConfig, kind string, f Filter, sink Sink) (*ch
 			return nil, fmt.Errorf("measuring initial quarantine output for checkpoint %q: %w", cfg.Path, snapErr)
 		}
 		return c, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("reading checkpoint %q: %w", cfg.Path, err)
 	}
 	var got checkpointState
 	dec := json.NewDecoder(bytes.NewReader(data))
