@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ import (
 	"google.golang.org/api/option"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -57,13 +59,16 @@ func assertTLSFloorFailure(t *testing.T, contextLabel string, err error) {
 	assertTLSFailure(t, contextLabel, err)
 }
 
-func TestEnforceTLS12Floor(t *testing.T) {
-	enforceTLS12Floor(nil)
+func TestCloneTLSConfigWithFloor(t *testing.T) {
+	if got := googlehttp.CloneTLSConfigWithFloor(nil); got == nil || got.MinVersion != tls.VersionTLS12 || got.MaxVersion != 0 {
+		t.Fatalf("CloneTLSConfigWithFloor(nil) = %#v, want non-nil MinVersion=TLS1.2 MaxVersion=0", got)
+	}
 
 	cases := []struct {
 		name           string
 		inMin          uint16
 		inMax          uint16
+		inCipherSuites []uint16
 		wantMin        uint16
 		wantMax        uint16
 		wantServerName string
@@ -84,8 +89,12 @@ func TestEnforceTLS12Floor(t *testing.T) {
 			wantMin: tls.VersionTLS12,
 		},
 		{
-			name:    "tls12_preserved",
-			inMin:   tls.VersionTLS12,
+			name:  "tls12_preserved",
+			inMin: tls.VersionTLS12,
+			inCipherSuites: []uint16{
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			},
 			wantMin: tls.VersionTLS12,
 		},
 		{
@@ -105,20 +114,42 @@ func TestEnforceTLS12Floor(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			inSuites := slices.Clone(tc.inCipherSuites)
 			cfg := &tls.Config{
-				MinVersion: tc.inMin,
-				MaxVersion: tc.inMax,
-				ServerName: tc.wantServerName,
+				MinVersion:   tc.inMin,
+				MaxVersion:   tc.inMax,
+				ServerName:   tc.wantServerName,
+				CipherSuites: inSuites,
 			}
-			enforceTLS12Floor(cfg)
-			if cfg.MinVersion != tc.wantMin {
-				t.Fatalf("MinVersion = %#x, want %#x", cfg.MinVersion, tc.wantMin)
+			got := googlehttp.CloneTLSConfigWithFloor(cfg)
+			if got == nil {
+				t.Fatal("CloneTLSConfigWithFloor() = nil, want non-nil")
 			}
-			if cfg.MaxVersion != tc.wantMax {
-				t.Fatalf("MaxVersion = %#x, want %#x", cfg.MaxVersion, tc.wantMax)
+			if got == cfg {
+				t.Fatal("CloneTLSConfigWithFloor() aliased caller *tls.Config")
 			}
-			if cfg.ServerName != tc.wantServerName {
-				t.Fatalf("ServerName = %q, want %q", cfg.ServerName, tc.wantServerName)
+			if got.MinVersion != tc.wantMin {
+				t.Fatalf("MinVersion = %#x, want %#x", got.MinVersion, tc.wantMin)
+			}
+			if got.MaxVersion != tc.wantMax {
+				t.Fatalf("MaxVersion = %#x, want %#x", got.MaxVersion, tc.wantMax)
+			}
+			if got.ServerName != tc.wantServerName {
+				t.Fatalf("ServerName = %q, want %q", got.ServerName, tc.wantServerName)
+			}
+			if !slices.Equal(got.CipherSuites, tc.inCipherSuites) {
+				t.Fatalf("CipherSuites = %v, want %v", got.CipherSuites, tc.inCipherSuites)
+			}
+			if len(got.CipherSuites) > 0 {
+				got.CipherSuites[0] = 0
+				if !slices.Equal(cfg.CipherSuites, tc.inCipherSuites) {
+					t.Fatalf("mutating cloned CipherSuites mutated caller slice: got %v, want %v",
+						cfg.CipherSuites, tc.inCipherSuites)
+				}
+			}
+			if cfg.MinVersion != tc.inMin || cfg.MaxVersion != tc.inMax {
+				t.Fatalf("caller *tls.Config mutated to MinVersion=%#x MaxVersion=%#x, want %#x/%#x",
+					cfg.MinVersion, cfg.MaxVersion, tc.inMin, tc.inMax)
 			}
 		})
 	}
@@ -159,18 +190,18 @@ func TestEndpointTLSConfig_EnforcesTLS12Floor(t *testing.T) {
 			wantMin:    tls.VersionTLS13,
 		},
 		{
-			name:       "min_1_0_max_1_1_clamped_to_fail_closed",
+			name:       "min_1_0_max_1_2_clamped_min_and_preserves_max",
 			minVersion: "1.0",
-			maxVersion: "1.1",
+			maxVersion: "1.2",
 			wantMin:    tls.VersionTLS12,
-			wantMax:    tls.VersionTLS11,
+			wantMax:    tls.VersionTLS12,
 		},
 		{
-			name:       "min_1_1_max_1_1_clamped_to_fail_closed",
-			minVersion: "1.1",
-			maxVersion: "1.1",
+			name:       "min_1_2_max_1_3_preserved",
+			minVersion: "1.2",
+			maxVersion: "1.3",
 			wantMin:    tls.VersionTLS12,
-			wantMax:    tls.VersionTLS11,
+			wantMax:    tls.VersionTLS13,
 		},
 	}
 
@@ -209,6 +240,67 @@ func TestEndpointTLSConfig_EnforcesTLS12Floor(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("rejects_max_version_below_tls12_at_startup", func(t *testing.T) {
+		rejectCases := []struct {
+			name       string
+			minVersion string
+			maxVersion string
+		}{
+			{name: "unset_min_max_1_0", minVersion: "", maxVersion: "1.0"},
+			{name: "min_1_0_max_1_0", minVersion: "1.0", maxVersion: "1.0"},
+			{name: "min_1_1_max_1_0", minVersion: "1.1", maxVersion: "1.0"},
+			{name: "unset_min_max_1_1", minVersion: "", maxVersion: "1.1"},
+			{name: "min_1_0_max_1_1", minVersion: "1.0", maxVersion: "1.1"},
+			{name: "min_1_1_max_1_1", minVersion: "1.1", maxVersion: "1.1"},
+		}
+
+		for _, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := validConfig()
+				cfg.Endpoint.URL = "127.0.0.1:443"
+				cfg.Endpoint.WithoutAuthentication = true
+				cfg.Endpoint.TLS = configtls.ClientConfig{
+					Config: configtls.Config{
+						CAFile:     pki.caFile,
+						MinVersion: tc.minVersion,
+						MaxVersion: tc.maxVersion,
+					},
+				}
+				valErr := cfg.Validate()
+				if valErr == nil {
+					t.Fatalf("cfg.Validate() unexpectedly succeeded for min=%q max=%q", tc.minVersion, tc.maxVersion)
+				}
+				if !strings.Contains(valErr.Error(), "endpoint.tls.max_version") || !strings.Contains(valErr.Error(), "1.2") {
+					t.Fatalf("cfg.Validate() error = %v, want endpoint.tls.max_version < 1.2 error", valErr)
+				}
+
+				// Programmatic callers bypassing Validate() must also fail closed at startup.
+				exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+				if tlsCfg, err := exp.endpointTLSConfig(context.Background()); err == nil || tlsCfg != nil {
+					t.Fatalf("endpointTLSConfig() = (%v, %v), want startup rejection error", tlsCfg, err)
+				} else if !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("endpointTLSConfig() error = %v, want endpoint.tls.max_version error", err)
+				}
+
+				startExp, err := newTracesExporter(
+					component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
+					cfg,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				startErr := startExp.start(context.Background(), nil)
+				if startErr == nil {
+					tlsTestShutdownChecked(t, startExp, false)
+					t.Fatalf("start() unexpectedly succeeded for min=%q max=%q", tc.minVersion, tc.maxVersion)
+				}
+				if !strings.Contains(startErr.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("start() error = %v, want endpoint.tls.max_version error", startErr)
+				}
+			})
+		}
+	})
 }
 
 func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
@@ -219,7 +311,7 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 	pki := newEndpointTLSPKI(t)
 
 	// Explicit TLS 1.1-capable cipher suite so grpccreds.NewTLS does not strip
-	// CBC suites from the test server or client; without enforceTLS12Floor,
+	// CBC suites from the test server or client; without the TLS 1.2 floor,
 	// a client with min_version 1.0/1.1 negotiates TLS 1.1 against this server.
 	tls11CipherSuites := []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA}
 	clientCipherSuiteNames := []string{
@@ -239,7 +331,9 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 		MaxVersion:   tls.VersionTLS12,
 	})
 
+	var tls11RESTHits atomic.Int32
 	tls11RESTSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tls11RESTHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
 	}))
@@ -247,12 +341,37 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 		Certificates: []tls.Certificate{pki.serverCert},
 		MinVersion:   tls.VersionTLS10,
 		MaxVersion:   tls.VersionTLS11,
+		CipherSuites: tls11CipherSuites,
 	}
 	tls11RESTSrv.StartTLS()
 	t.Cleanup(tls11RESTSrv.Close)
 
+	var (
+		tls12RESTMu       sync.Mutex
+		tls12RESTHits     atomic.Int32
+		tls12RESTVersions []uint16
+	)
+	tls12RESTSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tls12RESTHits.Add(1)
+		if r.TLS != nil {
+			tls12RESTMu.Lock()
+			tls12RESTVersions = append(tls12RESTVersions, r.TLS.Version)
+			tls12RESTMu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"US"}`)
+	}))
+	tls12RESTSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		MinVersion:   tls.VersionTLS12,
+		MaxVersion:   tls.VersionTLS12,
+	}
+	tls12RESTSrv.StartTLS()
+	t.Cleanup(tls12RESTSrv.Close)
+
 	for _, minVer := range []string{"1.0", "1.1"} {
 		t.Run("min_version_"+strings.ReplaceAll(minVer, ".", "_")+"_rejects_tls11_and_accepts_tls12", func(t *testing.T) {
+			tls11RESTHits.Store(0)
 			tls11Rec.handshakeErrs.Store(0)
 			tls11Rec.mu.Lock()
 			tls11Rec.appendCount = 0
@@ -290,6 +409,9 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 			metaCancel()
 			_ = admin.Close()
 			assertTLSFloorFailure(t, "DatasetMetadata() against TLS 1.1 server with min_version "+minVer, restErr)
+			if hits := tls11RESTHits.Load(); hits != 0 {
+				t.Fatalf("TLS 1.1 REST hits = %d, want 0", hits)
+			}
 
 			// Storage Write gRPC plane must reject TLS 1.1.
 			badExp, err := newTracesExporter(
@@ -319,7 +441,11 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 				t.Fatalf("TLS 1.1 AppendRows count = %d, want 0", tls11Count)
 			}
 
-			// The same clamped config must still succeed against a TLS 1.2 server.
+			// The same clamped config must still succeed against TLS 1.2 REST and gRPC servers.
+			tls12RESTHits.Store(0)
+			tls12RESTMu.Lock()
+			tls12RESTVersions = nil
+			tls12RESTMu.Unlock()
 			tls12Rec.mu.Lock()
 			tls12Rec.appendCount = 0
 			tls12Rec.tlsVersions = nil
@@ -327,6 +453,7 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 
 			okCfg := validConfig()
 			okCfg.Endpoint.URL = tls12Addr
+			okCfg.Endpoint.AdminURL = tls12RESTSrv.URL
 			okCfg.Endpoint.WithoutAuthentication = true
 			okCfg.Write.ConnectionPoolSize = 1
 			okCfg.Write.EnableMultiplexing = false
@@ -340,6 +467,32 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 			if err := okCfg.Validate(); err != nil {
 				t.Fatalf("okCfg.Validate() error = %v", err)
 			}
+			okMetaExp := newTestSignalExporter(okCfg, okCfg.Traces.Table, schema.SpansTableSchema())
+			okMetaOpts, err := okMetaExp.metadataClientOptions(context.Background())
+			if err != nil {
+				t.Fatalf("metadataClientOptions(TLS 1.2) error = %v", err)
+			}
+			okAdmin, err := newDestinationAdmin(context.Background(), okCfg.Project, okCfg.Dataset, okMetaOpts...)
+			if err != nil {
+				t.Fatalf("newDestinationAdmin(TLS 1.2) error = %v", err)
+			}
+			okMetaCtx, okMetaCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, okRESTErr := okAdmin.DatasetMetadata(okMetaCtx)
+			okMetaCancel()
+			_ = okAdmin.Close()
+			if okRESTErr != nil {
+				t.Fatalf("DatasetMetadata() against TLS 1.2 server with min_version %s error = %v", minVer, okRESTErr)
+			}
+			if hits := tls12RESTHits.Load(); hits != 1 {
+				t.Fatalf("TLS 1.2 REST hits = %d, want 1", hits)
+			}
+			tls12RESTMu.Lock()
+			gotRESTVersions := append([]uint16(nil), tls12RESTVersions...)
+			tls12RESTMu.Unlock()
+			if len(gotRESTVersions) != 1 || gotRESTVersions[0] != tls.VersionTLS12 {
+				t.Fatalf("REST negotiated TLS versions = %v, want [%#x]", gotRESTVersions, tls.VersionTLS12)
+			}
+
 			okExp, err := newTracesExporter(
 				component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
 				okCfg,
@@ -370,22 +523,25 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 		})
 	}
 
-	t.Run("max_version_1_1_fails_closed_on_grpc_and_rest", func(t *testing.T) {
-		for _, target := range []struct {
-			name string
-			addr string
-			rec  *tlsRecordingWriteServer
+	t.Run("max_version_below_1_2_rejected_at_startup_before_dialing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			minVer string
+			maxVer string
 		}{
-			{name: "tls11_server", addr: tls11Addr, rec: tls11Rec},
-			{name: "tls12_server", addr: tls12Addr, rec: tls12Rec},
+			{name: "min_1_0_max_1_0", minVer: "1.0", maxVer: "1.0"},
+			{name: "min_1_0_max_1_1", minVer: "1.0", maxVer: "1.1"},
+			{name: "min_1_1_max_1_1", minVer: "1.1", maxVer: "1.1"},
+			{name: "unset_min_max_1_1", minVer: "", maxVer: "1.1"},
 		} {
-			t.Run(target.name, func(t *testing.T) {
-				target.rec.mu.Lock()
-				target.rec.appendCount = 0
-				target.rec.mu.Unlock()
+			t.Run(tc.name, func(t *testing.T) {
+				tls11RESTHits.Store(0)
+				tls11Rec.mu.Lock()
+				tls11Rec.appendCount = 0
+				tls11Rec.mu.Unlock()
 
 				cfg := validConfig()
-				cfg.Endpoint.URL = target.addr
+				cfg.Endpoint.URL = tls11Addr
 				cfg.Endpoint.AdminURL = tls11RESTSrv.URL
 				cfg.Endpoint.WithoutAuthentication = true
 				cfg.Write.ConnectionPoolSize = 1
@@ -393,29 +549,19 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 				cfg.Endpoint.TLS = configtls.ClientConfig{
 					Config: configtls.Config{
 						CAFile:       pki.caFile,
-						MinVersion:   "1.0",
-						MaxVersion:   "1.1",
+						MinVersion:   tc.minVer,
+						MaxVersion:   tc.maxVer,
 						CipherSuites: clientCipherSuiteNames,
 					},
 				}
-				if err := cfg.Validate(); err != nil {
-					t.Fatalf("cfg.Validate() error = %v", err)
+				if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("cfg.Validate() = %v, want endpoint.tls.max_version rejection", err)
 				}
 
 				metaExp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-				metaOpts, err := metaExp.metadataClientOptions(context.Background())
-				if err != nil {
-					t.Fatalf("metadataClientOptions() error = %v", err)
+				if _, err := metaExp.metadataClientOptions(context.Background()); err == nil || !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("metadataClientOptions() = %v, want endpoint.tls.max_version rejection", err)
 				}
-				admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
-				if err != nil {
-					t.Fatalf("newDestinationAdmin() error = %v", err)
-				}
-				metaCtx, metaCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_, restErr := admin.DatasetMetadata(metaCtx)
-				metaCancel()
-				_ = admin.Close()
-				assertTLSFloorFailure(t, "DatasetMetadata() with max_version 1.1", restErr)
 
 				exp, err := newTracesExporter(
 					component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
@@ -424,24 +570,20 @@ func TestEndpointTLS_LiveTLS12FloorEnforcement(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := exp.start(context.Background(), nil); err != nil {
-					t.Fatalf("start() error = %v", err)
+				if err := exp.start(context.Background(), nil); err == nil {
+					tlsTestShutdownChecked(t, exp, false)
+					t.Fatalf("start() unexpectedly succeeded for max_version=%q", tc.maxVer)
+				} else if !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("start() error = %v, want endpoint.tls.max_version rejection", err)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				pushErr := exp.pushTraceData(ctx, newTestTraces(1))
-				cancel()
-				tlsTestShutdownChecked(t, exp, false)
-				if pushErr == nil {
-					t.Fatalf("pushTraceData() against %s with max_version 1.1 unexpectedly succeeded", target.name)
+				if hits := tls11RESTHits.Load(); hits != 0 {
+					t.Fatalf("TLS 1.1 REST hits = %d, want 0", hits)
 				}
-				if !errors.Is(pushErr, context.DeadlineExceeded) {
-					assertTLSFloorFailure(t, "pushTraceData() with max_version 1.1", pushErr)
-				}
-				target.rec.mu.Lock()
-				gotCount := target.rec.appendCount
-				target.rec.mu.Unlock()
+				tls11Rec.mu.Lock()
+				gotCount := tls11Rec.appendCount
+				tls11Rec.mu.Unlock()
 				if gotCount != 0 {
-					t.Fatalf("%s AppendRows count = %d, want 0", target.name, gotCount)
+					t.Fatalf("TLS 1.1 AppendRows count = %d, want 0", gotCount)
 				}
 			})
 		}
@@ -610,6 +752,7 @@ func TestWriterOptions_DirectInjectedTLSConfigEnforcesTLS12FloorWithoutMutatingC
 	})
 
 	t.Run("clamps_injected_zero_min_with_tls11_max_fails_closed", func(t *testing.T) {
+		tls11Rec.handshakeErrs.Store(0)
 		tls11Rec.mu.Lock()
 		tls11Rec.appendCount = 0
 		tls11Rec.mu.Unlock()
@@ -662,7 +805,7 @@ func TestWriterOptions_DirectInjectedTLSConfigEnforcesTLS12FloorWithoutMutatingC
 		if pushErr == nil {
 			t.Fatal("pushTraceData() against TLS 1.1 server with MinVersion=0 MaxVersion=TLS1.1 unexpectedly succeeded")
 		}
-		if !errors.Is(pushErr, context.DeadlineExceeded) {
+		if !errors.Is(pushErr, context.DeadlineExceeded) || !waitForHandshakeErr(tls11Rec, 250*time.Millisecond) {
 			assertTLSFloorFailure(t, "pushTraceData() with MinVersion=0 MaxVersion=TLS1.1", pushErr)
 		}
 		tls11Rec.mu.Lock()
@@ -959,20 +1102,22 @@ func TestEndpointTLS_OffloadLiveTLS12FloorEnforcement(t *testing.T) {
 		})
 	}
 
-	t.Run("max_version_1_1_fails_closed_on_offload", func(t *testing.T) {
-		for _, target := range []struct {
-			name string
-			url  string
-			hits *atomic.Int32
+	t.Run("max_version_below_1_2_rejected_at_startup_on_offload", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			minVer string
+			maxVer string
 		}{
-			{name: "tls11_server", url: tls11GCSSrv.URL, hits: &tls11Hits},
-			{name: "tls12_server", url: tls12GCSSrv.URL, hits: &tls12Hits},
+			{name: "min_1_0_max_1_0", minVer: "1.0", maxVer: "1.0"},
+			{name: "min_1_0_max_1_1", minVer: "1.0", maxVer: "1.1"},
+			{name: "min_1_1_max_1_1", minVer: "1.1", maxVer: "1.1"},
+			{name: "unset_min_max_1_1", minVer: "", maxVer: "1.1"},
 		} {
-			t.Run(target.name, func(t *testing.T) {
-				target.hits.Store(0)
-				cfg := newOffloadCfg(target.url, "1.0", "1.1")
-				if err := cfg.Validate(); err != nil {
-					t.Fatalf("cfg.Validate() error = %v", err)
+			t.Run(tc.name, func(t *testing.T) {
+				tls11Hits.Store(0)
+				cfg := newOffloadCfg(tls11GCSSrv.URL, tc.minVer, tc.maxVer)
+				if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("cfg.Validate() = %v, want endpoint.tls.max_version rejection", err)
 				}
 				exp, err := newTracesExporter(
 					component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()},
@@ -984,29 +1129,16 @@ func TestEndpointTLS_OffloadLiveTLS12FloorEnforcement(t *testing.T) {
 				startCtx, startCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				err = exp.start(startCtx, nil)
 				startCancel()
-				if err != nil {
-					t.Fatalf("start() error = %v", err)
+				if err == nil {
+					exp.client = nil
+					tlsTestShutdownChecked(t, exp, false)
+					t.Fatalf("start() unexpectedly succeeded for offload max_version=%q", tc.maxVer)
 				}
-				exp.client = nil
-				exp.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
-				shutDown := false
-				defer func() {
-					if !shutDown {
-						tlsTestShutdownChecked(t, exp, false)
-					}
-				}()
-
-				td := newTestTraces(1)
-				td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("z", 256))
-				pushCtx, pushCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				pushErr := exp.pushTraceData(pushCtx, td)
-				pushCancel()
-				tlsTestShutdownChecked(t, exp, false)
-				shutDown = true
-
-				assertTLSFloorFailure(t, "HTTPS GCS offload pushTraceData() against "+target.name+" with max_version 1.1", pushErr)
-				if hits := target.hits.Load(); hits != 0 {
-					t.Fatalf("%s GCS offload hits = %d, want 0", target.name, hits)
+				if !strings.Contains(err.Error(), "endpoint.tls.max_version") {
+					t.Fatalf("start() error = %v, want endpoint.tls.max_version rejection", err)
+				}
+				if hits := tls11Hits.Load(); hits != 0 {
+					t.Fatalf("TLS 1.1 GCS offload hits = %d, want 0", hits)
 				}
 			})
 		}
