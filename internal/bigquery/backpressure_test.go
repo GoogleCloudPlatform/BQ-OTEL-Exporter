@@ -246,7 +246,7 @@ func TestBackpressureControllerConcurrentRace(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	awaitWriterWaitGroupTimeout(t, &wg, writerTestWaitTimeout, "backpressure controller concurrent workers")
 	if got := ctrl.EffectiveRequestBytes(); got < 1024 || got > 64*1024 {
 		t.Fatalf("EffectiveRequestBytes() after concurrent test = %d, want in [1024, 65536]", got)
 	}

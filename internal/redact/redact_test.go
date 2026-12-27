@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -27,6 +28,31 @@ func mustNew(t *testing.T, cfg Config) *Redactor {
 		t.Fatalf("New: %v", err)
 	}
 	return r
+}
+
+const redactTestWaitTimeout = 5 * time.Second
+
+func redactTestWaitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func redactTestWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if ok, _ := redactTestWaitGroupWithTimeout(wg, timeout); !ok {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
 }
 
 func defaultRedactor(t *testing.T, patterns ...string) *Redactor {
@@ -2474,5 +2500,33 @@ func TestCloneFromOneRememberingRedactorInParallel(t *testing.T) {
 			}
 		})
 	}
-	wg.Wait()
+	redactTestWaitGroup(t, &wg, redactTestWaitTimeout, "concurrent remembering redactor workers")
+}
+
+func TestRedactTestWaitGroupBounded(t *testing.T) {
+	t.Run("returns true when WaitGroup completes", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { wg.Done() }()
+		if ok, _ := redactTestWaitGroupWithTimeout(&wg, time.Second); !ok {
+			t.Fatal("redactTestWaitGroupWithTimeout = false, want true")
+		}
+	})
+
+	t.Run("returns false when WaitGroup exceeds timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := redactTestWaitGroupWithTimeout(&wg, 20*time.Millisecond)
+		wg.Done()
+		drainTimer := time.NewTimer(time.Second)
+		defer drainTimer.Stop()
+		select {
+		case <-done:
+		case <-drainTimer.C:
+			t.Fatal("waiter goroutine did not exit after wg.Done()")
+		}
+		if ok {
+			t.Fatal("redactTestWaitGroupWithTimeout = true, want false on timeout")
+		}
+	})
 }

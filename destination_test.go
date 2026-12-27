@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,6 +84,7 @@ type fakeDestinationAdmin struct {
 	updateSequenceByID map[string][]error
 	perCallDelay       time.Duration
 	blockCreateByID    map[string]bool
+	onBlockCreate      func(string)
 
 	createdDataset    *bq.DatasetMetadata
 	createdTables     map[string]*bq.TableMetadata
@@ -116,6 +118,9 @@ type fakeUpdateCall struct {
 
 func (f *fakeDestinationAdmin) waitCall(ctx context.Context, createID string) error {
 	if createID != "" && f.blockCreateByID[createID] {
+		if f.onBlockCreate != nil {
+			f.onBlockCreate(createID)
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	}
@@ -129,6 +134,12 @@ func (f *fakeDestinationAdmin) waitCall(ctx context.Context, createID string) er
 		}
 	}
 	return nil
+}
+
+func shutdownDestinationTestWithTimeout(shutdown func(context.Context) error) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
+	defer cancel()
+	return shutdown(shutCtx)
 }
 
 func (f *fakeDestinationAdmin) DatasetMetadata(ctx context.Context) (*bq.DatasetMetadata, error) {
@@ -543,7 +554,7 @@ func TestStaticStartDefersTransientAndNonPermissionMetadataErrors(t *testing.T) 
 				t.Fatalf("deferred dataset GET %s must not trigger creation when auto_create is disabled", tc.name)
 			}
 			e.client = nil
-			if err := e.shutdown(context.Background()); err != nil {
+			if err := shutdownDestinationTestWithTimeout(e.shutdown); err != nil {
 				t.Fatalf("shutdown() error = %v", err)
 			}
 		})
@@ -576,7 +587,7 @@ func TestStaticStartDefersTransientAndNonPermissionMetadataErrors(t *testing.T) 
 				t.Fatalf("deferred table GET %s must not trigger creation when auto_create is disabled", tc.name)
 			}
 			e.client = nil
-			if err := e.shutdown(context.Background()); err != nil {
+			if err := shutdownDestinationTestWithTimeout(e.shutdown); err != nil {
 				t.Fatalf("shutdown() error = %v", err)
 			}
 		})
@@ -632,7 +643,7 @@ func TestStaticStartDefersTransientAndNonPermissionMetadataErrors(t *testing.T) 
 		}
 		e.client = nil
 		e.quarantineClient = nil
-		if err := e.shutdown(context.Background()); err != nil {
+		if err := shutdownDestinationTestWithTimeout(e.shutdown); err != nil {
 			t.Fatalf("shutdown() error = %v", err)
 		}
 	})
@@ -3480,7 +3491,7 @@ func TestSignalExporterStartBoundsEachMetadataCallRatherThanWholeSequence(t *tes
 		}
 		e.client = nil
 		e.quarantineClient = nil
-		if err := e.shutdown(context.Background()); err != nil {
+		if err := shutdownDestinationTestWithTimeout(e.shutdown); err != nil {
 			t.Fatalf("shutdown() error = %v", err)
 		}
 	})
@@ -3540,12 +3551,15 @@ func TestSignalExporterStartBoundsEachMetadataCallRatherThanWholeSequence(t *tes
 			newManagedWriterClient = originalWriter
 		})
 
+		blocked := make(chan struct{})
+		signalBlocked := sync.OnceFunc(func() { close(blocked) })
 		admin := &fakeDestinationAdmin{
 			datasetMetadataErr: notFound(),
 			tableMetadataErr:   notFound(),
 			blockCreateByID: map[string]bool{
 				schema.MCPToolUsageViewName: true,
 			},
+			onBlockCreate: func(string) { signalBlocked() },
 		}
 		newDestinationAdmin = func(
 			context.Context, string, string, ...option.ClientOption,
@@ -3567,14 +3581,29 @@ func TestSignalExporterStartBoundsEachMetadataCallRatherThanWholeSequence(t *tes
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		go func() {
-			time.Sleep(25 * time.Millisecond)
+		cancelDone := make(chan struct{})
+		cancelDrained := false
+		defer func() {
 			cancel()
+			if !cancelDrained {
+				exporterTestWaitClosedNonFatal(t, cancelDone, exporterTestWaitTimeout, "Start ctx cancel goroutine")
+			}
+		}()
+		go func() {
+			defer close(cancelDone)
+			select {
+			case <-blocked:
+				cancel()
+			case <-ctx.Done():
+			}
 		}()
 
 		e := newSignalExporter(componentTelemetryForTest(), cfg, cfg.Traces.Table, schema.SpansTableSchema())
 		started := time.Now()
 		err := e.start(ctx, nil)
+		cancel()
+		exporterTestWaitClosed(t, cancelDone, exporterTestWaitTimeout, "Start ctx cancel goroutine")
+		cancelDrained = true
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("start() error = %v, want %v", err, context.Canceled)
 		}
@@ -6154,7 +6183,7 @@ func TestTracesExporterMixedCaseTableLiveAppend(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExp.start() err = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	t.Cleanup(func() { _ = shutdownDestinationTestWithTimeout(tracesExp.shutdown) })
 
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -6176,7 +6205,7 @@ func TestTracesExporterMixedCaseTableLiveAppend(t *testing.T) {
 	if err := tracesExp.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("tracesExp.pushTraceData() err = %v, want nil", err)
 	}
-	if err := tracesExp.shutdown(ctx); err != nil {
+	if err := shutdownDestinationTestWithTimeout(tracesExp.shutdown); err != nil {
 		t.Fatalf("tracesExp.shutdown() err = %v, want nil", err)
 	}
 
@@ -6351,7 +6380,7 @@ func TestLimitsOnOversizeSchemaReconciliationAndEndToEnd(t *testing.T) {
 		if err := tracesExp.start(ctx, nil); err != nil {
 			t.Fatalf("tracesExp.start: %v", err)
 		}
-		t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+		t.Cleanup(func() { _ = shutdownDestinationTestWithTimeout(tracesExp.shutdown) })
 
 		// Table must now have is_truncated, promoted otel_schema_minor=1, preserved customer label & policy tag.
 		upgraded, err := admin.TableMetadata(ctx, cfg.Traces.Table)
@@ -6412,7 +6441,7 @@ func TestLimitsOnOversizeSchemaReconciliationAndEndToEnd(t *testing.T) {
 		if err := tracesExp.pushTraceData(ctx, td); err != nil {
 			t.Fatalf("pushTraceData: %v", err)
 		}
-		if err := tracesExp.shutdown(ctx); err != nil {
+		if err := shutdownDestinationTestWithTimeout(tracesExp.shutdown); err != nil {
 			t.Fatalf("shutdown: %v", err)
 		}
 

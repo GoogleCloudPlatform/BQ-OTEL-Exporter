@@ -1816,7 +1816,7 @@ func TestNilConfigAndConcurrentCredCacheInit(t *testing.T) {
 			}()
 		}
 		close(start)
-		wg.Wait()
+		cliauthTestWaitGroup(t, &wg, cliauthTestWaitTimeout, "concurrent credential option builders")
 		close(errCh)
 		for err := range errCh {
 			t.Errorf("concurrent option builder error: %v", err)
@@ -2111,4 +2111,57 @@ func TestValidateBigQueryWriteEndpoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+const cliauthTestWaitTimeout = 5 * time.Second
+
+func cliauthTestWaitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func cliauthTestWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if ok, _ := cliauthTestWaitGroupWithTimeout(wg, timeout); !ok {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func TestCliauthTestWaitGroupBounded(t *testing.T) {
+	t.Run("returns true when WaitGroup completes", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { wg.Done() }()
+		if ok, _ := cliauthTestWaitGroupWithTimeout(&wg, time.Second); !ok {
+			t.Fatal("cliauthTestWaitGroupWithTimeout = false, want true")
+		}
+	})
+
+	t.Run("returns false when WaitGroup exceeds timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := cliauthTestWaitGroupWithTimeout(&wg, 20*time.Millisecond)
+		wg.Done()
+		drainTimer := time.NewTimer(time.Second)
+		defer drainTimer.Stop()
+		select {
+		case <-done:
+		case <-drainTimer.C:
+			t.Fatal("waiter goroutine did not exit after wg.Done()")
+		}
+		if ok {
+			t.Fatal("cliauthTestWaitGroupWithTimeout = true, want false on timeout")
+		}
+	})
 }

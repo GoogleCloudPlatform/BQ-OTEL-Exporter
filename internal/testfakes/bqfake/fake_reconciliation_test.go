@@ -1819,6 +1819,15 @@ func TestServerTableStatsSnapshotAndPhaseReconciliation(t *testing.T) {
 		srv.BeginUniqueAckedPhase("otel_spans")
 		var wg sync.WaitGroup
 		stopPoll := make(chan struct{})
+		stopPollOnce := sync.OnceFunc(func() { close(stopPoll) })
+		inconsistentCh := make(chan string, 1)
+		pollerDrained := false
+		defer func() {
+			stopPollOnce()
+			if !pollerDrained {
+				drainBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "table stats snapshot poller")
+			}
+		}()
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1833,7 +1842,7 @@ func TestServerTableStatsSnapshotAndPhaseReconciliation(t *testing.T) {
 						snap.UniqueAckedRows < prev.UniqueAckedRows ||
 						snap.UniqueAckedRows > snap.AckedRows ||
 						snap.UniqueAckedBytes > snap.AckedBytes {
-						t.Errorf("inconsistent snapshot %+v (prev %+v)", snap, prev)
+						inconsistentCh <- fmt.Sprintf("inconsistent snapshot %+v (prev %+v)", snap, prev)
 						return
 					}
 					prev = snap
@@ -1854,18 +1863,20 @@ func TestServerTableStatsSnapshotAndPhaseReconciliation(t *testing.T) {
 			)
 			res, aErr := st.AppendRows(ctx, [][]byte{rows[i]})
 			if aErr != nil {
-				close(stopPoll)
-				wg.Wait()
 				t.Fatalf("AppendRows(%d): %v", i, aErr)
 			}
 			if _, gErr := res.GetResult(ctx); gErr != nil {
-				close(stopPoll)
-				wg.Wait()
 				t.Fatalf("GetResult(%d): %v", i, gErr)
 			}
 		}
-		close(stopPoll)
-		wg.Wait()
+		stopPollOnce()
+		awaitBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "table stats snapshot poller")
+		pollerDrained = true
+		select {
+		case msg := <-inconsistentCh:
+			t.Error(msg)
+		default:
+		}
 
 		finalSnap, finalRec := srv.ReconcileAndSnapshotForTable("otel_spans", sub)
 		if finalSnap.AckedRows != totalRows || finalSnap.UniqueAckedRows != totalRows {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
@@ -1625,7 +1626,7 @@ func TestContractTableSchemasAndClassifyMatrix(t *testing.T) {
 				}
 			}()
 		}
-		wg.Wait()
+		schemaTestWaitGroup(t, &wg, schemaTestWaitTimeout, "concurrent ClassifyTableSchema workers")
 	})
 
 	t.Run("bigquery helpers support ContractV1 and ContractV1_1 symmetrically", func(t *testing.T) {
@@ -2257,4 +2258,57 @@ func TestContractV1_1RollingUpgradeAndReconcileMatrix(t *testing.T) {
 			}
 		})
 	}
+}
+
+const schemaTestWaitTimeout = 5 * time.Second
+
+func schemaTestWaitGroupWithTimeout(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func schemaTestWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if ok, _ := schemaTestWaitGroupWithTimeout(wg, timeout); !ok {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func TestSchemaTestWaitGroupBounded(t *testing.T) {
+	t.Run("returns true when WaitGroup completes", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() { wg.Done() }()
+		if ok, _ := schemaTestWaitGroupWithTimeout(&wg, time.Second); !ok {
+			t.Fatal("schemaTestWaitGroupWithTimeout = false, want true")
+		}
+	})
+
+	t.Run("returns false when WaitGroup exceeds timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := schemaTestWaitGroupWithTimeout(&wg, 20*time.Millisecond)
+		wg.Done()
+		drainTimer := time.NewTimer(time.Second)
+		defer drainTimer.Stop()
+		select {
+		case <-done:
+		case <-drainTimer.C:
+			t.Fatal("waiter goroutine did not exit after wg.Done()")
+		}
+		if ok {
+			t.Fatal("schemaTestWaitGroupWithTimeout = true, want false on timeout")
+		}
+	})
 }
