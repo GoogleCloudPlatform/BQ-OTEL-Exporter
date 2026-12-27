@@ -824,51 +824,59 @@ func (e *analyticsLiveEnv) mustExecSQL(ctx context.Context, t *testing.T, label,
 	}
 }
 
-func (e *analyticsLiveEnv) mustQueryRows(ctx context.Context, t *testing.T, label, sql string, params ...bq.QueryParameter) ([][]bq.Value, bq.Schema) {
-	t.Helper()
+func (e *analyticsLiveEnv) queryRows(
+	ctx context.Context, sql string, params ...bq.QueryParameter,
+) ([][]bq.Value, bq.Schema, error) {
 	q := e.admin.Query(sql)
 	q.Location = e.location
 	q.Parameters = params
 	it, err := q.Read(ctx)
 	if err != nil {
-		t.Fatalf("%s query failed: %v\nSQL:\n%s", label, err, sql)
+		return nil, nil, fmt.Errorf("query failed: %w", err)
 	}
 	var out [][]bq.Value
 	for {
 		var row []bq.Value
 		err := it.Next(&row)
 		if errors.Is(err, iterator.Done) {
-			return out, it.Schema
+			return out, it.Schema, nil
 		}
 		if err != nil {
-			t.Fatalf("%s iterate failed: %v\nSQL:\n%s", label, err, sql)
+			return nil, nil, fmt.Errorf("iterate failed: %w", err)
 		}
 		out = append(out, row)
 	}
 }
 
+func (e *analyticsLiveEnv) mustQueryRows(
+	ctx context.Context, t *testing.T, label, sql string, params ...bq.QueryParameter,
+) ([][]bq.Value, bq.Schema) {
+	t.Helper()
+	rows, sch, err := e.queryRows(ctx, sql, params...)
+	if err != nil {
+		t.Fatalf("%s %v\nSQL:\n%s", label, err, sql)
+	}
+	return rows, sch
+}
+
 func (e *analyticsLiveEnv) waitForCount(ctx context.Context, t *testing.T, label, sql string, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Minute)
-	var last int64
-	for {
-		rows, _ := e.mustQueryRows(ctx, t, label, sql)
-		if len(rows) == 1 && len(rows[0]) == 1 {
-			last, _ = rows[0][0].(int64)
-		}
-		if last >= want {
-			return
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			t.Fatalf("%s count = %d after waiting, want >= %d", label, last, want)
-		}
-		pollTimer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			pollTimer.Stop()
-			t.Fatalf("%s aborted while waiting (last=%d, want >= %d): %v", label, last, want, ctx.Err())
-		case <-pollTimer.C:
-		}
+	got, observed, err := pollAnalyticsLiveMinCount(
+		ctx, analyticsLiveCountPollTimeout, time.Second, want,
+		func(qCtx context.Context) (int64, error) {
+			rows, _, err := e.queryRows(qCtx, sql)
+			if err != nil {
+				return 0, err
+			}
+			if len(rows) == 1 && len(rows[0]) == 1 {
+				n, _ := rows[0][0].(int64)
+				return n, nil
+			}
+			return 0, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("%s\nSQL:\n%s", formatAnalyticsLiveCountError(label, want, got, observed, err), sql)
 	}
 }
 
