@@ -4279,11 +4279,7 @@ func TestReadmeSelfTelemetryEmissionMatchesMetadata(t *testing.T) {
 	}
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() {
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Errorf("shutdown meter provider: %v", err)
-		}
-	})
+	rootTestShutdownCheckedCleanup(t, "shutdown meter provider", provider.Shutdown)
 	tel, err := metadata.NewTelemetryWithLevel(provider, configtelemetry.LevelDetailed)
 	if err != nil {
 		t.Fatal(err)
@@ -4315,11 +4311,7 @@ func TestReadmeSelfTelemetryEmissionRejectsDrift(t *testing.T) {
 	}
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() {
-		if err := provider.Shutdown(context.Background()); err != nil {
-			t.Errorf("shutdown meter provider: %v", err)
-		}
-	})
+	rootTestShutdownCheckedCleanup(t, "shutdown meter provider", provider.Shutdown)
 	ctx := context.Background()
 	m := provider.Meter("probe")
 	retries, err := m.Int64Counter("otelcol_exporter_bigquery_retries", metric.WithUnit("{failure}"))
