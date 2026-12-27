@@ -326,11 +326,9 @@ func TestWriterWorkloadCertificate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	e.lifetimeCancel = cancel
-	defer func() {
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancelShutdown()
-		_ = e.shutdownStatus(shutdownCtx, false)
-	}()
+	defer rootTestRunBoundedShutdown(t, "exporter shutdownStatus", func(ctx context.Context) error {
+		return e.shutdownStatus(ctx, false)
+	})
 	opts, err := e.writerClientOptions(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -342,9 +340,9 @@ func TestWriterWorkloadCertificate(t *testing.T) {
 	if _, err := creds.Token(ctx); err != nil {
 		t.Fatalf("writer workload certificate token exchange: %v", err)
 	}
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelShutdown()
-	if err := e.shutdownStatus(shutdownCtx, false); err != nil {
+	if err := rootTestShutdownWithTimeout(func(ctx context.Context) error {
+		return e.shutdownStatus(ctx, false)
+	}, exporterTestWaitTimeout); err != nil {
 		t.Fatal(err)
 	}
 	waitForPoolClose(t, closed)

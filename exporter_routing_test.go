@@ -5835,7 +5835,7 @@ func TestDynamicRoutingEvictedDestinationGetWriteStreamQuotaPermissionDeniedRetr
 
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 			ts := componenttest.NewNopTelemetrySettings()
 			ts.MeterProvider = mp
 

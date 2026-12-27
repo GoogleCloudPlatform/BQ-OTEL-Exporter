@@ -45,9 +45,9 @@ func (r impersonationLoopbackTransport) RoundTrip(req *http.Request) (*http.Resp
 }
 
 func shutdownImpersonationStatus(e *signalExporter) error {
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return e.shutdownStatus(shutCtx, false)
+	return rootTestShutdownWithTimeout(func(ctx context.Context) error {
+		return e.shutdownStatus(ctx, false)
+	}, exporterTestWaitTimeout)
 }
 
 func impersonationTestCredentials(t *testing.T, handler http.Handler, universe ...string) (*signalExporter, *auth.Credentials, *atomic.Int64) {
@@ -115,7 +115,9 @@ func impersonationTestCredentials(t *testing.T, handler http.Handler, universe .
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = shutdownImpersonationStatus(e) })
+	rootTestShutdownCleanup(t, "impersonation exporter shutdownStatus", func(ctx context.Context) error {
+		return e.shutdownStatus(ctx, false)
+	})
 	creds, err := internaloption.AuthCreds(lifetime, opts)
 	if err != nil {
 		t.Fatal(err)
