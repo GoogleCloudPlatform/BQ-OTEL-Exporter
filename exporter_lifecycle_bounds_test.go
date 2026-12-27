@@ -6,6 +6,7 @@ package bigqueryexporter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -476,9 +477,28 @@ func TestAwaitWatchdogErrCh(t *testing.T) {
 
 	t.Run("drains_after_watchdog_release", func(t *testing.T) {
 		errCh := make(chan error, 1)
+		sent := make(chan struct{})
+		var (
+			releaseMu    sync.Mutex
+			releaseTimer *time.Timer
+		)
+		t.Cleanup(func() {
+			releaseMu.Lock()
+			timer := releaseTimer
+			releaseMu.Unlock()
+			if timer != nil && !timer.Stop() {
+				<-sent
+			}
+		})
+
 		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
 			errCh, 10*time.Millisecond, time.Second, func() {
-				errCh <- context.Canceled
+				releaseMu.Lock()
+				releaseTimer = time.AfterFunc(20*time.Millisecond, func() {
+					defer close(sent)
+					errCh <- context.Canceled
+				})
+				releaseMu.Unlock()
 			},
 		)
 		if err != nil || !timedOut || !drained || !errors.Is(drainErr, context.Canceled) {
@@ -486,6 +506,9 @@ func TestAwaitWatchdogErrCh(t *testing.T) {
 				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v), want (nil, true, true, context.Canceled)",
 				err, timedOut, drained, drainErr,
 			)
+		}
+		if !lifecycleWaitClosed(t, sent, time.Second, "delayed watchdog drain sender") {
+			t.FailNow()
 		}
 	})
 
@@ -682,18 +705,54 @@ func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
 			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker")
 		})
 
-		for i := int64(1); i <= iterations; i++ {
-			wg.Add(1)
-			gate.Store(i)
-			if err := wg.WaitContext(context.Background()); err != nil {
-				t.Fatalf("iter %d: WaitContext(background) = %v, want nil", i, err)
+		loopErr := make(chan error, 1)
+		loopOut := make(chan struct{})
+		go func() {
+			defer close(loopOut)
+			for i := int64(1); i <= iterations; i++ {
+				if stop.Load() {
+					loopErr <- fmt.Errorf("iter %d: stopped before completion", i)
+					return
+				}
+				wg.Add(1)
+				gate.Store(i)
+				if err := wg.WaitContext(context.Background()); err != nil {
+					loopErr <- fmt.Errorf("iter %d: WaitContext(background) = %w, want nil", i, err)
+					return
+				}
+				if pending := wg.pending.Load(); pending != 0 {
+					loopErr <- fmt.Errorf(
+						"iter %d: pending = %d immediately after WaitContext(background), want 0",
+						i, pending,
+					)
+					return
+				}
+				if err := wg.WaitContext(canceledCtx); err != nil {
+					loopErr <- fmt.Errorf(
+						"iter %d: WaitContext(canceled) after WaitContext = %w, want nil",
+						i, err,
+					)
+					return
+				}
 			}
-			if pending := wg.pending.Load(); pending != 0 {
-				t.Fatalf("iter %d: pending = %d immediately after WaitContext(background), want 0", i, pending)
+			loopErr <- nil
+		}()
+
+		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+			loopErr, 10*time.Second, 2*time.Second, func() { stop.Store(true) },
+		)
+		if timedOut {
+			if drained {
+				lifecycleWaitClosed(t, loopOut, 2*time.Second, "trackedWaitGroup WaitContext handoff loop")
+				t.Fatalf("WaitContext handoff loop stalled past 10s watchdog (abortErr=%v)", drainErr)
 			}
-			if err := wg.WaitContext(canceledCtx); err != nil {
-				t.Fatalf("iter %d: WaitContext(canceled) after WaitContext = %v, want nil", i, err)
-			}
+			t.Fatal("WaitContext handoff loop stalled past 10s watchdog and did not drain within 2s after stop")
+		}
+		if !lifecycleWaitClosed(t, loopOut, 2*time.Second, "trackedWaitGroup WaitContext handoff loop") {
+			t.FailNow()
+		}
+		if err != nil {
+			t.Fatal(err)
 		}
 		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker") {
 			t.FailNow()
