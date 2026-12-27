@@ -742,7 +742,7 @@ func TestPseudonymizeConcurrentCallsAgree(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	redactTestWaitGroup(t, &wg, redactTestWaitTimeout, "concurrent pseudonymization workers")
 	close(errs)
 	for err := range errs {
 		t.Error(err)
