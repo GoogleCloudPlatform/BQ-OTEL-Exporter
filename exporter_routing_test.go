@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	stdhttp "net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -2065,6 +2067,109 @@ func TestDynamicRoutingPrepare3xxRedirectIsPermanentAndNegCached(t *testing.T) {
 			require.Error(t, err2)
 			assert.True(t, consumererror.IsPermanent(err2), "cached HTTP %d prepare error must remain permanent", code)
 			assert.Equal(t, int32(1), metaCalls.Load(), "destNegCache must suppress repeat prepare RPCs")
+		})
+	}
+}
+
+func TestDynamicRoutingPrepare3xxRedirectViaRealHTTPClient(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	destHTTPTestSwapDefaultTransport(t, nil)
+
+	for _, code := range []int{
+		stdhttp.StatusMovedPermanently,
+		stdhttp.StatusFound,
+		stdhttp.StatusSeeOther,
+		stdhttp.StatusTemporaryRedirect,
+		stdhttp.StatusPermanentRedirect,
+	} {
+		t.Run(fmt.Sprintf("http_%d", code), func(t *testing.T) {
+			origCreds := newRunningCredentials
+			t.Cleanup(func() { newRunningCredentials = origCreds })
+			newRunningCredentials = func(
+				_ credentials.DetectOptions, _ []byte, _ googlehttp.CredentialsPolicy, _ string,
+			) (*auth.Credentials, func(), error) {
+				creds := auth.NewCredentials(&auth.CredentialsOptions{
+					TokenProvider: destHTTPTestTokenProvider("routing-redirect-test-token"),
+				})
+				return creds, func() {}, nil
+			}
+
+			var (
+				targetHits   atomic.Int32
+				redirectHits atomic.Int32
+				authMu       sync.Mutex
+				firstHopAuth string
+				targetAuth   string
+			)
+			targetSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				targetHits.Add(1)
+				authMu.Lock()
+				targetAuth = r.Header.Get("Authorization")
+				authMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(stdhttp.StatusOK)
+				const tableResp = `{"tableReference":{"projectId":"tenant-a-proj",` +
+					`"datasetId":"otel_a","tableId":"spans_a"},"schema":{"fields":[]}}`
+				_, _ = w.Write([]byte(tableResp))
+			}))
+			t.Cleanup(targetSrv.Close)
+
+			redirectSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				redirectHits.Add(1)
+				authMu.Lock()
+				firstHopAuth = r.Header.Get("Authorization")
+				authMu.Unlock()
+				stdhttp.Redirect(w, r, targetSrv.URL+r.URL.RequestURI(), code)
+			}))
+			t.Cleanup(redirectSrv.Close)
+
+			cfg := routingTestConfig(false, false)
+			cfg.Endpoint.AdminURL = redirectSrv.URL
+			require.NoError(t, cfg.Validate())
+
+			exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+			require.NoError(t, err)
+			enc, err := protoenc.New(exp.schema)
+			require.NoError(t, err)
+			exp.enc = enc
+			exp.router = newFakeSignalRouter()
+			exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+			t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+			destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+			err = exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err)
+			assert.True(t, consumererror.IsPermanent(err), "real HTTP %d redirect must be classified permanent", code)
+			assert.Equal(t, int32(1), redirectHits.Load(), "expected single HTTP probe to redirect server")
+			authMu.Lock()
+			gotFirstAuth := firstHopAuth
+			gotTargetAuth := targetAuth
+			authMu.Unlock()
+			assert.Equal(t, "Bearer routing-redirect-test-token", gotFirstAuth)
+			assert.Equal(
+				t, int32(0), targetHits.Load(),
+				"redirect target must never be followed (leaked auth=%q)", gotTargetAuth,
+			)
+
+			exp.destReadyMu.Lock()
+			negEntry, cached := exp.destNegCache[destA]
+			exp.destReadyMu.Unlock()
+			require.True(t, cached, "real HTTP %d redirect must populate destNegCache", code)
+			var gErr *googleapi.Error
+			require.ErrorAs(t, negEntry.err, &gErr, "cached prepare error must wrap *googleapi.Error for HTTP %d", code)
+			assert.Equal(t, code, gErr.Code)
+			perm, label := classifyDestinationPrepareError(negEntry.err)
+			assert.True(t, perm, "real HTTP %d redirect must classify permanent", code)
+			assert.Equal(t, bqi.LabelInvalidArgument, label, "real HTTP %d redirect label", code)
+
+			// Second push must return the cached permanent failure without re-probing.
+			err2 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+			require.Error(t, err2)
+			assert.True(t, consumererror.IsPermanent(err2), "cached HTTP %d redirect error must remain permanent", code)
+			assert.Equal(t, int32(1), redirectHits.Load(), "destNegCache must suppress repeat HTTP probes")
+			assert.Equal(t, int32(0), targetHits.Load(), "redirect target must remain unhit on cached push")
 		})
 	}
 }
