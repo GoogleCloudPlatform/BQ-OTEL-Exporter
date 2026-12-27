@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -22,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"cloud.google.com/go/auth"
@@ -41,6 +44,18 @@ var newAuthHTTPClient = httptransport.NewClient
 // detectDefaultCredentials is replaceable so tests can return a credential
 // file found by default detection itself, such as a relative well-known path.
 var detectDefaultCredentials = credentials.DetectDefault
+
+// openCredentialsFile is replaceable so tests can exercise open-time permission
+// errors and TOCTOU swaps deterministically regardless of process privileges.
+var openCredentialsFile = openCredentialsFileOS
+
+// sameCredentialsFile is replaceable so tests can exercise pre-open file-ID
+// priming and TOCTOU file-identity checks deterministically across platforms.
+var sameCredentialsFile = os.SameFile
+
+// maxCredentialsFileBytes bounds credential JSON files read by lazyCredentials
+// so oversized files or non-regular paths cannot exhaust memory or block load.
+const maxCredentialsFileBytes = 1 << 20
 
 // CredentialsPolicy inspects credential JSON before it is loaded. It receives
 // the declared type and the exact bytes about to be parsed: explicit JSON,
@@ -182,15 +197,23 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 		data := l.data
 		if data == nil {
 			if filename := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"); filename != "" {
-				data, l.err = os.ReadFile(filename)
+				data, l.err = readBoundedCredentialsFile(filename)
 				if l.err != nil {
 					return
 				}
 			} else {
 				if filename := WellKnownCredentialsFile(); filename != "" {
-					data, _ = os.ReadFile(filename)
+					var err error
+					data, err = readBoundedCredentialsFile(filename)
+					if err != nil {
+						if !isMissingCredentialsPath(err) {
+							l.err = err
+							return
+						}
+						data = nil
+					}
 				}
-				if len(data) == 0 {
+				if data == nil {
 					l.creds, l.err = detectDefaultCredentials(&l.detect)
 					if l.err == nil {
 						if err := l.checkDetectedPolicy(l.creds.JSON()); err != nil {
@@ -265,6 +288,68 @@ func WellKnownCredentialsFile() string {
 		return ""
 	}
 	return filepath.Join(homeDir, ".config", "gcloud", "application_default_credentials.json")
+}
+
+func isMissingCredentialsPath(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+}
+
+func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf(
+			"reading credentials file %q: content exceeds maximum size of %d bytes",
+			path, maxBytes,
+		)
+	}
+	return data, nil
+}
+
+func readBoundedCredentialsFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
+	}
+	if info.Size() > maxCredentialsFileBytes {
+		return nil, fmt.Errorf(
+			"reading credentials file %q: file size %d exceeds maximum size of %d bytes",
+			path, info.Size(), maxCredentialsFileBytes,
+		)
+	}
+	// Prime info's file identity before opening so platforms that resolve
+	// os.SameFile file IDs lazily by path (such as Windows) capture the
+	// pre-open file rather than any post-replacement file at the same path.
+	if !sameCredentialsFile(info, info) {
+		return nil, fmt.Errorf("reading credentials file %q: file changed while opening", path)
+	}
+	f, err := openCredentialsFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
+	}
+	if !sameCredentialsFile(info, fInfo) {
+		return nil, fmt.Errorf("reading credentials file %q: file changed while opening", path)
+	}
+	if fInfo.Size() > maxCredentialsFileBytes {
+		return nil, fmt.Errorf(
+			"reading credentials file %q: file size %d exceeds maximum size of %d bytes",
+			path, fInfo.Size(), maxCredentialsFileBytes,
+		)
+	}
+	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }
 
 // checkPolicy applies the policy to a credential and then to each source

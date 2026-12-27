@@ -4,6 +4,7 @@
 package googlehttp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -16,6 +17,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -2227,6 +2229,687 @@ func TestWithTLSConfig(t *testing.T) {
 					t.Fatalf("TransportOptionsWithExplicitClientCert(%s, non-GDU) endpoint = %q, want %q", tc.name, gotEP, "https://storage.partner.example/storage/v1/")
 				}
 			})
+		}
+	})
+}
+
+func isolateBoundsADC(t *testing.T) (string, string) {
+	t.Helper()
+	resetAmbientAuthEnv(t)
+	home := t.TempDir()
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("HOME", home)
+	t.Setenv("APPDATA", home)
+	t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+	return home, WellKnownCredentialsFile()
+}
+
+func stubBoundsDetectDefault(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	orig := detectDefaultCredentials
+	t.Cleanup(func() { detectDefaultCredentials = orig })
+	var calls atomic.Int32
+	detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+		calls.Add(1)
+		return auth.NewCredentials(&auth.CredentialsOptions{
+			QuotaProjectIDProvider: auth.CredentialsPropertyFunc(func(context.Context) (string, error) {
+				return "fallback-quota-project", nil
+			}),
+		}), nil
+	}
+	return &calls
+}
+
+func countOpenCredentialsCalls(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	orig := openCredentialsFile
+	t.Cleanup(func() { openCredentialsFile = orig })
+	var calls atomic.Int32
+	openCredentialsFile = func(name string) (*os.File, error) {
+		calls.Add(1)
+		return orig(name)
+	}
+	return &calls
+}
+
+func newPaddedAuthorizedUserJSON(t *testing.T, totalBytes int) []byte {
+	t.Helper()
+	const base = `{"type":"authorized_user","client_id":"id","client_secret":"secret-value-must-not-leak",` +
+		`"refresh_token":"tok","quota_project_id":"bounded-quota-project"}`
+	if totalBytes < len(base) {
+		t.Fatalf("totalBytes %d < base len %d", totalBytes, len(base))
+	}
+	out := make([]byte, totalBytes)
+	copy(out, base)
+	copy(out[len(base):], bytes.Repeat([]byte{' '}, totalBytes-len(base)))
+	return out
+}
+
+type countingCredentialsReader struct {
+	prefix    []byte
+	remaining int64
+	readBytes int64
+	err       error
+}
+
+func (r *countingCredentialsReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		r.readBytes += int64(n)
+		return n, nil
+	}
+	if r.remaining <= 0 {
+		if r.err != nil {
+			return 0, r.err
+		}
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	for i := range n {
+		p[i] = ' '
+	}
+	r.remaining -= int64(n)
+	r.readBytes += int64(n)
+	return n, nil
+}
+
+func TestLazyCredentialsBoundedFileRead(t *testing.T) {
+	const limitBytes = 1 << 20
+	if maxCredentialsFileBytes != limitBytes {
+		t.Fatalf("maxCredentialsFileBytes = %d, want %d", maxCredentialsFileBytes, limitBytes)
+	}
+	scopes := []string{"https://www.googleapis.com/auth/bigquery"}
+
+	loadQuotaProject := func(t *testing.T) (string, error) {
+		t.Helper()
+		creds, cleanup, err := Credentials(credentials.DetectOptions{Scopes: scopes}, nil)
+		if err != nil {
+			t.Fatalf("Credentials() unexpected init error: %v", err)
+		}
+		defer cleanup()
+		return creds.QuotaProjectID(context.Background())
+	}
+
+	t.Run("exact_1mib_boundary_succeeds", func(t *testing.T) {
+		payload := newPaddedAuthorizedUserJSON(t, limitBytes)
+
+		t.Run("google_application_credentials", func(t *testing.T) {
+			isolateBoundsADC(t)
+			detectCalls := stubBoundsDetectDefault(t)
+			path := filepath.Join(t.TempDir(), "exact-1mib.json")
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+			got, err := loadQuotaProject(t)
+			if err != nil || got != "bounded-quota-project" {
+				t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "bounded-quota-project")
+			}
+			if detectCalls.Load() != 0 {
+				t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+			}
+		})
+
+		t.Run("well_known_credentials_file", func(t *testing.T) {
+			_, wellKnown := isolateBoundsADC(t)
+			detectCalls := stubBoundsDetectDefault(t)
+			if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(wellKnown, payload, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := loadQuotaProject(t)
+			if err != nil || got != "bounded-quota-project" {
+				t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "bounded-quota-project")
+			}
+			if detectCalls.Load() != 0 {
+				t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+			}
+		})
+	})
+
+	t.Run("oversized_google_application_credentials_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		openCalls := countOpenCredentialsCalls(t)
+		path := filepath.Join(t.TempDir(), "oversized.json")
+		if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, limitBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("QuotaProjectID() error = %v, want exceeds maximum size error", err)
+		}
+		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
+			t.Fatalf("error leaked file content: %v", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open oversized rejection", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("oversized_well_known_credentials_rejected_without_fallback", func(t *testing.T) {
+		_, wellKnown := isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		openCalls := countOpenCredentialsCalls(t)
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wellKnown, newPaddedAuthorizedUserJSON(t, limitBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("QuotaProjectID() error = %v, want exceeds maximum size error", err)
+		}
+		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
+			t.Fatalf("error leaked file content: %v", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open oversized rejection", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0 (must not fall back)", detectCalls.Load())
+		}
+	})
+
+	t.Run("directory_google_application_credentials_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		openCalls := countOpenCredentialsCalls(t)
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir())
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open non-regular rejection", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("directory_well_known_credentials_rejected_without_fallback", func(t *testing.T) {
+		_, wellKnown := isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		openCalls := countOpenCredentialsCalls(t)
+		if err := os.MkdirAll(wellKnown, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open non-regular rejection", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0 (must not fall back)", detectCalls.Load())
+		}
+	})
+
+	t.Run("empty_file_google_application_credentials_fails_json_parse", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		path := filepath.Join(t.TempDir(), "empty.json")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		_, err := loadQuotaProject(t)
+		var synErr *json.SyntaxError
+		if !errors.As(err, &synErr) {
+			t.Fatalf("QuotaProjectID() error = %v, want *json.SyntaxError", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("empty_file_well_known_credentials_fails_json_parse_without_fallback", func(t *testing.T) {
+		_, wellKnown := isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wellKnown, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := loadQuotaProject(t)
+		var synErr *json.SyntaxError
+		if !errors.As(err, &synErr) {
+			t.Fatalf("QuotaProjectID() error = %v, want *json.SyntaxError", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0 (must not fall back)", detectCalls.Load())
+		}
+	})
+
+	t.Run("missing_well_known_credentials_falls_back_to_detect_default", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		got, err := loadQuotaProject(t)
+		if err != nil || got != "fallback-quota-project" {
+			t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "fallback-quota-project")
+		}
+		if detectCalls.Load() != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+		}
+	})
+
+	t.Run("non_directory_home_parent_falls_back_to_detect_default", func(t *testing.T) {
+		resetAmbientAuthEnv(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		notADir := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(notADir, []byte("file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("HOME", notADir)
+		t.Setenv("APPDATA", notADir)
+		t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+
+		got, err := loadQuotaProject(t)
+		if err != nil || got != "fallback-quota-project" {
+			t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "fallback-quota-project")
+		}
+		if detectCalls.Load() != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+		}
+	})
+
+	t.Run("permission_error_google_application_credentials_propagated", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		path := filepath.Join(t.TempDir(), "unreadable.json")
+		if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origOpen := openCredentialsFile
+		t.Cleanup(func() { openCredentialsFile = origOpen })
+		openCredentialsFile = func(name string) (*os.File, error) {
+			return nil, &os.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+		}
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, want fs.ErrPermission", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("permission_error_well_known_credentials_propagated_without_fallback", func(t *testing.T) {
+		_, wellKnown := isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(wellKnown, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origOpen := openCredentialsFile
+		t.Cleanup(func() { openCredentialsFile = origOpen })
+		openCredentialsFile = func(name string) (*os.File, error) {
+			return nil, &os.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+		}
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, want fs.ErrPermission", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0 (must not fall back)", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_swapped_file_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		dir := t.TempDir()
+		stated := filepath.Join(dir, "stated.json")
+		swapped := filepath.Join(dir, "swapped.json")
+		payload := newPaddedAuthorizedUserJSON(t, 256)
+		if err := os.WriteFile(stated, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(swapped, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", stated)
+
+		origOpen := openCredentialsFile
+		t.Cleanup(func() { openCredentialsFile = origOpen })
+		openCredentialsFile = func(string) (*os.File, error) {
+			return os.Open(swapped)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
+			t.Fatalf("QuotaProjectID() error = %v, want file changed while opening error", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_grown_file_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		path := filepath.Join(t.TempDir(), "growing.json")
+		initial := newPaddedAuthorizedUserJSON(t, 256)
+		if err := os.WriteFile(path, initial, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origOpen := openCredentialsFile
+		t.Cleanup(func() { openCredentialsFile = origOpen })
+		openCredentialsFile = func(name string) (*os.File, error) {
+			wf, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				return nil, err
+			}
+			_, werr := wf.Write(bytes.Repeat([]byte{' '}, limitBytes))
+			cerr := wf.Close()
+			if werr != nil {
+				return nil, werr
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			return os.Open(name)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil ||
+			!strings.Contains(err.Error(), "file size") ||
+			!strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("QuotaProjectID() error = %v, want f.Stat file size exceeds maximum size error", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_swapped_to_directory_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		dir := t.TempDir()
+		stated := filepath.Join(dir, "stated.json")
+		if err := os.WriteFile(stated, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", stated)
+
+		origOpen := openCredentialsFile
+		t.Cleanup(func() { openCredentialsFile = origOpen })
+		openCredentialsFile = func(string) (*os.File, error) {
+			return os.Open(dir)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("missing_google_application_credentials_fails_closed_without_fallback", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "missing.json"))
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("QuotaProjectID() error = %v, want fs.ErrNotExist", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0 (must not fall back)", detectCalls.Load())
+		}
+	})
+
+	t.Run("read_time_cap_exact_limit_succeeds", func(t *testing.T) {
+		prefix := newPaddedAuthorizedUserJSON(t, 256)
+		r := &countingCredentialsReader{
+			prefix:    prefix,
+			remaining: int64(limitBytes - len(prefix)),
+		}
+
+		data, err := readBoundedCredentialsReader("creds.json", r, limitBytes)
+		if err != nil {
+			t.Fatalf("readBoundedCredentialsReader(exact limit) unexpected error: %v", err)
+		}
+		if int64(len(data)) != limitBytes {
+			t.Fatalf("readBoundedCredentialsReader(exact limit) len = %d, want %d", len(data), limitBytes)
+		}
+		if r.readBytes != limitBytes {
+			t.Fatalf("countingCredentialsReader read %d bytes, want %d", r.readBytes, limitBytes)
+		}
+	})
+
+	t.Run("read_time_cap_rejects_oversized_and_bounds_consumption", func(t *testing.T) {
+		prefix := newPaddedAuthorizedUserJSON(t, 256)
+		r := &countingCredentialsReader{
+			prefix:    prefix,
+			remaining: int64(limitBytes + (64 << 10) - len(prefix)),
+		}
+
+		_, err := readBoundedCredentialsReader("creds.json", r, limitBytes)
+		if err == nil || !strings.Contains(err.Error(), "content exceeds maximum size of 1048576 bytes") {
+			t.Fatalf(
+				"readBoundedCredentialsReader(oversized) error = %v, want content exceeds maximum size error",
+				err,
+			)
+		}
+		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
+			t.Fatalf("error leaked credential content: %v", err)
+		}
+		if r.readBytes > limitBytes+1 {
+			t.Fatalf("countingCredentialsReader consumed %d bytes, want <= %d", r.readBytes, limitBytes+1)
+		}
+		if r.readBytes != limitBytes+1 {
+			t.Fatalf("countingCredentialsReader consumed %d bytes, want %d", r.readBytes, limitBytes+1)
+		}
+	})
+
+	t.Run("read_time_cap_propagates_reader_error", func(t *testing.T) {
+		r := &countingCredentialsReader{
+			prefix: []byte(`{"type":"authorized_user"`),
+			err:    io.ErrUnexpectedEOF,
+		}
+
+		_, err := readBoundedCredentialsReader("creds.json", r, limitBytes)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("readBoundedCredentialsReader(io error) = %v, want io.ErrUnexpectedEOF", err)
+		}
+	})
+
+	t.Run("toctou_lazy_samefile_priming_detects_same_path_replacement", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "adc.json")
+		payload := newPaddedAuthorizedUserJSON(t, 256)
+		if err := os.WriteFile(path, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origOpen := openCredentialsFile
+		origSame := sameCredentialsFile
+		t.Cleanup(func() {
+			openCredentialsFile = origOpen
+			sameCredentialsFile = origSame
+		})
+
+		// Simulate Windows os.SameFile lazy file-ID loading by path: each
+		// fs.FileInfo captures the current file generation at path the first
+		// time sameCredentialsFile inspects it.
+		type capturedID struct {
+			info fs.FileInfo
+			gen  int
+		}
+		var captured []capturedID
+		pathGen := 1
+		resolveGen := func(fi fs.FileInfo) int {
+			for _, c := range captured {
+				if c.info == fi {
+					return c.gen
+				}
+			}
+			captured = append(captured, capturedID{info: fi, gen: pathGen})
+			return pathGen
+		}
+		sameCredentialsFile = func(fi1, fi2 fs.FileInfo) bool {
+			return resolveGen(fi1) == resolveGen(fi2)
+		}
+		openCredentialsFile = func(name string) (*os.File, error) {
+			replacement := filepath.Join(dir, "replacement.json")
+			if err := os.WriteFile(replacement, payload, 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(replacement, name); err != nil {
+				return nil, err
+			}
+			pathGen++
+			return origOpen(name)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
+			t.Fatalf(
+				"QuotaProjectID(lazy same-path replacement) error = %v, want file changed while opening error",
+				err,
+			)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_pre_open_samefile_prime_failure_skips_open", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		path := filepath.Join(t.TempDir(), "vanished.json")
+		if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origOpen := openCredentialsFile
+		origSame := sameCredentialsFile
+		t.Cleanup(func() {
+			openCredentialsFile = origOpen
+			sameCredentialsFile = origSame
+		})
+
+		var openCalls atomic.Int32
+		sameCredentialsFile = func(fs.FileInfo, fs.FileInfo) bool {
+			return false
+		}
+		openCredentialsFile = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origOpen(name)
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
+			t.Fatalf("QuotaProjectID(prime failed) error = %v, want file changed while opening error", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openCredentialsFile calls = %d, want 0 when pre-open priming fails", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_in_read_growth_after_fstat_rejected", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		path := filepath.Join(t.TempDir(), "late-growing.json")
+		if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origSame := sameCredentialsFile
+		t.Cleanup(func() { sameCredentialsFile = origSame })
+		var grew atomic.Bool
+		var appendErr error
+		sameCredentialsFile = func(fi1, fi2 fs.FileInfo) bool {
+			// Append after f.Stat() snapshots the 256-byte size and before
+			// readBoundedCredentialsReader reads from the opened file handle.
+			if fi1 != fi2 && grew.CompareAndSwap(false, true) {
+				wf, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					appendErr = err
+				} else {
+					_, werr := wf.Write(bytes.Repeat([]byte{' '}, limitBytes))
+					cerr := wf.Close()
+					if werr != nil {
+						appendErr = werr
+					} else if cerr != nil {
+						appendErr = cerr
+					}
+				}
+			}
+			return origSame(fi1, fi2)
+		}
+
+		_, err := loadQuotaProject(t)
+		if appendErr != nil {
+			t.Fatalf("appending after f.Stat(): %v", appendErr)
+		}
+		if !grew.Load() {
+			t.Fatal("expected post-f.Stat() sameCredentialsFile hook to fire")
+		}
+		if err == nil || !strings.Contains(err.Error(), "content exceeds maximum size of 1048576 bytes") {
+			t.Fatalf(
+				"QuotaProjectID(in-read growth) error = %v, want content exceeds maximum size of 1048576 bytes",
+				err,
+			)
+		}
+		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
+			t.Fatalf("error leaked file content: %v", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
 		}
 	})
 }
