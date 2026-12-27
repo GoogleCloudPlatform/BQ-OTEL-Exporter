@@ -240,7 +240,7 @@ func TestConfigUnmarshalPreservesExpandedEnvValues(t *testing.T) {
 	require.NoError(t, err)
 	conf, err := resolver.Resolve(context.Background())
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = resolver.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "confmap resolver Shutdown", resolver.Shutdown)
 
 	rules := []deprecatedConfigKey{
 		{

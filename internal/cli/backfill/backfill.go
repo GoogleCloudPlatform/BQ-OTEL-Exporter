@@ -128,10 +128,12 @@ const (
 	defaultGCSListMaxResponseBytes = 16 << 20
 
 	// defaultGCSListPageTimeout bounds each Cloud Storage object-list page HTTP
-	// attempt (request and body read). Scoping it per attempt in List lets high
-	// retry counts complete across backoff sleeps without hiding the last
-	// completed HTTP error behind a shared page deadline, while streaming Open
-	// downloads remain governed by the caller's context.
+	// attempt (headers plus error-body read inside getWithAttemptTimeout, or
+	// headers plus the single-attempt 2xx body read in listPage). Scoping it per
+	// attempt in List lets high retry counts complete across backoff sleeps
+	// without hiding the last completed HTTP error behind a shared page
+	// deadline, while streaming Open downloads remain governed by the caller's
+	// context.
 	defaultGCSListPageTimeout = 60 * time.Second
 
 	// maxListedFailures caps Report.Failures; Report.FailureCount keeps
@@ -1838,19 +1840,26 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 		q.Set("pageToken", token)
 	}
 	u := fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode())
-	resp, attemptCtx, cancelAttempt, err := s.getWithAttemptTimeout(ctx, u, s.pageListTimeout())
+	pageTimeout := s.pageListTimeout()
+	res, err := s.getWithAttemptTimeout(ctx, u, pageTimeout)
 	if err != nil {
 		return gcsListPage{}, err
 	}
 	// Close resp.Body and release the attempt timeout context on return (LIFO).
-	defer cancelAttempt()
-	defer func() { _ = resp.Body.Close() }()
+	defer res.cancel()
+	defer func() { _ = res.resp.Body.Close() }()
 
 	maxBytes := s.maxListResponseBytes()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(res.resp.Body, maxBytes+1))
 	if err != nil {
-		if aerr := attemptCtx.Err(); aerr != nil {
-			return gcsListPage{}, fmt.Errorf("reading the object list: %w", aerr)
+		if cerr := ctx.Err(); cerr != nil {
+			return gcsListPage{}, fmt.Errorf("reading the object list: %w", cerr)
+		}
+		if aerr := res.ctx.Err(); aerr != nil {
+			return gcsListPage{}, fmt.Errorf(
+				"reading the object list (attempt %d/%d timed out after %v): %w",
+				res.attempt, res.totalAttempts, pageTimeout, aerr,
+			)
 		}
 		return gcsListPage{}, fmt.Errorf("reading the object list: %w", err)
 	}
@@ -1877,24 +1886,44 @@ func (s *gcsStore) Open(ctx context.Context, bucket string, obj Object) (io.Read
 	return resp.Body, nil
 }
 
+// gcsAttemptResponse carries a successful 2xx response together with the
+// attempt context and metadata needed for post-header body-read diagnostics.
+type gcsAttemptResponse struct {
+	resp          *http.Response
+	ctx           context.Context
+	cancel        func()
+	attempt       int
+	totalAttempts int
+}
+
 // get sends a GET and retries throttling, server errors, and transport
 // failures.
 func (s *gcsStore) get(ctx context.Context, u string) (*http.Response, error) {
-	resp, _, cancel, err := s.getWithAttemptTimeout(ctx, u, 0)
+	res, err := s.getWithAttemptTimeout(ctx, u, 0)
 	if err != nil {
 		return nil, err
 	}
 	// attemptTimeout == 0 returns a no-op cancel, leaving resp.Body governed by ctx.
-	cancel()
-	return resp, nil
+	res.cancel()
+	return res.resp, nil
 }
 
-// getWithAttemptTimeout sends a GET with retry. When attemptTimeout > 0, each
-// HTTP attempt (request headers plus response body read) gets its own child
-// timeout context while backoff sleeps remain governed by ctx. On 2xx success
-// the caller must close resp.Body and invoke the returned cancel func.
-func (s *gcsStore) getWithAttemptTimeout(ctx context.Context, u string, attemptTimeout time.Duration) (*http.Response, context.Context, func(), error) {
+// getWithAttemptTimeout sends a GET and retries transport failures,
+// per-attempt timeouts (except when a non-retryable HTTP status has already
+// been received, where definite 4xx responses fail immediately), and retryable
+// HTTP statuses until a 2xx response arrives or attempts are exhausted. When
+// attemptTimeout > 0, each HTTP attempt gets its own child timeout context
+// while backoff sleeps remain governed by ctx. On 2xx success, the caller
+// performs the single-attempt body read outside the retry loop under the
+// returned attempt context, and must close resp.Body and invoke cancel.
+func (s *gcsStore) getWithAttemptTimeout(
+	ctx context.Context,
+	u string,
+	attemptTimeout time.Duration,
+) (gcsAttemptResponse, error) {
+	totalAttempts := max(s.attempts, 1)
 	backoff := s.backoff
+	var lastStatusErr error
 	for attempt := 1; ; attempt++ {
 		attemptCtx := ctx
 		attemptCancel := func() {}
@@ -1904,7 +1933,7 @@ func (s *gcsStore) getWithAttemptTimeout(ctx context.Context, u string, attemptT
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 		if err != nil {
 			attemptCancel()
-			return nil, nil, nil, err
+			return gcsAttemptResponse{}, err
 		}
 		resp, err := s.client.Do(req)
 		switch {
@@ -1912,34 +1941,53 @@ func (s *gcsStore) getWithAttemptTimeout(ctx context.Context, u string, attemptT
 			attemptErr := attemptCtx.Err()
 			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, nil, nil, cerr
+				return gcsAttemptResponse{}, cerr
 			}
 			if attemptErr != nil {
-				err = attemptErr
+				if attempt >= totalAttempts && lastStatusErr != nil {
+					err = fmt.Errorf(
+						"attempt %d/%d timed out after %v: %w (last HTTP error: %w)",
+						attempt, totalAttempts, attemptTimeout, attemptErr, lastStatusErr,
+					)
+				} else {
+					err = fmt.Errorf(
+						"attempt %d/%d timed out after %v: %w",
+						attempt, totalAttempts, attemptTimeout, attemptErr,
+					)
+				}
 			}
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
-			return resp, attemptCtx, attemptCancel, nil
+			return gcsAttemptResponse{
+				resp:          resp,
+				ctx:           attemptCtx,
+				cancel:        attemptCancel,
+				attempt:       attempt,
+				totalAttempts: totalAttempts,
+			}, nil
 		default:
-			var readErr error
-			err, readErr = statusError(resp)
+			statusErr, readErr := statusError(resp)
+			err = statusErr
 			attemptErr := attemptCtx.Err()
 			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, nil, nil, cerr
+				return gcsAttemptResponse{}, cerr
 			}
 			if readErr != nil && attemptErr != nil {
-				err = attemptErr
-				break
+				err = fmt.Errorf(
+					"%w (error body read timed out on attempt %d/%d after %v: %w)",
+					err, attempt, totalAttempts, attemptTimeout, attemptErr,
+				)
 			}
 			if !retryableStatus(resp.StatusCode) {
-				return nil, nil, nil, err
+				return gcsAttemptResponse{}, err
 			}
+			lastStatusErr = statusErr
 		}
-		if attempt >= s.attempts {
-			return nil, nil, nil, err
+		if attempt >= totalAttempts {
+			return gcsAttemptResponse{}, err
 		}
 		if serr := sleep(ctx, backoff); serr != nil {
-			return nil, nil, nil, serr
+			return gcsAttemptResponse{}, serr
 		}
 		backoff = min(2*backoff, s.maxBackoff)
 	}

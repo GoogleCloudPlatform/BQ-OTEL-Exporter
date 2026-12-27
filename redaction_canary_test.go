@@ -75,11 +75,11 @@ func TestZeroContentLeakageRedactionCanary(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 	if err := logsExp.start(ctx, nil); err != nil {
 		t.Fatalf("logsExp.start: %v", err)
 	}
-	t.Cleanup(func() { _ = logsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "logsExporter shutdown", logsExp.shutdown)
 
 	// Inject a server-side RowError whose raw server message echoes a sentinel field name,
 	// plus a second span that triggers a client-side MaxValueBytes rejection.

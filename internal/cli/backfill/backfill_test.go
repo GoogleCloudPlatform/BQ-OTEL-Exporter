@@ -208,6 +208,42 @@ func answering(status int) func(*fakeObject) {
 	return func(o *fakeObject) { o.status = status }
 }
 
+const backfillTestWaitTimeout = 5 * time.Second
+
+func backfillTestShutdownWithTimeout(fn func(context.Context) error, timeout time.Duration) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := fn(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
+
+func backfillTestShutdownExporter(
+	t *testing.T,
+	exp interface{ Shutdown(context.Context) error },
+	name string,
+	requireNoErr bool,
+) {
+	t.Helper()
+	err := backfillTestShutdownWithTimeout(exp.Shutdown, backfillTestWaitTimeout)
+	if requireNoErr {
+		if err != nil {
+			t.Fatalf("%s.Shutdown: %v", name, err)
+		}
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%s.Shutdown timed out after %v: %v", name, backfillTestWaitTimeout, err)
+	}
+}
+
 // fakeGCS serves the two Cloud Storage JSON API calls a run makes:
 // objects.list, two objects to a page, and media downloads.
 type fakeGCS struct {
@@ -218,17 +254,26 @@ type fakeGCS struct {
 	listStatus  int
 	listQueries []url.Values
 	downloads   map[string]int
-	// barrier makes each download wait, for up to five seconds, until two
-	// downloads have been in progress at once.
-	barrier     bool
-	inflight    int
-	maxInflight int
-	unexpected  []string
+	// barrier makes each download wait, for up to overlapTimeout (default
+	// backfillTestWaitTimeout), until two downloads have been in progress at once.
+	// overlapCh is closed once under mu (guarded by overlapClosed) when
+	// maxInflight reaches 2.
+	barrier        bool
+	overlapTimeout time.Duration
+	overlapCh      chan struct{}
+	overlapClosed  bool
+	inflight       int
+	maxInflight    int
+	unexpected     []string
 }
 
 func newFakeGCS(t *testing.T) *fakeGCS {
 	t.Helper()
-	f := &fakeGCS{objects: map[string]*fakeObject{}, downloads: map[string]int{}}
+	f := &fakeGCS{
+		objects:   map[string]*fakeObject{},
+		downloads: map[string]int{},
+		overlapCh: make(chan struct{}),
+	}
 	f.srv = httptest.NewServer(f)
 	t.Cleanup(func() {
 		f.srv.Close()
@@ -338,6 +383,10 @@ func (f *fakeGCS) download(w http.ResponseWriter, r *http.Request, name string) 
 	f.downloads[name]++
 	f.inflight++
 	f.maxInflight = max(f.maxInflight, f.inflight)
+	if f.maxInflight >= 2 && f.overlapCh != nil && !f.overlapClosed {
+		f.overlapClosed = true
+		close(f.overlapCh)
+	}
 	barrier := f.barrier
 	status, encoding := http.StatusOK, ""
 	var body []byte
@@ -364,7 +413,7 @@ func (f *fakeGCS) download(w http.ResponseWriter, r *http.Request, name string) 
 	defer f.edit(func() { f.inflight-- })
 
 	if barrier {
-		f.awaitOverlap()
+		f.awaitOverlap(r.Context())
 	}
 	if status != http.StatusOK {
 		writeGCSError(w, status, fmt.Sprintf("object %s: %s", name, http.StatusText(status)))
@@ -377,14 +426,27 @@ func (f *fakeGCS) download(w http.ResponseWriter, r *http.Request, name string) 
 	_, _ = w.Write(body)
 }
 
-func (f *fakeGCS) awaitOverlap() {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
-		f.mu.Lock()
-		overlapped := f.maxInflight >= 2
+func (f *fakeGCS) awaitOverlap(ctx context.Context) bool {
+	f.mu.Lock()
+	if f.maxInflight >= 2 {
 		f.mu.Unlock()
-		if overlapped {
-			return
-		}
+		return true
+	}
+	ch := f.overlapCh
+	timeout := f.overlapTimeout
+	f.mu.Unlock()
+	if timeout <= 0 {
+		timeout = backfillTestWaitTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -776,29 +838,33 @@ func TestRunRedactionParityWithLiveExporter(t *testing.T) {
 			if err := tracesExp.Start(ctx, componenttest.NewNopHost()); err != nil {
 				t.Fatalf("tracesExp.Start: %v", err)
 			}
+			tracesClosed := false
+			t.Cleanup(func() {
+				if !tracesClosed {
+					backfillTestShutdownExporter(t, tracesExp, "tracesExp", false)
+				}
+			})
 			if err := logsExp.Start(ctx, componenttest.NewNopHost()); err != nil {
-				_ = tracesExp.Shutdown(ctx)
 				t.Fatalf("logsExp.Start: %v", err)
 			}
+			logsClosed := false
+			t.Cleanup(func() {
+				if !logsClosed {
+					backfillTestShutdownExporter(t, logsExp, "logsExp", false)
+				}
+			})
 
 			tdLive, ldLive := makeInputs()
 			if err := tracesExp.ConsumeTraces(ctx, tdLive); err != nil {
-				_ = tracesExp.Shutdown(ctx)
-				_ = logsExp.Shutdown(ctx)
 				t.Fatalf("ConsumeTraces: %v", err)
 			}
 			if err := logsExp.ConsumeLogs(ctx, ldLive); err != nil {
-				_ = tracesExp.Shutdown(ctx)
-				_ = logsExp.Shutdown(ctx)
 				t.Fatalf("ConsumeLogs: %v", err)
 			}
-			if err := tracesExp.Shutdown(ctx); err != nil {
-				_ = logsExp.Shutdown(ctx)
-				t.Fatalf("tracesExp.Shutdown: %v", err)
-			}
-			if err := logsExp.Shutdown(ctx); err != nil {
-				t.Fatalf("logsExp.Shutdown: %v", err)
-			}
+			tracesClosed = true
+			backfillTestShutdownExporter(t, tracesExp, "tracesExp", true)
+			logsClosed = true
+			backfillTestShutdownExporter(t, logsExp, "logsExp", true)
 
 			// Copy all redaction fields from expCfg.Redaction into backfill.Config.
 			e := newTestEnv(t)
@@ -1745,6 +1811,102 @@ func TestRunWorkers(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFakeGCSAwaitOverlap(t *testing.T) {
+	t.Run("wakes immediately on overlap signal", func(t *testing.T) {
+		f := &fakeGCS{overlapCh: make(chan struct{}), overlapTimeout: 3 * time.Second}
+		done := make(chan bool, 1)
+		go func() {
+			done <- f.awaitOverlap(context.Background())
+		}()
+		f.mu.Lock()
+		f.overlapClosed = true
+		close(f.overlapCh)
+		f.mu.Unlock()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case ok := <-done:
+			if !ok {
+				t.Fatal("awaitOverlap = false, want true when overlap signal closes")
+			}
+		case <-timer.C:
+			t.Fatal("awaitOverlap did not wake when overlap signal closed")
+		}
+	})
+
+	t.Run("unblocks immediately on context cancellation", func(t *testing.T) {
+		f := &fakeGCS{overlapCh: make(chan struct{}), overlapTimeout: 5 * time.Second}
+		t.Cleanup(func() {
+			f.mu.Lock()
+			if !f.overlapClosed {
+				f.overlapClosed = true
+				close(f.overlapCh)
+			}
+			f.mu.Unlock()
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan bool, 1)
+		go func() {
+			done <- f.awaitOverlap(ctx)
+		}()
+		cancel()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case ok := <-done:
+			if ok {
+				t.Fatal("awaitOverlap = true, want false on context cancellation")
+			}
+		case <-timer.C:
+			t.Fatal("awaitOverlap did not unblock on context cancellation")
+		}
+	})
+
+	t.Run("returns false when overlap timer expires", func(t *testing.T) {
+		f := &fakeGCS{overlapCh: make(chan struct{}), overlapTimeout: 20 * time.Millisecond}
+		if f.awaitOverlap(context.Background()) {
+			t.Fatal("awaitOverlap = true, want false on timeout")
+		}
+	})
+}
+
+func TestBackfillTestShutdownWithTimeout(t *testing.T) {
+	t.Run("returns nil when shutdown completes within timeout", func(t *testing.T) {
+		if err := backfillTestShutdownWithTimeout(func(context.Context) error { return nil }, time.Second); err != nil {
+			t.Fatalf("backfillTestShutdownWithTimeout = %v, want nil", err)
+		}
+	})
+
+	t.Run("returns non-timeout error before deadline expiry", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := backfillTestShutdownWithTimeout(func(context.Context) error { return inner }, time.Second)
+		if !errors.Is(err, inner) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("backfillTestShutdownWithTimeout = %v, want %v without DeadlineExceeded", err, inner)
+		}
+	})
+
+	t.Run("normalizes nil return after deadline expiry", func(t *testing.T) {
+		err := backfillTestShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("backfillTestShutdownWithTimeout = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("preserves deadline alongside non-timeout shutdown error", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := backfillTestShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return inner
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, inner) {
+			t.Fatalf("backfillTestShutdownWithTimeout = %v, want both DeadlineExceeded and %v", err, inner)
+		}
+	})
 }
 
 func TestRunReportsLineProblems(t *testing.T) {
@@ -2865,47 +3027,47 @@ func TestRunRedactionForwardsLimitsMaxNestingDepth(t *testing.T) {
 		if err := tracesExp.Start(ctx, componenttest.NewNopHost()); err != nil {
 			t.Fatalf("tracesExp.Start: %v", err)
 		}
+		tracesClosed := false
+		t.Cleanup(func() {
+			if !tracesClosed {
+				backfillTestShutdownExporter(t, tracesExp, "tracesExp", false)
+			}
+		})
 		if err := logsExp.Start(ctx, componenttest.NewNopHost()); err != nil {
-			_ = tracesExp.Shutdown(ctx)
 			t.Fatalf("logsExp.Start: %v", err)
 		}
+		logsClosed := false
+		t.Cleanup(func() {
+			if !logsClosed {
+				backfillTestShutdownExporter(t, logsExp, "logsExp", false)
+			}
+		})
 		if err := metricsExp.Start(ctx, componenttest.NewNopHost()); err != nil {
-			_ = tracesExp.Shutdown(ctx)
-			_ = logsExp.Shutdown(ctx)
 			t.Fatalf("metricsExp.Start: %v", err)
 		}
+		metricsClosed := false
+		t.Cleanup(func() {
+			if !metricsClosed {
+				backfillTestShutdownExporter(t, metricsExp, "metricsExp", false)
+			}
+		})
 
 		tdLive, ldLive, mdLive := makeInputs(18)
 		if err := tracesExp.ConsumeTraces(ctx, tdLive); err != nil {
-			_ = tracesExp.Shutdown(ctx)
-			_ = logsExp.Shutdown(ctx)
-			_ = metricsExp.Shutdown(ctx)
 			t.Fatalf("ConsumeTraces: %v", err)
 		}
 		if err := logsExp.ConsumeLogs(ctx, ldLive); err != nil {
-			_ = tracesExp.Shutdown(ctx)
-			_ = logsExp.Shutdown(ctx)
-			_ = metricsExp.Shutdown(ctx)
 			t.Fatalf("ConsumeLogs: %v", err)
 		}
 		if err := metricsExp.ConsumeMetrics(ctx, mdLive); err != nil {
-			_ = tracesExp.Shutdown(ctx)
-			_ = logsExp.Shutdown(ctx)
-			_ = metricsExp.Shutdown(ctx)
 			t.Fatalf("ConsumeMetrics: %v", err)
 		}
-		if err := tracesExp.Shutdown(ctx); err != nil {
-			_ = logsExp.Shutdown(ctx)
-			_ = metricsExp.Shutdown(ctx)
-			t.Fatalf("tracesExp.Shutdown: %v", err)
-		}
-		if err := logsExp.Shutdown(ctx); err != nil {
-			_ = metricsExp.Shutdown(ctx)
-			t.Fatalf("logsExp.Shutdown: %v", err)
-		}
-		if err := metricsExp.Shutdown(ctx); err != nil {
-			t.Fatalf("metricsExp.Shutdown: %v", err)
-		}
+		tracesClosed = true
+		backfillTestShutdownExporter(t, tracesExp, "tracesExp", true)
+		logsClosed = true
+		backfillTestShutdownExporter(t, logsExp, "logsExp", true)
+		metricsClosed = true
+		backfillTestShutdownExporter(t, metricsExp, "metricsExp", true)
 
 		e := newTestEnv(t)
 		tdArchive, ldArchive, mdArchive := makeInputs(18)

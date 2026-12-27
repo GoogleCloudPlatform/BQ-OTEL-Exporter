@@ -36,6 +36,74 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
+const (
+	bqfakeTestWaitTimeout       = 5 * time.Second
+	bqfakeTestConcurrentTimeout = 30 * time.Second
+)
+
+func waitBQFakeWaitGroupDone(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true, done
+	case <-timer.C:
+		return false, done
+	}
+}
+
+func waitBQFakeWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
+	ok, _ := waitBQFakeWaitGroupDone(wg, timeout)
+	return ok
+}
+
+func awaitBQFakeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitBQFakeWaitGroup(wg, timeout) {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func drainBQFakeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+	t.Helper()
+	if !waitBQFakeWaitGroup(wg, timeout) {
+		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
+	}
+}
+
+func TestWaitBQFakeWaitGroup(t *testing.T) {
+	t.Run("completes_before_timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+		}()
+		awaitBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "completing worker")
+	})
+
+	t.Run("times_out_when_blocked", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		ok, done := waitBQFakeWaitGroupDone(&wg, 20*time.Millisecond)
+		wg.Done()
+		timer := time.NewTimer(bqfakeTestWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			t.Fatal("wait helper goroutine did not exit after wg.Done")
+		}
+		if ok {
+			t.Fatal("waitBQFakeWaitGroupDone returned true for blocked WaitGroup, want false")
+		}
+	})
+}
+
 func TestServerDecodeSpanLogAndQuarantineRows(t *testing.T) {
 	srv := NewServer(t)
 	ctx := context.Background()
@@ -578,18 +646,33 @@ func TestConcurrentTableGetAndPatch(t *testing.T) {
 		t.Fatalf("Table.Create: %v", err)
 	}
 
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
+
+	const pairs = 4
+	errCh := make(chan error, pairs*2)
 	var wg sync.WaitGroup
-	for range 4 {
+	workersDrained := false
+	defer func() {
+		cancelWork()
+		if !workersDrained {
+			drainBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "concurrent table get/patch workers")
+		}
+	}()
+	for range pairs {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			for range 25 {
-				if _, err := tbl.Metadata(ctx); err != nil {
-					t.Errorf("Table.Metadata: %v", err)
+				if workCtx.Err() != nil {
+					return
+				}
+				if _, err := tbl.Metadata(workCtx); err != nil {
+					errCh <- fmt.Errorf("Table.Metadata: %w", err)
 					return
 				}
 				if got, ok := srv.Table("test-project", "race_ds", "otel_spans"); !ok || got == nil {
-					t.Errorf("srv.Table returned (%v, %v)", got, ok)
+					errCh <- fmt.Errorf("srv.Table returned (%v, %v)", got, ok)
 					return
 				}
 			}
@@ -597,16 +680,24 @@ func TestConcurrentTableGetAndPatch(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 25 {
-				if _, err := tbl.Update(ctx, bq.TableMetadataToUpdate{
+				if workCtx.Err() != nil {
+					return
+				}
+				if _, err := tbl.Update(workCtx, bq.TableMetadataToUpdate{
 					Schema: tblMD.Schema,
 				}, ""); err != nil {
-					t.Errorf("Table.Update: %v", err)
+					errCh <- fmt.Errorf("Table.Update: %w", err)
 					return
 				}
 			}
 		}()
 	}
-	wg.Wait()
+	awaitBQFakeWaitGroup(t, &wg, bqfakeTestConcurrentTimeout, "concurrent table get/patch workers")
+	workersDrained = true
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
 }
 
 func TestRESTTableUpdateEnforcesIfMatchETagAndAdditiveSchema(t *testing.T) {
@@ -3343,25 +3434,50 @@ func TestCreditUncertainSubmittedKeysConcurrentReconcileNoDeadlock(t *testing.T)
 		submitted.RecordLog(int64(1700000000000000000+i), "svc", "projects/proj/logs/app", "", "", 9, fmt.Sprintf("ins-%d", i), false)
 	}
 
+	stop := make(chan struct{})
+	stopOnce := sync.OnceFunc(func() { close(stop) })
 	var wg sync.WaitGroup
+	workersDrained := false
+	defer func() {
+		stopOnce()
+		if !workersDrained {
+			drainBQFakeWaitGroup(t, &wg, bqfakeTestWaitTimeout, "concurrent credit/reconcile workers")
+		}
+	}()
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		for range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			srv.CreditUncertainSubmittedKeys(table, submitted)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		for range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			_, _ = srv.ReconcileAndSnapshotForTable(table, submitted)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		for i := range 100 {
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			submitted.RecordLog(int64(1700000001000000000+i), "svc", "projects/proj/logs/app", "", "", 9, fmt.Sprintf("ins-late-%d", i), false)
 		}
 	}()
-	wg.Wait()
+	awaitBQFakeWaitGroup(t, &wg, bqfakeTestConcurrentTimeout, "concurrent credit/reconcile workers")
+	workersDrained = true
 }

@@ -791,17 +791,38 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 geomean,44,,44,,+0.00%,
 `
 
+	failingCSV := strings.Replace(passingCSV, "+0.50%", "+5.00%", 1)
+	require.NotEqual(t, passingCSV, failingCSV, "failingCSV fixture must differ from passingCSV")
+
 	cases := []struct {
-		name string
-		csv  string
+		name             string
+		csv              string
+		wantBaselineCode int
 	}{
-		{name: "passing_gate", csv: passingCSV},
-		{name: "failing_gate", csv: strings.Replace(passingCSV, "+0.50%", "+5.00%", 1)},
+		{name: "passing_gate", csv: passingCSV, wantBaselineCode: 0},
+		{name: "failing_gate", csv: failingCSV, wantBaselineCode: 1},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+
+			// Confirm the fixture actually produces the expected pass/fail gate
+			// outcome before injecting a summary write failure.
+			baseCode, baseStdout, baseStderr := runGate(
+				t,
+				tc.csv,
+				"-min-samples=6",
+				"-max-ns-pct=2.0",
+				"-max-extra-allocs=0",
+				"-min-benchmarks=1",
+			)
+			require.Equal(t, tc.wantBaselineCode, baseCode, "stdout=%s stderr=%s", baseStdout, baseStderr)
+			if tc.wantBaselineCode == 0 {
+				require.Contains(t, baseStdout, "benchgate: PASS:")
+			} else {
+				require.Contains(t, baseStderr, "benchgate: FAIL:")
+			}
 
 			missingSummary := filepath.Join(t.TempDir(), "nonexistent", "summary.md")
 			code, stdout, stderr := runGate(
@@ -813,10 +834,11 @@ geomean,44,,44,,+0.00%,
 				"-min-benchmarks=1",
 				"-summary="+missingSummary,
 			)
-			assert.Equal(t, exitErr, code, "stderr=%s", stderr)
+			assert.Equal(t, 2, code, "stderr=%s", stderr)
 			assert.Contains(t, stderr, "benchgate: writing summary:")
 			assert.Contains(t, stdout, "limits:")
 			assert.NotContains(t, stdout, "benchgate: PASS:")
+			assert.NotContains(t, stderr, "benchgate: FAIL:")
 		})
 	}
 }

@@ -135,7 +135,7 @@ func TestVerticalSliceEndToEndTracesLogsAndQuarantine(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExporter.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 
 	logsExp, err := newLogsExporter(settings, cfg)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestVerticalSliceEndToEndTracesLogsAndQuarantine(t *testing.T) {
 	if err := logsExp.start(ctx, nil); err != nil {
 		t.Fatalf("logsExporter.start: %v", err)
 	}
-	t.Cleanup(func() { _ = logsExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "logsExporter shutdown", logsExp.shutdown)
 
 	// Verify control-plane auto-creation of dataset, tables, dedup views, and companion views.
 	if _, ok := srv.Dataset("my-project", "otel"); !ok {
@@ -384,7 +384,7 @@ func TestVerticalSliceServiceRowErrorsAndTransientRecovery(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExporter.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 
 	// Inject:
 	// 1. RowError on row index 1 of a 3-span batch.
@@ -985,7 +985,7 @@ func startE2EExporter(t *testing.T, exp e2eExporter) (stop func()) {
 		t.Fatalf("start: %v", err)
 	}
 	var once sync.Once
-	stop = func() { once.Do(func() { _ = exp.shutdown(context.Background()) }) }
+	stop = func() { once.Do(func() { rootTestRunBoundedShutdown(t, "e2e exporter shutdown", exp.shutdown) }) }
 	t.Cleanup(stop)
 	return stop
 }
@@ -1320,7 +1320,7 @@ func TestVerticalSliceAdaptiveBackpressureThrottleAndRecovery(t *testing.T) {
 
 	reader := sdkmetric.NewManualReader()
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 	res := pcommon.NewResource()
 	res.Attributes().PutStr("service.instance.id", "collector-pod-bp")
@@ -1338,7 +1338,7 @@ func TestVerticalSliceAdaptiveBackpressureThrottleAndRecovery(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExporter.start: %v", err)
 	}
-	t.Cleanup(func() { _ = tracesExp.shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -1399,7 +1399,9 @@ func TestVerticalSliceAdaptiveBackpressureThrottleAndRecovery(t *testing.T) {
 		t.Fatalf("effective_request_bytes gauge after throttle = %d, want 4000", throttledBytes)
 	}
 
-	time.Sleep(10 * time.Millisecond)
+	if !rootTestSleepContext(t.Context(), 10*time.Millisecond) {
+		t.Fatalf("backpressure recovery wait canceled: %v", t.Context().Err())
+	}
 
 	if err := tracesExp.pushTraceData(ctx, td); err != nil {
 		t.Fatalf("second pushTraceData (exporterhelper retry) failed: %v", err)

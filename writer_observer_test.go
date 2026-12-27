@@ -5,6 +5,9 @@ package bigqueryexporter
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,10 +20,67 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
+// rootTestShutdownWithTimeout invokes fn synchronously with a context bounded
+// by timeout. Bounding relies on fn honoring ctx cancellation; if shutCtx
+// expires, a nil return is normalized to shutCtx.Err() and a non-timeout error
+// wraps shutCtx.Err() so deadline expiration is never masked.
+func rootTestShutdownWithTimeout(fn func(context.Context) error, timeout time.Duration) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := fn(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
+
+func rootTestRunBoundedShutdown(t *testing.T, desc string, fn func(context.Context) error) {
+	t.Helper()
+	if err := rootTestShutdownWithTimeout(fn, exporterTestWaitTimeout); errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("%s timed out after %v: %v", desc, exporterTestWaitTimeout, err)
+	}
+}
+
+func rootTestShutdownCleanup(t *testing.T, desc string, fn func(context.Context) error) {
+	t.Helper()
+	t.Cleanup(func() { rootTestRunBoundedShutdown(t, desc, fn) })
+}
+
+func rootTestShutdownCheckedCleanup(t *testing.T, desc string, fn func(context.Context) error) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := rootTestShutdownWithTimeout(fn, exporterTestWaitTimeout); err != nil {
+			t.Errorf("%s: %v", desc, err)
+		}
+	})
+}
+
+func rootTestSleepContext(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func TestWriterObserverRecordsThroughTelemetry(t *testing.T) {
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	rootTestShutdownCleanup(t, "meter provider Shutdown", provider.Shutdown)
 	tel, err := metadata.NewTelemetry(provider)
 	if err != nil {
 		t.Fatal(err)
@@ -129,4 +189,95 @@ func TestWriterObserverRecordsThroughTelemetry(t *testing.T) {
 	nilObs.RecordBackpressureLevel(ctx, schema.SignalSpans, "otel_spans", 1)
 	nilObs.RecordEffectiveRequestBytes(ctx, schema.SignalSpans, "otel_spans", 1)
 	nilObs.RecordBackpressureEvent(ctx, schema.SignalSpans, "otel_spans", "recovery")
+}
+
+func TestRootTestShutdownWithTimeout(t *testing.T) {
+	t.Run("returns nil when shutdown completes within timeout", func(t *testing.T) {
+		if err := rootTestShutdownWithTimeout(func(context.Context) error { return nil }, time.Second); err != nil {
+			t.Fatalf("rootTestShutdownWithTimeout = %v, want nil", err)
+		}
+	})
+
+	t.Run("returns non-timeout error before deadline expiry", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := rootTestShutdownWithTimeout(func(context.Context) error { return inner }, time.Second)
+		if !errors.Is(err, inner) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("rootTestShutdownWithTimeout = %v, want %v without DeadlineExceeded", err, inner)
+		}
+	})
+
+	t.Run("normalizes nil return after deadline expiry", func(t *testing.T) {
+		err := rootTestShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("rootTestShutdownWithTimeout = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("preserves deadline alongside non-timeout shutdown error", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := rootTestShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return inner
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, inner) {
+			t.Fatalf("rootTestShutdownWithTimeout = %v, want both DeadlineExceeded and %v", err, inner)
+		}
+	})
+
+	t.Run("returns wrapped context error without double-wrapping", func(t *testing.T) {
+		var wrapped error
+		err := rootTestShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			wrapped = fmt.Errorf("flush: %w", ctx.Err())
+			return wrapped
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, wrapped) || err.Error() != wrapped.Error() || strings.Count(err.Error(), context.DeadlineExceeded.Error()) != 1 {
+			t.Fatalf("rootTestShutdownWithTimeout = %v, want unwrapped %v", err, wrapped)
+		}
+	})
+}
+
+func TestRootTestSleepContext(t *testing.T) {
+	t.Run("completes after requested delay", func(t *testing.T) {
+		const delay = 20 * time.Millisecond
+		start := time.Now()
+		if !rootTestSleepContext(context.Background(), delay) {
+			t.Fatal("rootTestSleepContext = false, want true")
+		}
+		if elapsed := time.Since(start); elapsed < delay/2 {
+			t.Fatalf("rootTestSleepContext returned after %v, want >= %v", elapsed, delay/2)
+		}
+	})
+
+	t.Run("returns false immediately on already canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if rootTestSleepContext(ctx, 0) {
+			t.Fatal("rootTestSleepContext(canceled, 0) = true, want false")
+		}
+		start := time.Now()
+		if rootTestSleepContext(ctx, 2*time.Second) {
+			t.Fatal("rootTestSleepContext(canceled, 2s) = true, want false")
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("rootTestSleepContext(canceled, 2s) took %v, want immediate return", elapsed)
+		}
+	})
+
+	t.Run("aborts promptly when context cancels mid-sleep", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cancelTimer := time.AfterFunc(15*time.Millisecond, cancel)
+		defer cancelTimer.Stop()
+		start := time.Now()
+		if rootTestSleepContext(ctx, 2*time.Second) {
+			t.Fatal("rootTestSleepContext = true, want false on mid-sleep cancel")
+		}
+		if elapsed := time.Since(start); elapsed >= time.Second {
+			t.Fatalf("rootTestSleepContext took %v after mid-sleep cancel, want < 1s", elapsed)
+		}
+	})
 }

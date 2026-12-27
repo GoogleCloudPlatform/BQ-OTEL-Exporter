@@ -78,7 +78,11 @@ func TestAutoCreateLiveBigQuery(t *testing.T) {
 	if !traces.createdDataset.Load() {
 		t.Fatalf("first trace startup did not cold-create dataset %s.%s (createdDataset=false)", project, dataset)
 	}
-	defer func() { _ = traces.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, traces.shutdown); err != nil {
+			t.Errorf("traces.shutdown: %v", err)
+		}
+	}()
 
 	if err := assertIntegrationTrajectoryDryRunAndPartitionFilter(ctx, admin, project, dataset, t); err != nil {
 		t.Fatalf("trajectory and RPF TVF dry-run verification: %v", err)
@@ -91,7 +95,11 @@ func TestAutoCreateLiveBigQuery(t *testing.T) {
 	if err := logs.start(ctx, nil); err != nil {
 		t.Fatalf("first log startup: %v", err)
 	}
-	defer func() { _ = logs.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, logs.shutdown); err != nil {
+			t.Errorf("logs.shutdown: %v", err)
+		}
+	}()
 
 	metrics, err := newMetricsExporter(settings, cfg)
 	if err != nil {
@@ -100,7 +108,11 @@ func TestAutoCreateLiveBigQuery(t *testing.T) {
 	if err := metrics.start(ctx, nil); err != nil {
 		t.Fatalf("first metric startup: %v", err)
 	}
-	defer func() { _ = metrics.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, metrics.shutdown); err != nil {
+			t.Errorf("metrics.shutdown: %v", err)
+		}
+	}()
 
 	assertIntegrationViewDryRuns(ctx, t, admin, project, dataset, cfg.Traces.Table, cfg.Logs.Table)
 	if err := assertIntegrationSearchIndexes(ctx, admin, project, dataset, cfg.Traces.Table, cfg.Logs.Table, cfg.Metrics.Table); err != nil {
@@ -650,6 +662,223 @@ func assertIntegrationSearchIndexes(
 	return nil
 }
 
+const liveIntegrationShutdownTimeout = 30 * time.Second
+
+func waitLiveIntegrationPoll(ctx context.Context, interval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if interval <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(interval)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func waitLiveIntegrationPollUntil(ctx context.Context, interval time.Duration, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	if interval > remaining {
+		interval = remaining
+	}
+	return waitLiveIntegrationPoll(ctx, interval)
+}
+
+func shutdownLiveIntegrationWithTimeout(timeout time.Duration, shutdown func(context.Context) error) error {
+	if shutdown == nil {
+		return nil
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := shutdown(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
+
+func TestLiveIntegrationBoundedWaitAndShutdownHelpers(t *testing.T) {
+	t.Run("pre-canceled context aborts poll wait immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		start := time.Now()
+		err := waitLiveIntegrationPoll(ctx, 5*time.Second)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitLiveIntegrationPoll error = %v, want context.Canceled", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("waitLiveIntegrationPoll took %v on canceled context, want < 200ms", elapsed)
+		}
+	})
+
+	t.Run("mid-wait cancellation aborts poll wait promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			timer := time.NewTimer(15 * time.Millisecond)
+			defer timer.Stop()
+			<-timer.C
+			cancel()
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		start := time.Now()
+		err := waitLiveIntegrationPoll(ctx, 5*time.Second)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitLiveIntegrationPoll error = %v, want context.Canceled", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("waitLiveIntegrationPoll took %v after cancel, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("remaining deadline clamps poll wait interval", func(t *testing.T) {
+		start := time.Now()
+		err := waitLiveIntegrationPollUntil(context.Background(), 5*time.Second, start.Add(25*time.Millisecond))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("waitLiveIntegrationPollUntil error = %v, want nil", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("waitLiveIntegrationPollUntil took %v with 25ms deadline, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("expired deadline returns immediately", func(t *testing.T) {
+		start := time.Now()
+		err := waitLiveIntegrationPollUntil(context.Background(), 5*time.Second, start.Add(-time.Millisecond))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waitLiveIntegrationPollUntil error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("waitLiveIntegrationPollUntil took %v past deadline, want < 200ms", elapsed)
+		}
+	})
+
+	t.Run("bounded shutdown applies timeout to blocked callback", func(t *testing.T) {
+		var hasDeadline bool
+		start := time.Now()
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			_, hasDeadline = shutCtx.Deadline()
+			if !hasDeadline {
+				return errors.New("missing deadline")
+			}
+			<-shutCtx.Done()
+			return shutCtx.Err()
+		})
+		elapsed := time.Since(start)
+		if !hasDeadline {
+			t.Fatal("shutdownLiveIntegrationWithTimeout passed context without deadline")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout took %v with 25ms timeout, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("bounded shutdown catches expired context when callback returns nil", func(t *testing.T) {
+		start := time.Now()
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return nil
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout took %v with 25ms timeout, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("bounded shutdown preserves both deadline and callback error", func(t *testing.T) {
+		wantErr := errors.New("cleanup failed")
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return wantErr
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("bounded shutdown does not double wrap deadline error", func(t *testing.T) {
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return fmt.Errorf("wrapped: %w", shutCtx.Err())
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if got, want := err.Error(), "wrapped: context deadline exceeded"; got != want {
+			t.Fatalf("err.Error() = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("bounded shutdown propagates callback error", func(t *testing.T) {
+		wantErr := errors.New("flush failed")
+		err := shutdownLiveIntegrationWithTimeout(time.Second, func(context.Context) error {
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want %v", err, wantErr)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, did not expect context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("bounded shutdown returns nil for fast success", func(t *testing.T) {
+		if err := shutdownLiveIntegrationWithTimeout(time.Second, func(context.Context) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout fast nil = %v, want nil", err)
+		}
+	})
+
+	t.Run("bounded shutdown ignores nil callback", func(t *testing.T) {
+		if err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, nil); err != nil {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout(nil) = %v, want nil", err)
+		}
+	})
+}
+
 func waitForRows(ctx context.Context, client *bq.Client, project, dataset, table string) error {
 	query := client.Query(fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.%s`", project, dataset, table))
 	for {
@@ -666,10 +895,9 @@ func waitForRows(ctx context.Context, client *bq.Client, project, dataset, table
 				return fmt.Errorf("query %s.%s.%s: %w", project, dataset, table, err)
 			}
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("no rows became queryable in %s.%s.%s: %w", project, dataset, table, ctx.Err())
+		if err := waitLiveIntegrationPoll(ctx, time.Second); err != nil {
+			return fmt.Errorf("no rows became queryable in %s.%s.%s: %w", project, dataset, table, err)
 		}
-		time.Sleep(time.Second)
 	}
 }
 
@@ -1064,7 +1292,11 @@ func TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery(t *testing.T)
 		dataset,
 		t.Fatalf,
 	)
-	defer func() { _ = traces.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, traces.shutdown); err != nil {
+			t.Errorf("traces.shutdown: %v", err)
+		}
+	}()
 	if !traces.createdDataset.Load() {
 		t.Fatalf("first trace startup did not cold-create dataset %s.%s (createdDataset=false)", project, dataset)
 	}
@@ -1076,7 +1308,11 @@ func TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery(t *testing.T)
 	if err := logs.start(ctx, nil); err != nil {
 		t.Fatalf("first log startup: %v", err)
 	}
-	defer func() { _ = logs.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, logs.shutdown); err != nil {
+			t.Errorf("logs.shutdown: %v", err)
+		}
+	}()
 	if logs.createdDataset.Load() {
 		t.Fatalf("first log startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
 	}
@@ -1088,7 +1324,11 @@ func TestAutoCreateCompanionTVFsRequirePartitionFilterLiveBigQuery(t *testing.T)
 	if err := metrics.start(ctx, nil); err != nil {
 		t.Fatalf("first metric startup: %v", err)
 	}
-	defer func() { _ = metrics.shutdown(context.Background()) }()
+	defer func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, metrics.shutdown); err != nil {
+			t.Errorf("metrics.shutdown: %v", err)
+		}
+	}()
 	if metrics.createdDataset.Load() {
 		t.Fatalf("first metric startup against existing dataset %s.%s set createdDataset=true, want false", project, dataset)
 	}

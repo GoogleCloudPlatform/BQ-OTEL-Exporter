@@ -4,6 +4,7 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"gopkg.in/yaml.v3"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
@@ -73,8 +75,9 @@ func drainWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, wha
 }
 
 // startHTTPTestServer starts an httptest.Server whose request contexts derive
-// from a server context cancelled during LIFO cleanup before active client
-// connections and the server itself are closed.
+// from a server context canceled during LIFO cleanup before active client
+// connections and the server itself are closed. Handlers must respect
+// r.Context().Done() so server.Close teardown stays bounded.
 func startHTTPTestServer(t *testing.T, handler http.Handler) *httptest.Server {
 	t.Helper()
 	serverCtx, cancel := context.WithCancel(t.Context())
@@ -97,6 +100,16 @@ func startTCPTestServer(t *testing.T, handleConn func(ctx context.Context, c net
 	if err != nil {
 		t.Fatalf("net.Listen: %v", err)
 	}
+	return startTCPTestServerOnListener(t, ln, waitScriptServerShutdownTimeout, handleConn)
+}
+
+func startTCPTestServerOnListener(
+	t *testing.T,
+	ln net.Listener,
+	shutdownTimeout time.Duration,
+	handleConn func(ctx context.Context, c net.Conn),
+) string {
+	t.Helper()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var (
@@ -107,13 +120,15 @@ func startTCPTestServer(t *testing.T, handleConn func(ctx context.Context, c net
 	)
 
 	t.Cleanup(func() {
-		drainWaitGroup(t, &wg, waitScriptServerShutdownTimeout, "TCP test server goroutines")
+		drainWaitGroup(t, &wg, shutdownTimeout, "TCP test server goroutines")
 	})
 	t.Cleanup(func() {
 		cancel()
-		_ = ln.Close()
 		connsMu.Lock()
 		closed = true
+		connsMu.Unlock()
+		_ = ln.Close()
+		connsMu.Lock()
 		for c := range conns {
 			_ = c.Close()
 		}
@@ -154,6 +169,506 @@ func startTCPTestServer(t *testing.T, handleConn func(ctx context.Context, c net
 	return ln.Addr().String()
 }
 
+type lateAcceptPipeAddr struct{}
+
+func (lateAcceptPipeAddr) Network() string { return "pipe" }
+func (lateAcceptPipeAddr) String() string  { return "late-accept-test" }
+
+// lateAcceptTestListener is a hermetic in-memory net.Listener whose first
+// Accept blocks until Close is called and then returns lateConn once before
+// returning net.ErrClosed on subsequent calls. This deterministically
+// exercises startTCPTestServerOnListener's late-accept closed guard without
+// binding or redialing loopback TCP ports.
+type lateAcceptTestListener struct {
+	acceptEntered chan struct{}
+	releaseAccept chan struct{}
+	acceptOnce    sync.Once
+	closeOnce     sync.Once
+	closed        atomic.Bool
+	acceptCalls   atomic.Int32
+	lateConn      net.Conn
+}
+
+func (l *lateAcceptTestListener) Accept() (net.Conn, error) {
+	if l.acceptCalls.Add(1) == 1 {
+		l.acceptOnce.Do(func() { close(l.acceptEntered) })
+		<-l.releaseAccept
+		return l.lateConn, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func (l *lateAcceptTestListener) Close() error {
+	l.closed.Store(true)
+	l.closeOnce.Do(func() { close(l.releaseAccept) })
+	return nil
+}
+
+func (l *lateAcceptTestListener) Addr() net.Addr {
+	return lateAcceptPipeAddr{}
+}
+
+func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
+	t.Run("base_context_cancels_unread_body_handler", func(t *testing.T) {
+		goleakOpts := []goleak.Option{goleak.IgnoreCurrent()}
+
+		var inflightConn net.Conn
+		t.Cleanup(func() {
+			if inflightConn != nil {
+				_ = inflightConn.Close()
+			}
+		})
+
+		handlerEntered := make(chan struct{})
+		handlerExited := make(chan struct{})
+		ctxErrCh := make(chan error, 1)
+		var (
+			enterOnce sync.Once
+			exitOnce  sync.Once
+		)
+
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
+		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
+			server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/ctx-wait" {
+					return
+				}
+				// Mark the reply non-keep-alive so net/http does not block in
+				// finishRequest trying to drain the unread POST body when
+				// BaseContext cancels the handler without CloseClientConnections.
+				w.Header().Set("Connection", "close")
+				enterOnce.Do(func() { close(handlerEntered) })
+				// With unread POST body bytes, net/http does not start a
+				// background connection read, so only BaseContext cancellation
+				// can unblock r.Context().Done() before the fallback timer.
+				waitTimer := time.NewTimer(2 * time.Second)
+				defer waitTimer.Stop()
+				var ctxErr error
+				select {
+				case <-r.Context().Done():
+					ctxErr = r.Context().Err()
+				case <-waitTimer.C:
+					ctxErr = errors.New("request context was not canceled during cleanup")
+				}
+				exitOnce.Do(func() {
+					ctxErrCh <- ctxErr
+					close(handlerExited)
+				})
+			}))
+			addr := server.Listener.Addr().String()
+
+			var err error
+			inflightConn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial inflight conn: %v", err)
+			}
+			if _, err := io.WriteString(inflightConn, "POST /ctx-wait HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 4\r\n\r\n"); err != nil {
+				t.Fatalf("write inflight POST request: %v", err)
+			}
+
+			timer := time.NewTimer(waitScriptServerShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-handlerEntered:
+			case <-timer.C:
+				t.Fatalf("timed out after %v waiting for HTTP ctx-wait handler entry", waitScriptServerShutdownTimeout)
+			}
+			cleanupStart = time.Now()
+		}) {
+			return
+		}
+		if !ranChild {
+			return
+		}
+		if cleanupStart.IsZero() {
+			t.Fatal("cleanupStart was not recorded before subtest exit")
+		}
+
+		if elapsed := time.Since(cleanupStart); elapsed >= time.Second {
+			t.Fatalf("startHTTPTestServer BaseContext cleanup took %v, want < 1s", elapsed)
+		}
+		select {
+		case <-handlerExited:
+		default:
+			t.Fatal("HTTP ctx-wait handler did not exit before startHTTPTestServer cleanup returned")
+		}
+		select {
+		case err := <-ctxErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("handler context err = %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("handler did not record BaseContext cancellation")
+		}
+
+		if err := inflightConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatalf("SetReadDeadline(inflight): %v", err)
+		}
+		if _, err := io.Copy(io.Discard, inflightConn); errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("inflight client connection remained open after startHTTPTestServer cleanup: %v", err)
+		}
+		_ = inflightConn.Close()
+		inflightConn = nil
+
+		goleak.VerifyNone(t, goleakOpts...)
+	})
+
+	t.Run("close_client_connections_unblocks_body_read_handler", func(t *testing.T) {
+		goleakOpts := []goleak.Option{goleak.IgnoreCurrent()}
+
+		var (
+			inflightConn net.Conn
+			idleConn     net.Conn
+		)
+		t.Cleanup(func() {
+			if inflightConn != nil {
+				_ = inflightConn.Close()
+			}
+			if idleConn != nil {
+				_ = idleConn.Close()
+			}
+		})
+
+		handlerEntered := make(chan struct{})
+		handlerExited := make(chan struct{})
+		setupErrCh := make(chan error, 1)
+		readErrCh := make(chan error, 1)
+		var (
+			enterOnce sync.Once
+			exitOnce  sync.Once
+		)
+
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
+		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
+			server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ok" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if r.URL.Path != "/body-read" {
+					return
+				}
+				// Set a bounded read deadline strictly larger than the 2s cleanup
+				// upper bound so a missing CloseClientConnections fails cleanly
+				// with i/o timeout instead of hanging server.Close.
+				rc := http.NewResponseController(w)
+				if err := rc.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					exitOnce.Do(func() {
+						setupErrCh <- fmt.Errorf("SetReadDeadline: %w", err)
+						close(handlerExited)
+					})
+					enterOnce.Do(func() { close(handlerEntered) })
+					return
+				}
+				enterOnce.Do(func() { close(handlerEntered) })
+				buf := make([]byte, 4)
+				_, readErr := io.ReadFull(r.Body, buf)
+				exitOnce.Do(func() {
+					readErrCh <- readErr
+					close(handlerExited)
+				})
+			}))
+			addr := server.Listener.Addr().String()
+
+			// Establish one idle keep-alive connection (swept by server.Close)
+			// alongside an active body-reading request (swept by
+			// CloseClientConnections).
+			var err error
+			idleConn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial idle conn: %v", err)
+			}
+			if _, err := io.WriteString(idleConn, "GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+				t.Fatalf("write idle request: %v", err)
+			}
+			if err := idleConn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline(idle): %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(idleConn), nil)
+			if err != nil {
+				t.Fatalf("read idle response: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("idle response status = %d, want 200", resp.StatusCode)
+			}
+			if err := idleConn.SetReadDeadline(time.Time{}); err != nil {
+				t.Fatalf("clear idle deadline: %v", err)
+			}
+
+			// Send POST headers with Content-Length: 4 and withhold the body so
+			// the handler blocks in io.ReadFull(r.Body, buf), ignoring r.Context().
+			inflightConn, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial inflight conn: %v", err)
+			}
+			if _, err := io.WriteString(inflightConn, "POST /body-read HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n"); err != nil {
+				t.Fatalf("write inflight POST request: %v", err)
+			}
+
+			timer := time.NewTimer(waitScriptServerShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-handlerEntered:
+			case <-timer.C:
+				t.Fatalf("timed out after %v waiting for HTTP body-read handler entry", waitScriptServerShutdownTimeout)
+			}
+			cleanupStart = time.Now()
+		}) {
+			return
+		}
+		if !ranChild {
+			return
+		}
+		if cleanupStart.IsZero() {
+			t.Fatal("cleanupStart was not recorded before subtest exit")
+		}
+
+		if elapsed := time.Since(cleanupStart); elapsed >= 2*time.Second {
+			t.Fatalf("startHTTPTestServer CloseClientConnections cleanup took %v, want < 2s", elapsed)
+		}
+		select {
+		case <-handlerExited:
+		default:
+			t.Fatal("HTTP body-read handler did not exit before startHTTPTestServer cleanup returned")
+		}
+		select {
+		case err := <-setupErrCh:
+			t.Fatalf("body-read handler setup failed: %v", err)
+		default:
+		}
+		select {
+		case err := <-readErrCh:
+			if err == nil {
+				t.Fatal("body-read handler unexpectedly read full body without error")
+			}
+			var netErr net.Error
+			if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				t.Fatalf("body-read handler hit read deadline instead of CloseClientConnections sweep: %v", err)
+			}
+		default:
+			t.Fatal("body-read handler did not record a read error")
+		}
+
+		for name, c := range map[string]net.Conn{"inflight": inflightConn, "idle": idleConn} {
+			if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline(%s): %v", name, err)
+			}
+			if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("%s client connection remained open after startHTTPTestServer cleanup: %v", name, err)
+			}
+			_ = c.Close()
+		}
+		inflightConn = nil
+		idleConn = nil
+
+		goleak.VerifyNone(t, goleakOpts...)
+	})
+}
+
+func TestStartTCPTestServerCleanupCancelsHeldClient(t *testing.T) {
+	t.Run("held_clients_and_early_exit", func(t *testing.T) {
+		goleakOpts := []goleak.Option{goleak.IgnoreCurrent()}
+
+		var (
+			readClient net.Conn
+			ctxClient  net.Conn
+		)
+		t.Cleanup(func() {
+			if readClient != nil {
+				_ = readClient.Close()
+			}
+			if ctxClient != nil {
+				_ = ctxClient.Close()
+			}
+		})
+
+		readEntered := make(chan struct{})
+		readExited := make(chan error, 1)
+		ctxEntered := make(chan struct{})
+		ctxExited := make(chan error, 1)
+		var (
+			handlerSeq    atomic.Int32
+			readEnterOnce sync.Once
+			readExitOnce  sync.Once
+			ctxEnterOnce  sync.Once
+			ctxExitOnce   sync.Once
+		)
+
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
+		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
+			addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
+				switch handlerSeq.Add(1) {
+				case 1:
+					readEnterOnce.Do(func() { close(readEntered) })
+					buf := make([]byte, 16)
+					_, err := c.Read(buf)
+					readExitOnce.Do(func() { readExited <- err })
+				case 2:
+					ctxEnterOnce.Do(func() { close(ctxEntered) })
+					<-ctx.Done()
+					ctxExitOnce.Do(func() { ctxExited <- ctx.Err() })
+				default:
+					_ = c.Close()
+				}
+			})
+
+			var err error
+			readClient, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial readClient: %v", err)
+			}
+			timer1 := time.NewTimer(waitScriptServerShutdownTimeout)
+			defer timer1.Stop()
+			select {
+			case <-readEntered:
+			case <-timer1.C:
+				t.Fatalf("timed out after %v waiting for TCP read handler entry", waitScriptServerShutdownTimeout)
+			}
+
+			ctxClient, err = net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				t.Fatalf("dial ctxClient: %v", err)
+			}
+			timer2 := time.NewTimer(waitScriptServerShutdownTimeout)
+			defer timer2.Stop()
+			select {
+			case <-ctxEntered:
+			case <-timer2.C:
+				t.Fatalf("timed out after %v waiting for TCP ctx handler entry", waitScriptServerShutdownTimeout)
+			}
+
+			cleanupStart = time.Now()
+		}) {
+			return
+		}
+		if !ranChild {
+			return
+		}
+		if cleanupStart.IsZero() {
+			t.Fatal("cleanupStart was not recorded before subtest exit")
+		}
+
+		if elapsed := time.Since(cleanupStart); elapsed >= waitScriptServerShutdownTimeout {
+			t.Fatalf("startTCPTestServer cleanup took %v, want < %v", elapsed, waitScriptServerShutdownTimeout)
+		}
+		select {
+		case err := <-readExited:
+			if err == nil {
+				t.Fatal("read-blocked TCP handler unexpectedly read without error")
+			}
+		default:
+			t.Fatal("read-blocked TCP handler did not exit during conn-sweep cleanup")
+		}
+		select {
+		case err := <-ctxExited:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ctx-blocked TCP handler err = %v, want context.Canceled", err)
+			}
+		default:
+			t.Fatal("ctx-blocked TCP handler did not exit on context cancellation")
+		}
+
+		for name, c := range map[string]net.Conn{"readClient": readClient, "ctxClient": ctxClient} {
+			if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("SetReadDeadline(%s): %v", name, err)
+			}
+			if _, err := io.Copy(io.Discard, c); errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("%s connection remained open after startTCPTestServer cleanup: %v", name, err)
+			}
+			_ = c.Close()
+		}
+		readClient = nil
+		ctxClient = nil
+
+		goleak.VerifyNone(t, goleakOpts...)
+	})
+
+	t.Run("late_accept_closed_guard_deterministic", func(t *testing.T) {
+		goleakOpts := []goleak.Option{goleak.IgnoreCurrent()}
+
+		clientSide, serverSide := net.Pipe()
+		t.Cleanup(func() {
+			_ = clientSide.Close()
+			_ = serverSide.Close()
+		})
+		// Set the read deadline before serverSide closes; net.Pipe returns
+		// io.ErrClosedPipe from SetReadDeadline once the peer has closed.
+		if err := clientSide.SetReadDeadline(time.Now().Add(waitScriptServerShutdownTimeout)); err != nil {
+			t.Fatalf("SetReadDeadline(clientSide): %v", err)
+		}
+
+		ln := &lateAcceptTestListener{
+			acceptEntered: make(chan struct{}),
+			releaseAccept: make(chan struct{}),
+			lateConn:      serverSide,
+		}
+		var (
+			handlerCalled atomic.Int32
+			cleanupStart  time.Time
+			ranChild      bool
+		)
+
+		if !t.Run("early_exit_with_late_accept", func(t *testing.T) {
+			ranChild = true
+			startTCPTestServerOnListener(t, ln, time.Second, func(_ context.Context, c net.Conn) {
+				handlerCalled.Add(1)
+				buf := make([]byte, 16)
+				_, _ = c.Read(buf)
+			})
+
+			timer := time.NewTimer(waitScriptServerShutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-ln.acceptEntered:
+			case <-timer.C:
+				t.Fatalf("timed out after %v waiting for listener Accept entry", waitScriptServerShutdownTimeout)
+			}
+			cleanupStart = time.Now()
+		}) {
+			return
+		}
+		if !ranChild {
+			return
+		}
+		if cleanupStart.IsZero() {
+			t.Fatal("cleanupStart was not recorded before subtest exit")
+		}
+
+		if elapsed := time.Since(cleanupStart); elapsed >= time.Second {
+			t.Fatalf("startTCPTestServerOnListener late-accept cleanup took %v, want < 1s", elapsed)
+		}
+		if !ln.closed.Load() {
+			t.Fatal("listener Close was not called during cleanup")
+		}
+		if got := handlerCalled.Load(); got != 0 {
+			t.Fatalf("late-accepted connection invoked handler %d times, want 0", got)
+		}
+
+		buf := make([]byte, 1)
+		if _, err := clientSide.Read(buf); !errors.Is(err, io.EOF) {
+			t.Fatalf("clientSide.Read after late-accept cleanup err = %v, want io.EOF", err)
+		}
+		_ = clientSide.Close()
+		_ = serverSide.Close()
+
+		goleak.VerifyNone(t, goleakOpts...)
+	})
+}
+
 // waitScriptPython returns the python3 that runs the wait script. A machine
 // without one skips the test, unless terraformApplyEnv asks for it.
 func waitScriptPython(t *testing.T) string {
@@ -173,7 +688,10 @@ type jobsGetResponse struct {
 	code     int
 	body     string
 	location string // Location header, for a redirect
-	// hang leaves the request unanswered until the client gives up on it.
+	// hang leaves the request unanswered until the client disconnects, server
+	// teardown cancels the request context, or waitScriptConnMaxHold (10s)
+	// elapses as a safety cap (after which the handler returns and net/http
+	// writes an empty 200 OK).
 	hang bool
 }
 
@@ -200,6 +718,8 @@ func (s *scriptedJobsGet) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if response.hang {
+		// Hold until client disconnect, server teardown cancellation, or the
+		// 10s waitScriptConnMaxHold fallback cap.
 		waitIntervalOrCancel(r.Context(), waitScriptConnMaxHold)
 		return
 	}
@@ -305,6 +825,9 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 		notOutput []string
 		// minElapsed is how long the script must run, when it is not zero.
 		minElapsed time.Duration
+		// maxElapsed is the upper bound on how long the script may run, when
+		// it is not zero.
+		maxElapsed time.Duration
 	}{
 		{
 			name:       "a job Terraform read as DONE succeeds without a request",
@@ -425,6 +948,7 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 			wantRequests: 2,
 			wantOutput:   []string{"was not DONE after 1s (last state: RUNNING). The last request was still in flight when the wait deadline passed."},
 			notOutput:    []string{"The last request failed"},
+			maxElapsed:   5 * time.Second,
 		},
 		{
 			name:         "an earlier failure stays the reported cause when the deadline cuts its retry short",
@@ -435,6 +959,7 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 			wantRequests: 2,
 			wantOutput:   []string{"was not DONE after 1s (last state: RUNNING). The last request failed: HTTP 500: backend error."},
 			notOutput:    []string{"still in flight"},
+			maxElapsed:   5 * time.Second,
 		},
 		{
 			name:         "a rejected access token ends the wait at once",
@@ -528,6 +1053,9 @@ func TestSearchIndexJobWaitScript(t *testing.T) {
 			}
 			if run.elapsed < tc.minElapsed {
 				t.Errorf("the script ran for %v, want at least %v", run.elapsed, tc.minElapsed)
+			}
+			if tc.maxElapsed > 0 && run.elapsed >= tc.maxElapsed {
+				t.Errorf("the script ran for %v, want less than %v", run.elapsed, tc.maxElapsed)
 			}
 			if strings.Contains(run.output, token) {
 				t.Errorf("output contains the access token:\n%s", run.output)

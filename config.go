@@ -1226,6 +1226,9 @@ func validateEndpointTLS(e EndpointConfig, offloadEnabled bool) []error {
 	if err := e.TLS.Validate(); err != nil {
 		errs = append(errs, fmt.Errorf("endpoint.tls: %w", err))
 	}
+	if e.TLS.MaxVersion == "1.0" || e.TLS.MaxVersion == "1.1" {
+		errs = append(errs, fmt.Errorf("endpoint.tls.max_version %q is below the minimum supported TLS version 1.2", e.TLS.MaxVersion))
+	}
 	if e.TLS.ReloadInterval < 0 {
 		errs = append(errs, errors.New("endpoint.tls.reload_interval must not be negative"))
 	}

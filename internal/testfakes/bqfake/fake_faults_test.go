@@ -7,11 +7,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +30,8 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
+
+const bqfakeFaultsWaitTimeout = 10 * time.Second
 
 func TestServerFaultInjectionModes(t *testing.T) {
 	srv := NewServer(t)
@@ -1460,13 +1464,13 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 		}
 		return b
 	}
-	appendRetryThrottle := func(st *managedwriter.ManagedStream, row []byte) (throttled bool, retErr error) {
+	appendRetryThrottle := func(callCtx context.Context, st *managedwriter.ManagedStream, row []byte) (throttled bool, retErr error) {
 		for attempt := range 4 {
-			res, aErr := st.AppendRows(ctx, [][]byte{row})
+			res, aErr := st.AppendRows(callCtx, [][]byte{row})
 			if aErr != nil {
 				return throttled, aErr
 			}
-			_, gErr := res.GetResult(ctx)
+			_, gErr := res.GetResult(callCtx)
 			if gErr == nil {
 				return throttled, nil
 			}
@@ -1480,7 +1484,7 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}
 	mustAppend := func(st *managedwriter.ManagedStream, row []byte) bool {
 		t.Helper()
-		throttled, aErr := appendRetryThrottle(st, row)
+		throttled, aErr := appendRetryThrottle(ctx, st, row)
 		if aErr != nil {
 			t.Fatalf("appendRetryThrottle: %v", aErr)
 		}
@@ -1591,34 +1595,77 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}
 
 	// 5. Concurrent appends while SetPeriodicFaults toggles on and off.
+	const (
+		wantAppendIters = 20
+		wantToggleIters = 10
+	)
+	var (
+		appendIters atomic.Int32
+		toggleIters atomic.Int32
+	)
+	workCtx, cancelWork := context.WithCancel(ctx)
+	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
+	workersDrained := false
+	defer func() {
+		cancelWork()
+		if !workersDrained {
+			drainBQFakeWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+		}
+	}()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := range 20 {
+		for i := range wantAppendIters {
+			if workCtx.Err() != nil {
+				return
+			}
 			row, encErr := makeLogRow(100 + i)
 			if encErr != nil {
-				t.Errorf("Encode concurrent log row %d: %v", i, encErr)
+				errCh <- fmt.Errorf("Encode concurrent log row %d: %w", i, encErr)
 				return
 			}
-			if _, aErr := appendRetryThrottle(logStream, row); aErr != nil {
-				t.Errorf("concurrent append %d: %v", i, aErr)
+			if _, aErr := appendRetryThrottle(workCtx, logStream, row); aErr != nil {
+				if ctx.Err() == nil && workCtx.Err() != nil {
+					return
+				}
+				errCh <- fmt.Errorf("concurrent append %d: %w", i, aErr)
 				return
 			}
+			appendIters.Add(1)
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := range 10 {
-			if i%2 == 0 {
-				srv.SetPeriodicFaults(ctx, "otel_logs", 2, 0)
-			} else {
-				srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
+		for i := range wantToggleIters {
+			if workCtx.Err() != nil {
+				break
 			}
+			if i%2 == 0 {
+				srv.SetPeriodicFaults(workCtx, "otel_logs", 2, 0)
+			} else {
+				srv.SetPeriodicFaults(workCtx, "otel_logs", 0, 0)
+			}
+			toggleIters.Add(1)
 		}
 		srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
 	}()
-	wg.Wait()
+	awaitBQFakeWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+	workersDrained = true
+	cancelWork()
+	close(errCh)
+	for workerErr := range errCh {
+		t.Error(workerErr)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("parent test context expired before/during phase 5: %v", err)
+	}
+	if got := appendIters.Load(); got != wantAppendIters {
+		t.Fatalf("concurrent append worker completed %d iterations, want %d", got, wantAppendIters)
+	}
+	if got := toggleIters.Load(); got != wantToggleIters {
+		t.Fatalf("concurrent toggle worker completed %d iterations, want %d", got, wantToggleIters)
+	}
 	if srv.hasPeriodicFaults.Load() {
 		t.Fatal("expected hasPeriodicFaults=false after concurrent toggle loop")
 	}

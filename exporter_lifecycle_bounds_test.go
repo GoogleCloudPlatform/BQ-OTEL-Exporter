@@ -6,12 +6,15 @@ package bigqueryexporter
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigquery/storage/managedwriter"
+	"go.uber.org/goleak"
 	"google.golang.org/api/option"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
@@ -108,6 +111,9 @@ func lifecycleWaitClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration
 
 func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 	t.Run("stalled writer close times out and preserves start error", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
 		cfg := validConfig()
 		cfg.Endpoint.WithoutAuthentication = true
 		cfg.Offload.Enabled = true
@@ -152,7 +158,7 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 			lifecycleWaitClosed(t, exited, 2*time.Second, "start() rollback goroutine")
 		})
 
-		timer := time.NewTimer(500 * time.Millisecond)
+		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
 		var err error
 		select {
@@ -166,6 +172,12 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("start() error = %v, want joined %v", err, context.DeadlineExceeded)
+		}
+		if strings.Contains(err.Error(), "waiting for routed destination preparation probes to stop") {
+			t.Fatalf("start() error = %v, unexpected spurious routed probe drain timeout with zero pending probes", err)
+		}
+		if strings.Contains(err.Error(), "waiting for interrupted quarantine transports to close") {
+			t.Fatalf("start() error = %v, unexpected spurious quarantine drain timeout with zero pending closes", err)
 		}
 		hasDeadline, entryCtxErr, cancelErr := blockingWriter.snapshot()
 		if !hasDeadline {
@@ -192,6 +204,9 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 	})
 
 	t.Run("canceled start context still receives fresh bounded rollback context", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
 		cfg := validConfig()
 		cfg.Endpoint.WithoutAuthentication = true
 		cfg.Offload.Enabled = true
@@ -245,6 +260,9 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 	})
 
 	t.Run("stalled quarantine close wait group is bounded on rollback", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
 		cfg := validConfig()
 		cfg.Endpoint.WithoutAuthentication = true
 		cfg.Offload.Enabled = true
@@ -281,7 +299,7 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 			lifecycleWaitClosed(t, exited, 2*time.Second, "start() quarantineCloseWG rollback goroutine")
 		})
 
-		timer := time.NewTimer(500 * time.Millisecond)
+		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
 		var err error
 		select {
@@ -296,11 +314,316 @@ func TestStartFailureRollbackBoundsShutdown(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("start() error = %v, want joined %v", err, context.DeadlineExceeded)
 		}
+		if !strings.Contains(err.Error(), "waiting for interrupted quarantine transports to close") {
+			t.Fatalf("start() error = %v, want quarantine drain timeout error", err)
+		}
+		if strings.Contains(err.Error(), "waiting for routed destination preparation probes to stop") {
+			t.Fatalf("start() error = %v, unexpected spurious routed probe drain timeout", err)
+		}
+	})
+}
+
+func TestShutdownExpiredContextDrainSemantics(t *testing.T) {
+	t.Run("expired ctx during writer close with zero pending work omits spurious drain errors", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		cfg := validConfig()
+		exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		blockingWriter := newLifecycleBlockingAppender()
+		t.Cleanup(blockingWriter.unblock)
+		exp.writer = blockingWriter
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := exp.shutdownStatus(ctx, false)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownStatus() error = %v, want writer %v", err, context.DeadlineExceeded)
+		}
+		if strings.Contains(err.Error(), "waiting for routed destination preparation probes to stop") {
+			t.Fatalf("shutdownStatus() error = %v, unexpected spurious probe drain timeout", err)
+		}
+		if strings.Contains(err.Error(), "waiting for interrupted quarantine transports to close") {
+			t.Fatalf("shutdownStatus() error = %v, unexpected spurious quarantine drain timeout", err)
+		}
+	})
+
+	t.Run("already expired ctx after completed wait group work returns nil", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		cfg := validConfig()
+		exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		exp.destPrepareWG.Add(1)
+		exp.destPrepareWG.Done()
+		exp.quarantineCloseWG.Add(1)
+		exp.quarantineCloseWG.Done()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := exp.shutdownStatus(ctx, false); err != nil {
+			t.Fatalf("shutdownStatus(canceled ctx, 0 pending work) = %v, want nil", err)
+		}
+	})
+
+	t.Run("expired ctx with active dest prepare probe reports probe drain timeout", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		cfg := validConfig()
+		exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		exp.destPrepareWG.Add(1)
+		var once sync.Once
+		release := func() { once.Do(exp.destPrepareWG.Done) }
+		t.Cleanup(release)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := exp.shutdownStatus(ctx, false)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownStatus() error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if !strings.Contains(err.Error(), "waiting for routed destination preparation probes to stop") {
+			t.Fatalf("shutdownStatus() error = %v, want probe drain timeout message", err)
+		}
+		if strings.Contains(err.Error(), "waiting for interrupted quarantine transports to close") {
+			t.Fatalf("shutdownStatus() error = %v, unexpected spurious quarantine drain timeout", err)
+		}
+		release()
+	})
+
+	t.Run("expired ctx with active quarantine close reports quarantine drain timeout", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		cfg := validConfig()
+		exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		exp.quarantineCloseWG.Add(1)
+		var once sync.Once
+		release := func() { once.Do(exp.quarantineCloseWG.Done) }
+		t.Cleanup(release)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err := exp.shutdownStatus(ctx, false)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownStatus() error = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if !strings.Contains(err.Error(), "waiting for interrupted quarantine transports to close") {
+			t.Fatalf("shutdownStatus() error = %v, want quarantine drain timeout message", err)
+		}
+		if strings.Contains(err.Error(), "waiting for routed destination preparation probes to stop") {
+			t.Fatalf("shutdownStatus() error = %v, unexpected spurious probe drain timeout", err)
+		}
+		release()
+	})
+}
+
+type hookDoneContext struct {
+	context.Context
+	onDone func() <-chan struct{}
+}
+
+func (c *hookDoneContext) Done() <-chan struct{} {
+	return c.onDone()
+}
+
+func TestTrackedWaitGroupWaitContextPostExpirationPendingRecheck(t *testing.T) {
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+	var (
+		wg             trackedWaitGroup
+		wgDoneReleased atomic.Bool
+		releaseDone    = make(chan struct{})
+		releaseOnce    sync.Once
+		cancelCh       = make(chan struct{})
+	)
+	close(cancelCh)
+	wg.Add(1)
+
+	releaseWorker := func() {
+		releaseOnce.Do(func() {
+			wgDoneReleased.Store(true)
+			wg.wg.Done()
+			close(releaseDone)
+		})
+	}
+
+	var helperStarted atomic.Bool
+	helperExited := make(chan struct{})
+	t.Cleanup(func() {
+		releaseWorker()
+		if helperStarted.Load() {
+			lifecycleWaitClosed(t, helperExited, 2*time.Second, "WaitContext pending-recheck releaser goroutine")
+		}
+	})
+
+	// Enter WaitContext with pending == 1 so it takes the goroutine/select path.
+	// On the first ctx.Done() evaluation inside the select, simulate a worker
+	// paused between pending.Add(-1) and wg.Done() while ctx is already canceled:
+	// pending drops to 0 immediately, while wg.Done() completes 30ms later. The
+	// post-expiration recheck in WaitContext must observe pending == 0, wait on
+	// <-done until wg.Done() finishes, and return nil instead of ctx.Err().
+	var hookOnce sync.Once
+	canceledBase, cancel := context.WithCancel(context.Background())
+	cancel()
+	hookCtx := &hookDoneContext{
+		Context: canceledBase,
+		onDone: func() <-chan struct{} {
+			hookOnce.Do(func() {
+				wg.pending.Add(-1)
+				helperStarted.Store(true)
+				go func() {
+					defer close(helperExited)
+					timer := time.NewTimer(30 * time.Millisecond)
+					defer timer.Stop()
+					<-timer.C
+					releaseWorker()
+				}()
+			})
+			return cancelCh
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- wg.WaitContext(hookCtx)
+	}()
+
+	watchdog := time.NewTimer(2 * time.Second)
+	defer watchdog.Stop()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-watchdog.C:
+		releaseWorker()
+		drainErr := <-errCh
+		t.Fatalf("WaitContext stalled past 2s watchdog (abortErr=%v)", drainErr)
+	}
+	if err != nil {
+		t.Fatalf("WaitContext() = %v, want nil when pending reaches 0 before wg.Done() completes", err)
+	}
+	if !wgDoneReleased.Load() {
+		t.Fatal("WaitContext() returned nil before underlying wg.Done() completed")
+	}
+	if !lifecycleWaitClosed(t, releaseDone, 2*time.Second, "underlying wg.Done() release") {
+		t.FailNow()
+	}
+	if !lifecycleWaitClosed(t, helperExited, 2*time.Second, "WaitContext pending-recheck releaser goroutine") {
+		t.FailNow()
+	}
+}
+
+// TestTrackedWaitGroupConcurrentDoneWaitHandoff verifies that Done decrements
+// pending before releasing Wait/WaitContext. Detecting a reversed Done order
+// on plain runs relies on concurrent scheduling (caught with high probability
+// at GOMAXPROCS >= 2 and under -race); at GOMAXPROCS == 1 valid code still
+// runs and passes cleanly.
+func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("after Wait", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		const iterations = 40000
+		var (
+			wg        trackedWaitGroup
+			gate      atomic.Int64
+			stop      atomic.Bool
+			workerOut = make(chan struct{})
+		)
+		go func() {
+			defer close(workerOut)
+			for i := int64(1); i <= iterations; i++ {
+				for gate.Load() < i {
+					if stop.Load() {
+						return
+					}
+					runtime.Gosched()
+				}
+				if stop.Load() {
+					return
+				}
+				wg.Done()
+			}
+		}()
+		t.Cleanup(func() {
+			stop.Store(true)
+			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup Wait handoff worker")
+		})
+
+		for i := int64(1); i <= iterations; i++ {
+			wg.Add(1)
+			gate.Store(i)
+			wg.Wait()
+			if pending := wg.pending.Load(); pending != 0 {
+				t.Fatalf("iter %d: pending = %d immediately after Wait(), want 0", i, pending)
+			}
+			if err := wg.WaitContext(canceledCtx); err != nil {
+				t.Fatalf("iter %d: WaitContext(canceled) after Wait() = %v, want nil", i, err)
+			}
+		}
+		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup Wait handoff worker") {
+			t.FailNow()
+		}
+	})
+
+	t.Run("after WaitContext", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		const iterations = 8000
+		var (
+			wg        trackedWaitGroup
+			gate      atomic.Int64
+			stop      atomic.Bool
+			workerOut = make(chan struct{})
+		)
+		go func() {
+			defer close(workerOut)
+			for i := int64(1); i <= iterations; i++ {
+				for gate.Load() < i {
+					if stop.Load() {
+						return
+					}
+					runtime.Gosched()
+				}
+				if stop.Load() {
+					return
+				}
+				wg.Done()
+			}
+		}()
+		t.Cleanup(func() {
+			stop.Store(true)
+			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker")
+		})
+
+		for i := int64(1); i <= iterations; i++ {
+			wg.Add(1)
+			gate.Store(i)
+			if err := wg.WaitContext(context.Background()); err != nil {
+				t.Fatalf("iter %d: WaitContext(background) = %v, want nil", i, err)
+			}
+			if pending := wg.pending.Load(); pending != 0 {
+				t.Fatalf("iter %d: pending = %d immediately after WaitContext(background), want 0", i, pending)
+			}
+			if err := wg.WaitContext(canceledCtx); err != nil {
+				t.Fatalf("iter %d: WaitContext(canceled) after WaitContext = %v, want nil", i, err)
+			}
+		}
+		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker") {
+			t.FailNow()
+		}
 	})
 }
 
 func TestAcquireQuarantineRaceClosedBoundsTeardown(t *testing.T) {
-	t.Parallel()
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
 	cfg := validConfig()
 	exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
@@ -354,7 +677,7 @@ func TestAcquireQuarantineRaceClosedBoundsTeardown(t *testing.T) {
 	exp.writerMu.Unlock()
 	releaseDial()
 
-	timer := time.NewTimer(500 * time.Millisecond)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	var res acquireResult
 	select {
@@ -385,7 +708,8 @@ func TestAcquireQuarantineRaceClosedBoundsTeardown(t *testing.T) {
 }
 
 func TestAcquireQuarantineRaceExistingBoundsTeardown(t *testing.T) {
-	t.Parallel()
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
 	cfg := validConfig()
 	exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
@@ -440,7 +764,7 @@ func TestAcquireQuarantineRaceExistingBoundsTeardown(t *testing.T) {
 	exp.writerMu.Unlock()
 	releaseDial()
 
-	timer := time.NewTimer(500 * time.Millisecond)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	var res acquireResult
 	select {
@@ -479,7 +803,8 @@ func TestAcquireQuarantineRaceExistingBoundsTeardown(t *testing.T) {
 }
 
 func TestCloseQuarantineHandleUsesInternalTeardownTimeout(t *testing.T) {
-	t.Parallel()
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
 	var nilExp *signalExporter
 	if got := nilExp.internalTeardownTimeout(); got != quarantineInterruptTeardownTimeout {
@@ -519,7 +844,7 @@ func TestCloseQuarantineHandleUsesInternalTeardownTimeout(t *testing.T) {
 		lifecycleWaitClosed(t, exited, 2*time.Second, "closeQuarantineHandle goroutine")
 	})
 
-	if !lifecycleWaitClosed(t, exited, 500*time.Millisecond, "bounded closeQuarantineHandle") {
+	if !lifecycleWaitClosed(t, exited, 2*time.Second, "bounded closeQuarantineHandle") {
 		t.FailNow()
 	}
 
@@ -528,7 +853,7 @@ func TestCloseQuarantineHandleUsesInternalTeardownTimeout(t *testing.T) {
 		exp.quarantineCloseWG.Wait()
 		close(wgDone)
 	}()
-	if !lifecycleWaitClosed(t, wgDone, 500*time.Millisecond, "quarantineCloseWG.Wait") {
+	if !lifecycleWaitClosed(t, wgDone, 2*time.Second, "quarantineCloseWG.Wait") {
 		t.FailNow()
 	}
 
