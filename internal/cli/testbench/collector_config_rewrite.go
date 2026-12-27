@@ -27,8 +27,11 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 )
 
-// maxCollectorConfigBytes bounds collector YAML configuration file reads,
-// matching cmd/bq-otel-backfill and internal/cli/validate.
+// maxCollectorConfigBytes bounds collector YAML configuration file reads to
+// 4 MiB, matching cmd/bq-otel-backfill and internal/cli/validate. Unlike those
+// single-read CLIs, collector mode reads the config more than once (preflight
+// validation and per-signal launch), so readCollectorConfigFile also requires a
+// regular file and rejects pipes/FIFOs that cannot be re-read.
 const maxCollectorConfigBytes = 4 << 20
 
 var collectorTableIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)

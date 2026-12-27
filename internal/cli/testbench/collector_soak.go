@@ -3900,7 +3900,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	}
 
 	resolvedCfgPath := resolveCollectorConfigPath(cfg.CollectorConfig)
-	rawYAML, err := os.ReadFile(resolvedCfgPath)
+	rawYAML, err := readCollectorConfigFile(resolvedCfgPath)
 	if err != nil {
 		return SignalResult{}, nil, fmt.Errorf("reading collector config %q: %w", cfg.CollectorConfig, err)
 	}

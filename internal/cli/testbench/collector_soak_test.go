@@ -5696,3 +5696,75 @@ func TestCollectorRuntimeHandleRestartCancelsPreScrapePollTimer(t *testing.T) {
 		t.Fatal("h.restarting remained true after canceled Restart")
 	}
 }
+
+func TestRunCollectorSingleSignalBoundedConfigRead(t *testing.T) {
+	t.Parallel()
+
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+
+	newCfg := func(cfgPath string) RunnerConfig {
+		return RunnerConfig{
+			Mode:            ModeCollector,
+			ProjectID:       "test-proj",
+			DatasetID:       "otel",
+			Location:        "US",
+			CollectorBin:    exePath,
+			CollectorConfig: cfgPath,
+			Signals:         []string{"logs"},
+			// Fail deterministically before subprocess launch if the bounded read
+			// regresses back to unbounded os.ReadFile.
+			FaultSchedule: "invalid_sentinel_never_reached",
+		}
+	}
+
+	t.Run("oversized_rejected_at_launch", func(t *testing.T) {
+		t.Parallel()
+		fakeSrv := bqfake.NewServer(t)
+		cfgPath := filepath.Join(t.TempDir(), "oversized-launch.yaml")
+		oversized := []byte(strings.Repeat("#", maxCollectorConfigBytes+1))
+		if err := os.WriteFile(cfgPath, oversized, 0o600); err != nil {
+			t.Fatalf("write oversized config: %v", err)
+		}
+
+		_, softErr, hardErr := runCollectorSingleSignalWithFake(t.Context(), newCfg(cfgPath), "logs", fakeSrv)
+		if softErr != nil {
+			t.Fatalf("softErr = %v, want nil", softErr)
+		}
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "exceeds maximum size") {
+			t.Fatalf("hardErr = %v, want substring %q", hardErr, "exceeds maximum size")
+		}
+	})
+
+	t.Run("directory_rejected_at_launch", func(t *testing.T) {
+		t.Parallel()
+		fakeSrv := bqfake.NewServer(t)
+		dir := t.TempDir()
+
+		_, softErr, hardErr := runCollectorSingleSignalWithFake(t.Context(), newCfg(dir), "logs", fakeSrv)
+		if softErr != nil {
+			t.Fatalf("softErr = %v, want nil", softErr)
+		}
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "path is a directory") {
+			t.Fatalf("hardErr = %v, want substring %q", hardErr, "path is a directory")
+		}
+	})
+
+	t.Run("non_regular_device_rejected_at_launch", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("char device /dev/null check is Unix-specific")
+		}
+		fakeSrv := bqfake.NewServer(t)
+
+		_, softErr, hardErr := runCollectorSingleSignalWithFake(t.Context(), newCfg(os.DevNull), "logs", fakeSrv)
+		if softErr != nil {
+			t.Fatalf("softErr = %v, want nil", softErr)
+		}
+		if hardErr == nil || !strings.Contains(hardErr.Error(), "not a regular file") {
+			t.Fatalf("hardErr = %v, want substring %q", hardErr, "not a regular file")
+		}
+	})
+}
