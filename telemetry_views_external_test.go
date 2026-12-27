@@ -5,7 +5,11 @@ package bigqueryexporter_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configtelemetry"
@@ -19,6 +23,32 @@ import (
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
+
+const externalTelemetryViewsShutdownTimeout = 5 * time.Second
+
+func externalTelemetryViewsShutdownWithTimeout(fn func(context.Context) error, timeout time.Duration) error {
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	err := fn(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
+}
+
+func externalTelemetryViewsShutdownCleanup(t *testing.T, desc string, fn func(context.Context) error) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := externalTelemetryViewsShutdownWithTimeout(fn, externalTelemetryViewsShutdownTimeout); errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s timed out after %v: %v", desc, externalTelemetryViewsShutdownTimeout, err)
+		}
+	})
+}
 
 func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 	const (
@@ -48,7 +78,7 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 				sdkmetric.WithReader(reader),
 				sdkmetric.WithView(bigqueryexporter.TelemetryViews(tc.level)...),
 			)
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			externalTelemetryViewsShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 			factory := bigqueryexporter.NewFactory()
 			cfg := factory.CreateDefaultConfig().(*bigqueryexporter.Config)
@@ -78,7 +108,9 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			shutDown := false
 			t.Cleanup(func() {
 				if !shutDown {
-					_ = exp.Shutdown(context.Background())
+					if err := externalTelemetryViewsShutdownWithTimeout(exp.Shutdown, externalTelemetryViewsShutdownTimeout); errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("traces exporter Shutdown timed out after %v: %v", externalTelemetryViewsShutdownTimeout, err)
+					}
 				}
 			})
 
@@ -97,7 +129,7 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			// Drain the default sending_queue before collecting metrics so the
 			// async export worker has completed its AppendRows call.
 			shutDown = true
-			if err := exp.Shutdown(ctx); err != nil {
+			if err := externalTelemetryViewsShutdownWithTimeout(exp.Shutdown, externalTelemetryViewsShutdownTimeout); err != nil {
 				t.Fatalf("Shutdown: %v", err)
 			}
 
@@ -157,4 +189,53 @@ func TestTelemetryViewsExternalFactoryAndScopeIsolation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExternalTelemetryViewsShutdownWithTimeout(t *testing.T) {
+	t.Run("returns nil when shutdown completes within timeout", func(t *testing.T) {
+		if err := externalTelemetryViewsShutdownWithTimeout(func(context.Context) error { return nil }, time.Second); err != nil {
+			t.Fatalf("externalTelemetryViewsShutdownWithTimeout = %v, want nil", err)
+		}
+	})
+
+	t.Run("returns non-timeout error before deadline expiry", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := externalTelemetryViewsShutdownWithTimeout(func(context.Context) error { return inner }, time.Second)
+		if !errors.Is(err, inner) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("externalTelemetryViewsShutdownWithTimeout = %v, want %v without DeadlineExceeded", err, inner)
+		}
+	})
+
+	t.Run("normalizes nil return after deadline expiry", func(t *testing.T) {
+		err := externalTelemetryViewsShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return nil
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("externalTelemetryViewsShutdownWithTimeout = %v, want context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("preserves deadline alongside non-timeout shutdown error", func(t *testing.T) {
+		inner := errors.New("flush failed")
+		err := externalTelemetryViewsShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			return inner
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, inner) {
+			t.Fatalf("externalTelemetryViewsShutdownWithTimeout = %v, want both DeadlineExceeded and %v", err, inner)
+		}
+	})
+
+	t.Run("returns wrapped context error without double-wrapping", func(t *testing.T) {
+		var wrapped error
+		err := externalTelemetryViewsShutdownWithTimeout(func(ctx context.Context) error {
+			<-ctx.Done()
+			wrapped = fmt.Errorf("flush: %w", ctx.Err())
+			return wrapped
+		}, 20*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, wrapped) || err.Error() != wrapped.Error() || strings.Count(err.Error(), context.DeadlineExceeded.Error()) != 1 {
+			t.Fatalf("externalTelemetryViewsShutdownWithTimeout = %v, want unwrapped %v", err, wrapped)
+		}
+	})
 }

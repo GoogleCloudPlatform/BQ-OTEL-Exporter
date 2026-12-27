@@ -122,7 +122,7 @@ func TestPermanentOffloadDropWarningLogIsContentFree(t *testing.T) {
 			core, recorded := observer.New(zap.WarnLevel)
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 			cfg := validConfig()
 			cfg.Offload.Enabled = true
@@ -229,7 +229,7 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		bqSrv := bqfake.NewServer(t)
 		reader := sdkmetric.NewManualReader()
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 		cfg := CreateDefaultConfig().(*Config)
 		cfg.Project = "my-project"
@@ -261,7 +261,7 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		if err := exp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = exp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "traces exporter Shutdown", exp.Shutdown)
 		return exp, bqSrv, reader
 	}
 
@@ -451,7 +451,7 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		bqSrv := bqfake.NewServer(t)
 		reader := sdkmetric.NewManualReader()
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 
 		cfg := CreateDefaultConfig().(*Config)
 		cfg.Project = "my-project"
@@ -483,7 +483,7 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		if err := logsExp.Start(context.Background(), componenttest.NewNopHost()); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
-		t.Cleanup(func() { _ = logsExp.Shutdown(context.Background()) })
+		rootTestShutdownCleanup(t, "logs exporter Shutdown", logsExp.Shutdown)
 
 		ld := plog.NewLogs()
 		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
