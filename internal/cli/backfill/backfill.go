@@ -1881,6 +1881,12 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 
 	var page gcsListPage
 	if err := json.Unmarshal(raw, &page); err != nil {
+		if res.lastStatusErr != nil {
+			return gcsListPage{}, fmt.Errorf(
+				"decoding the object list: %w (last HTTP error: %w)",
+				err, res.lastStatusErr,
+			)
+		}
 		return gcsListPage{}, fmt.Errorf("decoding the object list: %w", err)
 	}
 	return page, nil
@@ -1901,7 +1907,7 @@ func (s *gcsStore) Open(ctx context.Context, bucket string, obj Object) (io.Read
 // gcsAttemptResponse carries a successful 2xx response together with the
 // attempt context and metadata needed for post-header body-read diagnostics.
 // lastStatusErr holds the latest retryable raw HTTP status seen on an earlier
-// attempt of this single page request, or nil when none occurred.
+// attempt of this request, or nil when none occurred.
 type gcsAttemptResponse struct {
 	resp          *http.Response
 	ctx           context.Context
@@ -1929,8 +1935,8 @@ func (s *gcsStore) get(ctx context.Context, u string) (*http.Response, error) {
 // HTTP statuses until a 2xx response arrives or attempts are exhausted. When
 // attemptTimeout > 0, each HTTP attempt gets its own child timeout context
 // while backoff sleeps remain governed by ctx. Each call tracks the latest
-// retryable raw HTTP status locally in lastStatusErr (reset per page request)
-// and surfaces it on the returned gcsAttemptResponse so post-header body-read
+// retryable raw HTTP status locally in lastStatusErr (reset per call) and
+// surfaces it on the returned gcsAttemptResponse so post-header body-read
 // failures can report prior retryable statuses. On 2xx success, the caller
 // performs the single-attempt body read outside the retry loop under the
 // returned attempt context, and must close resp.Body and invoke cancel.
