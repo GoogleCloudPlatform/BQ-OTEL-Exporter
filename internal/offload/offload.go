@@ -221,6 +221,12 @@ func ClassifyOffloadFailure(err error) (errorCode string, permanent bool, op Err
 		case http.StatusTooManyRequests:
 			return "http_429", false, op
 		default:
+			if httpErr.StatusCode >= http.StatusMultipleChoices && httpErr.StatusCode < http.StatusBadRequest {
+				// Refused 3xx redirects from googlehttp (CheckRedirect: refuseRedirects)
+				// indicate a misconfigured or intercepting endpoint; fail fast as
+				// permanent so affected rows quarantine instead of retrying as unknown.
+				return "invalid_argument", true, op
+			}
 			if httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 {
 				return "http_4xx", true, op
 			}
