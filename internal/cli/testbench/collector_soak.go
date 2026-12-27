@@ -3074,6 +3074,12 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		idleTicks    int
 	)
 	scrapeDeadline := time.Now().Add(quiesceBudget)
+	var pollTimer *time.Timer
+	defer func() {
+		if pollTimer != nil {
+			pollTimer.Stop()
+		}
+	}()
 	for {
 		scrapeCtx, cancelScrape := context.WithTimeout(context.Background(), 2*time.Second)
 		preSample, scrapeErr = scrapeCollectorMetrics(scrapeCtx, h.metricsHTTP, oldProc.metricsAddr, h.signal, h.exporterID)
@@ -3098,10 +3104,15 @@ func (h *collectorRuntimeHandle) Restart(ctx context.Context) error {
 		if !time.Now().Before(scrapeDeadline) {
 			break
 		}
+		if pollTimer == nil {
+			pollTimer = time.NewTimer(25 * time.Millisecond)
+		} else {
+			pollTimer.Reset(25 * time.Millisecond)
+		}
 		select {
 		case <-h.procCtx.Done():
 			return h.procCtx.Err()
-		case <-time.After(25 * time.Millisecond):
+		case <-pollTimer.C:
 		}
 	}
 	if scrapeErr != nil {

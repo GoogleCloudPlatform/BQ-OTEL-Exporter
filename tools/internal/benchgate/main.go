@@ -612,11 +612,26 @@ func writeReport(w io.Writer, eval evalResult, opts options) error {
 }
 
 func appendSummary(path string, eval evalResult, opts options) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	return appendSummaryWithOpener(path, eval, opts, func(p string) (io.WriteCloser, error) {
+		return os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	})
+}
+
+func appendSummaryWithOpener(
+	path string,
+	eval evalResult,
+	opts options,
+	open func(string) (io.WriteCloser, error),
+) (err error) {
+	f, err := open(path)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}()
 
 	status := "PASS"
 	switch {

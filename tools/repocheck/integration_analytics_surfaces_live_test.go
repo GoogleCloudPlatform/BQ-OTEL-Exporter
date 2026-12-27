@@ -862,10 +862,12 @@ func (e *analyticsLiveEnv) waitForCount(ctx context.Context, t *testing.T, label
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			t.Fatalf("%s count = %d after waiting, want >= %d", label, last, want)
 		}
+		pollTimer := time.NewTimer(time.Second)
 		select {
 		case <-ctx.Done():
+			pollTimer.Stop()
 			t.Fatalf("%s aborted while waiting (last=%d, want >= %d): %v", label, last, want, ctx.Err())
-		case <-time.After(time.Second):
+		case <-pollTimer.C:
 		}
 	}
 }

@@ -314,13 +314,13 @@ func collectCollectorPathErrorSpansInLineWithContainerStateAndEnclosingMasks(lin
 		if !mayContainDiagPathOpPrefix(line[cursor:]) {
 			break
 		}
-		loc := reDiagPathOpPrefix.FindStringIndex(line[cursor:])
-		if loc == nil {
+		relStart, relEnd, ok := findNextDiagPathOpPrefix(line[cursor:])
+		if !ok {
 			break
 		}
-		op := line[cursor+loc[0] : cursor+loc[1]]
-		opStart := cursor + loc[0]
-		pathStart := cursor + loc[1]
+		op := line[cursor+relStart : cursor+relEnd]
+		opStart := cursor + relStart
+		pathStart := cursor + relEnd
 		if coveredTailStart >= 0 && opStart >= coveredTailStart && opStart < coveredTailEnd {
 			cursor = max(pathStart, coveredTailEnd)
 			continue
@@ -1069,24 +1069,15 @@ func startsWithQuotedDiagSecretPrefix(s string, escapedJSON bool) bool {
 	if startsWithNormalizedJSONQuotedSecretPrefix(s, escapedJSON) {
 		return true
 	}
-	var prefixes []*regexp.Regexp
+	if startsWithDiagCredFileQuotedPrefix(s, escapedJSON) {
+		return true
+	}
+	re := reDiagUnsupportedTypePlainPrefix
 	if escapedJSON {
-		prefixes = []*regexp.Regexp{
-			reDiagUnsupportedTypeEscapedPrefix,
-			reDiagCredFileQuotedEscapedPrefix,
-		}
-	} else {
-		prefixes = []*regexp.Regexp{
-			reDiagUnsupportedTypePlainPrefix,
-			reDiagCredFileQuotedPlainPrefix,
-		}
+		re = reDiagUnsupportedTypeEscapedPrefix
 	}
-	for _, re := range prefixes {
-		if loc := re.FindStringIndex(s); loc != nil && loc[0] == 0 {
-			return true
-		}
-	}
-	return false
+	loc := re.FindStringIndex(s)
+	return loc != nil && loc[0] == 0
 }
 
 func isValidStructuredLogLevelValue(val any) bool {
@@ -1390,7 +1381,7 @@ func hasUnsafeLogfmtFilenameOperandInSuffix(key, val string) bool {
 		return true
 	}
 	if mayContainDiagPathOpPrefix(val) {
-		if loc := reDiagPathOpPrefix.FindStringIndex(val); loc != nil && looksLikePathOrQuoteOperand(val[loc[1]:]) {
+		if _, relEnd, ok := findNextDiagPathOpPrefix(val); ok && looksLikePathOrQuoteOperand(val[relEnd:]) {
 			return true
 		}
 	}
@@ -2169,6 +2160,9 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 		prefixRe == reDiagJSONSecretEscapedPrefix ||
 		prefixRe == reDiagJSONAuthPlainPrefix ||
 		prefixRe == reDiagJSONAuthEscapedPrefix
+	useFastCredFileScanner := prefixRe == reDiagCredFileQuotedPlainPrefix ||
+		prefixRe == reDiagCredFileQuotedEscapedPrefix
+	credFileEscaped := prefixRe == reDiagCredFileQuotedEscapedPrefix
 	wantKeyKind := overlongKeyMatchSecret
 	if authHeader {
 		wantKeyKind = overlongKeyMatchAuth
@@ -2177,18 +2171,20 @@ func collectQuotedDiagSpansWithEntryKnownStateWithCacheAuthAndEnvelopes(raw stri
 		var valStart int
 		var matchedKey string
 		matchedKeyStart := -1
-		if useFastKeyScanner {
-			var ok bool
+		var ok bool
+		switch {
+		case useFastKeyScanner:
 			valStart, matchedKey, matchedKeyStart, ok = findNextJSONQuotedKeyValStartWithKey(raw, cursor, escapedJSON, wantKeyKind)
-			if !ok {
-				break
+		case useFastCredFileScanner:
+			valStart, ok = findNextDiagCredFileQuotedValStart(raw, cursor, credFileEscaped)
+		default:
+			if m := prefixRe.FindStringSubmatchIndex(raw[cursor:]); m != nil {
+				valStart = cursor + m[1]
+				ok = true
 			}
-		} else {
-			m := prefixRe.FindStringSubmatchIndex(raw[cursor:])
-			if m == nil {
-				break
-			}
-			valStart = cursor + m[1]
+		}
+		if !ok {
+			break
 		}
 		if cachedNL == -2 {
 			if nl := strings.LastIndexByte(raw[:valStart], '\n'); nl >= 0 {

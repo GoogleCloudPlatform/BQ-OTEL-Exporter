@@ -70,23 +70,25 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	fs.SetOutput(stderr)
 
 	var (
-		inputPath      = fs.String("input", "-", "Path to quarantine JSONL or JSON array file ('-' for stdin)")
-		outputPath     = fs.String("output", "-", "Path to write replayed OTLP JSONL, one JSON envelope line per exported batch ('-' for stdout)")
-		signal         = fs.String("signal", "", "Optional comma-separated signal filter ('spans', 'logs', 'metrics')")
-		errorCodes     = fs.String("error-code", "", "Optional comma-separated error_code filter (for example, 'OVERSIZE_ROW,ROW_ERROR')")
-		sinceStr       = fs.String("since", "", "Optional inclusive lower bound on ingest_time (RFC3339)")
-		untilStr       = fs.String("until", "", "Optional inclusive upper bound on ingest_time (RFC3339)")
-		fetchGCS       = fs.Bool("fetch-gcs", false, "Fetch offloaded payload_ref objects from gs:// when raw_payload is empty")
-		dryRun         = fs.Bool("dry-run", false, "Validate and count matching records without emitting output")
-		bqProject      = fs.String("bq-project", "", "Read rows straight from BigQuery instead of -input: the project that holds -bq-dataset and runs the query job")
-		bqDataset      = fs.String("bq-dataset", "", "BigQuery dataset that holds the quarantine table (with -bq-project)")
-		bqTable        = fs.String("bq-table", quarantinereplay.DefaultQuarantineTable, "BigQuery quarantine table (with -bq-project and -bq-dataset)")
-		bqLocation     = fs.String("bq-location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
-		otlpEndpoint   = fs.String("otlp-endpoint", "", "Send replayed batches to this OTLP receiver instead of -output (e.g. 'http://localhost:4318' for -otlp-protocol=http or 'https://collector.example.com:4317' for -otlp-protocol=grpc)")
-		otlpProtocol   = fs.String("otlp-protocol", quarantinereplay.OTLPProtocolHTTP, "OTLP transport protocol for -otlp-endpoint: 'http' (binary protobuf over HTTP) or 'grpc' (OTLP/gRPC)")
-		batchSize      = fs.Int("batch-size", quarantinereplay.DefaultBatchSize, "Maximum contiguous same-signal records coalesced per export batch (1..10000)")
-		rateLimit      = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
-		checkpointPath = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
+		inputPath         = fs.String("input", "-", "Path to quarantine JSONL or JSON array file ('-' for stdin)")
+		outputPath        = fs.String("output", "-", "Path to write replayed OTLP JSONL, one JSON envelope line per exported batch ('-' for stdout)")
+		signal            = fs.String("signal", "", "Optional comma-separated signal filter ('spans', 'logs', 'metrics')")
+		errorCodes        = fs.String("error-code", "", "Optional comma-separated error_code filter (for example, 'OVERSIZE_ROW,ROW_ERROR')")
+		sinceStr          = fs.String("since", "", "Optional inclusive lower bound on ingest_time (RFC3339)")
+		untilStr          = fs.String("until", "", "Optional inclusive upper bound on ingest_time (RFC3339)")
+		fetchGCS          = fs.Bool("fetch-gcs", false, "Fetch offloaded payload_ref objects from gs:// when raw_payload is empty")
+		gcsMaxObjectBytes = fs.Int64("gcs-max-object-bytes", quarantinereplay.DefaultGCSObjectMaxBytes, "Maximum GCS object size in bytes fetched by -fetch-gcs (must be > 0 and < math.MaxInt64)")
+		gcsFetchTimeout   = fs.Duration("gcs-fetch-timeout", quarantinereplay.DefaultGCSObjectFetchTimeout, "Per-object timeout for GCS downloads performed by -fetch-gcs (must be > 0)")
+		dryRun            = fs.Bool("dry-run", false, "Validate and count matching records without emitting output")
+		bqProject         = fs.String("bq-project", "", "Read rows straight from BigQuery instead of -input: the project that holds -bq-dataset and runs the query job")
+		bqDataset         = fs.String("bq-dataset", "", "BigQuery dataset that holds the quarantine table (with -bq-project)")
+		bqTable           = fs.String("bq-table", quarantinereplay.DefaultQuarantineTable, "BigQuery quarantine table (with -bq-project and -bq-dataset)")
+		bqLocation        = fs.String("bq-location", "", "BigQuery dataset/job location (optional; auto-detected from dataset metadata when empty)")
+		otlpEndpoint      = fs.String("otlp-endpoint", "", "Send replayed batches to this OTLP receiver instead of -output (e.g. 'http://localhost:4318' for -otlp-protocol=http or 'https://collector.example.com:4317' for -otlp-protocol=grpc)")
+		otlpProtocol      = fs.String("otlp-protocol", quarantinereplay.OTLPProtocolHTTP, "OTLP transport protocol for -otlp-endpoint: 'http' (binary protobuf over HTTP) or 'grpc' (OTLP/gRPC)")
+		batchSize         = fs.Int("batch-size", quarantinereplay.DefaultBatchSize, "Maximum contiguous same-signal records coalesced per export batch (1..10000)")
+		rateLimit         = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
+		checkpointPath    = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
 	)
 	var (
 		otlpCAFile      = fs.String("otlp-ca-file", "", "PEM bundle of CA certificates that verifies a TLS -otlp-endpoint (https:// or gRPC host:port) instead of the system roots")
@@ -166,6 +168,14 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return usage("-dry-run cannot be combined with -otlp-endpoint")
 	case *checkpointPath != "" && *dryRun:
 		return usage("-dry-run cannot be combined with -checkpoint-file: it would record records as handled without replaying them")
+	case !*fetchGCS && set["gcs-max-object-bytes"]:
+		return usage("-gcs-max-object-bytes needs -fetch-gcs")
+	case !*fetchGCS && set["gcs-fetch-timeout"]:
+		return usage("-gcs-fetch-timeout needs -fetch-gcs")
+	case *gcsMaxObjectBytes <= 0 || *gcsMaxObjectBytes == math.MaxInt64:
+		return usage("invalid -gcs-max-object-bytes %d: want a positive integer less than math.MaxInt64", *gcsMaxObjectBytes)
+	case *gcsFetchTimeout <= 0:
+		return usage("invalid -gcs-fetch-timeout %s: want a positive duration", *gcsFetchTimeout)
 	case *batchSize < 1 || *batchSize > quarantinereplay.MaxBatchSize:
 		return usage("invalid -batch-size %d: want an integer between 1 and %d", *batchSize, quarantinereplay.MaxBatchSize)
 	case *rateLimit < 0 || math.IsNaN(*rateLimit) || math.IsInf(*rateLimit, 0):
@@ -271,7 +281,14 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 			return 1
 		}
 		defer closeStorageAuth()
-		fetcher, cleanup, err := quarantinereplay.NewGCSObjectFetcher(ctx, storageOpts...)
+		fetcher, cleanup, err := quarantinereplay.NewGCSObjectFetcherWithOptions(
+			ctx,
+			quarantinereplay.GCSObjectFetcherOptions{
+				MaxObjectBytes: *gcsMaxObjectBytes,
+				FetchTimeout:   *gcsFetchTimeout,
+			},
+			storageOpts...,
+		)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "initializing GCS object fetcher: %v\n", err)
 			return 1

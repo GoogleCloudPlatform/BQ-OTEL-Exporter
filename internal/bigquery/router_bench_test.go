@@ -82,8 +82,10 @@ func (w *churnTrackingWriter) CloseContext(ctx context.Context) error {
 		w.closedWhileIn.Store(true)
 	}
 	if w.closeDelay > 0 {
+		delayTimer := time.NewTimer(w.closeDelay)
+		defer delayTimer.Stop()
 		select {
-		case <-time.After(w.closeDelay):
+		case <-delayTimer.C:
 		case <-ctx.Done():
 		}
 	}
@@ -200,7 +202,7 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 	t.Cleanup(func() {
 		server.Stop()
 		_ = lis.Close()
-		<-served
+		drainWriterSignal(t, served, "bufconn gRPC server shutdown")
 	})
 
 	var (
@@ -283,7 +285,9 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 	// LIFO cleanup ensures the router and its janitor stop before server.Stop()
 	// even if an assertion fails mid-test.
 	t.Cleanup(func() {
-		_ = r.Close()
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelClose()
+		_ = r.CloseContext(closeCtx)
 	})
 
 	keys := make([]DestinationKey, totalTenants)
@@ -312,23 +316,30 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 
 	var (
 		appendedCount atomic.Int64
-		errOnce       sync.Once
-		firstErr      error
+		firstErr      atomic.Pointer[error]
 		wg            sync.WaitGroup
+		wgDone        bool
 	)
 	appendCtx, cancelAppend := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancelAppend()
+	defer func() {
+		cancelAppend()
+		if !wgDone {
+			drainWriterWaitGroup(t, &wg, "client teardown churn workers")
+		}
+	}()
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for dest := range jobs {
+				if appendCtx.Err() != nil {
+					return
+				}
 				out := r.Append(appendCtx, dest, rows)
 				if out.Err != nil || out.AcknowledgedRows != len(rows) {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
-							dest.TableID(), out, len(rows))
-					})
+					err := fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
+						dest.TableID(), out, len(rows))
+					firstErr.CompareAndSwap(nil, &err)
 					continue
 				}
 				appendedCount.Add(1)
@@ -337,9 +348,19 @@ func runDynamicRoutingClientTeardownChurn(t *testing.T) {
 			}
 		}()
 	}
-	wg.Wait()
+	joined := drainWriterWaitGroupTimeout(t, &wg, 35*time.Second, "client teardown churn workers")
+	if joined {
+		wgDone = true
+	} else {
+		cancelAppend()
+	}
 
-	require.NoError(t, firstErr)
+	if errPtr := firstErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+	if !joined {
+		t.FailNow()
+	}
 	assert.Equal(t, int64(totalJobs), appendedCount.Load(), "every client-backed churn append must succeed")
 	assert.LessOrEqual(t, maxObservedLen.Load(), int64(maxDestinations),
 		"Router.Len must never exceed max_destinations")
@@ -494,6 +515,11 @@ func runDynamicRoutingChurnCase(t *testing.T, cfg churnCaseConfig) {
 			}
 		},
 	})
+	t.Cleanup(func() {
+		closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelClose()
+		_ = r.CloseContext(closeCtx)
+	})
 
 	keys := make([]DestinationKey, cfg.totalTenants)
 	for i := range cfg.totalTenants {
@@ -521,23 +547,30 @@ func runDynamicRoutingChurnCase(t *testing.T, cfg churnCaseConfig) {
 
 	var (
 		appendedCount atomic.Int64
-		errOnce       sync.Once
-		firstErr      error
+		firstErr      atomic.Pointer[error]
 		wg            sync.WaitGroup
+		wgDone        bool
 	)
 	ctx, cancelAppend := context.WithTimeout(context.Background(), cfg.appendTimeout)
-	defer cancelAppend()
+	defer func() {
+		cancelAppend()
+		if !wgDone {
+			drainWriterWaitGroup(t, &wg, "dynamic routing churn workers")
+		}
+	}()
 	for range cfg.workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for dest := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
 				out := r.Append(ctx, dest, rows)
 				if out.Err != nil || out.AcknowledgedRows != len(rows) {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
-							dest.TableID(), out, len(rows))
-					})
+					err := fmt.Errorf("Append(%s) = %+v, want %d acked rows and nil err",
+						dest.TableID(), out, len(rows))
+					firstErr.CompareAndSwap(nil, &err)
 					continue
 				}
 				appendedCount.Add(1)
@@ -546,9 +579,19 @@ func runDynamicRoutingChurnCase(t *testing.T, cfg churnCaseConfig) {
 			}
 		}()
 	}
-	wg.Wait()
+	joined := drainWriterWaitGroupTimeout(t, &wg, cfg.appendTimeout+5*time.Second, "dynamic routing churn workers")
+	if joined {
+		wgDone = true
+	} else {
+		cancelAppend()
+	}
 
-	require.NoError(t, firstErr)
+	if errPtr := firstErr.Load(); errPtr != nil {
+		require.NoError(t, *errPtr)
+	}
+	if !joined {
+		t.FailNow()
+	}
 	assert.Equal(t, int64(totalJobs), appendedCount.Load(), "every churn append must succeed")
 	assert.LessOrEqual(t, maxObservedStreams.Load(), int64(maxStreamCap),
 		"ActiveStreamCount must never exceed max_destinations * stream_pool_size")
@@ -632,7 +675,11 @@ func BenchmarkDynamicRoutingAppend(b *testing.B) {
 					TraceID:    "bq-otel-bench",
 				}
 			})
-			b.Cleanup(func() { _ = r.Close() })
+			b.Cleanup(func() {
+				closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancelClose()
+				_ = r.CloseContext(closeCtx)
+			})
 
 			// Pre-warm resident pools so steady-state hit overhead is isolated;
 			// oversubscribed pools (128 > 64) warm the initial 64 slots so the
@@ -659,8 +706,10 @@ func BenchmarkDynamicRoutingAppend(b *testing.B) {
 			if got := r.ActiveStreamCount(); got > maxDestinations*poolSize {
 				b.Fatalf("ActiveStreamCount() = %d, want <= %d", got, maxDestinations*poolSize)
 			}
-			if err := r.Close(); err != nil {
-				b.Fatalf("Router.Close(): %v", err)
+			closeCtx, cancelClose := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelClose()
+			if err := r.CloseContext(closeCtx); err != nil {
+				b.Fatalf("Router.CloseContext(): %v", err)
 			}
 		})
 	}

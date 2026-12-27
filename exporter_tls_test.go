@@ -58,6 +58,84 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
+const tlsTestWaitTimeout = 5 * time.Second
+
+func tlsTestShutdownChecked(t *testing.T, exp interface{ shutdown(context.Context) error }, requireNoErr bool) {
+	t.Helper()
+	shutCtx, cancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+	defer cancel()
+	err := exp.shutdown(shutCtx)
+	if err == nil && shutCtx.Err() != nil {
+		err = shutCtx.Err()
+	}
+	if requireNoErr {
+		if err != nil {
+			t.Fatalf("exporter shutdown failed: %v", err)
+		}
+	} else if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdown timed out after %v: %v", tlsTestWaitTimeout, err)
+	}
+}
+
+func tlsTestShutdownStatusChecked(t *testing.T, exp interface {
+	shutdownStatus(context.Context, bool) error
+}, report bool) {
+	t.Helper()
+	shutCtx, cancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+	defer cancel()
+	err := exp.shutdownStatus(shutCtx, report)
+	if err == nil && shutCtx.Err() != nil {
+		err = shutCtx.Err()
+	}
+	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdownStatus timed out after %v: %v", tlsTestWaitTimeout, err)
+	}
+}
+
+func tlsTestWaitUntil(maxWait, interval time.Duration, cond func() bool) bool {
+	if cond() {
+		return true
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return true
+			}
+		case <-timer.C:
+			return cond()
+		}
+	}
+}
+
+func tlsTestStopGRPCServer(t *testing.T, gs *grpc.Server) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		gs.GracefulStop()
+	}()
+	timer := time.NewTimer(tlsTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		gs.Stop()
+		forceTimer := time.NewTimer(tlsTestWaitTimeout)
+		defer forceTimer.Stop()
+		select {
+		case <-done:
+			t.Errorf("gRPC server GracefulStop timed out after %v; forced Stop succeeded", tlsTestWaitTimeout)
+		case <-forceTimer.C:
+			t.Errorf("gRPC server GracefulStop timed out after %v and remained wedged for %v after forced Stop", tlsTestWaitTimeout, tlsTestWaitTimeout)
+		}
+	}
+}
+
 // hermeticGRPCResolverRecorder intercepts gRPC's dns:/// and passthrough:///
 // resolvers for client-construction tests targeting non-loopback hostnames so
 // DialPool never spawns background net.(*Resolver).lookupIPAddr /
@@ -415,29 +493,15 @@ func (c *countingServerCreds) Clone() grpccreds.TransportCredentials {
 }
 
 func waitForHandshakeErr(rec *tlsRecordingWriteServer, maxWait time.Duration) bool {
-	deadline := time.Now().Add(maxWait)
-	for {
-		if rec.handshakeErrs.Load() > 0 {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	return tlsTestWaitUntil(maxWait, 5*time.Millisecond, func() bool {
+		return rec.handshakeErrs.Load() > 0
+	})
 }
 
 func waitForRemoteTLSAlert(rec *tlsRecordingWriteServer, maxWait time.Duration) bool {
-	deadline := time.Now().Add(maxWait)
-	for {
-		if rec.remoteAlertErrs.Load() > 0 {
-			return true
-		}
-		if time.Now().After(deadline) {
-			return false
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	return tlsTestWaitUntil(maxWait, 5*time.Millisecond, func() bool {
+		return rec.remoteAlertErrs.Load() > 0
+	})
 }
 
 func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsRecordingWriteServer) {
@@ -447,7 +511,7 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 		t.Fatal(err)
 	}
 	rec := &tlsRecordingWriteServer{}
-	var srvOpts []grpc.ServerOption
+	srvOpts := []grpc.ServerOption{grpc.ConnectionTimeout(tlsTestWaitTimeout)}
 	if tlsCfg != nil {
 		srvOpts = append(srvOpts, grpc.Creds(&countingServerCreds{
 			TransportCredentials: grpccreds.NewTLS(tlsCfg),
@@ -457,10 +521,21 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 	}
 	gs := grpc.NewServer(srvOpts...)
 	storagepb.RegisterBigQueryWriteServer(gs, rec)
-	go func() { _ = gs.Serve(lis) }()
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = gs.Serve(lis)
+	}()
 	t.Cleanup(func() {
-		gs.GracefulStop()
+		tlsTestStopGRPCServer(t, gs)
 		_ = lis.Close()
+		timer := time.NewTimer(tlsTestWaitTimeout)
+		defer timer.Stop()
+		select {
+		case <-serveDone:
+		case <-timer.C:
+			t.Errorf("gRPC server Serve goroutine did not exit within %v after stop", tlsTestWaitTimeout)
+		}
 	})
 	return lis.Addr().String(), rec
 }
@@ -502,7 +577,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		pushErr := e.pushTraceData(ctx, newTestTraces(1))
 		cancel()
-		_ = e.shutdown(context.Background())
+		tlsTestShutdownChecked(t, e, false)
 
 		if pushErr == nil {
 			t.Fatal("gRPC pushTraceData() without endpoint.tls unexpectedly succeeded")
@@ -567,7 +642,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 			if err := e.start(context.Background(), nil); err != nil {
 				t.Fatalf("start() error = %v", err)
 			}
-			defer func() { _ = e.shutdown(context.Background()) }()
+			defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -642,7 +717,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := e.start(context.Background(), nil); err != nil {
 			t.Fatalf("start() error = %v", err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		// Send one valid span (primary stream) and one oversized-value span (quarantine stream).
 		td := newTestTraces(2)
@@ -707,7 +782,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := e.start(context.Background(), nil); err != nil {
 			t.Fatalf("start() error = %v", err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -781,7 +856,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		badCtx, badCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		badErr := badExp.pushTraceData(badCtx, newTestTraces(1))
 		badCancel()
-		_ = badExp.shutdown(context.Background())
+		tlsTestShutdownChecked(t, badExp, false)
 		if badErr == nil {
 			t.Fatal("pushTraceData() without server_name_override unexpectedly succeeded")
 		}
@@ -834,7 +909,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := okExp.start(context.Background(), nil); err != nil {
 			t.Fatalf("start(with SNI) error = %v", err)
 		}
-		defer func() { _ = okExp.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, okExp, false) }()
 		okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer okCancel()
 		if err := okExp.pushTraceData(okCtx, newTestTraces(1)); err != nil {
@@ -915,7 +990,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		badCtx, badCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		badErr := badExp.pushTraceData(badCtx, newTestTraces(1))
 		badCancel()
-		_ = badExp.shutdown(context.Background())
+		tlsTestShutdownChecked(t, badExp, false)
 		if badErr == nil {
 			t.Fatal("pushTraceData() against TLS 1.2-only server with min_version 1.3 unexpectedly succeeded")
 		}
@@ -953,7 +1028,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := okExp.start(context.Background(), nil); err != nil {
 			t.Fatalf("start(TLS 1.3 server) error = %v", err)
 		}
-		defer func() { _ = okExp.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, okExp, false) }()
 		okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer okCancel()
 		if err := okExp.pushTraceData(okCtx, newTestTraces(1)); err != nil {
@@ -997,7 +1072,7 @@ func TestEndpointTLS_GRPCStorageWriteCustomCAAndMTLS(t *testing.T) {
 		if err := e.start(context.Background(), nil); err != nil {
 			t.Fatalf("start() error = %v", err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := e.pushTraceData(ctx, newTestTraces(1)); err != nil {
@@ -1210,7 +1285,7 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 			t.Fatalf("start() error = %v", err)
 		}
 		e.client = nil
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		e.writer = &fakeAppender{outcome: bqi.AppendOutcome{AcknowledgedRows: 1}}
 		td := newTestTraces(1)
@@ -1256,7 +1331,7 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("z", 256))
 		if err := e.pushTraceData(context.Background(), td); err != nil {
-			_ = e.shutdown(context.Background())
+			tlsTestShutdownChecked(t, e, false)
 			t.Fatalf("pushTraceData() with mTLS offload error = %v", err)
 		}
 		select {
@@ -1264,9 +1339,7 @@ func TestEndpointTLS_HTTPSGCSOffloadCustomCAAndMTLS(t *testing.T) {
 			t.Fatal("pooled GCS TLS connection closed before e.shutdown()")
 		default:
 		}
-		if err := e.shutdown(context.Background()); err != nil {
-			t.Fatalf("shutdown() error = %v", err)
-		}
+		tlsTestShutdownChecked(t, e, true)
 		if hits.Load() != 1 {
 			t.Fatalf("GCS mTLS server hits = %d, want 1", hits.Load())
 		}
@@ -1446,7 +1519,7 @@ func TestEndpointTLS_RuntimeGuardWithoutValidate(t *testing.T) {
 			t.Fatalf("start() error = %v", err)
 		}
 		e.client = nil
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		var foundWarn bool
 		for _, entry := range logs.All() {
@@ -1612,7 +1685,7 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 	if err := admin.Close(); err != nil {
 		t.Fatalf("admin.Close() error = %v", err)
 	}
-	_ = e.shutdownStatus(context.Background(), false)
+	tlsTestShutdownStatusChecked(t, e, false)
 	if restHits.Load() != 1 {
 		t.Fatalf("BigQuery REST hits = %d, want 1", restHits.Load())
 	}
@@ -1631,7 +1704,7 @@ func TestEndpointTLS_AmbientClientCertPreserved(t *testing.T) {
 	if err := e.start(context.Background(), nil); err != nil {
 		t.Fatalf("start() with CA-only endpoint.tls + ambient cert error = %v", err)
 	}
-	defer func() { _ = e.shutdown(context.Background()) }()
+	defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1868,16 +1941,18 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
 	callMetadata := func(t *testing.T) string {
 		t.Helper()
-		metaOpts, err := e.metadataClientOptions(context.Background())
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+		defer rpcCancel()
+		metaOpts, err := e.metadataClientOptions(rpcCtx)
 		if err != nil {
 			t.Fatalf("metadataClientOptions() error = %v", err)
 		}
-		admin, err := newDestinationAdmin(context.Background(), cfg.Project, cfg.Dataset, metaOpts...)
+		admin, err := newDestinationAdmin(rpcCtx, cfg.Project, cfg.Dataset, metaOpts...)
 		if err != nil {
 			t.Fatalf("newDestinationAdmin() error = %v", err)
 		}
 		defer func() { _ = admin.Close() }()
-		if _, err := admin.DatasetMetadata(context.Background()); err != nil {
+		if _, err := admin.DatasetMetadata(rpcCtx); err != nil {
 			t.Fatalf("DatasetMetadata() error = %v", err)
 		}
 		got, _ := peerCN.Load().(string)
@@ -1885,20 +1960,22 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	}
 	callGRPCWrite := func(t *testing.T) string {
 		t.Helper()
+		rpcCtx, rpcCancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
+		defer rpcCancel()
 		rec.mu.Lock()
 		rec.peerCNs = nil
 		rec.mu.Unlock()
-		opts, err := e.writerClientOptions(context.Background())
+		opts, err := e.writerClientOptions(rpcCtx)
 		if err != nil {
 			t.Fatalf("writerClientOptions() error = %v", err)
 		}
-		client, err := managedwriter.NewClient(context.Background(), cfg.Project, opts...)
+		client, err := managedwriter.NewClient(rpcCtx, cfg.Project, opts...)
 		if err != nil {
 			t.Fatalf("managedwriter.NewClient() error = %v", err)
 		}
 		defer func() { _ = client.Close() }()
 		stream, err := client.NewManagedStream(
-			context.Background(),
+			rpcCtx,
 			managedwriter.WithDestinationTable(managedwriter.TableParentFromParts(cfg.Project, cfg.Dataset, cfg.Traces.Table)),
 			managedwriter.WithSchemaDescriptor(enc.Descriptor()),
 		)
@@ -1906,11 +1983,11 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 			t.Fatalf("NewManagedStream() error = %v", err)
 		}
 		defer func() { _ = stream.Close() }()
-		res, err := stream.AppendRows(context.Background(), [][]byte{{}})
+		res, err := stream.AppendRows(rpcCtx, [][]byte{{}})
 		if err != nil {
 			t.Fatalf("AppendRows() error = %v", err)
 		}
-		if _, err := res.GetResult(context.Background()); err != nil {
+		if _, err := res.GetResult(rpcCtx); err != nil {
 			t.Fatalf("AppendRows GetResult() error = %v", err)
 		}
 		rec.mu.Lock()
@@ -1937,18 +2014,15 @@ func TestEndpointTLS_ClientCertReloadInterval(t *testing.T) {
 	}
 
 	var gotRESTV2, gotGRPCV2 string
-	for range 10 {
-		time.Sleep(120 * time.Millisecond)
+	tlsTestWaitUntil(2*time.Second, 50*time.Millisecond, func() bool {
 		if gotRESTV2 != cnV2 {
 			gotRESTV2 = callMetadata(t)
 		}
 		if gotGRPCV2 != cnV2 {
 			gotGRPCV2 = callGRPCWrite(t)
 		}
-		if gotRESTV2 == cnV2 && gotGRPCV2 == cnV2 {
-			break
-		}
-	}
+		return gotRESTV2 == cnV2 && gotGRPCV2 == cnV2
+	})
 	if gotRESTV2 != cnV2 {
 		t.Fatalf("post-rotation REST handshake peer CN = %q, want %q after reload_interval", gotRESTV2, cnV2)
 	}
@@ -2329,7 +2403,7 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		if err := e.start(ctx, nil); err != nil {
 			t.Fatalf("e.start() failed under %s: %v", mode, err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("a", 256))
@@ -2408,7 +2482,7 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		if err := e.start(ctx, nil); err != nil {
 			t.Fatalf("e.start() without auth failed under %s: %v", mode, err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("b", 256))
@@ -2458,7 +2532,7 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
-		defer func() { _ = e.shutdownStatus(context.Background(), false) }()
+		defer func() { tlsTestShutdownStatusChecked(t, e, false) }()
 
 		metaOpts, err := e.metadataClientOptions(ctx)
 		if err != nil {
@@ -2539,7 +2613,7 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		if err := e.start(ctx, nil); err != nil {
 			t.Fatalf("e.start() with ADC failed under %s: %v", mode, err)
 		}
-		defer func() { _ = e.shutdown(context.Background()) }()
+		defer func() { tlsTestShutdownChecked(t, e, false) }()
 
 		td := newTestTraces(1)
 		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("c", 256))
@@ -2605,7 +2679,7 @@ func TestEndpointTLS_ExporterStartExplicitCertIgnoresBrokenAmbientConfig(t *test
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
-		defer func() { _ = e.shutdownStatus(context.Background(), false) }()
+		defer func() { tlsTestShutdownStatusChecked(t, e, false) }()
 
 		metaOpts, err := e.metadataClientOptions(ctx)
 		if err != nil {
@@ -2738,7 +2812,7 @@ func TestEndpointTLS_ExplicitCertPinnedDefaultEndpoints(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			e.lifetimeCtx, e.lifetimeCancel = ctx, cancel
-			defer func() { _ = e.shutdownStatus(context.Background(), false) }()
+			defer func() { tlsTestShutdownStatusChecked(t, e, false) }()
 
 			metaOpts, err := e.metadataClientOptions(ctx)
 			if err != nil {
@@ -2978,7 +3052,7 @@ func TestEndpointTLS_WithoutAuthenticationIgnoresADCAndBrokenAmbientConfig(t *te
 	if err := e.start(ctx, nil); err != nil {
 		t.Fatalf("e.start() error = %v", err)
 	}
-	defer func() { _ = e.shutdown(context.Background()) }()
+	defer func() { tlsTestShutdownChecked(t, e, false) }()
 	td := newTestTraces(1)
 	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("large.payload", strings.Repeat("d", 256))
 	if err := e.pushTraceData(ctx, td); err != nil {

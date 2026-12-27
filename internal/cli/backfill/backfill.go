@@ -60,6 +60,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/auth/credentials"
@@ -116,6 +117,19 @@ const (
 
 	gcsReadOnlyScope   = "https://www.googleapis.com/auth/devstorage.read_only"
 	defaultGCSEndpoint = "https://storage.googleapis.com"
+
+	// defaultSinkCloseTimeout bounds writer teardown in openSinks so a stalled
+	// Storage Write API close cannot hang process shutdown indefinitely.
+	defaultSinkCloseTimeout = 30 * time.Second
+
+	// defaultGCSListMaxResponseBytes caps one Cloud Storage object-list JSON
+	// page so a malformed or hostile response cannot exhaust memory.
+	defaultGCSListMaxResponseBytes = 16 << 20
+
+	// defaultGCSListPageTimeout bounds one Cloud Storage object-list page
+	// request and body read. It is scoped to List so streaming Open downloads
+	// remain governed by the caller's context.
+	defaultGCSListPageTimeout = 60 * time.Second
 
 	// maxListedFailures caps Report.Failures; Report.FailureCount keeps
 	// the total.
@@ -862,6 +876,78 @@ type sink struct {
 // observe the client options openSinks passes.
 var newWriteClient = managedwriter.NewClient
 
+// sinkCloseTimeout bounds how long openSinks teardown waits for Storage Write
+// API writers to close before canceling lifetimeCtx and closing the shared
+// client. Tests override it to keep timeout tests fast.
+var sinkCloseTimeout = defaultSinkCloseTimeout
+
+type sinkCloser interface {
+	CloseContext(context.Context) error
+}
+
+// closeSinksWithTimeout shuts all sink writers down concurrently under one
+// shared teardown deadline. When any writer times out, lifetimeCtx is canceled
+// before clientClose so hung gRPC streams abort cleanly; otherwise clientClose
+// runs first to preserve graceful shutdown order. closeCreds always runs last.
+func closeSinksWithTimeout(closers []sinkCloser, clientClose func() error, cancel context.CancelFunc, closeCreds func(), timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = defaultSinkCloseTimeout
+	}
+	var cancelOnce sync.Once
+	runCancel := func() {
+		if cancel != nil {
+			cancelOnce.Do(cancel)
+		}
+	}
+
+	var nonNil []sinkCloser
+	for _, c := range closers {
+		if c != nil {
+			nonNil = append(nonNil, c)
+		}
+	}
+
+	timedOut := false
+	if len(nonNil) > 0 {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), timeout)
+		defer closeCancel()
+
+		stopCancel := context.AfterFunc(closeCtx, runCancel)
+
+		var (
+			wg        sync.WaitGroup
+			anyTimedO atomic.Bool
+		)
+		for _, closer := range nonNil {
+			wg.Add(1)
+			go func(c sinkCloser) {
+				defer wg.Done()
+				if err := c.CloseContext(closeCtx); err != nil && errors.Is(err, context.DeadlineExceeded) {
+					anyTimedO.Store(true)
+				}
+			}(closer)
+		}
+		wg.Wait()
+		stopCancel()
+		timedOut = anyTimedO.Load() || closeCtx.Err() != nil
+	}
+
+	if timedOut {
+		runCancel()
+		if clientClose != nil {
+			_ = clientClose()
+		}
+	} else {
+		if clientClose != nil {
+			_ = clientClose()
+		}
+		runCancel()
+	}
+	if closeCreds != nil {
+		closeCreds()
+	}
+}
+
 func backfillClientAgent() string {
 	return clientinfo.Agent(writeTraceID, "")
 }
@@ -943,12 +1029,13 @@ func openSinks(cfg Config) (map[string]*sink, func(), error) {
 	}
 	sinks := map[string]*sink{}
 	closeAll := func() {
+		closers := make([]sinkCloser, 0, len(sinks))
 		for _, s := range sinks {
-			_ = s.writer.Close()
+			if s != nil && s.writer != nil {
+				closers = append(closers, s.writer)
+			}
 		}
-		_ = client.Close()
-		cancel()
-		closeCreds()
+		closeSinksWithTimeout(closers, client.Close, cancel, closeCreds, sinkCloseTimeout)
 	}
 	contract := cfg.tableContract()
 	for _, signal := range cfg.signals() {
@@ -1635,12 +1722,23 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // gcsStore is an ObjectStore over the Cloud Storage JSON API.
 type gcsStore struct {
-	client     *http.Client
-	baseURL    string
-	cleanup    func()
-	attempts   int
-	backoff    time.Duration
-	maxBackoff time.Duration
+	client               *http.Client
+	baseURL              string
+	cleanup              func()
+	attempts             int
+	backoff              time.Duration
+	maxBackoff           time.Duration
+	listMaxResponseBytes int64
+	listPageTimeout      time.Duration
+}
+
+type gcsListPage struct {
+	Items []struct {
+		Name       string `json:"name"`
+		Generation string `json:"generation"`
+		Size       string `json:"size"`
+	} `json:"items"`
+	NextPageToken string `json:"nextPageToken"`
 }
 
 func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (*gcsStore, error) {
@@ -1659,12 +1757,14 @@ func newGCSStore(ctx context.Context, cfg Config, opts ...option.ClientOption) (
 		base = "https://" + base
 	}
 	return &gcsStore{
-		client:     client,
-		baseURL:    base,
-		cleanup:    cleanup,
-		attempts:   cfg.MaxAttempts,
-		backoff:    cfg.RetryBackoff,
-		maxBackoff: cfg.RetryMaxBackoff,
+		client:               client,
+		baseURL:              base,
+		cleanup:              cleanup,
+		attempts:             cfg.MaxAttempts,
+		backoff:              cfg.RetryBackoff,
+		maxBackoff:           cfg.RetryMaxBackoff,
+		listMaxResponseBytes: defaultGCSListMaxResponseBytes,
+		listPageTimeout:      defaultGCSListPageTimeout,
 	}, nil
 }
 
@@ -1690,33 +1790,26 @@ func (s *gcsStore) close() {
 	s.cleanup()
 }
 
+func (s *gcsStore) maxListResponseBytes() int64 {
+	if s.listMaxResponseBytes > 0 {
+		return s.listMaxResponseBytes
+	}
+	return defaultGCSListMaxResponseBytes
+}
+
+func (s *gcsStore) pageListTimeout() time.Duration {
+	if s.listPageTimeout > 0 {
+		return s.listPageTimeout
+	}
+	return defaultGCSListPageTimeout
+}
+
 func (s *gcsStore) List(ctx context.Context, bucket, prefix string, fn func(Object) error) error {
 	token := ""
 	for {
-		q := url.Values{}
-		q.Set("fields", "items(name,generation,size),nextPageToken")
-		if prefix != "" {
-			q.Set("prefix", prefix)
-		}
-		if token != "" {
-			q.Set("pageToken", token)
-		}
-		resp, err := s.get(ctx, fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode()))
+		page, err := s.listPage(ctx, bucket, prefix, token)
 		if err != nil {
 			return err
-		}
-		var page struct {
-			Items []struct {
-				Name       string `json:"name"`
-				Generation string `json:"generation"`
-				Size       string `json:"size"`
-			} `json:"items"`
-			NextPageToken string `json:"nextPageToken"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&page)
-		_ = resp.Body.Close()
-		if err != nil {
-			return fmt.Errorf("decoding the object list: %w", err)
 		}
 		for _, it := range page.Items {
 			size, _ := strconv.ParseInt(it.Size, 10, 64)
@@ -1729,6 +1822,43 @@ func (s *gcsStore) List(ctx context.Context, bucket, prefix string, fn func(Obje
 		}
 		token = page.NextPageToken
 	}
+}
+
+func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (gcsListPage, error) {
+	pageCtx, cancel := context.WithTimeout(ctx, s.pageListTimeout())
+	defer cancel()
+
+	q := url.Values{}
+	q.Set("fields", "items(name,generation,size),nextPageToken")
+	if prefix != "" {
+		q.Set("prefix", prefix)
+	}
+	if token != "" {
+		q.Set("pageToken", token)
+	}
+	resp, err := s.get(pageCtx, fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode()))
+	if err != nil {
+		return gcsListPage{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	maxBytes := s.maxListResponseBytes()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		if perr := pageCtx.Err(); perr != nil {
+			return gcsListPage{}, fmt.Errorf("reading the object list: %w", perr)
+		}
+		return gcsListPage{}, fmt.Errorf("reading the object list: %w", err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return gcsListPage{}, fmt.Errorf("object list page exceeds maximum response size of %d bytes", maxBytes)
+	}
+
+	var page gcsListPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return gcsListPage{}, fmt.Errorf("decoding the object list: %w", err)
+	}
+	return page, nil
 }
 
 func (s *gcsStore) Open(ctx context.Context, bucket string, obj Object) (io.ReadCloser, error) {
@@ -1762,6 +1892,9 @@ func (s *gcsStore) get(ctx context.Context, u string) (*http.Response, error) {
 			return resp, nil
 		default:
 			err = statusError(resp)
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
 			if !retryableStatus(resp.StatusCode) {
 				return nil, err
 			}

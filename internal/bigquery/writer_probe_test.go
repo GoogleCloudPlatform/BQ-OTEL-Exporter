@@ -206,10 +206,9 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 		TraceID:             "writer-test",
 	})
 	var wg sync.WaitGroup
-	wgStarted := false
 	wgDone := false
 	t.Cleanup(func() {
-		if wgStarted && !wgDone {
+		if !wgDone {
 			drainProbeWaitGroup(t, &wg, 5*time.Second, "wire-byte cap concurrent appends")
 		}
 	})
@@ -221,7 +220,6 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 	row1000[2] = 0x07
 
 	errs := make(chan error, 2)
-	wgStarted = true
 	for range 2 {
 		wg.Add(1)
 		go func() {
@@ -232,7 +230,7 @@ func TestWriterStreamPoolActualServerWireBytesStayWithinCap(t *testing.T) {
 			}
 		}()
 	}
-	awaitProbeWaitGroup(t, &wg, 5*time.Second, "wire-byte cap concurrent appends")
+	awaitWriterWaitGroupTimeout(t, &wg, 5*time.Second, "wire-byte cap concurrent appends")
 	wgDone = true
 	close(errs)
 	for err := range errs {
@@ -561,7 +559,7 @@ func TestTriggeredDeadlineContextContract(t *testing.T) {
 		}
 
 		stopped.Store(true)
-		awaitProbeWaitGroup(t, &wg, 5*time.Second, "triggeredDeadlineContext readers")
+		awaitWriterWaitGroupTimeout(t, &wg, 5*time.Second, "triggeredDeadlineContext readers")
 		readersStopped = true
 
 		select {
@@ -1213,7 +1211,7 @@ func TestWriterStreamPoolMultiplexRetirementWithConcurrentReplacement(t *testing
 	// retirement completes, then cancel them and verify clean recovery.
 	time.Sleep(10 * time.Millisecond)
 	cancelRacers()
-	awaitProbeWaitGroup(t, &racerWG, 5*time.Second, "concurrent replacement racers")
+	awaitWriterWaitGroupTimeout(t, &racerWG, 5*time.Second, "concurrent replacement racers")
 	racersStopped = true
 
 	backend.setMode(fakeAck)
@@ -1374,9 +1372,7 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		if eStarted && !eDrained {
 			drainOutcomeBounded(t, eDone, "concurrent caller E")
 		}
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutCancel()
-		_ = w.CloseContext(shutCtx)
+		closeManagedWriterBounded(t, w)
 		_ = client.Close()
 		_ = conn.Close()
 		stopServerBounded(t, server, served)
@@ -1410,7 +1406,7 @@ func TestStaticWriterStalledCloseDoesNotHangConcurrentAppendCaller(t *testing.T)
 		dDone <- w.Append(dCtx, heavyRows)
 	}()
 
-	awaitProbeSignalTimeout(t, backend.stallEntered, 3*time.Second, "stalled server handler to be entered")
+	awaitWriterSignalTimeout(t, backend.stallEntered, 3*time.Second, "stalled server handler to be entered")
 
 	// Start concurrent caller E on the same stream with a 500ms deadline while
 	// D is exhausting send credit and about to enter stalled Close at 200ms.
@@ -1724,7 +1720,7 @@ func TestRouterBlockedSendOnOneSlotKeepsHealthySibling(t *testing.T) {
 		defer appendWG.Done()
 		done0 <- r.Append(ctx0, dest, heavy)
 	}()
-	awaitProbeSignalTimeout(t, sendBlocked, 10*time.Second, "slot 0 to run out of send credit")
+	awaitWriterSignalTimeout(t, sendBlocked, 10*time.Second, "slot 0 to run out of send credit")
 	expire0()
 
 	out0 := awaitWriterValueTimeout(t, done0, 10*time.Second, "retiring slot 0 to escape its blocked send")
@@ -1949,36 +1945,11 @@ func TestSlotTransportLateInterruptIsIgnored(t *testing.T) {
 	}
 }
 
-// awaitProbeSignalTimeout waits for ch to deliver a signal or close within
-// timeout, failing the test if the timer expires.
-func awaitProbeSignalTimeout(t *testing.T, ch <-chan struct{}, timeout time.Duration, what string) {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-ch:
-	case <-timer.C:
-		t.Fatalf("timed out after %v waiting for %s", timeout, what)
-	}
-}
-
-// awaitProbeWaitGroup waits for wg to reach zero within timeout, failing the
-// test if the timer expires.
-func awaitProbeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		wg.Wait()
-	}()
-	awaitProbeSignalTimeout(t, done, timeout, what)
-}
-
 // drainProbeWaitGroup waits up to timeout for wg to reach zero during cleanup
-// and reports a timeout via t.Errorf so subsequent teardown steps still run.
-// Intentionally omits t.Helper so a timeout reported from t.Cleanup or defer
+// and reports a timeout via tb.Errorf so subsequent teardown steps still run.
+// Intentionally omits tb.Helper so a timeout reported from Cleanup or defer
 // attributes to this helper instead of testing/runtime frames.
-func drainProbeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
+func drainProbeWaitGroup(tb testing.TB, wg *sync.WaitGroup, timeout time.Duration, what string) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -1989,20 +1960,39 @@ func drainProbeWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration
 	select {
 	case <-done:
 	case <-timer.C:
-		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+		tb.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
 	}
 }
 
-// closeManagedWriterBounded closes w with a 5-second context bound during test
-// cleanup, reporting a deadline expiry via t.Errorf without failing on normal
+// closeManagedWriterBounded closes w with a bounded context during test
+// cleanup, reporting a deadline expiry via tb.Errorf without failing on normal
 // teardown errors from intentionally wedged test backends. Intentionally omits
-// t.Helper so a timeout reported from t.Cleanup attributes to this helper
+// tb.Helper so a timeout reported from Cleanup attributes to this helper
 // instead of testing/runtime frames.
-func closeManagedWriterBounded(t *testing.T, w *Writer) {
-	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func closeManagedWriterBounded(tb testing.TB, w *Writer) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), writerTestWaitTimeout)
 	defer cancel()
-	if err := w.CloseContext(closeCtx); errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("CloseContext() timed out after 5s during cleanup: %v", err)
+	err := w.CloseContext(closeCtx)
+	if closeCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		if err == nil {
+			err = closeCtx.Err()
+		}
+		tb.Errorf("CloseContext() timed out after %v during cleanup (ctx=%v): %v", writerTestWaitTimeout, closeCtx.Err(), err)
+	}
+}
+
+// closeManagedWriterRequired closes w with a bounded context and fails tb
+// if CloseContext returns an error or the close context expires.
+func closeManagedWriterRequired(tb testing.TB, w *Writer, what string) {
+	tb.Helper()
+	closeCtx, cancel := context.WithTimeout(context.Background(), writerTestWaitTimeout)
+	defer cancel()
+	err := w.CloseContext(closeCtx)
+	if err == nil && closeCtx.Err() != nil {
+		err = closeCtx.Err()
+	}
+	if err != nil {
+		tb.Fatalf("%s: %v", what, err)
 	}
 }
 

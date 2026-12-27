@@ -73,12 +73,19 @@ func TestSignalExporterRetainsDataPlaneAuthCleanupUntilShutdown(t *testing.T) {
 		return offload.NewMemoryBlobStore(), nil
 	}
 
+	testCtx, cancelTest := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelTest()
+
 	exp := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
-	if err := exp.start(context.Background(), nil); err != nil {
+	if err := exp.start(testCtx, nil); err != nil {
 		t.Fatalf("start() unexpected error: %v", err)
 	}
 	exp.client = nil
-	t.Cleanup(func() { _ = exp.shutdownStatus(context.Background(), false) })
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = exp.shutdownStatus(shutdownCtx, false)
+	})
 
 	if len(exp.authCleanup) != 2 {
 		t.Fatalf("len(exp.authCleanup) = %d after start(), want 2 (writer + offload authCleanup retained after metadata cleanup)", len(exp.authCleanup))
@@ -92,21 +99,25 @@ func TestSignalExporterRetainsDataPlaneAuthCleanupUntilShutdown(t *testing.T) {
 		{"writer", retainedWriterOpts},
 		{"offload", retainedOffloadOpts},
 	} {
-		creds, err := internaloption.AuthCreds(context.Background(), tc.opts)
+		creds, err := internaloption.AuthCreds(testCtx, tc.opts)
 		if err != nil {
 			t.Fatalf("%s internaloption.AuthCreds after start() failed: %v", tc.name, err)
 		}
-		if _, err := creds.Token(context.Background()); err != nil {
+		if _, err := creds.Token(testCtx); err != nil {
 			t.Fatalf("%s creds.Token() after start() failed: %v", tc.name, err)
 		}
 	}
 
-	if err := exp.shutdownStatus(context.Background(), false); err != nil {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelShutdown()
+	if err := exp.shutdownStatus(shutdownCtx, false); err != nil {
 		t.Fatalf("shutdown() unexpected error: %v", err)
 	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
 	select {
 	case <-closed:
-	case <-time.After(3 * time.Second):
+	case <-timer.C:
 		t.Fatal("token connection still open after exporter shutdown")
 	}
 	goleak.VerifyNone(t, opts...)

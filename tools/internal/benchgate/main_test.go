@@ -5,6 +5,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -631,4 +633,154 @@ func TestBenchgateFlagErrors(t *testing.T) {
 		assert.Equal(t, exitErr, run(tc.args, &stdout, &stderr), "args=%v", tc.args)
 		assert.Contains(t, stderr.String(), tc.wantErr)
 	}
+}
+
+type fakeSummaryWriter struct {
+	buf      bytes.Buffer
+	writeErr error
+	closeErr error
+	writes   int
+	closes   int
+}
+
+func (w *fakeSummaryWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return w.buf.Write(p)
+}
+
+func (w *fakeSummaryWriter) Close() error {
+	w.closes++
+	return w.closeErr
+}
+
+func TestAppendSummaryCloseErrorHandling(t *testing.T) {
+	t.Parallel()
+
+	sampleEval := evalResult{
+		timingRows: []benchRow{
+			{
+				name:    "SingleDestinationRoutingDisabled/signal=traces-24",
+				unit:    "sec/op",
+				baseVal: 1e-5,
+				candVal: 1.005e-5,
+				vsBase:  "+0.50%",
+				pText:   "p=0.004 n=6",
+			},
+		},
+		allocRows: []benchRow{
+			{
+				name:    "SingleDestinationRoutingDisabled/signal=traces-24",
+				unit:    "allocs/op",
+				baseVal: 44,
+				candVal: 44,
+				vsBase:  "~",
+				pText:   "p=1.000 n=6",
+			},
+		},
+	}
+	sampleOpts := options{
+		baseCol:        "direct",
+		candCol:        "routing_disabled",
+		minSamples:     6,
+		maxNsPct:       2.0,
+		maxExtraAllocs: 0,
+	}
+
+	t.Run("real_temp_file_creates_and_appends", func(t *testing.T) {
+		t.Parallel()
+
+		summaryPath := filepath.Join(t.TempDir(), "summary.md")
+		require.NoError(t, appendSummary(summaryPath, sampleEval, sampleOpts))
+		require.NoError(t, appendSummary(summaryPath, sampleEval, sampleOpts))
+
+		got, err := os.ReadFile(summaryPath)
+		require.NoError(t, err)
+		text := string(got)
+		assert.Equal(t, 2, strings.Count(text, "#### Routing fast-path gate: PASS"))
+		assert.Contains(t, text, "SingleDestinationRoutingDisabled/signal=traces-24")
+	})
+
+	t.Run("real_open_error_returned", func(t *testing.T) {
+		t.Parallel()
+
+		missingPath := filepath.Join(t.TempDir(), "nonexistent", "summary.md")
+		err := appendSummary(missingPath, sampleEval, sampleOpts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("write_and_close_succeed", func(t *testing.T) {
+		t.Parallel()
+
+		fw := &fakeSummaryWriter{}
+		var openedPath string
+		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(p string) (io.WriteCloser, error) {
+			openedPath = p
+			return fw, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "summary.md", openedPath)
+		assert.Equal(t, 1, fw.writes)
+		assert.Equal(t, 1, fw.closes)
+		assert.Contains(t, fw.buf.String(), "#### Routing fast-path gate: PASS")
+	})
+
+	t.Run("close_error_returned_after_write_succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		closeErr := errors.New("flush failed on close")
+		fw := &fakeSummaryWriter{closeErr: closeErr}
+		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(string) (io.WriteCloser, error) {
+			return fw, nil
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, closeErr)
+		assert.Equal(t, 1, fw.writes)
+		assert.Equal(t, 1, fw.closes)
+		assert.Contains(t, fw.buf.String(), "#### Routing fast-path gate: PASS")
+	})
+
+	t.Run("write_error_returned_when_close_succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		writeErr := errors.New("disk full on write")
+		fw := &fakeSummaryWriter{writeErr: writeErr}
+		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(string) (io.WriteCloser, error) {
+			return fw, nil
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		assert.Equal(t, 1, fw.writes)
+		assert.Equal(t, 1, fw.closes)
+	})
+
+	t.Run("primary_write_error_takes_precedence_over_close_error", func(t *testing.T) {
+		t.Parallel()
+
+		writeErr := errors.New("disk full on write")
+		closeErr := errors.New("delayed flush failure on close")
+		fw := &fakeSummaryWriter{writeErr: writeErr, closeErr: closeErr}
+		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(string) (io.WriteCloser, error) {
+			return fw, nil
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		assert.NotErrorIs(t, err, closeErr)
+		assert.Equal(t, 1, fw.writes)
+		assert.Equal(t, 1, fw.closes)
+	})
+
+	t.Run("open_error_returned", func(t *testing.T) {
+		t.Parallel()
+
+		openErr := errors.New("permission denied on open")
+		err := appendSummaryWithOpener("summary.md", sampleEval, sampleOpts, func(string) (io.WriteCloser, error) {
+			return nil, openErr
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, openErr)
+	})
 }

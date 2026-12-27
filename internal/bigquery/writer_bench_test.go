@@ -303,15 +303,13 @@ func BenchmarkWriterAppend(b *testing.B) {
 					subName := fmt.Sprintf("pool=%d/batch=%s/ack=%s/mode=%s", poolSize, bc.name, ackLabel, modeLabel)
 					b.Run(subName, func(b *testing.B) {
 						w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
-						b.Cleanup(func() { _ = w.Close() })
+						b.Cleanup(func() { closeManagedWriterBounded(b, w) })
 						warmBenchmarkWriter(b, w, poolSize, warmRows, opened)
 
 						if errMsg := runBenchmarkWriterAppend(ctx, b, w, opened, poolSize, rows, parallel); errMsg != "" {
 							b.Fatal(errMsg)
 						}
-						if err := w.Close(); err != nil {
-							b.Fatalf("Writer.Close(): %v", err)
-						}
+						closeManagedWriterRequired(b, w, "Writer.CloseContext()")
 					})
 				}
 			}
@@ -579,11 +577,9 @@ func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
 		}
 
 		w, opened := newBenchmarkWriter(desc, 1, bc.maxRequestBytes, bc.maxInflightReqs, false)
-		t.Cleanup(func() { _ = w.Close() })
+		t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 		warmBenchmarkWriter(t, w, 1, warmRows, opened)
-		if err := w.Close(); err != nil {
-			t.Fatalf("Writer.Close(): %v", err)
-		}
+		closeManagedWriterRequired(t, w, "Writer.CloseContext()")
 
 		var (
 			returned bool
@@ -641,7 +637,7 @@ func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
 				err:         sentinelErr,
 			}, nil
 		}
-		t.Cleanup(func() { _ = w.Close() })
+		t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 		warmBenchmarkWriter(t, w, 1, warmRows, &opened)
 
 		var (
@@ -694,10 +690,12 @@ func runWriterBenchGOMAXPROCSHelperCase(t *testing.T, mode string) {
 }
 
 func startWriterBenchGOMAXPROCSObserver(
+	t *testing.T,
 	want int,
 	interval time.Duration,
 	sample func() int,
 ) (observed *atomic.Int64, stop func()) {
+	t.Helper()
 	if sample == nil {
 		sample = func() int { return runtime.GOMAXPROCS(0) }
 	}
@@ -728,13 +726,21 @@ func startWriterBenchGOMAXPROCSObserver(
 			}
 		}
 	}()
-	<-ready
-	return &observedForeign, func() {
+	stop = func() {
 		stopOnce.Do(func() {
 			close(stopCh)
+			drainProbeWaitGroup(t, &wg, writerTestWaitTimeout, "GOMAXPROCS observer goroutine")
 		})
-		wg.Wait()
 	}
+	timer := time.NewTimer(writerTestWaitTimeout)
+	defer timer.Stop()
+	select {
+	case <-ready:
+	case <-timer.C:
+		stop()
+		t.Fatalf("timed out after %v waiting for GOMAXPROCS observer startup", writerTestWaitTimeout)
+	}
+	return &observedForeign, stop
 }
 
 func TestRunBenchmarkWriterAppend(t *testing.T) {
@@ -743,6 +749,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 	t.Cleanup(func() { writerBenchActiveParentRuns.Add(-1) })
 
 	observedForeignProcs, stopObserver := startWriterBenchGOMAXPROCSObserver(
+		t,
 		wantParentProcs,
 		writerBenchGOMAXPROCSObserverInterval,
 		nil,
@@ -816,7 +823,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 			// to slot 1), and assert poolSize=1 so the very first steady-state
 			// append succeeds while opening a second stream.
 			w, opened := newBenchmarkWriter(desc, 2, bc.maxRequestBytes, bc.maxInflightReqs, false)
-			t.Cleanup(func() { _ = w.Close() })
+			t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 			warmBenchmarkWriter(t, w, 1, warmRows, opened)
 
 			var (
@@ -844,7 +851,7 @@ func TestRunBenchmarkWriterAppend(t *testing.T) {
 		for _, poolSize := range []int{0, 2} {
 			t.Run(fmt.Sprintf("steady_state_passes/pool=%d/%s", poolSize, mode), func(t *testing.T) {
 				w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, false)
-				t.Cleanup(func() { _ = w.Close() })
+				t.Cleanup(func() { closeManagedWriterBounded(t, w) })
 				warmBenchmarkWriter(t, w, poolSize, warmRows, opened)
 
 				var (
@@ -1035,13 +1042,23 @@ func TestWriterBenchGOMAXPROCSObserverDetectsDrift(t *testing.T) {
 		baseline = 4
 		drifted  = 1
 	)
-	var sampleVal atomic.Int64
+	var (
+		sampleVal       atomic.Int64
+		baselineSamples atomic.Int64
+	)
 	sampleVal.Store(baseline)
 
 	observed, stop := startWriterBenchGOMAXPROCSObserver(
+		t,
 		baseline,
 		writerBenchGOMAXPROCSObserverInterval,
-		func() int { return int(sampleVal.Load()) },
+		func() int {
+			v := sampleVal.Load()
+			if v == baseline {
+				baselineSamples.Add(1)
+			}
+			return int(v)
+		},
 	)
 	defer stop()
 
@@ -1050,17 +1067,38 @@ func TestWriterBenchGOMAXPROCSObserverDetectsDrift(t *testing.T) {
 	}
 
 	sampleVal.Store(drifted)
-	deadline := time.Now().Add(2 * time.Second)
+	driftTimer := time.NewTimer(2 * time.Second)
+	defer driftTimer.Stop()
+	driftTick := time.NewTicker(time.Millisecond)
+	defer driftTick.Stop()
 	for observed.Load() != drifted {
-		if time.Now().After(deadline) {
-			t.Fatalf("observer did not record transient drift=%d (observed=%d, baseline=%d)",
-				drifted, observed.Load(), baseline)
+		select {
+		case <-driftTimer.C:
+			if observed.Load() != drifted {
+				t.Fatalf("observer did not record transient drift=%d (observed=%d, baseline=%d)",
+					drifted, observed.Load(), baseline)
+			}
+		case <-driftTick.C:
 		}
-		time.Sleep(time.Millisecond)
 	}
-	// Return to baseline and verify the first observed foreign sample is retained.
+	// Return to baseline, wait for at least 3 post-drift baseline samples, and
+	// verify the first observed foreign sample is retained.
+	wantBaselineSamples := baselineSamples.Load() + 3
 	sampleVal.Store(baseline)
-	time.Sleep(3 * writerBenchGOMAXPROCSObserverInterval)
+	retainTimer := time.NewTimer(2 * time.Second)
+	defer retainTimer.Stop()
+	retainTick := time.NewTicker(time.Millisecond)
+	defer retainTick.Stop()
+	for baselineSamples.Load() < wantBaselineSamples {
+		select {
+		case <-retainTimer.C:
+			if baselineSamples.Load() < wantBaselineSamples {
+				t.Fatalf("observer did not collect 3 post-drift baseline samples (got=%d, want>=%d)",
+					baselineSamples.Load(), wantBaselineSamples)
+			}
+		case <-retainTick.C:
+		}
+	}
 	stop()
 
 	if got := observed.Load(); got != drifted {
@@ -1075,7 +1113,6 @@ func TestWriterBenchGOMAXPROCSObserverDetectsDrift(t *testing.T) {
 func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 	desc := benchmarkSpansDescriptor(t)
 	warmRows := makeBenchSerializedRows(1, 128)
-	ctx := context.Background()
 
 	for _, poolSize := range []int{1, 4} {
 		for _, bc := range writerBenchCases() {
@@ -1088,7 +1125,16 @@ func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 				name := fmt.Sprintf("pool=%d/batch=%s/ack=%s", poolSize, bc.name, ackLabel)
 				t.Run(name, func(t *testing.T) {
 					w, opened := newBenchmarkWriter(desc, poolSize, bc.maxRequestBytes, bc.maxInflightReqs, async)
-					t.Cleanup(func() { _ = w.Close() })
+					appendCtx, cancelAppends := context.WithCancel(context.Background())
+					var wg sync.WaitGroup
+					wgDone := false
+					t.Cleanup(func() {
+						cancelAppends()
+						closeManagedWriterBounded(t, w)
+						if !wgDone {
+							drainProbeWaitGroup(t, &wg, 10*time.Second, "benchmark helper append workers")
+						}
+					})
 					subReqs := splitRequestSlicesWithEnvelope(rows, w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes())
 					t.Logf("split sub-requests = %d (maxReq=%d, envelope=%d, maxInflight=%d)",
 						len(subReqs), w.EffectiveMaxRequestBytes(), w.envelopeOverheadBytes(), w.EffectiveMaxInflightRequests())
@@ -1106,27 +1152,34 @@ func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 					}
 					warmBenchmarkWriter(t, w, poolSize, warmRows, opened)
 
-					var wg sync.WaitGroup
-					for range 4 {
+					const (
+						workerCount    = 4
+						appendsPerWork = 3
+					)
+					errCh := make(chan string, workerCount*appendsPerWork)
+					for range workerCount {
 						wg.Add(1)
 						go func() {
 							defer wg.Done()
-							for range 3 {
-								out := w.Append(ctx, rows)
+							for range appendsPerWork {
+								out := w.Append(appendCtx, rows)
 								if out.Err != nil || out.AcknowledgedRows != len(rows) || len(out.AckedRanges) != len(subReqs) {
-									t.Errorf("Append outcome = %+v, want %d acked rows across %d sub-requests and nil err",
+									errCh <- fmt.Sprintf("Append outcome = %+v, want %d acked rows across %d sub-requests and nil err",
 										out, len(rows), len(subReqs))
 								}
 							}
 						}()
 					}
-					wg.Wait()
+					awaitWriterWaitGroupTimeout(t, &wg, 10*time.Second, "benchmark helper append workers")
+					wgDone = true
+					close(errCh)
+					for msg := range errCh {
+						t.Error(msg)
+					}
 					if got, want := opened.Load(), int64(max(1, poolSize)); got != want {
 						t.Fatalf("total opened streams = %d, want %d", got, want)
 					}
-					if err := w.Close(); err != nil {
-						t.Fatalf("Writer.Close(): %v", err)
-					}
+					closeManagedWriterRequired(t, w, "Writer.CloseContext()")
 				})
 			}
 		}
@@ -1135,14 +1188,23 @@ func TestBenchmarkWriterAppendHelpers(t *testing.T) {
 
 func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
 	s := newWriterBenchAsyncStream()
-	t.Cleanup(func() { _ = s.Close() })
 
 	ctx := context.Background()
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
 	const workers = 8
 	var (
-		startedWG sync.WaitGroup
-		doneWG    sync.WaitGroup
+		startedWG     sync.WaitGroup
+		doneWG        sync.WaitGroup
+		doneWGDrained bool
 	)
+	t.Cleanup(func() {
+		cancelWorkers()
+		_ = s.Close()
+		if !doneWGDrained {
+			drainProbeWaitGroup(t, &doneWG, writerTestWaitTimeout, "async bench stream workers")
+		}
+	})
+	errCh := make(chan string, workers)
 	startedWG.Add(workers)
 	for range workers {
 		doneWG.Add(1)
@@ -1152,17 +1214,20 @@ func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
 			defer signalStarted.Do(startedWG.Done)
 			succeeded := false
 			for {
-				res, err := s.AppendRows(ctx, nil)
+				res, err := s.AppendRows(workerCtx, nil)
 				if err != nil {
 					if !succeeded {
-						t.Errorf("AppendRows failed before first successful append: %v", err)
+						errCh <- fmt.Sprintf("AppendRows failed before first successful append: %v", err)
 					} else if !errors.Is(err, errWriterClosed) {
-						t.Errorf("AppendRows err = %v, want %v", err, errWriterClosed)
+						errCh <- fmt.Sprintf("AppendRows err = %v, want %v", err, errWriterClosed)
 					}
 					return
 				}
-				if _, rerr := res.GetResult(ctx); rerr != nil {
-					t.Errorf("GetResult err = %v, want nil", rerr)
+				resCtx, cancelRes := context.WithTimeout(workerCtx, writerTestWaitTimeout)
+				_, rerr := res.GetResult(resCtx)
+				cancelRes()
+				if rerr != nil {
+					errCh <- fmt.Sprintf("GetResult err = %v, want nil", rerr)
 					return
 				}
 				succeeded = true
@@ -1171,11 +1236,16 @@ func TestWriterBenchAsyncStreamConcurrentAppendAndClose(t *testing.T) {
 		}()
 	}
 
-	startedWG.Wait()
+	awaitWriterWaitGroupTimeout(t, &startedWG, writerTestWaitTimeout, "async bench stream workers to complete first append")
 	if err := s.Close(); err != nil {
 		t.Fatalf("first Close() = %v, want nil", err)
 	}
-	doneWG.Wait()
+	awaitWriterWaitGroupTimeout(t, &doneWG, writerTestWaitTimeout, "async bench stream workers to exit after Close")
+	doneWGDrained = true
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
+	}
 
 	if err := s.Close(); err != nil {
 		t.Fatalf("second Close() = %v, want nil", err)

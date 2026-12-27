@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -3479,4 +3480,408 @@ func (f *spyTempFile) Close() error {
 		return f.closeErr
 	}
 	return err
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f cliRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestCLIGCSFetcherLimitAndTimeoutFlags(t *testing.T) {
+	// Keep CLI tests independent of any universe-domain override in the
+	// caller's shell environment.
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	marshalSpan := func(t *testing.T, name string) string {
+		t.Helper()
+		td := ptrace.NewTraces()
+		sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+		sp.SetName(name)
+		sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+		sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+		raw, err := (&ptrace.JSONMarshaler{}).MarshalTraces(td)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	t.Run("help usage prints single default for GCS fetcher flags", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-help"}, strings.NewReader(""), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("-help exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+		}
+		helpText := stderr.String()
+		for _, tc := range []struct {
+			flagName    string
+			wantDefault string
+		}{
+			{flagName: "-gcs-max-object-bytes", wantDefault: "(default 67108864)"},
+			{flagName: "-gcs-fetch-timeout", wantDefault: "(default 1m0s)"},
+		} {
+			idx := strings.Index(helpText, "  "+tc.flagName)
+			if idx < 0 {
+				t.Fatalf("-help output missing %q:\n%s", tc.flagName, helpText)
+			}
+			// Extract this flag's two-line usage stanza (stops at next "  -" flag header).
+			rest := helpText[idx+len("  "+tc.flagName):]
+			if next := strings.Index(rest, "\n  -"); next >= 0 {
+				rest = rest[:next]
+			}
+			stanza := "  " + tc.flagName + rest
+			if !strings.Contains(stanza, tc.wantDefault) {
+				t.Errorf("%s help stanza = %q, want %q", tc.flagName, stanza, tc.wantDefault)
+			}
+			if got := strings.Count(stanza, "(default "); got != 1 {
+				t.Errorf("%s help stanza has %d '(default ' occurrences, want 1:\n%s", tc.flagName, got, stanza)
+			}
+		}
+	})
+
+	t.Run("default -fetch-gcs limits apply 64 MiB cap and 60s timeout when flags are omitted", func(t *testing.T) {
+		spanPayload := marshalSpan(t, "cli-default-cap-span")
+		const wantDefaultMaxBytes = int64(64 * 1024 * 1024)
+		const wantDefaultTimeout = 60 * time.Second
+
+		var (
+			mu                  sync.Mutex
+			observedHasDeadline bool
+			observedRemaining   time.Duration
+		)
+		hc := &http.Client{
+			Transport: cliRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if dl, ok := r.Context().Deadline(); ok {
+					mu.Lock()
+					observedHasDeadline = true
+					observedRemaining = time.Until(dl)
+					mu.Unlock()
+				}
+				switch r.URL.Path {
+				case "/storage/v1/b/q-bkt/o/exact-64m.json":
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        http.Header{"Content-Length": []string{strconv.FormatInt(wantDefaultMaxBytes, 10)}},
+						ContentLength: wantDefaultMaxBytes,
+						Body:          io.NopCloser(strings.NewReader(spanPayload)),
+						Request:       r,
+					}, nil
+				case "/storage/v1/b/q-bkt/o/over-64m.json":
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Status:        "200 OK",
+						Header:        http.Header{"Content-Length": []string{strconv.FormatInt(wantDefaultMaxBytes+1, 10)}},
+						ContentLength: wantDefaultMaxBytes + 1,
+						Body:          io.NopCloser(strings.NewReader(spanPayload)),
+						Request:       r,
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Status:     "404 Not Found",
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("not found")),
+						Request:    r,
+					}, nil
+				}
+			}),
+		}
+
+		origStorageOpts := storageClientOptions
+		storageClientOptions = func() []option.ClientOption {
+			return []option.ClientOption{
+				option.WithHTTPClient(hc),
+				option.WithEndpoint("http://127.0.0.1:1"),
+			}
+		}
+		t.Cleanup(func() { storageClientOptions = origStorageOpts })
+
+		tmpDir := t.TempDir()
+		exactPath := filepath.Join(tmpDir, "exact.json")
+		rawExact, err := json.Marshal([]quarantinereplay.Record{{
+			IngestTime: "2026-10-11T12:00:00Z",
+			Signal:     "spans",
+			PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/exact-64m.json"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exactPath, rawExact, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run([]string{"-input=" + exactPath, "-fetch-gcs"}, strings.NewReader(""), &stdout1, &stderr1)
+		if code1 != 0 {
+			t.Fatalf("exact 64 MiB default run exit = %d, want 0 (stderr=%q)", code1, stderr1.String())
+		}
+		if !strings.Contains(stdout1.String(), "cli-default-cap-span") {
+			t.Errorf("exact 64 MiB default run stdout missing span: %s", stdout1.String())
+		}
+		mu.Lock()
+		hasDeadline := observedHasDeadline
+		remaining := observedRemaining
+		mu.Unlock()
+		if !hasDeadline {
+			t.Fatal("default -fetch-gcs request context missing deadline")
+		}
+		if remaining < wantDefaultTimeout-5*time.Second || remaining > wantDefaultTimeout+time.Second {
+			t.Fatalf("default -fetch-gcs request timeout remaining = %v, want near %v", remaining, wantDefaultTimeout)
+		}
+
+		overPath := filepath.Join(tmpDir, "over.json")
+		rawOver, err := json.Marshal([]quarantinereplay.Record{{
+			IngestTime: "2026-10-11T12:00:01Z",
+			Signal:     "spans",
+			PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/over-64m.json"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(overPath, rawOver, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run([]string{"-input=" + overPath, "-fetch-gcs"}, strings.NewReader(""), &stdout2, &stderr2)
+		if code2 != 1 {
+			t.Fatalf("over 64 MiB default run exit = %d, want 1 (stderr=%q)", code2, stderr2.String())
+		}
+		for _, want := range []string{"gs://q-bkt/over-64m.json", strconv.FormatInt(wantDefaultMaxBytes, 10), "-gcs-max-object-bytes"} {
+			if !strings.Contains(stderr2.String(), want) {
+				t.Errorf("over 64 MiB default run stderr = %q, want substring %q", stderr2.String(), want)
+			}
+		}
+	})
+
+	t.Run("flag validation rejects missing -fetch-gcs and out-of-range values with exit 2", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{
+				name: "max_bytes_without_fetch_gcs",
+				args: []string{"-dry-run", "-gcs-max-object-bytes=1024"},
+				want: "-gcs-max-object-bytes needs -fetch-gcs",
+			},
+			{
+				name: "fetch_timeout_without_fetch_gcs",
+				args: []string{"-dry-run", "-gcs-fetch-timeout=5s"},
+				want: "-gcs-fetch-timeout needs -fetch-gcs",
+			},
+			{
+				name: "max_bytes_zero",
+				args: []string{"-dry-run", "-fetch-gcs", "-gcs-max-object-bytes=0"},
+				want: "invalid -gcs-max-object-bytes",
+			},
+			{
+				name: "max_bytes_negative",
+				args: []string{"-dry-run", "-fetch-gcs", "-gcs-max-object-bytes=-1"},
+				want: "invalid -gcs-max-object-bytes",
+			},
+			{
+				name: "max_bytes_max_int64",
+				args: []string{"-dry-run", "-fetch-gcs", "-gcs-max-object-bytes=" + strconv.FormatInt(math.MaxInt64, 10)},
+				want: "invalid -gcs-max-object-bytes",
+			},
+			{
+				name: "fetch_timeout_zero",
+				args: []string{"-dry-run", "-fetch-gcs", "-gcs-fetch-timeout=0s"},
+				want: "invalid -gcs-fetch-timeout",
+			},
+			{
+				name: "fetch_timeout_negative",
+				args: []string{"-dry-run", "-fetch-gcs", "-gcs-fetch-timeout=-1s"},
+				want: "invalid -gcs-fetch-timeout",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				code := run(tc.args, strings.NewReader(""), &stdout, &stderr)
+				if code != 2 {
+					t.Fatalf("args=%v: exit code = %d, want 2 (stderr=%q)", tc.args, code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.want) {
+					t.Errorf("args=%v: stderr = %q, want substring %q", tc.args, stderr.String(), tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("-gcs-max-object-bytes bounds fetches and recovers via -checkpoint-file when raised", func(t *testing.T) {
+		largeName := "cli-large-span-" + strings.Repeat("a", 1024)
+		largePayload := marshalSpan(t, largeName)
+		smallPayload := marshalSpan(t, "cli-small-span")
+		smallCap := len(smallPayload) + 64
+		if len(largePayload) <= smallCap {
+			t.Fatalf("test setup: largePayload (%d) must exceed smallCap (%d)", len(largePayload), smallCap)
+		}
+
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"replay-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeReplayExtCreds(t, tokenSrv.URL, "")
+
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/storage/v1/b/q-bkt/o/large.json":
+				w.Header().Set("Content-Length", strconv.Itoa(len(largePayload)))
+				_, _ = io.WriteString(w, largePayload)
+			case "/storage/v1/b/q-bkt/o/small.json":
+				w.Header().Set("Content-Length", strconv.Itoa(len(smallPayload)))
+				_, _ = io.WriteString(w, smallPayload)
+			default:
+				http.Error(w, "not found", http.StatusNotFound)
+			}
+		}))
+		defer gcsSrv.Close()
+
+		tmpDir := t.TempDir()
+		inPath := filepath.Join(tmpDir, "in.json")
+		outPath := filepath.Join(tmpDir, "out.jsonl")
+		ckptPath := filepath.Join(tmpDir, "replay.ckpt")
+		records := []quarantinereplay.Record{
+			{
+				IngestTime: "2026-10-11T12:00:00Z",
+				Signal:     "spans",
+				PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/large.json"},
+			},
+			{
+				IngestTime: "2026-10-11T12:00:01Z",
+				Signal:     "spans",
+				PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/small.json"},
+			},
+		}
+		rawRecords, err := json.Marshal(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inPath, rawRecords, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: small cap fails non-permanently without advancing checkpoint.
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run([]string{
+			"-input=" + inPath,
+			"-output=" + outPath,
+			"-checkpoint-file=" + ckptPath,
+			"-fetch-gcs",
+			"-gcs-max-object-bytes=" + strconv.Itoa(smallCap),
+			"-credentials-file=" + credFile,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout1, &stderr1)
+		if code1 != 1 {
+			t.Fatalf("run 1 exit = %d, want 1 (stderr=%q)", code1, stderr1.String())
+		}
+		for _, want := range []string{"gs://q-bkt/large.json", "-gcs-max-object-bytes"} {
+			if !strings.Contains(stderr1.String(), want) {
+				t.Errorf("run 1 stderr = %q, want substring %q", stderr1.String(), want)
+			}
+		}
+
+		// Run 2: raising -gcs-max-object-bytes replays both records cleanly.
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run([]string{
+			"-input=" + inPath,
+			"-output=" + outPath,
+			"-checkpoint-file=" + ckptPath,
+			"-fetch-gcs",
+			"-gcs-max-object-bytes=" + strconv.Itoa(len(largePayload)),
+			"-credentials-file=" + credFile,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout2, &stderr2)
+		if code2 != 0 {
+			t.Fatalf("run 2 exit = %d, want 0 (stderr=%q)", code2, stderr2.String())
+		}
+		outBytes, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(outBytes), largeName) || !strings.Contains(string(outBytes), "cli-small-span") {
+			t.Errorf("run 2 output missing recovered spans: %s", string(outBytes))
+		}
+	})
+
+	t.Run("-gcs-fetch-timeout enforces per-object timeout and succeeds when raised", func(t *testing.T) {
+		slowPayload := marshalSpan(t, "cli-slow-span")
+		split := len(slowPayload) / 2
+
+		tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"replay-token","token_type":"Bearer","expires_in":3600}`)
+		}))
+		defer tokenSrv.Close()
+		credFile := writeReplayExtCreds(t, tokenSrv.URL, "")
+
+		gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/storage/v1/b/q-bkt/o/slow.json" {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, slowPayload[:split])
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			timer := time.NewTimer(180 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+			}
+			_, _ = io.WriteString(w, slowPayload[split:])
+		}))
+		defer gcsSrv.Close()
+
+		tmpDir := t.TempDir()
+		inPath := filepath.Join(tmpDir, "slow.json")
+		rawRecords, err := json.Marshal([]quarantinereplay.Record{{
+			IngestTime: "2026-10-11T12:00:00Z",
+			Signal:     "spans",
+			PayloadRef: &quarantinereplay.ObjectRef{URI: "gs://q-bkt/slow.json"},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(inPath, rawRecords, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run([]string{
+			"-input=" + inPath,
+			"-fetch-gcs",
+			"-gcs-fetch-timeout=60ms",
+			"-credentials-file=" + credFile,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout1, &stderr1)
+		if code1 != 1 {
+			t.Fatalf("short timeout run exit = %d, want 1 (stderr=%q)", code1, stderr1.String())
+		}
+		for _, want := range []string{"gs://q-bkt/slow.json", "60ms", "-gcs-fetch-timeout"} {
+			if !strings.Contains(stderr1.String(), want) {
+				t.Errorf("short timeout stderr = %q, want substring %q", stderr1.String(), want)
+			}
+		}
+
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run([]string{
+			"-input=" + inPath,
+			"-fetch-gcs",
+			"-gcs-fetch-timeout=2s",
+			"-credentials-file=" + credFile,
+			"-storage-endpoint=" + gcsSrv.URL,
+		}, strings.NewReader(""), &stdout2, &stderr2)
+		if code2 != 0 {
+			t.Fatalf("raised timeout run exit = %d, want 0 (stderr=%q)", code2, stderr2.String())
+		}
+		if !strings.Contains(stdout2.String(), "cli-slow-span") {
+			t.Errorf("raised timeout stdout missing cli-slow-span: %s", stdout2.String())
+		}
+	})
 }

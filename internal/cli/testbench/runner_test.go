@@ -5614,3 +5614,117 @@ func TestRunnerForwardsMaxNestingDepthToBenchRedactor(t *testing.T) {
 		t.Fatalf("redactor.MaxNestingDepth() = %d, want %d", gotRedactor.MaxNestingDepth(), wantDepth)
 	}
 }
+
+func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reuses_pacing_timer_across_ticks", func(t *testing.T) {
+		t.Parallel()
+		fakeSrv := bqfake.NewServer(t)
+		fakeSrv.SetDiscardRows(true)
+
+		cfg := RunnerConfig{
+			Mode:        ModeBQFake,
+			Signals:     []string{"logs"},
+			Workers:     2,
+			BatchSize:   1,
+			TargetRate:  40, // 20 batches/s per worker => 50ms perWorkerInterval
+			maxBatches:  6,
+			Duration:    5 * time.Second,
+			CallTimeout: 5 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+		elapsed := time.Since(start)
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+		}
+		if res.BatchesAttempted != 6 {
+			t.Fatalf("BatchesAttempted = %d, want 6", res.BatchesAttempted)
+		}
+		// 6 batches across 2 workers require at least 2 paced intervals (~100ms).
+		if elapsed < 50*time.Millisecond {
+			t.Fatalf("paced run completed in %v, want >= 50ms", elapsed)
+		}
+	})
+
+	t.Run("cancels_promptly_while_waiting_on_pacing_timer", func(t *testing.T) {
+		t.Parallel()
+		fakeSrv := bqfake.NewServer(t)
+		fakeSrv.SetDiscardRows(true)
+
+		firstCommitted := make(chan struct{})
+		var firstOnce sync.Once
+		fakeSrv.SetBeforeCommitHook(func(table string, serialized [][]byte) [][]byte {
+			if table == "otel_logs" && len(serialized) > 0 {
+				firstOnce.Do(func() { close(firstCommitted) })
+			}
+			return serialized
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+
+		var (
+			cancelWg sync.WaitGroup
+			cancelAt atomic.Int64
+		)
+		cancelStop := make(chan struct{})
+		cancelStopOnce := sync.OnceFunc(func() { close(cancelStop) })
+		t.Cleanup(func() {
+			cancelStopOnce()
+			drainTestbenchWaitGroup(t, &cancelWg, 5*time.Second, "pacing cancellation trigger")
+		})
+		cancelWg.Add(1)
+		go func() {
+			defer cancelWg.Done()
+			select {
+			case <-firstCommitted:
+				// Let the single worker observe the commit ACK, record batch 1,
+				// and park on its 10s paceTimer before canceling.
+				if !waitTestbenchDelay(ctx, 150*time.Millisecond) {
+					return
+				}
+				cancelAt.Store(time.Now().UnixNano())
+				cancel()
+			case <-cancelStop:
+			}
+		}()
+
+		cfg := RunnerConfig{
+			Mode:        ModeBQFake,
+			Signals:     []string{"logs"},
+			Workers:     1,
+			BatchSize:   10,
+			TargetRate:  1, // 0.1 batches/s => 10s perWorkerInterval
+			Duration:    30 * time.Second,
+			CallTimeout: 10 * time.Second,
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+
+		res, _, _ := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+		doneAt := time.Now()
+		cancelStopOnce()
+
+		cancelNS := cancelAt.Load()
+		if cancelNS == 0 {
+			t.Fatal("cancel trigger did not fire after first committed batch")
+		}
+		postCancel := doneAt.Sub(time.Unix(0, cancelNS))
+		if res.BatchesAttempted != 1 {
+			t.Fatalf("BatchesAttempted = %d, want 1", res.BatchesAttempted)
+		}
+		if postCancel >= 5*time.Second {
+			t.Fatalf("canceled paced run took %v after cancel, want prompt exit well before 10s pacing tick", postCancel)
+		}
+	})
+}

@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -2583,7 +2584,9 @@ func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
 			t.Skipf("mkfifo unavailable: %v", lookErr)
 		}
 		fifoPath := filepath.Join(t.TempDir(), "secret-cred-fifo.json")
-		require.NoError(t, exec.Command(mkfifoBin, fifoPath).Run())
+		mkfifoCtx, cancelMkfifo := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelMkfifo()
+		require.NoError(t, exec.CommandContext(mkfifoCtx, mkfifoBin, fifoPath).Run())
 
 		done := make(chan error, 1)
 		go func() {
@@ -2592,12 +2595,14 @@ func TestValidateRejectsNonRegularAndOversizedCredentialsFile(t *testing.T) {
 			done <- cfg.Validate()
 		}()
 
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
 		select {
 		case err := <-done:
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "credentials.file must point to a regular file")
 			assert.NotContains(t, err.Error(), "secret-cred-fifo")
-		case <-time.After(3 * time.Second):
+		case <-timer.C:
 			t.Fatal("Config.Validate() blocked on named pipe credentials.file")
 		}
 	})
