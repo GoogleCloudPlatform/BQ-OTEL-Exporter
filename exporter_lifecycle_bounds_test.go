@@ -428,6 +428,87 @@ func (c *hookDoneContext) Done() <-chan struct{} {
 	return c.onDone()
 }
 
+func awaitWatchdogErrCh(
+	errCh <-chan error,
+	watchdogTimeout time.Duration,
+	drainTimeout time.Duration,
+	onTimeout func(),
+) (err error, timedOut bool, drained bool, drainErr error) {
+	watchdog := time.NewTimer(watchdogTimeout)
+	defer watchdog.Stop()
+	select {
+	case err = <-errCh:
+		return err, false, true, nil
+	case <-watchdog.C:
+		if onTimeout != nil {
+			onTimeout()
+		}
+		drainTimer := time.NewTimer(drainTimeout)
+		defer drainTimer.Stop()
+		select {
+		case drainErr = <-errCh:
+			return nil, true, true, drainErr
+		case <-drainTimer.C:
+			return nil, true, false, nil
+		}
+	}
+}
+
+func TestAwaitWatchdogErrCh(t *testing.T) {
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+	t.Run("delivers_before_watchdog", func(t *testing.T) {
+		wantErr := errors.New("pre-watchdog err")
+		errCh := make(chan error, 1)
+		errCh <- wantErr
+		called := false
+		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+			errCh, 2*time.Second, 2*time.Second, func() { called = true },
+		)
+		if !errors.Is(err, wantErr) || timedOut || !drained || drainErr != nil || called {
+			t.Fatalf(
+				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v, called=%v), want (%v, false, true, nil, false)",
+				err, timedOut, drained, drainErr, called, wantErr,
+			)
+		}
+	})
+
+	t.Run("drains_after_watchdog_release", func(t *testing.T) {
+		errCh := make(chan error, 1)
+		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+			errCh, 10*time.Millisecond, time.Second, func() {
+				errCh <- context.Canceled
+			},
+		)
+		if err != nil || !timedOut || !drained || !errors.Is(drainErr, context.Canceled) {
+			t.Fatalf(
+				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v), want (nil, true, true, context.Canceled)",
+				err, timedOut, drained, drainErr,
+			)
+		}
+	})
+
+	t.Run("bounds_blocked_errCh_after_watchdog", func(t *testing.T) {
+		errCh := make(chan error)
+		called := false
+		start := time.Now()
+		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+			errCh, 10*time.Millisecond, 15*time.Millisecond, func() { called = true },
+		)
+		elapsed := time.Since(start)
+		if err != nil || !timedOut || drained || drainErr != nil || !called {
+			t.Fatalf(
+				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v, called=%v), want (nil, true, false, nil, true)",
+				err, timedOut, drained, drainErr, called,
+			)
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("bounded drain took %v, want prompt return well under 1s", elapsed)
+		}
+	})
+}
+
 func TestTrackedWaitGroupWaitContextPostExpirationPendingRecheck(t *testing.T) {
 	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
@@ -491,15 +572,14 @@ func TestTrackedWaitGroupWaitContextPostExpirationPendingRecheck(t *testing.T) {
 		errCh <- wg.WaitContext(hookCtx)
 	}()
 
-	watchdog := time.NewTimer(2 * time.Second)
-	defer watchdog.Stop()
-	var err error
-	select {
-	case err = <-errCh:
-	case <-watchdog.C:
-		releaseWorker()
-		drainErr := <-errCh
-		t.Fatalf("WaitContext stalled past 2s watchdog (abortErr=%v)", drainErr)
+	err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+		errCh, 2*time.Second, 2*time.Second, releaseWorker,
+	)
+	if timedOut {
+		if drained {
+			t.Fatalf("WaitContext stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		t.Fatal("WaitContext stalled past 2s watchdog and did not drain within 2s after release")
 	}
 	if err != nil {
 		t.Fatalf("WaitContext() = %v, want nil when pending reaches 0 before wg.Done() completes", err)

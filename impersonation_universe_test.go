@@ -41,6 +41,7 @@ func TestExplicitImpersonationUniverseDomain(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprintf(w, `{"accessToken":"domain-token","expireTime":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 			}), domain)
+
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			token, err := creds.Token(ctx)
@@ -50,8 +51,10 @@ func TestExplicitImpersonationUniverseDomain(t *testing.T) {
 			if token.Value != "domain-token" || sourceRequests.Load() != 1 || iamRequests.Load() != 1 {
 				t.Fatalf("token=%v source exchanges=%d IAM exchanges=%d", token, sourceRequests.Load(), iamRequests.Load())
 			}
-			if err := e.shutdownStatus(context.Background(), false); err != nil {
-				t.Fatal(err)
+			if err := rootTestShutdownWithTimeout(func(shutCtx context.Context) error {
+				return e.shutdownStatus(shutCtx, false)
+			}, exporterTestWaitTimeout); err != nil {
+				t.Fatalf("impersonation exporter shutdownStatus: %v", err)
 			}
 		})
 	}

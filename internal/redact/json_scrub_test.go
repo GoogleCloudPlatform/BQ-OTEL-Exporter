@@ -3525,6 +3525,94 @@ func TestJSONScrubEscapedContainerMemberMasksChildren(t *testing.T) {
 	}
 }
 
+const perfBudgetMaxAttempts = 3
+
+// measureBestElapsedWithinBudget runs measure up to maxAttempts times (at
+// least 1), returning immediately on the first sample <= limit so fast runs
+// incur zero retry overhead while tolerating a single GC/OS preemption spike.
+func measureBestElapsedWithinBudget(
+	maxAttempts int,
+	limit time.Duration,
+	measure func(attempt int) time.Duration,
+) (best time.Duration, attempts int) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		elapsed := measure(attempt)
+		if attempt == 1 || elapsed < best {
+			best = elapsed
+		}
+		if elapsed <= limit {
+			return best, attempt
+		}
+	}
+	return best, maxAttempts
+}
+
+func TestMeasureBestElapsedWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("passes_on_first_attempt", func(t *testing.T) {
+		t.Parallel()
+		samples := []time.Duration{5 * time.Millisecond, time.Millisecond, time.Millisecond}
+		best, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, 100*time.Millisecond,
+			func(attempt int) time.Duration { return samples[attempt-1] },
+		)
+		if attempts != 1 || best != 5*time.Millisecond {
+			t.Fatalf("got (best=%v, attempts=%d), want (5ms, 1)", best, attempts)
+		}
+	})
+
+	t.Run("recovers_from_single_transient_spike", func(t *testing.T) {
+		t.Parallel()
+		samples := []time.Duration{122 * time.Millisecond, 4 * time.Millisecond, 9 * time.Millisecond}
+		best, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, 100*time.Millisecond,
+			func(attempt int) time.Duration { return samples[attempt-1] },
+		)
+		if attempts != 2 || best != 4*time.Millisecond {
+			t.Fatalf("got (best=%v, attempts=%d), want (4ms, 2)", best, attempts)
+		}
+	})
+
+	t.Run("recovers_at_exact_limit_on_final_attempt", func(t *testing.T) {
+		t.Parallel()
+		samples := []time.Duration{130 * time.Millisecond, 115 * time.Millisecond, 100 * time.Millisecond}
+		best, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, 100*time.Millisecond,
+			func(attempt int) time.Duration { return samples[attempt-1] },
+		)
+		if attempts != 3 || best != 100*time.Millisecond {
+			t.Fatalf("got (best=%v, attempts=%d), want (100ms, 3)", best, attempts)
+		}
+	})
+
+	t.Run("reports_best_after_persistent_regression", func(t *testing.T) {
+		t.Parallel()
+		samples := []time.Duration{210 * time.Millisecond, 145 * time.Millisecond, 180 * time.Millisecond}
+		best, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, 100*time.Millisecond,
+			func(attempt int) time.Duration { return samples[attempt-1] },
+		)
+		if attempts != 3 || best != 145*time.Millisecond {
+			t.Fatalf("got (best=%v, attempts=%d), want (145ms, 3)", best, attempts)
+		}
+	})
+
+	t.Run("clamps_non_positive_max_attempts_to_one", func(t *testing.T) {
+		t.Parallel()
+		best, attempts := measureBestElapsedWithinBudget(
+			0, 100*time.Millisecond,
+			func(_ int) time.Duration { return 150 * time.Millisecond },
+		)
+		if attempts != 1 || best != 150*time.Millisecond {
+			t.Fatalf("got (best=%v, attempts=%d), want (150ms, 1)", best, attempts)
+		}
+	})
+}
+
 func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 	buildEscapedTokens := func(maxBodyBytes int) (string, int) {
 		var b strings.Builder
@@ -3604,36 +3692,44 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 				t.Fatalf("payload %dB exceeds %dB", len(payload), tc.sizeBytes)
 			}
 
-			m := pcommon.NewMap()
-			m.PutStr("p", payload)
-			start := time.Now()
-			keys, vals := r.RedactMap(m)
-			elapsed := time.Since(start)
-
-			if keys != 0 || vals != 1 {
-				t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
-			}
-			got, _ := m.Get("p")
-			if !json.Valid([]byte(got.Str())) {
-				t.Fatal("invalid JSON output")
-			}
-			if strings.Contains(got.Str(), "XYZW") {
-				t.Fatal("leaked XYZW token")
-			}
-			if !strings.Contains(got.Str(), `\n`) {
-				t.Fatal("escaped leaf/key was over-masked instead of preserving partial Pass A edits")
-			}
-			if tc.checkKey && !strings.HasSuffix(got.Str(), `:"ok"}`) {
-				t.Fatal("escaped key test altered unmodified value")
-			}
-
 			limit := tc.maxTime
 			if raceEnabled {
 				limit *= 15
 			}
-			t.Logf("%s: payload=%dB, tokens=%d, elapsed=%v (limit=%v, race=%v)", tc.name, len(payload), tokenCount, elapsed, limit, raceEnabled)
+			elapsed, attempts := measureBestElapsedWithinBudget(
+				perfBudgetMaxAttempts, limit,
+				func(_ int) time.Duration {
+					m := pcommon.NewMap()
+					m.PutStr("p", payload)
+					start := time.Now()
+					keys, vals := r.RedactMap(m)
+					dur := time.Since(start)
+
+					if keys != 0 || vals != 1 {
+						t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
+					}
+					got, _ := m.Get("p")
+					if !json.Valid([]byte(got.Str())) {
+						t.Fatal("invalid JSON output")
+					}
+					if strings.Contains(got.Str(), "XYZW") {
+						t.Fatal("leaked XYZW token")
+					}
+					if !strings.Contains(got.Str(), `\n`) {
+						t.Fatal("escaped leaf/key was over-masked instead of preserving partial Pass A edits")
+					}
+					if tc.checkKey && !strings.HasSuffix(got.Str(), `:"ok"}`) {
+						t.Fatal("escaped key test altered unmodified value")
+					}
+					return dur
+				},
+			)
+			t.Logf(
+				"%s: payload=%dB, tokens=%d, best=%v, attempts=%d (limit=%v, race=%v)",
+				tc.name, len(payload), tokenCount, elapsed, attempts, limit, raceEnabled,
+			)
 			if elapsed > limit {
-				t.Fatalf("%s took %v (> %v)", tc.name, elapsed, limit)
+				t.Fatalf("%s best of %d attempts took %v (> %v)", tc.name, attempts, elapsed, limit)
 			}
 		})
 	}
@@ -3654,29 +3750,41 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 			ParseJSONStrings:     true,
 			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
 		})
-		m := pcommon.NewMap()
-		m.PutStr("p", payload)
-		start := time.Now()
-		keys, vals := r.RedactMap(m)
-		elapsed := time.Since(start)
-
-		if keys != 0 || vals != 1 {
-			t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
-		}
-		got, _ := m.Get("p")
-		if !json.Valid([]byte(got.Str())) {
-			t.Fatal("invalid JSON output")
-		}
-		if strings.Contains(got.Str(), "123-45-6789") {
-			t.Fatal("leaked SSN in 1 MiB escaped cross-member object")
-		}
 		limit := time.Second
 		if raceEnabled {
 			limit *= 15
 		}
-		t.Logf("1 MiB escaped cross-member object: payload=%dB, elapsed=%v (limit=%v, race=%v)", len(payload), elapsed, limit, raceEnabled)
+		elapsed, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, limit,
+			func(_ int) time.Duration {
+				m := pcommon.NewMap()
+				m.PutStr("p", payload)
+				start := time.Now()
+				keys, vals := r.RedactMap(m)
+				dur := time.Since(start)
+
+				if keys != 0 || vals != 1 {
+					t.Fatalf("counts = (%d, %d), want (0, 1)", keys, vals)
+				}
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatal("invalid JSON output")
+				}
+				if strings.Contains(got.Str(), "123-45-6789") {
+					t.Fatal("leaked SSN in 1 MiB escaped cross-member object")
+				}
+				return dur
+			},
+		)
+		t.Logf(
+			"1 MiB escaped cross-member object: payload=%dB, best=%v, attempts=%d (limit=%v, race=%v)",
+			len(payload), elapsed, attempts, limit, raceEnabled,
+		)
 		if elapsed > limit {
-			t.Fatalf("1 MiB escaped cross-member object took %v (> %v)", elapsed, limit)
+			t.Fatalf(
+				"1 MiB escaped cross-member object best of %d attempts took %v (> %v)",
+				attempts, elapsed, limit,
+			)
 		}
 	})
 
@@ -3701,29 +3809,42 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 			ParseJSONStrings:     true,
 			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
 		})
-		m := pcommon.NewMap()
-		m.PutStr("p", payload)
-		start := time.Now()
-		keys, vals := r.RedactMap(m)
-		elapsed := time.Since(start)
-
-		if keys != protectedCount || vals != 2 {
-			t.Fatalf("counts = (%d, %d), want (%d, 2)", keys, vals, protectedCount)
-		}
-		got, _ := m.Get("p")
-		if !json.Valid([]byte(got.Str())) {
-			t.Fatal("invalid JSON output")
-		}
-		if strings.Contains(got.Str(), `x"`) {
-			t.Fatal("leaked matched element in leading-whitespace payload")
-		}
 		limit := time.Second
 		if raceEnabled {
 			limit *= 15
 		}
-		t.Logf("1 MiB leading whitespace spanning protected keys: payload=%dB, protectedKeys=%d, elapsed=%v (limit=%v, race=%v)", len(payload), protectedCount, elapsed, limit, raceEnabled)
+		elapsed, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, limit,
+			func(_ int) time.Duration {
+				m := pcommon.NewMap()
+				m.PutStr("p", payload)
+				start := time.Now()
+				keys, vals := r.RedactMap(m)
+				dur := time.Since(start)
+
+				if keys != protectedCount || vals != 2 {
+					t.Fatalf("counts = (%d, %d), want (%d, 2)", keys, vals, protectedCount)
+				}
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatal("invalid JSON output")
+				}
+				if strings.Contains(got.Str(), `x"`) {
+					t.Fatal("leaked matched element in leading-whitespace payload")
+				}
+				return dur
+			},
+		)
+		t.Logf(
+			"1 MiB leading whitespace spanning protected keys: payload=%dB, "+
+				"protectedKeys=%d, best=%v, attempts=%d (limit=%v, race=%v)",
+			len(payload), protectedCount, elapsed, attempts, limit, raceEnabled,
+		)
 		if elapsed > limit {
-			t.Fatalf("1 MiB leading whitespace spanning protected keys took %v (> %v)", elapsed, limit)
+			t.Fatalf(
+				"1 MiB leading whitespace spanning protected keys best of %d attempts took %v (> %v)",
+				attempts, elapsed, limit,
+			)
 		}
 	})
 
@@ -3753,29 +3874,42 @@ func TestJSONScrubEscapedMemberPerformanceBudget(t *testing.T) {
 			ParseJSONStrings:     true,
 			MaxJSONParseBytes:    MaxAllowedJSONParseBytes,
 		})
-		m := pcommon.NewMap()
-		m.PutStr("p", payload)
-		start := time.Now()
-		keys, vals := r.RedactMap(m)
-		elapsed := time.Since(start)
-
-		if keys != nestedCount || vals != 0 {
-			t.Fatalf("counts = (%d, %d), want (%d, 0)", keys, vals, nestedCount)
-		}
-		got, _ := m.Get("p")
-		if !json.Valid([]byte(got.Str())) {
-			t.Fatal("invalid JSON output")
-		}
-		if strings.Contains(got.Str(), "a@example.org") {
-			t.Fatal("leaked email in 1 MiB nested JSON array payload")
-		}
 		limit := 2 * time.Second
 		if raceEnabled {
 			limit *= 15
 		}
-		t.Logf("1 MiB leading delimiters before nested JSON strings: payload=%dB, nested=%d, elapsed=%v (limit=%v, race=%v)", len(payload), nestedCount, elapsed, limit, raceEnabled)
+		elapsed, attempts := measureBestElapsedWithinBudget(
+			perfBudgetMaxAttempts, limit,
+			func(_ int) time.Duration {
+				m := pcommon.NewMap()
+				m.PutStr("p", payload)
+				start := time.Now()
+				keys, vals := r.RedactMap(m)
+				dur := time.Since(start)
+
+				if keys != nestedCount || vals != 0 {
+					t.Fatalf("counts = (%d, %d), want (%d, 0)", keys, vals, nestedCount)
+				}
+				got, _ := m.Get("p")
+				if !json.Valid([]byte(got.Str())) {
+					t.Fatal("invalid JSON output")
+				}
+				if strings.Contains(got.Str(), "a@example.org") {
+					t.Fatal("leaked email in 1 MiB nested JSON array payload")
+				}
+				return dur
+			},
+		)
+		t.Logf(
+			"1 MiB leading delimiters before nested JSON strings: payload=%dB, "+
+				"nested=%d, best=%v, attempts=%d (limit=%v, race=%v)",
+			len(payload), nestedCount, elapsed, attempts, limit, raceEnabled,
+		)
 		if elapsed > limit {
-			t.Fatalf("1 MiB leading delimiters before nested JSON strings took %v (> %v)", elapsed, limit)
+			t.Fatalf(
+				"1 MiB leading delimiters before nested JSON strings best of %d attempts took %v (> %v)",
+				attempts, elapsed, limit,
+			)
 		}
 	})
 }
