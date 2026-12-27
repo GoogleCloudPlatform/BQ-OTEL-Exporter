@@ -71,12 +71,6 @@ func drainRetryPeersWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Dur
 	}
 }
 
-func shutdownRetryPeersMeterProvider(mp *sdkmetric.MeterProvider) {
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	_ = mp.Shutdown(shutCtx)
-}
-
 const (
 	// retryPeersTokenPattern is the one blocked value pattern these tests
 	// configure. The built-in blocked keys stay enabled as well.
@@ -721,7 +715,7 @@ func TestPartialRetryUnderRedactionCountsEachRedactionOnce(t *testing.T) {
 		t.Run("logs/"+path.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { shutdownRetryPeersMeterProvider(mp) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 			le, app := newRetryPeersLogsExporter(t, mp, path.streaming)
 			app.outcome = outcome
 
@@ -735,7 +729,7 @@ func TestPartialRetryUnderRedactionCountsEachRedactionOnce(t *testing.T) {
 		t.Run("metrics/"+path.name, func(t *testing.T) {
 			reader := sdkmetric.NewManualReader()
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-			t.Cleanup(func() { shutdownRetryPeersMeterProvider(mp) })
+			rootTestShutdownCleanup(t, "meter provider Shutdown", mp.Shutdown)
 			me, app := newRetryPeersMetricsExporter(t, mp, path.streaming)
 			app.outcome = outcome
 

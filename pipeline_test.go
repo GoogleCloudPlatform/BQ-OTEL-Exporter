@@ -46,10 +46,22 @@ func awaitPipelineCondition(t *testing.T, timeout time.Duration, what string, co
 	}
 }
 
-func shutdownPipelineExporter(shutdown func(context.Context) error) error {
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	return shutdown(shutCtx)
+func registerPipelineExporterShutdown(
+	t *testing.T,
+	desc string,
+	shutdown func(context.Context) error,
+) func() error {
+	t.Helper()
+	var once sync.Once
+	run := func(ctx context.Context) error {
+		var err error
+		once.Do(func() { err = shutdown(ctx) })
+		return err
+	}
+	rootTestShutdownCleanup(t, desc, run)
+	return func() error {
+		return rootTestShutdownWithTimeout(run, exporterTestWaitTimeout)
+	}
 }
 
 func TestCollectorPipelineFactoryLifecycleWithBQFake(t *testing.T) {
@@ -87,35 +99,17 @@ func TestCollectorPipelineFactoryLifecycleWithBQFake(t *testing.T) {
 	if err := tracesExp.Start(ctx, host); err != nil {
 		t.Fatalf("tracesExp.Start: %v", err)
 	}
-	var tracesOnce sync.Once
-	shutdownTraces := func() error {
-		var err error
-		tracesOnce.Do(func() { err = shutdownPipelineExporter(tracesExp.Shutdown) })
-		return err
-	}
-	t.Cleanup(func() { _ = shutdownTraces() })
+	shutdownTraces := registerPipelineExporterShutdown(t, "tracesExp.Shutdown", tracesExp.Shutdown)
 
 	if err := logsExp.Start(ctx, host); err != nil {
 		t.Fatalf("logsExp.Start: %v", err)
 	}
-	var logsOnce sync.Once
-	shutdownLogs := func() error {
-		var err error
-		logsOnce.Do(func() { err = shutdownPipelineExporter(logsExp.Shutdown) })
-		return err
-	}
-	t.Cleanup(func() { _ = shutdownLogs() })
+	shutdownLogs := registerPipelineExporterShutdown(t, "logsExp.Shutdown", logsExp.Shutdown)
 
 	if err := metricsExp.Start(ctx, host); err != nil {
 		t.Fatalf("metricsExp.Start: %v", err)
 	}
-	var metricsOnce sync.Once
-	shutdownMetrics := func() error {
-		var err error
-		metricsOnce.Do(func() { err = shutdownPipelineExporter(metricsExp.Shutdown) })
-		return err
-	}
-	t.Cleanup(func() { _ = shutdownMetrics() })
+	shutdownMetrics := registerPipelineExporterShutdown(t, "metricsExp.Shutdown", metricsExp.Shutdown)
 
 	// Inject one transient Unavailable fault on traces, and one on metrics, to
 	// prove exporterhelper's queue and retry pipeline recovers automatically
@@ -269,13 +263,7 @@ func TestCollectorPipelineMetricsProvisioningWithBQFake(t *testing.T) {
 	if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	var once sync.Once
-	shutdown := func() error {
-		var err error
-		once.Do(func() { err = shutdownPipelineExporter(exp.Shutdown) })
-		return err
-	}
-	t.Cleanup(func() { _ = shutdown() })
+	shutdown := registerPipelineExporterShutdown(t, "metricsExp.Shutdown", exp.Shutdown)
 
 	assertMetricsProvisioned(t, srv, cfg)
 
@@ -345,13 +333,7 @@ func TestCollectorPipelineStreamPoolWithBQFake(t *testing.T) {
 			if err := exp.Start(ctx, componenttest.NewNopHost()); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
-			var once sync.Once
-			shutdown := func() error {
-				var err error
-				once.Do(func() { err = shutdownPipelineExporter(exp.Shutdown) })
-				return err
-			}
-			t.Cleanup(func() { _ = shutdown() })
+			shutdown := registerPipelineExporterShutdown(t, "tracesExp.Shutdown", exp.Shutdown)
 
 			now := time.Date(2026, 8, 12, 16, 0, 0, 0, time.UTC)
 			const spanCount = 16

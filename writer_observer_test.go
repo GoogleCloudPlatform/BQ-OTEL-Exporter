@@ -48,12 +48,16 @@ func rootTestRunBoundedShutdown(t *testing.T, desc string, fn func(context.Conte
 
 func rootTestShutdownCleanup(t *testing.T, desc string, fn func(context.Context) error) {
 	t.Helper()
-	t.Cleanup(func() { rootTestRunBoundedShutdown(t, desc, fn) })
+	t.Cleanup(func() {
+		t.Helper()
+		rootTestRunBoundedShutdown(t, desc, fn)
+	})
 }
 
 func rootTestShutdownCheckedCleanup(t *testing.T, desc string, fn func(context.Context) error) {
 	t.Helper()
 	t.Cleanup(func() {
+		t.Helper()
 		if err := rootTestShutdownWithTimeout(fn, exporterTestWaitTimeout); err != nil {
 			t.Errorf("%s: %v", desc, err)
 		}

@@ -81,10 +81,8 @@ func TestSignalExporterRetainsDataPlaneAuthCleanupUntilShutdown(t *testing.T) {
 		t.Fatalf("start() unexpected error: %v", err)
 	}
 	exp.client = nil
-	t.Cleanup(func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = exp.shutdownStatus(shutdownCtx, false)
+	rootTestShutdownCleanup(t, "exporter shutdownStatus", func(ctx context.Context) error {
+		return exp.shutdownStatus(ctx, false)
 	})
 
 	if len(exp.authCleanup) != 2 {
@@ -108,9 +106,9 @@ func TestSignalExporterRetainsDataPlaneAuthCleanupUntilShutdown(t *testing.T) {
 		}
 	}
 
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelShutdown()
-	if err := exp.shutdownStatus(shutdownCtx, false); err != nil {
+	if err := rootTestShutdownWithTimeout(func(ctx context.Context) error {
+		return exp.shutdownStatus(ctx, false)
+	}, exporterTestWaitTimeout); err != nil {
 		t.Fatalf("shutdown() unexpected error: %v", err)
 	}
 	timer := time.NewTimer(3 * time.Second)
