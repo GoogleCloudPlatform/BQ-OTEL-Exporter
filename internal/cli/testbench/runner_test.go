@@ -5804,11 +5804,16 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		if res.BatchesAttempted != 1 {
 			t.Fatalf("BatchesAttempted = %d, want 1", res.BatchesAttempted)
 		}
-		if fd := firstDispatchNS.Load(); fd != 0 {
-			sinceDispatch := doneAt.Sub(time.Unix(0, fd))
-			if sinceDispatch >= 5*time.Second {
-				t.Fatalf("duration-bounded paced run took %v after first dispatch, want prompt exit well before 10s pacing tick", sinceDispatch)
-			}
+		fd := firstDispatchNS.Load()
+		if fd == 0 {
+			t.Fatal("first batch dispatch timestamp was not recorded")
+		}
+		sinceDispatch := doneAt.Sub(time.Unix(0, fd))
+		if sinceDispatch >= 5*time.Second {
+			t.Fatalf("duration-bounded paced run took %v after first dispatch, want prompt exit well before 10s pacing tick", sinceDispatch)
+		}
+		if elapsed < cfg.Duration/2 {
+			t.Fatalf("duration-bounded paced run returned too early after %v (sinceDispatch=%v), want wait for ~%v duration window", elapsed, sinceDispatch, cfg.Duration)
 		}
 		if elapsed >= 8*time.Second {
 			t.Fatalf("duration-bounded paced run took %v total, want exit before 10s pacing tick", elapsed)
@@ -5825,6 +5830,7 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 			workerGID             atomic.Value
 			secondBatchDispatched = make(chan struct{})
 			secondBatchOnce       sync.Once
+			secondDispatched      atomic.Bool
 		)
 		cfg := RunnerConfig{
 			Mode:        ModeBQFake,
@@ -5838,6 +5844,7 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 				if seq == 1 {
 					workerGID.Store(currentGoroutineID())
 				} else {
+					secondDispatched.Store(true)
 					secondBatchOnce.Do(func() { close(secondBatchDispatched) })
 				}
 			},
@@ -5887,7 +5894,7 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 					for {
 						select {
 						case <-secondBatchDispatched:
-							parked = true
+							secondDispatched.Store(true)
 							break pollLoop
 						case <-cancelStop:
 							return
@@ -5903,7 +5910,7 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 						}
 					}
 				}
-				if !parked {
+				if !parked && !secondDispatched.Load() {
 					parkTimedOut.Store(true)
 				}
 				cancelAt.Store(time.Now().UnixNano())
@@ -5921,6 +5928,9 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		}
 		if softErr != nil && !errors.Is(softErr, context.Canceled) {
 			t.Fatalf("runSingleSignalWithFake unexpected softErr=%v (hardErr=%v)", softErr, hardErr)
+		}
+		if secondDispatched.Load() {
+			t.Fatalf("second batch was dispatched before cancellation while worker should have been parked on 10s pacing timer (BatchesAttempted=%d softErr=%v hardErr=%v)", res.BatchesAttempted, softErr, hardErr)
 		}
 		if parkTimedOut.Load() {
 			t.Fatalf("worker goroutine did not park on pacing timer within 5s after first batch committed (BatchesAttempted=%d softErr=%v hardErr=%v)", res.BatchesAttempted, softErr, hardErr)
