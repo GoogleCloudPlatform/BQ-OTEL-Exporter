@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 type boundsRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -113,16 +115,47 @@ func TestOpenSinksCloseAllBoundedOnStalledStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openSinks: %v", err)
 	}
-	out := sinks[SignalTraces].writer.Append(context.Background(), [][]byte{{0x08, 0x01}})
+	var closeOnce sync.Once
+	runCloseAll := func() { closeOnce.Do(closeAll) }
+	t.Cleanup(func() {
+		unblock()
+		runCloseAll()
+	})
+	td, _ := newSpans(1, "stalled-close", spanStart)
+	rows, rejects := transform.SpanRows(td, transform.Options{
+		Limits:      transform.DefaultLimits(),
+		MaxRowBytes: maxRowBytes,
+	})
+	if len(rejects) != 0 || len(rows) != 1 {
+		t.Fatalf("SpanRows: got %d rows, %d rejects; want 1 row, 0 rejects", len(rows), len(rejects))
+	}
+	encodedSpan, err := sinks[SignalTraces].enc.Encode(rows[0])
+	if err != nil {
+		t.Fatalf("Encode span: %v", err)
+	}
+	out := sinks[SignalTraces].writer.Append(context.Background(), [][]byte{encodedSpan})
 	if out.Err != nil {
 		t.Fatalf("Append: %v", out.Err)
+	}
+	if len(out.RowErrors) != 0 {
+		t.Fatalf("Append RowErrors = %+v, want none", out.RowErrors)
+	}
+	if !out.IsAcked(0) {
+		t.Fatalf("Append did not acknowledge row 0 before CloseSend")
+	}
+	stored := bq.Rows(DefaultTracesTable)
+	if len(stored) != 1 {
+		t.Fatalf("bq rows = %d, want 1 acknowledged span before CloseSend", len(stored))
+	}
+	if gotNano, ok := stored[0]["start_time_unix_nano"].(int64); !ok || gotNano != spanStart.UnixNano() {
+		t.Fatalf("stored start_time_unix_nano = %#v, want %d", stored[0]["start_time_unix_nano"], spanStart.UnixNano())
 	}
 
 	start := time.Now()
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
-		closeAll()
+		runCloseAll()
 	}()
 
 	enterTimer := time.NewTimer(2 * time.Second)
@@ -496,16 +529,14 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("slow_headers_times_out_promptly", func(t *testing.T) {
+	t.Run("slow_headers_times_out_promptly_per_attempt", func(t *testing.T) {
 		t.Parallel()
 		var (
-			hits        atomic.Int32
 			release     = make(chan struct{})
 			releaseOnce sync.Once
 		)
 		unblock := func() { releaseOnce.Do(func() { close(release) }) }
 		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			hits.Add(1)
 			select {
 			case <-r.Context().Done():
 			case <-release:
@@ -514,13 +545,30 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		t.Cleanup(srv.Close)
 		t.Cleanup(unblock)
 
+		var (
+			clientAttempts atomic.Int32
+			dlMu           sync.Mutex
+			deadlines      []time.Time
+		)
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clientAttempts.Add(1)
+			if dl, ok := req.Context().Deadline(); ok {
+				dlMu.Lock()
+				deadlines = append(deadlines, dl)
+				dlMu.Unlock()
+			}
+			return origRT.RoundTrip(req)
+		})
+
 		store := &gcsStore{
-			client:          srv.Client(),
+			client:          c,
 			baseURL:         srv.URL,
 			cleanup:         func() {},
 			attempts:        3,
-			backoff:         20 * time.Millisecond,
-			maxBackoff:      50 * time.Millisecond,
+			backoff:         15 * time.Millisecond,
+			maxBackoff:      30 * time.Millisecond,
 			listPageTimeout: 60 * time.Millisecond,
 		}
 		callerCtx, callerCancel := context.WithCancel(context.Background())
@@ -544,11 +592,89 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("slow header List took %v, want prompt timeout near 60ms", elapsed)
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("slow header List took %v, want bounded retries near 3x60ms", elapsed)
 		}
-		if got := hits.Load(); got > 1 {
-			t.Fatalf("hits = %d, want <= 1 (must not retry after per-page deadline expires)", got)
+		if got := clientAttempts.Load(); got != 3 {
+			t.Fatalf("client attempts = %d, want 3 (each stalled attempt must time out and retry up to maxAttempts)", got)
+		}
+		dlMu.Lock()
+		gotDeadlines := slices.Clone(deadlines)
+		dlMu.Unlock()
+		if len(gotDeadlines) != 3 || !gotDeadlines[1].After(gotDeadlines[0]) || !gotDeadlines[2].After(gotDeadlines[1]) {
+			t.Fatalf("attempt deadlines did not advance per attempt: %v", gotDeadlines)
+		}
+	})
+
+	t.Run("stalled_attempt_retries_and_recovers_on_next_attempt", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":[{"name":"recovered.jsonl","generation":"1","size":"9"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         10 * time.Millisecond,
+			maxBackoff:      10 * time.Millisecond,
+			listPageTimeout: 300 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		var got []Object
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(o Object) error {
+				got = append(got, o)
+				return nil
+			})
+		}()
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("stalled-attempt recovery List stalled past 2s watchdog (listPageTimeout=%v, abortErr=%v)", store.listPageTimeout, drainErr)
+		}
+		if err != nil {
+			t.Fatalf("List failed after single stalled attempt: %v", err)
+		}
+		if clientAttempts.Load() != 2 {
+			t.Fatalf("client attempts = %d, want 2", clientAttempts.Load())
+		}
+		if len(got) != 1 || got[0].Name != "recovered.jsonl" || got[0].Size != 9 {
+			t.Fatalf("got objects %+v, want single recovered.jsonl size 9", got)
 		}
 	})
 
@@ -666,6 +792,116 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("non_2xx_stalled_error_body_retries_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":`)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":[{"name":"after-stalled-err.jsonl","generation":"1","size":"5"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         10 * time.Millisecond,
+			maxBackoff:      10 * time.Millisecond,
+			listPageTimeout: 300 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		var got []Object
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(o Object) error {
+				got = append(got, o)
+				return nil
+			})
+		}()
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("non-2xx stalled error body recovery List stalled past 2s watchdog (listPageTimeout=%v, abortErr=%v)", store.listPageTimeout, drainErr)
+		}
+		if err != nil {
+			t.Fatalf("List failed after stalled error body: %v", err)
+		}
+		if clientAttempts.Load() != 2 {
+			t.Fatalf("client attempts = %d, want 2", clientAttempts.Load())
+		}
+		if len(got) != 1 || got[0].Name != "after-stalled-err.jsonl" || got[0].Size != 5 {
+			t.Fatalf("got objects %+v, want single after-stalled-err.jsonl size 5", got)
+		}
+	})
+
+	t.Run("non_timeout_transport_error_preserved_across_retries", func(t *testing.T) {
+		t.Parallel()
+		errSyntheticDial := errors.New("synthetic dial refused")
+		var clientAttempts atomic.Int32
+		c := &http.Client{
+			Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				clientAttempts.Add(1)
+				return nil, errSyntheticDial
+			}),
+		}
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         "http://127.0.0.1:1",
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         time.Millisecond,
+			maxBackoff:      time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+		if !errors.Is(err, errSyntheticDial) {
+			t.Fatalf("err = %v, want wrapped %v", err, errSyntheticDial)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, must not replace transport error with context.Canceled", err)
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+	})
+
 	t.Run("shorter_caller_deadline_wins", func(t *testing.T) {
 		t.Parallel()
 		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -673,11 +909,19 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clientAttempts.Add(1)
+			return origRT.RoundTrip(req)
+		})
+
 		store := &gcsStore{
-			client:          srv.Client(),
+			client:          c,
 			baseURL:         srv.URL,
 			cleanup:         func() {},
-			attempts:        2,
+			attempts:        3,
 			backoff:         time.Millisecond,
 			maxBackoff:      time.Millisecond,
 			listPageTimeout: 5 * time.Second,
@@ -692,45 +936,143 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > time.Second {
 			t.Fatalf("caller-bounded List took %v, want prompt timeout near 50ms", elapsed)
 		}
+		if got := clientAttempts.Load(); got != 1 {
+			t.Fatalf("client attempts = %d, want 1 (caller deadline must stop retries immediately)", got)
+		}
 	})
 
-	t.Run("retryable_503_bounded_by_page_timeout", func(t *testing.T) {
+	t.Run("retryable_503_exhausts_all_attempts_beyond_attempt_timeout", func(t *testing.T) {
 		t.Parallel()
-		var hits atomic.Int32
+		var (
+			clientAttempts atomic.Int32
+			dlMu           sync.Mutex
+			deadlines      []time.Time
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			hits.Add(1)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
 		}))
 		t.Cleanup(srv.Close)
 
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clientAttempts.Add(1)
+			if dl, ok := req.Context().Deadline(); ok {
+				dlMu.Lock()
+				deadlines = append(deadlines, dl)
+				dlMu.Unlock()
+			}
+			return origRT.RoundTrip(req)
+		})
+
+		// 7 sleeps * 50ms = 350ms > 300ms attemptTimeout, so any shared
+		// deadline across attempts or backoff fails this subtest.
+		const attemptTimeout = 300 * time.Millisecond
 		store := &gcsStore{
-			client:          srv.Client(),
+			client:          c,
 			baseURL:         srv.URL,
 			cleanup:         func() {},
-			attempts:        10,
-			backoff:         40 * time.Millisecond,
-			maxBackoff:      40 * time.Millisecond,
-			listPageTimeout: 90 * time.Millisecond,
+			attempts:        8,
+			backoff:         50 * time.Millisecond,
+			maxBackoff:      50 * time.Millisecond,
+			listPageTimeout: attemptTimeout,
 		}
 		start := time.Now()
 		err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected HTTP 503 error after exhausting attempts, got nil")
 		}
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Fatalf("retrying 503 List took %v, want bounded near 90ms", elapsed)
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, must not hide last HTTP status error behind context.DeadlineExceeded", err)
 		}
-		if got := hits.Load(); got >= 10 {
-			t.Fatalf("hits = %d, expected page timeout to stop retries before all 10 attempts", got)
+		if !strings.Contains(err.Error(), "HTTP 503: unavailable") {
+			t.Fatalf("err = %q, want last HTTP 503: unavailable status error", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 8 {
+			t.Fatalf("client attempts = %d, want all 8 attempts", got)
+		}
+		if elapsed <= attemptTimeout {
+			t.Fatalf("elapsed = %v, want cumulative retry duration > single attempt timeout %v", elapsed, attemptTimeout)
+		}
+		dlMu.Lock()
+		gotDeadlines := slices.Clone(deadlines)
+		dlMu.Unlock()
+		if len(gotDeadlines) != 8 {
+			t.Fatalf("attempt deadlines = %d, want 8", len(gotDeadlines))
+		}
+		for i := 1; i < len(gotDeadlines); i++ {
+			if !gotDeadlines[i].After(gotDeadlines[i-1]) {
+				t.Fatalf("attempt deadline[%d]=%v did not advance past [%d]=%v", i, gotDeadlines[i], i-1, gotDeadlines[i-1])
+			}
+		}
+	})
+
+	t.Run("retryable_503_succeeds_after_cumulative_backoff_exceeds_attempt_timeout", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") != "8" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"items":[{"name":"attempt8.jsonl","generation":"1","size":"7"}]}`)
+		}))
+		t.Cleanup(srv.Close)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			attempt := clientAttempts.Add(1)
+			cloned := req.Clone(req.Context())
+			cloned.Header.Set("X-Test-Attempt", strconv.Itoa(int(attempt)))
+			return origRT.RoundTrip(cloned)
+		})
+
+		// 7 sleeps * 50ms = 350ms > 300ms attemptTimeout, so any shared
+		// deadline across attempts or backoff fails this subtest.
+		const attemptTimeout = 300 * time.Millisecond
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        8,
+			backoff:         50 * time.Millisecond,
+			maxBackoff:      50 * time.Millisecond,
+			listPageTimeout: attemptTimeout,
+		}
+		var got []Object
+		start := time.Now()
+		err := store.List(context.Background(), "b", "p/", func(o Object) error {
+			got = append(got, o)
+			return nil
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("List failed across retries exceeding single-attempt timeout: %v", err)
+		}
+		if gotAttempts := clientAttempts.Load(); gotAttempts != 8 {
+			t.Fatalf("client attempts = %d, want 8", gotAttempts)
+		}
+		if len(got) != 1 || got[0].Name != "attempt8.jsonl" || got[0].Size != 7 {
+			t.Fatalf("got objects %+v, want single attempt8.jsonl size 7", got)
+		}
+		if elapsed <= attemptTimeout {
+			t.Fatalf("elapsed = %v, want cumulative retry duration > single attempt timeout %v", elapsed, attemptTimeout)
 		}
 	})
 
 	t.Run("multi_page_gets_fresh_timeout_per_page", func(t *testing.T) {
 		t.Parallel()
-		var pageNum atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p := pageNum.Add(1)
+			p, ok := boundsPageFromToken(r)
+			if !ok {
+				http.Error(w, "bad page token", http.StatusBadRequest)
+				return
+			}
 			timer := time.NewTimer(25 * time.Millisecond)
 			defer timer.Stop()
 			select {
@@ -804,12 +1146,15 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 	t.Run("multi_page_listing_exceeding_single_page_timeout_succeeds", func(t *testing.T) {
 		t.Parallel()
 		const (
-			pageDelay   = 150 * time.Millisecond
-			pageTimeout = 400 * time.Millisecond
+			pageDelay   = 400 * time.Millisecond
+			pageTimeout = time.Second
 		)
-		var pageNum atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			p := pageNum.Add(1)
+			p, ok := boundsPageFromToken(r)
+			if !ok {
+				http.Error(w, "bad page token", http.StatusBadRequest)
+				return
+			}
 			timer := time.NewTimer(pageDelay)
 			defer timer.Stop()
 			select {
@@ -826,8 +1171,8 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		}))
 		t.Cleanup(srv.Close)
 
-		// Each of the 3 pages takes 150ms (250ms slack under the 400ms per-page
-		// cap), while total listing duration (~450ms) exceeds one page timeout,
+		// Each of the 3 pages takes 400ms (600ms slack under the 1s per-page
+		// cap), while total listing duration (~1.2s) exceeds one page timeout,
 		// proving List imposes no single-page cap across the whole listing.
 		store := &gcsStore{
 			client:          srv.Client(),
@@ -856,6 +1201,22 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 			t.Fatalf("elapsed = %v, want > single-page timeout %v", elapsed, pageTimeout)
 		}
 	})
+}
+
+// boundsPageFromToken selects a list page from the request's pageToken query
+// parameter ("" is page 1, "tok-N" is page N), so a stray or replayed request
+// cannot shift the pages a client sees.
+func boundsPageFromToken(r *http.Request) (int, bool) {
+	tok := r.URL.Query().Get("pageToken")
+	if tok == "" {
+		return 1, true
+	}
+	raw, ok := strings.CutPrefix(tok, "tok-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	return n, err == nil && n > 1
 }
 
 func TestGCSStoreOpenStreamingUnaffectedByListPageTimeout(t *testing.T) {

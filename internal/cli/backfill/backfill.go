@@ -118,17 +118,20 @@ const (
 	gcsReadOnlyScope   = "https://www.googleapis.com/auth/devstorage.read_only"
 	defaultGCSEndpoint = "https://storage.googleapis.com"
 
-	// defaultSinkCloseTimeout bounds writer teardown in openSinks so a stalled
-	// Storage Write API close cannot hang process shutdown indefinitely.
+	// defaultSinkCloseTimeout bounds the deferred Storage Write API writer-close
+	// phase returned by openSinks (run after worker shutdown completes) so a
+	// stalled close cannot hang process teardown indefinitely.
 	defaultSinkCloseTimeout = 30 * time.Second
 
 	// defaultGCSListMaxResponseBytes caps one Cloud Storage object-list JSON
 	// page so a malformed or hostile response cannot exhaust memory.
 	defaultGCSListMaxResponseBytes = 16 << 20
 
-	// defaultGCSListPageTimeout bounds one Cloud Storage object-list page
-	// request and body read. It is scoped to List so streaming Open downloads
-	// remain governed by the caller's context.
+	// defaultGCSListPageTimeout bounds each Cloud Storage object-list page HTTP
+	// attempt (request and body read). Scoping it per attempt in List lets high
+	// retry counts complete across backoff sleeps without hiding the last
+	// completed HTTP error behind a shared page deadline, while streaming Open
+	// downloads remain governed by the caller's context.
 	defaultGCSListPageTimeout = 60 * time.Second
 
 	// maxListedFailures caps Report.Failures; Report.FailureCount keeps
@@ -876,9 +879,10 @@ type sink struct {
 // observe the client options openSinks passes.
 var newWriteClient = managedwriter.NewClient
 
-// sinkCloseTimeout bounds how long openSinks teardown waits for Storage Write
-// API writers to close before canceling lifetimeCtx and closing the shared
-// client. Tests override it to keep timeout tests fast.
+// sinkCloseTimeout bounds how long the deferred writer-close teardown returned
+// by openSinks waits for Storage Write API writers to close (after worker
+// shutdown) before canceling lifetimeCtx and closing the shared client. Tests
+// override it to keep timeout tests fast.
 var sinkCloseTimeout = defaultSinkCloseTimeout
 
 type sinkCloser interface {
@@ -1825,9 +1829,6 @@ func (s *gcsStore) List(ctx context.Context, bucket, prefix string, fn func(Obje
 }
 
 func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (gcsListPage, error) {
-	pageCtx, cancel := context.WithTimeout(ctx, s.pageListTimeout())
-	defer cancel()
-
 	q := url.Values{}
 	q.Set("fields", "items(name,generation,size),nextPageToken")
 	if prefix != "" {
@@ -1836,17 +1837,20 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 	if token != "" {
 		q.Set("pageToken", token)
 	}
-	resp, err := s.get(pageCtx, fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode()))
+	u := fmt.Sprintf("%s/storage/v1/b/%s/o?%s", s.baseURL, url.PathEscape(bucket), q.Encode())
+	resp, attemptCtx, cancelAttempt, err := s.getWithAttemptTimeout(ctx, u, s.pageListTimeout())
 	if err != nil {
 		return gcsListPage{}, err
 	}
+	// Close resp.Body and release the attempt timeout context on return (LIFO).
+	defer cancelAttempt()
 	defer func() { _ = resp.Body.Close() }()
 
 	maxBytes := s.maxListResponseBytes()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		if perr := pageCtx.Err(); perr != nil {
-			return gcsListPage{}, fmt.Errorf("reading the object list: %w", perr)
+		if aerr := attemptCtx.Err(); aerr != nil {
+			return gcsListPage{}, fmt.Errorf("reading the object list: %w", aerr)
 		}
 		return gcsListPage{}, fmt.Errorf("reading the object list: %w", err)
 	}
@@ -1876,34 +1880,66 @@ func (s *gcsStore) Open(ctx context.Context, bucket string, obj Object) (io.Read
 // get sends a GET and retries throttling, server errors, and transport
 // failures.
 func (s *gcsStore) get(ctx context.Context, u string) (*http.Response, error) {
+	resp, _, cancel, err := s.getWithAttemptTimeout(ctx, u, 0)
+	if err != nil {
+		return nil, err
+	}
+	// attemptTimeout == 0 returns a no-op cancel, leaving resp.Body governed by ctx.
+	cancel()
+	return resp, nil
+}
+
+// getWithAttemptTimeout sends a GET with retry. When attemptTimeout > 0, each
+// HTTP attempt (request headers plus response body read) gets its own child
+// timeout context while backoff sleeps remain governed by ctx. On 2xx success
+// the caller must close resp.Body and invoke the returned cancel func.
+func (s *gcsStore) getWithAttemptTimeout(ctx context.Context, u string, attemptTimeout time.Duration) (*http.Response, context.Context, func(), error) {
 	backoff := s.backoff
 	for attempt := 1; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		attemptCtx := ctx
+		attemptCancel := func() {}
+		if attemptTimeout > 0 {
+			attemptCtx, attemptCancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 		if err != nil {
-			return nil, err
+			attemptCancel()
+			return nil, nil, nil, err
 		}
 		resp, err := s.client.Do(req)
 		switch {
 		case err != nil:
+			attemptErr := attemptCtx.Err()
+			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr
+				return nil, nil, nil, cerr
+			}
+			if attemptErr != nil {
+				err = attemptErr
 			}
 		case resp.StatusCode >= 200 && resp.StatusCode < 300:
-			return resp, nil
+			return resp, attemptCtx, attemptCancel, nil
 		default:
-			err = statusError(resp)
+			var readErr error
+			err, readErr = statusError(resp)
+			attemptErr := attemptCtx.Err()
+			attemptCancel()
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr
+				return nil, nil, nil, cerr
+			}
+			if readErr != nil && attemptErr != nil {
+				err = attemptErr
+				break
 			}
 			if !retryableStatus(resp.StatusCode) {
-				return nil, err
+				return nil, nil, nil, err
 			}
 		}
 		if attempt >= s.attempts {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if serr := sleep(ctx, backoff); serr != nil {
-			return nil, serr
+			return nil, nil, nil, serr
 		}
 		backoff = min(2*backoff, s.maxBackoff)
 	}
@@ -1919,9 +1955,10 @@ func retryableStatus(code int) bool {
 }
 
 // statusError reads and closes an error response, keeping the service's
-// message when it sends one.
-func statusError(resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+// message when it sends one. readErr reports any failure while reading the
+// error body (for example, a per-attempt deadline cutting the body short).
+func statusError(resp *http.Response) (err, readErr error) {
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 	var e struct {
 		Error struct {
@@ -1929,7 +1966,7 @@ func statusError(resp *http.Response) error {
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &e) == nil && e.Error.Message != "" {
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, e.Error.Message)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, e.Error.Message), readErr
 	}
-	return fmt.Errorf("HTTP %d", resp.StatusCode)
+	return fmt.Errorf("HTTP %d", resp.StatusCode), readErr
 }
