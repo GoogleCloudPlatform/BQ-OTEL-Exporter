@@ -154,7 +154,7 @@ func TestLiveAuditFixesEndToEndBigQuery(t *testing.T) {
 		t.Fatalf("tracesExp.Start: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := tracesExp.Shutdown(context.Background()); err != nil {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, tracesExp.Shutdown); err != nil {
 			t.Errorf("tracesExp.Shutdown: %v", err)
 		}
 	})
@@ -162,7 +162,7 @@ func TestLiveAuditFixesEndToEndBigQuery(t *testing.T) {
 		t.Fatalf("logsExp.Start: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := logsExp.Shutdown(context.Background()); err != nil {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, logsExp.Shutdown); err != nil {
 			t.Errorf("logsExp.Shutdown: %v", err)
 		}
 	})
@@ -170,7 +170,7 @@ func TestLiveAuditFixesEndToEndBigQuery(t *testing.T) {
 		t.Fatalf("metricsExp.Start: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := metricsExp.Shutdown(context.Background()); err != nil {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, metricsExp.Shutdown); err != nil {
 			t.Errorf("metricsExp.Shutdown: %v", err)
 		}
 	})

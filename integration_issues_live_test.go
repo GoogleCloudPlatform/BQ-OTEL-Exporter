@@ -192,7 +192,11 @@ func TestLiveIssuesEndToEndBigQuery(t *testing.T) {
 
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	t.Cleanup(func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, provider.Shutdown); err != nil {
+			t.Errorf("meter provider shutdown: %v", err)
+		}
+	})
 	core, observed := observer.New(zapcore.InfoLevel)
 	settings := component.TelemetrySettings{Logger: zap.New(core), MeterProvider: provider}
 	exps := r.startExporters(ctx, t, settings, cfg)
@@ -453,8 +457,14 @@ func resolveLiveIssuesYAML(t *testing.T, text string) *confmap.Conf {
 	if err != nil {
 		t.Fatalf("create resolver: %v", err)
 	}
-	t.Cleanup(func() { _ = resolver.Shutdown(context.Background()) })
-	conf, err := resolver.Resolve(context.Background())
+	t.Cleanup(func() {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, resolver.Shutdown); err != nil {
+			t.Errorf("resolver shutdown: %v", err)
+		}
+	})
+	resolveCtx, resolveCancel := context.WithTimeout(context.Background(), liveIntegrationShutdownTimeout)
+	defer resolveCancel()
+	conf, err := resolver.Resolve(resolveCtx)
 	if err != nil {
 		t.Fatalf("resolve configuration: %v", err)
 	}
@@ -799,10 +809,9 @@ func (r *liveIssuesRun) waitForCount(ctx context.Context, t *testing.T, label, s
 		if got > want {
 			t.Fatalf("%s = %d, want %d", label, got, want)
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			t.Fatalf("%s = %d after waiting, want %d", label, got, want)
+		if err := waitLiveIntegrationPollUntil(ctx, time.Second, deadline); err != nil {
+			t.Fatalf("%s = %d after waiting (%v), want %d", label, got, err, want)
 		}
-		time.Sleep(time.Second)
 	}
 }
 

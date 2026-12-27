@@ -11,11 +11,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,8 +27,21 @@ import (
 	"cloud.google.com/go/bigquery"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/exporter/exportertest"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	"gopkg.in/yaml.v3"
+)
+
+// Keep the staged PR 2 wrapper test packages (componenttest, exportertest,
+// and yaml.v3) in this package's -tags=integration build closure so standalone
+// go test -tags=integration ./tools/internal/contribcheck downloads their zips
+// before compileStagedLiveBQHarnessOffline runs with GOPROXY=off.
+var (
+	_ = componenttest.NewNopHost
+	_ = exportertest.NewNopSettings
+	_ = yaml.Unmarshal
 )
 
 const stagedMetadataGeneratedStatusGo = `// Copyright The OpenTelemetry Authors
@@ -168,22 +185,30 @@ exporters:
 	metricsExp, err := factory.CreateMetrics(ctx, set, cfg)
 	require.NoError(t, err, "CreateMetrics")
 
+	shutdownWithTimeout := func(name string, shutdown func(context.Context) error) {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer shutCancel()
+		if shutErr := shutdown(shutCtx); shutErr != nil {
+			assert.NoError(t, shutErr, "%s.Shutdown", name)
+		}
+	}
+
 	require.NoError(t, tracesExp.Start(ctx, host), "tracesExp.Start")
 	defer func() {
 		if tracesExp != nil {
-			_ = tracesExp.Shutdown(context.Background())
+			shutdownWithTimeout("tracesExp", tracesExp.Shutdown)
 		}
 	}()
 	require.NoError(t, logsExp.Start(ctx, host), "logsExp.Start")
 	defer func() {
 		if logsExp != nil {
-			_ = logsExp.Shutdown(context.Background())
+			shutdownWithTimeout("logsExp", logsExp.Shutdown)
 		}
 	}()
 	require.NoError(t, metricsExp.Start(ctx, host), "metricsExp.Start")
 	defer func() {
 		if metricsExp != nil {
-			_ = metricsExp.Shutdown(context.Background())
+			shutdownWithTimeout("metricsExp", metricsExp.Shutdown)
 		}
 	}()
 
@@ -531,4 +556,361 @@ func TestStagedContribWrapperLiveBigQuery(t *testing.T) {
 	require.NoErrorf(t, err, "staged exporter/bigqueryexporter live BigQuery test failed:\n%s", string(testOut))
 	require.NoError(t, verifyStagedWrapperTestsPassed(string(testOut), expectedTests))
 	innerSucceeded = true
+}
+
+func isUnboundedContextCall(expr ast.Expr) bool {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok || pkg.Name != "context" {
+		return false
+	}
+	return sel.Sel.Name == "Background" || sel.Sel.Name == "TODO"
+}
+
+func importPackageLocalName(spec *ast.ImportSpec) (string, string, bool) {
+	importPath, err := strconv.Unquote(spec.Path.Value)
+	if err != nil {
+		return "", "", false
+	}
+	if spec.Name != nil {
+		if spec.Name.Name == "_" || spec.Name.Name == "." {
+			return importPath, "", false
+		}
+		return importPath, spec.Name.Name, true
+	}
+	parts := strings.Split(importPath, "/")
+	base := parts[len(parts)-1]
+	if len(parts) >= 2 && len(base) >= 2 && base[0] == 'v' {
+		if _, convErr := strconv.Atoi(base[1:]); convErr == nil {
+			base = parts[len(parts)-2]
+		}
+	}
+	if idx := strings.LastIndex(base, ".v"); idx > 0 {
+		if _, convErr := strconv.Atoi(base[idx+2:]); convErr == nil {
+			base = base[:idx]
+		}
+	}
+	return importPath, base, true
+}
+
+func checkStagedLiveBQHarnessSource(src string) error {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "live_bq_wrapper_test.go", src, parser.AllErrors)
+	if err != nil {
+		return fmt.Errorf("parse stagedLiveBQHarnessTestGo: %w", err)
+	}
+
+	var problems []string
+
+	usedSelectorBases := make(map[string]bool)
+	for _, decl := range file.Decls {
+		ast.Inspect(decl, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok {
+				usedSelectorBases[id.Name] = true
+			}
+			return true
+		})
+	}
+	for _, imp := range file.Imports {
+		importPath, pkgName, check := importPackageLocalName(imp)
+		if check && !usedSelectorBases[pkgName] {
+			problems = append(problems, fmt.Sprintf("unused import %q (package %s) at %s", importPath, pkgName, fset.Position(imp.Pos())))
+		}
+	}
+
+	var (
+		hasBoundedHelperWithTimeout bool
+		helperCallsWithBoundedCtx   bool
+		helperDefersCancel          bool
+		deferredShutdownTargets     = make(map[string]bool)
+	)
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+				if id, ok := node.Lhs[0].(*ast.Ident); ok && id.Name == "shutdownWithTimeout" {
+					var (
+						boundedCtxName    string
+						boundedCancelName string
+					)
+					ast.Inspect(node.Rhs[0], func(inner ast.Node) bool {
+						switch in := inner.(type) {
+						case *ast.AssignStmt:
+							if len(in.Lhs) == 2 && len(in.Rhs) == 1 {
+								if call, ok := in.Rhs[0].(*ast.CallExpr); ok {
+									if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+										if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "context" && sel.Sel.Name == "WithTimeout" {
+											hasBoundedHelperWithTimeout = true
+											if ctxID, ok := in.Lhs[0].(*ast.Ident); ok {
+												boundedCtxName = ctxID.Name
+											}
+											if cancelID, ok := in.Lhs[1].(*ast.Ident); ok {
+												boundedCancelName = cancelID.Name
+											}
+										}
+									}
+								}
+							}
+						case *ast.DeferStmt:
+							if boundedCancelName != "" && in.Call != nil {
+								ast.Inspect(in.Call, func(dn ast.Node) bool {
+									if call, ok := dn.(*ast.CallExpr); ok {
+										if cancelID, ok := call.Fun.(*ast.Ident); ok && cancelID.Name == boundedCancelName {
+											helperDefersCancel = true
+										}
+									}
+									return true
+								})
+							}
+						case *ast.CallExpr:
+							if fnID, ok := in.Fun.(*ast.Ident); ok && fnID.Name == "shutdown" && len(in.Args) == 1 {
+								if isUnboundedContextCall(in.Args[0]) {
+									problems = append(problems, fmt.Sprintf("unbounded shutdown(context.Background/TODO) call at %s", fset.Position(in.Pos())))
+								}
+								if argID, ok := in.Args[0].(*ast.Ident); ok && boundedCtxName != "" && argID.Name == boundedCtxName {
+									helperCallsWithBoundedCtx = true
+								}
+							}
+						}
+						return true
+					})
+				}
+			}
+		case *ast.DeferStmt:
+			if node.Call != nil {
+				ast.Inspect(node.Call, func(dn ast.Node) bool {
+					call, ok := dn.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "shutdownWithTimeout" && len(call.Args) == 2 {
+						if sel, ok := call.Args[1].(*ast.SelectorExpr); ok {
+							if recv, ok := sel.X.(*ast.Ident); ok && sel.Sel.Name == "Shutdown" {
+								deferredShutdownTargets[recv.Name] = true
+							}
+						}
+					}
+					return true
+				})
+			}
+		case *ast.CallExpr:
+			if sel, ok := node.Fun.(*ast.SelectorExpr); ok {
+				if (sel.Sel.Name == "Shutdown" || sel.Sel.Name == "shutdown") && len(node.Args) > 0 && isUnboundedContextCall(node.Args[0]) {
+					problems = append(problems, fmt.Sprintf("unbounded %s(context.Background/TODO) call at %s", sel.Sel.Name, fset.Position(node.Pos())))
+				}
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "time" && sel.Sel.Name == "Sleep" {
+					problems = append(problems, fmt.Sprintf("bare time.Sleep call at %s", fset.Position(node.Pos())))
+				}
+			}
+		}
+		return true
+	})
+
+	if !hasBoundedHelperWithTimeout {
+		problems = append(problems, "stagedLiveBQHarnessTestGo must define shutdownWithTimeout using context.WithTimeout")
+	}
+	if !helperCallsWithBoundedCtx {
+		problems = append(problems, "shutdownWithTimeout must pass its bounded context to shutdown")
+	}
+	if !helperDefersCancel {
+		problems = append(problems, "shutdownWithTimeout must defer its context cancel function")
+	}
+	for _, want := range []string{"tracesExp", "logsExp", "metricsExp"} {
+		if !deferredShutdownTargets[want] {
+			problems = append(problems, fmt.Sprintf("expected deferred shutdownWithTimeout call for %s.Shutdown", want))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func compileStagedLiveBQHarnessOffline(t *testing.T, harnessSrc string) (string, error) {
+	t.Helper()
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	require.NoError(t, err)
+
+	stagingPath := filepath.Join(repoRoot, "docs", "upstream", "contrib-pr-staging.md")
+	rawDoc, err := os.ReadFile(stagingPath)
+	require.NoError(t, err)
+
+	files, err := Extract(rawDoc)
+	require.NoError(t, err)
+
+	pr2, err := Tree(files, 2)
+	require.NoError(t, err)
+
+	tmpRoot := t.TempDir()
+	compDir := filepath.Join(tmpRoot, filepath.FromSlash(ComponentDir))
+	require.NoError(t, WriteTree(compDir, pr2))
+
+	metaDir := filepath.Join(compDir, "internal", "metadata")
+	require.NoError(t, os.MkdirAll(metaDir, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(metaDir, "generated_status.go"),
+		[]byte(stagedMetadataGeneratedStatusGo),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(compDir, "live_bq_wrapper_test.go"),
+		[]byte(harnessSrc),
+		0o600,
+	))
+
+	rootGoMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	require.NoError(t, err)
+	rootModuleHeader := "module " + LibraryPath
+	require.True(t, strings.HasPrefix(string(rootGoMod), rootModuleHeader), "unexpected root go.mod module header")
+	offlineGoMod := strings.Replace(string(rootGoMod), rootModuleHeader, "module "+ModulePath, 1) +
+		fmt.Sprintf("\nrequire %s v0.0.0\n\nreplace %s => %s\n", LibraryPath, LibraryPath, strconv.Quote(repoRoot))
+	require.NoError(t, os.WriteFile(filepath.Join(compDir, "go.mod"), []byte(offlineGoMod), 0o600))
+
+	rootGoSum, err := os.ReadFile(filepath.Join(repoRoot, "go.sum"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(compDir, "go.sum"), rootGoSum, 0o600))
+
+	compileCtx, compileCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer compileCancel()
+	outBin := filepath.Join(tmpRoot, "staged_wrapper.test")
+	cmd := exec.CommandContext(compileCtx, "go", "test", "-c", "-mod=readonly", "-o", outBin, ".")
+	cmd.Dir = compDir
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOWORK=off")
+	out, cmdErr := cmd.CombinedOutput()
+	return string(out), cmdErr
+}
+
+func TestStagedLiveBQHarnessUsesBoundedShutdowns(t *testing.T) {
+	require.NoError(t, checkStagedLiveBQHarnessSource(stagedLiveBQHarnessTestGo))
+
+	cases := []struct {
+		name    string
+		old     string
+		new     string
+		wantErr string
+	}{
+		{
+			name:    "rejects unused import",
+			old:     "\t\"fmt\"\n\t\"net/http\"",
+			new:     "\t\"fmt\"\n\t\"go/ast\"\n\t\"net/http\"",
+			wantErr: "unused import",
+		},
+		{
+			name:    "rejects non-deferred shutdownWithTimeout",
+			old:     "\tdefer func() {\n\t\tif tracesExp != nil {\n\t\t\tshutdownWithTimeout(\"tracesExp\", tracesExp.Shutdown)\n\t\t}\n\t}()",
+			new:     "\tif false {\n\t\tshutdownWithTimeout(\"tracesExp\", tracesExp.Shutdown)\n\t}",
+			wantErr: "tracesExp.Shutdown",
+		},
+		{
+			name:    "rejects missing defer shutCancel",
+			old:     "\t\tdefer shutCancel()",
+			new:     "\t\t_ = shutCancel",
+			wantErr: "defer its context cancel function",
+		},
+		{
+			name:    "rejects unbounded Shutdown(context.Background())",
+			old:     "\t\t\tshutdownWithTimeout(\"tracesExp\", tracesExp.Shutdown)",
+			new:     "\t\t\t_ = tracesExp.Shutdown(context.Background())",
+			wantErr: "unbounded Shutdown",
+		},
+		{
+			name:    "rejects helper passing context.Background()",
+			old:     "\t\tif shutErr := shutdown(shutCtx); shutErr != nil {",
+			new:     "\t\t_ = shutCtx\n\t\tif shutErr := shutdown(context.Background()); shutErr != nil {",
+			wantErr: "unbounded shutdown",
+		},
+		{
+			name:    "rejects non-deferred shutCancel call",
+			old:     "\t\tdefer shutCancel()",
+			new:     "\t\tshutCancel()",
+			wantErr: "defer its context cancel function",
+		},
+		{
+			name:    "rejects deferring a different cancel",
+			old:     "\t\tdefer shutCancel()",
+			new:     "\t\totherCtx, otherCancel := context.WithCancel(context.Background())\n\t\t_ = otherCtx\n\t\tdefer otherCancel()\n\t\t_ = shutCancel",
+			wantErr: "defer its context cancel function",
+		},
+		{
+			name:    "rejects helper passing a non-bounded context",
+			old:     "\t\tif shutErr := shutdown(shutCtx); shutErr != nil {",
+			new:     "\t\t_ = shutCtx\n\t\tif shutErr := shutdown(ctx); shutErr != nil {",
+			wantErr: "pass its bounded context",
+		},
+		{
+			name:    "rejects bare time.Sleep",
+			old:     "\tnow := time.Now().UTC().Truncate(time.Microsecond)",
+			new:     "\ttime.Sleep(time.Second)\n\tnow := time.Now().UTC().Truncate(time.Microsecond)",
+			wantErr: "bare time.Sleep",
+		},
+		{
+			name:    "rejects aliased unused import",
+			old:     "\t\"fmt\"\n\t\"net/http\"",
+			new:     "\t\"fmt\"\n\ttok \"go/token\"\n\t\"net/http\"",
+			wantErr: "package tok",
+		},
+		{
+			name:    "rejects helper using context.WithCancel",
+			old:     "context.WithTimeout(context.Background(), 30*time.Second)",
+			new:     "context.WithCancel(context.Background())",
+			wantErr: "using context.WithTimeout",
+		},
+		{
+			name:    "rejects added Shutdown(context.TODO())",
+			old:     "\tnow := time.Now().UTC().Truncate(time.Microsecond)",
+			new:     "\t_ = tracesExp.Shutdown(context.TODO())\n\tnow := time.Now().UTC().Truncate(time.Microsecond)",
+			wantErr: "unbounded Shutdown",
+		},
+		{
+			name:    "rejects non-deferred logsExp shutdown",
+			old:     "\tdefer func() {\n\t\tif logsExp != nil {\n\t\t\tshutdownWithTimeout(\"logsExp\", logsExp.Shutdown)\n\t\t}\n\t}()",
+			new:     "\tif false {\n\t\tshutdownWithTimeout(\"logsExp\", logsExp.Shutdown)\n\t}",
+			wantErr: "logsExp.Shutdown",
+		},
+		{
+			name:    "rejects non-deferred metricsExp shutdown",
+			old:     "\tdefer func() {\n\t\tif metricsExp != nil {\n\t\t\tshutdownWithTimeout(\"metricsExp\", metricsExp.Shutdown)\n\t\t}\n\t}()",
+			new:     "\tif false {\n\t\tshutdownWithTimeout(\"metricsExp\", metricsExp.Shutdown)\n\t}",
+			wantErr: "metricsExp.Shutdown",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Contains(t, stagedLiveBQHarnessTestGo, tc.old)
+			mutated := strings.Replace(stagedLiveBQHarnessTestGo, tc.old, tc.new, 1)
+			err := checkStagedLiveBQHarnessSource(mutated)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestStagedLiveBQHarnessCompilesOffline(t *testing.T) {
+	t.Run("staged PR 2 wrapper compiles with harness", func(t *testing.T) {
+		out, err := compileStagedLiveBQHarnessOffline(t, stagedLiveBQHarnessTestGo)
+		require.NoErrorf(t, err, "offline compile of staged PR 2 wrapper failed:\n%s", out)
+	})
+
+	t.Run("rejects unused import at compile time", func(t *testing.T) {
+		old := "\t\"fmt\"\n\t\"net/http\""
+		require.Contains(t, stagedLiveBQHarnessTestGo, old)
+		broken := strings.Replace(stagedLiveBQHarnessTestGo, old, "\t\"fmt\"\n\t\"go/ast\"\n\t\"net/http\"", 1)
+		out, err := compileStagedLiveBQHarnessOffline(t, broken)
+		require.Error(t, err)
+		assert.Contains(t, out, "imported and not used")
+	})
 }
