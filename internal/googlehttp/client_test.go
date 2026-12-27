@@ -1227,10 +1227,10 @@ func TestNewClientADCKeepsCredentialUniverseDomain(t *testing.T) {
 
 // stubMetadataServerADC isolates application default credentials and replaces
 // the remaining default detection with credentials that declare universe and
-// mark their tokens as the metadata server does, so the auth transports skip
-// their universe domain check. The universe domain lookup returns lookupErr
-// when it is set. The returned counter reports how often the universe domain
-// was looked up, which costs a metadata server request.
+// mark their tokens as the metadata server does. The universe domain lookup
+// returns lookupErr when it is set. The returned counter reports how often the
+// universe domain was looked up; unlike this stub, the real metadata server
+// provider caches the first successful answer.
 func stubMetadataServerADC(t *testing.T, universe string, lookupErr error) *atomic.Int32 {
 	t.Helper()
 	resetAmbientAuthEnv(t)
@@ -1263,8 +1263,7 @@ func stubMetadataServerADC(t *testing.T, universe string, lookupErr error) *atom
 }
 
 // TestNewClientChecksMetadataServerCredentialUniverseDomain proves that a
-// configured universe domain also applies to metadata server credentials,
-// whose tokens the auth transports send without checking the universe domain.
+// configured universe domain also applies to metadata server credentials.
 // Such credentials from another universe, or whose universe domain cannot be
 // looked up, must fail closed before any request, and so any bearer token,
 // leaves the client.
@@ -1299,10 +1298,12 @@ func TestNewClientChecksMetadataServerCredentialUniverseDomain(t *testing.T) {
 			name: "failed_universe_lookup_fails_closed", lookupErr: lookupErr,
 			option: configuredUniverse, wantErr: lookupErr.Error(), wantLookups: 1,
 		},
-		{name: "credentials_from_configured_universe_succeed", credsDomain: configuredUniverse, option: configuredUniverse, wantLookups: 1},
-		// Without a configured universe domain, the metadata server is not
-		// asked for one, as in the auth transports.
-		{name: "unconfigured_universe_is_not_looked_up", credsDomain: "googleapis.com"},
+		// The auth transport looks up the universe domain before it asks for a
+		// token, and the credentials look it up again before returning one.
+		{name: "credentials_from_configured_universe_succeed", credsDomain: configuredUniverse, option: configuredUniverse, wantLookups: 2},
+		// Without a configured universe domain, only the auth transport looks
+		// it up, to compare it with the default googleapis.com.
+		{name: "unconfigured_universe_is_looked_up_by_transport_only", credsDomain: "googleapis.com", wantLookups: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lookups := stubMetadataServerADC(t, tc.credsDomain, tc.lookupErr)
@@ -1361,6 +1362,11 @@ func TestCredentialsForUniverseChecksMetadataServerCredentials(t *testing.T) {
 				t.Fatalf("CredentialsForUniverse() = %v", err)
 			}
 			defer closeAuth()
+			// The auth transport below rejects a mismatch before it asks for a
+			// token, so check that the credentials reject it on their own too.
+			if _, err := creds.Token(context.Background()); (err != nil) != tc.wantRejected {
+				t.Fatalf("Token() error = %v, want rejected = %v", err, tc.wantRejected)
+			}
 			srv, got := startRecordingAPIServer(t)
 
 			err = getThroughADCClient(srv, option.WithAuthCredentials(creds), option.WithUniverseDomain(configuredUniverse))
