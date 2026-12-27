@@ -415,6 +415,67 @@ func TestOffloadHTTP401RetryableAndBoundedHorizon(t *testing.T) {
 		}
 	})
 
+	t.Run("307 Temporary Redirect remains fail-fast permanent without retrying", func(t *testing.T) {
+		var primaryAttempts, redirectTargetHits atomic.Int32
+		redirectTargetSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, _ *stdhttp.Request) {
+			redirectTargetHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"generation":"redirected-307"}`))
+		}))
+		t.Cleanup(redirectTargetSrv.Close)
+
+		handler := func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.Method != stdhttp.MethodPost || r.URL.Path != "/upload/storage/v1/b/"+bucket+"/o" {
+				w.WriteHeader(stdhttp.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.URL.Query().Get("name"), "quarantine/") {
+				_, _ = w.Write([]byte(`{"generation":"q-307"}`))
+				return
+			}
+			primaryAttempts.Add(1)
+			w.Header().Set("Location", redirectTargetSrv.URL+"/upload/storage/v1/b/"+bucket+"/o")
+			w.WriteHeader(stdhttp.StatusTemporaryRedirect)
+			_, _ = w.Write([]byte(`{"error":{"code":307,"message":"Temporary Redirect"}}`))
+		}
+		exp, bqSrv, reader := startExporterWithGCSHandler(t, 2*time.Second, handler)
+
+		td := newTestTraces(1)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().PutStr("prompt", payload)
+
+		if err := exp.ConsumeTraces(context.Background(), td); err != nil {
+			t.Fatalf(
+				"ConsumeTraces returned %v, want nil (307 permanent offload routes to quarantine without retry)",
+				err,
+			)
+		}
+		if got := primaryAttempts.Load(); got != 1 {
+			t.Errorf("primary 307 upload attempts = %d, want 1 (fail-fast permanent without retry)", got)
+		}
+		if got := redirectTargetHits.Load(); got != 0 {
+			t.Errorf("redirect target hits = %d, want 0 (refused 307 must never be followed)", got)
+		}
+		if got := bqSrv.RowCount("otel_spans"); got != 0 {
+			t.Errorf("otel_spans row count = %d, want 0", got)
+		}
+		if got := bqSrv.RowCount("otel_quarantine"); got != 1 {
+			t.Errorf("otel_quarantine row count = %d, want 1", got)
+		}
+		const rejectedMetric = "otelcol_exporter_bigquery_rejected_rows"
+		if got := metricInt64SumWithAttr(t, reader, rejectedMetric, "reason", "offload_permanent"); got != 1 {
+			t.Errorf("rejected_rows{reason=offload_permanent} = %d, want 1", got)
+		}
+		const quarantinedMetric = "otelcol_exporter_bigquery_quarantined_rows"
+		if got := metricInt64SumWithAttr(t, reader, quarantinedMetric, "reason", "offload_permanent"); got != 1 {
+			t.Errorf("quarantined_rows{reason=offload_permanent} = %d, want 1", got)
+		}
+		const offloadErrMetric = "otelcol_exporter_bigquery_offload_errors"
+		if got := metricInt64SumWithAttr(t, reader, offloadErrMetric, "class", "invalid_argument"); got != 1 {
+			t.Errorf("offload_errors{class=invalid_argument} = %d, want 1", got)
+		}
+	})
+
 	t.Run("transient 401 on logs offload succeeds via exporterhelper retry with zero drops", func(t *testing.T) {
 		var attempts, quarantineAttempts atomic.Int32
 		gcsSrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
