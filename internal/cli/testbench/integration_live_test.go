@@ -171,9 +171,107 @@ func liveCountRows(ctx context.Context, client *bigquery.Client, project, datase
 			return got, nil
 		case exact && got > want:
 			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want exactly the %d acknowledged rows", table, got, want)
-		case time.Now().After(deadline) || ctx.Err() != nil:
-			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want %d acknowledged rows", table, got, want)
 		}
-		time.Sleep(time.Second)
+		if err := waitLiveCountPoll(ctx, time.Second, deadline); err != nil {
+			return got, fmt.Errorf("SELECT COUNT(*) FROM %s = %d, want %d acknowledged rows: %w", table, got, want, err)
+		}
 	}
+}
+
+func waitLiveCountPoll(ctx context.Context, interval time.Duration, deadline time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	if interval > remaining {
+		interval = remaining
+	}
+	if interval <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(interval)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func TestWaitLiveCountPollBounded(t *testing.T) {
+	t.Run("pre-canceled context returns immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		start := time.Now()
+		err := waitLiveCountPoll(ctx, 5*time.Second, start.Add(time.Minute))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitLiveCountPoll error = %v, want context.Canceled", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("waitLiveCountPoll took %v on canceled context, want < 200ms", elapsed)
+		}
+	})
+
+	t.Run("mid-wait cancellation aborts promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			timer := time.NewTimer(15 * time.Millisecond)
+			defer timer.Stop()
+			<-timer.C
+			cancel()
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		start := time.Now()
+		err := waitLiveCountPoll(ctx, 5*time.Second, start.Add(time.Minute))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitLiveCountPoll error = %v, want context.Canceled", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("waitLiveCountPoll took %v after cancel, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("remaining deadline clamps poll interval", func(t *testing.T) {
+		start := time.Now()
+		err := waitLiveCountPoll(context.Background(), 5*time.Second, start.Add(25*time.Millisecond))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("waitLiveCountPoll error = %v, want nil", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("waitLiveCountPoll took %v with 25ms deadline, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("expired deadline returns immediately", func(t *testing.T) {
+		start := time.Now()
+		err := waitLiveCountPoll(context.Background(), 5*time.Second, start.Add(-time.Millisecond))
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("waitLiveCountPoll error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("waitLiveCountPoll took %v past deadline, want < 200ms", elapsed)
+		}
+	})
 }
