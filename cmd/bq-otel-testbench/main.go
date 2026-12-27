@@ -73,7 +73,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (retErr e
 
 	fs.StringVar(&cfg.Mode, "mode", testbench.ModeBQFake, "Sink mode: bqfake, live, or collector")
 	fs.StringVar(&cfg.CollectorBin, "collector-bin", "", "Path to built OpenTelemetry Collector binary (required when --mode=collector)")
-	fs.StringVar(&cfg.CollectorConfig, "collector-config", "example/otel-collector-high-volume-logs.yaml", "Base Collector YAML config file rewritten for --mode=collector")
+	fs.StringVar(&cfg.CollectorConfig, "collector-config", "example/otel-collector-high-volume-logs.yaml", "Base Collector YAML config file (regular file, max 4 MiB) rewritten for --mode=collector")
 	fs.BoolVar(&cfg.CollectorAllowLive, "collector-allow-live", false, "Allow --mode=collector to write to a live BigQuery dataset instead of loopback bqfake")
 	fs.StringVar(&signalsCSV, "signals", "", "Comma-separated OTLP signals to benchmark (default traces for genai-mixed, logs for access-logs)")
 	fs.StringVar(&cfg.WorkloadProfile, "workload-profile", "", "Synthetic workload profile: genai-mixed or access-logs (default access-logs for --mode=collector with the default logs config when --signals is unset, genai-mixed otherwise)")

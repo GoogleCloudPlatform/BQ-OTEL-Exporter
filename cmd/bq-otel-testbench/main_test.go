@@ -1758,3 +1758,18 @@ func TestCLIFaultScheduleAndReconcileBQFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestCLICollectorConfigFlagUsageDocumentsLimit(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runArgs(t.Context(), []string{"-help"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("runArgs(-help) = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	usage := stderr.String()
+	if !strings.Contains(usage, "-collector-config") {
+		t.Fatalf("-help output missing -collector-config flag: %q", usage)
+	}
+	if !strings.Contains(usage, "regular file, max 4 MiB") {
+		t.Fatalf("-help output missing collector-config regular file/4 MiB limit: %q", usage)
+	}
+}
