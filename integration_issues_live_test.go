@@ -479,9 +479,7 @@ func (r *liveIssuesRun) startExporters(ctx context.Context, t *testing.T, settin
 	t.Helper()
 	stop := func(name string, shutdown func(context.Context) error) {
 		t.Cleanup(func() {
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer shutdownCancel()
-			if err := shutdown(shutdownCtx); err != nil {
+			if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, shutdown); err != nil {
 				t.Errorf("shut down %s exporter: %v", name, err)
 			}
 		})
@@ -789,30 +787,253 @@ func (r *liveIssuesRun) table(name string) string {
 	return "`" + r.project + "." + r.dataset + "." + name + "`"
 }
 
-// waitForCount polls a single-value COUNT query until it returns want, and
-// fails at once if it overshoots.
-func (r *liveIssuesRun) waitForCount(ctx context.Context, t *testing.T, label, sql string, want int64, params ...bq.QueryParameter) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Minute)
+const liveIssuesCountPollTimeout = 2 * time.Minute
+
+// pollLiveIntegrationCount polls query until it returns want, failing
+// immediately on query error, overshoot, or context/budget expiration. A child
+// context capped to maxWait bounds every query attempt as well as the waits
+// between attempts, so a final query near the deadline cannot outlast maxWait.
+func pollLiveIntegrationCount(
+	ctx context.Context,
+	maxWait, interval time.Duration,
+	want int64,
+	query func(context.Context) (int64, error),
+) (int64, error) {
+	pollCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	deadline, _ := pollCtx.Deadline()
 	var got int64
 	for {
-		rows, err := r.liveQuery(ctx, sql, params...)
+		if err := pollCtx.Err(); err != nil {
+			return got, fmt.Errorf("after waiting (%w)", err)
+		}
+		n, err := query(pollCtx)
 		if err != nil {
-			t.Fatalf("%s: %v", label, err)
+			return got, err
 		}
-		if len(rows) == 1 && len(rows[0]) == 1 {
-			got, _ = rows[0][0].(int64)
-		}
+		got = n
 		if got == want {
-			return
+			return got, nil
 		}
 		if got > want {
-			t.Fatalf("%s = %d, want %d", label, got, want)
+			return got, fmt.Errorf("got %d, want %d", got, want)
 		}
-		if err := waitLiveIntegrationPollUntil(ctx, time.Second, deadline); err != nil {
-			t.Fatalf("%s = %d after waiting (%v), want %d", label, got, err, want)
+		if err := waitLiveIntegrationPollUntil(pollCtx, interval, deadline); err != nil {
+			return got, fmt.Errorf("after waiting (%w)", err)
 		}
 	}
+}
+
+// waitForCount polls a single-value COUNT query until it returns want, and
+// fails at once if it overshoots.
+func (r *liveIssuesRun) waitForCount(
+	ctx context.Context,
+	t *testing.T,
+	label, sql string,
+	want int64,
+	params ...bq.QueryParameter,
+) {
+	t.Helper()
+	got, err := pollLiveIntegrationCount(
+		ctx, liveIssuesCountPollTimeout, time.Second, want,
+		func(qCtx context.Context) (int64, error) {
+			rows, err := r.liveQuery(qCtx, sql, params...)
+			if err != nil {
+				return 0, err
+			}
+			if len(rows) == 1 && len(rows[0]) == 1 {
+				n, _ := rows[0][0].(int64)
+				return n, nil
+			}
+			return 0, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("%s = %d (want %d): %v", label, got, want, err)
+	}
+}
+
+func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
+	t.Run("caps query context deadline to polling budget", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer outerCancel()
+		outerDeadline, _ := outerCtx.Deadline()
+
+		const pollBudget = 120 * time.Millisecond
+		attempts := 0
+		var observedDeadline time.Time
+		got, err := pollLiveIntegrationCount(
+			outerCtx, pollBudget, 5*time.Millisecond, 3,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				dl, ok := qCtx.Deadline()
+				if !ok {
+					return 0, errors.New("query context missing deadline")
+				}
+				observedDeadline = dl
+				if attempts == 1 {
+					return 1, nil
+				}
+				return 3, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("pollLiveIntegrationCount error = %v, want nil", err)
+		}
+		if got != 3 || attempts != 2 {
+			t.Fatalf("got=%d attempts=%d, want got=3 attempts=2", got, attempts)
+		}
+		if !observedDeadline.Before(outerDeadline) {
+			t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
+		}
+		if limit := time.Now().Add(pollBudget); observedDeadline.After(limit) {
+			t.Fatalf("observed deadline %v exceeds %v (capped to %v budget)", observedDeadline, limit, pollBudget)
+		}
+	})
+
+	t.Run("in-flight query at budget boundary aborts when polling budget elapses", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		_, err := pollLiveIntegrationCount(
+			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 3,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				if attempts == 1 {
+					return 1, nil
+				}
+				<-qCtx.Done()
+				return 1, qCtx.Err()
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveIntegrationCount took %v with 40ms budget, want < 500ms", elapsed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("wait expires when query returns below-want count at deadline", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		got, err := pollLiveIntegrationCount(
+			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 3,
+			func(qCtx context.Context) (int64, error) {
+				attempts++
+				<-qCtx.Done()
+				return 1, nil
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+		}
+		if got != 1 || attempts != 1 {
+			t.Fatalf("got=%d attempts=%d, want got=1 attempts=1", got, attempts)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveIntegrationCount took %v with 40ms budget, want < 500ms", elapsed)
+		}
+		if outerCtx.Err() != nil {
+			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+		}
+	})
+
+	t.Run("parent context canceled while waiting aborts poll", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithCancel(context.Background())
+		defer outerCancel()
+
+		attempts := 0
+		start := time.Now()
+		got, err := pollLiveIntegrationCount(
+			outerCtx, time.Minute, 5*time.Second, 3,
+			func(context.Context) (int64, error) {
+				attempts++
+				outerCancel()
+				return 1, nil
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pollLiveIntegrationCount error = %v, want context.Canceled", err)
+		}
+		if got != 1 || attempts != 1 {
+			t.Fatalf("got=%d attempts=%d, want got=1 attempts=1", got, attempts)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveIntegrationCount took %v after cancel, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("preserves shorter outer context deadline", func(t *testing.T) {
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer outerCancel()
+		outerDeadline, _ := outerCtx.Deadline()
+
+		var observedDeadline time.Time
+		start := time.Now()
+		_, err := pollLiveIntegrationCount(
+			outerCtx, 2*time.Minute, 5*time.Second, 3,
+			func(qCtx context.Context) (int64, error) {
+				dl, ok := qCtx.Deadline()
+				if !ok {
+					return 0, errors.New("query context missing deadline")
+				}
+				observedDeadline = dl
+				<-qCtx.Done()
+				return 0, qCtx.Err()
+			},
+		)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+		}
+		if !observedDeadline.Equal(outerDeadline) {
+			t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("pollLiveIntegrationCount took %v with 25ms outer deadline, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("fails immediately on overshoot", func(t *testing.T) {
+		attempts := 0
+		got, err := pollLiveIntegrationCount(
+			context.Background(), time.Second, time.Second, 2,
+			func(context.Context) (int64, error) {
+				attempts++
+				return 3, nil
+			},
+		)
+		if err == nil || got != 3 || attempts != 1 {
+			t.Fatalf("got=%d attempts=%d err=%v, want got=3 attempts=1 non-nil err", got, attempts, err)
+		}
+	})
+
+	t.Run("propagates query error immediately", func(t *testing.T) {
+		sentinel := errors.New("query failed")
+		attempts := 0
+		_, err := pollLiveIntegrationCount(
+			context.Background(), time.Second, time.Second, 2,
+			func(context.Context) (int64, error) {
+				attempts++
+				return 0, sentinel
+			},
+		)
+		if !errors.Is(err, sentinel) || attempts != 1 {
+			t.Fatalf("attempts=%d err=%v, want attempts=1 sentinel", attempts, err)
+		}
+	})
 }
 
 func liveParam(name string, value any) bq.QueryParameter {
@@ -1855,9 +2076,7 @@ func (r *liveIssuesRun) checkQuarantineReplay(ctx context.Context, t *testing.T)
 	cfg.Location = r.location
 	settings := component.TelemetrySettings{Logger: zap.NewNop(), MeterProvider: noop.NewMeterProvider()}
 	shutDown := func(name string, fn func(context.Context) error) {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := fn(shutCtx); err != nil {
+		if err := shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, fn); err != nil {
 			t.Errorf("shut down replay %s exporter: %v", name, err)
 		}
 	}

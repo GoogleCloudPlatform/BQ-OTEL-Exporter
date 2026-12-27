@@ -708,7 +708,16 @@ func shutdownLiveIntegrationWithTimeout(timeout time.Duration, shutdown func(con
 	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return shutdown(shutCtx)
+	err := shutdown(shutCtx)
+	if ctxErr := shutCtx.Err(); ctxErr != nil {
+		if err == nil {
+			return ctxErr
+		}
+		if !errors.Is(err, ctxErr) {
+			return fmt.Errorf("%w: %w", ctxErr, err)
+		}
+	}
+	return err
 }
 
 func TestLiveIntegrationBoundedWaitAndShutdownHelpers(t *testing.T) {
@@ -800,6 +809,48 @@ func TestLiveIntegrationBoundedWaitAndShutdownHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("bounded shutdown catches expired context when callback returns nil", func(t *testing.T) {
+		start := time.Now()
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return nil
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed >= 500*time.Millisecond {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout took %v with 25ms timeout, want < 500ms", elapsed)
+		}
+	})
+
+	t.Run("bounded shutdown preserves both deadline and callback error", func(t *testing.T) {
+		wantErr := errors.New("cleanup failed")
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return wantErr
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("bounded shutdown does not double wrap deadline error", func(t *testing.T) {
+		err := shutdownLiveIntegrationWithTimeout(25*time.Millisecond, func(shutCtx context.Context) error {
+			<-shutCtx.Done()
+			return fmt.Errorf("wrapped: %w", shutCtx.Err())
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want context.DeadlineExceeded", err)
+		}
+		if got, want := err.Error(), "wrapped: context deadline exceeded"; got != want {
+			t.Fatalf("err.Error() = %q, want %q", got, want)
+		}
+	})
+
 	t.Run("bounded shutdown propagates callback error", func(t *testing.T) {
 		wantErr := errors.New("flush failed")
 		err := shutdownLiveIntegrationWithTimeout(time.Second, func(context.Context) error {
@@ -807,6 +858,17 @@ func TestLiveIntegrationBoundedWaitAndShutdownHelpers(t *testing.T) {
 		})
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, want %v", err, wantErr)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout error = %v, did not expect context.DeadlineExceeded", err)
+		}
+	})
+
+	t.Run("bounded shutdown returns nil for fast success", func(t *testing.T) {
+		if err := shutdownLiveIntegrationWithTimeout(time.Second, func(context.Context) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("shutdownLiveIntegrationWithTimeout fast nil = %v, want nil", err)
 		}
 	})
 
