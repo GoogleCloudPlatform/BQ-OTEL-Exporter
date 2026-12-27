@@ -916,9 +916,9 @@ func (e *signalExporter) authenticationOptions(
 			clientUniverseDomain(effectiveUniverse, envUniverse), e.cfg.Credentials.STSAudience,
 		)
 	}
-	// The auth transports skip their universe domain check for metadata
-	// server tokens. When a universe domain is configured, the credentials
-	// that a running exporter owns compare it themselves.
+	// When a universe domain is configured, the credentials that a running
+	// exporter owns check metadata server tokens against it themselves, in
+	// addition to the universe domain check in the auth transports.
 	checkedUniverse := func() string {
 		if e.cfg.Credentials.UniverseDomain == "" && envUniverse == "" {
 			return ""

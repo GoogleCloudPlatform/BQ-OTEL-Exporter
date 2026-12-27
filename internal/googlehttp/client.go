@@ -105,10 +105,10 @@ func CredentialsForUniverseWithoutAmbientClientCert(
 
 // CredentialsForUniverse is CredentialsWithPolicy for clients whose universe
 // domain is configured: clientUniverse is their option.WithUniverseDomain, or
-// else GOOGLE_CLOUD_UNIVERSE_DOMAIN. The auth transports do not check the
-// universe domain of metadata server credentials, so a non-empty
-// clientUniverse must equal it before such a credential returns a token. An
-// empty clientUniverse adds no check and no metadata server request.
+// else GOOGLE_CLOUD_UNIVERSE_DOMAIN. A non-empty clientUniverse must equal the
+// universe domain of a metadata server credential before that credential
+// returns a token, even to a transport that skips its own check. An empty
+// clientUniverse adds no check and no metadata server request.
 func CredentialsForUniverse(
 	detect credentials.DetectOptions, data []byte, policy CredentialsPolicy, clientUniverse string,
 ) (*auth.Credentials, func(), error) {
@@ -341,8 +341,9 @@ func (l *lazyCredentials) Token(ctx context.Context) (*auth.Token, error) {
 }
 
 // checkMetadataServerUniverse rejects a metadata server token from a universe
-// other than the configured client universe domain. The auth transports skip
-// this check for such tokens; they check every other token themselves.
+// other than the configured client universe domain. The auth transports check
+// every credential before they ask for a token, except where they are built to
+// skip that, as impersonate.NewCredentials does without a client or universe.
 func (l *lazyCredentials) checkMetadataServerUniverse(ctx context.Context, creds *auth.Credentials, token *auth.Token) error {
 	if l.clientUniverse == "" || token.MetadataString("auth.google.tokenSource") != "compute-metadata" {
 		return nil
@@ -574,8 +575,8 @@ func newClientWithOptions(
 		// external_account, impersonated_service_account, and ambient ADC keep
 		// their declared universe_domain. The API transport then fails closed,
 		// before sending a token, when it differs from the configured universe.
-		// The credentials check metadata server tokens, which the transport
-		// sends unchecked, against a configured universe domain themselves.
+		// The credentials also check metadata server tokens against a
+		// configured universe domain themselves.
 		creds, cleanup, err := credentialsForUniverse(
 			credentials.DetectOptions{Scopes: scopes, UseSelfSignedJWT: true},
 			nil, nil, configuredUniverseDomain(opts),
