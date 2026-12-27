@@ -1856,6 +1856,12 @@ func (s *gcsStore) listPage(ctx context.Context, bucket, prefix, token string) (
 			return gcsListPage{}, fmt.Errorf("reading the object list: %w", cerr)
 		}
 		if aerr := res.ctx.Err(); aerr != nil {
+			if res.lastStatusErr != nil {
+				return gcsListPage{}, fmt.Errorf(
+					"reading the object list (attempt %d/%d timed out after %v): %w (last HTTP error: %w)",
+					res.attempt, res.totalAttempts, pageTimeout, aerr, res.lastStatusErr,
+				)
+			}
 			return gcsListPage{}, fmt.Errorf(
 				"reading the object list (attempt %d/%d timed out after %v): %w",
 				res.attempt, res.totalAttempts, pageTimeout, aerr,
@@ -1894,6 +1900,7 @@ type gcsAttemptResponse struct {
 	cancel        func()
 	attempt       int
 	totalAttempts int
+	lastStatusErr error
 }
 
 // get sends a GET and retries throttling, server errors, and transport
@@ -1963,6 +1970,7 @@ func (s *gcsStore) getWithAttemptTimeout(
 				cancel:        attemptCancel,
 				attempt:       attempt,
 				totalAttempts: totalAttempts,
+				lastStatusErr: lastStatusErr,
 			}, nil
 		default:
 			statusErr, readErr := statusError(resp)
