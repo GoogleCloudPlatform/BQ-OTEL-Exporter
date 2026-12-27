@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -527,104 +528,113 @@ func TestLiveIntegrationBoundedWaitAndShutdownHelpers(t *testing.T) {
 
 func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 	t.Run("caps query context deadline to polling budget", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer outerCancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer outerCancel()
+			outerDeadline, _ := outerCtx.Deadline()
 
-		const pollBudget = 120 * time.Millisecond
-		attempts := 0
-		var observedDeadline time.Time
-		got, observed, err := pollLiveIntegrationCount(
-			outerCtx, pollBudget, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				dl, ok := qCtx.Deadline()
-				if !ok {
-					return 0, errors.New("query context missing deadline")
-				}
-				observedDeadline = dl
-				if attempts == 1 {
-					return 1, nil
-				}
-				return 3, nil
-			},
-		)
-		if err != nil {
-			t.Fatalf("pollLiveIntegrationCount error = %v, want nil", err)
-		}
-		if got != 3 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=3 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if !observedDeadline.Before(outerDeadline) {
-			t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
-		}
-		if limit := time.Now().Add(pollBudget); observedDeadline.After(limit) {
-			t.Fatalf("observed deadline %v exceeds %v (capped to %v budget)", observedDeadline, limit, pollBudget)
-		}
+			const pollBudget = 120 * time.Millisecond
+			start := time.Now()
+			attempts := 0
+			var observedDeadline time.Time
+			got, observed, err := pollLiveIntegrationCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					dl, ok := qCtx.Deadline()
+					if !ok {
+						return 0, errors.New("query context missing deadline")
+					}
+					observedDeadline = dl
+					if attempts == 1 {
+						return 1, nil
+					}
+					return 3, nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("pollLiveIntegrationCount error = %v, want nil", err)
+			}
+			if got != 3 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=3 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if !observedDeadline.Before(outerDeadline) {
+				t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
+			}
+			if wantDeadline := start.Add(pollBudget); !observedDeadline.Equal(wantDeadline) {
+				t.Fatalf("observed deadline %v != %v (capped to %v budget)", observedDeadline, wantDeadline, pollBudget)
+			}
+		})
 	})
 
 	t.Run("in-flight query at budget boundary aborts when polling budget elapses", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		attempts := 0
-		start := time.Now()
-		got, observed, err := pollLiveIntegrationCount(
-			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				if attempts == 1 {
-					return 1, nil
-				}
-				<-qCtx.Done()
-				return 0, qCtx.Err()
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 1 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollLiveIntegrationCount took %v with 40ms budget, want < 500ms", elapsed)
-		}
-		if outerCtx.Err() != nil {
-			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
-		}
+			const pollBudget = 40 * time.Millisecond
+			attempts := 0
+			start := time.Now()
+			got, observed, err := pollLiveIntegrationCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					if attempts == 1 {
+						return 1, nil
+					}
+					<-qCtx.Done()
+					return 0, qCtx.Err()
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 1 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollLiveIntegrationCount took %v, want %v budget", elapsed, pollBudget)
+			}
+			if outerCtx.Err() != nil {
+				t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+			}
+		})
 	})
 
 	t.Run("wait expires when query returns below-want count at deadline", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		attempts := 0
-		start := time.Now()
-		got, observed, err := pollLiveIntegrationCount(
-			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				<-qCtx.Done()
-				return 1, nil
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 1 || !observed || attempts != 1 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=1",
-				got, observed, attempts)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollLiveIntegrationCount took %v with 40ms budget, want < 500ms", elapsed)
-		}
-		if outerCtx.Err() != nil {
-			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
-		}
+			const pollBudget = 40 * time.Millisecond
+			attempts := 0
+			start := time.Now()
+			got, observed, err := pollLiveIntegrationCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					<-qCtx.Done()
+					return 1, nil
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 1 || !observed || attempts != 1 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=1",
+					got, observed, attempts)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollLiveIntegrationCount took %v, want %v budget", elapsed, pollBudget)
+			}
+			if outerCtx.Err() != nil {
+				t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+			}
+		})
 	})
 
 	t.Run("matching count after context cancellation is rejected", func(t *testing.T) {
@@ -650,25 +660,33 @@ func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 	})
 
 	t.Run("matching count after deadline expiry is rejected", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		attempts := 0
-		got, observed, err := pollLiveIntegrationCount(
-			outerCtx, 25*time.Millisecond, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				<-qCtx.Done()
-				return 3, nil
-			},
-		)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 3 || !observed || attempts != 1 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=3 observed=true attempts=1",
-				got, observed, attempts)
-		}
+			const pollBudget = 25 * time.Millisecond
+			attempts := 0
+			start := time.Now()
+			got, observed, err := pollLiveIntegrationCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					<-qCtx.Done()
+					return 3, nil
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 3 || !observed || attempts != 1 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=3 observed=true attempts=1",
+					got, observed, attempts)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollLiveIntegrationCount took %v, want %v budget", elapsed, pollBudget)
+			}
+		})
 	})
 
 	t.Run("parent context canceled while waiting aborts poll", func(t *testing.T) {
@@ -699,37 +717,40 @@ func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 	})
 
 	t.Run("preserves shorter outer context deadline", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-		defer outerCancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		synctest.Test(t, func(t *testing.T) {
+			const outerBudget = 25 * time.Millisecond
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), outerBudget)
+			defer outerCancel()
+			outerDeadline, _ := outerCtx.Deadline()
 
-		var observedDeadline time.Time
-		start := time.Now()
-		got, observed, err := pollLiveIntegrationCount(
-			outerCtx, 2*time.Minute, 5*time.Second, 3,
-			func(qCtx context.Context) (int64, error) {
-				dl, ok := qCtx.Deadline()
-				if !ok {
-					return 0, errors.New("query context missing deadline")
-				}
-				observedDeadline = dl
-				<-qCtx.Done()
-				return 0, qCtx.Err()
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 0 || observed {
-			t.Fatalf("got=%d observed=%v, want got=0 observed=false", got, observed)
-		}
-		if !observedDeadline.Equal(outerDeadline) {
-			t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollLiveIntegrationCount took %v with 25ms outer deadline, want < 500ms", elapsed)
-		}
+			var observedDeadline time.Time
+			start := time.Now()
+			got, observed, err := pollLiveIntegrationCount(
+				outerCtx, 2*time.Minute, 5*time.Second, 3,
+				func(qCtx context.Context) (int64, error) {
+					dl, ok := qCtx.Deadline()
+					if !ok {
+						return 0, errors.New("query context missing deadline")
+					}
+					observedDeadline = dl
+					<-qCtx.Done()
+					return 0, qCtx.Err()
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollLiveIntegrationCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 0 || observed {
+				t.Fatalf("got=%d observed=%v, want got=0 observed=false", got, observed)
+			}
+			if !observedDeadline.Equal(outerDeadline) {
+				t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
+			}
+			if elapsed != outerBudget {
+				t.Fatalf("pollLiveIntegrationCount took %v, want %v outer deadline", elapsed, outerBudget)
+			}
+		})
 	})
 
 	t.Run("fails immediately on overshoot", func(t *testing.T) {
@@ -780,75 +801,81 @@ func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 
 func TestPollLiveIntegrationMinCountCapsContextDeadline(t *testing.T) {
 	t.Run("caps query context deadline and accepts count above want", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer outerCancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer outerCancel()
+			outerDeadline, _ := outerCtx.Deadline()
 
-		const pollBudget = 120 * time.Millisecond
-		attempts := 0
-		var observedDeadline time.Time
-		got, observed, err := pollLiveIntegrationMinCount(
-			outerCtx, pollBudget, 5*time.Millisecond, 1,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				dl, ok := qCtx.Deadline()
-				if !ok {
-					return 0, errors.New("query context missing deadline")
-				}
-				observedDeadline = dl
-				if attempts == 1 {
-					return 0, nil
-				}
-				return 4, nil
-			},
-		)
-		if err != nil {
-			t.Fatalf("pollLiveIntegrationMinCount error = %v, want nil", err)
-		}
-		if got != 4 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=4 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if !observedDeadline.Before(outerDeadline) {
-			t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
-		}
-		if limit := time.Now().Add(pollBudget); observedDeadline.After(limit) {
-			t.Fatalf("observed deadline %v exceeds %v (capped to %v budget)", observedDeadline, limit, pollBudget)
-		}
+			const pollBudget = 120 * time.Millisecond
+			start := time.Now()
+			attempts := 0
+			var observedDeadline time.Time
+			got, observed, err := pollLiveIntegrationMinCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 1,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					dl, ok := qCtx.Deadline()
+					if !ok {
+						return 0, errors.New("query context missing deadline")
+					}
+					observedDeadline = dl
+					if attempts == 1 {
+						return 0, nil
+					}
+					return 4, nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("pollLiveIntegrationMinCount error = %v, want nil", err)
+			}
+			if got != 4 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=4 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if !observedDeadline.Before(outerDeadline) {
+				t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
+			}
+			if wantDeadline := start.Add(pollBudget); !observedDeadline.Equal(wantDeadline) {
+				t.Fatalf("observed deadline %v != %v (capped to %v budget)", observedDeadline, wantDeadline, pollBudget)
+			}
+		})
 	})
 
 	t.Run("aborts in-flight query when polling budget expires", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		attempts := 0
-		start := time.Now()
-		got, observed, err := pollLiveIntegrationMinCount(
-			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 2,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				if attempts == 1 {
-					return 1, nil
-				}
-				<-qCtx.Done()
-				return 0, qCtx.Err()
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollLiveIntegrationMinCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 1 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollLiveIntegrationMinCount took %v with 40ms budget, want < 500ms", elapsed)
-		}
-		msg := formatLiveCountPollError("otel_spans count", 2, false, got, observed, err)
-		if !strings.Contains(msg, "= 1 (want >= 2)") {
-			t.Fatalf("message = %q, want '= 1 (want >= 2)'", msg)
-		}
+			const pollBudget = 40 * time.Millisecond
+			attempts := 0
+			start := time.Now()
+			got, observed, err := pollLiveIntegrationMinCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 2,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					if attempts == 1 {
+						return 1, nil
+					}
+					<-qCtx.Done()
+					return 0, qCtx.Err()
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollLiveIntegrationMinCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 1 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollLiveIntegrationMinCount took %v, want %v budget", elapsed, pollBudget)
+			}
+			msg := formatLiveCountPollError("otel_spans count", 2, false, got, observed, err)
+			if !strings.Contains(msg, "= 1 (want >= 2)") {
+				t.Fatalf("message = %q, want '= 1 (want >= 2)'", msg)
+			}
+		})
 	})
 
 	t.Run("matching count returned after cancellation is rejected", func(t *testing.T) {
@@ -980,6 +1007,228 @@ func TestIntegrationOffloadLiveShutdownsBounded(t *testing.T) {
 				mutated = strings.Replace(src, tc.old, tc.new, 1)
 			}
 			err := checkIntegrationOffloadLiveShutdownsSource(mutated)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func checkIntegrationSchemaGoldenLiveShutdownsSource(src string) error {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "integration_schema_golden_live_test.go", src, parser.AllErrors)
+	if err != nil {
+		return fmt.Errorf("parse integration_schema_golden_live_test.go: %w", err)
+	}
+
+	var (
+		problems        []string
+		checkedShutdown = make(map[string]int)
+		isUnboundedCtx  = func(expr ast.Expr) bool {
+			call, ok := expr.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return false
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			return ok && pkg.Name == "context" && (sel.Sel.Name == "Background" || sel.Sel.Name == "TODO")
+		}
+		shutdownCallReceiver = func(call *ast.CallExpr) (string, string, bool) {
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || (sel.Sel.Name != "shutdown" && sel.Sel.Name != "Shutdown") {
+				return "", "", false
+			}
+			recv := ""
+			if id, ok := sel.X.(*ast.Ident); ok {
+				recv = id.Name
+			}
+			return recv, sel.Sel.Name, true
+		}
+	)
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				if _, name, ok := shutdownCallReceiver(node); ok && len(node.Args) > 0 && isUnboundedCtx(node.Args[0]) {
+					problems = append(problems, fmt.Sprintf(
+						"unbounded %s context at %s", name, fset.Position(node.Pos()),
+					))
+				}
+			case *ast.AssignStmt:
+				for i, rhs := range node.Rhs {
+					call, ok := rhs.(*ast.CallExpr)
+					if !ok {
+						continue
+					}
+					if _, name, ok := shutdownCallReceiver(call); ok {
+						if i < len(node.Lhs) {
+							if lhs, ok := node.Lhs[i].(*ast.Ident); ok && lhs.Name == "_" {
+								problems = append(problems, fmt.Sprintf(
+									"discarded %s error at %s", name, fset.Position(node.Pos()),
+								))
+							}
+						}
+					}
+				}
+			case *ast.ExprStmt:
+				if call, ok := node.X.(*ast.CallExpr); ok {
+					if _, name, ok := shutdownCallReceiver(call); ok {
+						problems = append(problems, fmt.Sprintf(
+							"ignored %s error at %s", name, fset.Position(node.Pos()),
+						))
+					}
+				}
+			case *ast.DeferStmt:
+				if node.Call != nil {
+					if _, name, ok := shutdownCallReceiver(node.Call); ok {
+						problems = append(problems, fmt.Sprintf(
+							"deferred %s discards return error at %s", name, fset.Position(node.Pos()),
+						))
+					}
+				}
+			case *ast.IfStmt:
+				assign, ok := node.Init.(*ast.AssignStmt)
+				if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+					return true
+				}
+				lhs, ok := assign.Lhs[0].(*ast.Ident)
+				if !ok || lhs.Name == "_" {
+					return true
+				}
+				call, ok := assign.Rhs[0].(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				recv, _, ok := shutdownCallReceiver(call)
+				if !ok || recv == "" {
+					return true
+				}
+				errReported := false
+				ast.Inspect(node.Body, func(bn ast.Node) bool {
+					c, ok := bn.(*ast.CallExpr)
+					if !ok {
+						return true
+					}
+					sel, ok := c.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					tRecv, ok := sel.X.(*ast.Ident)
+					if !ok || (tRecv.Name != "t" && tRecv.Name != "tb") {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "Errorf", "Error", "Fatalf", "Fatal":
+						for _, arg := range c.Args {
+							if id, ok := arg.(*ast.Ident); ok && id.Name == lhs.Name {
+								errReported = true
+							}
+						}
+					}
+					return true
+				})
+				if errReported {
+					checkedShutdown[recv]++
+				} else {
+					problems = append(problems, fmt.Sprintf(
+						"unchecked %s.shutdown error at %s", recv, fset.Position(node.Pos()),
+					))
+				}
+			}
+			return true
+		})
+	}
+
+	for _, want := range []string{"traces", "logs", "metrics"} {
+		if checkedShutdown[want] < 2 {
+			problems = append(problems, fmt.Sprintf(
+				"expected >= 2 error-reporting %s.shutdown checks, got %d", want, checkedShutdown[want],
+			))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func TestIntegrationSchemaGoldenLiveShutdownsChecked(t *testing.T) {
+	raw, err := os.ReadFile("integration_schema_golden_live_test.go")
+	if err != nil {
+		t.Fatalf("read integration_schema_golden_live_test.go: %v", err)
+	}
+	src := string(raw)
+	if err := checkIntegrationSchemaGoldenLiveShutdownsSource(src); err != nil {
+		t.Fatalf("checkIntegrationSchemaGoldenLiveShutdownsSource failed: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		old     string
+		new     string
+		wantErr string
+	}{
+		{
+			name: "rejects discarded traces.shutdown error",
+			old: "if shutErr := traces.shutdown(shutCtx); shutErr != nil {\n" +
+				"\t\t\t\tt.Errorf(\"traces shutdown: %v\", shutErr)\n\t\t\t}",
+			new:     "_ = traces.shutdown(shutCtx)",
+			wantErr: "discarded shutdown error",
+		},
+		{
+			name: "rejects discarded logs.shutdown error",
+			old: "if shutErr := logs.shutdown(shutCtx); shutErr != nil {\n" +
+				"\t\t\tt.Errorf(\"logs shutdown: %v\", shutErr)\n\t\t}",
+			new:     "_ = logs.shutdown(shutCtx)",
+			wantErr: "discarded shutdown error",
+		},
+		{
+			name: "rejects discarded metrics.shutdown error",
+			old: "if shutErr := metrics.shutdown(shutCtx); shutErr != nil {\n" +
+				"\t\t\tt.Errorf(\"metrics shutdown: %v\", shutErr)\n\t\t}",
+			new:     "_ = metrics.shutdown(shutCtx)",
+			wantErr: "discarded shutdown error",
+		},
+		{
+			name: "rejects bare metrics.shutdown expression statement",
+			old: "if shutErr := metrics.shutdown(shutCtx); shutErr != nil {\n" +
+				"\t\t\tt.Errorf(\"metrics shutdown: %v\", shutErr)\n\t\t}",
+			new:     "metrics.shutdown(shutCtx)",
+			wantErr: "ignored shutdown error",
+		},
+		{
+			name: "rejects deferred logs.shutdown discarding error",
+			old: "if shutErr := logs.shutdown(shutCtx); shutErr != nil {\n" +
+				"\t\t\tt.Errorf(\"logs shutdown: %v\", shutErr)\n\t\t}",
+			new:     "defer logs.shutdown(shutCtx)",
+			wantErr: "deferred shutdown discards return error",
+		},
+		{
+			name:    "rejects non-reporting shutdown check body",
+			old:     "t.Errorf(\"traces shutdown: %v\", shutErr)",
+			new:     "_ = shutErr",
+			wantErr: "unchecked traces.shutdown error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(src, tc.old) {
+				t.Fatalf("source missing expected snippet %q", tc.old)
+			}
+			mutated := strings.Replace(src, tc.old, tc.new, 1)
+			err := checkIntegrationSchemaGoldenLiveShutdownsSource(mutated)
 			if err == nil {
 				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
 			}

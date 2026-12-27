@@ -298,7 +298,9 @@ func TestLiveBigQueryInformationSchemaMatchesGolden(t *testing.T) {
 		func(format string, args ...any) {
 			ownedDataset.Store(traces.createdDataset.Load())
 			shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = traces.shutdown(shutCtx)
+			if shutErr := traces.shutdown(shutCtx); shutErr != nil {
+				t.Errorf("traces shutdown: %v", shutErr)
+			}
 			shutCancel()
 			t.Fatalf(format, args...)
 		},
@@ -321,7 +323,9 @@ func TestLiveBigQueryInformationSchemaMatchesGolden(t *testing.T) {
 	}
 	if err := logs.start(ctx, nil); err != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = logs.shutdown(shutCtx)
+		if shutErr := logs.shutdown(shutCtx); shutErr != nil {
+			t.Errorf("logs shutdown: %v", shutErr)
+		}
 		shutCancel()
 		t.Fatalf("logs start: %v", err)
 	}
@@ -339,7 +343,9 @@ func TestLiveBigQueryInformationSchemaMatchesGolden(t *testing.T) {
 	}
 	if err := metrics.start(ctx, nil); err != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = metrics.shutdown(shutCtx)
+		if shutErr := metrics.shutdown(shutCtx); shutErr != nil {
+			t.Errorf("metrics shutdown: %v", shutErr)
+		}
 		shutCancel()
 		t.Fatalf("metrics start: %v", err)
 	}
