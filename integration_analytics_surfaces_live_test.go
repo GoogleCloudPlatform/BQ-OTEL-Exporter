@@ -300,35 +300,28 @@ func (e *selfTelemetryLiveEnv) seedAndWait(ctx context.Context, t *testing.T, ex
 
 func (e *selfTelemetryLiveEnv) waitForCount(ctx context.Context, t *testing.T, label, sql string, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Minute)
-	var last int64
-	for {
-		q := e.admin.Query(sql)
-		q.Location = e.location
-		it, err := q.Read(ctx)
-		if err != nil {
-			t.Fatalf("%s query failed: %v", label, err)
-		}
-		var row []bq.Value
-		if err := it.Next(&row); err != nil && !errors.Is(err, iterator.Done) {
-			t.Fatalf("%s iterate failed: %v", label, err)
-		}
-		if len(row) == 1 {
-			last, _ = row[0].(int64)
-		}
-		if last >= want {
-			return
-		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			t.Fatalf("%s count = %d after waiting, want >= %d", label, last, want)
-		}
-		pollTimer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			pollTimer.Stop()
-			t.Fatalf("%s aborted while waiting (last=%d, want >= %d): %v", label, last, want, ctx.Err())
-		case <-pollTimer.C:
-		}
+	got, observed, err := pollLiveIntegrationMinCount(
+		ctx, liveAnalyticsCountPollTimeout, time.Second, want,
+		func(qCtx context.Context) (int64, error) {
+			q := e.admin.Query(sql)
+			q.Location = e.location
+			it, err := q.Read(qCtx)
+			if err != nil {
+				return 0, fmt.Errorf("query failed: %w", err)
+			}
+			var row []bq.Value
+			if err := it.Next(&row); err != nil && !errors.Is(err, iterator.Done) {
+				return 0, fmt.Errorf("iterate failed: %w", err)
+			}
+			if len(row) == 1 {
+				n, _ := row[0].(int64)
+				return n, nil
+			}
+			return 0, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(formatLiveCountPollError(label, want, false, got, observed, err))
 	}
 }
 
