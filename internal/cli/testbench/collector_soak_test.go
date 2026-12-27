@@ -5768,3 +5768,344 @@ func TestRunCollectorSingleSignalBoundedConfigRead(t *testing.T) {
 		}
 	})
 }
+
+type testbenchRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testbenchRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type testbenchCountingBody struct {
+	prefix    []byte
+	remaining int64
+	readBytes int64
+	closed    bool
+}
+
+func (b *testbenchCountingBody) Read(p []byte) (int, error) {
+	if len(b.prefix) > 0 {
+		n := copy(p, b.prefix)
+		b.prefix = b.prefix[n:]
+		b.readBytes += int64(n)
+		return n, nil
+	}
+	if b.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > b.remaining {
+		n = int(b.remaining)
+	}
+	for i := range n {
+		p[i] = 'a'
+	}
+	b.remaining -= int64(n)
+	b.readBytes += int64(n)
+	return n, nil
+}
+
+func (b *testbenchCountingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
+	t.Run("default_limits_match_expected_bounds", func(t *testing.T) {
+		if maxCollectorMetricsScrapeBytes != 16<<20 {
+			t.Fatalf(
+				"maxCollectorMetricsScrapeBytes = %d, want %d",
+				maxCollectorMetricsScrapeBytes, 16<<20,
+			)
+		}
+		if maxCollectorDiscardBytes != 64<<10 {
+			t.Fatalf(
+				"maxCollectorDiscardBytes = %d, want %d",
+				maxCollectorDiscardBytes, 64<<10,
+			)
+		}
+		if collectorMetricsScrapeLimit != maxCollectorMetricsScrapeBytes {
+			t.Fatalf(
+				"collectorMetricsScrapeLimit = %d, want %d",
+				collectorMetricsScrapeLimit, maxCollectorMetricsScrapeBytes,
+			)
+		}
+		if collectorDiscardLimit != maxCollectorDiscardBytes {
+			t.Fatalf(
+				"collectorDiscardLimit = %d, want %d",
+				collectorDiscardLimit, maxCollectorDiscardBytes,
+			)
+		}
+	})
+
+	t.Run("probeHTTPOK_bounds_body_drain", func(t *testing.T) {
+		body := &testbenchCountingBody{remaining: maxCollectorDiscardBytes * 4}
+		client := &http.Client{
+			Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			}),
+		}
+
+		if ok := probeHTTPOK(context.Background(), client, "http://127.0.0.1/healthz"); !ok {
+			t.Fatal("probeHTTPOK() = false, want true for HTTP 200")
+		}
+		if body.readBytes != maxCollectorDiscardBytes {
+			t.Fatalf(
+				"probeHTTPOK() drained %d bytes, want %d",
+				body.readBytes, maxCollectorDiscardBytes,
+			)
+		}
+		if !body.closed {
+			t.Fatal("probeHTTPOK() did not close response body")
+		}
+	})
+
+	t.Run("scrapeCollectorMetrics_non_200_bounds_body_drain", func(t *testing.T) {
+		body := &testbenchCountingBody{remaining: maxCollectorDiscardBytes * 4}
+		client := &http.Client{
+			Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			}),
+		}
+
+		_, err := scrapeCollectorMetrics(
+			context.Background(), client, "127.0.0.1:8888", "logs", "bigquery",
+		)
+		if err == nil || !strings.Contains(err.Error(), "unexpected status 503") {
+			t.Fatalf("scrapeCollectorMetrics(503) error = %v, want unexpected status 503", err)
+		}
+		if body.readBytes != maxCollectorDiscardBytes {
+			t.Fatalf(
+				"scrapeCollectorMetrics(503) drained %d bytes, want %d",
+				body.readBytes, maxCollectorDiscardBytes,
+			)
+		}
+		if !body.closed {
+			t.Fatal("scrapeCollectorMetrics(503) did not close response body")
+		}
+	})
+
+	t.Run("scrapeCollectorMetrics_rejects_oversized_200_body", func(t *testing.T) {
+		prefix := []byte("# ")
+		body := &testbenchCountingBody{
+			prefix:    prefix,
+			remaining: maxCollectorMetricsScrapeBytes + 64<<10 - int64(len(prefix)),
+		}
+		client := &http.Client{
+			Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       body,
+				}, nil
+			}),
+		}
+
+		_, err := scrapeCollectorMetrics(
+			context.Background(), client, "127.0.0.1:8888", "logs", "bigquery",
+		)
+		wantSize := fmt.Sprintf("%d bytes", maxCollectorMetricsScrapeBytes)
+		if err == nil ||
+			!strings.Contains(err.Error(), "exceeds maximum size") ||
+			!strings.Contains(err.Error(), wantSize) {
+			t.Fatalf(
+				"scrapeCollectorMetrics(oversized) error = %v, want exceeds maximum size (%s)",
+				err, wantSize,
+			)
+		}
+		if body.readBytes != maxCollectorMetricsScrapeBytes+1 {
+			t.Fatalf(
+				"scrapeCollectorMetrics(oversized) read %d bytes, want %d",
+				body.readBytes, maxCollectorMetricsScrapeBytes+1,
+			)
+		}
+		if !body.closed {
+			t.Fatal("scrapeCollectorMetrics(oversized) did not close response body")
+		}
+	})
+
+	t.Run("scrapeCollectorMetrics_exact_limit_succeeds_and_limit_plus_one_fails", func(t *testing.T) {
+		origLimit := collectorMetricsScrapeLimit
+		const testLimit = int64(256)
+		collectorMetricsScrapeLimit = testLimit
+		t.Cleanup(func() {
+			collectorMetricsScrapeLimit = origLimit
+		})
+
+		metricLine := []byte("otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 42\n# ")
+		exactBody := &testbenchCountingBody{
+			prefix:    metricLine,
+			remaining: testLimit - int64(len(metricLine)),
+		}
+		client := &http.Client{
+			Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       exactBody,
+				}, nil
+			}),
+		}
+
+		sample, err := scrapeCollectorMetrics(
+			context.Background(), client, "127.0.0.1:8888", "logs", "bigquery",
+		)
+		if err != nil {
+			t.Fatalf("scrapeCollectorMetrics(exact limit) unexpected error: %v", err)
+		}
+		if !sample.HasSentMetric || sample.Sent != 42 {
+			t.Fatalf(
+				"scrapeCollectorMetrics(exact limit) sample = (has=%v, sent=%d), want (true, 42)",
+				sample.HasSentMetric, sample.Sent,
+			)
+		}
+		if exactBody.readBytes != testLimit {
+			t.Fatalf(
+				"scrapeCollectorMetrics(exact limit) read %d bytes, want %d",
+				exactBody.readBytes, testLimit,
+			)
+		}
+		if !exactBody.closed {
+			t.Fatal("scrapeCollectorMetrics(exact limit) did not close response body")
+		}
+
+		overBody := &testbenchCountingBody{
+			prefix:    metricLine,
+			remaining: testLimit + 1 - int64(len(metricLine)),
+		}
+		overClient := &http.Client{
+			Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       overBody,
+				}, nil
+			}),
+		}
+
+		_, err = scrapeCollectorMetrics(
+			context.Background(), overClient, "127.0.0.1:8888", "logs", "bigquery",
+		)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size of 256 bytes") {
+			t.Fatalf(
+				"scrapeCollectorMetrics(limit+1) error = %v, want exceeds maximum size of 256 bytes",
+				err,
+			)
+		}
+		if overBody.readBytes != testLimit+1 {
+			t.Fatalf(
+				"scrapeCollectorMetrics(limit+1) read %d bytes, want %d",
+				overBody.readBytes, testLimit+1,
+			)
+		}
+		if !overBody.closed {
+			t.Fatal("scrapeCollectorMetrics(limit+1) did not close response body")
+		}
+	})
+
+	for _, statusCode := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		t.Run(fmt.Sprintf("waitCollectorReady_refuses_%d_redirect", statusCode), func(t *testing.T) {
+			var targetHits atomic.Int32
+			targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				targetHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(targetSrv.Close)
+
+			var healthHits atomic.Int32
+			healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				healthHits.Add(1)
+				http.Redirect(w, r, targetSrv.URL+r.URL.Path, statusCode)
+			}))
+			t.Cleanup(healthSrv.Close)
+
+			otlpLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen otlpAddr: %v", err)
+			}
+			t.Cleanup(func() { _ = otlpLn.Close() })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			doneCh := make(chan struct{})
+			var waitErr error
+			var diag diagredact.DiagSource
+
+			readyErr := waitCollectorReady(
+				ctx, doneCh, &waitErr, diag,
+				healthSrv.Listener.Addr().String(), "/healthz", "", otlpLn.Addr().String(), true,
+			)
+			if !errors.Is(readyErr, context.DeadlineExceeded) {
+				t.Fatalf(
+					"waitCollectorReady(%d redirect) = %v, want context.DeadlineExceeded",
+					statusCode, readyErr,
+				)
+			}
+			if healthHits.Load() == 0 {
+				t.Fatal("health redirect server received 0 hits, want >= 1")
+			}
+			if got := targetHits.Load(); got != 0 {
+				t.Fatalf(
+					"redirect target received %d hit(s), want 0 (redirect must be refused)",
+					got,
+				)
+			}
+		})
+
+		t.Run(fmt.Sprintf("metrics_client_refuses_%d_redirect", statusCode), func(t *testing.T) {
+			var targetHits atomic.Int32
+			targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				targetHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 9\n"))
+			}))
+			t.Cleanup(targetSrv.Close)
+
+			var metricsHits atomic.Int32
+			metricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				metricsHits.Add(1)
+				http.Redirect(w, r, targetSrv.URL+r.URL.Path, statusCode)
+			}))
+			t.Cleanup(metricsSrv.Close)
+
+			client, transport := newCollectorMetricsHTTPClient()
+			t.Cleanup(transport.CloseIdleConnections)
+			if client.Timeout != 2*time.Second {
+				t.Fatalf("metrics client Timeout = %s, want 2s", client.Timeout)
+			}
+			if transport.MaxConnsPerHost != 1 || transport.MaxIdleConnsPerHost != 1 {
+				t.Fatalf(
+					"metrics transport limits = (maxConns=%d, maxIdle=%d), want (1, 1)",
+					transport.MaxConnsPerHost, transport.MaxIdleConnsPerHost,
+				)
+			}
+
+			_, err := scrapeCollectorMetrics(
+				context.Background(), client, metricsSrv.Listener.Addr().String(), "logs", "bigquery",
+			)
+			wantStatus := fmt.Sprintf("unexpected status %d", statusCode)
+			if err == nil || !strings.Contains(err.Error(), wantStatus) {
+				t.Fatalf(
+					"scrapeCollectorMetrics(%d redirect) error = %v, want %q",
+					statusCode, err, wantStatus,
+				)
+			}
+			if got := metricsHits.Load(); got != 1 {
+				t.Fatalf("metrics redirect server received %d hit(s), want 1", got)
+			}
+			if got := targetHits.Load(); got != 0 {
+				t.Fatalf(
+					"redirect target received %d hit(s), want 0 (redirect must be refused)",
+					got,
+				)
+			}
+		})
+	}
+}

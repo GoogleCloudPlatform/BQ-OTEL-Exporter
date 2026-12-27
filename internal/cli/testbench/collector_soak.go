@@ -52,9 +52,19 @@ const (
 	collectorShutdownTimeout      = 30 * time.Second
 	linuxUserHZ                   = 100.0
 	maxCollectorEnvExpansionDepth = 16
+	// maxCollectorMetricsScrapeBytes caps Prometheus metrics scrape responses
+	// read from the local collector telemetry endpoint.
+	maxCollectorMetricsScrapeBytes = int64(16 << 20)
+	// maxCollectorDiscardBytes caps drained response bytes on readiness probes
+	// and non-200 metrics responses before closing the body.
+	maxCollectorDiscardBytes = int64(64 << 10)
 )
 
-var collectorMinDrainTimeout = 15 * time.Second
+var (
+	collectorMinDrainTimeout    = 15 * time.Second
+	collectorMetricsScrapeLimit = maxCollectorMetricsScrapeBytes
+	collectorDiscardLimit       = maxCollectorDiscardBytes
+)
 
 type collectorEndpointOverride struct {
 	otlpAddr       string
@@ -1324,6 +1334,32 @@ func buildCollectorEnv(maxProcs int) []string {
 	return out
 }
 
+// refuseCollectorRedirects prevents local collector probe and metrics clients
+// from following HTTP redirects to unintended destinations.
+func refuseCollectorRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func newCollectorHTTPClient(timeout time.Duration, transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: refuseCollectorRedirects,
+	}
+}
+
+func newCollectorMetricsHTTPClient() (*http.Client, *http.Transport) {
+	var metricsTransport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		metricsTransport = base.Clone()
+	} else {
+		metricsTransport = &http.Transport{}
+	}
+	metricsTransport.MaxConnsPerHost = 1
+	metricsTransport.MaxIdleConnsPerHost = 1
+	return newCollectorHTTPClient(2*time.Second, metricsTransport), metricsTransport
+}
+
 func probeHTTPOK(ctx context.Context, httpClient *http.Client, url string) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
@@ -1333,7 +1369,7 @@ func probeHTTPOK(ctx context.Context, httpClient *http.Client, url string) bool 
 	if err != nil {
 		return false
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, collectorDiscardLimit))
 	_ = resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
 }
@@ -1431,7 +1467,7 @@ func probeCollectorReady(ctx context.Context, httpClient *http.Client, healthAdd
 }
 
 func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *error, diag diagredact.DiagSource, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) error {
-	httpClient := &http.Client{Timeout: 500 * time.Millisecond}
+	httpClient := newCollectorHTTPClient(500*time.Millisecond, nil)
 	defer httpClient.CloseIdleConnections()
 
 	deadline := time.Now().Add(collectorStartupTimeout)
@@ -1832,12 +1868,20 @@ func scrapeCollectorMetrics(ctx context.Context, httpClient *http.Client, metric
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, collectorDiscardLimit))
 		return collectorMetricsSample{}, fmt.Errorf("scraping collector metrics from %s: unexpected status %d", metricsAddr, resp.StatusCode)
 	}
-	bodyBytes, err := io.ReadAll(resp.Body)
+	limit := collectorMetricsScrapeLimit
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return collectorMetricsSample{}, fmt.Errorf("reading collector metrics body: %w", err)
+	}
+	if int64(len(bodyBytes)) > limit {
+		return collectorMetricsSample{}, fmt.Errorf(
+			"reading collector metrics body from %s: response exceeds maximum size of %d bytes",
+			metricsAddr,
+			limit,
+		)
 	}
 	return parseCollectorPrometheusMetrics(string(bodyBytes), signal, exporterID), nil
 }
@@ -4071,18 +4115,7 @@ func runCollectorSingleSignalWithProbes(ctx context.Context, cfg RunnerConfig, s
 	metricsAddr := started.metricsAddr
 	terminateCollector := started.terminate
 
-	var metricsTransport *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
-		metricsTransport = base.Clone()
-	} else {
-		metricsTransport = &http.Transport{}
-	}
-	metricsTransport.MaxConnsPerHost = 1
-	metricsTransport.MaxIdleConnsPerHost = 1
-	metricsClientHTTP := &http.Client{
-		Timeout:   2 * time.Second,
-		Transport: metricsTransport,
-	}
+	metricsClientHTTP, metricsTransport := newCollectorMetricsHTTPClient()
 	defer metricsTransport.CloseIdleConnections()
 
 	conn, err := dialCollectorOTLPClient(otlpAddr)
