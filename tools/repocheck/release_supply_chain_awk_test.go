@@ -2537,28 +2537,32 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			const (
 				startupTimeout = 10 * time.Second
 				probeTimeout   = 15 * time.Second
+				drainTimeout   = 5 * time.Second
 				waitDelay      = 100 * time.Millisecond
 				pollInterval   = 5 * time.Millisecond
 			)
 			probeCtx, cancel := context.WithTimeout(t.Context(), probeTimeout)
-			type fatalCaptureResult struct {
-				fatalled bool
-				msg      string
+			done := startFatalCapture(t, func(tb testing.TB) {
+				_ = resolveAwkParityInterpretersWithContext(probeCtx, tb, probeTimeout, waitDelay)
+			})
+			awaitDone := func(wait time.Duration) (fatalCaptureResult, bool) {
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case res := <-done:
+					return res, true
+				case <-timer.C:
+					return fatalCaptureResult{}, false
+				}
 			}
-			done := make(chan fatalCaptureResult, 1)
 			drained := false
 			defer func() {
 				cancel()
 				if !drained {
-					<-done
+					if _, ok := awaitDone(drainTimeout); !ok {
+						t.Errorf("awk --version probe goroutine did not exit within %v after cancel", drainTimeout)
+					}
 				}
-			}()
-
-			go func() {
-				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
-					_ = resolveAwkParityInterpretersWithContext(probeCtx, tb, probeTimeout, waitDelay)
-				})
-				done <- fatalCaptureResult{fatalled: fatalled, msg: msg}
 			}()
 
 			startupDeadline := time.NewTimer(startupTimeout)
@@ -2575,8 +2579,12 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 						pidFile, res.fatalled, res.msg)
 				case <-startupDeadline.C:
 					cancel()
-					res := <-done
+					res, ok := awaitDone(drainTimeout)
 					drained = true
+					if !ok {
+						t.Fatalf("timed out after %v waiting for positive PID at %s (probe did not exit within %v after cancel)",
+							startupTimeout, pidFile, drainTimeout)
+					}
 					t.Fatalf("timed out after %v waiting for positive PID at %s: fatalled=%v msg=%q",
 						startupTimeout, pidFile, res.fatalled, res.msg)
 				case <-ticker.C:
@@ -2593,8 +2601,11 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 
 			cancelAt := time.Now()
 			cancel()
-			res := <-done
+			res, ok := awaitDone(drainTimeout)
 			drained = true
+			if !ok {
+				t.Fatalf("awk --version probe did not exit within %v after cancel for PID %d", drainTimeout, pid)
+			}
 			teardownElapsed := time.Since(cancelAt)
 			if teardownElapsed >= 3*time.Second {
 				t.Fatalf("got teardownElapsed=%v after cancel for PID %d, want < 3s", teardownElapsed, pid)
@@ -2641,7 +2652,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 			}
 			t.Setenv("PATH", shimDir)
 			t.Setenv(requireGawkEnv, "")
-			fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+			fatalled, msg := runWithFatalCaptureTimeout(t, 15*time.Second, func(tb testing.TB) {
 				_ = resolveAwkParityInterpretersWithTimeouts(tb, 10*time.Second, 100*time.Millisecond)
 			})
 			if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") || !strings.Contains(msg, "held stdout/stderr pipes open") {
@@ -2706,7 +2717,7 @@ func TestAwkParityInterpreterSelection(t *testing.T) {
 				}
 				t.Setenv("PATH", shimDir)
 				t.Setenv(requireGawkEnv, "")
-				fatalled, msg := runWithFatalCapture(t, func(tb testing.TB) {
+				fatalled, msg := runWithFatalCaptureTimeout(t, 15*time.Second, func(tb testing.TB) {
 					_ = resolveAwkParityInterpretersWithTimeouts(tb, 10*time.Second, 100*time.Millisecond)
 				})
 				if !fatalled || !strings.Contains(msg, "exec.ErrWaitDelay") || !strings.Contains(msg, "held stdout/stderr pipes open") {
