@@ -81,9 +81,7 @@ func TestSignalExporterRetainsDataPlaneAuthCleanupUntilShutdown(t *testing.T) {
 		t.Fatalf("start() unexpected error: %v", err)
 	}
 	exp.client = nil
-	rootTestShutdownCleanup(t, "exporter shutdownStatus", func(ctx context.Context) error {
-		return exp.shutdownStatus(ctx, false)
-	})
+	t.Cleanup(func() { exporterTestShutdownStatusCleanup(t, exp) })
 
 	if len(exp.authCleanup) != 2 {
 		t.Fatalf("len(exp.authCleanup) = %d after start(), want 2 (writer + offload authCleanup retained after metadata cleanup)", len(exp.authCleanup))

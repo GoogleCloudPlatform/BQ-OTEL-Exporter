@@ -326,9 +326,7 @@ func TestWriterWorkloadCertificate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	e.lifetimeCancel = cancel
-	defer rootTestRunBoundedShutdown(t, "exporter shutdownStatus", func(ctx context.Context) error {
-		return e.shutdownStatus(ctx, false)
-	})
+	defer func() { exporterTestShutdownStatusCleanup(t, e) }()
 	opts, err := e.writerClientOptions(ctx)
 	if err != nil {
 		t.Fatal(err)
