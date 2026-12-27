@@ -20,6 +20,10 @@ import (
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
+// rootTestShutdownWithTimeout invokes fn synchronously with a context bounded
+// by timeout. Bounding relies on fn honoring ctx cancellation; if shutCtx
+// expires, a nil return is normalized to shutCtx.Err() and a non-timeout error
+// wraps shutCtx.Err() so deadline expiration is never masked.
 func rootTestShutdownWithTimeout(fn func(context.Context) error, timeout time.Duration) error {
 	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

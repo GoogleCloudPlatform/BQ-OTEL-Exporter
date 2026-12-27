@@ -137,9 +137,7 @@ func (f *fakeDestinationAdmin) waitCall(ctx context.Context, createID string) er
 }
 
 func shutdownDestinationTestWithTimeout(shutdown func(context.Context) error) error {
-	shutCtx, cancel := context.WithTimeout(context.Background(), exporterTestWaitTimeout)
-	defer cancel()
-	return shutdown(shutCtx)
+	return rootTestShutdownWithTimeout(shutdown, exporterTestWaitTimeout)
 }
 
 func (f *fakeDestinationAdmin) DatasetMetadata(ctx context.Context) (*bq.DatasetMetadata, error) {
@@ -6183,7 +6181,7 @@ func TestTracesExporterMixedCaseTableLiveAppend(t *testing.T) {
 	if err := tracesExp.start(ctx, nil); err != nil {
 		t.Fatalf("tracesExp.start() err = %v, want nil", err)
 	}
-	t.Cleanup(func() { _ = shutdownDestinationTestWithTimeout(tracesExp.shutdown) })
+	rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -6380,7 +6378,7 @@ func TestLimitsOnOversizeSchemaReconciliationAndEndToEnd(t *testing.T) {
 		if err := tracesExp.start(ctx, nil); err != nil {
 			t.Fatalf("tracesExp.start: %v", err)
 		}
-		t.Cleanup(func() { _ = shutdownDestinationTestWithTimeout(tracesExp.shutdown) })
+		rootTestShutdownCleanup(t, "tracesExporter shutdown", tracesExp.shutdown)
 
 		// Table must now have is_truncated, promoted otel_schema_minor=1, preserved customer label & policy tag.
 		upgraded, err := admin.TableMetadata(ctx, cfg.Traces.Table)
