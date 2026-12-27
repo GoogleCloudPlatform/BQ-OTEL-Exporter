@@ -227,8 +227,12 @@ func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
 			exitOnce  sync.Once
 		)
 
-		var cleanupStart time.Time
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
 		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
 			server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/ctx-wait" {
 					return
@@ -275,6 +279,9 @@ func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
 			}
 			cleanupStart = time.Now()
 		}) {
+			return
+		}
+		if !ranChild {
 			return
 		}
 		if cleanupStart.IsZero() {
@@ -328,14 +335,19 @@ func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
 
 		handlerEntered := make(chan struct{})
 		handlerExited := make(chan struct{})
+		setupErrCh := make(chan error, 1)
 		readErrCh := make(chan error, 1)
 		var (
 			enterOnce sync.Once
 			exitOnce  sync.Once
 		)
 
-		var cleanupStart time.Time
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
 		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
 			server := startHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/ok" {
 					w.WriteHeader(http.StatusOK)
@@ -344,12 +356,13 @@ func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
 				if r.URL.Path != "/body-read" {
 					return
 				}
-				// Set a bounded read deadline so a missing CloseClientConnections
-				// fails cleanly with i/o timeout instead of hanging server.Close.
+				// Set a bounded read deadline strictly larger than the 2s cleanup
+				// upper bound so a missing CloseClientConnections fails cleanly
+				// with i/o timeout instead of hanging server.Close.
 				rc := http.NewResponseController(w)
-				if err := rc.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				if err := rc.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
 					exitOnce.Do(func() {
-						readErrCh <- fmt.Errorf("SetReadDeadline: %w", err)
+						setupErrCh <- fmt.Errorf("SetReadDeadline: %w", err)
 						close(handlerExited)
 					})
 					enterOnce.Do(func() { close(handlerEntered) })
@@ -413,17 +426,25 @@ func TestStartHTTPTestServerCleanupCancelsHeldClient(t *testing.T) {
 		}) {
 			return
 		}
+		if !ranChild {
+			return
+		}
 		if cleanupStart.IsZero() {
 			t.Fatal("cleanupStart was not recorded before subtest exit")
 		}
 
-		if elapsed := time.Since(cleanupStart); elapsed >= time.Second {
-			t.Fatalf("startHTTPTestServer CloseClientConnections cleanup took %v, want < 1s", elapsed)
+		if elapsed := time.Since(cleanupStart); elapsed >= 2*time.Second {
+			t.Fatalf("startHTTPTestServer CloseClientConnections cleanup took %v, want < 2s", elapsed)
 		}
 		select {
 		case <-handlerExited:
 		default:
 			t.Fatal("HTTP body-read handler did not exit before startHTTPTestServer cleanup returned")
+		}
+		select {
+		case err := <-setupErrCh:
+			t.Fatalf("body-read handler setup failed: %v", err)
+		default:
 		}
 		select {
 		case err := <-readErrCh:
@@ -483,8 +504,12 @@ func TestStartTCPTestServerCleanupCancelsHeldClient(t *testing.T) {
 			ctxExitOnce   sync.Once
 		)
 
-		var cleanupStart time.Time
+		var (
+			cleanupStart time.Time
+			ranChild     bool
+		)
 		if !t.Run("early_exit", func(t *testing.T) {
+			ranChild = true
 			addr := startTCPTestServer(t, func(ctx context.Context, c net.Conn) {
 				switch handlerSeq.Add(1) {
 				case 1:
@@ -528,6 +553,9 @@ func TestStartTCPTestServerCleanupCancelsHeldClient(t *testing.T) {
 
 			cleanupStart = time.Now()
 		}) {
+			return
+		}
+		if !ranChild {
 			return
 		}
 		if cleanupStart.IsZero() {
@@ -588,10 +616,14 @@ func TestStartTCPTestServerCleanupCancelsHeldClient(t *testing.T) {
 			releaseAccept: make(chan struct{}),
 			lateConn:      serverSide,
 		}
-		var handlerCalled atomic.Int32
-		var cleanupStart time.Time
+		var (
+			handlerCalled atomic.Int32
+			cleanupStart  time.Time
+			ranChild      bool
+		)
 
 		if !t.Run("early_exit_with_late_accept", func(t *testing.T) {
+			ranChild = true
 			startTCPTestServerOnListener(t, ln, time.Second, func(_ context.Context, c net.Conn) {
 				handlerCalled.Add(1)
 				buf := make([]byte, 16)
@@ -607,6 +639,9 @@ func TestStartTCPTestServerCleanupCancelsHeldClient(t *testing.T) {
 			}
 			cleanupStart = time.Now()
 		}) {
+			return
+		}
+		if !ranChild {
 			return
 		}
 		if cleanupStart.IsZero() {

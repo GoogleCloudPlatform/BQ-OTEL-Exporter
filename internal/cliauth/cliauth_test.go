@@ -179,6 +179,7 @@ func TestRegisterFlagsIsolatedFlagSet(t *testing.T) {
 }
 
 func TestValidateSecurityAndCredentialTypes(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
 	privPEM := generateRSAPrivateKeyPEM(t)
 	dir := t.TempDir()
 

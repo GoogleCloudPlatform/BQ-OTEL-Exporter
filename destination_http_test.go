@@ -193,7 +193,9 @@ func TestNewBigQueryHTTPClientRefusesRedirects(t *testing.T) {
 func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
-	// Ensure ambient proxy env vars cannot hijack loopback/custom-dialer tests.
+	// Set ambient proxy env vars and also assert Proxy == nil directly below so
+	// proxy isolation does not depend on http.ProxyFromEnvironment's process-global
+	// sync.Once caching order.
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("https_proxy", "http://127.0.0.1:1")
 	t.Setenv("NO_PROXY", "")
@@ -233,7 +235,7 @@ func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 	roots.AddCert(targetSrv.Certificate())
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	iamAddr := iamSrv.Listener.Addr().String()
-	destHTTPTestSwapDefaultTransport(t, func(tr *stdhttp.Transport) {
+	swapped := destHTTPTestSwapDefaultTransport(t, func(tr *stdhttp.Transport) {
 		tr.TLSClientConfig = &tls.Config{
 			RootCAs:    roots,
 			MinVersion: tls.VersionTLS12,
@@ -245,6 +247,9 @@ func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 			return dialer.DialContext(ctx, network, addr)
 		}
 	})
+	if swapped.Proxy != nil {
+		t.Fatal("destHTTPTestSwapDefaultTransport() left Proxy non-nil; ambient proxy env vars could hijack loopback tests")
+	}
 
 	sourceCreds := auth.NewCredentials(&auth.CredentialsOptions{
 		TokenProvider: destHTTPTestTokenProvider("secret-source-bearer"),
@@ -254,6 +259,9 @@ func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 		t.Fatalf("newBigQueryHTTPClient() error = %v", err)
 	}
 	defer base.CloseIdleConnections()
+	if base.Proxy != nil {
+		t.Fatal("newBigQueryHTTPClient() base.Proxy != nil, want nil cloned from loopback DefaultTransport")
+	}
 
 	impCreds := googlehttp.ImpersonatedCredentials(
 		context.Background(),
@@ -619,10 +627,11 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		}
 		start = time.Now()
 		resp, err = bodyClient.Do(bodyReq)
-		if err == nil {
-			_, err = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("bodyClient.Do() error = %v, want response headers before mid-body stall", err)
 		}
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
 		elapsed = time.Since(start)
 		if err == nil {
 			t.Fatal("stalled-body impersonation request unexpectedly succeeded")
