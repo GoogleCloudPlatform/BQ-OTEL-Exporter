@@ -115,9 +115,7 @@ func impersonationTestCredentials(t *testing.T, handler http.Handler, universe .
 		cancel()
 		t.Fatal(err)
 	}
-	rootTestShutdownCleanup(t, "impersonation exporter shutdownStatus", func(ctx context.Context) error {
-		return e.shutdownStatus(ctx, false)
-	})
+	t.Cleanup(func() { t.Helper(); exporterTestShutdownStatusCleanup(t, e) })
 	creds, err := internaloption.AuthCreds(lifetime, opts)
 	if err != nil {
 		t.Fatal(err)

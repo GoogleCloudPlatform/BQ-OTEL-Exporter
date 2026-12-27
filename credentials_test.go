@@ -179,13 +179,38 @@ func TestAuthTestShutdownWithTimeoutPreservesBothErrors(t *testing.T) {
 	t.Run("auth_wrapper_passes_through_before_deadline", func(t *testing.T) {
 		t.Parallel()
 
-		if err := authTestShutdownWithTimeout(func(context.Context) error { return nil }); err != nil {
+		var (
+			hasDeadline bool
+			remaining   time.Duration
+		)
+		if err := authTestShutdownWithTimeout(func(ctx context.Context) error {
+			dl, ok := ctx.Deadline()
+			hasDeadline = ok
+			if ok {
+				remaining = time.Until(dl)
+			}
+			return nil
+		}); err != nil {
 			t.Fatalf("nil return produced %v, want nil", err)
 		}
-		if err := authTestShutdownWithTimeout(func(context.Context) error {
+		if !hasDeadline {
+			t.Fatal("authTestShutdownWithTimeout passed context without deadline")
+		}
+		minRemaining := exporterTestWaitTimeout / 2
+		if remaining <= minRemaining || remaining > exporterTestWaitTimeout {
+			t.Fatalf(
+				"authTestShutdownWithTimeout remaining deadline = %v, want in (%v, %v]",
+				remaining, minRemaining, exporterTestWaitTimeout,
+			)
+		}
+		err := authTestShutdownWithTimeout(func(context.Context) error {
 			return sentinel
-		}); !errors.Is(err, sentinel) {
+		})
+		if !errors.Is(err, sentinel) {
 			t.Fatalf("err = %v, want sentinel", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, did not expect context.DeadlineExceeded", err)
 		}
 	})
 }
