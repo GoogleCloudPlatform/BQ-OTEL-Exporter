@@ -2382,6 +2382,346 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 			t.Fatalf("503->429->stall List took %v, want prompt exhaustion", elapsed)
 		}
 	})
+
+	t.Run("prior_503_then_429_stalled_body_then_200_stalled_body_keeps_latest_raw_status", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("X-Test-Attempt") {
+			case "1":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"first-503"}}`)
+				return
+			case "2":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":`)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"items":[`)
+			}
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 300 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		watchdog := time.NewTimer(4 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("503->429->200 body stall List stalled past 4s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "reading the object list") ||
+			!strings.Contains(err.Error(), "attempt 3/3 timed out after 300ms") ||
+			!strings.Contains(err.Error(), "last HTTP error: HTTP 429") {
+			t.Fatalf(
+				"err = %q, want object list read with attempt 3/3 timed out after 300ms and last HTTP error: HTTP 429",
+				err.Error(),
+			)
+		}
+		if strings.Contains(err.Error(), "HTTP 503") || strings.Contains(err.Error(), "first-503") {
+			t.Fatalf("err = %q, superseded HTTP 503 status must not be reported", err.Error())
+		}
+		if strings.Contains(err.Error(), "error body read timed out") {
+			t.Fatalf("err = %q, last HTTP error must retain raw status without nested body timeout text", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 3 {
+			t.Fatalf("client attempts = %d, want 3", got)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("503->429->200 body stall List took %v, want prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("prior_503_then_header_stall_then_200_stalled_body_preserves_prior_status", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Header.Get("X-Test-Attempt") {
+			case "1":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"first-503"}}`)
+				return
+			case "2":
+				// Stall before headers so attempt 2 times out without a new HTTP status.
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"items":[`)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 300 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		watchdog := time.NewTimer(4 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("503->header stall->200 body stall List stalled past 4s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "reading the object list") ||
+			!strings.Contains(err.Error(), "attempt 3/3 timed out after 300ms") ||
+			!strings.Contains(err.Error(), "last HTTP error: HTTP 503: first-503") {
+			t.Fatalf(
+				"err = %q, want object list read with attempt 3/3 timed out after 300ms and last HTTP error: HTTP 503: first-503",
+				err.Error(),
+			)
+		}
+		if got := clientAttempts.Load(); got != 3 {
+			t.Fatalf("client attempts = %d, want 3", got)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("503->header stall->200 body stall List took %v, want prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("prior_503_then_truncated_200_body_surfaces_eof_and_prior_status", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("prior_503_then_truncated_200_body", func(t *testing.T) {
+			t.Parallel()
+			var clientAttempts atomic.Int32
+			c := &http.Client{
+				Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if clientAttempts.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(io.MultiReader(
+							strings.NewReader(`{"items":[`),
+							&boundsErrReader{err: io.ErrUnexpectedEOF},
+						)),
+					}, nil
+				}),
+			}
+			store := &gcsStore{
+				client:          c,
+				baseURL:         "http://127.0.0.1:1",
+				cleanup:         func() {},
+				attempts:        3,
+				backoff:         time.Millisecond,
+				maxBackoff:      time.Millisecond,
+				listPageTimeout: 5 * time.Second,
+			}
+			err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, truncated 2xx body must not report deadline or cancel", err)
+			}
+			if !strings.Contains(err.Error(), "reading the object list: unexpected EOF") ||
+				!strings.Contains(err.Error(), "(last HTTP error: HTTP 503: unavailable)") {
+				t.Fatalf(
+					"err = %q, want unexpected EOF with (last HTTP error: HTTP 503: unavailable)",
+					err.Error(),
+				)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "timed out") {
+				t.Fatalf("err = %q, truncated 2xx body must not report a timeout", err.Error())
+			}
+			if got := clientAttempts.Load(); got != 2 {
+				t.Fatalf("client attempts = %d, want 2", got)
+			}
+		})
+
+		t.Run("single_attempt_truncated_200_body_omits_last_http_error", func(t *testing.T) {
+			t.Parallel()
+			var clientAttempts atomic.Int32
+			c := &http.Client{
+				Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					clientAttempts.Add(1)
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(io.MultiReader(
+							strings.NewReader(`{"items":[`),
+							&boundsErrReader{err: io.ErrUnexpectedEOF},
+						)),
+					}, nil
+				}),
+			}
+			store := &gcsStore{
+				client:          c,
+				baseURL:         "http://127.0.0.1:1",
+				cleanup:         func() {},
+				attempts:        3,
+				backoff:         time.Millisecond,
+				maxBackoff:      time.Millisecond,
+				listPageTimeout: 5 * time.Second,
+			}
+			err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, truncated 2xx body must not report deadline or cancel", err)
+			}
+			if !strings.Contains(err.Error(), "reading the object list: unexpected EOF") {
+				t.Fatalf("err = %q, want reading the object list: unexpected EOF", err.Error())
+			}
+			if strings.Contains(err.Error(), "last HTTP error") || strings.Contains(err.Error(), "HTTP ") {
+				t.Fatalf("err = %q, single-attempt truncated 2xx body must omit last HTTP error", err.Error())
+			}
+			if got := clientAttempts.Load(); got != 1 {
+				t.Fatalf("client attempts = %d, want 1", got)
+			}
+		})
+
+		t.Run("prior_503_then_caller_cancel_during_truncated_200_body_keeps_raw_cancel", func(t *testing.T) {
+			t.Parallel()
+			callerCtx, callerCancel := context.WithCancel(context.Background())
+			defer callerCancel()
+			var clientAttempts atomic.Int32
+			c := &http.Client{
+				Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if clientAttempts.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(boundsReadFunc(func([]byte) (int, error) {
+							callerCancel()
+							return 0, io.ErrUnexpectedEOF
+						})),
+					}, nil
+				}),
+			}
+			store := &gcsStore{
+				client:          c,
+				baseURL:         "http://127.0.0.1:1",
+				cleanup:         func() {},
+				attempts:        3,
+				backoff:         time.Millisecond,
+				maxBackoff:      time.Millisecond,
+				listPageTimeout: 5 * time.Second,
+			}
+			err := store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want context.Canceled", err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err = %v, caller cancel must not report deadline or unexpected EOF", err)
+			}
+			if strings.Contains(err.Error(), "HTTP 503") ||
+				strings.Contains(err.Error(), "last HTTP error") ||
+				strings.Contains(strings.ToLower(err.Error()), "timed out") {
+				t.Fatalf("err = %q, caller cancel must remain raw without prior status or timeout text", err.Error())
+			}
+			if got := clientAttempts.Load(); got != 2 {
+				t.Fatalf("client attempts = %d, want 2", got)
+			}
+		})
+	})
+}
+
+type boundsReadFunc func([]byte) (int, error)
+
+func (f boundsReadFunc) Read(p []byte) (int, error) {
+	return f(p)
 }
 
 type boundsErrReader struct {
