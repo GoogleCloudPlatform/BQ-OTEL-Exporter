@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -978,29 +979,16 @@ func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) 
 	}
 
 	// Background healthy tenant-b traffic forces continuous LRU eviction of tenant-a.
-	stopB := make(chan struct{})
-	bDone := make(chan struct{})
-	var stopOnce sync.Once
-	stopWorker := func() {
-		stopOnce.Do(func() {
-			close(stopB)
-			exporterTestWaitClosed(t, bDone, exporterTestWaitTimeout, "background tenant-b worker stop")
-		})
-	}
-	go func() {
-		defer close(bDone)
-		ticker := time.NewTicker(40 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopB:
-				return
-			case <-ticker.C:
-				_ = exp.ConsumeTraces(ctx, makeRoutedHorizonTraces("tenant-b", 1))
-			}
-		}
-	}()
-	t.Cleanup(stopWorker)
+	stopWorker := startRoutedEvictionWorker(
+		ctx,
+		t,
+		40*time.Millisecond,
+		exporterTestWaitTimeout,
+		"background tenant-b worker stop",
+		func(workerCtx context.Context) {
+			_ = exp.ConsumeTraces(workerCtx, makeRoutedHorizonTraces("tenant-b", 1))
+		},
+	)
 
 	const spans = 3
 	start := time.Now()
@@ -1016,5 +1004,95 @@ func TestRetrySenderRoutedOutageQuarantinesAcrossCapacityEviction(t *testing.T) 
 	}
 	if n := srv.RowCount("otel_spans_b"); n == 0 {
 		t.Fatal("competing healthy tenant-b delivered 0 rows, want > 0 to prove eviction churn occurred")
+	}
+}
+
+// startRoutedEvictionWorker runs fn periodically on a derived cancelable
+// context and returns an idempotent stop function that cancels any in-flight
+// call before waiting for the worker goroutine to exit.
+func startRoutedEvictionWorker(
+	parent context.Context,
+	t *testing.T,
+	interval time.Duration,
+	waitTimeout time.Duration,
+	desc string,
+	fn func(context.Context),
+) func() {
+	t.Helper()
+	workerCtx, cancelWorker := context.WithCancel(parent)
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancelWorker()
+			exporterTestWaitClosed(t, done, waitTimeout, desc)
+		})
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-ticker.C:
+				if workerCtx.Err() != nil {
+					return
+				}
+				fn(workerCtx)
+			}
+		}
+	}()
+	t.Cleanup(stop)
+	return stop
+}
+
+func TestStartRoutedEvictionWorkerCancelsInFlightCallOnStop(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var (
+		enterOnce   sync.Once
+		unblockOnce sync.Once
+		mu          sync.Mutex
+		seenErr     error
+	)
+	release := func() {
+		unblockOnce.Do(func() { close(unblock) })
+	}
+
+	stop := startRoutedEvictionWorker(
+		context.Background(),
+		t,
+		time.Millisecond,
+		2*time.Second,
+		"in-flight test worker stop",
+		func(workerCtx context.Context) {
+			enterOnce.Do(func() { close(entered) })
+			select {
+			case <-workerCtx.Done():
+				mu.Lock()
+				seenErr = workerCtx.Err()
+				mu.Unlock()
+			case <-unblock:
+			}
+		},
+	)
+	// Registered after startRoutedEvictionWorker so LIFO cleanup releases a
+	// stuck callback if stop() fails before returning.
+	t.Cleanup(release)
+
+	exporterTestWaitClosed(t, entered, 2*time.Second, "in-flight worker callback start")
+	stop()
+	// Verify stop is idempotent across explicit call and t.Cleanup.
+	stop()
+
+	mu.Lock()
+	gotErr := seenErr
+	mu.Unlock()
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("in-flight callback ctx.Err() = %v, want context.Canceled", gotErr)
 	}
 }
