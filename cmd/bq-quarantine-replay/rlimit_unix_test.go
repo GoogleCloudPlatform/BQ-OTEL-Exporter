@@ -241,7 +241,7 @@ func TestCLICheckpointResumeAfterRLimitFSize(t *testing.T) {
 
 const rlimitFIFOWaitTimeout = 5 * time.Second
 
-func awaitUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) T {
+func receiveUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -250,25 +250,38 @@ func awaitUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, wha
 		if !ok {
 			t.Fatalf("channel closed while waiting for %s", what)
 		}
-		return v
+		return v, true
 	case <-timer.C:
-		t.Fatalf("timed out after %v waiting for %s", timeout, what)
 		var zero T
-		return zero
+		return zero, false
 	}
 }
 
-func drainUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) {
+func awaitUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) T {
+	t.Helper()
+	v, ok := receiveUnixValue(t, ch, timeout, what)
+	if !ok {
+		t.Fatalf("timed out after %v waiting for %s", timeout, what)
+	}
+	return v
+}
+
+func drainUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
 	t.Helper()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case _, ok := <-ch:
+	case v, ok := <-ch:
 		if !ok {
 			t.Errorf("channel closed while waiting for %s during cleanup", what)
+			var zero T
+			return zero, false
 		}
+		return v, true
 	case <-timer.C:
 		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
+		var zero T
+		return zero, false
 	}
 }
 
@@ -304,13 +317,13 @@ func TestCLICheckpointFIFOOutputWriteOnly(t *testing.T) {
 			}
 		}
 		if writeStarted && !writeDrained {
-			drainUnixValue(t, writeDone, rlimitFIFOWaitTimeout, "input pipe write exit")
+			_, _ = drainUnixValue(t, writeDone, rlimitFIFOWaitTimeout, "input pipe write exit")
 		}
 		if !readerDrained {
-			drainUnixValue(t, readerClosed, rlimitFIFOWaitTimeout, "FIFO reader disconnect")
+			_, _ = drainUnixValue(t, readerClosed, rlimitFIFOWaitTimeout, "FIFO reader disconnect")
 		}
 		if !runDrained {
-			drainUnixValue(t, runDone, rlimitFIFOWaitTimeout, "FIFO broken-pipe run exit")
+			_, _ = drainUnixValue(t, runDone, rlimitFIFOWaitTimeout, "FIFO broken-pipe run exit")
 		}
 	})
 
@@ -332,11 +345,48 @@ func TestCLICheckpointFIFOOutputWriteOnly(t *testing.T) {
 		runDone <- code
 	}()
 
-	if err := awaitUnixValue(t, readerClosed, rlimitFIFOWaitTimeout, "FIFO reader disconnect"); err != nil {
-		readerDrained = true
-		t.Fatalf("FIFO reader open/close failed: %v", err)
+	// drainRunDiagnostic boundedly drains runDone on Part 1 failure paths so
+	// stderr is surfaced safely (after the happens-before edge of runDone)
+	// while marking runDrained to keep t.Cleanup idempotent.
+	drainRunDiagnostic := func() string {
+		if runDrained {
+			return ""
+		}
+		closePW()
+		closePR()
+		if unblockFD, err := os.OpenFile(fifoPath, os.O_RDWR, 0); err == nil {
+			defer func() { _ = unblockFD.Close() }()
+		}
+		code, ok := receiveUnixValue(t, runDone, rlimitFIFOWaitTimeout, "FIFO broken-pipe run exit")
+		if !ok {
+			return fmt.Sprintf(" (run still active after %v)", rlimitFIFOWaitTimeout)
+		}
+		runDrained = true
+		return fmt.Sprintf(" (run exit=%d stderr=%q)", code, errOut.String())
 	}
-	readerDrained = true
+
+	func() {
+		timer := time.NewTimer(rlimitFIFOWaitTimeout)
+		defer timer.Stop()
+		select {
+		case err, ok := <-readerClosed:
+			if !ok {
+				t.Fatalf("channel closed while waiting for FIFO reader disconnect%s", drainRunDiagnostic())
+			}
+			readerDrained = true
+			if err != nil {
+				t.Fatalf("FIFO reader open/close failed: %v%s", err, drainRunDiagnostic())
+			}
+		case code, ok := <-runDone:
+			if !ok {
+				t.Fatal("channel closed while waiting for FIFO broken-pipe run exit")
+			}
+			runDrained = true
+			t.Fatalf("run exited early before FIFO reader disconnected: code=%d stderr=%q", code, errOut.String())
+		case <-timer.C:
+			t.Fatalf("timed out after %v waiting for FIFO reader disconnect%s", rlimitFIFOWaitTimeout, drainRunDiagnostic())
+		}
+	}()
 
 	writeStarted = true
 	go func() {
@@ -344,11 +394,14 @@ func TestCLICheckpointFIFOOutputWriteOnly(t *testing.T) {
 		closePW()
 		writeDone <- err
 	}()
-	if err := awaitUnixValue(t, writeDone, rlimitFIFOWaitTimeout, "writing input pipe"); err != nil {
-		writeDrained = true
-		t.Fatalf("writing input pipe: %v", err)
+	writeErr, ok := receiveUnixValue(t, writeDone, rlimitFIFOWaitTimeout, "writing input pipe")
+	if !ok {
+		t.Fatalf("timed out after %v waiting for writing input pipe%s", rlimitFIFOWaitTimeout, drainRunDiagnostic())
 	}
 	writeDrained = true
+	if writeErr != nil {
+		t.Fatalf("writing input pipe: %v%s", writeErr, drainRunDiagnostic())
+	}
 
 	code := awaitUnixValue(t, runDone, rlimitFIFOWaitTimeout, "FIFO broken-pipe run exit")
 	runDrained = true
@@ -384,7 +437,7 @@ func TestCLICheckpointFIFOOutputWriteOnly(t *testing.T) {
 	t.Cleanup(func() {
 		closeRW()
 		if readStarted && !readDrained {
-			drainUnixValue(t, readCh, rlimitFIFOWaitTimeout, fmt.Sprintf("FIFO %s reader exit", fifoPath))
+			_, _ = drainUnixValue(t, readCh, rlimitFIFOWaitTimeout, fmt.Sprintf("FIFO %s reader exit", fifoPath))
 		}
 	})
 	rf, err := os.OpenFile(fifoPath, os.O_RDONLY, 0)

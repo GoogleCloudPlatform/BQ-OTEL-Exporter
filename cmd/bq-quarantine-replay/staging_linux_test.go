@@ -780,41 +780,6 @@ func unblockFIFO(path string) {
 	}
 }
 
-func receiveLinuxValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case v, ok := <-ch:
-		if !ok {
-			t.Fatalf("channel closed while waiting for %s", what)
-		}
-		return v, true
-	case <-timer.C:
-		var zero T
-		return zero, false
-	}
-}
-
-func drainLinuxValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, what string) (T, bool) {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case v, ok := <-ch:
-		if !ok {
-			t.Errorf("channel closed while waiting for %s during cleanup", what)
-			var zero T
-			return zero, false
-		}
-		return v, true
-	case <-timer.C:
-		t.Errorf("timed out after %v waiting for %s during cleanup", timeout, what)
-		var zero T
-		return zero, false
-	}
-}
-
 func exactSubtestRunPattern(testName string) string {
 	parts := strings.Split(testName, "/")
 	for i, part := range parts {
@@ -999,10 +964,10 @@ func TestDeferredTruncateFilePreRenameFIFOSwapDoesNotHang(t *testing.T) {
 			done <- reopenRes{f: f, err: err}
 		}()
 
-		res, ok := receiveLinuxValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile on FIFO without reader")
+		res, ok := receiveUnixValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile on FIFO without reader")
 		if !ok {
 			unblockFIFO(fifoNoReader)
-			unblocked, drained := drainLinuxValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile unblock")
+			unblocked, drained := drainUnixValue(t, done, stagingLinuxWaitTimeout, "reopenPlatformOutputFile unblock")
 			if drained && unblocked.f != nil {
 				_ = unblocked.f.Close()
 			}
