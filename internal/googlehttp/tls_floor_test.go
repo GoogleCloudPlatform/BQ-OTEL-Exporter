@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 
@@ -17,6 +18,13 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/api/option"
 )
+
+func sameClientCertFunc(a, b func(*tls.CertificateRequestInfo) (*tls.Certificate, error)) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
 
 func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 	t.Parallel()
@@ -28,6 +36,7 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 		wantMin        uint16
 		wantMax        uint16
 		preserveClient bool
+		callerHasCert  bool
 	}{
 		{
 			name:    "zero_min_version_clamped_to_tls12",
@@ -56,6 +65,12 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 			preserveClient: true,
 		},
 		{
+			name:          "tls10_with_caller_client_cert_clamped_without_mutating_caller",
+			inMin:         tls.VersionTLS10,
+			wantMin:       tls.VersionTLS12,
+			callerHasCert: true,
+		},
+		{
 			name:    "max_tls11_keeps_max_and_clamps_min_to_fail_closed",
 			inMin:   tls.VersionTLS10,
 			inMax:   tls.VersionTLS11,
@@ -72,6 +87,12 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 				MinVersion: tc.inMin,
 				MaxVersion: tc.inMax,
 			}
+			if tc.callerHasCert {
+				callerCfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &tls.Certificate{}, nil
+				}
+			}
+			origCallerCert := callerCfg.GetClientCertificate
 			base := &http.Transport{}
 			var preservedCalled bool
 			if tc.preserveClient {
@@ -84,10 +105,14 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 				}
 			}
 
-			ApplyTLSConfig(base, []option.ClientOption{WithTLSConfig(callerCfg)})
+			tlsOpt := WithTLSConfig(callerCfg)
+			ApplyTLSConfig(base, []option.ClientOption{tlsOpt})
 
 			if base.TLSClientConfig == nil {
 				t.Fatal("base.TLSClientConfig = nil, want non-nil")
+			}
+			if base.TLSClientConfig == callerCfg {
+				t.Fatal("base.TLSClientConfig aliased callerCfg; want defensive clone")
 			}
 			if base.TLSClientConfig.MinVersion != tc.wantMin {
 				t.Fatalf("base.TLSClientConfig.MinVersion = %#x, want %#x", base.TLSClientConfig.MinVersion, tc.wantMin)
@@ -98,6 +123,12 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 			if callerCfg.MinVersion != tc.inMin {
 				t.Fatalf("callerCfg.MinVersion mutated to %#x, want %#x", callerCfg.MinVersion, tc.inMin)
 			}
+			if !sameClientCertFunc(callerCfg.GetClientCertificate, origCallerCert) {
+				t.Fatal("callerCfg.GetClientCertificate was mutated in place")
+			}
+			if tc.callerHasCert && !sameClientCertFunc(base.TLSClientConfig.GetClientCertificate, origCallerCert) {
+				t.Fatal("expected caller GetClientCertificate to be copied onto base.TLSClientConfig")
+			}
 			if tc.preserveClient {
 				if base.TLSClientConfig.GetClientCertificate == nil {
 					t.Fatal("expected existing GetClientCertificate to be preserved")
@@ -107,6 +138,13 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 				}
 				if !preservedCalled {
 					t.Fatal("preserved GetClientCertificate callback was not invoked")
+				}
+				// Reusing the same WithTLSConfig option on a fresh transport must not
+				// leak base's preserved GetClientCertificate via option mutation.
+				secondBase := &http.Transport{}
+				ApplyTLSConfig(secondBase, []option.ClientOption{tlsOpt})
+				if secondBase.TLSClientConfig == nil || secondBase.TLSClientConfig.GetClientCertificate != nil {
+					t.Fatal("reused WithTLSConfig option leaked preserved GetClientCertificate")
 				}
 			}
 		})
@@ -122,11 +160,13 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 }
 
 func TestCredentialsMTLSTransportEnforcesTLS12Floor(t *testing.T) {
+	priorCert := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		return &tls.Certificate{}, nil
+	}
 	cases := []struct {
-		name         string
-		initialTLS   *tls.Config
-		wantMin      uint16
-		checkNoMutat bool
+		name       string
+		initialTLS *tls.Config
+		wantMin    uint16
 	}{
 		{
 			name:       "nil_tls_config_allocates_tls12_floor",
@@ -134,10 +174,17 @@ func TestCredentialsMTLSTransportEnforcesTLS12Floor(t *testing.T) {
 			wantMin:    tls.VersionTLS12,
 		},
 		{
-			name:         "existing_tls10_clamped_without_mutating_prior_config",
-			initialTLS:   &tls.Config{MinVersion: tls.VersionTLS10},
-			wantMin:      tls.VersionTLS12,
-			checkNoMutat: true,
+			name:       "existing_tls10_clamped_without_mutating_prior_config",
+			initialTLS: &tls.Config{MinVersion: tls.VersionTLS10},
+			wantMin:    tls.VersionTLS12,
+		},
+		{
+			name: "existing_tls10_with_client_cert_clamped_without_mutating_prior_config",
+			initialTLS: &tls.Config{
+				MinVersion:           tls.VersionTLS10,
+				GetClientCertificate: priorCert,
+			},
+			wantMin: tls.VersionTLS12,
 		},
 		{
 			name:       "existing_tls13_preserved",
@@ -151,13 +198,26 @@ func TestCredentialsMTLSTransportEnforcesTLS12Floor(t *testing.T) {
 			origAuthClient := newAuthHTTPClient
 			t.Cleanup(func() { newAuthHTTPClient = origAuthClient })
 
-			var capturedBase *http.Transport
+			var (
+				origMin  uint16
+				origCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+			)
+			if tc.initialTLS != nil {
+				origMin = tc.initialTLS.MinVersion
+				origCert = tc.initialTLS.GetClientCertificate
+			}
+
+			var (
+				capturedBase *http.Transport
+				mtlsProvider func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+			)
 			newAuthHTTPClient = func(opts *httptransport.Options) (*http.Client, error) {
 				capturedBase = opts.BaseRoundTripper.(*http.Transport)
 				capturedBase.TLSClientConfig = tc.initialTLS
-				opts.ClientCertProvider = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				mtlsProvider = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 					return &tls.Certificate{}, nil
 				}
+				opts.ClientCertProvider = mtlsProvider
 				return &http.Client{Transport: opts.BaseRoundTripper}, nil
 			}
 
@@ -177,30 +237,32 @@ func TestCredentialsMTLSTransportEnforcesTLS12Floor(t *testing.T) {
 			if capturedBase.TLSClientConfig.MinVersion != tc.wantMin {
 				t.Fatalf("TLSClientConfig.MinVersion = %#x, want %#x", capturedBase.TLSClientConfig.MinVersion, tc.wantMin)
 			}
-			if capturedBase.TLSClientConfig.GetClientCertificate == nil {
-				t.Fatal("expected GetClientCertificate to be installed")
+			if !sameClientCertFunc(capturedBase.TLSClientConfig.GetClientCertificate, mtlsProvider) {
+				t.Fatal("expected resolved ClientCertProvider to be installed on cloned TLSClientConfig")
 			}
 			if tc.initialTLS != nil {
 				if capturedBase.TLSClientConfig == tc.initialTLS {
 					t.Fatal("TLSClientConfig aliased tc.initialTLS; want defensive clone")
 				}
-				if tc.initialTLS.GetClientCertificate != nil {
+				if tc.initialTLS.MinVersion != origMin {
+					t.Fatalf("initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, origMin)
+				}
+				if !sameClientCertFunc(tc.initialTLS.GetClientCertificate, origCert) {
 					t.Fatal("tc.initialTLS.GetClientCertificate was mutated in place")
 				}
-			}
-			if tc.checkNoMutat && tc.initialTLS.MinVersion != tls.VersionTLS10 {
-				t.Fatalf("initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, tls.VersionTLS10)
 			}
 		})
 	}
 }
 
 func TestConfigureAPICertificateEnforcesTLS12Floor(t *testing.T) {
+	priorCert := func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		return &tls.Certificate{}, nil
+	}
 	cases := []struct {
-		name         string
-		initialTLS   *tls.Config
-		wantMin      uint16
-		checkNoMutat bool
+		name       string
+		initialTLS *tls.Config
+		wantMin    uint16
 	}{
 		{
 			name:       "nil_tls_config_allocates_tls12_floor",
@@ -208,10 +270,17 @@ func TestConfigureAPICertificateEnforcesTLS12Floor(t *testing.T) {
 			wantMin:    tls.VersionTLS12,
 		},
 		{
-			name:         "existing_tls10_clamped_without_mutating_caller_config",
-			initialTLS:   &tls.Config{MinVersion: tls.VersionTLS10},
-			wantMin:      tls.VersionTLS12,
-			checkNoMutat: true,
+			name:       "existing_tls10_clamped_without_mutating_caller_config",
+			initialTLS: &tls.Config{MinVersion: tls.VersionTLS10},
+			wantMin:    tls.VersionTLS12,
+		},
+		{
+			name: "existing_tls10_with_client_cert_clamped_without_mutating_caller_config",
+			initialTLS: &tls.Config{
+				MinVersion:           tls.VersionTLS10,
+				GetClientCertificate: priorCert,
+			},
+			wantMin: tls.VersionTLS12,
 		},
 		{
 			name:       "existing_tls13_preserved",
@@ -229,6 +298,15 @@ func TestConfigureAPICertificateEnforcesTLS12Floor(t *testing.T) {
 				return &http.Client{Transport: opts.BaseRoundTripper}, nil
 			}
 
+			var (
+				origMin  uint16
+				origCert func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+			)
+			if tc.initialTLS != nil {
+				origMin = tc.initialTLS.MinVersion
+				origCert = tc.initialTLS.GetClientCertificate
+			}
+
 			base := &http.Transport{TLSClientConfig: tc.initialTLS}
 			t.Cleanup(base.CloseIdleConnections)
 
@@ -244,19 +322,19 @@ func TestConfigureAPICertificateEnforcesTLS12Floor(t *testing.T) {
 			if base.TLSClientConfig.MinVersion != tc.wantMin {
 				t.Fatalf("base.TLSClientConfig.MinVersion = %#x, want %#x", base.TLSClientConfig.MinVersion, tc.wantMin)
 			}
-			if base.TLSClientConfig.GetClientCertificate == nil {
-				t.Fatal("expected GetClientCertificate to be installed")
+			if !sameClientCertFunc(base.TLSClientConfig.GetClientCertificate, certSrc) {
+				t.Fatal("expected ClientCertSource to be installed on cloned TLSClientConfig")
 			}
 			if tc.initialTLS != nil {
 				if base.TLSClientConfig == tc.initialTLS {
 					t.Fatal("base.TLSClientConfig aliased tc.initialTLS; want defensive clone")
 				}
-				if tc.initialTLS.GetClientCertificate != nil {
+				if tc.initialTLS.MinVersion != origMin {
+					t.Fatalf("caller initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, origMin)
+				}
+				if !sameClientCertFunc(tc.initialTLS.GetClientCertificate, origCert) {
 					t.Fatal("caller initialTLS.GetClientCertificate was mutated in place")
 				}
-			}
-			if tc.checkNoMutat && tc.initialTLS.MinVersion != tls.VersionTLS10 {
-				t.Fatalf("caller initialTLS.MinVersion mutated to %#x, want %#x", tc.initialTLS.MinVersion, tls.VersionTLS10)
 			}
 		})
 	}
