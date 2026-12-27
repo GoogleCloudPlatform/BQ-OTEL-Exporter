@@ -5,6 +5,7 @@ package backfill
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -2715,6 +2716,227 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 				t.Fatalf("client attempts = %d, want 2", got)
 			}
 		})
+	})
+
+	t.Run("prior_503_then_short_200_clean_eof_surfaces_decode_error_and_prior_status", func(t *testing.T) {
+		t.Parallel()
+		var clientAttempts atomic.Int32
+		c := &http.Client{
+			Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				if clientAttempts.Add(1) == 1 {
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"items":[{"name":"a"`)),
+				}, nil
+			}),
+		}
+		store := &gcsStore{
+			client:          c,
+			baseURL:         "http://127.0.0.1:1",
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         time.Millisecond,
+			maxBackoff:      time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			t.Fatalf("err = %v, want *json.SyntaxError", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, short clean-EOF 2xx JSON body must not report deadline or cancel", err)
+		}
+		if !strings.Contains(err.Error(), "decoding the object list:") ||
+			!strings.Contains(err.Error(), "(last HTTP error: HTTP 503: unavailable)") {
+			t.Fatalf(
+				"err = %q, want decoding the object list with (last HTTP error: HTTP 503: unavailable)",
+				err.Error(),
+			)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "timed out") {
+			t.Fatalf("err = %q, short clean-EOF 2xx JSON body must not report a timeout", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("single_attempt_short_200_clean_eof_omits_last_http_error", func(t *testing.T) {
+		t.Parallel()
+		var clientAttempts atomic.Int32
+		c := &http.Client{
+			Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				clientAttempts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"items":[{"name":"a"`)),
+				}, nil
+			}),
+		}
+		store := &gcsStore{
+			client:          c,
+			baseURL:         "http://127.0.0.1:1",
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         time.Millisecond,
+			maxBackoff:      time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			t.Fatalf("err = %v, want *json.SyntaxError", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, single-attempt short 2xx JSON body must not report deadline or cancel", err)
+		}
+		if !strings.Contains(err.Error(), "decoding the object list:") {
+			t.Fatalf("err = %q, want decoding the object list", err.Error())
+		}
+		if strings.Contains(err.Error(), "last HTTP error") || strings.Contains(err.Error(), "HTTP ") {
+			t.Fatalf("err = %q, single-attempt decode error must omit last HTTP error", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 1 {
+			t.Fatalf("client attempts = %d, want 1", got)
+		}
+	})
+
+	t.Run("prior_503_then_429_then_short_200_clean_eof_keeps_latest_status", func(t *testing.T) {
+		t.Parallel()
+		var clientAttempts atomic.Int32
+		c := &http.Client{
+			Transport: boundsRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				switch clientAttempts.Add(1) {
+				case 1:
+					return &http.Response{
+						StatusCode: http.StatusServiceUnavailable,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"first-503"}}`)),
+					}, nil
+				case 2:
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"rate-limited"}}`)),
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"items":[{"name":"a"`)),
+					}, nil
+				}
+			}),
+		}
+		store := &gcsStore{
+			client:          c,
+			baseURL:         "http://127.0.0.1:1",
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         time.Millisecond,
+			maxBackoff:      time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		err := store.List(context.Background(), "b", "p/", func(Object) error { return nil })
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			t.Fatalf("err = %v, want *json.SyntaxError", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, short clean-EOF 2xx JSON body must not report deadline or cancel", err)
+		}
+		if !strings.Contains(err.Error(), "decoding the object list:") ||
+			!strings.Contains(err.Error(), "(last HTTP error: HTTP 429: rate-limited)") {
+			t.Fatalf(
+				"err = %q, want decoding the object list with (last HTTP error: HTTP 429: rate-limited)",
+				err.Error(),
+			)
+		}
+		if strings.Contains(err.Error(), "HTTP 503") || strings.Contains(err.Error(), "first-503") {
+			t.Fatalf("err = %q, superseded HTTP 503 must not appear", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 3 {
+			t.Fatalf("client attempts = %d, want 3", got)
+		}
+	})
+
+	t.Run("prior_503_on_page_1_does_not_leak_into_page_2_decode_error", func(t *testing.T) {
+		t.Parallel()
+		var page1Attempts, page2Attempts atomic.Int32
+		c := &http.Client{
+			Transport: boundsRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				page, ok := boundsPageFromToken(r)
+				if !ok {
+					return nil, fmt.Errorf("unexpected pageToken %q", r.URL.Query().Get("pageToken"))
+				}
+				if page == 1 {
+					if page1Attempts.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusServiceUnavailable,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"page1-503"}}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(
+							`{"items":[{"name":"a.jsonl","generation":"1","size":"10"}],"nextPageToken":"tok-2"}`,
+						)),
+					}, nil
+				}
+				page2Attempts.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"items":[{"name":"b"`)),
+				}, nil
+			}),
+		}
+		store := &gcsStore{
+			client:          c,
+			baseURL:         "http://127.0.0.1:1",
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         time.Millisecond,
+			maxBackoff:      time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		var seen []string
+		err := store.List(context.Background(), "b", "p/", func(o Object) error {
+			seen = append(seen, o.Name)
+			return nil
+		})
+		if !slices.Equal(seen, []string{"a.jsonl"}) {
+			t.Fatalf("seen page 1 objects = %v, want [a.jsonl]", seen)
+		}
+		var syntaxErr *json.SyntaxError
+		if !errors.As(err, &syntaxErr) {
+			t.Fatalf("err = %v, want *json.SyntaxError", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, page 2 short JSON body must not report deadline or cancel", err)
+		}
+		if !strings.Contains(err.Error(), "decoding the object list:") {
+			t.Fatalf("err = %q, want decoding the object list", err.Error())
+		}
+		if strings.Contains(err.Error(), "last HTTP error") ||
+			strings.Contains(err.Error(), "HTTP 503") ||
+			strings.Contains(err.Error(), "page1-503") {
+			t.Fatalf("err = %q, page 1 HTTP 503 must not leak into page 2 decode error", err.Error())
+		}
+		if got1, got2 := page1Attempts.Load(), page2Attempts.Load(); got1 != 2 || got2 != 1 {
+			t.Fatalf("attempts = (page1=%d, page2=%d), want (2, 1)", got1, got2)
+		}
 	})
 }
 
