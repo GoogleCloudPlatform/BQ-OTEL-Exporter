@@ -963,6 +963,57 @@ func TestGCSObjectFetcherTimeoutsAndContextHandling(t *testing.T) {
 		}
 	})
 
+	t.Run("canceled caller context after fetchCtx expires omits fetchTimeout", func(t *testing.T) {
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		defer cancelReq()
+
+		hc := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				if !errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+					return nil, fmt.Errorf("unexpected fetchCtx err before parent cancel: %w", r.Context().Err())
+				}
+				cancelReq()
+				return nil, io.ErrUnexpectedEOF
+			}),
+		}
+
+		fetcher, cleanup, err := NewGCSObjectFetcherWithOptions(
+			context.Background(),
+			GCSObjectFetcherOptions{FetchTimeout: 50 * time.Millisecond},
+			option.WithHTTPClient(hc),
+			option.WithEndpoint("http://127.0.0.1:1"),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSObjectFetcherWithOptions() error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = fetcher(reqCtx, "gs://bucket/eof-after-fetch-timeout-and-cancel.json")
+		if err == nil {
+			t.Fatal("fetcher() error = nil, want non-permanent download failure")
+		}
+		if isPermanent(err) {
+			t.Fatalf("canceled-after-timeout error = %v, want non-permanent error", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("canceled-after-timeout error = %v, want io.ErrUnexpectedEOF", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("canceled-after-timeout error = %v, must not wrap context.DeadlineExceeded when reqCtx is canceled", err)
+		}
+		for _, want := range []string{"gs://bucket/eof-after-fetch-timeout-and-cancel.json", "failed:"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("canceled-after-timeout error = %q, want substring %q", err.Error(), want)
+			}
+		}
+		for _, forbidden := range []string{"timed out after", "50ms", "-gcs-fetch-timeout"} {
+			if strings.Contains(err.Error(), forbidden) {
+				t.Errorf("canceled-after-timeout error = %q, must not contain %q when reqCtx is canceled", err.Error(), forbidden)
+			}
+		}
+	})
+
 	t.Run("nil request context returns error without panicking", func(t *testing.T) {
 		fetcher, cleanup, err := newGCSObjectFetcherWithLimits(
 			context.Background(),
@@ -1428,7 +1479,13 @@ func TestReplayPreservesCheckpointOnOversizeGCSObjectAndRecovers(t *testing.T) {
 	if isPermanent(err1) {
 		t.Fatalf("run 1 Replay() error = %v, must not be *PermanentError", err1)
 	}
-	for _, want := range []string{"gs://q-bucket/large.json", strconv.FormatInt(smallCap, 10), "-gcs-max-object-bytes"} {
+	for _, want := range []string{
+		"gs://q-bucket/large.json",
+		strconv.FormatInt(smallCap, 10),
+		"-gcs-max-object-bytes",
+		"replay stopped at a recoverable failure; rerun with checkpoint",
+		strconv.Quote(ckptPath),
+	} {
 		if !strings.Contains(err1.Error(), want) {
 			t.Errorf("run 1 Replay() error = %q, want substring %q", err1.Error(), want)
 		}
