@@ -513,6 +513,11 @@ func classifyDestinationPrepareError(err error) (permanent bool, label string) {
 	}
 
 	switch {
+	case httpCode >= stdhttp.StatusMultipleChoices && httpCode < stdhttp.StatusBadRequest:
+		// Refused 3xx redirects from googlehttp (CheckRedirect: refuseRedirects)
+		// indicate a misconfigured or intercepting endpoint; treat them as
+		// permanent so destNegCache suppresses tight retry storms.
+		return true, bqi.LabelInvalidArgument
 	case httpCode == stdhttp.StatusRequestTimeout,
 		httpCode == stdhttp.StatusConflict,
 		httpCode == stdhttp.StatusPreconditionFailed:

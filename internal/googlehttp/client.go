@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -136,7 +137,7 @@ func credentialsForUniverse(
 			return nil, nil, err
 		}
 		if opts.ClientCertProvider != nil {
-			base.TLSClientConfig = cloneTLSConfigWithFloor(base.TLSClientConfig)
+			base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
 			base.TLSClientConfig.GetClientCertificate = opts.ClientCertProvider
 			detect.TokenURL = credentials.GoogleMTLSTokenURL
 		}
@@ -474,15 +475,17 @@ func extractTLSConfig(opts []option.ClientOption) *tls.Config {
 	return cfg
 }
 
-// cloneTLSConfigWithFloor returns a defensive clone of cfg (or a fresh
+// CloneTLSConfigWithFloor returns a defensive clone of cfg (or a fresh
 // tls.Config when cfg is nil) with MinVersion clamped to at least
 // tls.VersionTLS12 while preserving any higher caller-configured minimum
-// version (such as tls.VersionTLS13).
-func cloneTLSConfigWithFloor(cfg *tls.Config) *tls.Config {
+// version (such as tls.VersionTLS13) and leaving MaxVersion intact so a
+// MaxVersion below TLS 1.2 fails closed at handshake time.
+func CloneTLSConfigWithFloor(cfg *tls.Config) *tls.Config {
 	if cfg == nil {
 		return &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	cloned := cfg.Clone()
+	cloned.CipherSuites = slices.Clone(cloned.CipherSuites)
 	cloned.MinVersion = max(cloned.MinVersion, tls.VersionTLS12)
 	return cloned
 }
@@ -495,7 +498,7 @@ func EnsureTransportTLS12Floor(base *http.Transport) {
 	if base == nil {
 		return
 	}
-	base.TLSClientConfig = cloneTLSConfigWithFloor(base.TLSClientConfig)
+	base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
 }
 
 // ApplyTLSConfig applies the last non-nil WithTLSConfig option in opts to
@@ -513,7 +516,7 @@ func ApplyTLSConfig(base *http.Transport, opts []option.ClientOption) {
 	if customTLS == nil {
 		return
 	}
-	cloned := cloneTLSConfigWithFloor(customTLS)
+	cloned := CloneTLSConfigWithFloor(customTLS)
 	if cloned.GetClientCertificate == nil && len(cloned.Certificates) == 0 &&
 		base.TLSClientConfig != nil && base.TLSClientConfig.GetClientCertificate != nil {
 		cloned.GetClientCertificate = base.TLSClientConfig.GetClientCertificate
@@ -867,7 +870,7 @@ func configureAPICertificate(base *http.Transport, opts []option.ClientOption) e
 		return err
 	}
 	if config.ClientCertProvider != nil {
-		base.TLSClientConfig = cloneTLSConfigWithFloor(base.TLSClientConfig)
+		base.TLSClientConfig = CloneTLSConfigWithFloor(base.TLSClientConfig)
 		base.TLSClientConfig.GetClientCertificate = config.ClientCertProvider
 	}
 	// newBase clones DialTLSContext as well as TLSClientConfig. In particular,

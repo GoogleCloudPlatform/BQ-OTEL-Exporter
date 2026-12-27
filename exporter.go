@@ -159,6 +159,59 @@ type quarantineHandle struct {
 
 const quarantineInterruptTeardownTimeout = 30 * time.Second
 
+// trackedWaitGroup pairs a sync.WaitGroup with an atomic pending counter so
+// shutdown can avoid spawning a waiter goroutine and racing an already-expired
+// context when no background work is active. Callers must only invoke
+// WaitContext after closing the gate that prevents any further Add calls.
+type trackedWaitGroup struct {
+	wg      sync.WaitGroup
+	pending atomic.Int64
+}
+
+func (t *trackedWaitGroup) Add(delta int) {
+	t.pending.Add(int64(delta))
+	t.wg.Add(delta)
+}
+
+func (t *trackedWaitGroup) Done() {
+	t.pending.Add(-1)
+	t.wg.Done()
+}
+
+func (t *trackedWaitGroup) Wait() {
+	t.wg.Wait()
+}
+
+func (t *trackedWaitGroup) WaitContext(ctx context.Context) error {
+	if t.pending.Load() == 0 {
+		// Wait synchronously so any worker still between pending.Add(-1)
+		// and wg.Done() finishes before WaitContext returns, giving full
+		// happens-before synchronization without allocating a goroutine.
+		t.wg.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return nil
+		default:
+			if t.pending.Load() == 0 {
+				<-done
+				return nil
+			}
+			return ctx.Err()
+		}
+	}
+}
+
 // signalExporter holds everything the signal pipelines share. The traces,
 // logs, and metrics exporters differ only in which table they target and how
 // they build rows.
@@ -212,7 +265,7 @@ type signalExporter struct {
 	destNegCache   map[bqi.DestinationKey]destNegCacheEntry
 	destInflight   map[bqi.DestinationKey]*destReconcileCall
 	destPrepareSem chan struct{}
-	destPrepareWG  sync.WaitGroup
+	destPrepareWG  trackedWaitGroup
 	destNegTTL     time.Duration
 
 	// quarantine, quarantineClient, and quarantineEnc write the opt-in
@@ -228,7 +281,7 @@ type signalExporter struct {
 	quarantineDialing         chan struct{}
 	quarantineReconnectCtx    context.Context
 	quarantineReconnectCancel context.CancelFunc
-	quarantineCloseWG         sync.WaitGroup
+	quarantineCloseWG         trackedWaitGroup
 
 	// offloader offloads oversized span/log values and quarantine payloads
 	// when offload.enabled is set.
@@ -1128,16 +1181,6 @@ func (e *signalExporter) clientAgent() string {
 	return clientinfo.AgentWithUserAgent(writeAPITraceID, e.buildVersion, e.cfg.UserAgent)
 }
 
-// enforceTLS12Floor raises cfg.MinVersion to at least TLS 1.2 while preserving
-// higher configured minimums (such as TLS 1.3) and leaving MaxVersion intact
-// so a MaxVersion below TLS 1.2 fails closed at handshake time.
-func enforceTLS12Floor(cfg *tls.Config) {
-	if cfg == nil {
-		return
-	}
-	cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
-}
-
 // endpointTLSConfig returns the loaded *tls.Config when endpoint.tls sets
 // explicit TLS options, or (nil, nil) when endpoint.tls is unset or insecure.
 // The config is loaded once and cached across metadata, Storage Write, and
@@ -1164,7 +1207,9 @@ func (e *signalExporter) endpointTLSConfig(ctx context.Context) (*tls.Config, er
 	if err != nil {
 		return nil, fmt.Errorf("loading endpoint.tls config: %w", err)
 	}
-	enforceTLS12Floor(tlsCfg)
+	if tlsCfg != nil {
+		tlsCfg = googlehttp.CloneTLSConfigWithFloor(tlsCfg)
+	}
 	e.tlsConfig = tlsCfg
 	return e.tlsConfig, nil
 }
@@ -1391,8 +1436,7 @@ func (e *signalExporter) writerOptions(
 	}
 	if !e.cfg.Endpoint.Insecure && !e.cfg.Endpoint.TLS.Insecure {
 		if tlsCfg, ambientCert := e.cachedTLSConfig(); tlsCfg != nil {
-			cloned := tlsCfg.Clone()
-			enforceTLS12Floor(cloned)
+			cloned := googlehttp.CloneTLSConfigWithFloor(tlsCfg)
 			if certSrc := googlehttp.ExplicitClientCertSourceFromTLS(cloned); certSrc != nil {
 				if !googlehttp.HasCredentialDetectOption(opts) {
 					opts = append(opts, option.WithClientCertSource(certSrc), internaloption.SkipDialSettingsValidation())
@@ -2119,25 +2163,11 @@ func (e *signalExporter) shutdownStatus(ctx context.Context, report bool) error 
 		e.lifetimeCancel()
 		e.lifetimeCancel = nil
 	}
-	prepDone := make(chan struct{})
-	go func() {
-		e.destPrepareWG.Wait()
-		close(prepDone)
-	}()
-	select {
-	case <-prepDone:
-	case <-ctx.Done():
-		errs = append(errs, fmt.Errorf("waiting for routed destination preparation probes to stop: %w", ctx.Err()))
+	if err := e.destPrepareWG.WaitContext(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("waiting for routed destination preparation probes to stop: %w", err))
 	}
-	qDrainDone := make(chan struct{})
-	go func() {
-		e.quarantineCloseWG.Wait()
-		close(qDrainDone)
-	}()
-	select {
-	case <-qDrainDone:
-	case <-ctx.Done():
-		errs = append(errs, fmt.Errorf("waiting for interrupted quarantine transports to close: %w", ctx.Err()))
+	if err := e.quarantineCloseWG.WaitContext(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("waiting for interrupted quarantine transports to close: %w", err))
 	}
 	if qClient != nil {
 		if err := qClient.Close(); err != nil {
