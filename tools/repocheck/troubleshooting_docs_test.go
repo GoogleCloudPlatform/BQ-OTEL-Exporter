@@ -2480,6 +2480,14 @@ var (
 		"(?:(?:\\s*,\\s*|\\s+)`?\\b(?:[34][0-9]{2}|3xx)\\b`?)*" +
 		"(?:(?:\\s*,\\s*|\\s+)(?:or|and)\\s+`?\\b(?:[34][0-9]{2}|3xx)\\b`?)?" +
 		")")
+	// tsOffloadTerminalConjunctionRE matches the trailing conjunction item in a
+	// comma- or space-separated excluding/except list (such as `, and 429`,
+	// ` and 429`, `, or 429`, or ` or 429`) so tsAppendToPermanentOffloadExcludingClause
+	// can insert new items before the conjunction where tsOffloadExcludingRE
+	// still captures the entire list.
+	tsOffloadTerminalConjunctionRE = regexp.MustCompile(
+		"(?i)(?:\\s*,\\s*|\\s+)(?:or|and)\\s+`?\\b(?:[34][0-9]{2}|3xx)\\b`?$",
+	)
 	// tsOffloadHTTPClassRE matches an offload_errors HTTP class label value.
 	tsOffloadHTTPClassRE = regexp.MustCompile(`(?i)\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
 	// tsOffloadErrorsClauseRE scopes non-HTTP class extraction to the
@@ -3389,6 +3397,9 @@ func tsReplacePermanentOffloadExcludingClause(doc, replacement string) (string, 
 
 // tsAppendToPermanentOffloadExcludingClause appends item to the permanent
 // offload row's excluding/except list using its existing punctuation style.
+// For comma/space lists that end with a terminal conjunction ("and"/"or"),
+// item is inserted before the conjunction so tsOffloadExcludingRE continues
+// to capture the full list.
 func tsAppendToPermanentOffloadExcludingClause(doc, item string) string {
 	lines := strings.Split(docsNormalizeEOL(doc), "\n")
 	inSection := false
@@ -3410,11 +3421,18 @@ func tsAppendToPermanentOffloadExcludingClause(doc, item string) string {
 			return doc
 		}
 		listText := parts[2][m[2]:m[3]]
-		sep := ", "
-		if strings.Contains(listText, "/") {
-			sep = "/"
+		var updated string
+		switch {
+		case strings.Contains(listText, "/"):
+			updated = listText + "/" + item
+		default:
+			if conj := tsOffloadTerminalConjunctionRE.FindStringIndex(listText); conj != nil {
+				updated = listText[:conj[0]] + ", " + item + listText[conj[0]:]
+			} else {
+				updated = listText + ", " + item
+			}
 		}
-		parts[2] = parts[2][:m[3]] + sep + item + parts[2][m[3]:]
+		parts[2] = parts[2][:m[2]] + updated + parts[2][m[3]:]
 		lines[i] = strings.Join(parts, "|")
 		return strings.Join(lines, "\n")
 	}
@@ -5004,6 +5022,66 @@ func TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions(t *t
 			combProbs := troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, combined)
 			tsRequireProblem(t, combProbs, "permanent offload row must not classify HTTP 401 as permanent/quarantined")
 			tsRequireProblem(t, combProbs, "permanent offload row's excluding clause must name retryable HTTP 401")
+		})
+	}
+
+	appendCases := []struct {
+		name          string
+		excluding     string
+		wantExcluding string
+	}{
+		{
+			name:          "append_slash_list",
+			excluding:     "excluding `401`/`408`/`429`",
+			wantExcluding: "excluding `401`/`408`/`429`/`3xx`",
+		},
+		{
+			name:          "append_plain_comma_list",
+			excluding:     "excluding `401`, `408`, `429`",
+			wantExcluding: "excluding `401`, `408`, `429`, `3xx`",
+		},
+		{
+			name:          "append_oxford_comma_and_list",
+			excluding:     "excluding `401`, `408`, and `429`",
+			wantExcluding: "excluding `401`, `408`, `3xx`, and `429`",
+		},
+		{
+			name:          "append_oxford_comma_or_list",
+			excluding:     "except 401, 408, or 429",
+			wantExcluding: "except 401, 408, `3xx`, or 429",
+		},
+		{
+			name:          "append_uppercase_conjunction_list",
+			excluding:     "excluding `401`, `408`, AND `429`",
+			wantExcluding: "excluding `401`, `408`, `3xx`, AND `429`",
+		},
+		{
+			name:          "append_two_item_and_list",
+			excluding:     "excluding `401` and `429`",
+			wantExcluding: "excluding `401`, `3xx` and `429`",
+		},
+		{
+			name:          "append_two_item_comma_or_list",
+			excluding:     "except `401`, or `429`",
+			wantExcluding: "except `401`, `3xx`, or `429`",
+		},
+	}
+	for _, tc := range appendCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reworded, replaced := tsReplacePermanentOffloadExcludingClause(baseDoc, tc.excluding)
+			require.Truef(t, replaced, "failed to locate excluding clause in %s", troubleshootingDocRelPath)
+
+			mutated := tsAppendToPermanentOffloadExcludingClause(reworded, "`3xx`")
+			require.NotEqual(t, reworded, mutated, "appending 3xx to %q must change input", tc.excluding)
+			require.Contains(t, mutated, tc.wantExcluding)
+
+			probs := troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, mutated)
+			tsRequireProblem(
+				t,
+				probs,
+				"permanent offload row's excluding clause names HTTP 3xx, "+
+					"which internal/offload classifies as permanent",
+			)
 		})
 	}
 }
