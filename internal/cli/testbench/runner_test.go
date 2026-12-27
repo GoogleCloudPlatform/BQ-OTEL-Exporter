@@ -5812,8 +5812,13 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		if sinceDispatch >= 5*time.Second {
 			t.Fatalf("duration-bounded paced run took %v after first dispatch, want prompt exit well before 10s pacing tick", sinceDispatch)
 		}
-		if elapsed < cfg.Duration/2 {
-			t.Fatalf("duration-bounded paced run returned too early after %v (sinceDispatch=%v), want wait for ~%v duration window", elapsed, sinceDispatch, cfg.Duration)
+		minRunnerElapsedSec := (cfg.Duration / 2).Seconds()
+		if res.ElapsedSeconds < minRunnerElapsedSec {
+			t.Fatalf(
+				"duration-bounded paced run returned too early: "+
+					"runner ElapsedSeconds=%.2fs (total=%v, sinceDispatch=%v), want >= %.2fs",
+				res.ElapsedSeconds, elapsed, sinceDispatch, minRunnerElapsedSec,
+			)
 		}
 		if elapsed >= 8*time.Second {
 			t.Fatalf("duration-bounded paced run took %v total, want exit before 10s pacing tick", elapsed)

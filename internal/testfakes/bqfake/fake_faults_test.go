@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,69 +32,6 @@ import (
 )
 
 const bqfakeFaultsWaitTimeout = 10 * time.Second
-
-func waitBQFakeFaultsWaitGroupDone(wg *sync.WaitGroup, timeout time.Duration) (bool, <-chan struct{}) {
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true, done
-	case <-timer.C:
-		return false, done
-	}
-}
-
-func waitBQFakeFaultsWaitGroup(wg *sync.WaitGroup, timeout time.Duration) bool {
-	ok, _ := waitBQFakeFaultsWaitGroupDone(wg, timeout)
-	return ok
-}
-
-func awaitBQFakeFaultsWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
-	t.Helper()
-	if !waitBQFakeFaultsWaitGroup(wg, timeout) {
-		t.Fatalf("timed out after %v waiting for %s", timeout, what)
-	}
-}
-
-func drainBQFakeFaultsWaitGroup(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, what string) {
-	t.Helper()
-	if !waitBQFakeFaultsWaitGroup(wg, timeout) {
-		t.Errorf("cleanup: timed out after %v waiting for %s", timeout, what)
-	}
-}
-
-func TestWaitBQFakeFaultsWaitGroup(t *testing.T) {
-	t.Run("completes_before_timeout", func(t *testing.T) {
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-		}()
-		awaitBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "completing worker")
-	})
-
-	t.Run("times_out_when_blocked", func(t *testing.T) {
-		var wg sync.WaitGroup
-		wg.Add(1)
-		ok, done := waitBQFakeFaultsWaitGroupDone(&wg, 20*time.Millisecond)
-		wg.Done()
-		timer := time.NewTimer(bqfakeFaultsWaitTimeout)
-		defer timer.Stop()
-		select {
-		case <-done:
-		case <-timer.C:
-			t.Fatal("wait helper goroutine did not exit after wg.Done")
-		}
-		if ok {
-			t.Fatal("waitBQFakeFaultsWaitGroupDone returned true for blocked WaitGroup, want false")
-		}
-	})
-}
 
 func TestServerFaultInjectionModes(t *testing.T) {
 	srv := NewServer(t)
@@ -1657,6 +1595,14 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}
 
 	// 5. Concurrent appends while SetPeriodicFaults toggles on and off.
+	const (
+		wantAppendIters = 20
+		wantToggleIters = 10
+	)
+	var (
+		appendIters atomic.Int32
+		toggleIters atomic.Int32
+	)
 	workCtx, cancelWork := context.WithCancel(ctx)
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
@@ -1664,13 +1610,13 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	defer func() {
 		cancelWork()
 		if !workersDrained {
-			drainBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+			drainBQFakeWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
 		}
 	}()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := range 20 {
+		for i := range wantAppendIters {
 			if workCtx.Err() != nil {
 				return
 			}
@@ -1686,11 +1632,12 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 				errCh <- fmt.Errorf("concurrent append %d: %w", i, aErr)
 				return
 			}
+			appendIters.Add(1)
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := range 10 {
+		for i := range wantToggleIters {
 			if workCtx.Err() != nil {
 				break
 			}
@@ -1699,15 +1646,25 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 			} else {
 				srv.SetPeriodicFaults(workCtx, "otel_logs", 0, 0)
 			}
+			toggleIters.Add(1)
 		}
 		srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
 	}()
-	awaitBQFakeFaultsWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
+	awaitBQFakeWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
 	workersDrained = true
 	cancelWork()
 	close(errCh)
 	for workerErr := range errCh {
 		t.Error(workerErr)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("parent test context expired before/during phase 5: %v", err)
+	}
+	if got := appendIters.Load(); got != wantAppendIters {
+		t.Fatalf("concurrent append worker completed %d iterations, want %d", got, wantAppendIters)
+	}
+	if got := toggleIters.Load(); got != wantToggleIters {
+		t.Fatalf("concurrent toggle worker completed %d iterations, want %d", got, wantToggleIters)
 	}
 	if srv.hasPeriodicFaults.Load() {
 		t.Fatal("expected hasPeriodicFaults=false after concurrent toggle loop")
