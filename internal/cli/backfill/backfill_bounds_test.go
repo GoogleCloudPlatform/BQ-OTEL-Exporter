@@ -905,6 +905,9 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, peer-truncated 404 body must not report context deadline or cancellation", err)
 		}
+		if strings.Contains(strings.ToLower(err.Error()), "timed out") {
+			t.Fatalf("err = %q, peer-truncated 404 body must not report a timeout", err.Error())
+		}
 		if got := clientAttempts.Load(); got != 1 {
 			t.Fatalf("client attempts = %d, want 1", got)
 		}
@@ -1851,6 +1854,412 @@ func TestGCSStoreListPerPageTimeout(t *testing.T) {
 		}
 		if elapsed <= pageTimeout {
 			t.Fatalf("elapsed = %v, want > single-page timeout %v", elapsed, pageTimeout)
+		}
+	})
+
+	t.Run("stalled_2xx_body_after_retry_reports_attempt_count", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"items":[`)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 60 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("stalled 2xx body after retry stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "reading the object list") ||
+			!strings.Contains(err.Error(), "attempt 2/3 timed out after 60ms") {
+			t.Fatalf("err = %q, want object list read with attempt 2/3 timed out after 60ms", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("stalled 2xx body after retry took %v, want prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("caller_cancel_during_2xx_body_after_retry_reports_canceled", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"unavailable"}}`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"items":[`)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var (
+			clientAttempts atomic.Int32
+			firstByteRead  = make(chan struct{})
+			firstOnce      sync.Once
+		)
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			resp, err := origRT.RoundTrip(r)
+			if n == 2 && err == nil && resp != nil && resp.Body != nil {
+				resp.Body = &boundsFirstReadNotifyReadCloser{
+					ReadCloser:  resp.Body,
+					onFirstRead: func() { firstOnce.Do(func() { close(firstByteRead) }) },
+				}
+			}
+			return resp, err
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        3,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		readTimer := time.NewTimer(2 * time.Second)
+		defer readTimer.Stop()
+		select {
+		case <-firstByteRead:
+		case <-readTimer.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("attempt 2 2xx body read did not start within 2s (abortErr=%v)", drainErr)
+		}
+		callerCancel()
+
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("caller cancel during retried 2xx body stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, must not report context.DeadlineExceeded on caller cancel", err)
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "timed out") ||
+			strings.Contains(err.Error(), "attempt ") {
+			t.Fatalf("err = %q, caller cancel during retried 2xx read must not report timeout", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("prior_503_then_final_header_stall_surfaces_prior_status", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"backend busy"}}`)
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 60 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("prior 503 then header stall List stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "attempt 2/2 timed out after 60ms") ||
+			!strings.Contains(err.Error(), "last HTTP error: HTTP 503: backend busy") {
+			t.Fatalf("err = %q, want attempt 2/2 timed out after 60ms and last HTTP error: HTTP 503: backend busy", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("prior 503 then header stall took %v, want prompt timeout", elapsed)
+		}
+	})
+
+	t.Run("prior_503_then_caller_cancel_before_headers_preserves_cancel", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release        = make(chan struct{})
+			releaseOnce    sync.Once
+			attempt2Seen   = make(chan struct{})
+			attempt2Once   sync.Once
+			clientAttempts atomic.Int32
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Test-Attempt") == "1" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"message":"backend busy"}}`)
+				return
+			}
+			attempt2Once.Do(func() { close(attempt2Seen) })
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := clientAttempts.Add(1)
+			r := req.Clone(req.Context())
+			r.Header.Set("X-Test-Attempt", strconv.Itoa(int(n)))
+			return origRT.RoundTrip(r)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 5 * time.Second,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		enterTimer := time.NewTimer(2 * time.Second)
+		defer enterTimer.Stop()
+		select {
+		case <-attempt2Seen:
+		case <-enterTimer.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("attempt 2 did not reach handler within 2s (abortErr=%v)", drainErr)
+		}
+		callerCancel()
+
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("caller cancel before attempt 2 headers stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, must not report context.DeadlineExceeded on caller cancel", err)
+		}
+		if strings.Contains(err.Error(), "HTTP 503") ||
+			strings.Contains(strings.ToLower(err.Error()), "timed out") {
+			t.Fatalf("err = %q, caller cancel must take precedence over prior 503/timeout", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
+		}
+	})
+
+	t.Run("header_stalls_without_prior_status_omit_last_http_error", func(t *testing.T) {
+		t.Parallel()
+		var (
+			release     = make(chan struct{})
+			releaseOnce sync.Once
+		)
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Cleanup(unblock)
+
+		var clientAttempts atomic.Int32
+		c := srv.Client()
+		origRT := c.Transport
+		c.Transport = boundsRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clientAttempts.Add(1)
+			return origRT.RoundTrip(req)
+		})
+
+		store := &gcsStore{
+			client:          c,
+			baseURL:         srv.URL,
+			cleanup:         func() {},
+			attempts:        2,
+			backoff:         5 * time.Millisecond,
+			maxBackoff:      5 * time.Millisecond,
+			listPageTimeout: 40 * time.Millisecond,
+		}
+		callerCtx, callerCancel := context.WithCancel(context.Background())
+		defer callerCancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- store.List(callerCtx, "b", "p/", func(Object) error { return nil })
+		}()
+		watchdog := time.NewTimer(2 * time.Second)
+		defer watchdog.Stop()
+		var err error
+		select {
+		case err = <-errCh:
+		case <-watchdog.C:
+			callerCancel()
+			unblock()
+			drainErr := <-errCh
+			t.Fatalf("repeated header stalls List stalled past 2s watchdog (abortErr=%v)", drainErr)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "attempt 2/2 timed out after 40ms") {
+			t.Fatalf("err = %q, want attempt 2/2 timed out after 40ms", err.Error())
+		}
+		if strings.Contains(err.Error(), "last HTTP error") || strings.Contains(err.Error(), "HTTP ") {
+			t.Fatalf("err = %q, must not include prior HTTP error clause when no HTTP status was seen", err.Error())
+		}
+		if got := clientAttempts.Load(); got != 2 {
+			t.Fatalf("client attempts = %d, want 2", got)
 		}
 	})
 }
