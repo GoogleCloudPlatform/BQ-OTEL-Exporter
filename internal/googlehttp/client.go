@@ -453,16 +453,18 @@ type withTLSConfig struct {
 
 // WithTLSConfig configures the TLS client settings applied to the owned base
 // *http.Transport created by NewClient and NewImpersonationClient (and applied
-// via ApplyTLSConfig). The supplied config is cloned defensively with a minimum
-// TLS 1.2 floor (MinVersion below TLS 1.2 is clamped to TLS 1.2, higher
-// minimums such as TLS 1.3 are preserved, and MaxVersion below TLS 1.2 fails
-// closed on handshake) so subsequent caller mutations do not affect the
-// transport. A nil tlsCfg is a no-op.
+// via ApplyTLSConfig). The supplied *tls.Config is cloned at option creation
+// via CloneTLSConfigWithFloor (cloning value fields and CipherSuites, with a
+// minimum TLS 1.2 floor where MinVersion below TLS 1.2 is clamped to TLS 1.2,
+// higher minimums such as TLS 1.3 are preserved, and MaxVersion below TLS 1.2
+// fails closed on handshake), so post-capture edits to scalar fields or
+// CipherSuites do not affect the transport. Other slice or pointer fields
+// remain shallow-copied per (*tls.Config).Clone. A nil tlsCfg is a no-op.
 func WithTLSConfig(tlsCfg *tls.Config) option.ClientOption {
 	if tlsCfg == nil {
 		return &withTLSConfig{}
 	}
-	return &withTLSConfig{cfg: tlsCfg.Clone()}
+	return &withTLSConfig{cfg: CloneTLSConfigWithFloor(tlsCfg)}
 }
 
 func extractTLSConfig(opts []option.ClientOption) *tls.Config {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
@@ -156,6 +157,59 @@ func TestApplyTLSConfigEnforcesTLS12Floor(t *testing.T) {
 	ApplyTLSConfig(noopBase, []option.ClientOption{WithTLSConfig(nil)})
 	if noopBase.TLSClientConfig != nil {
 		t.Fatalf("noopBase.TLSClientConfig = %#v, want nil", noopBase.TLSClientConfig)
+	}
+}
+
+func TestTLSConfigCaptureClonesCipherSuites(t *testing.T) {
+	t.Parallel()
+
+	origSuites := []uint16{
+		tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+	}
+	callerCfg := &tls.Config{
+		MinVersion:   tls.VersionTLS10,
+		CipherSuites: slices.Clone(origSuites),
+	}
+
+	tlsOpt := WithTLSConfig(callerCfg)
+
+	// Mutate callerCfg's MinVersion and CipherSuites after WithTLSConfig
+	// capture and before ApplyTLSConfig: neither the captured option nor any
+	// transport it configures may observe those post-capture mutations.
+	callerCfg.CipherSuites[0] = tls.TLS_RSA_WITH_AES_128_CBC_SHA
+	callerCfg.MinVersion = tls.VersionTLS13
+
+	base := &http.Transport{}
+	ApplyTLSConfig(base, []option.ClientOption{tlsOpt})
+	if base.TLSClientConfig == nil {
+		t.Fatal("base.TLSClientConfig = nil, want non-nil")
+	}
+	if base.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+		t.Fatalf(
+			"base.TLSClientConfig.MinVersion = %#x, want %#x",
+			base.TLSClientConfig.MinVersion, tls.VersionTLS12,
+		)
+	}
+	if !slices.Equal(base.TLSClientConfig.CipherSuites, origSuites) {
+		t.Fatalf(
+			"base.TLSClientConfig.CipherSuites = %v, want %v (caller mutation leaked)",
+			base.TLSClientConfig.CipherSuites, origSuites,
+		)
+	}
+
+	// Mutating the applied transport's slice must also not leak across reuse.
+	base.TLSClientConfig.CipherSuites[0] = tls.TLS_RSA_WITH_AES_256_CBC_SHA
+	secondBase := &http.Transport{}
+	ApplyTLSConfig(secondBase, []option.ClientOption{tlsOpt})
+	if secondBase.TLSClientConfig == nil {
+		t.Fatal("secondBase.TLSClientConfig = nil, want non-nil")
+	}
+	if !slices.Equal(secondBase.TLSClientConfig.CipherSuites, origSuites) {
+		t.Fatalf(
+			"secondBase.TLSClientConfig.CipherSuites = %v, want %v (reuse mutation leaked)",
+			secondBase.TLSClientConfig.CipherSuites, origSuites,
+		)
 	}
 }
 

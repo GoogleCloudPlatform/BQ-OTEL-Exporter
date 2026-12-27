@@ -419,8 +419,108 @@ func TestShutdownExpiredContextDrainSemantics(t *testing.T) {
 	})
 }
 
+type hookDoneContext struct {
+	context.Context
+	onDone func() <-chan struct{}
+}
+
+func (c *hookDoneContext) Done() <-chan struct{} {
+	return c.onDone()
+}
+
+func TestTrackedWaitGroupWaitContextPostExpirationPendingRecheck(t *testing.T) {
+	baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+	t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+	var (
+		wg             trackedWaitGroup
+		wgDoneReleased atomic.Bool
+		releaseDone    = make(chan struct{})
+		releaseOnce    sync.Once
+		cancelCh       = make(chan struct{})
+	)
+	close(cancelCh)
+	wg.Add(1)
+
+	releaseWorker := func() {
+		releaseOnce.Do(func() {
+			wgDoneReleased.Store(true)
+			wg.wg.Done()
+			close(releaseDone)
+		})
+	}
+
+	var helperStarted atomic.Bool
+	helperExited := make(chan struct{})
+	t.Cleanup(func() {
+		releaseWorker()
+		if helperStarted.Load() {
+			lifecycleWaitClosed(t, helperExited, 2*time.Second, "WaitContext pending-recheck releaser goroutine")
+		}
+	})
+
+	// Enter WaitContext with pending == 1 so it takes the goroutine/select path.
+	// On the first ctx.Done() evaluation inside the select, simulate a worker
+	// paused between pending.Add(-1) and wg.Done() while ctx is already canceled:
+	// pending drops to 0 immediately, while wg.Done() completes 30ms later. The
+	// post-expiration recheck in WaitContext must observe pending == 0, wait on
+	// <-done until wg.Done() finishes, and return nil instead of ctx.Err().
+	var hookOnce sync.Once
+	canceledBase, cancel := context.WithCancel(context.Background())
+	cancel()
+	hookCtx := &hookDoneContext{
+		Context: canceledBase,
+		onDone: func() <-chan struct{} {
+			hookOnce.Do(func() {
+				wg.pending.Add(-1)
+				helperStarted.Store(true)
+				go func() {
+					defer close(helperExited)
+					timer := time.NewTimer(30 * time.Millisecond)
+					defer timer.Stop()
+					<-timer.C
+					releaseWorker()
+				}()
+			})
+			return cancelCh
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- wg.WaitContext(hookCtx)
+	}()
+
+	watchdog := time.NewTimer(2 * time.Second)
+	defer watchdog.Stop()
+	var err error
+	select {
+	case err = <-errCh:
+	case <-watchdog.C:
+		releaseWorker()
+		drainErr := <-errCh
+		t.Fatalf("WaitContext stalled past 2s watchdog (abortErr=%v)", drainErr)
+	}
+	if err != nil {
+		t.Fatalf("WaitContext() = %v, want nil when pending reaches 0 before wg.Done() completes", err)
+	}
+	if !wgDoneReleased.Load() {
+		t.Fatal("WaitContext() returned nil before underlying wg.Done() completed")
+	}
+	if !lifecycleWaitClosed(t, releaseDone, 2*time.Second, "underlying wg.Done() release") {
+		t.FailNow()
+	}
+	if !lifecycleWaitClosed(t, helperExited, 2*time.Second, "WaitContext pending-recheck releaser goroutine") {
+		t.FailNow()
+	}
+}
+
+// TestTrackedWaitGroupConcurrentDoneWaitHandoff verifies that Done decrements
+// pending before releasing Wait/WaitContext. Detecting a reversed Done order
+// on plain runs relies on concurrent scheduling (caught with high probability
+// at GOMAXPROCS >= 2 and under -race); at GOMAXPROCS == 1 valid code still
+// runs and passes cleanly.
 func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
-	const iterations = 1000
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -428,19 +528,46 @@ func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
 		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
-		for i := range iterations {
-			var wg trackedWaitGroup
-			wg.Add(2)
-			for range 2 {
-				go func() {
+		const iterations = 40000
+		var (
+			wg        trackedWaitGroup
+			gate      atomic.Int64
+			stop      atomic.Bool
+			workerOut = make(chan struct{})
+		)
+		go func() {
+			defer close(workerOut)
+			for i := int64(1); i <= iterations; i++ {
+				for gate.Load() < i {
+					if stop.Load() {
+						return
+					}
 					runtime.Gosched()
-					wg.Done()
-				}()
+				}
+				if stop.Load() {
+					return
+				}
+				wg.Done()
 			}
+		}()
+		t.Cleanup(func() {
+			stop.Store(true)
+			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup Wait handoff worker")
+		})
+
+		for i := int64(1); i <= iterations; i++ {
+			wg.Add(1)
+			gate.Store(i)
 			wg.Wait()
-			if err := wg.WaitContext(canceledCtx); err != nil {
-				t.Fatalf("iter %d: WaitContext(canceled) immediately after Wait() = %v, want nil", i, err)
+			if pending := wg.pending.Load(); pending != 0 {
+				t.Fatalf("iter %d: pending = %d immediately after Wait(), want 0", i, pending)
 			}
+			if err := wg.WaitContext(canceledCtx); err != nil {
+				t.Fatalf("iter %d: WaitContext(canceled) after Wait() = %v, want nil", i, err)
+			}
+		}
+		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup Wait handoff worker") {
+			t.FailNow()
 		}
 	})
 
@@ -448,21 +575,48 @@ func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
 		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
-		for i := range iterations {
-			var wg trackedWaitGroup
-			wg.Add(2)
-			for range 2 {
-				go func() {
+		const iterations = 8000
+		var (
+			wg        trackedWaitGroup
+			gate      atomic.Int64
+			stop      atomic.Bool
+			workerOut = make(chan struct{})
+		)
+		go func() {
+			defer close(workerOut)
+			for i := int64(1); i <= iterations; i++ {
+				for gate.Load() < i {
+					if stop.Load() {
+						return
+					}
 					runtime.Gosched()
-					wg.Done()
-				}()
+				}
+				if stop.Load() {
+					return
+				}
+				wg.Done()
 			}
+		}()
+		t.Cleanup(func() {
+			stop.Store(true)
+			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker")
+		})
+
+		for i := int64(1); i <= iterations; i++ {
+			wg.Add(1)
+			gate.Store(i)
 			if err := wg.WaitContext(context.Background()); err != nil {
 				t.Fatalf("iter %d: WaitContext(background) = %v, want nil", i, err)
 			}
-			if err := wg.WaitContext(canceledCtx); err != nil {
-				t.Fatalf("iter %d: WaitContext(canceled) immediately after WaitContext(background) = %v, want nil", i, err)
+			if pending := wg.pending.Load(); pending != 0 {
+				t.Fatalf("iter %d: pending = %d immediately after WaitContext(background), want 0", i, pending)
 			}
+			if err := wg.WaitContext(canceledCtx); err != nil {
+				t.Fatalf("iter %d: WaitContext(canceled) after WaitContext = %v, want nil", i, err)
+			}
+		}
+		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker") {
+			t.FailNow()
 		}
 	})
 }
