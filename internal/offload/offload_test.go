@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"net/textproto"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -535,8 +536,10 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	startedOnce := sync.OnceFunc(func() { close(started) })
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
+	var writeCalls atomic.Int32
 	store := &countingStore{
 		writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (string, error) {
+			writeCalls.Add(1)
 			startedOnce()
 			select {
 			case <-release:
@@ -581,9 +584,11 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 
 	awaitOffloadSignal(t, started, offloadTestWaitTimeout, "leader upload start")
 
+	waiter2Started := make(chan struct{})
 	errCh2 := make(chan error, 1)
 	waiter2Drained := false
 	go func() {
+		close(waiter2Started)
 		sp := ptrace.NewSpan()
 		sp.Attributes().PutStr("k", payload)
 		_, err := off.OffloadSpan(waiter2Ctx, sp, pcommon.NewResource(), pcommon.NewInstrumentationScope())
@@ -596,9 +601,11 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 		}
 	}()
 
-	// Give waiter2 a moment to register on the shared BatchUploadCache entry,
-	// then cancel waiter1 while the upload is still in flight.
-	time.Sleep(10 * time.Millisecond)
+	awaitOffloadSignal(t, waiter2Started, offloadTestWaitTimeout, "waiter2 launch")
+	// Yield once before canceling waiter1 while the leader upload is still in
+	// flight; asserting writeCalls == 1 below catches a canceled leader even if
+	// waiter2 arrives after cancel1.
+	runtime.Gosched()
 	cancel1()
 
 	err1 := awaitOffloadValue(t, errCh1, offloadTestWaitTimeout, "waiter1 cancellation result")
@@ -612,6 +619,9 @@ func TestBatchUploadCacheWaiterCancellationDoesNotFailFollowers(t *testing.T) {
 	waiter2Drained = true
 	if err2 != nil {
 		t.Fatalf("waiter2 error = %v, want nil (detached leader context must finish)", err2)
+	}
+	if got := writeCalls.Load(); got != 1 {
+		t.Fatalf("writeFn calls = %d, want 1 (shared leader upload must not restart after waiter1 cancels)", got)
 	}
 }
 
@@ -972,11 +982,11 @@ func TestOffloaderUploadDeadlineBounds(t *testing.T) {
 
 	t.Run("content_type_fallback_respects_caller_deadline_before_second_upload", func(t *testing.T) {
 		store := &blockingMetaStore{
-			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
-				// First attempt takes longer than the caller's deadline and then
-				// returns errObjectContentTypeMismatch, which would trigger a
-				// second (.txt) upload if the loop did not re-check ctx.
-				time.Sleep(80 * time.Millisecond)
+			writeFn: func(uploadCtx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				// Wait for the caller's deadline to expire before returning
+				// errObjectContentTypeMismatch, which would trigger a second
+				// (.txt) upload if the loop did not re-check ctx.
+				<-uploadCtx.Done()
 				return ObjectMetadata{}, errObjectContentTypeMismatch
 			},
 		}
@@ -3071,10 +3081,25 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 	}
 
 	t.Run("concurrent_duplicate_quarantine_payloads_coalesce_via_DoMeta_with_metadata", func(t *testing.T) {
+		// Pin one upload per duplicate payload in a batch with overlapping
+		// callers: the 2s wait fails if callers never overlap, while in-flight
+		// join semantics are pinned directly by
+		// TestBatchUploadCacheWaiterTightDeadlineDoesNotFailFollowers.
 		var dedupHits atomic.Int32
+		var enteredOffload atomic.Int32
+		secondArrived := make(chan struct{})
+		secondArrivedOnce := sync.OnceFunc(func() { close(secondArrived) })
 		metaStore := &blockingMetaStore{
-			writeFn: func(_ context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
-				time.Sleep(15 * time.Millisecond)
+			writeFn: func(ctx context.Context, _, _, _ string, _ []byte) (ObjectMetadata, error) {
+				waitTimer := time.NewTimer(2 * time.Second)
+				defer waitTimer.Stop()
+				select {
+				case <-secondArrived:
+				case <-ctx.Done():
+					return ObjectMetadata{}, ctx.Err()
+				case <-waitTimer.C:
+					return ObjectMetadata{}, errors.New("expected concurrent duplicate quarantine offload arrival")
+				}
 				return ObjectMetadata{
 					Version:       "gen-q-coalesced",
 					UpdatedMicros: 1700000000654321,
@@ -3106,11 +3131,16 @@ func TestOffloaderQuarantineOffloadBoundsAndConcurrentPool(t *testing.T) {
 		}
 
 		dupRows := transform.SpanQuarantineRows(dupTD, dupEntries, transform.Options{
-			Limits:                     transform.DefaultLimits(),
-			MaxQuarantinePayloadBytes:  1024 * 1024,
-			PayloadOffloader:           dupOff,
-			QuarantinePayloadOffloader: dupOff.OffloadQuarantine,
-			Now:                        func() time.Time { return fixedOffloadTime },
+			Limits:                    transform.DefaultLimits(),
+			MaxQuarantinePayloadBytes: 1024 * 1024,
+			PayloadOffloader:          dupOff,
+			QuarantinePayloadOffloader: func(ctx context.Context, signal string, payload []byte) transform.ObjectRef {
+				if enteredOffload.Add(1) >= 2 {
+					secondArrivedOnce()
+				}
+				return dupOff.OffloadQuarantine(ctx, signal, payload)
+			},
+			Now: func() time.Time { return fixedOffloadTime },
 		})
 		if len(dupRows) != numSpans {
 			t.Fatalf("dupRows len = %d, want %d", len(dupRows), numSpans)

@@ -2958,9 +2958,10 @@ type GCSObjectFetcherOptions struct {
 //
 // Each object download is bounded by DefaultGCSObjectFetchTimeout (60s, or any
 // shorter deadline on the caller's context) and DefaultGCSObjectMaxBytes
-// (64 MiB). Objects exceeding the size limit return a non-permanent error so
-// checkpointed replays stop without advancing past recoverable records; use
-// NewGCSObjectFetcherWithOptions (or -gcs-max-object-bytes) to raise the cap.
+// (64 MiB). Objects exceeding the size limit or hitting the per-object fetch
+// timeout return a non-permanent error so checkpointed replays stop without
+// advancing past recoverable records; use NewGCSObjectFetcherWithOptions (or
+// -gcs-max-object-bytes and -gcs-fetch-timeout) to raise those limits.
 func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (ObjectFetcher, func(), error) {
 	return NewGCSObjectFetcherWithOptions(ctx, GCSObjectFetcherOptions{}, opts...)
 }
@@ -2971,10 +2972,10 @@ func NewGCSObjectFetcher(ctx context.Context, opts ...option.ClientOption) (Obje
 //
 // Zero fields in fetchOpts select DefaultGCSObjectMaxBytes and
 // DefaultGCSObjectFetchTimeout. Negative values and MaxObjectBytes ==
-// math.MaxInt64 are rejected. Objects exceeding MaxObjectBytes fail with a
-// non-permanent error so checkpointed replays can resume after raising the
-// limit; malformed gs:// URIs and HTTP 404/410 responses fail with a
-// *PermanentError.
+// math.MaxInt64 are rejected. Objects exceeding MaxObjectBytes or hitting
+// FetchTimeout fail with a non-permanent error so checkpointed replays can
+// resume after raising those limits; malformed gs:// URIs and HTTP 404/410
+// responses fail with a *PermanentError.
 func NewGCSObjectFetcherWithOptions(
 	ctx context.Context,
 	fetchOpts GCSObjectFetcherOptions,

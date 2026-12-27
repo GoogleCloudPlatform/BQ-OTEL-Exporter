@@ -89,7 +89,7 @@ bq-quarantine-replay \
   -otlp-ca-file=/etc/ssl/private-ca.pem \
   -otlp-compression=gzip \
   -format=json \
-  -checkpoint-file=/tmp/replay.ckpt
+  -checkpoint-file=/tmp/replay-auth.ckpt
 ```
 
 ### Batched OTLP/gRPC Replay and Poison-Pill Isolation
@@ -180,8 +180,8 @@ bq-quarantine-replay \
   -bq-project=my-project \
   -bq-dataset=otel \
   -fetch-gcs \
-  -checkpoint-file=/tmp/replay.ckpt \
-  -output=/tmp/replay.jsonl
+  -checkpoint-file=/tmp/replay-gcs.ckpt \
+  -output=/tmp/replay-gcs.jsonl
 ```
 
 By default, `-fetch-gcs` bounds each GCS download to `67108864` bytes (64 MiB,

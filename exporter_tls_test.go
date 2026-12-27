@@ -62,18 +62,13 @@ const tlsTestWaitTimeout = 5 * time.Second
 
 func tlsTestShutdownChecked(t *testing.T, exp interface{ shutdown(context.Context) error }, requireNoErr bool) {
 	t.Helper()
-	shutCtx, cancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
-	defer cancel()
-	err := exp.shutdown(shutCtx)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
+	err := authTestShutdownWithTimeout(exp.shutdown)
 	if requireNoErr {
 		if err != nil {
 			t.Fatalf("exporter shutdown failed: %v", err)
 		}
-	} else if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("exporter shutdown timed out after %v: %v", tlsTestWaitTimeout, err)
+	} else if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdown timed out after %v: %v", exporterTestWaitTimeout, err)
 	}
 }
 
@@ -81,14 +76,11 @@ func tlsTestShutdownStatusChecked(t *testing.T, exp interface {
 	shutdownStatus(context.Context, bool) error
 }, report bool) {
 	t.Helper()
-	shutCtx, cancel := context.WithTimeout(context.Background(), tlsTestWaitTimeout)
-	defer cancel()
-	err := exp.shutdownStatus(shutCtx, report)
-	if err == nil && shutCtx.Err() != nil {
-		err = shutCtx.Err()
-	}
-	if shutCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("exporter shutdownStatus timed out after %v: %v", tlsTestWaitTimeout, err)
+	err := authTestShutdownWithTimeout(func(ctx context.Context) error {
+		return exp.shutdownStatus(ctx, report)
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("exporter shutdownStatus timed out after %v: %v", exporterTestWaitTimeout, err)
 	}
 }
 
@@ -124,11 +116,21 @@ func tlsTestStopGRPCServer(t *testing.T, gs *grpc.Server) {
 	select {
 	case <-done:
 	case <-timer.C:
-		gs.Stop()
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			gs.Stop()
+		}()
 		forceTimer := time.NewTimer(tlsTestWaitTimeout)
 		defer forceTimer.Stop()
 		select {
 		case <-done:
+			select {
+			case <-stopDone:
+			case <-forceTimer.C:
+				t.Errorf("gRPC server GracefulStop timed out after %v and Stop goroutine remained wedged for %v", tlsTestWaitTimeout, tlsTestWaitTimeout)
+				return
+			}
 			t.Errorf("gRPC server GracefulStop timed out after %v; forced Stop succeeded", tlsTestWaitTimeout)
 		case <-forceTimer.C:
 			t.Errorf("gRPC server GracefulStop timed out after %v and remained wedged for %v after forced Stop", tlsTestWaitTimeout, tlsTestWaitTimeout)
@@ -511,7 +513,10 @@ func startTLSWriteGRPCServer(t *testing.T, tlsCfg *tls.Config) (string, *tlsReco
 		t.Fatal(err)
 	}
 	rec := &tlsRecordingWriteServer{}
-	srvOpts := []grpc.ServerOption{grpc.ConnectionTimeout(tlsTestWaitTimeout)}
+	// Keep ConnectionTimeout strictly greater than tlsTestWaitTimeout so an
+	// unfinished TLS handshake at teardown is surfaced by tlsTestStopGRPCServer
+	// instead of silently expiring at the exact GracefulStop deadline.
+	srvOpts := []grpc.ServerOption{grpc.ConnectionTimeout(2 * tlsTestWaitTimeout)}
 	if tlsCfg != nil {
 		srvOpts = append(srvOpts, grpc.Creds(&countingServerCreds{
 			TransportCredentials: grpccreds.NewTLS(tlsCfg),

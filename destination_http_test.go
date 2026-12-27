@@ -47,12 +47,23 @@ func destHTTPTestSwapDefaultTransport(t *testing.T, mutate func(*stdhttp.Transpo
 		t.Fatalf("http.DefaultTransport = %T, want *http.Transport", orig)
 	}
 	cloned := origTr.Clone()
+	// Bypass ambient proxy environment variables so loopback and custom-dialer
+	// tests stay hermetic; callers may still override tr.Proxy inside mutate.
+	cloned.Proxy = nil
 	if mutate != nil {
 		mutate(cloned)
 	}
 	stdhttp.DefaultTransport = cloned
 	t.Cleanup(func() { stdhttp.DefaultTransport = orig })
 	return cloned
+}
+
+func destHTTPTestIsTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func destHTTPTestSelfSignedCert(t *testing.T, dnsName string) (tls.Certificate, *x509.Certificate) {
@@ -182,6 +193,11 @@ func TestNewBigQueryHTTPClientRefusesRedirects(t *testing.T) {
 func TestNewBigQueryHTTPClientImpersonationRefusesRedirect(t *testing.T) {
 	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
 	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	// Ensure ambient proxy env vars cannot hijack loopback/custom-dialer tests.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	var (
 		targetHits atomic.Int32
@@ -512,8 +528,10 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 	})
 
 	t.Run("bounds_stalled_headers_and_stalled_body", func(t *testing.T) {
+		var headerHits atomic.Int32
 		releaseHeader := make(chan struct{})
 		headerSrv := httptest.NewServer(stdhttp.HandlerFunc(func(_ stdhttp.ResponseWriter, r *stdhttp.Request) {
+			headerHits.Add(1)
 			select {
 			case <-releaseHeader:
 			case <-r.Context().Done():
@@ -552,6 +570,12 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		if err == nil {
 			t.Fatal("stalled-header impersonation request unexpectedly succeeded")
 		}
+		if hits := headerHits.Load(); hits == 0 {
+			t.Fatalf("stalled-header server received 0 requests (err=%v), want handler entry before timeout", err)
+		}
+		if !destHTTPTestIsTimeoutErr(err) {
+			t.Fatalf("stalled-header impersonation error = %v (%T), want timeout error", err, err)
+		}
 		if hdrCtx.Err() != nil {
 			t.Fatalf("stalled-header request hit outer context deadline (%v) instead of 120ms ResponseHeaderTimeout (err=%v)", elapsed, err)
 		}
@@ -559,8 +583,10 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 			t.Fatalf("stalled-header impersonation request took %v, expected bounded ~120ms", elapsed)
 		}
 
+		var bodyHits atomic.Int32
 		releaseBody := make(chan struct{})
 		bodySrv := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			bodyHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(stdhttp.StatusOK)
 			_, _ = io.WriteString(w, `{"accessToken":`)
@@ -600,6 +626,12 @@ func TestNewImpersonationHTTPClientHardeningAndExporterWiring(t *testing.T) {
 		elapsed = time.Since(start)
 		if err == nil {
 			t.Fatal("stalled-body impersonation request unexpectedly succeeded")
+		}
+		if hits := bodyHits.Load(); hits == 0 {
+			t.Fatalf("stalled-body server received 0 requests (err=%v), want handler entry before timeout", err)
+		}
+		if !destHTTPTestIsTimeoutErr(err) {
+			t.Fatalf("stalled-body impersonation error = %v (%T), want timeout error", err, err)
 		}
 		if bodyCtx.Err() != nil {
 			t.Fatalf("stalled-body request hit outer context deadline (%v) instead of 150ms Client.Timeout (err=%v)", elapsed, err)

@@ -41,6 +41,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	bigqueryapi "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	bigqueryexporter "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/offload"
@@ -5615,6 +5616,67 @@ func TestRunnerForwardsMaxNestingDepthToBenchRedactor(t *testing.T) {
 	}
 }
 
+func currentGoroutineID() string {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line := string(buf[:n])
+	const prefix = "goroutine "
+	if !strings.HasPrefix(line, prefix) {
+		return ""
+	}
+	rest := line[len(prefix):]
+	space := strings.IndexByte(rest, ' ')
+	if space <= 0 {
+		return ""
+	}
+	return rest[:space]
+}
+
+// isGoroutineParkedInRunSingleSignal reports whether the worker goroutine
+// identified by gid is currently parked directly inside runSingleSignalWithFake
+// on its pacing timer select (or channel receive). Matching the exact gid and
+// top frame isolates this test from parallel tests and waits through arbitrary
+// loopback ACK delays without any fixed sleep.
+func isGoroutineParkedInRunSingleSignal(gid string) bool {
+	if gid == "" {
+		return false
+	}
+	buf := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+	wantPrefix := "goroutine " + gid + " ["
+	stacks := string(buf)
+	idx := -1
+	if strings.HasPrefix(stacks, wantPrefix) {
+		idx = 0
+	} else if pos := strings.Index(stacks, "\n"+wantPrefix); pos >= 0 {
+		idx = pos + 1
+	}
+	if idx < 0 {
+		return false
+	}
+	block := stacks[idx:]
+	nl := strings.IndexByte(block, '\n')
+	if nl < 0 {
+		return false
+	}
+	header := block[:nl]
+	if !strings.HasPrefix(header, wantPrefix+"select") && !strings.HasPrefix(header, wantPrefix+"chan receive") {
+		return false
+	}
+	rest := block[nl+1:]
+	if nextNL := strings.IndexByte(rest, '\n'); nextNL >= 0 {
+		rest = rest[:nextNL]
+	}
+	return strings.Contains(rest, "runSingleSignalWithFake")
+}
+
 func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 	t.Parallel()
 
@@ -5623,15 +5685,28 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(true)
 
+		var (
+			dispatchMu    sync.Mutex
+			dispatchTimes []time.Time
+			perWorker     = make(map[int][]time.Time, 2)
+		)
+
 		cfg := RunnerConfig{
 			Mode:        ModeBQFake,
 			Signals:     []string{"logs"},
 			Workers:     2,
 			BatchSize:   1,
-			TargetRate:  40, // 20 batches/s per worker => 50ms perWorkerInterval
+			TargetRate:  20, // 10 batches/s per worker => 100ms perWorkerInterval
 			maxBatches:  6,
 			Duration:    5 * time.Second,
 			CallTimeout: 5 * time.Second,
+			workerHook: func(workerID int, _ int) {
+				now := time.Now()
+				dispatchMu.Lock()
+				dispatchTimes = append(dispatchTimes, now)
+				perWorker[workerID] = append(perWorker[workerID], now)
+				dispatchMu.Unlock()
+			},
 		}
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("cfg.Normalize(): %v", err)
@@ -5649,9 +5724,94 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		if res.BatchesAttempted != 6 {
 			t.Fatalf("BatchesAttempted = %d, want 6", res.BatchesAttempted)
 		}
-		// 6 batches across 2 workers require at least 2 paced intervals (~100ms).
-		if elapsed < 50*time.Millisecond {
-			t.Fatalf("paced run completed in %v, want >= 50ms", elapsed)
+		// 6 batches across 2 workers at 100ms/worker require at least 2 paced
+		// intervals (~200ms) on one worker (NewTimer for tick 2 + Reset for tick 3).
+		if elapsed < 150*time.Millisecond {
+			t.Fatalf("paced run completed in %v, want >= 150ms", elapsed)
+		}
+
+		dispatchMu.Lock()
+		gotDispatches := append([]time.Time(nil), dispatchTimes...)
+		gotPerWorker := make(map[int][]time.Time, len(perWorker))
+		for id, times := range perWorker {
+			gotPerWorker[id] = append([]time.Time(nil), times...)
+		}
+		dispatchMu.Unlock()
+
+		if len(gotDispatches) != 6 {
+			t.Fatalf("recorded dispatches = %d, want 6", len(gotDispatches))
+		}
+		// Bound the paced dispatch phase rather than total runSingleSignalWithFake
+		// wall time so contended setup/teardown does not false-fail while still
+		// catching a stalled timer reset well before the 5s Duration fallback.
+		dispatchSpan := gotDispatches[len(gotDispatches)-1].Sub(gotDispatches[0])
+		if dispatchSpan < 150*time.Millisecond {
+			t.Fatalf("dispatch span across 6 batches = %v, want >= 150ms (paceTimer.Reset must enforce interval)", dispatchSpan)
+		}
+		if dispatchSpan >= 2*time.Second {
+			t.Fatalf("dispatch span across 6 batches = %v, want < 2s (pacing timer reset may have stalled)", dispatchSpan)
+		}
+		sawThirdTick := false
+		for id, times := range gotPerWorker {
+			if len(times) < 3 {
+				continue
+			}
+			sawThirdTick = true
+			workerSpan := times[2].Sub(times[0])
+			if workerSpan < 150*time.Millisecond {
+				t.Fatalf("worker %d 3-tick dispatch span = %v, want >= 150ms", id, workerSpan)
+			}
+		}
+		if !sawThirdTick {
+			t.Fatalf("no worker dispatched >= 3 batches (perWorker=%v); cannot verify paceTimer.Reset", gotPerWorker)
+		}
+	})
+
+	t.Run("cancels_promptly_on_duration_while_waiting_on_pacing_timer", func(t *testing.T) {
+		t.Parallel()
+		fakeSrv := bqfake.NewServer(t)
+		fakeSrv.SetDiscardRows(true)
+
+		var firstDispatchNS atomic.Int64
+		cfg := RunnerConfig{
+			Mode:        ModeBQFake,
+			Signals:     []string{"logs"},
+			Workers:     1,
+			BatchSize:   10,
+			TargetRate:  1, // 0.1 batches/s => 10s perWorkerInterval
+			Duration:    200 * time.Millisecond,
+			CallTimeout: 10 * time.Second,
+			workerHook: func(_ int, seq int) {
+				if seq == 1 {
+					firstDispatchNS.CompareAndSwap(0, time.Now().UnixNano())
+				}
+			},
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+		doneAt := time.Now()
+		elapsed := doneAt.Sub(start)
+		if hardErr != nil || softErr != nil {
+			t.Fatalf("runSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+		}
+		if res.BatchesAttempted != 1 {
+			t.Fatalf("BatchesAttempted = %d, want 1", res.BatchesAttempted)
+		}
+		if fd := firstDispatchNS.Load(); fd != 0 {
+			sinceDispatch := doneAt.Sub(time.Unix(0, fd))
+			if sinceDispatch >= 5*time.Second {
+				t.Fatalf("duration-bounded paced run took %v after first dispatch, want prompt exit well before 10s pacing tick", sinceDispatch)
+			}
+		}
+		if elapsed >= 8*time.Second {
+			t.Fatalf("duration-bounded paced run took %v total, want exit before 10s pacing tick", elapsed)
 		}
 	})
 
@@ -5660,21 +5820,49 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		fakeSrv := bqfake.NewServer(t)
 		fakeSrv.SetDiscardRows(true)
 
-		firstCommitted := make(chan struct{})
+		const batchSize = 10
+		var (
+			workerGID             atomic.Value
+			secondBatchDispatched = make(chan struct{})
+			secondBatchOnce       sync.Once
+		)
+		cfg := RunnerConfig{
+			Mode:        ModeBQFake,
+			Signals:     []string{"logs"},
+			Workers:     1,
+			BatchSize:   batchSize,
+			TargetRate:  1, // 0.1 batches/s => 10s perWorkerInterval
+			Duration:    30 * time.Second,
+			CallTimeout: 10 * time.Second,
+			workerHook: func(_ int, seq int) {
+				if seq == 1 {
+					workerGID.Store(currentGoroutineID())
+				} else {
+					secondBatchOnce.Do(func() { close(secondBatchDispatched) })
+				}
+			},
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatalf("cfg.Normalize(): %v", err)
+		}
+		wantTable := bqfake.CanonicalTableKey(cfg.ProjectID, cfg.DatasetID, "otel_logs")
+
+		var committedRows atomic.Int64
+		firstBatchCommitted := make(chan struct{})
 		var firstOnce sync.Once
-		fakeSrv.SetBeforeCommitHook(func(table string, serialized [][]byte) [][]byte {
-			if table == "otel_logs" && len(serialized) > 0 {
-				firstOnce.Do(func() { close(firstCommitted) })
+		fakeSrv.SetOnRowCommitted(func(table string, _ protoreflect.Message) {
+			if (table == wantTable || table == "otel_logs") && committedRows.Add(1) >= batchSize {
+				firstOnce.Do(func() { close(firstBatchCommitted) })
 			}
-			return serialized
 		})
 
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
 
 		var (
-			cancelWg sync.WaitGroup
-			cancelAt atomic.Int64
+			cancelWg     sync.WaitGroup
+			cancelAt     atomic.Int64
+			parkTimedOut atomic.Bool
 		)
 		cancelStop := make(chan struct{})
 		cancelStopOnce := sync.OnceFunc(func() { close(cancelStop) })
@@ -5686,11 +5874,37 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 		go func() {
 			defer cancelWg.Done()
 			select {
-			case <-firstCommitted:
-				// Let the single worker observe the commit ACK, record batch 1,
-				// and park on its 10s paceTimer before canceling.
-				if !waitTestbenchDelay(ctx, 150*time.Millisecond) {
-					return
+			case <-firstBatchCommitted:
+				gid, _ := workerGID.Load().(string)
+				const parkPollTimeout = 5 * time.Second
+				parked := isGoroutineParkedInRunSingleSignal(gid)
+				if !parked {
+					deadline := time.NewTimer(parkPollTimeout)
+					defer deadline.Stop()
+					ticker := time.NewTicker(5 * time.Millisecond)
+					defer ticker.Stop()
+				pollLoop:
+					for {
+						select {
+						case <-secondBatchDispatched:
+							parked = true
+							break pollLoop
+						case <-cancelStop:
+							return
+						case <-ctx.Done():
+							return
+						case <-deadline.C:
+							break pollLoop
+						case <-ticker.C:
+							if isGoroutineParkedInRunSingleSignal(gid) {
+								parked = true
+								break pollLoop
+							}
+						}
+					}
+				}
+				if !parked {
+					parkTimedOut.Store(true)
 				}
 				cancelAt.Store(time.Now().UnixNano())
 				cancel()
@@ -5698,33 +5912,29 @@ func TestRunnerPacingTimerReuseAndCancellation(t *testing.T) {
 			}
 		}()
 
-		cfg := RunnerConfig{
-			Mode:        ModeBQFake,
-			Signals:     []string{"logs"},
-			Workers:     1,
-			BatchSize:   10,
-			TargetRate:  1, // 0.1 batches/s => 10s perWorkerInterval
-			Duration:    30 * time.Second,
-			CallTimeout: 10 * time.Second,
-		}
-		if err := cfg.Normalize(); err != nil {
-			t.Fatalf("cfg.Normalize(): %v", err)
-		}
-
-		res, _, _ := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
+		res, softErr, hardErr := runSingleSignalWithFake(ctx, cfg, "logs", fakeSrv)
 		doneAt := time.Now()
 		cancelStopOnce()
 
+		if hardErr != nil {
+			t.Fatalf("runSingleSignalWithFake hardErr=%v softErr=%v", hardErr, softErr)
+		}
+		if softErr != nil && !errors.Is(softErr, context.Canceled) {
+			t.Fatalf("runSingleSignalWithFake unexpected softErr=%v (hardErr=%v)", softErr, hardErr)
+		}
+		if parkTimedOut.Load() {
+			t.Fatalf("worker goroutine did not park on pacing timer within 5s after first batch committed (BatchesAttempted=%d softErr=%v hardErr=%v)", res.BatchesAttempted, softErr, hardErr)
+		}
 		cancelNS := cancelAt.Load()
 		if cancelNS == 0 {
-			t.Fatal("cancel trigger did not fire after first committed batch")
+			t.Fatalf("cancel trigger did not fire after first committed batch (softErr=%v hardErr=%v)", softErr, hardErr)
 		}
 		postCancel := doneAt.Sub(time.Unix(0, cancelNS))
 		if res.BatchesAttempted != 1 {
-			t.Fatalf("BatchesAttempted = %d, want 1", res.BatchesAttempted)
+			t.Fatalf("BatchesAttempted = %d, want 1 (softErr=%v hardErr=%v)", res.BatchesAttempted, softErr, hardErr)
 		}
 		if postCancel >= 5*time.Second {
-			t.Fatalf("canceled paced run took %v after cancel, want prompt exit well before 10s pacing tick", postCancel)
+			t.Fatalf("canceled paced run took %v after cancel, want prompt exit well before 10s pacing tick (softErr=%v hardErr=%v)", postCancel, softErr, hardErr)
 		}
 	})
 }
