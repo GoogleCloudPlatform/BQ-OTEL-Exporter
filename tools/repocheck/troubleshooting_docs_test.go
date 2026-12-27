@@ -2457,22 +2457,28 @@ func checkRecipeStorageExtensionWiring(docName string, line int, exporterID, sto
 }
 
 var (
-	// tsHTTPStatusRE matches a three-digit HTTP 4xx or 5xx status code in
+	// tsHTTPStatusRE matches a three-digit HTTP 3xx, 4xx, or 5xx status code in
 	// prose, whatever backticks, commas, slashes, or words surround it.
-	tsHTTPStatusRE = regexp.MustCompile(`\b[45][0-9]{2}\b`)
-	// tsHTTPWildcardRE matches standalone 4xx or 5xx shorthand tokens in prose
-	// without matching http_4xx / http_5xx class identifiers (underscore is a
-	// word character).
-	tsHTTPWildcardRE = regexp.MustCompile(`(?i)\b([45])xx\b`)
+	tsHTTPStatusRE = regexp.MustCompile(`\b[345][0-9]{2}\b`)
+	// tsHTTPWildcardRE matches standalone 3xx, 4xx, or 5xx shorthand tokens in
+	// prose without matching http_4xx / http_5xx class identifiers (underscore
+	// is a word character).
+	tsHTTPWildcardRE = regexp.MustCompile(`(?i)\b([345])xx\b`)
 	// tsOffloadExcludingRE matches an "excluding ..." or "except ..." clause
-	// and captures the run of 4xx status codes it names, keeping slash-separated
-	// lists distinct from trailing comma-separated clauses so a later retryable
-	// status (e.g. `, or 500-599` or `, 503`) is never swallowed into the
-	// exclusion.
+	// and captures the run of HTTP status codes (and any `3xx` wildcard) it
+	// names (3xx/4xx/5xx codes or `3xx` for slash-separated lists, 3xx/4xx
+	// codes or `3xx` with at most one terminal conjunction for
+	// comma/space-separated lists), keeping slash-separated and closed
+	// comma/space lists distinct from trailing outer clauses (e.g.
+	// `, or 500-599`, `, or 503`, `, or 5xx`, or `, or 307`) so outer items
+	// are never swallowed into the exclusion while an excluded `3xx` wildcard
+	// is captured and rejected rather than credited as permanent.
 	tsOffloadExcludingRE = regexp.MustCompile("(?i)\\b(?:excluding|except)\\b[^0-9();|]{0,40}?(" +
-		"`?\\b4[0-9]{2}\\b`?(?:\\s*/\\s*`?\\b4[0-9]{2}\\b`?)+" +
+		"`?\\b(?:[345][0-9]{2}|3xx)\\b`?(?:\\s*/\\s*`?\\b(?:[345][0-9]{2}|3xx)\\b`?)+" +
 		"|" +
-		"`?\\b4[0-9]{2}\\b`?(?:(?:\\s*,\\s*|\\s+)(?:(?:or|and)\\s+)?`?\\b4[0-9]{2}\\b`?)*" +
+		"`?\\b(?:[34][0-9]{2}|3xx)\\b`?" +
+		"(?:(?:\\s*,\\s*|\\s+)`?\\b(?:[34][0-9]{2}|3xx)\\b`?)*" +
+		"(?:(?:\\s*,\\s*|\\s+)(?:or|and)\\s+`?\\b(?:[34][0-9]{2}|3xx)\\b`?)?" +
 		")")
 	// tsOffloadHTTPClassRE matches an offload_errors HTTP class label value.
 	tsOffloadHTTPClassRE = regexp.MustCompile(`(?i)\bhttp_(?:[45][0-9]{2}|[45]xx)\b`)
@@ -2484,13 +2490,15 @@ var (
 )
 
 // tsOffloadClassification is the GCS offload error classification derived from
-// offload.ClassifyOffloadError across HTTP 400..599 and representative non-HTTP
+// offload.ClassifyOffloadError across HTTP 300..599 and representative non-HTTP
 // error inputs so docs checks follow the code rather than hand-maintained lists.
 type tsOffloadClassification struct {
-	statusPermanent map[int]bool    // permanence of each 4xx and 5xx status
+	statusPermanent map[int]bool    // permanence of each 3xx, 4xx, and 5xx status
 	classPermanent  map[string]bool // permanence of each HTTP and non-HTTP offload error class
 	namedPermanent  []int           // permanent statuses with their own class, such as 403
 	retryable4xx    []int           // 4xx statuses that are retried, not quarantined, such as 401
+	any3xxPermanent bool            // true when at least one 3xx status is permanent
+	any3xxRetryable bool            // true when at least one 3xx status is retryable
 	any4xxPermanent bool            // true when at least one 4xx status is permanent
 	any5xxRetryable bool            // true when at least one 5xx status is retryable
 }
@@ -2501,14 +2509,21 @@ func tsClassifyOffloadErrors() (tsOffloadClassification, []string) {
 		classPermanent:  map[string]bool{},
 	}
 	var probs []string
-	for status := 400; status <= 599; status++ {
+	for status := 300; status <= 599; status++ {
 		class, permanent := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status})
 		if seen, ok := cls.classPermanent[class]; ok && seen != permanent {
 			probs = append(probs, fmt.Sprintf("internal/offload classifies %s as both permanent and retryable (HTTP %d)", class, status))
 		}
 		cls.statusPermanent[status] = permanent
 		cls.classPermanent[class] = permanent
-		if permanent && status < 500 {
+		if status >= 300 && status < 400 {
+			if permanent {
+				cls.any3xxPermanent = true
+			} else {
+				cls.any3xxRetryable = true
+			}
+		}
+		if permanent && status >= 400 && status < 500 {
 			cls.any4xxPermanent = true
 		}
 		if !permanent && status >= 500 {
@@ -2517,7 +2532,7 @@ func tsClassifyOffloadErrors() (tsOffloadClassification, []string) {
 		if permanent && class == "http_"+strconv.Itoa(status) {
 			cls.namedPermanent = append(cls.namedPermanent, status)
 		}
-		if !permanent && status < 500 {
+		if !permanent && status >= 400 && status < 500 {
 			cls.retryable4xx = append(cls.retryable4xx, status)
 		}
 	}
@@ -2586,7 +2601,7 @@ func (c tsOffloadClassification) classes(permanent bool) []string {
 	return out
 }
 
-// tsHTTPStatusSet returns the 4xx and 5xx status codes named in s.
+// tsHTTPStatusSet returns the 3xx, 4xx, and 5xx status codes named in s.
 func tsHTTPStatusSet(s string) map[int]bool {
 	out := map[int]bool{}
 	for _, m := range tsHTTPStatusRE.FindAllString(s, -1) {
@@ -2597,7 +2612,7 @@ func tsHTTPStatusSet(s string) map[int]bool {
 	return out
 }
 
-// tsHTTPWildcardSet returns the lowercased 4xx/5xx shorthand tokens named in s.
+// tsHTTPWildcardSet returns the lowercased 3xx/4xx/5xx shorthand tokens named in s.
 func tsHTTPWildcardSet(s string) map[string]bool {
 	out := map[string]bool{}
 	for _, m := range tsHTTPWildcardRE.FindAllString(s, -1) {
@@ -2638,28 +2653,44 @@ func tsOffloadClassSet(metric string) map[string]bool {
 	return out
 }
 
-// tsSplitPermanentOffloadMeaning splits the status codes, 4xx/5xx wildcards,
-// and http_* class tokens in the permanent offload row's Meaning cell into
-// those its excluding clauses name and all others, which the row claims fail
-// permanently.
-func tsSplitPermanentOffloadMeaning(meaning string) (claimed, excluded map[int]bool, claimedWildcards, claimedHTTPClasses map[string]bool, hasExcluding bool) {
-	excluded = map[int]bool{}
+type tsPermanentOffloadMeaning struct {
+	claimed            map[int]bool
+	excluded           map[int]bool
+	claimedWildcards   map[string]bool
+	excludedWildcards  map[string]bool
+	claimedHTTPClasses map[string]bool
+	hasExcluding       bool
+}
+
+// tsSplitPermanentOffloadMeaning splits the status codes, 3xx/4xx/5xx
+// wildcards, and http_* class tokens in the permanent offload row's Meaning
+// cell into those its excluding clauses name and all others, which the row
+// claims fail permanently.
+func tsSplitPermanentOffloadMeaning(meaning string) tsPermanentOffloadMeaning {
+	res := tsPermanentOffloadMeaning{
+		excluded:           map[int]bool{},
+		excludedWildcards:  map[string]bool{},
+		claimedHTTPClasses: map[string]bool{},
+	}
 	var outside strings.Builder
 	last := 0
 	for _, m := range tsOffloadExcludingRE.FindAllStringSubmatchIndex(meaning, -1) {
-		hasExcluding = true
+		res.hasExcluding = true
 		outside.WriteString(meaning[last:m[2]])
 		outside.WriteByte(' ')
-		maps.Copy(excluded, tsHTTPStatusSet(meaning[m[2]:m[3]]))
+		clause := meaning[m[2]:m[3]]
+		maps.Copy(res.excluded, tsHTTPStatusSet(clause))
+		maps.Copy(res.excludedWildcards, tsHTTPWildcardSet(clause))
 		last = m[3]
 	}
 	outside.WriteString(meaning[last:])
 	outsideText := outside.String()
-	claimedHTTPClasses = map[string]bool{}
 	for _, class := range tsOffloadHTTPClassRE.FindAllString(outsideText, -1) {
-		claimedHTTPClasses[strings.ToLower(class)] = true
+		res.claimedHTTPClasses[strings.ToLower(class)] = true
 	}
-	return tsHTTPStatusSet(outsideText), excluded, tsHTTPWildcardSet(outsideText), claimedHTTPClasses, hasExcluding
+	res.claimed = tsHTTPStatusSet(outsideText)
+	res.claimedWildcards = tsHTTPWildcardSet(outsideText)
+	return res
 }
 
 // troubleshootingPermanentOffloadRowProblems checks the offload row that
@@ -2689,45 +2720,75 @@ func troubleshootingPermanentOffloadRowProblems(where string, cls tsOffloadClass
 		}
 	}
 
-	claimed, excluded, claimedWildcards, claimedHTTPClasses, hasExcluding := tsSplitPermanentOffloadMeaning(meaning)
-	for _, status := range slices.Sorted(maps.Keys(claimed)) {
+	parts := tsSplitPermanentOffloadMeaning(meaning)
+	for _, status := range slices.Sorted(maps.Keys(parts.claimed)) {
 		if !cls.statusPermanent[status] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %d as permanent/quarantined (internal/offload retries it; name it only in the excluding clause)", where, status))
 		}
 	}
-	if claimedWildcards["5xx"] && cls.any5xxRetryable {
+	if parts.claimedWildcards["3xx"] && cls.any3xxRetryable {
+		probs = append(probs, fmt.Sprintf(
+			"%s: permanent offload row must not classify all HTTP 3xx as permanent/quarantined "+
+				"(internal/offload retries at least one 3xx status)",
+			where,
+		))
+	}
+	if parts.claimedWildcards["5xx"] && cls.any5xxRetryable {
 		probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP 5xx as permanent/quarantined (internal/offload retries 5xx statuses)", where))
 	}
-	for _, class := range slices.Sorted(maps.Keys(claimedHTTPClasses)) {
+	for _, class := range slices.Sorted(maps.Keys(parts.claimedHTTPClasses)) {
 		if permanent, known := cls.classPermanent[class]; known && !permanent {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row must not classify HTTP %s as permanent/quarantined (internal/offload retries class %s)", where, strings.TrimPrefix(class, "http_"), class))
 		}
 	}
+	if cls.any3xxPermanent && !parts.claimedWildcards["3xx"] {
+		has3xxCode := false
+		for status := range parts.claimed {
+			if status >= 300 && status <= 399 && cls.statusPermanent[status] {
+				has3xxCode = true
+				break
+			}
+		}
+		if !has3xxCode {
+			probs = append(probs, fmt.Sprintf(
+				"%s: permanent offload row must mention permanent HTTP 3xx "+
+					"(or a permanent 3xx status) outside its excluding clause",
+				where,
+			))
+		}
+	}
 	for _, status := range cls.namedPermanent {
-		if !claimed[status] {
+		if !parts.claimed[status] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row must name permanent HTTP %d outside its excluding clause", where, status))
 		}
 	}
-	if !hasExcluding {
+	if !parts.hasExcluding {
 		return append(probs, fmt.Sprintf("%s: permanent offload row must name the retryable 4xx statuses %v in an excluding clause", where, cls.retryable4xx))
 	}
 	for _, status := range cls.retryable4xx {
-		if !excluded[status] {
+		if !parts.excluded[status] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row's excluding clause must name retryable HTTP %d", where, status))
 		}
 	}
-	for _, status := range slices.Sorted(maps.Keys(excluded)) {
+	for _, status := range slices.Sorted(maps.Keys(parts.excluded)) {
 		if cls.statusPermanent[status] {
 			probs = append(probs, fmt.Sprintf("%s: permanent offload row's excluding clause names HTTP %d, which internal/offload classifies as permanent", where, status))
 		}
+	}
+	if parts.excludedWildcards["3xx"] && cls.any3xxPermanent {
+		probs = append(probs, fmt.Sprintf(
+			"%s: permanent offload row's excluding clause names HTTP 3xx, "+
+				"which internal/offload classifies as permanent",
+			where,
+		))
 	}
 	return probs
 }
 
 // troubleshootingRetryableOffloadRowProblems checks the http_401 offload row:
 // it must list every retryable class (HTTP and non-HTTP), name every retried
-// 4xx status plus 5xx, avoid claiming permanent 4xx statuses or 4xx shorthand,
-// and say that these failures are retried rather than quarantined.
+// 4xx status plus 5xx, avoid claiming permanent 3xx/4xx statuses or 3xx/4xx
+// shorthand, and say that these failures are retried rather than quarantined.
 func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClassification, metric, meaning string) []string {
 	var probs []string
 	listed := tsOffloadClassSet(metric)
@@ -2751,6 +2812,13 @@ func troubleshootingRetryableOffloadRowProblems(where string, cls tsOffloadClass
 		if cls.statusPermanent[status] {
 			probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe permanent HTTP %d as retryable", where, status))
 		}
+	}
+	if wildcards["3xx"] && cls.any3xxPermanent {
+		probs = append(probs, fmt.Sprintf(
+			"%s: retryable offload row must not describe HTTP 3xx as retryable "+
+				"(internal/offload classifies 3xx redirects as permanent)",
+			where,
+		))
 	}
 	if wildcards["4xx"] && cls.any4xxPermanent {
 		probs = append(probs, fmt.Sprintf("%s: retryable offload row must not describe HTTP 4xx as retryable (internal/offload classifies most 4xx statuses as permanent)", where))
@@ -2827,6 +2895,16 @@ func troubleshootingOffloadClassificationProblems(docName, markdown string) []st
 		if _, perm := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status}); !perm {
 			probs = append(probs, fmt.Sprintf("internal/offload classified HTTP %d as retryable, want permanent", status))
 		}
+	}
+	code307, perm307 := offload.ClassifyOffloadError(&offload.GCSHTTPError{
+		StatusCode: http.StatusTemporaryRedirect,
+	})
+	if code307 != "invalid_argument" || !perm307 {
+		probs = append(probs, fmt.Sprintf(
+			"internal/offload classified HTTP 307 as (%q, permanent=%v), "+
+				"want (\"invalid_argument\", permanent=true)",
+			code307, perm307,
+		))
 	}
 	cls, clsProbs := tsClassifyOffloadErrors()
 	probs = append(probs, clsProbs...)
@@ -3255,6 +3333,94 @@ func tsInsertIntoPermanentOffloadMeaning(doc, insert string) string {
 	return doc
 }
 
+// tsSetPermanentOffloadMeaning replaces the Meaning cell of the permanent
+// offload row in doc without depending on exact prose anchors.
+func tsSetPermanentOffloadMeaning(doc, meaning string) string {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	inSection := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		parts, ok := tsIsPermanentOffloadTableRow(line)
+		if !ok {
+			continue
+		}
+		parts[2] = " " + strings.TrimSpace(meaning) + " "
+		lines[i] = strings.Join(parts, "|")
+		return strings.Join(lines, "\n")
+	}
+	return doc
+}
+
+// tsReplacePermanentOffloadExcludingClause replaces the first excluding/except
+// clause in the permanent offload row's Meaning cell.
+func tsReplacePermanentOffloadExcludingClause(doc, replacement string) (string, bool) {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	inSection := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		parts, ok := tsIsPermanentOffloadTableRow(line)
+		if !ok {
+			continue
+		}
+		loc := tsOffloadExcludingRE.FindStringIndex(parts[2])
+		if loc == nil {
+			return doc, false
+		}
+		parts[2] = parts[2][:loc[0]] + replacement + parts[2][loc[1]:]
+		lines[i] = strings.Join(parts, "|")
+		return strings.Join(lines, "\n"), true
+	}
+	return doc, false
+}
+
+// tsAppendToPermanentOffloadExcludingClause appends item to the permanent
+// offload row's excluding/except list using its existing punctuation style.
+func tsAppendToPermanentOffloadExcludingClause(doc, item string) string {
+	lines := strings.Split(docsNormalizeEOL(doc), "\n")
+	inSection := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inSection = strings.Contains(trimmed, "GCS Offload")
+			continue
+		}
+		if !inSection || !strings.HasPrefix(trimmed, "|") {
+			continue
+		}
+		parts, ok := tsIsPermanentOffloadTableRow(line)
+		if !ok {
+			continue
+		}
+		m := tsOffloadExcludingRE.FindStringSubmatchIndex(parts[2])
+		if m == nil {
+			return doc
+		}
+		listText := parts[2][m[2]:m[3]]
+		sep := ", "
+		if strings.Contains(listText, "/") {
+			sep = "/"
+		}
+		parts[2] = parts[2][:m[3]] + sep + item + parts[2][m[3]:]
+		lines[i] = strings.Join(parts, "|")
+		return strings.Join(lines, "\n")
+	}
+	return doc
+}
+
 func TestTroubleshootingDocsConformance(t *testing.T) {
 	repoRoot := testsupport.RepoRoot(t)
 	readme := docsNormalizeEOL(testsupport.ReadRepoText(t, readmeDocRelPath))
@@ -3501,7 +3667,7 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 		{
 			name: "offload_401_misclassified_as_permanent_fails_closed",
 			mutate: func(doc, staged string) (string, string) {
-				return strings.Replace(doc, "(`400`, `403`, `404`", "(`401`/`403`/`404`", 1), staged
+				return strings.Replace(doc, "`400`, `403`, `404`", "`401`/`403`/`404`", 1), staged
 			},
 			wantSubs: "permanent offload row must not classify HTTP 401 as permanent/quarantined",
 		},
@@ -3550,6 +3716,59 @@ func TestTroubleshootingDocsConformanceRejectsMutations(t *testing.T) {
 				return strings.Replace(doc, ", `content_type_mismatch`)", ")", 1), staged
 			},
 			wantSubs: "permanent offload row missing content_type_mismatch",
+		},
+		{
+			name: "offload_permanent_row_drops_invalid_argument_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return strings.Replace(doc, ", `invalid_argument`", "", 1), staged
+			},
+			wantSubs: "permanent offload row missing invalid_argument",
+		},
+		{
+			name: "offload_permanent_row_drops_3xx_meaning_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				meaning := "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` " +
+					"excluding `401`/`408`/`429`, or object integrity mismatches) " +
+					"and routes affected rows to `otel_quarantine` instead of retrying."
+				return tsSetPermanentOffloadMeaning(doc, meaning), staged
+			},
+			wantSubs: "permanent offload row must mention permanent HTTP 3xx",
+		},
+		{
+			name: "offload_permanent_row_excludes_307_slash_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				mut, _ := tsReplacePermanentOffloadExcludingClause(doc, "excluding `401`/`408`/`429`/`307`")
+				return mut, staged
+			},
+			wantSubs: "permanent offload row's excluding clause names HTTP 307, which internal/offload classifies as permanent",
+		},
+		{
+			name: "offload_permanent_row_excludes_302_comma_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				mut, _ := tsReplacePermanentOffloadExcludingClause(doc, "excluding `401`, `408`, `429`, and `302`")
+				return mut, staged
+			},
+			wantSubs: "permanent offload row's excluding clause names HTTP 302, which internal/offload classifies as permanent",
+		},
+		{
+			name: "offload_permanent_row_excludes_3xx_keeps_cause_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				return tsAppendToPermanentOffloadExcludingClause(doc, "`3xx`"), staged
+			},
+			wantSubs: "permanent offload row's excluding clause names HTTP 3xx, " +
+				"which internal/offload classifies as permanent",
+		},
+		{
+			name: "offload_permanent_row_excludes_3xx_without_cause_fails_closed",
+			mutate: func(doc, staged string) (string, string) {
+				meaning := "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` " +
+					"excluding `401`/`408`/`429`/`3xx`, or object integrity mismatches) " +
+					"and routes affected rows to `otel_quarantine` instead of retrying."
+				return tsSetPermanentOffloadMeaning(doc, meaning), staged
+			},
+			wantSubs: "permanent offload row's excluding clause names HTTP 3xx, " +
+				"which internal/offload classifies as permanent",
+			alsoWant: []string{"permanent offload row must mention permanent HTTP 3xx"},
 		},
 		{
 			name: "offload_retryable_row_drops_request_canceled_fails_closed",
@@ -4295,8 +4514,11 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		permanentClasses, permanentMeaning, retryableClasses, retryableMeaning string
 	}
 	base := offloadRows{
-		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`",
-		permanentMeaning: "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
+		permanentClasses: "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, " +
+			"`invalid_argument`, `md5_mismatch`, `size_mismatch`, `content_type_mismatch`",
+		permanentMeaning: "GCS upload failed permanently (refused `3xx` redirects recorded as " +
+			"`invalid_argument`, `400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, " +
+			"or object integrity mismatches) and routes affected rows to `otel_quarantine` instead of retrying.",
 		retryableClasses: "`class=\"http_401\"`, `http_408`, `http_429`, `http_5xx`, `request_canceled`, `unknown`",
 		retryableMeaning: "Transient GCS offload failure (`401`, `408`, `429`, `5xx`, or timeouts). For span/log field uploads, these errors are **retryable** and are **not** written to `otel_quarantine`. A failed quarantine upload can also increment this counter and fall back to an inline (possibly truncated) `raw_payload`. Complete fallback rows still require replay, but when `raw_payload` is truncated (noted in `error_message` as `raw_payload truncated to ...`), it keeps only a prefix that `bq-quarantine-replay` cannot decode; recover incomplete records from the original telemetry source.",
 	}
@@ -4319,17 +4541,98 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	}{
 		{name: "slash_separated_excluding_clause_passes", mutate: func(*offloadRows) {}},
 		{name: "comma_separated_excluding_clause_passes", mutate: func(r *offloadRows) {
-			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, or other `4xx` excluding `401`, `408`, and `429`) and routes rows to `otel_quarantine`."
+			r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, `400`, `403`, " +
+				"`404`, or other `4xx` excluding `401`, `408`, and `429`) and routes rows to `otel_quarantine`."
 		}},
 		{name: "plain_or_separated_except_clause_passes", mutate: func(r *offloadRows) {
-			r.permanentMeaning = "GCS upload failed permanently (400, 403, 404, or any other 4xx except 401, 408, or 429) and routes rows to otel_quarantine."
+			r.permanentMeaning = "GCS upload failed permanently (refused 3xx redirects, 400, 403, 404, " +
+				"or any other 4xx except 401, 408, or 429) and routes rows to otel_quarantine."
 		}},
 		{name: "space_separated_backtick_codes_pass", mutate: func(r *offloadRows) {
-			r.permanentMeaning = "GCS upload failed permanently (`400` `403` `404` and other `4xx` excluding retryable `401` `408` `429`) and routes rows to `otel_quarantine`."
+			r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, `400` `403` `404` " +
+				"and other `4xx` excluding retryable `401` `408` `429`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "outer_307_after_closed_comma_excluding_clause_passes", mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` " +
+				"excluding `401`, `408`, and `429`, or `307`) and routes rows to `otel_quarantine`."
+		}},
+		{name: "slash_excluded_retryable_503_passes", mutate: func(r *offloadRows) {
+			r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, `400`, `403`, " +
+				"`404`, other `4xx` excluding `401`/`408`/`429`/`503`) and routes rows to `otel_quarantine`."
 		}},
 		{name: "class_list_with_conjunction_passes", mutate: func(r *offloadRows) {
-			r.permanentClasses = "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, `md5_mismatch`, `size_mismatch`, and `content_type_mismatch`"
+			r.permanentClasses = "`class=\"http_400\"`, `http_403`, `http_404`, `http_4xx`, " +
+				"`invalid_argument`, `md5_mismatch`, `size_mismatch`, and `content_type_mismatch`"
 		}},
+		{
+			name: "permanent_meaning_drops_3xx_fails",
+			want: []string{"permanent offload row must mention permanent HTTP 3xx"},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, " +
+					"other `4xx` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "slash_excluded_permanent_307_fails",
+			want: []string{
+				"permanent offload row's excluding clause names HTTP 307, " +
+					"which internal/offload classifies as permanent",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, " +
+					"`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`/`307`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "comma_excluded_permanent_302_fails",
+			want: []string{
+				"permanent offload row's excluding clause names HTTP 302, " +
+					"which internal/offload classifies as permanent",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, " +
+					"`400`, `403`, `404`, other `4xx` excluding `401`, `408`, `429`, and `302`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "slash_excluded_3xx_wildcard_keeps_cause_fails",
+			want: []string{
+				"permanent offload row's excluding clause names HTTP 3xx, " +
+					"which internal/offload classifies as permanent",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, " +
+					"`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`/`3xx`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "slash_excluded_3xx_wildcard_drops_cause_fails",
+			want: []string{
+				"permanent offload row's excluding clause names HTTP 3xx, " +
+					"which internal/offload classifies as permanent",
+				"permanent offload row must mention permanent HTTP 3xx",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, " +
+					"other `4xx` excluding `401`/`408`/`429`/`3xx`) and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "comma_excluded_3xx_wildcard_drops_cause_fails",
+			want: []string{
+				"permanent offload row's excluding clause names HTTP 3xx, " +
+					"which internal/offload classifies as permanent",
+				"permanent offload row must mention permanent HTTP 3xx",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, " +
+					"other `4xx` excluding `401`, `408`, `429`, and `3xx`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
 		{name: "comma_separated_401_in_permanent_list_fails", want: []string{permanent401}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400`, `401`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`) and routes rows to `otel_quarantine`."
 		}},
@@ -4356,6 +4659,26 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`, `408`, and `429`, or `503`) and routes rows to `otel_quarantine`."
 		}},
+		{
+			name: "503_after_unclosed_comma_excluding_clause_in_permanent_list_fails",
+			want: []string{
+				"permanent offload row must not classify HTTP 503 as permanent/quarantined",
+			},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, " +
+					"`400`, `403`, `404`, other `4xx` excluding `401`, `408`, `429`, or `503`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
+		{
+			name: "5xx_after_unclosed_comma_excluding_clause_in_permanent_list_fails",
+			want: []string{permanent5xx},
+			mutate: func(r *offloadRows) {
+				r.permanentMeaning = "GCS upload failed permanently (refused `3xx` redirects, " +
+					"`400`, `403`, `404`, other `4xx` excluding `401`, `408`, `429`, or `5xx`) " +
+					"and routes rows to `otel_quarantine`."
+			},
+		},
 		{name: "http_5xx_class_in_permanent_meaning_fails", want: []string{permanent5xx}, mutate: func(r *offloadRows) {
 			r.permanentMeaning = "GCS upload failed permanently (`400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, or `http_5xx`) and routes rows to `otel_quarantine`."
 		}},
@@ -4392,6 +4715,13 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "permanent_row_missing_content_type_mismatch_fails", want: []string{"permanent offload row missing content_type_mismatch"}, mutate: func(r *offloadRows) {
 			r.permanentClasses = strings.Replace(r.permanentClasses, ", `content_type_mismatch`", "", 1)
 		}},
+		{
+			name: "permanent_row_missing_invalid_argument_fails",
+			want: []string{"permanent offload row missing invalid_argument"},
+			mutate: func(r *offloadRows) {
+				r.permanentClasses = strings.Replace(r.permanentClasses, ", `invalid_argument`", "", 1)
+			},
+		},
 		{name: "permanent_row_lists_request_canceled_fails", want: []string{"permanent offload row must not classify request_canceled as permanent/quarantined"}, mutate: func(r *offloadRows) {
 			r.permanentClasses += ", `request_canceled`"
 		}},
@@ -4407,6 +4737,27 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 		{name: "retryable_row_lists_permanent_non_http_class_fails", want: []string{"retryable offload row must not list permanent class md5_mismatch"}, mutate: func(r *offloadRows) {
 			r.retryableClasses += ", `md5_mismatch`"
 		}},
+		{
+			name: "retryable_row_lists_invalid_argument_fails",
+			want: []string{"retryable offload row must not list permanent class invalid_argument"},
+			mutate: func(r *offloadRows) {
+				r.retryableClasses += ", `invalid_argument`"
+			},
+		},
+		{
+			name: "retryable_meaning_3xx_shorthand_fails",
+			want: []string{"retryable offload row must not describe HTTP 3xx as retryable"},
+			mutate: func(r *offloadRows) {
+				r.retryableMeaning = strings.Replace(r.retryableMeaning, "`5xx`", "`3xx`, `5xx`", 1)
+			},
+		},
+		{
+			name: "retryable_meaning_307_fails",
+			want: []string{"retryable offload row must not describe permanent HTTP 307 as retryable"},
+			mutate: func(r *offloadRows) {
+				r.retryableMeaning = strings.Replace(r.retryableMeaning, "`5xx`", "`307`, `5xx`", 1)
+			},
+		},
 		{name: "http_4xx_class_in_retryable_meaning_fails", want: []string{"retryable offload row must not describe permanent class http_4xx as retryable"}, mutate: func(r *offloadRows) {
 			r.retryableMeaning = strings.Replace(r.retryableMeaning, "`5xx`", "`5xx`, `HTTP_4XX`", 1)
 		}},
@@ -4601,6 +4952,26 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 	}
 }
 
+func TestTroubleshootingPermanentOffloadRowPartial3xxRetryableRejected(t *testing.T) {
+	cls, clsProbs := tsClassifyOffloadErrors()
+	require.Empty(t, clsProbs)
+
+	partial := cls
+	partial.statusPermanent = maps.Clone(cls.statusPermanent)
+	partial.statusPermanent[http.StatusMultipleChoices] = false
+	partial.any3xxRetryable = true
+
+	metric := "`otelcol_exporter_bigquery_offload_errors` (`class=\"http_400\"`, `http_403`, " +
+		"`http_404`, `http_4xx`, `invalid_argument`, `md5_mismatch`, `size_mismatch`, " +
+		"`content_type_mismatch`)"
+	meaning := "GCS upload failed permanently (refused `3xx` redirects recorded as " +
+		"`invalid_argument`, `400`, `403`, `404`, other `4xx` excluding `401`/`408`/`429`, " +
+		"or object integrity mismatches) and routes affected rows to `otel_quarantine`."
+
+	probs := troubleshootingPermanentOffloadRowProblems("synthetic.md:1", partial, metric, meaning)
+	tsRequireProblem(t, probs, "permanent offload row must not classify all HTTP 3xx as permanent/quarantined")
+}
+
 // TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions proves
 // that rewording the permanent offload row's excluding clause between slash
 // (`401`/`408`/`429`) and comma/word (`401`, `408`, and `429`) punctuation
@@ -4608,32 +4979,6 @@ func TestTroubleshootingOffloadClassificationSeparatorAgnostic(t *testing.T) {
 // "did not change input" no-ops.
 func TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions(t *testing.T) {
 	baseDoc := docsNormalizeEOL(testsupport.ReadRepoText(t, troubleshootingDocRelPath))
-	replaceExcludingClause := func(doc, replacement string) (string, bool) {
-		lines := strings.Split(docsNormalizeEOL(doc), "\n")
-		inSection := false
-		for i, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "## ") {
-				inSection = strings.Contains(trimmed, "GCS Offload")
-				continue
-			}
-			if !inSection || !strings.HasPrefix(trimmed, "|") {
-				continue
-			}
-			parts, ok := tsIsPermanentOffloadTableRow(line)
-			if !ok {
-				continue
-			}
-			loc := tsOffloadExcludingRE.FindStringIndex(parts[2])
-			if loc == nil {
-				return doc, false
-			}
-			parts[2] = parts[2][:loc[0]] + replacement + parts[2][loc[1]:]
-			lines[i] = strings.Join(parts, "|")
-			return strings.Join(lines, "\n"), true
-		}
-		return doc, false
-	}
 	variants := []struct {
 		name      string
 		excluding string
@@ -4645,7 +4990,7 @@ func TestTroubleshootingOffloadMutationHelpersAcceptCommaAndSlashExclusions(t *t
 	}
 	for _, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
-			reworded, replaced := replaceExcludingClause(baseDoc, v.excluding)
+			reworded, replaced := tsReplacePermanentOffloadExcludingClause(baseDoc, v.excluding)
 			require.Truef(t, replaced, "failed to locate excluding clause in %s", troubleshootingDocRelPath)
 			require.Empty(t, troubleshootingOffloadClassificationProblems(troubleshootingDocRelPath, reworded))
 

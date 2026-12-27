@@ -92,9 +92,30 @@ var (
 	guideHTTPStatusRe = regexp.MustCompile("`([1-5][0-9]{2})`")
 	// guideRetryableStatusListRe captures the statuses a triage row lists as
 	// retried, including slash-separated and Oxford-comma lists such as
-	// "excluding retryable `401`/`408`/`429`" or "excluding retryable `401`, `408`, and `429`".
+	// "excluding retryable `401`/`408`/`429`" or
+	// "excluding retryable `401`, `408`, and `429`", plus any `3xx` wildcard
+	// so a retryable `3xx` entry is rejected rather than credited as permanent.
 	guideRetryableStatusListRe = regexp.MustCompile(
-		"(?i)\\bexcluding\\s+retryable\\s+(`[1-5][0-9]{2}`(?:(?:\\s*/\\s*|\\s*,\\s*(?:(?:and|or)\\s+)?|\\s+(?:and|or)\\s+)`[1-5][0-9]{2}`)*)",
+		"(?i)\\bexcluding\\s+retryable\\s+(" +
+			"(?:`(?:[1-5][0-9]{2}|3xx)`|\\b3xx\\b)" +
+			"(?:(?:\\s*/\\s*|\\s*,\\s*(?:(?:and|or)\\s+)?|\\s+(?:and|or)\\s+)" +
+			"(?:`(?:[1-5][0-9]{2}|3xx)`|\\b3xx\\b))*)",
+	)
+	// guideOffload3xxWildcardRe matches standalone 3xx shorthand in triage prose.
+	guideOffload3xxWildcardRe = regexp.MustCompile("(?i)`?\\b3xx\\b`?")
+	// guideOffload3xxCauseRe requires the OFFLOAD_PERMANENT cause prose to
+	// mention HTTP 3xx (or a backticked 3xx status code) and redirect(s) in
+	// the same clause, so an unrelated 3xx code elsewhere cannot satisfy it.
+	guideOffload3xxCauseRe = regexp.MustCompile(
+		"(?i)(?:`?\\b3xx\\b`?|`3[0-9][0-9]`)" + quarantineGuideSameClauseSpan + "\\bredirects?\\b" +
+			"|\\bredirects?\\b" + quarantineGuideSameClauseSpan + "(?:`?\\b3xx\\b`?|`3[0-9][0-9]`)",
+	)
+	// guideOffloadRedirectActionRe requires the OFFLOAD_PERMANENT suggested
+	// action to instruct operators to check the GCS endpoint or proxy for HTTP
+	// 3xx redirects within the same clause.
+	guideOffloadRedirectActionRe = regexp.MustCompile(
+		"(?i)(?:\\b(?:gcs\\s+)?endpoint\\b|\\bproxy\\b)" + quarantineGuideSameClauseSpan + "(?:\\b3xx\\b|\\bredirects?\\b)" +
+			"|(?:\\b3xx\\b|\\bredirects?\\b)" + quarantineGuideSameClauseSpan + "(?:\\b(?:gcs\\s+)?endpoint\\b|\\bproxy\\b)",
 	)
 	// guideNegatedEncryptionServiceAgentRe rejects prose that excludes the
 	// BigQuery encryption service agent (for example after swapping identities
@@ -1032,15 +1053,46 @@ func offloadHTTPStatusIsPermanent(status int) bool {
 	return permanent
 }
 
+// offloadPermanent3xxClasses returns the sorted offload error classes emitted
+// for permanent HTTP 3xx statuses, along with whether any 3xx status is
+// classified as permanent.
+func offloadPermanent3xxClasses() (bool, []string) {
+	seen := map[string]bool{}
+	anyPermanent := false
+	for status := 300; status <= 399; status++ {
+		class, permanent := offload.ClassifyOffloadError(&offload.GCSHTTPError{StatusCode: status})
+		if !permanent {
+			continue
+		}
+		anyPermanent = true
+		if class != "" {
+			seen[class] = true
+		}
+	}
+	classes := make([]string, 0, len(seen))
+	for class := range seen {
+		classes = append(classes, class)
+	}
+	sort.Strings(classes)
+	return anyPermanent, classes
+}
+
 // validateOffloadPermanentStatuses checks the HTTP statuses the
 // OFFLOAD_PERMANENT row names against offload.ClassifyOffloadError: statuses
 // after "excluding retryable" must be retried, every other status in the cell
-// must be permanent, and no status may appear in both lists.
+// must be permanent, no status may appear in both lists, and when any 3xx
+// status is permanent the cell must document HTTP 3xx redirects and their
+// permanent offload class.
 func validateOffloadPermanentStatuses(meaningCell string) []string {
 	var problems []string
 	retryable := map[string]bool{}
+	retryable3xxWildcard := false
 	for _, loc := range guideRetryableStatusListRe.FindAllStringSubmatchIndex(meaningCell, -1) {
-		for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(meaningCell[loc[2]:loc[3]], -1) {
+		listText := meaningCell[loc[2]:loc[3]]
+		if guideOffload3xxWildcardRe.MatchString(listText) {
+			retryable3xxWildcard = true
+		}
+		for _, sm := range guideHTTPStatusRe.FindAllStringSubmatch(listText, -1) {
 			retryable[sm[1]] = true
 		}
 	}
@@ -1081,6 +1133,7 @@ func validateOffloadPermanentStatuses(meaningCell string) []string {
 		permanentCodes = append(permanentCodes, code)
 	}
 	sort.Strings(permanentCodes)
+	hasPermanent3xxCode := false
 	for _, code := range permanentCodes {
 		status, err := strconv.Atoi(code)
 		if err != nil {
@@ -1088,12 +1141,56 @@ func validateOffloadPermanentStatuses(meaningCell string) []string {
 		}
 		if !offloadHTTPStatusIsPermanent(status) {
 			problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row lists HTTP %d as a permanent failure, but the exporter retries it (name retried statuses after \"excluding retryable\")", status))
+		} else if status >= 300 && status <= 399 {
+			hasPermanent3xxCode = true
 		}
 	}
 	if len(permanentListed) == 0 {
 		problems = append(problems, "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status (for example `403`)")
 	}
+	if any3xxPermanent, classes := offloadPermanent3xxClasses(); any3xxPermanent {
+		if retryable3xxWildcard {
+			problems = append(problems,
+				"OFFLOAD_PERMANENT row lists HTTP 3xx as retryable, "+
+					"but the exporter quarantines it as permanent",
+			)
+		}
+		if (!hasPermanent3xxCode && !guideOffload3xxWildcardRe.MatchString(permanentCell)) ||
+			!guideOffload3xxCauseRe.MatchString(permanentCell) {
+			problems = append(problems,
+				"OFFLOAD_PERMANENT row must document refused HTTP 3xx redirects "+
+					"as a permanent offload cause",
+			)
+		}
+		backticks := map[string]bool{}
+		for _, m := range quarantineGuideBacktickRe.FindAllStringSubmatch(permanentCell, -1) {
+			backticks[m[1]] = true
+		}
+		for _, class := range classes {
+			if !backticks[class] {
+				problems = append(problems, fmt.Sprintf("OFFLOAD_PERMANENT row must name permanent 3xx offload class %s", class))
+			}
+		}
+	}
 	return problems
+}
+
+// validateOffloadPermanentAction checks the OFFLOAD_PERMANENT remediation: when
+// internal/offload classifies HTTP 3xx redirects as permanent, the action must
+// instruct operators to verify the GCS endpoint or proxy is not returning HTTP
+// 3xx redirects.
+func validateOffloadPermanentAction(actionCell string) []string {
+	any3xxPermanent, _ := offloadPermanent3xxClasses()
+	if !any3xxPermanent {
+		return nil
+	}
+	if !guideOffloadRedirectActionRe.MatchString(actionCell) {
+		return []string{
+			"OFFLOAD_PERMANENT row must instruct operators to verify the GCS endpoint or proxy " +
+				"is not returning HTTP 3xx redirects",
+		}
+	}
+	return nil
 }
 
 // validateRequestPermanentAction checks the REQUEST_PERMANENT remediation: it
@@ -1233,6 +1330,7 @@ func validateQuarantineReplayGuide(doc string, validErrorCodes map[string]bool, 
 			}
 			if code == "OFFLOAD_PERMANENT" {
 				problems = append(problems, validateOffloadPermanentStatuses(cells[2])...)
+				problems = append(problems, validateOffloadPermanentAction(cells[3])...)
 			}
 		}
 	}
@@ -1566,41 +1664,181 @@ func run() {
 }
 
 func TestValidateOffloadPermanentStatuses(t *testing.T) {
+	const (
+		want3xxCause     = "OFFLOAD_PERMANENT row must document refused HTTP 3xx redirects as a permanent offload cause"
+		want3xxRetryable = "OFFLOAD_PERMANENT row lists HTTP 3xx as retryable"
+	)
+	for _, tc := range []struct {
+		name  string
+		cell  string
+		wants []string
+	}{
+		{
+			name: "slash_list_valid",
+			cell: "GCS HTTP `3xx` redirect (`307`, class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+		},
+		{
+			name: "oxford_comma_and_list_valid",
+			cell: "GCS HTTP `3xx` redirect (`307`, class `invalid_argument`) or " +
+				"`4xx` (`400`, `403`, and `404`, excluding retryable `401`, `408`, and `429`).",
+		},
+		{
+			name: "oxford_comma_or_list_valid",
+			cell: "GCS HTTP `3xx` redirect (`307`, class `invalid_argument`) or " +
+				"`4xx` (`400`, `403`, or `404`, excluding retryable `401`, `408`, or `429`).",
+		},
+		{
+			name: "3xx_wildcard_only_rewording_valid",
+			cell: "GCS HTTP `3xx` redirect (class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+		},
+		{
+			name: "307_code_only_redirect_rewording_valid",
+			cell: "GCS HTTP redirect (for example `307`, class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+		},
+		{
+			name: "307_before_redirect_rewording_valid",
+			cell: "Refused GCS HTTP `307` redirect (class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+		},
+		{
+			name:  "missing_3xx_cause_rejected",
+			cell:  "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+			wants: []string{want3xxCause},
+		},
+		{
+			name:  "missing_invalid_argument_class_rejected",
+			cell:  "GCS HTTP `3xx` redirect (`307`) or `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+			wants: []string{"OFFLOAD_PERMANENT row must name permanent 3xx offload class invalid_argument"},
+		},
+		{
+			name: "oxford_comma_trailing_permanent_status_rejected",
+			cell: "GCS HTTP `3xx` redirect (`307`, `invalid_argument`) or " +
+				"`4xx` (`400`/`404`, excluding retryable `401`, `408`, and `403`).",
+			wants: []string{"OFFLOAD_PERMANENT row lists HTTP 403 as retryable"},
+		},
+		{
+			name: "permanent_307_listed_as_retryable_rejected",
+			cell: "GCS HTTP `3xx` redirect (`invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`/`307`).",
+			wants: []string{"OFFLOAD_PERMANENT row lists HTTP 307 as retryable"},
+		},
+		{
+			name: "3xx_listed_as_retryable_keeps_cause_rejected",
+			cell: "GCS HTTP `3xx` redirect (`307`, class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`/`3xx`).",
+			wants: []string{want3xxRetryable},
+		},
+		{
+			name: "3xx_listed_as_retryable_without_cause_3xx_rejected",
+			cell: "GCS HTTP redirect (class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`/`3xx`).",
+			wants: []string{want3xxRetryable, want3xxCause},
+		},
+		{
+			name: "3xx_only_in_retryable_list_with_class_in_4xx_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, class `invalid_argument`, " +
+				"excluding retryable `401`/`408`/`429`/`3xx`).",
+			wants: []string{want3xxRetryable, want3xxCause},
+		},
+		{
+			name: "3xx_in_comma_retryable_list_rejected",
+			cell: "GCS HTTP `3xx` redirect (`307`, class `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`, `408`, `429`, and `3xx`).",
+			wants: []string{want3xxRetryable},
+		},
+		{
+			name: "unrelated_304_without_redirect_cause_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`). " +
+				"A replayed object can also return `304` Not Modified; " +
+				"class `invalid_argument` marks malformed rows.",
+			wants: []string{want3xxCause},
+		},
+		{
+			name: "304_and_redirect_in_separate_sentences_rejected",
+			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`). " +
+				"A replayed object can also return `304` Not Modified; " +
+				"class `invalid_argument` marks malformed rows. Redirect handling is documented below.",
+			wants: []string{want3xxCause},
+		},
+		{
+			name: "retryable_status_in_both_lists_rejected",
+			cell: "GCS HTTP `3xx` redirect (`307`, `invalid_argument`) or " +
+				"`4xx` (`400`/`401`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+			wants: []string{"OFFLOAD_PERMANENT row lists HTTP 401 as both permanent and retryable"},
+		},
+		{
+			name: "permanent_status_in_both_lists_rejected",
+			cell: "GCS HTTP `3xx` redirect (`307`, `invalid_argument`) or " +
+				"`4xx` (`400`/`403`/`404`, excluding retryable `401`/`403`/`408`/`429`).",
+			wants: []string{"OFFLOAD_PERMANENT row lists HTTP 403 as both permanent and retryable"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probs := validateOffloadPermanentStatuses(tc.cell)
+			if len(tc.wants) == 0 {
+				if len(probs) != 0 {
+					t.Fatalf("expected zero problems, got %v", probs)
+				}
+				return
+			}
+			for _, want := range tc.wants {
+				matched := false
+				for _, p := range probs {
+					if strings.Contains(p, want) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Fatalf("expected problem containing %q, got %v", want, probs)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateOffloadPermanentAction(t *testing.T) {
+	const wantAction = "OFFLOAD_PERMANENT row must instruct operators to verify the GCS endpoint " +
+		"or proxy is not returning HTTP 3xx redirects"
 	for _, tc := range []struct {
 		name string
 		cell string
 		want string
 	}{
 		{
-			name: "slash_list_valid",
-			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
+			name: "endpoint_and_proxy_redirect_check_valid",
+			cell: "Verify `offload.bucket` existence, IAM permissions, that the GCS endpoint and " +
+				"any proxy path are not returning HTTP `3xx` redirects, and object integrity, then replay.",
 		},
 		{
-			name: "oxford_comma_and_list_valid",
-			cell: "GCS HTTP `4xx` (`400`, `403`, and `404`, excluding retryable `401`, `408`, and `429`).",
+			name: "redirect_before_proxy_in_same_clause_valid",
+			cell: "Verify `offload.bucket` existence, that HTTP `3xx` redirects are not " +
+				"returned by any proxy path, and object integrity, then replay.",
 		},
 		{
-			name: "oxford_comma_or_list_valid",
-			cell: "GCS HTTP `4xx` (`400`, `403`, or `404`, excluding retryable `401`, `408`, or `429`).",
+			name: "missing_redirect_remediation_rejected",
+			cell: "Verify `offload.bucket` existence, Storage Object Creator/Viewer IAM permissions, " +
+				"and object integrity across any proxy path, then replay.",
+			want: wantAction,
 		},
 		{
-			name: "oxford_comma_trailing_permanent_status_rejected",
-			cell: "GCS HTTP `4xx` (`400`/`404`, excluding retryable `401`, `408`, and `403`).",
-			want: "OFFLOAD_PERMANENT row lists HTTP 403 as retryable",
+			name: "redirect_without_endpoint_or_proxy_rejected",
+			cell: "Verify `offload.bucket` existence, Storage Object Creator/Viewer IAM " +
+				"permissions, that HTTP `3xx` redirects are not returned, and object integrity, then replay.",
+			want: wantAction,
 		},
 		{
-			name: "retryable_status_in_both_lists_rejected",
-			cell: "GCS HTTP `4xx` (`400`/`401`/`403`/`404`, excluding retryable `401`/`408`/`429`).",
-			want: "OFFLOAD_PERMANENT row lists HTTP 401 as both permanent and retryable",
-		},
-		{
-			name: "permanent_status_in_both_lists_rejected",
-			cell: "GCS HTTP `4xx` (`400`/`403`/`404`, excluding retryable `401`/`403`/`408`/`429`).",
-			want: "OFFLOAD_PERMANENT row lists HTTP 403 as both permanent and retryable",
+			name: "endpoint_and_redirect_in_separate_sentences_rejected",
+			cell: "Verify the GCS endpoint and `offload.bucket` existence. " +
+				"Do not return HTTP `3xx` redirects, and check object integrity before replay.",
+			want: wantAction,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			probs := validateOffloadPermanentStatuses(tc.cell)
+			probs := validateOffloadPermanentAction(tc.cell)
 			if tc.want == "" {
 				if len(probs) != 0 {
 					t.Fatalf("expected zero problems, got %v", probs)
@@ -1958,6 +2196,61 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 				t.Fatalf("expected zero problems, got %v", probs)
 			}
 		})
+		mutateTriageRowCells := func(
+			s, code string,
+			fn func(meaning, action string) (string, string),
+		) string {
+			return mutateTriageRow(s, code, func(row string) string {
+				parts := strings.Split(row, "|")
+				if len(parts) < 5 {
+					return row
+				}
+				meaning, action := fn(strings.TrimSpace(parts[2]), strings.TrimSpace(parts[3]))
+				parts[2] = " " + meaning + " "
+				parts[3] = " " + action + " "
+				return strings.Join(parts, "|")
+			})
+		}
+		for _, tc := range []struct {
+			name    string
+			meaning string
+		}{
+			{
+				name: "offload_permanent_3xx_wildcard_only_rewording_allowed",
+				meaning: "Cloud Storage payload offload failed permanently due to a refused " +
+					"GCS HTTP `3xx` redirect (class `invalid_argument`), a non-retryable " +
+					"GCS HTTP `4xx` response (`400`/`403`/`404`, excluding retryable " +
+					"`401`/`408`/`429`), or an object integrity mismatch " +
+					"(`content_type_mismatch`, `md5_mismatch`, `size_mismatch`).",
+			},
+			{
+				name: "offload_permanent_307_code_only_rewording_allowed",
+				meaning: "Cloud Storage payload offload failed permanently due to a refused " +
+					"GCS HTTP redirect (for example `307`, class `invalid_argument`), a " +
+					"non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, excluding " +
+					"retryable `401`/`408`/`429`), or an object integrity mismatch " +
+					"(`content_type_mismatch`, `md5_mismatch`, `size_mismatch`).",
+			},
+			{
+				name: "offload_permanent_307_redirect_rewording_allowed",
+				meaning: "Cloud Storage payload offload failed permanently due to a refused " +
+					"GCS HTTP `307` redirect (class `invalid_argument`), a non-retryable " +
+					"GCS HTTP `4xx` response (`400`/`403`/`404`, excluding retryable " +
+					"`401`/`408`/`429`), or an object integrity mismatch " +
+					"(`content_type_mismatch`, `md5_mismatch`, `size_mismatch`).",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := mutateTriageRowCells(guideText, "OFFLOAD_PERMANENT",
+					func(_, action string) (string, string) {
+						return tc.meaning, action
+					},
+				)
+				if probs := check(mutated); len(probs) > 0 {
+					t.Fatalf("expected zero problems, got %v", probs)
+				}
+			})
+		}
 	})
 
 	t.Run("negative_probes", func(t *testing.T) {
@@ -2408,6 +2701,142 @@ func TestQuarantineReplayGuideErrorCodesAndConfigKeys(t *testing.T) {
 					})
 				},
 				want: "OFFLOAD_PERMANENT row must name at least one permanent GCS HTTP status",
+			},
+			{
+				name: "offload_permanent_row_missing_3xx_cause_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, " +
+							"excluding retryable `401`/`408`/`429`), or an object integrity " +
+							"mismatch (`content_type_mismatch`, `md5_mismatch`, `size_mismatch`). "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must document refused HTTP 3xx redirects as a permanent offload cause",
+			},
+			{
+				name: "offload_permanent_row_missing_invalid_argument_class_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a refused GCS HTTP `3xx` redirect (`307`), a non-retryable " +
+							"GCS HTTP `4xx` response (`400`/`403`/`404`, excluding retryable " +
+							"`401`/`408`/`429`), or an object integrity mismatch " +
+							"(`content_type_mismatch`, `md5_mismatch`, `size_mismatch`). "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must name permanent 3xx offload class invalid_argument",
+			},
+			{
+				name: "offload_permanent_row_missing_3xx_redirect_action_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[3] = " Verify `offload.bucket` existence, Storage Object " +
+							"Creator/Viewer IAM permissions, and object integrity across " +
+							"any proxy path, then replay. "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must instruct operators to verify the GCS endpoint " +
+					"or proxy is not returning HTTP 3xx redirects",
+			},
+			{
+				name: "offload_permanent_row_lists_permanent_307_as_retryable_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a refused GCS HTTP `3xx` redirect (class `invalid_argument`), " +
+							"a non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, " +
+							"excluding retryable `401`/`408`/`429`/`307`), or an object " +
+							"integrity mismatch (`content_type_mismatch`, `md5_mismatch`, " +
+							"`size_mismatch`). "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 307 as retryable",
+			},
+			{
+				name: "offload_permanent_row_lists_3xx_as_retryable_keeps_cause_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						return replaceFirstRegexp(row, guideRetryableStatusListRe, "${0}/`3xx`")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 3xx as retryable",
+			},
+			{
+				name: "offload_permanent_row_lists_3xx_as_retryable_drops_cause_3xx_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a refused GCS HTTP redirect (class `invalid_argument`), a " +
+							"non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, " +
+							"excluding retryable `401`/`408`/`429`/`3xx`), or an object " +
+							"integrity mismatch (`content_type_mismatch`, `md5_mismatch`, " +
+							"`size_mismatch`). "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must document refused HTTP 3xx redirects as a permanent offload cause",
+			},
+			{
+				name: "offload_permanent_row_moves_3xx_to_retryable_and_class_to_4xx_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, " +
+							"class `invalid_argument`, excluding retryable " +
+							"`401`/`408`/`429`/`3xx`), or an object integrity mismatch " +
+							"(`content_type_mismatch`, `md5_mismatch`, `size_mismatch`). "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row lists HTTP 3xx as retryable",
+			},
+			{
+				name: "offload_permanent_row_unrelated_304_without_redirect_rejected",
+				mutate: func(s string) string {
+					return mutateTriageRow(s, "OFFLOAD_PERMANENT", func(row string) string {
+						parts := strings.Split(row, "|")
+						if len(parts) < 5 {
+							return row
+						}
+						parts[2] = " Cloud Storage payload offload failed permanently due to " +
+							"a non-retryable GCS HTTP `4xx` response (`400`/`403`/`404`, " +
+							"excluding retryable `401`/`408`/`429`), or an object integrity " +
+							"mismatch (`content_type_mismatch`, `md5_mismatch`, `size_mismatch`). " +
+							"A replayed object can also return `304` Not Modified; " +
+							"class `invalid_argument` marks malformed rows. "
+						return strings.Join(parts, "|")
+					})
+				},
+				want: "OFFLOAD_PERMANENT row must document refused HTTP 3xx redirects as a permanent offload cause",
 			},
 		} {
 			for _, base := range bases {

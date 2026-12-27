@@ -1205,6 +1205,15 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 		wantPerm bool
 		wantOp   ErrorOperation
 	}{
+		{&GCSHTTPError{StatusCode: 299, Status: "299 Non-Redirect"}, "unknown", false, OpUnknown},
+		{&GCSHTTPError{StatusCode: http.StatusMultipleChoices, Status: "300 Multiple Choices"}, "invalid_argument", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusMovedPermanently, Status: "301 Moved Permanently", Operation: OpUpload}, "invalid_argument", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusFound, Status: "302 Found", Operation: OpMetadataGet}, "invalid_argument", true, OpMetadataGet},
+		{&GCSHTTPError{StatusCode: http.StatusSeeOther, Status: "303 See Other"}, "invalid_argument", true, OpUpload},
+		{&GCSHTTPError{StatusCode: http.StatusTemporaryRedirect, Status: "307 Temporary Redirect", Operation: OpUpload}, "invalid_argument", true, OpUpload},
+		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusTemporaryRedirect, Status: "307 Temporary Redirect", Operation: OpMetadataGet}), "invalid_argument", true, OpMetadataGet},
+		{&GCSHTTPError{StatusCode: http.StatusPermanentRedirect, Status: "308 Permanent Redirect", Operation: OpMetadataGet}, "invalid_argument", true, OpMetadataGet},
+		{&GCSHTTPError{StatusCode: 399, Status: "399 Redirect"}, "invalid_argument", true, OpUpload},
 		{&GCSHTTPError{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}, "http_400", true, OpUpload},
 		{&GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"}, "http_401", false, OpUpload},
 		{fmt.Errorf("GCS metadata lookup after HTTP 412: %w", &GCSHTTPError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized", Operation: OpMetadataGet}), "http_401", false, OpMetadataGet},
@@ -1251,6 +1260,109 @@ func TestGCSHTTPErrorAndClassifyOffloadError(t *testing.T) {
 	if msg := (*GCSHTTPError)(nil).Error(); msg == "" {
 		t.Error("(*GCSHTTPError)(nil).Error() returned empty string")
 	}
+}
+
+func TestGCSBlobStoreRefused3xxRedirectClassifiedPermanent(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+	t.Run("upload_307_redirect", func(t *testing.T) {
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"generation":"99"}`)
+		}))
+		defer targetSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(redirectSrv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), "test-bucket", "otel-offload/obj", "text/plain", []byte("payload"))
+		if err == nil {
+			t.Fatal("WriteObjectWithMetadata() error = nil, want refused 307 error")
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("redirect target received %d request(s), want 0", hits)
+		}
+		var httpErr *GCSHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTemporaryRedirect || httpErr.Operation != OpUpload {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want *GCSHTTPError{StatusCode:307, Operation:upload}", err)
+		}
+		if code, perm, op := ClassifyOffloadFailure(err); code != "invalid_argument" || !perm || op != OpUpload {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (\"invalid_argument\", true, %q)", err, code, perm, op, OpUpload)
+		}
+		if code, perm := ClassifyOffloadError(err); code != "invalid_argument" || !perm {
+			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (\"invalid_argument\", true)", err, code, perm)
+		}
+		if !IsPermanentOffloadError(err) {
+			t.Fatalf("IsPermanentOffloadError(%v) = false, want true", err)
+		}
+	})
+
+	t.Run("metadata_get_after_412_307_redirect", func(t *testing.T) {
+		var targetHits atomic.Int32
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"generation":"99"}`)
+		}))
+		defer targetSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = io.WriteString(w, `{"error":{"code":412}}`)
+				return
+			}
+			http.Redirect(w, r, targetSrv.URL+"/steal-meta", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		store, err := NewGCSBlobStore(
+			t.Context(),
+			option.WithEndpoint(redirectSrv.URL),
+			option.WithoutAuthentication(),
+		)
+		if err != nil {
+			t.Fatalf("NewGCSBlobStore() error = %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+
+		_, err = store.WriteObjectWithMetadata(t.Context(), "test-bucket", "otel-offload/obj", "text/plain", []byte("payload"))
+		if err == nil {
+			t.Fatal("WriteObjectWithMetadata() error = nil, want refused 307 metadata lookup error")
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("redirect target received %d request(s), want 0", hits)
+		}
+		var httpErr *GCSHTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTemporaryRedirect || httpErr.Operation != OpMetadataGet {
+			t.Fatalf("WriteObjectWithMetadata() err = %v, want *GCSHTTPError{StatusCode:307, Operation:metadata_get}", err)
+		}
+		if code, perm, op := ClassifyOffloadFailure(err); code != "invalid_argument" || !perm || op != OpMetadataGet {
+			t.Fatalf("ClassifyOffloadFailure(%v) = (%q, %v, %q), want (\"invalid_argument\", true, %q)", err, code, perm, op, OpMetadataGet)
+		}
+		if code, perm := ClassifyOffloadError(err); code != "invalid_argument" || !perm {
+			t.Fatalf("ClassifyOffloadError(%v) = (%q, %v), want (\"invalid_argument\", true)", err, code, perm)
+		}
+		if !IsPermanentOffloadError(err) {
+			t.Fatalf("IsPermanentOffloadError(%v) = false, want true", err)
+		}
+	})
 }
 
 func TestSequentialOffloadDoesNotMutateRecordOnSubsequentFailure(t *testing.T) {

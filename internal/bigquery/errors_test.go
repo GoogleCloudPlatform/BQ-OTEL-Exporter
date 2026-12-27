@@ -8,10 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"github.com/googleapis/gax-go/v2/apierror"
+	"golang.org/x/oauth2"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -374,6 +380,124 @@ func TestClassifyMarksGenericFailedPreconditionSingleRecreate(t *testing.T) {
 		if v := Classify(err); v.SingleRecreate {
 			t.Errorf("Classify(%v) = %+v; single recreate without a stream recreation", err, v)
 		}
+	}
+}
+
+func TestClassifyClientErrorHTTP3xxPermanent(t *testing.T) {
+	want3xx := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
+	codes3xx := []int{
+		http.StatusMultipleChoices,
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusNotModified,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect,
+		399,
+	}
+
+	for _, code := range codes3xx {
+		parsedAPIErr, ok := apierror.ParseError(&googleapi.Error{
+			Code:    code,
+			Message: http.StatusText(code),
+		}, false)
+		if !ok {
+			t.Fatalf("apierror.ParseError(HTTP %d) = false, want true", code)
+		}
+
+		carriers := []struct {
+			name string
+			err  error
+		}{
+			{
+				name: "googleapi_error",
+				err:  &googleapi.Error{Code: code, Message: http.StatusText(code)},
+			},
+			{
+				name: "wrapped_googleapi_error",
+				err:  fmt.Errorf("creating BigQuery Storage Write client: %w", &googleapi.Error{Code: code, Message: http.StatusText(code)}),
+			},
+			{
+				name: "url_error_wrapped_googleapi_error",
+				err: &url.Error{
+					Op:  "Post",
+					URL: "https://bigquery.googleapis.com/upload",
+					Err: &googleapi.Error{Code: code, Message: http.StatusText(code)},
+				},
+			},
+			{
+				name: "apierror_APIError",
+				err:  parsedAPIErr,
+			},
+			{
+				name: "oauth2_RetrieveError",
+				err:  &oauth2.RetrieveError{Response: &http.Response{StatusCode: code}},
+			},
+			{
+				name: "auth_Error",
+				err:  &auth.Error{Response: &http.Response{StatusCode: code}},
+			},
+			{
+				name: "compute_metadata_text_error",
+				err:  fmt.Errorf("compute: Received %d `%s`", code, http.StatusText(code)),
+			},
+		}
+
+		for _, carrier := range carriers {
+			t.Run(fmt.Sprintf("http_%d/%s", code, carrier.name), func(t *testing.T) {
+				got := ClassifyClientError(carrier.err)
+				if got != want3xx {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", carrier.err, got, want3xx)
+				}
+			})
+		}
+	}
+
+	boundaries := []struct {
+		name string
+		err  error
+		want Verdict
+	}{
+		{
+			name: "http_299_below_3xx_stays_retryable_unknown",
+			err:  &googleapi.Error{Code: 299, Message: "Non-redirect 2xx"},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnknown},
+		},
+		{
+			name: "http_400_bad_request_permanent_invalid_argument",
+			err:  &googleapi.Error{Code: http.StatusBadRequest, Message: "Bad Request"},
+			want: Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument},
+		},
+		{
+			name: "http_503_service_unavailable_retryable_unavailable",
+			err:  &googleapi.Error{Code: http.StatusServiceUnavailable, Message: "Service Unavailable"},
+			want: Verdict{Class: Retryable, Owner: OwnerExporterHelper, Label: LabelUnavailable},
+		},
+		{
+			name: "http_307_joined_with_grpc_unavailable_takes_permanent_3xx",
+			err: errors.Join(
+				&googleapi.Error{Code: http.StatusTemporaryRedirect, Message: "Temporary Redirect"},
+				status.Error(codes.Unavailable, "transient"),
+			),
+			want: want3xx,
+		},
+		{
+			name: "http_307_joined_with_temporary_auth_error_takes_permanent_3xx",
+			err: errors.Join(
+				&googleapi.Error{Code: http.StatusTemporaryRedirect, Message: "Temporary Redirect"},
+				&auth.Error{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+			),
+			want: want3xx,
+		},
+	}
+
+	for _, tc := range boundaries {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyClientError(tc.err)
+			if got != tc.want {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 

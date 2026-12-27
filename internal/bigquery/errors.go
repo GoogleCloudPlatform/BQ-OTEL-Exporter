@@ -524,7 +524,7 @@ func ExtractAPIError(err error) (*apierror.APIError, bool) {
 
 // ClassifyClientError maps a Storage Write client-creation error onto the
 // exporter error matrix. Known configuration, local file, TLS verification,
-// credential-syntax, non-transient OS errno, HTTP 4xx/501, and permanent gRPC
+// credential-syntax, non-transient OS errno, HTTP 3xx/4xx/501, and permanent gRPC
 // errors (InvalidArgument, FailedPrecondition, NotFound, AlreadyExists,
 // OutOfRange, Unimplemented, DataLoss, Unauthenticated, and non-quota
 // PermissionDenied) remain permanent, while transient network/DNS/dial/EOF/
@@ -624,6 +624,11 @@ func ClassifyClientError(err error) Verdict {
 	}
 
 	switch {
+	case httpCode >= http.StatusMultipleChoices && httpCode < http.StatusBadRequest:
+		// Refused 3xx redirects from googlehttp (CheckRedirect: refuseRedirects)
+		// indicate a misconfigured or intercepting endpoint; fail fast as
+		// permanent instead of retrying as unknown.
+		return Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelInvalidArgument}
 	case httpCode == http.StatusRequestTimeout,
 		httpCode == http.StatusConflict,
 		httpCode == http.StatusPreconditionFailed,
