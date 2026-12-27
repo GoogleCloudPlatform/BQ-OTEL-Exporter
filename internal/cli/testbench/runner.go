@@ -1962,6 +1962,8 @@ func sanitizePathErrorReason(err error) error {
 	return nil
 }
 
+var newTestbenchImpersonationClient = googlehttp.NewImpersonationClient
+
 func buildLiveRESTClientOptions(
 	ctx context.Context,
 	cfg RunnerConfig,
@@ -2176,7 +2178,7 @@ func buildLiveRESTClientOptionsWithAuth(
 			if effectiveUniverse != "" {
 				srcOpts = append(srcOpts, option.WithUniverseDomain(effectiveUniverse))
 			}
-			srcClient, _, closeSrcClient, err := googlehttp.NewClient(ctx, srcScopes, srcOpts...)
+			srcClient, _, closeSrcClient, err := newTestbenchImpersonationClient(ctx, srcScopes, srcOpts...)
 			if err != nil {
 				cleanupFn()
 				// Creating the client loads the source key; keep the sanitized

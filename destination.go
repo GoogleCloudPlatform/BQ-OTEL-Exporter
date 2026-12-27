@@ -201,6 +201,14 @@ func (a *timedDestinationAdmin) Close() error {
 	return a.inner.Close()
 }
 
+const (
+	impersonationResponseHeaderTimeout = googlehttp.ImpersonationResponseHeaderTimeout
+	// impersonationClientTimeout bounds end-to-end IAM Credentials calls and
+	// any nested source-token minting (including executable-sourced
+	// external_account ADC; see googlehttp.ImpersonationClientTimeout).
+	impersonationClientTimeout = googlehttp.ImpersonationClientTimeout
+)
+
 var newBigQueryHTTPClient = func(
 	ctx context.Context, opts ...option.ClientOption,
 ) (*stdhttp.Client, *stdhttp.Transport, error) {
@@ -209,6 +217,7 @@ var newBigQueryHTTPClient = func(
 		return nil, nil, errors.New("default HTTP transport is not configurable")
 	}
 	base := defaultTransport.Clone()
+	googlehttp.EnsureTransportTLS12Floor(base)
 	if err := googlehttp.ConfigureAPICertificate(base, opts); err != nil {
 		base.CloseIdleConnections()
 		return nil, nil, err
@@ -225,6 +234,50 @@ var newBigQueryHTTPClient = func(
 		// redirect target (matching cloud.google.com/go/auth DisableRedirects).
 		CheckRedirect: func(*stdhttp.Request, []*stdhttp.Request) error { return stdhttp.ErrUseLastResponse },
 	}, base, nil
+}
+
+func newImpersonationHTTPClient(
+	ctx context.Context, opts ...option.ClientOption,
+) (*stdhttp.Client, *stdhttp.Transport, error) {
+	return newImpersonationHTTPClientWithTimeouts(
+		ctx,
+		impersonationResponseHeaderTimeout,
+		impersonationClientTimeout,
+		opts...,
+	)
+}
+
+func newImpersonationHTTPClientWithTimeouts(
+	ctx context.Context,
+	responseHeaderTimeout time.Duration,
+	clientTimeout time.Duration,
+	opts ...option.ClientOption,
+) (*stdhttp.Client, *stdhttp.Transport, error) {
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = impersonationResponseHeaderTimeout
+	}
+	if clientTimeout <= 0 {
+		clientTimeout = impersonationClientTimeout
+	}
+	client, base, err := newBigQueryHTTPClient(ctx, opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if base != nil {
+		googlehttp.EnsureTransportTLS12Floor(base)
+		if base.ResponseHeaderTimeout <= 0 {
+			base.ResponseHeaderTimeout = responseHeaderTimeout
+		}
+	}
+	if client != nil {
+		if client.Timeout <= 0 {
+			client.Timeout = clientTimeout
+		}
+		if client.CheckRedirect == nil {
+			client.CheckRedirect = func(*stdhttp.Request, []*stdhttp.Request) error { return stdhttp.ErrUseLastResponse }
+		}
+	}
+	return client, base, nil
 }
 
 var newDestinationAdmin = func(
