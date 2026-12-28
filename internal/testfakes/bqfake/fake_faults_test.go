@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1594,16 +1595,20 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 		t.Fatal("expected expired periodic fault context to reset hasPeriodicFaults=false")
 	}
 
-	// 5. Concurrent appends while SetPeriodicFaults toggles on and off.
-	const (
-		wantAppendIters = 20
-		wantToggleIters = 10
-	)
+	// 5. Concurrent appends while SetPeriodicFaults toggles on and off until
+	// all appends complete, guaranteeing concurrent overlap under -race.
+	const wantAppendIters = 20
 	var (
-		appendIters atomic.Int32
-		toggleIters atomic.Int32
+		appendIters          atomic.Int32
+		toggleIters          atomic.Int64
+		togglesDuringAppends atomic.Int64
+		stoppedByAppendsDone atomic.Bool
 	)
 	workCtx, cancelWork := context.WithCancel(ctx)
+	togglingStarted := make(chan struct{})
+	toggleObservedAppend := make(chan struct{})
+	appendsDone := make(chan struct{})
+	toggleDone := make(chan struct{})
 	errCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	workersDrained := false
@@ -1616,9 +1621,23 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		defer close(appendsDone)
+		select {
+		case <-togglingStarted:
+		case <-workCtx.Done():
+			return
+		}
 		for i := range wantAppendIters {
 			if workCtx.Err() != nil {
 				return
+			}
+			if i == wantAppendIters-1 {
+				select {
+				case <-toggleObservedAppend:
+				case <-toggleDone:
+				case <-workCtx.Done():
+					return
+				}
 			}
 			row, encErr := makeLogRow(100 + i)
 			if encErr != nil {
@@ -1637,18 +1656,40 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for i := range wantToggleIters {
+		defer close(toggleDone)
+		defer srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
+		observed := false
+		for i := int64(0); ; i++ {
 			if workCtx.Err() != nil {
-				break
+				return
 			}
+			appendsStarted := appendIters.Load() > 0
 			if i%2 == 0 {
 				srv.SetPeriodicFaults(workCtx, "otel_logs", 2, 0)
 			} else {
 				srv.SetPeriodicFaults(workCtx, "otel_logs", 0, 0)
 			}
 			toggleIters.Add(1)
+			if i == 0 {
+				close(togglingStarted)
+			}
+			if appendsStarted && i >= 1 {
+				togglesDuringAppends.Add(1)
+				if !observed {
+					observed = true
+					close(toggleObservedAppend)
+				}
+			}
+			select {
+			case <-appendsDone:
+				stoppedByAppendsDone.Store(true)
+				return
+			case <-workCtx.Done():
+				return
+			default:
+				runtime.Gosched()
+			}
 		}
-		srv.SetPeriodicFaults(ctx, "otel_logs", 0, 0)
 	}()
 	awaitBQFakeWaitGroup(t, &wg, bqfakeFaultsWaitTimeout, "concurrent periodic fault workers")
 	workersDrained = true
@@ -1663,8 +1704,14 @@ func TestPeriodicThrottlesInjectedPerTableAndNoFaultFastPath(t *testing.T) {
 	if got := appendIters.Load(); got != wantAppendIters {
 		t.Fatalf("concurrent append worker completed %d iterations, want %d", got, wantAppendIters)
 	}
-	if got := toggleIters.Load(); got != wantToggleIters {
-		t.Fatalf("concurrent toggle worker completed %d iterations, want %d", got, wantToggleIters)
+	if got := toggleIters.Load(); got < 2 {
+		t.Fatalf("concurrent toggle worker completed %d iterations, want >= 2", got)
+	}
+	if got := togglesDuringAppends.Load(); got == 0 {
+		t.Fatal("expected SetPeriodicFaults toggling to remain active after appends began")
+	}
+	if !stoppedByAppendsDone.Load() {
+		t.Fatal("expected SetPeriodicFaults toggling to continue until all appends finished")
 	}
 	if srv.hasPeriodicFaults.Load() {
 		t.Fatal("expected hasPeriodicFaults=false after concurrent toggle loop")
