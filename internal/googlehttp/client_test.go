@@ -2318,6 +2318,15 @@ func (r *countingCredentialsReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// readClosedFileErr probes whether f is closed via Read instead of Stat:
+// on Windows, os.File.Stat bypasses poll.FD locking and returns
+// ERROR_INVALID_HANDLE rather than fs.ErrClosed for a closed handle.
+func readClosedFileErr(f *os.File) error {
+	var buf [1]byte
+	_, err := f.Read(buf[:])
+	return err
+}
+
 func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 	const limitBytes = 1 << 20
 	if maxCredentialsFileBytes != limitBytes {
@@ -2955,8 +2964,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 					return nil, err
 				}
 			} else if call == 2 && len(openedFiles) == 1 {
-				_, statErr := openedFiles[0].Stat()
-				firstClosedBeforeRetry = errors.Is(statErr, fs.ErrClosed)
+				firstClosedBeforeRetry = errors.Is(readClosedFileErr(openedFiles[0]), fs.ErrClosed)
 			}
 			f, err := origOpen(name)
 			if err == nil {
@@ -2982,8 +2990,8 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 			t.Fatalf("openedFiles len = %d, want 2", len(openedFiles))
 		}
 		for i, f := range openedFiles {
-			if _, statErr := f.Stat(); !errors.Is(statErr, fs.ErrClosed) {
-				t.Fatalf("openedFiles[%d].Stat() = %v, want fs.ErrClosed (FD must not leak)", i, statErr)
+			if readErr := readClosedFileErr(f); !errors.Is(readErr, fs.ErrClosed) {
+				t.Fatalf("openedFiles[%d].Read() = %v, want fs.ErrClosed (FD must not leak)", i, readErr)
 			}
 		}
 		if detectCalls.Load() != 0 {
@@ -3024,8 +3032,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		openCredentialsFile = func(string) (*os.File, error) {
 			call := openCalls.Add(1)
 			if call == 2 && len(openedFiles) == 1 {
-				_, statErr := openedFiles[0].Stat()
-				firstClosedBeforeRetry = errors.Is(statErr, fs.ErrClosed)
+				firstClosedBeforeRetry = errors.Is(readClosedFileErr(openedFiles[0]), fs.ErrClosed)
 			}
 			f, err := origOpen(swapped)
 			if err == nil {
@@ -3051,8 +3058,8 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 			t.Fatalf("openedFiles len = %d, want 2", len(openedFiles))
 		}
 		for i, f := range openedFiles {
-			if _, statErr := f.Stat(); !errors.Is(statErr, fs.ErrClosed) {
-				t.Fatalf("openedFiles[%d].Stat() = %v, want fs.ErrClosed (FD must not leak)", i, statErr)
+			if readErr := readClosedFileErr(f); !errors.Is(readErr, fs.ErrClosed) {
+				t.Fatalf("openedFiles[%d].Read() = %v, want fs.ErrClosed (FD must not leak)", i, readErr)
 			}
 		}
 		if detectCalls.Load() != 0 {
