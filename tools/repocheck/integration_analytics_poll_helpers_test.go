@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -102,74 +103,80 @@ func TestPollAnalyticsLiveMinCountCapsContextDeadline(t *testing.T) {
 	})
 
 	t.Run("caps query context deadline to polling budget", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer outerCancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer outerCancel()
+			outerDeadline, _ := outerCtx.Deadline()
 
-		const pollBudget = 120 * time.Millisecond
-		attempts := 0
-		var observedDeadline time.Time
-		got, observed, err := pollAnalyticsLiveMinCount(
-			outerCtx, pollBudget, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				dl, ok := qCtx.Deadline()
-				if !ok {
-					return 0, errors.New("query context missing deadline")
-				}
-				observedDeadline = dl
-				if attempts == 1 {
-					return 1, nil
-				}
-				return 5, nil
-			},
-		)
-		if err != nil {
-			t.Fatalf("pollAnalyticsLiveMinCount error = %v, want nil", err)
-		}
-		if got != 5 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=5 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if !observedDeadline.Before(outerDeadline) {
-			t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
-		}
-		if limit := time.Now().Add(pollBudget); observedDeadline.After(limit) {
-			t.Fatalf("observed deadline %v exceeds %v (capped to %v budget)", observedDeadline, limit, pollBudget)
-		}
+			const pollBudget = 120 * time.Millisecond
+			start := time.Now()
+			attempts := 0
+			var observedDeadline time.Time
+			got, observed, err := pollAnalyticsLiveMinCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					dl, ok := qCtx.Deadline()
+					if !ok {
+						return 0, errors.New("query context missing deadline")
+					}
+					observedDeadline = dl
+					if attempts == 1 {
+						return 1, nil
+					}
+					return 5, nil
+				},
+			)
+			if err != nil {
+				t.Fatalf("pollAnalyticsLiveMinCount error = %v, want nil", err)
+			}
+			if got != 5 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=5 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if !observedDeadline.Before(outerDeadline) {
+				t.Fatalf("observed deadline %v not capped before outer deadline %v", observedDeadline, outerDeadline)
+			}
+			if wantDeadline := start.Add(pollBudget); !observedDeadline.Equal(wantDeadline) {
+				t.Fatalf("observed deadline %v != %v (capped to %v budget)", observedDeadline, wantDeadline, pollBudget)
+			}
+		})
 	})
 
 	t.Run("in-flight query at budget boundary aborts when polling budget elapses", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		attempts := 0
-		start := time.Now()
-		got, observed, err := pollAnalyticsLiveMinCount(
-			outerCtx, 40*time.Millisecond, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				attempts++
-				if attempts == 1 {
-					return 1, nil
-				}
-				<-qCtx.Done()
-				return 0, qCtx.Err()
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollAnalyticsLiveMinCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 1 || !observed || attempts != 2 {
-			t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
-				got, observed, attempts)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollAnalyticsLiveMinCount took %v with 40ms budget, want < 500ms", elapsed)
-		}
-		if outerCtx.Err() != nil {
-			t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
-		}
+			const pollBudget = 40 * time.Millisecond
+			attempts := 0
+			start := time.Now()
+			got, observed, err := pollAnalyticsLiveMinCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					attempts++
+					if attempts == 1 {
+						return 1, nil
+					}
+					<-qCtx.Done()
+					return 0, qCtx.Err()
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollAnalyticsLiveMinCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 1 || !observed || attempts != 2 {
+				t.Fatalf("got=%d observed=%v attempts=%d, want got=1 observed=true attempts=2",
+					got, observed, attempts)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollAnalyticsLiveMinCount took %v, want %v budget", elapsed, pollBudget)
+			}
+			if outerCtx.Err() != nil {
+				t.Fatalf("outer context unexpectedly canceled: %v", outerCtx.Err())
+			}
+		})
 	})
 
 	t.Run("matching count after context cancellation is rejected", func(t *testing.T) {
@@ -190,54 +197,65 @@ func TestPollAnalyticsLiveMinCountCapsContextDeadline(t *testing.T) {
 	})
 
 	t.Run("matching count after deadline expiry is rejected", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
-		defer outerCancel()
+		synctest.Test(t, func(t *testing.T) {
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), time.Second)
+			defer outerCancel()
 
-		got, observed, err := pollAnalyticsLiveMinCount(
-			outerCtx, 25*time.Millisecond, 5*time.Millisecond, 3,
-			func(qCtx context.Context) (int64, error) {
-				<-qCtx.Done()
-				return 3, nil
-			},
-		)
-		if !errors.Is(err, context.DeadlineExceeded) || got != 3 || !observed {
-			t.Fatalf("got=%d observed=%v err=%v, want got=3 observed=true context.DeadlineExceeded",
-				got, observed, err)
-		}
+			const pollBudget = 25 * time.Millisecond
+			start := time.Now()
+			got, observed, err := pollAnalyticsLiveMinCount(
+				outerCtx, pollBudget, 5*time.Millisecond, 3,
+				func(qCtx context.Context) (int64, error) {
+					<-qCtx.Done()
+					return 3, nil
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) || got != 3 || !observed {
+				t.Fatalf("got=%d observed=%v err=%v, want got=3 observed=true context.DeadlineExceeded",
+					got, observed, err)
+			}
+			if elapsed != pollBudget {
+				t.Fatalf("pollAnalyticsLiveMinCount took %v, want %v budget", elapsed, pollBudget)
+			}
+		})
 	})
 
 	t.Run("preserves shorter outer context deadline", func(t *testing.T) {
-		outerCtx, outerCancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
-		defer outerCancel()
-		outerDeadline, _ := outerCtx.Deadline()
+		synctest.Test(t, func(t *testing.T) {
+			const outerBudget = 25 * time.Millisecond
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), outerBudget)
+			defer outerCancel()
+			outerDeadline, _ := outerCtx.Deadline()
 
-		var observedDeadline time.Time
-		start := time.Now()
-		got, observed, err := pollAnalyticsLiveMinCount(
-			outerCtx, 2*time.Minute, 5*time.Second, 3,
-			func(qCtx context.Context) (int64, error) {
-				dl, ok := qCtx.Deadline()
-				if !ok {
-					return 0, errors.New("query context missing deadline")
-				}
-				observedDeadline = dl
-				<-qCtx.Done()
-				return 0, qCtx.Err()
-			},
-		)
-		elapsed := time.Since(start)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("pollAnalyticsLiveMinCount error = %v, want context.DeadlineExceeded", err)
-		}
-		if got != 0 || observed {
-			t.Fatalf("got=%d observed=%v, want got=0 observed=false", got, observed)
-		}
-		if !observedDeadline.Equal(outerDeadline) {
-			t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
-		}
-		if elapsed >= 500*time.Millisecond {
-			t.Fatalf("pollAnalyticsLiveMinCount took %v with 25ms outer deadline, want < 500ms", elapsed)
-		}
+			var observedDeadline time.Time
+			start := time.Now()
+			got, observed, err := pollAnalyticsLiveMinCount(
+				outerCtx, 2*time.Minute, 5*time.Second, 3,
+				func(qCtx context.Context) (int64, error) {
+					dl, ok := qCtx.Deadline()
+					if !ok {
+						return 0, errors.New("query context missing deadline")
+					}
+					observedDeadline = dl
+					<-qCtx.Done()
+					return 0, qCtx.Err()
+				},
+			)
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("pollAnalyticsLiveMinCount error = %v, want context.DeadlineExceeded", err)
+			}
+			if got != 0 || observed {
+				t.Fatalf("got=%d observed=%v, want got=0 observed=false", got, observed)
+			}
+			if !observedDeadline.Equal(outerDeadline) {
+				t.Fatalf("observed deadline = %v, want outer deadline %v", observedDeadline, outerDeadline)
+			}
+			if elapsed != outerBudget {
+				t.Fatalf("pollAnalyticsLiveMinCount took %v, want %v outer deadline", elapsed, outerBudget)
+			}
+		})
 	})
 
 	t.Run("propagates first query error without misleading zero", func(t *testing.T) {
