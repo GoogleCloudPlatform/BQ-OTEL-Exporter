@@ -6,9 +6,12 @@ package boundedfile
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -253,5 +256,85 @@ func TestReadRegularFile(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "file changed or is not a regular file")
 		assert.False(t, opened)
+	})
+}
+
+func TestFormatReadFileError(t *testing.T) {
+	t.Parallel()
+
+	const target = "/tmp/input.txt"
+
+	t.Run("nil_error_returns_nil", func(t *testing.T) {
+		t.Parallel()
+		assert.NoError(t, FormatReadFileError(target, "", nil))
+		assert.NoError(t, FormatReadFileError(target, "reading ", nil))
+	})
+
+	t.Run("matching_path_error_is_returned_unchanged", func(t *testing.T) {
+		t.Parallel()
+		matching := &os.PathError{Op: "stat", Path: target, Err: os.ErrNotExist}
+		for _, prefix := range []string{"", "reading "} {
+			got := FormatReadFileError(target, prefix, matching)
+			assert.Same(t, matching, got)
+			assert.Equal(t, 1, strings.Count(got.Error(), target))
+			assert.NotContains(t, got.Error(), "reading ")
+			assert.ErrorIs(t, got, os.ErrNotExist)
+		}
+	})
+
+	t.Run("wrapped_matching_path_error_is_returned_unchanged", func(t *testing.T) {
+		t.Parallel()
+		inner := &fs.PathError{Op: "open", Path: target, Err: fs.ErrPermission}
+		wrapped := fmt.Errorf("bounded read: %w", inner)
+		for _, prefix := range []string{"", "reading "} {
+			got := FormatReadFileError(target, prefix, wrapped)
+			assert.Equal(t, wrapped, got)
+			assert.Equal(t, "bounded read: "+inner.Error(), got.Error())
+			assert.Equal(t, 1, strings.Count(got.Error(), target))
+			assert.NotContains(t, got.Error(), "reading ")
+			assert.ErrorIs(t, got, fs.ErrPermission)
+			var pathErr *fs.PathError
+			require.ErrorAs(t, got, &pathErr)
+			assert.Equal(t, target, pathErr.Path)
+		}
+	})
+
+	t.Run("mismatched_path_error_keeps_requested_path_and_prefix", func(t *testing.T) {
+		t.Parallel()
+		other := &fs.PathError{Op: "open", Path: "/tmp/other.txt", Err: fs.ErrPermission}
+
+		gotNoPrefix := FormatReadFileError(target, "", other)
+		assert.Equal(t, target+": "+other.Error(), gotNoPrefix.Error())
+		assert.ErrorIs(t, gotNoPrefix, other)
+		assert.ErrorIs(t, gotNoPrefix, fs.ErrPermission)
+
+		gotPrefixed := FormatReadFileError(target, "reading ", other)
+		assert.Equal(t, "reading "+target+": "+other.Error(), gotPrefixed.Error())
+		assert.ErrorIs(t, gotPrefixed, other)
+		assert.ErrorIs(t, gotPrefixed, fs.ErrPermission)
+
+		wrappedOther := fmt.Errorf("bounded read: %w", other)
+		gotWrappedNoPrefix := FormatReadFileError(target, "", wrappedOther)
+		assert.Equal(t, target+": "+wrappedOther.Error(), gotWrappedNoPrefix.Error())
+		assert.ErrorIs(t, gotWrappedNoPrefix, wrappedOther)
+		assert.ErrorIs(t, gotWrappedNoPrefix, other)
+
+		gotWrappedPrefixed := FormatReadFileError(target, "reading ", wrappedOther)
+		assert.Equal(t, "reading "+target+": "+wrappedOther.Error(), gotWrappedPrefixed.Error())
+		assert.ErrorIs(t, gotWrappedPrefixed, wrappedOther)
+		assert.ErrorIs(t, gotWrappedPrefixed, other)
+	})
+
+	t.Run("plain_error_keeps_requested_path_and_prefix", func(t *testing.T) {
+		t.Parallel()
+		plain := errors.New("path is a directory")
+
+		gotNoPrefix := FormatReadFileError(target, "", plain)
+		assert.Equal(t, target+": path is a directory", gotNoPrefix.Error())
+		assert.ErrorIs(t, gotNoPrefix, plain)
+
+		gotPrefixed := FormatReadFileError(target, "reading ", plain)
+		assert.Equal(t, "reading "+target+": path is a directory", gotPrefixed.Error())
+		assert.ErrorIs(t, gotPrefixed, plain)
 	})
 }

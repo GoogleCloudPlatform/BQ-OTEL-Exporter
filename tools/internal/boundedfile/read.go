@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 )
@@ -91,4 +92,21 @@ func readRegularFileWithHooks(
 		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)
 	}
 	return data, nil
+}
+
+// FormatReadFileError formats an error returned while reading path. It returns
+// nil when err is nil. When err already wraps an *fs.PathError (aliased as
+// *os.PathError) whose Path equals path, err is returned unchanged to avoid
+// duplicating path. Otherwise it wraps err as "<fallbackPrefix><path>: <err>"
+// (with fallbackPrefix prepended verbatim, such as "reading " or ""),
+// preserving the error chain via %w.
+func FormatReadFileError(path, fallbackPrefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == path {
+		return err
+	}
+	return fmt.Errorf("%s%s: %w", fallbackPrefix, path, err)
 }
