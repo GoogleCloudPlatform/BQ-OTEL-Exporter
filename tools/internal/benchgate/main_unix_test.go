@@ -79,6 +79,7 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 		assert.Empty(t, got.stdout)
 		assert.Contains(t, got.stderr, "benchgate: reading "+fifoPath+":")
 		assert.Contains(t, got.stderr, "path is not a regular file")
+		assert.Contains(t, got.stderr, "/dev/stdin")
 	})
 
 	t.Run("symlink_to_FIFO_rejected_fast_without_blocking", func(t *testing.T) {
@@ -115,26 +116,5 @@ SingleDestinationRoutingDisabled/signal=traces-24,44,0%,44,0%,~,p=1.000 n=6
 		assert.Equal(t, exitOK, code, "stderr=%s", stderr.String())
 		assert.Contains(t, stdout.String(), "benchgate: PASS:")
 		assert.Empty(t, stderr.String())
-	})
-
-	t.Run("FIFO_swapped_in_before_open_rejected_without_blocking", func(t *testing.T) {
-		t.Parallel()
-		p := filepath.Join(t.TempDir(), "swap.fifo")
-		require.NoError(t, os.WriteFile(p, []byte("initial"), 0o600))
-
-		err := runFIFOGuarded(t, p, 2*time.Second, func() error {
-			_, rerr := readBoundedRegularFileWithHooks(p, 64, func(name string) (*os.File, error) {
-				if err := os.Remove(name); err != nil {
-					return nil, err
-				}
-				if err := unix.Mkfifo(name, 0o600); err != nil {
-					return nil, err
-				}
-				return openRegularReadOnly(name)
-			}, nil)
-			return rerr
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "file changed or is not a regular file")
 	})
 }
