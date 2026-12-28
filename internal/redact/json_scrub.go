@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"hash"
 	"math"
-	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
@@ -228,24 +227,22 @@ type jsonScrubFrame struct {
 // decoded strings, AST/target metadata, bounded regex matches, canonical
 // copies, coverage slices, and nested re-encodes.
 type jsonParseArena struct {
-	nodes               []jsonNode
-	members             []jsonMember
-	scratch             []byte
-	rawCovScratch       []intRange
-	rawAllowScratch     []intRange
-	innerDataScratch    []intRange
-	innerAllowScratch   []intRange
-	nestedOutScratch    []byte
-	frames              []jsonScrubFrame
-	frameDepth          int
-	mac                 hash.Hash
-	noMatchCache        []string
-	noMatchMisses       int
-	wordBoundaryChecked bool
-	noWordBoundary      bool
-	allocBytes          int
-	maxAllocBytes       int
-	exhausted           bool
+	nodes             []jsonNode
+	members           []jsonMember
+	scratch           []byte
+	rawCovScratch     []intRange
+	rawAllowScratch   []intRange
+	innerDataScratch  []intRange
+	innerAllowScratch []intRange
+	nestedOutScratch  []byte
+	frames            []jsonScrubFrame
+	frameDepth        int
+	mac               hash.Hash
+	noMatchCache      []string
+	noMatchMisses     int
+	allocBytes        int
+	maxAllocBytes     int
+	exhausted         bool
 }
 
 func (a *jsonParseArena) acquireFrame() (int, *jsonScrubFrame) {
@@ -334,39 +331,8 @@ func (a *jsonParseArena) recordNoMatch(s string) {
 // also qualify because slicing off s[:hi] can only make ^/\A more permissive
 // at index 0 while preserving $/z identically, so a non-match on s[hi:] proves
 // no second match exists in s.
-func (a *jsonParseArena) canCheckSuffixNoMatch(r *Redactor) bool {
-	if r.valuePatternAnchorFree {
-		return true
-	}
-	if a == nil || r.valuePattern == nil {
-		return false
-	}
-	if !a.wordBoundaryChecked {
-		a.wordBoundaryChecked = true
-		a.noWordBoundary = regexHasNoWordBoundary(r.valuePattern.String())
-	}
-	return a.noWordBoundary
-}
-
-func regexHasNoWordBoundary(expr string) bool {
-	parsed, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return false
-	}
-	return !regexHasWordBoundaryOp(parsed)
-}
-
-func regexHasWordBoundaryOp(re *syntax.Regexp) bool {
-	switch re.Op {
-	case syntax.OpWordBoundary, syntax.OpNoWordBoundary:
-		return true
-	}
-	for _, sub := range re.Sub {
-		if regexHasWordBoundaryOp(sub) {
-			return true
-		}
-	}
-	return false
+func (r *Redactor) canCheckSuffixNoMatch() bool {
+	return r != nil && (r.valuePatternAnchorFree || r.valuePatternNoWordBoundary)
 }
 
 func (r *Redactor) valuePatternMatchesCached(s string, arena *jsonParseArena) bool {
@@ -1589,7 +1555,7 @@ func (ctx *jsonScrubCtx) ensureRawMatches() (hasMatches, budgetExceeded bool) {
 		if ctx.hasFirstRawMatch {
 			hi := int(ctx.firstRawMatch.hi)
 			if !ctx.r.valuePatternMatchesEmpty && hi > int(ctx.firstRawMatch.lo) &&
-				(hi == len(ctx.s) || (ctx.arena.canCheckSuffixNoMatch(ctx.r) &&
+				(hi == len(ctx.s) || (ctx.r.canCheckSuffixNoMatch() &&
 					!ctx.r.valuePatternMatchesCached(ctx.s[hi:], ctx.arena))) {
 				ctx.rawMatchesComputed = true
 				if !ctx.arena.reserveAlloc(jsonSingleMatchAllocBytes) {

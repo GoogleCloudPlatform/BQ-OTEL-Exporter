@@ -7854,4 +7854,158 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("small_payload_word_boundary_no_per_call_regex_parse", func(t *testing.T) {
+		payload := `{"role":"user","content":"my ssn is 123-45-6789 ok"}`
+		readmePatterns := []string{
+			`\b\d{3}-\d{2}-\d{4}\b`,
+			`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`,
+			`\b(?:\d[ -]*?){13,16}\b`,
+		}
+		eightWordBoundaryPatterns := []string{
+			`\b\d{3}-\d{2}-\d{4}\b`,
+			`\b(?:4\d{12}(?:\d{3})?|5[1-5]\d{14})\b`,
+			`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`,
+			`\bAKIA[0-9A-Z]{16}\b`,
+			`\bAIza[0-9A-Za-z\-_]{35}\b`,
+			`\bghp_[A-Za-z0-9]{36}\b`,
+			`\bsk-[A-Za-z0-9]{20,}\b`,
+			`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`,
+		}
+		if (&Redactor{}).canCheckSuffixNoMatch() {
+			t.Fatal("zero Redactor.canCheckSuffixNoMatch() = true, want false")
+		}
+		cases := []struct {
+			name           string
+			patterns       []string
+			wantSuffixFast bool
+			maxAllocs      float64
+		}{
+			{
+				name:           "readme_word_boundary_patterns",
+				patterns:       readmePatterns,
+				wantSuffixFast: false,
+				maxAllocs:      25,
+			},
+			{
+				name:           "eight_word_boundary_patterns",
+				patterns:       eightWordBoundaryPatterns,
+				wantSuffixFast: false,
+				maxAllocs:      25,
+			},
+			{
+				name:           "anchored_no_word_boundary_pattern",
+				patterns:       []string{`(?:^|\s)\d{3}-\d{2}-\d{4}`},
+				wantSuffixFast: true,
+				maxAllocs:      25,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := mustNew(t, Config{
+					BlockedValuePatterns: tc.patterns,
+					ParseJSONStrings:     true,
+				})
+				if got := r.canCheckSuffixNoMatch(); got != tc.wantSuffixFast {
+					t.Fatalf("%s: canCheckSuffixNoMatch() = %v, want %v", tc.name, got, tc.wantSuffixFast)
+				}
+				want := `{"role":"user","content":"my ssn is [REDACTED] ok"}`
+				if tc.name == "anchored_no_word_boundary_pattern" {
+					want = `{"role":"user","content":"my ssn is[REDACTED] ok"}`
+				}
+				var c counts
+				out, changed, handled := r.scrubJSON(payload, true, &c)
+				if out != want || !changed || !handled || c.keys != 0 || c.values != 1 {
+					t.Fatalf("scrubJSON() = (%s, %v,%v, %+v), want (%s, true,true, {0 1})",
+						out, changed, handled, c, want)
+				}
+				if !raceEnabled {
+					allocs := testing.AllocsPerRun(20, func() {
+						var runCounts counts
+						got, ch, ok := r.scrubJSON(payload, true, &runCounts)
+						if !ch || !ok || len(got) == 0 || runCounts.values != 1 {
+							t.Fatalf("unexpected scrubJSON result: ch=%v ok=%v c=%+v", ch, ok, runCounts)
+						}
+					})
+					t.Logf("%s: allocs/op=%.1f (limit=%.1f)", tc.name, allocs, tc.maxAllocs)
+					if allocs > tc.maxAllocs {
+						t.Fatalf("%s: allocs/op = %.1f, exceeds %.1f (per-call regex syntax parse regression)",
+							tc.name, allocs, tc.maxAllocs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("nested_reencode_and_span_edit_budget_charges", func(t *testing.T) {
+		smallArena := &jsonParseArena{maxAllocBytes: 5}
+		if out, ok := applySpanEditsBytes(`{"a":"b"}`, nil, 64, smallArena); ok || out != nil || !smallArena.exhausted {
+			t.Fatalf("applySpanEditsBytes(no edits) = (%q, %v, exhausted=%v), want (nil, false, true)",
+				out, ok, smallArena.exhausted)
+		}
+		edits := []jsonSpanEdit{{start: 5, end: 8, repl: `"[REDACTED]"`}}
+		tightEditArena := &jsonParseArena{maxAllocBytes: 10}
+		if out, ok := applySpanEditsBytes(`{"a":"b"}`, edits, 64, tightEditArena); ok || out != nil ||
+			!tightEditArena.exhausted {
+			t.Fatalf("applySpanEditsBytes(edits) = (%q, %v, exhausted=%v), want (nil, false, true)",
+				out, ok, tightEditArena.exhausted)
+		}
+		okArena := &jsonParseArena{maxAllocBytes: 64}
+		out, ok := applySpanEditsBytes(`{"a":"b"}`, edits, 64, okArena)
+		if !ok || string(out) != `{"a":"[REDACTED]"}` || okArena.allocBytes != len(out) {
+			t.Fatalf("applySpanEditsBytes(ok) = (%q, %v, alloc=%d), want (%q, true, %d)",
+				out, ok, okArena.allocBytes, `{"a":"[REDACTED]"}`, len(`{"a":"[REDACTED]"}`))
+		}
+
+		// Pin the outer nested re-encode encLen arena budget charge against
+		// dry-run baseline accounting: apply mode must charge exactly
+		// len(scrubbedInner) (nested applySpanEditsBytes) + encLen (re-encode),
+		// and capping maxAllocBytes 1 byte below dry+delta must trip
+		// budgetExceeded.
+		inner := `{"secret":"s1"}`
+		scrubbedInner := `{"secret":"[REDACTED]"}`
+		innerEnc, err := json.Marshal(inner)
+		if err != nil {
+			t.Fatalf("marshal inner: %v", err)
+		}
+		outer := fmt.Sprintf(`{"wrap":%s}`, string(innerEnc))
+		r := mustNew(t, Config{
+			BlockedKeys:      []string{"secret"},
+			ParseJSONStrings: true,
+		})
+		rootMaxOut, nestedMaxOut := r.jsonOutputBudgets(len(outer))
+		dryArena := &jsonParseArena{maxAllocBytes: 4096}
+		var dryCounts counts
+		_, dryChanged, dryHandled, _, dryExceeded := r.scrubJSONWithArena(
+			outer, 0, len(outer), DefaultMaxJSONParseDepth,
+			false, false, false, rootMaxOut, nestedMaxOut, &dryCounts, dryArena,
+		)
+		if !dryChanged || !dryHandled || dryExceeded {
+			t.Fatalf("dry run = (changed=%v handled=%v exceeded=%v)", dryChanged, dryHandled, dryExceeded)
+		}
+		measureArena := &jsonParseArena{maxAllocBytes: 4096}
+		var measureCounts counts
+		got, changed, handled, _, exceeded := r.scrubJSONWithArena(
+			outer, 0, len(outer), DefaultMaxJSONParseDepth,
+			true, false, false, rootMaxOut, nestedMaxOut, &measureCounts, measureArena,
+		)
+		if !changed || !handled || exceeded || strings.Contains(got, `"s1"`) {
+			t.Fatalf("measure run = (%s, changed=%v handled=%v exceeded=%v)", got, changed, handled, exceeded)
+		}
+		wantDelta := len(scrubbedInner) + encodedJSONStringLenBytes([]byte(scrubbedInner))
+		if gotDelta := measureArena.allocBytes - dryArena.allocBytes; gotDelta != wantDelta {
+			t.Fatalf("apply-vs-dry allocBytes delta = %d, want %d (nested=%d + encLen=%d)",
+				gotDelta, wantDelta, len(scrubbedInner), encodedJSONStringLenBytes([]byte(scrubbedInner)))
+		}
+		tightArena := &jsonParseArena{maxAllocBytes: dryArena.allocBytes + wantDelta - 1}
+		var tightCounts counts
+		tightOut, tightChanged, tightHandled, _, tightExceeded := r.scrubJSONWithArena(
+			outer, 0, len(outer), DefaultMaxJSONParseDepth,
+			true, false, false, rootMaxOut, nestedMaxOut, &tightCounts, tightArena,
+		)
+		if !tightArena.exhausted || !tightExceeded || !tightChanged || !tightHandled || tightOut != "" {
+			t.Fatalf("tight encLen run = (%q, ch=%v h=%v ex=%v arenaEx=%v), want (\"\", true,true,true,true)",
+				tightOut, tightChanged, tightHandled, tightExceeded, tightArena.exhausted)
+		}
+	})
 }
