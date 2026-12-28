@@ -5865,6 +5865,10 @@ func TestJSONScrubNestedReencodeAmplificationBounded(t *testing.T) {
 			if got := encodedJSONStringLen(s); got != len(enc) {
 				t.Fatalf("encodedJSONStringLen(%q) = %d, want len(encodeJSONString) = %d (%q)", s, got, len(enc), enc)
 			}
+			n := encodedJSONStringLenBytes([]byte(s))
+			if got := encodeJSONStringBytesWithCap([]byte(s), n); n != len(enc) || got != enc {
+				t.Fatalf("byte variant of encodeJSONString(%q) = %q (length %d), want %q (%d)", s, got, n, enc, len(enc))
+			}
 			if !json.Valid([]byte(enc)) {
 				t.Fatalf("encodeJSONString(%q) produced invalid JSON: %q", s, enc)
 			}
@@ -7393,6 +7397,461 @@ func TestJSONScrubArenaDryRunAndChildExceededPaths(t *testing.T) {
 		}
 		if !raceEnabled && dryAlloc > 16<<20 {
 			t.Fatalf("dry-run TotalAlloc=%dB exceeds 16 MiB bound", dryAlloc)
+		}
+	})
+}
+
+func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
+	assertCOWParity := func(t *testing.T, cfg Config, input, wantOut string, wantKeys, wantVals int) {
+		t.Helper()
+		var cowKeys, cowVals int
+		cfgCOW := cfg
+		cfgCOW.OnRedact = func(mt string, n int) {
+			if mt == MatchKey {
+				cowKeys += n
+			} else {
+				cowVals += n
+			}
+		}
+		rCOW := mustNew(t, cfgCOW)
+		td := ptrace.NewTraces()
+		td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().
+			Spans().AppendEmpty().Attributes().PutStr("p", input)
+		tdOut := rCOW.Traces(td)
+		if tdOut == td {
+			t.Fatalf("COW Traces failed to clone modified payload")
+		}
+		gotCOW, _ := tdOut.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if gotCOW.Str() != wantOut || cowKeys != wantKeys || cowVals != wantVals {
+			t.Fatalf("COW (%dB, %d,%d) != in-place (%dB, %d,%d)",
+				len(gotCOW.Str()), cowKeys, cowVals, len(wantOut), wantKeys, wantVals)
+		}
+		orig, _ := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes().Get("p")
+		if orig.Str() != input {
+			t.Fatalf("COW mutated original trace input")
+		}
+	}
+
+	t.Run("deep_nested_and_siblings_no_frame_aliasing", func(t *testing.T) {
+		cfg := Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			BlockedKeys:          []string{"secret"},
+			PseudonymizeKeys:     []string{"email", "uid", "flag", "meta"},
+			BlockedValuePatterns: []string{`(?:^|\s|\[|,)\s*\S+@\S+`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    DefaultMaxJSONParseBytes,
+			MaxJSONParseDepth:    16,
+		}
+		r := mustNew(t, cfg)
+
+		// Compute reference pdata pseudonyms to verify arena.mac reuse parity
+		// across string, number, bool, and null nodes.
+		refPseudonym := func(put func(m pcommon.Map)) string {
+			m := pcommon.NewMap()
+			put(m)
+			r.RedactMap(m)
+			v, _ := m.Get("email")
+			return v.Str()
+		}
+		wantEmailA := refPseudonym(func(m pcommon.Map) { m.PutStr("email", "a@example.org") })
+		wantEmailB := refPseudonym(func(m pcommon.Map) { m.PutStr("email", "b@example.org") })
+		wantUID := refPseudonym(func(m pcommon.Map) { m.PutInt("email", 42) })
+		wantFlag := refPseudonym(func(m pcommon.Map) { m.PutBool("email", true) })
+		wantNull := refPseudonym(func(m pcommon.Map) { m.PutEmpty("email") })
+
+		// Build 3-level nested JSON with siblings before and after deeper
+		// children, non-canonical escapes (\u0061, \/), control bytes, and
+		// multi-byte UTF-8 so every frame slice (targets, edits, covered,
+		// allowCovered, protectedSpans) and scratch buffer is stressed.
+		lvl3 := `{"email":"b@example.org", "secret":"s3", "note":"hi\t\u0001\n\u0061\/z", "n":1}`
+		lvl3Enc, err := json.Marshal(lvl3)
+		if err != nil {
+			t.Fatalf("marshal lvl3: %v", err)
+		}
+		lvl2A := fmt.Sprintf(
+			`{"email":"a@example.org", "uid":42, "flag":true, "meta":null, "deep": %s, "tail":"ok"}`,
+			string(lvl3Enc),
+		)
+		lvl2B := `{"email":"b@example.org", "secret":"s2", "leak":" c@example.org", "keep":"safe"}`
+		lvl2AEnc, err := json.Marshal(lvl2A)
+		if err != nil {
+			t.Fatalf("marshal lvl2A: %v", err)
+		}
+		lvl2BEnc, err := json.Marshal(lvl2B)
+		if err != nil {
+			t.Fatalf("marshal lvl2B: %v", err)
+		}
+		input := fmt.Sprintf(
+			`{"before":" x@example.org", "items": [%s, %s, %s], "after": {"email":"a@example.org", "secret":"s0", "ok":"v"}}`,
+			string(lvl2AEnc), string(lvl2BEnc), string(lvl2AEnc),
+		)
+
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		inKeys, inVals := r.RedactMap(m)
+		gotVal, _ := m.Get("p")
+		out := gotVal.Str()
+
+		if !json.Valid([]byte(out)) {
+			t.Fatalf("outer output is not valid JSON: %s", out)
+		}
+		leaks := []string{
+			"a@example.org", "b@example.org", "c@example.org", "x@example.org",
+			`"s0"`, `"s2"`, `"s3"`,
+		}
+		for _, leak := range leaks {
+			if strings.Contains(out, leak) {
+				t.Fatalf("leaked sensitive token %q in output: %s", leak, out)
+			}
+		}
+
+		var root map[string]any
+		if err := json.Unmarshal([]byte(out), &root); err != nil {
+			t.Fatalf("unmarshal outer output: %v", err)
+		}
+		if root["before"] != "[REDACTED]" {
+			t.Fatalf("root.before = %q, want %q", root["before"], "[REDACTED]")
+		}
+		afterObj, ok := root["after"].(map[string]any)
+		if !ok {
+			t.Fatalf("root.after missing or wrong type (%#v) in out=%s", root["after"], out)
+		}
+		if afterObj["email"] != wantEmailA || afterObj["secret"] != "[REDACTED]" || afterObj["ok"] != "v" {
+			t.Fatalf("root.after = %#v, want email=%s secret=[REDACTED] ok=v", afterObj, wantEmailA)
+		}
+		items, ok := root["items"].([]any)
+		if !ok || len(items) != 3 {
+			t.Fatalf("root.items = %#v, want len 3 (out=%s)", root["items"], out)
+		}
+		for _, idx := range []int{0, 2} {
+			var mid map[string]any
+			if err := json.Unmarshal([]byte(items[idx].(string)), &mid); err != nil {
+				t.Fatalf("unmarshal items[%d]: %v", idx, err)
+			}
+			if mid["email"] != wantEmailA || mid["uid"] != wantUID ||
+				mid["flag"] != wantFlag || mid["meta"] != wantNull || mid["tail"] != "ok" {
+				t.Fatalf("items[%d] = %#v, pseudonym/sibling mismatch", idx, mid)
+			}
+			var deep map[string]any
+			if err := json.Unmarshal([]byte(mid["deep"].(string)), &deep); err != nil {
+				t.Fatalf("unmarshal items[%d].deep: %v", idx, err)
+			}
+			if deep["email"] != wantEmailB || deep["secret"] != "[REDACTED]" || deep["note"] != "hi\t\x01\na/z" {
+				t.Fatalf("items[%d].deep = %#v, mismatch", idx, deep)
+			}
+		}
+		var midB map[string]any
+		if err := json.Unmarshal([]byte(items[1].(string)), &midB); err != nil {
+			t.Fatalf("unmarshal items[1]: %v", err)
+		}
+		if midB["email"] != wantEmailB || midB["secret"] != "[REDACTED]" ||
+			midB["leak"] != "[REDACTED]" || midB["keep"] != "safe" {
+			t.Fatalf("items[1] = %#v, mismatch", midB)
+		}
+		// Keys: lvl2A(4+2)*2 + lvl2B(2) + root.after(2) = 16; Vals: root.before(1) + lvl2B.leak(1) = 2.
+		if inKeys != 16 || inVals != 2 {
+			t.Fatalf("counts = (%d, %d), want (16, 2)", inKeys, inVals)
+		}
+		assertCOWParity(t, cfg, input, out, inKeys, inVals)
+	})
+
+	t.Run("single_raw_match_suffix_check_word_boundary_and_multi_match", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			blockedKeys []string
+			pattern     string
+			input       string
+			want        string
+			keys        int
+			vals        int
+		}{
+			{
+				name:    "anchored_no_wb_single_match",
+				pattern: `(?:^|\s|,)\s*tok_[0-9]+`,
+				input:   `{"a":"tok_1","b":"ok"}`,
+				want:    `{"a":"[REDACTED]","b":"ok"}`,
+				vals:    1,
+			},
+			{
+				name:    "anchored_no_wb_multi_match",
+				pattern: `(?:^|\s|,)\s*tok_[0-9]+`,
+				input:   `{"a":"tok_1","b":"tok_2","c":"ok"}`,
+				want:    `{"a":"[REDACTED]","b":"[REDACTED]","c":"ok"}`,
+				vals:    2,
+			},
+			{
+				name:    "word_boundary_fallback_multi_match",
+				pattern: `\btok_[0-9]+\b`,
+				input:   `{"a":"tok_1","b":"tok_2","c":"ok"}`,
+				want:    `{"a":"[REDACTED]","b":"[REDACTED]","c":"ok"}`,
+				vals:    2,
+			},
+			{
+				name:        "word_boundary_at_match_cut_not_skipped_by_suffix_check",
+				blockedKeys: []string{"secret"},
+				pattern:     `123|\b,"k":"v"`,
+				input:       `{"secret":123,"k":"v","keep":"ok"}`,
+				want:        `{"secret":"[REDACTED]","[REDACTED]":"[REDACTED]","keep":"ok"}`,
+				keys:        1,
+				vals:        1,
+			},
+			{
+				name:        "non_word_boundary_at_match_cut_not_skipped_by_suffix_check",
+				blockedKeys: []string{"secret"},
+				pattern:     `12|\B3,"k":"v"`,
+				input:       `{"secret":123,"k":"v","keep":"ok"}`,
+				want:        `{"secret":"[REDACTED]","[REDACTED]":"[REDACTED]","keep":"ok"}`,
+				keys:        1,
+				vals:        1,
+			},
+			{
+				name:    "non_word_boundary_across_boundary",
+				pattern: `\Btok_[0-9]+`,
+				input:   `{"a":"xtok_1","b":"ytok_2","c":"ok"}`,
+				want:    `{"a":"x[REDACTED]","b":"y[REDACTED]","c":"ok"}`,
+				vals:    2,
+			},
+			{
+				name:    "anchored_cross_member_multi_match",
+				pattern: `(?:^|\{|,)"k[0-9]":"v[0-9]"`,
+				input:   `{"k1":"v1","k2":"v2","keep":"ok"}`,
+				want:    `{"[REDACTED]":"[REDACTED]","[REDACTED]":"[REDACTED]","keep":"ok"}`,
+				vals:    2,
+			},
+			{
+				// The same suffix is checked eight times. A match must never be
+				// remembered as a non-match.
+				name:    "repeated_nested_multi_match_not_cached_as_no_match",
+				pattern: `(?:^|\{|,)"k[0-9]":"v[0-9]"`,
+				input:   `[` + strings.Repeat(`"{\"k1\":\"v1\",\"k2\":\"v2\"}",`, 8) + `1]`,
+				want:    `[` + strings.Repeat(`"{\"[REDACTED]\":\"[REDACTED]\",\"[REDACTED]\":\"[REDACTED]\"}",`, 8) + `1]`,
+				vals:    16,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := Config{
+					BlockedKeys:          tc.blockedKeys,
+					BlockedValuePatterns: []string{tc.pattern},
+					ParseJSONStrings:     true,
+				}
+				r := mustNew(t, cfg)
+				m := pcommon.NewMap()
+				m.PutStr("p", tc.input)
+				keys, vals := r.RedactMap(m)
+				got, _ := m.Get("p")
+				if got.Str() != tc.want || keys != tc.keys || vals != tc.vals {
+					t.Fatalf("got (%s, %d,%d), want (%s, %d,%d)", got.Str(), keys, vals, tc.want, tc.keys, tc.vals)
+				}
+				assertCOWParity(t, cfg, tc.input, got.Str(), keys, vals)
+			})
+		}
+	})
+
+	t.Run("no_match_cache_collisions_and_length_boundaries", func(t *testing.T) {
+		// collider returns a non-matching value with the same length, first
+		// byte, and cache slot as secret so it occupies that slot when secret
+		// is looked up.
+		slot := func(s string) uint32 { return hashShortString(s) & (jsonRegexNoMatchCacheSize - 1) }
+		collider := func(secret string) string {
+			for i := range 100000 {
+				c := fmt.Sprintf("s%0*d", len(secret)-1, i)
+				if slot(c) == slot(secret) {
+					return c
+				}
+			}
+			t.Fatalf("no collider found for %q", secret)
+			return ""
+		}
+		secret64 := "secret_" + strings.Repeat("6", jsonRegexNoMatchCacheMaxLen-len("secret_"))
+		secret65 := "secret_" + strings.Repeat("7", jsonRegexNoMatchCacheMaxLen+1-len("secret_"))
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for i := range 120 {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			// Include 64-byte and 65-byte keys/secrets to exercise the max-len
+			// boundary and deterministic slot collisions.
+			var k string
+			switch i {
+			case 10:
+				k = strings.Repeat("a", jsonRegexNoMatchCacheMaxLen)
+			case 11:
+				k = strings.Repeat("b", jsonRegexNoMatchCacheMaxLen+1)
+			default:
+				k = fmt.Sprintf("k%d", i)
+			}
+			v := fmt.Sprintf("safe_%d", i%8)
+			switch i {
+			case 12:
+				v = secret64
+				k = collider(v)
+			case 13:
+				v = secret65
+				k = collider(v)
+			case 55, 110:
+				v = fmt.Sprintf("secret_%d", i)
+				k = collider(v)
+			}
+			fmt.Fprintf(&sb, `%q:%q`, k, v)
+		}
+		sb.WriteByte('}')
+		input := sb.String()
+		cfg := Config{
+			// The anchor turns off the raw-match probe, which would otherwise
+			// skip every safe leaf before it reaches the cache.
+			BlockedValuePatterns: []string{`^secret_[0-9]+`},
+			ParseJSONStrings:     true,
+		}
+		r := mustNew(t, cfg)
+		m := pcommon.NewMap()
+		m.PutStr("p", input)
+		keys, vals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		if keys != 0 || vals != 4 {
+			t.Fatalf("counts = (%d, %d), want (0, 4)", keys, vals)
+		}
+		if strings.Contains(got.Str(), "secret_") {
+			t.Fatalf("missed secret after cache pressure: %s", got.Str())
+		}
+		assertCOWParity(t, cfg, input, got.Str(), keys, vals)
+	})
+
+	t.Run("appendMappedEscapedCovered_run_jumping_parity", func(t *testing.T) {
+		refMap := func(s string, litStart, litEnd int, cov []intRange) []intRange {
+			var out []intRange
+			ci := 0
+			rawPos := litStart
+			decPos := 0
+			for rawPos < litEnd && ci < len(cov) {
+				rawLen, decLen := 1, 1
+				if s[rawPos] == '\\' {
+					var ok bool
+					rawLen, decLen, ok = jsonEscapeStep(s, rawPos, litEnd)
+					if !ok {
+						return out
+					}
+				}
+				for ci < len(cov) && int(cov[ci].hi) <= decPos {
+					ci++
+				}
+				if ci < len(cov) && int(cov[ci].lo) <= decPos && decPos+decLen <= int(cov[ci].hi) {
+					lo, hi := int32(rawPos), int32(rawPos+rawLen)
+					if n := len(out); n > 0 && out[n-1].hi == lo {
+						out[n-1].hi = hi
+					} else {
+						out = append(out, intRange{lo: lo, hi: hi})
+					}
+				}
+				rawPos += rawLen
+				decPos += decLen
+			}
+			return out
+		}
+
+		cases := []struct {
+			name string
+			lit  string
+			cov  []intRange
+		}{
+			{
+				name: "multiple_intervals_in_single_unescaped_run",
+				lit:  `abcdefg\"hij`,
+				cov:  []intRange{{1, 3}, {4, 6}, {8, 10}},
+			},
+			{
+				name: "straddling_escape_and_surrogate_pair",
+				lit:  `pre\"mid\u0041\uD83D\uDE00post\/end`,
+				cov:  []intRange{{2, 6}, {7, 13}, {14, 21}},
+			},
+			{
+				name: "leading_and_trailing_escapes",
+				lit:  `\\abc\n`,
+				cov:  []intRange{{0, 5}},
+			},
+			{
+				name: "partial_escape_not_covered_when_split",
+				lit:  `ab\uD83D\uDE00cd`,
+				cov:  []intRange{{0, 3}, {5, 8}},
+			},
+			{
+				name: "empty_and_out_of_bounds_ranges",
+				lit:  `plain`,
+				cov:  []intRange{{1, 1}, {2, 4}, {10, 20}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				full := `"` + tc.lit + `"`
+				want := refMap(full, 1, len(full)-1, tc.cov)
+				var got []intRange
+				appendMappedEscapedCovered(full, 1, len(full)-1, tc.cov, &got)
+				if len(got) != len(want) {
+					t.Fatalf("got %v, want %v", got, want)
+				}
+				for i := range got {
+					if got[i] != want[i] {
+						t.Fatalf("interval[%d] = %v, want %v (full got=%v want=%v)", i, got[i], want[i], got, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("nested_arena_reuse_bounds_allocations", func(t *testing.T) {
+		const nestedCount = 500
+		unit := `{"email":"a@example.org", "n": 1}`
+		encUnit, err := json.Marshal(unit)
+		if err != nil {
+			t.Fatalf("marshal unit: %v", err)
+		}
+		var sb strings.Builder
+		sb.WriteString(`{"logs": [`)
+		for i := range nestedCount {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.Write(encUnit)
+		}
+		sb.WriteString(`]}`)
+		payload := sb.String()
+
+		r := mustNew(t, Config{
+			HMACKey:              testHMACKey,
+			HMACKeyID:            "k1",
+			PseudonymizeKeys:     []string{"email"},
+			BlockedValuePatterns: []string{`(?:^|\s|\[|,)\s*\S+@\S+`},
+			ParseJSONStrings:     true,
+			MaxJSONParseBytes:    DefaultMaxJSONParseBytes,
+		})
+
+		m := pcommon.NewMap()
+		m.PutStr("p", payload)
+		keys, vals := r.RedactMap(m)
+		got, _ := m.Get("p")
+		if keys != nestedCount || vals != 0 ||
+			!json.Valid([]byte(got.Str())) || strings.Contains(got.Str(), "a@example.org") {
+			t.Fatalf("unexpected result: keys=%d vals=%d valid=%v", keys, vals, json.Valid([]byte(got.Str())))
+		}
+
+		if !raceEnabled {
+			allocs := testing.AllocsPerRun(5, func() {
+				var c counts
+				out, changed, handled := r.scrubJSON(payload, true, &c)
+				if !changed || !handled || c.keys != nestedCount || c.values != 0 || len(out) == 0 {
+					t.Fatalf("unexpected scrubJSON result: changed=%v handled=%v c=%+v", changed, handled, c)
+				}
+			})
+			allocsPerNested := allocs / float64(nestedCount)
+			t.Logf("nested=%d total_allocs=%.0f allocs_per_nested=%.2f", nestedCount, allocs, allocsPerNested)
+			if allocsPerNested > 8.0 {
+				t.Fatalf(
+					"arena reuse regression: %.2f allocs/nested (> 8.0 budget; total=%.0f)",
+					allocsPerNested, allocs,
+				)
+			}
 		}
 	})
 }
