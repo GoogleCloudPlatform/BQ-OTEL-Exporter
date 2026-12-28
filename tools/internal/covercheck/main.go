@@ -147,7 +147,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	data, err := boundedfile.ReadRegularFile(opts.profile, maxCoverProfileBytes)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "covercheck: %s: %v\n", opts.profile, err)
+		_, _ = fmt.Fprintf(stderr, "covercheck: %v\n", formatReadFileError(opts.profile, err))
 		return exitUsage
 	}
 	byPkg, err := parseProfile(string(data), opts.profile)
@@ -258,11 +258,22 @@ func moduleRelativeDir(arg string) (string, error) {
 	return rel, nil
 }
 
+// formatReadFileError avoids duplicating path when err already wraps an
+// *os.PathError carrying the same path, while keeping the "<path>: <err>"
+// prefix for path-less validation errors (such as directory or size checks).
+func formatReadFileError(path string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == path {
+		return err
+	}
+	return fmt.Errorf("%s: %w", path, err)
+}
+
 // readModulePath returns the module path declared in a go.mod file.
 func readModulePath(goMod string) (string, error) {
 	data, err := boundedfile.ReadRegularFile(goMod, maxGoModBytes)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", goMod, err)
+		return "", formatReadFileError(goMod, err)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)

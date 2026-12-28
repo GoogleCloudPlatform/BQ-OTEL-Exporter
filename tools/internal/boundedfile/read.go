@@ -5,11 +5,11 @@
 // tools.
 //
 // ReadRegularFile follows symlinks to regular files while rejecting
-// directories, /dev/stdin (including redirected regular files on macOS, where
-// stat and fstat report different device numbers), pipes, FIFOs, and device
-// nodes before opening. After opening, it re-verifies regular-file mode,
-// identity, and size against the opened file descriptor and caps reads to
-// maxBytes bytes.
+// directories, non-regular /dev/stdin, pipes, FIFOs, and device nodes before
+// opening. After opening, it re-verifies regular-file mode, identity (which
+// also rejects redirected regular files on /dev/stdin on macOS, where stat and
+// fstat report different device numbers), and size against the opened file
+// descriptor, and caps reads to maxBytes bytes.
 package boundedfile
 
 import (

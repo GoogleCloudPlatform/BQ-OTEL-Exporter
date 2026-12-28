@@ -278,4 +278,93 @@ func TestPollAnalyticsLiveMinCountCapsContextDeadline(t *testing.T) {
 			t.Fatalf("observed-zero message = %q, want 'count = 0 (want >= 2)'", obsMsg)
 		}
 	})
+
+	t.Run("non-positive poll intervals do not block and honor cancel and deadline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			interval time.Duration
+		}{
+			{name: "zero", interval: 0},
+			{name: "negative", interval: -10 * time.Millisecond},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					start := time.Now()
+					if err := waitAnalyticsLivePollUntil(
+						context.Background(), tc.interval, start.Add(time.Minute),
+					); err != nil {
+						t.Fatalf("waitAnalyticsLivePollUntil(%v) = %v, want nil", tc.interval, err)
+					}
+					if elapsed := time.Since(start); elapsed != 0 {
+						t.Fatalf("waitAnalyticsLivePollUntil(%v) took %v, want 0", tc.interval, elapsed)
+					}
+
+					canceledCtx, cancel := context.WithCancel(context.Background())
+					cancel()
+					if err := waitAnalyticsLivePollUntil(
+						canceledCtx, tc.interval, start.Add(time.Minute),
+					); !errors.Is(err, context.Canceled) {
+						t.Fatalf(
+							"waitAnalyticsLivePollUntil(canceled, %v) = %v, want context.Canceled",
+							tc.interval, err,
+						)
+					}
+
+					if err := waitAnalyticsLivePollUntil(
+						context.Background(), tc.interval, start.Add(-time.Millisecond),
+					); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf(
+							"waitAnalyticsLivePollUntil(expired, %v) = %v, want context.DeadlineExceeded",
+							tc.interval, err,
+						)
+					}
+
+					attempts := 0
+					got, observed, err := pollAnalyticsLiveMinCount(
+						context.Background(), time.Minute, tc.interval, 3,
+						func(context.Context) (int64, error) {
+							attempts++
+							if attempts == 1 {
+								return 1, nil
+							}
+							return 4, nil
+						},
+					)
+					if err != nil || got != 4 || !observed || attempts != 2 {
+						t.Fatalf(
+							"pollAnalyticsLiveMinCount(%v) = (%d, %v, %v) attempts=%d, want (4, true, nil) attempts=2",
+							tc.interval, got, observed, err, attempts,
+						)
+					}
+					if elapsed := time.Since(start); elapsed != 0 {
+						t.Fatalf("pollAnalyticsLiveMinCount(%v) took %v, want 0", tc.interval, elapsed)
+					}
+
+					const pollBudget = 25 * time.Millisecond
+					budgetStart := time.Now()
+					budgetAttempts := 0
+					got, observed, err = pollAnalyticsLiveMinCount(
+						context.Background(), pollBudget, tc.interval, 3,
+						func(qCtx context.Context) (int64, error) {
+							budgetAttempts++
+							if budgetAttempts == 1 {
+								return 1, nil
+							}
+							<-qCtx.Done()
+							return 0, qCtx.Err()
+						},
+					)
+					if !errors.Is(err, context.DeadlineExceeded) || got != 1 || !observed || budgetAttempts != 2 {
+						t.Fatalf(
+							"budget poll(%v) = (%d, %v, %v) attempts=%d, want (1, true, DeadlineExceeded) attempts=2",
+							tc.interval, got, observed, err, budgetAttempts,
+						)
+					}
+					if elapsed := time.Since(budgetStart); elapsed != pollBudget {
+						t.Fatalf("budget poll(%v) took %v, want %v", tc.interval, elapsed, pollBudget)
+					}
+				})
+			})
+		}
+	})
 }

@@ -2328,4 +2328,87 @@ func TestCheckpointSameFilePrimingAndPreOpenGuards(t *testing.T) {
 			t.Fatalf("replacement content = %q, want %q", string(gotBytes), replacementContent)
 		}
 	})
+
+	t.Run("load_real_samefile_detects_on_disk_replacement", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "real-swap-load.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Keep defaultCheckpointFS.sameFile as real os.SameFile. Rename the
+		// original file aside (retaining its inode/file index so the OS cannot
+		// reuse it) and create a distinct regular file at cpPath before open.
+		var swapped atomic.Bool
+		defaultCheckpointFS.openRead = func(name string) (*os.File, error) {
+			if swapped.CompareAndSwap(false, true) {
+				kept := filepath.Join(dir, "original-kept.jsonl")
+				if err := os.Rename(name, kept); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(name, []byte(hdr), 0o600); err != nil {
+					return nil, err
+				}
+			}
+			return origFS.openRead(name)
+		}
+
+		_, err := openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if !swapped.Load() {
+			t.Fatal("expected openRead hook to replace checkpoint path")
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(real swap) err = %v, want changed or is not a regular file", err)
+		}
+	})
+
+	t.Run("append_real_samefile_detects_on_disk_replacement", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "real-swap-append.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint: %v", err)
+		}
+
+		const replacementContent = "replacement-must-stay-intact\n"
+		var swapped atomic.Bool
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			if swapped.CompareAndSwap(false, true) {
+				kept := filepath.Join(dir, "original-append-kept.jsonl")
+				if err := os.Rename(name, kept); err != nil {
+					return nil, err
+				}
+				if err := os.WriteFile(name, []byte(replacementContent), 0o600); err != nil {
+					return nil, err
+				}
+			}
+			return origFS.openAppend(name)
+		}
+
+		err = cp.markCompleted("exports/a.jsonl")
+		if !swapped.Load() {
+			t.Fatal("expected openAppend hook to replace checkpoint path")
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("markCompleted(real swap) err = %v, want changed or is not a regular file", err)
+		}
+		gotBytes, rerr := os.ReadFile(cpPath)
+		if rerr != nil {
+			t.Fatalf("reading replacement checkpoint: %v", rerr)
+		}
+		if string(gotBytes) != replacementContent {
+			t.Fatalf("replacement content = %q, want %q", string(gotBytes), replacementContent)
+		}
+	})
 }
