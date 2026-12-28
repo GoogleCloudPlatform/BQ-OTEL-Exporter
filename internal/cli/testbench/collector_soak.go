@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -477,19 +478,9 @@ func startCollectorWithLoopbackRetryWithMaxAttempts(ctx context.Context, spec co
 
 		closeReservedListeners()
 
-		configureDiagRedactions := func(d *diagredact.BoundedDiagBuffer) {
-			if meta.activeExporterDiagnosticID == diagredact.InterpolatedExporterPlaceholder && meta.activeExporterID != "" {
-				d.SetExporterIDRedaction(meta.activeExporterID)
-			}
-			diagSecrets := slices.Clone(meta.rawCredentialSecrets)
-			if spec.cfg.CollectorAllowLive {
-				diagSecrets = append(diagSecrets, diagredact.CollectEndpointURLSecrets(meta.effectiveEndpoint)...)
-			}
-			d.SetCredentialRedactionsWithFiles(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets...)
-		}
 		stdoutDiag, stderrDiag := diagredact.NewCollectorDiagBuffers()
-		configureDiagRedactions(stdoutDiag)
-		configureDiagRedactions(stderrDiag)
+		configureCollectorDiagRedactions(stdoutDiag, meta, spec.cfg.CollectorAllowLive)
+		configureCollectorDiagRedactions(stderrDiag, meta, spec.cfg.CollectorAllowLive)
 		diag := &diagredact.CombinedCollectorDiag{Stdout: stdoutDiag, Stderr: stderrDiag}
 
 		stderrMatcher := newCollectorPortBindLatch(reservedAddrs)
@@ -1362,14 +1353,63 @@ func newCollectorMetricsHTTPClient() (*http.Client, *http.Transport) {
 	return newCollectorHTTPClient(2*time.Second, metricsTransport), metricsTransport
 }
 
-func probeHTTPOK(ctx context.Context, httpClient *http.Client, url string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+// sanitizedHTTPProbeError wraps HTTP probe errors with an allowlisted
+// URL-free message while preserving the underlying error chain for
+// errors.Is / errors.As.
+type sanitizedHTTPProbeError struct {
+	op    string
+	cause error
+}
+
+func (e *sanitizedHTTPProbeError) Error() string {
+	msg := safeHTTPProbeErrorText(e.cause)
+	if e.op != "" {
+		return e.op + ": " + msg
+	}
+	return msg
+}
+
+func (e *sanitizedHTTPProbeError) Unwrap() error {
+	return e.cause
+}
+
+func safeHTTPProbeErrorText(cause error) string {
+	switch {
+	case errors.Is(cause, context.Canceled):
+		return context.Canceled.Error()
+	case errors.Is(cause, context.DeadlineExceeded):
+		return context.DeadlineExceeded.Error()
+	case errors.Is(cause, io.EOF):
+		return io.EOF.Error()
+	case errors.Is(cause, io.ErrUnexpectedEOF):
+		return io.ErrUnexpectedEOF.Error()
+	}
+	var netErr *net.OpError
+	if errors.As(cause, &netErr) {
+		return netErr.Error()
+	}
+	return "request failed"
+}
+
+func sanitizeHTTPProbeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) {
+		return &sanitizedHTTPProbeError{op: uerr.Op, cause: uerr.Err}
+	}
+	return &sanitizedHTTPProbeError{cause: err}
+}
+
+func probeHTTPOK(ctx context.Context, httpClient *http.Client, rawURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
-		return err
+		return sanitizeHTTPProbeError(err)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return sanitizeHTTPProbeError(err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorDiscardBytes))
 	_ = resp.Body.Close()
@@ -1391,6 +1431,95 @@ func normalizeHealthCheckPath(healthPath string) string {
 		return "/" + p
 	}
 	return p
+}
+
+func isDefaultHealthCheckPath(pathOnly string) bool {
+	switch strings.ToLower(strings.TrimRight(pathOnly, "/")) {
+	case "", "/healthz", "/health", "/readyz", "/livez", "/ready", "/live", "/status", "/ping", "/metrics":
+		return true
+	default:
+		return false
+	}
+}
+
+// healthCheckDiagSecrets extracts non-default health-check path and query
+// components for literal scrubbing from collector diagnostic logs without
+// adding generic defaults such as "/", "/healthz", or "/readyz".
+func healthCheckDiagSecrets(rawPath string) []string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return nil
+	}
+	normalized := normalizeHealthCheckPath(trimmed)
+	pathOnly := normalized
+	var rawQuery, rawFrag string
+	if hashIdx := strings.IndexByte(pathOnly, '#'); hashIdx >= 0 {
+		rawFrag = pathOnly[hashIdx+1:]
+		pathOnly = pathOnly[:hashIdx]
+	}
+	if qIdx := strings.IndexByte(pathOnly, '?'); qIdx >= 0 {
+		rawQuery = pathOnly[qIdx+1:]
+		pathOnly = pathOnly[:qIdx]
+	}
+	defaultPath := isDefaultHealthCheckPath(pathOnly)
+	if defaultPath && rawQuery == "" && rawFrag == "" {
+		return nil
+	}
+
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(s string) {
+		if len(s) < 4 {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	add(trimmed)
+	add(normalized)
+	if !defaultPath {
+		add(pathOnly)
+		add(strings.TrimPrefix(pathOnly, "/"))
+	}
+	if rawQuery != "" {
+		add(rawQuery)
+		if q, err := url.ParseQuery(rawQuery); err == nil {
+			keys := make([]string, 0, len(q))
+			for k := range q {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				for _, val := range q[k] {
+					add(val)
+				}
+			}
+		}
+		for part := range strings.SplitSeq(rawQuery, "&") {
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				add(part[eq+1:])
+			}
+		}
+	}
+	if rawFrag != "" {
+		add(rawFrag)
+	}
+	return out
+}
+
+func configureCollectorDiagRedactions(d *diagredact.BoundedDiagBuffer, meta collectorRewriteMeta, allowLive bool) {
+	if meta.activeExporterDiagnosticID == diagredact.InterpolatedExporterPlaceholder && meta.activeExporterID != "" {
+		d.SetExporterIDRedaction(meta.activeExporterID)
+	}
+	diagSecrets := slices.Clone(meta.rawCredentialSecrets)
+	diagSecrets = append(diagSecrets, healthCheckDiagSecrets(meta.healthCheckPath)...)
+	if allowLive {
+		diagSecrets = append(diagSecrets, diagredact.CollectEndpointURLSecrets(meta.effectiveEndpoint)...)
+	}
+	d.SetCredentialRedactionsWithFiles(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets...)
 }
 
 func stopCollectorProcess(p *os.Process) (killed bool) {
@@ -1456,7 +1585,7 @@ func probeCollectorReady(ctx context.Context, httpClient *http.Client, healthAdd
 	if hasHealthCheck {
 		hcPath := normalizeHealthCheckPath(healthPath)
 		if err := probeHTTPOK(probeCtx, httpClient, "http://"+healthAddr+hcPath); err != nil {
-			return fmt.Errorf("healthz probe (%s%s): %w", healthAddr, hcPath, err)
+			return fmt.Errorf("healthz probe (%s): %w", healthAddr, err)
 		}
 	}
 	if metricsAddr != "" {
@@ -1517,8 +1646,11 @@ func waitCollectorReadyWithTimeout(
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for collector readiness on %s (last probe error: %s): %w", otlpAddr, lastProbeErr.Error(), ctx.Err())
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				return fmt.Errorf("waiting for collector readiness on %s (last probe error: %s): %w", otlpAddr, lastProbeErr.Error(), ctx.Err())
+			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("timed out after %s waiting for collector readiness on %s (last probe error: %w): %s", timeout, otlpAddr, lastProbeErr, diagredact.ReadCollectorDiag(diag))
+				return fmt.Errorf("timed out after %s waiting for collector readiness on %s (last probe error: %s): %s", timeout, otlpAddr, lastProbeErr.Error(), diagredact.ReadCollectorDiag(diag))
 			}
 		}
 	}
@@ -2148,7 +2280,14 @@ func drainCollectorPipelineWithOptions(
 			}
 		} else {
 			if isNonRetryableScrapeError(scrapeErr) {
-				return lastSample, idleBatchWait, fmt.Errorf("collector pipeline drain aborted on non-retryable metrics scrape error: %w", scrapeErr)
+				deltaTelem, deltaSendFailed := diffCollectorTelemetry(baseline, lastSample)
+				accounted := computeAccounted(lastSample, deltaTelem, deltaSendFailed)
+				return lastSample, idleBatchWait, fmt.Errorf(
+					"collector pipeline drain aborted on non-retryable metrics scrape error (submitted=%d, accounted=%d, acked=%d, rejected=%d, quarantined=%d, send_failed=%d, queue_size=%d, inflight=%d): %w",
+					expectedSubmitted, accounted,
+					deltaTelem.AcknowledgedRows, deltaTelem.RejectedRows, deltaTelem.QuarantinedRows,
+					deltaSendFailed, lastSample.QueueSize, lastSample.InflightRequests, scrapeErr,
+				)
 			}
 			lastScrape = scrapeErr
 			stableTicks = 0
@@ -2706,8 +2845,15 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 					break waitActivity
 				}
 			case <-pollTicker.C:
-				if s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID); err == nil && hasCollectorExporterActivity(s) {
+				s, err := scrapeCollectorMetrics(warmCtx, h.metricsHTTP, metricsAddr, h.signal, h.exporterID)
+				if err == nil && hasCollectorExporterActivity(s) {
 					break waitActivity
+				}
+				if isNonRetryableScrapeError(err) {
+					if warmCtx.Err() == nil {
+						h.markWarmBaselineUnavailable(targetGen, doneCh, true, true)
+					}
+					return
 				}
 			}
 		}
@@ -2758,6 +2904,9 @@ func (h *collectorRuntimeHandle) runWarmRebaseline(
 		}
 		if sErr == nil && hasCollectorExporterActivity(sample) && sample.InflightRequests <= 0 && sample.QueueSize <= 0 {
 			quiescedActive = true
+			break
+		}
+		if isNonRetryableScrapeError(sErr) {
 			break
 		}
 		if !time.Now().Before(exportDeadline) {
