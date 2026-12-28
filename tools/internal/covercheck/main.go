@@ -22,7 +22,9 @@
 // appended to it as a Markdown table, whether or not the check passes.
 //
 // -profile (up to 64 MiB) and -gomod (up to 1 MiB) must name regular files (or
-// symlinks to regular files); pipes and FIFOs are rejected.
+// symlinks to regular files); /dev/stdin (including redirected regular files on
+// macOS, where stat and fstat report different device numbers), pipes, and FIFOs
+// are rejected. Pass regular file paths instead.
 package main
 
 import (
@@ -37,6 +39,8 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/internal/boundedfile"
 )
 
 const (
@@ -52,8 +56,9 @@ const usageText = `usage: covercheck -profile=FILE [-min=PERCENT] [-summary=FILE
 
 Fails when any PACKAGE ("." or "./path") covers less than -min percent of its
 statements in FILE, a profile written by go test -coverprofile.
--profile (up to 64 MiB) and -gomod (up to 1 MiB) must be regular files; pipes
-and FIFOs are not accepted.
+-profile (up to 64 MiB) and -gomod (up to 1 MiB) must name regular files (or
+symlinks to regular files); /dev/stdin (including redirected regular files on
+macOS), pipes, and FIFOs are not accepted. Pass regular file paths instead.
 `
 
 func main() {
@@ -140,9 +145,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "covercheck: %v\n", err)
 		return exitUsage
 	}
-	data, err := readBoundedRegularFile(opts.profile, maxCoverProfileBytes)
+	data, err := boundedfile.ReadRegularFile(opts.profile, maxCoverProfileBytes)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "covercheck: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "covercheck: %s: %v\n", opts.profile, err)
 		return exitUsage
 	}
 	byPkg, err := parseProfile(string(data), opts.profile)
@@ -255,9 +260,9 @@ func moduleRelativeDir(arg string) (string, error) {
 
 // readModulePath returns the module path declared in a go.mod file.
 func readModulePath(goMod string) (string, error) {
-	data, err := readBoundedRegularFile(goMod, maxGoModBytes)
+	data, err := boundedfile.ReadRegularFile(goMod, maxGoModBytes)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", goMod, err)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
@@ -443,68 +448,4 @@ func appendSummary(name string, minPercent float64, results []result) (err error
 	}()
 	_, err = io.WriteString(f, b.String())
 	return err
-}
-
-func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	return readBoundedRegularFileWithHooks(path, maxBytes, openRegularReadOnly, os.SameFile)
-}
-
-func readBoundedRegularFileWithHooks(
-	path string,
-	maxBytes int64,
-	openFn func(string) (*os.File, error),
-	sameFileFn func(os.FileInfo, os.FileInfo) bool,
-) ([]byte, error) {
-	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
-		return nil, fmt.Errorf("%s: invalid maximum file size %d", path, maxBytes)
-	}
-	if openFn == nil {
-		openFn = openRegularReadOnly
-	}
-	if sameFileFn == nil {
-		sameFileFn = os.SameFile
-	}
-	// Stat (not Lstat) so valid symlinks to regular files work in CI/workspace
-	// runs, while directories, FIFOs, and devices fail immediately before open.
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%s: path is a directory", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: path is not a regular file", path)
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("%s: file size %d exceeds maximum size of %d bytes", path, info.Size(), maxBytes)
-	}
-	// Prime lazy file-ID lookup on Windows (os.Stat uses GetFileAttributesEx
-	// and resolves volume/index on the first os.SameFile call) before opening.
-	if !sameFileFn(info, info) {
-		return nil, fmt.Errorf("%s: file changed or is not a regular file", path)
-	}
-	f, err := openFn(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	fInfo, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fInfo.Mode().IsRegular() || !sameFileFn(info, fInfo) {
-		return nil, fmt.Errorf("%s: file changed or is not a regular file", path)
-	}
-	if fInfo.Size() > maxBytes {
-		return nil, fmt.Errorf("%s: file size %d exceeds maximum size of %d bytes", path, fInfo.Size(), maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%s: content exceeds maximum size of %d bytes", path, maxBytes)
-	}
-	return data, nil
 }

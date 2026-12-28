@@ -5763,7 +5763,10 @@ func TestHasMultiDocumentYAMLMarkersUnicodeBOMAndTabDirectives(t *testing.T) {
 
 func TestPreEscapeConfmapExpanderMatchesUpstreamConfmap(t *testing.T) {
 	t.Parallel()
-	resolveUpstream := func(inlineRoot any, lookupEnv func(string) (string, bool)) (any, []string, error, error) {
+	resolveUpstream := func(
+		t *testing.T, inlineRoot any, lookupEnv func(string) (string, bool),
+	) (any, []string, error, error) {
+		t.Helper()
 		const rootURI = collectorInlineConfmapScheme + ":blocked_value_patterns"
 		rootFactory := confmap.NewProviderFactory(func(confmap.ProviderSettings) confmap.Provider {
 			return &inlineConfmapProvider{
@@ -5783,7 +5786,14 @@ func TestPreEscapeConfmapExpanderMatchesUpstreamConfmap(t *testing.T) {
 		if err != nil {
 			return nil, nil, err, nil
 		}
-		defer func() { _ = resolver.Shutdown(t.Context()) }()
+		defer func() {
+			t.Helper()
+			shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer shutCancel()
+			if shutErr := resolver.Shutdown(shutCtx); shutErr != nil {
+				t.Errorf("confmap resolver Shutdown: %v", shutErr)
+			}
+		}()
 		resolvedConf, err := resolver.Resolve(t.Context())
 		if err != nil {
 			return nil, nil, err, nil
@@ -5975,7 +5985,7 @@ func TestPreEscapeConfmapExpanderMatchesUpstreamConfmap(t *testing.T) {
 
 	for _, tc := range corpus {
 		t.Run(tc.name, func(t *testing.T) {
-			upVal, upStrings, upErr, upDecodeErr := resolveUpstream(tc.inlineRoot, lookup)
+			upVal, upStrings, upErr, upDecodeErr := resolveUpstream(t, tc.inlineRoot, lookup)
 			preExpanded, preErr := expandBlockedPatternsPreservingEscapedDollars(tc.inlineRoot, lookup)
 			if tc.wantErr {
 				if upErr == nil || preErr == nil {

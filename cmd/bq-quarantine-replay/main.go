@@ -88,7 +88,18 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		otlpProtocol      = fs.String("otlp-protocol", quarantinereplay.OTLPProtocolHTTP, "OTLP transport protocol for -otlp-endpoint: 'http' (binary protobuf over HTTP) or 'grpc' (OTLP/gRPC)")
 		batchSize         = fs.Int("batch-size", quarantinereplay.DefaultBatchSize, "Maximum contiguous same-signal records coalesced per export batch (1..10000)")
 		rateLimit         = fs.Float64("rate-limit", 0, "Maximum records replayed per second (0 means no limit)")
-		checkpointPath    = fs.String("checkpoint-file", "", "File that records the run's progress; a rerun with the same file, source, and filters resumes after the last handled record (or replays the cursor ingest_time BigQuery bucket across all row_fp groups at least once when a legacy, empty-key, or boundary-group-mutated cursor whose saved (canonical_row_key, group_count, prefix_sha256, group_sha256) no longer matches is rewound, while earlier ingest_time values stay excluded and later ingest_time values proceed normally)")
+		checkpointPath    = fs.String(
+			"checkpoint-file",
+			"",
+			"File that records the run's progress; a rerun with the same file, source, and filters "+
+				"resumes after the last handled record (or replays the cursor ingest_time BigQuery "+
+				"bucket across all row_fp groups at least once when a legacy, empty-key, or "+
+				"boundary-group-mutated cursor whose saved (canonical_row_key, group_count, "+
+				"prefix_sha256, group_sha256) no longer matches is rewound, while earlier "+
+				"ingest_time values stay excluded and later ingest_time values proceed normally); "+
+				"existing checkpoint paths must be regular files of at most 64 MiB "+
+				"(symlinks, directories, FIFOs, and oversized files are refused)",
+		)
 	)
 	var (
 		otlpCAFile      = fs.String("otlp-ca-file", "", "PEM bundle of CA certificates that verifies a TLS -otlp-endpoint (https:// or gRPC host:port) instead of the system roots")

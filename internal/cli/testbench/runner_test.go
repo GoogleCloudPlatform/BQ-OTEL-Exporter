@@ -3016,7 +3016,7 @@ func TestRunBQFakeLostAckDetectsReplayAndDoesNotDoubleBytes(t *testing.T) {
 
 	paceHook := func(_, seq int) {
 		if seq == 1 {
-			time.Sleep(200 * time.Millisecond)
+			waitTestbenchDelay(ctx, 200*time.Millisecond)
 		}
 	}
 
@@ -3961,7 +3961,7 @@ func TestRunInProcessPrebuiltMemoryBoundedAndPreallocatedBeforeBaseline(t *testi
 			perWorker[workerID] = ids
 		}(w)
 	}
-	wg.Wait()
+	awaitTestbenchWaitGroup(t, &wg, 10*time.Second, "32 concurrent log-stamping workers")
 	runtime.KeepAlive(slots32)
 
 	seenAll := make(map[string]struct{}, 32*400)

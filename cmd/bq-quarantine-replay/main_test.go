@@ -3885,3 +3885,27 @@ func TestCLIGCSFetcherLimitAndTimeoutFlags(t *testing.T) {
 		}
 	})
 }
+
+func TestCLICheckpointFlagHelpDocumentsConstraints(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-help"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("-help exit code = %d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	helpText := stderr.String()
+	const flagHeader = "  -checkpoint-file"
+	idx := strings.Index(helpText, flagHeader)
+	if idx < 0 {
+		t.Fatalf("-help output missing %q:\n%s", flagHeader, helpText)
+	}
+	rest := helpText[idx+len(flagHeader):]
+	if next := strings.Index(rest, "\n  -"); next >= 0 {
+		rest = rest[:next]
+	}
+	stanza := flagHeader + rest
+	for _, want := range []string{"regular files", "64 MiB", "symlinks", "directories", "FIFOs"} {
+		if !strings.Contains(stanza, want) {
+			t.Errorf("-checkpoint-file help stanza missing %q:\n%s", want, stanza)
+		}
+	}
+}

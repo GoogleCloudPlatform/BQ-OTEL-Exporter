@@ -1,0 +1,94 @@
+// Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+// Package boundedfile reads bounded regular files safely for repository CLI
+// tools.
+//
+// ReadRegularFile follows symlinks to regular files while rejecting
+// directories, /dev/stdin (including redirected regular files on macOS, where
+// stat and fstat report different device numbers), pipes, FIFOs, and device
+// nodes before opening. After opening, it re-verifies regular-file mode,
+// identity, and size against the opened file descriptor and caps reads to
+// maxBytes bytes.
+package boundedfile
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+)
+
+const (
+	errNotRegularFile = "path is not a regular file; pass a regular file path instead of /dev/stdin, a pipe, or a FIFO"
+	errFileChanged    = "file changed or is not a regular file; pass a regular file path instead of /dev/stdin, a pipe, or a FIFO"
+)
+
+// ReadRegularFile reads a regular file (or symlink to one) up to maxBytes
+// bytes. It rejects directories, non-regular paths such as /dev/stdin, pipes,
+// and FIFOs, files replaced between Stat and Open, and files whose size or
+// content exceeds maxBytes.
+func ReadRegularFile(path string, maxBytes int64) ([]byte, error) {
+	return readRegularFileWithHooks(path, maxBytes, openRegularReadOnly, os.SameFile)
+}
+
+func readRegularFileWithHooks(
+	path string,
+	maxBytes int64,
+	openFn func(string) (*os.File, error),
+	sameFileFn func(os.FileInfo, os.FileInfo) bool,
+) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return nil, fmt.Errorf("invalid maximum file size %d", maxBytes)
+	}
+	if openFn == nil {
+		openFn = openRegularReadOnly
+	}
+	if sameFileFn == nil {
+		sameFileFn = os.SameFile
+	}
+	// Stat (not Lstat) so valid symlinks to regular files work in CI/workspace
+	// runs, while directories, FIFOs, and devices fail immediately before open.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New(errNotRegularFile)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)
+	}
+	// Prime lazy file-ID lookup on Windows (os.Stat uses GetFileAttributesEx
+	// and resolves volume/index on the first os.SameFile call) before opening.
+	if !sameFileFn(info, info) {
+		return nil, errors.New(errFileChanged)
+	}
+	f, err := openFn(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() || !sameFileFn(info, fInfo) {
+		return nil, errors.New(errFileChanged)
+	}
+	if fInfo.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)
+	}
+	return data, nil
+}
