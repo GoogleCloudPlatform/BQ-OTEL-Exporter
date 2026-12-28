@@ -413,33 +413,43 @@ func (c *Config) resolveAndValidate(scopes []string) (*resolvedConfig, error) {
 	return &res, nil
 }
 
-func readBoundedCredentialsFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+const credentialsFlagReadErrPrefix = "reading -credentials-file"
+
+func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading -credentials-file %q: %w", path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s %q: content exceeds maximum size of %d bytes",
+			credentialsFlagReadErrPrefix, path, maxBytes)
+	}
+	return data, nil
+}
+
+func readBoundedCredentialsFile(path string) ([]byte, error) {
+	return readBoundedCredentialsFileWithOpen(path, os.Open)
+}
+
+func readBoundedCredentialsFileWithOpen(path string, openFn func(string) (*os.File, error)) ([]byte, error) {
+	f, err := openFn(path)
+	if err != nil {
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("reading -credentials-file %q: %w", path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFlagReadErrPrefix, path, err)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("reading -credentials-file %q: path is a directory", path)
+		return nil, fmt.Errorf("%s %q: path is a directory", credentialsFlagReadErrPrefix, path)
 	}
 	if info.Size() > maxCredentialsFileBytes {
-		return nil, fmt.Errorf("reading -credentials-file %q: file size %d exceeds maximum size of %d bytes",
-			path, info.Size(), maxCredentialsFileBytes)
+		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+			credentialsFlagReadErrPrefix, path, info.Size(), maxCredentialsFileBytes)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxCredentialsFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("reading -credentials-file %q: %w", path, err)
-	}
-	if int64(len(data)) > maxCredentialsFileBytes {
-		return nil, fmt.Errorf("reading -credentials-file %q: content exceeds maximum size of %d bytes",
-			path, maxCredentialsFileBytes)
-	}
-	return data, nil
+	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }
 
 func extractNestedSourceUniverse(raw json.RawMessage, path string, depth int) (string, error) {

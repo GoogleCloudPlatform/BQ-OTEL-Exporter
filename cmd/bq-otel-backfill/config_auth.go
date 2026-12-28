@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -264,24 +263,12 @@ func resolveAndMergeUniverseDomain(
 	return nil
 }
 
-// wrapCredentialsReadError avoids duplicating path when err already wraps an
-// *fs.PathError (aliased as *os.PathError) carrying the same path, while
-// retaining the requested path for path-less or mismatched-path errors.
-func wrapCredentialsReadError(path string, err error) error {
-	if err == nil {
-		return nil
-	}
-	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && pathErr.Path == path {
-		return fmt.Errorf("reading credentials file: %w", err)
-	}
-	return fmt.Errorf("reading credentials file %q: %w", path, err)
-}
+const credentialsFileReadErrPrefix = "reading credentials file"
 
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, wrapCredentialsReadError(path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, fmt.Errorf("reading credentials file %q: content exceeds maximum size of %d bytes",
@@ -301,7 +288,7 @@ func readBoundedCredentialsFileWithHooks(
 ) ([]byte, error) {
 	info, err := statFn(path)
 	if err != nil {
-		return nil, wrapCredentialsReadError(path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)
@@ -312,12 +299,12 @@ func readBoundedCredentialsFileWithHooks(
 	}
 	f, err := openFn(path)
 	if err != nil {
-		return nil, wrapCredentialsReadError(path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, wrapCredentialsReadError(path, err)
+		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)

@@ -17,6 +17,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -2163,6 +2164,193 @@ func TestCliauthTestWaitGroupBounded(t *testing.T) {
 		}
 		if ok {
 			t.Fatal("cliauthTestWaitGroupWithTimeout = true, want false on timeout")
+		}
+	})
+}
+
+type failingCliauthCredentialsReader struct {
+	err error
+}
+
+func (r failingCliauthCredentialsReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
+	t.Parallel()
+
+	t.Run("open_io_errors", func(t *testing.T) {
+		t.Parallel()
+		absent := filepath.Join(t.TempDir(), "absent.json")
+
+		_, err := readBoundedCredentialsFile(absent)
+		if err == nil {
+			t.Fatal("readBoundedCredentialsFile(absent) = nil, want error")
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("readBoundedCredentialsFile(absent) = %v, want fs.ErrNotExist", err)
+		}
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != absent {
+			t.Fatalf("readBoundedCredentialsFile(absent) PathError = %v, want path %q", pathErr, absent)
+		}
+		if strings.Count(err.Error(), absent) != 1 {
+			t.Fatalf("readBoundedCredentialsFile(absent) = %q, want path once", err.Error())
+		}
+		if strings.Contains(err.Error(), fmt.Sprintf("reading -credentials-file %q:", absent)) {
+			t.Fatalf("readBoundedCredentialsFile(absent) = %q, must not duplicate path", err.Error())
+		}
+		if !strings.HasPrefix(err.Error(), "reading -credentials-file: ") {
+			t.Fatalf("readBoundedCredentialsFile(absent) = %q, want prefix %q", err.Error(), "reading -credentials-file: ")
+		}
+
+		other := &fs.PathError{Op: "open", Path: "/tmp/other.json", Err: fs.ErrPermission}
+		_, err = readBoundedCredentialsFileWithOpen(absent, func(string) (*os.File, error) { return nil, other })
+		wantOther := fmt.Sprintf("reading -credentials-file %q: %s", absent, other.Error())
+		if err == nil || err.Error() != wantOther {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(mismatched) = %v, want %q", err, wantOther)
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(mismatched) = %v, want fs.ErrPermission", err)
+		}
+
+		plainErr := errors.New("open fault")
+		_, err = readBoundedCredentialsFileWithOpen(absent, func(string) (*os.File, error) { return nil, plainErr })
+		wantPlain := fmt.Sprintf("reading -credentials-file %q: open fault", absent)
+		if err == nil || err.Error() != wantPlain {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(plain) = %v, want %q", err, wantPlain)
+		}
+		if !errors.Is(err, plainErr) {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(plain) = %v, want %v", err, plainErr)
+		}
+	})
+
+	t.Run("fstat_io_path_error", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "fstat-err.json")
+		if err := os.WriteFile(path, []byte(`{"type":"authorized_user"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := readBoundedCredentialsFileWithOpen(path, func(name string) (*os.File, error) {
+			f, openErr := os.Open(name)
+			if openErr != nil {
+				return nil, openErr
+			}
+			_ = f.Close()
+			return f, nil
+		})
+		if err == nil {
+			t.Fatal("readBoundedCredentialsFileWithOpen(closed f.Stat) = nil, want error")
+		}
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != path {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %v, want *fs.PathError with Path %q", err, path)
+		}
+		if strings.Count(err.Error(), path) != 1 {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, want path once", err.Error())
+		}
+		if strings.Contains(err.Error(), fmt.Sprintf("reading -credentials-file %q:", path)) {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, must not duplicate path", err.Error())
+		}
+		if !strings.HasPrefix(err.Error(), "reading -credentials-file: ") {
+			t.Fatalf("readBoundedCredentialsFileWithOpen(closed f.Stat) = %q, want prefix %q", err.Error(), "reading -credentials-file: ")
+		}
+	})
+
+	t.Run("read_io_and_content_limit_errors", func(t *testing.T) {
+		t.Parallel()
+		const path = "/tmp/read-err.json"
+
+		_, err := readBoundedCredentialsReader(
+			path,
+			failingCliauthCredentialsReader{err: &fs.PathError{Op: "read", Path: path, Err: fs.ErrClosed}},
+			maxCredentialsFileBytes,
+		)
+		if !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("readBoundedCredentialsReader(pathErr) = %v, want fs.ErrClosed", err)
+		}
+		if strings.Count(err.Error(), path) != 1 {
+			t.Fatalf("readBoundedCredentialsReader(pathErr) = %q, want path once", err.Error())
+		}
+		if !strings.HasPrefix(err.Error(), "reading -credentials-file: read ") {
+			t.Fatalf("readBoundedCredentialsReader(pathErr) = %q, want prefix %q", err.Error(), "reading -credentials-file: read ")
+		}
+
+		other := &fs.PathError{Op: "read", Path: "/tmp/other.json", Err: fs.ErrPermission}
+		_, err = readBoundedCredentialsReader(
+			path,
+			failingCliauthCredentialsReader{err: other},
+			maxCredentialsFileBytes,
+		)
+		wantOther := fmt.Sprintf("reading -credentials-file %q: %s", path, other.Error())
+		if err == nil || err.Error() != wantOther {
+			t.Fatalf("readBoundedCredentialsReader(other) = %v, want %q", err, wantOther)
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("readBoundedCredentialsReader(other) = %v, want fs.ErrPermission", err)
+		}
+
+		plainErr := errors.New("unexpected io fault")
+		_, err = readBoundedCredentialsReader(
+			path,
+			failingCliauthCredentialsReader{err: plainErr},
+			maxCredentialsFileBytes,
+		)
+		if !errors.Is(err, plainErr) {
+			t.Fatalf("readBoundedCredentialsReader(plainErr) = %v, want %v", err, plainErr)
+		}
+		wantPlain := fmt.Sprintf("reading -credentials-file %q: unexpected io fault", path)
+		if err.Error() != wantPlain {
+			t.Fatalf("readBoundedCredentialsReader(plainErr) = %q, want %q", err.Error(), wantPlain)
+		}
+
+		_, err = readBoundedCredentialsReader(path, strings.NewReader("0123456789"), 8)
+		wantLimit := fmt.Sprintf("reading -credentials-file %q: content exceeds maximum size of 8 bytes", path)
+		if err == nil || err.Error() != wantLimit {
+			t.Fatalf("readBoundedCredentialsReader(oversized) = %v, want %q", err, wantLimit)
+		}
+	})
+
+	t.Run("happy_path_and_validation_errors", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+
+		validPath := filepath.Join(dir, "valid.json")
+		wantData := []byte(`{"type":"authorized_user"}`)
+		if err := os.WriteFile(validPath, wantData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readBoundedCredentialsFile(validPath)
+		if err != nil || string(got) != string(wantData) {
+			t.Fatalf("readBoundedCredentialsFile(valid) = %q, %v; want %q", string(got), err, string(wantData))
+		}
+
+		_, err = readBoundedCredentialsFile(dir)
+		wantDirErr := fmt.Sprintf("reading -credentials-file %q: path is a directory", dir)
+		if err == nil || err.Error() != wantDirErr {
+			t.Fatalf("readBoundedCredentialsFile(dir) = %v, want %q", err, wantDirErr)
+		}
+
+		bigPath := filepath.Join(dir, "big.json")
+		f, err := os.Create(bigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(maxCredentialsFileBytes + 1); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_, err = readBoundedCredentialsFile(bigPath)
+		wantBigErr := fmt.Sprintf(
+			"reading -credentials-file %q: file size %d exceeds maximum size of %d bytes",
+			bigPath, maxCredentialsFileBytes+1, maxCredentialsFileBytes,
+		)
+		if err == nil || err.Error() != wantBigErr {
+			t.Fatalf("readBoundedCredentialsFile(big) = %v, want %q", err, wantBigErr)
 		}
 	})
 }

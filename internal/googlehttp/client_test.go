@@ -3344,50 +3344,107 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 	})
 
 	t.Run("real_io_path_error_deduplicates_matching_path_only", func(t *testing.T) {
-		t.Run("wrapCredentialsReadError_helper", func(t *testing.T) {
+		t.Run("WrapCredentialsReadError_helper", func(t *testing.T) {
 			const target = "/tmp/adc.json"
+			const prefix = "reading credentials file"
+
+			if got := WrapCredentialsReadError(prefix, target, nil); got != nil {
+				t.Fatalf("WrapCredentialsReadError(prefix, nil) = %v, want nil", got)
+			}
+			if got := WrapCredentialsReadError("", target, nil); got != nil {
+				t.Fatalf("WrapCredentialsReadError(empty prefix, nil) = %v, want nil", got)
+			}
+
 			same := &fs.PathError{Op: "open", Path: target, Err: fs.ErrPermission}
-			gotSame := wrapCredentialsReadError(target, same)
-			if gotSame.Error() != "reading credentials file: "+same.Error() {
-				t.Fatalf("wrapCredentialsReadError(same) = %q, want %q", gotSame.Error(), "reading credentials file: "+same.Error())
+			gotSame := WrapCredentialsReadError(prefix, target, same)
+			if gotSame.Error() != prefix+": "+same.Error() {
+				t.Fatalf("WrapCredentialsReadError(same) = %q, want %q", gotSame.Error(), prefix+": "+same.Error())
 			}
 			if strings.Count(gotSame.Error(), target) != 1 {
-				t.Fatalf("wrapCredentialsReadError(same) = %q, want path once", gotSame.Error())
+				t.Fatalf("WrapCredentialsReadError(same) = %q, want path once", gotSame.Error())
 			}
 			if !errors.Is(gotSame, fs.ErrPermission) {
-				t.Fatalf("wrapCredentialsReadError(same) = %v, want fs.ErrPermission", gotSame)
+				t.Fatalf("WrapCredentialsReadError(same) = %v, want fs.ErrPermission", gotSame)
+			}
+			var gotPathErr *fs.PathError
+			if !errors.As(gotSame, &gotPathErr) || gotPathErr.Path != target {
+				t.Fatalf("WrapCredentialsReadError(same) PathError = %v, want path %q", gotPathErr, target)
+			}
+
+			gotSameCustom := WrapCredentialsReadError("reading -credentials-file", target, same)
+			if gotSameCustom.Error() != "reading -credentials-file: "+same.Error() {
+				t.Fatalf("WrapCredentialsReadError(custom, same) = %q, want %q", gotSameCustom.Error(), "reading -credentials-file: "+same.Error())
+			}
+			if !errors.Is(gotSameCustom, fs.ErrPermission) {
+				t.Fatalf("WrapCredentialsReadError(custom, same) = %v, want fs.ErrPermission", gotSameCustom)
+			}
+
+			gotSameEmpty := WrapCredentialsReadError("", target, same)
+			if gotSameEmpty.Error() != same.Error() {
+				t.Fatalf("WrapCredentialsReadError(empty, same) = %q, want %q", gotSameEmpty.Error(), same.Error())
+			}
+			if !errors.Is(gotSameEmpty, fs.ErrPermission) {
+				t.Fatalf("WrapCredentialsReadError(empty, same) = %v, want fs.ErrPermission", gotSameEmpty)
 			}
 
 			wrappedSame := fmt.Errorf("io layer: %w", same)
-			gotWrappedSame := wrapCredentialsReadError(target, wrappedSame)
-			if gotWrappedSame.Error() != "reading credentials file: "+wrappedSame.Error() {
-				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want %q", gotWrappedSame.Error(), "reading credentials file: "+wrappedSame.Error())
+			gotWrappedSame := WrapCredentialsReadError(prefix, target, wrappedSame)
+			if gotWrappedSame.Error() != prefix+": "+wrappedSame.Error() {
+				t.Fatalf("WrapCredentialsReadError(wrappedSame) = %q, want %q", gotWrappedSame.Error(), prefix+": "+wrappedSame.Error())
 			}
 			if strings.Count(gotWrappedSame.Error(), target) != 1 {
-				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want path once", gotWrappedSame.Error())
+				t.Fatalf("WrapCredentialsReadError(wrappedSame) = %q, want path once", gotWrappedSame.Error())
 			}
 			if !errors.Is(gotWrappedSame, fs.ErrPermission) {
-				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %v, want fs.ErrPermission", gotWrappedSame)
+				t.Fatalf("WrapCredentialsReadError(wrappedSame) = %v, want fs.ErrPermission", gotWrappedSame)
 			}
 
 			other := &fs.PathError{Op: "open", Path: "/tmp/other.json", Err: fs.ErrNotExist}
-			gotOther := wrapCredentialsReadError(target, other)
-			wantOther := fmt.Sprintf("reading credentials file %q: %s", target, other.Error())
+			gotOther := WrapCredentialsReadError(prefix, target, other)
+			wantOther := fmt.Sprintf("%s %q: %s", prefix, target, other.Error())
 			if gotOther.Error() != wantOther {
-				t.Fatalf("wrapCredentialsReadError(other) = %q, want %q", gotOther.Error(), wantOther)
+				t.Fatalf("WrapCredentialsReadError(other) = %q, want %q", gotOther.Error(), wantOther)
 			}
 			if !errors.Is(gotOther, fs.ErrNotExist) {
-				t.Fatalf("wrapCredentialsReadError(other) = %v, want fs.ErrNotExist", gotOther)
+				t.Fatalf("WrapCredentialsReadError(other) = %v, want fs.ErrNotExist", gotOther)
+			}
+
+			gotOtherEmpty := WrapCredentialsReadError("", target, other)
+			wantOtherEmpty := fmt.Sprintf("%q: %s", target, other.Error())
+			if gotOtherEmpty.Error() != wantOtherEmpty {
+				t.Fatalf("WrapCredentialsReadError(empty, other) = %q, want %q", gotOtherEmpty.Error(), wantOtherEmpty)
+			}
+			if !errors.Is(gotOtherEmpty, fs.ErrNotExist) {
+				t.Fatalf("WrapCredentialsReadError(empty, other) = %v, want fs.ErrNotExist", gotOtherEmpty)
+			}
+
+			wrappedOther := fmt.Errorf("io layer: %w", other)
+			gotWrappedOther := WrapCredentialsReadError(prefix, target, wrappedOther)
+			wantWrappedOther := fmt.Sprintf("%s %q: %s", prefix, target, wrappedOther.Error())
+			if gotWrappedOther.Error() != wantWrappedOther {
+				t.Fatalf("WrapCredentialsReadError(wrappedOther) = %q, want %q", gotWrappedOther.Error(), wantWrappedOther)
+			}
+			if !errors.Is(gotWrappedOther, wrappedOther) || !errors.Is(gotWrappedOther, fs.ErrNotExist) {
+				t.Fatalf("WrapCredentialsReadError(wrappedOther) = %v, want wrappedOther and fs.ErrNotExist", gotWrappedOther)
 			}
 
 			plain := errors.New("short read")
-			gotPlain := wrapCredentialsReadError(target, plain)
-			wantPlain := fmt.Sprintf("reading credentials file %q: short read", target)
+			gotPlain := WrapCredentialsReadError(prefix, target, plain)
+			wantPlain := fmt.Sprintf("%s %q: short read", prefix, target)
 			if gotPlain.Error() != wantPlain {
-				t.Fatalf("wrapCredentialsReadError(plain) = %q, want %q", gotPlain.Error(), wantPlain)
+				t.Fatalf("WrapCredentialsReadError(plain) = %q, want %q", gotPlain.Error(), wantPlain)
 			}
 			if !errors.Is(gotPlain, plain) {
-				t.Fatalf("wrapCredentialsReadError(plain) = %v, want %v", gotPlain, plain)
+				t.Fatalf("WrapCredentialsReadError(plain) = %v, want %v", gotPlain, plain)
+			}
+
+			gotPlainEmpty := WrapCredentialsReadError("", target, plain)
+			wantPlainEmpty := fmt.Sprintf("%q: short read", target)
+			if gotPlainEmpty.Error() != wantPlainEmpty {
+				t.Fatalf("WrapCredentialsReadError(empty, plain) = %q, want %q", gotPlainEmpty.Error(), wantPlainEmpty)
+			}
+			if !errors.Is(gotPlainEmpty, plain) {
+				t.Fatalf("WrapCredentialsReadError(empty, plain) = %v, want %v", gotPlainEmpty, plain)
 			}
 		})
 
