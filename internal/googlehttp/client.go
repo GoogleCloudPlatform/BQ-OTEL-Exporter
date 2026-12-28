@@ -330,10 +330,21 @@ func credentialsPathError(op, path string, err error) error {
 	})
 }
 
+// wrapCredentialsReadError avoids duplicating path when err already wraps an
+// *fs.PathError carrying the same path, while retaining the requested path for
+// path-less or mismatched-path errors.
+func wrapCredentialsReadError(path string, err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == path {
+		return fmt.Errorf("reading credentials file: %w", err)
+	}
+	return fmt.Errorf("reading credentials file %q: %w", path, err)
+}
+
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, wrapCredentialsReadError(path, err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, credentialsPathError(
@@ -348,7 +359,7 @@ func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]b
 func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, bool, error) {
 	info, err := statCredentialsFile(path)
 	if err != nil {
-		wrapped := fmt.Errorf("reading credentials file %q: %w", path, err)
+		wrapped := wrapCredentialsReadError(path, err)
 		if attempt == 0 {
 			return nil, false, &credentialsStatError{err: wrapped}
 		}
@@ -372,12 +383,12 @@ func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, bool, 
 	}
 	f, err := openCredentialsFile(path)
 	if err != nil {
-		return nil, false, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, false, wrapCredentialsReadError(path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, false, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, false, wrapCredentialsReadError(path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
 		return nil, false, credentialsPathError("open", path, errors.New("path is not a regular file"))

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math/big"
@@ -2875,15 +2876,24 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		}
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
 
+		origStat := statCredentialsFile
 		origOpen := openCredentialsFile
 		origSame := sameCredentialsFile
 		t.Cleanup(func() {
+			statCredentialsFile = origStat
 			openCredentialsFile = origOpen
 			sameCredentialsFile = origSame
 		})
 
+		var statCalls atomic.Int32
+		var sameCalls atomic.Int32
 		var openCalls atomic.Int32
+		statCredentialsFile = func(name string) (fs.FileInfo, error) {
+			statCalls.Add(1)
+			return origStat(name)
+		}
 		sameCredentialsFile = func(fs.FileInfo, fs.FileInfo) bool {
+			sameCalls.Add(1)
 			return false
 		}
 		openCredentialsFile = func(name string) (*os.File, error) {
@@ -2898,6 +2908,12 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		assertCredentialsPathError(t, err, "open", path)
 		if !errors.Is(err, errCredentialsFileChanged) {
 			t.Fatalf("QuotaProjectID(prime failed) error = %v, want errCredentialsFileChanged", err)
+		}
+		if got := statCalls.Load(); got != 1 {
+			t.Fatalf("statCredentialsFile calls = %d, want 1 when pre-open priming fails", got)
+		}
+		if got := sameCalls.Load(); got != 1 {
+			t.Fatalf("sameCredentialsFile calls = %d, want 1 when pre-open priming fails", got)
 		}
 		if got := openCalls.Load(); got != 0 {
 			t.Fatalf("openCredentialsFile calls = %d, want 0 when pre-open priming fails", got)
@@ -3325,5 +3341,173 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 				detectCalls.Load(),
 			)
 		}
+	})
+
+	t.Run("real_io_path_error_deduplicates_matching_path_only", func(t *testing.T) {
+		t.Run("wrapCredentialsReadError_helper", func(t *testing.T) {
+			const target = "/tmp/adc.json"
+			same := &fs.PathError{Op: "open", Path: target, Err: fs.ErrPermission}
+			gotSame := wrapCredentialsReadError(target, same)
+			if gotSame.Error() != "reading credentials file: "+same.Error() {
+				t.Fatalf("wrapCredentialsReadError(same) = %q, want %q", gotSame.Error(), "reading credentials file: "+same.Error())
+			}
+			if strings.Count(gotSame.Error(), target) != 1 {
+				t.Fatalf("wrapCredentialsReadError(same) = %q, want path once", gotSame.Error())
+			}
+			if !errors.Is(gotSame, fs.ErrPermission) {
+				t.Fatalf("wrapCredentialsReadError(same) = %v, want fs.ErrPermission", gotSame)
+			}
+
+			wrappedSame := fmt.Errorf("io layer: %w", same)
+			gotWrappedSame := wrapCredentialsReadError(target, wrappedSame)
+			if gotWrappedSame.Error() != "reading credentials file: "+wrappedSame.Error() {
+				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want %q", gotWrappedSame.Error(), "reading credentials file: "+wrappedSame.Error())
+			}
+			if strings.Count(gotWrappedSame.Error(), target) != 1 {
+				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want path once", gotWrappedSame.Error())
+			}
+			if !errors.Is(gotWrappedSame, fs.ErrPermission) {
+				t.Fatalf("wrapCredentialsReadError(wrappedSame) = %v, want fs.ErrPermission", gotWrappedSame)
+			}
+
+			other := &fs.PathError{Op: "open", Path: "/tmp/other.json", Err: fs.ErrNotExist}
+			gotOther := wrapCredentialsReadError(target, other)
+			wantOther := fmt.Sprintf("reading credentials file %q: %s", target, other.Error())
+			if gotOther.Error() != wantOther {
+				t.Fatalf("wrapCredentialsReadError(other) = %q, want %q", gotOther.Error(), wantOther)
+			}
+			if !errors.Is(gotOther, fs.ErrNotExist) {
+				t.Fatalf("wrapCredentialsReadError(other) = %v, want fs.ErrNotExist", gotOther)
+			}
+
+			plain := errors.New("short read")
+			gotPlain := wrapCredentialsReadError(target, plain)
+			wantPlain := fmt.Sprintf("reading credentials file %q: short read", target)
+			if gotPlain.Error() != wantPlain {
+				t.Fatalf("wrapCredentialsReadError(plain) = %q, want %q", gotPlain.Error(), wantPlain)
+			}
+			if !errors.Is(gotPlain, plain) {
+				t.Fatalf("wrapCredentialsReadError(plain) = %v, want %v", gotPlain, plain)
+			}
+		})
+
+		t.Run("stat_io_path_error", func(t *testing.T) {
+			isolateBoundsADC(t)
+			stubBoundsDetectDefault(t)
+			path := filepath.Join(t.TempDir(), "stat-err.json")
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+			origStat := statCredentialsFile
+			t.Cleanup(func() { statCredentialsFile = origStat })
+			statCredentialsFile = func(name string) (fs.FileInfo, error) {
+				return nil, &os.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+			}
+
+			_, err := loadQuotaProject(t)
+			if !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("QuotaProjectID(stat err) = %v, want fs.ErrPermission", err)
+			}
+			if strings.Count(err.Error(), path) != 1 {
+				t.Fatalf("QuotaProjectID(stat err) = %q, want path once", err.Error())
+			}
+			if !strings.HasPrefix(err.Error(), "reading credentials file: stat ") {
+				t.Fatalf("QuotaProjectID(stat err) = %q, want prefix %q", err.Error(), "reading credentials file: stat ")
+			}
+		})
+
+		t.Run("open_io_path_error", func(t *testing.T) {
+			isolateBoundsADC(t)
+			stubBoundsDetectDefault(t)
+			path := filepath.Join(t.TempDir(), "open-err.json")
+			if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+			origOpen := openCredentialsFile
+			t.Cleanup(func() { openCredentialsFile = origOpen })
+			openCredentialsFile = func(name string) (*os.File, error) {
+				return nil, &os.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+			}
+
+			_, err := loadQuotaProject(t)
+			if !errors.Is(err, fs.ErrPermission) {
+				t.Fatalf("QuotaProjectID(open err) = %v, want fs.ErrPermission", err)
+			}
+			if strings.Count(err.Error(), path) != 1 {
+				t.Fatalf("QuotaProjectID(open err) = %q, want path once", err.Error())
+			}
+			if !strings.HasPrefix(err.Error(), "reading credentials file: open ") {
+				t.Fatalf("QuotaProjectID(open err) = %q, want prefix %q", err.Error(), "reading credentials file: open ")
+			}
+		})
+
+		t.Run("fstat_io_path_error", func(t *testing.T) {
+			isolateBoundsADC(t)
+			stubBoundsDetectDefault(t)
+			path := filepath.Join(t.TempDir(), "fstat-err.json")
+			if err := os.WriteFile(path, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+			origOpen := openCredentialsFile
+			t.Cleanup(func() { openCredentialsFile = origOpen })
+			openCredentialsFile = func(name string) (*os.File, error) {
+				f, err := origOpen(name)
+				if err != nil {
+					return nil, err
+				}
+				_ = f.Close()
+				return f, nil
+			}
+
+			_, err := loadQuotaProject(t)
+			if err == nil {
+				t.Fatal("QuotaProjectID(f.Stat on closed file) = nil, want error")
+			}
+			var pathErr *fs.PathError
+			if !errors.As(err, &pathErr) || pathErr.Path != path {
+				t.Fatalf("QuotaProjectID(f.Stat err) = %v, want *fs.PathError with Path %q", err, path)
+			}
+			if strings.Count(err.Error(), path) != 1 {
+				t.Fatalf("QuotaProjectID(f.Stat err) = %q, want path once", err.Error())
+			}
+			if strings.Contains(err.Error(), fmt.Sprintf("reading credentials file %q:", path)) {
+				t.Fatalf("QuotaProjectID(f.Stat err) = %q, must not duplicate path", err.Error())
+			}
+		})
+
+		t.Run("read_io_path_and_plain_errors", func(t *testing.T) {
+			const path = "/tmp/read-err.json"
+			_, err := readBoundedCredentialsReader(
+				path,
+				&countingCredentialsReader{err: &fs.PathError{Op: "read", Path: path, Err: fs.ErrClosed}},
+				maxCredentialsFileBytes,
+			)
+			if !errors.Is(err, fs.ErrClosed) {
+				t.Fatalf("readBoundedCredentialsReader(pathErr) = %v, want fs.ErrClosed", err)
+			}
+			if strings.Count(err.Error(), path) != 1 {
+				t.Fatalf("readBoundedCredentialsReader(pathErr) = %q, want path once", err.Error())
+			}
+			if !strings.HasPrefix(err.Error(), "reading credentials file: read ") {
+				t.Fatalf("readBoundedCredentialsReader(pathErr) = %q, want prefix %q", err.Error(), "reading credentials file: read ")
+			}
+
+			plainErr := errors.New("unexpected io fault")
+			_, err = readBoundedCredentialsReader(
+				path,
+				&countingCredentialsReader{err: plainErr},
+				maxCredentialsFileBytes,
+			)
+			if !errors.Is(err, plainErr) {
+				t.Fatalf("readBoundedCredentialsReader(plainErr) = %v, want %v", err, plainErr)
+			}
+			wantPlain := fmt.Sprintf("reading credentials file %q: unexpected io fault", path)
+			if err.Error() != wantPlain {
+				t.Fatalf("readBoundedCredentialsReader(plainErr) = %q, want %q", err.Error(), wantPlain)
+			}
+		})
 	})
 }

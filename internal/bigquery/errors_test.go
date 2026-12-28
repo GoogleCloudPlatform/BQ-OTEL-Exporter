@@ -568,6 +568,40 @@ func TestClassifyClientErrorGoogleHTTPCredentialsBounds(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("credentials_file_changed_while_opening", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rotated-adc.json")
+		fileChangedErr := fmt.Errorf("reading credentials file: %w", &fs.PathError{
+			Op:   "open",
+			Path: path,
+			Err:  errors.New("file changed while opening"),
+		})
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "direct", err: fileChangedErr},
+			{
+				name: "url_error_wrapped",
+				err: &url.Error{
+					Op:  "Post",
+					URL: "https://oauth2.googleapis.com/token",
+					Err: fileChangedErr,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ClassifyClientError(tc.err)
+				if got != want {
+					t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, want)
+				}
+				var pathErr *fs.PathError
+				if !errors.As(tc.err, &pathErr) || pathErr == nil || pathErr.Path != path {
+					t.Fatalf("err = %v, want *fs.PathError with Path %q", tc.err, path)
+				}
+			})
+		}
+	})
 }
 
 func contains(s, sub string) bool {

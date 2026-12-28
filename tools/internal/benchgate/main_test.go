@@ -882,7 +882,9 @@ func TestBenchgateBoundedRegularFileReads(t *testing.T) {
 		code := run([]string{"-input=" + absent}, &stdout, &stderr)
 		assert.Equal(t, exitErr, code)
 		assert.Empty(t, stdout.String())
-		assert.Contains(t, stderr.String(), "benchgate: reading ")
+		assert.Contains(t, stderr.String(), "benchgate: ")
+		assert.NotContains(t, stderr.String(), "benchgate: reading ")
+		assert.NotContains(t, stderr.String(), "benchgate: "+absent+":")
 		assert.Equal(t, 1, strings.Count(stderr.String(), absent), "stderr=%s", stderr.String())
 	})
 
@@ -893,6 +895,7 @@ func TestBenchgateBoundedRegularFileReads(t *testing.T) {
 		matching := &os.PathError{Op: "stat", Path: target, Err: os.ErrNotExist}
 		gotMatching := formatReadFileError(target, matching)
 		assert.Equal(t, matching, gotMatching)
+		assert.NotContains(t, gotMatching.Error(), "reading ")
 		assert.Equal(t, 1, strings.Count(gotMatching.Error(), target))
 
 		wrappedMatching := fmt.Errorf(
@@ -901,17 +904,23 @@ func TestBenchgateBoundedRegularFileReads(t *testing.T) {
 		)
 		gotWrapped := formatReadFileError(target, wrappedMatching)
 		assert.Equal(t, wrappedMatching, gotWrapped)
+		assert.NotContains(t, gotWrapped.Error(), "reading ")
 		assert.Equal(t, 1, strings.Count(gotWrapped.Error(), target))
 
 		mismatched := &os.PathError{Op: "open", Path: "/tmp/other.csv", Err: os.ErrPermission}
 		gotMismatched := formatReadFileError(target, mismatched)
 		assert.ErrorIs(t, gotMismatched, mismatched)
-		assert.Contains(t, gotMismatched.Error(), target+": open /tmp/other.csv:")
+		assert.Equal(t, "reading "+target+": "+mismatched.Error(), gotMismatched.Error())
+
+		wrappedMismatched := fmt.Errorf("bounded read: %w", mismatched)
+		gotWrappedMismatched := formatReadFileError(target, wrappedMismatched)
+		assert.ErrorIs(t, gotWrappedMismatched, mismatched)
+		assert.Equal(t, "reading "+target+": "+wrappedMismatched.Error(), gotWrappedMismatched.Error())
 
 		plain := errors.New("path is a directory")
 		gotPlain := formatReadFileError(target, plain)
 		assert.ErrorIs(t, gotPlain, plain)
-		assert.Equal(t, target+": path is a directory", gotPlain.Error())
+		assert.Equal(t, "reading "+target+": path is a directory", gotPlain.Error())
 	})
 
 	t.Run("help_documents_regular_file_and_stdin_rejection", func(t *testing.T) {
