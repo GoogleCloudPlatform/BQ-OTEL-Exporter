@@ -4,17 +4,23 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/googlehttp"
 	"github.com/googleapis/gax-go/v2/apierror"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/googleapi"
@@ -496,6 +502,69 @@ func TestClassifyClientErrorHTTP3xxPermanent(t *testing.T) {
 			got := ClassifyClientError(tc.err)
 			if got != tc.want {
 				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyClientErrorGoogleHTTPCredentialsBounds(t *testing.T) {
+	want := Verdict{Class: Permanent, Owner: OwnerExporter, Label: LabelAuth}
+	const maxCredentialsBytes = 1 << 20
+
+	setupOversized := func(t *testing.T) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "oversized-adc.json")
+		if err := os.WriteFile(path, bytes.Repeat([]byte{' '}, maxCredentialsBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	cases := []struct {
+		name       string
+		makePath   func(t *testing.T) string
+		wantSubstr string
+	}{
+		{
+			name:       "directory_credentials_path",
+			makePath:   func(t *testing.T) string { return t.TempDir() },
+			wantSubstr: "not a regular file",
+		},
+		{
+			name:       "oversized_credentials_file",
+			makePath:   setupOversized,
+			wantSubstr: "exceeds maximum size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.makePath(t)
+			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+			t.Setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "")
+			t.Setenv("GOOGLE_API_CERTIFICATE_CONFIG", "")
+			t.Setenv("GCE_METADATA_HOST", "127.0.0.1:1")
+
+			creds, cleanup, err := googlehttp.Credentials(
+				credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/bigquery"}},
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("googlehttp.Credentials() unexpected init error: %v", err)
+			}
+			defer cleanup()
+
+			_, credErr := creds.QuotaProjectID(context.Background())
+			if credErr == nil || !contains(credErr.Error(), tc.wantSubstr) {
+				t.Fatalf("QuotaProjectID() error = %v, want substring %q", credErr, tc.wantSubstr)
+			}
+			got := ClassifyClientError(credErr)
+			if got != want {
+				t.Fatalf("ClassifyClientError(%v) = %+v, want %+v", credErr, got, want)
+			}
+			var pathErr *fs.PathError
+			if !errors.As(credErr, &pathErr) || pathErr == nil || pathErr.Path != path {
+				t.Fatalf("QuotaProjectID() error = %v, want *fs.PathError with Path %q", credErr, path)
 			}
 		})
 	}

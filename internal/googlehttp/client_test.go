@@ -2343,6 +2343,25 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		defer cleanup()
 		return creds.QuotaProjectID(context.Background())
 	}
+	assertCredentialsPathError := func(t *testing.T, err error, wantOp, wantPath string) {
+		t.Helper()
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr == nil {
+			t.Fatalf("error %v does not wrap *fs.PathError", err)
+		}
+		if pathErr.Op != wantOp || pathErr.Path != wantPath {
+			t.Fatalf(
+				"PathError = {Op:%q, Path:%q}, want {Op:%q, Path:%q}",
+				pathErr.Op, pathErr.Path, wantOp, wantPath,
+			)
+		}
+		if isMissingCredentialsPath(err) {
+			t.Fatalf("isMissingCredentialsPath(%v) = true, want false", err)
+		}
+		if got := strings.Count(err.Error(), wantPath); got != 1 {
+			t.Fatalf("error %q mentions path %q %d times, want 1", err.Error(), wantPath, got)
+		}
+	}
 
 	t.Run("exact_1mib_boundary_succeeds", func(t *testing.T) {
 		payload := newPaddedAuthorizedUserJSON(t, limitBytes)
@@ -2399,6 +2418,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 			t.Fatalf("QuotaProjectID() error = %v, want exceeds maximum size error", err)
 		}
+		assertCredentialsPathError(t, err, "open", path)
 		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
 			t.Fatalf("error leaked file content: %v", err)
 		}
@@ -2425,6 +2445,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
 			t.Fatalf("QuotaProjectID() error = %v, want exceeds maximum size error", err)
 		}
+		assertCredentialsPathError(t, err, "open", wellKnown)
 		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
 			t.Fatalf("error leaked file content: %v", err)
 		}
@@ -2440,12 +2461,14 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		isolateBoundsADC(t)
 		detectCalls := stubBoundsDetectDefault(t)
 		openCalls := countOpenCredentialsCalls(t)
-		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir())
+		dir := t.TempDir()
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", dir)
 
 		_, err := loadQuotaProject(t)
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
 		}
+		assertCredentialsPathError(t, err, "open", dir)
 		if got := openCalls.Load(); got != 0 {
 			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open non-regular rejection", got)
 		}
@@ -2466,6 +2489,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
 		}
+		assertCredentialsPathError(t, err, "open", wellKnown)
 		if got := openCalls.Load(); got != 0 {
 			t.Fatalf("openCredentialsFile calls = %d, want 0 for pre-open non-regular rejection", got)
 		}
@@ -2625,6 +2649,10 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
 			t.Fatalf("QuotaProjectID() error = %v, want file changed while opening error", err)
 		}
+		assertCredentialsPathError(t, err, "open", stated)
+		if !errors.Is(err, errCredentialsFileChanged) {
+			t.Fatalf("QuotaProjectID() error = %v, want errors.Is(_, errCredentialsFileChanged)", err)
+		}
 		if detectCalls.Load() != 0 {
 			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
 		}
@@ -2665,6 +2693,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 			!strings.Contains(err.Error(), "exceeds maximum size") {
 			t.Fatalf("QuotaProjectID() error = %v, want f.Stat file size exceeds maximum size error", err)
 		}
+		assertCredentialsPathError(t, err, "open", path)
 		if detectCalls.Load() != 0 {
 			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
 		}
@@ -2691,6 +2720,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 			t.Fatalf("QuotaProjectID() error = %v, want not a regular file error", err)
 		}
+		assertCredentialsPathError(t, err, "open", stated)
 		if detectCalls.Load() != 0 {
 			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
 		}
@@ -2743,6 +2773,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 				err,
 			)
 		}
+		assertCredentialsPathError(t, err, "read", "creds.json")
 		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
 			t.Fatalf("error leaked credential content: %v", err)
 		}
@@ -2825,6 +2856,10 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 				err,
 			)
 		}
+		assertCredentialsPathError(t, err, "open", path)
+		if !errors.Is(err, errCredentialsFileChanged) {
+			t.Fatalf("QuotaProjectID(lazy same-path replacement) error = %v, want errCredentialsFileChanged", err)
+		}
 		if detectCalls.Load() != 0 {
 			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
 		}
@@ -2859,6 +2894,10 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		_, err := loadQuotaProject(t)
 		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
 			t.Fatalf("QuotaProjectID(prime failed) error = %v, want file changed while opening error", err)
+		}
+		assertCredentialsPathError(t, err, "open", path)
+		if !errors.Is(err, errCredentialsFileChanged) {
+			t.Fatalf("QuotaProjectID(prime failed) error = %v, want errCredentialsFileChanged", err)
 		}
 		if got := openCalls.Load(); got != 0 {
 			t.Fatalf("openCredentialsFile calls = %d, want 0 when pre-open priming fails", got)
@@ -2915,6 +2954,7 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 				err,
 			)
 		}
+		assertCredentialsPathError(t, err, "read", path)
 		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
 			t.Fatalf("error leaked file content: %v", err)
 		}
@@ -3044,6 +3084,10 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		_, err := loadQuotaProject(t)
 		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
 			t.Fatalf("QuotaProjectID() error = %v, want file changed while opening error", err)
+		}
+		assertCredentialsPathError(t, err, "open", stated)
+		if !errors.Is(err, errCredentialsFileChanged) {
+			t.Fatalf("QuotaProjectID() error = %v, want errCredentialsFileChanged", err)
 		}
 		if statCalls.Load() != 2 {
 			t.Fatalf("statCredentialsFile calls = %d, want 2", statCalls.Load())

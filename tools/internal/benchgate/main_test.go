@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -872,6 +873,45 @@ func TestBenchgateBoundedRegularFileReads(t *testing.T) {
 		assert.Empty(t, stdout.String())
 		assert.Contains(t, stderr.String(), "benchgate: reading "+bigPath+":")
 		assert.Contains(t, stderr.String(), "exceeds maximum size")
+	})
+
+	t.Run("run_missing_input_does_not_duplicate_path", func(t *testing.T) {
+		t.Parallel()
+		absent := filepath.Join(t.TempDir(), "absent.csv")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-input=" + absent}, &stdout, &stderr)
+		assert.Equal(t, exitErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "benchgate: reading ")
+		assert.Equal(t, 1, strings.Count(stderr.String(), absent), "stderr=%s", stderr.String())
+	})
+
+	t.Run("format_read_file_error_deduplicates_matching_path_only", func(t *testing.T) {
+		t.Parallel()
+		const target = "/tmp/bench.csv"
+
+		matching := &os.PathError{Op: "stat", Path: target, Err: os.ErrNotExist}
+		gotMatching := formatReadFileError(target, matching)
+		assert.Equal(t, matching, gotMatching)
+		assert.Equal(t, 1, strings.Count(gotMatching.Error(), target))
+
+		wrappedMatching := fmt.Errorf(
+			"bounded read: %w",
+			&os.PathError{Op: "open", Path: target, Err: os.ErrPermission},
+		)
+		gotWrapped := formatReadFileError(target, wrappedMatching)
+		assert.Equal(t, wrappedMatching, gotWrapped)
+		assert.Equal(t, 1, strings.Count(gotWrapped.Error(), target))
+
+		mismatched := &os.PathError{Op: "open", Path: "/tmp/other.csv", Err: os.ErrPermission}
+		gotMismatched := formatReadFileError(target, mismatched)
+		assert.ErrorIs(t, gotMismatched, mismatched)
+		assert.Contains(t, gotMismatched.Error(), target+": open /tmp/other.csv:")
+
+		plain := errors.New("path is a directory")
+		gotPlain := formatReadFileError(target, plain)
+		assert.ErrorIs(t, gotPlain, plain)
+		assert.Equal(t, target+": path is a directory", gotPlain.Error())
 	})
 
 	t.Run("help_documents_regular_file_and_stdin_rejection", func(t *testing.T) {
