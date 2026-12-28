@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -331,4 +332,243 @@ example.com/m/internal/a/a.go:3.10,5.2 4 0
 	code, stdout, stderr := runCheck(t, profile, ".")
 	assert.Equal(t, exitOK, code, stderr)
 	assert.Regexp(t, `(?m)^\.\s+100\.00%\s+4\s+4\s+ok$`, stdout)
+}
+
+func TestCovercheckBoundedRegularFileReads(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, int64(64<<20), maxCoverProfileBytes)
+	assert.Equal(t, int64(1<<20), maxGoModBytes)
+
+	t.Run("run_rejects_directory_profile_and_gomod", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		goMod := writeFile(t, dir, "go.mod", testGoMod)
+		profile := writeFile(t, dir, "cover.out", mixedProfile)
+		subDir := filepath.Join(dir, "subdir")
+		require.NoError(t, os.Mkdir(subDir, 0o700))
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-profile=" + subDir, "-gomod=" + goMod, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "covercheck: "+subDir+": path is a directory")
+
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"-profile=" + profile, "-gomod=" + subDir, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "covercheck: "+subDir+": path is a directory")
+	})
+
+	t.Run("run_rejects_oversized_profile_and_gomod", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		goMod := writeFile(t, dir, "go.mod", testGoMod)
+		profile := writeFile(t, dir, "cover.out", mixedProfile)
+
+		bigProfile := filepath.Join(dir, "big.out")
+		pf, err := os.Create(bigProfile)
+		require.NoError(t, err)
+		require.NoError(t, pf.Truncate(maxCoverProfileBytes+1))
+		require.NoError(t, pf.Close())
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-profile=" + bigProfile, "-gomod=" + goMod, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "covercheck: "+bigProfile+":")
+		assert.Contains(t, stderr.String(), "exceeds maximum size")
+
+		bigGoMod := filepath.Join(dir, "big.mod")
+		mf, err := os.Create(bigGoMod)
+		require.NoError(t, err)
+		require.NoError(t, mf.Truncate(maxGoModBytes+1))
+		require.NoError(t, mf.Close())
+
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"-profile=" + profile, "-gomod=" + bigGoMod, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "covercheck: "+bigGoMod+":")
+		assert.Contains(t, stderr.String(), "exceeds maximum size")
+	})
+
+	t.Run("helper_accepts_exact_limit_and_rejects_limit_plus_one", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		payload := bytes.Repeat([]byte("a"), 64)
+		exactPath := filepath.Join(dir, "exact.out")
+		require.NoError(t, os.WriteFile(exactPath, payload, 0o600))
+
+		got, err := readBoundedRegularFile(exactPath, 64)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+
+		overPath := filepath.Join(dir, "over.out")
+		require.NoError(t, os.WriteFile(overPath, append(payload, 'b'), 0o600))
+		openCalls := 0
+		_, err = readBoundedRegularFileWithHooks(overPath, 64, func(name string) (*os.File, error) {
+			openCalls++
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Zero(t, openCalls, "oversized file must be rejected before open")
+		assert.Contains(t, err.Error(), overPath)
+		assert.Contains(t, err.Error(), "file size 65 exceeds maximum size of 64 bytes")
+	})
+
+	t.Run("helper_rejects_invalid_limit", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, t.TempDir(), "go.mod", testGoMod)
+		for _, limit := range []int64{0, -1, math.MaxInt64} {
+			_, err := readBoundedRegularFile(p, limit)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid maximum file size")
+		}
+	})
+
+	t.Run("helper_rejects_file_replaced_between_stat_and_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := writeFile(t, dir, "swap.out", "initial")
+
+		_, err := readBoundedRegularFileWithHooks(p, 64, func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.out")
+			if werr := os.WriteFile(repl, []byte("replaced"), 0o600); werr != nil {
+				return nil, werr
+			}
+			if rerr := os.Rename(repl, name); rerr != nil {
+				return nil, rerr
+			}
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_primes_lazy_sameFile_identity_before_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := writeFile(t, dir, "lazy-swap.out", "initial")
+
+		var captured os.FileInfo
+		lazySameFile := func(a, b os.FileInfo) bool {
+			if captured == nil {
+				st, serr := os.Stat(p)
+				if serr != nil {
+					return false
+				}
+				captured = st
+			}
+			if a == b {
+				return os.SameFile(captured, captured)
+			}
+			return os.SameFile(captured, b)
+		}
+
+		_, err := readBoundedRegularFileWithHooks(p, 64, func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.out")
+			if werr := os.WriteFile(repl, []byte("replaced"), 0o600); werr != nil {
+				return nil, werr
+			}
+			if rerr := os.Rename(repl, name); rerr != nil {
+				return nil, rerr
+			}
+			return os.Open(name)
+		}, lazySameFile)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_rejects_same_inode_growth_between_stat_and_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := writeFile(t, dir, "grow.out", "small")
+
+		_, err := readBoundedRegularFileWithHooks(p, 16, func(name string) (*os.File, error) {
+			af, oerr := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
+			if oerr != nil {
+				return nil, oerr
+			}
+			_, werr := af.Write(bytes.Repeat([]byte("x"), 32))
+			cerr := af.Close()
+			if werr != nil {
+				return nil, werr
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "file size 37 exceeds maximum size of 16 bytes")
+	})
+
+	t.Run("helper_rejects_same_inode_growth_after_fstat", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, t.TempDir(), "late-grow.out", "small")
+
+		calls := 0
+		got, err := readBoundedRegularFileWithHooks(p, 16, nil, func(a, b os.FileInfo) bool {
+			calls++
+			if calls == 2 { // After f.Stat observed size 5, before io.ReadAll.
+				af, oerr := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+				if !assert.NoError(t, oerr) {
+					return false
+				}
+				_, werr := af.Write(bytes.Repeat([]byte("x"), 32))
+				assert.NoError(t, werr)
+				assert.NoError(t, af.Close())
+			}
+			return os.SameFile(a, b)
+		})
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "content exceeds maximum size of 16 bytes")
+	})
+
+	t.Run("helper_rejects_non_regular_opened_descriptor", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, t.TempDir(), "pipe-swap.out", "small")
+
+		pr, pw, err := os.Pipe()
+		require.NoError(t, err)
+		// Close write end up front so a broken guard returns EOF immediately
+		// rather than blocking on io.ReadAll.
+		require.NoError(t, pw.Close())
+		t.Cleanup(func() { _ = pr.Close() })
+
+		got, err := readBoundedRegularFileWithHooks(
+			p,
+			16,
+			func(string) (*os.File, error) { return pr, nil },
+			func(os.FileInfo, os.FileInfo) bool { return true },
+		)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_stops_before_open_when_identity_lookup_fails", func(t *testing.T) {
+		t.Parallel()
+		p := writeFile(t, t.TempDir(), "no-id.out", "small")
+
+		opened := false
+		_, err := readBoundedRegularFileWithHooks(p, 16, func(name string) (*os.File, error) {
+			opened = true
+			return os.Open(name)
+		}, func(a, b os.FileInfo) bool { return a != b })
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), p)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+		assert.False(t, opened)
+	})
 }

@@ -32,6 +32,9 @@
 //   - 0: all required tables and benchmark rows met the gate
 //   - 1: one or more regressions or missing required tables/rows
 //   - 2: usage, flag, CSV parse, or I/O error
+//
+// -input must name a regular file (or symlink to one) of at most 32 MiB; pipes
+// and FIFOs are rejected.
 package main
 
 import (
@@ -51,9 +54,14 @@ const (
 	exitOK   = 0
 	exitFail = 1
 	exitErr  = 2
+
+	maxBenchstatCSVBytes int64 = 32 << 20
 )
 
 const usageText = `usage: benchgate -input=FILE [-base-col=direct] [-cand-col=routing_disabled] [-min-samples=6] [-max-ns-pct=2.0] [-timing-warn-only=false] [-max-extra-allocs=0] [-min-benchmarks=1] [-require-prefix=PREFIX] [-require-signals=traces,logs,metrics] [-summary=FILE]
+
+-input FILE must be a regular file of at most 32 MiB; pipes and FIFOs are not
+accepted.
 `
 
 type options struct {
@@ -103,7 +111,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 
-	raw, err := os.ReadFile(opts.input)
+	raw, err := readBoundedRegularFile(opts.input, maxBenchstatCSVBytes)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "benchgate: reading %s: %v\n", opts.input, err)
 		return exitErr
@@ -671,4 +679,68 @@ func appendSummaryWithOpener(
 	}
 	_, err = io.WriteString(f, b.String())
 	return err
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	return readBoundedRegularFileWithHooks(path, maxBytes, openRegularReadOnly, os.SameFile)
+}
+
+func readBoundedRegularFileWithHooks(
+	path string,
+	maxBytes int64,
+	openFn func(string) (*os.File, error),
+	sameFileFn func(os.FileInfo, os.FileInfo) bool,
+) ([]byte, error) {
+	if maxBytes <= 0 || maxBytes == math.MaxInt64 {
+		return nil, fmt.Errorf("invalid maximum file size %d", maxBytes)
+	}
+	if openFn == nil {
+		openFn = openRegularReadOnly
+	}
+	if sameFileFn == nil {
+		sameFileFn = os.SameFile
+	}
+	// Stat (not Lstat) so valid symlinks to regular files work in CI/workspace
+	// runs, while directories, FIFOs, and devices fail immediately before open.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("path is a directory")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("path is not a regular file")
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxBytes)
+	}
+	// Prime lazy file-ID lookup on Windows (os.Stat uses GetFileAttributesEx
+	// and resolves volume/index on the first os.SameFile call) before opening.
+	if !sameFileFn(info, info) {
+		return nil, errors.New("file changed or is not a regular file")
+	}
+	f, err := openFn(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.Mode().IsRegular() || !sameFileFn(info, fInfo) {
+		return nil, errors.New("file changed or is not a regular file")
+	}
+	if fInfo.Size() > maxBytes {
+		return nil, fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes)
+	}
+	return data, nil
 }
