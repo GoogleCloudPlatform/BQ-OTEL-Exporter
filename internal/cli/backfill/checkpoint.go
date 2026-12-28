@@ -400,6 +400,9 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 
 func verifyCheckpointWritable(path string, origInfo os.FileInfo) error {
 	fs := defaultCheckpointFS
+	// Prime origInfo's file identity before opening so platforms that resolve
+	// os.SameFile IDs lazily by path (such as Windows) capture the pre-open
+	// file rather than any post-replacement file at the same path.
 	if !fs.sameFile(origInfo, origInfo) {
 		return fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
 	}
