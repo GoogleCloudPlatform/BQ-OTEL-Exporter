@@ -1305,10 +1305,12 @@ otelcol_exporter_sent_log_records{exporter="bigquery"} 6
 otelcol_exporter_queue_size{exporter="bigquery"} 0
 otelcol_exporter_bigquery_inflight_requests{exporter="bigquery",signal="logs"} 0
 `
+		const minHold = 160 * time.Millisecond
 		var (
-			mu          sync.Mutex
-			firstScrape time.Time
-			scrapes     int
+			mu              sync.Mutex
+			secondHoldingAt time.Time
+			lastHoldingAt   time.Time
+			scrapes         int
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/metrics" {
@@ -1316,12 +1318,22 @@ otelcol_exporter_bigquery_inflight_requests{exporter="bigquery",signal="logs"} 0
 				return
 			}
 			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			// drainCollectorPipelineWithOptions skips accumulation on scrape #1
+			// and on the scrape where accounted advances. Gate the transition
+			// on elapsed time across completed holding scrapes starting at
+			// scrape #2 (happens-after the client records its scrape #1 clock)
+			// so timer jitter on a later scrape cannot end the hold early.
 			mu.Lock()
+			now := time.Now()
 			scrapes++
-			if firstScrape.IsZero() {
-				firstScrape = time.Now()
+			stillHolding := scrapes < 4 || secondHoldingAt.IsZero() ||
+				lastHoldingAt.Sub(secondHoldingAt) < minHold
+			if stillHolding {
+				if secondHoldingAt.IsZero() && scrapes >= 2 {
+					secondHoldingAt = now
+				}
+				lastHoldingAt = now
 			}
-			stillHolding := scrapes < 4 || time.Since(firstScrape) < 160*time.Millisecond
 			mu.Unlock()
 			if stillHolding {
 				_, _ = w.Write([]byte(holdingMetrics))
