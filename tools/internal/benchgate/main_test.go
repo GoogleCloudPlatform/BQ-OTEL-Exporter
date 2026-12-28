@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -841,4 +842,211 @@ geomean,44,,44,,+0.00%,
 			assert.NotContains(t, stderr, "benchgate: FAIL:")
 		})
 	}
+}
+
+func TestBenchgateBoundedRegularFileReads(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, int64(32<<20), maxBenchstatCSVBytes)
+
+	t.Run("run_rejects_directory_input", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-input=" + dir}, &stdout, &stderr)
+		assert.Equal(t, exitErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "benchgate: reading "+dir+": path is a directory")
+	})
+
+	t.Run("run_rejects_oversized_input_file", func(t *testing.T) {
+		t.Parallel()
+		bigPath := filepath.Join(t.TempDir(), "oversized.csv")
+		f, err := os.Create(bigPath)
+		require.NoError(t, err)
+		require.NoError(t, f.Truncate(maxBenchstatCSVBytes+1))
+		require.NoError(t, f.Close())
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-input=" + bigPath}, &stdout, &stderr)
+		assert.Equal(t, exitErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "benchgate: reading "+bigPath+":")
+		assert.Contains(t, stderr.String(), "exceeds maximum size")
+	})
+
+	t.Run("helper_accepts_exact_limit_and_rejects_limit_plus_one", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		exactPath := filepath.Join(dir, "exact.csv")
+		payload := bytes.Repeat([]byte("a"), 64)
+		require.NoError(t, os.WriteFile(exactPath, payload, 0o600))
+
+		got, err := readBoundedRegularFile(exactPath, 64)
+		require.NoError(t, err)
+		assert.Equal(t, payload, got)
+
+		overPath := filepath.Join(dir, "over.csv")
+		require.NoError(t, os.WriteFile(overPath, append(payload, 'b'), 0o600))
+		openCalls := 0
+		_, err = readBoundedRegularFileWithHooks(overPath, 64, func(name string) (*os.File, error) {
+			openCalls++
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Zero(t, openCalls, "oversized file must be rejected before open")
+		assert.Contains(t, err.Error(), "file size 65 exceeds maximum size of 64 bytes")
+	})
+
+	t.Run("helper_rejects_invalid_limit", func(t *testing.T) {
+		t.Parallel()
+		p := writeTempCSV(t, "ok")
+		for _, limit := range []int64{0, -1, math.MaxInt64} {
+			_, err := readBoundedRegularFile(p, limit)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid maximum file size")
+		}
+	})
+
+	t.Run("helper_rejects_file_replaced_between_stat_and_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "swap.csv")
+		require.NoError(t, os.WriteFile(p, []byte("initial"), 0o600))
+
+		_, err := readBoundedRegularFileWithHooks(p, 64, func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.csv")
+			if werr := os.WriteFile(repl, []byte("replaced"), 0o600); werr != nil {
+				return nil, werr
+			}
+			if rerr := os.Rename(repl, name); rerr != nil {
+				return nil, rerr
+			}
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_primes_lazy_sameFile_identity_before_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "lazy-swap.csv")
+		require.NoError(t, os.WriteFile(p, []byte("initial"), 0o600))
+
+		var captured os.FileInfo
+		lazySameFile := func(a, b os.FileInfo) bool {
+			if captured == nil {
+				st, serr := os.Stat(p)
+				if serr != nil {
+					return false
+				}
+				captured = st
+			}
+			if a == b {
+				return os.SameFile(captured, captured)
+			}
+			return os.SameFile(captured, b)
+		}
+
+		_, err := readBoundedRegularFileWithHooks(p, 64, func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.csv")
+			if werr := os.WriteFile(repl, []byte("replaced"), 0o600); werr != nil {
+				return nil, werr
+			}
+			if rerr := os.Rename(repl, name); rerr != nil {
+				return nil, rerr
+			}
+			return os.Open(name)
+		}, lazySameFile)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_rejects_same_inode_growth_between_stat_and_open", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		p := filepath.Join(dir, "grow.csv")
+		require.NoError(t, os.WriteFile(p, []byte("small"), 0o600))
+
+		_, err := readBoundedRegularFileWithHooks(p, 16, func(name string) (*os.File, error) {
+			af, oerr := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
+			if oerr != nil {
+				return nil, oerr
+			}
+			_, werr := af.Write(bytes.Repeat([]byte("x"), 32))
+			cerr := af.Close()
+			if werr != nil {
+				return nil, werr
+			}
+			if cerr != nil {
+				return nil, cerr
+			}
+			return os.Open(name)
+		}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file size 37 exceeds maximum size of 16 bytes")
+	})
+
+	t.Run("helper_rejects_same_inode_growth_after_fstat", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(t.TempDir(), "late-grow.csv")
+		require.NoError(t, os.WriteFile(p, []byte("small"), 0o600))
+
+		calls := 0
+		got, err := readBoundedRegularFileWithHooks(p, 16, nil, func(a, b os.FileInfo) bool {
+			calls++
+			if calls == 2 { // After f.Stat observed size 5, before io.ReadAll.
+				af, oerr := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+				if !assert.NoError(t, oerr) {
+					return false
+				}
+				_, werr := af.Write(bytes.Repeat([]byte("x"), 32))
+				assert.NoError(t, werr)
+				assert.NoError(t, af.Close())
+			}
+			return os.SameFile(a, b)
+		})
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "content exceeds maximum size of 16 bytes")
+	})
+
+	t.Run("helper_rejects_non_regular_opened_descriptor", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(t.TempDir(), "pipe-swap.csv")
+		require.NoError(t, os.WriteFile(p, []byte("small"), 0o600))
+
+		pr, pw, err := os.Pipe()
+		require.NoError(t, err)
+		// Close write end up front so a broken guard returns EOF immediately
+		// rather than blocking on io.ReadAll.
+		require.NoError(t, pw.Close())
+		t.Cleanup(func() { _ = pr.Close() })
+
+		got, err := readBoundedRegularFileWithHooks(
+			p,
+			16,
+			func(string) (*os.File, error) { return pr, nil },
+			func(os.FileInfo, os.FileInfo) bool { return true },
+		)
+		require.Error(t, err)
+		assert.Nil(t, got)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+	})
+
+	t.Run("helper_stops_before_open_when_identity_lookup_fails", func(t *testing.T) {
+		t.Parallel()
+		p := filepath.Join(t.TempDir(), "no-id.csv")
+		require.NoError(t, os.WriteFile(p, []byte("small"), 0o600))
+
+		opened := false
+		_, err := readBoundedRegularFileWithHooks(p, 16, func(name string) (*os.File, error) {
+			opened = true
+			return os.Open(name)
+		}, func(a, b os.FileInfo) bool { return a != b })
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "file changed or is not a regular file")
+		assert.False(t, opened)
+	})
 }
