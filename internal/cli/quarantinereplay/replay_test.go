@@ -6863,3 +6863,319 @@ func TestReplayJSONArrayBoundedMemoryAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+type failingTailReader struct {
+	prefix []byte
+	offset int
+	err    error
+}
+
+func (r *failingTailReader) Read(p []byte) (int, error) {
+	if r.offset < len(r.prefix) {
+		n := copy(p, r.prefix[r.offset:])
+		r.offset += n
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReplayPreservesPriorErrorsOnParseAndReadAborts(t *testing.T) {
+	badRec := Record{
+		IngestTime: "2026-10-11T10:00:00Z",
+		Signal:     "spans",
+		ErrorCode:  "OVERSIZE_ROW",
+		RawPayload: "{invalid-trace-json",
+	}
+	badJSON, err := json.Marshal(badRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodRec := Record{
+		IngestTime: "2026-10-11T10:01:00Z",
+		Signal:     "spans",
+		ErrorCode:  "OVERSIZE_ROW",
+		RawPayload: sampleSpanJSON(t, "prefix-good-span"),
+	}
+	goodJSON, err := json.Marshal(goodRec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("jsonl_malformed_record_preserves_prior_record_error", func(t *testing.T) {
+		input := string(badJSON) + "\n" + string(goodJSON) + "\n{not-json\n"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{BatchSize: 4})
+		if rerr == nil {
+			t.Fatal("expected error on malformed JSONL record, got nil")
+		}
+		if sum.FailedUnmarshal != 1 || sum.ReplayedSpans != 1 || len(sink.Traces) != 1 {
+			t.Fatalf("sum=%+v traces=%d, want FailedUnmarshal=1 ReplayedSpans=1", sum, len(sink.Traces))
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "decoding quarantine JSONL record 2"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("jsonl_scanner_read_error_preserves_prior_record_error", func(t *testing.T) {
+		errBoom := errors.New("injected jsonl read failure")
+		r := &failingTailReader{
+			prefix: []byte(string(badJSON) + "\n" + string(goodJSON) + "\n"),
+			err:    errBoom,
+		}
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), r, sink, Options{BatchSize: 4})
+		if !errors.Is(rerr, errBoom) {
+			t.Fatalf("err = %v, want errors.Is(_, errBoom)", rerr)
+		}
+		if sum.FailedUnmarshal != 1 || sum.ReplayedSpans != 1 || len(sink.Traces) != 1 {
+			t.Fatalf("sum=%+v traces=%d, want FailedUnmarshal=1 ReplayedSpans=1", sum, len(sink.Traces))
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "reading quarantine JSONL input"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_decode_syntax_error_preserves_prior_permanent_export_error", func(t *testing.T) {
+		errPerm := errors.New("permanent sink rejection")
+		calls := 0
+		sink := &channelSignalSink{
+			onTrace: func(_ ptrace.Traces) error {
+				calls++
+				if calls == 1 {
+					return &PermanentError{Err: errPerm}
+				}
+				return nil
+			},
+		}
+		input := "[" + string(goodJSON) + "," + string(goodJSON) + `,{"signal":`
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{BatchSize: 1})
+		if !errors.Is(rerr, errPerm) {
+			t.Fatalf("err = %v, want errors.Is(_, errPerm)", rerr)
+		}
+		if sum.FailedExport != 1 || sum.ReplayedSpans != 1 {
+			t.Fatalf("sum=%+v, want FailedExport=1 ReplayedSpans=1", sum)
+		}
+		if !strings.Contains(rerr.Error(), "decoding JSON array of quarantine records (record 2)") {
+			t.Errorf("err = %q, want record 2 decode error", rerr.Error())
+		}
+	})
+
+	t.Run("json_array_element_limit_in_decode_preserves_prior_record_error", func(t *testing.T) {
+		origLimit := jsonArrayElementMaxBytes
+		t.Cleanup(func() { jsonArrayElementMaxBytes = origLimit })
+		jsonArrayElementMaxBytes = int64(len(badJSON)) + 32
+
+		bigRec := Record{
+			IngestTime:   "2026-10-11T10:02:00Z",
+			Signal:       "spans",
+			ErrorMessage: strings.Repeat("x", int(jsonArrayElementMaxBytes)+128),
+		}
+		bigJSON, merr := json.Marshal(bigRec)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		input := "[" + string(badJSON) + "," + string(bigJSON) + "]"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if !errors.Is(rerr, errJSONArrayElementTooLarge) {
+			t.Fatalf("err = %v, want errJSONArrayElementTooLarge", rerr)
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "decoding quarantine JSON array record 1"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_element_limit_after_decode_preserves_prior_record_error", func(t *testing.T) {
+		origLimit := jsonArrayElementMaxBytes
+		t.Cleanup(func() { jsonArrayElementMaxBytes = origLimit })
+
+		// Build a second element whose comma+JSON span is exactly limit+1 bytes
+		// so dec.Decode completes within the limit+1 read budget and the
+		// post-decode elemBytes > limit check fires.
+		paddedRec := Record{
+			IngestTime:   "2026-10-11T10:02:00Z",
+			Signal:       "spans",
+			ErrorMessage: strings.Repeat("a", len(badJSON)+40),
+		}
+		paddedJSON, merr := json.Marshal(paddedRec)
+		if merr != nil {
+			t.Fatal(merr)
+		}
+		// "," + paddedJSON spans 1 + len(paddedJSON) bytes after badJSON.
+		jsonArrayElementMaxBytes = int64(len(paddedJSON))
+
+		input := "[" + string(badJSON) + "," + string(paddedJSON) + "]"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if !errors.Is(rerr, errJSONArrayElementTooLarge) {
+			t.Fatalf("err = %v, want errJSONArrayElementTooLarge", rerr)
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{
+			"record 0: unmarshaling traces",
+			"decoding quarantine JSON array record 1",
+			"bytes, limit",
+		} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_inter_element_whitespace_limit_preserves_prior_record_error", func(t *testing.T) {
+		origLimit := jsonArrayElementMaxBytes
+		t.Cleanup(func() { jsonArrayElementMaxBytes = origLimit })
+		jsonArrayElementMaxBytes = int64(len(badJSON)) + 32
+
+		input := "[" + string(badJSON) + strings.Repeat(" ", int(jsonArrayElementMaxBytes)+64) + "]"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if !errors.Is(rerr, errJSONArrayElementTooLarge) {
+			t.Fatalf("err = %v, want errJSONArrayElementTooLarge", rerr)
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "decoding quarantine JSON array record 1"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_missing_close_bracket_preserves_prior_record_error", func(t *testing.T) {
+		input := "[" + string(badJSON)
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if rerr == nil {
+			t.Fatal("expected error for truncated JSON array, got nil")
+		}
+		if !errors.Is(rerr, io.EOF) && !strings.Contains(rerr.Error(), "unexpected end of JSON input") {
+			t.Fatalf("err = %v, want io.EOF or unexpected end of JSON input", rerr)
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "decoding JSON array of quarantine records"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_wrong_close_delim_preserves_prior_record_error", func(t *testing.T) {
+		input := "[" + string(badJSON) + "}"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if rerr == nil {
+			t.Fatal("expected error for array closed with '}', got nil")
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "decoding JSON array of quarantine records"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_trailing_valid_token_preserves_prior_record_error", func(t *testing.T) {
+		input := "[" + string(badJSON) + "] {}"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if rerr == nil {
+			t.Fatal("expected error for trailing token after JSON array, got nil")
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{
+			"record 0: unmarshaling traces",
+			"unexpected trailing data after JSON array",
+		} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_trailing_oversized_data_preserves_prior_record_error", func(t *testing.T) {
+		origLimit := jsonArrayElementMaxBytes
+		t.Cleanup(func() { jsonArrayElementMaxBytes = origLimit })
+		jsonArrayElementMaxBytes = int64(len(badJSON)) + 32
+
+		input := "[" + string(badJSON) + "]" + strings.Repeat(" ", int(jsonArrayElementMaxBytes)+64)
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if !errors.Is(rerr, errJSONArrayElementTooLarge) {
+			t.Fatalf("err = %v, want errJSONArrayElementTooLarge", rerr)
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "trailing data exceeds limit"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("json_array_trailing_syntax_error_preserves_prior_record_error", func(t *testing.T) {
+		input := "[" + string(badJSON) + "] garbage"
+		sink := NewMemorySink()
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{})
+		if rerr == nil {
+			t.Fatal("expected error for malformed trailing data after JSON array, got nil")
+		}
+		if sum.FailedUnmarshal != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1", sum)
+		}
+		for _, want := range []string{
+			"record 0: unmarshaling traces",
+			"unexpected trailing data after JSON array",
+			"invalid character",
+		} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+
+	t.Run("flush_failure_on_parse_abort_preserves_prior_record_error", func(t *testing.T) {
+		errTransient := errors.New("transient export failure")
+		sink := &channelSignalSink{
+			onTrace: func(_ ptrace.Traces) error {
+				return errTransient
+			},
+		}
+		cpPath := filepath.Join(t.TempDir(), "flush-stop.ckpt")
+		input := "[" + string(badJSON) + "," + string(goodJSON) + `,{"signal":`
+		sum, rerr := Replay(context.Background(), strings.NewReader(input), sink, Options{
+			BatchSize:  4,
+			Checkpoint: &CheckpointConfig{Path: cpPath, Source: "file:flush-stop.json"},
+		})
+		if !errors.Is(rerr, errTransient) {
+			t.Fatalf("err = %v, want errors.Is(_, errTransient)", rerr)
+		}
+		if sum.FailedUnmarshal != 1 || sum.FailedExport != 1 {
+			t.Fatalf("sum=%+v, want FailedUnmarshal=1 FailedExport=1", sum)
+		}
+		for _, want := range []string{"record 0: unmarshaling traces", "replay stopped at a recoverable failure"} {
+			if !strings.Contains(rerr.Error(), want) {
+				t.Errorf("err = %q, want substring %q", rerr.Error(), want)
+			}
+		}
+	})
+}

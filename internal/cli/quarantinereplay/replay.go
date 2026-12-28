@@ -321,6 +321,14 @@ type Summary struct {
 // filters them according to opts.Filter, reconstructs ptrace.Traces,
 // plog.Logs, or pmetric.Metrics, and forwards each record to sink.
 //
+// Both JSONL and JSON array inputs are streamed incrementally: valid prefix
+// records (including any buffered batch flushed before aborting) may be
+// delivered to sink, written to an output file (replacing preexisting
+// non-checkpointed output once the first batch writes), and recorded in
+// opts.Checkpoint before a later decode, element-size, or trailing-data error
+// aborts the run. Non-context parse or read aborts preserve prior per-record
+// errors accumulated in the run via errors.Join.
+//
 // With opts.Checkpoint set, a record's position is its index among the
 // input's records, so a resumed run must read the same input.
 func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary, error) {
@@ -360,10 +368,7 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		dec.UseNumber()
 		var rec Record
 		if err := dec.Decode(&rec); err != nil {
-			if ferr := rp.flush(); ferr != nil {
-				return rp.sum, rp.stop(ferr)
-			}
-			return rp.sum, fmt.Errorf("decoding quarantine JSONL record %d: %w", recordIdx, err)
+			return rp.flushAndStop(fmt.Errorf("decoding quarantine JSONL record %d: %w", recordIdx, err))
 		}
 		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
 			return rp.sum, rp.stop(err)
@@ -371,10 +376,7 @@ func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary,
 		recordIdx++
 	}
 	if err := scanner.Err(); err != nil {
-		if ferr := rp.flush(); ferr != nil {
-			return rp.sum, rp.stop(ferr)
-		}
-		return rp.sum, fmt.Errorf("reading quarantine JSONL input: %w", err)
+		return rp.flushAndStop(fmt.Errorf("reading quarantine JSONL input: %w", err))
 	}
 	if err := rp.flush(); err != nil {
 		return rp.sum, rp.stop(err)
@@ -449,25 +451,22 @@ func replayJSONArray(ctx context.Context, br *bufio.Reader, rp *replayer, maxEle
 		}
 		var rec Record
 		if err := dec.Decode(&rec); err != nil {
-			if ferr := rp.flush(); ferr != nil {
-				return rp.sum, rp.stop(ferr)
-			}
 			if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
-				return rp.sum, fmt.Errorf(
+				return rp.flushAndStop(fmt.Errorf(
 					"decoding quarantine JSON array record %d: %w (limit %d bytes)",
 					recordIdx, errJSONArrayElementTooLarge, limit,
-				)
+				))
 			}
-			return rp.sum, fmt.Errorf("decoding JSON array of quarantine records (record %d): %w", recordIdx, err)
+			return rp.flushAndStop(fmt.Errorf(
+				"decoding JSON array of quarantine records (record %d): %w",
+				recordIdx, err,
+			))
 		}
 		if elemBytes := dec.InputOffset() - startOff; elemBytes > limit {
-			if ferr := rp.flush(); ferr != nil {
-				return rp.sum, rp.stop(ferr)
-			}
-			return rp.sum, fmt.Errorf(
+			return rp.flushAndStop(fmt.Errorf(
 				"decoding quarantine JSON array record %d: %w (%d bytes, limit %d bytes)",
 				recordIdx, errJSONArrayElementTooLarge, elemBytes, limit,
-			)
+			))
 		}
 		if err := rp.process(recordIdx, recordPosition{index: int64(recordIdx)}, rec); err != nil {
 			return rp.sum, rp.stop(err)
@@ -476,56 +475,47 @@ func replayJSONArray(ctx context.Context, br *bufio.Reader, rp *replayer, maxEle
 	}
 
 	if lr.exceeded {
-		if ferr := rp.flush(); ferr != nil {
-			return rp.sum, rp.stop(ferr)
-		}
-		return rp.sum, fmt.Errorf(
+		return rp.flushAndStop(fmt.Errorf(
 			"decoding quarantine JSON array record %d: %w (limit %d bytes)",
 			recordIdx, errJSONArrayElementTooLarge, limit,
-		)
+		))
 	}
 
 	lr.setBudget((limit + 1) - (lr.totalRead - dec.InputOffset()))
 	endTok, err := dec.Token()
 	if err != nil {
-		if ferr := rp.flush(); ferr != nil {
-			return rp.sum, rp.stop(ferr)
-		}
 		if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
-			return rp.sum, fmt.Errorf(
+			return rp.flushAndStop(fmt.Errorf(
 				"decoding JSON array of quarantine records: %w (limit %d bytes)",
 				errJSONArrayElementTooLarge, limit,
-			)
+			))
 		}
-		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: %w", err)
+		return rp.flushAndStop(fmt.Errorf("decoding JSON array of quarantine records: %w", err))
 	}
 	if delim, ok := endTok.(json.Delim); !ok || delim != ']' {
-		if ferr := rp.flush(); ferr != nil {
-			return rp.sum, rp.stop(ferr)
-		}
-		return rp.sum, fmt.Errorf("decoding JSON array of quarantine records: expected ']', got %v", endTok)
+		return rp.flushAndStop(fmt.Errorf(
+			"decoding JSON array of quarantine records: expected ']', got %v",
+			endTok,
+		))
 	}
 
 	lr.setBudget((limit + 1) - (lr.totalRead - dec.InputOffset()))
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		if ferr := rp.flush(); ferr != nil {
-			return rp.sum, rp.stop(ferr)
-		}
 		if err == nil {
-			return rp.sum, errors.New(
+			return rp.flushAndStop(errors.New(
 				"decoding JSON array of quarantine records: unexpected trailing data after JSON array",
-			)
+			))
 		}
 		if errors.Is(err, errJSONArrayElementTooLarge) || lr.exceeded {
-			return rp.sum, fmt.Errorf(
+			return rp.flushAndStop(fmt.Errorf(
 				"decoding JSON array of quarantine records: trailing data exceeds limit %d bytes: %w",
 				limit, errJSONArrayElementTooLarge,
-			)
+			))
 		}
-		return rp.sum, fmt.Errorf(
+		return rp.flushAndStop(fmt.Errorf(
 			"decoding JSON array of quarantine records: unexpected trailing data after JSON array: %w",
 			err,
-		)
+		))
 	}
 
 	if err := rp.flush(); err != nil {
@@ -955,6 +945,16 @@ func (rp *replayer) stop(err error) error {
 		return err
 	}
 	return errors.Join(append(rp.errs, err)...)
+}
+
+// flushAndStop flushes any buffered prefix records before stopping with err.
+// If flushing fails, the flush failure takes precedence; in either case prior
+// record errors collected in rp.errs are preserved via rp.stop.
+func (rp *replayer) flushAndStop(err error) (Summary, error) {
+	if ferr := rp.flush(); ferr != nil {
+		return rp.sum, rp.stop(ferr)
+	}
+	return rp.sum, rp.stop(err)
 }
 
 // countMatched counts a record that passed the filters.
