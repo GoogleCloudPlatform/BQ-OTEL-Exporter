@@ -7178,4 +7178,55 @@ func TestReplayPreservesPriorErrorsOnParseAndReadAborts(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("no_checkpoint_transient_flush_failure_on_parse_abort_preserves_both_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			input        string
+			wantParseMsg string
+		}{
+			{
+				name:         "json_array",
+				input:        "[" + string(goodJSON) + `,{"signal":`,
+				wantParseMsg: "decoding JSON array of quarantine records (record 1)",
+			},
+			{
+				name:         "jsonl",
+				input:        string(goodJSON) + "\n" + `{"signal":`,
+				wantParseMsg: "decoding quarantine JSONL record 1",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				errTransient := errors.New("transient export failure")
+				var exportCalls int
+				sink := &channelSignalSink{
+					onTrace: func(_ ptrace.Traces) error {
+						exportCalls++
+						return errTransient
+					},
+				}
+				sum, rerr := Replay(
+					context.Background(),
+					strings.NewReader(tc.input),
+					sink,
+					Options{BatchSize: 4},
+				)
+				if exportCalls != 1 {
+					t.Fatalf("exportCalls = %d, want 1 (abort-time flush of buffered record 0)", exportCalls)
+				}
+				if sum.TotalRead != 1 || sum.Matched != 1 || sum.FailedExport != 1 {
+					t.Fatalf("sum = %+v, want TotalRead=1 Matched=1 FailedExport=1", sum)
+				}
+				if !errors.Is(rerr, errTransient) {
+					t.Fatalf("err = %v, want errors.Is(_, errTransient)", rerr)
+				}
+				if !errors.Is(rerr, io.ErrUnexpectedEOF) {
+					t.Fatalf("err = %v, want errors.Is(_, io.ErrUnexpectedEOF)", rerr)
+				}
+				if !strings.Contains(rerr.Error(), tc.wantParseMsg) {
+					t.Errorf("err = %q, want substring %q", rerr.Error(), tc.wantParseMsg)
+				}
+			})
+		}
+	})
 }
