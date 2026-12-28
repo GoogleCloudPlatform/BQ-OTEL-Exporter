@@ -92,13 +92,15 @@ func (s checkpointScope) diff(other checkpointScope) []string {
 	return diffs
 }
 
-// checkpointFS holds the filesystem operations used to create, compact, and
-// append a checkpoint ledger. Tests swap fields to verify durability ordering
-// and error handling.
+// checkpointFS holds the filesystem operations used to load, create, compact,
+// and append a checkpoint ledger. Tests swap fields to verify durability
+// ordering, TOCTOU guards, and error handling.
 type checkpointFS struct {
 	createTemp   func(dir, pattern string) (*os.File, error)
+	openRead     func(name string) (*os.File, error)
 	openAppend   func(name string) (*os.File, error)
 	openWrite    func(name string) (*os.File, error)
+	sameFile     func(fi1, fi2 os.FileInfo) bool
 	writeFile    func(f *os.File, p []byte) (int, error)
 	truncateFile func(f *os.File, size int64) error
 	chmod        func(f *os.File, mode os.FileMode) error
@@ -109,13 +111,11 @@ type checkpointFS struct {
 }
 
 var defaultCheckpointFS = checkpointFS{
-	createTemp: os.CreateTemp,
-	openAppend: func(name string) (*os.File, error) {
-		return os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0o600)
-	},
-	openWrite: func(name string) (*os.File, error) {
-		return os.OpenFile(name, os.O_WRONLY, 0o600)
-	},
+	createTemp:   os.CreateTemp,
+	openRead:     openCheckpointReadOnly,
+	openAppend:   openCheckpointAppendOnly,
+	openWrite:    openCheckpointWriteOnly,
+	sameFile:     os.SameFile,
 	writeFile:    func(f *os.File, p []byte) (int, error) { return f.Write(p) },
 	truncateFile: func(f *os.File, size int64) error { return f.Truncate(size) },
 	chmod:        func(f *os.File, mode os.FileMode) error { return f.Chmod(mode) },
@@ -264,7 +264,15 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 		return nil, fmt.Errorf("checkpoint file %q size %d exceeds maximum of %d bytes", path, info.Size(), limit)
 	}
 
-	f, err := os.Open(path)
+	fs := defaultCheckpointFS
+	// Prime info's file identity before opening so platforms that resolve
+	// os.SameFile IDs lazily by path (such as Windows) capture the pre-open
+	// file rather than any post-replacement file at the same path.
+	if !fs.sameFile(info, info) {
+		return nil, fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
+	}
+
+	f, err := fs.openRead(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening checkpoint file %q: %w", path, err)
 	}
@@ -273,7 +281,7 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 		_ = f.Close()
 		return nil, fmt.Errorf("stat checkpoint file %q: %w", path, serr)
 	}
-	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+	if !fInfo.Mode().IsRegular() || !fs.sameFile(info, fInfo) {
 		_ = f.Close()
 		return nil, fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
 	}
@@ -392,6 +400,9 @@ func openCheckpoint(path string, scope checkpointScope, dryRun bool, now func() 
 
 func verifyCheckpointWritable(path string, origInfo os.FileInfo) error {
 	fs := defaultCheckpointFS
+	if !fs.sameFile(origInfo, origInfo) {
+		return fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
+	}
 	f, err := fs.openAppend(path)
 	if err != nil {
 		return fmt.Errorf("opening checkpoint file %q for write verification: %w", path, err)
@@ -401,7 +412,7 @@ func verifyCheckpointWritable(path string, origInfo os.FileInfo) error {
 		_ = f.Close()
 		return fmt.Errorf("stat checkpoint file %q: %w", path, serr)
 	}
-	if !fInfo.Mode().IsRegular() || !os.SameFile(origInfo, fInfo) {
+	if !fInfo.Mode().IsRegular() || !fs.sameFile(origInfo, fInfo) {
 		_ = f.Close()
 		return fmt.Errorf("checkpoint file %q changed or is not a regular file", path)
 	}
@@ -626,6 +637,12 @@ func (c *checkpoint) appendEntryLocked(name string) error {
 	}
 
 	fs := defaultCheckpointFS
+	// Prime info's file identity before opening so platforms that resolve
+	// os.SameFile IDs lazily by path (such as Windows) capture the pre-open
+	// file rather than any post-replacement file at the same path.
+	if !fs.sameFile(info, info) {
+		return fmt.Errorf("checkpoint file %q changed or is not a regular file", c.path)
+	}
 	f, err := fs.openAppend(c.path)
 	if err != nil {
 		return fmt.Errorf("opening checkpoint file %q for append: %w", c.path, err)
@@ -635,7 +652,7 @@ func (c *checkpoint) appendEntryLocked(name string) error {
 		_ = f.Close()
 		return fmt.Errorf("stat checkpoint file %q: %w", c.path, serr)
 	}
-	if !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
+	if !fInfo.Mode().IsRegular() || !fs.sameFile(info, fInfo) {
 		_ = f.Close()
 		return fmt.Errorf("checkpoint file %q changed or is not a regular file", c.path)
 	}
@@ -685,7 +702,7 @@ func (c *checkpoint) rollbackPartialAppendLocked(fs checkpointFS, origInfo os.Fi
 		_ = rf.Close()
 		return fmt.Errorf("stat checkpoint file %q during rollback: %w", c.path, serr)
 	}
-	if !rfInfo.Mode().IsRegular() || !os.SameFile(origInfo, rfInfo) {
+	if !rfInfo.Mode().IsRegular() || !fs.sameFile(origInfo, rfInfo) {
 		_ = rf.Close()
 		return fmt.Errorf("checkpoint file %q changed before partial-append rollback", c.path)
 	}
