@@ -227,18 +227,19 @@ type Redactor struct {
 	// valuePattern is every configured value pattern folded into one
 	// alternation, so each string value is scanned once however many
 	// patterns are configured. Nil when there are none.
-	valuePattern             *regexp.Regexp
-	valuePatternAnchorFree   bool
-	valuePatternMatchesEmpty bool
-	valuePrefixes            []string
-	mask                     string
-	jsonMask                 string
-	logBody                  bool
-	maxNestingDepth          int
-	parseJSONStrings         bool
-	maxJSONParseBytes        int
-	maxJSONParseDepth        int
-	onRedact                 func(matchType string, n int)
+	valuePattern               *regexp.Regexp
+	valuePatternAnchorFree     bool
+	valuePatternNoWordBoundary bool
+	valuePatternMatchesEmpty   bool
+	valuePrefixes              []string
+	mask                       string
+	jsonMask                   string
+	logBody                    bool
+	maxNestingDepth            int
+	parseJSONStrings           bool
+	maxJSONParseBytes          int
+	maxJSONParseDepth          int
+	onRedact                   func(matchType string, n int)
 	// memo is set only on a Redactor that Remembering returned.
 	memo *memo
 }
@@ -438,7 +439,7 @@ func New(cfg Config) (*Redactor, error) {
 			return nil, fmt.Errorf("blocked_value_patterns cannot be combined: %w", err)
 		}
 		r.valuePattern = combined
-		r.valuePatternAnchorFree = isRegexAnchorFree(combinedExpr)
+		r.valuePatternAnchorFree, r.valuePatternNoWordBoundary = analyzeRegexAssertions(combinedExpr)
 		r.valuePatternMatchesEmpty = combined.MatchString("")
 		if allHavePrefix {
 			r.valuePrefixes = prefixes
@@ -1336,26 +1337,34 @@ func (r *Redactor) findValuePatternMatchesBoundedWithCredit(s string, arena *jso
 	return matches, false
 }
 
-func isRegexAnchorFree(expr string) bool {
+// analyzeRegexAssertions parses expr once to classify zero-width assertions:
+// anchorFree reports that expr contains no zero-width assertions at all, while
+// noWordBoundary reports that expr contains no \b or \B word-boundary ops.
+func analyzeRegexAssertions(expr string) (anchorFree, noWordBoundary bool) {
 	parsed, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return !regexHasZeroWidthAssertion(parsed)
+	hasAnchor, hasWordBoundary := regexAssertions(parsed)
+	return !hasAnchor && !hasWordBoundary, !hasWordBoundary
 }
 
-func regexHasZeroWidthAssertion(re *syntax.Regexp) bool {
+func regexAssertions(re *syntax.Regexp) (hasAnchor, hasWordBoundary bool) {
 	switch re.Op {
-	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
-		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
-		return true
+	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+		hasAnchor = true
+	case syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+		hasWordBoundary = true
 	}
 	for _, sub := range re.Sub {
-		if regexHasZeroWidthAssertion(sub) {
-			return true
+		a, wb := regexAssertions(sub)
+		hasAnchor = hasAnchor || a
+		hasWordBoundary = hasWordBoundary || wb
+		if hasAnchor && hasWordBoundary {
+			return true, true
 		}
 	}
-	return false
+	return hasAnchor, hasWordBoundary
 }
 
 func (r *Redactor) scrubStringRegex(s string, apply bool, c *counts) (string, bool) {
