@@ -797,6 +797,95 @@ func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 			t.Fatalf("observed-zero message = %q, want '= 0 (want 2)'", msg)
 		}
 	})
+
+	t.Run("non-positive poll intervals do not block and honor cancel and deadline", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			interval time.Duration
+		}{
+			{name: "zero", interval: 0},
+			{name: "negative", interval: -10 * time.Millisecond},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					start := time.Now()
+					if err := waitLiveIntegrationPollUntil(
+						context.Background(), tc.interval, start.Add(time.Minute),
+					); err != nil {
+						t.Fatalf("waitLiveIntegrationPollUntil(%v) = %v, want nil", tc.interval, err)
+					}
+					if elapsed := time.Since(start); elapsed != 0 {
+						t.Fatalf("waitLiveIntegrationPollUntil(%v) took %v, want 0", tc.interval, elapsed)
+					}
+
+					canceledCtx, cancel := context.WithCancel(context.Background())
+					cancel()
+					if err := waitLiveIntegrationPollUntil(
+						canceledCtx, tc.interval, start.Add(time.Minute),
+					); !errors.Is(err, context.Canceled) {
+						t.Fatalf(
+							"waitLiveIntegrationPollUntil(canceled, %v) = %v, want context.Canceled",
+							tc.interval, err,
+						)
+					}
+
+					if err := waitLiveIntegrationPollUntil(
+						context.Background(), tc.interval, start.Add(-time.Millisecond),
+					); !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf(
+							"waitLiveIntegrationPollUntil(expired, %v) = %v, want context.DeadlineExceeded",
+							tc.interval, err,
+						)
+					}
+
+					attempts := 0
+					got, observed, err := pollLiveIntegrationCount(
+						context.Background(), time.Minute, tc.interval, 3,
+						func(context.Context) (int64, error) {
+							attempts++
+							if attempts == 1 {
+								return 1, nil
+							}
+							return 3, nil
+						},
+					)
+					if err != nil || got != 3 || !observed || attempts != 2 {
+						t.Fatalf(
+							"pollLiveIntegrationCount(%v) = (%d, %v, %v) attempts=%d, want (3, true, nil) attempts=2",
+							tc.interval, got, observed, err, attempts,
+						)
+					}
+					if elapsed := time.Since(start); elapsed != 0 {
+						t.Fatalf("pollLiveIntegrationCount(%v) took %v, want 0", tc.interval, elapsed)
+					}
+
+					const pollBudget = 25 * time.Millisecond
+					budgetStart := time.Now()
+					budgetAttempts := 0
+					got, observed, err = pollLiveIntegrationCount(
+						context.Background(), pollBudget, tc.interval, 3,
+						func(qCtx context.Context) (int64, error) {
+							budgetAttempts++
+							if budgetAttempts == 1 {
+								return 1, nil
+							}
+							<-qCtx.Done()
+							return 0, qCtx.Err()
+						},
+					)
+					if !errors.Is(err, context.DeadlineExceeded) || got != 1 || !observed || budgetAttempts != 2 {
+						t.Fatalf(
+							"budget poll(%v) = (%d, %v, %v) attempts=%d, want (1, true, DeadlineExceeded) attempts=2",
+							tc.interval, got, observed, err, budgetAttempts,
+						)
+					}
+					if elapsed := time.Since(budgetStart); elapsed != pollBudget {
+						t.Fatalf("budget poll(%v) took %v, want %v", tc.interval, elapsed, pollBudget)
+					}
+				})
+			})
+		}
+	})
 }
 
 func TestPollLiveIntegrationMinCountCapsContextDeadline(t *testing.T) {
@@ -1050,6 +1139,26 @@ func checkIntegrationSchemaGoldenLiveShutdownsSource(src string) error {
 			}
 			return recv, sel.Sel.Name, true
 		}
+		isErrNonNilCond = func(expr ast.Expr, name string) bool {
+			for {
+				p, ok := expr.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				expr = p.X
+			}
+			bin, ok := expr.(*ast.BinaryExpr)
+			if !ok || bin.Op != token.NEQ {
+				return false
+			}
+			lhsID, lhsOK := bin.X.(*ast.Ident)
+			rhsID, rhsOK := bin.Y.(*ast.Ident)
+			if !lhsOK || !rhsOK {
+				return false
+			}
+			return (lhsID.Name == name && rhsID.Name == "nil") ||
+				(lhsID.Name == "nil" && rhsID.Name == name)
+		}
 	)
 
 	for _, decl := range file.Decls {
@@ -1112,6 +1221,12 @@ func checkIntegrationSchemaGoldenLiveShutdownsSource(src string) error {
 				}
 				recv, _, ok := shutdownCallReceiver(call)
 				if !ok || recv == "" {
+					return true
+				}
+				if !isErrNonNilCond(node.Cond, lhs.Name) {
+					problems = append(problems, fmt.Sprintf(
+						"invalid %s.shutdown error condition at %s", recv, fset.Position(node.Pos()),
+					))
 					return true
 				}
 				errReported := false
@@ -1219,6 +1334,24 @@ func TestIntegrationSchemaGoldenLiveShutdownsChecked(t *testing.T) {
 			old:     "t.Errorf(\"traces shutdown: %v\", shutErr)",
 			new:     "_ = shutErr",
 			wantErr: "unchecked traces.shutdown error",
+		},
+		{
+			name:    "rejects inverted shutdown error condition",
+			old:     "if shutErr := traces.shutdown(shutCtx); shutErr != nil",
+			new:     "if shutErr := traces.shutdown(shutCtx); shutErr == nil",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
+			name:    "rejects unbounded context.Background shutdown",
+			old:     "traces.shutdown(shutCtx)",
+			new:     "traces.shutdown(context.Background())",
+			wantErr: "unbounded shutdown context",
+		},
+		{
+			name:    "rejects unbounded context.TODO shutdown",
+			old:     "logs.shutdown(shutCtx)",
+			new:     "logs.shutdown(context.TODO())",
+			wantErr: "unbounded shutdown context",
 		},
 	}
 
