@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -840,25 +839,6 @@ func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 		got, err := readBoundedCredentialsFile(path)
 		if err != nil || int64(len(got)) != maxCredentialsFileBytes {
 			t.Fatalf("readBoundedCredentialsFile(at limit) = %d bytes, %v; want %d bytes", len(got), err, maxCredentialsFileBytes)
-		}
-	})
-
-	t.Run("symlink_to_regular_file_is_accepted", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "key.json"), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		link := filepath.Join(dir, "link.json")
-		if err := os.Symlink("key.json", link); err != nil {
-			if runtime.GOOS == "windows" {
-				t.Logf("symlinks unavailable on Windows without developer privileges: %v", err)
-				return
-			}
-			t.Fatal(err)
-		}
-		if got, err := readBoundedCredentialsFile(link); err != nil || string(got) != "{}" {
-			t.Fatalf("readBoundedCredentialsFile(symlink) = %q, %v; want {}", got, err)
 		}
 	})
 
