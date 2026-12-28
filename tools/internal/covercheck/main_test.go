@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,5 +396,45 @@ func TestCovercheckBoundedRegularFileReads(t *testing.T) {
 		assert.Empty(t, stdout.String())
 		assert.Contains(t, stderr.String(), "covercheck: "+bigGoMod+":")
 		assert.Contains(t, stderr.String(), "exceeds maximum size")
+	})
+
+	t.Run("run_missing_profile_and_gomod_do_not_duplicate_path", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		goMod := writeFile(t, dir, "go.mod", testGoMod)
+		profile := writeFile(t, dir, "cover.out", mixedProfile)
+		absentProfile := filepath.Join(dir, "absent.out")
+		absentGoMod := filepath.Join(dir, "absent.mod")
+
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"-profile=" + absentProfile, "-gomod=" + goMod, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Equal(t, 1, strings.Count(stderr.String(), absentProfile), "stderr: %s", stderr.String())
+		assert.NotContains(t, stderr.String(), "covercheck: "+absentProfile+":")
+
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{"-profile=" + profile, "-gomod=" + absentGoMod, "."}, &stdout, &stderr)
+		assert.Equal(t, exitUsage, code)
+		assert.Empty(t, stdout.String())
+		assert.Equal(t, 1, strings.Count(stderr.String(), absentGoMod), "stderr: %s", stderr.String())
+		assert.NotContains(t, stderr.String(), "covercheck: "+absentGoMod+":")
+	})
+
+	t.Run("format_read_file_error_deduplicates_matching_path_only", func(t *testing.T) {
+		t.Parallel()
+		same := &os.PathError{Op: "stat", Path: "cover.out", Err: os.ErrNotExist}
+		assert.Equal(t, same, formatReadFileError("cover.out", same))
+
+		other := &os.PathError{Op: "stat", Path: "other.out", Err: os.ErrNotExist}
+		gotOther := formatReadFileError("cover.out", other)
+		assert.Equal(t, "cover.out: "+other.Error(), gotOther.Error())
+		assert.ErrorIs(t, gotOther, os.ErrNotExist)
+
+		plain := errors.New("path is a directory")
+		gotPlain := formatReadFileError("cover.out", plain)
+		assert.Equal(t, "cover.out: path is a directory", gotPlain.Error())
+		assert.ErrorIs(t, gotPlain, plain)
 	})
 }
