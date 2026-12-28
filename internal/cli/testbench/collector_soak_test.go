@@ -5809,6 +5809,18 @@ func (b *testbenchCountingBody) Close() error {
 	return nil
 }
 
+type testbenchErrReadCloser struct {
+	err error
+}
+
+func (r *testbenchErrReadCloser) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func (r *testbenchErrReadCloser) Close() error {
+	return nil
+}
+
 func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 	t.Run("default_limits_match_expected_bounds", func(t *testing.T) {
 		if maxCollectorMetricsScrapeBytes != 16<<20 {
@@ -5829,12 +5841,6 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				collectorMetricsScrapeLimit, maxCollectorMetricsScrapeBytes,
 			)
 		}
-		if collectorDiscardLimit != maxCollectorDiscardBytes {
-			t.Fatalf(
-				"collectorDiscardLimit = %d, want %d",
-				collectorDiscardLimit, maxCollectorDiscardBytes,
-			)
-		}
 	})
 
 	t.Run("probeHTTPOK_bounds_body_drain", func(t *testing.T) {
@@ -5849,8 +5855,8 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}),
 		}
 
-		if ok := probeHTTPOK(context.Background(), client, "http://127.0.0.1/healthz"); !ok {
-			t.Fatal("probeHTTPOK() = false, want true for HTTP 200")
+		if err := probeHTTPOK(context.Background(), client, "http://127.0.0.1/healthz"); err != nil {
+			t.Fatalf("probeHTTPOK() error = %v, want nil for HTTP 200", err)
 		}
 		if body.readBytes != maxCollectorDiscardBytes {
 			t.Fatalf(
@@ -5860,6 +5866,38 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 		}
 		if !body.closed {
 			t.Fatal("probeHTTPOK() did not close response body")
+		}
+
+		for _, tc := range []struct {
+			name    string
+			status  int
+			wantErr string
+		}{
+			{name: "redirect_302", status: http.StatusFound, wantErr: "refused redirect status 302"},
+			{name: "status_503", status: http.StatusServiceUnavailable, wantErr: "unexpected status 503"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				nonOKBody := &testbenchCountingBody{remaining: maxCollectorDiscardBytes * 4}
+				nonOKClient := &http.Client{
+					Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     make(http.Header),
+							Body:       nonOKBody,
+						}, nil
+					}),
+				}
+				err := probeHTTPOK(context.Background(), nonOKClient, "http://127.0.0.1/healthz")
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("probeHTTPOK(%d) error = %v, want %q", tc.status, err, tc.wantErr)
+				}
+				if nonOKBody.readBytes != maxCollectorDiscardBytes {
+					t.Fatalf("probeHTTPOK(%d) drained %d bytes, want %d", tc.status, nonOKBody.readBytes, maxCollectorDiscardBytes)
+				}
+				if !nonOKBody.closed {
+					t.Fatalf("probeHTTPOK(%d) did not close response body", tc.status)
+				}
+			})
 		}
 	})
 
@@ -6019,10 +6057,16 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}))
 			t.Cleanup(targetSrv.Close)
 
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
 			var healthHits atomic.Int32
 			healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				healthHits.Add(1)
+				hit := healthHits.Add(1)
 				http.Redirect(w, r, targetSrv.URL+r.URL.Path, statusCode)
+				if hit == 2 {
+					cancel()
+				}
 			}))
 			t.Cleanup(healthSrv.Close)
 
@@ -6032,8 +6076,6 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = otlpLn.Close() })
 
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
 			doneCh := make(chan struct{})
 			var waitErr error
 			var diag diagredact.DiagSource
@@ -6042,14 +6084,21 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				ctx, doneCh, &waitErr, diag,
 				healthSrv.Listener.Addr().String(), "/healthz", "", otlpLn.Addr().String(), true,
 			)
-			if !errors.Is(readyErr, context.DeadlineExceeded) {
+			if !errors.Is(readyErr, context.Canceled) {
 				t.Fatalf(
-					"waitCollectorReady(%d redirect) = %v, want context.DeadlineExceeded",
+					"waitCollectorReady(%d redirect) = %v, want context.Canceled",
 					statusCode, readyErr,
 				)
 			}
-			if healthHits.Load() == 0 {
-				t.Fatal("health redirect server received 0 hits, want >= 1")
+			wantRedirect := fmt.Sprintf("refused redirect status %d", statusCode)
+			if !strings.Contains(readyErr.Error(), "healthz probe") || !strings.Contains(readyErr.Error(), wantRedirect) {
+				t.Fatalf(
+					"waitCollectorReady(%d redirect) = %v, want healthz probe and %q",
+					statusCode, readyErr, wantRedirect,
+				)
+			}
+			if healthHits.Load() < 2 {
+				t.Fatalf("health redirect server received %d hit(s), want >= 2", healthHits.Load())
 			}
 			if got := targetHits.Load(); got != 0 {
 				t.Fatalf(
@@ -6108,4 +6157,478 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("waitCollectorReady_timeout_reports_failing_probe_and_reason", func(t *testing.T) {
+		okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(okSrv.Close)
+
+		unhealthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(unhealthySrv.Close)
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, okSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(redirectSrv.Close)
+
+		otlpLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen otlpAddr: %v", err)
+		}
+		t.Cleanup(func() { _ = otlpLn.Close() })
+
+		closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen closedAddr: %v", err)
+		}
+		closedAddr := closedLn.Addr().String()
+		_ = closedLn.Close()
+
+		doneCh := make(chan struct{})
+		var waitErr error
+		var diagBuf strings.Builder
+		diagBuf.WriteString("collector-diag-sentinel")
+		var diag diagredact.DiagSource = &diagBuf
+
+		if readyErr := waitCollectorReadyWithTimeout(
+			context.Background(), doneCh, &waitErr, diag,
+			okSrv.Listener.Addr().String(), "/healthz",
+			okSrv.Listener.Addr().String(), otlpLn.Addr().String(),
+			true, time.Second,
+		); readyErr != nil {
+			t.Fatalf("waitCollectorReadyWithTimeout(all healthy) = %v, want nil", readyErr)
+		}
+
+		for _, tc := range []struct {
+			name        string
+			healthAddr  string
+			metricsAddr string
+			otlpAddr    string
+			wantSubstrs []string
+		}{
+			{
+				name:        "healthz_503",
+				healthAddr:  unhealthySrv.Listener.Addr().String(),
+				metricsAddr: okSrv.Listener.Addr().String(),
+				otlpAddr:    otlpLn.Addr().String(),
+				wantSubstrs: []string{"timed out after 10ms", "healthz probe", "unexpected status 503", "collector-diag-sentinel"},
+			},
+			{
+				name:        "metrics_307_redirect",
+				healthAddr:  okSrv.Listener.Addr().String(),
+				metricsAddr: redirectSrv.Listener.Addr().String(),
+				otlpAddr:    otlpLn.Addr().String(),
+				wantSubstrs: []string{"timed out after 10ms", "metrics probe", "refused redirect status 307", "collector-diag-sentinel"},
+			},
+			{
+				name:        "otlp_dial_error",
+				healthAddr:  okSrv.Listener.Addr().String(),
+				metricsAddr: okSrv.Listener.Addr().String(),
+				otlpAddr:    closedAddr,
+				wantSubstrs: []string{"timed out after 10ms", "otlp probe", closedAddr, "collector-diag-sentinel"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := waitCollectorReadyWithTimeout(
+					context.Background(), doneCh, &waitErr, diag,
+					tc.healthAddr, "/healthz", tc.metricsAddr, tc.otlpAddr,
+					true, 10*time.Millisecond,
+				)
+				if err == nil {
+					t.Fatal("waitCollectorReadyWithTimeout() = nil, want timeout error")
+				}
+				for _, want := range tc.wantSubstrs {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("waitCollectorReadyWithTimeout() error = %v, want substring %q", err, want)
+					}
+				}
+			})
+		}
+
+		t.Run("pre_canceled_context_records_probe_error_without_panic", func(t *testing.T) {
+			preCanceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			err := waitCollectorReadyWithTimeout(
+				preCanceledCtx, doneCh, &waitErr, diag,
+				okSrv.Listener.Addr().String(), "/healthz",
+				okSrv.Listener.Addr().String(), otlpLn.Addr().String(),
+				true, time.Second,
+			)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waitCollectorReadyWithTimeout(pre-canceled) = %v, want context.Canceled", err)
+			}
+			if !strings.Contains(err.Error(), "last probe error:") || !strings.Contains(err.Error(), "healthz probe") {
+				t.Fatalf("waitCollectorReadyWithTimeout(pre-canceled) = %v, want last probe error and healthz probe", err)
+			}
+			if strings.Contains(err.Error(), "collector exited") {
+				t.Fatalf("waitCollectorReadyWithTimeout(pre-canceled) = %v, must not report collector exit", err)
+			}
+		})
+
+		t.Run("changing_failure_reports_latest_probe_error", func(t *testing.T) {
+			var healthHits atomic.Int32
+			flakyHealthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if healthHits.Add(1) <= 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(flakyHealthSrv.Close)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var metricsHits atomic.Int32
+			metricsRedirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hit := metricsHits.Add(1)
+				http.Redirect(w, r, okSrv.URL+r.URL.Path, http.StatusTemporaryRedirect)
+				if hit == 2 {
+					cancel()
+				}
+			}))
+			t.Cleanup(metricsRedirectSrv.Close)
+
+			err := waitCollectorReadyWithTimeout(
+				ctx, doneCh, &waitErr, diag,
+				flakyHealthSrv.Listener.Addr().String(), "/healthz",
+				metricsRedirectSrv.Listener.Addr().String(), otlpLn.Addr().String(),
+				true, collectorStartupTimeout,
+			)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waitCollectorReadyWithTimeout(changing failure) = %v, want context.Canceled", err)
+			}
+			if !strings.Contains(err.Error(), "metrics probe") ||
+				!strings.Contains(err.Error(), "refused redirect status 307") {
+				t.Fatalf("waitCollectorReadyWithTimeout(changing failure) = %v, want metrics probe 307", err)
+			}
+			if strings.Contains(err.Error(), "unexpected status 503") {
+				t.Fatalf("waitCollectorReadyWithTimeout(changing failure) = %v, must not report stale healthz 503", err)
+			}
+			if healthHits.Load() < 3 || metricsHits.Load() < 2 {
+				t.Fatalf("hits = (health=%d, metrics=%d), want (>=3, >=2)", healthHits.Load(), metricsHits.Load())
+			}
+		})
+	})
+
+	t.Run("drainCollectorPipelineWithOptions_fails_fast_on_non_retryable_scrape_errors", func(t *testing.T) {
+		t.Run("oversized_metrics_response", func(t *testing.T) {
+			origLimit := collectorMetricsScrapeLimit
+			const testLimit = int64(256)
+			collectorMetricsScrapeLimit = testLimit
+			t.Cleanup(func() {
+				collectorMetricsScrapeLimit = origLimit
+			})
+
+			var scrapeHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				scrapeHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(strings.Repeat("a", int(testLimit+16))))
+			}))
+			t.Cleanup(srv.Close)
+
+			client, transport := newCollectorMetricsHTTPClient()
+			t.Cleanup(transport.CloseIdleConnections)
+
+			doneCh := make(chan struct{})
+			var waitErr error
+			var diag diagredact.DiagSource
+
+			start := time.Now()
+			_, _, err := drainCollectorPipelineWithOptions(
+				context.Background(), client, srv.Listener.Addr().String(),
+				"logs", "bigquery", collectorMetricsSample{}, 10, 5*time.Second,
+				doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+			)
+			elapsed := time.Since(start)
+			if err == nil ||
+				!strings.Contains(err.Error(), "non-retryable") ||
+				!strings.Contains(err.Error(), "exceeds maximum size of 256 bytes") {
+				t.Fatalf("drain error = %v, want non-retryable oversized metrics error", err)
+			}
+			if got := scrapeHits.Load(); got != 1 {
+				t.Fatalf("oversized metrics scrape hits = %d, want 1 (must fail fast)", got)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("oversized metrics drain took %v, want fast fail < 1s", elapsed)
+			}
+		})
+
+		for _, statusCode := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+			t.Run(fmt.Sprintf("refused_%d_redirect", statusCode), func(t *testing.T) {
+				var targetHits atomic.Int32
+				targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					targetHits.Add(1)
+					w.WriteHeader(http.StatusOK)
+				}))
+				t.Cleanup(targetSrv.Close)
+
+				var scrapeHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					scrapeHits.Add(1)
+					http.Redirect(w, r, targetSrv.URL+r.URL.Path, statusCode)
+				}))
+				t.Cleanup(srv.Close)
+
+				client, transport := newCollectorMetricsHTTPClient()
+				t.Cleanup(transport.CloseIdleConnections)
+
+				doneCh := make(chan struct{})
+				var waitErr error
+				var diag diagredact.DiagSource
+
+				start := time.Now()
+				_, _, err := drainCollectorPipelineWithOptions(
+					context.Background(), client, srv.Listener.Addr().String(),
+					"logs", "bigquery", collectorMetricsSample{}, 10, 5*time.Second,
+					doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+				)
+				elapsed := time.Since(start)
+				wantStatus := fmt.Sprintf("unexpected status %d", statusCode)
+				if err == nil ||
+					!strings.Contains(err.Error(), "non-retryable") ||
+					!strings.Contains(err.Error(), wantStatus) {
+					t.Fatalf("drain(%d redirect) error = %v, want non-retryable %q", statusCode, err, wantStatus)
+				}
+				if got := scrapeHits.Load(); got != 1 {
+					t.Fatalf("redirect metrics scrape hits = %d, want 1 (must fail fast)", got)
+				}
+				if got := targetHits.Load(); got != 0 {
+					t.Fatalf("redirect target hits = %d, want 0", got)
+				}
+				if elapsed >= time.Second {
+					t.Fatalf("redirect drain took %v, want fast fail < 1s", elapsed)
+				}
+			})
+		}
+
+		t.Run("transient_503_still_retries_until_drained", func(t *testing.T) {
+			var scrapeHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hit := scrapeHits.Add(1)
+				if hit <= 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(
+					"otelcol_exporter_bigquery_acknowledged_rows{signal=\"logs\"} 10\n" +
+						"otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 10\n" +
+						"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n",
+				))
+			}))
+			t.Cleanup(srv.Close)
+
+			client, transport := newCollectorMetricsHTTPClient()
+			t.Cleanup(transport.CloseIdleConnections)
+
+			doneCh := make(chan struct{})
+			var waitErr error
+			var diag diagredact.DiagSource
+
+			sample, _, err := drainCollectorPipelineWithOptions(
+				context.Background(), client, srv.Listener.Addr().String(),
+				"logs", "bigquery", collectorMetricsSample{}, 10, 5*time.Second,
+				doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+			)
+			if err != nil {
+				t.Fatalf("drain(transient 503) unexpected error: %v", err)
+			}
+			if sample.Telemetry.AcknowledgedRows != 10 {
+				t.Fatalf("acknowledged rows = %d, want 10", sample.Telemetry.AcknowledgedRows)
+			}
+			if got := scrapeHits.Load(); got < 4 {
+				t.Fatalf("transient 503 scrape hits = %d, want >= 4", got)
+			}
+		})
+
+		const drainedMetricsBody = "otelcol_exporter_bigquery_acknowledged_rows{signal=\"logs\"} 10\n" +
+			"otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 10\n" +
+			"otelcol_exporter_queue_size{exporter=\"bigquery\"} 0\n"
+
+		for _, tc := range []struct {
+			name string
+			fail func() (*http.Response, error)
+		}{
+			{
+				name: "transient_transport_error_still_retries_until_drained",
+				fail: func() (*http.Response, error) {
+					return nil, errors.New("transient dial error")
+				},
+			},
+			{
+				name: "transient_body_read_error_still_retries_until_drained",
+				fail: func() (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       &testbenchErrReadCloser{err: errors.New("transient body read error")},
+					}, nil
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var scrapeHits atomic.Int32
+				client := &http.Client{
+					Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+						if scrapeHits.Add(1) <= 2 {
+							return tc.fail()
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(drainedMetricsBody)),
+						}, nil
+					}),
+				}
+
+				doneCh := make(chan struct{})
+				var waitErr error
+				var diag diagredact.DiagSource
+
+				sample, _, err := drainCollectorPipelineWithOptions(
+					context.Background(), client, "127.0.0.1:8888",
+					"logs", "bigquery", collectorMetricsSample{}, 10, 5*time.Second,
+					doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+				)
+				if err != nil {
+					t.Fatalf("drain(%s) unexpected error: %v", tc.name, err)
+				}
+				if sample.Telemetry.AcknowledgedRows != 10 {
+					t.Fatalf("acknowledged rows = %d, want 10", sample.Telemetry.AcknowledgedRows)
+				}
+				if got := scrapeHits.Load(); got < 4 {
+					t.Fatalf("%s scrape hits = %d, want >= 4", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("scrapeCollectorMetricsWithRetry_respects_retryability", func(t *testing.T) {
+		var redirectHits atomic.Int32
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectHits.Add(1)
+			http.Redirect(w, r, "http://127.0.0.1/other", http.StatusFound)
+		}))
+		t.Cleanup(redirectSrv.Close)
+
+		client, transport := newCollectorMetricsHTTPClient()
+		t.Cleanup(transport.CloseIdleConnections)
+
+		_, err := scrapeCollectorMetricsWithRetry(
+			context.Background(), client, redirectSrv.Listener.Addr().String(), "logs", "bigquery", 3,
+		)
+		if err == nil || !strings.Contains(err.Error(), "unexpected status 302") {
+			t.Fatalf("scrapeCollectorMetricsWithRetry(302) error = %v, want unexpected status 302", err)
+		}
+		if got := redirectHits.Load(); got != 1 {
+			t.Fatalf("scrapeCollectorMetricsWithRetry(302) hits = %d, want 1", got)
+		}
+
+		var transientHits atomic.Int32
+		transientSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if transientHits.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 7\n"))
+		}))
+		t.Cleanup(transientSrv.Close)
+
+		sample, err := scrapeCollectorMetricsWithRetry(
+			context.Background(), client, transientSrv.Listener.Addr().String(), "logs", "bigquery", 3,
+		)
+		if err != nil {
+			t.Fatalf("scrapeCollectorMetricsWithRetry(503->200) unexpected error: %v", err)
+		}
+		if sample.Sent != 7 || transientHits.Load() != 2 {
+			t.Fatalf("sample.Sent=%d hits=%d, want 7 and 2", sample.Sent, transientHits.Load())
+		}
+
+		for _, tc := range []struct {
+			name string
+			fail func() (*http.Response, error)
+		}{
+			{
+				name: "transport_error_retries_and_succeeds",
+				fail: func() (*http.Response, error) {
+					return nil, errors.New("transient dial error")
+				},
+			},
+			{
+				name: "body_read_error_retries_and_succeeds",
+				fail: func() (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       &testbenchErrReadCloser{err: errors.New("transient body read error")},
+					}, nil
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var hits atomic.Int32
+				rtClient := &http.Client{
+					Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+						if hits.Add(1) == 1 {
+							return tc.fail()
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("otelcol_exporter_sent_log_records{exporter=\"bigquery\"} 7\n")),
+						}, nil
+					}),
+				}
+				sample, err := scrapeCollectorMetricsWithRetry(
+					context.Background(), rtClient, "127.0.0.1:8888", "logs", "bigquery", 3,
+				)
+				if err != nil {
+					t.Fatalf("scrapeCollectorMetricsWithRetry(%s) unexpected error: %v", tc.name, err)
+				}
+				if sample.Sent != 7 || hits.Load() != 2 {
+					t.Fatalf("%s: sample.Sent=%d hits=%d, want 7 and 2", tc.name, sample.Sent, hits.Load())
+				}
+			})
+		}
+
+		t.Run("status_classification_bounds", func(t *testing.T) {
+			for _, tc := range []struct {
+				status           int
+				wantNonRetryable bool
+			}{
+				{status: http.StatusMultipleChoices, wantNonRetryable: true},
+				{status: http.StatusMovedPermanently, wantNonRetryable: true},
+				{status: http.StatusSeeOther, wantNonRetryable: true},
+				{status: http.StatusPermanentRedirect, wantNonRetryable: true},
+				{status: http.StatusBadRequest, wantNonRetryable: false},
+				{status: http.StatusNotFound, wantNonRetryable: false},
+				{status: http.StatusTooManyRequests, wantNonRetryable: false},
+				{status: http.StatusInternalServerError, wantNonRetryable: false},
+			} {
+				statusClient := &http.Client{
+					Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: tc.status,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader("")),
+						}, nil
+					}),
+				}
+				_, err := scrapeCollectorMetrics(context.Background(), statusClient, "127.0.0.1:8888", "logs", "bigquery")
+				if err == nil {
+					t.Fatalf("scrapeCollectorMetrics(%d) error = nil, want status error", tc.status)
+				}
+				if got := isNonRetryableScrapeError(err); got != tc.wantNonRetryable {
+					t.Fatalf("isNonRetryableScrapeError(%d) = %v, want %v", tc.status, got, tc.wantNonRetryable)
+				}
+			}
+		})
+	})
 }

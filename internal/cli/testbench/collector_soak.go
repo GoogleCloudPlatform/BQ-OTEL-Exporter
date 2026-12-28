@@ -63,7 +63,6 @@ const (
 var (
 	collectorMinDrainTimeout    = 15 * time.Second
 	collectorMetricsScrapeLimit = maxCollectorMetricsScrapeBytes
-	collectorDiscardLimit       = maxCollectorDiscardBytes
 )
 
 type collectorEndpointOverride struct {
@@ -1228,6 +1227,9 @@ func scrapeCollectorMetricsWithRetry(
 		if err == nil {
 			return sample, nil
 		}
+		if isNonRetryableScrapeError(err) {
+			return collectorMetricsSample{}, err
+		}
 		if attempt < maxAttempts-1 {
 			timer := time.NewTimer(50 * time.Millisecond)
 			select {
@@ -1360,18 +1362,24 @@ func newCollectorMetricsHTTPClient() (*http.Client, *http.Transport) {
 	return newCollectorHTTPClient(2*time.Second, metricsTransport), metricsTransport
 }
 
-func probeHTTPOK(ctx context.Context, httpClient *http.Client, url string) bool {
+func probeHTTPOK(ctx context.Context, httpClient *http.Client, url string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
-		return false
+		return err
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return false
+		return err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, collectorDiscardLimit))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorDiscardBytes))
 	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	if resp.StatusCode >= 300 && resp.StatusCode <= 399 {
+		return fmt.Errorf("refused redirect status %d", resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func normalizeHealthCheckPath(healthPath string) string {
@@ -1441,42 +1449,63 @@ func finalizeCollectorShutdown(
 	return true, nil
 }
 
-func probeCollectorReady(ctx context.Context, httpClient *http.Client, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) bool {
+func probeCollectorReady(ctx context.Context, httpClient *http.Client, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) error {
 	probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 
 	if hasHealthCheck {
 		hcPath := normalizeHealthCheckPath(healthPath)
-		if !probeHTTPOK(probeCtx, httpClient, "http://"+healthAddr+hcPath) {
-			return false
+		if err := probeHTTPOK(probeCtx, httpClient, "http://"+healthAddr+hcPath); err != nil {
+			return fmt.Errorf("healthz probe (%s%s): %w", healthAddr, hcPath, err)
 		}
 	}
 	if metricsAddr != "" {
-		if !probeHTTPOK(probeCtx, httpClient, "http://"+metricsAddr+"/metrics") {
-			return false
+		if err := probeHTTPOK(probeCtx, httpClient, "http://"+metricsAddr+"/metrics"); err != nil {
+			return fmt.Errorf("metrics probe (%s/metrics): %w", metricsAddr, err)
 		}
 	}
 
 	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
 	conn, err := dialer.DialContext(probeCtx, "tcp", otlpAddr)
 	if err != nil {
-		return false
+		return fmt.Errorf("otlp probe (%s): %w", otlpAddr, err)
 	}
 	_ = conn.Close()
-	return true
+	return nil
 }
 
 func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *error, diag diagredact.DiagSource, healthAddr, healthPath, metricsAddr, otlpAddr string, hasHealthCheck bool) error {
+	return waitCollectorReadyWithTimeout(
+		ctx, doneCh, waitErr, diag,
+		healthAddr, healthPath, metricsAddr, otlpAddr, hasHealthCheck,
+		collectorStartupTimeout,
+	)
+}
+
+func waitCollectorReadyWithTimeout(
+	ctx context.Context,
+	doneCh <-chan struct{},
+	waitErr *error,
+	diag diagredact.DiagSource,
+	healthAddr, healthPath, metricsAddr, otlpAddr string,
+	hasHealthCheck bool,
+	timeout time.Duration,
+) error {
 	httpClient := newCollectorHTTPClient(500*time.Millisecond, nil)
 	defer httpClient.CloseIdleConnections()
 
-	deadline := time.Now().Add(collectorStartupTimeout)
+	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	var lastProbeErr error
 	for {
-		if probeCollectorReady(ctx, httpClient, healthAddr, healthPath, metricsAddr, otlpAddr, hasHealthCheck) {
+		probeErr := probeCollectorReady(ctx, httpClient, healthAddr, healthPath, metricsAddr, otlpAddr, hasHealthCheck)
+		if probeErr == nil {
 			return nil
+		}
+		if lastProbeErr == nil || ctx.Err() == nil {
+			lastProbeErr = probeErr
 		}
 		select {
 		case <-doneCh:
@@ -1486,10 +1515,10 @@ func waitCollectorReady(ctx context.Context, doneCh <-chan struct{}, waitErr *er
 			}
 			return formatCollectorExitErr("collector exited before becoming ready", wErr, diag)
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("waiting for collector readiness on %s (last probe error: %s): %w", otlpAddr, lastProbeErr.Error(), ctx.Err())
 		case <-ticker.C:
 			if time.Now().After(deadline) {
-				return fmt.Errorf("timed out after %s waiting for collector readiness on %s: %s", collectorStartupTimeout, otlpAddr, diagredact.ReadCollectorDiag(diag))
+				return fmt.Errorf("timed out after %s waiting for collector readiness on %s (last probe error: %w): %s", timeout, otlpAddr, lastProbeErr, diagredact.ReadCollectorDiag(diag))
 			}
 		}
 	}
@@ -1854,6 +1883,26 @@ func diffCollectorTelemetry(before, after collectorMetricsSample) (TelemetrySnap
 	}, deltaSendFailed
 }
 
+// nonRetryableScrapeError marks deterministic local collector metrics scrape
+// failures (such as a refused 3xx redirect or an oversized response body) that
+// will not recover on short-interval retry polling.
+type nonRetryableScrapeError struct {
+	err error
+}
+
+func (e *nonRetryableScrapeError) Error() string {
+	return e.err.Error()
+}
+
+func (e *nonRetryableScrapeError) Unwrap() error {
+	return e.err
+}
+
+func isNonRetryableScrapeError(err error) bool {
+	var target *nonRetryableScrapeError
+	return errors.As(err, &target)
+}
+
 func scrapeCollectorMetrics(ctx context.Context, httpClient *http.Client, metricsAddr, signal, exporterID string) (collectorMetricsSample, error) {
 	scrapeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -1868,8 +1917,12 @@ func scrapeCollectorMetrics(ctx context.Context, httpClient *http.Client, metric
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, collectorDiscardLimit))
-		return collectorMetricsSample{}, fmt.Errorf("scraping collector metrics from %s: unexpected status %d", metricsAddr, resp.StatusCode)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxCollectorDiscardBytes))
+		statusErr := fmt.Errorf("scraping collector metrics from %s: unexpected status %d", metricsAddr, resp.StatusCode)
+		if resp.StatusCode >= 300 && resp.StatusCode <= 399 {
+			return collectorMetricsSample{}, &nonRetryableScrapeError{err: statusErr}
+		}
+		return collectorMetricsSample{}, statusErr
 	}
 	limit := collectorMetricsScrapeLimit
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
@@ -1877,11 +1930,13 @@ func scrapeCollectorMetrics(ctx context.Context, httpClient *http.Client, metric
 		return collectorMetricsSample{}, fmt.Errorf("reading collector metrics body: %w", err)
 	}
 	if int64(len(bodyBytes)) > limit {
-		return collectorMetricsSample{}, fmt.Errorf(
-			"reading collector metrics body from %s: response exceeds maximum size of %d bytes",
-			metricsAddr,
-			limit,
-		)
+		return collectorMetricsSample{}, &nonRetryableScrapeError{
+			err: fmt.Errorf(
+				"reading collector metrics body from %s: response exceeds maximum size of %d bytes",
+				metricsAddr,
+				limit,
+			),
+		}
 	}
 	return parseCollectorPrometheusMetrics(string(bodyBytes), signal, exporterID), nil
 }
@@ -2092,6 +2147,9 @@ func drainCollectorPipelineWithOptions(
 				idleDrainStart = time.Time{}
 			}
 		} else {
+			if isNonRetryableScrapeError(scrapeErr) {
+				return lastSample, idleBatchWait, fmt.Errorf("collector pipeline drain aborted on non-retryable metrics scrape error: %w", scrapeErr)
+			}
 			lastScrape = scrapeErr
 			stableTicks = 0
 			quiesceStart = time.Time{}
