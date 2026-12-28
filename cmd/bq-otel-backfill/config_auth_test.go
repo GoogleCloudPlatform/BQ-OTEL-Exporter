@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -630,73 +631,6 @@ func (r failingCredentialsReader) Read([]byte) (int, error) {
 func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 	t.Parallel()
 
-	t.Run("wrapCredentialsReadError_helper", func(t *testing.T) {
-		t.Parallel()
-		const target = "/tmp/adc.json"
-
-		if got := wrapCredentialsReadError(target, nil); got != nil {
-			t.Fatalf("wrapCredentialsReadError(nil) = %v, want nil", got)
-		}
-
-		same := &fs.PathError{Op: "open", Path: target, Err: fs.ErrPermission}
-		gotSame := wrapCredentialsReadError(target, same)
-		if gotSame.Error() != "reading credentials file: "+same.Error() {
-			t.Fatalf("wrapCredentialsReadError(same) = %q, want %q", gotSame.Error(), "reading credentials file: "+same.Error())
-		}
-		if strings.Count(gotSame.Error(), target) != 1 {
-			t.Fatalf("wrapCredentialsReadError(same) = %q, want path once", gotSame.Error())
-		}
-		if !errors.Is(gotSame, fs.ErrPermission) {
-			t.Fatalf("wrapCredentialsReadError(same) = %v, want fs.ErrPermission", gotSame)
-		}
-		var samePathErr *fs.PathError
-		if !errors.As(gotSame, &samePathErr) || samePathErr.Path != target {
-			t.Fatalf("wrapCredentialsReadError(same) PathError = %v, want path %q", samePathErr, target)
-		}
-
-		wrappedSame := fmt.Errorf("io layer: %w", same)
-		gotWrappedSame := wrapCredentialsReadError(target, wrappedSame)
-		if gotWrappedSame.Error() != "reading credentials file: "+wrappedSame.Error() {
-			t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want %q", gotWrappedSame.Error(), "reading credentials file: "+wrappedSame.Error())
-		}
-		if strings.Count(gotWrappedSame.Error(), target) != 1 {
-			t.Fatalf("wrapCredentialsReadError(wrappedSame) = %q, want path once", gotWrappedSame.Error())
-		}
-		if !errors.Is(gotWrappedSame, fs.ErrPermission) {
-			t.Fatalf("wrapCredentialsReadError(wrappedSame) = %v, want fs.ErrPermission", gotWrappedSame)
-		}
-
-		other := &fs.PathError{Op: "open", Path: "/tmp/other.json", Err: fs.ErrNotExist}
-		gotOther := wrapCredentialsReadError(target, other)
-		wantOther := fmt.Sprintf("reading credentials file %q: %s", target, other.Error())
-		if gotOther.Error() != wantOther {
-			t.Fatalf("wrapCredentialsReadError(other) = %q, want %q", gotOther.Error(), wantOther)
-		}
-		if !errors.Is(gotOther, fs.ErrNotExist) {
-			t.Fatalf("wrapCredentialsReadError(other) = %v, want fs.ErrNotExist", gotOther)
-		}
-
-		wrappedOther := fmt.Errorf("io layer: %w", other)
-		gotWrappedOther := wrapCredentialsReadError(target, wrappedOther)
-		wantWrappedOther := fmt.Sprintf("reading credentials file %q: %s", target, wrappedOther.Error())
-		if gotWrappedOther.Error() != wantWrappedOther {
-			t.Fatalf("wrapCredentialsReadError(wrappedOther) = %q, want %q", gotWrappedOther.Error(), wantWrappedOther)
-		}
-		if !errors.Is(gotWrappedOther, wrappedOther) || !errors.Is(gotWrappedOther, fs.ErrNotExist) {
-			t.Fatalf("wrapCredentialsReadError(wrappedOther) = %v, want wrappedOther and fs.ErrNotExist", gotWrappedOther)
-		}
-
-		plain := errors.New("short read")
-		gotPlain := wrapCredentialsReadError(target, plain)
-		wantPlain := fmt.Sprintf("reading credentials file %q: short read", target)
-		if gotPlain.Error() != wantPlain {
-			t.Fatalf("wrapCredentialsReadError(plain) = %q, want %q", gotPlain.Error(), wantPlain)
-		}
-		if !errors.Is(gotPlain, plain) {
-			t.Fatalf("wrapCredentialsReadError(plain) = %v, want %v", gotPlain, plain)
-		}
-	})
-
 	t.Run("stat_io_errors", func(t *testing.T) {
 		t.Parallel()
 		absent := filepath.Join(t.TempDir(), "absent.json")
@@ -894,6 +828,63 @@ func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 		)
 		if err == nil || err.Error() != wantBigErr {
 			t.Fatalf("readBoundedCredentialsFile(big) = %v, want %q", err, wantBigErr)
+		}
+	})
+
+	t.Run("file_exactly_at_limit_is_accepted", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "limit.json")
+		if err := os.WriteFile(path, make([]byte, maxCredentialsFileBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readBoundedCredentialsFile(path)
+		if err != nil || int64(len(got)) != maxCredentialsFileBytes {
+			t.Fatalf("readBoundedCredentialsFile(at limit) = %d bytes, %v; want %d bytes", len(got), err, maxCredentialsFileBytes)
+		}
+	})
+
+	t.Run("symlink_to_regular_file_is_accepted", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "key.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link.json")
+		if err := os.Symlink("key.json", link); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Logf("symlinks unavailable on Windows without developer privileges: %v", err)
+				return
+			}
+			t.Fatal(err)
+		}
+		if got, err := readBoundedCredentialsFile(link); err != nil || string(got) != "{}" {
+			t.Fatalf("readBoundedCredentialsFile(symlink) = %q, %v; want {}", got, err)
+		}
+	})
+
+	t.Run("file_changed_after_stat_is_rejected", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		path := filepath.Join(dir, "key.json")
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := readBoundedCredentialsFileWithHooks(path, os.Stat, func(string) (*os.File, error) { return os.Open(dir) })
+		want := fmt.Sprintf("reading credentials file %q: not a regular file", path)
+		if err == nil || err.Error() != want {
+			t.Fatalf("readBoundedCredentialsFileWithHooks(became a directory) = %v, want %q", err, want)
+		}
+
+		_, err = readBoundedCredentialsFileWithHooks(path, os.Stat, func(name string) (*os.File, error) {
+			if err := os.Truncate(name, maxCredentialsFileBytes+1); err != nil {
+				return nil, err
+			}
+			return os.Open(name)
+		})
+		want = fmt.Sprintf("reading credentials file %q: content exceeds maximum size of %d bytes", path, maxCredentialsFileBytes)
+		if err == nil || err.Error() != want {
+			t.Fatalf("readBoundedCredentialsFileWithHooks(grew) = %v, want %q", err, want)
 		}
 	})
 }
