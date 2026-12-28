@@ -7606,6 +7606,17 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 				vals:        1,
 			},
 			{
+				// An anchored alternative before a word-boundary alternative must
+				// not suppress \b detection or re-enable the suffix check.
+				name:        "anchored_alt_before_word_boundary_at_match_cut",
+				blockedKeys: []string{"secret"},
+				pattern:     `^zzz|123|\b,"k":"v"`,
+				input:       `{"secret":123,"k":"v","keep":"ok"}`,
+				want:        `{"secret":"[REDACTED]","[REDACTED]":"[REDACTED]","keep":"ok"}`,
+				keys:        1,
+				vals:        1,
+			},
+			{
 				name:    "non_word_boundary_across_boundary",
 				pattern: `\Btok_[0-9]+`,
 				input:   `{"a":"xtok_1","b":"ytok_2","c":"ok"}`,
@@ -7899,6 +7910,12 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 				wantSuffixFast: true,
 				maxAllocs:      25,
 			},
+			{
+				name:           "anchored_and_word_boundary_pattern",
+				patterns:       []string{`^zzz|\b\d{3}-\d{2}-\d{4}\b`},
+				wantSuffixFast: false,
+				maxAllocs:      25,
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -7908,6 +7925,9 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 				})
 				if got := r.canCheckSuffixNoMatch(); got != tc.wantSuffixFast {
 					t.Fatalf("%s: canCheckSuffixNoMatch() = %v, want %v", tc.name, got, tc.wantSuffixFast)
+				}
+				if n := testing.AllocsPerRun(10, func() { _ = r.canCheckSuffixNoMatch() }); n != 0 {
+					t.Fatalf("%s: canCheckSuffixNoMatch() allocs/run = %.1f, want 0", tc.name, n)
 				}
 				want := `{"role":"user","content":"my ssn is [REDACTED] ok"}`
 				if tc.name == "anchored_no_word_boundary_pattern" {
@@ -7938,20 +7958,29 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 	})
 
 	t.Run("nested_reencode_and_span_edit_budget_charges", func(t *testing.T) {
-		smallArena := &jsonParseArena{maxAllocBytes: 5}
-		if out, ok := applySpanEditsBytes(`{"a":"b"}`, nil, 64, smallArena); ok || out != nil || !smallArena.exhausted {
-			t.Fatalf("applySpanEditsBytes(no edits) = (%q, %v, exhausted=%v), want (nil, false, true)",
-				out, ok, smallArena.exhausted)
+		const sample = `{"a":"b"}`
+		smallArena := &jsonParseArena{maxAllocBytes: len(sample) - 1}
+		if out, ok := applySpanEditsBytes(sample, nil, 64, smallArena); ok || out != nil || !smallArena.exhausted {
+			t.Fatalf("applySpanEditsBytes(no edits, cap=%d) = (%q, %v, exhausted=%v), want (nil, false, true)",
+				len(sample)-1, out, ok, smallArena.exhausted)
+		}
+		exactNoEditArena := &jsonParseArena{maxAllocBytes: len(sample)}
+		if out, ok := applySpanEditsBytes(sample, nil, 64, exactNoEditArena); !ok ||
+			string(out) != sample || exactNoEditArena.allocBytes != len(sample) || exactNoEditArena.exhausted {
+			t.Fatalf(
+				"applySpanEditsBytes(no edits, cap=%d) = (%q, %v, alloc=%d, exhausted=%v), want (%q, true, %d, false)",
+				len(sample), out, ok, exactNoEditArena.allocBytes, exactNoEditArena.exhausted, sample, len(sample),
+			)
 		}
 		edits := []jsonSpanEdit{{start: 5, end: 8, repl: `"[REDACTED]"`}}
 		tightEditArena := &jsonParseArena{maxAllocBytes: 10}
-		if out, ok := applySpanEditsBytes(`{"a":"b"}`, edits, 64, tightEditArena); ok || out != nil ||
+		if out, ok := applySpanEditsBytes(sample, edits, 64, tightEditArena); ok || out != nil ||
 			!tightEditArena.exhausted {
 			t.Fatalf("applySpanEditsBytes(edits) = (%q, %v, exhausted=%v), want (nil, false, true)",
 				out, ok, tightEditArena.exhausted)
 		}
 		okArena := &jsonParseArena{maxAllocBytes: 64}
-		out, ok := applySpanEditsBytes(`{"a":"b"}`, edits, 64, okArena)
+		out, ok := applySpanEditsBytes(sample, edits, 64, okArena)
 		if !ok || string(out) != `{"a":"[REDACTED]"}` || okArena.allocBytes != len(out) {
 			t.Fatalf("applySpanEditsBytes(ok) = (%q, %v, alloc=%d), want (%q, true, %d)",
 				out, ok, okArena.allocBytes, `{"a":"[REDACTED]"}`, len(`{"a":"[REDACTED]"}`))
@@ -8008,4 +8037,109 @@ func TestJSONScrubArenaFrameReuseNoAliasing(t *testing.T) {
 				tightOut, tightChanged, tightHandled, tightExceeded, tightArena.exhausted)
 		}
 	})
+}
+
+func TestAnalyzeRegexAssertions(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name               string
+		expr               string
+		wantAnchorFree     bool
+		wantNoWordBoundary bool
+	}{
+		{
+			name:               "plain_pattern",
+			expr:               `tok_[0-9]+`,
+			wantAnchorFree:     true,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "escaped_literal_anchor_chars",
+			expr:               `\^\$[$^]`,
+			wantAnchorFree:     true,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "begin_text_caret",
+			expr:               `^a`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "end_text_dollar",
+			expr:               `a$`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "begin_text_escape",
+			expr:               `\Aa`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "end_text_escape",
+			expr:               `a\z`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "multiline_begin_line",
+			expr:               `(?m)^a`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "multiline_end_line",
+			expr:               `(?m)a$`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: true,
+		},
+		{
+			name:               "word_boundary",
+			expr:               `\ba`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+		{
+			name:               "non_word_boundary",
+			expr:               `a\B`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+		{
+			name:               "anchor_before_word_boundary",
+			expr:               `x|(?:y(^a|b\b))+`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+		{
+			name:               "word_boundary_before_anchor",
+			expr:               `(?:x|\b)y$`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+		{
+			name:               "anchored_alt_before_word_boundary_alt",
+			expr:               `^zzz|123|\b,"k":"v"`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+		{
+			name:               "invalid_regex_syntax",
+			expr:               `(`,
+			wantAnchorFree:     false,
+			wantNoWordBoundary: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotAnchorFree, gotNoWordBoundary := analyzeRegexAssertions(tc.expr)
+			if gotAnchorFree != tc.wantAnchorFree || gotNoWordBoundary != tc.wantNoWordBoundary {
+				t.Fatalf("analyzeRegexAssertions(%q) = (%v, %v), want (%v, %v)",
+					tc.expr, gotAnchorFree, gotNoWordBoundary, tc.wantAnchorFree, tc.wantNoWordBoundary)
+			}
+		})
+	}
 }
