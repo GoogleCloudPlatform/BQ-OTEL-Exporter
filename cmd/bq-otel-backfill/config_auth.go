@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -263,10 +264,44 @@ func resolveAndMergeUniverseDomain(
 	return nil
 }
 
-func readBoundedCredentialsFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+// wrapCredentialsReadError avoids duplicating path when err already wraps an
+// *fs.PathError (aliased as *os.PathError) carrying the same path, while
+// retaining the requested path for path-less or mismatched-path errors.
+func wrapCredentialsReadError(path string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Path == path {
+		return fmt.Errorf("reading credentials file: %w", err)
+	}
+	return fmt.Errorf("reading credentials file %q: %w", path, err)
+}
+
+func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, wrapCredentialsReadError(path, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("reading credentials file %q: content exceeds maximum size of %d bytes",
+			path, maxBytes)
+	}
+	return data, nil
+}
+
+func readBoundedCredentialsFile(path string) ([]byte, error) {
+	return readBoundedCredentialsFileWithHooks(path, os.Stat, os.Open)
+}
+
+func readBoundedCredentialsFileWithHooks(
+	path string,
+	statFn func(string) (os.FileInfo, error),
+	openFn func(string) (*os.File, error),
+) ([]byte, error) {
+	info, err := statFn(path)
+	if err != nil {
+		return nil, wrapCredentialsReadError(path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)
@@ -275,27 +310,19 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("reading credentials file %q: file size %d exceeds maximum size of %d bytes",
 			path, info.Size(), maxCredentialsFileBytes)
 	}
-	f, err := os.Open(path)
+	f, err := openFn(path)
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, wrapCredentialsReadError(path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, wrapCredentialsReadError(path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxCredentialsFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
-	}
-	if int64(len(data)) > maxCredentialsFileBytes {
-		return nil, fmt.Errorf("reading credentials file %q: content exceeds maximum size of %d bytes",
-			path, maxCredentialsFileBytes)
-	}
-	return data, nil
+	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }
 
 func inspectNestedSourceCredentials(raw json.RawMessage, label string, redactDetail bool, depth int) (universe string, hasGDCH bool, err error) {

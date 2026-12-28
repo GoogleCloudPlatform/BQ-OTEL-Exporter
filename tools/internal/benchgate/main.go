@@ -118,7 +118,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	raw, err := boundedfile.ReadRegularFile(opts.input, maxBenchstatCSVBytes)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "benchgate: %v\n", formatReadFileError(opts.input, err))
+		_, _ = fmt.Fprintf(stderr, "benchgate: %v\n", boundedfile.FormatReadFileError(opts.input, "reading ", err))
 		return exitErr
 	}
 
@@ -162,17 +162,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "benchgate: PASS: %d timing rows (< %.2f%% ns/op) and %d alloc rows (<= %.2f extra allocs/op)\n",
 		eval.timingCount, opts.maxNsPct, eval.allocCount, opts.maxExtraAllocs)
 	return exitOK
-}
-
-// formatReadFileError avoids duplicating the path or prefixing "reading" when
-// err already wraps an *os.PathError carrying the same path and operation,
-// while formatting path-less validation errors as "reading <path>: <err>".
-func formatReadFileError(path string, err error) error {
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && pathErr.Path == path {
-		return err
-	}
-	return fmt.Errorf("reading %s: %w", path, err)
 }
 
 func parseFlags(args []string) (options, error) {
