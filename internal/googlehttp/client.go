@@ -322,77 +322,89 @@ func isMissingCredentialsPath(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
+func credentialsPathError(op, path string, err error) error {
+	return fmt.Errorf("reading credentials file: %w", &fs.PathError{
+		Op:   op,
+		Path: path,
+		Err:  err,
+	})
+}
+
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf(
-			"reading credentials file %q: content exceeds maximum size of %d bytes",
-			path, maxBytes,
+		return nil, credentialsPathError(
+			"read",
+			path,
+			fmt.Errorf("content exceeds maximum size of %d bytes", maxBytes),
 		)
 	}
 	return data, nil
 }
 
-func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, error) {
+func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, bool, error) {
 	info, err := statCredentialsFile(path)
 	if err != nil {
 		wrapped := fmt.Errorf("reading credentials file %q: %w", path, err)
 		if attempt == 0 {
-			return nil, &credentialsStatError{err: wrapped}
+			return nil, false, &credentialsStatError{err: wrapped}
 		}
-		return nil, wrapped
+		return nil, false, wrapped
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
+		return nil, false, credentialsPathError("open", path, errors.New("path is not a regular file"))
 	}
 	if info.Size() > maxCredentialsFileBytes {
-		return nil, fmt.Errorf(
-			"reading credentials file %q: file size %d exceeds maximum size of %d bytes",
-			path, info.Size(), maxCredentialsFileBytes,
+		return nil, false, credentialsPathError(
+			"open",
+			path,
+			fmt.Errorf("file size %d exceeds maximum size of %d bytes", info.Size(), maxCredentialsFileBytes),
 		)
 	}
 	// Prime info's file identity before opening so platforms that resolve
 	// os.SameFile file IDs lazily by path (such as Windows) capture the
 	// pre-open file rather than any post-replacement file at the same path.
 	if !sameCredentialsFile(info, info) {
-		return nil, fmt.Errorf("reading credentials file %q: file changed while opening", path)
+		return nil, false, credentialsPathError("open", path, errCredentialsFileChanged)
 	}
 	f, err := openCredentialsFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, false, fmt.Errorf("reading credentials file %q: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		return nil, false, fmt.Errorf("reading credentials file %q: %w", path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
+		return nil, false, credentialsPathError("open", path, errors.New("path is not a regular file"))
 	}
 	if !sameCredentialsFile(info, fInfo) {
-		return nil, errCredentialsFileChanged
+		return nil, true, nil
 	}
 	if fInfo.Size() > maxCredentialsFileBytes {
-		return nil, fmt.Errorf(
-			"reading credentials file %q: file size %d exceeds maximum size of %d bytes",
-			path, fInfo.Size(), maxCredentialsFileBytes,
+		return nil, false, credentialsPathError(
+			"open",
+			path,
+			fmt.Errorf("file size %d exceeds maximum size of %d bytes", fInfo.Size(), maxCredentialsFileBytes),
 		)
 	}
-	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
+	data, err := readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
+	return data, false, err
 }
 
 func readBoundedCredentialsFile(path string) ([]byte, error) {
 	for attempt := range maxCredentialsReadAttempts {
-		data, err := readBoundedCredentialsFileAttempt(path, attempt)
-		if errors.Is(err, errCredentialsFileChanged) {
+		data, retry, err := readBoundedCredentialsFileAttempt(path, attempt)
+		if retry {
 			continue
 		}
 		return data, err
 	}
-	return nil, fmt.Errorf("reading credentials file %q: %w", path, errCredentialsFileChanged)
+	return nil, credentialsPathError("open", path, errCredentialsFileChanged)
 }
 
 // checkPolicy applies the policy to a credential and then to each source

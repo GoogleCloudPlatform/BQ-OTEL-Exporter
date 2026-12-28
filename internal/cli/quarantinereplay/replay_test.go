@@ -7187,35 +7187,43 @@ func TestReplayPreservesPriorErrorsOnParseAndReadAborts(t *testing.T) {
 		}{
 			{
 				name:         "json_array",
-				input:        "[" + string(goodJSON) + `,{"signal":`,
-				wantParseMsg: "decoding JSON array of quarantine records (record 1)",
+				input:        "[" + string(goodJSON) + "," + string(goodJSON) + `,{"signal":`,
+				wantParseMsg: "decoding JSON array of quarantine records (record 2)",
 			},
 			{
 				name:         "jsonl",
-				input:        string(goodJSON) + "\n" + `{"signal":`,
-				wantParseMsg: "decoding quarantine JSONL record 1",
+				input:        string(goodJSON) + "\n" + string(goodJSON) + "\n" + `{"signal":`,
+				wantParseMsg: "decoding quarantine JSONL record 2",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				errTransient := errors.New("transient export failure")
 				var exportCalls int
+				var exportedSpans int
 				sink := &channelSignalSink{
-					onTrace: func(_ ptrace.Traces) error {
+					onTrace: func(td ptrace.Traces) error {
 						exportCalls++
+						exportedSpans += td.SpanCount()
 						return errTransient
 					},
 				}
+				// Use BatchSize=4 with two valid records before the malformed record so
+				// both valid records stay buffered and only flush together on parse
+				// abort, distinguishing abort-time flush from eager per-record export.
 				sum, rerr := Replay(
 					context.Background(),
 					strings.NewReader(tc.input),
 					sink,
 					Options{BatchSize: 4},
 				)
-				if exportCalls != 1 {
-					t.Fatalf("exportCalls = %d, want 1 (abort-time flush of buffered record 0)", exportCalls)
+				if exportCalls != 1 || exportedSpans != 2 {
+					t.Fatalf(
+						"exportCalls = %d, exportedSpans = %d; want 1 abort-time flush of 2 buffered records",
+						exportCalls, exportedSpans,
+					)
 				}
-				if sum.TotalRead != 1 || sum.Matched != 1 || sum.FailedExport != 1 {
-					t.Fatalf("sum = %+v, want TotalRead=1 Matched=1 FailedExport=1", sum)
+				if sum.TotalRead != 2 || sum.Matched != 2 || sum.FailedExport != 2 {
+					t.Fatalf("sum = %+v, want TotalRead=2 Matched=2 FailedExport=2", sum)
 				}
 				if !errors.Is(rerr, errTransient) {
 					t.Fatalf("err = %v, want errors.Is(_, errTransient)", rerr)
