@@ -349,7 +349,7 @@ func TestPollLiveCountRowsCapsContextDeadline(t *testing.T) {
 		})
 	})
 
-	t.Run("parent context canceled while waiting aborts poll", func(t *testing.T) {
+	t.Run("parent context canceled during read aborts poll", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			outerCtx, outerCancel := context.WithCancel(context.Background())
 			defer outerCancel()
