@@ -678,86 +678,260 @@ func TestTrackedWaitGroupConcurrentDoneWaitHandoff(t *testing.T) {
 		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
 		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
 
-		const iterations = 8000
-		var (
-			wg        trackedWaitGroup
-			gate      atomic.Int64
-			stop      atomic.Bool
-			workerOut = make(chan struct{})
-		)
-		go func() {
-			defer close(workerOut)
-			for i := int64(1); i <= iterations; i++ {
-				for gate.Load() < i {
-					if stop.Load() {
-						return
-					}
-					runtime.Gosched()
-				}
-				if stop.Load() {
-					return
-				}
-				wg.Done()
-			}
-		}()
-		t.Cleanup(func() {
-			stop.Store(true)
-			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker")
+		res := runTrackedWaitGroupWaitContextHandoff(t, trackedWaitGroupHandoffOpts{
+			iterations:      8000,
+			watchdogTimeout: 10 * time.Second,
+			drainTimeout:    2 * time.Second,
 		})
-
-		loopErr := make(chan error, 1)
-		loopOut := make(chan struct{})
-		go func() {
-			defer close(loopOut)
-			for i := int64(1); i <= iterations; i++ {
-				if stop.Load() {
-					loopErr <- fmt.Errorf("iter %d: stopped before completion", i)
-					return
-				}
-				wg.Add(1)
-				gate.Store(i)
-				if err := wg.WaitContext(context.Background()); err != nil {
-					loopErr <- fmt.Errorf("iter %d: WaitContext(background) = %w, want nil", i, err)
-					return
-				}
-				if pending := wg.pending.Load(); pending != 0 {
-					loopErr <- fmt.Errorf(
-						"iter %d: pending = %d immediately after WaitContext(background), want 0",
-						i, pending,
-					)
-					return
-				}
-				if err := wg.WaitContext(canceledCtx); err != nil {
-					loopErr <- fmt.Errorf(
-						"iter %d: WaitContext(canceled) after WaitContext = %w, want nil",
-						i, err,
-					)
-					return
-				}
-			}
-			loopErr <- nil
-		}()
-
-		err, timedOut, drained, drainErr := awaitWatchdogErrCh(
-			loopErr, 10*time.Second, 2*time.Second, func() { stop.Store(true) },
-		)
-		if timedOut {
-			if drained {
-				lifecycleWaitClosed(t, loopOut, 2*time.Second, "trackedWaitGroup WaitContext handoff loop")
-				t.Fatalf("WaitContext handoff loop stalled past 10s watchdog (abortErr=%v)", drainErr)
+		if res.timedOut {
+			if res.drained {
+				t.Fatalf("WaitContext handoff loop stalled past 10s watchdog (abortErr=%v)", res.drainErr)
 			}
 			t.Fatal("WaitContext handoff loop stalled past 10s watchdog and did not drain within 2s after stop")
 		}
-		if !lifecycleWaitClosed(t, loopOut, 2*time.Second, "trackedWaitGroup WaitContext handoff loop") {
-			t.FailNow()
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker") {
-			t.FailNow()
+		if res.err != nil {
+			t.Fatal(res.err)
 		}
 	})
+
+	t.Run("after WaitContext watchdog aborts slow worker cleanly", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		var (
+			releaseWorker = make(chan struct{})
+			releaseOnce   sync.Once
+			doneCalls     atomic.Int64
+		)
+		unblockWorker := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
+		t.Cleanup(unblockWorker)
+
+		res := runTrackedWaitGroupWaitContextHandoff(t, trackedWaitGroupHandoffOpts{
+			iterations:      2,
+			watchdogTimeout: 15 * time.Millisecond,
+			drainTimeout:    2 * time.Second,
+			beforeDone: func(int64) {
+				<-releaseWorker
+				doneCalls.Add(1)
+			},
+			afterWorkerStop: unblockWorker,
+		})
+		if !res.timedOut || !res.drained || !errors.Is(res.drainErr, context.Canceled) {
+			t.Fatalf(
+				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v), want (nil, true, true, context.Canceled)",
+				res.err, res.timedOut, res.drained, res.drainErr,
+			)
+		}
+		if !strings.Contains(res.drainErr.Error(), "WaitContext(loopCtx)") {
+			t.Fatalf("drainErr = %q, want WaitContext(loopCtx) abort", res.drainErr)
+		}
+		if got := doneCalls.Load(); got != 1 {
+			t.Fatalf("worker Done calls = %d, want 1", got)
+		}
+		if pending := res.finalPending; pending != 0 {
+			t.Fatalf("final pending = %d, want 0", pending)
+		}
+	})
+
+	t.Run("after WaitContext watchdog aborts dropped Done and drains published gate", func(t *testing.T) {
+		baseline := append([]goleak.Option{goleak.IgnoreCurrent()}, integrationGoleakOptions()...)
+		t.Cleanup(func() { goleak.VerifyNone(t, baseline...) })
+
+		var (
+			workerInSpin      = make(chan struct{})
+			workerInSpinOnce  sync.Once
+			releaseWorker     = make(chan struct{})
+			releaseOnce       sync.Once
+			doneCalls         atomic.Int64
+			doneAtWatchdogEnd atomic.Int64
+		)
+		markWorkerInSpin := func() { workerInSpinOnce.Do(func() { close(workerInSpin) }) }
+		unblockWorker := func() { releaseOnce.Do(func() { close(releaseWorker) }) }
+		t.Cleanup(unblockWorker)
+
+		res := runTrackedWaitGroupWaitContextHandoff(t, trackedWaitGroupHandoffOpts{
+			iterations:      2,
+			watchdogTimeout: 15 * time.Millisecond,
+			drainTimeout:    2 * time.Second,
+			beforeFirstPublish: func(ctx context.Context) {
+				select {
+				case <-workerInSpin:
+				case <-ctx.Done():
+				}
+			},
+			inGateWait: func(iter int64) {
+				if iter == 1 {
+					markWorkerInSpin()
+					<-releaseWorker
+				}
+			},
+			beforeDone: func(int64) {
+				doneCalls.Add(1)
+			},
+			afterWorkerStop: func() {
+				doneAtWatchdogEnd.Store(doneCalls.Load())
+				unblockWorker()
+			},
+		})
+		if !res.timedOut || !res.drained || !errors.Is(res.drainErr, context.Canceled) {
+			t.Fatalf(
+				"got (err=%v, timedOut=%v, drained=%v, drainErr=%v), want (nil, true, true, context.Canceled)",
+				res.err, res.timedOut, res.drained, res.drainErr,
+			)
+		}
+		if !strings.Contains(res.drainErr.Error(), "WaitContext(loopCtx)") {
+			t.Fatalf("drainErr = %q, want WaitContext(loopCtx) abort", res.drainErr)
+		}
+		if got := doneAtWatchdogEnd.Load(); got != 0 {
+			t.Fatalf("worker Done calls before release = %d, want 0", got)
+		}
+		if got := doneCalls.Load(); got != 1 {
+			t.Fatalf("worker Done calls after draining published gate = %d, want 1", got)
+		}
+		if pending := res.finalPending; pending != 0 {
+			t.Fatalf("final pending = %d, want 0", pending)
+		}
+	})
+}
+
+type trackedWaitGroupHandoffOpts struct {
+	iterations         int64
+	watchdogTimeout    time.Duration
+	drainTimeout       time.Duration
+	beforeFirstPublish func(ctx context.Context)
+	inGateWait         func(iter int64)
+	beforeDone         func(iter int64)
+	afterWorkerStop    func()
+}
+
+type trackedWaitGroupHandoffResult struct {
+	err          error
+	timedOut     bool
+	drained      bool
+	drainErr     error
+	finalPending int64
+}
+
+func runTrackedWaitGroupWaitContextHandoff(
+	t *testing.T,
+	opts trackedWaitGroupHandoffOpts,
+) trackedWaitGroupHandoffResult {
+	t.Helper()
+
+	canceledCtx, cancelCanceled := context.WithCancel(context.Background())
+	cancelCanceled()
+
+	var (
+		wg                 trackedWaitGroup
+		gate               atomic.Int64
+		workerStop         atomic.Bool
+		workerOut          = make(chan struct{})
+		firstGatePublished = make(chan struct{})
+		firstGateOnce      sync.Once
+	)
+	loopCtx, stopLoop := context.WithCancel(context.Background())
+
+	go func() {
+		defer close(workerOut)
+		for i := int64(1); i <= opts.iterations; i++ {
+			for gate.Load() < i {
+				if opts.inGateWait != nil {
+					opts.inGateWait(i)
+				}
+				if workerStop.Load() {
+					// Re-check gate after observing workerStop so any Add(1)
+					// published before loop exit still gets its matching Done().
+					if gate.Load() >= i {
+						break
+					}
+					return
+				}
+				runtime.Gosched()
+			}
+			if opts.beforeDone != nil {
+				opts.beforeDone(i)
+			}
+			wg.Done()
+		}
+	}()
+
+	loopErr := make(chan error, 1)
+	loopOut := make(chan struct{})
+	go func() {
+		defer close(loopOut)
+		for i := int64(1); i <= opts.iterations; i++ {
+			if err := loopCtx.Err(); err != nil {
+				loopErr <- fmt.Errorf("iter %d: stopped before completion: %w", i, err)
+				return
+			}
+			if i == 1 && opts.beforeFirstPublish != nil {
+				opts.beforeFirstPublish(loopCtx)
+				if err := loopCtx.Err(); err != nil {
+					loopErr <- fmt.Errorf("iter %d: stopped before completion: %w", i, err)
+					return
+				}
+			}
+			wg.Add(1)
+			gate.Store(i)
+			if i == 1 {
+				firstGateOnce.Do(func() { close(firstGatePublished) })
+			}
+			if err := wg.WaitContext(loopCtx); err != nil {
+				loopErr <- fmt.Errorf("iter %d: WaitContext(loopCtx) = %w, want nil", i, err)
+				return
+			}
+			if pending := wg.pending.Load(); pending != 0 {
+				loopErr <- fmt.Errorf(
+					"iter %d: pending = %d immediately after WaitContext, want 0",
+					i, pending,
+				)
+				return
+			}
+			if err := wg.WaitContext(canceledCtx); err != nil {
+				loopErr <- fmt.Errorf(
+					"iter %d: WaitContext(canceled) after WaitContext = %w, want nil",
+					i, err,
+				)
+				return
+			}
+		}
+		loopErr <- nil
+	}()
+
+	var cleanupOnce sync.Once
+	shutdownAll := func() {
+		cleanupOnce.Do(func() {
+			stopLoop()
+			lifecycleWaitClosed(t, loopOut, 2*time.Second, "trackedWaitGroup WaitContext handoff loop")
+			workerStop.Store(true)
+			if opts.afterWorkerStop != nil {
+				opts.afterWorkerStop()
+			}
+			lifecycleWaitClosed(t, workerOut, 2*time.Second, "trackedWaitGroup WaitContext handoff worker")
+		})
+	}
+	t.Cleanup(shutdownAll)
+
+	if opts.iterations >= 1 {
+		if !lifecycleWaitClosed(
+			t, firstGatePublished, opts.drainTimeout, "trackedWaitGroup WaitContext first gate publication",
+		) {
+			t.FailNow()
+		}
+	}
+
+	err, timedOut, drained, drainErr := awaitWatchdogErrCh(
+		loopErr, opts.watchdogTimeout, opts.drainTimeout, stopLoop,
+	)
+	shutdownAll()
+
+	return trackedWaitGroupHandoffResult{
+		err:          err,
+		timedOut:     timedOut,
+		drained:      drained,
+		drainErr:     drainErr,
+		finalPending: wg.pending.Load(),
+	}
 }
 
 func TestAcquireQuarantineRaceClosedBoundsTeardown(t *testing.T) {

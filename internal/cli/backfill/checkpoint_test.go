@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -613,6 +614,7 @@ func TestCheckpointAtomicWriteOrderAppendAndRollback(t *testing.T) {
 			record("createTemp")
 			return f, err
 		},
+		openRead: origFS.openRead,
 		openAppend: func(name string) (*os.File, error) {
 			if name != cpPath {
 				t.Errorf("openAppend(%q), want %q", name, cpPath)
@@ -621,6 +623,7 @@ func TestCheckpointAtomicWriteOrderAppendAndRollback(t *testing.T) {
 			return origFS.openAppend(name)
 		},
 		openWrite:    origFS.openWrite,
+		sameFile:     origFS.sameFile,
 		writeFile:    origFS.writeFile,
 		truncateFile: origFS.truncateFile,
 		chmod: func(f *os.File, mode os.FileMode) error {
@@ -1870,4 +1873,459 @@ func TestLimitsAndSynthesizeInsertIDInBackfill(t *testing.T) {
 	if v, ok := logRows[0]["insert_id"]; ok && v != nil && v != "" {
 		t.Errorf("insert_id = %#v, want nil/empty when SynthesizeInsertID=false", v)
 	}
+}
+
+func testCheckpointScope() checkpointScope {
+	return checkpointScope{
+		Source:       testSource,
+		Signal:       SignalAuto,
+		Project:      testProject,
+		Dataset:      testDataset,
+		TracesTable:  DefaultTracesTable,
+		LogsTable:    DefaultLogsTable,
+		MetricsTable: DefaultMetricsTable,
+	}
+}
+
+func makeLazySameFileModel() (sameFile func(os.FileInfo, os.FileInfo) bool, bumpGen func()) {
+	type capturedID struct {
+		info os.FileInfo
+		gen  int
+	}
+	var captured []capturedID
+	pathGen := 1
+	resolveGen := func(fi os.FileInfo) int {
+		for _, c := range captured {
+			if c.info == fi {
+				return c.gen
+			}
+		}
+		captured = append(captured, capturedID{info: fi, gen: pathGen})
+		return pathGen
+	}
+	return func(fi1, fi2 os.FileInfo) bool {
+			return resolveGen(fi1) == resolveGen(fi2)
+		}, func() {
+			pathGen++
+		}
+}
+
+func TestCheckpointSameFilePrimingAndPreOpenGuards(t *testing.T) {
+	scope := testCheckpointScope()
+
+	t.Run("load_lazy_samefile_priming_detects_replacement", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "lazy-load.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		lazySame, bumpGen := makeLazySameFileModel()
+		defaultCheckpointFS.sameFile = lazySame
+		defaultCheckpointFS.openRead = func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.jsonl")
+			if err := os.WriteFile(repl, []byte(hdr), 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(repl, name); err != nil {
+				return nil, err
+			}
+			bumpGen()
+			return origFS.openRead(name)
+		}
+
+		_, err := openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(lazy replace) err = %v, want changed or is not a regular file", err)
+		}
+	})
+
+	t.Run("append_lazy_samefile_priming_detects_replacement", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "lazy-append.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint: %v", err)
+		}
+
+		lazySame, bumpGen := makeLazySameFileModel()
+		defaultCheckpointFS.sameFile = lazySame
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.jsonl")
+			if err := os.WriteFile(repl, []byte(hdr), 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(repl, name); err != nil {
+				return nil, err
+			}
+			bumpGen()
+			return origFS.openAppend(name)
+		}
+
+		err = cp.markCompleted("exports/a.jsonl")
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("markCompleted(lazy replace) err = %v, want changed or is not a regular file", err)
+		}
+	})
+
+	t.Run("verify_writable_lazy_samefile_priming_detects_replacement", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "lazy-verify.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(cpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lazySame, bumpGen := makeLazySameFileModel()
+		defaultCheckpointFS.sameFile = lazySame
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			repl := filepath.Join(dir, "replacement.jsonl")
+			if err := os.WriteFile(repl, []byte(hdr), 0o600); err != nil {
+				return nil, err
+			}
+			if err := os.Rename(repl, name); err != nil {
+				return nil, err
+			}
+			bumpGen()
+			return origFS.openAppend(name)
+		}
+
+		err = verifyCheckpointWritable(cpPath, info)
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("verifyCheckpointWritable(lazy replace) err = %v, want changed or is not a regular file", err)
+		}
+	})
+
+	t.Run("load_prime_failure_skips_open", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		cpPath := filepath.Join(t.TempDir(), "prime-fail-load.jsonl")
+		if err := os.WriteFile(cpPath, []byte(validScopeHeaderLine(t)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var openCalls atomic.Int32
+		defaultCheckpointFS.sameFile = func(fi1, fi2 os.FileInfo) bool { return fi1 != fi2 }
+		defaultCheckpointFS.openRead = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origFS.openRead(name)
+		}
+
+		_, err := openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(prime fail) err = %v, want changed or is not a regular file", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openRead calls = %d, want 0 when pre-open priming fails", got)
+		}
+	})
+
+	t.Run("append_prime_failure_skips_open", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		cpPath := filepath.Join(t.TempDir(), "prime-fail-append.jsonl")
+		if err := os.WriteFile(cpPath, []byte(validScopeHeaderLine(t)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint: %v", err)
+		}
+
+		var openCalls atomic.Int32
+		defaultCheckpointFS.sameFile = func(fi1, fi2 os.FileInfo) bool { return fi1 != fi2 }
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origFS.openAppend(name)
+		}
+
+		err = cp.markCompleted("exports/a.jsonl")
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("markCompleted(prime fail) err = %v, want changed or is not a regular file", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openAppend calls = %d, want 0 when pre-open priming fails", got)
+		}
+	})
+
+	t.Run("verify_writable_prime_failure_skips_open", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		cpPath := filepath.Join(t.TempDir(), "prime-fail-verify.jsonl")
+		if err := os.WriteFile(cpPath, []byte(validScopeHeaderLine(t)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(cpPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var openCalls atomic.Int32
+		defaultCheckpointFS.sameFile = func(fi1, fi2 os.FileInfo) bool { return fi1 != fi2 }
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origFS.openAppend(name)
+		}
+
+		err = verifyCheckpointWritable(cpPath, info)
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("verifyCheckpointWritable(prime fail) err = %v, want changed or is not a regular file", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openAppend calls = %d, want 0 when pre-open priming fails", got)
+		}
+	})
+
+	t.Run("load_pre_open_directory_and_oversized_skip_open", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		origLimit := checkpointMaxBytes
+		t.Cleanup(func() {
+			defaultCheckpointFS = origFS
+			checkpointMaxBytes = origLimit
+		})
+
+		var openCalls atomic.Int32
+		defaultCheckpointFS.openRead = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origFS.openRead(name)
+		}
+
+		_, err := openCheckpoint(t.TempDir(), scope, true, func() time.Time { return receiveTime })
+		if err == nil || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("openCheckpoint(dir) err = %v, want is a directory", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openRead calls on dir = %d, want 0", got)
+		}
+
+		overPath := filepath.Join(t.TempDir(), "oversized.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(overPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkpointMaxBytes = int64(len(hdr)) - 1
+		_, err = openCheckpoint(overPath, scope, true, func() time.Time { return receiveTime })
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum of") {
+			t.Fatalf("openCheckpoint(oversized) err = %v, want exceeds maximum of", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openRead calls on oversized = %d, want 0", got)
+		}
+	})
+
+	t.Run("append_pre_open_non_regular_and_oversized_skip_open", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		origLimit := checkpointMaxBytes
+		t.Cleanup(func() {
+			defaultCheckpointFS = origFS
+			checkpointMaxBytes = origLimit
+		})
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "append-preopen.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entryLine, err := checkpointEntryLine("exports/a.jsonl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointMaxBytes = int64(len(hdr)) + int64(len(entryLine))
+
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint: %v", err)
+		}
+
+		var openCalls atomic.Int32
+		defaultCheckpointFS.openAppend = func(name string) (*os.File, error) {
+			openCalls.Add(1)
+			return origFS.openAppend(name)
+		}
+
+		// Grow the file on disk past cap while cp.fileBytes still thinks it fits.
+		if err := os.WriteFile(cpPath, append([]byte(hdr), ' '), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = cp.markCompleted("exports/a.jsonl")
+		if err == nil || !strings.Contains(err.Error(), "would exceed maximum size") {
+			t.Fatalf("markCompleted(disk oversized) err = %v, want would exceed maximum size", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openAppend calls on oversized = %d, want 0", got)
+		}
+
+		// Replace the path with a directory before append.
+		if err := os.Remove(cpPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(cpPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		err = cp.markCompleted("exports/a.jsonl")
+		if err == nil || !strings.Contains(err.Error(), "is not a regular file") {
+			t.Fatalf("markCompleted(dir) err = %v, want is not a regular file", err)
+		}
+		if got := openCalls.Load(); got != 0 {
+			t.Fatalf("openAppend calls on dir = %d, want 0", got)
+		}
+	})
+
+	t.Run("load_rejects_non_regular_opened_descriptor", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		cpPath := filepath.Join(t.TempDir(), "pipe-load.jsonl")
+		if err := os.WriteFile(cpPath, []byte(validScopeHeaderLine(t)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pr.Close() })
+
+		defaultCheckpointFS.sameFile = func(os.FileInfo, os.FileInfo) bool { return true }
+		defaultCheckpointFS.openRead = func(string) (*os.File, error) { return pr, nil }
+
+		_, err = openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if err == nil || !strings.Contains(err.Error(), "changed or is not a regular file") {
+			t.Fatalf("openCheckpoint(pipe fd) err = %v, want changed or is not a regular file", err)
+		}
+	})
+
+	t.Run("load_rejects_in_read_growth_after_fstat", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		origLimit := checkpointMaxBytes
+		t.Cleanup(func() {
+			defaultCheckpointFS = origFS
+			checkpointMaxBytes = origLimit
+		})
+
+		cpPath := filepath.Join(t.TempDir(), "late-grow.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entryLine, err := checkpointEntryLine("exports/a.jsonl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkpointMaxBytes = int64(len(hdr)) + int64(len(entryLine))
+
+		var grew atomic.Bool
+		var appendErr error
+		defaultCheckpointFS.sameFile = func(fi1, fi2 os.FileInfo) bool {
+			if fi1 != fi2 && grew.CompareAndSwap(false, true) {
+				wf, oerr := os.OpenFile(cpPath, os.O_WRONLY|os.O_APPEND, 0)
+				if oerr != nil {
+					appendErr = oerr
+				} else {
+					_, werr := wf.Write(append(bytes.Clone(entryLine), entryLine...))
+					cerr := wf.Close()
+					if werr != nil {
+						appendErr = werr
+					} else if cerr != nil {
+						appendErr = cerr
+					}
+				}
+			}
+			return origFS.sameFile(fi1, fi2)
+		}
+
+		_, err = openCheckpoint(cpPath, scope, true, func() time.Time { return receiveTime })
+		if appendErr != nil {
+			t.Fatalf("appending after f.Stat(): %v", appendErr)
+		}
+		if !grew.Load() {
+			t.Fatal("expected post-f.Stat() sameFile hook to fire")
+		}
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size of") {
+			t.Fatalf("openCheckpoint(in-read growth) err = %v, want exceeds maximum size of", err)
+		}
+	})
+
+	t.Run("rollback_rejects_replaced_file_before_truncate", func(t *testing.T) {
+		origFS := defaultCheckpointFS
+		t.Cleanup(func() { defaultCheckpointFS = origFS })
+
+		dir := t.TempDir()
+		cpPath := filepath.Join(dir, "rollback-swap.jsonl")
+		hdr := validScopeHeaderLine(t) + "\n"
+		if err := os.WriteFile(cpPath, []byte(hdr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cp, err := openCheckpoint(cpPath, scope, false, func() time.Time { return receiveTime })
+		if err != nil {
+			t.Fatalf("openCheckpoint: %v", err)
+		}
+
+		const replacementContent = "replacement-sentinel\n"
+		var swapped atomic.Bool
+		var truncateCalls atomic.Int32
+		defaultCheckpointFS.writeFile = func(f *os.File, p []byte) (int, error) {
+			if _, werr := f.Write(p[:1]); werr != nil {
+				return 0, werr
+			}
+			return 1, errors.New("injected partial append")
+		}
+		defaultCheckpointFS.openWrite = func(name string) (*os.File, error) {
+			if swapped.CompareAndSwap(false, true) {
+				tmpPath := filepath.Join(dir, "replacement.jsonl")
+				if werr := os.WriteFile(tmpPath, []byte(replacementContent), 0o600); werr != nil {
+					return nil, werr
+				}
+				if rerr := os.Rename(tmpPath, name); rerr != nil {
+					return nil, rerr
+				}
+			}
+			return origFS.openWrite(name)
+		}
+		defaultCheckpointFS.truncateFile = func(f *os.File, size int64) error {
+			truncateCalls.Add(1)
+			return origFS.truncateFile(f, size)
+		}
+
+		err = cp.markCompleted("exports/a.jsonl")
+		if !swapped.Load() {
+			t.Fatal("expected rollback openWrite hook to replace checkpoint path")
+		}
+		if err == nil || !strings.Contains(err.Error(), "changed before partial-append rollback") {
+			t.Fatalf("markCompleted(rollback swap) err = %v, want changed before partial-append rollback", err)
+		}
+		if got := truncateCalls.Load(); got != 0 {
+			t.Fatalf("truncateFile called %d times on replaced file, want 0", got)
+		}
+		gotBytes, rerr := os.ReadFile(cpPath)
+		if rerr != nil {
+			t.Fatalf("reading replacement checkpoint: %v", rerr)
+		}
+		if string(gotBytes) != replacementContent {
+			t.Fatalf("replacement content = %q, want %q", string(gotBytes), replacementContent)
+		}
+	})
 }
