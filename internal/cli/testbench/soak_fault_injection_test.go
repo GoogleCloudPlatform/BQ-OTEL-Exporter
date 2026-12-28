@@ -1186,9 +1186,6 @@ func TestReconcileBQEndToEndMockREST(t *testing.T) {
 					JobReference: &bigqueryapi.JobReference{ProjectId: "my-proj", JobId: jobID, Location: "US"},
 					Status:       &bigqueryapi.JobStatus{State: jobState},
 				})
-				if state.blockWait && state.onBlockWait != nil {
-					waitOnce.Do(state.onBlockWait)
-				}
 				return
 			}
 			if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/queries/") {
@@ -3924,7 +3921,7 @@ func TestCollectorRollingRestartPerPIDFDGoroutineAndUnresolvedAccounting(t *test
 		targetRate int,
 		duration time.Duration,
 		faultSchedule string,
-	) (SignalResult, time.Duration, map[int]int, map[int]time.Duration, error) {
+	) (SignalResult, time.Duration, map[int]int, map[int]time.Duration, error, error) {
 		t.Helper()
 		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 		genFile := filepath.Join(t.TempDir(), "gen.txt")
@@ -4059,7 +4056,7 @@ service:
 		ctxTimeout := max(30*time.Second, duration+25*time.Second)
 		ctx, cancel := context.WithTimeout(t.Context(), ctxTimeout)
 		defer cancel()
-		res, _, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+		res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
 
 		probeMu.Lock()
 		measuredRestart := maxRestartDur
@@ -4080,7 +4077,7 @@ service:
 		}
 		probeMu.Unlock()
 		recordObservedRestartDur(measuredRestart)
-		return res, measuredRestart, genHooks, genRunway, hardErr
+		return res, measuredRestart, genHooks, genRunway, softErr, hardErr
 	}
 
 	runRestartCase := func(
@@ -4093,7 +4090,10 @@ service:
 		faultSchedule string,
 	) (SignalResult, error) {
 		t.Helper()
-		res, _, _, _, hardErr := runRestartAttempt(t, fdByGen, goroutinesSpec, unresolvedSpec, targetRate, duration, faultSchedule)
+		res, _, _, _, softErr, hardErr := runRestartAttempt(t, fdByGen, goroutinesSpec, unresolvedSpec, targetRate, duration, faultSchedule)
+		if hardErr == nil && (softErr != nil || res.BatchesFailed != 0) {
+			t.Fatalf("unexpected collector export failure (batches_failed=%d soft_err=%v)", res.BatchesFailed, softErr)
+		}
 		return res, hardErr
 	}
 
@@ -4102,13 +4102,15 @@ service:
 	// generation completes at least one OTLP batch before its pre-restart or
 	// final scrape even under severe 1-CPU race-detector contention. With
 	// Workers=1, observing >= 2 workerHook invocations between a generation's
-	// startup probe and its pre-restart/final probe proves at least one batch
-	// completed on that generation. Retries occur only when a real restart ran
-	// (measuredRestart > 0), no hard error occurred, and wall-clock contention
-	// starved a required generation's traffic or restart count precondition --
-	// never on metric/accounting assertion failures. A generation that had a
-	// full second for traffic but sent none, a restart count that differs from
-	// the probes, and a precondition that no attempt meets all fail the test.
+	// startup probe and its pre-restart/final probe (with BatchesFailed == 0)
+	// proves at least one batch succeeded on that generation. Retries occur
+	// only when a real restart ran (measuredRestart > 0), no export or hard
+	// error occurred, and wall-clock contention starved a required generation's
+	// traffic or restart count precondition -- never on metric/accounting
+	// assertion failures. Any failed batch, a generation that had a full second
+	// for traffic but sent none, a missing restart when restarts ran fast
+	// (<500ms), a restart count that differs from the probes, and a
+	// precondition that no attempt meets all fail the test immediately.
 	runAdaptiveRestartCase := func(
 		t *testing.T,
 		fdByGen [][2]int,
@@ -4155,8 +4157,10 @@ service:
 
 		const maxAttempts = 3
 		restartEst := getObservedRestartDur()
+		initialEstZero := restartEst == 0
 		var (
 			res     SignalResult
+			softErr error
 			hardErr error
 		)
 		for attempt := range maxAttempts {
@@ -4167,17 +4171,20 @@ service:
 				genHooks        map[int]int
 				genRunway       map[int]time.Duration
 			)
-			res, measuredRestart, genHooks, genRunway, hardErr = runRestartAttempt(
+			res, measuredRestart, genHooks, genRunway, softErr, hardErr = runRestartAttempt(
 				t, fdByGen, goroutinesSpec, unresolvedSpec, targetRate, duration, sched,
 			)
 			if hardErr != nil {
 				return res, hardErr
 			}
-			restartsOK := res.FaultScheduleSummary != nil && res.FaultScheduleSummary.RestartsCompleted >= int64(opts.minRestarts)
+			if softErr != nil || res.BatchesFailed != 0 {
+				t.Fatalf("unexpected collector export failure (batches_failed=%d soft_err=%v)", res.BatchesFailed, softErr)
+			}
 			seen := len(genRunway) - 1
-			if res.FaultScheduleSummary == nil || seen < 0 || restartsOK != (seen >= opts.minRestarts) || res.FaultScheduleSummary.RestartsCompleted != int64(seen) {
+			if res.FaultScheduleSummary == nil || seen < 0 || res.FaultScheduleSummary.RestartsCompleted != int64(seen) {
 				t.Fatalf("restart count does not match the %d restarts seen by the probes, summary = %+v", seen, res.FaultScheduleSummary)
 			}
+			restartsOK := res.FaultScheduleSummary.RestartsCompleted >= int64(opts.minRestarts)
 			gensActiveOK := true
 			for _, g := range opts.requiredActiveGens {
 				if genHooks[g] >= 2 {
@@ -4196,13 +4203,23 @@ service:
 			if measuredRestart <= 0 {
 				return res, nil
 			}
+			// A fast restart shows that the CPU was not starved, so a missing
+			// restart is a scheduling fault and not a timing problem.
+			if !restartsOK && measuredRestart < 500*time.Millisecond {
+				t.Fatalf("only %d of %d restarts ran although a restart took %s, summary = %+v",
+					seen, opts.minRestarts, measuredRestart.Round(time.Millisecond), res.FaultScheduleSummary)
+			}
+			reason := "CPU-contention starvation"
+			if attempt == 0 && initialEstZero {
+				reason = "initial restart-latency calibration"
+			}
 			if measuredRestart > restartEst {
 				restartEst = measuredRestart
 			}
 			if attempt+1 < maxAttempts {
 				t.Logf(
-					"retrying rolling-restart timing window after CPU-contention starvation (attempt=%d/%d interval=%s duration=%s measured_restart=%s restarts_ok=%v gen_hooks=%v)",
-					attempt+1, maxAttempts, interval, duration, measuredRestart.Round(time.Millisecond), restartsOK, genHooks,
+					"retrying rolling-restart timing window after %s (attempt=%d/%d interval=%s duration=%s measured_restart=%s restarts_ok=%v gen_hooks=%v)",
+					reason, attempt+1, maxAttempts, interval, duration, measuredRestart.Round(time.Millisecond), restartsOK, genHooks,
 				)
 			}
 		}
@@ -4309,25 +4326,33 @@ service:
 	})
 
 	t.Run("idle_final_restart_omitting_exporter_series_carries_forward_zero_unresolved", func(t *testing.T) {
-		// TargetRate=40 over 200ms yields a total budget of 8 rows (two 4-row
-		// batches at t=0ms and t=100ms). The worker exhausts its budget and waits
-		// on phaseCtx.Done() well before collector_restart@180ms fires, so PID 2
-		// is guaranteed to receive 0 post-restart batches and omit exporter
-		// metric series while pre-restart UnresolvedResults==0 is preserved.
-		res, err := runRestartCase(
+		// TargetRate=1 over 1400ms yields a total budget of 1 row (one 1-row
+		// batch at t=0ms). The worker exhausts its budget immediately and waits
+		// on phaseCtx.Done() well before collector_restart@800ms fires, leaving
+		// 800ms for the initial batch and 600ms before phase end for the
+		// restart to start so PID 2 receives 0 post-restart batches and omits
+		// exporter metric series while pre-restart UnresolvedResults==0 is
+		// preserved.
+		res, _, genHooks, genRunway, softErr, err := runRestartAttempt(
 			t,
 			[][2]int{{20, 20}, {30, 30}},
 			"40:40,55:55",
 			"0,no_exporter_series",
-			40,
-			200*time.Millisecond,
-			"collector_restart@180ms",
+			1,
+			1400*time.Millisecond,
+			"collector_restart@800ms",
 		)
 		if err != nil {
 			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
 		}
-		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
-			t.Fatalf("expected collector_restart to fire, summary = %+v", res.FaultScheduleSummary)
+		if softErr != nil || res.BatchesFailed != 0 {
+			t.Fatalf("unexpected collector export failure (batches_failed=%d soft_err=%v)", res.BatchesFailed, softErr)
+		}
+		if seen := len(genRunway) - 1; res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 || res.FaultScheduleSummary.RestartsCompleted != int64(seen) {
+			t.Fatalf("expected collector_restart to fire (probe_restarts=%d), summary = %+v", seen, res.FaultScheduleSummary)
+		}
+		if res.RecordsSubmitted == 0 || genHooks[1] != 0 {
+			t.Fatalf("expected pre-restart traffic and an idle replacement generation (submitted=%d gen_hooks=%v)", res.RecordsSubmitted, genHooks)
 		}
 		if res.Telemetry.UnresolvedResults == nil || *res.Telemetry.UnresolvedResults != 0 {
 			t.Fatalf("UnresolvedResults = %s, want 0 carried forward across idle final restart", fmtInt64Ptr(res.Telemetry.UnresolvedResults))
@@ -4359,17 +4384,24 @@ service:
 	})
 
 	t.Run("failed_old_pid_fd_and_goroutine_probes_at_restart_latch_nil", func(t *testing.T) {
-		res, err := runRestartCase(
+		// Run at least two restarts so a subsequent healthy restart (gen 1 ->
+		// gen 2) exercises that fdUnavailable and goroutinesUnavailable stay
+		// latched nil once gen 0's pre-restart probes fail.
+		res, err := runAdaptiveRestartCase(
 			t,
 			[][2]int{{20, -1}, {18, 18}},
 			"omit,40:40",
 			"0,0",
 			40,
-			1500*time.Millisecond,
-			"collector_restart@220ms",
+			1800*time.Millisecond,
+			1350*time.Millisecond,
+			restartCaseOpts{minRestarts: 2, requiredActiveGens: []int{0, 1, 2}},
 		)
 		if err != nil {
 			t.Fatalf("runCollectorSingleSignalWithProbes hardErr = %v", err)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 2 {
+			t.Fatalf("expected >= 2 restarts so a healthy restart follows the failed probe, summary = %+v", res.FaultScheduleSummary)
 		}
 		if res.Memory.FDDelta != nil {
 			t.Fatalf("Memory.FDDelta = %s, want <nil> when old PID FD probe fails at restart boundary", fmtIntPtr(res.Memory.FDDelta))
@@ -4388,7 +4420,7 @@ service:
 			"0,0,0",
 			200,
 			1800*time.Millisecond,
-			900*time.Millisecond,
+			1350*time.Millisecond,
 			restartCaseOpts{minRestarts: 2, requiredActiveGens: []int{0, 1, 2}},
 		)
 		if err != nil {
@@ -4416,7 +4448,7 @@ service:
 			"0,dispatch_without_unresolved,0",
 			200,
 			1800*time.Millisecond,
-			900*time.Millisecond,
+			1350*time.Millisecond,
 			restartCaseOpts{minRestarts: 2, requiredActiveGens: []int{0, 1, 2}},
 		)
 		if err != nil {
@@ -4445,7 +4477,7 @@ service:
 			"0,no_exporter_series,0",
 			200,
 			1800*time.Millisecond,
-			900*time.Millisecond,
+			1350*time.Millisecond,
 			restartCaseOpts{minRestarts: 2, requiredActiveGens: []int{0, 2}},
 		)
 		if err != nil {
