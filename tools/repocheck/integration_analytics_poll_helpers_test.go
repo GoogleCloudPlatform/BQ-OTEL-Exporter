@@ -327,6 +327,9 @@ func TestPollAnalyticsLiveMinCountCapsContextDeadline(t *testing.T) {
 							if attempts == 1 {
 								return 1, nil
 							}
+							if attempts > 2 {
+								return 0, fmt.Errorf("unexpected poll attempt %d", attempts)
+							}
 							return 4, nil
 						},
 					)

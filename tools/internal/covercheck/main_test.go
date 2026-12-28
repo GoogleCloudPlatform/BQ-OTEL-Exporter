@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -436,5 +437,17 @@ func TestCovercheckBoundedRegularFileReads(t *testing.T) {
 		gotPlain := formatReadFileError("cover.out", plain)
 		assert.Equal(t, "cover.out: path is a directory", gotPlain.Error())
 		assert.ErrorIs(t, gotPlain, plain)
+
+		wrappedSame := fmt.Errorf("read failed: %w", same)
+		gotWrappedSame := formatReadFileError("cover.out", wrappedSame)
+		assert.Equal(t, wrappedSame, gotWrappedSame)
+		assert.Equal(t, "read failed: "+same.Error(), gotWrappedSame.Error())
+		assert.ErrorIs(t, gotWrappedSame, os.ErrNotExist)
+
+		wrappedOther := fmt.Errorf("read failed: %w", other)
+		gotWrappedOther := formatReadFileError("cover.out", wrappedOther)
+		assert.Equal(t, "cover.out: "+wrappedOther.Error(), gotWrappedOther.Error())
+		assert.ErrorIs(t, gotWrappedOther, os.ErrNotExist)
+		assert.ErrorIs(t, gotWrappedOther, wrappedOther)
 	})
 }

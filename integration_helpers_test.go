@@ -157,6 +157,23 @@ func formatLiveCountPollError(label string, want int64, exact bool, got int64, o
 	return fmt.Sprintf("%s = %d (%s): %v", label, got, wantDesc, err)
 }
 
+func isErrNonNilCond(expr ast.Expr, name string) bool {
+	if name == "" || name == "_" || name == "nil" {
+		return false
+	}
+	bin, ok := ast.Unparen(expr).(*ast.BinaryExpr)
+	if !ok || bin.Op != token.NEQ {
+		return false
+	}
+	lhsID, lhsOK := ast.Unparen(bin.X).(*ast.Ident)
+	rhsID, rhsOK := ast.Unparen(bin.Y).(*ast.Ident)
+	if !lhsOK || !rhsOK {
+		return false
+	}
+	return (lhsID.Name == name && rhsID.Name == "nil") ||
+		(lhsID.Name == "nil" && rhsID.Name == name)
+}
+
 func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "integration_offload_live_test.go", src, parser.AllErrors)
@@ -192,6 +209,66 @@ func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 				return sel.Sel.Name, true
 			}
 			return "", false
+		}
+		extractBoundedShutdownAssign = func(assign *ast.AssignStmt) (string, string, bool) {
+			for i, rhs := range assign.Rhs {
+				call, ok := rhs.(*ast.CallExpr)
+				if !ok {
+					continue
+				}
+				id, idOK := call.Fun.(*ast.Ident)
+				if !idOK || id.Name != "shutdownLiveIntegrationWithTimeout" || len(call.Args) != 2 {
+					continue
+				}
+				sel, ok := call.Args[1].(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "shutdown" {
+					continue
+				}
+				recv, ok := sel.X.(*ast.Ident)
+				if !ok || recv.Name == "" || i >= len(assign.Lhs) {
+					continue
+				}
+				lhsID, ok := assign.Lhs[i].(*ast.Ident)
+				if !ok || lhsID.Name == "_" {
+					continue
+				}
+				return recv.Name, lhsID.Name, true
+			}
+			return "", "", false
+		}
+		blockReportsShutdownErr = func(body *ast.BlockStmt, errName string) (reported, discarded bool) {
+			if body == nil || errName == "" {
+				return false, false
+			}
+			ast.Inspect(body, func(bn ast.Node) bool {
+				switch b := bn.(type) {
+				case *ast.AssignStmt:
+					for i, rhs := range b.Rhs {
+						if i < len(b.Lhs) {
+							if lhsID, ok := b.Lhs[i].(*ast.Ident); ok && lhsID.Name == "_" {
+								if rhsID, ok := rhs.(*ast.Ident); ok && rhsID.Name == errName {
+									discarded = true
+								}
+							}
+						}
+					}
+				case *ast.CallExpr:
+					if sel, ok := b.Fun.(*ast.SelectorExpr); ok {
+						if recv, ok := sel.X.(*ast.Ident); ok && (recv.Name == "t" || recv.Name == "tb") {
+							switch sel.Sel.Name {
+							case "Errorf", "Error", "Fatalf", "Fatal":
+								for _, arg := range b.Args {
+									if id, ok := arg.(*ast.Ident); ok && id.Name == errName {
+										reported = true
+									}
+								}
+							}
+						}
+					}
+				}
+				return true
+			})
+			return reported, discarded
 		}
 	)
 
@@ -273,29 +350,50 @@ func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 					targetName   string
 					errAssigned  string
 					errDiscarded bool
-					errReported  bool
 				)
 				ast.Inspect(node.Call, func(dn ast.Node) bool {
 					switch d := dn.(type) {
-					case *ast.AssignStmt:
-						for i, rhs := range d.Rhs {
-							call, ok := rhs.(*ast.CallExpr)
-							if ok {
-								id, idOK := call.Fun.(*ast.Ident)
-								if idOK && id.Name == "shutdownLiveIntegrationWithTimeout" &&
-									len(call.Args) == 2 {
-									if sel, ok := call.Args[1].(*ast.SelectorExpr); ok {
-										if recv, ok := sel.X.(*ast.Ident); ok && sel.Sel.Name == "shutdown" {
-											targetName = recv.Name
-										}
-									}
-									if i < len(d.Lhs) {
-										if lhsID, ok := d.Lhs[i].(*ast.Ident); ok && lhsID.Name != "_" {
-											errAssigned = lhsID.Name
-										}
-									}
+					case *ast.IfStmt:
+						if assign, ok := d.Init.(*ast.AssignStmt); ok {
+							if target, errName, ok := extractBoundedShutdownAssign(assign); ok {
+								if !isErrNonNilCond(d.Cond, errName) {
+									problems = append(problems, fmt.Sprintf(
+										"invalid %s.shutdown error condition at %s",
+										target, fset.Position(d.Pos()),
+									))
+									return false
 								}
+								reported, discarded := blockReportsShutdownErr(d.Body, errName)
+								if reported && !discarded {
+									deferredBoundedTargets[target] = true
+								}
+								return false
 							}
+						}
+						if targetName != "" && errAssigned != "" {
+							reported, discarded := blockReportsShutdownErr(d.Body, errAssigned)
+							if !isErrNonNilCond(d.Cond, errAssigned) {
+								if reported {
+									problems = append(problems, fmt.Sprintf(
+										"invalid %s.shutdown error condition at %s",
+										targetName, fset.Position(d.Pos()),
+									))
+									return false
+								}
+								return true
+							}
+							if reported && !discarded && !errDiscarded {
+								deferredBoundedTargets[targetName] = true
+							}
+							return false
+						}
+					case *ast.AssignStmt:
+						if target, errName, ok := extractBoundedShutdownAssign(d); ok {
+							targetName = target
+							errAssigned = errName
+							errDiscarded = false
+						}
+						for i, rhs := range d.Rhs {
 							if i < len(d.Lhs) {
 								if lhsID, ok := d.Lhs[i].(*ast.Ident); ok &&
 									lhsID.Name == "_" && errAssigned != "" {
@@ -305,26 +403,9 @@ func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 								}
 							}
 						}
-					case *ast.CallExpr:
-						if sel, ok := d.Fun.(*ast.SelectorExpr); ok {
-							if recv, ok := sel.X.(*ast.Ident); ok && (recv.Name == "t" || recv.Name == "tb") {
-								switch sel.Sel.Name {
-								case "Errorf", "Error", "Fatalf", "Fatal":
-									for _, arg := range d.Args {
-										if id, ok := arg.(*ast.Ident); ok &&
-											errAssigned != "" && id.Name == errAssigned {
-											errReported = true
-										}
-									}
-								}
-							}
-						}
 					}
 					return true
 				})
-				if targetName != "" && !errDiscarded && errReported {
-					deferredBoundedTargets[targetName] = true
-				}
 			}
 			return true
 		})
@@ -846,6 +927,9 @@ func TestPollLiveIntegrationCountCapsContextDeadline(t *testing.T) {
 							if attempts == 1 {
 								return 1, nil
 							}
+							if attempts > 2 {
+								return 0, fmt.Errorf("unexpected poll attempt %d", attempts)
+							}
 							return 3, nil
 						},
 					)
@@ -1082,6 +1166,30 @@ func TestIntegrationOffloadLiveShutdownsBounded(t *testing.T) {
 				"\tdefer shutdownLiveIntegrationWithTimeout(liveIntegrationShutdownTimeout, x.shutdown)\n}\n",
 			wantErr: "deferred shutdownLiveIntegrationWithTimeout discards return error",
 		},
+		{
+			name: "rejects inverted shutdown error condition",
+			old: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err != nil",
+			new: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err == nil",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
+			name: "rejects wrong-variable shutdown error condition",
+			old: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err != nil",
+			new: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); otherErr != nil",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
+			name: "rejects non-nil RHS shutdown error condition",
+			old: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err != nil",
+			new: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err != otherErr",
+			wantErr: "invalid traces.shutdown error condition",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1104,6 +1212,20 @@ func TestIntegrationOffloadLiveShutdownsBounded(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("accepts parenthesized reversed shutdown error condition", func(t *testing.T) {
+		old := "if err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, traces.shutdown); err != nil"
+		repl := "if err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, traces.shutdown); (nil != err)"
+		if !strings.Contains(src, old) {
+			t.Fatalf("source missing expected snippet %q", old)
+		}
+		mutated := strings.Replace(src, old, repl, 1)
+		if err := checkIntegrationOffloadLiveShutdownsSource(mutated); err != nil {
+			t.Fatalf("checkIntegrationOffloadLiveShutdownsSource failed on parenthesized reversed cond: %v", err)
+		}
+	})
 }
 
 func checkIntegrationSchemaGoldenLiveShutdownsSource(src string) error {
@@ -1138,26 +1260,6 @@ func checkIntegrationSchemaGoldenLiveShutdownsSource(src string) error {
 				recv = id.Name
 			}
 			return recv, sel.Sel.Name, true
-		}
-		isErrNonNilCond = func(expr ast.Expr, name string) bool {
-			for {
-				p, ok := expr.(*ast.ParenExpr)
-				if !ok {
-					break
-				}
-				expr = p.X
-			}
-			bin, ok := expr.(*ast.BinaryExpr)
-			if !ok || bin.Op != token.NEQ {
-				return false
-			}
-			lhsID, lhsOK := bin.X.(*ast.Ident)
-			rhsID, rhsOK := bin.Y.(*ast.Ident)
-			if !lhsOK || !rhsOK {
-				return false
-			}
-			return (lhsID.Name == name && rhsID.Name == "nil") ||
-				(lhsID.Name == "nil" && rhsID.Name == name)
 		}
 	)
 
@@ -1342,6 +1444,18 @@ func TestIntegrationSchemaGoldenLiveShutdownsChecked(t *testing.T) {
 			wantErr: "invalid traces.shutdown error condition",
 		},
 		{
+			name:    "rejects wrong-variable shutdown error condition",
+			old:     "if shutErr := traces.shutdown(shutCtx); shutErr != nil",
+			new:     "if shutErr := traces.shutdown(shutCtx); runErr != nil",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
+			name:    "rejects non-nil RHS shutdown error condition",
+			old:     "if shutErr := traces.shutdown(shutCtx); shutErr != nil",
+			new:     "if shutErr := traces.shutdown(shutCtx); shutErr != runErr",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
 			name:    "rejects unbounded context.Background shutdown",
 			old:     "traces.shutdown(shutCtx)",
 			new:     "traces.shutdown(context.Background())",
@@ -1370,4 +1484,16 @@ func TestIntegrationSchemaGoldenLiveShutdownsChecked(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("accepts parenthesized reversed shutdown error condition", func(t *testing.T) {
+		old := "if shutErr := traces.shutdown(shutCtx); shutErr != nil"
+		repl := "if shutErr := traces.shutdown(shutCtx); (nil != shutErr)"
+		if !strings.Contains(src, old) {
+			t.Fatalf("source missing expected snippet %q", old)
+		}
+		mutated := strings.Replace(src, old, repl, 1)
+		if err := checkIntegrationSchemaGoldenLiveShutdownsSource(mutated); err != nil {
+			t.Fatalf("checkIntegrationSchemaGoldenLiveShutdownsSource failed on parenthesized reversed cond: %v", err)
+		}
+	})
 }
