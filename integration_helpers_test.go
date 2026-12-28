@@ -369,6 +369,23 @@ func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 								}
 								return false
 							}
+							if errAssigned != "" {
+								shadowsErr := false
+								for _, lhs := range assign.Lhs {
+									if lhsID, ok := lhs.(*ast.Ident); ok && lhsID.Name == errAssigned {
+										shadowsErr = true
+										break
+									}
+								}
+								if shadowsErr {
+									if assign.Tok == token.ASSIGN {
+										targetName = ""
+										errAssigned = ""
+										errDiscarded = false
+									}
+									return false
+								}
+							}
 						}
 						if targetName != "" && errAssigned != "" {
 							reported, discarded := blockReportsShutdownErr(d.Body, errAssigned)
@@ -384,6 +401,9 @@ func checkIntegrationOffloadLiveShutdownsSource(src string) error {
 							}
 							if reported && !discarded && !errDiscarded {
 								deferredBoundedTargets[targetName] = true
+								targetName = ""
+								errAssigned = ""
+								errDiscarded = false
 							}
 							return false
 						}
@@ -1190,6 +1210,41 @@ func TestIntegrationOffloadLiveShutdownsBounded(t *testing.T) {
 				"liveIntegrationShutdownTimeout, traces.shutdown); err != otherErr",
 			wantErr: "invalid traces.shutdown error condition",
 		},
+		{
+			name: "rejects separate-assignment inverted shutdown error condition",
+			old:  tracesDeferBody,
+			new: "err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown)\n" +
+				"\t\tif err == nil {\n\t\t\tt.Errorf(\"traces.shutdown: %v\", err)\n\t\t}",
+			wantErr: "invalid traces.shutdown error condition",
+		},
+		{
+			name: "rejects separate-assignment discarded error before check",
+			old:  tracesDeferBody,
+			new: "err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown)\n" +
+				"\t\t_ = err\n" +
+				"\t\tif err != nil {\n\t\t\tt.Errorf(\"traces.shutdown: %v\", err)\n\t\t}",
+			wantErr: "expected deferred bounded shutdown reporting errors for traces.shutdown",
+		},
+		{
+			name: "rejects init-form discarded error alongside reporting",
+			old:  tracesDeferBody,
+			new: "if err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown); err != nil {\n" +
+				"\t\t\t_ = err\n\t\t\tt.Errorf(\"traces.shutdown: %v\", err)\n\t\t}",
+			wantErr: "expected deferred bounded shutdown reporting errors for traces.shutdown",
+		},
+		{
+			name: "rejects separate-assignment overwritten by if-init assign before check",
+			old:  tracesDeferBody,
+			new: "err := shutdownLiveIntegrationWithTimeout(" +
+				"liveIntegrationShutdownTimeout, traces.shutdown)\n" +
+				"\t\tif err = otherOp(); err == nil {\n" +
+				"\t\t\tt.Errorf(\"otherOp: %v\", err)\n\t\t}\n" +
+				"\t\tif err != nil {\n\t\t\tt.Errorf(\"traces.shutdown: %v\", err)\n\t\t}",
+			wantErr: "expected deferred bounded shutdown reporting errors for traces.shutdown",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1213,17 +1268,68 @@ func TestIntegrationOffloadLiveShutdownsBounded(t *testing.T) {
 		})
 	}
 
-	t.Run("accepts parenthesized reversed shutdown error condition", func(t *testing.T) {
-		old := "if err := shutdownLiveIntegrationWithTimeout(" +
+	t.Run("accepts parenthesized reversed and operand-parenthesized error conditions", func(t *testing.T) {
+		oldTraces := "if err := shutdownLiveIntegrationWithTimeout(" +
 			"liveIntegrationShutdownTimeout, traces.shutdown); err != nil"
-		repl := "if err := shutdownLiveIntegrationWithTimeout(" +
-			"liveIntegrationShutdownTimeout, traces.shutdown); (nil != err)"
-		if !strings.Contains(src, old) {
-			t.Fatalf("source missing expected snippet %q", old)
+		replTraces := "if err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, traces.shutdown); (nil) != (err)"
+		oldLogs := "if err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, logs.shutdown); err != nil"
+		replLogs := "if err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, logs.shutdown); ((err)) != (nil)"
+		if !strings.Contains(src, oldTraces) || !strings.Contains(src, oldLogs) {
+			t.Fatalf("source missing expected shutdown snippets")
 		}
-		mutated := strings.Replace(src, old, repl, 1)
+		mutated := strings.Replace(src, oldTraces, replTraces, 1)
+		mutated = strings.Replace(mutated, oldLogs, replLogs, 1)
 		if err := checkIntegrationOffloadLiveShutdownsSource(mutated); err != nil {
-			t.Fatalf("checkIntegrationOffloadLiveShutdownsSource failed on parenthesized reversed cond: %v", err)
+			t.Fatalf("checkIntegrationOffloadLiveShutdownsSource failed on parenthesized conds: %v", err)
+		}
+	})
+
+	t.Run("accepts separate-assignment followed by unrelated err checks", func(t *testing.T) {
+		if !strings.Contains(src, tracesDeferBody) {
+			t.Fatalf("source missing expected snippet %q", tracesDeferBody)
+		}
+		repl := "err := shutdownLiveIntegrationWithTimeout(" +
+			"liveIntegrationShutdownTimeout, traces.shutdown)\n" +
+			"\t\tif err := otherOp(); err == nil {\n" +
+			"\t\t\tt.Errorf(\"otherOp before: %v\", err)\n\t\t}\n" +
+			"\t\tif err != nil {\n\t\t\tt.Errorf(\"traces.shutdown: %v\", err)\n\t\t}\n" +
+			"\t\tif err := otherOp(); err == nil {\n" +
+			"\t\t\tt.Errorf(\"otherOp after: %v\", err)\n\t\t}\n" +
+			"\t\tif err == nil {\n\t\t\tt.Errorf(\"reused err after: %v\", err)\n\t\t}"
+		mutated := strings.Replace(src, tracesDeferBody, repl, 1)
+		if err := checkIntegrationOffloadLiveShutdownsSource(mutated); err != nil {
+			t.Fatalf("checkIntegrationOffloadLiveShutdownsSource failed on separate-assignment: %v", err)
+		}
+	})
+
+	t.Run("isErrNonNilCond operand unwrapping and defensive name guards", func(t *testing.T) {
+		condCases := []struct {
+			name  string
+			expr  string
+			ident string
+			want  bool
+		}{
+			{name: "parenthesized_operands_reversed", expr: "(nil) != (shutErr)", ident: "shutErr", want: true},
+			{name: "double_parenthesized_lhs", expr: "((err)) != (nil)", ident: "err", want: true},
+			{name: "empty_name_guard", expr: "err != nil", ident: "", want: false},
+			{name: "blank_ident_guard_lhs", expr: "_ != nil", ident: "_", want: false},
+			{name: "blank_ident_guard_rhs", expr: "nil != _", ident: "_", want: false},
+			{name: "nil_name_guard", expr: "nil != nil", ident: "nil", want: false},
+			{name: "inverted_eq_rejected", expr: "err == nil", ident: "err", want: false},
+		}
+		for _, tc := range condCases {
+			t.Run(tc.name, func(t *testing.T) {
+				expr, parseErr := parser.ParseExpr(tc.expr)
+				if parseErr != nil {
+					t.Fatalf("parser.ParseExpr(%q): %v", tc.expr, parseErr)
+				}
+				if got := isErrNonNilCond(expr, tc.ident); got != tc.want {
+					t.Fatalf("isErrNonNilCond(%q, %q) = %v, want %v", tc.expr, tc.ident, got, tc.want)
+				}
+			})
 		}
 	})
 }
