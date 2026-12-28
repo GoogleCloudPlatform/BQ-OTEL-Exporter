@@ -45,6 +45,10 @@ var newAuthHTTPClient = httptransport.NewClient
 // file found by default detection itself, such as a relative well-known path.
 var detectDefaultCredentials = credentials.DetectDefault
 
+// statCredentialsFile is replaceable so tests can exercise pre-open stat
+// errors deterministically across platforms.
+var statCredentialsFile = os.Stat
+
 // openCredentialsFile is replaceable so tests can exercise open-time permission
 // errors and TOCTOU swaps deterministically regardless of process privileges.
 var openCredentialsFile = openCredentialsFileOS
@@ -56,6 +60,21 @@ var sameCredentialsFile = os.SameFile
 // maxCredentialsFileBytes bounds credential JSON files read by lazyCredentials
 // so oversized files or non-regular paths cannot exhaust memory or block load.
 const maxCredentialsFileBytes = 1 << 20
+
+// maxCredentialsReadAttempts retries once when a post-open file-identity check
+// observes a concurrent atomic replacement, such as a Secret rotation.
+const maxCredentialsReadAttempts = 2
+
+var errCredentialsFileChanged = errors.New("file changed while opening")
+
+// credentialsStatError marks an error from the initial pre-open Stat of a
+// credentials path before the file is known to be an existing regular file.
+type credentialsStatError struct {
+	err error
+}
+
+func (e *credentialsStatError) Error() string { return e.err.Error() }
+func (e *credentialsStatError) Unwrap() error { return e.err }
 
 // CredentialsPolicy inspects credential JSON before it is loaded. It receives
 // the declared type and the exact bytes about to be parsed: explicit JSON,
@@ -202,23 +221,32 @@ func (l *lazyCredentials) load() (*auth.Credentials, error) {
 					return
 				}
 			} else {
+				var wellKnownStatErr error
 				if filename := WellKnownCredentialsFile(); filename != "" {
 					var err error
 					data, err = readBoundedCredentialsFile(filename)
 					if err != nil {
-						if !isMissingCredentialsPath(err) {
+						var statErr *credentialsStatError
+						if !errors.As(err, &statErr) {
 							l.err = err
 							return
+						}
+						if !isMissingCredentialsPath(err) {
+							wellKnownStatErr = err
 						}
 						data = nil
 					}
 				}
 				if data == nil {
 					l.creds, l.err = detectDefaultCredentials(&l.detect)
-					if l.err == nil {
-						if err := l.checkDetectedPolicy(l.creds.JSON()); err != nil {
-							l.creds, l.err = nil, err
+					if l.err != nil {
+						if wellKnownStatErr != nil {
+							l.err = errors.Join(l.err, wellKnownStatErr)
 						}
+						return
+					}
+					if err := l.checkDetectedPolicy(l.creds.JSON()); err != nil {
+						l.creds, l.err = nil, err
 					}
 					return
 				}
@@ -308,10 +336,14 @@ func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]b
 	return data, nil
 }
 
-func readBoundedCredentialsFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, error) {
+	info, err := statCredentialsFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("reading credentials file %q: %w", path, err)
+		wrapped := fmt.Errorf("reading credentials file %q: %w", path, err)
+		if attempt == 0 {
+			return nil, &credentialsStatError{err: wrapped}
+		}
+		return nil, wrapped
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
@@ -341,7 +373,7 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 		return nil, fmt.Errorf("reading credentials file %q: path is not a regular file", path)
 	}
 	if !sameCredentialsFile(info, fInfo) {
-		return nil, fmt.Errorf("reading credentials file %q: file changed while opening", path)
+		return nil, errCredentialsFileChanged
 	}
 	if fInfo.Size() > maxCredentialsFileBytes {
 		return nil, fmt.Errorf(
@@ -350,6 +382,17 @@ func readBoundedCredentialsFile(path string) ([]byte, error) {
 		)
 	}
 	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
+}
+
+func readBoundedCredentialsFile(path string) ([]byte, error) {
+	for attempt := range maxCredentialsReadAttempts {
+		data, err := readBoundedCredentialsFileAttempt(path, attempt)
+		if errors.Is(err, errCredentialsFileChanged) {
+			continue
+		}
+		return data, err
+	}
+	return nil, fmt.Errorf("reading credentials file %q: %w", path, errCredentialsFileChanged)
 }
 
 // checkPolicy applies the policy to a credential and then to each source

@@ -31,6 +31,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2910,6 +2911,368 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		}
 		if detectCalls.Load() != 0 {
 			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_samefile_rotation_retries_once_and_succeeds", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "adc.json")
+		initial := newPaddedAuthorizedUserJSON(t, 256)
+		rotated := []byte(
+			`{"type":"authorized_user","client_id":"id","client_secret":"secret-value-must-not-leak",` +
+				`"refresh_token":"tok","quota_project_id":"rotated-quota-project"}`,
+		)
+		if err := os.WriteFile(path, initial, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", path)
+
+		origStat := statCredentialsFile
+		origOpen := openCredentialsFile
+		t.Cleanup(func() {
+			statCredentialsFile = origStat
+			openCredentialsFile = origOpen
+		})
+		var statCalls atomic.Int32
+		statCredentialsFile = func(name string) (fs.FileInfo, error) {
+			statCalls.Add(1)
+			return origStat(name)
+		}
+		var openCalls atomic.Int32
+		var openedFiles []*os.File
+		var firstClosedBeforeRetry bool
+		openCredentialsFile = func(name string) (*os.File, error) {
+			call := openCalls.Add(1)
+			if call == 1 {
+				replacement := filepath.Join(dir, "rotated.json")
+				if err := os.WriteFile(replacement, rotated, 0o600); err != nil {
+					return nil, err
+				}
+				if err := os.Rename(replacement, name); err != nil {
+					return nil, err
+				}
+			} else if call == 2 && len(openedFiles) == 1 {
+				_, statErr := openedFiles[0].Stat()
+				firstClosedBeforeRetry = errors.Is(statErr, fs.ErrClosed)
+			}
+			f, err := origOpen(name)
+			if err == nil {
+				openedFiles = append(openedFiles, f)
+			}
+			return f, err
+		}
+
+		got, err := loadQuotaProject(t)
+		if err != nil || got != "rotated-quota-project" {
+			t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "rotated-quota-project")
+		}
+		if statCalls.Load() != 2 {
+			t.Fatalf("statCredentialsFile calls = %d, want 2", statCalls.Load())
+		}
+		if openCalls.Load() != 2 {
+			t.Fatalf("openCredentialsFile calls = %d, want 2 (initial mismatch + single retry)", openCalls.Load())
+		}
+		if !firstClosedBeforeRetry {
+			t.Fatal("first attempt file handle was not closed before retry opened second handle")
+		}
+		if len(openedFiles) != 2 {
+			t.Fatalf("openedFiles len = %d, want 2", len(openedFiles))
+		}
+		for i, f := range openedFiles {
+			if _, statErr := f.Stat(); !errors.Is(statErr, fs.ErrClosed) {
+				t.Fatalf("openedFiles[%d].Stat() = %v, want fs.ErrClosed (FD must not leak)", i, statErr)
+			}
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_samefile_persistent_mismatch_fails_closed_without_fd_leak", func(t *testing.T) {
+		isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		dir := t.TempDir()
+		stated := filepath.Join(dir, "stated.json")
+		swapped := filepath.Join(dir, "swapped.json")
+		payload := newPaddedAuthorizedUserJSON(t, 256)
+		if err := os.WriteFile(stated, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(swapped, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", stated)
+
+		origStat := statCredentialsFile
+		origOpen := openCredentialsFile
+		t.Cleanup(func() {
+			statCredentialsFile = origStat
+			openCredentialsFile = origOpen
+		})
+		var statCalls atomic.Int32
+		statCredentialsFile = func(name string) (fs.FileInfo, error) {
+			statCalls.Add(1)
+			return origStat(name)
+		}
+		var openCalls atomic.Int32
+		var openedFiles []*os.File
+		var firstClosedBeforeRetry bool
+		openCredentialsFile = func(string) (*os.File, error) {
+			call := openCalls.Add(1)
+			if call == 2 && len(openedFiles) == 1 {
+				_, statErr := openedFiles[0].Stat()
+				firstClosedBeforeRetry = errors.Is(statErr, fs.ErrClosed)
+			}
+			f, err := origOpen(swapped)
+			if err == nil {
+				openedFiles = append(openedFiles, f)
+			}
+			return f, err
+		}
+
+		_, err := loadQuotaProject(t)
+		if err == nil || !strings.Contains(err.Error(), "file changed while opening") {
+			t.Fatalf("QuotaProjectID() error = %v, want file changed while opening error", err)
+		}
+		if statCalls.Load() != 2 {
+			t.Fatalf("statCredentialsFile calls = %d, want 2", statCalls.Load())
+		}
+		if openCalls.Load() != 2 {
+			t.Fatalf("openCredentialsFile calls = %d, want 2 (bounded to 1 retry)", openCalls.Load())
+		}
+		if !firstClosedBeforeRetry {
+			t.Fatal("first attempt file handle was not closed before retry opened second handle")
+		}
+		if len(openedFiles) != 2 {
+			t.Fatalf("openedFiles len = %d, want 2", len(openedFiles))
+		}
+		for i, f := range openedFiles {
+			if _, statErr := f.Stat(); !errors.Is(statErr, fs.ErrClosed) {
+				t.Fatalf("openedFiles[%d].Stat() = %v, want fs.ErrClosed (FD must not leak)", i, statErr)
+			}
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
+
+	t.Run("well_known_stat_errors_fall_back_and_join_diagnostics", func(t *testing.T) {
+		loopErr := errors.New("too many levels of symbolic links")
+		nameTooLongErr := errors.New("file name too long")
+		for _, tc := range []struct {
+			name    string
+			statErr error
+		}{
+			{name: "permission_denied", statErr: fs.ErrPermission},
+			{name: "symlink_loop", statErr: loopErr},
+			{name: "name_too_long", statErr: nameTooLongErr},
+		} {
+			t.Run(tc.name+"_detect_succeeds", func(t *testing.T) {
+				isolateBoundsADC(t)
+				detectCalls := stubBoundsDetectDefault(t)
+				openCalls := countOpenCredentialsCalls(t)
+
+				origStat := statCredentialsFile
+				t.Cleanup(func() { statCredentialsFile = origStat })
+				statCredentialsFile = func(name string) (fs.FileInfo, error) {
+					return nil, &os.PathError{Op: "stat", Path: name, Err: tc.statErr}
+				}
+
+				got, err := loadQuotaProject(t)
+				if err != nil || got != "fallback-quota-project" {
+					t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "fallback-quota-project")
+				}
+				if detectCalls.Load() != 1 {
+					t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+				}
+				if openCalls.Load() != 0 {
+					t.Fatalf("openCredentialsFile calls = %d, want 0", openCalls.Load())
+				}
+			})
+
+			t.Run(tc.name+"_detect_fails_joins_stat_error", func(t *testing.T) {
+				isolateBoundsADC(t)
+				openCalls := countOpenCredentialsCalls(t)
+
+				defaultErr := errors.New("default credentials unavailable")
+				origDetect := detectDefaultCredentials
+				t.Cleanup(func() { detectDefaultCredentials = origDetect })
+				var detectCalls atomic.Int32
+				detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+					detectCalls.Add(1)
+					return nil, defaultErr
+				}
+
+				origStat := statCredentialsFile
+				t.Cleanup(func() { statCredentialsFile = origStat })
+				statCredentialsFile = func(name string) (fs.FileInfo, error) {
+					return nil, &os.PathError{Op: "stat", Path: name, Err: tc.statErr}
+				}
+
+				_, err := loadQuotaProject(t)
+				if !errors.Is(err, defaultErr) || !errors.Is(err, tc.statErr) {
+					t.Fatalf("QuotaProjectID() error = %v, want joined %v and %v", err, defaultErr, tc.statErr)
+				}
+				if detectCalls.Load() != 1 {
+					t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+				}
+				if openCalls.Load() != 0 {
+					t.Fatalf("openCredentialsFile calls = %d, want 0", openCalls.Load())
+				}
+			})
+
+			t.Run(tc.name+"_explicit_env_fails_closed", func(t *testing.T) {
+				isolateBoundsADC(t)
+				detectCalls := stubBoundsDetectDefault(t)
+				openCalls := countOpenCredentialsCalls(t)
+				t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "creds.json"))
+
+				origStat := statCredentialsFile
+				t.Cleanup(func() { statCredentialsFile = origStat })
+				statCredentialsFile = func(name string) (fs.FileInfo, error) {
+					return nil, &os.PathError{Op: "stat", Path: name, Err: tc.statErr}
+				}
+
+				_, err := loadQuotaProject(t)
+				if !errors.Is(err, tc.statErr) {
+					t.Fatalf("QuotaProjectID() error = %v, want %v", err, tc.statErr)
+				}
+				if detectCalls.Load() != 0 {
+					t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+				}
+				if openCalls.Load() != 0 {
+					t.Fatalf("openCredentialsFile calls = %d, want 0", openCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("well_known_missing_stat_error_not_joined_when_detect_fails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			statErr error
+		}{
+			{name: "not_exist", statErr: fs.ErrNotExist},
+			{name: "not_dir", statErr: syscall.ENOTDIR},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				isolateBoundsADC(t)
+
+				defaultErr := errors.New("default credentials unavailable")
+				origDetect := detectDefaultCredentials
+				t.Cleanup(func() { detectDefaultCredentials = origDetect })
+				var detectCalls atomic.Int32
+				detectDefaultCredentials = func(*credentials.DetectOptions) (*auth.Credentials, error) {
+					detectCalls.Add(1)
+					return nil, defaultErr
+				}
+
+				origStat := statCredentialsFile
+				t.Cleanup(func() { statCredentialsFile = origStat })
+				statCredentialsFile = func(name string) (fs.FileInfo, error) {
+					return nil, &os.PathError{Op: "stat", Path: name, Err: tc.statErr}
+				}
+
+				_, err := loadQuotaProject(t)
+				if !errors.Is(err, defaultErr) {
+					t.Fatalf("QuotaProjectID() error = %v, want %v", err, defaultErr)
+				}
+				if errors.Is(err, tc.statErr) {
+					t.Fatalf("QuotaProjectID() error = %v, must not join missing-path error %v", err, tc.statErr)
+				}
+				if detectCalls.Load() != 1 {
+					t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("well_known_stat_fallback_enforces_credentials_policy", func(t *testing.T) {
+		isolateBoundsADC(t)
+
+		origStat := statCredentialsFile
+		t.Cleanup(func() { statCredentialsFile = origStat })
+		statCredentialsFile = func(name string) (fs.FileInfo, error) {
+			return nil, &os.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+		}
+
+		userJSON := newPaddedAuthorizedUserJSON(t, 256)
+		origDetect := detectDefaultCredentials
+		t.Cleanup(func() { detectDefaultCredentials = origDetect })
+		var detectCalls atomic.Int32
+		detectDefaultCredentials = func(opts *credentials.DetectOptions) (*auth.Credentials, error) {
+			detectCalls.Add(1)
+			return credentials.NewCredentialsFromJSON(credentials.AuthorizedUser, userJSON, opts)
+		}
+
+		policy, _, sentinel := recordingPolicy(credentials.AuthorizedUser)
+		creds, cleanup, err := CredentialsWithPolicy(credentials.DetectOptions{Scopes: scopes}, nil, policy)
+		if err != nil {
+			t.Fatalf("CredentialsWithPolicy() init error = %v", err)
+		}
+		defer cleanup()
+
+		_, err = creds.QuotaProjectID(context.Background())
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("QuotaProjectID() error = %v, want policy error %v", err, sentinel)
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, policy error must be returned unchanged", err)
+		}
+		if detectCalls.Load() != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+		}
+	})
+
+	t.Run("toctou_samefile_retry_stat_error_fails_closed_on_well_known", func(t *testing.T) {
+		_, wellKnown := isolateBoundsADC(t)
+		detectCalls := stubBoundsDetectDefault(t)
+
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		payload := newPaddedAuthorizedUserJSON(t, 256)
+		if err := os.WriteFile(wellKnown, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := filepath.Join(t.TempDir(), "swapped.json")
+		if err := os.WriteFile(swapped, payload, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origStat := statCredentialsFile
+		origOpen := openCredentialsFile
+		t.Cleanup(func() {
+			statCredentialsFile = origStat
+			openCredentialsFile = origOpen
+		})
+		var statCalls atomic.Int32
+		statCredentialsFile = func(name string) (fs.FileInfo, error) {
+			if statCalls.Add(1) == 2 {
+				return nil, &os.PathError{Op: "stat", Path: name, Err: fs.ErrPermission}
+			}
+			return origStat(name)
+		}
+		openCredentialsFile = func(string) (*os.File, error) {
+			return origOpen(swapped)
+		}
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, want fs.ErrPermission", err)
+		}
+		if statCalls.Load() != 2 {
+			t.Fatalf("statCredentialsFile calls = %d, want 2", statCalls.Load())
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf(
+				"detectDefaultCredentials calls = %d, want 0 (retry Stat error must not fall back)",
+				detectCalls.Load(),
+			)
 		}
 	})
 }
