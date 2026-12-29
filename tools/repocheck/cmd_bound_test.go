@@ -458,14 +458,18 @@ func TestBoundedBashCommandTerminatesWithBackgroundPipeHolder(t *testing.T) {
 		}
 	})
 
-	if runtime.GOOS == "windows" {
-		return
-	}
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not found in PATH")
+	requirePOSIXBash := func(t *testing.T) {
+		t.Helper()
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX bash process-group checks require Unix")
+		}
+		if _, err := exec.LookPath("bash"); err != nil {
+			t.Skipf("bash not found in PATH: %v", err)
+		}
 	}
 
 	t.Run("process_group_kill_terminates_descendant_holding_pipes", func(t *testing.T) {
+		requirePOSIXBash(t)
 		dir := t.TempDir()
 		pidFile := filepath.Join(dir, "child.pid")
 		cleanupRecordedPID(t, pidFile)
@@ -504,6 +508,7 @@ wait "$child"`
 	})
 
 	t.Run("wait_delay_bounds_pipe_when_descendant_escapes_process_group_via_setsid", func(t *testing.T) {
+		requirePOSIXBash(t)
 		exe, err := os.Executable()
 		if err != nil {
 			t.Fatalf("os.Executable: %v", err)
@@ -551,6 +556,7 @@ sleep 30`
 	})
 
 	t.Run("newBoundedCommand_and_newBoundedBashCommand_set_wait_delay", func(t *testing.T) {
+		requirePOSIXBash(t)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		cmd := newBoundedBashCommand(ctx, "--noprofile", "--norc", "-c", "echo ok")
