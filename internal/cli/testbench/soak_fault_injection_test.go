@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3878,6 +3879,272 @@ func TestCollectorRuntimeHandlePerPIDAccountingGuards(t *testing.T) {
 	})
 }
 
+// isGoraceSep reports whether b is one of the six ASCII delimiters recognized
+// by Go's ThreadSanitizer FlagParser::is_space.
+func isGoraceSep(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', ',', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+// goRaceWithAtexitSleepZero returns a GORACE value that preserves existing
+// options across TSAN separators (whitespace, commas, colons) and quoted values
+// while replacing any prior atexit_sleep_ms setting with atexit_sleep_ms=0 so
+// short-lived fake-collector subprocesses do not incur the race runtime's
+// default 1s exit sleep on every restart.
+func goRaceWithAtexitSleepZero(existing string) string {
+	var tokens []string
+	for i := 0; i < len(existing); {
+		for i < len(existing) && isGoraceSep(existing[i]) {
+			i++
+		}
+		if i >= len(existing) {
+			break
+		}
+		tokStart := i
+		for i < len(existing) && existing[i] != '=' && !isGoraceSep(existing[i]) {
+			i++
+		}
+		key := existing[tokStart:i]
+		hasEq := i < len(existing) && existing[i] == '='
+		unclosedQuote := false
+		if hasEq {
+			i++ // consume '='
+			if i < len(existing) && (existing[i] == '\'' || existing[i] == '"') {
+				q := existing[i]
+				i++
+				for i < len(existing) && existing[i] != q {
+					i++
+				}
+				if i < len(existing) {
+					i++ // consume closing quote; TSAN ends the token here
+				} else {
+					unclosedQuote = true
+				}
+			} else {
+				for i < len(existing) && !isGoraceSep(existing[i]) {
+					i++
+				}
+			}
+		}
+		if hasEq && !unclosedQuote && key == "atexit_sleep_ms" {
+			continue
+		}
+		tokens = append(tokens, existing[tokStart:i])
+	}
+	tokens = append(tokens, "atexit_sleep_ms=0")
+	return strings.Join(tokens, " ")
+}
+
+// formatGenRunway formats per-generation traffic runway durations in ascending
+// generation order with millisecond rounding for deterministic retry logs.
+func formatGenRunway(genRunway map[int]time.Duration) string {
+	if len(genRunway) == 0 {
+		return "map[]"
+	}
+	var b strings.Builder
+	b.WriteString("map[")
+	for i, g := range slices.Sorted(maps.Keys(genRunway)) {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%d:%s", g, genRunway[g].Round(time.Millisecond))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+func TestGoRaceWithAtexitSleepZero(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		existing      string
+		want          string
+		unclosedQuote bool
+	}{
+		{
+			name:     "empty",
+			existing: "",
+			want:     "atexit_sleep_ms=0",
+		},
+		{
+			name:     "separators_only",
+			existing: " \t\n\r,: ",
+			want:     "atexit_sleep_ms=0",
+		},
+		{
+			name:     "single_unrelated_flag",
+			existing: "halt_on_error=1",
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "multiple_unrelated_flags",
+			existing: "halt_on_error=1 log_path=/tmp/race.log history_size=2",
+			want:     "halt_on_error=1 log_path=/tmp/race.log history_size=2 atexit_sleep_ms=0",
+		},
+		{
+			name:     "replaces_existing_atexit_sleep_ms",
+			existing: "halt_on_error=1 atexit_sleep_ms=1000 log_path=/tmp/race.log",
+			want:     "halt_on_error=1 log_path=/tmp/race.log atexit_sleep_ms=0",
+		},
+		{
+			name:     "repeated_and_whitespace_padded",
+			existing: "  atexit_sleep_ms=500\t history_size=2  atexit_sleep_ms=1000  ",
+			want:     "history_size=2 atexit_sleep_ms=0",
+		},
+		{
+			name:     "already_zero",
+			existing: "atexit_sleep_ms=0",
+			want:     "atexit_sleep_ms=0",
+		},
+		{
+			name:     "preserves_similar_prefix_flag",
+			existing: "my_atexit_sleep_ms=1 atexit_sleep_ms=",
+			want:     "my_atexit_sleep_ms=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "colon_delimited_leading_atexit",
+			existing: "atexit_sleep_ms=500:halt_on_error=1:log_path=/tmp/race.log",
+			want:     "halt_on_error=1 log_path=/tmp/race.log atexit_sleep_ms=0",
+		},
+		{
+			name:     "colon_delimited_trailing_atexit",
+			existing: "halt_on_error=1:atexit_sleep_ms=1000",
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "comma_delimited_leading_atexit",
+			existing: "atexit_sleep_ms=500,halt_on_error=1",
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "comma_delimited_trailing_atexit",
+			existing: "halt_on_error=1,atexit_sleep_ms=1000",
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "quoted_double_spaces_and_embedded_atexit",
+			existing: `log_path='/tmp/a  b/race.log' strip_path_prefix="/tmp/x atexit_sleep_ms=1/"`,
+			want:     `log_path='/tmp/a  b/race.log' strip_path_prefix="/tmp/x atexit_sleep_ms=1/" atexit_sleep_ms=0`,
+		},
+		{
+			name:     "single_quoted_embedded_atexit_and_separators",
+			existing: "strip_path_prefix='/tmp/dir:a,b atexit_sleep_ms=1/'",
+			want:     "strip_path_prefix='/tmp/dir:a,b atexit_sleep_ms=1/' atexit_sleep_ms=0",
+		},
+		{
+			name:     "quoted_atexit_single_and_double_stripped",
+			existing: `atexit_sleep_ms='1000 ' halt_on_error=1 atexit_sleep_ms="1000"`,
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "quoted_atexit_immediately_followed_by_next_flag",
+			existing: "atexit_sleep_ms='500'halt_on_error=1",
+			want:     "halt_on_error=1 atexit_sleep_ms=0",
+		},
+		{
+			name:     "mid_value_quote_treated_as_literal",
+			existing: "log_path=/tmp/a'b atexit_sleep_ms=500",
+			want:     "log_path=/tmp/a'b atexit_sleep_ms=0",
+		},
+		{
+			name:     "non_ascii_whitespace_preserved_as_single_token",
+			existing: "log_path=/tmp/a\u00a0b/race.log",
+			want:     "log_path=/tmp/a\u00a0b/race.log atexit_sleep_ms=0",
+		},
+		{
+			name:     "bare_malformed_atexit_without_equals_preserved",
+			existing: "atexit_sleep_ms",
+			want:     "atexit_sleep_ms atexit_sleep_ms=0",
+		},
+		{
+			name:          "unclosed_single_quote_non_atexit_fail_closed",
+			existing:      "strip_path_prefix='/tmp/unterminated",
+			want:          "strip_path_prefix='/tmp/unterminated atexit_sleep_ms=0",
+			unclosedQuote: true,
+		},
+		{
+			name:          "unclosed_single_quote_atexit_fail_closed",
+			existing:      "atexit_sleep_ms='1000",
+			want:          "atexit_sleep_ms='1000 atexit_sleep_ms=0",
+			unclosedQuote: true,
+		},
+		{
+			name:          "unclosed_double_quote_atexit_fail_closed",
+			existing:      `atexit_sleep_ms="1000`,
+			want:          `atexit_sleep_ms="1000 atexit_sleep_ms=0`,
+			unclosedQuote: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := goRaceWithAtexitSleepZero(tc.existing)
+			if got != tc.want {
+				t.Fatalf("goRaceWithAtexitSleepZero(%q) = %q, want %q", tc.existing, got, tc.want)
+			}
+			if !tc.unclosedQuote {
+				if second := goRaceWithAtexitSleepZero(got); second != got {
+					t.Fatalf("goRaceWithAtexitSleepZero not idempotent on %q: first=%q second=%q", tc.existing, got, second)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatGenRunway(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		input map[int]time.Duration
+		want  string
+	}{
+		{
+			name:  "nil_map",
+			input: nil,
+			want:  "map[]",
+		},
+		{
+			name:  "empty_map",
+			input: map[int]time.Duration{},
+			want:  "map[]",
+		},
+		{
+			name:  "single_generation",
+			input: map[int]time.Duration{0: 1250400 * time.Microsecond},
+			want:  "map[0:1.25s]",
+		},
+		{
+			name: "sorted_multi_generation_with_rounding",
+			input: map[int]time.Duration{
+				2: 345600 * time.Microsecond,
+				0: 1200400 * time.Microsecond,
+				1: 0,
+			},
+			want: "map[0:1.2s 1:0s 2:346ms]",
+		},
+		{
+			name: "sub_millisecond_rounding",
+			input: map[int]time.Duration{
+				2: 500 * time.Microsecond,
+				1: 499 * time.Microsecond,
+			},
+			want: "map[1:0s 2:1ms]",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := formatGenRunway(tc.input); got != tc.want {
+				t.Fatalf("formatGenRunway(%v) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCollectorRollingRestartPerPIDFDGoroutineAndUnresolvedAccounting(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no SIGTERM graceful shutdown")
@@ -3923,6 +4190,10 @@ func TestCollectorRollingRestartPerPIDFDGoroutineAndUnresolvedAccounting(t *test
 		faultSchedule string,
 	) (SignalResult, time.Duration, map[int]int, map[int]time.Duration, error, error) {
 		t.Helper()
+		// Disable the race runtime's default 1s atexit sleep in short-lived
+		// fake-collector children so -race restarts reflect real restart
+		// latency rather than inflated ~1s exit sleeps.
+		t.Setenv("GORACE", goRaceWithAtexitSleepZero(os.Getenv("GORACE")))
 		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 		genFile := filepath.Join(t.TempDir(), "gen.txt")
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
@@ -4107,10 +4378,11 @@ service:
 	// only when a real restart ran (measuredRestart > 0), no export or hard
 	// error occurred, and wall-clock contention starved a required generation's
 	// traffic or restart count precondition -- never on metric/accounting
-	// assertion failures. Any failed batch, a generation that had a full second
-	// for traffic but sent none, a missing restart when restarts ran fast
-	// (<500ms), a restart count that differs from the probes, and a
-	// precondition that no attempt meets all fail the test immediately.
+	// assertion failures. Any failed batch, a restart count that differs from
+	// the probes, a required generation that had a full second for traffic but
+	// sent none, or a missing restart when restarts ran fast (<500ms) fails the
+	// test immediately; if none of the three attempts meets the traffic and
+	// restart-count preconditions, the test fails once attempts are exhausted.
 	runAdaptiveRestartCase := func(
 		t *testing.T,
 		fdByGen [][2]int,
@@ -4218,8 +4490,8 @@ service:
 			}
 			if attempt+1 < maxAttempts {
 				t.Logf(
-					"retrying rolling-restart timing window after %s (attempt=%d/%d interval=%s duration=%s measured_restart=%s restarts_ok=%v gen_hooks=%v)",
-					reason, attempt+1, maxAttempts, interval, duration, measuredRestart.Round(time.Millisecond), restartsOK, genHooks,
+					"retrying rolling-restart timing window after %s (attempt=%d/%d interval=%s duration=%s measured_restart=%s restarts_ok=%v gen_hooks=%v gen_runway=%s)",
+					reason, attempt+1, maxAttempts, interval, duration, measuredRestart.Round(time.Millisecond), restartsOK, genHooks, formatGenRunway(genRunway),
 				)
 			}
 		}
