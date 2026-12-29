@@ -737,8 +737,10 @@ service:
 			}
 
 			const (
-				nSmall = 100
-				nLarge = 1600 // 16x input size: ~16x linear vs ~256x quadratic.
+				// Large enough that O(N^2) prefix rescanning outweighs O(N) setup at both
+				// sizes; at 100 -> 1600, lightweight quadratic loops can slip under 64x.
+				nSmall = 400
+				nLarge = 6400 // 16x input size.
 			)
 			rawSmall, resSmall, errSmall := buildNearMiss(nSmall)
 			rawLarge, resLarge, errLarge := buildNearMiss(nLarge)
@@ -806,6 +808,10 @@ service:
 			}
 
 			measureOnce := func(raw, res any, err error, iters int) time.Duration {
+				// Run GC outside the timed window so carryover heap garbage from
+				// prior calibration or measurement rounds does not trigger uneven
+				// mark-assist pauses inside a sample.
+				runtime.GC()
 				start := time.Now()
 				for range iters {
 					out := scrubInterpolatedErrorWithScope([]string{"labels"}, raw, res, err)
@@ -833,15 +839,15 @@ service:
 				return maxIters
 			}
 
-			targetWindow := 40 * time.Millisecond
-			minReliableSample := 10 * time.Millisecond
-			rounds := 5
-			maxSmallIters := 4096
-			maxLargeIters := 256
+			targetWindow := 64 * time.Millisecond
+			minReliableSample := 20 * time.Millisecond
+			rounds := 7
+			maxSmallIters := 8192
+			maxLargeIters := 512
 			if raceDetectorEnabled {
 				targetWindow = 16 * time.Millisecond
 				minReliableSample = time.Millisecond
-				rounds = 4
+				rounds = 5
 				maxSmallIters = 512
 				maxLargeIters = 32
 			}
@@ -851,6 +857,8 @@ service:
 
 			bestSmall := time.Duration(math.MaxInt64)
 			bestLarge := time.Duration(math.MaxInt64)
+			smallSamples := make([]time.Duration, 0, rounds)
+			largeSamples := make([]time.Duration, 0, rounds)
 			for r := range rounds {
 				var dSmall, dLarge time.Duration
 				if r%2 == 0 {
@@ -866,27 +874,46 @@ service:
 				if dLarge < bestLarge {
 					bestLarge = dLarge
 				}
+				smallSamples = append(smallSamples, dSmall)
+				largeSamples = append(largeSamples, dLarge)
 			}
 			if sink <= 0 {
 				t.Fatalf("unexpected sink value: %d", sink)
 			}
-			if bestSmall < minReliableSample {
-				t.Skipf("near-miss small sample below reliable clock resolution (%v < %v at smallIters=%d)", bestSmall, minReliableSample, smallIters)
+			if bestSmall < minReliableSample || bestLarge <= 0 {
+				t.Skipf(
+					"near-miss timing sample below reliable clock resolution "+
+						"(bestSmall=%v, min=%v, smallIters=%d; bestLarge=%v, largeIters=%d)",
+					bestSmall, minReliableSample, smallIters, bestLarge, largeIters,
+				)
 			}
+
+			roundRatios := make([]float64, 0, len(smallSamples))
+			for i := range smallSamples {
+				perSmallRound := float64(smallSamples[i]) / float64(smallIters)
+				perLargeRound := float64(largeSamples[i]) / float64(largeIters)
+				roundRatios = append(roundRatios, perLargeRound/perSmallRound)
+			}
+			slices.Sort(roundRatios)
+			medianRoundRatio := roundRatios[len(roundRatios)/2]
 
 			perSmallBest := float64(bestSmall) / float64(smallIters)
 			perLargeBest := float64(bestLarge) / float64(largeIters)
-			cpuRatio := perLargeBest / perSmallBest
-			t.Logf("near-miss CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (ratio=%.2fx)",
-				nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, cpuRatio)
-			// 16x input growth scales ~16x linearly vs ~256x quadratically; the 48x
-			// best-of-5 (4 under -race) CPU cap gives 3x CPU headroom for noisy CI
-			// runners and coarse Windows timer ticks while catching O(N^2) near-miss prefix
-			// regressions.
-			const maxCPURatio = 48.0
+			bestRatio := perLargeBest / perSmallBest
+			// Paired alternating rounds cancel out cross-round host load shifts
+			// (such as concurrent go test packages on CI runners), while the
+			// best-of-rounds ratio resists asymmetric single-sample stalls.
+			cpuRatio := min(bestRatio, medianRoundRatio)
+			t.Logf("near-miss CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (best_ratio=%.2fx, median_ratio=%.2fx, round_ratios=%.2f)",
+				nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, bestRatio, medianRoundRatio, roundRatios)
+			// 16x input growth scales ~16x linearly vs ~100x+ quadratically
+			// (O(N) setup plus O(N^2) prefix rescanning at 400 -> 6400); the
+			// 64x cap gives 4x headroom over linear growth for noisy CI runners
+			// and coarse Windows timer ticks while catching O(N^2) regressions.
+			const maxCPURatio = 64.0
 			if !(cpuRatio <= maxCPURatio) {
-				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, want <= %.1fx)",
-					nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, maxCPURatio)
+				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, best_ratio=%.2fx, median_ratio=%.2fx, rounds=%.2f, want <= %.1fx)",
+					nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, bestRatio, medianRoundRatio, roundRatios, maxCPURatio)
 			}
 		})
 	})
