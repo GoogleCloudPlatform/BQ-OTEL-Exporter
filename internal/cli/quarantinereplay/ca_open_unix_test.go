@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -30,7 +29,7 @@ func runFIFOGuarded[T any](t *testing.T, fifoPath string, deadline time.Duration
 	case <-timer.C:
 		// Unblock a goroutine stuck in blocking open(2) on the writer-less FIFO
 		// so the test fails cleanly instead of hanging until the global timeout.
-		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
 			_ = w.Close()
 		}
 		drainTimer := time.NewTimer(2 * time.Second)
