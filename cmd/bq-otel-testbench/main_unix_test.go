@@ -189,43 +189,44 @@ func TestCLIJSONOutAtomicOverwriteAndPermissionsUnix(t *testing.T) {
 		}
 	})
 
-	if os.Geteuid() != 0 {
-		t.Run("error_paths_leave_no_temp_files/unwritable_parent", func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
+	t.Run("error_paths_leave_no_temp_files/unwritable_parent", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0555 directory write permission restrictions")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
 
-			tmpDir := t.TempDir()
-			roDir := filepath.Join(tmpDir, "readonly")
-			if err := os.Mkdir(roDir, 0o755); err != nil {
-				t.Fatalf("Mkdir: %v", err)
-			}
-			if err := os.Chmod(roDir, 0o555); err != nil {
-				t.Fatalf("Chmod(0555): %v", err)
-			}
-			t.Cleanup(func() {
-				_ = os.Chmod(roDir, 0o755)
-			})
-			var stdout, stderr bytes.Buffer
-			code := runArgs(ctx, []string{
-				"-mode=bqfake",
-				"-duration=10ms",
-				"-batch-size=1",
-				"-workers=1",
-				"-json-out=" + filepath.Join(roDir, "report.json"),
-			}, &stdout, &stderr)
-			if code != 1 {
-				t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
-			}
-			if !strings.Contains(stderr.String(), "writing --json-out") {
-				t.Errorf("stderr = %q, want writing --json-out error", stderr.String())
-			}
-			if leftovers, err := leftoverTempFiles(roDir); err != nil {
-				t.Fatalf("leftoverTempFiles(%q): %v", roDir, err)
-			} else if len(leftovers) > 0 {
-				t.Errorf("leftoverTempFiles(%q) = %v, want none", roDir, leftovers)
-			}
+		tmpDir := t.TempDir()
+		roDir := filepath.Join(tmpDir, "readonly")
+		if err := os.Mkdir(roDir, 0o755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		if err := os.Chmod(roDir, 0o555); err != nil {
+			t.Fatalf("Chmod(0555): %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(roDir, 0o755)
 		})
-	}
+		var stdout, stderr bytes.Buffer
+		code := runArgs(ctx, []string{
+			"-mode=bqfake",
+			"-duration=10ms",
+			"-batch-size=1",
+			"-workers=1",
+			"-json-out=" + filepath.Join(roDir, "report.json"),
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("runArgs() = %d, want 1 (stderr=%q)", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "writing --json-out") {
+			t.Errorf("stderr = %q, want writing --json-out error", stderr.String())
+		}
+		if leftovers, err := leftoverTempFiles(roDir); err != nil {
+			t.Fatalf("leftoverTempFiles(%q): %v", roDir, err)
+		} else if len(leftovers) > 0 {
+			t.Errorf("leftoverTempFiles(%q) = %v, want none", roDir, leftovers)
+		}
+	})
 
 	t.Run("non_regular_targets_write_without_replacing_target", func(t *testing.T) {
 		t.Run("dev_null", func(t *testing.T) {
