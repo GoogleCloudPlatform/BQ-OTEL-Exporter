@@ -14,9 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func runFIFOGuarded[T any](t *testing.T, fifoPath string, deadline time.Duration, fn func() T) T {
@@ -33,7 +34,7 @@ func runFIFOGuarded[T any](t *testing.T, fifoPath string, deadline time.Duration
 	case <-timer.C:
 		// Unblock a goroutine stuck in blocking open(2) on the writer-less FIFO
 		// so the test fails cleanly instead of hanging until the global timeout.
-		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+		if w, err := os.OpenFile(fifoPath, os.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
 			_ = w.Close()
 		}
 		drainTimer := time.NewTimer(testWaitTimeout)
@@ -51,7 +52,7 @@ func runFIFOGuarded[T any](t *testing.T, fifoPath string, deadline time.Duration
 
 func TestCAFileFIFOFailsFastWithoutBlocking(t *testing.T) {
 	fifoPath := filepath.Join(t.TempDir(), "ca.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("Mkfifo(%q): %v", fifoPath, err)
 	}
 

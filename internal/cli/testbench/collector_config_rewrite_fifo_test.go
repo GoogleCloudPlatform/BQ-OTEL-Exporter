@@ -1,7 +1,7 @@
 // Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly
+//go:build unix
 
 package testbench
 
@@ -9,9 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
 )
@@ -35,7 +36,7 @@ func runWithFIFOWatchdog(t *testing.T, fifoPath string, timeout time.Duration, f
 		// repeatedly attempt a non-blocking write-end open until the worker
 		// unblocks and returns or the drain deadline expires.
 		unblockFIFO := func() {
-			if w, openErr := os.OpenFile(fifoPath, os.O_WRONLY|syscall.O_NONBLOCK, 0); openErr == nil {
+			if w, openErr := os.OpenFile(fifoPath, os.O_WRONLY|unix.O_NONBLOCK, 0); openErr == nil {
 				_ = w.Close()
 			}
 		}
@@ -65,8 +66,8 @@ func runWithFIFOWatchdog(t *testing.T, fifoPath string, timeout time.Duration, f
 func makeTestFIFO(t *testing.T) string {
 	t.Helper()
 	fifoPath := filepath.Join(t.TempDir(), "collector.yaml.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Fatalf("syscall.Mkfifo(%q): %v", fifoPath, err)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("unix.Mkfifo(%q): %v", fifoPath, err)
 	}
 	return fifoPath
 }
