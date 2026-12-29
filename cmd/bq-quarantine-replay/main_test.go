@@ -738,7 +738,13 @@ func TestCLICheckpointSharedOutputPreservesSecondSourceRecords(t *testing.T) {
 		t.Fatalf("source 2 run failed: code=%d stderr=%s", code, err2.String())
 	}
 
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+	t.Run("unreadable_shared_output_fails_without_modifying_file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX 0200 read permission check is Unix-only")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0200 read permission restrictions")
+		}
 		t.Cleanup(func() { _ = os.Chmod(sharedOut, 0o600) })
 		beforeUnreadable, err := os.ReadFile(sharedOut)
 		if err != nil {
@@ -761,7 +767,7 @@ func TestCLICheckpointSharedOutputPreservesSecondSourceRecords(t *testing.T) {
 		if !bytes.Equal(afterUnreadable, beforeUnreadable) {
 			t.Fatalf("unreadable shared output resume modified file: got %q, want %q", string(afterUnreadable), string(beforeUnreadable))
 		}
-	}
+	})
 
 	// Resuming source 1 with cp1 against sharedOut must keep source 2's completed record intact.
 	var out3, err3 bytes.Buffer
@@ -1564,28 +1570,46 @@ func TestCLIEnterpriseAuthAndEndpointFlags(t *testing.T) {
 		}
 
 		badOutputs := []struct {
-			name string
-			path string
+			name             string
+			requiresUnixPerm bool
+			path             func(t *testing.T) string
 		}{
-			{name: "missing parent directory", path: filepath.Join(dir, "no-such-dir", "out.jsonl")},
-			{name: "directory path", path: dir},
-		}
-		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-			roPath := filepath.Join(dir, "readonly.jsonl")
-			if err := os.WriteFile(roPath, []byte("keep\n"), 0o400); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(roPath, 0o600) })
-			badOutputs = append(badOutputs, struct {
-				name string
-				path string
-			}{name: "read-only output file", path: roPath})
+			{
+				name: "missing parent directory",
+				path: func(*testing.T) string { return filepath.Join(dir, "no-such-dir", "out.jsonl") },
+			},
+			{
+				name: "directory path",
+				path: func(*testing.T) string { return dir },
+			},
+			{
+				name:             "read-only output file",
+				requiresUnixPerm: true,
+				path: func(t *testing.T) string {
+					t.Helper()
+					roPath := filepath.Join(dir, "readonly.jsonl")
+					if err := os.WriteFile(roPath, []byte("keep\n"), 0o400); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(roPath, 0o600) })
+					return roPath
+				},
+			},
 		}
 
 		for _, tc := range badOutputs {
 			t.Run("file-mode/"+tc.name, func(t *testing.T) {
+				if tc.requiresUnixPerm {
+					if runtime.GOOS == "windows" {
+						t.Skip("POSIX 0400 file permission check is Unix-only")
+					}
+					if os.Geteuid() == 0 {
+						t.Skip("root ignores 0400 read-only file permission restrictions")
+					}
+				}
+				outPath := tc.path(t)
 				var stdout, stderr bytes.Buffer
-				code := run([]string{"-input=" + inPath, "-output=" + tc.path}, strings.NewReader(""), &stdout, &stderr)
+				code := run([]string{"-input=" + inPath, "-output=" + outPath}, strings.NewReader(""), &stdout, &stderr)
 				if code != 1 {
 					t.Fatalf("code=%d stderr=%q, want exit 1", code, stderr.String())
 				}
