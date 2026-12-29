@@ -1498,7 +1498,13 @@ func isCommonHealthCheckWord(s string) bool {
 		"error", "warn", "info", "debug",
 		"check", "otel", "status", "health",
 		"ready", "live", "metrics", "ping",
-		"verbose", "format", "json", "text", "yaml":
+		"verbose", "format", "json", "text", "yaml",
+		"collector", "otelcol", "service", "server", "client",
+		"internal", "public", "private", "local", "system", "admin",
+		"exporter", "receiver", "processor", "extension", "pipeline",
+		"telemetry", "traces", "logs", "spans", "batch", "queue",
+		"probe", "monitor", "bigquery", "http", "grpc",
+		"endpoint", "version", "config":
 		return true
 	default:
 		return false
@@ -2443,6 +2449,9 @@ func drainCollectorPipelineWithOptions(
 			idleDrainStart = time.Time{}
 		}
 
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return lastSample, idleBatchWait, ctxErr
+		}
 		if time.Now().After(deadline) {
 			deltaTelem, deltaSendFailed := diffCollectorTelemetry(baseline, lastSample)
 			accounted := computeAccounted(lastSample, deltaTelem, deltaSendFailed)
