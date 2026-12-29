@@ -51,8 +51,6 @@ func setRlimitCur[T int64 | uint64](cur *T, hardLimit T, bytesLimit uint64) erro
 		if bytesLimit > hard {
 			return fmt.Errorf("RLIMIT_FSIZE %d exceeds hard limit %d", bytesLimit, hard)
 		}
-	default:
-		return fmt.Errorf("unsupported rlimit type %T", hardLimit)
 	}
 	*cur = T(bytesLimit)
 	return nil
@@ -67,6 +65,7 @@ func TestSetRlimitCur(t *testing.T) {
 			want       int64
 		}{
 			{name: "zero", hardLimit: math.MaxInt64, bytesLimit: 0, want: 0},
+			{name: "zero_hard_limit", hardLimit: 0, bytesLimit: 0, want: 0},
 			{name: "within_hard_limit", hardLimit: 1024, bytesLimit: 64, want: 64},
 			{name: "equal_hard_limit", hardLimit: 1024, bytesLimit: 1024, want: 1024},
 			{name: "max_int64", hardLimit: math.MaxInt64, bytesLimit: math.MaxInt64, want: math.MaxInt64},
