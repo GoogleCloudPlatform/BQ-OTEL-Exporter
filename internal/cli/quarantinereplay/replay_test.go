@@ -5332,7 +5332,13 @@ func TestCheckpointOutputBytesRecovery(t *testing.T) {
 			t.Fatalf("unreadable resume concatenated or corrupted lines: %q", string(w.buf))
 		}
 
-		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("mode 0200 unreadable output file", func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("POSIX 0200 read permission check is Unix-only")
+			}
+			if os.Geteuid() == 0 {
+				t.Skip("root ignores 0200 read permission restrictions")
+			}
 			dir := t.TempDir()
 			outPath := filepath.Join(dir, "out.ndjson")
 			cpPath := filepath.Join(dir, "cp.json")
@@ -5379,7 +5385,7 @@ func TestCheckpointOutputBytesRecovery(t *testing.T) {
 			if len(diskLines) != 2 || diskLines[0] != seed || !json.Valid([]byte(diskLines[1])) || !strings.Contains(diskLines[1], "bytes-rec-0") {
 				t.Fatalf("mode 0200 resume concatenated or corrupted lines: %q", string(got))
 			}
-		}
+		})
 	})
 
 	t.Run("handles write-only handle with synthetic Name without failing digest capture and refuses unverified truncation", func(t *testing.T) {
