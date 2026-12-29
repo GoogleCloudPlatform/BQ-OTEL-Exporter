@@ -7,12 +7,13 @@ package main
 
 import (
 	"os"
-	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // openCAFile opens path with O_NONBLOCK so a writer-less FIFO cannot block
 // open(2) outside the probe timeout before f.Stat() rejects non-regular files.
 // O_NONBLOCK has no effect on regular files.
 func openCAFile(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 }

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // reopenPlatformOutputFile opens an existing output path write-only without
 // following symlinks or blocking on a concurrently swapped FIFO or device node.
 func reopenPlatformOutputFile(name string) (outputFile, error) {
-	f, err := os.OpenFile(name, os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(name, os.O_WRONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
