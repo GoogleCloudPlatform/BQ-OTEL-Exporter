@@ -177,8 +177,9 @@ make mdatagen            # regenerate the files derived from metadata.yaml
 CI runs gofmt, build, vet (with and without the `integration` build tag),
 `go mod tidy -diff`, `make mdatagen` followed by a clean-diff and
 untracked-file check on the generated files
-(`internal/metadata/generated_status.go` and `documentation.md`),
-golangci-lint, govulncheck and the unit tests on every pull request. The unit
+(`internal/metadata/generated_status.go`, `generated_component_test.go`, and
+`documentation.md`), golangci-lint, govulncheck and the unit tests on every
+pull request. The unit
 tests run under `-race` in parallel jobs: `build (core)`, `build (testbench)`
 and `build (repocheck)` share the packages between them, and
 `build (client certificate)` runs the packages that build Google clients or
