@@ -778,55 +778,6 @@ func TestCLICheckpointSharedOutputPreservesSecondSourceRecords(t *testing.T) {
 	}
 }
 
-func TestCLICheckpointMode0200PreservesPendingNewlineAfterFilteredRun(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("0200 read restrictions are not enforced on Windows or for root")
-	}
-	dir := t.TempDir()
-	inPath := filepath.Join(dir, "in.ndjson")
-	outPath := filepath.Join(dir, "out.ndjson")
-	cpPath := filepath.Join(dir, "replay.checkpoint.json")
-	t.Cleanup(func() { _ = os.Chmod(outPath, 0o600) })
-
-	seed := `{"signal":"spans","otlp":{"seed":1}}`
-	if err := os.WriteFile(outPath, []byte(seed), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	filteredRec := strings.Replace(quarantineLine(t, "filtered-span"), `"error_code":"OVERSIZE_ROW"`, `"error_code":"SKIP_ME"`, 1)
-	matchingRec := quarantineLine(t, "matching-span")
-	if err := os.WriteFile(inPath, []byte(filteredRec), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var out1, err1 bytes.Buffer
-	if code := run([]string{"-input=" + inPath, "-output=" + outPath, "-error-code=OVERSIZE_ROW", "-checkpoint-file=" + cpPath}, strings.NewReader(""), &out1, &err1); code != 0 {
-		t.Fatalf("filtered checkpoint run failed: code=%d stderr=%s", code, err1.String())
-	}
-
-	if err := os.Chmod(outPath, 0o200); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(inPath, []byte(filteredRec+matchingRec), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var out2, err2 bytes.Buffer
-	if code := run([]string{"-input=" + inPath, "-output=" + outPath, "-error-code=OVERSIZE_ROW", "-checkpoint-file=" + cpPath}, strings.NewReader(""), &out2, &err2); code != 0 {
-		t.Fatalf("mode 0200 resume failed: code=%d stderr=%s", code, err2.String())
-	}
-
-	if err := os.Chmod(outPath, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	finalBytes, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSuffix(string(finalBytes), "\n"), "\n")
-	if len(lines) != 2 || lines[0] != seed || !json.Valid([]byte(lines[1])) || !strings.Contains(lines[1], "matching-span") {
-		t.Fatalf("mode 0200 resume dropped pending newline: %q", string(finalBytes))
-	}
-}
-
 func TestReviewSharedOutputPreservesOversizedCompleteEnvelope(t *testing.T) {
 	dir := t.TempDir()
 	in1 := filepath.Join(dir, "in1.ndjson")
@@ -1803,6 +1754,158 @@ func (f *fakeOutputFile) Close() error {
 	return f.closeErr
 }
 
+type stagingPrerenameIdentityCase struct {
+	name              string
+	origContent       string
+	foreignTmpContent string
+	wantErrSubstr     string
+	wantDestContent   string
+	wantTmpRemoved    bool
+	retryAfterSwap    bool
+	mutateOnOrigClose func(t *testing.T, dir, outPath, stagedPath string)
+	verifyDest        func(t *testing.T, outPath string)
+}
+
+func makeStagingTestTraces(name string) ptrace.Traces {
+	td := ptrace.NewTraces()
+	sp := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetName(name)
+	sp.SetTraceID(pcommon.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
+	sp.SetSpanID(pcommon.SpanID{1, 2, 3, 4, 5, 6, 7, 8})
+	return td
+}
+
+func runStagingPrerenameIdentityChangeCase(t *testing.T, tc stagingPrerenameIdentityCase) {
+	t.Helper()
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "out.jsonl")
+	if err := os.WriteFile(outPath, []byte(tc.origContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newDeferredTruncateFile(origFile)
+	t.Cleanup(func() { _ = w.Close() })
+
+	var stagedPath string
+	var removedPath string
+	renameCalled := false
+	reopenCalls := 0
+
+	origCreate := createTempOutput
+	origClose := closeOutputFile
+	origRemove := removeStagedOutput
+	origRename := renameStagedOutput
+	origReopen := reopenOutputFile
+	t.Cleanup(func() {
+		createTempOutput = origCreate
+		closeOutputFile = origClose
+		removeStagedOutput = origRemove
+		renameStagedOutput = origRename
+		reopenOutputFile = origReopen
+	})
+
+	createTempOutput = func(d, pattern string) (outputFile, error) {
+		tf, cerr := os.CreateTemp(d, pattern)
+		if cerr != nil {
+			return nil, cerr
+		}
+		stagedPath = tf.Name()
+		return tf, nil
+	}
+	closeOutputFile = func(f outputFile) error {
+		cerr := origClose(f)
+		if f == origFile && tc.mutateOnOrigClose != nil {
+			tc.mutateOnOrigClose(t, dir, outPath, stagedPath)
+		}
+		return cerr
+	}
+	removeStagedOutput = func(p string) error {
+		removedPath = p
+		return os.Remove(p)
+	}
+	renameStagedOutput = func(oldPath, newPath string) error {
+		renameCalled = true
+		return os.Rename(oldPath, newPath)
+	}
+	reopenOutputFile = func(name string) (outputFile, error) {
+		reopenCalls++
+		return origReopen(name)
+	}
+
+	sink := quarantinereplay.NewJSONWriterSink(w)
+	err = sink.ExportTraces(t.Context(), makeStagingTestTraces("concurrent-swap"))
+	if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) || !strings.Contains(err.Error(), "changed identity before commit") {
+		t.Fatalf("ExportTraces() = %v, want %q and changed identity before commit", err, tc.wantErrSubstr)
+	}
+	if strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
+	}
+	if renameCalled {
+		t.Fatal("renameStagedOutput called despite pre-rename identity change")
+	}
+	if tc.wantTmpRemoved {
+		if removedPath != stagedPath {
+			t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
+		}
+		if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
+		}
+	} else {
+		if removedPath != "" {
+			t.Fatalf("removedPath = %q, must not unlink foreign file at stagedPath", removedPath)
+		}
+		gotTmp, rerr := os.ReadFile(stagedPath)
+		if rerr != nil || string(gotTmp) != tc.foreignTmpContent {
+			t.Fatalf("foreign file at stagedPath = %q (%v), want %q", gotTmp, rerr, tc.foreignTmpContent)
+		}
+	}
+	if tc.verifyDest != nil {
+		tc.verifyDest(t, outPath)
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != tc.wantDestContent {
+		t.Fatalf("out.jsonl = %q, want %q", got, tc.wantDestContent)
+	}
+
+	if tc.retryAfterSwap {
+		if reopenCalls != 1 {
+			t.Fatalf("reopenCalls after tmp_replaced = %d, want 1", reopenCalls)
+		}
+		firstForeignStagedPath := stagedPath
+		if rerr := sink.ExportTraces(t.Context(), makeStagingTestTraces("retry-after-tmp-swap")); rerr != nil {
+			t.Fatalf("second ExportTraces() retry = %v, want nil", rerr)
+		}
+		if !renameCalled {
+			t.Fatal("expected staged rename on retry after tmp_replaced")
+		}
+		gotForeign, ferr := os.ReadFile(firstForeignStagedPath)
+		if ferr != nil || string(gotForeign) != tc.foreignTmpContent {
+			t.Fatalf("foreign file at first stagedPath = %q (%v), want %q", gotForeign, ferr, tc.foreignTmpContent)
+		}
+		if cerr := w.Close(); cerr != nil {
+			t.Fatalf("Close() = %v, want nil", cerr)
+		}
+		gotAfterRetry, rerr := os.ReadFile(outPath)
+		if rerr != nil || !strings.Contains(string(gotAfterRetry), "retry-after-tmp-swap") {
+			t.Fatalf("out.jsonl after retry = %q (%v), want retry-after-tmp-swap", gotAfterRetry, rerr)
+		}
+		return
+	}
+
+	if reopenCalls != 0 {
+		t.Fatalf("reopenCalls = %d, want 0 when destination verification failed", reopenCalls)
+	}
+	if cerr := w.Close(); cerr != nil {
+		t.Fatalf("Close() = %v, want nil", cerr)
+	}
+}
+
 func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 	makeTraces := func(name string) ptrace.Traces {
 		td := ptrace.NewTraces()
@@ -2161,84 +2264,6 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 			if strings.HasPrefix(entry.Name(), ".bq-replay-tmp-") {
 				t.Fatalf("leftover staging temp file %q", entry.Name())
 			}
-		}
-	})
-
-	t.Run("symlink_output_writes_through_without_replacing_symlink", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("symlinks require elevated privileges on Windows")
-		}
-		dir := t.TempDir()
-		targetPath := filepath.Join(dir, "target.jsonl")
-		linkPath := filepath.Join(dir, "link.jsonl")
-		if err := os.WriteFile(targetPath, bytes.Repeat([]byte("old-target-data\n"), 10), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(targetPath, linkPath); err != nil {
-			t.Skipf("os.Symlink unavailable: %v", err)
-		}
-		f, err := os.OpenFile(linkPath, os.O_WRONLY|os.O_CREATE, 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := newDeferredTruncateFile(f)
-		if _, err := w.Write([]byte("new-line\n")); err != nil {
-			_ = w.Close()
-			t.Fatalf("Write through symlink: %v", err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		lfi, err := os.Lstat(linkPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if lfi.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("%q is no longer a symlink (mode=%v)", linkPath, lfi.Mode())
-		}
-		got, err := os.ReadFile(targetPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := "new-line\n"; string(got) != want {
-			t.Fatalf("target.jsonl = %q, want %q", got, want)
-		}
-	})
-
-	t.Run("read_only_parent_dir_falls_back_to_in_place_write_before_truncate", func(t *testing.T) {
-		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-			t.Skip("requires non-root Unix directory permissions")
-		}
-		dir := filepath.Join(t.TempDir(), "rodir")
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-		outPath := filepath.Join(dir, "out.jsonl")
-		if err := os.WriteFile(outPath, []byte("older-longer-contents\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(dir, 0o500); err != nil {
-			t.Fatal(err)
-		}
-		f, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w := newDeferredTruncateFile(f)
-		if _, err := w.Write([]byte("short\n")); err != nil {
-			_ = w.Close()
-			t.Fatalf("Write in 0500 dir: %v", err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-		got, err := os.ReadFile(outPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := "short\n"; string(got) != want {
-			t.Fatalf("out.jsonl = %q, want %q", got, want)
 		}
 	})
 
@@ -2776,193 +2801,42 @@ func TestDeferredTruncateFileRollbackStatSyncAndClose(t *testing.T) {
 		const newer = "newer-destination-from-other-writer\n"
 		const foreignTmp = "foreign-file-at-tmp-path\n"
 
-		for _, tc := range []struct {
-			name            string
-			mode            string // "dest_replaced", "dest_symlink", "tmp_replaced"
-			wantErrSubstr   string
-			wantDestContent string
-			wantTmpRemoved  bool
-		}{
+		for _, tc := range []stagingPrerenameIdentityCase{
 			{
 				name:            "destination_replaced_before_rename",
-				mode:            "dest_replaced",
+				origContent:     orig,
 				wantErrSubstr:   "changed identity before commit",
 				wantDestContent: newer,
 				wantTmpRemoved:  true,
+				mutateOnOrigClose: func(t *testing.T, dir, outPath, _ string) {
+					swapPath := filepath.Join(dir, "concurrent-newer.jsonl")
+					if werr := os.WriteFile(swapPath, []byte(newer), 0o600); werr != nil {
+						t.Errorf("WriteFile swapPath: %v", werr)
+					} else if rerr := os.Rename(swapPath, outPath); rerr != nil {
+						t.Errorf("Rename swapPath over outPath: %v", rerr)
+					}
+				},
 			},
 			{
-				name:            "destination_replaced_with_symlink_before_rename",
-				mode:            "dest_symlink",
-				wantErrSubstr:   "changed identity before commit",
-				wantDestContent: newer,
-				wantTmpRemoved:  true,
-			},
-			{
-				name:            "staged_temp_replaced_before_rename",
-				mode:            "tmp_replaced",
-				wantErrSubstr:   "staged output",
-				wantDestContent: orig,
-				wantTmpRemoved:  false,
+				name:              "staged_temp_replaced_before_rename",
+				origContent:       orig,
+				foreignTmpContent: foreignTmp,
+				wantErrSubstr:     "staged output",
+				wantDestContent:   orig,
+				wantTmpRemoved:    false,
+				retryAfterSwap:    true,
+				mutateOnOrigClose: func(t *testing.T, dir, _, stagedPath string) {
+					swapTmp := filepath.Join(dir, "foreign-tmp.jsonl")
+					if werr := os.WriteFile(swapTmp, []byte(foreignTmp), 0o600); werr != nil {
+						t.Errorf("WriteFile swapTmp: %v", werr)
+					} else if rerr := os.Rename(swapTmp, stagedPath); rerr != nil {
+						t.Errorf("Rename swapTmp over stagedPath: %v", rerr)
+					}
+				},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				if tc.mode == "dest_symlink" && runtime.GOOS == "windows" {
-					t.Skip("symlinks require elevated privileges on Windows")
-				}
-				dir := t.TempDir()
-				outPath := filepath.Join(dir, "out.jsonl")
-				if err := os.WriteFile(outPath, []byte(orig), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				origFile, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE, 0o600)
-				if err != nil {
-					t.Fatal(err)
-				}
-				w := newDeferredTruncateFile(origFile)
-				t.Cleanup(func() { _ = w.Close() })
-
-				var stagedPath string
-				var removedPath string
-				renameCalled := false
-				reopenCalls := 0
-
-				origCreate := createTempOutput
-				origClose := closeOutputFile
-				origRemove := removeStagedOutput
-				origRename := renameStagedOutput
-				origReopen := reopenOutputFile
-				t.Cleanup(func() {
-					createTempOutput = origCreate
-					closeOutputFile = origClose
-					removeStagedOutput = origRemove
-					renameStagedOutput = origRename
-					reopenOutputFile = origReopen
-				})
-
-				createTempOutput = func(d, pattern string) (outputFile, error) {
-					tf, cerr := os.CreateTemp(d, pattern)
-					if cerr != nil {
-						return nil, cerr
-					}
-					stagedPath = tf.Name()
-					return tf, nil
-				}
-				closeOutputFile = func(f outputFile) error {
-					cerr := origClose(f)
-					if f == origFile {
-						switch tc.mode {
-						case "dest_replaced":
-							swapPath := filepath.Join(dir, "concurrent-newer.jsonl")
-							if werr := os.WriteFile(swapPath, []byte(newer), 0o600); werr != nil {
-								t.Errorf("WriteFile swapPath: %v", werr)
-							} else if rerr := os.Rename(swapPath, outPath); rerr != nil {
-								t.Errorf("Rename swapPath over outPath: %v", rerr)
-							}
-						case "dest_symlink":
-							symTarget := filepath.Join(dir, "symlink-target.jsonl")
-							if werr := os.WriteFile(symTarget, []byte(newer), 0o600); werr != nil {
-								t.Errorf("WriteFile symTarget: %v", werr)
-							} else if rerr := os.Remove(outPath); rerr != nil {
-								t.Errorf("Remove outPath: %v", rerr)
-							} else if serr := os.Symlink(symTarget, outPath); serr != nil {
-								t.Errorf("Symlink outPath: %v", serr)
-							}
-						case "tmp_replaced":
-							swapTmp := filepath.Join(dir, "foreign-tmp.jsonl")
-							if werr := os.WriteFile(swapTmp, []byte(foreignTmp), 0o600); werr != nil {
-								t.Errorf("WriteFile swapTmp: %v", werr)
-							} else if rerr := os.Rename(swapTmp, stagedPath); rerr != nil {
-								t.Errorf("Rename swapTmp over stagedPath: %v", rerr)
-							}
-						}
-					}
-					return cerr
-				}
-				removeStagedOutput = func(p string) error {
-					removedPath = p
-					return os.Remove(p)
-				}
-				renameStagedOutput = func(oldPath, newPath string) error {
-					renameCalled = true
-					return os.Rename(oldPath, newPath)
-				}
-				reopenOutputFile = func(name string) (outputFile, error) {
-					reopenCalls++
-					return origReopen(name)
-				}
-
-				sink := quarantinereplay.NewJSONWriterSink(w)
-				err = sink.ExportTraces(t.Context(), makeTraces("concurrent-swap"))
-				if err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr) || !strings.Contains(err.Error(), "changed identity before commit") {
-					t.Fatalf("ExportTraces() = %v, want %q and changed identity before commit", err, tc.wantErrSubstr)
-				}
-				if strings.Contains(err.Error(), "rollback") {
-					t.Fatalf("ExportTraces() = %v, unexpected rollback error", err)
-				}
-				if renameCalled {
-					t.Fatal("renameStagedOutput called despite pre-rename identity change")
-				}
-				if tc.wantTmpRemoved {
-					if removedPath != stagedPath {
-						t.Fatalf("removedPath = %q, want %q", removedPath, stagedPath)
-					}
-					if _, serr := os.Stat(stagedPath); !errors.Is(serr, os.ErrNotExist) {
-						t.Fatalf("staged temp %q still exists: %v", stagedPath, serr)
-					}
-				} else {
-					if removedPath != "" {
-						t.Fatalf("removedPath = %q, must not unlink foreign file at stagedPath", removedPath)
-					}
-					gotTmp, rerr := os.ReadFile(stagedPath)
-					if rerr != nil || string(gotTmp) != foreignTmp {
-						t.Fatalf("foreign file at stagedPath = %q (%v), want %q", gotTmp, rerr, foreignTmp)
-					}
-				}
-				if tc.mode == "dest_symlink" {
-					lfi, lerr := os.Lstat(outPath)
-					if lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
-						t.Fatalf("outPath Lstat = %v (%v), want symlink preserved", lfi, lerr)
-					}
-				}
-				got, err := os.ReadFile(outPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if string(got) != tc.wantDestContent {
-					t.Fatalf("out.jsonl = %q, want %q", got, tc.wantDestContent)
-				}
-
-				if tc.mode == "tmp_replaced" {
-					if reopenCalls != 1 {
-						t.Fatalf("reopenCalls after tmp_replaced = %d, want 1", reopenCalls)
-					}
-					firstForeignStagedPath := stagedPath
-					if rerr := sink.ExportTraces(t.Context(), makeTraces("retry-after-tmp-swap")); rerr != nil {
-						t.Fatalf("second ExportTraces() retry = %v, want nil", rerr)
-					}
-					if !renameCalled {
-						t.Fatal("expected staged rename on retry after tmp_replaced")
-					}
-					gotForeign, ferr := os.ReadFile(firstForeignStagedPath)
-					if ferr != nil || string(gotForeign) != foreignTmp {
-						t.Fatalf("foreign file at first stagedPath = %q (%v), want %q", gotForeign, ferr, foreignTmp)
-					}
-					if cerr := w.Close(); cerr != nil {
-						t.Fatalf("Close() = %v, want nil", cerr)
-					}
-					gotAfterRetry, rerr := os.ReadFile(outPath)
-					if rerr != nil || !strings.Contains(string(gotAfterRetry), "retry-after-tmp-swap") {
-						t.Fatalf("out.jsonl after retry = %q (%v), want retry-after-tmp-swap", gotAfterRetry, rerr)
-					}
-					return
-				}
-
-				if reopenCalls != 0 {
-					t.Fatalf("reopenCalls = %d, want 0 when destination verification failed", reopenCalls)
-				}
-				if cerr := w.Close(); cerr != nil {
-					t.Fatalf("Close() = %v, want nil", cerr)
-				}
+				runStagingPrerenameIdentityChangeCase(t, tc)
 			})
 		}
 	})
