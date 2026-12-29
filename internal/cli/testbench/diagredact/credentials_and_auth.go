@@ -1329,6 +1329,13 @@ func collectCollectorCredentialSecrets(creds bigqueryexporter.CredentialsConfig,
 // that also reads each credential file whatever its name. Extra secrets are
 // read from disk only when they name a .json file.
 func collectCollectorCredentialSecretsWithFiles(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets ...string) []string {
+	return collectCollectorCredentialSecretsWithFilesAndLiterals(creds, credentialFiles, extraSecrets, nil)
+}
+
+// collectCollectorCredentialSecretsWithFilesAndLiterals extends
+// collectCollectorCredentialSecretsWithFiles with plainLiterals that are
+// registered only via addLiteral (never inspected as JSON/PEM or read from disk).
+func collectCollectorCredentialSecretsWithFilesAndLiterals(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets []string, plainLiterals []string) []string {
 	seen := make(map[string]struct{})
 	addQuoted := func(v string) {
 		if len(v) < 4 {
@@ -1513,6 +1520,12 @@ func collectCollectorCredentialSecretsWithFiles(creds bigqueryexporter.Credentia
 		}
 		addLiteral(extra)
 		inspectMaybeJSON(extra, strings.HasSuffix(strings.ToLower(strings.TrimSpace(extra)), ".json"))
+	}
+	for _, lit := range plainLiterals {
+		if lit == "" {
+			continue
+		}
+		addLiteral(lit)
 	}
 
 	out := make([]string, 0, len(seen))

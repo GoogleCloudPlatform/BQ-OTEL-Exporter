@@ -477,7 +477,15 @@ func (b *BoundedDiagBuffer) SetCredentialRedactions(creds bigqueryexporter.Crede
 // literals, and credential files (such as an inherited application default
 // credentials file, whatever its name) to redact.
 func (b *BoundedDiagBuffer) SetCredentialRedactionsWithFiles(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets ...string) {
-	prepared := collectCollectorCredentialSecretsWithFiles(creds, credentialFiles, extraSecrets...)
+	b.SetCredentialRedactionsWithFilesAndLiterals(creds, credentialFiles, extraSecrets, nil)
+}
+
+// SetCredentialRedactionsWithFilesAndLiterals configures credential secrets,
+// credential files, extra secrets (which may be inspected as JSON/PEM or read
+// from disk when ending in .json), and plain literals (registered verbatim for
+// literal scrubbing without filesystem reads or JSON/PEM parsing).
+func (b *BoundedDiagBuffer) SetCredentialRedactionsWithFilesAndLiterals(creds bigqueryexporter.CredentialsConfig, credentialFiles []string, extraSecrets []string, plainLiterals []string) {
+	prepared := collectCollectorCredentialSecretsWithFilesAndLiterals(creds, credentialFiles, extraSecrets, plainLiterals)
 	singlePrepared := extractSingleLinePreparedSecrets(prepared)
 	b.mu.Lock()
 	expForms := slices.Clone(b.redactedExporterForms)
