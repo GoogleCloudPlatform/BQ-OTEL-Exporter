@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,12 +20,156 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const rlimitHelperEnv = "BQ_QUARANTINE_REPLAY_RLIMIT_HELPER"
+
+// setRlimitCur assigns bytesLimit to an OS Rlimit.Cur field whose integer type
+// varies across Unix platforms (int64 on FreeBSD and DragonFly BSD; uint64 on
+// Linux, Darwin, NetBSD, OpenBSD, Solaris/illumos, and AIX). It rejects signed
+// overflow and values above hardLimit without mutating cur.
+func setRlimitCur[T int64 | uint64](cur *T, hardLimit T, bytesLimit uint64) error {
+	if cur == nil {
+		return errors.New("nil rlimit cur pointer")
+	}
+	switch hard := any(hardLimit).(type) {
+	case int64:
+		if bytesLimit > math.MaxInt64 {
+			return fmt.Errorf("RLIMIT_FSIZE %d overflows signed rlim_t", bytesLimit)
+		}
+		if hard < 0 {
+			return fmt.Errorf("invalid negative RLIMIT_FSIZE hard limit %d", hard)
+		}
+		if bytesLimit > uint64(hard) {
+			return fmt.Errorf("RLIMIT_FSIZE %d exceeds hard limit %d", bytesLimit, hard)
+		}
+	case uint64:
+		if bytesLimit > hard {
+			return fmt.Errorf("RLIMIT_FSIZE %d exceeds hard limit %d", bytesLimit, hard)
+		}
+	default:
+		return fmt.Errorf("unsupported rlimit type %T", hardLimit)
+	}
+	*cur = T(bytesLimit)
+	return nil
+}
+
+func TestSetRlimitCur(t *testing.T) {
+	t.Run("int64_valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			hardLimit  int64
+			bytesLimit uint64
+			want       int64
+		}{
+			{name: "zero", hardLimit: math.MaxInt64, bytesLimit: 0, want: 0},
+			{name: "within_hard_limit", hardLimit: 1024, bytesLimit: 64, want: 64},
+			{name: "equal_hard_limit", hardLimit: 1024, bytesLimit: 1024, want: 1024},
+			{name: "max_int64", hardLimit: math.MaxInt64, bytesLimit: math.MaxInt64, want: math.MaxInt64},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var cur int64 = -1
+				if err := setRlimitCur(&cur, tc.hardLimit, tc.bytesLimit); err != nil {
+					t.Fatalf("setRlimitCur(%d, %d) unexpected error: %v", tc.hardLimit, tc.bytesLimit, err)
+				}
+				if cur != tc.want {
+					t.Fatalf("cur = %d, want %d", cur, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("int64_errors_preserve_cur", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			hardLimit  int64
+			bytesLimit uint64
+			wantSubstr string
+		}{
+			{name: "overflow_min", hardLimit: math.MaxInt64, bytesLimit: uint64(math.MaxInt64) + 1, wantSubstr: "overflows"},
+			{name: "overflow_max", hardLimit: math.MaxInt64, bytesLimit: math.MaxUint64, wantSubstr: "overflows"},
+			{name: "exceeds_hard_limit", hardLimit: 1024, bytesLimit: 1025, wantSubstr: "exceeds hard limit"},
+			{name: "negative_hard_limit", hardLimit: -1, bytesLimit: 64, wantSubstr: "negative"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var cur int64 = 123
+				err := setRlimitCur(&cur, tc.hardLimit, tc.bytesLimit)
+				if err == nil {
+					t.Fatalf("setRlimitCur(%d, %d) succeeded, want error containing %q", tc.hardLimit, tc.bytesLimit, tc.wantSubstr)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+				if cur != 123 {
+					t.Fatalf("cur mutated on error: got %d, want 123", cur)
+				}
+			})
+		}
+	})
+
+	t.Run("uint64_valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			hardLimit  uint64
+			bytesLimit uint64
+			want       uint64
+		}{
+			{name: "zero", hardLimit: math.MaxUint64, bytesLimit: 0, want: 0},
+			{name: "within_hard_limit", hardLimit: 1024, bytesLimit: 64, want: 64},
+			{name: "max_int64", hardLimit: math.MaxUint64, bytesLimit: math.MaxInt64, want: math.MaxInt64},
+			{name: "max_uint64", hardLimit: math.MaxUint64, bytesLimit: math.MaxUint64, want: math.MaxUint64},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var cur uint64 = 999
+				if err := setRlimitCur(&cur, tc.hardLimit, tc.bytesLimit); err != nil {
+					t.Fatalf("setRlimitCur(%d, %d) unexpected error: %v", tc.hardLimit, tc.bytesLimit, err)
+				}
+				if cur != tc.want {
+					t.Fatalf("cur = %d, want %d", cur, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("uint64_errors_preserve_cur", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			hardLimit  uint64
+			bytesLimit uint64
+			wantSubstr string
+		}{
+			{name: "exceeds_hard_limit", hardLimit: 1024, bytesLimit: 1025, wantSubstr: "exceeds hard limit"},
+			{name: "exceeds_solaris_rlim_infinity", hardLimit: 0xfffffffffffffffd, bytesLimit: math.MaxUint64, wantSubstr: "exceeds hard limit"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var cur uint64 = 456
+				err := setRlimitCur(&cur, tc.hardLimit, tc.bytesLimit)
+				if err == nil {
+					t.Fatalf("setRlimitCur(%d, %d) succeeded, want error containing %q", tc.hardLimit, tc.bytesLimit, tc.wantSubstr)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+				if cur != 456 {
+					t.Fatalf("cur mutated on error: got %d, want 456", cur)
+				}
+			})
+		}
+	})
+
+	t.Run("nil_cur_pointer", func(t *testing.T) {
+		if err := setRlimitCur[int64](nil, 1024, 64); err == nil {
+			t.Fatal("setRlimitCur[int64](nil, ...) succeeded, want error")
+		}
+		if err := setRlimitCur[uint64](nil, 1024, 64); err == nil {
+			t.Fatal("setRlimitCur[uint64](nil, ...) succeeded, want error")
+		}
+	})
+}
 
 func TestCLIRlimitFSizeHelper(t *testing.T) {
 	if os.Getenv(rlimitHelperEnv) != "1" {
@@ -37,24 +182,26 @@ func TestCLIRlimitFSizeHelper(t *testing.T) {
 		t.Fatal("missing helper env vars")
 	}
 
-	signal.Ignore(syscall.SIGXFSZ)
+	signal.Ignore(unix.SIGXFSZ)
 	bytesLimit, err := strconv.ParseUint(os.Getenv("BQ_RLIMIT_BYTES"), 10, 64)
 	if err != nil {
 		t.Fatalf("bad BQ_RLIMIT_BYTES: %v", err)
 	}
-	var origLimit syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &origLimit); err != nil {
+	var origLimit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_FSIZE, &origLimit); err != nil {
 		t.Fatalf("Getrlimit: %v", err)
 	}
 	limit := origLimit
-	limit.Cur = bytesLimit
-	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+	if err := setRlimitCur(&limit.Cur, limit.Max, bytesLimit); err != nil {
+		t.Fatalf("setRlimitCur: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatalf("Setrlimit: %v", err)
 	}
 	// Restore the soft RLIMIT_FSIZE before the helper test process exits so
 	// Go's -cover report writer can emit covmeta/covcounters files without EFBIG.
 	t.Cleanup(func() {
-		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &origLimit); err != nil {
+		if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &origLimit); err != nil {
 			t.Errorf("restoring RLIMIT_FSIZE: %v", err)
 		}
 	})
@@ -288,7 +435,7 @@ func drainUnixValue[T any](t *testing.T, ch <-chan T, timeout time.Duration, wha
 func TestCLICheckpointFIFOOutputWriteOnly(t *testing.T) {
 	dir := t.TempDir()
 	fifoPath := filepath.Join(dir, "out.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
 		t.Fatalf("Mkfifo: %v", err)
 	}
 	cpPath := filepath.Join(dir, "replay.checkpoint.json")
