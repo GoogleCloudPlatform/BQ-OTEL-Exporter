@@ -545,8 +545,11 @@ func TestOTLPGRPCSinkTLSAndLoopbackGuards(t *testing.T) {
 			}
 		}
 
-		v6Lis, v6Err := net.Listen("tcp6", "[::1]:0")
-		if v6Err == nil {
+		t.Run("IPv6 loopback", func(t *testing.T) {
+			v6Lis, v6Err := net.Listen("tcp6", "[::1]:0")
+			if v6Err != nil {
+				t.Skipf("IPv6 loopback unavailable: %v", v6Err)
+			}
 			v6Svc := newHermeticOTLPGRPCServer(nil)
 			v6GS := newHermeticGRPCServer(v6Svc, grpc.Creds(credentials.NewTLS(&tls.Config{
 				MinVersion:   tls.VersionTLS12,
@@ -566,7 +569,7 @@ func TestOTLPGRPCSinkTLSAndLoopbackGuards(t *testing.T) {
 			if err := export(t, v6Endpoint, OTLPGRPCSinkOptions{RootCAs: caPool}, "dns-tls-ipv6"); err != nil {
 				t.Fatalf("ExportLogs(%q): %v", v6Endpoint, err)
 			}
-		}
+		})
 	})
 
 	t.Run("loopback dialer refuses non-loopback address", func(t *testing.T) {
