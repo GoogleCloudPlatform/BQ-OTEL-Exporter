@@ -397,69 +397,76 @@ func TestLazyCredentialsWellKnownStatFallbackUnix(t *testing.T) {
 		}
 	})
 
-	if os.Geteuid() != 0 {
-		setupUnsearchableWellKnown := func(t *testing.T) string {
-			t.Helper()
-			home, wellKnown := isolateBoundsADC(t)
-			configDir := filepath.Join(home, ".config")
-			if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(wellKnown, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chmod(configDir, 0o000); err != nil {
-				t.Fatalf("os.Chmod(%q, 0): %v", configDir, err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(configDir, 0o700) })
-			return wellKnown
+	setupUnsearchableWellKnown := func(t *testing.T) string {
+		t.Helper()
+		home, wellKnown := isolateBoundsADC(t)
+		configDir := filepath.Join(home, ".config")
+		if err := os.MkdirAll(filepath.Dir(wellKnown), 0o700); err != nil {
+			t.Fatal(err)
 		}
-
-		t.Run("unsearchable_home_dir_falls_back_to_detect_default", func(t *testing.T) {
-			wellKnown := setupUnsearchableWellKnown(t)
-			if _, statErr := os.Stat(wellKnown); !errors.Is(statErr, fs.ErrPermission) {
-				t.Fatalf("precondition os.Stat(%q) = %v, want fs.ErrPermission", wellKnown, statErr)
-			}
-			detectCalls := stubBoundsDetectDefault(t)
-
-			got, err := loadQuotaProject(t)
-			if err != nil || got != "fallback-quota-project" {
-				t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "fallback-quota-project")
-			}
-			if detectCalls.Load() != 1 {
-				t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
-			}
-		})
-
-		t.Run("unsearchable_home_dir_joins_stat_error_when_detect_default_fails", func(t *testing.T) {
-			_ = setupUnsearchableWellKnown(t)
-			defaultErr := errors.New("default credentials unavailable")
-			detectCalls := stubFailingDetect(t, defaultErr)
-
-			_, err := loadQuotaProject(t)
-			if !errors.Is(err, defaultErr) || !errors.Is(err, fs.ErrPermission) {
-				t.Fatalf("QuotaProjectID() error = %v, want joined default error and fs.ErrPermission", err)
-			}
-			if strings.Contains(err.Error(), "secret-value-must-not-leak") {
-				t.Fatalf("error leaked file content: %v", err)
-			}
-			if detectCalls.Load() != 1 {
-				t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
-			}
-		})
-
-		t.Run("unsearchable_google_application_credentials_dir_fails_closed", func(t *testing.T) {
-			wellKnown := setupUnsearchableWellKnown(t)
-			detectCalls := stubBoundsDetectDefault(t)
-			t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", wellKnown)
-
-			_, err := loadQuotaProject(t)
-			if !errors.Is(err, fs.ErrPermission) {
-				t.Fatalf("QuotaProjectID() error = %v, want fs.ErrPermission", err)
-			}
-			if detectCalls.Load() != 0 {
-				t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
-			}
-		})
+		if err := os.WriteFile(wellKnown, newPaddedAuthorizedUserJSON(t, 256), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(configDir, 0o000); err != nil {
+			t.Fatalf("os.Chmod(%q, 0): %v", configDir, err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(configDir, 0o700) })
+		return wellKnown
 	}
+
+	t.Run("unsearchable_home_dir_falls_back_to_detect_default", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0000 directory search permission restrictions")
+		}
+		wellKnown := setupUnsearchableWellKnown(t)
+		if _, statErr := os.Stat(wellKnown); !errors.Is(statErr, fs.ErrPermission) {
+			t.Fatalf("precondition os.Stat(%q) = %v, want fs.ErrPermission", wellKnown, statErr)
+		}
+		detectCalls := stubBoundsDetectDefault(t)
+
+		got, err := loadQuotaProject(t)
+		if err != nil || got != "fallback-quota-project" {
+			t.Fatalf("QuotaProjectID() = (%q, %v), want (%q, nil)", got, err, "fallback-quota-project")
+		}
+		if detectCalls.Load() != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+		}
+	})
+
+	t.Run("unsearchable_home_dir_joins_stat_error_when_detect_default_fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0000 directory search permission restrictions")
+		}
+		_ = setupUnsearchableWellKnown(t)
+		defaultErr := errors.New("default credentials unavailable")
+		detectCalls := stubFailingDetect(t, defaultErr)
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, defaultErr) || !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, want joined default error and fs.ErrPermission", err)
+		}
+		if strings.Contains(err.Error(), "secret-value-must-not-leak") {
+			t.Fatalf("error leaked file content: %v", err)
+		}
+		if detectCalls.Load() != 1 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 1", detectCalls.Load())
+		}
+	})
+
+	t.Run("unsearchable_google_application_credentials_dir_fails_closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores 0000 directory search permission restrictions")
+		}
+		wellKnown := setupUnsearchableWellKnown(t)
+		detectCalls := stubBoundsDetectDefault(t)
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", wellKnown)
+
+		_, err := loadQuotaProject(t)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("QuotaProjectID() error = %v, want fs.ErrPermission", err)
+		}
+		if detectCalls.Load() != 0 {
+			t.Fatalf("detectDefaultCredentials calls = %d, want 0", detectCalls.Load())
+		}
+	})
 }

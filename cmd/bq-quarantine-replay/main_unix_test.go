@@ -99,35 +99,36 @@ func TestCLIUnixOutputBehavior(t *testing.T) {
 		}
 	})
 
-	if supportsStagedACLVerification() {
-		t.Run("deferred_truncate/staging_prerename_identity_change_fails_closed/destination_replaced_with_symlink_before_rename", func(t *testing.T) {
-			const orig = "preexisting-before-concurrent-swap\n"
-			const newer = "newer-destination-from-other-writer\n"
-			runStagingPrerenameIdentityChangeCase(t, stagingPrerenameIdentityCase{
-				name:            "destination_replaced_with_symlink_before_rename",
-				origContent:     orig,
-				wantErrSubstr:   "changed identity before commit",
-				wantDestContent: newer,
-				wantTmpRemoved:  true,
-				mutateOnOrigClose: func(t *testing.T, dir, outPath, _ string) {
-					symTarget := filepath.Join(dir, "symlink-target.jsonl")
-					if werr := os.WriteFile(symTarget, []byte(newer), 0o600); werr != nil {
-						t.Errorf("WriteFile symTarget: %v", werr)
-					} else if rerr := os.Remove(outPath); rerr != nil {
-						t.Errorf("Remove outPath: %v", rerr)
-					} else if serr := os.Symlink(symTarget, outPath); serr != nil {
-						t.Errorf("Symlink outPath: %v", serr)
-					}
-				},
-				verifyDest: func(t *testing.T, outPath string) {
-					lfi, lerr := os.Lstat(outPath)
-					if lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
-						t.Fatalf("outPath Lstat = %v (%v), want symlink preserved", lfi, lerr)
-					}
-				},
-			})
+	t.Run("deferred_truncate/staging_prerename_identity_change_fails_closed/destination_replaced_with_symlink_before_rename", func(t *testing.T) {
+		if !supportsStagedACLVerification() {
+			t.Skip("staged replacement requires platform ACL verification")
+		}
+		const orig = "preexisting-before-concurrent-swap\n"
+		const newer = "newer-destination-from-other-writer\n"
+		runStagingPrerenameIdentityChangeCase(t, stagingPrerenameIdentityCase{
+			name:            "destination_replaced_with_symlink_before_rename",
+			origContent:     orig,
+			wantErrSubstr:   "changed identity before commit",
+			wantDestContent: newer,
+			wantTmpRemoved:  true,
+			mutateOnOrigClose: func(t *testing.T, dir, outPath, _ string) {
+				symTarget := filepath.Join(dir, "symlink-target.jsonl")
+				if werr := os.WriteFile(symTarget, []byte(newer), 0o600); werr != nil {
+					t.Errorf("WriteFile symTarget: %v", werr)
+				} else if rerr := os.Remove(outPath); rerr != nil {
+					t.Errorf("Remove outPath: %v", rerr)
+				} else if serr := os.Symlink(symTarget, outPath); serr != nil {
+					t.Errorf("Symlink outPath: %v", serr)
+				}
+			},
+			verifyDest: func(t *testing.T, outPath string) {
+				lfi, lerr := os.Lstat(outPath)
+				if lerr != nil || lfi.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("outPath Lstat = %v (%v), want symlink preserved", lfi, lerr)
+				}
+			},
 		})
-	}
+	})
 
 	t.Run("checkpoint/mode_0200_preserves_pending_newline_after_filtered_run", func(t *testing.T) {
 		if os.Geteuid() == 0 {
