@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -836,6 +837,7 @@ service:
 }
 
 func TestCollectorRuntimeHandleRestartFailureUnblocksUnexpectedExitCh(t *testing.T) {
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
 	binPath, err := os.Executable()
 	if err != nil {
@@ -943,9 +945,11 @@ service:
 	if handle.CurrentConn() != nil {
 		t.Fatal("expected CurrentConn() == nil after failed Restart()")
 	}
+	verifyGoRace(1)
 }
 
 func TestCollectorRollingRestartReplaysSendingQueueStorage(t *testing.T) {
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
 	binPath, err := os.Executable()
 	if err != nil {
@@ -1045,6 +1049,7 @@ service:
 		t.Fatalf("expected real checksum matches after restart, got %d/%d",
 			res.BQReconciliation.MatchedChecksumCount, res.BQReconciliation.SampledChecksumCount)
 	}
+	verifyGoRace(1 + int(res.FaultScheduleSummary.RestartsCompleted))
 }
 
 func sha256HexForTest(s string) string {
@@ -1616,6 +1621,7 @@ func TestReconcileBQEndToEndMockREST(t *testing.T) {
 }
 
 func TestCollectorReconcileBQFailsClosedWhenPipelineUnreconcilable(t *testing.T) {
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_storage_replay")
 	binPath, err := os.Executable()
 	if err != nil {
@@ -1683,6 +1689,7 @@ service:
 	if hardErr == nil || !strings.Contains(hardErr.Error(), "-reconcile-bq requires deterministic") {
 		t.Fatalf("expected fail-closed -reconcile-bq error before warmup, got %v", hardErr)
 	}
+	verifyGoRace(1)
 }
 
 func TestCollectorDrainAfterRestartDuplicateCarriedAcksAndSIGTERMFlush(t *testing.T) {
@@ -1917,6 +1924,7 @@ service:
 }
 
 func TestCollectorRuntimeHandleWatchSurvivesRestartAndDetectsSubsequentCrash(t *testing.T) {
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 
 	binPath, err := os.Executable()
@@ -2027,12 +2035,14 @@ service:
 		t.Fatalf("killing replacement collector: %v", err)
 	}
 	awaitTestbenchSignal(t, handle.UnexpectedExitCh(), 5*time.Second, "UnexpectedExitCh to close after replacement collector crashed")
+	verifyGoRace(4)
 }
 
 func TestCollectorRollingRestartSIGTERMFlushCreditsUnobservedAcks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no SIGTERM graceful shutdown")
 	}
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "restart_sigterm_flush")
 
 	binPath, err := os.Executable()
@@ -2136,6 +2146,7 @@ service:
 	if sigErr := checkSignalResultLossless(cfg, "logs", res, softErr); sigErr != nil {
 		t.Fatalf("checkSignalResultLossless failed for SIGTERM-flushed rows: %v (res=%+v)", sigErr, res)
 	}
+	verifyGoRace(1 + int(res.FaultScheduleSummary.RestartsCompleted))
 }
 
 func TestCollectorWorkerRestartRetryNeverCreditsUnexportedBatch(t *testing.T) {
@@ -3890,6 +3901,73 @@ func isGoraceSep(b byte) bool {
 	}
 }
 
+const fakeCollectorRecordGoRaceEnv = "GO_WANT_FAKE_COLLECTOR_RECORD_GORACE_FILE"
+
+func init() {
+	if os.Getenv("GO_WANT_FAKE_COLLECTOR") == "" {
+		return
+	}
+	recordPath := strings.TrimSpace(os.Getenv(fakeCollectorRecordGoRaceEnv))
+	if recordPath == "" {
+		return
+	}
+	f, err := os.OpenFile(recordPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "open fake collector GORACE record file: %v\n", err)
+		os.Exit(2)
+	}
+	_, wErr := fmt.Fprintf(f, "%s\n", os.Getenv("GORACE"))
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "write fake collector GORACE record file: write=%v close=%v\n", wErr, cErr)
+		os.Exit(2)
+	}
+}
+
+// enableFakeCollectorFastRaceExit sets GORACE with atexit_sleep_ms=0 so
+// short-lived fake-collector subprocesses avoid the race runtime's default 1s
+// exit sleep, and returns a verifier asserting that at least minChildren
+// spawned fake-collector children actually received that GORACE value.
+func enableFakeCollectorFastRaceExit(t *testing.T) func(minChildren int) {
+	t.Helper()
+	wantGoRace := goRaceWithAtexitSleepZero(os.Getenv("GORACE"))
+	t.Setenv("GORACE", wantGoRace)
+	recordFile := filepath.Join(t.TempDir(), "fake_collector_gorace.log")
+	t.Setenv(fakeCollectorRecordGoRaceEnv, recordFile)
+	return func(minChildren int) {
+		t.Helper()
+		assertRecordedFakeCollectorGoRace(t, recordFile, wantGoRace, minChildren)
+	}
+}
+
+func assertRecordedFakeCollectorGoRace(t *testing.T, recordFile, wantGoRace string, minChildren int) {
+	t.Helper()
+	if minChildren < 1 {
+		t.Fatalf("minChildren = %d, want >= 1", minChildren)
+	}
+	raw, err := os.ReadFile(recordFile)
+	if err != nil {
+		t.Fatalf("read recorded fake-collector GORACE file %q: %v", recordFile, err)
+	}
+	var lines []string
+	if len(raw) > 0 {
+		content := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		content = strings.TrimSuffix(content, "\n")
+		lines = strings.Split(content, "\n")
+	}
+	if len(lines) < minChildren {
+		t.Fatalf("recorded fake-collector GORACE entries = %d, want >= %d (entries=%q)", len(lines), minChildren, lines)
+	}
+	for i, got := range lines {
+		if got != wantGoRace {
+			t.Fatalf("fake collector child #%d received GORACE=%q, want %q", i+1, got, wantGoRace)
+		}
+		if !strings.HasSuffix(got, "atexit_sleep_ms=0") {
+			t.Fatalf("fake collector child #%d GORACE=%q missing trailing atexit_sleep_ms=0", i+1, got)
+		}
+	}
+}
+
 // goRaceWithAtexitSleepZero returns a GORACE value that preserves existing
 // options across TSAN separators (whitespace, commas, colons) and quoted values
 // while replacing any prior atexit_sleep_ms setting with atexit_sleep_ms=0 so
@@ -4095,6 +4173,27 @@ func TestGoRaceWithAtexitSleepZero(t *testing.T) {
 	}
 }
 
+func TestEnableFakeCollectorFastRaceExitPropagatesToChild(t *testing.T) {
+	t.Setenv("GORACE", "halt_on_error=1 atexit_sleep_ms=1000")
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
+	t.Setenv("GO_WANT_FAKE_COLLECTOR", "exit_immediately_code3")
+
+	binPath, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binPath)
+	cmd.Env = buildCollectorEnv(0)
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 3 {
+		t.Fatalf("fake collector exit_immediately_code3 err = %v, want exit code 3", err)
+	}
+	verifyGoRace(1)
+}
+
 func TestFormatGenRunway(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -4192,8 +4291,8 @@ func TestCollectorRollingRestartPerPIDFDGoroutineAndUnresolvedAccounting(t *test
 		t.Helper()
 		// Disable the race runtime's default 1s atexit sleep in short-lived
 		// fake-collector children so -race restarts reflect real restart
-		// latency rather than inflated ~1s exit sleeps.
-		t.Setenv("GORACE", goRaceWithAtexitSleepZero(os.Getenv("GORACE")))
+		// latency rather than inflated ~1s exit sleeps, and pin child GORACE reception.
+		verifyGoRace := enableFakeCollectorFastRaceExit(t)
 		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 		genFile := filepath.Join(t.TempDir(), "gen.txt")
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
@@ -4328,6 +4427,13 @@ service:
 		ctx, cancel := context.WithTimeout(t.Context(), ctxTimeout)
 		defer cancel()
 		res, softErr, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
+		minChildren := 1
+		if res.FaultScheduleSummary != nil && res.FaultScheduleSummary.RestartsCompleted > 0 {
+			minChildren = 1 + int(res.FaultScheduleSummary.RestartsCompleted)
+		}
+		if hardErr == nil {
+			verifyGoRace(minChildren)
+		}
 
 		probeMu.Lock()
 		measuredRestart := maxRestartDur
@@ -4812,7 +4918,15 @@ func TestCollectorRollingRestartRealProcFDAndGoroutineBaseline(t *testing.T) {
 		drainTestbenchWaitGroup(t, &backendWg, 5*time.Second, "lazy backend accept loop")
 	})
 
-	runRealProcCase := func(
+	type realProcTimingStats struct {
+		genStartAt     map[int]time.Time
+		genWarmFDAt    map[int]time.Time
+		genPrevBatchAt map[int]time.Time
+		genBatches     map[int]int
+		genFDReads     map[int]int
+	}
+
+	runRealProcCaseWithStats := func(
 		t *testing.T,
 		warmup time.Duration,
 		warmSettle time.Duration,
@@ -4820,8 +4934,9 @@ func TestCollectorRollingRestartRealProcFDAndGoroutineBaseline(t *testing.T) {
 		targetRate int,
 		faultSchedule string,
 		leakSpec string,
-	) (SignalResult, error) {
+	) (SignalResult, realProcTimingStats, error) {
 		t.Helper()
+		verifyGoRace := enableFakeCollectorFastRaceExit(t)
 		t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 		genFile := filepath.Join(t.TempDir(), "gen.txt")
 		t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
@@ -4869,6 +4984,22 @@ service:
 			t.Fatal(err)
 		}
 
+		var (
+			probeMu        sync.Mutex
+			pidToGen       = make(map[int]int)
+			nextGen        int
+			activeGen      = -1
+			inRestart      bool
+			genStartAt     = make(map[int]time.Time)
+			genWarmFDAt    = make(map[int]time.Time)
+			genPrevBatchAt = make(map[int]time.Time)
+			genLastBatchAt = make(map[int]time.Time)
+			genBatches     = make(map[int]int)
+			genFDReads     = make(map[int]int)
+			rssTick        atomic.Int64
+			baseTime       = time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+		)
+
 		cfg := RunnerConfig{
 			Mode:            ModeCollector,
 			CollectorBin:    binPath,
@@ -4882,12 +5013,22 @@ service:
 			CallTimeout:     10 * time.Second,
 			FaultSchedule:   faultSchedule,
 			ReconcileBQ:     true,
+			workerHook: func(int, int) {
+				now := time.Now()
+				probeMu.Lock()
+				if !inRestart && activeGen >= 0 {
+					if !genLastBatchAt[activeGen].IsZero() {
+						genPrevBatchAt[activeGen] = genLastBatchAt[activeGen]
+					}
+					genLastBatchAt[activeGen] = now
+					genBatches[activeGen]++
+				}
+				probeMu.Unlock()
+			},
 		}
 		if err := cfg.Normalize(); err != nil {
 			t.Fatalf("cfg.Normalize(): %v", err)
 		}
-		var rssTick atomic.Int64
-		baseTime := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 		probes := collectorProcessSampler{
 			now: func() time.Time {
 				return baseTime.Add(time.Duration(rssTick.Load()) * 10 * time.Minute)
@@ -4898,13 +5039,71 @@ service:
 				rssTick.Add(1)
 				return 128.0, 128.0, true
 			},
-			readFDs:               readPIDOpenFDs,
+			readFDs: func(pid int) (int, bool) {
+				before := time.Now()
+				fds, ok := readPIDOpenFDs(pid)
+				after := time.Now()
+				probeMu.Lock()
+				gen, seen := pidToGen[pid]
+				if !seen {
+					gen = nextGen
+					nextGen++
+					pidToGen[pid] = gen
+				}
+				callIdx := genFDReads[gen]
+				genFDReads[gen] = callIdx + 1
+				switch {
+				case callIdx == 0:
+					activeGen = gen
+					inRestart = false
+					genStartAt[gen] = before
+				case gen == 0 && callIdx == 1:
+					inRestart = true
+				case gen > 0 && (warmSettle > 0 || warmup > 0) && callIdx == 1:
+					genWarmFDAt[gen] = after
+				case gen > 0 && callIdx >= 2:
+					inRestart = true
+				}
+				probeMu.Unlock()
+				return fds, ok
+			},
 			postRestartWarmSettle: warmSettle,
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 		defer cancel()
 		res, _, hardErr := runCollectorSingleSignalWithProbes(ctx, cfg, "logs", nil, probes)
-		return res, hardErr
+		minChildren := 1
+		if res.FaultScheduleSummary != nil && res.FaultScheduleSummary.RestartsCompleted > 0 {
+			minChildren = 1 + int(res.FaultScheduleSummary.RestartsCompleted)
+		}
+		if hardErr == nil {
+			verifyGoRace(minChildren)
+		}
+
+		probeMu.Lock()
+		stats := realProcTimingStats{
+			genStartAt:     maps.Clone(genStartAt),
+			genWarmFDAt:    maps.Clone(genWarmFDAt),
+			genPrevBatchAt: maps.Clone(genPrevBatchAt),
+			genBatches:     maps.Clone(genBatches),
+			genFDReads:     maps.Clone(genFDReads),
+		}
+		probeMu.Unlock()
+		return res, stats, hardErr
+	}
+
+	runRealProcCase := func(
+		t *testing.T,
+		warmup time.Duration,
+		warmSettle time.Duration,
+		duration time.Duration,
+		targetRate int,
+		faultSchedule string,
+		leakSpec string,
+	) (SignalResult, error) {
+		t.Helper()
+		res, _, err := runRealProcCaseWithStats(t, warmup, warmSettle, duration, targetRate, faultSchedule, leakSpec)
+		return res, err
 	}
 
 	fmtIntPtr := func(p *int) string {
@@ -5023,16 +5222,77 @@ service:
 	})
 
 	t.Run("genuine_post_warmup_fd_leak_on_restarted_pid_still_caught", func(t *testing.T) {
-		// 2500ms interval across 4900ms triggers strictly 1 restart (accounting
-		// for ~1s -race child restart overhead), leaving >1s of active Gen 1
-		// traffic so the 80ms warm re-baseline completes cleanly before Gen 1
-		// opens 3 leaked pipe pairs (6 FDs) at 400ms after first export.
-		res, err := runRealProcCase(t, 200*time.Millisecond, 80*time.Millisecond, 4900*time.Millisecond, 160, "collector_restart@2500ms", "1:400:3")
-		if err != nil {
-			t.Fatalf("hardErr = %v", err)
+		// Keep warm re-baseline (80ms settle) well ahead of Gen 1's post-warmup
+		// leak (3 leaked pipe pairs = 6 FDs opened after leakAfter) and keep
+		// duration at least 400ms below 2*interval so exactly 1 restart runs
+		// with ample post-leak Gen 1 traffic. Keep leakAfter fixed at 700ms
+		// across all attempts and widen only interval and duration on retry so
+		// transient host stalls still get wider windows for 1 restart and
+		// post-leak traffic, while a persistent slow warm baseline fails all
+		// attempts instead of being masked by a later leak threshold. Never
+		// retry when preconditions held and FDDelta < 6.
+		type leakWindow struct {
+			interval  time.Duration
+			duration  time.Duration
+			leakAfter time.Duration
 		}
-		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted < 1 {
-			t.Fatalf("expected >= 1 restart, summary = %+v", res.FaultScheduleSummary)
+		windows := []leakWindow{
+			{interval: 2500 * time.Millisecond, duration: 4600 * time.Millisecond, leakAfter: 700 * time.Millisecond},
+			{interval: 4200 * time.Millisecond, duration: 7800 * time.Millisecond, leakAfter: 700 * time.Millisecond},
+			{interval: 6000 * time.Millisecond, duration: 11200 * time.Millisecond, leakAfter: 700 * time.Millisecond},
+		}
+		var (
+			res              SignalResult
+			timing           realProcTimingStats
+			preconditionsMet bool
+			lastReason       string
+		)
+		for attempt, w := range windows {
+			sched := fmt.Sprintf("collector_restart@%dms", w.interval.Milliseconds())
+			leakSpec := fmt.Sprintf("1:%d:3", w.leakAfter.Milliseconds())
+			var err error
+			res, timing, err = runRealProcCaseWithStats(
+				t, 200*time.Millisecond, 80*time.Millisecond, w.duration, 160, sched, leakSpec,
+			)
+			if err != nil {
+				t.Fatalf("hardErr = %v", err)
+			}
+			if res.BatchesFailed != 0 {
+				t.Fatalf("unexpected collector export failure (batches_failed=%d)", res.BatchesFailed)
+			}
+			restarts := int64(0)
+			if res.FaultScheduleSummary != nil {
+				restarts = res.FaultScheduleSummary.RestartsCompleted
+			}
+			warmElapsed := timing.genWarmFDAt[1].Sub(timing.genStartAt[1])
+			postWarmSpan := timing.genPrevBatchAt[1].Sub(timing.genWarmFDAt[1])
+			switch {
+			case restarts != 1:
+				lastReason = fmt.Sprintf("restarts=%d want 1", restarts)
+			case timing.genFDReads[1] != 3 || timing.genStartAt[1].IsZero() || timing.genWarmFDAt[1].IsZero():
+				lastReason = fmt.Sprintf("gen1 warm rebaseline missing (fd_reads=%d)", timing.genFDReads[1])
+			case warmElapsed >= w.leakAfter:
+				lastReason = fmt.Sprintf("gen1 warm baseline finished at or after leak threshold (warm_elapsed=%s >= leak_after=%s)",
+					warmElapsed.Round(time.Millisecond), w.leakAfter)
+			case timing.genBatches[1] < 2 || timing.genPrevBatchAt[1].IsZero() || postWarmSpan < w.leakAfter:
+				lastReason = fmt.Sprintf("gen1 lacked completed post-leak batch (batches=%d post_warm_span=%s < leak_after=%s)",
+					timing.genBatches[1], postWarmSpan.Round(time.Millisecond), w.leakAfter)
+			default:
+				preconditionsMet = true
+			}
+			if preconditionsMet {
+				break
+			}
+			if attempt+1 < len(windows) {
+				t.Logf("retrying post-warmup FD leak timing window (attempt=%d/%d interval=%s duration=%s leak_after=%s reason=%s)",
+					attempt+1, len(windows), w.interval, w.duration, w.leakAfter, lastReason)
+			}
+		}
+		if !preconditionsMet {
+			t.Fatalf("post-warmup FD leak timing preconditions not met across %d attempts (%s)", len(windows), lastReason)
+		}
+		if res.FaultScheduleSummary == nil || res.FaultScheduleSummary.RestartsCompleted != 1 {
+			t.Fatalf("expected 1 restart, summary = %+v", res.FaultScheduleSummary)
 		}
 		if res.Memory.FDDelta == nil || *res.Memory.FDDelta < 6 {
 			t.Fatalf("leaking replacement Memory.FDDelta = %s, want >= 6 (3 leaked pipe pairs)", fmtIntPtr(res.Memory.FDDelta))
@@ -5076,6 +5336,7 @@ func TestRunCollectorSoak_FailedFinalScrapeFailsClosedMemoryAndGoroutines(t *tes
 		t.Fatal(err)
 	}
 
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "metrics_rss_and_goroutines")
 	genFile := filepath.Join(t.TempDir(), "gen.txt")
 	t.Setenv("GO_WANT_FAKE_COLLECTOR_GENERATION_FILE", genFile)
@@ -5171,6 +5432,7 @@ service:
 		t.Fatalf("fallback peak RSS fabricated on failed final scrape: peak=%.2f unavail=%v, want 0 / true",
 			res.Memory.PeakRSSMB, res.Memory.PeakRSSUnavailable)
 	}
+	verifyGoRace(2)
 }
 
 type rpcBeginNotifyStatsHandler struct {
@@ -5835,6 +6097,7 @@ func TestBQReconciliationUnresolvedResultsPreservesNegativeAnomalies(t *testing.
 }
 
 func TestCollectorSoakForwardsMaxNestingDepthToBenchRedactor(t *testing.T) {
+	verifyGoRace := enableFakeCollectorFastRaceExit(t)
 	t.Setenv("GO_WANT_FAKE_COLLECTOR", "normal")
 	binPath, err := os.Executable()
 	if err != nil {
@@ -5940,4 +6203,5 @@ service:
 	if gotRedactor.MaxNestingDepth() != wantDepth {
 		t.Fatalf("redactor.MaxNestingDepth() = %d, want %d", gotRedactor.MaxNestingDepth(), wantDepth)
 	}
+	verifyGoRace(1)
 }
