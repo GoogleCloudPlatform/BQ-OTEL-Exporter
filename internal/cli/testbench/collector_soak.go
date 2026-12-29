@@ -1355,14 +1355,18 @@ func newCollectorMetricsHTTPClient() (*http.Client, *http.Transport) {
 
 // sanitizedHTTPProbeError wraps HTTP probe errors with an allowlisted
 // URL-free message while preserving the underlying error chain for
-// errors.Is / errors.As.
+// errors.Is / errors.As (with any *url.Error wrappers stripped).
 type sanitizedHTTPProbeError struct {
-	op    string
-	cause error
+	op       string
+	cause    error
+	fixedMsg string
 }
 
 func (e *sanitizedHTTPProbeError) Error() string {
-	msg := safeHTTPProbeErrorText(e.cause)
+	msg := e.fixedMsg
+	if msg == "" {
+		msg = safeHTTPProbeErrorText(e.cause)
+	}
 	if e.op != "" {
 		return e.op + ": " + msg
 	}
@@ -1371,6 +1375,41 @@ func (e *sanitizedHTTPProbeError) Error() string {
 
 func (e *sanitizedHTTPProbeError) Unwrap() error {
 	return e.cause
+}
+
+func unwrapURLErrors(err error) (op string, cause error) {
+	var uerr *url.Error
+	for errors.As(err, &uerr) && uerr != nil {
+		if op == "" {
+			op = uerr.Op
+		}
+		if uerr.Err == nil {
+			return op, errors.New("request failed")
+		}
+		err = uerr.Err
+		uerr = nil
+	}
+	return op, err
+}
+
+func isMalformedRedirectLocationError(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if strings.HasPrefix(cur.Error(), "failed to parse Location header ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isMalformedHTTPResponseError(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		msg := cur.Error()
+		if strings.HasPrefix(msg, "malformed HTTP ") ||
+			strings.HasPrefix(msg, "malformed MIME header") {
+			return true
+		}
+	}
+	return false
 }
 
 func safeHTTPProbeErrorText(cause error) string {
@@ -1383,10 +1422,18 @@ func safeHTTPProbeErrorText(cause error) string {
 		return io.EOF.Error()
 	case errors.Is(cause, io.ErrUnexpectedEOF):
 		return io.ErrUnexpectedEOF.Error()
+	case errors.Is(cause, http.ErrSchemeMismatch):
+		return http.ErrSchemeMismatch.Error()
 	}
 	var netErr *net.OpError
-	if errors.As(cause, &netErr) {
+	if errors.As(cause, &netErr) && netErr != nil {
 		return netErr.Error()
+	}
+	if isMalformedRedirectLocationError(cause) {
+		return "refused redirect with invalid Location header"
+	}
+	if isMalformedHTTPResponseError(cause) {
+		return "malformed HTTP response"
 	}
 	return "request failed"
 }
@@ -1395,17 +1442,19 @@ func sanitizeHTTPProbeError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var uerr *url.Error
-	if errors.As(err, &uerr) {
-		return &sanitizedHTTPProbeError{op: uerr.Op, cause: uerr.Err}
-	}
-	return &sanitizedHTTPProbeError{cause: err}
+	op, cause := unwrapURLErrors(err)
+	return &sanitizedHTTPProbeError{op: op, cause: cause}
 }
 
 func probeHTTPOK(ctx context.Context, httpClient *http.Client, rawURL string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
-		return sanitizeHTTPProbeError(err)
+		_, cause := unwrapURLErrors(err)
+		return &sanitizedHTTPProbeError{
+			op:       "parse",
+			cause:    cause,
+			fixedMsg: "invalid probe URL",
+		}
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -1435,7 +1484,21 @@ func normalizeHealthCheckPath(healthPath string) string {
 
 func isDefaultHealthCheckPath(pathOnly string) bool {
 	switch strings.ToLower(strings.TrimRight(pathOnly, "/")) {
-	case "", "/healthz", "/health", "/readyz", "/livez", "/ready", "/live", "/status", "/ping", "/metrics":
+	case "", "/healthz", "/health", "/healthcheck", "/health_check", "/healthy",
+		"/readyz", "/livez", "/ready", "/live", "/alive", "/status", "/ping", "/metrics":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCommonHealthCheckWord(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "false", "null", "none",
+		"error", "warn", "info", "debug",
+		"check", "otel", "status", "health",
+		"ready", "live", "metrics", "ping",
+		"verbose", "format", "json", "text", "yaml":
 		return true
 	default:
 		return false
@@ -1443,8 +1506,8 @@ func isDefaultHealthCheckPath(pathOnly string) bool {
 }
 
 // healthCheckDiagSecrets extracts non-default health-check path and query
-// components for literal scrubbing from collector diagnostic logs without
-// adding generic defaults such as "/", "/healthz", or "/readyz".
+// components for plain-literal scrubbing from collector diagnostic logs
+// without adding generic defaults or ordinary log words.
 func healthCheckDiagSecrets(rawPath string) []string {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
@@ -1478,34 +1541,101 @@ func healthCheckDiagSecrets(rawPath string) []string {
 		seen[s] = struct{}{}
 		out = append(out, s)
 	}
-	add(trimmed)
+	addToken := func(s string) {
+		if len(s) < 4 || isCommonHealthCheckWord(s) {
+			return
+		}
+		add(s)
+	}
+	addPathForms := func(p string) {
+		if p == "" || isDefaultHealthCheckPath(p) {
+			return
+		}
+		add(p)
+		noTrail := strings.TrimRight(p, "/")
+		if noTrail != "" && !isDefaultHealthCheckPath(noTrail) {
+			add(noTrail)
+			addToken(strings.TrimPrefix(noTrail, "/"))
+		}
+		for seg := range strings.SplitSeq(noTrail, "/") {
+			if seg == "" || isDefaultHealthCheckPath("/"+seg) {
+				continue
+			}
+			addToken(seg)
+		}
+	}
+
+	if strings.ContainsAny(trimmed, "/?#=&") {
+		add(trimmed)
+	} else {
+		addToken(trimmed)
+	}
 	add(normalized)
 	if !defaultPath {
-		add(pathOnly)
-		add(strings.TrimPrefix(pathOnly, "/"))
+		addPathForms(pathOnly)
+		if unescaped, err := url.PathUnescape(pathOnly); err == nil && unescaped != pathOnly {
+			addPathForms(unescaped)
+		}
+		if escaped := (&url.URL{Path: pathOnly}).EscapedPath(); escaped != "" && escaped != pathOnly {
+			addPathForms(escaped)
+		}
 	}
 	if rawQuery != "" {
-		add(rawQuery)
-		if q, err := url.ParseQuery(rawQuery); err == nil {
-			keys := make([]string, 0, len(q))
-			for k := range q {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
-			for _, k := range keys {
-				for _, val := range q[k] {
-					add(val)
-				}
+		if strings.ContainsAny(rawQuery, "=&") {
+			add(rawQuery)
+		} else {
+			addToken(rawQuery)
+		}
+		q, _ := url.ParseQuery(rawQuery)
+		keys := make([]string, 0, len(q))
+		for k := range q {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			for _, val := range q[k] {
+				addToken(val)
 			}
 		}
 		for part := range strings.SplitSeq(rawQuery, "&") {
 			if eq := strings.IndexByte(part, '='); eq >= 0 {
-				add(part[eq+1:])
+				add(part)
+				addToken(part[eq+1:])
+			} else {
+				addToken(part)
+				if decPart, err := url.QueryUnescape(part); err == nil {
+					addToken(decPart)
+				}
 			}
 		}
 	}
 	if rawFrag != "" {
-		add(rawFrag)
+		if strings.ContainsAny(rawFrag, "=&") {
+			add(rawFrag)
+		} else {
+			addToken(rawFrag)
+		}
+		for part := range strings.SplitSeq(rawFrag, "&") {
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				add(part)
+				rawVal := part[eq+1:]
+				addToken(rawVal)
+				if decVal, err := url.PathUnescape(rawVal); err == nil {
+					addToken(decVal)
+				}
+				if decVal, err := url.QueryUnescape(rawVal); err == nil {
+					addToken(decVal)
+				}
+			} else {
+				addToken(part)
+				if decPart, err := url.PathUnescape(part); err == nil {
+					addToken(decPart)
+				}
+				if decPart, err := url.QueryUnescape(part); err == nil {
+					addToken(decPart)
+				}
+			}
+		}
 	}
 	return out
 }
@@ -1515,11 +1645,11 @@ func configureCollectorDiagRedactions(d *diagredact.BoundedDiagBuffer, meta coll
 		d.SetExporterIDRedaction(meta.activeExporterID)
 	}
 	diagSecrets := slices.Clone(meta.rawCredentialSecrets)
-	diagSecrets = append(diagSecrets, healthCheckDiagSecrets(meta.healthCheckPath)...)
 	if allowLive {
 		diagSecrets = append(diagSecrets, diagredact.CollectEndpointURLSecrets(meta.effectiveEndpoint)...)
 	}
-	d.SetCredentialRedactionsWithFiles(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets...)
+	plainLiterals := healthCheckDiagSecrets(meta.healthCheckPath)
+	d.SetCredentialRedactionsWithFilesAndLiterals(meta.effectiveCredentials, meta.adcCredentialPaths, diagSecrets, plainLiterals)
 }
 
 func stopCollectorProcess(p *os.Process) (killed bool) {
@@ -1627,6 +1757,14 @@ func waitCollectorReadyWithTimeout(
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	exitErr := func() error {
+		var wErr error
+		if waitErr != nil {
+			wErr = *waitErr
+		}
+		return formatCollectorExitErr("collector exited before becoming ready", wErr, diag)
+	}
+
 	var lastProbeErr error
 	for {
 		probeErr := probeCollectorReady(ctx, httpClient, healthAddr, healthPath, metricsAddr, otlpAddr, hasHealthCheck)
@@ -1638,16 +1776,17 @@ func waitCollectorReadyWithTimeout(
 		}
 		select {
 		case <-doneCh:
-			var wErr error
-			if waitErr != nil {
-				wErr = *waitErr
-			}
-			return formatCollectorExitErr("collector exited before becoming ready", wErr, diag)
+			return exitErr()
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for collector readiness on %s (last probe error: %s): %w", otlpAddr, lastProbeErr.Error(), ctx.Err())
 		case <-ticker.C:
 			if ctx.Err() != nil {
 				return fmt.Errorf("waiting for collector readiness on %s (last probe error: %s): %w", otlpAddr, lastProbeErr.Error(), ctx.Err())
+			}
+			select {
+			case <-doneCh:
+				return exitErr()
+			default:
 			}
 			if time.Now().After(deadline) {
 				return fmt.Errorf("timed out after %s waiting for collector readiness on %s (last probe error: %s): %s", timeout, otlpAddr, lastProbeErr.Error(), diagredact.ReadCollectorDiag(diag))
@@ -2041,11 +2180,20 @@ func scrapeCollectorMetrics(ctx context.Context, httpClient *http.Client, metric
 
 	req, err := http.NewRequestWithContext(scrapeCtx, http.MethodGet, "http://"+metricsAddr+"/metrics", http.NoBody)
 	if err != nil {
-		return collectorMetricsSample{}, fmt.Errorf("building collector metrics request: %w", err)
+		_, cause := unwrapURLErrors(err)
+		return collectorMetricsSample{}, fmt.Errorf(
+			"building collector metrics request: %w",
+			&sanitizedHTTPProbeError{op: "parse", cause: cause, fixedMsg: "invalid metrics URL"},
+		)
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return collectorMetricsSample{}, fmt.Errorf("scraping collector metrics from %s: %w", metricsAddr, err)
+		sanitized := sanitizeHTTPProbeError(err)
+		scrapeErr := fmt.Errorf("scraping collector metrics from %s: %w", metricsAddr, sanitized)
+		if isMalformedRedirectLocationError(sanitized) {
+			return collectorMetricsSample{}, &nonRetryableScrapeError{err: scrapeErr}
+		}
+		return collectorMetricsSample{}, scrapeErr
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -2300,10 +2448,10 @@ func drainCollectorPipelineWithOptions(
 			accounted := computeAccounted(lastSample, deltaTelem, deltaSendFailed)
 			if lastScrape != nil {
 				return lastSample, idleBatchWait, fmt.Errorf(
-					"timed out after %s waiting for collector pipeline to drain (submitted=%d, accounted=%d, acked=%d, rejected=%d, quarantined=%d, send_failed=%d, queue_size=%d, inflight=%d, last_scrape_err=%w)",
+					"timed out after %s waiting for collector pipeline to drain (submitted=%d, accounted=%d, acked=%d, rejected=%d, quarantined=%d, send_failed=%d, queue_size=%d, inflight=%d, last_scrape_err=%s)",
 					timeout, expectedSubmitted, accounted,
 					deltaTelem.AcknowledgedRows, deltaTelem.RejectedRows, deltaTelem.QuarantinedRows,
-					deltaSendFailed, lastSample.QueueSize, lastSample.InflightRequests, lastScrape,
+					deltaSendFailed, lastSample.QueueSize, lastSample.InflightRequests, lastScrape.Error(),
 				)
 			}
 			return lastSample, idleBatchWait, fmt.Errorf(

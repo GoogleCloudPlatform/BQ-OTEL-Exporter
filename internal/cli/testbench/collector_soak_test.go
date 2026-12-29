@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1869,6 +1870,10 @@ func runFakeCollectorHelperMain(mode string) {
 		os.Exit(1)
 	case "exit1_echo_adc_token_uri":
 		_, _ = os.Stderr.WriteString(`token exchange failed: Post "` + fakeCollectorADCTokenURI + `": tls: failed to verify certificate` + "\nError: adc token failure\n")
+		os.Exit(1)
+	case "exit1_echo_healthz_both_streams":
+		_, _ = os.Stdout.WriteString("stdout healthz path=/launcher-hc-seg-817?token=launcher-hc-tok-918\n")
+		_, _ = os.Stderr.WriteString("stderr healthz path=/launcher-hc-seg-817?token=launcher-hc-tok-918\nError: healthz startup failure\n")
 		os.Exit(1)
 	}
 	var cfgPath string
@@ -6180,12 +6185,9 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = otlpLn.Close() })
 
-		closedLn, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen closedAddr: %v", err)
-		}
-		closedAddr := closedLn.Addr().String()
-		_ = closedLn.Close()
+		// Port 0 on loopback is never bound by a listener, avoiding ephemeral
+		// port-reuse races with concurrent tests while failing dials deterministically.
+		const closedAddr = "127.0.0.1:0"
 
 		doneCh := make(chan struct{})
 		var waitErr error
@@ -6330,6 +6332,10 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				if err == nil {
 					t.Fatalf("%s = nil, want error", label)
 				}
+				var uerr *url.Error
+				if errors.As(err, &uerr) {
+					t.Fatalf("%s = %v, must strip *url.Error wrapper", label, err)
+				}
 				msg := err.Error()
 				for _, forbidden := range []string{secretPathSeg, secretToken, "http://"} {
 					if strings.Contains(msg, forbidden) {
@@ -6364,26 +6370,35 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				t.Fatalf("probeCollectorReady(307) = %v, want refused redirect status 307", err307)
 			}
 
-			// 3. Transport/dial error unwraps *url.Error while preserving *net.OpError.
+			// 3. Transport/dial error strips *url.Error while preserving *net.OpError
+			// deterministically without relying on a closed ephemeral port.
+			refusedDialErr := &net.OpError{
+				Op:   "dial",
+				Net:  "tcp",
+				Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 13133},
+				Err:  syscall.ECONNREFUSED,
+			}
+			refusedClient := newCollectorHTTPClient(500*time.Millisecond, &http.Transport{
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, refusedDialErr
+				},
+			})
+			t.Cleanup(refusedClient.CloseIdleConnections)
 			errDial := probeCollectorReady(
-				context.Background(), probeClient,
-				closedAddr, secretPath,
+				context.Background(), refusedClient,
+				"127.0.0.1:13133", secretPath,
 				okSrv.Listener.Addr().String(), otlpLn.Addr().String(), true,
 			)
 			assertNoSecretLeak(t, "probeCollectorReady(dial)", errDial)
 			var netOpErr *net.OpError
-			if !errors.As(errDial, &netOpErr) {
-				t.Fatalf("probeCollectorReady(dial) = %v, want wrapped *net.OpError", errDial)
-			}
-			wantDialText := "connection refused"
-			if runtime.GOOS == "windows" {
-				wantDialText = "refused"
+			if !errors.As(errDial, &netOpErr) || !errors.Is(errDial, syscall.ECONNREFUSED) {
+				t.Fatalf("probeCollectorReady(dial) = %v, want wrapped *net.OpError (ECONNREFUSED)", errDial)
 			}
 			if !strings.Contains(errDial.Error(), netOpErr.Error()) ||
-				!strings.Contains(strings.ToLower(errDial.Error()), wantDialText) {
+				!strings.Contains(strings.ToLower(errDial.Error()), "refused") {
 				t.Fatalf(
-					"probeCollectorReady(dial) = %q, want %q (%q)",
-					errDial.Error(), wantDialText, netOpErr.Error(),
+					"probeCollectorReady(dial) = %q, want refused dial text (%q)",
+					errDial.Error(), netOpErr.Error(),
 				)
 			}
 
@@ -6400,15 +6415,16 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				t.Fatalf("probeCollectorReady(deadline) = %v, want context.DeadlineExceeded", errDeadline)
 			}
 
-			// 5. Invalid URL parse error in http.NewRequestWithContext omits URL.
+			// 5. Invalid URL parse error in http.NewRequestWithContext returns a
+			// fixed URL-free error without *url.Error.
 			errParse := probeCollectorReady(
 				context.Background(), probeClient,
 				okSrv.Listener.Addr().String(), invalidPath,
 				okSrv.Listener.Addr().String(), otlpLn.Addr().String(), true,
 			)
 			assertNoSecretLeak(t, "probeCollectorReady(invalid URL)", errParse)
-			if !strings.Contains(errParse.Error(), "parse:") {
-				t.Fatalf("probeCollectorReady(invalid URL) = %v, want parse error", errParse)
+			if !strings.Contains(errParse.Error(), "parse: invalid probe URL") {
+				t.Fatalf("probeCollectorReady(invalid URL) = %v, want 'parse: invalid probe URL'", errParse)
 			}
 
 			// 6. Canceled caller context preserves errors.Is while omitting URL.
@@ -6459,8 +6475,8 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				okSrv.Listener.Addr().String(), otlpLn.Addr().String(), true,
 			)
 			assertNoSecretLeak(t, "probeCollectorReady(malformed Location)", errBadLoc)
-			if !strings.Contains(errBadLoc.Error(), "Get: request failed") {
-				t.Fatalf("probeCollectorReady(malformed Location) = %v, want safe fallback message", errBadLoc)
+			if !strings.Contains(errBadLoc.Error(), "Get: refused redirect with invalid Location header") {
+				t.Fatalf("probeCollectorReady(malformed Location) = %v, want invalid Location header message", errBadLoc)
 			}
 
 			// 9. Raw TCP server echoing the request line inside an invalid HTTP
@@ -6499,22 +6515,22 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				okSrv.Listener.Addr().String(), otlpLn.Addr().String(), true,
 			)
 			assertNoSecretLeak(t, "probeCollectorReady(malformed HTTP echo)", errEcho)
-			if !strings.Contains(errEcho.Error(), "Get: request failed") {
-				t.Fatalf("probeCollectorReady(malformed HTTP echo) = %v, want safe fallback message", errEcho)
+			if !strings.Contains(errEcho.Error(), "Get: malformed HTTP response") {
+				t.Fatalf("probeCollectorReady(malformed HTTP echo) = %v, want 'Get: malformed HTTP response'", errEcho)
 			}
 
-			// 10. io.EOF and io.ErrUnexpectedEOF preserve both cause text and
-			// errors.Is without leaking the secret path/token.
-			for _, eofErr := range []error{io.EOF, io.ErrUnexpectedEOF} {
-				eofClient := &http.Client{
+			// 10. io.EOF, io.ErrUnexpectedEOF, and http.ErrSchemeMismatch preserve
+			// cause text and errors.Is without leaking the secret path/token.
+			for _, knownErr := range []error{io.EOF, io.ErrUnexpectedEOF, http.ErrSchemeMismatch} {
+				knownClient := &http.Client{
 					Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
-						return nil, eofErr
+						return nil, knownErr
 					}),
 				}
-				gotEOF := probeHTTPOK(context.Background(), eofClient, rawURL)
-				assertNoSecretLeak(t, "probeHTTPOK("+eofErr.Error()+")", gotEOF)
-				if !errors.Is(gotEOF, eofErr) || !strings.Contains(gotEOF.Error(), eofErr.Error()) {
-					t.Fatalf("probeHTTPOK(%v) = %v, want wrapped %v", eofErr, gotEOF, eofErr)
+				gotKnown := probeHTTPOK(context.Background(), knownClient, rawURL)
+				assertNoSecretLeak(t, "probeHTTPOK("+knownErr.Error()+")", gotKnown)
+				if !errors.Is(gotKnown, knownErr) || !strings.Contains(gotKnown.Error(), knownErr.Error()) {
+					t.Fatalf("probeHTTPOK(%v) = %v, want wrapped %v", knownErr, gotKnown, knownErr)
 				}
 			}
 
@@ -6540,18 +6556,35 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 				assertNoSecretLeak(t, "waitCollectorReadyWithTimeout("+tc.name+")", err)
 			}
 
-			// 12. Defensive unit checks for sanitizeHTTPProbeError(nil),
-			// non-*url.Error wrapping (empty op), and nonRetryableScrapeError.Unwrap.
+			// 12. Defensive unit checks for sanitizeHTTPProbeError(nil), nested
+			// *url.Error stripping, non-*url.Error wrapping (empty op), and
+			// nonRetryableScrapeError.Unwrap.
 			if got := sanitizeHTTPProbeError(nil); got != nil {
 				t.Fatalf("sanitizeHTTPProbeError(nil) = %v, want nil", got)
 			}
+			nestedURLErr := &url.Error{
+				Op:  "Get",
+				URL: rawURL,
+				Err: fmt.Errorf("redirect hop: %w", &url.Error{
+					Op:  "parse",
+					URL: "https://user:pass@evil.example" + secretPath,
+					Err: sentinelErr,
+				}),
+			}
+			gotNested := sanitizeHTTPProbeError(nestedURLErr)
+			assertNoSecretLeak(t, "sanitizeHTTPProbeError(nested *url.Error)", gotNested)
+			if gotNested.Error() != "Get: request failed" || !errors.Is(gotNested, sentinelErr) {
+				t.Fatalf("sanitizeHTTPProbeError(nested) = %v, want 'Get: request failed' wrapping sentinel", gotNested)
+			}
 			nonURLErr := errors.New("raw error leaking " + secretPath)
 			gotNonURL := sanitizeHTTPProbeError(nonURLErr)
-			if gotNonURL == nil || gotNonURL.Error() != "request failed" || !errors.Is(gotNonURL, nonURLErr) {
+			assertNoSecretLeak(t, "sanitizeHTTPProbeError(non-url)", gotNonURL)
+			if gotNonURL.Error() != "request failed" || !errors.Is(gotNonURL, nonURLErr) {
 				t.Fatalf("sanitizeHTTPProbeError(non-url) = %v, want 'request failed' wrapping sentinel", gotNonURL)
 			}
 			gotBareCancel := sanitizeHTTPProbeError(context.Canceled)
-			if gotBareCancel == nil || gotBareCancel.Error() != context.Canceled.Error() ||
+			assertNoSecretLeak(t, "sanitizeHTTPProbeError(Canceled)", gotBareCancel)
+			if gotBareCancel.Error() != context.Canceled.Error() ||
 				!errors.Is(gotBareCancel, context.Canceled) {
 				t.Fatalf("sanitizeHTTPProbeError(Canceled) = %v, want wrapped context.Canceled", gotBareCancel)
 			}
@@ -6569,7 +6602,9 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 		t.Run("diag_redactions_scrub_non_default_healthz_path_only", func(t *testing.T) {
 			defaultPaths := []string{
 				"", " ", "/", "/healthz", "healthz", "/HEALTHZ/",
-				"/health", "readyz", "/livez", "/ready", "/live",
+				"/health", "/healthcheck", "healthcheck", "/HEALTHCHECK/",
+				"/health_check", "health_check", "/healthy", "/alive",
+				"readyz", "/livez", "/ready", "/live",
 				"/status", "/STATUS/", "/ping", "/metrics",
 			}
 			for _, defPath := range defaultPaths {
@@ -6577,9 +6612,9 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 					t.Fatalf("healthCheckDiagSecrets(%q) = %v, want empty for default path", defPath, got)
 				}
 			}
-			// Common short health paths must not redact ordinary log words.
-			const ordinaryLog = "address already in use, status 403, dropping metrics, live probe"
-			for _, defPath := range []string{"/ready", "/live", "/status", "/ping", "/metrics"} {
+			// Common health paths must not redact ordinary collector or log words.
+			const ordinaryLog = "healthcheckextension.go otelcol.component.id=health_check healthy alive address already in use, status 403, dropping metrics, live probe"
+			for _, defPath := range []string{"/healthcheck", "/health_check", "/healthy", "/alive", "/ready", "/live", "/status", "/ping", "/metrics"} {
 				_, defStderr := diagredact.NewCollectorDiagBuffers()
 				configureCollectorDiagRedactions(defStderr, collectorRewriteMeta{healthCheckPath: defPath}, false)
 				_, _ = io.WriteString(defStderr, ordinaryLog+"\n")
@@ -6600,6 +6635,124 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			_, _ = io.WriteString(shortStderr, "listening path=/tok1 id=tok1\n")
 			if got := shortStderr.String(); strings.Contains(got, "tok1") {
 				t.Fatalf("short custom path /tok1 leaked in diag: %q", got)
+			}
+
+			// Common query/fragment words (e.g. true, false, json) must not
+			// mangle JSON/log fields while real tokens in paths, queries,
+			// malformed partial queries, escaped paths, and fragments are scrubbed.
+			verboseSecrets := healthCheckDiagSecrets("/healthz?verbose=true")
+			if slices.Contains(verboseSecrets, "true") || !slices.Contains(verboseSecrets, "verbose=true") {
+				t.Fatalf("healthCheckDiagSecrets(/healthz?verbose=true) = %v, want verbose=true without bare true", verboseSecrets)
+			}
+			_, verboseStderr := diagredact.NewCollectorDiagBuffers()
+			configureCollectorDiagRedactions(verboseStderr, collectorRewriteMeta{healthCheckPath: "/healthz?verbose=true"}, false)
+			const jsonLogLine = `{"ok": true, "level": "info", "format": "json"}`
+			_, _ = io.WriteString(verboseStderr, jsonLogLine+"\n")
+			if got := verboseStderr.String(); got != jsonLogLine {
+				t.Fatalf("/healthz?verbose=true corrupted JSON log: got %q, want %q", got, jsonLogLine)
+			}
+
+			// Bare common path word without leading slash must not register bare word.
+			bareCommonSecrets := healthCheckDiagSecrets("true")
+			if slices.Contains(bareCommonSecrets, "true") || !slices.Contains(bareCommonSecrets, "/true") {
+				t.Fatalf("healthCheckDiagSecrets(true) = %v, want /true without bare true", bareCommonSecrets)
+			}
+
+			// Multi-segment path under default prefix scrubs non-default segment
+			// without scrubbing default segment name.
+			segSecrets := healthCheckDiagSecrets("/healthz/pathtok1")
+			if !slices.Contains(segSecrets, "/healthz/pathtok1") ||
+				!slices.Contains(segSecrets, "pathtok1") ||
+				slices.Contains(segSecrets, "healthz") {
+				t.Fatalf("healthCheckDiagSecrets(/healthz/pathtok1) = %v, want full path and pathtok1 without healthz", segSecrets)
+			}
+
+			// Percent-encoded and space-containing paths register both forms.
+			encPathSecrets := healthCheckDiagSecrets("/healthz/sec%20seg1")
+			if !slices.Contains(encPathSecrets, "sec%20seg1") || !slices.Contains(encPathSecrets, "sec seg1") {
+				t.Fatalf("healthCheckDiagSecrets(/healthz/sec%%20seg1) = %v, want raw and unescaped segments", encPathSecrets)
+			}
+			spacePathSecrets := healthCheckDiagSecrets("/healthz/sec seg2")
+			if !slices.Contains(spacePathSecrets, "sec seg2") || !slices.Contains(spacePathSecrets, "sec%20seg2") {
+				t.Fatalf("healthCheckDiagSecrets(/healthz/sec seg2) = %v, want raw and escaped segments", spacePathSecrets)
+			}
+
+			// Valueless query token, encoded + literal + query values, partial
+			// ParseQuery with malformed escape, and #key=value fragment tokens.
+			for _, tc := range []struct {
+				rawPath string
+				want    []string
+				forbid  []string
+			}{
+				{
+					rawPath: "/healthz?baretok1",
+					want:    []string{"/healthz?baretok1", "baretok1"},
+				},
+				{
+					rawPath: "/healthz?verbose=true&baretok1",
+					want:    []string{"verbose=true", "baretok1"},
+					forbid:  []string{"true"},
+				},
+				{
+					rawPath: "/healthz?k=a%2Btok1",
+					want:    []string{"k=a%2Btok1", "a%2Btok1", "a+tok1"},
+				},
+				{
+					rawPath: "/healthz?k=a+tok1",
+					want:    []string{"k=a+tok1", "a+tok1", "a tok1"},
+				},
+				{
+					rawPath: "/healthz?bad=%ZZ&token=real%2Btok1",
+					want:    []string{"token=real%2Btok1", "real%2Btok1", "real+tok1"},
+				},
+				{
+					rawPath: "/healthz#token=fragsecret",
+					want:    []string{"/healthz#token=fragsecret", "token=fragsecret", "fragsecret"},
+				},
+				{
+					rawPath: "/healthz#true",
+					want:    []string{"/healthz#true"},
+					forbid:  []string{"true"},
+				},
+			} {
+				got := healthCheckDiagSecrets(tc.rawPath)
+				for _, w := range tc.want {
+					if !slices.Contains(got, w) {
+						t.Fatalf("healthCheckDiagSecrets(%q) = %v, want %q", tc.rawPath, got, w)
+					}
+				}
+				for _, f := range tc.forbid {
+					if slices.Contains(got, f) {
+						t.Fatalf("healthCheckDiagSecrets(%q) = %v, must not contain %q", tc.rawPath, got, f)
+					}
+				}
+			}
+
+			// A .json value in healthCheckPath must never trigger a local disk read
+			// via configureCollectorDiagRedactions.
+			const jsonFileSecret = "unintended-disk-read-secret-7788"
+			diskCredBytes, marshalErr := json.Marshal(map[string]string{
+				"type":          "authorized_user",
+				"client_secret": jsonFileSecret,
+			})
+			if marshalErr != nil {
+				t.Fatalf("json.Marshal: %v", marshalErr)
+			}
+			diskJSONPath := filepath.Join(t.TempDir(), "probe_target.json")
+			if writeErr := os.WriteFile(diskJSONPath, diskCredBytes, 0o600); writeErr != nil {
+				t.Fatalf("os.WriteFile: %v", writeErr)
+			}
+			_, jsonQueryStderr := diagredact.NewCollectorDiagBuffers()
+			configureCollectorDiagRedactions(jsonQueryStderr, collectorRewriteMeta{
+				healthCheckPath: "/healthz?cfg=" + diskJSONPath,
+			}, false)
+			_, _ = io.WriteString(jsonQueryStderr, "path="+diskJSONPath+" other="+jsonFileSecret+"\n")
+			gotJSONQuery := jsonQueryStderr.String()
+			if strings.Contains(gotJSONQuery, diskJSONPath) {
+				t.Fatalf("diag with .json query value = %q, want literal %q redacted", gotJSONQuery, diskJSONPath)
+			}
+			if !strings.Contains(gotJSONQuery, jsonFileSecret) {
+				t.Fatalf("diag with .json query value = %q, must not read secrets from %q on disk", gotJSONQuery, diskJSONPath)
 			}
 
 			const (
@@ -6825,6 +6978,165 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "super-secret-token") {
 				t.Fatalf("waitCollectorReadyWithTimeout(hanging probe) = %v, must not leak healthz query token", err)
+			}
+		})
+
+		t.Run("early_exit_beats_elapsed_startup_timeout_on_ticker_race", func(t *testing.T) {
+			const (
+				iterations        = 25
+				concurrency       = 5
+				maxFallbackRounds = 5
+				totalSlots        = iterations + maxFallbackRounds
+			)
+			doneChs := make([]chan struct{}, totalSlots)
+			closeOnces := make([]sync.Once, totalSlots)
+			for i := range totalSlots {
+				doneChs[i] = make(chan struct{})
+			}
+
+			raceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				idxStr := strings.TrimPrefix(r.URL.Path, "/exitrace/")
+				idx, convErr := strconv.Atoi(idxStr)
+				// Exceed both the 10ms startup timeout and the 50ms ticker so
+				// doneCh and ticker.C are simultaneously ready in select.
+				timer := time.NewTimer(65 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-r.Context().Done():
+				}
+				if convErr == nil && idx >= 0 && idx < len(doneChs) {
+					closeOnces[idx].Do(func() { close(doneChs[idx]) })
+				}
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(raceSrv.Close)
+
+			runRound := func(idx int) error {
+				var localWaitErr error
+				return waitCollectorReadyWithTimeout(
+					context.Background(), doneChs[idx], &localWaitErr, diag,
+					raceSrv.Listener.Addr().String(), fmt.Sprintf("/exitrace/%d", idx),
+					okSrv.Listener.Addr().String(), otlpLn.Addr().String(),
+					true, 10*time.Millisecond,
+				)
+			}
+			checkRound := func(idx int, gotErr error) bool {
+				if gotErr == nil {
+					t.Fatalf("iteration %d: waitCollectorReadyWithTimeout = nil, want early exit error", idx)
+				}
+				if strings.Contains(gotErr.Error(), "timed out after") {
+					if strings.Contains(gotErr.Error(), context.DeadlineExceeded.Error()) {
+						// Under heavy load the 500ms probe timed out before the
+						// handler closed doneCh; retry via fallback rounds.
+						return false
+					}
+					t.Fatalf(
+						"iteration %d: waitCollectorReadyWithTimeout = %v, want early exit over startup timeout",
+						idx, gotErr,
+					)
+				}
+				if !strings.Contains(gotErr.Error(), "collector exited before becoming ready") {
+					t.Fatalf("iteration %d: waitCollectorReadyWithTimeout = %v, want early exit error", idx, gotErr)
+				}
+				return true
+			}
+
+			errs := make([]error, iterations)
+			sem := make(chan struct{}, concurrency)
+			var wg sync.WaitGroup
+			for i := range iterations {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(idx int) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					errs[idx] = runRound(idx)
+				}(i)
+			}
+			wg.Wait()
+
+			checkedRounds := 0
+			var lastErr error
+			for i, gotErr := range errs {
+				lastErr = gotErr
+				if checkRound(i, gotErr) {
+					checkedRounds++
+				}
+			}
+			for extra := range maxFallbackRounds {
+				if checkedRounds > 0 {
+					break
+				}
+				idx := iterations + extra
+				lastErr = runRound(idx)
+				if checkRound(idx, lastErr) {
+					checkedRounds++
+				}
+			}
+			if checkedRounds == 0 {
+				t.Fatalf("all %d rounds hit probe deadline without observing early exit (last err: %v)",
+					totalSlots, lastErr)
+			}
+		})
+
+		t.Run("launcher_redacts_healthz_path_on_both_stdout_and_stderr", func(t *testing.T) {
+			const baseYAML = `
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /launcher-hc-seg-817?token=launcher-hc-tok-918
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  bigquery:
+    project: orig-proj
+    dataset: orig_ds
+    location: US
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      exporters: [bigquery]
+`
+			cfg := RunnerConfig{
+				Mode:      ModeCollector,
+				ProjectID: "bench-project",
+				DatasetID: "otel_bench",
+				Location:  "US",
+				Signals:   []string{"logs"},
+				Workers:   1,
+				BatchSize: 4,
+				Duration:  5 * time.Second,
+			}
+			bin := configureCollectorHelperEnv(t, "exit1_echo_healthz_both_streams")
+			launchCtx, launchCancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer launchCancel()
+			_, launchErr := startCollectorWithLoopbackRetryWithMaxAttempts(launchCtx, collectorLaunchSpec{
+				collectorBin:    bin,
+				collectorBinArg: bin,
+				rawYAML:         []byte(baseYAML),
+				cfg:             cfg,
+				signal:          "logs",
+			}, 1)
+			if launchErr == nil {
+				t.Fatal("startCollectorWithLoopbackRetryWithMaxAttempts() = nil, want non-nil error")
+			}
+			msg := launchErr.Error()
+			for _, forbidden := range []string{"launcher-hc-seg-817", "launcher-hc-tok-918"} {
+				if strings.Contains(msg, forbidden) {
+					t.Fatalf("launcher error leaked %q across stdout/stderr: %v", forbidden, launchErr)
+				}
+			}
+			for _, want := range []string{"stdout healthz path=[REDACTED]", "stderr healthz path=[REDACTED]", "Error: healthz startup failure"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("launcher error missing %q: %v", want, launchErr)
+				}
 			}
 		})
 	})
@@ -7148,6 +7460,96 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}
 			if elapsed >= time.Second {
 				t.Fatalf("drain(partial->oversized) took %v, want fast fail < 1s", elapsed)
+			}
+		})
+
+		t.Run("malformed_redirect_location_fails_fast_without_leaking_credentials", func(t *testing.T) {
+			const (
+				locUser   = "loc-secret-user"
+				locPass   = "loc-secret-pass"
+				locSecret = "loc-secret-token-4455"
+				badLoc    = "https://" + locUser + ":" + locPass + "@evil.example:badport/" + locSecret
+			)
+			var scrapeHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				scrapeHits.Add(1)
+				w.Header().Set("Location", badLoc)
+				w.WriteHeader(http.StatusFound)
+			}))
+			t.Cleanup(srv.Close)
+
+			client, transport := newCollectorMetricsHTTPClient()
+			t.Cleanup(transport.CloseIdleConnections)
+
+			doneCh := make(chan struct{})
+			var waitErr error
+			var diag diagredact.DiagSource
+
+			start := time.Now()
+			_, _, err := drainCollectorPipelineWithOptions(
+				context.Background(), client, srv.Listener.Addr().String(),
+				"logs", "bigquery", collectorMetricsSample{}, 10, 5*time.Second,
+				doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+			)
+			elapsed := time.Since(start)
+			if err == nil ||
+				!isNonRetryableScrapeError(err) ||
+				!strings.Contains(err.Error(), "non-retryable") ||
+				!strings.Contains(err.Error(), "refused redirect with invalid Location header") {
+				t.Fatalf("drain(malformed Location) error = %v, want non-retryable invalid Location header", err)
+			}
+			var uerr *url.Error
+			if errors.As(err, &uerr) {
+				t.Fatalf("drain(malformed Location) = %v, must strip *url.Error", err)
+			}
+			for _, forbidden := range []string{locUser, locPass, locSecret, "evil.example", "https://"} {
+				if strings.Contains(err.Error(), forbidden) {
+					t.Fatalf("drain(malformed Location) leaked %q: %v", forbidden, err)
+				}
+			}
+			if got := scrapeHits.Load(); got != 1 {
+				t.Fatalf("drain(malformed Location) scrape hits = %d, want 1 (must fail fast)", got)
+			}
+			if elapsed >= time.Second {
+				t.Fatalf("drain(malformed Location) took %v, want fast fail < 1s", elapsed)
+			}
+
+			// Invalid metrics URL build errors also strip *url.Error and omit the raw address.
+			_, parseErr := scrapeCollectorMetrics(context.Background(), client, "secret-metrics-host\x7f:8888", "logs", "bigquery")
+			if parseErr == nil || !strings.Contains(parseErr.Error(), "parse: invalid metrics URL") {
+				t.Fatalf("scrapeCollectorMetrics(invalid URL) = %v, want 'parse: invalid metrics URL'", parseErr)
+			}
+			var parseURLErr *url.Error
+			if errors.As(parseErr, &parseURLErr) || strings.Contains(parseErr.Error(), "secret-metrics-host") {
+				t.Fatalf("scrapeCollectorMetrics(invalid URL) = %v, must strip *url.Error and host", parseErr)
+			}
+		})
+
+		t.Run("drain_timeout_does_not_wrap_internal_scrape_deadline_exceeded", func(t *testing.T) {
+			deadlineClient := &http.Client{
+				Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					return nil, context.DeadlineExceeded
+				}),
+			}
+			doneCh := make(chan struct{})
+			var waitErr error
+			var diag diagredact.DiagSource
+
+			_, _, err := drainCollectorPipelineWithOptions(
+				context.Background(), deadlineClient, "127.0.0.1:8888",
+				"logs", "bigquery", collectorMetricsSample{}, 10, 10*time.Millisecond,
+				doneCh, &waitErr, diag, 0, nil, collectorBatchWaitConfig{}, collectorDrainOptions{},
+			)
+			if err == nil {
+				t.Fatal("drain(internal scrape deadline) = nil, want timeout error")
+			}
+			if !strings.Contains(err.Error(), "timed out after 10ms") ||
+				!strings.Contains(err.Error(), "last_scrape_err=") ||
+				!strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+				t.Fatalf("drain(internal scrape deadline) = %v, want drain timeout with last_scrape_err text", err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("drain(internal scrape deadline) = %v, must not wrap context.DeadlineExceeded when caller ctx is live", err)
 			}
 		})
 	})
@@ -7524,6 +7926,54 @@ func TestCollectorHTTPBoundsAndRedirectRefusal(t *testing.T) {
 			}
 			if got := scrapeHits.Load(); got < 3 {
 				t.Fatalf("step1 transient 503 scrape hits = %d, want >= 3 (1x 503 + Step 1 active + Step 3 quiesced)", got)
+			}
+		})
+
+		t.Run("step1_poll_canceled_during_non_retryable_scrape_preserves_baseline", func(t *testing.T) {
+			h, doneCh := newWarmTestHandle(t, func(int) (int, bool) { return 31, true })
+			warmCtx, warmCancel := context.WithTimeout(t.Context(), 3*time.Second)
+			stopIdleCh := make(chan struct{})
+			h.warmCancel = warmCancel
+			h.stopIdleCh = stopIdleCh
+
+			var scrapeHits atomic.Int32
+			h.metricsHTTP = &http.Client{
+				CheckRedirect: refuseCollectorRedirects,
+				Transport: testbenchRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					scrapeHits.Add(1)
+					warmCancel()
+					return &http.Response{
+						StatusCode: http.StatusTemporaryRedirect,
+						Header:     http.Header{"Location": []string{"http://127.0.0.1/other"}},
+						Body:       io.NopCloser(strings.NewReader("")),
+					}, nil
+				}),
+			}
+
+			h.warmWg.Add(1)
+			t.Cleanup(func() {
+				warmCancel()
+				h.warmWg.Wait()
+			})
+			go h.runWarmRebaseline(
+				warmCtx, warmCancel, stopIdleCh, 1, 12345, "127.0.0.1:8888", doneCh,
+				0, collectorBatchWaitConfig{batchProcTimeout: 1500 * time.Millisecond}, h.readFDs,
+			)
+			h.warmWg.Wait()
+
+			if got := scrapeHits.Load(); got != 1 {
+				t.Fatalf("step1 canceled non-retryable scrape hits = %d, want 1", got)
+			}
+			h.mu.RLock()
+			fdBefore, fdOK, fdUnavail := h.fdBefore, h.fdBeforeOK, h.fdUnavailable
+			gBefore, gOK, gUnavail := h.goroutinesBefore, h.goroutinesBeforeOK, h.goroutinesUnavailable
+			pending := h.pendingWarmGen
+			h.mu.RUnlock()
+			if fdBefore != 20 || !fdOK || fdUnavail || gBefore != 40 || !gOK || gUnavail || pending != 0 {
+				t.Fatalf(
+					"baseline state after canceled non-retryable scrape = (fd=%d ok=%v unavail=%v g=%d ok=%v unavail=%v pending=%d), want preserved (20, true, false, 40, true, false, 0)",
+					fdBefore, fdOK, fdUnavail, gBefore, gOK, gUnavail, pending,
+				)
 			}
 		})
 	})
