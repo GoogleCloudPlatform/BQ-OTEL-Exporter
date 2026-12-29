@@ -648,45 +648,47 @@ func TestSingleProcessBQFakeOmitsCollectorExtendedMemoryAndPassesThresholds(t *t
 		t.Errorf("single-process ModeBQFake Telemetry.UnresolvedResults = %v, want explicit 0", res.Telemetry.UnresolvedResults)
 	}
 
-	if runtime.GOOS == "windows" {
-		return
-	}
-	if _, err := exec.LookPath("bash"); err != nil {
-		return
-	}
-	if _, err := exec.LookPath("python3"); err != nil {
-		return
-	}
-	// Real check_soak_thresholds.sh must pass on single-process ModeBQFake reports
-	// without failing on cold-start in-process RSS/goroutine noise.
-	rep.Config.Soak = true
-	rep.Config.Duration = 65 * time.Second
-	rep.Results[0].ElapsedSeconds = 65.0
-	raw, err := json.Marshal(rep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reportPath := filepath.Join(t.TempDir(), "single-process-soak.json")
-	if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	checker := filepath.Join(testsupport.RepoRoot(t), "scripts", "check_soak_thresholds.sh")
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	// Under `go test -race`, RUSAGE_SELF.Maxrss reflects the entire test binary
-	// (including race shadow memory and sibling parallel tests), so raise only
-	// the peak-RSS cap above the host test process's observed PeakRSSMB while
-	// keeping all delivery, drain, and extended-metric checks active.
-	peakCap := max(512.0, rep.Results[0].Memory.PeakRSSMB+64.0)
-	cmd := exec.CommandContext(ctx, "bash", checker, reportPath)
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"SOAK_TARGET=bqfake",
-		fmt.Sprintf("SOAK_MAX_PEAK_RSS_MIB=%.2f", peakCap),
-	}
-	if out, runErr := cmd.CombinedOutput(); runErr != nil {
-		t.Fatalf("check_soak_thresholds.sh failed on single-process ModeBQFake report: %v\n%s", runErr, string(out))
-	}
+	t.Run("passes_check_soak_thresholds", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("check_soak_thresholds.sh end-to-end execution requires POSIX bash and python3")
+		}
+		if _, err := exec.LookPath("bash"); err != nil {
+			t.Skipf("bash not found: %v", err)
+		}
+		if _, err := exec.LookPath("python3"); err != nil {
+			t.Skipf("python3 not found: %v", err)
+		}
+		// Real check_soak_thresholds.sh must pass on single-process ModeBQFake reports
+		// without failing on cold-start in-process RSS/goroutine noise.
+		rep.Config.Soak = true
+		rep.Config.Duration = 65 * time.Second
+		rep.Results[0].ElapsedSeconds = 65.0
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reportPath := filepath.Join(t.TempDir(), "single-process-soak.json")
+		if err := os.WriteFile(reportPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checker := filepath.Join(testsupport.RepoRoot(t), "scripts", "check_soak_thresholds.sh")
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		// Under `go test -race`, RUSAGE_SELF.Maxrss reflects the entire test binary
+		// (including race shadow memory and sibling parallel tests), so raise only
+		// the peak-RSS cap above the host test process's observed PeakRSSMB while
+		// keeping all delivery, drain, and extended-metric checks active.
+		peakCap := max(512.0, rep.Results[0].Memory.PeakRSSMB+64.0)
+		cmd := exec.CommandContext(ctx, "bash", checker, reportPath)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SOAK_TARGET=bqfake",
+			fmt.Sprintf("SOAK_MAX_PEAK_RSS_MIB=%.2f", peakCap),
+		}
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("check_soak_thresholds.sh failed on single-process ModeBQFake report: %v\n%s", runErr, string(out))
+		}
+	})
 }
 
 func TestLiveCollectorEndpointStorageURLAllowedAndRedacted(t *testing.T) {
