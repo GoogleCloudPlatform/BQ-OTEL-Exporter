@@ -236,6 +236,8 @@ func verifyCIMdatagenStepBehavior(tb testing.TB, runScript, effShell, makefile, 
 }
 
 func TestCIMdatagenVerifyWorkflowBehavior(t *testing.T) {
+	t.Parallel()
+
 	ciYAML := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 	makefile := testsupport.ReadRepoText(t, "Makefile")
 	runScript, effShell, err := extractCIMdatagenVerifyRun(ciYAML)
@@ -258,9 +260,11 @@ func TestCIMdatagenVerifyWorkflowBehavior(t *testing.T) {
 }
 
 func TestVerifyCIMdatagenStepBehaviorGuards(t *testing.T) {
+	t.Parallel()
+
 	ciYAML := testsupport.ReadRepoText(t, ".github/workflows/ci.yml")
 	makefile := testsupport.ReadRepoText(t, "Makefile")
-	liveRun, liveShell, err := extractCIMdatagenVerifyRun(ciYAML)
+	_, liveShell, err := extractCIMdatagenVerifyRun(ciYAML)
 	if err != nil {
 		t.Fatalf("extractCIMdatagenVerifyRun(ci.yml): %v", err)
 	}
@@ -271,31 +275,43 @@ func TestVerifyCIMdatagenStepBehaviorGuards(t *testing.T) {
 		t.Fatalf("discoverMdatagenOutputs: %v", err)
 	}
 
-	const allPaths = "metadata.yaml internal/metadata generated_component_test.go generated_package_test.go documentation.md"
+	const (
+		allPaths    = "metadata.yaml internal/metadata generated_component_test.go generated_package_test.go documentation.md"
+		baselineRun = "make mdatagen\n" +
+			"git diff --exit-code -- " + allPaths + "\n" +
+			"uncommitted=$(git status --porcelain -- " + allPaths + ")\n" +
+			"if [ -n \"$uncommitted\" ]; then exit 1; fi\n"
+	)
+
+	pipeRun := mustReplace(t, baselineRun, "make mdatagen\n", "make mdatagen | cat\n", 1)
 
 	for _, tc := range []struct {
-		name, runScript, makefile, want string
+		name, shell, runScript, makefile, want string
 	}{
-		{"pre_fix_omits_generated_component_test", strings.ReplaceAll(liveRun, "generated_component_test.go ", ""), "", "stale:generated_component_test.go"},
-		{"omits_component_test_from_status_only", "make mdatagen\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- metadata.yaml internal/metadata generated_package_test.go documentation.md)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "untracked:generated_component_test.go"},
-		{"make_mdatagen_lhs_of_and_and", strings.Replace(liveRun, "make mdatagen\n", "make mdatagen && ", 1), "", "mdatagen_fails"},
-		{"set_plus_ex", "set +ex\n" + liveRun, "", "mdatagen_fails"},
-		{"shopt_uo_errexit", "shopt -uo errexit\n" + liveRun, "", "mdatagen_fails"},
-		{"make_mdatagen_or_true", strings.Replace(liveRun, "make mdatagen", "make mdatagen || true", 1), "", "mdatagen_fails"},
-		{"git_status_untracked_no", strings.Replace(liveRun, "git status --porcelain --", "git status --porcelain -uno --", 1), "", "untracked:"},
-		{"git_diff_cached_only", "make mdatagen\ngit diff --cached --exit-code -- " + allPaths + "\n", "", "stale:"},
-		{"git_status_piped_grep_or_true", "make mdatagen\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + " | grep '^ M' || true)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "untracked:"},
-		{"inverted_test_minus_z", strings.Replace(liveRun, `[ -n "$uncommitted" ]`, `[ -z "$uncommitted" ]`, 1), "", "clean:"},
-		{"early_exit_zero", "exit 0\n" + liveRun, "", "mdatagen_fails"},
-		{"conditional_if_guard", "if [ -n \"${RUN_MDATAGEN:-}\" ]; then\n" + liveRun + "\nfi\n", "", "mdatagen_fails"},
-		{"omits_metadata_yaml", strings.ReplaceAll(liveRun, "metadata.yaml ", ""), "", "modified:metadata.yaml"},
-		{"omits_generated_package_test", strings.ReplaceAll(liveRun, "generated_package_test.go ", ""), "", "modified:generated_package_test.go"},
-		{"makefile_dash_prefix_ignores_error", liveRun, strings.Replace(makefile, "\t@tmp=", "\t-@tmp=", 1), "mdatagen_fails"},
-		{"makefile_adds_uncovered_output", liveRun, strings.Replace(makefile, "cp \"$$stage/documentation.md\" documentation.md", "cp \"$$stage/documentation.md\" documentation.md && cp -- \"$$stage/documentation.md\" extra_generated.md", 1), "extra_generated.md"},
-		{"pipe_masks_mdatagen_under_default_shell", "make mdatagen | cat\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + ")\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "mdatagen_fails"},
-		{"ignores_deleted_generated_package_test", "make mdatagen\ngit diff --diff-filter=M --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + " | grep -v '^ D' || true)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "deleted:generated_package_test.go"},
+		{"pre_fix_omits_generated_component_test", liveShell, mustReplace(t, baselineRun, "generated_component_test.go ", "", 2), "", "stale:generated_component_test.go"},
+		{"omits_component_test_from_status_only", liveShell, "make mdatagen\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- metadata.yaml internal/metadata generated_package_test.go documentation.md)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "untracked:generated_component_test.go"},
+		{"make_mdatagen_lhs_of_and_and", liveShell, mustReplace(t, baselineRun, "make mdatagen\n", "make mdatagen && ", 1), "", "mdatagen_fails"},
+		{"set_plus_ex", liveShell, "set +ex\n" + baselineRun, "", "mdatagen_fails"},
+		{"shopt_uo_errexit", liveShell, "shopt -uo errexit\n" + baselineRun, "", "mdatagen_fails"},
+		{"make_mdatagen_or_true", liveShell, mustReplace(t, baselineRun, "make mdatagen", "make mdatagen || true", 1), "", "mdatagen_fails"},
+		{"git_status_untracked_no", liveShell, mustReplace(t, baselineRun, "git status --porcelain --", "git status --porcelain -uno --", 1), "", "untracked:"},
+		{"git_diff_cached_only", liveShell, "make mdatagen\ngit diff --cached --exit-code -- " + allPaths + "\n", "", "stale:"},
+		{"git_status_piped_grep_or_true", liveShell, "make mdatagen\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + " | grep '^ M' || true)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "untracked:"},
+		{"inverted_test_minus_z", liveShell, mustReplace(t, baselineRun, `[ -n "$uncommitted" ]`, `[ -z "$uncommitted" ]`, 1), "", "clean:"},
+		{"early_exit_zero", liveShell, "exit 0\n" + baselineRun, "", "mdatagen_fails"},
+		{"conditional_if_guard", liveShell, "if [ -n \"${RUN_MDATAGEN:-}\" ]; then\n" + baselineRun + "\nfi\n", "", "mdatagen_fails"},
+		{"omits_metadata_yaml", liveShell, mustReplace(t, baselineRun, "metadata.yaml ", "", 2), "", "modified:metadata.yaml"},
+		{"omits_generated_package_test", liveShell, mustReplace(t, baselineRun, "generated_package_test.go ", "", 2), "", "modified:generated_package_test.go"},
+		{"makefile_dash_prefix_ignores_error", liveShell, baselineRun, mustReplace(t, makefile, "\t@tmp=", "\t-@tmp=", 1), "mdatagen_fails"},
+		{"makefile_adds_uncovered_output", liveShell, baselineRun, mustReplace(t, makefile, "cp \"$$stage/documentation.md\" documentation.md", "cp \"$$stage/documentation.md\" documentation.md && cp -- \"$$stage/documentation.md\" extra_generated.md", 1), "extra_generated.md"},
+		// Explicitly pass empty shell ("") rather than liveShell so this
+		// negative control keeps exercising GitHub Actions' default non-pipefail
+		// bash invocation even if ci.yml later opts into shell: bash.
+		{"pipe_masks_mdatagen_under_default_shell", "", pipeRun, "", "mdatagen_fails"},
+		{"ignores_deleted_generated_package_test", liveShell, "make mdatagen\ngit diff --diff-filter=M --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + " | grep -v '^ D' || true)\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n", "", "deleted:generated_package_test.go"},
 	} {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			mf, spec := makefile, liveSpec
 			if tc.makefile != "" {
 				mf = tc.makefile
@@ -305,20 +321,22 @@ func TestVerifyCIMdatagenStepBehaviorGuards(t *testing.T) {
 					t.Fatalf("discoverMdatagenOutputs: %v", discErr)
 				}
 			}
-			if err := verifyCIMdatagenStepBehavior(t, tc.runScript, liveShell, mf, binDir, spec); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := verifyCIMdatagenStepBehavior(t, tc.runScript, tc.shell, mf, binDir, spec); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("verifyCIMdatagenStepBehavior(%s) = %v, want substring %q", tc.name, err, tc.want)
 			}
 		})
 	}
 
 	for _, tc := range []struct{ name, shell, runScript string }{
+		{"baseline_run_default_shell", "", baselineRun},
 		{"quoted_cmd_subst_and_single_line_then_exit", liveShell, "make mdatagen\ngit diff --exit-code -- " + allPaths + "\nuncommitted=\"$(git status --porcelain -- " + allPaths + ")\"\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n"},
 		{"test_z_inline_status", liveShell, "make mdatagen\ntest -z \"$(git status --porcelain -- " + allPaths + ")\"\n"},
 		{"whole_tree_diff_and_status", liveShell, "make -s mdatagen\ngit --no-pager diff --exit-code\ntest -z \"$(git status --porcelain)\"\n"},
 		{"paths_in_shell_array", liveShell, "paths=(" + allPaths + ")\nmake mdatagen\nif ! git diff --exit-code -- \"${paths[@]}\"; then exit 1; fi\ntest -z \"$(git status --porcelain -- \"${paths[@]}\")\"\n"},
-		{"shell_bash_enables_pipefail", "bash", "make mdatagen | cat\ngit diff --exit-code -- " + allPaths + "\nuncommitted=$(git status --porcelain -- " + allPaths + ")\nif [ -n \"$uncommitted\" ]; then exit 1; fi\n"},
+		{"shell_bash_enables_pipefail", "bash", pipeRun},
 	} {
 		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			if err := verifyCIMdatagenStepBehavior(t, tc.runScript, tc.shell, makefile, binDir, liveSpec); err != nil {
 				t.Fatalf("verifyCIMdatagenStepBehavior(%s) unexpectedly failed: %v", tc.name, err)
 			}
