@@ -2362,6 +2362,9 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 		if got := strings.Count(err.Error(), wantPath); got != 1 {
 			t.Fatalf("error %q mentions path %q %d times, want 1", err.Error(), wantPath, got)
 		}
+		if !strings.HasPrefix(err.Error(), CredentialsFileReadErrPrefix+": ") {
+			t.Fatalf("error %q does not start with %q", err.Error(), CredentialsFileReadErrPrefix+": ")
+		}
 	}
 
 	t.Run("exact_1mib_boundary_succeeds", func(t *testing.T) {
@@ -3346,7 +3349,11 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 	t.Run("real_io_path_error_deduplicates_matching_path_only", func(t *testing.T) {
 		t.Run("WrapCredentialsReadError_helper", func(t *testing.T) {
 			const target = "/tmp/adc.json"
-			const prefix = "reading credentials file"
+			const prefix = CredentialsFileReadErrPrefix
+
+			if prefix != "reading credentials file" {
+				t.Fatalf("CredentialsFileReadErrPrefix = %q, want %q", prefix, "reading credentials file")
+			}
 
 			if got := WrapCredentialsReadError(prefix, target, nil); got != nil {
 				t.Fatalf("WrapCredentialsReadError(prefix, nil) = %v, want nil", got)
@@ -3446,6 +3453,52 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 			if !errors.Is(gotPlainEmpty, plain) {
 				t.Fatalf("WrapCredentialsReadError(empty, plain) = %v, want %v", gotPlainEmpty, plain)
 			}
+
+			var nilPathErr *fs.PathError
+			gotTypedNil := WrapCredentialsReadError(prefix, target, nilPathErr)
+			wantTypedNil := fmt.Sprintf("%s %q: <nil>", prefix, target)
+			if gotTypedNil == nil || gotTypedNil.Error() != wantTypedNil {
+				t.Fatalf("WrapCredentialsReadError(typed nil) = %v, want %q", gotTypedNil, wantTypedNil)
+			}
+			if !errors.Is(gotTypedNil, nilPathErr) {
+				t.Fatalf("WrapCredentialsReadError(typed nil) = %v, want errors.Is(nilPathErr)", gotTypedNil)
+			}
+			var asNilPathErr *fs.PathError
+			if !errors.As(gotTypedNil, &asNilPathErr) || asNilPathErr != nil {
+				t.Fatalf("WrapCredentialsReadError(typed nil) PathError = %v, want typed nil", asNilPathErr)
+			}
+
+			gotTypedNilEmpty := WrapCredentialsReadError("", target, nilPathErr)
+			wantTypedNilEmpty := fmt.Sprintf("%q: <nil>", target)
+			if gotTypedNilEmpty == nil || gotTypedNilEmpty.Error() != wantTypedNilEmpty {
+				t.Fatalf("WrapCredentialsReadError(empty, typed nil) = %v, want %q", gotTypedNilEmpty, wantTypedNilEmpty)
+			}
+			if !errors.Is(gotTypedNilEmpty, nilPathErr) {
+				t.Fatalf("WrapCredentialsReadError(empty, typed nil) = %v, want errors.Is(nilPathErr)", gotTypedNilEmpty)
+			}
+
+			wrappedTypedNil := fmt.Errorf("io layer: %w", nilPathErr)
+			gotWrappedTypedNil := WrapCredentialsReadError(prefix, target, wrappedTypedNil)
+			wantWrappedTypedNil := fmt.Sprintf("%s %q: io layer: <nil>", prefix, target)
+			if gotWrappedTypedNil == nil || gotWrappedTypedNil.Error() != wantWrappedTypedNil {
+				t.Fatalf("WrapCredentialsReadError(wrapped typed nil) = %v, want %q", gotWrappedTypedNil, wantWrappedTypedNil)
+			}
+			if !errors.Is(gotWrappedTypedNil, wrappedTypedNil) || !errors.Is(gotWrappedTypedNil, nilPathErr) {
+				t.Fatalf("WrapCredentialsReadError(wrapped typed nil) = %v, want wrappedTypedNil and nilPathErr", gotWrappedTypedNil)
+			}
+			var asWrappedNilPathErr *fs.PathError
+			if !errors.As(gotWrappedTypedNil, &asWrappedNilPathErr) || asWrappedNilPathErr != nil {
+				t.Fatalf("WrapCredentialsReadError(wrapped typed nil) PathError = %v, want typed nil", asWrappedNilPathErr)
+			}
+
+			gotWrappedTypedNilEmpty := WrapCredentialsReadError("", target, wrappedTypedNil)
+			wantWrappedTypedNilEmpty := fmt.Sprintf("%q: io layer: <nil>", target)
+			if gotWrappedTypedNilEmpty == nil || gotWrappedTypedNilEmpty.Error() != wantWrappedTypedNilEmpty {
+				t.Fatalf("WrapCredentialsReadError(empty, wrapped typed nil) = %v, want %q", gotWrappedTypedNilEmpty, wantWrappedTypedNilEmpty)
+			}
+			if !errors.Is(gotWrappedTypedNilEmpty, wrappedTypedNil) || !errors.Is(gotWrappedTypedNilEmpty, nilPathErr) {
+				t.Fatalf("WrapCredentialsReadError(empty, wrapped typed nil) = %v, want wrappedTypedNil and nilPathErr", gotWrappedTypedNilEmpty)
+			}
 		})
 
 		t.Run("stat_io_path_error", func(t *testing.T) {
@@ -3532,6 +3585,9 @@ func TestLazyCredentialsBoundedFileRead(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), fmt.Sprintf("reading credentials file %q:", path)) {
 				t.Fatalf("QuotaProjectID(f.Stat err) = %q, must not duplicate path", err.Error())
+			}
+			if !strings.HasPrefix(err.Error(), CredentialsFileReadErrPrefix+": ") {
+				t.Fatalf("QuotaProjectID(f.Stat err) = %q, want prefix %q", err.Error(), CredentialsFileReadErrPrefix+": ")
 			}
 		})
 

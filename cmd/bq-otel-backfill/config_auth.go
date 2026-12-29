@@ -263,16 +263,14 @@ func resolveAndMergeUniverseDomain(
 	return nil
 }
 
-const credentialsFileReadErrPrefix = "reading credentials file"
-
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, googlehttp.WrapCredentialsReadError(googlehttp.CredentialsFileReadErrPrefix, path, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("reading credentials file %q: content exceeds maximum size of %d bytes",
-			path, maxBytes)
+		return nil, fmt.Errorf("%s %q: content exceeds maximum size of %d bytes",
+			googlehttp.CredentialsFileReadErrPrefix, path, maxBytes)
 	}
 	return data, nil
 }
@@ -288,26 +286,26 @@ func readBoundedCredentialsFileWithHooks(
 ) ([]byte, error) {
 	info, err := statFn(path)
 	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, googlehttp.WrapCredentialsReadError(googlehttp.CredentialsFileReadErrPrefix, path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)
+		return nil, fmt.Errorf("%s %q: not a regular file", googlehttp.CredentialsFileReadErrPrefix, path)
 	}
 	if info.Size() > maxCredentialsFileBytes {
-		return nil, fmt.Errorf("reading credentials file %q: file size %d exceeds maximum size of %d bytes",
-			path, info.Size(), maxCredentialsFileBytes)
+		return nil, fmt.Errorf("%s %q: file size %d exceeds maximum size of %d bytes",
+			googlehttp.CredentialsFileReadErrPrefix, path, info.Size(), maxCredentialsFileBytes)
 	}
 	f, err := openFn(path)
 	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, googlehttp.WrapCredentialsReadError(googlehttp.CredentialsFileReadErrPrefix, path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, googlehttp.WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, googlehttp.WrapCredentialsReadError(googlehttp.CredentialsFileReadErrPrefix, path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("reading credentials file %q: not a regular file", path)
+		return nil, fmt.Errorf("%s %q: not a regular file", googlehttp.CredentialsFileReadErrPrefix, path)
 	}
 	return readBoundedCredentialsReader(path, f, maxCredentialsFileBytes)
 }

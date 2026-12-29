@@ -322,28 +322,30 @@ func isMissingCredentialsPath(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
+// CredentialsFileReadErrPrefix is the error prefix used when wrapping errors
+// returned while reading a credentials file.
+const CredentialsFileReadErrPrefix = "reading credentials file"
+
 func credentialsPathError(op, path string, err error) error {
-	return fmt.Errorf("reading credentials file: %w", &fs.PathError{
+	return fmt.Errorf("%s: %w", CredentialsFileReadErrPrefix, &fs.PathError{
 		Op:   op,
 		Path: path,
 		Err:  err,
 	})
 }
 
-const credentialsFileReadErrPrefix = "reading credentials file"
-
 // WrapCredentialsReadError wraps an error returned while reading a credentials
 // file at path with prefix. It returns nil when err is nil. When err already
-// wraps an *fs.PathError (aliased as *os.PathError) whose Path equals path, it
-// omits the redundant path and formats "<prefix>: <err>" (or returns err
-// unchanged when prefix is empty). Otherwise it formats "<prefix> %q: <err>"
+// wraps a non-nil *fs.PathError (aliased as *os.PathError) whose Path equals
+// path, it omits the redundant path and formats "<prefix>: <err>" (or returns
+// err unchanged when prefix is empty). Otherwise it formats "<prefix> %q: <err>"
 // (or "%q: <err>" when prefix is empty), preserving the error chain via %w.
 func WrapCredentialsReadError(prefix, path string, err error) error {
 	if err == nil {
 		return nil
 	}
 	var pathErr *fs.PathError
-	if errors.As(err, &pathErr) && pathErr.Path == path {
+	if errors.As(err, &pathErr) && pathErr != nil && pathErr.Path == path {
 		if prefix == "" {
 			return err
 		}
@@ -358,7 +360,7 @@ func WrapCredentialsReadError(prefix, path string, err error) error {
 func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]byte, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return nil, WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, WrapCredentialsReadError(CredentialsFileReadErrPrefix, path, err)
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, credentialsPathError(
@@ -373,7 +375,7 @@ func readBoundedCredentialsReader(path string, r io.Reader, maxBytes int64) ([]b
 func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, bool, error) {
 	info, err := statCredentialsFile(path)
 	if err != nil {
-		wrapped := WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		wrapped := WrapCredentialsReadError(CredentialsFileReadErrPrefix, path, err)
 		if attempt == 0 {
 			return nil, false, &credentialsStatError{err: wrapped}
 		}
@@ -397,12 +399,12 @@ func readBoundedCredentialsFileAttempt(path string, attempt int) ([]byte, bool, 
 	}
 	f, err := openCredentialsFile(path)
 	if err != nil {
-		return nil, false, WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, false, WrapCredentialsReadError(CredentialsFileReadErrPrefix, path, err)
 	}
 	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
-		return nil, false, WrapCredentialsReadError(credentialsFileReadErrPrefix, path, err)
+		return nil, false, WrapCredentialsReadError(CredentialsFileReadErrPrefix, path, err)
 	}
 	if !fInfo.Mode().IsRegular() {
 		return nil, false, credentialsPathError("open", path, errors.New("path is not a regular file"))

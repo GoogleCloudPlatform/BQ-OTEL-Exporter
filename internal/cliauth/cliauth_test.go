@@ -2353,4 +2353,16 @@ func TestReadBoundedCredentialsFileErrorFormatting(t *testing.T) {
 			t.Fatalf("readBoundedCredentialsFile(big) = %v, want %q", err, wantBigErr)
 		}
 	})
+
+	t.Run("file_exactly_at_limit_is_accepted", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "limit.json")
+		if err := os.WriteFile(path, make([]byte, maxCredentialsFileBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readBoundedCredentialsFile(path)
+		if err != nil || int64(len(got)) != maxCredentialsFileBytes {
+			t.Fatalf("readBoundedCredentialsFile(at limit) = %d bytes, %v; want %d bytes", len(got), err, maxCredentialsFileBytes)
+		}
+	})
 }
