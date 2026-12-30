@@ -1007,12 +1007,12 @@ func TestCollectorIssue168DiagRedactionHardening(t *testing.T) {
 					allocIters := 4
 					trials := 3
 					maxSingleAllocsTrials := 8
-					rounds := 4
+					rounds := 5
 					targetWindow := 32 * time.Millisecond
 					if raceDetectorEnabled {
 						trials = 2
 						maxSingleAllocsTrials = 3
-						rounds = 2
+						rounds = 3
 						targetWindow = 10 * time.Millisecond
 					}
 					switch {
@@ -1106,23 +1106,31 @@ func TestCollectorIssue168DiagRedactionHardening(t *testing.T) {
 					if acc == -0x7fffffff {
 						t.Fatalf("unexpected acc")
 					}
-					slices.Sort(ratios)
+					sortedRatios := slices.Clone(ratios)
+					slices.Sort(sortedRatios)
+					medianRoundRatio := sortedRatios[len(sortedRatios)/2]
 					slices.Sort(sSmall)
 					slices.Sort(sLarge)
 					minSmall := sSmall[0]
 					minLarge := sLarge[0]
 					medSmall := sSmall[len(sSmall)/2]
 					medLarge := sLarge[len(sLarge)/2]
-					cpuRatio := minLarge / max(1.0, minSmall)
+					bestRatio := minLarge / max(1.0, minSmall)
+					// Paired alternating rounds cancel out cross-round host load shifts
+					// (such as concurrent go test packages on CI runners), while the
+					// best-of-rounds ratio resists asymmetric single-sample stalls.
+					cpuRatio := min(bestRatio, medianRoundRatio)
 					allocRatio := bLarge / max(1.0, bSmall)
-					t.Logf("%s scaling (1k -> 8k, best-of-%d min samples): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, ratio=%.2fx), med ns/op=(%.0f -> %.0f), ratios=%.2f",
-						probe.name, rounds, bSmall, bLarge, allocRatio, allocsSmall, allocsLarge, minSmall, minLarge, cpuRatio, medSmall, medLarge, ratios)
-					// 8x larger input scales ~8x for O(N) vs ~64x for O(N^2); 32x over
-					// best-of-N min samples tolerates shared-CI cache-cliff jitter while catching O(N^2),
-					// and deterministic byte/alloc ratios catch quadratic growth at 16x.
-					if cpuRatio > 32.0 {
-						t.Fatalf("non-linear CPU scaling in %s: min_ratio=%.2fx > 32.0x (minSmall=%.0f, minLarge=%.0f, medSmall=%.0f, medLarge=%.0f, rounds=%.2f)",
-							probe.name, cpuRatio, minSmall, minLarge, medSmall, medLarge, ratios)
+					t.Logf("%s scaling (1k -> 8k, %d paired rounds): B/op=(%.0f -> %.0f, %.2fx), allocs/op=(%.1f -> %.1f), min ns/op=(%.0f -> %.0f, best_ratio=%.2fx, median_ratio=%.2fx, ratio=%.2fx), med ns/op=(%.0f -> %.0f), round_ratios=%.2f",
+						probe.name, rounds, bSmall, bLarge, allocRatio, allocsSmall, allocsLarge, minSmall, minLarge, bestRatio, medianRoundRatio, cpuRatio, medSmall, medLarge, ratios)
+					// 8x larger input scales ~8x for O(N) vs ~64x for O(N^2); gating on
+					// min(bestRatio, medianRoundRatio) <= 32x tolerates shared-CI load shifts
+					// while catching O(N^2), and deterministic byte/alloc ratios catch
+					// quadratic allocation growth at 16x.
+					const maxCPURatio = 32.0
+					if !(cpuRatio <= maxCPURatio) {
+						t.Fatalf("non-linear CPU scaling in %s: ratio=%.2fx > %.1fx (best_ratio=%.2fx, median_ratio=%.2fx, minSmall=%.0f, minLarge=%.0f, medSmall=%.0f, medLarge=%.0f, rounds=%.2f)",
+							probe.name, cpuRatio, maxCPURatio, bestRatio, medianRoundRatio, minSmall, minLarge, medSmall, medLarge, ratios)
 					}
 					if probe.expectAlloc {
 						if allocRatio > 16.0 || (allocsSmall > 0 && allocsLarge > allocsSmall*16.0) {
@@ -3602,29 +3610,46 @@ func TestCollectorIssue168DiagRedactionHardening(t *testing.T) {
 					}
 					return float64(time.Since(start).Nanoseconds()) / float64(iters)
 				}
-				rounds := 3
+				rounds := 5
 				if raceDetectorEnabled {
-					rounds = 2
+					rounds = 3
 				}
-				var smallSamples, largeSamples []float64
+				smallSamples := make([]float64, 0, rounds)
+				largeSamples := make([]float64, 0, rounds)
+				roundRatios := make([]float64, 0, rounds)
 				for round := range rounds {
+					runtime.GC()
+					var nsSmall, nsLarge float64
 					if round%2 == 0 {
-						smallSamples = append(smallSamples, measOverlong(runSmall, itSmall))
-						largeSamples = append(largeSamples, measOverlong(runLarge, itLarge))
+						nsSmall = measOverlong(runSmall, itSmall)
+						nsLarge = measOverlong(runLarge, itLarge)
 					} else {
-						largeSamples = append(largeSamples, measOverlong(runLarge, itLarge))
-						smallSamples = append(smallSamples, measOverlong(runSmall, itSmall))
+						nsLarge = measOverlong(runLarge, itLarge)
+						nsSmall = measOverlong(runSmall, itSmall)
 					}
+					smallSamples = append(smallSamples, nsSmall)
+					largeSamples = append(largeSamples, nsLarge)
+					roundRatios = append(roundRatios, nsLarge/max(1.0, nsSmall))
 				}
 				if acc == 0 {
 					t.Fatalf("unexpected zero total output length")
 				}
+				sortedRatios := slices.Clone(roundRatios)
+				slices.Sort(sortedRatios)
+				medianRoundRatio := sortedRatios[len(sortedRatios)/2]
 				minSmall := slices.Min(smallSamples)
 				minLarge := slices.Min(largeSamples)
-				ratio := minLarge / max(1.0, minSmall)
-				t.Logf("overlong_quoted_tracker pathological scaling (33k -> 264k): min ns/op=(%.0f -> %.0f, ratio=%.2fx)", minSmall, minLarge, ratio)
-				if ratio > 24.0 {
-					t.Fatalf("overlongQuotedSecretTracker non-linear scaling: 8x input gave %.2fx slowdown (min %.0f -> %.0f)", ratio, minSmall, minLarge)
+				bestRatio := minLarge / max(1.0, minSmall)
+				// Paired alternating rounds cancel out cross-round host load shifts
+				// (such as concurrent go test packages on CI runners), while the
+				// best-of-rounds ratio resists asymmetric single-sample stalls.
+				cpuRatio := min(bestRatio, medianRoundRatio)
+				t.Logf("overlong_quoted_tracker pathological scaling (33k -> 264k, %d paired rounds): min ns/op=(%.0f -> %.0f, best_ratio=%.2fx, median_ratio=%.2fx, ratio=%.2fx, round_ratios=%.2f)",
+					rounds, minSmall, minLarge, bestRatio, medianRoundRatio, cpuRatio, roundRatios)
+				const maxCPURatio = 24.0
+				if !(cpuRatio <= maxCPURatio) {
+					t.Fatalf("overlongQuotedSecretTracker non-linear scaling: 8x input gave ratio=%.2fx > %.1fx (best_ratio=%.2fx, median_ratio=%.2fx, min %.0f -> %.0f, rounds=%.2f)",
+						cpuRatio, maxCPURatio, bestRatio, medianRoundRatio, minSmall, minLarge, roundRatios)
 				}
 			})
 		})
