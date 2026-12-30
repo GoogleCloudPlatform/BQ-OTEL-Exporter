@@ -1225,6 +1225,8 @@ func isNoFollowSymlinkErr(err error) bool {
 	switch runtime.GOOS {
 	case "freebsd":
 		return errors.Is(err, unix.EMLINK)
+	case "dragonfly":
+		return errors.Is(err, unix.EMLINK) || errors.Is(err, unix.EINVAL)
 	case "netbsd":
 		// NetBSD's open(2) returns EFTYPE (0x4f) for O_NOFOLLOW on a symlink;
 		// unix.EFTYPE is not defined on all Unix targets (e.g. Solaris, AIX).
@@ -1311,6 +1313,13 @@ func TestReopenPlatformOutputFileRejectsFIFOAndSymlinkAndClearsNonblock(t *testi
 		if !isNoFollowSymlinkErr(err) {
 			t.Fatalf("reopenPlatformOutputFile(symlink) = %v, want O_NOFOLLOW symlink errno", err)
 		}
+		got, readErr := os.ReadFile(symTarget)
+		if readErr != nil {
+			t.Fatalf("ReadFile(symTarget) = %v", readErr)
+		}
+		if string(got) != "untouched\n" {
+			t.Fatalf("symTarget = %q, want %q", got, "untouched\n")
+		}
 	})
 
 	t.Run("regular_file_clears_o_nonblock", func(t *testing.T) {
@@ -1333,19 +1342,41 @@ func TestReopenPlatformOutputFileRejectsFIFOAndSymlinkAndClearsNonblock(t *testi
 			t.Fatalf("SyscallConn() = %v", err)
 		}
 		var (
-			fl    int
-			flErr error
+			fdFlags    int
+			fdFlagsErr error
+			fl         int
+			flErr      error
 		)
 		if cerr := rawConn.Control(func(fd uintptr) {
+			fdFlags, fdFlagsErr = unix.FcntlInt(fd, unix.F_GETFD, 0)
 			fl, flErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
 		}); cerr != nil {
 			t.Fatalf("rawConn.Control() = %v", cerr)
 		}
+		if fdFlagsErr != nil {
+			t.Fatalf("FcntlInt(F_GETFD) = %v", fdFlagsErr)
+		}
+		if fdFlags&unix.FD_CLOEXEC == 0 {
+			t.Fatalf("F_GETFD flags = %#x, want FD_CLOEXEC (%#x) set on reopened regular file", fdFlags, unix.FD_CLOEXEC)
+		}
 		if flErr != nil {
 			t.Fatalf("FcntlInt(F_GETFL) = %v", flErr)
 		}
+		if fl&unix.O_ACCMODE != unix.O_WRONLY {
+			t.Fatalf("F_GETFL access mode = %#x, want O_WRONLY (%#x) on reopened regular file", fl&unix.O_ACCMODE, unix.O_WRONLY)
+		}
+		if fl&unix.O_APPEND != 0 {
+			t.Fatalf("F_GETFL flags = %#x, want O_APPEND (%#x) unset on reopened regular file", fl, unix.O_APPEND)
+		}
 		if fl&unix.O_NONBLOCK != 0 {
 			t.Fatalf("F_GETFL flags = %#x, want O_NONBLOCK (%#x) cleared on reopened regular file", fl, unix.O_NONBLOCK)
+		}
+		got, err := os.ReadFile(regPath)
+		if err != nil {
+			t.Fatalf("ReadFile(regPath) = %v", err)
+		}
+		if string(got) != "untouched\n" {
+			t.Fatalf("regPath = %q, want %q (reopen must not truncate or modify target)", got, "untouched\n")
 		}
 	})
 }
