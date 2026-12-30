@@ -278,7 +278,7 @@ func cleanupRecordedPID(t *testing.T, pidFile string) {
 }
 
 // TestBoundedCommandHelperProcess implements hermetic child/grandchild modes
-// via os.Executable() so session-escape (syscall.Setsid on macOS and Linux) and
+// via os.Executable() so session-escape (unix.Setsid on Unix) and
 // cross-platform WaitDelay pipe-holder tests do not depend on external binaries
 // such as util-linux setsid.
 func TestBoundedCommandHelperProcess(_ *testing.T) {
@@ -520,8 +520,8 @@ wait "$child"`
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 
-		// Re-exec the test binary to call syscall.Setsid() directly (portable across
-		// Linux and macOS without requiring util-linux setsid) while keeping bash's
+		// Re-exec the test binary to call unix.Setsid() directly (portable across
+		// Unix targets without requiring util-linux setsid) while keeping bash's
 		// stdout/stderr pipes inherited.
 		script := `"$HELPER_EXE" -test.run='^TestBoundedCommandHelperProcess$' &
 sleep 30`
@@ -540,7 +540,11 @@ sleep 30`
 
 		run := startAsyncCmd(cmd, cancel, pidFile)
 
-		_ = run.waitForRecordedPID(t, 10*time.Second)
+		escapedPID := run.waitForRecordedPID(t, 10*time.Second)
+		if err := verifyEscapedSessionLeader(escapedPID); err != nil {
+			_ = run.forceTeardown(boundedCmdDrainTimeout)
+			t.Fatalf("escaped helper did not detach into its own session before cancel: %v", err)
+		}
 		cancelAt := time.Now()
 		cancel()
 		res := run.wait(t, boundedCmdWaitTimeout, "setsid-escaped command with WaitDelay")
@@ -549,9 +553,16 @@ sleep 30`
 		if res.err == nil {
 			t.Fatalf("expected error after context cancel + WaitDelay, got nil (elapsed %v, out=%q)", teardownElapsed, res.out)
 		}
+		if teardownElapsed < 200*time.Millisecond {
+			t.Fatalf("CombinedOutput returned in %v after cancel (< 200ms with WaitDelay=250ms); helper likely did not survive process-group kill (err=%v, out=%q)",
+				teardownElapsed, res.err, res.out)
+		}
 		if teardownElapsed > 3*time.Second {
 			t.Fatalf("CombinedOutput waited %v after cancel despite 250ms WaitDelay (err=%v, out=%q)",
 				teardownElapsed, res.err, res.out)
+		}
+		if err := verifyEscapedSessionLeader(escapedPID); err != nil {
+			t.Fatalf("escaped session-leader helper did not survive process-group kill past WaitDelay: %v", err)
 		}
 	})
 
