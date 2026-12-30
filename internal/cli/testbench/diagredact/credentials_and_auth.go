@@ -6188,45 +6188,403 @@ func matchEmptyQuotedDirectColonTokenLen(line string, start, eol int, inOuterDou
 	return 0
 }
 
-func findBalancedPlainJSONContainerEnd(s string, start int) (int, bool) {
-	if start >= len(s) || (s[start] != '{' && s[start] != '[') {
-		return 0, false
+const (
+	colonJSONContainerMinFailBudget  = 8192
+	colonJSONContainerInQuoteMaxScan = 4096
+	colonJSONContainerPostBudgetCap  = 256
+	colonJSONContainerMaxDepth       = 10000
+)
+
+// testColonHTTPAuthJSONScanBytesHook is an optional test-only hook invoked with
+// the number of bytes scanned by lazy closing-delimiter lookups and JSON
+// container scans in matchSameLineValidJSONContainerEndWithState. Nil in
+// production.
+var testColonHTTPAuthJSONScanBytesHook func(int)
+
+type colonJSONContainerScanState struct {
+	lastCloseBrace    int // -2 = unchecked, -1 = none, >= 0 = last '}' index
+	lastCloseBracket  int // -2 = unchecked, -1 = none, >= 0 = last ']' index
+	plainFailBudget   int
+	inQuoteFailBudget int
+}
+
+func newColonJSONContainerScanState(eol int) colonJSONContainerScanState {
+	budget := max(colonJSONContainerMinFailBudget, 4*eol)
+	return colonJSONContainerScanState{
+		lastCloseBrace:    -2,
+		lastCloseBracket:  -2,
+		plainFailBudget:   budget,
+		inQuoteFailBudget: budget,
 	}
-	depth := 0
-	inStr := false
-	escaped := false
-	for i := start; i < len(s); i++ {
+}
+
+func (st *colonJSONContainerScanState) lastCloseFor(s string, openB byte) int {
+	if openB == '{' {
+		if st.lastCloseBrace == -2 {
+			st.lastCloseBrace = strings.LastIndexByte(s, '}')
+			if testColonHTTPAuthJSONScanBytesHook != nil {
+				testColonHTTPAuthJSONScanBytesHook(len(s))
+			}
+		}
+		return st.lastCloseBrace
+	}
+	if st.lastCloseBracket == -2 {
+		st.lastCloseBracket = strings.LastIndexByte(s, ']')
+		if testColonHTTPAuthJSONScanBytesHook != nil {
+			testColonHTTPAuthJSONScanBytesHook(len(s))
+		}
+	}
+	return st.lastCloseBracket
+}
+
+func (st *colonJSONContainerScanState) deductFail(inOuterDoubleQuote bool, scanned int) {
+	if st == nil || scanned <= 0 {
+		return
+	}
+	if inOuterDoubleQuote {
+		st.inQuoteFailBudget = max(0, st.inQuoteFailBudget-scanned)
+		return
+	}
+	st.plainFailBudget = max(0, st.plainFailBudget-scanned)
+}
+
+func isASCIIHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// scanJSONPlainStringEnd scans an RFC 8259 plain JSON string starting at
+// s[pos] == '"' within s[:limit]. On success it returns the index after the
+// closing '"' and true; on failure it returns the furthest index examined.
+func scanJSONPlainStringEnd(s string, pos, limit int) (int, bool) {
+	i := pos + 1
+	for i < limit {
 		c := s[i]
-		if inStr {
-			if escaped {
-				escaped = false
-				continue
+		if c < 0x20 {
+			return i + 1, false
+		}
+		if c == '"' {
+			return i + 1, true
+		}
+		if c == '\\' {
+			if i+1 >= limit {
+				return limit, false
 			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == '"' {
-				inStr = false
+			switch s[i+1] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i += 2
+			case 'u':
+				if i+5 >= limit {
+					return limit, false
+				}
+				for k := 2; k <= 5; k++ {
+					if !isASCIIHexDigit(s[i+k]) {
+						return i + k + 1, false
+					}
+				}
+				i += 6
+			default:
+				return i + 2, false
 			}
 			continue
 		}
-		switch c {
-		case '"':
-			inStr = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-			if depth == 0 {
-				return i + 1, true
+		i++
+	}
+	return limit, false
+}
+
+// scanJSONEscapedStringEnd scans a 1-escaped JSON string starting at
+// s[pos:pos+2] == `\"` within s[:limit], matching
+// unescapeJSONMsgContainerWithMap + json.Valid semantics. A raw unescaped '"'
+// terminates the enclosing outer double-quoted string and aborts immediately.
+func scanJSONEscapedStringEnd(s string, pos, limit int) (int, bool) {
+	i := pos + 2
+	for i < limit {
+		c := s[i]
+		if c < 0x20 || c == '"' {
+			return i + 1, false
+		}
+		if c == '\\' {
+			if i+1 >= limit {
+				return limit, false
 			}
-			if depth < 0 {
-				return 0, false
+			next := s[i+1]
+			if next == '"' {
+				return i + 2, true
+			}
+			if next == '\\' {
+				if i+2 >= limit {
+					return limit, false
+				}
+				switch s[i+2] {
+				case '"', '/', 'b', 'f', 'n', 'r', 't':
+					i += 3
+				case '\\':
+					if i+3 < limit && (s[i+3] == '"' || s[i+3] == '\\') {
+						i += 4
+					} else {
+						i += 3
+					}
+				case 'u':
+					if i+6 >= limit {
+						return limit, false
+					}
+					for k := 3; k <= 6; k++ {
+						if !isASCIIHexDigit(s[i+k]) {
+							return i + k + 1, false
+						}
+					}
+					i += 7
+				default:
+					return i + 3, false
+				}
+				continue
+			}
+			switch next {
+			case '/', 'b', 'f', 'n', 'r', 't':
+				i += 2
+			case 'u':
+				if i+5 >= limit {
+					return limit, false
+				}
+				for k := 2; k <= 5; k++ {
+					if !isASCIIHexDigit(s[i+k]) {
+						return i + k + 1, false
+					}
+				}
+				i += 6
+			default:
+				return i + 2, false
+			}
+			continue
+		}
+		i++
+	}
+	return limit, false
+}
+
+// scanJSONNumberEnd scans an RFC 8259 JSON number starting at s[pos] within s[:limit].
+func scanJSONNumberEnd(s string, pos, limit int) (int, bool) {
+	i := pos
+	if i < limit && s[i] == '-' {
+		i++
+	}
+	if i >= limit {
+		return limit, false
+	}
+	switch {
+	case s[i] == '0':
+		i++
+	case s[i] >= '1' && s[i] <= '9':
+		i++
+		for i < limit && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	default:
+		return i + 1, false
+	}
+	if i < limit && s[i] == '.' {
+		i++
+		if i >= limit || s[i] < '0' || s[i] > '9' {
+			return min(limit, i+1), false
+		}
+		for i < limit && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < limit && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < limit && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i >= limit || s[i] < '0' || s[i] > '9' {
+			return min(limit, i+1), false
+		}
+		for i < limit && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+type colonJSONScanExpect uint8
+
+const (
+	colonJSONExpectValue colonJSONScanExpect = iota
+	colonJSONExpectArrValOrEnd
+	colonJSONExpectObjKeyOrEnd
+	colonJSONExpectObjKey
+	colonJSONExpectObjColon
+	colonJSONExpectCommaOrEnd
+)
+
+// scanDirectColonJSONContainerEnd incrementally validates an RFC 8259 JSON
+// container starting at s[start] within s[:limit], aborting immediately on the
+// first lexical or structural violation so malformed prefixes never cross into
+// later containers on the same line.
+func scanDirectColonJSONContainerEnd(s string, start, limit int, allowEscapedQuotes bool) (int, int, bool) {
+	if limit > len(s) {
+		limit = len(s)
+	}
+	if start >= limit || (s[start] != '{' && s[start] != '[') {
+		return 0, 0, false
+	}
+	var stackBuf [64]byte
+	stack := stackBuf[:0]
+	stack = append(stack, s[start])
+	expect := colonJSONExpectObjKeyOrEnd
+	if s[start] == '[' {
+		expect = colonJSONExpectArrValOrEnd
+	}
+	i := start + 1
+	for i < limit {
+		for i < limit && isJSONWhitespace(s[i]) {
+			i++
+		}
+		if i >= limit {
+			return 0, limit - start, false
+		}
+		c := s[i]
+		switch expect {
+		case colonJSONExpectObjKeyOrEnd:
+			if c == '}' {
+				stack = stack[:len(stack)-1]
+				i++
+				if len(stack) == 0 {
+					return i, i - start, true
+				}
+				expect = colonJSONExpectCommaOrEnd
+				continue
+			}
+			expect = colonJSONExpectObjKey
+			fallthrough
+		case colonJSONExpectObjKey:
+			var (
+				next int
+				ok   bool
+			)
+			switch {
+			case c == '"':
+				next, ok = scanJSONPlainStringEnd(s, i, limit)
+			case allowEscapedQuotes && c == '\\' && i+1 < limit && s[i+1] == '"':
+				next, ok = scanJSONEscapedStringEnd(s, i, limit)
+			default:
+				return 0, i + 1 - start, false
+			}
+			if !ok {
+				return 0, next - start, false
+			}
+			i = next
+			expect = colonJSONExpectObjColon
+		case colonJSONExpectObjColon:
+			if c != ':' {
+				return 0, i + 1 - start, false
+			}
+			i++
+			expect = colonJSONExpectValue
+		case colonJSONExpectArrValOrEnd:
+			if c == ']' {
+				stack = stack[:len(stack)-1]
+				i++
+				if len(stack) == 0 {
+					return i, i - start, true
+				}
+				expect = colonJSONExpectCommaOrEnd
+				continue
+			}
+			expect = colonJSONExpectValue
+			fallthrough
+		case colonJSONExpectValue:
+			switch c {
+			case '{':
+				if len(stack) >= colonJSONContainerMaxDepth {
+					return 0, i + 1 - start, false
+				}
+				stack = append(stack, '{')
+				i++
+				expect = colonJSONExpectObjKeyOrEnd
+			case '[':
+				if len(stack) >= colonJSONContainerMaxDepth {
+					return 0, i + 1 - start, false
+				}
+				stack = append(stack, '[')
+				i++
+				expect = colonJSONExpectArrValOrEnd
+			case '"':
+				next, ok := scanJSONPlainStringEnd(s, i, limit)
+				if !ok {
+					return 0, next - start, false
+				}
+				i = next
+				expect = colonJSONExpectCommaOrEnd
+			case '\\':
+				if !allowEscapedQuotes || i+1 >= limit || s[i+1] != '"' {
+					return 0, min(limit, i+1) - start, false
+				}
+				next, ok := scanJSONEscapedStringEnd(s, i, limit)
+				if !ok {
+					return 0, next - start, false
+				}
+				i = next
+				expect = colonJSONExpectCommaOrEnd
+			case 't':
+				if i+4 > limit || s[i:i+4] != "true" {
+					return 0, min(limit, i+4) - start, false
+				}
+				i += 4
+				expect = colonJSONExpectCommaOrEnd
+			case 'f':
+				if i+5 > limit || s[i:i+5] != "false" {
+					return 0, min(limit, i+5) - start, false
+				}
+				i += 5
+				expect = colonJSONExpectCommaOrEnd
+			case 'n':
+				if i+4 > limit || s[i:i+4] != "null" {
+					return 0, min(limit, i+4) - start, false
+				}
+				i += 4
+				expect = colonJSONExpectCommaOrEnd
+			case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+				next, ok := scanJSONNumberEnd(s, i, limit)
+				if !ok {
+					return 0, next - start, false
+				}
+				i = next
+				expect = colonJSONExpectCommaOrEnd
+			default:
+				return 0, i + 1 - start, false
+			}
+		case colonJSONExpectCommaOrEnd:
+			top := stack[len(stack)-1]
+			switch {
+			case c == ',':
+				i++
+				if top == '{' {
+					expect = colonJSONExpectObjKey
+				} else {
+					expect = colonJSONExpectValue
+				}
+			case (c == '}' && top == '{') || (c == ']' && top == '['):
+				stack = stack[:len(stack)-1]
+				i++
+				if len(stack) == 0 {
+					return i, i - start, true
+				}
+			default:
+				return 0, i + 1 - start, false
 			}
 		}
 	}
-	return 0, false
+	return 0, limit - start, false
+}
+
+func findBalancedPlainJSONContainerEnd(s string, start int) (int, bool) {
+	end, _, ok := scanDirectColonJSONContainerEnd(s, start, len(s), false)
+	return end, ok
 }
 
 func isSingleJSONNumberArray(s string) bool {
@@ -6256,34 +6614,77 @@ func unescapeJSONMsgContainerWithMap(sub string) (string, []int) {
 }
 
 func matchSameLineValidJSONContainerEnd(s string, start int, inOuterDoubleQuote bool) (end int, unesc string, idxMap []int, ok bool) {
+	return matchSameLineValidJSONContainerEndWithState(s, start, inOuterDoubleQuote, nil)
+}
+
+func matchSameLineValidJSONContainerEndWithState(s string, start int, inOuterDoubleQuote bool, state *colonJSONContainerScanState) (end int, unesc string, idxMap []int, ok bool) {
 	if start >= len(s) || (s[start] != '{' && s[start] != '[') {
 		return 0, "", nil, false
 	}
-	if inOuterDoubleQuote {
-		budget := 4096
-		cEnd, found := findBalancedJSONMsgContainerEnd(s, start, false, &budget)
-		if !found || cEnd <= start+1 {
+	if s[start] == '{' {
+		// RFC 8259: after '{' and optional JSON whitespace, a valid JSON object
+		// must begin with '"' (key) or '}' (empty object). Inside an outer
+		// double-quoted JSON message string, an escaped key begins with '\"'.
+		ws := start + 1
+		for ws < len(s) && isJSONWhitespace(s[ws]) {
+			ws++
+		}
+		if ws >= len(s) {
 			return 0, "", nil, false
 		}
-		sub := s[start:cEnd]
-		if strings.Contains(sub, `\"`) {
-			dec, m := unescapeJSONMsgContainerWithMap(sub)
-			if !json.Valid([]byte(dec)) || isSingleJSONNumberArray(dec) {
+		next := s[ws]
+		if !inOuterDoubleQuote {
+			if next != '"' && next != '}' {
 				return 0, "", nil, false
 			}
-			return cEnd, dec, m, true
-		}
-		if !json.Valid([]byte(sub)) || isSingleJSONNumberArray(sub) {
+		} else if next != '"' && next != '}' && next != '\\' {
 			return 0, "", nil, false
 		}
-		return cEnd, "", nil, true
 	}
-	cEnd, found := findBalancedPlainJSONContainerEnd(s, start)
+	maxEnd := len(s)
+	if state != nil {
+		lastClose := state.lastCloseFor(s, s[start])
+		if lastClose <= start {
+			return 0, "", nil, false
+		}
+		if lastClose+1 < maxEnd {
+			maxEnd = lastClose + 1
+		}
+	}
+	limit := maxEnd
+	if inOuterDoubleQuote {
+		perCallCap := colonJSONContainerInQuoteMaxScan
+		if state != nil {
+			perCallCap = max(min(state.inQuoteFailBudget, perCallCap), colonJSONContainerPostBudgetCap)
+		}
+		if perCallCap < maxEnd-start {
+			limit = start + perCallCap
+		}
+	} else if state != nil {
+		capBytes := max(state.plainFailBudget, colonJSONContainerPostBudgetCap)
+		if capBytes < maxEnd-start {
+			limit = start + capBytes
+		}
+	}
+	cEnd, scanned, found := scanDirectColonJSONContainerEnd(s, start, limit, inOuterDoubleQuote)
+	if testColonHTTPAuthJSONScanBytesHook != nil && scanned > 0 {
+		testColonHTTPAuthJSONScanBytesHook(scanned)
+	}
 	if !found || cEnd <= start+1 {
+		state.deductFail(inOuterDoubleQuote, scanned)
 		return 0, "", nil, false
 	}
 	sub := s[start:cEnd]
+	if inOuterDoubleQuote && strings.Contains(sub, `\"`) {
+		dec, m := unescapeJSONMsgContainerWithMap(sub)
+		if !json.Valid([]byte(dec)) || isSingleJSONNumberArray(dec) {
+			state.deductFail(true, scanned)
+			return 0, "", nil, false
+		}
+		return cEnd, dec, m, true
+	}
 	if !json.Valid([]byte(sub)) || isSingleJSONNumberArray(sub) {
+		state.deductFail(inOuterDoubleQuote, scanned)
 		return 0, "", nil, false
 	}
 	return cEnd, "", nil, true
@@ -6408,6 +6809,10 @@ func collectDirectColonJSONContainerInnerSpans(line string, lineOffset, start, e
 }
 
 func collectDirectColonAuthTokenSpansAtWithState(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, inOuterDoubleQuote, multiSpaceAfterColon bool) []diagSpan {
+	return collectDirectColonAuthTokenSpansAtWithJSONState(line, lineOffset, schemeStart, enclosingMasks, nextCloseParen, nil, inOuterDoubleQuote, multiSpaceAfterColon)
+}
+
+func collectDirectColonAuthTokenSpansAtWithJSONState(line string, lineOffset, schemeStart int, enclosingMasks []diagSpan, nextCloseParen *int, jsonState *colonJSONContainerScanState, inOuterDoubleQuote, multiSpaceAfterColon bool) []diagSpan {
 	if schemeStart >= len(line) || isTrailingLineCR(line, schemeStart) {
 		return nil
 	}
@@ -6450,7 +6855,18 @@ func collectDirectColonAuthTokenSpansAtWithState(line string, lineOffset, scheme
 	}
 	var out []diagSpan
 	cur := schemeStart
-	if cEnd, unesc, idxMap, ok := matchSameLineValidJSONContainerEnd(line[:eol], schemeStart, inOuterDoubleQuote); ok {
+	var (
+		cEnd   int
+		unesc  string
+		idxMap []int
+		ok     bool
+	)
+	if jsonState != nil {
+		cEnd, unesc, idxMap, ok = matchSameLineValidJSONContainerEndWithState(line[:eol], schemeStart, inOuterDoubleQuote, jsonState)
+	} else {
+		cEnd, unesc, idxMap, ok = matchSameLineValidJSONContainerEnd(line[:eol], schemeStart, inOuterDoubleQuote)
+	}
+	if ok {
 		if idxMap != nil {
 			for _, sp := range collectDirectColonJSONContainerInnerSpans(unesc, 0, 0, len(unesc), 0, nil) {
 				if sp.start >= 0 && sp.end > sp.start && sp.end <= len(unesc) {
