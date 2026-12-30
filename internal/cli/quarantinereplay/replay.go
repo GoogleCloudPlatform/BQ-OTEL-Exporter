@@ -222,6 +222,18 @@ type Filter struct {
 	Until time.Time
 }
 
+// Validate checks that f's time window is not inverted.
+func (f Filter) Validate() error {
+	if !f.Since.IsZero() && !f.Until.IsZero() && f.Since.After(f.Until) {
+		return fmt.Errorf(
+			"invalid time window: since (%s) must not be after until (%s)",
+			f.Since.UTC().Format(time.RFC3339Nano),
+			f.Until.UTC().Format(time.RFC3339Nano),
+		)
+	}
+	return nil
+}
+
 func (f Filter) matchesSignalAndErrorCode(rec Record) bool {
 	if strings.TrimSpace(f.Signal) != "" {
 		recCanon := CanonicalSignal(rec.Signal)
@@ -334,6 +346,9 @@ type Summary struct {
 func Replay(ctx context.Context, r io.Reader, sink Sink, opts Options) (Summary, error) {
 	if sink == nil {
 		return Summary{}, errors.New("sink must not be nil")
+	}
+	if err := opts.Filter.Validate(); err != nil {
+		return Summary{}, err
 	}
 	rp, err := newReplayer(ctx, sink, opts, checkpointKindFile)
 	if err != nil {
@@ -783,14 +798,14 @@ func (rp *replayer) flush() error {
 }
 
 // deliverSlice exports items as one coalesced OTLP batch. When a multi-record
-// batch fails with a PermanentError (such as HTTP 400/413, gRPC
+// batch fails with a PermanentError (such as HTTP 400, gRPC
 // InvalidArgument/FailedPrecondition, or OTLP partial_success with rejected
-// items) or a splittable batch-size overflow (gRPC ResourceExhausted message
-// size exceeded), deliverSlice recursively binary-bisects items in
-// left-to-right order so valid sibling records are delivered and checkpointed
-// monotonically while only genuinely poison-pill single records are counted in
-// FailedExport. Auth and transient/quota errors are never bisected and never
-// advance the checkpoint.
+// items) or a splittable batch-size overflow (HTTP 413, gRPC ResourceExhausted
+// message size exceeded, or L7 HTTP/2 proxy 413), deliverSlice recursively
+// binary-bisects items in left-to-right order so valid sibling records are
+// delivered and checkpointed monotonically while only genuinely poison-pill
+// single records are counted in FailedExport. Auth and transient/quota errors
+// are never bisected and never advance the checkpoint.
 func (rp *replayer) deliverSlice(items []pendingRecord) error {
 	if len(items) == 0 {
 		return nil
