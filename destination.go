@@ -817,7 +817,7 @@ func (e *signalExporter) createDestinationTable(
 		}
 		winner, metadataErr := admin.TableMetadata(ctx, e.table)
 		if metadataErr != nil {
-			if !isContextError(metadataErr) && initialProbeUnreadable &&
+			if !isContextError(metadataErr) && !isNotFound(metadataErr) && initialProbeUnreadable &&
 				(!strictMetadataErrors || isPermissionDeniedRead(metadataErr)) {
 				if e.logger != nil {
 					e.logger.Warn(
@@ -828,8 +828,12 @@ func (e *signalExporter) createDestinationTable(
 				}
 				return nil, true, nil
 			}
-			return nil, false, fmt.Errorf(
+			reReadErr := fmt.Errorf(
 				"validating concurrently created destination table %s: %w", e.tableID(), metadataErr)
+			if isNotFound(metadataErr) {
+				return nil, false, wrapTransientPrepareError(bqi.LabelUnavailable, reReadErr)
+			}
+			return nil, false, reReadErr
 		}
 		if err := e.validateTableMetadata(winner); err != nil {
 			return nil, false, err
@@ -1660,7 +1664,7 @@ func (e *signalExporter) prepareQuarantineTable(ctx context.Context, admin desti
 		}
 		winner, readErr := admin.TableMetadata(ctx, table)
 		if readErr != nil {
-			if !isContextError(readErr) && initialProbeUnreadable {
+			if !isContextError(readErr) && !isNotFound(readErr) && initialProbeUnreadable {
 				if e.logger != nil {
 					e.logger.Warn(
 						"quarantine table already exists and metadata remains unreadable; deferring schema and authorization validation to the first quarantine append",
