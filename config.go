@@ -112,8 +112,10 @@ type Config struct {
 	Project string `mapstructure:"project"`
 	// Dataset is the destination BigQuery dataset ID.
 	Dataset string `mapstructure:"dataset"`
-	// Location is the dataset location. Required only when creating a
-	// dataset; otherwise it is informational.
+	// Location is the dataset location. Required when creating a dataset;
+	// for the static dataset it also serves as the DDL job location fallback
+	// when dataset and table metadata are unreadable (never applied to
+	// dynamically routed foreign datasets).
 	Location string `mapstructure:"location"`
 	// KMSKeyName is the default Cloud KMS key resource name
 	// (projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}) applied to

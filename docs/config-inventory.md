@@ -76,7 +76,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `retry_on_failure` | `configretry.BackOffConfig` | `see notes` | v0.0.1 | stable | Upstream `configretry` backoff; enabled with upstream defaults except `max_elapsed_time`, which this exporter sets to `900s` (15m) so a ten-minute outage does not expire queued data. |
 | `project` | `string` | `""` | v0.0.1 | stable | Required. Google Cloud project that owns the destination dataset. |
 | `dataset` | `string` | `""` | v0.0.1 | stable | Required. Destination dataset ID (letters, digits, underscores). |
-| `location` | `string` | `""` | v0.0.1 | stable | Dataset location; used only when `auto_create.dataset` creates the dataset. |
+| `location` | `string` | `""` | v0.0.1 | stable | Dataset location; used when `auto_create.dataset` creates the dataset, and as a DDL job location fallback strictly for the static dataset when metadata is unreadable (never applied to dynamically routed foreign datasets). |
 | `kms_key_name` | `string` | `""` | v0.0.1 | stable | Default Cloud KMS key (`projects/{p}/locations/{l}/keyRings/{r}/cryptoKeys/{k}`) for auto-created datasets and tables. |
 | `labels` | `map[string]string` | `unset` | v0.0.1 | stable | Default resource labels for auto-created datasets, tables and views; up to 60 custom table labels after merging per-table labels (BigQuery's 64-label limit minus 4 reserved `otel_schema_*` labels). |
 | `user_agent` | `string` | `""` | v0.4.0 | stable | Optional RFC 9110 product/comment suffix (up to 128 printable ASCII bytes, no CR/LF/NUL/control characters or leading/trailing whitespace) appended after `otel-bigqueryexporter[/<version>]` in outbound Storage Write, BigQuery REST, and GCS offload `User-Agent` headers and `AppendRowsRequest.trace_id` values. |

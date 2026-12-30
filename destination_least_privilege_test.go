@@ -20,13 +20,16 @@ import (
 	bq "cloud.google.com/go/bigquery"
 	"cloud.google.com/go/bigquery/storage/managedwriter"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/config/configopaque"
+	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 
 	bqi "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/bigquery"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -56,6 +59,13 @@ func alreadyExistsJSONResponse() *stdhttp.Response {
 	return jsonResponse(
 		stdhttp.StatusConflict,
 		`{"error":{"code":409,"message":"Already Exists","errors":[{"reason":"duplicate","domain":"global","message":"Already Exists"}]}}`,
+	)
+}
+
+func serviceUnavailableJSONResponse() *stdhttp.Response {
+	return jsonResponse(
+		stdhttp.StatusServiceUnavailable,
+		`{"error":{"code":503,"message":"Backend Error","errors":[{"reason":"backendError","domain":"global","message":"Backend Error"}]}}`,
 	)
 }
 
@@ -221,6 +231,89 @@ func TestDestinationLeastPrivilegeRunDDLLocationFromTableMetadataWhenDatasetDeni
 			t.Errorf("jobs.insert jobReference.location = %v, want [europe-west1 europe-west1]", jobLocations)
 		}
 	})
+
+	t.Run("transient 503 on DatasetMetadata does not latch denial and later 200 OK caches location", func(t *testing.T) {
+		var mu sync.Mutex
+		var datasetGets int
+		var jobLocations []string
+		firstCtx, cancelFirst := context.WithCancel(context.Background())
+		defer cancelFirst()
+
+		origHTTP := newBigQueryHTTPClient
+		t.Cleanup(func() { newBigQueryHTTPClient = origHTTP })
+		newBigQueryHTTPClient = func(context.Context, ...option.ClientOption) (*stdhttp.Client, *stdhttp.Transport, error) {
+			client := &stdhttp.Client{
+				Transport: roundTripFunc(func(req *stdhttp.Request) (*stdhttp.Response, error) {
+					switch {
+					case req.Method == stdhttp.MethodGet && strings.HasSuffix(req.URL.Path, "/projects/my-project/datasets/otel"):
+						mu.Lock()
+						datasetGets++
+						call := datasetGets
+						mu.Unlock()
+						if call == 1 {
+							// Cancel the first DatasetMetadata context so the BigQuery
+							// client surfaces the 503 instead of retrying internally
+							// inside the same call.
+							cancelFirst()
+							return serviceUnavailableJSONResponse(), nil
+						}
+						return jsonResponse(
+							stdhttp.StatusOK,
+							`{"datasetReference":{"projectId":"my-project","datasetId":"otel"},"location":"europe-west1"}`,
+						), nil
+					case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/projects/my-project/jobs"):
+						loc, err := decodeJobLocation(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						mu.Lock()
+						jobLocations = append(jobLocations, loc)
+						mu.Unlock()
+						return doneJobResponse("my-project", loc), nil
+					case req.Method == stdhttp.MethodGet && strings.Contains(req.URL.Path, "/projects/my-project/jobs/"):
+						return doneJobResponse("my-project", req.URL.Query().Get("location")), nil
+					default:
+						return nil, fmt.Errorf("unexpected HTTP request %s %s", req.Method, req.URL.Path)
+					}
+				}),
+			}
+			return client, &stdhttp.Transport{}, nil
+		}
+
+		admin, err := newDestinationAdmin(context.Background(), "my-project", "otel", option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("newDestinationAdmin() error = %v", err)
+		}
+		defer func() { _ = admin.Close() }()
+
+		wrapped := withPerCallTimeout(admin, time.Second)
+		// Configure a distinct fallback to prove RunDDL re-probes DatasetMetadata
+		// after a transient 503 instead of latching denial and using the fallback.
+		setDestinationFallbackLocation(wrapped, "US")
+
+		_, err = wrapped.DatasetMetadata(firstCtx)
+		var gErr *googleapi.Error
+		if !errors.As(err, &gErr) || gErr.Code != stdhttp.StatusServiceUnavailable {
+			t.Fatalf("DatasetMetadata() error = %v, want wrapped 503 Service Unavailable", err)
+		}
+		if isPermissionDeniedRead(err) {
+			t.Fatalf("isPermissionDeniedRead(%v) = true, want false for 503", err)
+		}
+		for i := range 2 {
+			if err := wrapped.RunDDL(context.Background(), "CREATE SEARCH INDEX idx ON otel.otel_spans(ALL COLUMNS)"); err != nil {
+				t.Fatalf("RunDDL() call %d error = %v", i+1, err)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if datasetGets != 2 {
+			t.Errorf("dataset GET count = %d, want 2 (503 retry + cached 200 OK)", datasetGets)
+		}
+		if !slices.Equal(jobLocations, []string{"europe-west1", "europe-west1"}) {
+			t.Errorf("jobs.insert jobReference.location = %v, want [europe-west1 europe-west1]", jobLocations)
+		}
+	})
 }
 
 func TestDestinationLeastPrivilegeRunDDLFallbackLocationScoping(t *testing.T) {
@@ -319,6 +412,18 @@ func TestDestinationLeastPrivilegeRunDDLFallbackLocationScoping(t *testing.T) {
 				wantLocation: "",
 			},
 			{
+				name:         "cross-project same dataset name does not inherit static location fallback",
+				dest:         bqi.DestinationKey{Project: "other-project", Dataset: "otel", Table: "spans_a"},
+				tableExists:  false,
+				wantLocation: "",
+			},
+			{
+				name:         "case-differing dataset name does not inherit static location fallback",
+				dest:         bqi.DestinationKey{Project: "my-project", Dataset: "OTEL", Table: "spans_a"},
+				tableExists:  false,
+				wantLocation: "",
+			},
+			{
 				name:          "foreign dataset uses its own table metadata location when readable",
 				dest:          bqi.DestinationKey{Project: "my-project", Dataset: "tenant_jp", Table: "spans_a"},
 				tableExists:   true,
@@ -365,7 +470,11 @@ func TestDestinationLeastPrivilegeRunDDLFallbackLocationScoping(t *testing.T) {
 								)
 								return jsonResponse(stdhttp.StatusOK, body), nil
 							case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, dsPath+"/tables"):
-								return jsonResponse(stdhttp.StatusOK, `{"tableReference":{"projectId":"my-project","datasetId":"otel","tableId":"ok"}}`), nil
+								body := fmt.Sprintf(
+									`{"tableReference":{"projectId":%q,"datasetId":%q,"tableId":%q}}`,
+									tc.dest.Project, tc.dest.Dataset, tc.dest.Table,
+								)
+								return jsonResponse(stdhttp.StatusOK, body), nil
 							case req.Method == stdhttp.MethodPost && strings.HasSuffix(req.URL.Path, fmt.Sprintf("/projects/%s/jobs", tc.dest.Project)):
 								loc, err := decodeJobLocation(req.Body)
 								if err != nil {
@@ -770,6 +879,40 @@ func TestDestinationLeastPrivilegeQuarantine409UnreadableMetadata(t *testing.T) 
 			t.Fatalf("prepareQuarantineTable() error = %v, want strict post-404 concurrent validation failure", err)
 		}
 	})
+
+	t.Run("fails with 404 when table vanishes between 409 and follow-up TableMetadata read", func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.Quarantine.Enabled = true
+		cfg.Quarantine.Table = "otel_quarantine"
+
+		admin := &fakeDestinationAdmin{
+			tableSequenceByID: map[string][]fakeTableMetadataResponse{
+				"otel_quarantine": {
+					{err: forbidden()},
+					{err: notFound()},
+				},
+			},
+			createErrByID: map[string]error{
+				"otel_quarantine": alreadyExists(),
+			},
+		}
+
+		e := newSignalExporter(component.TelemetrySettings{Logger: zap.New(core)}, cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		err := e.prepareQuarantineTable(context.Background(), admin)
+		if err == nil || !isNotFound(err) {
+			t.Fatalf("prepareQuarantineTable() error = %v, want wrapped 404 NotFound", err)
+		}
+		if !strings.Contains(err.Error(), "validating concurrently created quarantine table") {
+			t.Fatalf("prepareQuarantineTable() error = %q, want concurrent validation wrapper", err)
+		}
+		for _, entry := range logs.All() {
+			if strings.Contains(entry.Message, "quarantine table already exists and metadata remains unreadable") {
+				t.Errorf("unexpected deferral warning log for vanished 404 quarantine table: %v", entry.Message)
+			}
+		}
+	})
 }
 
 func TestDestinationLeastPrivilegeSignalTable409UnreadableMetadata(t *testing.T) {
@@ -928,6 +1071,161 @@ func TestDestinationLeastPrivilegeSignalTable409UnreadableMetadata(t *testing.T)
 		}
 		if validated || deferred {
 			t.Fatalf("404-409-403 outcome = (validated=%v, deferred=%v), want (false, false)", validated, deferred)
+		}
+	})
+
+	t.Run("fails with retryable 404 when table vanishes between 409 and follow-up TableMetadata read", func(t *testing.T) {
+		for _, initial := range []struct {
+			name string
+			err  error
+		}{
+			{name: "initial_403", err: forbidden()},
+			{name: "initial_404", err: notFound()},
+		} {
+			for _, strict := range []bool{false, true} {
+				for _, dsDenied := range []bool{false, true} {
+					name := fmt.Sprintf("%s_strict=%v_dsDenied=%v", initial.name, strict, dsDenied)
+					t.Run(name, func(t *testing.T) {
+						core, logs := observer.New(zap.WarnLevel)
+						cfg := validConfig()
+						cfg.AutoCreate.Tables = true
+						admin := &fakeDestinationAdmin{
+							tableSequenceByID: map[string][]fakeTableMetadataResponse{
+								"otel_spans": {
+									{err: initial.err},
+									{err: notFound()},
+								},
+							},
+							createErrByID: map[string]error{
+								"otel_spans": alreadyExists(),
+							},
+						}
+						if dsDenied {
+							admin.datasetMetadataErr = forbidden()
+						} else {
+							admin.datasetMetadata = &bq.DatasetMetadata{}
+						}
+						e := newSignalExporter(component.TelemetrySettings{Logger: zap.New(core)}, cfg, cfg.Traces.Table, schema.SpansTableSchema())
+						validated, deferred, err := e.prepareSignalDestinationWithOutcome(context.Background(), admin, strict)
+						if err == nil || !isNotFound(err) {
+							t.Fatalf("prepareSignalDestinationWithOutcome() error = %v, want wrapped 404 NotFound", err)
+						}
+						if !strings.Contains(err.Error(), "validating concurrently created destination table") {
+							t.Fatalf("prepareSignalDestinationWithOutcome() error = %q, want concurrent validation wrapper", err)
+						}
+						if validated || deferred {
+							t.Fatalf("outcome = (validated=%v, deferred=%v), want (false, false)", validated, deferred)
+						}
+						perm, label := classifyDestinationPrepareError(err)
+						if perm || label != bqi.LabelUnavailable {
+							t.Fatalf("classifyDestinationPrepareError(err) = (permanent=%v, label=%q), want (false, %q)", perm, label, bqi.LabelUnavailable)
+						}
+						for _, entry := range logs.All() {
+							if strings.Contains(entry.Message, "destination table already exists and metadata remains unreadable") {
+								t.Errorf("unexpected deferral warning log for vanished 404 destination table: %v", entry.Message)
+							}
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("routed retry recreates table without poisoning destNegCache when post-409 table vanishes with readable dataset", func(t *testing.T) {
+		for _, initial := range []struct {
+			name string
+			err  error
+		}{
+			{name: "initial_403", err: forbidden()},
+			{name: "initial_404", err: notFound()},
+		} {
+			t.Run(initial.name, func(t *testing.T) {
+				origAdmin := newDestinationAdmin
+				t.Cleanup(func() { newDestinationAdmin = origAdmin })
+
+				var tblMetaCalls, createCalls atomic.Int32
+				newDestinationAdmin = func(_ context.Context, project, dataset string, _ ...option.ClientOption) (destinationAdmin, error) {
+					return &routingFakeAdmin{
+						key: project + "." + dataset,
+						onTableMetadata: func(id string) (*bq.TableMetadata, error) {
+							if id != "spans_a" {
+								return nil, notFound()
+							}
+							switch tblMetaCalls.Add(1) {
+							case 1:
+								return nil, initial.err
+							case 2:
+								return nil, notFound()
+							default:
+								return nil, initial.err
+							}
+						},
+						onCreateTable: func(id string, _ *bq.TableMetadata) error {
+							if id == "spans_a" && createCalls.Add(1) == 1 {
+								return alreadyExists()
+							}
+							return nil
+						},
+					}, nil
+				}
+
+				cfg := routingTestConfig(false, true)
+				cfg.AutoCreate.Dataset = false
+				cfg.AutoCreate.Tables = true
+				if err := cfg.Validate(); err != nil {
+					t.Fatalf("cfg.Validate(): %v", err)
+				}
+
+				exp, err := newTracesExporter(componenttest.NewNopTelemetrySettings(), cfg)
+				if err != nil {
+					t.Fatalf("newTracesExporter(): %v", err)
+				}
+				enc, err := protoenc.New(exp.schema)
+				if err != nil {
+					t.Fatalf("protoenc.New(): %v", err)
+				}
+				exp.enc = enc
+				fr := newFakeSignalRouter()
+				exp.router = fr
+				exp.lifetimeCtx, exp.lifetimeCancel = context.WithCancel(context.Background())
+				t.Cleanup(func() { shutdownRoutingExporter(t, exp, false) })
+
+				destA := bqi.DestinationKey{Project: "tenant-a-proj", Dataset: "otel_a", Table: "spans_a"}
+
+				err1 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 1))
+				if err1 == nil {
+					t.Fatal("attempt 1 pushTraceData() = nil, want retryable post-409 404 error")
+				}
+				if !isNotFound(err1) {
+					t.Fatalf("attempt 1 error = %v, want wrapped 404 NotFound", err1)
+				}
+				if consumererror.IsPermanent(err1) {
+					t.Fatalf("attempt 1 error = %v must be retryable, not permanent", err1)
+				}
+				if gotRows := fr.rowCount(destA); gotRows != 0 {
+					t.Fatalf("attempt 1 rowCount = %d, want 0", gotRows)
+				}
+
+				exp.destReadyMu.Lock()
+				_, negCached := exp.destNegCache[destA]
+				exp.destReadyMu.Unlock()
+				if negCached {
+					t.Fatal("post-409 vanished 404 with readable dataset must not poison destNegCache")
+				}
+
+				if err2 := exp.pushTraceData(context.Background(), makeSingleTenantSpan("tenant-a", 2)); err2 != nil {
+					t.Fatalf("attempt 2 pushTraceData() = %v, want nil after recreating table", err2)
+				}
+				if gotCreates := createCalls.Load(); gotCreates != 2 {
+					t.Fatalf("createCalls = %d, want 2 (initial 409 + retry recreate)", gotCreates)
+				}
+				if gotMeta := tblMetaCalls.Load(); gotMeta != 3 {
+					t.Fatalf("tblMetaCalls = %d, want 3 (initial + post-409 + retry initial)", gotMeta)
+				}
+				if gotRows := fr.rowCount(destA); gotRows != 1 {
+					t.Fatalf("attempt 2 rowCount = %d, want 1", gotRows)
+				}
+			})
 		}
 	})
 }
