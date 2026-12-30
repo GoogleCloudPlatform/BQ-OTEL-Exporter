@@ -1563,6 +1563,7 @@ func (e *signalExporter) start(ctx context.Context, host component.Host) (err er
 			e.authCleanup = e.authCleanup[:cleanupMark]
 			return fmt.Errorf("creating BigQuery metadata client: %w", adminErr)
 		}
+		setDestinationFallbackLocation(admin, e.cfg.Location)
 		timedAdmin := withPerCallTimeout(admin, e.cfg.TimeoutSettings.Timeout)
 		var prepareErr error
 		if e.routingEnabled() {
