@@ -3169,11 +3169,15 @@ service:
 func TestCollectorPreflightRejectsFullExporterConfigBeforeEphemeralDataset(t *testing.T) {
 	storageDir := t.TempDir()
 	var nonExecBin, nonRegularBin string
-	if runtime.GOOS != "windows" {
+	nonExecSkipReason := unixNonExecutableBinarySkipReason(runtime.GOOS)
+	if nonExecSkipReason == "" {
 		nonExecBin = filepath.Join(t.TempDir(), "non-exec-otelcol")
 		if err := os.WriteFile(nonExecBin, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
 			t.Fatalf("write non-exec binary: %v", err)
 		}
+	}
+	nonRegularSkipReason := unixSocketBinarySkipReason(runtime.GOOS)
+	if nonRegularSkipReason == "" {
 		sockDir, mkErr := os.MkdirTemp("", "bqcol-")
 		if mkErr != nil {
 			t.Fatalf("MkdirTemp: %v", mkErr)
@@ -3191,6 +3195,7 @@ func TestCollectorPreflightRejectsFullExporterConfigBeforeEphemeralDataset(t *te
 	}
 	type preflightCase struct {
 		name              string
+		skipReason        string
 		signals           []string
 		redaction         bool
 		collectorBin      string
@@ -3572,9 +3577,10 @@ func TestCollectorPreflightRejectsFullExporterConfigBeforeEphemeralDataset(t *te
 			forbidden:  []string{"secret_insecure_val"},
 		},
 	}
-	if nonExecBin != "" {
-		tests = append(tests, preflightCase{
+	tests = append(tests,
+		preflightCase{
 			name:         "NonExecutableCollectorBinaryRejectedBeforeEphemeralDataset",
+			skipReason:   nonExecSkipReason,
 			signals:      []string{"logs"},
 			collectorBin: nonExecBin,
 			exporterBody: `
@@ -3585,11 +3591,10 @@ func TestCollectorPreflightRejectsFullExporterConfigBeforeEphemeralDataset(t *te
       receivers: [otlp]
       exporters: [bigquery]`,
 			wantSubstr: "not executable",
-		})
-	}
-	if nonRegularBin != "" {
-		tests = append(tests, preflightCase{
+		},
+		preflightCase{
 			name:         "SocketNonRegularCollectorBinaryRejectedBeforeEphemeralDataset",
+			skipReason:   nonRegularSkipReason,
 			signals:      []string{"logs"},
 			collectorBin: nonRegularBin,
 			exporterBody: `
@@ -3600,11 +3605,14 @@ func TestCollectorPreflightRejectsFullExporterConfigBeforeEphemeralDataset(t *te
       receivers: [otlp]
       exporters: [bigquery]`,
 			wantSubstr: "not a regular file",
-		})
-	}
+		},
+	)
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipReason != "" {
+				t.Skip(tc.skipReason)
+			}
 			var adminHits atomic.Int64
 			adminSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				adminHits.Add(1)
