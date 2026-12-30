@@ -464,11 +464,29 @@ func PreserveMetricOrdinalPeers(md pmetric.Metrics, candidateIndices, retryableI
 // DefaultLimits().MaxNestingDepth when <= 0) produce "" without unbounded
 // recursion.
 func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
+	return resolveMetricPointFingerprints(md, nil, opts)
+}
+
+// ResolveMetricPointFingerprintsForIndices computes point_fingerprint for only
+// the data points at indices in md, in flattened batch order, advancing
+// intra-batch ordinals solely across those surviving data points.
+func ResolveMetricPointFingerprintsForIndices(md pmetric.Metrics, indices []int, opts Options) []string {
+	if len(indices) == 0 {
+		return nil
+	}
+	return resolveMetricPointFingerprints(md, indexSet(indices), opts)
+}
+
+func resolveMetricPointFingerprints(md pmetric.Metrics, only map[int]bool, opts Options) []string {
 	// Redact first so point fingerprints match MetricRows without mutating
 	// caller-owned md.
 	md = opts.Redactor.Metrics(md)
-	out := make([]string, 0, md.DataPointCount())
-	if cap(out) == 0 {
+	capOut := md.DataPointCount()
+	if only != nil && len(only) < capOut {
+		capOut = len(only)
+	}
+	out := make([]string, 0, capOut)
+	if capOut == 0 {
 		return out
 	}
 
@@ -479,6 +497,7 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 
 	v1Fingerprints := fingerprinterV1{}
 	v1Hash := sha256.New()
+	idx := -1
 
 	for _, rm := range md.ResourceMetrics().All() {
 		resource := rm.Resource()
@@ -521,6 +540,10 @@ func ResolveMetricPointFingerprints(md pmetric.Metrics, opts Options) []string {
 					exemplars pmetric.ExemplarSlice,
 					writeValue func(hash.Hash),
 				) {
+					idx++
+					if only != nil && !only[idx] {
+						return
+					}
 					if metaTooDeep || pointExceedsMaxDepth(depthLimits, attrs, exemplars) {
 						out = append(out, "")
 						return

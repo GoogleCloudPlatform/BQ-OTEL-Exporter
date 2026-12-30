@@ -427,6 +427,10 @@ func StreamLogRows(
 		// resource.attributes["service.name"] is offloaded) never alter logical
 		// record identity or break retry deduplication across UTC midnight.
 		resolvedInsertID, insertIDCut := resolveExplicitInsertID(origLR.Attributes(), opts.InsertIDAttribute, opts.Limits)
+		var (
+			synthesizedKey [32]byte
+			synthesized    bool
+		)
 		if resolvedInsertID == "" && opts.SynthesizeInsertID {
 			if v1Hash == nil {
 				v1Hash = sha256.New()
@@ -435,7 +439,12 @@ func StreamLogRows(
 				origin.v1Digest = hashOriginV1(v1Hash, origin.rawRes, origin.resSchemaURL, origin.rawScope, origin.scopeSchemaURL, opts.onSHA256)
 				origin.hasV1Digest = true
 			}
-			resolvedInsertID = v1Fingerprints.nextLogInsertID(v1Hash, origLR, origin.v1Digest, opts.onSHA256)
+			// Peek without committing the ordinal until EncodeLogWire accepts
+			// the row: synthesized id1: insert_ids have constant 26-byte wire
+			// width across all ordinals, so a dropped ReasonRowBytes row must
+			// never advance intra_batch_ordinal or shift surviving peers on retry.
+			resolvedInsertID, synthesizedKey = v1Fingerprints.peekLogInsertID(v1Hash, origLR, origin.v1Digest, opts.onSHA256)
+			synthesized = true
 		}
 
 		resolvedLogName := logName(origLR.Attributes(), origin.svc, opts.LogNameAttribute)
@@ -489,6 +498,9 @@ func StreamLogRows(
 				Rejection: Rejection{Index: idx, Reason: ReasonRowBytes, Limit: maxRowBytes, Actual: actualLen},
 			})
 			return
+		}
+		if synthesized {
+			v1Fingerprints.commit(synthesizedKey)
 		}
 		encoded = append(encoded, b)
 		keptIndex = append(keptIndex, idx)
@@ -773,7 +785,11 @@ func StreamMetricRows(
 		in *MetricWireInput,
 		envTrunc bool,
 	) {
-		fp := v1Fingerprints.nextMetricFingerprint(func(ordinal int) [32]byte {
+		// Peek without committing the ordinal until EncodeMetricWire accepts
+		// the row: fp1: metric fingerprints have constant 68-byte wire width
+		// across all ordinals, so a dropped ReasonRowBytes row must never
+		// advance intra_batch_ordinal or shift surviving peers on retry.
+		fp, fpKey := v1Fingerprints.peekMetricFingerprint(func(ordinal int) [32]byte {
 			return hashMetricPointV1(v1Hash, ts, startTS, flags, attrs, exemplars, desc, origin, writeValue, ordinal)
 		})
 		effAttrs, attrsTrunc := truncateMap(attrs, opts.Limits)
@@ -814,6 +830,7 @@ func StreamMetricRows(
 			})
 			return
 		}
+		v1Fingerprints.commit(fpKey)
 		encoded = append(encoded, b)
 		keptIndex = append(keptIndex, idx)
 	}

@@ -90,20 +90,6 @@ func assertStreamMatchesLegacyWire(
 	}
 }
 
-func mergeSortedTestIndices(a, b []int) []int {
-	if len(b) == 0 {
-		return slices.Clone(a)
-	}
-	if len(a) == 0 {
-		return slices.Clone(b)
-	}
-	out := make([]int, 0, len(a)+len(b))
-	out = append(out, a...)
-	out = append(out, b...)
-	sort.Ints(out)
-	return slices.Compact(out)
-}
-
 type countingBlobStore struct {
 	inner   *offload.MemoryBlobStore
 	puts    atomic.Int64
@@ -817,20 +803,21 @@ func (p *perCallURILogOffloader) OffloadLog(_ context.Context, lr plog.LogRecord
 }
 
 // Verifies that when an earlier identical log record is dropped via
-// ReasonRowBytes in StreamLogRows, the surviving peer still keeps its _1
-// ordinal insert_id and merging keptIndex + dropIdx recovers both peers on retry.
-func TestStreamLogRowsDropCandidateMergingPreservesOrdinal(t *testing.T) {
+// ReasonRowBytes in StreamLogRows, it does NOT consume ordinal 0: surviving
+// peers start at ordinal 0 and PreserveLogOrdinalPeersForContract(keptIndex)
+// never resurrects the permanently dropped record into the retry payload.
+func TestStreamLogRowsDroppedPeerPreservesOrdinal(t *testing.T) {
 	logEnc, err := protoenc.New(schema.LogsTableSchema())
 	if err != nil {
 		t.Fatalf("protoenc.New(logs): %v", err)
 	}
-	logMD := buildTestMessageDescriptor(t, "otel_logs_drop_merge", logEnc.Descriptor())
+	logMD := buildTestMessageDescriptor(t, "otel_logs_drop_ordinal", logEnc.Descriptor())
 
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
 	rl.Resource().Attributes().PutStr("service.name", "dup-svc")
 	sl := rl.ScopeLogs().AppendEmpty()
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		lr := sl.LogRecords().AppendEmpty()
 		lr.SetTimestamp(1_700_000_000_000_000_000)
 		lr.Body().SetStr("identical-body")
@@ -846,7 +833,7 @@ func TestStreamLogRowsDropCandidateMergingPreservesOrdinal(t *testing.T) {
 
 	// Measure the smaller record (index 1) vs larger record (index 0) via legacy LogRows.
 	lRows, lRej := transform.LogRows(ld, opts)
-	if len(lRej) != 0 || len(lRows) != 2 {
+	if len(lRej) != 0 || len(lRows) != 3 {
 		t.Fatalf("LogRows = (%d, %+v)", len(lRows), lRej)
 	}
 	b0, err := logEnc.Encode(lRows[0])
@@ -862,46 +849,53 @@ func TestStreamLogRowsDropCandidateMergingPreservesOrdinal(t *testing.T) {
 	}
 	maxRowBytes := len(b1) + 10
 
-	// Fresh offloader so call 1 (record 0) gets the long URI and drops, call 2 keeps.
+	// Fresh offloader so call 1 (record 0) gets the long URI and drops, calls 2 & 3 keep.
 	opts.PayloadOffloader = &perCallURILogOffloader{}
 	encLogs, keptIndex, rejects, drops := transform.StreamLogRows(ld, opts, maxRowBytes, logEnc)
 	if len(rejects) != 0 {
 		t.Fatalf("unexpected rejects: %+v", rejects)
 	}
-	if !slices.Equal(keptIndex, []int{1}) {
-		t.Fatalf("keptIndex = %v, want [1]", keptIndex)
+	if !slices.Equal(keptIndex, []int{1, 2}) {
+		t.Fatalf("keptIndex = %v, want [1 2]", keptIndex)
 	}
 	if len(drops) != 1 || drops[0].Index != 0 || drops[0].Reason != transform.ReasonRowBytes {
 		t.Fatalf("drops = %+v, want [{Index:0 Reason:row_bytes}]", drops)
 	}
-	if len(encLogs) != 1 {
-		t.Fatalf("len(encLogs) = %d, want 1", len(encLogs))
+	if len(encLogs) != 2 {
+		t.Fatalf("len(encLogs) = %d, want 2", len(encLogs))
 	}
 
-	gotMsg := dynamicpb.NewMessage(logMD)
-	if err := proto.Unmarshal(encLogs[0], gotMsg); err != nil {
-		t.Fatalf("proto.Unmarshal: %v", err)
+	gotIDs := make([]string, len(encLogs))
+	for i, wire := range encLogs {
+		gotMsg := dynamicpb.NewMessage(logMD)
+		if err := proto.Unmarshal(wire, gotMsg); err != nil {
+			t.Fatalf("proto.Unmarshal[%d]: %v", i, err)
+		}
+		gotIDs[i] = gotMsg.Get(logMD.Fields().ByName("insert_id")).String()
 	}
-	insertID := gotMsg.Get(logMD.Fields().ByName("insert_id")).String()
-	if insertID == lRows[0]["insert_id"] {
-		t.Fatalf("kept peer insert_id = %q matched ordinal 0; record 0 did not consume ordinal 0", insertID)
+	// Record 0 was dropped and must NOT have consumed ordinal 0, so surviving
+	// records 1 and 2 receive ordinal 0 and ordinal 1 respectively.
+	if gotIDs[0] != lRows[0]["insert_id"] {
+		t.Fatalf("kept peer[0] insert_id = %q, want ordinal 0 (%q)", gotIDs[0], lRows[0]["insert_id"])
 	}
-	if insertID != lRows[1]["insert_id"] {
-		t.Fatalf("stream insert_id = %q, want legacy %q", insertID, lRows[1]["insert_id"])
+	if gotIDs[1] != lRows[1]["insert_id"] {
+		t.Fatalf("kept peer[1] insert_id = %q, want ordinal 1 (%q)", gotIDs[1], lRows[1]["insert_id"])
 	}
 
-	dropIdx := make([]int, len(drops))
-	for i, d := range drops {
-		dropIdx[i] = d.Index
+	// Partial retry of record 2 (with record 1 acked in an earlier chunk) uses
+	// keptIndex as candidates: record 1 travels along as ordinal peer, dropped
+	// record 0 is never pulled back into the retry payload.
+	retry := transform.PreserveLogOrdinalPeersForContract(ld, keptIndex, []int{2}, opts)
+	if !slices.Equal(retry, []int{1, 2}) {
+		t.Fatalf("PreserveLogOrdinalPeersForContract(kept=%v, retryable=[2]) = %v, want [1 2]", keptIndex, retry)
 	}
-	mergedCandidates := mergeSortedTestIndices(keptIndex, dropIdx)
-	retryWithDrops := transform.PreserveLogOrdinalPeersForContract(ld, mergedCandidates, []int{1}, opts)
-	if !slices.Equal(retryWithDrops, []int{0, 1}) {
-		t.Fatalf("PreserveLogOrdinalPeersForContract(merged=%v) = %v, want [0 1]", mergedCandidates, retryWithDrops)
-	}
-	retryWithoutDrops := transform.PreserveLogOrdinalPeersForContract(ld, keptIndex, []int{1}, opts)
-	if slices.Equal(retryWithoutDrops, []int{0, 1}) {
-		t.Fatalf("PreserveLogOrdinalPeersForContract without drops unexpectedly included index 0: %v", retryWithoutDrops)
+	// Re-encoding the retry payload reproduces exact insert_ids for [1, 2].
+	retryLD := transform.SelectLogs(ld, retry)
+	retryOpts := opts
+	retryOpts.PayloadOffloader = nil
+	retryIDs := transform.ResolveLogInsertIDs(retryLD, retryOpts)
+	if !slices.Equal(retryIDs, gotIDs) {
+		t.Fatalf("retry insert_ids = %v, want original kept insert_ids %v", retryIDs, gotIDs)
 	}
 }
 
