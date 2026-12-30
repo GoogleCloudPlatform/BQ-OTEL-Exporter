@@ -5,6 +5,7 @@ package transform
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"sync/atomic"
@@ -2027,6 +2028,295 @@ func TestEnvelopeLimitsPreservesChildContractPrecedence(t *testing.T) {
 		_, _, sRejects, _ := StreamMetricRows(md, opts, 0, sink)
 		if len(sRejects) != 3 || sRejects[0] != rejects[0] || sRejects[1] != rejects[1] || sRejects[2] != rejects[2] {
 			t.Fatalf("StreamMetricRows rejects = %+v, want %+v", sRejects, rejects)
+		}
+	})
+}
+
+func TestSanitizedUTF8LenMatchesToValidUTF8(t *testing.T) {
+	cases := []string{
+		"",
+		"ascii-only",
+		"valid-\u00e9-\u4e2d-\U0001f680",
+		"\xff",
+		"\xff\xfe",
+		"\xff\xfe\xfd\xfc",
+		"\xffa",
+		"a\xff",
+		"a\xffb\xfe\xfdc",
+		"\xc0\xaf",
+		"\xe0\x80\xaf",
+		"\xf0\x80\x80\xaf",
+		"\xed\xa0\x80",
+		"\xc2\x7f",
+		"\xe2\x82",
+		"\xe2\x82a",
+		"\xf0\x9f\x98",
+		"\xf0\x9f\x98\x80\xff\xf0\x9f",
+		strings.Repeat("\xffa", 64),
+		strings.Repeat("\xff\xfe\xfd", 64),
+	}
+	for _, s := range cases {
+		want := len(strings.ToValidUTF8(s, "\uFFFD"))
+		if got := sanitizedUTF8Len(s); got != want {
+			t.Fatalf("sanitizedUTF8Len(%q) = %d, want %d", s, got, want)
+		}
+	}
+
+	// Exhaustive 2-byte and representative 3-byte edge combinations.
+	buf := make([]byte, 3)
+	edgeBytes := []byte{0x00, 0x41, 0x7f, 0x80, 0xbf, 0xc0, 0xc2, 0xe0, 0xe2, 0xed, 0xf0, 0xf4, 0xf5, 0xfe, 0xff}
+	for _, b0 := range edgeBytes {
+		for _, b1 := range edgeBytes {
+			s2 := string([]byte{b0, b1})
+			if got, want := sanitizedUTF8Len(s2), len(strings.ToValidUTF8(s2, "\uFFFD")); got != want {
+				t.Fatalf("sanitizedUTF8Len(%x) = %d, want %d", s2, got, want)
+			}
+			for _, b2 := range edgeBytes {
+				buf[0], buf[1], buf[2] = b0, b1, b2
+				s3 := string(buf)
+				if got, want := sanitizedUTF8Len(s3), len(strings.ToValidUTF8(s3, "\uFFFD")); got != want {
+					t.Fatalf("sanitizedUTF8Len(%x) = %d, want %d", s3, got, want)
+				}
+			}
+		}
+	}
+
+	// Zero heap allocations for both valid and invalid UTF-8 inputs.
+	validSample := strings.Repeat("hello-\u00e9", 64)
+	invalidSample := strings.Repeat("\xffa\xfe\xfd", 64)
+	if allocs := testing.AllocsPerRun(100, func() { _ = sanitizedUTF8Len(validSample) }); allocs != 0 {
+		t.Fatalf("sanitizedUTF8Len(valid) allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = sanitizedUTF8Len(invalidSample) }); allocs != 0 {
+		t.Fatalf("sanitizedUTF8Len(invalid) allocs = %v, want 0", allocs)
+	}
+}
+
+// Regression test closing invalid UTF-8 U+FFFD byte-expansion bypasses and
+// OnOversizeReject vs OnOversizeTruncate policy inversions across all signals.
+func TestInvalidUTF8ExpansionLimitsAndPolicyParity(t *testing.T) {
+	t.Run("metric_name_single_invalid_byte_at_limit_2_rejected_under_both_policies", func(t *testing.T) {
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("\xff")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(1_700_000_000_000_000_000)
+		dp.SetIntValue(1)
+
+		for _, policy := range []string{OnOversizeReject, OnOversizeTruncate} {
+			t.Run(policy, func(t *testing.T) {
+				opts := Options{
+					Limits: Limits{
+						MaxAttributeCount:    DefaultLimits().MaxAttributeCount,
+						MaxEventCount:        DefaultLimits().MaxEventCount,
+						MaxLinkCount:         DefaultLimits().MaxLinkCount,
+						MaxNestingDepth:      DefaultLimits().MaxNestingDepth,
+						MaxCollectionSize:    DefaultLimits().MaxCollectionSize,
+						MaxAttributeKeyBytes: DefaultLimits().MaxAttributeKeyBytes,
+						MaxValueBytes:        2,
+						OnOversize:           policy,
+					},
+					Now: testOpts().Now,
+				}
+				rows, rejects := MetricRows(md, opts)
+				if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonValueSize || rejects[0].FieldPath != "metric_name" || rejects[0].Limit != 2 || rejects[0].Actual != 3 {
+					t.Fatalf("MetricRows(%s) = (rows=%d, rej=%+v), want ReasonValueSize(metric_name, 2, 3)", policy, len(rows), rejects)
+				}
+				sink := &limitsMetricCountingSink{}
+				enc, kept, sRej, drops := StreamMetricRows(md, opts, 1<<20, sink)
+				if len(enc) != 0 || len(kept) != 0 || len(drops) != 0 || len(sRej) != 1 || sRej[0] != rejects[0] {
+					t.Fatalf("StreamMetricRows(%s) = (enc=%d, kept=%v, rej=%+v, drops=%+v), want %+v", policy, len(enc), kept, sRej, drops, rejects)
+				}
+			})
+		}
+	})
+
+	t.Run("default_value_limit_rejects_2x_utf8_expansion_across_all_signals", func(t *testing.T) {
+		// 131072 * 2 = 262144 raw bytes == DefaultLimits().MaxValueBytes,
+		// expanding to 131072 * 4 = 524288 sanitized UTF-8 bytes after ToValidUTF8.
+		payload := strings.Repeat("\xffa", DefaultLimits().MaxValueBytes/2)
+		if len(payload) != DefaultLimits().MaxValueBytes {
+			t.Fatalf("raw payload len = %d, want %d", len(payload), DefaultLimits().MaxValueBytes)
+		}
+		wantActual := DefaultLimits().MaxValueBytes * 2
+		opts := Options{Limits: DefaultLimits(), Now: testOpts().Now}
+
+		// Traces.
+		td := ptrace.NewTraces()
+		sp := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+		sp.Attributes().PutStr("k", payload)
+		sRows, sRej := SpanRows(td, opts)
+		if len(sRows) != 0 || len(sRej) != 1 || sRej[0].Reason != ReasonValueSize || sRej[0].Actual != wantActual {
+			t.Fatalf("SpanRows = (rows=%d, rej=%+v), want ReasonValueSize actual=%d", len(sRows), sRej, wantActual)
+		}
+		_, _, stRej, _ := StreamSpanRows(td, opts, 1<<20, &stubCountingSink{})
+		if len(stRej) != 1 || stRej[0] != sRej[0] {
+			t.Fatalf("StreamSpanRows rejects = %+v, want %+v", stRej, sRej)
+		}
+
+		// Logs.
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr(payload)
+		lRows, lRej := LogRows(ld, opts)
+		if len(lRows) != 0 || len(lRej) != 1 || lRej[0].Reason != ReasonValueSize || lRej[0].Actual != wantActual {
+			t.Fatalf("LogRows = (rows=%d, rej=%+v), want ReasonValueSize actual=%d", len(lRows), lRej, wantActual)
+		}
+		_, _, slRej, _ := StreamLogRows(ld, opts, 1<<20, &stubCountingSink{})
+		if len(slRej) != 1 || slRej[0] != lRej[0] {
+			t.Fatalf("StreamLogRows rejects = %+v, want %+v", slRej, lRej)
+		}
+
+		// Metrics.
+		md := pmetric.NewMetrics()
+		m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+		m.SetName("m")
+		dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(1_700_000_000_000_000_000)
+		dp.Attributes().PutStr("k", payload)
+		mRows, mRej := MetricRows(md, opts)
+		if len(mRows) != 0 || len(mRej) != 1 || mRej[0].Reason != ReasonValueSize || mRej[0].Actual != wantActual {
+			t.Fatalf("MetricRows = (rows=%d, rej=%+v), want ReasonValueSize actual=%d", len(mRows), mRej, wantActual)
+		}
+		_, _, smRej, _ := StreamMetricRows(md, opts, 1<<20, &limitsMetricCountingSink{})
+		if len(smRej) != 1 || smRej[0] != mRej[0] {
+			t.Fatalf("StreamMetricRows rejects = %+v, want %+v", smRej, mRej)
+		}
+	})
+
+	t.Run("attribute_key_utf8_expansion_rejected_top_level_and_nested_under_both_policies", func(t *testing.T) {
+		// Raw 4 bytes -> sanitized 8 bytes ("\uFFFDa\uFFFDa") > MaxAttributeKeyBytes=4.
+		key := "\xffa\xffa"
+		for _, policy := range []string{OnOversizeReject, OnOversizeTruncate} {
+			for _, nested := range []bool{false, true} {
+				name := policy + "_top"
+				if nested {
+					name = policy + "_nested"
+				}
+				t.Run(name, func(t *testing.T) {
+					lim := DefaultLimits()
+					lim.MaxAttributeKeyBytes = 4
+					lim.OnOversize = policy
+					opts := Options{Limits: lim, Now: testOpts().Now}
+					putKey := func(m pcommon.Map) {
+						if nested {
+							m.PutEmptyMap("n").PutStr(key, "v")
+						} else {
+							m.PutStr(key, "v")
+						}
+					}
+
+					// Traces.
+					td := ptrace.NewTraces()
+					sp := validSpan(td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty())
+					putKey(sp.Attributes())
+					sRows, sRej := SpanRows(td, opts)
+					if len(sRows) != 0 || len(sRej) != 1 || sRej[0].Reason != ReasonAttributeKeySize || sRej[0].Limit != 4 || sRej[0].Actual != 8 {
+						t.Fatalf("SpanRows = (rows=%d, rej=%+v), want ReasonAttributeKeySize(4, 8)", len(sRows), sRej)
+					}
+					_, _, stRej, _ := StreamSpanRows(td, opts, 1<<20, &stubCountingSink{})
+					if len(stRej) != 1 || stRej[0] != sRej[0] {
+						t.Fatalf("StreamSpanRows rejects = %+v, want %+v", stRej, sRej)
+					}
+
+					// Logs.
+					ld := plog.NewLogs()
+					lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+					lr.SetTimestamp(1_700_000_000_000_000_000)
+					lr.Body().SetStr("ok")
+					putKey(lr.Attributes())
+					lRows, lRej := LogRows(ld, opts)
+					if len(lRows) != 0 || len(lRej) != 1 || lRej[0].Reason != ReasonAttributeKeySize || lRej[0].Limit != 4 || lRej[0].Actual != 8 {
+						t.Fatalf("LogRows = (rows=%d, rej=%+v), want ReasonAttributeKeySize(4, 8)", len(lRows), lRej)
+					}
+					_, _, slRej, _ := StreamLogRows(ld, opts, 1<<20, &stubCountingSink{})
+					if len(slRej) != 1 || slRej[0] != lRej[0] {
+						t.Fatalf("StreamLogRows rejects = %+v, want %+v", slRej, lRej)
+					}
+
+					// Metrics.
+					md := pmetric.NewMetrics()
+					m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+					m.SetName("m")
+					dp := m.SetEmptyGauge().DataPoints().AppendEmpty()
+					dp.SetTimestamp(1_700_000_000_000_000_000)
+					putKey(dp.Attributes())
+					mRows, mRej := MetricRows(md, opts)
+					if len(mRows) != 0 || len(mRej) != 1 || mRej[0].Reason != ReasonAttributeKeySize || mRej[0].Limit != 4 || mRej[0].Actual != 8 {
+						t.Fatalf("MetricRows = (rows=%d, rej=%+v), want ReasonAttributeKeySize(4, 8)", len(mRows), mRej)
+					}
+					_, _, smRej, _ := StreamMetricRows(md, opts, 1<<20, &limitsMetricCountingSink{})
+					if len(smRej) != 1 || smRej[0] != mRej[0] {
+						t.Fatalf("StreamMetricRows rejects = %+v, want %+v", smRej, mRej)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("shrinking_invalid_utf8_run_still_enforces_raw_limit_on_reject_and_truncates_cleanly", func(t *testing.T) {
+		// 4 contiguous invalid bytes collapse to 1 U+FFFD (3 bytes).
+		// Under Reject (limit=3), raw len=4 still fails ReasonValueSize(actual=4).
+		// Under Truncate (limit=3), sanitized len=3 fits without emitting empty/rejected.
+		raw := "\xff\xfe\xfd\xfc"
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr(raw)
+
+		limRej := DefaultLimits()
+		limRej.MaxValueBytes = 3
+		limRej.OnOversize = OnOversizeReject
+		rows, rejects := LogRows(ld, Options{Limits: limRej, Now: testOpts().Now})
+		if len(rows) != 0 || len(rejects) != 1 || rejects[0].Reason != ReasonValueSize || rejects[0].Actual != 4 {
+			t.Fatalf("LogRows(reject, shrinking run) = (rows=%d, rej=%+v), want ReasonValueSize(actual=4)", len(rows), rejects)
+		}
+
+		limTrunc := limRej
+		limTrunc.OnOversize = OnOversizeTruncate
+		tRows, tRej := LogRows(ld, Options{Limits: limTrunc, Now: testOpts().Now})
+		if len(tRows) != 1 || len(tRej) != 0 {
+			t.Fatalf("LogRows(truncate, shrinking run) = (rows=%d, rej=%+v), want 1 kept, 0 rejects", len(tRows), tRej)
+		}
+		var got string
+		if err := json.Unmarshal([]byte(tRows[0]["body"].(string)), &got); err != nil {
+			t.Fatalf("unmarshal truncated body %q: %v", tRows[0]["body"], err)
+		}
+		if got != "\uFFFD" || !utf8.ValidString(got) || len(got) > 3 {
+			t.Fatalf("truncated body = %q (len=%d), want valid U+FFFD <= 3 bytes", got, len(got))
+		}
+	})
+
+	t.Run("truncate_policy_truncates_expanding_utf8_value_within_max_bytes", func(t *testing.T) {
+		// Raw 4 bytes ("\xffa\xffa") expand to 8 bytes ("\uFFFDa\uFFFDa") > limit=5.
+		// Under Truncate, hasOversizeString must detect the post-sanitization
+		// expansion so the output is truncated to <= 5 valid UTF-8 bytes and marked
+		// is_truncated=true.
+		ld := plog.NewLogs()
+		lr := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+		lr.SetTimestamp(1_700_000_000_000_000_000)
+		lr.Body().SetStr("\xffa\xffa")
+
+		lim := DefaultLimits()
+		lim.MaxValueBytes = 5
+		lim.OnOversize = OnOversizeTruncate
+		rows, rejects := LogRows(ld, Options{Limits: lim, Now: testOpts().Now})
+		if len(rows) != 1 || len(rejects) != 0 {
+			t.Fatalf("LogRows(truncate, expanding value) = (rows=%d, rej=%+v), want 1 kept, 0 rejects", len(rows), rejects)
+		}
+		var got string
+		if err := json.Unmarshal([]byte(rows[0]["body"].(string)), &got); err != nil {
+			t.Fatalf("unmarshal truncated body %q: %v", rows[0]["body"], err)
+		}
+		if !utf8.ValidString(got) || len(got) > 5 {
+			t.Fatalf("truncated body = %q (len=%d), want valid UTF-8 <= 5 bytes", got, len(got))
+		}
+		if got != "\uFFFDa" {
+			t.Fatalf("truncated body = %q, want %q", got, "\uFFFDa")
+		}
+		if trunc, _ := rows[0]["is_truncated"].(bool); !trunc {
+			t.Fatalf("is_truncated = %v, want true for expanding invalid UTF-8 body", rows[0]["is_truncated"])
 		}
 	})
 }
