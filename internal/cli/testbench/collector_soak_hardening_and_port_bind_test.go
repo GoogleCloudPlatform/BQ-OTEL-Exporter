@@ -719,17 +719,180 @@ service:
 			t.Fatalf("non-linear alloc scaling on invalid-key lists: 30 keys=%.0f B/op, 120 keys=%.0f B/op (ratio=%.2fx)", bytes30, bytes120, bytes120/max(1.0, bytes30))
 		}
 
+		buildNearMissKey := func(n int) string {
+			keySegs := make([]string, n)
+			for i := range keySegs {
+				keySegs[i] = "a"
+			}
+			keySegs[n-1] = "z"
+			return strings.Join(keySegs, ", ")
+		}
+
+		assertNearMissLinearScaling := func(t *testing.T, label string, nSmall, nLarge int, runSmall, runLarge func() int) {
+			t.Helper()
+			var sink int
+			measureAllocMin := func(run func() int, iters int) float64 {
+				const trials = 3
+				bestBytes := math.MaxFloat64
+				for range trials {
+					b := func() float64 {
+						defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+						runtime.GC()
+						var before, after runtime.MemStats
+						runtime.ReadMemStats(&before)
+						for range iters {
+							sink += run()
+						}
+						runtime.ReadMemStats(&after)
+						return float64(after.TotalAlloc-before.TotalAlloc) / float64(iters)
+					}()
+					if b < bestBytes {
+						bestBytes = b
+					}
+				}
+				return bestBytes
+			}
+
+			const allocIters = 4
+			bSmall := measureAllocMin(runSmall, allocIters)
+			bLarge := measureAllocMin(runLarge, allocIters)
+			if bSmall <= 0 {
+				t.Fatalf("unexpected non-positive %s alloc baseline: %.0f B/op", label, bSmall)
+			}
+			allocRatio := bLarge / bSmall
+			t.Logf("%s alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (ratio=%.2fx)",
+				label, nSmall, nLarge, bSmall, bLarge, allocRatio)
+			// 16x input growth scales ~16x linearly (up to ~19x with slice append
+			// growth) vs ~256x quadratically; enforce the 24x alloc cap ahead of
+			// CPU timing so coarse-timer skips cannot bypass it.
+			const maxAllocRatio = 24.0
+			if !(allocRatio <= maxAllocRatio) {
+				t.Fatalf("non-linear %s alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx, want <= %.1fx)",
+					label, nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
+			}
+
+			measureOnce := func(run func() int, iters int) time.Duration {
+				// Run GC outside the timed window so carryover heap garbage from
+				// prior calibration or measurement rounds does not trigger uneven
+				// mark-assist pauses inside a sample.
+				runtime.GC()
+				start := time.Now()
+				for range iters {
+					sink += run()
+				}
+				return time.Since(start)
+			}
+
+			// Calibrate iterations by doubling until two consecutive probes both reach
+			// targetWindow so coarse clocks (e.g. 15.625ms Windows InterruptTime ticks)
+			// span multiple full ticks and a single transient stall cannot stop early.
+			calibrate := func(run func() int, target time.Duration, maxIters int) int {
+				iters := 1
+				for iters < maxIters {
+					d1 := measureOnce(run, iters)
+					d2 := measureOnce(run, iters)
+					if min(d1, d2) >= target {
+						return iters
+					}
+					iters = min(iters*2, maxIters)
+				}
+				return maxIters
+			}
+
+			targetWindow := 64 * time.Millisecond
+			minReliableSample := 20 * time.Millisecond
+			rounds := 7
+			maxSmallIters := 8192
+			maxLargeIters := 512
+			if raceDetectorEnabled {
+				// Keep >= 64ms target / 20ms floor on Windows so samples still span
+				// multiple 15.625ms InterruptTime ticks when -race is enabled.
+				if runtime.GOOS != "windows" {
+					targetWindow = 16 * time.Millisecond
+					minReliableSample = time.Millisecond
+				}
+				rounds = 5
+				maxSmallIters = 512
+				maxLargeIters = 32
+			}
+
+			smallIters := calibrate(runSmall, targetWindow, maxSmallIters)
+			largeIters := calibrate(runLarge, targetWindow, maxLargeIters)
+
+			bestSmall := time.Duration(math.MaxInt64)
+			bestLarge := time.Duration(math.MaxInt64)
+			smallSamples := make([]time.Duration, 0, rounds)
+			largeSamples := make([]time.Duration, 0, rounds)
+			for r := range rounds {
+				var dSmall, dLarge time.Duration
+				if r%2 == 0 {
+					dSmall = measureOnce(runSmall, smallIters)
+					dLarge = measureOnce(runLarge, largeIters)
+				} else {
+					dLarge = measureOnce(runLarge, largeIters)
+					dSmall = measureOnce(runSmall, smallIters)
+				}
+				if dSmall < bestSmall {
+					bestSmall = dSmall
+				}
+				if dLarge < bestLarge {
+					bestLarge = dLarge
+				}
+				smallSamples = append(smallSamples, dSmall)
+				largeSamples = append(largeSamples, dLarge)
+			}
+			if sink <= 0 {
+				t.Fatalf("unexpected sink value: %d", sink)
+			}
+			if bestSmall < minReliableSample || bestLarge <= 0 {
+				t.Skipf(
+					"%s timing sample below reliable clock resolution "+
+						"(bestSmall=%v, min=%v, smallIters=%d; bestLarge=%v, largeIters=%d)",
+					label, bestSmall, minReliableSample, smallIters, bestLarge, largeIters,
+				)
+			}
+
+			roundRatios := make([]float64, 0, len(smallSamples))
+			for i := range smallSamples {
+				perSmallRound := float64(smallSamples[i]) / float64(smallIters)
+				perLargeRound := float64(largeSamples[i]) / float64(largeIters)
+				roundRatios = append(roundRatios, perLargeRound/perSmallRound)
+			}
+			sortedRatios := slices.Clone(roundRatios)
+			slices.Sort(sortedRatios)
+			medianRoundRatio := sortedRatios[len(sortedRatios)/2]
+
+			perSmallBest := float64(bestSmall) / float64(smallIters)
+			perLargeBest := float64(bestLarge) / float64(largeIters)
+			bestRatio := perLargeBest / perSmallBest
+			// Paired alternating rounds cancel out cross-round host load shifts
+			// (such as concurrent go test packages on CI runners), while the
+			// best-of-rounds ratio resists asymmetric single-sample stalls.
+			cpuRatio := min(bestRatio, medianRoundRatio)
+			t.Logf("%s CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (best_ratio=%.2fx, median_ratio=%.2fx, round_ratios=%.2f)",
+				label, nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, bestRatio, medianRoundRatio, roundRatios)
+			// 16x input growth scales ~16x linearly vs well above 64x for O(N^2)
+			// regressions at these sizes; the 64x cap gives 4x headroom over
+			// linear growth for noisy CI runners and coarse Windows timer ticks.
+			const maxCPURatio = 64.0
+			if !(cpuRatio <= maxCPURatio) {
+				t.Fatalf("non-linear %s CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, best_ratio=%.2fx, median_ratio=%.2fx, rounds=%.2f, want <= %.1fx)",
+					label, nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, bestRatio, medianRoundRatio, roundRatios, maxCPURatio)
+			}
+		}
+
 		t.Run("near_miss_repeated_prefix_linear_time_and_alloc", func(t *testing.T) {
+			// Keep the near-miss key at n segments and extend the invalid-key list to
+			// 4*n segments so 3*n+1 sliding start positions remain at least n segments
+			// long, keeping trie construction O(n) while making both dropped dictFail
+			// walks and length-bounded prefix rescans O(n^2).
 			buildNearMiss := func(n int) (any, any, error) {
-				keySegs := make([]string, n)
-				listSegs := make([]string, n)
-				for i := range n {
-					keySegs[i] = "a"
+				longKey := buildNearMissKey(n)
+				listSegs := make([]string, 4*n)
+				for i := range listSegs {
 					listSegs[i] = "a"
 				}
-				keySegs[n-1] = "z"
-				listSegs[n-1] = "b"
-				longKey := strings.Join(keySegs, ", ")
+				listSegs[len(listSegs)-1] = "b"
 				rawMap := map[string]any{"${env:I164_NM}": "v"}
 				resMap := map[string]any{longKey: "v"}
 				err := fmt.Errorf("'labels' has invalid keys: %s", strings.Join(listSegs, ", "))
@@ -737,8 +900,9 @@ service:
 			}
 
 			const (
-				// Large enough that O(N^2) prefix rescanning outweighs O(N) setup at both
-				// sizes; at 100 -> 1600, lightweight quadratic loops can slip under 64x.
+				// Large enough that O(N^2) fail-chain walks and prefix rescans outweigh
+				// O(N) setup at both sizes; smaller inputs can let lightweight quadratic
+				// loops slip under 64x.
 				nSmall = 400
 				nLarge = 6400 // 16x input size.
 			)
@@ -763,158 +927,82 @@ service:
 				}
 			}
 
-			var sink int
-			measureAllocMin := func(raw, res any, err error, iters int) float64 {
-				const trials = 3
-				bestBytes := math.MaxFloat64
-				for range trials {
-					b := func() float64 {
-						defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-						runtime.GC()
-						var before, after runtime.MemStats
-						runtime.ReadMemStats(&before)
-						for range iters {
-							out := scrubInterpolatedErrorWithScope([]string{"labels"}, raw, res, err)
-							if out == nil {
-								t.Fatal("nil output")
-							}
-							sink += len(out.Error())
-						}
-						runtime.ReadMemStats(&after)
-						return float64(after.TotalAlloc-before.TotalAlloc) / float64(iters)
-					}()
-					if b < bestBytes {
-						bestBytes = b
-					}
-				}
-				return bestBytes
-			}
-
-			const allocIters = 4
-			bSmall := measureAllocMin(rawSmall, resSmall, errSmall, allocIters)
-			bLarge := measureAllocMin(rawLarge, resLarge, errLarge, allocIters)
-			if bSmall <= 0 {
-				t.Fatalf("unexpected non-positive near-miss alloc baseline: %.0f B/op", bSmall)
-			}
-			allocRatio := bLarge / bSmall
-			t.Logf("near-miss alloc scaling (%d -> %d, 16x): %.0f -> %.0f B/op (ratio=%.2fx)",
-				nSmall, nLarge, bSmall, bLarge, allocRatio)
-			// 16x input growth scales ~16x linearly vs ~256x quadratically; enforce the
-			// 24x alloc cap ahead of CPU timing so coarse-timer skips cannot bypass it.
-			const maxAllocRatio = 24.0
-			if !(allocRatio <= maxAllocRatio) {
-				t.Fatalf("non-linear near-miss alloc scaling: %d=%.0f B/op, %d=%.0f B/op (ratio=%.2fx, want <= %.1fx)",
-					nSmall, bSmall, nLarge, bLarge, allocRatio, maxAllocRatio)
-			}
-
-			measureOnce := func(raw, res any, err error, iters int) time.Duration {
-				// Run GC outside the timed window so carryover heap garbage from
-				// prior calibration or measurement rounds does not trigger uneven
-				// mark-assist pauses inside a sample.
-				runtime.GC()
-				start := time.Now()
-				for range iters {
+			runScrub := func(raw, res any, err error) func() int {
+				return func() int {
 					out := scrubInterpolatedErrorWithScope([]string{"labels"}, raw, res, err)
 					if out == nil {
 						t.Fatal("nil output")
 					}
-					sink += len(out.Error())
+					return len(out.Error())
 				}
-				return time.Since(start)
 			}
+			assertNearMissLinearScaling(t, "near-miss", nSmall, nLarge,
+				runScrub(rawSmall, resSmall, errSmall),
+				runScrub(rawLarge, resLarge, errLarge),
+			)
+		})
 
-			// Calibrate iterations by doubling until two consecutive probes both reach
-			// targetWindow so coarse clocks (e.g. 15.625ms Windows InterruptTime ticks)
-			// span multiple full ticks and a single transient stall cannot stop early.
-			calibrate := func(raw, res any, err error, target time.Duration, maxIters int) int {
-				iters := 1
-				for iters < maxIters {
-					d1 := measureOnce(raw, res, err, iters)
-					d2 := measureOnce(raw, res, err, iters)
-					if min(d1, d2) >= target {
-						return iters
+		t.Run("near_miss_repeated_prefix_ac_construction_linear_time_and_alloc", func(t *testing.T) {
+			// Measure trie and fail-link construction directly without the 4*n list
+			// scan denominator so O(N^2) buildInvalidKeyACFailLinks regressions fail
+			// decisively across non-race, -race, and -race -cover runs. Using 800 ->
+			// 12800 (still a 16x step) keeps linear per-node trie allocation small
+			// relative to a quadratic fail-chain walk even without race
+			// instrumentation.
+			const (
+				nSmall = 800
+				nLarge = 12800 // 16x input size.
+			)
+			keySmall := []string{buildNearMissKey(nSmall)}
+			keyLarge := []string{buildNearMissKey(nLarge)}
+			scope := []string{"labels"}
+
+			// Validate constructed automaton structure and warm up both inputs.
+			for _, tc := range []struct {
+				n    int
+				keys []string
+			}{
+				{n: nSmall, keys: keySmall},
+				{n: nLarge, keys: keyLarge},
+			} {
+				var groups []interpolatedInvalidKeyGroup
+				appendInvalidKeyGroup(scope, tc.keys, &groups)
+				if len(groups) != 1 || groups[0].multiAC == nil || groups[0].maxCommaSpan != tc.n {
+					t.Fatalf("near-miss construction n=%d: got %d groups (maxCommaSpan=%d), want 1 group with non-nil multiAC and maxCommaSpan=%d",
+						tc.n, len(groups), func() int {
+							if len(groups) == 0 {
+								return 0
+							}
+							return groups[0].maxCommaSpan
+						}(), tc.n)
+				}
+				cur := groups[0].multiAC
+				for i := range tc.n - 1 {
+					cur = cur.children["a"]
+					if cur == nil || cur.fail == nil || cur.dictFail != nil {
+						t.Fatalf("near-miss construction n=%d: invalid prefix node at depth %d (node=%v)", tc.n, i+1, cur)
 					}
-					iters = min(iters*2, maxIters)
 				}
-				return maxIters
-			}
-
-			targetWindow := 64 * time.Millisecond
-			minReliableSample := 20 * time.Millisecond
-			rounds := 7
-			maxSmallIters := 8192
-			maxLargeIters := 512
-			if raceDetectorEnabled {
-				targetWindow = 16 * time.Millisecond
-				minReliableSample = time.Millisecond
-				rounds = 5
-				maxSmallIters = 512
-				maxLargeIters = 32
-			}
-
-			smallIters := calibrate(rawSmall, resSmall, errSmall, targetWindow, maxSmallIters)
-			largeIters := calibrate(rawLarge, resLarge, errLarge, targetWindow, maxLargeIters)
-
-			bestSmall := time.Duration(math.MaxInt64)
-			bestLarge := time.Duration(math.MaxInt64)
-			smallSamples := make([]time.Duration, 0, rounds)
-			largeSamples := make([]time.Duration, 0, rounds)
-			for r := range rounds {
-				var dSmall, dLarge time.Duration
-				if r%2 == 0 {
-					dSmall = measureOnce(rawSmall, resSmall, errSmall, smallIters)
-					dLarge = measureOnce(rawLarge, resLarge, errLarge, largeIters)
-				} else {
-					dLarge = measureOnce(rawLarge, resLarge, errLarge, largeIters)
-					dSmall = measureOnce(rawSmall, resSmall, errSmall, smallIters)
+				leaf := cur.children["z"]
+				if leaf == nil || leaf.termSegs != tc.n || leaf.fail != groups[0].multiAC || leaf.dictFail != nil {
+					t.Fatalf("near-miss construction n=%d: invalid terminal node %+v", tc.n, leaf)
 				}
-				if dSmall < bestSmall {
-					bestSmall = dSmall
-				}
-				if dLarge < bestLarge {
-					bestLarge = dLarge
-				}
-				smallSamples = append(smallSamples, dSmall)
-				largeSamples = append(largeSamples, dLarge)
-			}
-			if sink <= 0 {
-				t.Fatalf("unexpected sink value: %d", sink)
-			}
-			if bestSmall < minReliableSample || bestLarge <= 0 {
-				t.Skipf(
-					"near-miss timing sample below reliable clock resolution "+
-						"(bestSmall=%v, min=%v, smallIters=%d; bestLarge=%v, largeIters=%d)",
-					bestSmall, minReliableSample, smallIters, bestLarge, largeIters,
-				)
 			}
 
-			roundRatios := make([]float64, 0, len(smallSamples))
-			for i := range smallSamples {
-				perSmallRound := float64(smallSamples[i]) / float64(smallIters)
-				perLargeRound := float64(largeSamples[i]) / float64(largeIters)
-				roundRatios = append(roundRatios, perLargeRound/perSmallRound)
+			runBuild := func(keys []string) func() int {
+				return func() int {
+					var groups []interpolatedInvalidKeyGroup
+					appendInvalidKeyGroup(scope, keys, &groups)
+					if len(groups) != 1 || groups[0].multiAC == nil {
+						t.Fatal("empty multiAC")
+					}
+					return groups[0].maxCommaSpan
+				}
 			}
-			slices.Sort(roundRatios)
-			medianRoundRatio := roundRatios[len(roundRatios)/2]
-
-			perSmallBest := float64(bestSmall) / float64(smallIters)
-			perLargeBest := float64(bestLarge) / float64(largeIters)
-			bestRatio := perLargeBest / perSmallBest
-			// Paired alternating rounds cancel out cross-round host load shifts
-			// (such as concurrent go test packages on CI runners), while the
-			// best-of-rounds ratio resists asymmetric single-sample stalls.
-			cpuRatio := min(bestRatio, medianRoundRatio)
-			t.Logf("near-miss CPU scaling (%d -> %d, 16x): iters=%d best=%v %.0f ns/op -> iters=%d best=%v %.0f ns/op (best_ratio=%.2fx, median_ratio=%.2fx, round_ratios=%.2f)",
-				nSmall, nLarge, smallIters, bestSmall, perSmallBest, largeIters, bestLarge, perLargeBest, bestRatio, medianRoundRatio, roundRatios)
-			// 16x input growth scales ~16x linearly vs ~100x+ quadratically
-			// (O(N) setup plus O(N^2) prefix rescanning at 400 -> 6400); the
-			// 64x cap gives 4x headroom over linear growth for noisy CI runners
-			// and coarse Windows timer ticks while catching O(N^2) regressions.
-			const maxCPURatio = 64.0
-			if !(cpuRatio <= maxCPURatio) {
-				t.Fatalf("non-linear near-miss CPU scaling: %d=%.0f ns/op, %d=%.0f ns/op (ratio=%.2fx, best_ratio=%.2fx, median_ratio=%.2fx, rounds=%.2f, want <= %.1fx)",
-					nSmall, perSmallBest, nLarge, perLargeBest, cpuRatio, bestRatio, medianRoundRatio, roundRatios, maxCPURatio)
-			}
+			assertNearMissLinearScaling(t, "near-miss AC construction", nSmall, nLarge,
+				runBuild(keySmall),
+				runBuild(keyLarge),
+			)
 		})
 	})
 
