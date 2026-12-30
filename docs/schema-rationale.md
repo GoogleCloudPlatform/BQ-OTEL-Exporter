@@ -345,6 +345,16 @@ Three companion views join `otel_spans_dedup` on a per-row correlation window
 
 - `v_gen_ai_logs`: joins `otel_logs_dedup l` to `otel_spans_dedup s` on
   `s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)`.
+  When multiple `otel_spans_dedup` rows match a log record in that window (for
+  example Zipkin/B3 shared `span_id` or renamed/re-emitted spans), both
+  `v_gen_ai_logs` and `tvf_gen_ai_logs` number surviving log records in a
+  `logs` CTE partitioned by `(timestamp, time_unix_nano, service_name,
+  trace_id, span_id, severity_number)` (omitting `insert_id` so both
+  `insert_id IS NULL` records and distinct non-null `insert_id` records keep
+  unique ordinals while preserving `otel_logs` partition and cluster pushdown)
+  and apply an outer `QUALIFY` selecting one span row per log slot ordered by
+  `s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC`
+  (matching `v_gen_ai_metric_exemplars`).
   In addition to the core GenAI span/log correlation columns, `v_gen_ai_logs`
   and `tvf_gen_ai_logs` append GenAI SemConv `v1.40+` columns at the tail of
   the projection (preserving all pre-existing column indices) and include

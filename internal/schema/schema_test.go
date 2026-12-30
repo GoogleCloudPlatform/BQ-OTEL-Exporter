@@ -530,12 +530,19 @@ func TestCompanionViewTemplates(t *testing.T) {
 			ddl:   GenAILogsViewDDL,
 			args:  []any{"proj", "ds", "logs_tbl", "spans_tbl"},
 			sources: []string{
-				"FROM `proj.ds.logs_tbl_dedup` l",
-				"LEFT JOIN `proj.ds.spans_tbl_dedup` s " +
+				"WITH logs AS ( SELECT l.*, ROW_NUMBER() OVER ( " +
+					"PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number " +
+					"ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC " +
+					") AS log_ordinal FROM `proj.ds.logs_tbl_dedup` AS l",
+				"FROM logs AS l LEFT JOIN `proj.ds.spans_tbl_dedup` AS s " +
 					"ON l.trace_id = s.trace_id AND l.span_id = s.span_id " +
 					"AND l.service_name IS NOT DISTINCT FROM s.service_name " +
 					"AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) " +
 					"AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)",
+				"QUALIFY ROW_NUMBER() OVER ( " +
+					"PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal " +
+					"ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC " +
+					") = 1",
 			},
 		},
 		{
@@ -2241,13 +2248,20 @@ func TestBoundedWindowTVFDDLsAndStaticPartitionBounds(t *testing.T) {
 			viewQuery: fmt.Sprintf(GenAILogsViewQuery, project, dataset, logs, spans),
 			wantSubstrs: []string{
 				"CREATE OR REPLACE TABLE FUNCTION `test-proj.test_ds.tvf_gen_ai_logs`(start_ts TIMESTAMP, end_ts TIMESTAMP) AS (",
+				"PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number",
+				"ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC",
+				") AS log_ordinal",
 				"FROM `test-proj.test_ds.otel_logs_dedup` AS l",
+				"FROM logs AS l",
 				"FROM `test-proj.test_ds.otel_spans_dedup`",
 				"WHERE start_time >= TIMESTAMP_SUB(start_ts, INTERVAL 24 HOUR)",
 				"AND start_time <= TIMESTAMP_ADD(end_ts, INTERVAL 1 HOUR)",
 				"WHERE l.timestamp >= start_ts",
 				"AND l.timestamp < end_ts",
 				"LIKE 'gen_ai.%'",
+				"QUALIFY ROW_NUMBER() OVER (",
+				"PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal",
+				"ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC",
 			},
 			unwantedSubstr: "gen_ai.%%",
 		},

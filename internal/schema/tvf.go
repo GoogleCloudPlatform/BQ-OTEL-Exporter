@@ -38,6 +38,24 @@ CREATE OR REPLACE TABLE FUNCTION ` + "`%[1]s.%[2]s." + GenAILogsTVFName + "`" + 
 // GenAILogsTVFQuery is the SELECT body of tvf_gen_ai_logs. It takes
 // (project, dataset, logs table, spans table) via fmt.Sprintf.
 const GenAILogsTVFQuery = `
+WITH logs AS (
+  SELECT
+    l.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number
+      ORDER BY l.receive_time_unix_nano ASC, l.receive_time ASC, l.log_name ASC, l.insert_id ASC
+    ) AS log_ordinal
+  FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` AS l
+  WHERE l.timestamp >= start_ts
+    AND l.timestamp < end_ts
+    AND (
+      COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%%'
+      OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
+      OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
+      OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
+      OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
+    )
+)
 SELECT
   l.timestamp,
   l.receive_time,
@@ -107,7 +125,7 @@ SELECT
     LAX_FLOAT64(l.attributes['gen_ai.evaluation.score.value']),
     LAX_FLOAT64(l.attributes['gen_ai.evaluation.score'])
   ) AS gen_ai_evaluation_score
-FROM ` + "`%[1]s.%[2]s.%[3]s_dedup`" + ` AS l
+FROM logs AS l
 LEFT JOIN (
   SELECT *
   FROM ` + "`%[1]s.%[2]s.%[4]s_dedup`" + `
@@ -118,15 +136,10 @@ LEFT JOIN (
   AND l.span_id = s.span_id
   AND l.service_name IS NOT DISTINCT FROM s.service_name
   AND s.start_time BETWEEN TIMESTAMP_SUB(l.timestamp, INTERVAL 24 HOUR) AND TIMESTAMP_ADD(l.timestamp, INTERVAL 1 HOUR)
-WHERE l.timestamp >= start_ts
-  AND l.timestamp < end_ts
-  AND (
-    COALESCE(NULLIF(l.event_name, ''), JSON_VALUE(l.attributes, '$."event.name"')) LIKE 'gen_ai.%%'
-    OR JSON_VALUE(l.attributes, '$."gen_ai.system"') IS NOT NULL
-    OR JSON_VALUE(l.attributes, '$."gen_ai.provider.name"') IS NOT NULL
-    OR JSON_VALUE(l.attributes, '$."gcp.vertex.agent.invocation_id"') IS NOT NULL
-    OR JSON_VALUE(l.attributes, '$."gen_ai.evaluation.name"') IS NOT NULL
-  )
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY l.timestamp, l.time_unix_nano, l.service_name, l.trace_id, l.span_id, l.severity_number, log_ordinal
+  ORDER BY s.end_time DESC, s.start_time DESC, s.receive_time DESC, s.name ASC
+) = 1
 `
 
 // GenAIMetricExemplarsTVFDDL creates
